@@ -30,6 +30,8 @@ const FENCE_TS_PA: u32 = 0xf102_8040;
 const CCU_TS_PA: u32 = 0xf102_8048;
 const HANDOFF_PA: u32 = 0xf103_f000;
 const HANDOFF_MAGIC: u32 = 0x4750_5531; // "GPU1"
+const GPU_PERF_PA: u32 = HANDOFF_PA + 0x80;
+const GPU_PERF_MAGIC: u32 = 0x4750_4631; // "GPF1"
 
 /// 20 MiB GEM BO pool mapped 1:1 in CB0 (`0xf2c0_0000..0xf3ff_ffff`). The
 /// 12 MiB below it (`0xf200_0000..0xf2bf_ffff`) is the Fingerprint service's
@@ -235,9 +237,42 @@ pub struct Gpu {
     next_seqno: u32,
     faults: u64,
     bos: [BoSlot; MAX_BOS],
+    perf_ops: u32,
+    perf_blits: u32,
+    perf_blit_us_sum: u32,
+    perf_blit_us_max: u32,
+    perf_submits: u32,
+    perf_waits: u32,
+    perf_wait_us_sum: u32,
+    perf_wait_us_max: u32,
+    perf_irqs: u32,
+    perf_yields: u32,
 }
 
 impl Gpu {
+    #[inline(always)]
+    fn us_from_ticks(dt: u32) -> u32 {
+        let tpm = unsafe { ticks_per_ms }.max(1) as u64;
+        ((dt as u64).saturating_mul(1000) / tpm) as u32
+    }
+
+    fn flush_perf(&self) {
+        let tpm = unsafe { ticks_per_ms }.max(1);
+        dram_w32(GPU_PERF_PA + 4, self.perf_ops);
+        dram_w32(GPU_PERF_PA + 8, self.perf_blits);
+        dram_w32(GPU_PERF_PA + 12, self.perf_blit_us_sum);
+        dram_w32(GPU_PERF_PA + 16, self.perf_blit_us_max);
+        dram_w32(GPU_PERF_PA + 20, self.perf_submits);
+        dram_w32(GPU_PERF_PA + 24, self.perf_waits);
+        dram_w32(GPU_PERF_PA + 28, self.perf_wait_us_sum);
+        dram_w32(GPU_PERF_PA + 32, self.perf_wait_us_max);
+        dram_w32(GPU_PERF_PA + 36, self.perf_irqs);
+        dram_w32(GPU_PERF_PA + 40, self.perf_yields);
+        dram_w32(GPU_PERF_PA + 44, self.faults as u32);
+        dram_w32(GPU_PERF_PA + 48, tpm);
+        dram_w32(GPU_PERF_PA, GPU_PERF_MAGIC);
+    }
+
     pub fn init() -> Self {
         let magic = dram_r32(HANDOFF_PA);
         let sqe_ok = dram_r32(HANDOFF_PA + 12);
@@ -253,24 +288,40 @@ impl Gpu {
             mmio_w32(A6XX_RBBM_INT_0_MASK, 0);
             unsafe { irq_ack(GPU_SLOT_IRQ) };
         }
-        Self {
+        let g = Self {
             ready,
             wptr,
             next_seqno: 0,
             faults: 0,
             bos: [BoSlot::EMPTY; MAX_BOS],
+            perf_ops: 0,
+            perf_blits: 0,
+            perf_blit_us_sum: 0,
+            perf_blit_us_max: 0,
+            perf_submits: 0,
+            perf_waits: 0,
+            perf_wait_us_sum: 0,
+            perf_wait_us_max: 0,
+            perf_irqs: 0,
+            perf_yields: 0,
+        };
+        if ready {
+            g.flush_perf();
         }
+        g
     }
 
     pub fn on_irq(&mut self) {
         if !self.ready {
             return;
         }
+        self.perf_irqs = self.perf_irqs.wrapping_add(1);
         let st = mmio_r32(A6XX_RBBM_INT_0_STATUS);
         if st != 0 {
             mmio_w32(A6XX_RBBM_INT_CLEAR_CMD, st);
         }
         unsafe { irq_ack(GPU_SLOT_IRQ) };
+        self.flush_perf();
     }
 
     fn smmu_fsr(&mut self) -> u32 {
@@ -469,9 +520,12 @@ impl Gpu {
             if unsafe { ticks() }.wrapping_sub(start) >= wait_ticks {
                 return Err(BUSY);
             }
+            self.perf_yields = self.perf_yields.wrapping_add(1);
             unsafe { yield_cpu() };
         }
 
+        self.perf_ops = self.perf_ops.wrapping_add(1);
+        self.perf_submits = self.perf_submits.wrapping_add(1);
         self.next_seqno = self.next_seqno.wrapping_add(1).max(1);
         let seqno = self.next_seqno;
 
@@ -497,6 +551,7 @@ impl Gpu {
 
         let rptr = mmio_r32(A6XX_CP_RB_RPTR) & RB_MASK;
         let fsr = self.smmu_fsr();
+        self.flush_perf();
         Ok((seqno, (rptr << 16) | self.wptr, fsr))
     }
 
@@ -512,13 +567,24 @@ impl Gpu {
         loop {
             let done = dram_r32(FENCE_TS_PA);
             if done >= seqno {
+                let us = Self::us_from_ticks(unsafe { ticks() }.wrapping_sub(start));
+                self.perf_waits = self.perf_waits.wrapping_add(1);
+                self.perf_wait_us_sum = self.perf_wait_us_sum.wrapping_add(us);
+                self.perf_wait_us_max = self.perf_wait_us_max.max(us);
                 let fsr = self.smmu_fsr();
+                self.flush_perf();
                 return (true, done, mmio_r32(A6XX_RBBM_STATUS), fsr);
             }
             if unsafe { ticks() }.wrapping_sub(start) >= max_ticks {
+                let us = Self::us_from_ticks(unsafe { ticks() }.wrapping_sub(start));
+                self.perf_waits = self.perf_waits.wrapping_add(1);
+                self.perf_wait_us_sum = self.perf_wait_us_sum.wrapping_add(us);
+                self.perf_wait_us_max = self.perf_wait_us_max.max(us);
                 let fsr = self.smmu_fsr();
+                self.flush_perf();
                 return (false, done, mmio_r32(A6XX_RBBM_STATUS), fsr);
             }
+            self.perf_yields = self.perf_yields.wrapping_add(1);
             unsafe { yield_cpu() };
         }
     }
@@ -576,9 +642,12 @@ impl Gpu {
             if unsafe { ticks() }.wrapping_sub(start) >= wait_ticks {
                 return Err(BUSY);
             }
+            self.perf_yields = self.perf_yields.wrapping_add(1);
             unsafe { yield_cpu() };
         }
 
+        self.perf_ops = self.perf_ops.wrapping_add(1);
+        self.perf_blits = self.perf_blits.wrapping_add(1);
         self.next_seqno = self.next_seqno.wrapping_add(1).max(1);
         let seqno = self.next_seqno;
 
@@ -634,6 +703,10 @@ impl Gpu {
         self.emit_fence_and_kick(seqno);
 
         let (ok, ..) = self.wait_fence(seqno, 500);
+        let us = Self::us_from_ticks(unsafe { ticks() }.wrapping_sub(start));
+        self.perf_blit_us_sum = self.perf_blit_us_sum.wrapping_add(us);
+        self.perf_blit_us_max = self.perf_blit_us_max.max(us);
+        self.flush_perf();
         if ok { Ok(seqno) } else { Err(BUSY) }
     }
 }

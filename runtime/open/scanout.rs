@@ -346,8 +346,76 @@ static mut GPU_OWNED: [bool; 2] = [false, false];
 /// Rows y0..y1 of surface `buf` cleaned to memory (whole rows), and with
 /// `invalidate` out of every cache too (Display's included: by address, the
 /// clean reaches every core).
+#[derive(Default, Clone, Copy)]
+pub struct StageSnap {
+    pub clean_count: u64,
+    pub clean_ns: u64,
+    pub ipc_count: u64,
+    pub ipc_ns: u64,
+    pub compose_count: u64,
+    pub compose_us: u64,
+    pub beam_wait_count: u64,
+    pub beam_wait_ns: u64,
+}
+
+impl StageSnap {
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            clean_count: self.clean_count.wrapping_sub(earlier.clean_count),
+            clean_ns: self.clean_ns.wrapping_sub(earlier.clean_ns),
+            ipc_count: self.ipc_count.wrapping_sub(earlier.ipc_count),
+            ipc_ns: self.ipc_ns.wrapping_sub(earlier.ipc_ns),
+            compose_count: self.compose_count.wrapping_sub(earlier.compose_count),
+            compose_us: self.compose_us.wrapping_sub(earlier.compose_us),
+            beam_wait_count: self.beam_wait_count.wrapping_sub(earlier.beam_wait_count),
+            beam_wait_ns: self.beam_wait_ns.wrapping_sub(earlier.beam_wait_ns),
+        }
+    }
+}
+
+mod stage_stat {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static CLEAN_COUNT: AtomicU64 = AtomicU64::new(0);
+    pub static CLEAN_NS: AtomicU64 = AtomicU64::new(0);
+    pub static IPC_COUNT: AtomicU64 = AtomicU64::new(0);
+    pub static IPC_NS: AtomicU64 = AtomicU64::new(0);
+    pub static COMPOSE_COUNT: AtomicU64 = AtomicU64::new(0);
+    pub static COMPOSE_US: AtomicU64 = AtomicU64::new(0);
+    pub static BEAM_WAIT_COUNT: AtomicU64 = AtomicU64::new(0);
+    pub static BEAM_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static BEAM_BLOCK_AT: AtomicU64 = AtomicU64::new(0);
+    pub static LAST_CLEAN_NS: AtomicU64 = AtomicU64::new(0);
+    pub static LAST_IPC_NS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn snap() -> super::StageSnap {
+        super::StageSnap {
+            clean_count: CLEAN_COUNT.load(Relaxed),
+            clean_ns: CLEAN_NS.load(Relaxed),
+            ipc_count: IPC_COUNT.load(Relaxed),
+            ipc_ns: IPC_NS.load(Relaxed),
+            compose_count: COMPOSE_COUNT.load(Relaxed),
+            compose_us: COMPOSE_US.load(Relaxed),
+            beam_wait_count: BEAM_WAIT_COUNT.load(Relaxed),
+            beam_wait_ns: BEAM_WAIT_NS.load(Relaxed),
+        }
+    }
+}
+
+pub fn stage_snap() -> StageSnap {
+    stage_stat::snap()
+}
+
+pub fn take_last_clean_ns() -> u64 {
+    stage_stat::LAST_CLEAN_NS.swap(0, core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn take_last_ipc_ns() -> u64 {
+    stage_stat::LAST_IPC_NS.swap(0, core::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(target_arch = "aarch64")]
 fn maintain_rows(buf: usize, y0: u32, y1: u32, invalidate: bool) {
+    let t0 = sys::now_ns();
     let base = surface(buf & 1);
     let (mut a, end) = (base + y0.min(LINES) as usize * 720 * 4, base + y1.min(LINES) as usize * 720 * 4);
     unsafe {
@@ -368,12 +436,17 @@ fn maintain_rows(buf: usize, y0: u32, y1: u32, invalidate: bool) {
         }
         core::arch::asm!("dsb sy");
     }
+    let dt = sys::now_ns().saturating_sub(t0);
+    stage_stat::CLEAN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    stage_stat::CLEAN_NS.fetch_add(dt, core::sync::atomic::Ordering::Relaxed);
+    stage_stat::LAST_CLEAN_NS.fetch_add(dt, core::sync::atomic::Ordering::Relaxed);
 }
 #[cfg(not(target_arch = "aarch64"))]
 fn maintain_rows(_buf: usize, _y0: u32, _y1: u32, _invalidate: bool) {}
 
 #[cfg(target_arch = "aarch64")]
 fn clean_invalidate_surface(buf: usize) {
+    let t0 = sys::now_ns();
     let base = surface(buf & 1);
     let end = base + 720 * 1600 * 4;
     unsafe {
@@ -387,6 +460,10 @@ fn clean_invalidate_surface(buf: usize) {
         }
         core::arch::asm!("dsb sy");
     }
+    let dt = sys::now_ns().saturating_sub(t0);
+    stage_stat::CLEAN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    stage_stat::CLEAN_NS.fetch_add(dt, core::sync::atomic::Ordering::Relaxed);
+    stage_stat::LAST_CLEAN_NS.fetch_add(dt, core::sync::atomic::Ordering::Relaxed);
 }
 #[cfg(not(target_arch = "aarch64"))]
 fn clean_invalidate_surface(_buf: usize) {}
@@ -622,9 +699,21 @@ pub fn show_drawn(beam: &mut Beam, covered: bool) -> bool {
             let since = unsafe { *core::ptr::addr_of!(DRAWN_SINCE) };
             let now = sys::now_ns();
             if !beam.clear_of(ry0, ry1) && now.saturating_sub(since) < MAX_WAIT_NS {
+                let _ = stage_stat::BEAM_BLOCK_AT.compare_exchange(
+                    0,
+                    now.max(1),
+                    core::sync::atomic::Ordering::Relaxed,
+                    core::sync::atomic::Ordering::Relaxed,
+                );
                 return false;
             }
         }
+    }
+    let blocked_at = stage_stat::BEAM_BLOCK_AT.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if blocked_at != 0 {
+        let w = sys::now_ns().saturating_sub(blocked_at);
+        stage_stat::BEAM_WAIT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        stage_stat::BEAM_WAIT_NS.fetch_add(w, core::sync::atomic::Ordering::Relaxed);
     }
     clear_drawn();
     show();
@@ -677,7 +766,16 @@ fn show_with_flags(gpu_dma: bool) -> Option<u32> {
     m.arg = a.x1 | a.y1 << 16;
     m.data[0] = buf as u8;
     m.data[1] = gpu_dma as u8;
+    let ipc0 = sys::now_ns();
     let r = m.call(sys::SLOT_DISPLAY);
+    let ipc_dt = sys::now_ns().saturating_sub(ipc0);
+    stage_stat::IPC_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    stage_stat::IPC_NS.fetch_add(ipc_dt, core::sync::atomic::Ordering::Relaxed);
+    stage_stat::LAST_IPC_NS.store(ipc_dt, core::sync::atomic::Ordering::Relaxed);
+    if r.op == OK && r.arg != 0 {
+        stage_stat::COMPOSE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        stage_stat::COMPOSE_US.fetch_add(r.arg as u64, core::sync::atomic::Ordering::Relaxed);
+    }
     super::trusted_ui::note_word(r.value);
     answered(&r);
     (r.op == OK).then_some(r.arg)

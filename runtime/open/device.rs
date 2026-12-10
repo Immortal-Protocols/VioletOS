@@ -339,6 +339,9 @@ struct MotionMeter {
     still: u64,
     /// A closing: how far its tile gave way as it landed (0: it went to the middle, no tile).
     nudge: f32,
+    half_ns: u64,
+    half_max: u64,
+    scanout_at: super::scanout::StageSnap,
 }
 
 impl MotionMeter {
@@ -389,6 +392,7 @@ impl MotionMeter {
         }
         let span = self.last.saturating_sub(self.began);
         let gaps = self.frames.saturating_sub(1).max(1) as u64;
+        let st = super::scanout::stage_snap().since(self.scanout_at);
         crate::log!(
             "{what}: movement {} frames in {} ms, first after {} ms (waited for the app {} ms), gap avg {} max {} ms, over 20 ms {}, draw avg {} max {} ms",
             self.frames,
@@ -416,6 +420,20 @@ impl MotionMeter {
                 ("close", _) => String::from(", landed in the middle (no tile)"),
                 _ => String::new(),
             },
+        );
+        let avg_ns = |sum: u64, cnt: u64| if cnt == 0 { 0 } else { sum / cnt };
+        crate::log!(
+            "{what}: stages half avg {} max {} ms, clean {}x avg {} ms, disp_ipc {}x avg {} ms, compose {}x avg {} ms, beam_wait {}x avg {} ms",
+            Tenths::ms(avg_ns(self.half_ns, self.frames as u64)),
+            Tenths::ms(self.half_max),
+            st.clean_count,
+            Tenths::ms(avg_ns(st.clean_ns, st.clean_count)),
+            st.ipc_count,
+            Tenths::ms(avg_ns(st.ipc_ns, st.ipc_count)),
+            st.compose_count,
+            Tenths::ms(avg_ns(st.compose_us * 1000, st.compose_count)),
+            st.beam_wait_count,
+            Tenths::ms(avg_ns(st.beam_wait_ns, st.beam_wait_count)),
         );
     }
 }
@@ -1727,7 +1745,11 @@ impl Runtime {
         // (counted from when the movement shows: a finger resting in the edge strip, a tap there
         // that goes to the app, is not a movement; it once read as a close begun 35 s early)
         if self.shell.meter.began == 0 && !motion.shows_app() {
-            self.shell.meter = MotionMeter { began: now, ..Default::default() };
+            self.shell.meter = MotionMeter {
+                began: now,
+                scanout_at: super::scanout::stage_snap(),
+                ..Default::default()
+            };
         }
         // A cold app may take longer than the whole spring to publish its first frame. The
         // movement starts at the tap all the same (os/shell.js open()) and runs as designed: the
@@ -1795,6 +1817,7 @@ impl Runtime {
                 let t0 = sys::now_ns();
                 // the app's frame made half size, a part a frame, while its window is on its way to
                 // small (app_motion SMALL_SOON); drawn from once it is whole
+                let th0 = sys::now_ns();
                 let small = match (app, look.small_soon) {
                     (Some(a), true) => half_step(&mut self.shell.half, motion.owner, a),
                     _ => {
@@ -1805,6 +1828,9 @@ impl Runtime {
                         None
                     }
                 };
+                let hdt = sys::now_ns().saturating_sub(th0);
+                self.shell.meter.half_ns += hdt;
+                self.shell.meter.half_max = self.shell.meter.half_max.max(hdt);
                 match (under, home_surface) {
                     (Some((c, c_app)), Some(h)) => {
                         render_motion(dst, Some(c_app), None, h, c, band, corner, false, None);
@@ -2424,6 +2450,17 @@ impl Runtime {
             return true;
         }
         let end = sys::now_ns();
+        let ipc_ns = super::scanout::take_last_ipc_ns();
+        let clean_ns = super::scanout::take_last_clean_ns();
+        if copied > 0 {
+            self.frames.cpu_copy.add(copied);
+        }
+        if ipc_ns > 0 {
+            self.frames.disp_ipc.add(ipc_ns);
+        }
+        if clean_ns > 0 {
+            self.frames.cache_clean.add(clean_ns);
+        }
         if let Some(us) = shown {
             self.frames.compose.add(us as u64 * 1000);
         }

@@ -112,6 +112,10 @@ pub struct Frames {
     pub touch_irq: Histogram,
     /// Time between consecutive presents less than 100 ms apart (animation cadence).
     pub cadence: Histogram,
+    /// OpenRT CPU copy to back surface, cache clean, and Display IPC durations.
+    pub cpu_copy: Histogram,
+    pub cache_clean: Histogram,
+    pub disp_ipc: Histogram,
     last_end: u64,
 }
 
@@ -146,7 +150,7 @@ impl Frames {
     pub fn report(&mut self, now_ns: u64) -> String {
         let secs_x10 = now_ns.wrapping_sub(self.since_ns) / 100_000_000;
         let s = alloc::format!(
-            "window_ms={} {} present_mpix={} {} {} {} {} {} {} {}\n",
+            "window_ms={} {} present_mpix={} {} {} {} {} {} {} {} {} {} {}\n",
             secs_x10 * 100,
             self.present.report("present"),
             self.present_pixels / 1_000_000,
@@ -157,6 +161,9 @@ impl Frames {
             self.touch_irq.report("touch"),
             self.cadence.report("cadence"),
             self.poll_gap.report("poll"),
+            self.cpu_copy.report("copy"),
+            self.cache_clean.report("clean"),
+            self.disp_ipc.report("disp_ipc"),
         );
         let bench = self.bench;
         *self = Frames { since_ns: now_ns, bench, ..Frames::default() };

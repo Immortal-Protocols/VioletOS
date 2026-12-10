@@ -474,10 +474,61 @@ fn over_key(c: &mut Canvas, home: &bento::Home, s: &ui::State, r: Rect) {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct StageAccum {
+    frames: u32,
+    draw: Duration,
+    draw_max: Duration,
+    glaze: Duration,
+    glaze_max: Duration,
+    show: Duration,
+    show_max: Duration,
+}
+
+impl StageAccum {
+    fn add(&mut self, draw: Duration, glaze: Duration, show: Duration) {
+        self.frames += 1;
+        self.draw += draw;
+        self.draw_max = self.draw_max.max(draw);
+        self.glaze += glaze;
+        self.glaze_max = self.glaze_max.max(glaze);
+        self.show += show;
+        self.show_max = self.show_max.max(show);
+    }
+    fn reset(&mut self) -> Self {
+        core::mem::take(self)
+    }
+    fn log(&self, kind: &str) {
+        if self.frames == 0 {
+            return;
+        }
+        let n = self.frames as f64;
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        println!(
+            "home: {kind} stages {} frames, move/draw avg {:.2} max {:.2} ms, glaze avg {:.2} max {:.2} ms, show avg {:.2} max {:.2} ms",
+            self.frames,
+            ms(self.draw) / n,
+            ms(self.draw_max),
+            ms(self.glaze) / n,
+            ms(self.glaze_max),
+            ms(self.show) / n,
+            ms(self.show_max),
+        );
+    }
+}
+
 /// Present `r`, with the glass over the top as Home has it now.
 fn show(c: &mut Canvas, screen: &mut Screen, r: Rect, home: &bento::Home, s: &ui::State) {
+    let _ = show_timed(c, screen, r, home, s);
+}
+
+fn show_timed(c: &mut Canvas, screen: &mut Screen, r: Rect, home: &bento::Home, s: &ui::State) -> (Duration, Duration) {
+    let t0 = Instant::now();
     let r = glaze(c, r, home, s);
+    let glaze_dt = t0.elapsed();
+    let t1 = Instant::now();
     screen.show(c, r);
+    (glaze_dt, t1.elapsed())
 }
 
 /// The glass over the top as Home has it now, laid over `c` where what is under it changed
@@ -528,11 +579,16 @@ fn glaze(c: &mut Canvas, r: Rect, home: &bento::Home, s: &ui::State) -> Rect {
 /// The tiles moved from `was` to `home.scroll`: what is on screen is moved with them and only
 /// the strip that comes into view (and the mark at the foot, which stays) is drawn anew.
 /// Drawing every tile for every frame took most of a frame on the phone.
-fn scroll_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, screen: &mut Screen, was: f32, whole: bool) {
+fn scroll_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, screen: &mut Screen, was: f32, whole: bool) -> Option<(Duration, Duration, Duration)> {
     // the tiles run to the top of the glass, under the band and the soft edge
     unblur(c);
+    let t0 = Instant::now();
     if move_tiles(c, home, s, fonts, was, whole) {
-        show(c, screen, Rect::new(0, 0, violet::W as i32, violet::H as i32), home, s);
+        let move_dt = t0.elapsed();
+        let (glaze_dt, show_dt) = show_timed(c, screen, Rect::new(0, 0, violet::W as i32, violet::H as i32), home, s);
+        Some((move_dt, glaze_dt, show_dt))
+    } else {
+        None
     }
 }
 
@@ -981,6 +1037,9 @@ fn main() {
     let mut grid = violet::faceplate::scroll::Scroller::new(grid_view(), 0.0).hard_start(true);
     // frames of a coast, its first and last, the longest gap
     let mut coast = (0u32, Instant::now(), Instant::now(), Duration::ZERO);
+    let mut drag_stage = StageAccum::default();
+    let mut coast_stage = StageAccum::default();
+    let mut pull_stage = StageAccum::default();
     // an application that has just landed in its tile: the tile giving way and coming back
     let mut landing: Option<land::Landing> = None;
     let mut install_arrival_pending = false;
@@ -2072,7 +2131,9 @@ fn main() {
                         }
                         // Present drag-scroll immediately on TOUCH_MOVE (1:1 finger tracking;
                         // `screen.show()` paces to VSync while queued moves coalesce above).
-                        scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
+                        if let Some((dm, dg, ds)) = scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false) {
+                            drag_stage.add(dm, dg, ds);
+                        }
                         showed_frame = true;
                     } else {
                         grid.sample(e.y as f32 / violet::faceplate::SCALE, stamp(&e));
@@ -2244,8 +2305,10 @@ fn main() {
                     // let go: the tiles go on with the finger's speed (not when it pulled search)
                     let now = Instant::now();
                     if d.moved && d.search_pull.is_none() && !home.searching {
+                        drag_stage.reset().log("drag");
                         grid.up(violet::faceplate::scroll::stamp(e.t_us, now), now);
                     } else {
+                        drag_stage.reset();
                         grid.set(home.scroll);
                     }
                 }
@@ -2559,9 +2622,11 @@ fn main() {
                     // short of it, and nothing draws Home again while search is open)
                     let drawing = Instant::now();
                     let r = p.draw(&mut c, &mut home, &s, &fonts);
-                    let drawn = drawing.elapsed().as_secs_f32() * 1000.0;
+                    let draw_dt = drawing.elapsed();
+                    let drawn = draw_dt.as_secs_f32() * 1000.0;
                     PULLING.store(true, std::sync::atomic::Ordering::Relaxed);
-                    show(&mut c, &mut screen, r, &home, &s);
+                    let (glaze_dt, show_dt) = show_timed(&mut c, &mut screen, r, &home, &s);
+                    pull_stage.add(draw_dt, glaze_dt, show_dt);
                     let ms = drawing.elapsed().as_secs_f32() * 1000.0;
                     pull_meter.0 += 1;
                     if pull_meter.0 == 1 {
@@ -2582,6 +2647,7 @@ fn main() {
                         // (drawn: composing the frames; shown: presenting them, the Open Runtime's
                         // copy into the back surface and the wait for the panel)
                         println!("home: pull {} frames, first {:.1} ms, longest {:.1} ms (drawn {:.1}, shown {:.1})", pull_meter.0, pull_meter.1, pull_meter.2, pull_meter.3, pull_meter.4);
+                        pull_stage.reset().log("pull");
                         pull_meter = (0, 0.0, 0.0, 0.0, 0.0);
                     }
                 }
@@ -2594,7 +2660,9 @@ fn main() {
             let was = home.scroll;
             grid.step(frame_now);
             home.scroll = grid.shown().max(0.0);
-            scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
+            if let Some((dm, dg, ds)) = scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false) {
+                coast_stage.add(dm, dg, ds);
+            }
             showed_frame = true;
             // the coast after the finger has gone, for the log: frames and how even
             let now = Instant::now();
@@ -2607,6 +2675,7 @@ fn main() {
             if !grid.moving() {
                 let (n, first, last, max) = coast;
                 println!("home: coast {} frames, a frame every {:.1} ms, max {:.1} ms", n, last.duration_since(first).as_secs_f64() * 1000.0 / (n.max(2) - 1) as f64, max.as_secs_f64() * 1000.0);
+                coast_stage.reset().log("coast");
                 coast = (0, now, now, Duration::ZERO);
             }
         }

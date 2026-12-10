@@ -331,7 +331,7 @@ static unsigned long fg_pa_evt, fg_pa_ep0;
 static volatile unsigned *fg_evt_buf;
 static volatile struct fg_dwc3_trb *fg_ep0_trbs;
 static volatile unsigned char *fg_setup_buf, *fg_ep0_data_buf;
-static unsigned fg_evt_pos, fg_ep0_state, fg_ep0_tx_len;
+static unsigned fg_evt_pos, fg_ep0_state, fg_ep0_tx_len, fg_ep0_mps = 64, fg_ep0_need_zlp;
 static unsigned fg_ep0_rsc[2], fg_ep0_active[2];
 static unsigned long long fg_ep0_busy_since;
 static volatile unsigned fg_usb_ep0_err, fg_usb_erratic, fg_usb_reinit_count;
@@ -411,6 +411,7 @@ static unsigned fg_depcmd(unsigned ep, unsigned cmd, unsigned p0, unsigned p1, u
 }
 static void fg_usb_delay_us(unsigned us);
 static void fg_ep0_cfg(unsigned mps, unsigned action) {
+  fg_ep0_mps = mps;
   unsigned p0 = (mps << 3) | (action << 30);
   fg_depcmd(0, 1, p0, (0u << 25) | (1u << 8) | (1u << 10), 0);
   fg_depcmd(1, 1, p0, (1u << 25) | (1u << 8) | (1u << 10), 0);
@@ -438,8 +439,15 @@ static void fg_ep0_trb(unsigned ep, unsigned long buf_pa, unsigned len, unsigned
 }
 static void fg_ep0_arm_setup(void) {
   fg_ep0_state = 0;
+  fg_ep0_need_zlp = 0;
   fg_ep0_busy_since = 0;
   fg_ep0_trb(0, fg_pa_ep0 + 128, 8, 2);
+}
+static void fg_ep0_send(unsigned len, unsigned short wLen) {
+  fg_ep0_need_zlp = (len > 0u && len < (unsigned)wLen && fg_ep0_mps && (len % fg_ep0_mps) == 0u) ? 1u : 0u;
+  fg_ep0_tx_len = len;
+  fg_ep0_state = 1u;
+  fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
 }
 static void fg_ep0_stall_and_restart(void) {
   fg_ep0_end(1);
@@ -1324,6 +1332,15 @@ static unsigned fg_make_str(const char *s, volatile unsigned char *dst) {
   return 2 + 2 * n;
 }
 
+static void fg_touch_inject_one(unsigned x, unsigned y, unsigned down);
+static bool fg_handle_perf_setup(unsigned char bmReq, unsigned char bReq,
+                                 unsigned short wVal, unsigned short wIdx, unsigned short wLen);
+static bool fg_perf_out_done(void);
+static void fg_perf_tk_tick(unsigned long long now);
+static unsigned fg_perf_tk_max_ticks(unsigned long long now, unsigned per_ms);
+static void fg_perf_start(void);
+static void fg_perf_stop(void);
+
 static void fg_handle_setup(void) {
   fg_ep0_busy_since = vm_counter();
   unsigned char bmReq = fg_setup_buf[0], bReq = fg_setup_buf[1];
@@ -1366,15 +1383,13 @@ static void fg_handle_setup(void) {
       }
       if (len > 0) {
         if (len > wLen) len = wLen;
-        fg_ep0_tx_len = len; fg_ep0_state = 1;
-        fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+        fg_ep0_send(len, wLen);
         return;
       }
     }
     if (bReq == 0 && wLen == 2) {
       fg_ep0_data_buf[0] = 1; fg_ep0_data_buf[1] = 0;
-      fg_ep0_tx_len = 2; fg_ep0_state = 1;
-      fg_ep0_trb(1, fg_pa_ep0 + 256, 2, 5);
+      fg_ep0_send(2, wLen);
       return;
     }
   } else if ((bmReq & 0x60) == 0x40) {
@@ -1383,39 +1398,40 @@ static void fg_handle_setup(void) {
       static unsigned char health[3072];
       unsigned len = fg_wifi_health(health, wLen < sizeof(health) ? wLen : sizeof(health));
       for (unsigned i = 0; i < len; ++i) fg_ep0_data_buf[i] = health[i];
-      fg_ep0_tx_len = len; fg_ep0_state = 1;
-      fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+      fg_ep0_send(len, wLen);
       return;
     }
 #endif
+    if (fg_handle_perf_setup(bmReq, bReq, wVal, wIdx, wLen)) return;
     if (bReq == 0x51) {
-      /* Status + Open Runtime log summary (chunked by wVal * 256). */
+      /* Status + Open Runtime log summary (snapshot on wVal==0, chunked by wVal * 256). */
       static unsigned char status_buf[8192];
-      unsigned total = fg_build_status(status_buf, sizeof(status_buf));
+      static unsigned status_total;
+      if (wVal == 0u || !status_total) status_total = fg_build_status(status_buf, sizeof(status_buf));
       unsigned off = (unsigned)wVal * 256u;
-      unsigned len = off < total ? total - off : 0;
+      unsigned len = off < status_total ? status_total - off : 0;
       if (len > wLen) len = wLen;
       if (len > 3584u) len = 3584u;
       for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = status_buf[off + i];
-      fg_ep0_tx_len = len; fg_ep0_state = 1;
-      fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+      fg_ep0_send(len, wLen);
       return;
     }
     if (bReq == 0x52) {
       /* Loader + seL4 pstore console log (0xaf000000). */
+      static unsigned log_total;
       unsigned len = 0;
       if (fg_log_mapped) {
         volatile unsigned *hdr = (volatile unsigned *)FG_VA_LOG;
         volatile unsigned char *data = (volatile unsigned char *)(FG_VA_LOG + 12);
         unsigned total = (hdr[0] == 0x43474244u && hdr[2] < 0x10000u - 16u) ? hdr[2] : 0;
+        if (wVal == 0u || !log_total || total < log_total) log_total = total;
         unsigned off = (unsigned)wVal * 256u;
-        len = off < total ? total - off : 0;
+        len = off < log_total ? log_total - off : 0;
         if (len > wLen) len = wLen;
         if (len > 3584u) len = 3584u;
         for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = data[off + i];
       }
-      fg_ep0_tx_len = len; fg_ep0_state = 1;
-      fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+      fg_ep0_send(len, wLen);
       return;
     }
 #ifdef FOGONA_AUDIO_BENCH
@@ -1433,20 +1449,14 @@ static void fg_handle_setup(void) {
 #endif
     if (bReq == 0x54) {
       /* Synthetic touch inject: wVal = x | (down<<15), wIdx = y. */
-      if (fg_touch_mbox_mapped) {
-        unsigned sample = (1u << 31) | ((wVal >> 15) << 30) |
-                          ((wIdx & 0x7fffu) << 15) | (wVal & 0x7fffu);
-        __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, sample, __ATOMIC_RELEASE);
-        seL4_CPtr note = fg_touch_inject_note;
-        if (note) seL4_Signal(note);
-      }
+      fg_touch_inject_one(wVal & 0x7fffu, wIdx & 0x7fffu, (wVal >> 15) & 1u);
       fg_ep0_state = 2; return;
     }
     if (bReq == 0x55) {
       /* Live framebuffer row read (360x800 half-res RGB): wVal = row y (0..1599). */
       unsigned len = 0;
       if (fg_fb_top_mapped && wVal < 1600u) {
-        unsigned long row_va = 0;
+        unsigned long row_va = 0, ov_va = 0;
         if (fg_mdss_root_mapped) {
           unsigned vig0_addr = *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x14u);
           unsigned vig0_out_y = (*(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x10u) >> 16) & 0xffffu;
@@ -1456,6 +1466,17 @@ static void fg_handle_setup(void) {
             if (fg_open_surf_mapped & (1u << idx)) {
               row_va = (unsigned long)(FG_VA_OPEN_SURF_BASE + idx * SURFACE_STEP) +
                        (unsigned long)wVal * 720ul * 4ul;
+            }
+            if ((pipe_act & 1u) && fg_mdss_ro_mapped) {
+              unsigned dma0_out_sz = *(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x0cu);
+              unsigned dma0_out_xy = *(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x10u);
+              unsigned dy = (dma0_out_xy >> 16) & 0xffffu;
+              unsigned dh = (dma0_out_sz >> 16) & 0xffffu;
+              if (wVal >= dy && wVal < dy + dh) {
+                unsigned dma0_addr = *(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x14u);
+                unsigned fb_va = (fg_fb1_top_mapped && dma0_addr == FG_PA_FB1) ? FG_VA_FB1_TOP : FG_VA_FB_TOP;
+                ov_va = (unsigned long)fb_va + (unsigned long)(wVal - dy) * 720ul * 4ul;
+              }
             }
           } else if ((vig0_addr & 0xff000000u) == 0xd6000000u && wVal < vig0_out_y &&
                      (pipe_act & 1u) && fg_mdss_ro_mapped) {
@@ -1470,17 +1491,30 @@ static void fg_handle_setup(void) {
           row_va = (unsigned long)FG_VA_FB_TOP + (unsigned long)wVal * 720ul * 4ul;
         }
         volatile unsigned *row = (volatile unsigned *)row_va;
+        volatile unsigned *ov = (volatile unsigned *)ov_va;
         len = 360u * 3u;
         if (len > wLen) len = wLen;
         for (unsigned i = 0; i < len / 3u; i++) {
           unsigned px = row[i * 2u];
+          if (ov) {
+            unsigned fg = ov[i * 2u];
+            unsigned a = (fg >> 24) & 0xffu;
+            if (a == 255u) {
+              px = fg;
+            } else if (a > 0u) {
+              unsigned ia = 255u - a;
+              unsigned r = (((fg >> 16) & 0xffu) * a + ((px >> 16) & 0xffu) * ia + 127u) / 255u;
+              unsigned g = (((fg >> 8) & 0xffu) * a + ((px >> 8) & 0xffu) * ia + 127u) / 255u;
+              unsigned b = ((fg & 0xffu) * a + (px & 0xffu) * ia + 127u) / 255u;
+              px = (r << 16) | (g << 8) | b;
+            }
+          }
           fg_ep0_data_buf[i * 3u + 0u] = (unsigned char)((px >> 16) & 0xffu);
           fg_ep0_data_buf[i * 3u + 1u] = (unsigned char)((px >> 8) & 0xffu);
           fg_ep0_data_buf[i * 3u + 2u] = (unsigned char)(px & 0xffu);
         }
       }
-      fg_ep0_tx_len = len; fg_ep0_state = 1;
-      fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+      fg_ep0_send(len, wLen);
       return;
     }
     /* Installs, as on the G Pure (services/usb-diagnostics/process.rs):
@@ -1685,6 +1719,7 @@ static void fg_dwc3_init(void) {
  * a commit is copied to the control page, and its serial bumped for the Open
  * Runtime (runtime/open/mod.rs `usb_installs`). */
 static void fg_install_out_done(void) {
+  if (fg_perf_out_done()) return;
   if (fg_out_req == 0x4a) {
     unsigned long va = FG_VA_INSTALL + PAGE + fg_out_at;
     fg_dcache_flush(va, va + ((fg_out_len + 63u) & ~63u));
@@ -1786,7 +1821,12 @@ static void fg_dwc3_poll(void) {
           fg_trace->usb_setup++;
           fg_handle_setup();
         } else if (ep == 1u && fg_ep0_state == 1u) {
-          fg_ep0_state = 3u;
+          if (fg_ep0_need_zlp) {
+            fg_ep0_need_zlp = 0u;
+            fg_ep0_trb(1, fg_pa_ep0 + 256, 0, 5);
+          } else {
+            fg_ep0_state = 3u;
+          }
         } else if (ep == 0u && fg_ep0_state == 5u) {
           fg_install_out_done();
           fg_ep0_state = 6u;
@@ -1806,6 +1846,7 @@ static void fg_dwc3_poll(void) {
           fg_ep0_trb(0, fg_pa_ep0 + 256, 0, 4);
         else if (ep == 0u && fg_ep0_state == 1u && st == 2u) {
           /* Host moved to Status OUT early on short DATA IN. */
+          fg_ep0_need_zlp = 0u;
           fg_ep0_end(1);
           fg_ep0_state = 3u;
           fg_ep0_trb(0, fg_pa_ep0 + 256, 0, 4);
@@ -1824,6 +1865,7 @@ static volatile unsigned long long fg_boot_start;
 
 void fogona_usb_tick(void) {
   fg_tk_ticks++;
+  fg_perf_tk_tick(vm_counter());
   fogona_thermal_guard();
   if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
     fg_trace->tk = fg_tk_ticks;
@@ -2736,11 +2778,13 @@ static void fogona_usb_start(void) {
 
   fg_wire_stage = 10;
   fg_trace->wire_stage = 10;
+  fg_perf_start();
   fg_bar(8, 0xff38df82u);
   check(seL4_TCB_WriteRegisters(fg_usb_thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs));
 }
 
 static void fogona_usb_stop(void) {
+  fg_perf_stop();
   if (fg_usb_thread) {
     if (fg_usb_ready) {
       fg_wr32(FG_R_DCTL, fg_rd32(FG_R_DCTL) & ~(1u << 31));
@@ -2750,4 +2794,10 @@ static void fogona_usb_stop(void) {
     fg_usb_thread = 0;
     fg_usb_notify = 0;
   }
+}
+
+#include "fogona_perf.h"
+
+unsigned fogona_tk_max_ticks(unsigned long long now, unsigned per_ms) {
+  return fg_perf_tk_max_ticks(now, per_ms);
 }
