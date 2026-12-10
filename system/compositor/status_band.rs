@@ -132,9 +132,50 @@ pub fn bezier(t: f32, (x1, y1, x2, y2): (f32, f32, f32, f32)) -> f32 {
 }
 
 /// `under` with `ink` laid over it by `a` (0..255).
+/// Straight-alpha Porter-Duff `source-over`: `rgb` (bits 23:0) at coverage `sa` (`0..=255`)
+/// laid over `dst` (`0xAARRGGBB`). Opaque `dst` (`da == 255`) takes the fast path identical to
+/// opaque blending; transparent `dst` (`da == 0`) emits straight coverage ARGB8888 for MDSS DPU.
+pub(super) fn source_over(dst: u32, rgb: u32, sa: u32) -> u32 {
+    if sa == 0 {
+        return dst;
+    }
+    let rgb = rgb & 0x00ff_ffff;
+    let da = dst >> 24;
+    if sa >= 255 || da == 0 {
+        return (sa.min(255) << 24) | rgb;
+    }
+    if da == 255 {
+        let ch = |s: u32| ((((dst >> s) & 255) * (255 - sa) + ((rgb >> s) & 255) * sa + 127) / 255) << s;
+        return 0xff00_0000 | ch(16) | ch(8) | ch(0);
+    }
+    let w_src = sa * 255;
+    let w_dst = da * (255 - sa);
+    let w_sum = w_src + w_dst;
+    let out_a = ((w_sum + 127) / 255).clamp(1, 255);
+    let half = w_sum / 2;
+    let ch = |s: u32| ((((rgb >> s) & 255) * w_src + ((dst >> s) & 255) * w_dst + half) / w_sum).min(255) << s;
+    (out_a << 24) | ch(16) | ch(8) | ch(0)
+}
+
+fn source_over_256(dst: u32, rgb: u32, w: u32) -> u32 {
+    if w == 0 {
+        return dst;
+    }
+    let rgb = rgb & 0x00ff_ffff;
+    let da = dst >> 24;
+    if w >= 256 || da == 0 {
+        let a = if w >= 256 { 255 } else { ((w * 255 + 128) >> 8).max(1) };
+        return (a << 24) | rgb;
+    }
+    if da == 255 {
+        let ch = |s: u32| ((((dst >> s) & 255) * (256 - w) + ((rgb >> s) & 255) * w) >> 8) << s;
+        return 0xff00_0000 | ch(16) | ch(8) | ch(0);
+    }
+    source_over(dst, rgb, (w * 255 + 128) >> 8)
+}
+
 fn blend(under: u32, ink: u32, a: u32) -> u32 {
-    let ch = |s: u32| ((((under >> s) & 255) * (255 - a) + ((ink >> s) & 255) * a + 127) / 255) << s;
-    0xff00_0000 | ch(16) | ch(8) | ch(0)
+    source_over(under, ink, a)
 }
 
 /// The atlas cell at `at` (w x h) laid over what is under it in `ink` at `share` (of 256), its
@@ -452,9 +493,7 @@ pub fn luma(c: u32) -> u32 {
 }
 
 pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let t = (t.clamp(0.0, 1.0) * 256.0) as u32;
-    let ch = |s: u32| ((((a >> s) & 255) * (256 - t) + ((b >> s) & 255) * t) >> 8) << s;
-    0xff00_0000 | ch(16) | ch(8) | ch(0)
+    source_over_256(a, b, (t.clamp(0.0, 1.0) * 256.0) as u32)
 }
 
 /// (9 Dec, night, the owner: "soft edges on the operating system level, so it works for all the apps,
@@ -549,7 +588,7 @@ pub fn island(p: &mut Pen<impl Hardware>, v: &IslandView) {
             let (lamp, gap) = (6.0 * SCALE, 8.0 * SCALE);
             let left = W as f32 / 2.0 - (lamp + gap + WORD_WIDTH[index] as f32) / 2.0;
             let listening = !v.answered && v.phase == PHASE_LISTENING;
-            disc(p, left + lamp / 2.0, mid, lamp / 2.0, if listening { mix(ink, v.tone, 0.45) & 0x00ff_ffff } else { accent }, if v.answered { 1.0 } else { v.lamp });
+            disc(p, left + lamp / 2.0, mid, lamp / 2.0, if listening { mix(0xff00_0000 | ink, v.tone, 0.45) & 0x00ff_ffff } else { accent }, if v.answered { 1.0 } else { v.lamp });
             word(p, index, WORD_WIDTH[index], (left + lamp + gap) as i32, (mid - 16.0) as i32 + 1, ink);
         }
         ISLE_TAB | ISLE_HIDDEN => {
@@ -2056,8 +2095,7 @@ pub fn reach_columns(d: &droplet::Droplet, out: &mut [f32]) {
 /// `a` with `b` laid over it by `w` of 256 (the whole-cover pixels of a translucent print share
 /// one weight, worked out once).
 fn mix_w(a: u32, b: u32, w: u32) -> u32 {
-    let ch = |s: u32| ((((a >> s) & 255) * (256 - w) + ((b >> s) & 255) * w) >> 8) << s;
-    0xff00_0000 | ch(16) | ch(8) | ch(0)
+    source_over_256(a, b, w)
 }
 
 /// The droplet over what is under it, inside its bounds and the pen's clip: beside the power key

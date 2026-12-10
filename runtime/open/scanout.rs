@@ -196,8 +196,8 @@ impl Beam {
         if !self.have_hw_frame {
             self.have_hw_frame = true;
             self.hw_frame = hw_frame;
-            self.frame_ns = now;
             self.period_ns = seed_period;
+            self.frame_ns = self.vsync_at(now).unwrap_or(now);
             self.line = line;
             self.raw_line = raw;
             self.moved_ns = now;
@@ -205,8 +205,9 @@ impl Beam {
         }
         let df = hw_frame.wrapping_sub(self.hw_frame);
         if df != 0 {
+            let hw_vsync = self.vsync_at(now).unwrap_or(now);
             if df == 1 && self.frame_ns != 0 {
-                let p = now.saturating_sub(self.frame_ns);
+                let p = hw_vsync.saturating_sub(self.frame_ns);
                 if (8_000_000..=25_000_000).contains(&p) {
                     self.period_ns = if self.period_ns == 0 || (self.period_ns > 13_500_000 && p < 12_500_000) {
                         p
@@ -217,7 +218,7 @@ impl Beam {
             }
             self.hw_frame = hw_frame;
             self.frame = self.frame.wrapping_add(u64::from(df));
-            self.frame_ns = now;
+            self.frame_ns = hw_vsync;
         } else if self.period_ns == 0 {
             self.period_ns = seed_period;
         }
@@ -311,7 +312,7 @@ impl Beam {
         let (v_total, seed) = super::display::timings();
         let raw = super::display::raw_line();
         let period = if self.period_ns != 0 { self.period_ns } else { seed };
-        (raw < v_total).then(|| now.saturating_sub(u64::from(raw) * period / u64::from(v_total)))
+        (raw <= v_total).then(|| now.saturating_sub(u64::from(raw.min(v_total)) * period / u64::from(v_total)))
     }
     #[cfg(not(any(all(fogona_board, not(fogona_beam)), all(fogona_beam, not(moto_board)))))]
     pub fn vsync_at(&self, _now: u64) -> Option<u64> {
@@ -328,6 +329,18 @@ impl Beam {
             { QEMU_PERIOD_NS }
         };
         (ns / 1000) as u32
+    }
+
+    /// Next panel VSync wakeup deadline (plus 200 us guard), phase-locked to `vsync_at`.
+    pub fn next_vsync_ns(&self, now: u64) -> u64 {
+        let period = u64::from(self.period_us()) * 1000;
+        if let Some(vsync) = self.vsync_at(now) {
+            let elapsed = now.saturating_sub(vsync);
+            let step = if elapsed >= period { elapsed / period + 1 } else { 1 };
+            vsync + step * period + 200_000
+        } else {
+            self.frame_ns + period + 200_000
+        }
     }
 }
 
@@ -627,7 +640,8 @@ pub fn show_drawn(beam: &mut Beam, covered: bool) -> bool {
         }
     }
     clear_drawn();
-    show();
+    let gpu_dma = unsafe { (*core::ptr::addr_of!(GPU_OWNED))[flip().back & 1] };
+    show_with_flags(gpu_dma);
     true
 }
 

@@ -28,6 +28,8 @@ pub const SCREEN_IOC_INFO: u32 = 0x5601;
 /// Block until the panel starts its next frame; fills a VsyncInfo if the
 /// argument is not NULL. Presents are tear-free whether or not an app waits.
 pub const SCREEN_IOC_WAIT_VSYNC: u32 = 0x5604;
+/// Non-blocking query of the latest panel VSync timestamp and period (`VsyncInfo`).
+pub const SCREEN_IOC_VSYNC_INFO: u32 = 0x5605;
 pub const PIXEL_FORMAT_BGRA8888: u32 = 1;
 
 #[repr(C)]

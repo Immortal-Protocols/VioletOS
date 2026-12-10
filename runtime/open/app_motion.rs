@@ -1405,6 +1405,10 @@ impl Motion {
         self.retry = Some(now + 1_000_000);
     }
 
+    pub fn clear_retry(&mut self) {
+        self.retry = None;
+    }
+
     /// A finger came down in the strip (or the margin above it): undecided until it moves.
     pub fn grab(&mut self, x: i32, y: i32, now: u64) {
         if let Mode::Held(_) | Mode::Follow { .. } = self.mode {

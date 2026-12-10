@@ -1582,6 +1582,12 @@ impl Runtime {
         true
     }
 
+    pub(super) fn clear_motion_retry(&mut self) {
+        if let Some(m) = self.shell.motion.as_mut() {
+            m.clear_retry();
+        }
+    }
+
     pub(super) fn motion_deadline(&self, now: u64) -> Option<u64> {
         let motion = self.shell.motion.as_ref().and_then(|motion| motion.draw_deadline(now));
         // (the agent's page into the surface as its screen goes back over Home)
@@ -1714,8 +1720,9 @@ impl Runtime {
         // active scanout so `clean_back()` finishes BEFORE VBlank starts and `show_drawn()`
         // commits cleanly at `leave_row` instead of missing VBlank and stalling 33 ms.
         let vsync = if super::scanout::double_buffered() || cfg!(fogona_beam) { self.beam.vsync_at(now) } else { None };
-        let budget = if cfg!(fogona_beam) { period * 3 / 4 } else { period / 2 };
-        let at = motion.frame_at(now, period, period / 8, vsync);
+        let budget = if cfg!(fogona_beam) { period * 3 / 4 } else if super::scanout::double_buffered() { period.saturating_sub(400_000) } else { period / 2 };
+        let least = if super::scanout::double_buffered() { period / 4 } else { period / 8 };
+        let at = motion.frame_at(now, period, least, vsync);
         let drawn = |pid: u32| self.apps.iter().flatten().find(|a| a.pid == pid).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let app = owner.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let home_surface = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
@@ -1831,11 +1838,17 @@ impl Runtime {
                 self.shell.meter.frame(now, sys::now_ns().saturating_sub(t0));
             }
         }
+        let done_ns = sys::now_ns();
+        let painted_at = if super::scanout::double_buffered() && done_ns + 400_000 > at {
+            at + (done_ns + 400_000 - at).div_ceil(period) * period
+        } else {
+            at
+        };
         motion.dirty = false;
-        motion.painted(at, period, budget);
+        motion.painted(painted_at, period, budget);
         if let Some(c) = self.shell.closing.as_mut() {
             c.dirty = false;
-            c.painted(at, period, budget);
+            c.painted(painted_at, period, budget);
         }
         // (after the frame: Home hears of the landing as this frame goes up)
         self.tell_landing(&motion, at);
@@ -2554,13 +2567,16 @@ impl Runtime {
         }
     }
 
-    /// VsyncInfo for SCREEN_IOC_WAIT_VSYNC: sequence, period in µs, and when
-    /// the frame started in µs of the monotonic clock.
-    pub fn vsync_info(&self) -> [u8; 16] {
+    /// VsyncInfo for SCREEN_IOC_WAIT_VSYNC / SCREEN_IOC_VSYNC_INFO: sequence,
+    /// period in µs, and hardware VSync start in µs of CLOCK_MONOTONIC.
+    pub fn vsync_info(&mut self) -> [u8; 16] {
+        let now = super::sys::now_ns();
+        self.beam.tick();
+        let ts_us = self.beam.vsync_at(now).unwrap_or(self.beam.frame_ns) / 1000;
         let mut b = [0u8; 16];
         b[0..4].copy_from_slice(&(self.beam.frame as u32).to_le_bytes());
         b[4..8].copy_from_slice(&self.beam.period_us().to_le_bytes());
-        b[8..16].copy_from_slice(&(self.beam.frame_ns / 1000).to_le_bytes());
+        b[8..16].copy_from_slice(&ts_us.to_le_bytes());
         b
     }
 
