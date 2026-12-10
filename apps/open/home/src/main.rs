@@ -2571,7 +2571,14 @@ fn main() {
             });
             c.copy_rows(under, r.y0, r.y1);
             home.draw_done(&mut c);
-            show(&mut c, &mut screen, r, &home, &s);
+            if !home.foot.key_moving() && s.setup_shown() {
+                // (10 Dec, on the phone) the key is down: the first run's foot comes back with it. The
+                // copy under the key is Home without that foot, and left as it was it stood until the
+                // next whole drawing (the foot gone, its fade in strips over the drawings, seconds on)
+                draw(&mut c, &mut s, &home, &glance, &mut screen);
+            } else {
+                show(&mut c, &mut screen, r, &home, &s);
+            }
         }
         // (kept while the key is on the glass: at Done it is still up and not yet moving, its
         // spring set off at the top of the next pass, and Home under it was copied there)
