@@ -275,6 +275,9 @@ struct MotionMeter {
     /// moves), at or after it the hand-over to Home's.
     gap_at: u32,
     released: u32,
+    /// gaps over 20 ms after the finger let go, and the longest of them (the hand's own frames before)
+    over_free: u32,
+    gap_free: u64,
     /// The longest time the display held the buffer, a frame retried meanwhile.
     busy_from: u64,
     busy_max: u64,
@@ -321,6 +324,10 @@ impl MotionMeter {
             if gap > 20_000_000 {
                 self.over += 1;
             }
+            if self.released != 0 && self.frames > self.released {
+                self.gap_free = self.gap_free.max(gap);
+                self.over_free += (gap > 20_000_000) as u32;
+            }
         }
         self.last = at;
         self.frames += 1;
@@ -346,11 +353,13 @@ impl MotionMeter {
             Tenths::ms(self.draw_max),
         );
         crate::log!(
-            "{what}: longest gap at frame {} of {}, let go at {} after {} ms still, display held {} ms, hand-over {} ms{}",
+            "{what}: longest gap at frame {} of {}, let go at {} after {} ms still (after it: over 20 ms {}, longest {} ms), display held {} ms, hand-over {} ms{}",
             self.gap_at,
             self.frames,
             self.released,
             (self.still + 500_000) / 1_000_000,
+            self.over_free,
+            Tenths::ms(self.gap_free),
             Tenths::ms(self.busy_max),
             Tenths::ms(self.handed),
             match (what, self.nudge) {
