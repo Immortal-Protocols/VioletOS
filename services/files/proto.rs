@@ -124,7 +124,11 @@ pub const UPDATE_HASH: u32 = 1;
 pub const UPDATE_WRITE: u32 = 2;
 /// The staging files an update is written from (update.rs `staging` of
 /// wifi.rs SETTINGS_APP and appstore.rs INSTALLER).
-pub const UPDATERS: [&str; 2] = ["/data/settings.ota-staging", "/data/agent.ota-staging"];
+pub const UPDATERS: [&str; 3] = [
+    "/data/settings.ota-staging",
+    "/data/agent.ota-staging",
+    "/data/home.ota-staging",
+];
 /// In APPSTORE's value: the inactive boot slot, and its read-back hash
 /// (services/storage/storage.rs).
 pub const SLOT: u32 = 1 << 31;
