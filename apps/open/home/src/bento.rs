@@ -138,6 +138,9 @@ fn take(used: &mut Vec<[Option<usize>; 4]>, tile: Cell, i: usize) {
 /// quarter (in pairs, so the rows close). The design's (one full, a few halves) stays on the
 /// Mac, where its scenes are drawn. A tile the owner has sized keeps its size.
 pub fn phone_size(i: usize, n: usize) -> TileSize {
+    if n <= 4 {
+        return if i == 0 { TileSize::Full } else { TileSize::Half };
+    }
     let full = n.min(5);
     let at_full = |k: usize| k * n / full.max(1);
     if (0..full).any(|k| at_full(k) == i) {
@@ -180,6 +183,22 @@ pub fn size_of(app: &App, i: usize, n: usize, sizes: &HashMap<String, TileSize>)
 
 /// First fit, followed by the four hole-closing passes from os/shell.js.
 pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec<Cell> {
+    // Clean-boot 4-tile Studio layout: Missions full-width on top, Apps + Arcade half-width
+    // underneath, Settings half-width on the bottom right (leaving bottom-left open).
+    if !index
+        && fp::studio::on()
+        && apps.len() == 4
+        && apps[0].name == "missions"
+        && apps[3].name == "settings"
+        && sizes.is_empty()
+    {
+        return vec![
+            Cell { column: 0, row: 0, width: 4, height: 2 },
+            Cell { column: 0, row: 2, width: 2, height: 2 },
+            Cell { column: 2, row: 2, width: 2, height: 2 },
+            Cell { column: 2, row: 4, width: 2, height: 2 },
+        ];
+    }
     let mut used = Vec::new();
     let mut cells = Vec::with_capacity(apps.len());
     for (i, app) in apps.iter().enumerate() {

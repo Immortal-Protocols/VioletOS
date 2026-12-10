@@ -472,15 +472,14 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         saved_skip = os.environ.get("VIOLET_OPEN_SKIP")
         saved_extra = os.environ.get("VIOLET_OPEN_EXTRA_APPS")
         if saved_skip is None:
-            # Keep the core Faceplate apps + CPython 3.12 + firmware below ABL's FDT (0x44bdf000);
-            # additional apps can be installed from Store or opted in via VIOLET_OPEN_SKIP.
-            # (9 Dec, the owner: "Music, Missions, Compass, Store, Notes and Arcade should come with every
-            # phone and every update", and the Recorder): included when cellular IPA firmware is absent,
-            # trimmed when --ipa-firmware is bundled so the loader stays below ABL's FDT.
-            if ipa_firmware is not None:
-                os.environ["VIOLET_OPEN_SKIP"] = "ladybird,gputest,community,recorder,maps,notes,pixels,arcade,compass,chess,calculator,health,themes,sounds,photosync,bitchat"
-            else:
-                os.environ["VIOLET_OPEN_SKIP"] = "ladybird,gputest,community,maps,pixels,calculator,health,themes,sounds,photosync,bitchat"
+            # Clean-boot starter lineup: home + agent (system), Missions + Apps (store) + Arcade +
+            # Settings (Home tiles), and Hypernova + Meld + Moon Lander (inside Arcade).
+            # Music, My Violet, and FingerID are dropped from the default clean boot (Fingerprint ID
+            # is moving into Settings; other apps install from Apps/Store).
+            os.environ["VIOLET_OPEN_SKIP"] = (
+                "ladybird,gputest,community,recorder,maps,notes,pixels,compass,chess,"
+                "calculator,health,themes,sounds,photosync,bitchat,music,myviolet,fingerid"
+            )
         if gpu_firmware is not None:
             gpu_apps = str(HERE / "gpu-apps")
             os.environ["VIOLET_OPEN_EXTRA_APPS"] = (

@@ -220,14 +220,6 @@ impl Layout {
             // the classic look: the Store's offer of Community, as before Studio
             apps.push(App { name: format!("{SUGGEST}community"), title: "Community".to_string() });
         } else if phone {
-            for (id, title) in [("browser", "Browser"), ("camera", "Camera"), ("messages", "Messages")] {
-                // (not once the real one is on Home, from the Store: Camera as obskura, and so on)
-                let alias = CATALOG.iter().find(|(c, ..)| *c == id).map_or(id, |(_, _, a)| *a);
-                let here = apps.iter().any(|a| a.name == id || a.name == alias || a.title.eq_ignore_ascii_case(title) || (id == "messages" && a.name == "bitchat"));
-                if !here && !self.hidden.contains(&format!("{SUGGEST}{id}")) {
-                    apps.push(App { name: format!("{SUGGEST}{id}"), title: title.to_string() });
-                }
-            }
             // (9 Dec, night, the owner: "Missions should always be at the top: a rule that always
             // applies") in Studio Missions is Home's first tile, wherever it was put
             if violet::faceplate::studio::on() {
@@ -417,9 +409,7 @@ mod tests {
         };
         assert_eq!(
             names(&layout),
-            // (8 Dec) the tiles not built yet are Browser, Camera and Messages, not Community; Camera
-            // is here already (obskura)
-            ["music", "store", "settings", "bitchat", "kino", "afterglow", "obskura", "wifispeed", "customapp", "suggest-browser"] /* (9 Dec: Messages is bitchat, designed, on Home) */
+            ["store", "settings", "music", "bitchat", "kino", "afterglow", "obskura", "wifispeed", "customapp"]
         );
 
         // User-hidden installed app stays hidden until restored via home.restore.
@@ -461,7 +451,7 @@ mod tests {
             .into_iter()
             .map(|a| a.name)
             .collect();
-        assert_eq!(names, ["store", "settings", "customapp", "suggest-browser", "suggest-camera", "suggest-messages"]);
+        assert_eq!(names, ["store", "settings", "customapp"]);
         // Also via ui::apps parsing /apps/.home directly.
         let parsed = crate::ui::apps("violet-repos\tApp Store\nstore\tStore\nsettings\tSettings\n");
         let parsed_names: Vec<&str> = parsed.iter().map(|a| a.name.as_str()).collect();

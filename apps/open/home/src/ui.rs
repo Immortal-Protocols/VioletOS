@@ -202,11 +202,10 @@ pub fn apps(listing: &str) -> Vec<App> {
     // the Store and Settings, as os/shell.js's CORE leaves it out), followed by the handset's
     // remaining applications.
     let mut out = Vec::with_capacity(found.len());
-    // (8 Dec) the owner's Home: Missions first, Music and Recorder, then Compass, Calculator, Notes, the
-    // Arcade, Health, the Store and Settings (faceplate owner-home)
-    // (9 Dec) the owner's order is Studio's; the classic look keeps the order it had
-    const STUDIO_ORDER: [&str; 20] = ["missions", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "arcade", "health",
-        "violet-repos", "store", "settings", "myviolet", "maps", "chess", "meld", "pixels", "community", "ladybird"];
+    // Clean-boot Studio order: Missions (full-width black), Apps (store), Arcade, Settings,
+    // followed by any other installed apps.
+    const STUDIO_ORDER: [&str; 22] = ["missions", "store", "violet-repos", "arcade", "settings", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
+        "myviolet", "maps", "chess", "meld", "hypernova", "moonlander", "pixels", "community", "ladybird"];
     const CLASSIC_ORDER: [&str; 18] = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
         "violet-repos", "store", "settings", "community", "ladybird", "missions"];
     let order: &[&str] = if violet::faceplate::studio::on() { &STUDIO_ORDER } else { &CLASSIC_ORDER };
@@ -227,7 +226,7 @@ pub fn display_label(a: &App) -> &str {
         "kino" => "Kino",
         "podcasts" => "Podcasts",
         "books" => "Books",
-        "violet-repos" | "store" => "Store",
+        "violet-repos" | "store" => if violet::faceplate::studio::on() { "Apps" } else { "Store" },
         "agent" => "Agent",
         "obskura" => "Camera",
         "buzz" => "Chat",
