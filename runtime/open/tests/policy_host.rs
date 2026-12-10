@@ -461,7 +461,7 @@ fn built_in_manifests_grant_what_the_apps_use() {
     assert!(!agent.has(Cap::WifiAdmin) && !home.has(Cap::WifiAdmin));
     assert!(m(include_str!("../../../apps/open/bitchat/manifest.txt")).has(Cap::Hci));
     assert_eq!(m(include_str!("../../../apps/open/music/manifest.txt")).caps, Cap::Net.bit() | Cap::AudioOut.bit());
-    assert_eq!(m(include_str!("../../../apps/open/ladybird/manifest.txt")).caps, Cap::Net.bit());
+    assert_eq!(m(include_str!("../../../apps/open/ladybird/manifest.txt")).caps, Cap::Net.bit() | Cap::AudioOut.bit());
     // Settings reaches its saved networks; Home does not.
     assert_eq!(path_rule("settings", &settings, "/data/networks", true), Ok(()));
     assert_eq!(path_rule("home", &home, "/data/networks", false), Err(ENOENT));
