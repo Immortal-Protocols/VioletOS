@@ -1,6 +1,7 @@
 // Forwards E2E-encrypted PhoneLink `glass_req` messages from a paired Violet handset
 // to the local App-loopback VioletGlassDaemon (127.0.0.1:7842), injecting the per-launch
 // VIOLET_GLASS_TOKEN locally and streaming responses back in PhoneLink-safe chunks.
+import Compression
 import Foundation
 
 enum VioletGlassProxy {
@@ -54,14 +55,15 @@ enum VioletGlassProxy {
                 return
             }
 
-            var urlReq = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+            // Always request uncompressed bytes over 127.0.0.1 loopback: URLSession
+            // transparently gunzips `Content-Encoding: gzip` bodies while leaving the
+            // response header intact, which would otherwise cause the phone to double-gunzip.
+            var urlReq = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 22)
             urlReq.httpMethod = method
             urlReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            urlReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             if let contentType, !contentType.isEmpty {
                 urlReq.setValue(contentType, forHTTPHeaderField: "Content-Type")
-            }
-            if let acceptEncoding, !acceptEncoding.isEmpty {
-                urlReq.setValue(acceptEncoding, forHTTPHeaderField: "Accept-Encoding")
             }
             if method == "POST" && !bodyData.isEmpty {
                 urlReq.httpBody = bodyData
@@ -75,8 +77,8 @@ enum VioletGlassProxy {
             var outErr: String?
 
             let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 25
-            cfg.timeoutIntervalForResource = 30
+            cfg.timeoutIntervalForRequest = 22
+            cfg.timeoutIntervalForResource = 25
             let session = URLSession(configuration: cfg)
             let task = session.dataTask(with: urlReq) { data, resp, err in
                 defer {
@@ -90,14 +92,13 @@ enum VioletGlassProxy {
                 if let http = resp as? HTTPURLResponse {
                     outStatus = http.statusCode
                     outCT = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
-                    outCE = http.value(forHTTPHeaderField: "Content-Encoding") ?? ""
                 }
                 if let data {
                     outBody = data
                 }
             }
             task.resume()
-            if sem.wait(timeout: .now() + 26) == .timedOut {
+            if sem.wait(timeout: .now() + 23) == .timedOut {
                 task.cancel()
                 sendError(id: id, status: 504, message: "violet-glass timeout", send: send)
                 return
@@ -109,6 +110,14 @@ enum VioletGlassProxy {
             if outBody.count > maxResponseBody {
                 sendError(id: id, status: 502, message: "response too large", send: send)
                 return
+            }
+
+            // Re-compress explicitly with real RFC 1952 gzip when the phone asked for
+            // gzip and the payload compresses meaningfully (cuts relay traffic 3-4x).
+            let wantsGzip = acceptEncoding?.lowercased().contains("gzip") == true
+            if wantsGzip && outBody.count >= 512, let gz = gzipCompress(outBody), gz.count + 32 < outBody.count {
+                outBody = gz
+                outCE = "gzip"
             }
 
             if outBody.count <= chunkBytes {
@@ -143,6 +152,46 @@ enum VioletGlassProxy {
                 send(done, true)
             }
         }
+    }
+
+    static func gzipCompress(_ input: Data) -> Data? {
+        guard !input.isEmpty else { return nil }
+        let dstCap = max(input.count + 64, 512)
+        var deflated = Data(count: dstCap)
+        let written: Int = input.withUnsafeBytes { srcBuf in
+            guard let srcPtr = srcBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return deflated.withUnsafeMutableBytes { dstBuf in
+                guard let dstPtr = dstBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_encode_buffer(dstPtr, dstCap, srcPtr, input.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written > 0 else { return nil }
+        let crc = crc32IEEE(input)
+        let isize = UInt32(truncatingIfNeeded: input.count)
+        var out = Data(capacity: 10 + written + 8)
+        out.append(contentsOf: [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff])
+        out.append(deflated.prefix(written))
+        var crcLE = crc.littleEndian
+        var sizeLE = isize.littleEndian
+        withUnsafeBytes(of: &crcLE) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: &sizeLE) { out.append(contentsOf: $0) }
+        return out
+    }
+
+    private static let crc32Table: [UInt32] = (0..<256).map { i in
+        var c = UInt32(i)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (0xedb8_8320 ^ (c >> 1)) : (c >> 1)
+        }
+        return c
+    }
+
+    private static func crc32IEEE(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xffff_ffff
+        for b in data {
+            crc = crc32Table[Int((crc ^ UInt32(b)) & 0xff)] ^ (crc >> 8)
+        }
+        return crc ^ 0xffff_ffff
     }
 
     private static func sendError(id: String, status: Int, message: String, send: ([String: Any], Bool) -> Void) {

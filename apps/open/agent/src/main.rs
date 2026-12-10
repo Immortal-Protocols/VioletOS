@@ -208,7 +208,7 @@ struct Agent {
     stun: Vec<String>,
     /// The link's generation: events from an older link are ignored.
     generation: u32,
-    link: Option<Sender<Vec<u8>>>,
+    link: Option<link::Outbox>,
     room: [u8; 16],
     /// Unpaired: the secret in the QR code.
     secret: Option<[u8; 32]>,
@@ -768,6 +768,12 @@ impl Agent {
         }
         if !self.shield_requested || !self.shield_on
             || self.shield_polled.is_some_and(|last| last.elapsed() < Duration::from_millis(250)) {
+            return;
+        }
+        // Backpressure when running over the cloud relay: never let background
+        // Shield telemetry build a multi-minute FIFO backlog that starves
+        // interactive VioletGlass, voice, or direct-path negotiation messages.
+        if self.direct_up.is_none() && self.link.as_ref().is_some_and(|l| l.queued() >= 4) {
             return;
         }
         let command = if self.shield_polled.is_some() { "shield-agent pull" } else { "shield-agent start" };
@@ -1800,7 +1806,7 @@ fn main() {
                 }
                 Msg::Glass(r) => {
                     if let Some(msg) = a.glass.start(r, a.session.is_some()) {
-                        a.send_json(msg);
+                        a.send_json_sure(msg);
                     }
                 }
                 Msg::Local(result) => {
@@ -2152,7 +2158,7 @@ mod tests {
         a.room = room;
         a.relay_up = true;
         a.session = Some(phone_s);
-        a.link = Some(tx);
+        a.link = Some(link::Outbox::from_sender(tx));
         a.wakelock_hook = Box::new(move |on| {
             locks_hook.lock().unwrap().push(on);
             true

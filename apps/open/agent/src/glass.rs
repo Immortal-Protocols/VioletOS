@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 7842;
 const MAX_REQ_BODY: usize = 512 << 10;
 const MAX_RESP_BODY: usize = 2 << 20;
-const TIMEOUT: Duration = Duration::from_secs(26);
+// Stay under Ladybird's 25 s read timeout so timeouts surface as HTTP 504
+// rather than raw EAGAIN (os error 11).
+const TIMEOUT: Duration = Duration::from_secs(24);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -217,6 +219,8 @@ fn handle_client<F: Fn(Request) -> bool>(mut stream: TcpStream, submit: &F) {
         return;
     }
 
+    let started = Instant::now();
+    let req_label = format!("{method} {path}");
     let id = format!("g{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
     let (tx, rx) = mpsc::channel();
     let req = Request {
@@ -233,14 +237,27 @@ fn handle_client<F: Fn(Request) -> bool>(mut stream: TcpStream, submit: &F) {
         return;
     }
     match rx.recv_timeout(TIMEOUT) {
-        Ok(resp) => write_http(
-            &mut stream,
-            resp.status,
-            &resp.content_type,
-            resp.content_encoding.as_deref(),
-            &resp.body,
-        ),
-        Err(_) => write_http(&mut stream, 504, "application/json", None, br#"{"error":"glass timeout"}"#),
+        Ok(resp) => {
+            if resp.status >= 400 || started.elapsed() >= Duration::from_secs(5) {
+                println!(
+                    "agent: glass {req_label} -> {} ({} ms, {} B)",
+                    resp.status,
+                    started.elapsed().as_millis(),
+                    resp.body.len()
+                );
+            }
+            write_http(
+                &mut stream,
+                resp.status,
+                &resp.content_type,
+                resp.content_encoding.as_deref(),
+                &resp.body,
+            );
+        }
+        Err(_) => {
+            println!("agent: glass {req_label} -> 504 timeout ({} ms)", started.elapsed().as_millis());
+            write_http(&mut stream, 504, "application/json", None, br#"{"error":"glass timeout"}"#);
+        }
     }
 }
 
