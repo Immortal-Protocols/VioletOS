@@ -86,25 +86,6 @@ fn mix(a: u32, b: u32, w: u32) -> u32 {
 /// phone, and frames were lost.)
 const SMOOTH_BELOW: (i32, i32) = (4, 5);
 
-/// A pixel's three channels each in a 16-bit lane of its own (blue, red, green from the bottom),
-/// so that one multiply weighs all three.
-#[inline(always)]
-fn spread(p: u32) -> u64 {
-    let p = p as u64;
-    (p & 0x00ff_00ff) | ((p & 0x0000_ff00) << 24)
-}
-const LANES: u64 = 0x0000_00ff_00ff_00ff;
-/// `a` toward `b` by `w` 256ths, both spread.
-#[inline(always)]
-fn mix_spread(a: u64, b: u64, w: u64) -> u64 {
-    ((a * (256 - w) + b * w) >> 8) & LANES
-}
-/// A spread pixel packed again (0xff alpha).
-#[inline(always)]
-fn pack(x: u64) -> u32 {
-    0xff00_0000 | (x & 0x00ff_00ff) as u32 | ((x >> 24) & 0xff00) as u32
-}
-
 /// Where the middle of pixel `d` of a window `rw` wide falls in a frame `src` wide, in 256ths
 /// of the frame's pixels: its column (at most `src` − 2) and how far toward the next.
 #[inline(always)]
@@ -133,6 +114,233 @@ pub fn dim(px: u32, keep: u32) -> u32 {
     0xff00_0000 | ((((px & 0x00ff_00ff) * keep) >> 5) & 0x00ff_00ff) | ((((px & 0x0000_ff00) * keep) >> 5) & 0x0000_ff00)
 }
 
+mod scalar {
+    use super::{dim, mix};
+
+    #[inline(always)]
+    pub fn dim_slice(span: &mut [u32], keep: u32) {
+        for p in span.iter_mut() {
+            *p = dim(*p, keep);
+        }
+    }
+
+    #[inline(always)]
+    pub fn halve_row(a: &[u32], b: &[u32], out: &mut [u32]) {
+        for (c, o) in out.iter_mut().enumerate() {
+            let (p, q, s, t) = (a[2 * c], a[2 * c + 1], b[2 * c], b[2 * c + 1]);
+            let rb = (((p & 0x00ff_00ff) + (q & 0x00ff_00ff) + (s & 0x00ff_00ff) + (t & 0x00ff_00ff) + 0x0002_0002) >> 2) & 0x00ff_00ff;
+            let g = (((p & 0x0000_ff00) + (q & 0x0000_ff00) + (s & 0x0000_ff00) + (t & 0x0000_ff00) + 0x0000_0200) >> 2) & 0x0000_ff00;
+            *o = 0xff00_0000 | rb | g;
+        }
+    }
+
+    /// Mix two packed ARGB rows (`top` toward `below` by `wy` 256ths, `wy` in 1..=255).
+    #[inline(always)]
+    pub fn mix_rows(top: &[u32], below: &[u32], wy: u32, out: &mut [u32]) {
+        for i in 0..out.len() {
+            out[i] = mix(top[i], below[i], wy);
+        }
+    }
+
+    /// Horizontal bilinear sample of `app_row` at `(app_x[x], app_w[x])` for `x in left..right`.
+    #[inline(always)]
+    pub fn horiz_smooth(app_row: &[u32], app_x: &[u16], app_w: &[u8], left: usize, right: usize, out: &mut [u32]) {
+        for (dst, x) in out.iter_mut().zip(left..right) {
+            let c = app_x[x] as usize;
+            *dst = mix(app_row[c], app_row[c + 1], app_w[x] as u32);
+        }
+    }
+
+    /// Blend `app_px` (weight `inv`), `face_px` (weight `fw`), and constant `tone` (weight `plain`).
+    #[inline(always)]
+    pub fn blend_cover(dst: &mut [u32], app_px: &[u32], face_px: &[u32], fw: u32, inv: u32, plain: u32, tone: u32) {
+        let (trb, tg) = ((tone & 0x00ff_00ff) * plain, (tone & 0x0000_ff00) * plain);
+        for i in 0..dst.len() {
+            let p = app_px[i];
+            let face = if fw > 0 { face_px[i] } else { 0 };
+            let rb = (((face & 0x00ff_00ff) * fw + (p & 0x00ff_00ff) * inv + trb) >> 8) & 0x00ff_00ff;
+            let g = (((face & 0x0000_ff00) * fw + (p & 0x0000_ff00) * inv + tg) >> 8) & 0x0000_ff00;
+            dst[i] = 0xff00_0000 | rb | g;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod simd {
+    use core::arch::aarch64::*;
+
+    #[inline(always)]
+    pub fn dim_slice(span: &mut [u32], keep: u32) {
+        let n = span.len();
+        let mut i = 0usize;
+        if n >= 4 {
+            unsafe {
+                let k = vdup_n_u8(keep as u8);
+                let alpha = vdupq_n_u32(0xff00_0000);
+                let ptr = span.as_mut_ptr();
+                while i + 4 <= n {
+                    let v = vld1q_u8(ptr.add(i) as *const u8);
+                    let lo = vshrn_n_u16::<5>(vmull_u8(vget_low_u8(v), k));
+                    let hi = vshrn_n_u16::<5>(vmull_u8(vget_high_u8(v), k));
+                    let packed = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(lo, hi)), alpha);
+                    vst1q_u32(ptr.add(i), packed);
+                    i += 4;
+                }
+            }
+        }
+        if i < n {
+            super::scalar::dim_slice(&mut span[i..], keep);
+        }
+    }
+
+    #[inline(always)]
+    pub fn halve_row(a: &[u32], b: &[u32], out: &mut [u32]) {
+        let n = out.len();
+        let mut c = 0usize;
+        if n >= 4 {
+            unsafe {
+                let alpha = vdupq_n_u32(0xff00_0000);
+                let ap = a.as_ptr();
+                let bp = b.as_ptr();
+                let op = out.as_mut_ptr();
+                while c + 4 <= n {
+                    let ab = vld2q_u32(ap.add(2 * c));
+                    let cd = vld2q_u32(bp.add(2 * c));
+                    let p = vreinterpretq_u8_u32(ab.0);
+                    let q = vreinterpretq_u8_u32(ab.1);
+                    let s = vreinterpretq_u8_u32(cd.0);
+                    let t = vreinterpretq_u8_u32(cd.1);
+                    let sum_lo = vaddq_u16(vaddl_u8(vget_low_u8(p), vget_low_u8(q)), vaddl_u8(vget_low_u8(s), vget_low_u8(t)));
+                    let sum_hi = vaddq_u16(vaddl_u8(vget_high_u8(p), vget_high_u8(q)), vaddl_u8(vget_high_u8(s), vget_high_u8(t)));
+                    let res = vorrq_u32(
+                        vreinterpretq_u32_u8(vcombine_u8(vrshrn_n_u16::<2>(sum_lo), vrshrn_n_u16::<2>(sum_hi))),
+                        alpha,
+                    );
+                    vst1q_u32(op.add(c), res);
+                    c += 4;
+                }
+            }
+        }
+        if c < n {
+            super::scalar::halve_row(&a[2 * c..], &b[2 * c..], &mut out[c..]);
+        }
+    }
+
+    #[inline(always)]
+    pub fn mix_rows(top: &[u32], below: &[u32], wy: u32, out: &mut [u32]) {
+        let n = out.len();
+        let mut i = 0usize;
+        if n >= 4 && wy > 0 && wy < 256 {
+            unsafe {
+                let w = vdup_n_u8(wy as u8);
+                let v = vdup_n_u8((256 - wy) as u8);
+                let alpha = vdupq_n_u32(0xff00_0000);
+                let tp = top.as_ptr();
+                let bp = below.as_ptr();
+                let op = out.as_mut_ptr();
+                while i + 4 <= n {
+                    let tv = vld1q_u8(tp.add(i) as *const u8);
+                    let bv = vld1q_u8(bp.add(i) as *const u8);
+                    let lo = vshrn_n_u16::<8>(vmlal_u8(vmull_u8(vget_low_u8(tv), v), vget_low_u8(bv), w));
+                    let hi = vshrn_n_u16::<8>(vmlal_u8(vmull_u8(vget_high_u8(tv), v), vget_high_u8(bv), w));
+                    let res = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(lo, hi)), alpha);
+                    vst1q_u32(op.add(i), res);
+                    i += 4;
+                }
+            }
+        }
+        if i < n {
+            super::scalar::mix_rows(&top[i..], &below[i..], wy, &mut out[i..]);
+        }
+    }
+
+    #[inline(always)]
+    pub fn horiz_smooth(app_row: &[u32], app_x: &[u16], app_w: &[u8], left: usize, right: usize, out: &mut [u32]) {
+        let n = right - left;
+        let mut i = 0usize;
+        if n >= 4 {
+            unsafe {
+                let alpha = vdupq_n_u32(0xff00_0000);
+                let c256 = vdupq_n_u16(256);
+                let op = out.as_mut_ptr();
+                while i + 4 <= n {
+                    let x = left + i;
+                    let c0 = app_x[x] as usize;
+                    let c1 = app_x[x + 1] as usize;
+                    let c2 = app_x[x + 2] as usize;
+                    let c3 = app_x[x + 3] as usize;
+                    let p0_arr = [app_row[c0], app_row[c1], app_row[c2], app_row[c3]];
+                    let p1_arr = [app_row[c0 + 1], app_row[c1 + 1], app_row[c2 + 1], app_row[c3 + 1]];
+                    let p0 = vld1q_u8(p0_arr.as_ptr() as *const u8);
+                    let p1 = vld1q_u8(p1_arr.as_ptr() as *const u8);
+                    let w0 = app_w[x] as u16;
+                    let w1 = app_w[x + 1] as u16;
+                    let w2 = app_w[x + 2] as u16;
+                    let w3 = app_w[x + 3] as u16;
+                    let w_lo_arr = [w0, w0, w0, w0, w1, w1, w1, w1];
+                    let w_hi_arr = [w2, w2, w2, w2, w3, w3, w3, w3];
+                    let w_lo = vld1q_u16(w_lo_arr.as_ptr());
+                    let w_hi = vld1q_u16(w_hi_arr.as_ptr());
+                    let v_lo = vsubq_u16(c256, w_lo);
+                    let v_hi = vsubq_u16(c256, w_hi);
+                    let lo = vshrn_n_u16::<8>(vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(p0)), v_lo), vmovl_u8(vget_low_u8(p1)), w_lo));
+                    let hi = vshrn_n_u16::<8>(vmlaq_u16(vmulq_u16(vmovl_u8(vget_high_u8(p0)), v_hi), vmovl_u8(vget_high_u8(p1)), w_hi));
+                    let res = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(lo, hi)), alpha);
+                    vst1q_u32(op.add(i), res);
+                    i += 4;
+                }
+            }
+        }
+        if i < n {
+            super::scalar::horiz_smooth(app_row, app_x, app_w, left + i, right, &mut out[i..]);
+        }
+    }
+
+    #[inline(always)]
+    pub fn blend_cover(dst: &mut [u32], app_px: &[u32], face_px: &[u32], fw: u32, inv: u32, plain: u32, tone: u32) {
+        let n = dst.len();
+        let mut i = 0usize;
+        if n >= 4 {
+            unsafe {
+                let alpha = vdupq_n_u32(0xff00_0000);
+                let fw_v = vdupq_n_u16(fw as u16);
+                let inv_v = vdupq_n_u16(inv as u16);
+                let tone_u8 = vget_low_u8(vreinterpretq_u8_u32(vdupq_n_u32(tone)));
+                let t_u16 = vmulq_u16(vmovl_u8(tone_u8), vdupq_n_u16(plain as u16));
+                let ap = app_px.as_ptr();
+                let fp = face_px.as_ptr();
+                let dp = dst.as_mut_ptr();
+                if fw > 0 {
+                    while i + 4 <= n {
+                        let av = vld1q_u8(ap.add(i) as *const u8);
+                        let fv = vld1q_u8(fp.add(i) as *const u8);
+                        let s_lo = vmlaq_u16(vmlaq_u16(t_u16, vmovl_u8(vget_low_u8(av)), inv_v), vmovl_u8(vget_low_u8(fv)), fw_v);
+                        let s_hi = vmlaq_u16(vmlaq_u16(t_u16, vmovl_u8(vget_high_u8(av)), inv_v), vmovl_u8(vget_high_u8(fv)), fw_v);
+                        let res = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(vshrn_n_u16::<8>(s_lo), vshrn_n_u16::<8>(s_hi))), alpha);
+                        vst1q_u32(dp.add(i), res);
+                        i += 4;
+                    }
+                } else {
+                    while i + 4 <= n {
+                        let av = vld1q_u8(ap.add(i) as *const u8);
+                        let s_lo = vmlaq_u16(t_u16, vmovl_u8(vget_low_u8(av)), inv_v);
+                        let s_hi = vmlaq_u16(t_u16, vmovl_u8(vget_high_u8(av)), inv_v);
+                        let res = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(vshrn_n_u16::<8>(s_lo), vshrn_n_u16::<8>(s_hi))), alpha);
+                        vst1q_u32(dp.add(i), res);
+                        i += 4;
+                    }
+                }
+            }
+        }
+        if i < n {
+            super::scalar::blend_cover(&mut dst[i..], &app_px[i..], &face_px[i..], fw, inv, plain, tone);
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+use scalar as simd;
+
 /// Rows `rows` of the half-size frame `out` (HW x HH) from `src`: each pixel the mean of the
 /// four under it. (Never inlined: its two scratch rows stay out of the caller's frame.)
 #[inline(never)]
@@ -146,12 +354,7 @@ pub fn halve<F: Frame + ?Sized>(src: &F, out: &mut [u32], rows: core::ops::Range
         src.read(2 * r, 0, &mut a);
         src.read(2 * r + 1, 0, &mut b);
         let row = &mut out[r * HW..(r + 1) * HW];
-        for (c, o) in row.iter_mut().enumerate() {
-            let (p, q, s, t) = (a[2 * c], a[2 * c + 1], b[2 * c], b[2 * c + 1]);
-            let rb = (((p & 0x00ff_00ff) + (q & 0x00ff_00ff) + (s & 0x00ff_00ff) + (t & 0x00ff_00ff) + 0x0002_0002) >> 2) & 0x00ff_00ff;
-            let g = (((p & 0x0000_ff00) + (q & 0x0000_ff00) + (s & 0x0000_ff00) + (t & 0x0000_ff00) + 0x0000_0200) >> 2) & 0x0000_ff00;
-            *o = 0xff00_0000 | rb | g;
-        }
+        simd::halve_row(&a, &b, row);
     }
 }
 
@@ -251,9 +454,7 @@ impl Behind {
             }
         }
         if keep < 32 {
-            for p in row[x0..x1].iter_mut() {
-                *p = dim(*p, keep);
-            }
+            simd::dim_slice(&mut row[x0..x1], keep);
         }
     }
 }
@@ -279,9 +480,7 @@ fn home_span<F: Frame + ?Sized>(home: &F, row: &mut [u32], y: usize, x0: usize, 
     let span = &mut row[x0..x1];
     home.read(y, x0, span);
     if keep < 32 {
-        for p in span.iter_mut() {
-            *p = dim(*p, keep);
-        }
+        simd::dim_slice(span, keep);
     }
     if let Some((h, ground)) = hole {
         if (y as i32) >= h.y && (y as i32) < h.y + h.h {
@@ -320,7 +519,6 @@ pub fn box_tone<F: Frame + ?Sized>(home: &F, tile: Rect) -> u32 {
 /// Draw one frame into `dst` (W x H). `app`: the app's frame, None before it has drawn (the face
 /// alone); `small`: its half-size frame, when made; `face_row`: the tile's row the face shows at
 /// a row of the window.
-// (Its scratch rows are kept out of the caller's frame: never inlined.)
 #[inline(never)]
 pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
     dst: &mut [u32],
@@ -330,7 +528,35 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
     small: Option<&[u32]>,
     face_row: impl Fn(i32) -> i32,
 ) {
+    draw_clipped(dst, plan, None, app, home, small, face_row);
+}
+
+/// Draw one frame into `dst` (W x H), optionally restricted to dirty rectangle `clip`.
+// (Its scratch rows are kept out of the caller's frame: never inlined.)
+#[inline(never)]
+pub fn draw_clipped<A: Frame + ?Sized, B: Frame + ?Sized>(
+    dst: &mut [u32],
+    plan: &Plan,
+    clip: Option<Rect>,
+    app: Option<&A>,
+    home: &B,
+    small: Option<&[u32]>,
+    face_row: impl Fn(i32) -> i32,
+) {
     let (wi, hi) = (W as i32, H as i32);
+    let (cy0, cy1, cx0, cx1) = match clip {
+        Some(c) => {
+            let y0 = c.y.max(plan.band as i32).clamp(0, hi);
+            let y1 = (c.y + c.h).clamp(y0, hi);
+            let x0 = c.x.clamp(0, wi) as usize;
+            let x1 = (c.x + c.w).clamp(x0 as i32, wi) as usize;
+            (y0, y1, x0, x1)
+        }
+        None => (plan.band as i32, hi, 0usize, W),
+    };
+    if cy0 >= cy1 || cx0 >= cx1 {
+        return;
+    }
     let r = plan.rect;
     let tile = plan.tile;
     let start = r.x.clamp(0, wi);
@@ -384,23 +610,24 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
         }
     }
     let mut app_samples = [0u32; W];
-    // The two rows of the app's frame the window's row lies between, spread (`spread`), over
-    // every column the window samples; kept from row to row, so that a row read once serves
-    // two rows of the window (most rows move on by one: one new row read, not two).
-    let mut rows = [[0u64; W]; 2];
+    // The two packed ARGB rows of the app's frame the window's row lies between, kept from row
+    // to row so a row read once serves two rows of the window.
+    let mut rows = [[0u32; W]; 2];
     let mut held = [usize::MAX; 2];
     let (span0, span1) = if start < end { (app_x[start as usize] as usize, (app_x[end as usize - 1] as usize + 2).min(src_w as usize)) } else { (0, 0) };
-    // the app's row of the moment, its channels spread
-    let mut app_row = [0u64; W];
+    // the app's row of the moment (packed ARGB), plus gathered scratch for blended rows
+    let mut app_row = [0u32; W];
+    let mut app_out = [0u32; W];
     let mut face_samples = [0u32; W];
+    let mut face_out = [0u32; W];
     let rounded = plan.corner.max(0);
-    for y in plan.band as i32..hi {
+    for y in cy0..cy1 {
         let row = &mut dst[y as usize * W..(y as usize + 1) * W];
         if y < r.y || y >= r.y + r.h || start >= end {
             if !plan.over {
                 match behind.as_mut() {
-                    Some(b) => b.span(home, row, y as usize, 0, W, keep, plan.hole),
-                    None => home_span(home, row, y as usize, 0, W, keep, hole),
+                    Some(b) => b.span(home, row, y as usize, cx0, cx1, keep, plan.hole),
+                    None => home_span(home, row, y as usize, cx0, cx1, keep, hole),
                 }
             }
             continue;
@@ -415,27 +642,31 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
         let left = (r.x + inset).clamp(start, end) as usize;
         let right = (r.x + r.w - inset).clamp(left as i32, end) as usize;
         if !plan.over {
+            let l1 = left.min(cx1);
+            let r0 = right.max(cx0);
             match behind.as_mut() {
                 Some(b) => {
-                    b.span(home, row, y as usize, 0, left, keep, plan.hole);
-                    b.span(home, row, y as usize, right, W, keep, plan.hole);
+                    b.span(home, row, y as usize, cx0, l1, keep, plan.hole);
+                    b.span(home, row, y as usize, r0, cx1, keep, plan.hole);
                 }
                 None => {
-                    home_span(home, row, y as usize, 0, left, keep, hole);
-                    home_span(home, row, y as usize, right, W, keep, hole);
+                    home_span(home, row, y as usize, cx0, l1, keep, hole);
+                    home_span(home, row, y as usize, r0, cx1, keep, hole);
                 }
             }
         }
-        if left >= right {
+        let wleft = left.max(cx0);
+        let wright = right.min(cx1);
+        if wleft >= wright {
             continue;
         }
         if !smooth {
             let sy = ((y - r.y) * wi / rw).clamp(0, hi - 1) as usize;
             if bulk {
                 if let Some(app) = app {
-                    let mut x = left;
-                    while x < right {
-                        let stop = right.min(run_end[x] as usize);
+                    let mut x = wleft;
+                    while x < wright {
+                        let stop = wright.min(run_end[x] as usize);
                         app.read(sy, app_x[x] as usize, &mut row[x..stop]);
                         x = stop;
                     }
@@ -444,7 +675,7 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
             }
             if cover < 256 {
                 if let Some(app) = app {
-                    let (a0, a1) = (app_x[left] as usize, app_x[right - 1] as usize + 1);
+                    let (a0, a1) = (app_x[wleft] as usize, app_x[wright - 1] as usize + 1);
                     app.read(sy, a0, &mut app_samples[a0..a1]);
                 }
             }
@@ -455,22 +686,19 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
         if smooth && cover < 256 {
             let (a0, a1) = (span0, span1);
             // rows sy and sy + 1 in `rows`, each read at most once while it is needed
-            let mut fetch = |want: usize, rows: &mut [[u64; W]; 2], held: &mut [usize; 2]| -> usize {
+            let fetch = |want: usize, rows: &mut [[u32; W]; 2], held: &mut [usize; 2]| -> usize {
                 if let Some(k) = held.iter().position(|&h| h == want) {
                     return k;
                 }
                 // the slot not holding the other row wanted
                 let k = if held[0] == want + 1 || held[0] + 1 == want { 1 } else { 0 };
                 match small {
-                    Some(h) => app_samples[a0..a1].copy_from_slice(&h[want * HW + a0..want * HW + a1]),
+                    Some(h) => rows[k][a0..a1].copy_from_slice(&h[want * HW + a0..want * HW + a1]),
                     None => {
                         if let Some(app) = app {
-                            app.read(want, a0, &mut app_samples[a0..a1]);
+                            app.read(want, a0, &mut rows[k][a0..a1]);
                         }
                     }
-                }
-                for c in a0..a1 {
-                    rows[k][c] = spread(app_samples[c]);
                 }
                 held[k] = want;
                 k
@@ -478,17 +706,13 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
             let top = fetch(sy, &mut rows, &mut held);
             if wy > 0 {
                 let below = fetch(sy + 1, &mut rows, &mut held);
-                let (t, b) = (&rows[top], &rows[below]);
-                let wy = wy as u64;
-                for c in a0..a1 {
-                    app_row[c] = mix_spread(t[c], b[c], wy);
-                }
+                simd::mix_rows(&rows[top][a0..a1], &rows[below][a0..a1], wy, &mut app_row[a0..a1]);
             } else {
                 app_row[a0..a1].copy_from_slice(&rows[top][a0..a1]);
             }
         }
         if cover > 0 {
-            let (c0, c1) = (cover_x[left] as usize, cover_x[right - 1] as usize + 1);
+            let (c0, c1) = (cover_x[wleft] as usize, cover_x[wright - 1] as usize + 1);
             if plan.in_place && plan.over {
                 // what is under it in place is what the closing below drew into this row
                 face_samples[c0..c1].copy_from_slice(&row[c0..c1]);
@@ -513,43 +737,40 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
                 }
             }
         }
-        let pixel = |x: usize| {
-            let c = app_x[x] as usize;
-            if smooth {
-                pack(mix_spread(app_row[c], app_row[c + 1], app_w[x] as u64))
-            } else {
-                app_samples[c]
-            }
-        };
+        let wn = wright - wleft;
         if cover == 0 && plain == 0 {
-            for x in left..right {
-                row[x] = pixel(x);
+            if smooth {
+                simd::horiz_smooth(&app_row, &app_x, &app_w, wleft, wright, &mut row[wleft..wright]);
+            } else {
+                for x in wleft..wright {
+                    row[x] = app_samples[app_x[x] as usize];
+                }
             }
         } else if cover == 256 {
+            for x in wleft..wright {
+                row[x] = face_samples[cover_x[x] as usize];
+            }
             if face_keep < 32 {
-                for x in left..right {
-                    row[x] = dim(face_samples[cover_x[x] as usize], face_keep);
-                }
-            } else {
-                for x in left..right {
-                    row[x] = face_samples[cover_x[x] as usize];
-                }
+                simd::dim_slice(&mut row[wleft..wright], face_keep);
             }
         } else {
             let inv = 256 - cover - plain;
-            // (the face's weight takes its darkening with it: one pass; the box's share is the
-            // same for every pixel)
             let fw = cover * face_keep / 32;
-            let (trb, tg) = ((tone & 0x00ff_00ff) * plain, (tone & 0x0000_ff00) * plain);
-            for x in left..right {
-                let p = pixel(x);
-                // (no face yet: its samples are not read, and weigh nothing)
-                let face = if cover > 0 { face_samples[cover_x[x] as usize] } else { 0 };
-                // The two eight-bit channels have a gap for each weighted sum.
-                let rb = (((face & 0x00ff_00ff) * fw + (p & 0x00ff_00ff) * inv + trb) >> 8) & 0x00ff_00ff;
-                let g = (((face & 0x0000_ff00) * fw + (p & 0x0000_ff00) * inv + tg) >> 8) & 0x0000_ff00;
-                row[x] = 0xff00_0000 | rb | g;
+            if inv > 0 {
+                if smooth {
+                    simd::horiz_smooth(&app_row, &app_x, &app_w, wleft, wright, &mut app_out[..wn]);
+                } else {
+                    for (dst, x) in app_out[..wn].iter_mut().zip(wleft..wright) {
+                        *dst = app_samples[app_x[x] as usize];
+                    }
+                }
             }
+            if fw > 0 {
+                for (dst, x) in face_out[..wn].iter_mut().zip(wleft..wright) {
+                    *dst = face_samples[cover_x[x] as usize];
+                }
+            }
+            simd::blend_cover(&mut row[wleft..wright], &app_out[..wn], &face_out[..wn], fw, inv, plain, tone);
         }
     }
 }
@@ -789,6 +1010,80 @@ mod tests {
             draw(&mut dst, &p, Some(&app[..]), &home[..], None, |y| y);
             assert!(dst.iter().zip(&home).all(|(d, h)| *d == dim(*h, keep)), "keep {keep}: the window is Home darkened as round it");
         }
+    }
+
+    #[test]
+    fn neon_kernels_are_pixel_exact_with_scalar() {
+        let a = frame(101);
+        let b = frame(202);
+        for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 63, 720] {
+            for keep in [0u32, 1, 15, 16, 21, 31, 32] {
+                let mut got = a[..len].to_vec();
+                let mut want = a[..len].to_vec();
+                simd::dim_slice(&mut got, keep);
+                scalar::dim_slice(&mut want, keep);
+                assert_eq!(got, want, "dim_slice len={len} keep={keep}");
+            }
+            for wy in [1u32, 17, 128, 255] {
+                let mut got = vec![0u32; len];
+                let mut want = vec![0u32; len];
+                simd::mix_rows(&a[..len], &b[..len], wy, &mut got);
+                scalar::mix_rows(&a[..len], &b[..len], wy, &mut want);
+                assert_eq!(got, want, "mix_rows len={len} wy={wy}");
+            }
+            for &(fw, inv, plain) in &[(0u32, 128u32, 128u32), (128, 128, 0), (96, 80, 80), (64, 0, 192), (0, 0, 256)] {
+                let mut got = vec![0u32; len];
+                let mut want = vec![0u32; len];
+                let tone = 0xffef_e8dc;
+                simd::blend_cover(&mut got, &a[..len], &b[..len], fw, inv, plain, tone);
+                scalar::blend_cover(&mut want, &a[..len], &b[..len], fw, inv, plain, tone);
+                assert_eq!(got, want, "blend_cover len={len} fw={fw} inv={inv} plain={plain}");
+            }
+        }
+        for half_len in [0usize, 1, 3, 4, 5, 7, 360] {
+            let mut got = vec![0u32; half_len];
+            let mut want = vec![0u32; half_len];
+            simd::halve_row(&a[..half_len * 2], &b[..half_len * 2], &mut got);
+            scalar::halve_row(&a[..half_len * 2], &b[..half_len * 2], &mut want);
+            assert_eq!(got, want, "halve_row len={half_len}");
+        }
+        // Horizontal bilinear smooth vs scalar
+        let mut app_x = [0u16; W];
+        let mut app_w = [0u8; W];
+        for x in 0..W {
+            let (i, w) = between(x as i32, W as i32, 413);
+            app_x[x] = i as u16;
+            app_w[x] = w as u8;
+        }
+        for (left, right) in [(0usize, 1), (0, 3), (0, 4), (3, 19), (17, 413)] {
+            let mut got = vec![0u32; right - left];
+            let mut want = vec![0u32; right - left];
+            simd::horiz_smooth(&a[..W], &app_x, &app_w, left, right, &mut got);
+            scalar::horiz_smooth(&a[..W], &app_x, &app_w, left, right, &mut want);
+            assert_eq!(got, want, "horiz_smooth {left}..{right}");
+        }
+    }
+
+    #[test]
+    fn draw_clipped_union_matches_full_screen_draw() {
+        let (app, home) = (frame(31), frame(32));
+        let prev = Rect { x: 80, y: 240, w: 360, h: 780 };
+        let curr = Rect { x: 40, y: 420, w: 330, h: 600 };
+        let ux0 = prev.x.min(curr.x);
+        let uy0 = prev.y.min(curr.y);
+        let ux1 = (prev.x + prev.w).max(curr.x + curr.w);
+        let uy1 = (prev.y + prev.h).max(curr.y + curr.h);
+        let dirty = Rect { x: ux0, y: uy0, w: ux1 - ux0, h: uy1 - uy0 };
+
+        let mut clipped = vec![0u32; W * H];
+        let p_prev = Plan { corner: 28, cover: 64, keep: 32, hole: None, ..plan(prev) };
+        let p_curr = Plan { corner: 24, cover: 128, keep: 32, hole: None, ..plan(curr) };
+        draw(&mut clipped, &p_prev, Some(&app[..]), &home[..], None, |y| y);
+        draw_clipped(&mut clipped, &p_curr, Some(dirty), Some(&app[..]), &home[..], None, |y| y);
+
+        let mut full = vec![0u32; W * H];
+        draw(&mut full, &p_curr, Some(&app[..]), &home[..], None, |y| y);
+        assert_eq!(clipped, full, "dirty-rect draw must be pixel-identical to full-screen draw");
     }
 
     /// Mac timings of one frame (`cargo`-less: rustc --test -O ... -- --ignored --nocapture).
