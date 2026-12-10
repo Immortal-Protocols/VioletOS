@@ -458,6 +458,8 @@ pub struct App {
     trial: bool,
     pressed: bool,
     back: bool,
+    whats_new_pressed: bool,
+    has_whats_new: bool,
     /// How far its two keys have gone down: on the spring `press`, not in one frame. 0 the
     /// back key, 1 Download and install.
     presses: parts::Presses,
@@ -478,6 +480,8 @@ impl App {
             trial: false,
             pressed: false,
             back: false,
+            whats_new_pressed: false,
+            has_whats_new: false,
             presses: parts::Presses::default(),
             fonts: Typography::load(),
             apps: 0,
@@ -497,6 +501,8 @@ impl App {
     pub fn enter(&mut self) {
         self.exit = false;
         self.pressed = false;
+        self.whats_new_pressed = false;
+        self.has_whats_new = std::path::Path::new("/etc/whats-new.json").is_file();
         // (the page is seen anew: a key held as it went is at rest)
         self.presses.clear();
         let info = violet::sys("update info");
@@ -621,29 +627,39 @@ impl App {
         (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= top && y < top + key_h()
     }
 
+    fn on_whats_new(&self, x: f32, y: f32) -> bool {
+        self.has_whats_new && studio::on() && (238.0..348.0).contains(&x) && (38.0..82.0).contains(&y)
+    }
+
     pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.on_key(x, y) && !self.busy();
                 self.back = studio::back_hit_any(x, y);
+                self.whats_new_pressed = self.on_whats_new(x, y) && !self.busy();
                 // Download and install (strong) and the back key (square) are felt as they go down
-                if self.pressed || self.back {
+                if self.pressed || self.back || self.whats_new_pressed {
                     violet::faceplate::feel::haptic("press");
                 }
             }
             TOUCH_MOVE => {
                 self.pressed &= self.on_key(x, y);
                 self.back &= studio::back_hit_any(x, y);
+                self.whats_new_pressed &= self.on_whats_new(x, y);
             }
             TOUCH_UP => {
                 if self.back && studio::back_hit_any(x, y) && !self.busy() {
                     self.exit = true;
+                } else if self.whats_new_pressed && self.on_whats_new(x, y) && !self.busy() {
+                    let _ = violet::sys("set ui.whatsnew open");
+                    let _ = violet::sys("open /apps/home");
                 } else if self.pressed && self.on_key(x, y) {
                     self.start();
                 }
                 self.pressed = false;
                 self.back = false;
+                self.whats_new_pressed = false;
             }
             _ => {}
         }
@@ -659,6 +675,7 @@ impl App {
     pub fn cancel_touch(&mut self) {
         self.pressed = false;
         self.back = false;
+        self.whats_new_pressed = false;
     }
 
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
@@ -668,6 +685,10 @@ impl App {
             // (9 Dec) in Studio the page is the build of the system the phone runs
             parts::ground(c);
             studio::head(c, f, "Updates", self.back, self.presses.travel(0, self.back));
+            if self.has_whats_new && !self.busy() {
+                let p = if self.whats_new_pressed { 1.0f32 } else { 0.0f32 };
+                fp::studio::key(c, f, 238.0, 38.0, 110.0, 44.0, "What\u{2019}s new", false, p, 0.0, |_, _, _, _, _| {});
+            }
             build::draw(c, f, &phase, self.system, self.apps, URL.is_some(), self.pressed, self.born.elapsed().as_secs_f64());
             fp::home_indicator(c);
             return;

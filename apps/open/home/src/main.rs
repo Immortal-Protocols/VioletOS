@@ -22,6 +22,7 @@ mod tile;
 mod tremble;
 mod ui;
 mod update_card;
+mod whats_new;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -820,7 +821,35 @@ fn main() {
     let mut ahead_done = false;
     home.arrange(&s.apps);
     refresh();
+    let mut whats_new_screen: Option<whats_new::Screen> = None;
+    let mut pending_whatsnew_seen: Option<u32> = None;
+    let mut whats_new_boil_last = Instant::now();
+    {
+        let running = update_card::current_system_version();
+        let seen = whats_new::read_seen_from(std::path::Path::new(whats_new::SEEN_PATH));
+        let notes = whats_new::load_notes();
+        match whats_new::decide_on_start(running, seen, notes.is_some()) {
+            whats_new::StartDecision::SilentSeed(v) => {
+                if !whats_new::is_trial() {
+                    let _ = whats_new::write_seen_to(std::path::Path::new(whats_new::SEEN_PATH), v);
+                } else {
+                    pending_whatsnew_seen = Some(v);
+                }
+            }
+            whats_new::StartDecision::Show => {
+                if let Some(n) = notes {
+                    whats_new_screen = Some(whats_new::Screen::open(n, running, Instant::now()));
+                }
+            }
+            whats_new::StartDecision::Skip => {}
+        }
+    }
     draw(&mut c, &mut s, &home, &glance, &mut screen);
+    if let Some(wn) = whats_new_screen.as_ref() {
+        let all = c.bounds();
+        wn.draw(&mut c, &home.fonts, Instant::now());
+        show(&mut c, &mut screen, all, &home, &s);
+    }
     land::publish(&home, &s);
     println!("home: ready");
     let mut online = false;
@@ -905,10 +934,13 @@ fn main() {
             // a landing told ahead: woken to make it ready
             t.due().saturating_duration_since(Instant::now())
         } else if focused && (landing.is_some() || press.as_ref().is_some_and(|p| p.moving()) || s.sheet.as_ref().is_some_and(|sh| sh.moving() || sh.animating(Instant::now()))
-            || hold.as_ref().is_some_and(|m| m.animating(Instant::now())) || renaming.as_ref().is_some_and(|r| r.moving()) || resized.is_some()) {
+            || hold.as_ref().is_some_and(|m| m.animating(Instant::now())) || renaming.as_ref().is_some_and(|r| r.moving()) || resized.is_some()
+            || whats_new_screen.as_ref().is_some_and(|wn| wn.animating(Instant::now()))) {
             // the tile an application landed in, a tile pressed: a frame for every frame of the
             // panel
             violet::frame::due()
+        } else if focused && whats_new_screen.is_some() && !violet::faceplate::look().settings.is("reduce", "on") {
+            Duration::from_millis(120)
         } else if focused && (drag.is_some() || on_keys || polling || !ahead_done || redraw_after.is_some()) {
             // a finger down (a long press is told by the time), an answer from the status
             // worker awaited, search's picture still drawn ahead a strip a frame, Home to be
@@ -1072,6 +1104,18 @@ fn main() {
                     draw_settled(&mut c, &mut s, &home, &glance, &mut screen, &mut stage);
                     if std::mem::take(&mut install_arrival_pending) {
                         landing = land::Landing::install_arrival(&home, &s);
+                    }
+                }
+                if whats_new::consume_reopen_request() {
+                    if let Some(notes) = whats_new::load_notes() {
+                        let now = Instant::now();
+                        whats_new_screen = Some(whats_new::Screen::open(notes, None, now));
+                        let all = c.bounds();
+                        home.draw(&mut c, &fonts, &s, all);
+                        if let Some(wn) = whats_new_screen.as_ref() {
+                            wn.draw(&mut c, &home.fonts, now);
+                        }
+                        show(&mut c, &mut screen, all, &home, &s);
                     }
                 }
                 if last_fetch.elapsed() > Duration::from_secs(120) || glance.as_ref().is_some_and(|g| g.city != city()) {
@@ -1392,6 +1436,58 @@ fn main() {
                         r.close(now);
                         rename_keys = false;
                     }
+                }
+            }
+            Ok(e) if whats_new_screen.is_some() && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) => {
+                let now = Instant::now();
+                let mut redraw_wn = false;
+                if let Some(wn) = whats_new_screen.as_mut() {
+                    if wn.closing_at.is_none() {
+                        let kr = whats_new::key_rect();
+                        match e.kind {
+                            TOUCH_DOWN => {
+                                if kr.contains(e.x, e.y) {
+                                    wn.pressed_key = true;
+                                    redraw_wn = true;
+                                } else if e.y >= violet::H as i32 - 140 {
+                                    wn.swipe_start_y = Some(e.y);
+                                }
+                            }
+                            TOUCH_MOVE => {
+                                if wn.pressed_key && !kr.contains(e.x, e.y) {
+                                    wn.pressed_key = false;
+                                    redraw_wn = true;
+                                } else if let Some(sy) = wn.swipe_start_y {
+                                    if sy - e.y >= 60 {
+                                        wn.swipe_start_y = None;
+                                        violet::haptic("tick");
+                                        wn.dismiss(now);
+                                        redraw_wn = true;
+                                    }
+                                }
+                            }
+                            TOUCH_UP => {
+                                wn.swipe_start_y = None;
+                                if wn.pressed_key {
+                                    wn.pressed_key = false;
+                                    if kr.contains(e.x, e.y) {
+                                        violet::haptic("tick");
+                                        wn.dismiss(now);
+                                    }
+                                    redraw_wn = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if redraw_wn {
+                    let all = c.bounds();
+                    home.draw(&mut c, &fonts, &s, all);
+                    if let Some(wn) = whats_new_screen.as_ref() {
+                        wn.draw(&mut c, &home.fonts, now);
+                    }
+                    show(&mut c, &mut screen, all, &home, &s);
                 }
             }
             Ok(e) if e.kind == TOUCH_DOWN && s.sheet.is_some() => {
@@ -2905,6 +3001,34 @@ fn main() {
                 }
             }
             // (9 Dec) the build on Home's picture, drawn by a pen round and round, or growing
+            if let Some(v) = pending_whatsnew_seen {
+                if !whats_new::is_trial() && whats_new::write_seen_to(std::path::Path::new(whats_new::SEEN_PATH), v) {
+                    pending_whatsnew_seen = None;
+                }
+            }
+            if let Some(wn) = whats_new_screen.as_ref() {
+                let now = Instant::now();
+                if wn.finished_closing(now) {
+                    let mv = wn.mark_version;
+                    whats_new_screen = None;
+                    if let Some(v) = mv {
+                        if !whats_new::is_trial() {
+                            let _ = whats_new::write_seen_to(std::path::Path::new(whats_new::SEEN_PATH), v);
+                        } else {
+                            pending_whatsnew_seen = Some(v);
+                        }
+                    }
+                    let all = c.bounds();
+                    home.draw(&mut c, &fonts, &s, all);
+                    show(&mut c, &mut screen, all, &home, &s);
+                } else if wn.animating(now) || whats_new_boil_last.elapsed() >= Duration::from_millis(130) {
+                    whats_new_boil_last = now;
+                    let all = c.bounds();
+                    home.draw(&mut c, &fonts, &s, all);
+                    wn.draw(&mut c, &home.fonts, now);
+                    show(&mut c, &mut screen, all, &home, &s);
+                }
+            }
             if let Some(r) = home.changed_update(&s, before) {
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);

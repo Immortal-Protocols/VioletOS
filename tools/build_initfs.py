@@ -914,6 +914,12 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     files["etc/hosts"] = (b"127.0.0.1 localhost\n", 0o100644)
     files["etc/nsswitch.conf"] = (b"hosts: files dns\n", 0o100644)
     files["etc/ssl/certs/ca-certificates.crt"] = (certs_fut.result(), 0o100644)
+    # Optional "What's new" release notes for Home (never fails a build if absent).
+    wn_override = os.environ.get("VIOLET_WHATS_NEW_FILE", "").strip()
+    sys_ver = os.environ.get("VIOLET_SYSTEM_VERSION", "").strip()
+    wn_path = Path(wn_override) if wn_override else (ROOT / "image/whats-new" / f"v{sys_ver}.json" if sys_ver else None)
+    if wn_path is not None and wn_path.is_file():
+        files["etc/whats-new.json"] = (wn_path.read_bytes(), 0o100444)
     built = lambda name: f"apps/{name}" in files or any(k.startswith(f"apps/{name}/") for k in files)
     titles = [f"{a.name}\t{(a / 'app.txt').read_text().strip()}" for a in apps
               if (a / "app.txt").exists() and built(a.name)]
