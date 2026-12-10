@@ -4,6 +4,7 @@
 //! Uses only `std` + `violet::http` (rustls + webpki-roots) so `store` adds
 //! zero external crates to `boot.img`.
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -11,6 +12,16 @@ use std::time::Duration;
 pub const SEARCH_URL: &str =
     "https://api.github.com/search/repositories?q=topic:violetos&sort=stars&order=desc&per_page=100";
 pub const MAX_ELF_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_BUNDLE_BYTES: usize = 512 * 1024 * 1024;
+const BUNDLE_CHUNK_BYTES: usize = 64 * 1024;
+const BUNDLE_CHUNK_FILE: &str = "/data/store.bundle-chunk";
+const VBDL_MAGIC: &[u8; 8] = b"VBDL1\0\0\0";
+const VBDL_HEADER_SIZE: usize = 64;
+const VBDL_VERSION: u32 = 1;
+const VBDL_HDR_CHUNKED: u32 = 1;
+const VBDL_CHUNK_SHIFT: u32 = 16;
+const VBDL_MAX_ENTRIES: u32 = 16_384;
+const VBDL_MAX_METADATA: u32 = 4 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const CACHE_FILE: &str = "/data/store";
 
@@ -54,11 +65,18 @@ pub struct RemoteRepo {
     pub kind: RepoKind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetKind {
+    Elf,
+    Vbdl,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseAsset {
     pub name: String,
     pub url: String,
     pub size: u64,
+    pub kind: AssetKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +89,10 @@ pub enum InstallStage {
 #[derive(Clone, Debug)]
 pub enum InstallOutcome {
     Ok {
+        key: String,
+        pkg_id: String,
+    },
+    Uninstalled {
         key: String,
         pkg_id: String,
     },
@@ -496,35 +518,49 @@ pub mod json {
     }
 }
 
-// ---------------------------------------------------------------- SHA-256 & ELF verification
+// ---------------------------------------------------------------- SHA-256, ELF & VBDL verification
 
-/// Pure-Rust FIPS 180-4 SHA-256 returning 64 lowercase hex characters.
-pub fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Incremental FIPS 180-4 SHA-256 hasher for streamed `.vbdl` downloads.
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+}
+
+impl Sha256 {
+    pub const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8]) {
         let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
+        for (i, word) in block.chunks_exact(4).enumerate() {
             w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for i in 16..64 {
@@ -532,11 +568,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -549,15 +585,125 @@ pub fn sha256_hex(data: &[u8]) -> String {
             b = a;
             a = temp1.wrapping_add(temp2);
         }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        for (slot, delta) in self.state.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *slot = slot.wrapping_add(delta);
         }
     }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        out.push_str(&format!("{word:08x}"));
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(64);
+        for chunk in &mut chunks {
+            self.compress(chunk);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    out
+
+    pub fn finish_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            out.push_str(&format!("{word:08x}"));
+        }
+        out
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 returning 64 lowercase hex characters.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finish_hex()
+}
+
+/// Validate the 64-byte `VBDL1` bundle header on the first streamed chunk and return `total_size`.
+pub fn verify_vbdl_header(bytes: &[u8]) -> Result<u32, &'static str> {
+    if bytes.len() < VBDL_HEADER_SIZE || &bytes[..8] != VBDL_MAGIC {
+        return Err("Downloaded bundle has an invalid VBDL1 header");
+    }
+    let u32_le = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let version = u32_le(8);
+    let flags = u32_le(12);
+    let entry_count = u32_le(16);
+    let index_offset = u32_le(20);
+    let index_len = u32_le(24);
+    let manifest_offset = u32_le(28);
+    let manifest_len = u32_le(32);
+    let entry_path_offset = u32_le(36);
+    let entry_path_len = u32_le(40);
+    let total_size = u32_le(44);
+    if version != VBDL_VERSION {
+        return Err("Unsupported VBDL bundle version");
+    }
+    if flags & !VBDL_HDR_CHUNKED != 0 {
+        return Err("Unsupported VBDL bundle flags");
+    }
+    if entry_count == 0 || entry_count > VBDL_MAX_ENTRIES {
+        return Err("Invalid VBDL entry count");
+    }
+    if total_size < VBDL_HEADER_SIZE as u32 || total_size > MAX_BUNDLE_BYTES as u32 {
+        return Err("Bundle size exceeds 512 MiB limit");
+    }
+    if index_offset < VBDL_HEADER_SIZE as u32 || index_len == 0 {
+        return Err("Invalid VBDL index bounds");
+    }
+    if entry_path_offset < VBDL_HEADER_SIZE as u32 || entry_path_len == 0 || entry_path_len > 512 {
+        return Err("Invalid VBDL entrypoint bounds");
+    }
+    if manifest_len > 0 && manifest_offset < VBDL_HEADER_SIZE as u32 {
+        return Err("Invalid VBDL manifest bounds");
+    }
+    let (chunk_off, chunk_len) = if flags & VBDL_HDR_CHUNKED != 0 {
+        if u32_le(56) != VBDL_CHUNK_SHIFT {
+            return Err("Unsupported VBDL chunk size");
+        }
+        (u32_le(48), u32_le(52))
+    } else {
+        (0, 0)
+    };
+    let mut meta_end = VBDL_HEADER_SIZE as u32;
+    for (off, len) in [
+        (index_offset, index_len),
+        (manifest_offset, manifest_len),
+        (entry_path_offset, entry_path_len),
+        (chunk_off, chunk_len),
+    ] {
+        if len > 0 {
+            let end = off.checked_add(len).ok_or("VBDL metadata overflow")?;
+            meta_end = meta_end.max(end);
+        }
+    }
+    if meta_end > VBDL_MAX_METADATA || meta_end > total_size {
+        return Err("Invalid VBDL metadata bounds");
+    }
+    Ok(total_size)
 }
 
 /// Validate ELF magic, endianness, class, machine architecture, and 8 MiB limit.
@@ -739,13 +885,23 @@ pub fn pick_release_asset(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            if name.is_empty() || url.is_empty() || size == 0 || size > MAX_ELF_BYTES as u64 {
+            if name.is_empty() || url.is_empty() || size == 0 {
                 continue;
             }
             let lower = name.to_ascii_lowercase();
-            if !lower.ends_with(".elf") {
+            let kind = if lower.ends_with(".vbdl") {
+                if size > MAX_BUNDLE_BYTES as u64 {
+                    continue;
+                }
+                AssetKind::Vbdl
+            } else if lower.ends_with(".elf") {
+                if size > MAX_ELF_BYTES as u64 {
+                    continue;
+                }
+                AssetKind::Elf
+            } else {
                 continue;
-            }
+            };
             let is_arm64 = lower.contains("aarch64") || lower.contains("arm64");
             let is_arm32 = lower.contains("armv7")
                 || lower.contains("arm32")
@@ -766,6 +922,9 @@ pub fn pick_release_asset(
                 TargetArch::Armv7 if is_arm32 => score += 10,
                 _ => {}
             }
+            if kind == AssetKind::Vbdl {
+                score += 1;
+            }
             if lower.contains("violet") {
                 score += 3;
             }
@@ -779,6 +938,7 @@ pub fn pick_release_asset(
                         name: name.to_string(),
                         url: url.to_string(),
                         size,
+                        kind,
                     },
                 ));
             }
@@ -1093,12 +1253,114 @@ fn try_python_fallback(
     }
 }
 
-pub fn install_from_github(
+fn read_chunk_exact_or_eof<R: Read>(reader: &mut R, buf: &mut Vec<u8>, cap: usize) -> Result<(), String> {
+    buf.clear();
+    let mut tmp = [0u8; 8192];
+    while buf.len() < cap {
+        let want = (cap - buf.len()).min(tmp.len());
+        match reader.read(&mut tmp[..want]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Download interrupted: {e}")),
+        }
+    }
+    Ok(())
+}
+
+/// Stream a `.vbdl` release archive directly through `APPSTORE` chunk commands, keeping at most
+/// one 64 KiB chunk buffer in memory and verifying the full-stream SHA-256 at `.bundle-end`.
+fn stream_vbdl_with_ops<R: Read>(
+    reader: &mut R,
+    content_length: Option<u64>,
+    pkg_id: &str,
+    title: &str,
+    write_chunk: &mut impl FnMut(&[u8]) -> Result<(), String>,
+    sys_cmd: &mut impl FnMut(&str) -> String,
+    progress: &impl Fn(InstallStage),
+) -> Result<(), String> {
+    if let Some(cl) = content_length {
+        if cl == 0 || cl > MAX_BUNDLE_BYTES as u64 {
+            return Err("Bundle size exceeds 512 MiB limit".into());
+        }
+    }
+    let mut buf = Vec::with_capacity(BUNDLE_CHUNK_BYTES);
+    let mut hasher = Sha256::new();
+    let mut offset: u32 = 0;
+    let mut expected_total: u32 = 0;
+    let mut finished_stage = false;
+
+    loop {
+        if let Err(e) = read_chunk_exact_or_eof(reader, &mut buf, BUNDLE_CHUNK_BYTES) {
+            if offset > 0 {
+                let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
+            }
+            return Err(e);
+        }
+        if buf.is_empty() {
+            break;
+        }
+        if u64::from(offset) + buf.len() as u64 > MAX_BUNDLE_BYTES as u64 {
+            if offset > 0 {
+                let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
+            }
+            return Err("Bundle exceeds 512 MiB limit".into());
+        }
+        if offset == 0 {
+            let hdr_total = verify_vbdl_header(&buf)?;
+            if let Some(cl) = content_length {
+                if cl != u64::from(hdr_total) {
+                    return Err("Bundle size does not match header".into());
+                }
+            }
+            expected_total = hdr_total;
+        }
+        hasher.update(&buf);
+        if let Err(e) = write_chunk(&buf) {
+            if offset > 0 {
+                let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
+            }
+            return Err(e);
+        }
+        let reply = sys_cmd(&format!("install-app .bundle-chunk {pkg_id} {offset} {title}"));
+        if reply.trim() != "ok" {
+            let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
+            return Err(format_install_error(&reply));
+        }
+        offset += buf.len() as u32;
+        if !finished_stage && offset >= expected_total {
+            progress(InstallStage::Installing);
+            finished_stage = true;
+        }
+    }
+
+    if offset == 0 {
+        return Err("Downloaded bundle is empty".into());
+    }
+    if offset != expected_total {
+        let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
+        return Err("Bundle download truncated".into());
+    }
+    if !finished_stage {
+        progress(InstallStage::Installing);
+    }
+    let sha256 = hasher.finish_hex();
+    let reply = sys_cmd(&format!("install-app .bundle-end {pkg_id} {offset} {sha256}"));
+    if reply.trim() == "ok" {
+        Ok(())
+    } else {
+        let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
+        Err(format_install_error(&reply))
+    }
+}
+
+fn install_or_update_from_github(
     key: &str,
     repo: &str,
     preferred_pkg_id: Option<&str>,
     preferred_title: Option<&str>,
     preferred_branch: Option<&str>,
+    replace: bool,
     progress: impl Fn(InstallStage),
 ) -> InstallOutcome {
     let Some(repo) = normalize_repo(repo) else {
@@ -1160,6 +1422,61 @@ pub fn install_from_github(
 
     let arch = TargetArch::current();
     let (payload, title) = match pick_release_asset(&resp.body, &pkg_id, arch) {
+        Ok(Some(asset)) if asset.kind == AssetKind::Vbdl => {
+            if let Err(msg) = ensure_install_consent() {
+                return InstallOutcome::Error {
+                    key: key.to_string(),
+                    message: msg,
+                };
+            }
+            progress(InstallStage::Downloading);
+            let (status, content_len, mut stream) = match violet::http::get_stream_follow(
+                &asset.url,
+                &[
+                    ("Accept", "application/octet-stream"),
+                    ("User-Agent", "VioletOS"),
+                ],
+                &[("User-Agent", "VioletOS")],
+                MAX_REDIRECTS,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    return InstallOutcome::Error {
+                        key: key.to_string(),
+                        message: format!("Network error: {e}"),
+                    };
+                }
+            };
+            if status != 200 {
+                return InstallOutcome::Error {
+                    key: key.to_string(),
+                    message: format!("Download returned HTTP {status}"),
+                };
+            }
+            let outcome = stream_vbdl_with_ops(
+                &mut stream,
+                content_len,
+                &pkg_id,
+                &default_title,
+                &mut |chunk| {
+                    fs::write(BUNDLE_CHUNK_FILE, chunk)
+                        .map_err(|e| format!("Chunk staging failed: {e}"))
+                },
+                &mut |cmd| violet::sys(cmd),
+                &progress,
+            );
+            let _ = fs::remove_file(BUNDLE_CHUNK_FILE);
+            return match outcome {
+                Ok(()) => InstallOutcome::Ok {
+                    key: key.to_string(),
+                    pkg_id,
+                },
+                Err(message) => InstallOutcome::Error {
+                    key: key.to_string(),
+                    message,
+                },
+            };
+        }
         Ok(Some(asset)) => {
             progress(InstallStage::Downloading);
             let bin_resp = match http_get_follow(
@@ -1233,12 +1550,76 @@ pub fn install_from_github(
         };
     }
 
-    let result = violet::sys(&format!("install-app {pkg_id} {sha256} {title}"));
+    let cmd = if replace {
+        format!("install-app .update {pkg_id} {sha256} {title}")
+    } else {
+        format!("install-app {pkg_id} {sha256} {title}")
+    };
+    let result = violet::sys(&cmd);
     let _ = fs::remove_file(&staged_path);
     if result.trim() == "ok" {
         InstallOutcome::Ok {
             key: key.to_string(),
             pkg_id,
+        }
+    } else {
+        InstallOutcome::Error {
+            key: key.to_string(),
+            message: format_install_error(&result),
+        }
+    }
+}
+
+pub fn install_from_github(
+    key: &str,
+    repo: &str,
+    preferred_pkg_id: Option<&str>,
+    preferred_title: Option<&str>,
+    preferred_branch: Option<&str>,
+    progress: impl Fn(InstallStage),
+) -> InstallOutcome {
+    install_or_update_from_github(
+        key,
+        repo,
+        preferred_pkg_id,
+        preferred_title,
+        preferred_branch,
+        false,
+        progress,
+    )
+}
+
+pub fn update_from_github(
+    key: &str,
+    repo: &str,
+    preferred_pkg_id: Option<&str>,
+    preferred_title: Option<&str>,
+    preferred_branch: Option<&str>,
+    progress: impl Fn(InstallStage),
+) -> InstallOutcome {
+    install_or_update_from_github(
+        key,
+        repo,
+        preferred_pkg_id,
+        preferred_title,
+        preferred_branch,
+        true,
+        progress,
+    )
+}
+
+pub fn uninstall_app(key: &str, pkg_id: &str) -> InstallOutcome {
+    if let Err(message) = ensure_install_consent() {
+        return InstallOutcome::Error {
+            key: key.to_string(),
+            message,
+        };
+    }
+    let result = violet::sys(&format!("install-app .remove {pkg_id}"));
+    if result.trim() == "ok" {
+        InstallOutcome::Uninstalled {
+            key: key.to_string(),
+            pkg_id: pkg_id.to_string(),
         }
     } else {
         InstallOutcome::Error {
@@ -1270,6 +1651,39 @@ pub fn spawn_install(
                 });
             },
         );
+        let _ = tx.send(WorkerMsg::InstallDone(outcome));
+    });
+}
+
+pub fn spawn_update(
+    tx: Sender<WorkerMsg>,
+    key: String,
+    repo: String,
+    preferred_pkg_id: Option<String>,
+    preferred_title: Option<String>,
+    preferred_branch: Option<String>,
+) {
+    std::thread::spawn(move || {
+        let outcome = update_from_github(
+            &key,
+            &repo,
+            preferred_pkg_id.as_deref(),
+            preferred_title.as_deref(),
+            preferred_branch.as_deref(),
+            |stage| {
+                let _ = tx.send(WorkerMsg::InstallProgress {
+                    key: key.clone(),
+                    stage,
+                });
+            },
+        );
+        let _ = tx.send(WorkerMsg::InstallDone(outcome));
+    });
+}
+
+pub fn spawn_uninstall(tx: Sender<WorkerMsg>, key: String, pkg_id: String) {
+    std::thread::spawn(move || {
+        let outcome = uninstall_app(&key, &pkg_id);
         let _ = tx.send(WorkerMsg::InstallDone(outcome));
     });
 }
@@ -1497,5 +1911,129 @@ mod tests {
             classify_kind("sketch", "sketch", "Pixel drawing pad", &["violetos".into()]),
             RepoKind::Media
         );
+    }
+
+    fn make_vbdl_header_blob(total_size: usize) -> Vec<u8> {
+        let mut data = vec![0xabu8; total_size];
+        data[..8].copy_from_slice(VBDL_MAGIC);
+        let mut put_u32 = |off: usize, val: u32| {
+            data[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        put_u32(8, VBDL_VERSION);
+        put_u32(12, 0); // flags
+        put_u32(16, 1); // entry_count
+        put_u32(20, 64); // index_offset
+        put_u32(24, 32); // index_len
+        put_u32(28, 0); // manifest_offset
+        put_u32(32, 0); // manifest_len
+        put_u32(36, 96); // entry_path_offset
+        put_u32(40, 8); // entry_path_len
+        put_u32(44, total_size as u32);
+        data
+    }
+
+    #[test]
+    fn picks_vbdl_bundle_over_elf_and_allows_512_mib_size_limit() {
+        let releases = br#"[
+            {
+                "tag_name": "v1.0.0",
+                "assets": [
+                    {"name": "ladybird-x86_64.vbdl", "browser_download_url": "https://example.com/x86.vbdl", "size": 30000000},
+                    {"name": "ladybird-aarch64.elf", "browser_download_url": "https://example.com/app.elf", "size": 3000000},
+                    {"name": "ladybird-aarch64.vbdl", "browser_download_url": "https://example.com/app.vbdl", "size": 26100000},
+                    {"name": "ladybird-too-big.vbdl", "browser_download_url": "https://example.com/huge.vbdl", "size": 600000000}
+                ]
+            }
+        ]"#;
+        let asset = pick_release_asset(releases, "ladybird", TargetArch::Aarch64).unwrap().unwrap();
+        assert_eq!(asset.name, "ladybird-aarch64.vbdl");
+        assert_eq!(asset.kind, AssetKind::Vbdl);
+        assert_eq!(asset.size, 26_100_000);
+        // On armv7, aarch64 assets are skipped, and >512 MiB asset is also rejected.
+        assert!(pick_release_asset(releases, "ladybird", TargetArch::Armv7).unwrap().is_none());
+    }
+
+    #[test]
+    fn streaming_sha256_and_vbdl_chunk_upload_verify_and_abort_cleanly() {
+        let mut h = Sha256::new();
+        h.update(b"abcdbcdecdef");
+        h.update(b"defgefghfghighijhijk");
+        h.update(b"ijkljklmklmnlmnomnopnopq");
+        assert_eq!(
+            h.finish_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
+        let expected_sha = sha256_hex(&bundle);
+        assert!(verify_vbdl_header(&bundle).is_ok());
+
+        let mut staged = Vec::new();
+        let mut cmds = Vec::new();
+        let stages = std::cell::RefCell::new(Vec::new());
+        let mut cursor = std::io::Cursor::new(&bundle);
+        let res = stream_vbdl_with_ops(
+            &mut cursor,
+            Some(bundle.len() as u64),
+            "ladybird",
+            "Browser",
+            &mut |chunk| {
+                staged.extend_from_slice(chunk);
+                Ok(())
+            },
+            &mut |cmd| {
+                cmds.push(cmd.to_string());
+                "ok\n".into()
+            },
+            &|st| stages.borrow_mut().push(st),
+        );
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(staged, bundle);
+        assert_eq!(
+            cmds,
+            vec![
+                "install-app .bundle-chunk ladybird 0 Browser".to_string(),
+                format!("install-app .bundle-chunk ladybird {BUNDLE_CHUNK_BYTES} Browser"),
+                format!("install-app .bundle-end ladybird {} {expected_sha}", bundle.len()),
+            ]
+        );
+        assert_eq!(*stages.borrow(), vec![InstallStage::Installing]);
+
+        // Truncated download relative to header triggers .bundle-abort.
+        let mut truncated = std::io::Cursor::new(&bundle[..BUNDLE_CHUNK_BYTES + 10]);
+        let mut abort_cmds = Vec::new();
+        let err = stream_vbdl_with_ops(
+            &mut truncated,
+            None,
+            "ladybird",
+            "Browser",
+            &mut |_| Ok(()),
+            &mut |cmd| {
+                abort_cmds.push(cmd.to_string());
+                "ok\n".into()
+            },
+            &|_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, "Bundle download truncated");
+        assert_eq!(abort_cmds.last().map(String::as_str), Some("install-app .bundle-abort ladybird"));
+
+        // Non-VBDL header is rejected on the first chunk before issuing .bundle-chunk.
+        let mut bad_cmds = Vec::new();
+        let mut bad_cur = std::io::Cursor::new(b"<html>not a bundle</html>");
+        assert!(stream_vbdl_with_ops(
+            &mut bad_cur,
+            None,
+            "ladybird",
+            "Browser",
+            &mut |_| Ok(()),
+            &mut |cmd| {
+                bad_cmds.push(cmd.to_string());
+                "ok\n".into()
+            },
+            &|_| {},
+        )
+        .is_err());
+        assert!(bad_cmds.is_empty());
     }
 }

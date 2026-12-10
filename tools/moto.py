@@ -269,6 +269,11 @@ def cmd_install(arg=None):
     say(f"installed on slot A and running ({retries}){'; FAULTS: ' + str(bad) if bad else ', no faults'}")
 
 
+# Motorola SM6225 ABL fastboot rejects both `flash init_boot_a` (ramdisk_size=0) and
+# `erase init_boot_a`; default builds embed initfs.cpio in boot_a's Image when below
+# 0x44bdf000, while A/B OTA updates init_boot_<target> directly over UFS in slot_health.rs.
+
+
 def cmd_ship():
     image = cmd_build()
     cmd_try(str(image))
@@ -569,7 +574,8 @@ def cmd_smooth():
         raise SystemExit(1)
 
 
-COMMANDS = {"ship": cmd_ship, "build": cmd_build, "try": cmd_try, "install": cmd_install, "meter": cmd_meter,
+COMMANDS = {"ship": cmd_ship, "build": cmd_build, "try": cmd_try, "install": cmd_install,
+            "meter": cmd_meter,
             "status": cmd_status, "shot": cmd_shot, "tap": cmd_tap, "swipe": cmd_swipe, "smooth": cmd_smooth,
             "closes": lambda *a: sys.exit(1 if cmd_closes(*a) else 0)}
 

@@ -1,5 +1,8 @@
 #include "memory.h"
 #include "smem_mmi_info.h"
+#ifdef FOGONA_EMBED_LZ4
+#include "../loader/lz4.h"
+#endif
 
 typedef void (*Logger)(const char *, unsigned long);
 extern unsigned long read_counter(void), read_cntfrq(void);
@@ -207,7 +210,7 @@ static void chosen_probe_fdt(const uint8_t *fdt, Logger log_value)
         }
     }
     if (has_rd0 && has_rd1 && initrd0 >= 0x40000000ul && initrd0 < initrd1 &&
-        initrd1 <= 0xc0000000ul && (initrd1 - initrd0) <= 0x04000000ul) {
+        initrd1 <= 0xc0000000ul && (initrd1 - initrd0) <= 0x06000000ul) {
         unsigned long rd_sz = initrd1 - initrd0;
         log_value("chosen: initrd_sz ", rd_sz);
         if (rd_sz >= 20ul) {
@@ -298,18 +301,52 @@ int fg_wlan_prepare(uint8_t *fdt, Logger log_value)
     disarm_ap_watchdog();
     if (!dma || !snapshot_modem_efs(log_value)) return 0;
     rfs_preseed_probe_ufs(log_value);
-    const uint8_t *const starts[] = {rfs_fsg_blob, wlan_dsp_blob, wlan_board_blob, wlan_regdb_blob};
-    const uint8_t *const ends[] = {rfs_fsg_blob_end, wlan_dsp_blob_end, wlan_board_blob_end, wlan_regdb_blob_end};
+    const unsigned embedded_indices[3] = {FG_WLAN_FSG, FG_WLAN_BOARD, FG_WLAN_REGDB};
+    const uint8_t *const emb_starts[] = {rfs_fsg_blob, wlan_board_blob, wlan_regdb_blob};
+    const uint8_t *const emb_ends[] = {rfs_fsg_blob_end, wlan_board_blob_end, wlan_regdb_blob_end};
     unsigned used = 0;
-    for (unsigned i = 0; i < FG_WLAN_BLOBS; ++i) {
-        unsigned long size = ends[i] - starts[i];
+    for (unsigned k = 0; k < 3u; ++k) {
+        unsigned idx = embedded_indices[k];
+        unsigned long size = (unsigned long)(emb_ends[k] - emb_starts[k]);
         if (!size || size > FG_WLAN_FW_BYTES - used) return 0;
         volatile uint8_t *to = (void *)(uintptr_t)(FG_WLAN_FIRMWARE + used);
-        for (unsigned j = 0; j < size; ++j) to[j] = starts[i][j];
-        state->blobs[i].offset = used;
-        state->blobs[i].size = size;
-        used += size;
+        for (unsigned j = 0; j < size; ++j) to[j] = emb_starts[k][j];
+        state->blobs[idx].offset = used;
+        state->blobs[idx].size = (uint32_t)size;
+        used += (unsigned)size;
     }
+    used = (used + 15u) & ~15u;
+    if (used > FG_WLAN_FW_BYTES) return 0;
+#ifdef FOGONA_UFS_FIRMWARE
+    /* Leave remaining FG_WLAN_FIRMWARE tail reserved for UFS-loaded wlanmdsp.mbn. */
+    state->blobs[FG_WLAN_DSP].offset = used;
+    state->blobs[FG_WLAN_DSP].size = 0u;
+#elif defined(FOGONA_EMBED_LZ4)
+    {
+        unsigned long raw_len = (unsigned long)(wlan_dsp_blob_end - wlan_dsp_blob);
+        size_t decoded = 0u;
+        if (!raw_len ||
+            fg_lz4_decompress_stream(wlan_dsp_blob, raw_len,
+                                     (uint8_t *)(uintptr_t)(FG_WLAN_FIRMWARE + used),
+                                     FG_WLAN_FW_BYTES - used, &decoded) != 0 ||
+            decoded == 0u) {
+            return 0;
+        }
+        state->blobs[FG_WLAN_DSP].offset = used;
+        state->blobs[FG_WLAN_DSP].size = (uint32_t)decoded;
+        used += (unsigned)decoded;
+    }
+#else
+    {
+        unsigned long size = (unsigned long)(wlan_dsp_blob_end - wlan_dsp_blob);
+        if (!size || size > FG_WLAN_FW_BYTES - used) return 0;
+        volatile uint8_t *to = (void *)(uintptr_t)(FG_WLAN_FIRMWARE + used);
+        for (unsigned j = 0; j < size; ++j) to[j] = wlan_dsp_blob[j];
+        state->blobs[FG_WLAN_DSP].offset = used;
+        state->blobs[FG_WLAN_DSP].size = (uint32_t)size;
+        used += (unsigned)size;
+    }
+#endif
     for (unsigned i = 0; i < 3; ++i) state->efs_bytes[i] = rfs_sizes[i];
     volatile uint64_t *dma_buffer = (void *)(uintptr_t)FG_WLAN_DMA;
     for (unsigned i = 0; i < WLAN_DMA_BYTES / 8; ++i) dma_buffer[i] = 0;

@@ -368,7 +368,7 @@ static inline int fg_mmi_parse_initrd_bootconfig(const uint8_t *initrd, size_t i
                                                  uint8_t field_prio[5], uint8_t prio)
 {
     static const char magic[] = "#BOOTCONFIG\n";
-    if (!initrd || !info || initrd_size < 20u || initrd_size > 64u * 1024u * 1024u)
+    if (!initrd || !info || initrd_size < 20u || initrd_size > 96u * 1024u * 1024u)
         return 0;
 
     size_t magic_off = 0u;
@@ -522,7 +522,7 @@ static inline int fg_mmi_parse_chosen_meta(const uint8_t *fdt, struct FgMmiUnitI
         local_meta.initrd_start >= 0x40000000ull &&
         local_meta.initrd_end > local_meta.initrd_start &&
         local_meta.initrd_end <= 0xc0000000ull &&
-        (local_meta.initrd_end - local_meta.initrd_start) <= 64ull * 1024ull * 1024ull) {
+        (local_meta.initrd_end - local_meta.initrd_start) <= 96ull * 1024ull * 1024ull) {
         local_meta.initrd_info |= 1u << 2;
 #if defined(__aarch64__) && (!defined(__STDC_HOSTED__) || (__STDC_HOSTED__ == 0)) && !defined(FG_HOST_TEST)
         const uint8_t *initrd = (const uint8_t *)(uintptr_t)local_meta.initrd_start;

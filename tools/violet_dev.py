@@ -68,6 +68,7 @@ KNOWN_CAPS = (
 IMAGE_ONLY_CAPS = frozenset({"hci", "wifi-admin", "system", "install-apps"})
 KNOWN_SERVE = ("apps", "lan")
 SHARE_NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
+WHY_MAX = 96
 
 # VBDL1 bundle constants (matching tools/vbundle.py)
 VBDL_MAGIC = b"VBDL1\0\0\0"
@@ -107,6 +108,9 @@ FORBIDDEN_FASTBOOT_PARTITIONS = frozenset(
         "userdata",
         "boot_b",
         "boot",
+        "init_boot",
+        "init_boot_a",
+        "init_boot_b",
         "vbmeta",
         "vbmeta_a",
         "vbmeta_b",
@@ -191,6 +195,7 @@ class ManifestInfo:
     data: Tuple[str, ...] = ()
     tmp: Tuple[str, ...] = ()
     serve: Tuple[str, ...] = ()
+    why: str = ""
     normalized_lines: Tuple[str, ...] = ()
 
     @property
@@ -258,6 +263,7 @@ def parse_manifest_text(text: str, where: str = "manifest.txt") -> ManifestInfo:
     data: List[str] = []
     tmp: List[str] = []
     serve: List[str] = []
+    why = ""
     normalized: List[str] = []
 
     for lineno, raw in enumerate(text.splitlines(), 1):
@@ -266,11 +272,24 @@ def parse_manifest_text(text: str, where: str = "manifest.txt") -> ManifestInfo:
             continue
         key, sep, rest = line.partition(":")
         k = key.strip()
-        words = rest.replace(",", " ").split()
-        if not sep or k not in ("caps", "data", "tmp", "serve"):
+        if not sep or k not in ("caps", "data", "tmp", "serve", "why"):
             raise DevToolError(
-                f"{where}:{lineno}: expected 'caps:', 'data:', 'tmp:' or 'serve:'"
+                f"{where}:{lineno}: expected 'caps:', 'data:', 'tmp:', 'serve:' or 'why:'"
             )
+        if k == "why":
+            why_line = " ".join(rest.split())
+            bad_chars = sorted(
+                {c for c in why_line if not (" " <= c <= "~" or c in "\u2019\u00b7")}
+            )
+            if not why_line or bad_chars or len(why_line) > WHY_MAX:
+                raise DevToolError(
+                    f"{where}:{lineno}: why: is one sentence of at most {WHY_MAX} characters "
+                    f"in ASCII, ’ and · (got {bad_chars or len(why_line)})"
+                )
+            why = why_line
+            normalized.append(f"why: {why_line}")
+            continue
+        words = rest.replace(",", " ").split()
         if k == "caps":
             bad = [w for w in words if w not in KNOWN_CAPS]
             if bad:
@@ -308,6 +327,7 @@ def parse_manifest_text(text: str, where: str = "manifest.txt") -> ManifestInfo:
         data=tuple(data),
         tmp=tuple(tmp),
         serve=tuple(serve),
+        why=why,
         normalized_lines=tuple(normalized),
     )
 
@@ -1434,7 +1454,10 @@ def validate_fastboot_command(argv: Sequence[str]) -> None:
 
     Invariants:
       - NEVER flash any partition other than `boot_a` (forbids `misc`, `xbl`,
-        `abl`, `tz`, `userdata`, `boot_b`, `vbmeta`, `super`, etc.).
+        `abl`, `tz`, `userdata`, `boot_b`, `init_boot_a`, `init_boot_b`,
+        `vbmeta`, `super`, etc.). Motorola ABL fastboot also rejects both
+        `flash init_boot_a` with `ramdisk_size=0` and `erase init_boot_a`;
+        `slot_health.rs` manages `init_boot_<target>` over UFS during A/B OTA.
       - NEVER call `set_active` (especially `set_active b`), `erase`, `format`,
         `flashall`, `update`, `oem`, `flashing`, or `boot`.
       - Every device-mutating command (`flash`, `reboot`, `getvar`) MUST pass
@@ -1495,7 +1518,7 @@ def validate_fastboot_command(argv: Sequence[str]) -> None:
         if partition in FORBIDDEN_FASTBOOT_PARTITIONS or partition not in ALLOWED_FASTBOOT_FLASH_PARTITIONS:
             raise SafetyError(
                 f"Refusing to flash partition {rest[1]!r}: ONLY `boot_a` may be flashed "
-                "(never misc/xbl/abl/tz/userdata/boot_b)."
+                "(never misc/xbl/abl/tz/userdata/boot_b/init_boot_a/init_boot_b)."
             )
         return
 
@@ -1745,7 +1768,11 @@ def prepare_integration_worktree(
     return head
 
 
-def _run_safe_fastboot(argv: Sequence[str], *, timeout: int = 180) -> subprocess.CompletedProcess[str]:
+def _run_safe_fastboot(
+    argv: Sequence[str],
+    *,
+    timeout: int = 180,
+) -> subprocess.CompletedProcess[str]:
     """Single choke point for every fastboot subprocess call."""
     validate_fastboot_command(argv)
     return subprocess.run(

@@ -162,6 +162,45 @@ pub fn get(url: &str, headers: &[(&str, &str)]) -> io::Result<Response> {
 /// Stream an HTTPS GET response body directly (for large payloads like signed OTA bundles).
 /// Returns `(status, content_length, reader)`.
 pub fn get_stream(url: &str, headers: &[(&str, &str)]) -> io::Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
+    let (status, content_length, _location, reader) = open_stream_once(url, headers)?;
+    Ok((status, content_length, reader))
+}
+
+/// Stream an HTTPS GET response body while following HTTPS redirects and decoding
+/// `Transfer-Encoding: chunked` or `Content-Length` framing.
+pub fn get_stream_follow(
+    url: &str,
+    initial_headers: &[(&str, &str)],
+    redirect_headers: &[(&str, &str)],
+    max_redirects: usize,
+) -> io::Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
+    let mut cur = url.to_string();
+    for hop in 0..=max_redirects {
+        let headers = if hop == 0 { initial_headers } else { redirect_headers };
+        let (status, content_length, location, reader) = open_stream_once(&cur, headers)?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = location {
+                if hop == max_redirects {
+                    return Err(io::Error::other("too many HTTP redirects"));
+                }
+                if loc.starts_with("https://") {
+                    cur = loc;
+                    continue;
+                }
+                if loc.starts_with('/') && !loc.starts_with("//") {
+                    let (host, _) = split(&cur)?;
+                    cur = format!("https://{host}{loc}");
+                    continue;
+                }
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe HTTP redirect"));
+            }
+        }
+        return Ok((status, content_length, reader));
+    }
+    Err(io::Error::other("too many HTTP redirects"))
+}
+
+fn open_stream_once(url: &str, headers: &[(&str, &str)]) -> io::Result<(u16, Option<u64>, Option<String>, Box<dyn Read + Send>)> {
     if has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
     }
@@ -185,6 +224,8 @@ pub fn get_stream(url: &str, headers: &[(&str, &str)]) -> io::Result<(u16, Optio
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| io::Error::other(format!("bad status line {line:?}")))?;
     let mut content_length: Option<u64> = None;
+    let mut location: Option<String> = None;
+    let mut chunked = false;
     let mut total_header_bytes = line.len();
     loop {
         let read = read_line_bounded(&mut conn, &mut line, MAX_HEADER_LINE)?;
@@ -200,12 +241,66 @@ pub fn get_stream(url: &str, headers: &[(&str, &str)]) -> io::Result<(u16, Optio
             break;
         }
         if let Some((k, v)) = l.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().ok();
+            } else if key.eq_ignore_ascii_case("location") {
+                location = Some(v.trim().to_string());
+            } else if key.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
             }
         }
     }
-    Ok((status, content_length, Box::new(conn)))
+    let reader: Box<dyn Read + Send> = if chunked {
+        Box::new(ChunkedReader { inner: conn, remaining: 0, done: false })
+    } else if let Some(len) = content_length {
+        Box::new(conn.take(len))
+    } else {
+        Box::new(conn)
+    };
+    Ok((status, content_length, location, reader))
+}
+
+struct ChunkedReader<R: BufRead> {
+    inner: R,
+    remaining: usize,
+    done: bool,
+}
+
+impl<R: BufRead> Read for ChunkedReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.done || out.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining == 0 {
+            let mut line = String::new();
+            if read_line_bounded(&mut self.inner, &mut line, MAX_HEADER_LINE)? == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk header"));
+            }
+            let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16).map_err(io::Error::other)?;
+            if size == 0 {
+                for _ in 0..MAX_HEADERS {
+                    if read_line_bounded(&mut self.inner, &mut line, MAX_HEADER_LINE)? == 0 || line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                self.done = true;
+                return Ok(0);
+            }
+            self.remaining = size;
+        }
+        let want = out.len().min(self.remaining);
+        let n = self.inner.read(&mut out[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk body"));
+        }
+        self.remaining -= n;
+        if self.remaining == 0 {
+            let mut crlf = String::new();
+            read_line_bounded(&mut self.inner, &mut crlf, 128)?;
+        }
+        Ok(n)
+    }
 }
 
 /// POST a body (e.g. JSON with `("Content-Type", "application/json")`).
@@ -656,5 +751,14 @@ mod tests {
         assert!(req.contains("User-Agent: Ladybird\r\n"));
         assert!(req.contains("Accept: text/html\r\n"));
         assert!(req.contains("Accept-Encoding: gzip\r\n"));
+    }
+
+    #[test]
+    fn chunked_reader_decodes_multi_chunk_body() {
+        let raw = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let mut r = ChunkedReader { inner: std::io::Cursor::new(&raw[..]), remaining: 0, done: false };
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"hello world");
     }
 }
