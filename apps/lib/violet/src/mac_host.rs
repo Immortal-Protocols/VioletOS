@@ -83,6 +83,7 @@ impl Screen {
             msg[12..16].copy_from_slice(&(r.height() as u32).to_le_bytes());
             let _ = sock.write_all(&msg);
         }
+        crate::frame::presented();
         crate::keyboard::mac_synth::on_present(r);
     }
 

@@ -10,12 +10,16 @@ struct Glyph {
     coverage: Vec<u8>,
 }
 
+const MAX_GLYPH_CACHE: usize = 4096;
+const MAX_ADVANCE_CACHE: usize = 4096;
+
 /// One font file, parsed when text in it is first drawn (parsing every outline took most of
 /// an application's start: `start:` in the log), and its rasterized glyphs.
 struct Family {
     load: Box<dyn Fn() -> std::borrow::Cow<'static, [u8]>>,
     parsed: std::cell::OnceCell<fontdue::Font>,
     cache: RefCell<HashMap<(char, u32), Rc<Glyph>>>,
+    advances: RefCell<HashMap<(char, u32), f32>>,
 }
 
 impl Family {
@@ -37,7 +41,12 @@ pub struct Fonts {
 
 fn family(bytes: &[u8]) -> Rc<Family> {
     let owned = bytes.to_vec();
-    Rc::new(Family { load: Box::new(move || std::borrow::Cow::Owned(owned.clone())), parsed: Default::default(), cache: RefCell::new(HashMap::new()) })
+    Rc::new(Family {
+        load: Box::new(move || std::borrow::Cow::Owned(owned.clone())),
+        parsed: Default::default(),
+        cache: RefCell::new(HashMap::new()),
+        advances: RefCell::new(HashMap::new()),
+    })
 }
 
 /// The family of a named font file, one for the whole application (the Faceplate faces and the
@@ -49,7 +58,12 @@ pub(crate) fn family_named(key: &'static str, load: impl Fn() -> std::borrow::Co
     FAMILIES.with(|all| {
         all.borrow_mut()
             .entry(key)
-            .or_insert_with(|| Rc::new(Family { load: Box::new(load), parsed: Default::default(), cache: RefCell::new(HashMap::new()) }))
+            .or_insert_with(|| Rc::new(Family {
+                load: Box::new(load),
+                parsed: Default::default(),
+                cache: RefCell::new(HashMap::new()),
+                advances: RefCell::new(HashMap::new()),
+            }))
             .clone()
     })
 }
@@ -125,14 +139,39 @@ impl Face {
         Face { family: self.family.clone(), size }
     }
 
+    fn advance(&self, ch: char) -> f32 {
+        let key = (ch, (self.size * 4.0) as u32);
+        if let Some(&adv) = self.family.advances.borrow().get(&key) {
+            return adv;
+        }
+        let adv = self.family.font().metrics(ch, self.size).advance_width;
+        let mut map = self.family.advances.borrow_mut();
+        if map.len() >= MAX_ADVANCE_CACHE {
+            map.clear();
+        }
+        map.insert(key, adv);
+        adv
+    }
+
     fn glyph(&self, ch: char) -> Rc<Glyph> {
         let key = (ch, (self.size * 4.0) as u32);
         if let Some(g) = self.family.cache.borrow().get(&key) {
             return g.clone();
         }
         let (metrics, coverage) = self.family.font().rasterize(ch, self.size);
+        let adv = metrics.advance_width;
         let g = Rc::new(Glyph { metrics, coverage });
-        self.family.cache.borrow_mut().insert(key, g.clone());
+        let mut cache = self.family.cache.borrow_mut();
+        if cache.len() >= MAX_GLYPH_CACHE {
+            cache.clear();
+        }
+        cache.insert(key, g.clone());
+        drop(cache);
+        let mut advs = self.family.advances.borrow_mut();
+        if advs.len() >= MAX_ADVANCE_CACHE {
+            advs.clear();
+        }
+        advs.insert(key, adv);
         g
     }
 
@@ -171,12 +210,16 @@ impl Face {
                 }
             }
             previous = Some(ch);
+            if !visible {
+                pen += self.advance(ch) + tracking;
+                continue;
+            }
             let g = self.glyph(ch);
             let m = &g.metrics;
             let gx = (pen + m.xmin as f32).round() as i32;
             let gy = y - m.ymin - m.height as i32;
             let r = crate::canvas::Rect::new(gx, gy, gx + m.width as i32, gy + m.height as i32);
-            if visible && r.touches(clip) {
+            if r.touches(clip) {
                 for row in 0..m.height {
                     c.blend_row(gx, gy + row as i32, &g.coverage[row * m.width..(row + 1) * m.width], color);
                 }
@@ -191,12 +234,12 @@ impl Face {
         s.chars().map(|ch| {
             let kern = previous.and_then(|last| self.family.font().horizontal_kern(last, ch, self.size)).unwrap_or(0.0);
             previous = Some(ch);
-            self.glyph(ch).metrics.advance_width + tracking + kern
+            self.advance(ch) + tracking + kern
         }).sum()
     }
 
     pub fn width(&self, s: &str) -> i32 {
-        s.chars().map(|ch| self.glyph(ch).metrics.advance_width).sum::<f32>().round() as i32
+        s.chars().map(|ch| self.advance(ch)).sum::<f32>().round() as i32
     }
 
     /// Draw s centred between x0 and x1.
