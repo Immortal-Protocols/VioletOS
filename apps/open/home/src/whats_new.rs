@@ -294,7 +294,8 @@ impl Screen {
             } else {
                 marks::at(&item.mark, 6.0, 6, 0, false, ms, false).0
             };
-            let _ = marks::draw(cv, &item.mark, frame, ITEM_MARK_X, mark_y, ITEM_MARK_SIDE, st::INK);
+            let s = fp::SCALE;
+            let _ = marks::draw(cv, &item.mark, frame, ITEM_MARK_X * s, mark_y * s, ITEM_MARK_SIDE * s, st::INK);
 
             y += row_h + ITEM_GAP;
         }

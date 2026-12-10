@@ -954,7 +954,7 @@ fn main() {
             let now = Instant::now();
             // (the pictures are looked at only on Home itself: not under search, edit mode or
             // the power sheet, where a film or a sound woke Home for nothing)
-            let pictures = !home.searching && !home.editing && s.sheet.is_none() && hold.is_none() && renaming.is_none();
+            let pictures = !home.searching && !home.editing && s.sheet.is_none() && hold.is_none() && renaming.is_none() && whats_new_screen.is_none();
             let film = pictures.then(|| home.next_film(&s, boot_at.elapsed().as_secs_f64() * 1000.0)).flatten().map(|ms| Duration::from_secs_f64(ms.max(0.0) / 1000.0 + 0.0005));
             let sounding = pictures && s.apps.iter().any(|a| tells(&a.name) && s.running.contains(&a.path()));
             let sound = sounding.then(|| (last_sound + SOUND_PERIOD).saturating_duration_since(now));
@@ -1483,7 +1483,9 @@ fn main() {
                 }
                 if redraw_wn {
                     let all = c.bounds();
-                    home.draw(&mut c, &fonts, &s, all);
+                    if whats_new_screen.as_ref().is_some_and(|wn| wn.offset_y(now) > 0.0) {
+                        home.draw(&mut c, &fonts, &s, all);
+                    }
                     if let Some(wn) = whats_new_screen.as_ref() {
                         wn.draw(&mut c, &home.fonts, now);
                     }
@@ -2962,7 +2964,39 @@ fn main() {
         } else {
             ahead_done = true;
         }
-        if !home.searching && !home.editing && s.sheet.is_none() && hold.is_none() && renaming.is_none() && resized.is_none() {
+        if let Some(v) = pending_whatsnew_seen {
+            if !whats_new::is_trial() && whats_new::write_seen_to(std::path::Path::new(whats_new::SEEN_PATH), v) {
+                pending_whatsnew_seen = None;
+            }
+        }
+        if focused {
+            if let Some(wn) = whats_new_screen.as_ref() {
+                let now = Instant::now();
+                if wn.finished_closing(now) {
+                    let mv = wn.mark_version;
+                    whats_new_screen = None;
+                    if let Some(v) = mv {
+                        if !whats_new::is_trial() {
+                            let _ = whats_new::write_seen_to(std::path::Path::new(whats_new::SEEN_PATH), v);
+                        } else {
+                            pending_whatsnew_seen = Some(v);
+                        }
+                    }
+                    let all = c.bounds();
+                    home.draw(&mut c, &fonts, &s, all);
+                    show(&mut c, &mut screen, all, &home, &s);
+                } else if wn.animating(now) || whats_new_boil_last.elapsed() >= Duration::from_millis(260) {
+                    whats_new_boil_last = now;
+                    let all = c.bounds();
+                    if wn.offset_y(now) > 0.0 {
+                        home.draw(&mut c, &fonts, &s, all);
+                    }
+                    wn.draw(&mut c, &home.fonts, now);
+                    show(&mut c, &mut screen, all, &home, &s);
+                }
+            }
+        }
+        if !home.searching && !home.editing && s.sheet.is_none() && hold.is_none() && renaming.is_none() && resized.is_none() && whats_new_screen.is_none() {
             let pictures_began = Instant::now();
             let before = home.motion_ms;
             home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
@@ -3001,34 +3035,6 @@ fn main() {
                 }
             }
             // (9 Dec) the build on Home's picture, drawn by a pen round and round, or growing
-            if let Some(v) = pending_whatsnew_seen {
-                if !whats_new::is_trial() && whats_new::write_seen_to(std::path::Path::new(whats_new::SEEN_PATH), v) {
-                    pending_whatsnew_seen = None;
-                }
-            }
-            if let Some(wn) = whats_new_screen.as_ref() {
-                let now = Instant::now();
-                if wn.finished_closing(now) {
-                    let mv = wn.mark_version;
-                    whats_new_screen = None;
-                    if let Some(v) = mv {
-                        if !whats_new::is_trial() {
-                            let _ = whats_new::write_seen_to(std::path::Path::new(whats_new::SEEN_PATH), v);
-                        } else {
-                            pending_whatsnew_seen = Some(v);
-                        }
-                    }
-                    let all = c.bounds();
-                    home.draw(&mut c, &fonts, &s, all);
-                    show(&mut c, &mut screen, all, &home, &s);
-                } else if wn.animating(now) || whats_new_boil_last.elapsed() >= Duration::from_millis(130) {
-                    whats_new_boil_last = now;
-                    let all = c.bounds();
-                    home.draw(&mut c, &fonts, &s, all);
-                    wn.draw(&mut c, &home.fonts, now);
-                    show(&mut c, &mut screen, all, &home, &s);
-                }
-            }
             if let Some(r) = home.changed_update(&s, before) {
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
@@ -3146,8 +3152,8 @@ fn main() {
                 // level changed at every poll, eight times a second, and Home was drawn whole
                 // each time, 70 to 85 ms on the phone)
                 shown_tick = tick;
-                if hold.is_some() || renaming.is_some() || resized.is_some() {
-                    // (under the hold menu or the Rename sheet: once they are gone)
+                if hold.is_some() || renaming.is_some() || resized.is_some() || whats_new_screen.is_some() {
+                    // (under the hold menu, Rename sheet, or What's new screen: once they are gone)
                     owe_draw = true;
                 } else if home.editing && s.sheet.is_none() {
                     // edit mode's frames draw the tiles: Home's rows above them are drawn here,
