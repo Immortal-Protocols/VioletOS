@@ -1,16 +1,21 @@
 //! HTTPS requests with rustls and the Mozilla roots (webpki-roots): `get`,
 //! and `post`/`request` with a body (a full-stack app's backend on Chariot).
 //! Connections are kept alive per host and reopened when they fail.
-use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
-/// The largest response body read into memory.
+/// The largest response body read into memory by default.
 const MAX_BODY: usize = 32 << 20;
+const MAX_HEADERS: usize = 128;
+const MAX_HEADER_LINE: usize = 16 << 10;
+const MAX_HEADER_BYTES: usize = 64 << 10;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Response {
     pub status: u16,
@@ -42,20 +47,96 @@ fn config() -> Arc<rustls::ClientConfig> {
         .clone()
 }
 
-fn pool() -> &'static Mutex<HashMap<String, BufReader<Tls>>> {
-    static POOL: OnceLock<Mutex<HashMap<String, BufReader<Tls>>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+const MAX_POOL_TOTAL: usize = 6;
+const MAX_POOL_PER_HOST: usize = 3;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+
+struct PooledTls {
+    host: String,
+    conn: BufReader<Tls>,
+    stored_at: Instant,
+}
+
+fn pool() -> &'static Mutex<Vec<PooledTls>> {
+    static POOL: OnceLock<Mutex<Vec<PooledTls>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn take_pooled(host: &str) -> Option<BufReader<Tls>> {
+    let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    p.retain(|e| now.duration_since(e.stored_at) < POOL_IDLE_TTL);
+    let idx = p.iter().rposition(|e| e.host == host)?;
+    Some(p.remove(idx).conn)
+}
+
+fn put_pooled(host: String, conn: BufReader<Tls>) {
+    let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    p.retain(|e| now.duration_since(e.stored_at) < POOL_IDLE_TTL);
+    let host_count = p.iter().filter(|e| e.host == host).count();
+    if host_count >= MAX_POOL_PER_HOST {
+        if let Some(idx) = p.iter().position(|e| e.host == host) {
+            p.remove(idx);
+        }
+    }
+    while p.len() >= MAX_POOL_TOTAL {
+        p.remove(0);
+    }
+    p.push(PooledTls { host, conn, stored_at: now });
+}
+
+fn split_authority(authority: &str) -> io::Result<(&str, u16)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad ipv6 authority"))?;
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?
+        } else if after.is_empty() {
+            443
+        } else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad authority"));
+        };
+        return Ok((host, port));
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) => Ok((
+            h,
+            p.parse::<u16>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?,
+        )),
+        None => Ok((authority, 443)),
+    }
 }
 
 fn connect(authority: &str) -> io::Result<BufReader<Tls>> {
-    // "host" or "host:port".
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?),
-        None => (authority, 443),
+    let (host, port) = split_authority(authority)?;
+    let mut addrs = (host, port).to_socket_addrs()?;
+    let mut last_err = None;
+    let mut sock = None;
+    for addr in addrs.by_ref() {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(s) => {
+                sock = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let sock = match sock {
+        Some(s) => s,
+        None => return Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses"))),
     };
-    let sock = TcpStream::connect((host, port))?;
     // Not every system call is supported; a missing timeout is not fatal.
-    let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = sock.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = sock.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = sock.set_nodelay(true);
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let conn = rustls::ClientConnection::new(config(), name).map_err(io::Error::other)?;
     Ok(BufReader::with_capacity(32 << 10, rustls::StreamOwned::new(conn, sock)))
@@ -67,6 +148,10 @@ fn split(url: &str) -> io::Result<(&str, &str)> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     })
+}
+
+fn has_ctrl(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }
 
 /// GET a URL with extra headers. The whole body is read.
@@ -81,19 +166,40 @@ pub fn post(url: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<Resp
 
 /// Any method with an optional body. The whole response body is read.
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<Response> {
+    request_with_limit(method, url, headers, body, MAX_BODY)
+}
+
+/// Any method with an optional body and a caller-specified response body byte limit
+/// (enforced on both compressed transfer and gzip-decompressed output).
+pub fn request_with_limit(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<Response> {
+    request_inner(method, url, headers, body, max_body, matches!(method, "GET" | "HEAD"))
+}
+
+/// Same as `request_with_limit`, allowing keep-alive socket reuse & one retry for
+/// idempotent POST RPCs (e.g. VioletGlass `/v1/scroll-frame` over HTTPS Tailscale Funnel).
+pub fn request_idempotent_with_limit(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<Response> {
+    request_inner(method, url, headers, body, max_body, true)
+}
+
+fn request_inner(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize, allow_pool_reuse: bool) -> io::Result<Response> {
+    if has_ctrl(method) || has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
+    }
     if let Ok(fixture) = std::env::var("VIOLET_FAKE_HTTP") {
         if fixture == "ERR" {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "offline"));
         }
-        return Ok(Response { status: 200, headers: Vec::new(), body: fixture.into_bytes() });
+        let bytes = fixture.into_bytes();
+        if bytes.len() > max_body {
+            return Err(io::Error::other("response is too large"));
+        }
+        return Ok(Response { status: 200, headers: Vec::new(), body: bytes });
     }
     let (host, path) = split(url)?;
     // A kept connection may have been closed by the server: retry once fresh.
     for attempt in 0..2 {
-        // Only replay read-only requests. A lost reply to a POST may
-        // follow a committed write, so give writes a fresh connection.
-        let kept = if attempt == 0 && matches!(method, "GET" | "HEAD") {
-            pool().lock().unwrap().remove(host)
+        let kept = if attempt == 0 && allow_pool_reuse {
+            take_pooled(host)
         } else {
             None
         };
@@ -102,10 +208,10 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
             Some(c) => c,
             None => connect(host)?,
         };
-        match exchange(&mut conn, method, host, path, headers, body) {
+        match exchange(&mut conn, method, host, path, headers, body, max_body) {
             Ok((response, reusable)) => {
                 if reusable {
-                    pool().lock().unwrap().insert(host.to_string(), conn);
+                    put_pooled(host.to_string(), conn);
                 }
                 return Ok(response);
             }
@@ -116,7 +222,36 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
     Err(io::Error::other("unreachable"))
 }
 
-fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<(Response, bool)> {
+fn read_line_bounded<R: BufRead>(reader: &mut R, out: &mut String, limit: usize) -> io::Result<usize> {
+    out.clear();
+    let mut raw = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if raw.len() + take > limit {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "header line too long"));
+            }
+            raw.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = buf.len();
+        if raw.len() + take > limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "header line too long"));
+        }
+        raw.extend_from_slice(buf);
+        reader.consume(take);
+    }
+    let n = raw.len();
+    *out = String::from_utf8_lossy(&raw).into_owned();
+    Ok(n)
+}
+
+fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, headers: &[(&str, &str)], body: &[u8], max_body: usize) -> io::Result<(Response, bool)> {
     let req = request_head(method, host, path, headers, body.len());
     // One write: the runtime's writev on a full send ring is the slow path.
     let mut out = req.into_bytes();
@@ -125,17 +260,27 @@ fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, hea
     conn.get_mut().flush()?;
 
     let mut line = String::new();
-    if conn.read_line(&mut line)? == 0 {
+    if read_line_bounded(conn, &mut line, MAX_HEADER_LINE)? == 0 {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"));
     }
     let status = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| io::Error::other(format!("bad status line {line:?}")))?;
     let mut headers = Vec::new();
+    let mut total_header_bytes = line.len();
     loop {
-        line.clear();
-        conn.read_line(&mut line)?;
+        let read = read_line_bounded(conn, &mut line, MAX_HEADER_LINE)?;
+        if read == 0 {
+            break;
+        }
+        total_header_bytes += read;
+        if total_header_bytes > MAX_HEADER_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "response headers too large"));
+        }
         let l = line.trim_end();
         if l.is_empty() {
             break;
+        }
+        if headers.len() >= MAX_HEADERS {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many response headers"));
         }
         if let Some((k, v)) = l.split_once(':') {
             headers.push((k.trim().to_string(), v.trim().to_string()));
@@ -149,52 +294,55 @@ fn exchange(conn: &mut BufReader<Tls>, method: &str, host: &str, path: &str, hea
     if method == "HEAD" || status == 204 || status == 304 {
         return Ok((Response { status, headers, body }, !close));
     }
-    if let Some(n) = find("content-length").and_then(|v| v.parse::<usize>().ok()) {
-        if n > MAX_BODY {
-            return Err(io::Error::other(format!("response of {n} bytes is too large")));
-        }
-        body.resize(n, 0);
-        conn.read_exact(&mut body)?;
-        reusable = !close;
-    } else if find("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+    if find("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
         loop {
-            line.clear();
-            conn.read_line(&mut line)?;
-            let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16).map_err(io::Error::other)?;
+            if read_line_bounded(conn, &mut line, MAX_HEADER_LINE)? == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk header"));
+            }
+            let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16).map_err(io::Error::other)?;
             if size == 0 {
                 // Trailer fields, if any, end with an empty line.
-                loop {
-                    line.clear();
-                    if conn.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
+                for _ in 0..MAX_HEADERS {
+                    if read_line_bounded(conn, &mut line, MAX_HEADER_LINE)? == 0 || line.trim_end().is_empty() {
                         break;
                     }
                 }
                 break;
             }
-            if size > MAX_BODY - body.len() {
+            if size > max_body.saturating_sub(body.len()) {
                 return Err(io::Error::other("response is too large"));
             }
             let at = body.len();
             body.resize(at + size, 0);
             conn.read_exact(&mut body[at..])?;
-            line.clear();
-            conn.read_line(&mut line)?;
+            read_line_bounded(conn, &mut line, 128)?;
         }
+        reusable = !close;
+    } else if let Some(raw_len) = find("content-length") {
+        let n = raw_len
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid content-length"))?;
+        if n > max_body {
+            return Err(io::Error::other(format!("response of {n} bytes is too large")));
+        }
+        body.resize(n, 0);
+        conn.read_exact(&mut body)?;
         reusable = !close;
     } else {
         // Until the server closes the connection; TLS close_notify may be missing.
-        match conn.take(MAX_BODY as u64 + 1).read_to_end(&mut body) {
+        match conn.take(max_body as u64 + 1).read_to_end(&mut body) {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !body.is_empty() => {}
             Err(e) => return Err(e),
         }
-        if body.len() > MAX_BODY {
+        if body.len() > max_body {
             return Err(io::Error::other("response is too large"));
         }
         reusable = false;
     }
     if !body.is_empty() && find("content-encoding").as_deref().is_some_and(is_gzip_encoding) {
-        body = gunzip(&body)?;
+        body = gunzip_with_limit(&body, max_body)?;
     }
     Ok((Response { status, headers, body }, reusable))
 }
@@ -227,8 +375,8 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Decompress an RFC 1952 gzip stream, enforcing `MAX_BODY` and trailer CRC32/ISIZE.
-fn gunzip(src: &[u8]) -> io::Result<Vec<u8>> {
+/// Decompress an RFC 1952 gzip stream, enforcing `limit` and trailer CRC32/ISIZE.
+pub fn gunzip_with_limit(src: &[u8], limit: usize) -> io::Result<Vec<u8>> {
     if src.len() < 18 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "gzip response too short"));
     }
@@ -276,8 +424,14 @@ fn gunzip(src: &[u8]) -> io::Result<Vec<u8>> {
         }
         pos += 2;
     }
-    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&src[pos..end], MAX_BODY)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("gzip inflate failed: {e:?}")))?;
+    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&src[pos..end], limit).map_err(|e| {
+        let msg = if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
+            format!("gzip response exceeds {limit} byte limit")
+        } else {
+            format!("gzip inflate failed: {:?}", e.status)
+        };
+        io::Error::new(io::ErrorKind::InvalidData, msg)
+    })?;
     let expected_crc = u32::from_le_bytes([src[end], src[end + 1], src[end + 2], src[end + 3]]);
     let expected_isize = u32::from_le_bytes([src[end + 4], src[end + 5], src[end + 6], src[end + 7]]);
     if crc32(&out) != expected_crc {
@@ -289,8 +443,31 @@ fn gunzip(src: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Decompress a zlib-wrapped DEFLATE stream (RFC 1950, e.g. PNG IDAT) enforcing `limit`.
+pub fn inflate_zlib_with_limit(src: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(src, limit).map_err(|e| {
+        let msg = if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
+            format!("zlib payload exceeds {limit} byte limit")
+        } else {
+            format!("zlib inflate failed: {:?}", e.status)
+        };
+        io::Error::new(io::ErrorKind::InvalidData, msg)
+    })
+}
+
+#[cfg(test)]
+fn gunzip(src: &[u8]) -> io::Result<Vec<u8>> {
+    gunzip_with_limit(src, MAX_BODY)
+}
+
 fn request_head(method: &str, host: &str, path: &str, headers: &[(&str, &str)], body_len: usize) -> String {
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: VioletOS\r\nAccept: */*\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+        req.push_str("User-Agent: VioletOS\r\n");
+    }
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+        req.push_str("Accept: */*\r\n");
+    }
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding")) {
         req.push_str("Accept-Encoding: gzip\r\n");
     }
@@ -397,5 +574,38 @@ mod tests {
         let len = bad_isize.len();
         bad_isize[len - 1] ^= 0x01;
         assert!(gunzip(&bad_isize).is_err());
+    }
+
+    #[test]
+    fn gunzip_and_zlib_enforce_output_limit() {
+        let bomb = vec![0u8; 64 * 1024];
+        let gz = make_gzip(&bomb, None, None, None, false);
+        assert!(gz.len() < 1024);
+        let gz_err = gunzip_with_limit(&gz, 4096).unwrap_err();
+        assert!(gz_err.to_string().len() < 128, "error string must stay short, got {} bytes", gz_err.to_string().len());
+        assert!(gz_err.to_string().contains("exceeds 4096 byte limit"));
+        assert_eq!(gunzip_with_limit(&gz, 64 * 1024).unwrap().len(), 64 * 1024);
+
+        let zl = miniz_oxide::deflate::compress_to_vec_zlib(&bomb, 6);
+        let zl_err = inflate_zlib_with_limit(&zl, 4096).unwrap_err();
+        assert!(zl_err.to_string().len() < 128, "error string must stay short, got {} bytes", zl_err.to_string().len());
+        assert!(zl_err.to_string().contains("exceeds 4096 byte limit"));
+        assert_eq!(inflate_zlib_with_limit(&zl, 64 * 1024).unwrap().len(), 64 * 1024);
+    }
+
+    #[test]
+    fn request_head_does_not_duplicate_caller_ua_or_accept() {
+        let req = request_head(
+            "GET",
+            "example.com",
+            "/",
+            &[("User-Agent", "Ladybird"), ("Accept", "text/html")],
+            0,
+        );
+        assert_eq!(req.matches("User-Agent:").count(), 1);
+        assert_eq!(req.matches("Accept:").count(), 1);
+        assert!(req.contains("User-Agent: Ladybird\r\n"));
+        assert!(req.contains("Accept: text/html\r\n"));
+        assert!(req.contains("Accept-Encoding: gzip\r\n"));
     }
 }

@@ -103,7 +103,7 @@ def tap(x, y, pause=.35):
     touch(x, y); time.sleep(.15); release(); time.sleep(pause)
 def pixel(x, y):
     return struct.unpack_from("<I", screen, (y * 720 + x) * 4)[0] & 0xffffff
-def rows_with(color, y0=130, y1=1600, x=None):
+def rows_with(color, y0=180, y1=1452, x=None):
     xs = range(0, 720, 8) if x is None else [x]
     return [y for y in range(y0, y1, 2) if any(pixel(px, y) == color for px in xs)]
 def count(pattern):
@@ -111,36 +111,87 @@ def count(pattern):
 def loaded(url, title):
     return re.search(r"ladybird: loaded " + re.escape(url) + r" status=200 .*title=" + re.escape(json.dumps(title)), everything())
 
-# Address mode of the shared VioletOS keyboard (left to right, with widths).
-ADDRESS_BOTTOM = [("mode", 2), (" ", 3), (".", 1), ("/", 1), ("go", 2)]
-LETTERS = [list(zip(row, [1] * len(row))) for row in ("qwertyuiop", "asdfghjkl")]
-LETTERS += [[("shift", 1.5)] + [(c, 1) for c in "zxcvbnm"] + [("back", 1.5)], ADDRESS_BOTTOM]
-NUMBERS = [[(c, 1) for c in row] for row in ("1234567890", '-/:;()$&@"')]
-NUMBERS += [[], ADDRESS_BOTTOM]
+# Address mode of the shared Faceplate keyboard (matching apps/lib/violet/src/keyboard.rs).
+KB_W, KB_H, KB_SAFE_BOTTOM = 360.0, 800.0, 12.0
+KB_GAP, KB_SIDE, KB_KEY_H, KB_ROW_GAP, KB_PAD_TOP = 6.0, 8.0, 42.0, 12.0, 8.0
+KB_KEY_W = (KB_W - 2.0 * KB_SIDE - 9.0 * KB_GAP) / 10.0  # 29.0
+KB_TRAY_TOP = KB_H - (KB_PAD_TOP + 4.0 * KB_KEY_H + 3.0 * KB_ROW_GAP + 8.0 + KB_SAFE_BOTTOM)  # 568.0
+
+def kb_layout(page):
+    rows_map = {
+        "letters": ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
+        "numbers": ["1234567890", '-/:;()&@"', ".,?!'#+"],
+        "symbols": ["[]{}%^*=_\\", "|~<>$`", ".,?!'#+"],
+    }
+    rows = rows_map[page]
+    row_y = lambda r: KB_TRAY_TOP + KB_PAD_TOP + r * (KB_KEY_H + KB_ROW_GAP)
+    out = {}
+    for r in (0, 1):
+        line = rows[r]
+        n = len(line)
+        x = (KB_W - n * KB_KEY_W - (n - 1) * KB_GAP) / 2.0
+        for ch in line:
+            out[ch] = (round((x + KB_KEY_W / 2.0) * 2), round((row_y(r) + KB_KEY_H / 2.0) * 2))
+            x += KB_KEY_W + KB_GAP
+    side = 1.5 * KB_KEY_W - 0.5 * KB_GAP
+    out["shift" if page == "letters" else ("symbols" if page == "numbers" else "numbers")] = (
+        round((KB_SIDE + side / 2.0) * 2), round((row_y(2) + KB_KEY_H / 2.0) * 2)
+    )
+    x = KB_SIDE + side + 2.0 * KB_GAP
+    for ch in rows[2]:
+        out[ch] = (round((x + KB_KEY_W / 2.0) * 2), round((row_y(2) + KB_KEY_H / 2.0) * 2))
+        x += KB_KEY_W + KB_GAP
+    out["back"] = (round((KB_W - KB_SIDE - side / 2.0) * 2), round((row_y(2) + KB_KEY_H / 2.0) * 2))
+    wide = 2.5 * KB_KEY_W + 1.5 * KB_GAP
+    out["mode"] = (round((KB_SIDE + wide / 2.0) * 2), round((row_y(3) + KB_KEY_H / 2.0) * 2))
+    space_x = KB_SIDE + wide + KB_GAP
+    space_w = KB_W - 2.0 * KB_SIDE - 2.0 * wide - 2.0 * KB_GAP - 2.0 * (KB_KEY_W + KB_GAP)
+    out[" "] = (round((space_x + space_w / 2.0) * 2), round((row_y(3) + KB_KEY_H / 2.0) * 2))
+    out["."] = (round((space_x + space_w + KB_GAP + KB_KEY_W / 2.0) * 2), round((row_y(3) + KB_KEY_H / 2.0) * 2))
+    out["/"] = (round((space_x + space_w + 2.0 * KB_GAP + 1.5 * KB_KEY_W) * 2), round((row_y(3) + KB_KEY_H / 2.0) * 2))
+    out["go"] = (round((KB_W - KB_SIDE - wide / 2.0) * 2), round((row_y(3) + KB_KEY_H / 2.0) * 2))
+    return out
+
+KB_PAGES = {p: kb_layout(p) for p in ("letters", "numbers", "symbols")}
 
 def key(k, page):
-    for row, keys in enumerate(page):
-        width = sum(units * 63 for _, units in keys) + max(0, len(keys)-1) * 8
-        x = (720 - width) / 2
-        for name, units in keys:
-            if name == k:
-                tap(round(x + units * 63 / 2), 1072 + row * 120 + 52, .25)
-                return
-            x += units * 63 + 8
-    fail(f"{k!r} is missing from the address keyboard")
+    if k not in KB_PAGES[page]:
+        fail(f"{k!r} is missing from the {page} address keyboard")
+    x, y = KB_PAGES[page][k]
+    tap(x, y, .25)
 
 def type_address(text):
     old = everything().count("ladybird: editing address")
-    tap(500, 63)
+    tap(360, 124)
     until("address editing", lambda: everything().count("ladybird: editing address") > old)
-    page = LETTERS
+    time.sleep(0.35)
+    page = "letters"
     for k in text:
-        if k not in "./ ":
-            next_page = LETTERS if k.isalpha() else NUMBERS
-            if page is not next_page:
+        if k in KB_PAGES[page]:
+            key(k, page)
+            continue
+        if k in KB_PAGES["letters"]:
+            if page != "letters":
                 key("mode", page)
-                page = next_page
-        key(k, page)
+                page = "letters"
+            key(k, page)
+        elif k in KB_PAGES["numbers"]:
+            if page == "letters":
+                key("mode", page)
+            elif page == "symbols":
+                key("numbers", page)
+            page = "numbers"
+            key(k, page)
+        elif k in KB_PAGES["symbols"]:
+            if page == "letters":
+                key("mode", page)
+                page = "numbers"
+            if page == "numbers":
+                key("symbols", page)
+                page = "symbols"
+            key(k, page)
+        else:
+            fail(f"{k!r} cannot be typed on the address keyboard")
     key("go", page)
 
 until("Open Runtime ready", lambda: "[open] ready" in everything(), 60)
@@ -148,15 +199,14 @@ time.sleep(3)
 until("Home", lambda: "home: ready" in everything(), 60)
 open_icon("ladybird")
 
-# 1. The start page.
-until("start page parsed", lambda: re.search(r"ladybird: loaded about:home status=200 elements=\d+ rules=7 links=\d+", everything()), 60)
+# 1. The start page (Faceplate native about:home).
+until("start page parsed", lambda: re.search(r"ladybird: loaded about:home status=200 elements=\d+ rules=\d+ links=\d+", everything()), 60)
 print("start:", re.search(r"ladybird: starting.*", everything()).group(0), file=sys.stderr)
-LINK = 0x1a55c4
-until("start page links drawn", lambda: len(rows_with(LINK)) > 20, 20)
-first_link = rows_with(LINK)[0]
+until("start page drawn", lambda: pixel(360, 124) != 0 and pixel(190, 476) != 0, 20)
+time.sleep(0.3)
 
-# 2. A link to the first page, over HTTP.
-tap(200, first_link + 12)
+# 2. Quick Access tile 0 ("First Web Page" -> http://info.cern.ch/hypertext/WWW/TheProject.html).
+tap(190, 476)
 until("first page", lambda: loaded("http://info.cern.ch/hypertext/WWW/TheProject.html", "VioletOS Ladybird test"), 60)
 until("first page drawn", lambda: len(rows_with(0xcc2266)) > 20 and len(rows_with(0x00aa55)) > 20, 20)
 if not rows_with(0x7744aa):
@@ -171,13 +221,13 @@ tap(360, green[len(green) // 2])
 until("second page", lambda: loaded("http://info.cern.ch/hypertext/WWW/second.html?from=first", "Second page"), 60)
 until("second page drawn", lambda: len(rows_with(0xee8800)) > 20, 20)
 
-# 4. Back, then scroll by dragging.
+# 4. Back (bottom dock Back key at 88, 1516), then scroll by dragging.
 before = count(r"ladybird: loaded http://info.cern.ch/hypertext/WWW/TheProject.html ")
-tap(242, 63)
+tap(88, 1516)
 until("back to the first page", lambda: count(r"ladybird: loaded http://info.cern.ch/hypertext/WWW/TheProject.html ") > before, 60)
 until("first page drawn again", lambda: len(rows_with(0xcc2266)) > 20, 20)
-touch(360, 1400); time.sleep(.2)
-for y in range(1360, 300, -60):
+touch(360, 1360); time.sleep(.2)
+for y in range(1320, 300, -60):
     touch(360, y); time.sleep(.05)
 time.sleep(.2); release()
 until("scrolled", lambda: re.search(r"ladybird: scrolled to (\d+)", everything()), 10)

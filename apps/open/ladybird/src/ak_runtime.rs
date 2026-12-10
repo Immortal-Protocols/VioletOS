@@ -5,10 +5,12 @@
 //! bytes or UTF-16 code units, and a string of fewer than one word's worth of
 //! ASCII lives inline in the word itself (AK does that part on its own).
 //!
-//! Fly strings are interned once and never freed: their reference count starts
-//! high enough that it never reaches zero. A page creates a few hundred
-//! distinct names, so that costs little and keeps identity comparisons, which
-//! the tree builder relies on, trivially correct.
+//! Static tag/attribute names registered at startup via `intern_str` are
+//! immortal so `names::*` statics stay valid forever. Dynamic fly strings
+//! created while parsing web pages carry a real reference count (`DYNAMIC_FLY_STRING`
+//! in `Header::flags`) and are removed from the table and deallocated as soon as
+//! their last `AK::Utf16FlyString` owner drops, keeping RAM flat across long
+//! browsing sessions.
 use std::alloc::{alloc, dealloc, Layout};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -17,8 +19,12 @@ use std::sync::Mutex;
 const HEADER: usize = 24;
 const HAS_UTF16_STORAGE: u32 = 1;
 const CONTAINS_NON_ASCII: u32 = 1 << 3;
+/// Private flag bit (unused by AK) marking refcounted dynamic fly strings.
+const DYNAMIC_FLY_STRING: u32 = 1 << 31;
 const UNKNOWN_CODE_POINT_LENGTH: u32 = u32::MAX;
 const IMMORTAL: u32 = 1 << 30;
+const SHRINK_CAP_THRESHOLD: usize = 4096;
+const SHRINK_TARGET_LEN: usize = 1024;
 
 #[repr(C, align(8))]
 struct Header {
@@ -97,7 +103,14 @@ pub fn units_of(raw: usize) -> Vec<u16> {
 
 /// A raw AK string as Rust text.
 pub fn string_of(raw: usize) -> String {
-    String::from_utf16_lossy(&units_of(raw))
+    match unsafe { ak::utf16_string_units(&raw) } {
+        ak::Utf16StringUnits::Ascii(b) => {
+            // Fast path: pure ASCII bytes are already valid UTF-8.
+            String::from_utf8_lossy(b).into_owned()
+        }
+        ak::Utf16StringUnits::Latin1(b) => b.iter().map(|&b| b as char).collect(),
+        ak::Utf16StringUnits::Utf16(u) => String::from_utf16_lossy(u),
+    }
 }
 
 fn table() -> &'static Mutex<HashMap<Vec<u16>, usize>> {
@@ -105,17 +118,81 @@ fn table() -> &'static Mutex<HashMap<Vec<u16>, usize>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The fly string for these code units: the same word every time.
+/// Number of long fly strings currently live in the intern table (static + dynamic).
+#[allow(dead_code)]
+pub fn fly_string_count() -> usize {
+    table().lock().unwrap().len()
+}
+
+/// Immortal interning used for startup `names::register` statics.
 pub fn intern(units: &[u16]) -> usize {
     if let Some(raw) = short(units) {
         return raw;
     }
     let mut table = table().lock().unwrap();
-    *table.entry(units.to_vec()).or_insert_with(|| from_units(units, IMMORTAL))
+    if let Some(&raw) = table.get(units) {
+        // Promote an existing dynamic entry to immortal if needed.
+        let h = header(raw);
+        if h.flags.load(Ordering::Relaxed) & DYNAMIC_FLY_STRING != 0 {
+            h.flags.fetch_and(!DYNAMIC_FLY_STRING, Ordering::Relaxed);
+            h.reference_count.store(IMMORTAL, Ordering::Relaxed);
+        }
+        return raw;
+    }
+    let raw = from_units(units, IMMORTAL);
+    table.insert(units.to_vec(), raw);
+    raw
 }
 
 pub fn intern_str(s: &str) -> usize {
-    intern(&s.encode_utf16().collect::<Vec<u16>>())
+    let mut stack = [0u16; 64];
+    let mut len = 0;
+    for u in s.encode_utf16() {
+        if len < stack.len() {
+            stack[len] = u;
+            len += 1;
+        } else {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            return intern(&units);
+        }
+    }
+    intern(&stack[..len])
+}
+
+/// Reference-counted dynamic fly-string interning for parser runtime strings.
+/// Returns one owned reference; when the last owner drops, `ladybird_utf16_string_unref`
+/// removes the entry from `table()` and frees its allocation.
+fn intern_dynamic(units: &[u16]) -> usize {
+    if let Some(raw) = short(units) {
+        return raw;
+    }
+    let mut table = table().lock().unwrap();
+    if let Some(&raw) = table.get(units) {
+        let h = header(raw);
+        if h.flags.load(Ordering::Relaxed) & DYNAMIC_FLY_STRING != 0 {
+            h.reference_count.fetch_add(1, Ordering::Relaxed);
+        }
+        return raw;
+    }
+    let raw = from_units(units, 1);
+    header(raw).flags.fetch_or(DYNAMIC_FLY_STRING, Ordering::Relaxed);
+    table.insert(units.to_vec(), raw);
+    raw
+}
+
+fn intern_dynamic_str(s: &str) -> usize {
+    let mut stack = [0u16; 64];
+    let mut len = 0;
+    for u in s.encode_utf16() {
+        if len < stack.len() {
+            stack[len] = u;
+            len += 1;
+        } else {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            return intern_dynamic(&units);
+        }
+    }
+    intern_dynamic(&stack[..len])
 }
 
 fn slice<'a, T>(data: *const T, length: usize) -> &'a [T] {
@@ -131,6 +208,10 @@ fn well_formed(units: &[u16]) -> Vec<u16> {
         .collect()
 }
 
+unsafe fn free_raw(raw: usize, latin1: bool, length: usize) {
+    unsafe { dealloc(std::ptr::with_exposed_provenance_mut::<u8>(raw), layout(length, latin1)) };
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_utf16_string_create_uninitialized(length: usize, has_latin1_storage: bool) -> usize {
     create(length, has_latin1_storage, 1)
@@ -142,28 +223,54 @@ extern "C" fn ladybird_utf16_string_unref(raw: usize) {
         return;
     }
     let h = header(raw);
+    let flags = h.flags.load(Ordering::Relaxed);
+    if flags & DYNAMIC_FLY_STRING != 0 {
+        // Synchronize with `intern_dynamic` so a string cannot be revived while freeing.
+        let mut guard = table().lock().unwrap();
+        if h.flags.load(Ordering::Relaxed) & DYNAMIC_FLY_STRING == 0 {
+            // Promoted to immortal while we waited for the lock.
+            return;
+        }
+        if h.reference_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let units = units_of(raw);
+            if guard.get(&units).copied() == Some(raw) {
+                guard.remove(&units);
+                if guard.capacity() > SHRINK_CAP_THRESHOLD && guard.len() < SHRINK_TARGET_LEN {
+                    guard.shrink_to(SHRINK_TARGET_LEN);
+                }
+            }
+            let latin1 = h.flags.load(Ordering::Relaxed) & HAS_UTF16_STORAGE == 0;
+            let length = h.length_in_code_units as usize;
+            drop(guard);
+            unsafe { free_raw(raw, latin1, length) };
+        }
+        return;
+    }
     if h.reference_count.fetch_sub(1, Ordering::Release) == 1 {
         std::sync::atomic::fence(Ordering::Acquire);
-        let latin1 = h.flags.load(Ordering::Relaxed) & HAS_UTF16_STORAGE == 0;
+        let latin1 = flags & HAS_UTF16_STORAGE == 0;
         let length = h.length_in_code_units as usize;
-        unsafe { dealloc(std::ptr::with_exposed_provenance_mut::<u8>(raw), layout(length, latin1)) };
+        unsafe { free_raw(raw, latin1, length) };
     }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_utf16_fly_string_from_utf8(data: *const u8, length: usize) -> usize {
-    let text = String::from_utf8_lossy(slice(data, length));
-    intern_str(&text)
+    let bytes = slice(data, length);
+    match std::str::from_utf8(bytes) {
+        Ok(s) => intern_dynamic_str(s),
+        Err(_) => intern_dynamic_str(&String::from_utf8_lossy(bytes)),
+    }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_utf16_fly_string_from_utf16(data: *const u16, length: usize) -> usize {
-    intern(slice(data, length))
+    intern_dynamic(slice(data, length))
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_utf16_fly_string_from_utf16_string(raw: usize) -> usize {
-    intern(&units_of(raw))
+    intern_dynamic(&units_of(raw))
 }
 
 #[unsafe(no_mangle)]
@@ -202,7 +309,16 @@ extern "C" fn ladybird_convert_valid_utf16_to_utf8(data: *const u16, length: usi
 
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_utf16_string_from_utf8(data: *const u8, length: usize) -> usize {
-    let units: Vec<u16> = String::from_utf8_lossy(slice(data, length)).encode_utf16().collect();
+    let bytes = slice(data, length);
+    let owned;
+    let text = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            owned = String::from_utf8_lossy(bytes);
+            &owned
+        }
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
     short(&units).unwrap_or_else(|| from_units(&units, 1))
 }
 
@@ -274,4 +390,27 @@ extern "C" fn ladybird_convert_to_decimal_exponential_form_with_trailing_zeroes(
     exponent: *mut i32,
 ) {
     decimal(value, sign, fraction, exponent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_fly_strings_reclaim_on_drop() {
+        crate::register_names();
+        let before = fly_string_count();
+        for page in 0..30 {
+            let mut html = String::from("<div>");
+            for i in 0..25 {
+                html.push_str(&format!("<custom-element-page-{page}-{i} data-long-attr-{page}-{i}=\"v\">x</custom-element-page-{page}-{i}>"));
+            }
+            html.push_str("</div>");
+            let doc = crate::dom::parse(&html);
+            assert!(doc.elements() >= 25);
+        }
+        let after = fly_string_count();
+        // Allow small slack only if parallel unit tests happen to hold a transient fly string.
+        assert!(after <= before + 64, "fly strings leaked across 30 pages: before={before} after={after}");
+    }
 }
