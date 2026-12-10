@@ -1633,15 +1633,9 @@ impl Runtime {
         } else { self.shell.motion = Some(motion); }
     }
 
-    /// The app is in its tile on this frame: felt now (not when the finger let go), and Home's
-    /// tile gives way under it (os/shell.js plays `commit` for an application closing to Home;
-    /// the owner, 3 December: at the landing).
+    /// The app is in its tile on this frame: Home's tile gives way under it (no motor buzz on
+    /// dismiss back to Home).
     fn landed_in_tile(&mut self, at_home: bool, tile: super::app_motion::Tile, code: u16, owner: u32, now: u64) {
-        // (unless the owner turned touch signals off: Settings › Sound and touch, `fp.haptics`,
-        // as every app's own signals are, violet::haptic::allowed)
-        if self.setting("fp.haptics").map_or(true, |v| v.trim() != "off") {
-            super::haptic::play("commit");
-        }
         // (told at the release already: its tile gives way on this frame)
         if self.shell.told.take_if(|&mut p| p == owner).is_some() {
             return;
