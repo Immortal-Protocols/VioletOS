@@ -1030,11 +1030,14 @@ fn main() {
             && pull.is_none()
             && drag_scroll_was.is_none();
         sync_sound_watch(&sound_watch, pictures_active, &s.apps, &s.running);
+        let mut frame_paced_wait = false;
         let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.gliding() && !p.held())) {
+            frame_paced_wait = true;
             violet::frame::due()
         } else if focused && (grid.moving() || drag_scroll_was.is_some() || home.editing || home.foot.key_moving()) {
             // a throw, paced drag-scroll, or edit mode (its tremble, a carried tile, the key at
             // the foot), or that key going down after it: a frame for every frame of the panel
+            frame_paced_wait = true;
             violet::frame::due()
         } else if let Some(t) = told.filter(|_| focused && landing.is_none()) {
             // a landing told ahead: woken to make it ready
@@ -1044,6 +1047,7 @@ fn main() {
             || whats_new_screen.as_ref().is_some_and(|wn| wn.animating(Instant::now()))) {
             // the tile an application landed in, a tile pressed: a frame for every frame of the
             // panel
+            frame_paced_wait = true;
             violet::frame::due()
         } else if focused && whats_new_screen.is_some() && !violet::faceplate::look().settings.is("reduce", "on") {
             Duration::from_millis(120)
@@ -1072,9 +1076,14 @@ fn main() {
         };
         let timeout = home.keyboard.next_tick().filter(|_| home.searching).map_or(timeout, |at| timeout.min(at.saturating_duration_since(Instant::now())));
         let timeout = renaming.as_ref().and_then(|r| r.keyboard.next_tick()).map_or(timeout, |at| timeout.min(at.saturating_duration_since(Instant::now())));
+        // Record the single frame deadline from our one `violet::frame::due()` call above.
+        // Calling `frame::due()` a second time in the same iteration would see `said == next`
+        // and defer by a full extra 16.7 ms VSync period (locking motion to 30 Hz).
+        let frame_deadline = frame_paced_wait.then(|| Instant::now() + timeout);
         // Paint the latest finger position. Keep the release, next press or
         // lifecycle event in order, even when several moves arrive during a draw.
         let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
+        let timed_out = matches!(event, Err(mpsc::RecvTimeoutError::Timeout));
         // something may change what Home shows: edit mode's still picture is drawn anew (the
         // last one is kept for a glide to take its tiles from). In edit mode only for Home
         // shown anew or its applications changed: what a finger changes there (a tile carried,
@@ -2539,11 +2548,18 @@ fn main() {
                 home.layout.opened(&name);
             }
         }
+        let frame_due = focused && match frame_deadline {
+            Some(deadline) => timed_out || Instant::now() >= deadline,
+            None => true,
+        };
         if focused {
             if let Some(p) = pull.as_mut() {
+                // Keep motion_ms current while pulling so post-dismiss doesn't trigger a
+                // simultaneous burst of stale film frames across all tiles.
+                home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
                 // (`go` and the keyboard go on closing while a finger holds Home again)
                 let settling = p.gliding();
-                if violet::frame::due().is_zero() && ((settling && !p.held()) || pull_needs_draw) {
+                if frame_due && ((settling && !p.held()) || pull_needs_draw) {
                     pull_needs_draw = false;
                     let now = violet::frame::time();
                     let done = settling && p.step_at(now);
@@ -2581,7 +2597,6 @@ fn main() {
             }
         }
         pull_needs_draw = false;
-        let frame_due = focused && violet::frame::due().is_zero();
         let frame_now = if frame_due { violet::frame::time() } else { Instant::now() };
         if frame_due {
             if let Some(was) = drag_scroll_was.take() {
@@ -3162,8 +3177,13 @@ fn main() {
                 showed_frame = true;
             }
         }
-        // while a finger or a throw moves the tiles, nothing else is drawn or asked for
-        if drag.is_some() || on_keys || grid.moving() || drag_scroll_was.is_some() { continue; }
+        // while a finger or a throw moves the tiles, nothing else is drawn or asked for;
+        // keep motion_ms current so post-coast doesn't trigger a simultaneous burst of stale
+        // film frames across every tile on screen.
+        if drag.is_some() || on_keys || grid.moving() || drag_scroll_was.is_some() {
+            home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
+            continue;
+        }
         if !polling {
             let full = last_status.elapsed() >= STATUS_PERIOD;
             if full || last_agent.elapsed() >= agent_period(&s) {
@@ -3307,6 +3327,10 @@ fn main() {
             if took > Duration::from_millis(12) {
                 println!("home: pictures took {} ms ({} running, area {}x{})", took.as_millis(), s.running.len(), dirty.width(), dirty.height());
             }
+        } else {
+            // Keep motion_ms current while pictures are suppressed (search, overlays, motion
+            // frames) so the first idle frame afterwards doesn't redraw every tile at once.
+            home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
         }
         if last_fetch.elapsed() > Duration::from_secs(if online { 3600 } else { 60 }) {
             last_fetch = Instant::now();
