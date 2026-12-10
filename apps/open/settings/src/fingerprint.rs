@@ -1078,7 +1078,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             } else if !self.passcode_set {
                 let fill = self.row_fill(Hit::PasscodeSetup);
                 Self::tile_rect(cv, rx, ry, rw, rh, fill);
-                draw_two_line_row(cv, f, rx, ry, rw, rh, pad_x, Some("lock"), "Set a passcode first", "Tap to create a passcode for fingerprint unlock", bx.ink_1, bx.ink_2);
+                draw_two_line_row(cv, f, rx, ry, rw, rh, pad_x, Some("lock"), "Set a passcode first", "Tap to create a passcode", bx.ink_1, bx.ink_2);
             } else if !self.status.ids.is_empty() {
                 let (title, sub, icon_col) = if let Some((id, score, _)) = &self.matched {
                     (format!("Recognized \u{b7} {}", self.finger_name(*id)), format!("Matched (score {score})"), bx.active)
@@ -1100,9 +1100,9 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             let sub = if !self.passcode_set {
                 "Set a passcode to enable unlock"
             } else if self.status.ids.is_empty() {
-                "Add a fingerprint to enable unlock"
+                "Add a fingerprint first"
             } else if self.unlock_enabled {
-                "Passcode still required once after restart"
+                "Passcode needed after restart"
             } else {
                 "Turned off"
             };
@@ -1150,7 +1150,7 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
                 } else if self.status.ids.len() >= MAX_FINGERS {
                     "Maximum 5 fingerprints stored"
                 } else {
-                    "Scan your finger using the side power sensor"
+                    "Use the side power button"
                 };
                 let (c1, c2) = if can_add { (bx.ink_1, bx.ink_2) } else { (bx.ink_4, bx.ink_4) };
                 draw_two_line_row(cv, f, rx, ry, rw, rh, pad_x, Some("plus"), "Add a fingerprint", sub, c1, c2);
