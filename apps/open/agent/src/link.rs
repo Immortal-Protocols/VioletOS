@@ -1,45 +1,210 @@
 //! The connection to the relay: a WebSocket client (ws:// or wss:// with
 //! rustls) on its own thread that reconnects by itself, with waits growing
 //! from 1 to 30 seconds, until the app drops its sender.
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SendError, Sender, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{RecvTimeoutError, SendError, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Relay sender with an atomic in-flight/queued message counter so background
-/// telemetry (Shield) can apply backpressure and never starve interactive
-/// control, voice, or VioletGlass requests behind a multi-minute relay backlog.
+struct QueueState {
+    high: VecDeque<Vec<u8>>,
+    low: VecDeque<Vec<u8>>,
+    nudged: bool,
+    tx_closed: bool,
+    rx_closed: bool,
+}
+
+struct Queue {
+    state: Mutex<QueueState>,
+    cv: Condvar,
+    queued: AtomicUsize,
+}
+
+impl Queue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(QueueState {
+                high: VecDeque::new(),
+                low: VecDeque::new(),
+                nudged: false,
+                tx_closed: false,
+                rx_closed: false,
+            }),
+            cv: Condvar::new(),
+            queued: AtomicUsize::new(0),
+        })
+    }
+
+    fn push(&self, m: Vec<u8>, low_priority: bool) -> Result<(), SendError<Vec<u8>>> {
+        let mut s = self.state.lock().unwrap();
+        if s.rx_closed {
+            return Err(SendError(m));
+        }
+        if m.is_empty() {
+            s.nudged = true;
+        } else {
+            self.queued.fetch_add(1, Ordering::Relaxed);
+            if low_priority {
+                s.low.push_back(m);
+            } else {
+                s.high.push_back(m);
+            }
+        }
+        self.cv.notify_one();
+        Ok(())
+    }
+}
+
+enum RecvItem {
+    Msg(Vec<u8>),
+    Nudge,
+}
+
+struct OutboxRx {
+    queue: Arc<Queue>,
+}
+
+impl OutboxRx {
+    fn pop_locked(s: &mut QueueState) -> Option<RecvItem> {
+        if let Some(m) = s.high.pop_front() {
+            Some(RecvItem::Msg(m))
+        } else if let Some(m) = s.low.pop_front() {
+            Some(RecvItem::Msg(m))
+        } else if s.nudged {
+            s.nudged = false;
+            Some(RecvItem::Nudge)
+        } else {
+            None
+        }
+    }
+
+    fn try_recv(&self) -> Result<RecvItem, TryRecvError> {
+        let mut s = self.queue.state.lock().unwrap();
+        if let Some(item) = Self::pop_locked(&mut s) {
+            Ok(item)
+        } else if s.tx_closed {
+            Err(TryRecvError::Disconnected)
+        } else {
+            Err(TryRecvError::Empty)
+        }
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<RecvItem, RecvTimeoutError> {
+        let mut s = self.queue.state.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(item) = Self::pop_locked(&mut s) {
+                return Ok(item);
+            }
+            if s.tx_closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            let (guard, _) = self.queue.cv.wait_timeout(s, rem).unwrap();
+            s = guard;
+        }
+    }
+
+    fn dec_queued(&self, n: usize) {
+        dec_queued(&self.queue.queued, n);
+    }
+}
+
+impl Drop for OutboxRx {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.queue.state.lock() {
+            s.rx_closed = true;
+            self.queue.cv.notify_all();
+        }
+    }
+}
+
+enum OutboxInner {
+    Queue(Arc<Queue>),
+    #[cfg(test)]
+    Channel {
+        tx: Sender<Vec<u8>>,
+        queued: Arc<AtomicUsize>,
+    },
+}
+
+/// Relay sender with priority queuing (`send` ahead of `send_low`) and an atomic
+/// queued/in-flight counter so background telemetry (Shield) never starves
+/// interactive control, voice, or VioletGlass requests behind a relay backlog.
 pub struct Outbox {
-    tx: Sender<Vec<u8>>,
-    queued: Arc<AtomicUsize>,
+    inner: OutboxInner,
 }
 
 impl Outbox {
     pub fn send(&self, m: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
-        let count = !m.is_empty();
-        if count {
-            self.queued.fetch_add(1, Ordering::Relaxed);
-        }
-        match self.tx.send(m) {
-            Ok(()) => Ok(()),
-            Err(e) => {
+        self.enqueue(m, false)
+    }
+
+    /// Low-priority send for background telemetry (e.g. Shield) so interactive
+    /// messages always jump ahead in the next relay batch or WebSocket write.
+    pub fn send_low(&self, m: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+        self.enqueue(m, true)
+    }
+
+    fn enqueue(&self, m: Vec<u8>, low_priority: bool) -> Result<(), SendError<Vec<u8>>> {
+        match &self.inner {
+            OutboxInner::Queue(q) => q.push(m, low_priority),
+            #[cfg(test)]
+            OutboxInner::Channel { tx, queued } => {
+                let count = !m.is_empty();
                 if count {
-                    self.queued.fetch_sub(1, Ordering::Relaxed);
+                    queued.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(e)
+                match tx.send(m) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        if count {
+                            queued.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        Err(e)
+                    }
+                }
             }
         }
     }
 
     pub fn queued(&self) -> usize {
-        self.queued.load(Ordering::Relaxed)
+        match &self.inner {
+            OutboxInner::Queue(q) => q.queued.load(Ordering::Relaxed),
+            #[cfg(test)]
+            OutboxInner::Channel { queued, .. } => queued.load(Ordering::Relaxed),
+        }
     }
 
     #[cfg(test)]
     pub fn from_sender(tx: Sender<Vec<u8>>) -> Self {
-        Self { tx, queued: Arc::new(AtomicUsize::new(0)) }
+        Self {
+            inner: OutboxInner::Channel {
+                tx,
+                queued: Arc::new(AtomicUsize::new(0)),
+            },
+        }
+    }
+}
+
+impl Drop for Outbox {
+    fn drop(&mut self) {
+        match &self.inner {
+            OutboxInner::Queue(q) => {
+                if let Ok(mut s) = q.state.lock() {
+                    s.tx_closed = true;
+                    q.cv.notify_all();
+                }
+            }
+            #[cfg(test)]
+            OutboxInner::Channel { .. } => {}
+        }
     }
 }
 
@@ -149,6 +314,7 @@ fn open_stream(url: &str, timeout: Duration) -> io::Result<Stream> {
     let sock = TcpStream::connect((host.as_str(), port))?;
     let _ = sock.set_nodelay(true);
     sock.set_read_timeout(Some(timeout))?;
+    let _ = sock.set_write_timeout(Some(timeout));
     Ok(if secure {
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| bad())?;
         let conn = rustls::ClientConnection::new(tls(), name).map_err(io::Error::other)?;
@@ -257,7 +423,7 @@ impl Frames {
 }
 
 /// One connection, until it fails or the app hangs up (Ok).
-fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<u8>>, queued: &AtomicUsize) -> io::Result<()> {
+fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> io::Result<()> {
     let mut s = connect(url, path)?;
     set_timeout(&s, Duration::from_millis(10));
     if events.send(Net::Connected).is_err() {
@@ -296,18 +462,18 @@ fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<
         let mut drained = 0usize;
         loop {
             match outgoing.try_recv() {
-                Ok(m) if m.is_empty() => continue,
-                Ok(m) => {
+                Ok(RecvItem::Nudge) => continue,
+                Ok(RecvItem::Msg(m)) => {
                     drained += 1;
                     if let Err(e) = s.write_all(&frame(2, &m)) {
-                        dec_queued(queued, drained);
+                        outgoing.dec_queued(drained);
                         return Err(e);
                     }
                     wrote = true;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    dec_queued(queued, drained);
+                    outgoing.dec_queued(drained);
                     let _ = s.write_all(&frame(8, &[]));
                     return Ok(());
                 }
@@ -320,10 +486,10 @@ fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<
         }
         if wrote {
             let flush_res = s.flush();
-            dec_queued(queued, drained);
+            outgoing.dec_queued(drained);
             flush_res?;
         } else if drained > 0 {
-            dec_queued(queued, drained);
+            outgoing.dec_queued(drained);
         }
         if heard.elapsed() > Duration::from_secs(60) {
             return Err(io::Error::other("relay went quiet"));
@@ -337,17 +503,30 @@ fn set_timeout(s: &Stream, d: Duration) {
         Stream::Tls(t) => &t.get_ref().0,
     };
     let _ = t.set_read_timeout(Some(d));
+    let _ = t.set_write_timeout(Some(d));
+}
+
+/// Proactively drop kept-alive HTTP sockets after this idle gap so a proxy/NAT
+/// silent drop cannot stall the next interactive request for a full read timeout.
+const IDLE_KEEPALIVE: Duration = Duration::from_secs(25);
+
+struct KeptConn {
+    stream: Stream,
+    last_used: Instant,
 }
 
 /// One HTTP request on a kept-alive connection (reopened when the server closes it).
-fn http(conn: &mut Option<Stream>, url: &str, timeout: Duration, method: &str, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+fn http(conn: &mut Option<KeptConn>, url: &str, timeout: Duration, method: &str, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
     let started = Instant::now();
+    if conn.as_ref().is_some_and(|c| c.last_used.elapsed() >= IDLE_KEEPALIVE) {
+        *conn = None;
+    }
     let fresh = conn.is_none();
     http_once(conn, url, timeout, method, path, body)
         .map_err(|e| io::Error::new(e.kind(), format!("{method} after {} ms ({}): {e}", started.elapsed().as_millis(), if fresh { "new" } else { "kept" })))
 }
 
-fn http_once(conn: &mut Option<Stream>, url: &str, timeout: Duration, method: &str, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+fn http_once(conn: &mut Option<KeptConn>, url: &str, timeout: Duration, method: &str, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
     let (_, host, _, base) = split(url).ok_or_else(bad)?;
     let fresh = conn.is_none();
     let t0 = Instant::now();
@@ -359,9 +538,13 @@ fn http_once(conn: &mut Option<Stream>, url: &str, timeout: Duration, method: &s
                 t.conn.complete_io(&mut t.sock).map_err(|e| io::Error::new(e.kind(), format!("TLS after connect {t1} ms, {} ms: {e}", t0.elapsed().as_millis())))?;
             }
         }
-        *conn = Some(st);
+        *conn = Some(KeptConn { stream: st, last_used: Instant::now() });
+    } else if let Some(c) = conn.as_ref() {
+        // Always enforce the caller's timeout on reused sockets (e.g. a 6 s POST
+        // reusing the connection opened by the initial 15 s registration POST).
+        set_timeout(&c.stream, timeout);
     }
-    let s = conn.as_mut().unwrap();
+    let s = &mut conn.as_mut().unwrap().stream;
     let head = format!(
         "{method} {base}{path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nUser-Agent: VioletOS-Agent/1\r\n\r\n",
         body.len()
@@ -407,6 +590,8 @@ fn http_once(conn: &mut Option<Stream>, url: &str, timeout: Duration, method: &s
     }
     if text.contains("connection: close") {
         *conn = None;
+    } else if let Some(c) = conn.as_mut() {
+        c.last_used = Instant::now();
     }
     Ok((status, data))
 }
@@ -431,11 +616,11 @@ const BATCH: Duration = Duration::from_millis(20);
 /// The relay over plain HTTP, for proxies that refuse WebSockets (a Chariot's):
 /// messages go up in POSTs, one at a time with what queued meanwhile, and come down in GETs the relay
 /// holds for up to 8 seconds, on a thread of their own.
-fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<u8>>, queued: &AtomicUsize) -> io::Result<()> {
+fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> io::Result<()> {
     let id = crate::secure::hex(&crate::secure::random::<8>());
     let send_path = format!("/v1/send/{room}?role={role}&id={id}");
     let recv_path = format!("/v1/recv/{room}?role={role}&id={id}");
-    let mut up: Option<Stream> = None;
+    let mut up: Option<KeptConn> = None;
     http(&mut up, url, Duration::from_secs(15), "POST", &send_path, &[])?;
     if events.send(Net::Connected).is_err() {
         return Ok(());
@@ -445,10 +630,10 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
     {
         let (url, events, alive, failure) = (url.to_string(), events.clone(), alive.clone(), failure.clone());
         std::thread::spawn(move || {
-            let mut down: Option<Stream> = None;
+            let mut down: Option<KeptConn> = None;
             let mut misses = 0;
             while alive.load(std::sync::atomic::Ordering::Relaxed) {
-                match http(&mut down, &url, Duration::from_secs(20), "GET", &recv_path, &[]) {
+                match http(&mut down, &url, Duration::from_secs(15), "GET", &recv_path, &[]) {
                     Ok((200, data)) => {
                         misses = 0;
                         for (op, m) in poll_frames(&data) {
@@ -493,10 +678,10 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
             break Err(io::Error::other(why));
         }
         let first = match outgoing.recv_timeout(Duration::from_millis(200)) {
-            Ok(m) if m.is_empty() => continue,
-            Ok(m) => m,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => break Ok(()),
+            Ok(RecvItem::Nudge) => continue,
+            Ok(RecvItem::Msg(m)) => m,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break Ok(()),
         };
         let mut batch = Vec::new();
         let mut batch_msgs = 0usize;
@@ -518,7 +703,8 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
         let until = Instant::now() + BATCH;
         while batch.len() < 256 << 10 {
             match outgoing.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(m) => add(&mut batch, &mut batch_msgs, &m),
+                Ok(RecvItem::Msg(m)) => add(&mut batch, &mut batch_msgs, &m),
+                Ok(RecvItem::Nudge) => continue,
                 Err(_) => break,
             }
         }
@@ -539,7 +725,7 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
             println!("agent: relay: {e}; again");
             std::thread::sleep(Duration::from_millis(300 * tries));
         };
-        dec_queued(queued, batch_msgs);
+        outgoing.dec_queued(batch_msgs);
         if let Err(e) = sent {
             break Err(e);
         }
@@ -550,9 +736,8 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
 
 /// Keep a connection to `url` for `room` as `role` until the returned sender is dropped.
 pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net>) -> Outbox {
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let queued = Arc::new(AtomicUsize::new(0));
-    let queued_bg = Arc::clone(&queued);
+    let queue = Queue::new();
+    let rx = OutboxRx { queue: Arc::clone(&queue) };
     std::thread::spawn(move || {
         let path = format!("/v1/pipe/{}?role={role}", crate::secure::hex(&room));
         let mut wait = Duration::from_secs(1);
@@ -560,9 +745,9 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
         loop {
             let started = Instant::now();
             let r = if polling {
-                poll_session(&url, &crate::secure::hex(&room), role, &events, &rx, &queued_bg)
+                poll_session(&url, &crate::secure::hex(&room), role, &events, &rx)
             } else {
-                session(&url, &path, &events, &rx, &queued_bg)
+                session(&url, &path, &events, &rx)
             };
             let net_down = match r {
                 Ok(()) => return,
@@ -590,13 +775,13 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
             let mut nudged = false;
             while Instant::now() < until {
                 match rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(m) if m.is_empty() => {
+                    Ok(RecvItem::Nudge) => {
                         nudged = true;
                         break;
                     }
-                    Ok(_) => dec_queued(&queued_bg, 1), // nothing to send to while offline
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(_) => return,
+                    Ok(RecvItem::Msg(_)) => rx.dec_queued(1), // nothing to send to while offline
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
             wait = if nudged {
@@ -608,7 +793,7 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
             };
         }
     });
-    Outbox { tx, queued }
+    Outbox { inner: OutboxInner::Queue(queue) }
 }
 
 #[cfg(test)]
@@ -637,15 +822,37 @@ mod tests {
         out.send(Vec::new()).unwrap();
         assert_eq!(out.queued(), 0);
         out.send(b"one".to_vec()).unwrap();
-        out.send(b"two".to_vec()).unwrap();
+        out.send_low(b"two".to_vec()).unwrap();
         assert_eq!(out.queued(), 2);
-        dec_queued(&out.queued, 1);
-        assert_eq!(out.queued(), 1);
-        dec_queued(&out.queued, 5);
-        assert_eq!(out.queued(), 0);
         drop(rx);
         assert!(out.send(b"dropped".to_vec()).is_err());
+        assert_eq!(out.queued(), 2);
+    }
+
+    #[test]
+    fn prioritized_outbox_delivers_interactive_ahead_of_low_priority() {
+        let q = Queue::new();
+        let out = Outbox { inner: OutboxInner::Queue(Arc::clone(&q)) };
+        let rx = OutboxRx { queue: q };
+        out.send_low(b"shield-1".to_vec()).unwrap();
+        out.send_low(b"shield-2".to_vec()).unwrap();
+        out.send(b"glass-req".to_vec()).unwrap();
+        out.send(Vec::new()).unwrap(); // nudge does not increment queued
+        assert_eq!(out.queued(), 3);
+
+        // Interactive high-priority message jumps ahead of already-queued low-priority packets.
+        assert!(matches!(rx.try_recv(), Ok(RecvItem::Msg(m)) if m == b"glass-req"));
+        assert!(matches!(rx.try_recv(), Ok(RecvItem::Msg(m)) if m == b"shield-1"));
+        assert!(matches!(rx.try_recv(), Ok(RecvItem::Msg(m)) if m == b"shield-2"));
+        assert!(matches!(rx.try_recv(), Ok(RecvItem::Nudge)));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        rx.dec_queued(3);
         assert_eq!(out.queued(), 0);
+
+        // Dropping Outbox disconnects OutboxRx cleanly.
+        drop(out);
+        assert!(matches!(rx.recv_timeout(Duration::from_millis(5)), Err(RecvTimeoutError::Disconnected)));
     }
 }
 

@@ -185,6 +185,7 @@ final class GlassServer {
     private let acceptQueue = DispatchQueue(label: "violet.glass.accept", qos: .userInitiated)
     private let sessionLock = NSLock()
     private var sessionQueues: [String: DispatchQueue] = [:]
+    private var sessionOpenEpochs: [String: UInt64] = [:]
 
     init(
         bindAddress: String,
@@ -269,6 +270,23 @@ final class GlassServer {
         sessionLock.lock()
         sessionQueues.removeValue(forKey: id)
         sessionLock.unlock()
+    }
+
+    private func nextOpenEpoch(for id: String) -> UInt64 {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if sessionOpenEpochs.count > 256 {
+            sessionOpenEpochs = sessionOpenEpochs.filter { sessionQueues[$0.key] != nil }
+        }
+        let next = (sessionOpenEpochs[id] ?? 0) &+ 1
+        sessionOpenEpochs[id] = next
+        return next
+    }
+
+    private func currentOpenEpoch(for id: String) -> UInt64 {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return sessionOpenEpochs[id] ?? 0
     }
 
     private func acceptLoop() {
@@ -539,8 +557,22 @@ final class GlassServer {
         let mode = payload.mode ?? "auto"
         let dark = payload.dark ?? false
 
+        // Supersede any stuck/abandoned in-flight load on this session immediately
+        // instead of head-of-line blocking up to 25s on the per-session serial queue.
+        let myEpoch = nextOpenEpoch(for: payload.session)
+        DispatchQueue.main.async {
+            self.sessionManager.existingSession(id: payload.session)?.cancelInFlightLoad(reason: "Superseded by new open")
+        }
+
         return runSerialized(sessionId: payload.session) {
+            guard self.currentOpenEpoch(for: payload.session) == myEpoch else {
+                return HTTPResponse.error(409, "Conflict", code: "superseded", detail: "Superseded by newer open or close")
+            }
             let result = self.runOnMain(timeoutSeconds: 25) { done in
+                guard self.currentOpenEpoch(for: payload.session) == myEpoch else {
+                    done(.failure(.navigationFailed("Superseded by newer open or close")))
+                    return
+                }
                 do {
                     let session = try self.sessionManager.getOrCreateSession(
                         id: payload.session,
@@ -741,20 +773,21 @@ final class GlassServer {
         guard let payload = try? JSONDecoder().decode(CloseRequest.self, from: req.body) else {
             return HTTPResponse.error(400, "Bad Request", code: "bad_request", detail: "Invalid JSON body")
         }
-        let resp = runSerialized(sessionId: payload.session) {
-            var closed = false
-            let sem = DispatchSemaphore(value: 0)
-            DispatchQueue.main.async {
-                closed = self.sessionManager.closeSession(id: payload.session)
-                sem.signal()
-            }
-            _ = sem.wait(timeout: .now() + 5)
-            let obj: [String: Any] = ["ok": true, "closed": payload.session, "existed": closed]
-            let data = (try? JSONSerialization.data(withJSONObject: obj, options: [])) ?? Data("{\"ok\":true}".utf8)
-            return HTTPResponse.json(200, "OK", body: data)
+        // Never block /v1/close behind an in-flight /v1/open or /v1/tap on the
+        // session serial queue: bump the open epoch (so any queued open aborts
+        // without resurrecting the session) and tear down immediately on main.
+        _ = nextOpenEpoch(for: payload.session)
+        var closed = false
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            closed = self.sessionManager.closeSession(id: payload.session)
+            sem.signal()
         }
+        _ = sem.wait(timeout: .now() + 5)
         removeQueueForSession(payload.session)
-        return resp
+        let obj: [String: Any] = ["ok": true, "closed": payload.session, "existed": closed]
+        let data = (try? JSONSerialization.data(withJSONObject: obj, options: [])) ?? Data("{\"ok\":true}".utf8)
+        return HTTPResponse.json(200, "OK", body: data)
     }
 
     // MARK: - Helpers

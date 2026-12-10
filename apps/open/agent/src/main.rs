@@ -59,6 +59,11 @@ const WAKELOCK_RENEW: Duration = Duration::from_secs(240);
 const WAKELOCK_RETRY: Duration = Duration::from_secs(5);
 /// Bound how long a tap-to-talk attempt waits for the Mac session before giving up.
 const PENDING_MIC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Shield telemetry cadence over direct UDP vs Chariot HTTP relay.
+const SHIELD_POLL_DIRECT: Duration = Duration::from_millis(250);
+const SHIELD_POLL_RELAY: Duration = Duration::from_secs(1);
+/// Keep Shield paused on relay-only links while VioletGlass is active or just finished.
+const SHIELD_GLASS_QUIET: Duration = Duration::from_secs(5);
 
 enum Msg {
     Ui(violet::Event),
@@ -73,8 +78,9 @@ enum Msg {
     /// An app's request for the Mac's model (llm.rs), and an app that gave up on one.
     Llm(llm::Request),
     LlmCancel(u32),
-    /// Ladybird's VioletGlass HTTP/1.1 request over local loopback (glass.rs).
+    /// Ladybird's VioletGlass HTTP/1.1 request over local loopback (glass.rs), and timeout cancel.
     Glass(glass::Request),
+    GlassCancel(String),
 }
 
 /// What the phone remembers: its identity and the Mac it trusts.
@@ -521,6 +527,21 @@ impl Agent {
         self.send_raw(m);
     }
 
+    /// Low-priority send for background telemetry (Shield) so interactive
+    /// requests (VioletGlass, voice, control) always go ahead over the relay.
+    fn send_low(&mut self, kind: u8, body: &[u8]) {
+        let Some(s) = self.session.as_mut() else { return };
+        let mut plain = Vec::with_capacity(body.len() + 1);
+        plain.push(kind);
+        plain.extend_from_slice(body);
+        let m = s.seal(&plain);
+        if let (Some(d), Some(_)) = (&self.direct, &self.direct_up) {
+            let _ = d.send(direct::Cmd::Send(m));
+        } else if let Some(l) = &self.link {
+            let _ = l.send_low(m);
+        }
+    }
+
     fn send_json(&mut self, v: Value) {
         self.send(0x10, v.to_string().as_bytes());
     }
@@ -749,6 +770,30 @@ impl Agent {
         }
     }
 
+    fn should_poll_shield(&mut self) -> bool {
+        if self.session.is_none() || !self.shield_requested || !self.shield_on {
+            return false;
+        }
+        self.glass.evict_expired();
+        let relay_only = self.direct_up.is_none();
+        if relay_only {
+            // Completely pause background Shield polling over Chariot HTTP relay
+            // while VioletGlass has in-flight requests or was recently active, and
+            // never enqueue Shield while any relay uplink packet is already queued/in-flight.
+            if self.glass.in_flight() > 0 || self.glass.recently_active(SHIELD_GLASS_QUIET) {
+                return false;
+            }
+            if self.link.as_ref().is_some_and(|l| l.queued() >= 1) {
+                return false;
+            }
+        }
+        let cadence = if relay_only { SHIELD_POLL_RELAY } else { SHIELD_POLL_DIRECT };
+        if self.shield_polled.is_some_and(|last| last.elapsed() < cadence) {
+            return false;
+        }
+        true
+    }
+
     fn poll_shield(&mut self) {
         if self.session.is_none() {
             return;
@@ -766,20 +811,13 @@ impl Agent {
             }
             self.apply_speak_mac_replies(speak_mac_replies_on());
         }
-        if !self.shield_requested || !self.shield_on
-            || self.shield_polled.is_some_and(|last| last.elapsed() < Duration::from_millis(250)) {
-            return;
-        }
-        // Backpressure when running over the cloud relay: never let background
-        // Shield telemetry build a multi-minute FIFO backlog that starves
-        // interactive VioletGlass, voice, or direct-path negotiation messages.
-        if self.direct_up.is_none() && self.link.as_ref().is_some_and(|l| l.queued() >= 4) {
+        if !self.should_poll_shield() {
             return;
         }
         let command = if self.shield_polled.is_some() { "shield-agent pull" } else { "shield-agent start" };
         self.shield_polled = Some(Instant::now());
         if let Some(bytes) = secure::unhex(&violet::sys(command)).filter(|bytes| !bytes.is_empty()) {
-            self.send(0x31, &bytes);
+            self.send_low(0x31, &bytes);
         }
     }
 
@@ -1711,8 +1749,11 @@ fn main() {
         llm::serve(move |r| submit.send(Msg::Llm(r)).is_ok(), move |id| { let _ = cancel.send(Msg::LlmCancel(id)); });
     }
     {
-        let submit = a.tx.clone();
-        glass::serve(move |r| submit.send(Msg::Glass(r)).is_ok());
+        let (submit, cancel) = (a.tx.clone(), a.tx.clone());
+        glass::serve(
+            move |r| submit.send(Msg::Glass(r)).is_ok(),
+            move |id| { let _ = cancel.send(Msg::GlassCancel(id)); },
+        );
     }
     // For the pictures of the agent's screens on the Mac: a conversation to show
     // (`VIOLET_AGENT_TALK`, lines split by `|`, yours starting with `>`), a listening agent
@@ -1747,7 +1788,7 @@ fn main() {
             Err(_) => return,
         };
         let mut handled = 0usize;
-        while let Some(msg) = first.take().or_else(|| if handled < 16 { rx.try_recv().ok() } else { None }) {
+        while let Some(msg) = first.take().or_else(|| if handled < 64 { rx.try_recv().ok() } else { None }) {
             handled += 1;
             match msg {
                 Msg::Ui(e) if e.focus_gained() => {
@@ -1808,6 +1849,9 @@ fn main() {
                     if let Some(msg) = a.glass.start(r, a.session.is_some()) {
                         a.send_json_sure(msg);
                     }
+                }
+                Msg::GlassCancel(id) => {
+                    a.glass.cancel(&id);
                 }
                 Msg::Local(result) => {
                     a.local_pending = false;
@@ -1900,8 +1944,13 @@ fn main() {
         a.check_pending_mic_timeout(Instant::now());
         a.sync_wakelock();
         a.poll_shield();
-        if a.session.is_none() && a.llm.busy() {
-            a.llm.fail_all("offline", "The phone lost its connection to the Mac.");
+        if a.session.is_none() {
+            if a.llm.busy() {
+                a.llm.fail_all("offline", "The phone lost its connection to the Mac.");
+            }
+            if a.glass.in_flight() > 0 {
+                a.glass.fail_all_offline();
+            }
         }
         // Home & top-band Pixel V10 voice IPC via /dev/violet/sys shared settings (agent.cmd / agent.ui / agent.line).
         // Poll every 100 ms so top-ear & bottom-mic controls stay snappy without starving single-core audio.
@@ -2540,6 +2589,57 @@ mod tests {
         assert!(!a.speak_mac_replies);
         assert!(matches!(speech_rx.try_recv(), Ok(super::voice::Speech::Control(ref k, _)) if k == "stop"));
         assert!(a.activity == super::Activity::Listening);
+    }
+
+    #[test]
+    fn shield_polling_yields_to_glass_and_backs_off_on_relay() {
+        use serde_json::json;
+        let (mut a, _rx, _, _, _, _) = connected_agent();
+        a.shield_requested = true;
+        a.shield_on = true;
+        a.direct_up = None;
+
+        // Idle relay-only with empty outbox: allowed initially.
+        assert!(a.should_poll_shield());
+
+        // Relay-only enforces >= 1000 ms cadence (not 250 ms).
+        a.shield_polled = Some(Instant::now() - Duration::from_millis(300));
+        assert!(!a.should_poll_shield(), "relay-only must not poll Shield at 250-300 ms");
+        a.shield_polled = Some(Instant::now() - Duration::from_millis(1100));
+        assert!(a.should_poll_shield(), "relay-only allows Shield after >= 1 s when idle");
+
+        // Any queued/in-flight relay message blocks Shield on relay-only.
+        a.link.as_ref().unwrap().send(b"pending".to_vec()).unwrap();
+        assert!(!a.should_poll_shield(), "relay-only must back off when link.queued() >= 1");
+
+        // Fresh empty outbox, start a VioletGlass request: Shield pauses while in-flight
+        // and stays paused during the 5 s recently-active window after completion.
+        let (tx2, _rx2) = mpsc::channel();
+        a.link = Some(link::Outbox::from_sender(tx2));
+        let (g_tx, _g_rx) = mpsc::channel();
+        assert!(a.glass.start(
+            crate::glass::Request {
+                id: "g1".into(),
+                method: "POST".into(),
+                path: "/v1/open".into(),
+                content_type: Some("application/json".into()),
+                accept_encoding: Some("gzip".into()),
+                body: Vec::new(),
+                reply: g_tx,
+            },
+            true,
+        ).is_some());
+        assert!(!a.should_poll_shield(), "relay-only must pause Shield while Glass is in flight");
+
+        // Complete the Glass request: still paused during the 5 s quiet window.
+        a.glass.answer(&json!({"t": "glass_resp", "id": "g1", "status": 200, "body_b64": ""}));
+        assert_eq!(a.glass.in_flight(), 0);
+        assert!(!a.should_poll_shield(), "relay-only must keep Shield paused during 5 s Glass quiet window");
+
+        // Over direct UDP, Shield stays responsive at 250 ms even while Glass is active.
+        a.direct_up = Some("192.168.1.5:9999".into());
+        a.shield_polled = Some(Instant::now() - Duration::from_millis(300));
+        assert!(a.should_poll_shield(), "direct UDP preserves 250 ms Shield cadence");
     }
 }
 

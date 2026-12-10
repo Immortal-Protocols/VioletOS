@@ -668,6 +668,59 @@ pub fn draw_form_bar(
 
 // ---------------------------------------------------------------- Faceplate Error Page
 
+/// Wrap text into at most `max_lines` lines within `max_w`, breaking long unspaced
+/// tokens (such as URLs) at character boundaries and keeping any remainder on the
+/// final line so `parts::clip` truncates it cleanly with an ellipsis.
+fn wrap_card_lines(
+    fonts: &Typography,
+    style: fp::Style,
+    text: &str,
+    max_w: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in parts::wrap(fonts, style, text, max_w) {
+        if lines.len() >= max_lines {
+            break;
+        }
+        if fonts.width(style, &raw_line) <= max_w {
+            lines.push(raw_line);
+            continue;
+        }
+        let mut rest = raw_line.as_str();
+        while !rest.is_empty() {
+            if lines.len() + 1 == max_lines || fonts.width(style, rest) <= max_w {
+                lines.push(rest.to_string());
+                break;
+            }
+            // Binary/linear prefix fit on char boundaries; prefer breaking right after `/`, `?`, `&`, `-`.
+            let mut end = 0usize;
+            let mut soft_end = 0usize;
+            for (idx, ch) in rest.char_indices() {
+                let next = idx + ch.len_utf8();
+                if fonts.width(style, &rest[..next]) > max_w {
+                    break;
+                }
+                end = next;
+                if matches!(ch, '/' | '?' | '&' | '-' | '_' | '=') {
+                    soft_end = next;
+                }
+            }
+            if end == 0 {
+                end = rest.chars().next().map_or(rest.len(), char::len_utf8);
+            } else if soft_end > end / 2 {
+                end = soft_end;
+            }
+            lines.push(rest[..end].to_string());
+            rest = &rest[end..];
+        }
+    }
+    lines
+}
+
 pub fn draw_error_page(
     cv: &mut Canvas,
     fonts: &Typography,
@@ -712,21 +765,24 @@ pub fn draw_error_page(
 
     // Details plate
     let inner_w = card_w - 2.0 * layout::PAD_LG;
-    let url_lines = parts::wrap(fonts, t.data, &err.url, inner_w);
-    let reason_lines = parts::wrap(fonts, t.body, &err.reason, inner_w);
+    let url_lines = wrap_card_lines(fonts, t.data, &err.url, inner_w, 3);
+    let reason_lines = wrap_card_lines(fonts, t.body, &err.reason, inner_w, 5);
     let plate_h = layout::PAD_LG * 2.0
-        + url_lines.len().min(3) as f32 * t.data.line
+        + url_lines.len().max(1) as f32 * t.data.line
         + space::S12
-        + reason_lines.len().min(5) as f32 * t.body.line;
+        + reason_lines.len().max(1) as f32 * t.body.line;
     fp::tile(cv, fp::bounds(card_x, y, card_w, plate_h), b.key);
     let mut ty = y + layout::PAD_LG;
-    for line in url_lines.iter().take(3) {
-        fonts.label(cv, t.data, line, card_x + layout::PAD_LG, ty, b.ink_2);
+    for line in &url_lines {
+        parts::clip(cv, fonts, t.data, line, card_x + layout::PAD_LG, ty, inner_w, b.ink_2);
+        ty += t.data.line;
+    }
+    if url_lines.is_empty() {
         ty += t.data.line;
     }
     ty += space::S12;
-    for line in reason_lines.iter().take(5) {
-        fonts.label(cv, t.body, line, card_x + layout::PAD_LG, ty, b.ink_1);
+    for line in &reason_lines {
+        parts::clip(cv, fonts, t.body, line, card_x + layout::PAD_LG, ty, inner_w, b.ink_1);
         ty += t.body.line;
     }
     y += plate_h + space::S20;
@@ -1256,4 +1312,51 @@ pub fn draw_sheet(
 
     fp::home_indicator(cv);
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_card_wraps_and_clips_long_unspaced_url_inside_card() {
+        fp::refresh();
+        let fonts = Typography::load();
+        let t = fp::t();
+        let inner_w = FULL - 2.0 * layout::PAD_LG;
+        let long_url = "http://blog.rongarret.info/2026/12/worst-car-rental-ever-in-the-history-of-the-universe-with-extra-long-slug-segment.html?ref=hn&utm=1234567890";
+        let wrapped = wrap_card_lines(&fonts, t.data, long_url, inner_w, 3);
+        assert_eq!(wrapped.len(), 3, "long URL should wrap cleanly across 3 lines");
+        assert!(
+            fonts.width(t.data, &wrapped[0]) <= inner_w,
+            "line 0 must fit within card inner width"
+        );
+        assert!(
+            fonts.width(t.data, &wrapped[1]) <= inner_w,
+            "line 1 must fit within card inner width"
+        );
+
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let err = ErrorInfo {
+            title: "Could Not Load Page".into(),
+            url: long_url.into(),
+            reason: "VioletGlass returned HTTP 502: http://blog.rongarret.info/2026/12/worst-car-rental-ever-unspaced-detail".into(),
+            is_tls: false,
+        };
+        let presses = parts::Presses::default();
+        draw_error_page(&mut cv, &fonts, &err, VIEW_TOP, VIEW_BOTTOM_IDLE, None, &presses);
+
+        // Verify zero pixels leak into the right margin outside the rounded card!
+        let ground = fp::g().chassis | 0xff00_0000;
+        let card_right_px = fp::px(layout::MARGIN + FULL) + 2;
+        for y in fp::px(VIEW_TOP)..fp::px(VIEW_BOTTOM_IDLE) {
+            for x in card_right_px..violet::W as i32 {
+                assert_eq!(
+                    cv.get(x, y) | 0xff00_0000,
+                    ground,
+                    "error card text overflowed right margin at ({x}, {y})"
+                );
+            }
+        }
+    }
 }

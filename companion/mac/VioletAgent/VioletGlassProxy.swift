@@ -6,7 +6,20 @@ import Foundation
 
 enum VioletGlassProxy {
     private static let queue = DispatchQueue(label: "com.immortal.violet.glass-proxy", attributes: .concurrent)
-    private static let chunkBytes = 18 * 1024
+    // Reuse HTTP/1.1 keep-alive connections to 127.0.0.1:7842 instead of creating
+    // and tearing down a fresh URLSession + TCP socket on every open/tile/tap/close.
+    private static let urlSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 22
+        cfg.timeoutIntervalForResource = 25
+        cfg.httpMaximumConnectionsPerHost = 12
+        return URLSession(configuration: cfg)
+    }()
+    // 256 KiB raw -> ~341 KiB base64 JSON (comfortably below RelayLink.maxPost 512 KiB
+    // and relay.py MAX_MESSAGE 1 MiB): lets every normal Retina tile (30–200 KiB) travel
+    // as a single `glass_resp` frame so relay.py's per-frame `forward()` delivers the
+    // whole tile in ONE GET /v1/recv instead of splitting chunks across multiple polls!
+    private static let chunkBytes = 256 * 1024
     private static let maxRequestBody = 512 * 1024
     private static let maxResponseBody = 2 * 1024 * 1024
 
@@ -58,7 +71,9 @@ enum VioletGlassProxy {
             // Always request uncompressed bytes over 127.0.0.1 loopback: URLSession
             // transparently gunzips `Content-Encoding: gzip` bodies while leaving the
             // response header intact, which would otherwise cause the phone to double-gunzip.
-            var urlReq = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 22)
+            let isClose = (method == "POST" && path == "/v1/close")
+            let reqTimeout: TimeInterval = isClose ? 5 : 22
+            var urlReq = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: reqTimeout)
             urlReq.httpMethod = method
             urlReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             urlReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
@@ -76,15 +91,8 @@ enum VioletGlassProxy {
             var outBody = Data()
             var outErr: String?
 
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 22
-            cfg.timeoutIntervalForResource = 25
-            let session = URLSession(configuration: cfg)
-            let task = session.dataTask(with: urlReq) { data, resp, err in
-                defer {
-                    session.finishTasksAndInvalidate()
-                    sem.signal()
-                }
+            let task = urlSession.dataTask(with: urlReq) { data, resp, err in
+                defer { sem.signal() }
                 if let err {
                     outErr = err.localizedDescription
                     return
@@ -98,7 +106,7 @@ enum VioletGlassProxy {
                 }
             }
             task.resume()
-            if sem.wait(timeout: .now() + 23) == .timedOut {
+            if sem.wait(timeout: .now() + reqTimeout + 1) == .timedOut {
                 task.cancel()
                 sendError(id: id, status: 504, message: "violet-glass timeout", send: send)
                 return
