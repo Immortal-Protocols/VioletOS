@@ -79,11 +79,14 @@ def draft_prompt(version: int, date: str, commits: str) -> str:
     return f"""You are writing the "What's new" screen for VioletOS {version} ({date}).
 
 Rules (follow strictly):
-- Pick the top 3 owner-facing phone changes from the commits below (you may include a 4th item only if one of the top 3 is specific to `play` or `pure` so each phone still gets 3 items).
+- Pick UP TO 3 owner-facing phone changes strictly from the commits below (since the previous release).
+- 3 is the MAXIMUM, not a quota: if only 1 or 2 user-facing things changed, output only 1 or 2 items. NEVER pad with older features from earlier releases.
+- If none of the commits below are owner-facing phone changes, output `"features": []`.
+- You may include a 4th item only if one of the top 3 is specific to `play` or `pure` AND there is a genuine 4th new change in the commits below.
 - Ignore Mac companion changes, CI, build scripts, tests, and internal refactors.
 - Each item has:
   - `title`: 1 to 4 words, plain sentence case, no jargon or marketing fluff.
-  - `line`: ONE plain sentence of at most {MAX_LINE_CHARS} characters. Spell UI labels exactly as they appear on the phone.
+  - `line`: ONE plain sentence of at most {MAX_LINE_CHARS} characters (fits comfortably within 3 lines on the phone). Spell UI labels exactly as they appear on the phone.
   - `phones`: one of `"both"`, `"play"` (Moto G Play 2024 / Fogona), or `"pure"` (Moto G Pure).
   - `mark`: one Studio marker picture name from: {marks}.
 - Output ONLY valid JSON matching:
@@ -98,13 +101,13 @@ def factcheck_prompt(draft_json: str) -> str:
     return f"""You are the second-pass fact-checker for VioletOS "What's new" release notes.
 
 Try to refute every feature in the JSON below against the actual codebase in this repository:
-1. Does the feature actually exist on HEAD?
+1. Does the feature actually exist on HEAD, and is it genuinely new in this release (not padded from an older release)?
 2. Can a phone owner actually reach and use it?
 3. Is `phones` (`both`, `play`, `pure`) accurate for what ships on each handset?
 4. Are every UI label and app name spelled exactly as the phone spells them?
 5. Is every `line` a single plain sentence <= {MAX_LINE_CHARS} characters with a valid `mark`?
 
-Fix or replace any inaccurate item and output ONLY the final verified JSON object (no markdown fences).
+Drop any inaccurate or stale item (1 or 2 items is completely fine — 3 is a maximum, not a quota; `"features": []` is valid if nothing owner-facing changed) and output ONLY the final verified JSON object (no markdown fences).
 
 Draft JSON:
 {draft_json}
@@ -217,6 +220,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
     print(f"[whats_new] Pass 2: fact-checking draft against repo via `{provider}`...")
     checked_raw = run_llm_cli(provider, factcheck_prompt(json.dumps(draft_obj, indent=2)))
     final_obj = extract_json(checked_raw)
+
+    if isinstance(final_obj, dict) and final_obj.get("features") == []:
+        print(f"[whats_new] No owner-facing phone changes since {since or 'HEAD~25'}; skipping notes file gracefully.")
+        return 0
 
     errs = validate_notes(final_obj)
     if errs:
