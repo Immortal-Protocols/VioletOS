@@ -615,18 +615,13 @@ impl Runtime {
             (GET, POWER_KEY) if who == OPEN_APPS => self.forward(who, POWER_LANE, m, io),
             // Sleep (1), wake (0) and power off (2): the launcher, or the Open
             // Runtime when the power key is pressed or Home's power sheet is
-            // confirmed (runtime/open/power.rs).
-            (EXECUTE, POWER) if (who == LAUNCHER || who == OPEN_APPS) && m.value <= 2 => {
+            // confirmed (runtime/open/power.rs). Warm reboot (3): Open Runtime only.
+            (EXECUTE, POWER) if ((who == LAUNCHER || who == OPEN_APPS) && m.value <= 2) || (who == OPEN_APPS && m.value == 3) => {
                 if m.value == 1 {
                     self.sleep(io);
                 } else {
                     self.wake(io);
                 }
-                self.forward(who, POWER_LANE, m, io)
-            }
-            // Warm reboot (3): Open Runtime only (Home and Settings after OTA staging).
-            (EXECUTE, POWER) if who == OPEN_APPS && m.value == 3 => {
-                self.wake(io);
                 self.forward(who, POWER_LANE, m, io)
             }
             // Wake locks for open apps (the Open Runtime names the app in arg).

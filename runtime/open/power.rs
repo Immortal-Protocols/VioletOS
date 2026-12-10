@@ -210,38 +210,23 @@ impl Runtime {
                 self.power_sheet();
                 String::from("ok\n")
             }
-            (Some("off"), None) => {
-                log!("powering off");
+            (Some(verb @ ("off" | "reboot")), None) => {
+                let code = if verb == "reboot" { 3 } else { 2 };
+                log!("power {verb}");
                 // Everything apps saved goes to Storage first, and is
                 // committed: the piece on its way is heard, the rest sent
                 // and the commit made before Power cuts (data.rs `sync`).
                 if !data::sync(&mut self.fs) && data::kept() {
-                    log!("/data: not every save reached the volume before power off");
+                    log!("/data: not every save reached the volume before power {verb}");
                 }
                 self.focused = false;
                 super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, 0xff00_0000);
-                let r = request(EXECUTE, POWER, 2);
+                let r = request(EXECUTE, POWER, code);
                 if r.op == OK {
                     String::from("ok\n")
                 } else {
-                    log!("Power refused to power off ({})", r.op);
+                    log!("Power refused {verb} ({})", r.op);
                     String::from("error the phone did not power off\n")
-                }
-            }
-            (Some("reboot"), None) => {
-                log!("rebooting");
-                // Flush every changed /data file to Storage and commit before reset.
-                if !data::sync(&mut self.fs) && data::kept() {
-                    log!("/data: not every save reached the volume before reboot");
-                }
-                self.focused = false;
-                super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, 0xff00_0000);
-                let r = request(EXECUTE, POWER, 3);
-                if r.op == OK {
-                    String::from("ok\n")
-                } else {
-                    log!("Power refused to reboot ({})", r.op);
-                    String::from("error the phone did not reboot\n")
                 }
             }
             _ => String::from("error usage: power off|reboot\n"),
