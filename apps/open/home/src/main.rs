@@ -2051,8 +2051,9 @@ fn main() {
                         println!("home: lock -> {}", violet::sys("lock").trim());
                         continue;
                     }
-                    // Compact Studio update card: two-tap flow (Tap 1 -> open Settings › Updates
-                    // and start downloading; Tap 2 when Ready -> power off into new A/B slot)
+                    // Compact Studio update card: two-tap in-place flow right on Home
+                    // (Tap 1 on Available -> downloads & verifies in place on Home;
+                    //  Tap 2 on Ready -> powers off cleanly into the staged A/B slot)
                     if i == ui::UPDATE {
                         violet::haptic("tick");
                         match s.update {
@@ -2063,19 +2064,13 @@ fn main() {
                                     let _ = violet::sys("open /apps/settings");
                                 }
                             }
-                            Some(update_card::Banner::Available(_)) => {
-                                println!("home: update available -> settings updates-start");
-                                let _ = violet::sys("set ui.settings updates-start");
-                                if violet::sys("open /apps/settings") != "ok" {
-                                    s.launch_error = Some("Couldn\u{2019}t open Settings".into());
-                                }
+                            Some(update_card::Banner::Available(v)) => {
+                                println!("home: update available -> starting in-place OTA v{v}");
+                                update_card::start_in_place_update(v);
+                                take_update(&mut home, &mut s, Some(update_card::Banner::Downloading { version: v, pct: 0 }));
                             }
                             _ => {
-                                println!("home: update downloading -> settings updates");
-                                let _ = violet::sys("set ui.settings updates");
-                                if violet::sys("open /apps/settings") != "ok" {
-                                    s.launch_error = Some("Couldn\u{2019}t open Settings".into());
-                                }
+                                // Downloading or verifying in place: stay right on Home.
                             }
                         }
                         continue;

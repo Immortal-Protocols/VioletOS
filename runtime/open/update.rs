@@ -103,7 +103,7 @@ const CHECK: u32 = 0x3141_544f; // "OTA1"
 const APPLY: u32 = 0x3241_544f; // "OTA2"
 /// The apps that may update the system.
 pub fn allowed(path: &str) -> bool {
-    path == super::wifi::SETTINGS_APP || path == super::appstore::INSTALLER
+    path == super::wifi::SETTINGS_APP || path == super::appstore::INSTALLER || path == "/apps/home"
 }
 
 fn number(w: Option<&str>) -> Option<u32> {

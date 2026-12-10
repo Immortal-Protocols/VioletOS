@@ -3,6 +3,8 @@
 //! restart. Mirrors `build.rs`: occupies `room()` above the bento tiles and
 //! scrolls with them.
 use std::cell::Cell;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +27,11 @@ const CHEVRON_RIGHT: f32 = 20.0;
 pub const BOIL_EVERY: f64 = 260.0;
 
 const TRACK: Color = 0xFFD6D6D6;
+const STAGING: &str = "/data/home.ota-staging";
+const PIECE: usize = 64 << 10;
+const HASH_STEP: u32 = 2048;
+
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 pub const UPDATE_URL: Option<&str> = option_env!("VIOLET_UPDATE_URL");
 pub const SYSTEM_VERSION: Option<&str> = option_env!("VIOLET_SYSTEM_VERSION");
@@ -202,6 +209,169 @@ pub fn spawn_checker() -> Arc<Mutex<Option<u32>>> {
         }
     });
     latest
+}
+
+fn unhex_exact(s: &str, out: &mut [u8]) -> bool {
+    if s.len() != out.len() * 2 {
+        return false;
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        let Some(pair) = s.get(i * 2..i * 2 + 2) else { return false };
+        let Ok(v) = u8::from_str_radix(pair, 16) else { return false };
+        *slot = v;
+    }
+    true
+}
+
+fn read_exact_or_eof(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..])? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    Ok(got)
+}
+
+fn run_in_place_ota(url: &str) -> Result<u32, String> {
+    let info = violet::sys("update info");
+    let slot_sectors: u64 = violet::fields(&info)
+        .get("slot")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if slot_sectors == 0 {
+        return Err("updates unavailable on this slot".into());
+    }
+    let resp = violet::http::request_with_limit("GET", url, &[("User-Agent", "VioletOS-Home/1.0")], &[], 16 << 10)
+        .map_err(|e| format!("feed fetch failed: {e}"))?;
+    if resp.status != 200 {
+        return Err(format!("feed HTTP {}", resp.status));
+    }
+    let v: serde_json::Value = serde_json::from_str(&resp.text()).map_err(|_| "malformed feed".to_string())?;
+    let version = v.get("version").and_then(|x| x.as_u64()).and_then(|x| u32::try_from(x).ok()).ok_or("missing version")?;
+    let bundle_url = v.get("bundle_url").and_then(|x| x.as_str()).ok_or("missing bundle_url")?;
+    let bundle_size = v.get("bundle_size").and_then(|x| x.as_u64()).ok_or("missing bundle_size")?;
+    let manifest_hex = v.get("manifest_hex").and_then(|x| x.as_str()).ok_or("missing manifest_hex")?;
+    if !bundle_url.starts_with("https://") || bundle_size <= 512 || (bundle_size - 512) % 512 != 0 {
+        return Err("invalid bundle metadata".into());
+    }
+    let image_bytes = bundle_size - 512;
+    let total_sectors = (image_bytes / 512) as u32;
+    if u64::from(total_sectors) > slot_sectors {
+        return Err("update does not fit slot".into());
+    }
+
+    let mut manifest = [0u8; 512];
+    if !unhex_exact(manifest_hex, &mut manifest[..128]) {
+        return Err("invalid manifest_hex".into());
+    }
+    std::fs::write(STAGING, manifest).map_err(|e| format!("stage manifest: {e}"))?;
+    let m_ans = violet::sys("update manifest");
+    if !m_ans.trim().starts_with("ok") {
+        return Err(format!("update manifest: {}", m_ans.trim()));
+    }
+    let chk = violet::sys("update check");
+    if !chk.trim().starts_with("ok") {
+        return Err(format!("update check: {}", chk.trim()));
+    }
+
+    let (status, content_len, mut reader) =
+        violet::http::get_stream(bundle_url, &[("User-Agent", "VioletOS-Home/1.0")])
+            .map_err(|e| format!("bundle fetch failed: {e}"))?;
+    if status != 200 {
+        return Err(format!("bundle HTTP {status}"));
+    }
+    if let Some(cl) = content_len {
+        if cl != bundle_size {
+            return Err("bundle size mismatch".into());
+        }
+    }
+    // Verify the bundle's 512-byte header matches the checked feed manifest.
+    let mut header = [0u8; 512];
+    if read_exact_or_eof(&mut *reader, &mut header).map_err(|e| format!("read header: {e}"))? != 512 {
+        return Err("truncated bundle header".into());
+    }
+    if header[..128] != manifest[..128] {
+        return Err("bundle manifest mismatch".into());
+    }
+
+    let mut buf = vec![0u8; PIECE];
+    let mut written: u64 = 0;
+    let mut last_pct: u8 = 255;
+    while written < image_bytes {
+        let want = ((image_bytes - written) as usize).min(PIECE);
+        let got = read_exact_or_eof(&mut *reader, &mut buf[..want]).map_err(|e| format!("read bundle: {e}"))?;
+        if got == 0 {
+            return Err("download interrupted".into());
+        }
+        if got % 512 != 0 {
+            return Err("unaligned bundle piece".into());
+        }
+        std::fs::write(STAGING, &buf[..got]).map_err(|e| format!("stage piece: {e}"))?;
+        let sector = (written / 512) as u32;
+        let w_ans = violet::sys(&format!("update write {sector}"));
+        if !w_ans.trim().starts_with("ok") {
+            return Err(format!("update write: {}", w_ans.trim()));
+        }
+        written += got as u64;
+        let pct = ((written * 80) / image_bytes.max(1)).min(80) as u8;
+        if pct != last_pct {
+            last_pct = pct;
+            let _ = violet::sys(&format!("set ui.update dl|{version}|{pct}"));
+        }
+    }
+    let _ = std::fs::remove_file(STAGING);
+
+    // Full read-back SHA-256 verification (80-99% of the single loader).
+    let mut hashed: u32 = 0;
+    while hashed < total_sectors {
+        let step = (total_sectors - hashed).min(HASH_STEP);
+        let h_ans = violet::sys(&format!("update hash {hashed} {step}"));
+        if !h_ans.trim().starts_with("ok") {
+            return Err(format!("update hash: {}", h_ans.trim()));
+        }
+        hashed += step;
+        let pct = (80 + (u64::from(hashed) * 20) / u64::from(total_sectors).max(1)).min(99) as u8;
+        if pct != last_pct {
+            last_pct = pct;
+            let _ = violet::sys(&format!("set ui.update ver|{version}|{pct}"));
+        }
+    }
+
+    let apply = violet::sys("update apply");
+    if !apply.trim().starts_with("ok") {
+        return Err(format!("update apply: {}", apply.trim()));
+    }
+    Ok(version)
+}
+
+/// Start downloading, verifying, and staging the OTA update right on Home
+/// without navigating away to Settings.
+pub fn start_in_place_update(version_hint: u32) {
+    let Some(url) = UPDATE_URL else { return };
+    if IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = violet::sys(&format!("set ui.update dl|{version_hint}|0"));
+    std::thread::spawn(move || {
+        let _ = violet::sys("wakelock on");
+        let res = run_in_place_ota(url);
+        let _ = std::fs::remove_file(STAGING);
+        let _ = violet::sys("wakelock off");
+        IN_FLIGHT.store(false, Ordering::SeqCst);
+        match res {
+            Ok(v) => {
+                println!("home: in-place OTA staged version={v}");
+                let _ = violet::sys(&format!("set ui.update ready|{v}"));
+                violet::haptic("success");
+            }
+            Err(e) => {
+                println!("home: in-place OTA failed: {e}");
+                let _ = violet::sys("set ui.update -");
+            }
+        }
+    });
 }
 
 /// Draw a hand-drawn squiggly update mark (broken circular halo + downward arrow)

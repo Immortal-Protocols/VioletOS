@@ -159,6 +159,55 @@ pub fn get(url: &str, headers: &[(&str, &str)]) -> io::Result<Response> {
     request("GET", url, headers, &[])
 }
 
+/// Stream an HTTPS GET response body directly (for large payloads like signed OTA bundles).
+/// Returns `(status, content_length, reader)`.
+pub fn get_stream(url: &str, headers: &[(&str, &str)]) -> io::Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
+    if has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
+    }
+    let (host, path) = split(url)?;
+    let mut conn = connect(host)?;
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    conn.get_mut().write_all(req.as_bytes())?;
+    conn.get_mut().flush()?;
+
+    let mut line = String::new();
+    if read_line_bounded(&mut conn, &mut line, MAX_HEADER_LINE)? == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"));
+    }
+    let status = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::other(format!("bad status line {line:?}")))?;
+    let mut content_length: Option<u64> = None;
+    let mut total_header_bytes = line.len();
+    loop {
+        let read = read_line_bounded(&mut conn, &mut line, MAX_HEADER_LINE)?;
+        if read == 0 {
+            break;
+        }
+        total_header_bytes += read;
+        if total_header_bytes > MAX_HEADER_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "response headers too large"));
+        }
+        let l = line.trim_end();
+        if l.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().ok();
+            }
+        }
+    }
+    Ok((status, content_length, Box::new(conn)))
+}
+
 /// POST a body (e.g. JSON with `("Content-Type", "application/json")`).
 pub fn post(url: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<Response> {
     request("POST", url, headers, body)
