@@ -538,9 +538,7 @@ fn fade(canvas: &mut Canvas, ground: Color) {
         if a >= 1.0 {
             canvas.fill(Rect::new(r.x0, y, r.x1, y + 1), ground);
         } else if a > 0.0 {
-            for x in r.x0..r.x1 {
-                canvas.blend(x, y, ground, a);
-            }
+            canvas.blend_span_weight(y, r.x0, r.x1, ground, (a * 256.0) as u32);
         }
     }
 }

@@ -196,6 +196,7 @@ enum { FINGERPRINT = FILES + 1, FP_SLOT_STORAGE = 5,
 // 48 MiB GPU DRAM window; Open Runtime talks to it over OPEN_SLOT_GPU + a
 // 64 KiB shared window for /dev/dri/renderD128 (drm/msm).
 enum { GPU = FINGERPRINT + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
+       GPU_SLOT_NOTE = 3,
        GPU_IRQ_GIC = 209, GPU_IRQ_BADGE = 1u << 24,
        GPU_OPEN_WINDOW = 0x09300000, OPEN_GPU_WINDOW = 0x091d0000,
        GPU_OPEN_PAGES = 16, GPU_MMIO_VA = 0x0a000000, GPU_DRAM_VA = 0x10000000 };
@@ -742,6 +743,8 @@ static void prepare_process(unsigned id) {
   // but Power and Audio, which stay with this supervisor on core 0.
   unsigned core = service_core(id == STORAGE || id == USB_DIAG || id == CAMERA ? SERVICE_CORE_STORAGE
                                : id == RADIO ? SERVICE_CORE_RADIO
+                               : id == DISPLAY ? SERVICE_CORE_DISPLAY
+                               : id == TOUCH ? SERVICE_CORE_TOUCH
                                : id == POWER || id == AUDIO ? 0 : SERVICE_CORE_RUNTIME,
                                (unsigned)boot->numNodes);
   (void)core;
@@ -1619,9 +1622,16 @@ static void fg_mdss_frame_irq(void) {
   check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged, SEL4_DEPTH,
                         seL4_CapInitThreadCNode, display_note, SEL4_DEPTH,
                         seL4_AllRights, DISPLAY_FRAME_BADGE));
+#ifdef CONFIG_ENABLE_SMP_SUPPORT
+  unsigned mdss_core = service_core(SERVICE_CORE_DISPLAY, (unsigned)boot->numNodes);
+  seL4_Error err = seL4_IRQControl_GetTriggerCore(
+      seL4_CapIRQControl, FG_MDSS_GIC_IRQ, 0,
+      seL4_CapInitThreadCNode, irq, SEL4_DEPTH, mdss_core);
+#else
   seL4_Error err = seL4_IRQControl_GetTrigger(
       seL4_CapIRQControl, FG_MDSS_GIC_IRQ, 0,
       seL4_CapInitThreadCNode, irq, SEL4_DEPTH);
+#endif
   if (err) return;
   fg_mdss_irq_handler = irq;
   if (!seL4_IRQHandler_SetNotification(irq, badged)) {
@@ -1769,7 +1779,12 @@ static void open_runtime(void) {
     seL4_CPtr badged_touch = next_slot++, irq = next_slot++;
     check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged_touch, SEL4_DEPTH, seL4_CapInitThreadCNode,
                           notification, SEL4_DEPTH, seL4_AllRights, TOUCH_IRQ_BADGE));
+#ifdef CONFIG_ENABLE_SMP_SUPPORT
+    if (!seL4_IRQControl_GetTriggerCore(seL4_CapIRQControl, TOUCH_GIC_IRQ, 0, seL4_CapInitThreadCNode, irq, SEL4_DEPTH,
+                                        service_core(SERVICE_CORE_TOUCH, (unsigned)boot->numNodes))) {
+#else
     if (!seL4_IRQControl_GetTrigger(seL4_CapIRQControl, TOUCH_GIC_IRQ, 0, seL4_CapInitThreadCNode, irq, SEL4_DEPTH)) {
+#endif
       touch_irq_handler = irq;
       if (!seL4_IRQHandler_SetNotification(irq, badged_touch) &&
           !seL4_TCB_BindNotification(procs[TOUCH].task.thread, notification)) {
@@ -2359,6 +2374,8 @@ static void wire(void) {
           !seL4_TCB_BindNotification(procs[GPU].task.thread, gpu_note)) {
         check(seL4_CNode_Copy(procs[GPU].task.caps, GPU_SLOT_IRQ, CAP_BITS,
                               seL4_CapInitThreadCNode, gpu_irq, SEL4_DEPTH, seL4_AllRights));
+        check(seL4_CNode_Copy(procs[GPU].task.caps, GPU_SLOT_NOTE, CAP_BITS,
+                              seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH, seL4_CanRead));
       }
     }
 #endif

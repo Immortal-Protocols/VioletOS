@@ -2112,11 +2112,20 @@ impl Runtime {
     fn take_touches(&mut self, sample: bool) {
         // (at most eight batches: drain_reports)
         let mut reports = [(0i32, 0i32, false, false, None); 8 * TOUCH_REPORTS];
+        let mut hw_times_ns = [0u64; 8 * TOUCH_REPORTS];
+        let mut time_len = 0usize;
         let prev = self.ring.last_ns;
-        let (n, all) = app_motion::drain_reports(TOUCH_REPORTS, &mut reports, |first| self.ring.take(sample && first));
         let now = sys::now_ns();
+        let (n, all) = app_motion::drain_reports(TOUCH_REPORTS, &mut reports, |first| {
+            let (batch, times, count) = self.ring.take_timed(sample && first, now);
+            let copy_n = count.min(hw_times_ns.len() - time_len);
+            hw_times_ns[time_len..time_len + copy_n].copy_from_slice(&times[..copy_n]);
+            time_len += copy_n;
+            (batch, count)
+        });
         // the fingers beside the first, for an app that asked for several (violet::enable_multitouch)
         let mt = self.ring.multi.then(|| self.ring.take_slots());
+        let mut last_t = 0u64;
         for (k, &(x, y, down, cancel, slot)) in reports[..n].iter().enumerate() {
             if cancel {
                 // a lift Display owes for a contact it took away: the contact ends, nothing of it
@@ -2124,7 +2133,13 @@ impl Runtime {
                 self.touch_lost("Display took the contact away");
                 continue;
             }
-            self.touch_with_slot(x, y, down, slot, mt.is_none(), app_motion::report_time(prev, now, k, n));
+            let t_ns = if hw_times_ns[k] != 0 {
+                hw_times_ns[k].max(last_t)
+            } else {
+                app_motion::report_time(prev, now, k, n).max(last_t)
+            };
+            last_t = t_ns;
+            self.touch_with_slot(x, y, down, slot, mt.is_none(), t_ns);
         }
         if let Some((slots, m)) = mt {
             self.touch_slots(&slots[..m], now);
@@ -2248,7 +2263,7 @@ impl Runtime {
                         sys::timer_disarm(); // an expiry that came while we worked
                     }
                     if r.badge & sys::TOUCH_BADGE != 0 {
-                        self.ring.signalled = true;
+                        self.on_wake_badge();
                     }
                     continue;
                 }
@@ -2374,6 +2389,16 @@ impl Runtime {
         }
     }
 
+    fn on_wake_badge(&mut self) {
+        self.ring.signalled = true;
+        if !scanout::ready() && scanout::double_buffered() {
+            scanout::ask();
+            if scanout::ready() {
+                self.clear_motion_retry();
+            }
+        }
+    }
+
     /// Nothing left to do this pass. With the timer, sleep until the next
     /// Runtime poll, thread deadline or frame, or until an app calls; at
     /// EVENT_PRIORITY the wake-up runs ahead of the polling services. Without
@@ -2393,7 +2418,7 @@ impl Runtime {
         self.meter.slept_ns += woke - now;
         self.stats.pass_start = 0; // a pass measures work, not sleep
         if r.badge & sys::TOUCH_BADGE != 0 {
-            self.ring.signalled = true;
+            self.on_wake_badge();
         }
         if r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0 {
             let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
@@ -2435,7 +2460,7 @@ impl Runtime {
         if self.pending_open_ready() {
             wake = now;
         }
-        let next_frame = self.beam.frame_ns + u64::from(self.beam.period_us()) * 1000 + 200_000;
+        let next_frame = self.beam.next_vsync_ns(now);
         for app in self.apps.iter().flatten().filter(|a| a.life.state != lifecycle::State::Frozen) {
             if let Some(([_, y0, _, y1], _, _)) = app.surface.as_ref().and_then(|s| s.pending) {
                 // Just as the beam leaves the rows; or soon, while Display

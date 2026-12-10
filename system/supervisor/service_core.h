@@ -42,14 +42,19 @@
 // the browser's bottleneck. Core 0 keeps this supervisor, Power and Audio.
 // The app in front then runs on the A73 4 (runtime/open/sys.rs).
 enum { SERVICE_CORE_STORAGE = 5, SERVICE_CORE_RADIO = 6, SERVICE_CORE_RUNTIME = 1,
+       SERVICE_CORE_DISPLAY = 2, SERVICE_CORE_TOUCH = 3,
        SERVICE_CORES_NEEDED = 4, SERVICE_RUNTIME_CORES_NEEDED = 8 };
 #else
 enum { SERVICE_CORE_STORAGE = 2, SERVICE_CORE_RADIO = 3, SERVICE_CORE_RUNTIME = 0,
+       SERVICE_CORE_DISPLAY = 0, SERVICE_CORE_TOUCH = 0,
        SERVICE_CORES_NEEDED = 4, SERVICE_RUNTIME_CORES_NEEDED = 4 };
 #endif
 
 // `wanted` (0, or one of the cores above) on a kernel running `cores` cores.
 static inline unsigned service_core(unsigned wanted, unsigned cores) {
-  if (wanted && wanted == SERVICE_CORE_RUNTIME && cores < SERVICE_RUNTIME_CORES_NEEDED) return 0;
+  if (wanted &&
+      (wanted == SERVICE_CORE_RUNTIME || wanted == SERVICE_CORE_DISPLAY ||
+       wanted == SERVICE_CORE_TOUCH) &&
+      cores < SERVICE_RUNTIME_CORES_NEEDED) return 0;
   return cores >= SERVICE_CORES_NEEDED && wanted < cores ? wanted : 0;
 }

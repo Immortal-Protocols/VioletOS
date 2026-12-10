@@ -3570,6 +3570,7 @@ class FogonaExtractor:
                 self.graph.add_edge(CapEdge("GPU", irq_oid, Rights.ALL, "cnode_copy", slot=self.env.get("GPU_SLOT_IRQ", 2), source=f"{self.current_file}:{inner.line}"))
                 if "gpu_note" in lc:
                     self.graph.add_edge(CapEdge("GPU", lc["gpu_note"].obj_id, Rights.READ, "bound_ntfn", source=f"{self.current_file}:{inner.line}"))
+                    self.graph.add_edge(CapEdge("GPU", lc["gpu_note"].obj_id, Rights.READ, "cnode_copy", slot=self.env.get("GPU_SLOT_NOTE", 3), source=f"{self.current_file}:{inner.line}"))
                 continue
             self._exec_stmt(inner, li, lc, lt, lr, lrow, context_tag="gpu_open_window")
 

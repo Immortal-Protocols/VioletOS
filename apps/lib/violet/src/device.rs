@@ -22,11 +22,28 @@ pub use mac_host::{events, sys, Screen};
 pub const W: usize = 720;
 pub const H: usize = 1600;
 
+/// Snapshot returned by `SCREEN_IOC_VSYNC_INFO` (`0x5605`) or `SCREEN_IOC_WAIT_VSYNC`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VsyncInfo {
+    pub seq: u32,
+    pub period_us: u32,
+    pub timestamp_us: u64,
+}
+
+/// Monotonic clock in microseconds (`CLOCK_MONOTONIC`, same epoch as `OpenRT` VSync timestamps).
+pub fn monotonic_us() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec.max(0) as u64) * 1_000_000 + (ts.tv_nsec.max(0) as u64) / 1000
+}
+
 /// The app's mapped BGRA8888 surface.
 #[cfg(not(all(target_os = "macos", violet_mac_host)))]
 pub struct Screen {
     file: File,
     pix: *mut u32,
+    pacer: crate::frame::VsyncPacer,
+    vsync_supported: Option<bool>,
 }
 
 // The mapping lasts as long as the process; the compositor thread owns the
@@ -57,7 +74,7 @@ impl Screen {
             return Err(std::io::Error::last_os_error());
         }
         crate::frame::start_mark("screen");
-        Ok(Screen { file, pix: map as *mut u32 })
+        Ok(Screen { file, pix: map as *mut u32, pacer: crate::frame::VsyncPacer::new(), vsync_supported: None })
     }
 
     /// A canvas that draws straight into the screen surface, so `show` has
@@ -83,6 +100,8 @@ impl Screen {
                 }
             }
         }
+        let before = self.vsync_info();
+        let show_start_us = if before.is_some() { monotonic_us() } else { 0 };
         // PresentRect: x, y, width, height, buffer, flags.
         let words = [r.x0 as u32, r.y0 as u32, r.width() as u32, r.height() as u32, 0, 0];
         let mut bytes = [0u8; 24];
@@ -90,8 +109,57 @@ impl Screen {
             bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
         }
         let _ = self.file.write_all(&bytes);
+        if before.is_some() {
+            let end_us = monotonic_us();
+            let large = i64::from(r.width()) * i64::from(r.height()) >= (W * H / 2) as i64;
+            if let Some(after) = self.vsync_info() {
+                self.pacer.after_show(before, after, show_start_us, end_us, large);
+            }
+        }
         crate::frame::presented();
         crate::frame::start_mark("first frame");
+    }
+
+    /// Non-blocking query of the current panel frame sequence, period in µs, and latest
+    /// VSync start timestamp on `CLOCK_MONOTONIC` (`SCREEN_IOC_VSYNC_INFO`, `0x5605`).
+    pub fn vsync_info(&mut self) -> Option<VsyncInfo> {
+        if self.vsync_supported == Some(false) {
+            return None;
+        }
+        let mut info = [0u32; 4];
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), 0x5605, info.as_mut_ptr()) } != 0 {
+            if self.vsync_supported.is_none() {
+                self.vsync_supported = Some(false);
+            }
+            return None;
+        }
+        self.vsync_supported = Some(true);
+        let timestamp_us = u64::from(info[2]) | (u64::from(info[3]) << 32);
+        if info[1] == 0 || timestamp_us == 0 {
+            return None;
+        }
+        Some(VsyncInfo { seq: info[0], period_us: info[1], timestamp_us })
+    }
+
+    /// Mark the start of frame rendering so `VsyncPacer` measures total `draw + present` work.
+    pub fn begin_frame(&mut self) {
+        if self.vsync_supported != Some(false) {
+            self.pacer.begin_draw(monotonic_us());
+        }
+    }
+
+    /// Consume the currently due VSync slot when a paced frame skips `show()` (e.g. sub-pixel scroll).
+    pub fn skip_frame(&mut self) {
+        if self.vsync_supported != Some(false) {
+            self.pacer.skip_frame(monotonic_us());
+        }
+    }
+
+    /// Delay until the next hardware VSync minus the adaptive `draw + present` lead, or `None`
+    /// when `SCREEN_IOC_VSYNC_INFO` is unavailable.
+    pub fn vsync_due(&mut self) -> Option<std::time::Duration> {
+        let info = self.vsync_info()?;
+        Some(self.pacer.due(info, monotonic_us()))
     }
 
     /// Wait until the panel starts its next frame (SCREEN_IOC_WAIT_VSYNC);

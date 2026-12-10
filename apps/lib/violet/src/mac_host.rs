@@ -87,6 +87,18 @@ impl Screen {
         crate::keyboard::mac_synth::on_present(r);
     }
 
+    pub fn vsync_info(&mut self) -> Option<crate::device::VsyncInfo> {
+        None
+    }
+
+    pub fn begin_frame(&mut self) {}
+
+    pub fn skip_frame(&mut self) {}
+
+    pub fn vsync_due(&mut self) -> Option<Duration> {
+        None
+    }
+
     pub fn wait_vsync(&mut self) -> Option<(u32, u32)> {
         const PERIOD: Duration = Duration::from_micros(16_667);
         let elapsed = self.last_vsync.elapsed();

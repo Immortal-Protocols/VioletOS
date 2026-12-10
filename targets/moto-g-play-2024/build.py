@@ -920,6 +920,7 @@ def main():
     p.add_argument("--fp-probe", action="store_true", help="include Phase 1 read-only UFS/GPIO/QSEECOM fingerprint probe in the EL1 loader")
     p.add_argument("--fp-service", action="store_true", help="include Phase 2 isolated FINGERPRINT seL4 service and RO TA staging")
     p.add_argument("--fp-radio-raw", type=Path, help="override stock fogona radio.raw path for --fp-probe/--fp-service TA extraction")
+    p.add_argument("--no-gpu", action="store_true", help="omit Adreno 610 firmware and GPU service bring-up")
     p.add_argument("--gpu-firmware", type=Path, help="directory containing Adreno 610 SQE firmware (a630_sqe.fw, and default for a610_zap.{mdt,b02})")
     p.add_argument("--gpu-zap-dir", type=Path, help="optional directory containing Motorola-signed a610_zap.{mdt,b02} (defaults to --gpu-firmware)")
     p.add_argument("--firmware-source", choices=("ufs", "embed"), default="ufs",
@@ -933,6 +934,8 @@ def main():
     args = p.parse_args()
     if not 1 <= args.cores <= 8:
         p.error("--cores must be between 1 and 8")
+    if args.no_gpu and (args.gpu_firmware is not None or args.gpu_zap_dir is not None):
+        p.error("--no-gpu takes no --gpu-firmware or --gpu-zap-dir")
     if args.no_radio:
         if any(getattr(args, name) is not None for name in CACHED):
             p.error("--no-radio takes no firmware")
@@ -943,6 +946,21 @@ def main():
         cached_ipa = firmware_cache() / "ipa-firmware.tar"
         if cached_ipa.exists():
             args.ipa_firmware = cached_ipa
+    if not args.no_radio and not args.no_gpu and args.gpu_firmware is None:
+        cache = firmware_cache()
+        for cand in (cache / "gpu-firmware", cache / "service-ref/vendor-files/firmware"):
+            if not (cand / "a630_sqe.fw").is_file():
+                continue
+            zap_dir = None
+            for zcand in [args.gpu_zap_dir, cand, cache / "gpu-zap"]:
+                if zcand and (zcand / "a610_zap.mdt").is_file() and (zcand / "a610_zap.b02").is_file():
+                    zap_dir = zcand
+                    break
+            if zap_dir is not None:
+                args.gpu_firmware = cand
+                if args.gpu_zap_dir is None and zap_dir != cand:
+                    args.gpu_zap_dir = zap_dir
+                break
     build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware, firmware_source=args.firmware_source, allow_any_signed_modem=args.allow_any_signed_modem, initfs_layout=args.initfs_layout)
 
 

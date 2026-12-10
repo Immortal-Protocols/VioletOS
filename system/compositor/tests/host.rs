@@ -1882,3 +1882,668 @@ fn in_studio_the_screenshots_keys_are_where_its_card_draws_them() {
     let [x, y, w, h] = snapshot_rect(ALLOW);
     assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, true), None);
 }
+
+#[test]
+fn alpha_overlay_porter_duff_and_head_fade() {
+    let mut hw = Fake::new();
+    // Transparent DMA0 canvas (`0x0000_0000` background).
+    hw.screen[..PIXELS].fill(0x0000_0000);
+    // White clock/status ink over dark background (status bit 31 active + 85% battery + Wi-Fi).
+    let status = 0x8000_0000u32 | (1 << 16) | (1 << 17) | (85 << 18) | (10 * 60 + 25);
+    let mut pen = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
+    ui::paint_over(&mut pen, status, 0, &ui::VoiceRender::ZERO, ui::LIGHT_INK, false);
+    // Background pixel between glyphs must remain fully transparent so VIG0 shows through.
+    assert_eq!(hw.screen[(40 * W + 360) as usize], 0x0000_0000);
+    // Notice battery soft outline and anti-aliased glyph pixels carry real alpha in bits 31:24.
+    let mut saw_semi = false;
+    let mut saw_opaque = false;
+    for y in 16..52 {
+        for x in 16..704 {
+            let a = hw.screen[(y * W + x) as usize] >> 24;
+            saw_semi |= a > 0 && a < 255;
+            saw_opaque |= a == 255;
+        }
+    }
+    assert!(saw_semi && saw_opaque, "expected both anti-aliased and opaque ink pixels");
+
+    // Verify `head_fade` followed by dark Studio ink over transparent buffer composites via `overlay_blend`.
+    hw.screen[..(trusted::BAND_H * W) as usize].fill(0x0000_0000);
+    for y in 0..trusted::BAND_H {
+        let mut p = ui::Pen::new(&mut hw, Rect::new(0, y, W, y + 1));
+        ui::head_fade(&mut p, y);
+        ui::paint_over(&mut p, status, 0, &ui::VoiceRender::ZERO, ui::LIGHT_INK, true);
+    }
+    let fade_only = hw.screen[360];
+    assert_eq!(fade_only & 0x00ff_ffff, 0x00ff_ffff, "top fade holds white color");
+    assert!((fade_only >> 24) >= 200, "top edge fade near 94%");
+    let fade_foot = hw.screen[((trusted::BAND_H - 1) * W + 360) as usize];
+    assert!((fade_foot >> 24) < 16, "bottom of band fades to near zero");
+    // Straight-alpha hardware blend over a dark blue app pixel at row 0 must lighten strongly.
+    let app_bg = 0xff10_2040;
+    let shown_top = ui::overlay_blend(app_bg, fade_only);
+    assert!(((shown_top >> 16) & 255) > 200);
+    let shown_foot = ui::overlay_blend(app_bg, fade_foot);
+    assert!(((shown_foot >> 16) & 255) < 32);
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
+    use scene::Damage;
+
+    struct ZcAlphaBoard {
+        fb: [Vec<u32>; 2],
+        open: [Vec<u32>; 2],
+        fb_front: usize,
+        fb_back: usize,
+        fb_pending: Option<(usize, u32)>,
+        fb_dirty: bool,
+        fb_stale: [Damage; 2],
+        alpha_clean_h: [u32; 2],
+        zc_hw_active: bool,
+        zc_vig0_rect: Option<Rect>,
+        zc_vig0_buf: usize,
+        zc_target: Option<(Rect, usize)>,
+        zc_dirty: bool,
+        zc_pending: Option<(usize, u32)>,
+        zc_dma_want_h: u32,
+        zc_dma_hw_h: u32,
+        open_ro_stale: [Damage; 2],
+        ro_invalidations: Vec<(usize, u32, u32)>,
+        open_rows_calls: usize,
+        blit_open_calls: usize,
+        cleaned_open: Vec<(usize, Rect)>,
+        clock: u32,
+        now: u64,
+        key_win: [u8; 4096],
+        pin: Option<([u8; 32], [u8; 16], u32)>,
+        pin_failures: u32,
+        next_tap: Option<(i32, i32, bool)>,
+    }
+    impl ZcAlphaBoard {
+        fn new() -> Self {
+            let mut s1 = Damage::new();
+            s1.add(SCREEN);
+            Self {
+                fb: [vec![0xffff_00ff; PIXELS + TAIL_WORDS], vec![0xffff_00ff; PIXELS + TAIL_WORDS]],
+                open: [vec![0; PIXELS], vec![0; PIXELS]],
+                fb_front: 0,
+                fb_back: 1,
+                fb_pending: None,
+                fb_dirty: false,
+                fb_stale: [Damage::new(), s1],
+                alpha_clean_h: [0; 2],
+                zc_hw_active: false,
+                zc_vig0_rect: None,
+                zc_vig0_buf: 0,
+                zc_target: None,
+                zc_dirty: false,
+                zc_pending: None,
+                zc_dma_want_h: trusted::BAND_H,
+                zc_dma_hw_h: 0,
+                open_ro_stale: [Damage::new(), Damage::new()],
+                ro_invalidations: Vec::new(),
+                open_rows_calls: 0,
+                blit_open_calls: 0,
+                cleaned_open: Vec::new(),
+                clock: 0,
+                now: 1_000_000_000,
+                key_win: [0; 4096],
+                pin: None,
+                pin_failures: 0,
+                next_tap: None,
+            }
+        }
+        fn fill_open_gpu(&mut self, buf: usize, r: Rect, px: u32) {
+            for y in r.y0..r.y1 {
+                let a = (y * W + r.x0) as usize;
+                let b = (y * W + r.x1) as usize;
+                self.open[buf & 1][a..b].fill(px);
+            }
+        }
+        fn shown_pixel(&self, x: u32, y: u32) -> u32 {
+            if self.zc_hw_active {
+                let bg = self.open[self.zc_vig0_buf & 1][(y * W + x) as usize];
+                if y < self.zc_dma_hw_h {
+                    let ov = self.fb[self.fb_front & 1][(y * W + x) as usize];
+                    ui::overlay_blend(bg, ov)
+                } else {
+                    bg
+                }
+            } else {
+                self.fb[self.fb_front & 1][(y * W + x) as usize]
+            }
+        }
+        fn sync_fb_back(&mut self, max_h: u32) {
+            let (front, back) = (self.fb_front & 1, self.fb_back & 1);
+            let max_h = max_h.min(H);
+            if self.zc_target.is_some() {
+                let copy_limit = self.alpha_clean_h[front].min(max_h);
+                if max_h > copy_limit {
+                    let y0 = trusted::BAND_H.min(max_h).max(copy_limit);
+                    if y0 < max_h {
+                        let clear_r = Rect::new(0, y0, W, max_h);
+                        self.fb[back][(y0 * W) as usize..(max_h * W) as usize].fill(0);
+                        self.fb_stale[back].subtract(clear_r);
+                        self.fb_stale[front].add(clear_r);
+                    }
+                }
+                let back_clean = self.alpha_clean_h[back];
+                if back_clean < copy_limit {
+                    let dirty_y0 = back_clean.max(trusted::BAND_H.min(copy_limit));
+                    if dirty_y0 < copy_limit {
+                        self.fb_stale[back].add(Rect::new(0, dirty_y0, W, copy_limit));
+                    }
+                }
+                let copy_rect = Rect::new(0, 0, W, copy_limit);
+                let mut sync = Damage::new();
+                for p in self.fb_stale[back].rects() {
+                    let hit = p.intersect(&copy_rect);
+                    if !hit.is_empty() {
+                        sync.add(hit);
+                    }
+                }
+                self.fb_stale[back].subtract(copy_rect);
+                for p in sync.rects() {
+                    for y in p.y0..p.y1 {
+                        let a = (y * W + p.x0) as usize;
+                        let b = (y * W + p.x1) as usize;
+                        let s = self.fb[front][a..b].to_vec();
+                        self.fb[back][a..b].copy_from_slice(&s);
+                    }
+                }
+                self.alpha_clean_h[back] = max_h;
+                return;
+            }
+            let sync = self.fb_stale[back].take();
+            for p in sync.rects() {
+                for y in p.y0..p.y1 {
+                    let a = (y * W + p.x0) as usize;
+                    let b = (y * W + p.x1) as usize;
+                    let s = self.fb[front][a..b].to_vec();
+                    self.fb[back][a..b].copy_from_slice(&s);
+                }
+            }
+        }
+        fn vsync(&mut self, d: &mut server::Display) -> bool {
+            let fb_done = self.fb_pending.take();
+            let zc_done = self.zc_pending.take();
+            if fb_done.is_none() && zc_done.is_none() {
+                return false;
+            }
+            if let Some((buf, _)) = fb_done {
+                self.fb_front = buf;
+                self.fb_back = 1 - buf;
+            }
+            let mut comp_done = false;
+            if let Some((open_buf, _)) = zc_done {
+                if open_buf != 0xff {
+                    self.zc_vig0_buf = open_buf & 1;
+                    comp_done = d.comp.frame_done(self, false);
+                }
+            }
+            if !comp_done {
+                d.comp.flips = d.comp.flips.wrapping_add(1);
+            }
+            d.tick(self);
+            true
+        }
+    }
+    impl Hardware for ZcAlphaBoard {
+        fn classic_row(&mut self, _: u32, _: usize, _: &mut [u32; CLASSIC_W]) {}
+        fn scanout(&mut self) -> &mut [u32] {
+            &mut self.fb[self.fb_back & 1]
+        }
+        fn scanout_row(&mut self, y: usize) -> &[u32] {
+            let at = y * W as usize;
+            &self.fb[self.fb_front & 1][at..at + W as usize]
+        }
+        fn ticks(&mut self) -> u32 { self.clock }
+        fn ticks_per_ms(&mut self) -> u32 { 1000 }
+        fn set_open_gpu_dma(&mut self, buf: usize, gpu_dma: bool) {
+            if gpu_dma {
+                self.open_ro_stale[buf & 1].add(SCREEN);
+            }
+        }
+        fn open_surface(&mut self, buf: usize) -> Option<&[u32]> {
+            self.open_surface_rows(buf, 0, H)
+        }
+        fn open_surface_rows(&mut self, buf: usize, y0: u32, y1: u32) -> Option<&[u32]> {
+            let idx = buf & 1;
+            if y0 < y1 {
+                let want = Rect::new(0, y0, W, y1.min(H));
+                let mut hit = Damage::new();
+                for p in self.open_ro_stale[idx].rects() {
+                    let sub = p.intersect(&want);
+                    if !sub.is_empty() {
+                        hit.add(sub);
+                    }
+                }
+                for p in hit.rects() {
+                    self.open_ro_stale[idx].subtract(*p);
+                    self.ro_invalidations.push((idx, p.y0, p.y1));
+                }
+            }
+            Some(&self.open[idx])
+        }
+        fn open_rows(&mut self, buf: usize, r: Rect) {
+            self.open_rows_calls += 1;
+            let _ = self.open_surface_rows(buf, r.y0, r.y1);
+            let dst = self.fb_back & 1;
+            for y in r.y0..r.y1 {
+                let a = (y * W + r.x0) as usize;
+                let b = (y * W + r.x1) as usize;
+                self.fb[dst][a..b].copy_from_slice(&self.open[buf & 1][a..b]);
+            }
+        }
+        fn blit_open(&mut self, buf: usize, r: Rect) -> bool {
+            self.blit_open_calls += 1;
+            let _ = self.open_surface_rows(buf, r.y0, r.y1);
+            let dst = self.fb_back & 1;
+            for y in r.y0..r.y1 {
+                let a = (y * W + r.x0) as usize;
+                let b = (y * W + r.x1) as usize;
+                self.fb[dst][a..b].copy_from_slice(&self.open[buf & 1][a..b]);
+            }
+            true
+        }
+        fn glyph(&self, c: u8) -> Option<[u8; 5]> {
+            (c != b' ').then_some([0x7f; 5])
+        }
+        fn has_open_layer(&mut self) -> bool { true }
+        fn open_layer_shadow_latched(&self) -> bool { true }
+        fn open_layer_alpha(&self) -> bool { true }
+        fn set_overlay_height(&mut self, h: u32) {
+            self.zc_dma_want_h = h.clamp(trusted::BAND_H, H);
+        }
+        fn overlay_height(&self) -> u32 {
+            if self.zc_hw_active { self.zc_dma_hw_h } else { 0 }
+        }
+        fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
+            match rows {
+                Some(r) => {
+                    assert_eq!(r, SCREEN, "alpha VIG0 must cover full-screen 0..1600");
+                    let want = Some((r, buf & 1));
+                    if !self.zc_hw_active || self.zc_target != want {
+                        self.zc_target = want;
+                        self.zc_dirty = true;
+                    }
+                    true
+                }
+                None => {
+                    if self.zc_hw_active || self.zc_target.is_some() {
+                        self.zc_target = None;
+                        self.zc_dirty = true;
+                    }
+                    true
+                }
+            }
+        }
+        fn clean_open(&mut self, buf: usize, r: Rect) {
+            self.cleaned_open.push((buf & 1, r));
+        }
+        fn scanout_double_buffered(&self) -> bool { true }
+        fn scanout_ready(&self) -> bool { self.fb_pending.is_none() }
+        fn scanout_wrote(&mut self, r: Rect) {
+            let r = r.intersect(&SCREEN);
+            if r.is_empty() {
+                return;
+            }
+            self.fb_stale[self.fb_back & 1].subtract(r);
+            self.fb_stale[self.fb_front & 1].add(r);
+            if self.zc_target.is_none() && r.y1 > trusted::BAND_H {
+                self.alpha_clean_h[self.fb_back & 1] = 0;
+            }
+            self.fb_dirty = true;
+        }
+        fn scanout_sync_back(&mut self) {
+            if self.fb_pending.is_some() {
+                return;
+            }
+            let h = if self.zc_target.is_some() { self.zc_dma_want_h } else { H };
+            self.sync_fb_back(h);
+        }
+        fn scanout_commit(&mut self) {
+            if !self.fb_dirty && !self.zc_dirty && self.zc_dma_want_h == self.zc_dma_hw_h {
+                return;
+            }
+            let (front, back) = (self.fb_front & 1, self.fb_back & 1);
+            if let Some((rows, open_buf)) = self.zc_target {
+                let dma_h = self.zc_dma_want_h.clamp(trusted::BAND_H, H);
+                if !self.zc_hw_active {
+                    if self.fb_pending.is_some() || self.zc_pending.is_some() {
+                        return;
+                    }
+                    let fb_update = self.fb_dirty;
+                    if fb_update {
+                        self.sync_fb_back(dma_h);
+                        self.fb_dirty = false;
+                    }
+                    self.zc_dirty = false;
+                    self.zc_hw_active = true;
+                    self.zc_vig0_rect = Some(rows);
+                    self.zc_dma_hw_h = dma_h;
+                    self.zc_pending = Some((open_buf & 1, self.clock));
+                    if fb_update {
+                        self.fb_pending = Some((back, self.clock));
+                    }
+                    return;
+                }
+                let dma_resize = dma_h != self.zc_dma_hw_h;
+                let do_zc = self.zc_dirty && self.zc_pending.is_none();
+                let do_fb = (self.fb_dirty || dma_resize) && self.fb_pending.is_none();
+                if !do_zc && !do_fb {
+                    return;
+                }
+                if do_zc {
+                    self.zc_dirty = false;
+                    self.zc_vig0_rect = Some(rows);
+                    self.zc_pending = Some((open_buf & 1, self.clock));
+                }
+                if do_fb {
+                    let target_fb = if self.fb_dirty {
+                        self.sync_fb_back(dma_h);
+                        self.fb_dirty = false;
+                        back
+                    } else {
+                        front
+                    };
+                    self.zc_dma_hw_h = dma_h;
+                    self.fb_pending = Some((target_fb, self.clock));
+                }
+                return;
+            }
+            if self.fb_pending.is_some() || (self.zc_hw_active && self.zc_pending.is_some()) {
+                return;
+            }
+            let fb_update = self.fb_dirty;
+            if fb_update {
+                self.sync_fb_back(H);
+                self.fb_dirty = false;
+            }
+            if self.zc_hw_active {
+                self.zc_dirty = false;
+                self.zc_hw_active = false;
+                self.zc_vig0_rect = None;
+                self.zc_dma_hw_h = 0;
+                if fb_update {
+                    self.fb_pending = Some((back, self.clock));
+                } else {
+                    self.zc_pending = Some((0xff, self.clock));
+                }
+            } else if fb_update {
+                self.zc_dirty = false;
+                self.fb_pending = Some((back, self.clock));
+            } else {
+                self.zc_dirty = false;
+            }
+        }
+    }
+    impl server::Board for ZcAlphaBoard {
+        fn now_ns(&mut self) -> u64 { self.now }
+        fn ring_live(&mut self) -> bool { false }
+        fn ring_next(&mut self) -> Option<(i32, i32, bool)> { None }
+        fn sample(&mut self) -> Option<(i32, i32, bool)> { self.next_tap }
+        fn key_window(&mut self) -> &mut [u8] { &mut self.key_win }
+        fn key_send(&mut self, len: usize) -> u32 {
+            let Some((r, parts)) = server::vfsproto::decode(&self.key_win, len) else {
+                return protocol::INVALID;
+            };
+            let (a, b) = parts[3];
+            let data = self.key_win[a..b].to_vec();
+            let mut state = server::vfsproto::OPEN;
+            if r.op == server::vfsproto::UNLOCK {
+                match (self.pin, data.get(server::vfsproto::ENTROPY..server::vfsproto::ENTROPY + 32)) {
+                    (Some(_), None) => state = server::vfsproto::LOCKED,
+                    (Some((want, _, _)), Some(secret)) => {
+                        self.pin_failures += 1;
+                        if secret == want {
+                            self.pin_failures = 0;
+                        } else {
+                            state = server::vfsproto::WRONG;
+                        }
+                    }
+                    (None, _) => {}
+                }
+            } else if r.op == server::vfsproto::SETPIN {
+                let rest = &data[server::vfsproto::ENTROPY..];
+                let flags = server::vfsproto::le32(rest, 0);
+                if let Some((want, _, _)) = self.pin {
+                    if &rest[24..56] != want.as_slice() {
+                        state = server::vfsproto::WRONG;
+                    }
+                }
+                if state == server::vfsproto::OPEN {
+                    self.pin = (flags & server::vfsproto::KEY_NEW != 0).then(|| {
+                        (rest[56..88].try_into().unwrap(), rest[8..24].try_into().unwrap(), server::vfsproto::le32(rest, 4))
+                    });
+                }
+            }
+            self.key_win[..len].fill(0);
+            let (pin_set, salt, iterations) = match self.pin {
+                Some((_, s, n)) => (true, s, n),
+                None => (false, [0; 16], 0),
+            };
+            let info = server::vfsproto::KeyInfo {
+                state, pin_set, alnum: false, formatted: false, seal: 0,
+                failures: self.pin_failures, iterations, wait: 0, salt,
+            };
+            info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
+            server::vfsproto::reply(&mut self.key_win, 0, 0, state, server::vfsproto::KEYINFO, false);
+            protocol::OK
+        }
+        fn kdf_iterations(&mut self) -> u32 { 1 }
+    }
+
+    let mut b = ZcAlphaBoard::new();
+    let mut d = server::Display::new();
+    let open = server::OPEN;
+    let status0 = 0x8000_0000u32 | (1 << 16) | (1 << 17) | (80 << 18) | (10 * 60);
+    let mut sync = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    sync.put_text(b"Scroll");
+    sync.data[24..28].copy_from_slice(&status0.to_le_bytes());
+    assert_eq!(d.call(&mut b, open, sync).op, protocol::OK);
+
+    // 1. First GPU-DMA frame (`buf 0`, bright top color `0xff22_4488`): enters full-screen `VIG0` (`0..1600`)
+    //    + transparent ARGB8888 `DMA0` band, and `band_ink` invalidates ONLY rows `16..48`.
+    b.fill_open_gpu(0, SCREEN, 0xff22_4488);
+    let mut show0 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show0.arg = (H << 16) | W;
+    show0.data[0] = 0;
+    show0.data[1] = 1; // OPEN_GPU_DMA = true
+    assert_eq!(d.call(&mut b, open, show0).op, protocol::OK);
+    assert!(b.vsync(&mut d));
+    assert!(b.zc_hw_active);
+    assert_eq!(b.zc_vig0_rect, Some(SCREEN), "VIG0 scans 0..1600, not 72..1600");
+    assert_eq!(b.zc_dma_hw_h, trusted::BAND_H, "DMA0 only scans status band rows 0..72");
+    assert_eq!(b.open_rows_calls, 0);
+    assert_eq!(b.blit_open_calls, 0);
+    assert_eq!(b.ro_invalidations, vec![(0, 16, 48)], "only 16..48 invalidated for band_ink");
+    // Pixel under empty band area (`x=5, y=40` / `x=360, y=40`) has `alpha == 0` in `DMA0`, showing `VIG0` underneath!
+    assert_eq!(b.fb[b.fb_front & 1][(40 * W + 360) as usize], 0x0000_0000);
+    assert_eq!(b.shown_pixel(360, 40), 0xff22_4488, "app pixel visible through transparent DMA0 band");
+    assert_eq!(b.shown_pixel(360, 800), 0xff22_4488);
+
+    // 2. Decoupled flips: advance frame clock & dirty `DMA0` (`fb_pending = Some`, `zc_pending = None`),
+    //    and verify `OpenRT` STILL gets `back_ready = 1` and arms `VIG0` (`buf 1`) concurrently!
+    b.ro_invalidations.clear();
+    b.now += 20_000_000;
+    b.clock += 20;
+    let mut sync_clk = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    sync_clk.put_text(b"Scroll");
+    sync_clk.data[24..28].copy_from_slice(&(status0 + 1).to_le_bytes());
+    assert_eq!(d.call(&mut b, open, sync_clk).op, protocol::OK);
+    assert!(b.fb_pending.is_some() && b.zc_pending.is_none(), "DMA0 band update pending");
+
+    let back_during_dma = d.call(&mut b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_BACK, 0));
+    assert_eq!(back_during_dma.data[1], 1, "DMA0 band flip must NOT block OpenRT back_ready");
+    b.fill_open_gpu(1, SCREEN, 0xffcc_eedd);
+    let mut show1 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show1.arg = (H << 16) | W;
+    show1.data[0] = 1;
+    show1.data[1] = 1;
+    assert_eq!(d.call(&mut b, open, show1).op, protocol::OK);
+    assert!(b.fb_pending.is_some() && b.zc_pending.is_some(), "VIG0 & DMA0 both armed for next VSync independently");
+    assert!(b.vsync(&mut d));
+    assert_eq!(b.shown_pixel(360, 40), 0xffcc_eedd, "new app pixels visible behind alpha band immediately after VSync");
+    assert_eq!(b.shown_pixel(360, 800), 0xffcc_eedd);
+    assert_eq!(b.blit_open_calls, 0);
+
+    // 3. Conversely, when `VIG0` is in-flight (`zc_pending`), `DMA0` band update still paints (`scanout_ready == true`)!
+    b.fill_open_gpu(0, SCREEN, 0xff11_3355);
+    let mut show2 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show2.arg = (H << 16) | W;
+    show2.data[0] = 0;
+    show2.data[1] = 1;
+    assert_eq!(d.call(&mut b, open, show2).op, protocol::OK);
+    assert!(b.zc_pending.is_some() && b.scanout_ready());
+    b.now += 20_000_000;
+    b.clock += 20;
+    let mut sync2 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    sync2.put_text(b"Scroll");
+    sync2.data[24..28].copy_from_slice(&(status0 + 2).to_le_bytes());
+    assert_eq!(d.call(&mut b, open, sync2).op, protocol::OK);
+    assert!(b.fb_pending.is_some() && b.zc_pending.is_some(), "DMA0 commits independently while VIG0 flip pending");
+    assert!(b.vsync(&mut d));
+
+    // 4. App -> Prompt (Covered) -> App clears stale opaque Prompt pixels before DMA0 re-enables!
+    let mut prompt = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PROMPT, 1);
+    prompt.arg = 77;
+    prompt.put_text(b"Camera");
+    assert_eq!(d.call(&mut b, open, prompt).op, protocol::OK);
+    assert!(!b.zc_hw_active);
+    assert!(b.vsync(&mut d));
+    assert_ne!(b.shown_pixel(360, trusted::PROMPT_Y + 40), 0xff11_3355);
+    // Dismiss prompt -> returns to full-screen VIG0 (0..1600) + fresh transparent DMA0 band (no Prompt/opaque leak!).
+    let [bx, by, bw, bh] = trusted::prompt_rect(trusted::DENY);
+    let (tx, ty) = ((bx + bw / 2) as i32, (by + bh / 2) as i32);
+    b.now += 1_000_000_000;
+    b.clock += 1000;
+    b.next_tap = Some((tx, ty, true));
+    d.tick(&mut b);
+    let _ = b.vsync(&mut d);
+    b.now += 50_000_000;
+    b.clock += 50;
+    b.next_tap = Some((tx, ty, false));
+    d.tick(&mut b);
+    let _ = b.vsync(&mut d);
+    assert!(b.zc_hw_active);
+    assert_eq!(b.zc_vig0_rect, Some(SCREEN));
+    assert_eq!(b.fb[b.fb_front & 1][(40 * W + 360) as usize], 0x0000_0000, "transparent background restored cleanly after Prompt");
+    assert_eq!(b.shown_pixel(360, 40), 0xff11_3355);
+    assert_eq!(b.shown_pixel(360, 800), 0xff11_3355);
+
+    // 5. Prompt arrives while a `VIG0` flip (`zc_pending`) is still in-flight: must NOT drop Prompt!
+    b.fill_open_gpu(1, SCREEN, 0xff55_6677);
+    let mut show3 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show3.arg = (H << 16) | W;
+    show3.data[0] = 1;
+    show3.data[1] = 1;
+    assert_eq!(d.call(&mut b, open, show3).op, protocol::OK);
+    assert!(b.zc_pending.is_some() && b.fb_pending.is_none());
+    let mut prompt2 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PROMPT, 1);
+    prompt2.arg = 88;
+    prompt2.put_text(b"Mic");
+    assert_eq!(d.call(&mut b, open, prompt2).op, protocol::OK);
+    // VSync 1 retires `VIG0` (`zc_pending`), then `d.tick` immediately commits the buffered Prompt frame.
+    assert!(b.vsync(&mut d));
+    assert!(!b.zc_hw_active);
+    assert!(b.fb_pending.is_some(), "buffered Prompt frame must still commit after zc_pending clears");
+    assert!(b.vsync(&mut d));
+    assert_ne!(b.shown_pixel(360, trusted::PROMPT_Y + 40), 0xff55_6677, "Prompt frame was not dropped");
+    // Dismiss `prompt2` so the UI returns to `Mode::App` before section #6.
+    b.now += 1_000_000_000;
+    b.clock += 1000;
+    b.next_tap = Some((tx, ty, true));
+    d.tick(&mut b);
+    let _ = b.vsync(&mut d);
+    b.now += 50_000_000;
+    b.clock += 50;
+    b.next_tap = Some((tx, ty, false));
+    d.tick(&mut b);
+    b.next_tap = None;
+    let _ = b.vsync(&mut d);
+
+    // 6. Lock -> PIN -> App(band 72) -> App(droplet 72->300) multi-flip regression:
+    //    No opaque Lock/PIN pixels leak onto either buffer when DMA0 grows below BAND_H.
+    let tap_key = |b: &mut ZcAlphaBoard, d: &mut server::Display, ch: usize| {
+        let [x, y, w, h] = trusted::pad_rect(ch);
+        b.now += 800_000_000;
+        b.clock += 800;
+        b.next_tap = Some(((x + w / 2) as i32, (y + h / 2) as i32, true));
+        d.tick(b);
+        let _ = b.vsync(d);
+        b.now += 50_000_000;
+        b.clock += 50;
+        b.next_tap = Some(((x + w / 2) as i32, (y + h / 2) as i32, false));
+        d.tick(b);
+        b.next_tap = None;
+        let _ = b.vsync(d);
+    };
+    let enter_pin = |b: &mut ZcAlphaBoard, d: &mut server::Display, code: &str| {
+        for c in code.bytes() {
+            tap_key(b, d, if c == b'0' { 10 } else { (c - b'1') as usize });
+        }
+        tap_key(b, d, 11);
+        for _ in 0..20 {
+            let r = d.call(b, open, protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED));
+            let _ = b.vsync(d);
+            if r.value & protocol::ST_CHECKING == 0 {
+                break;
+            }
+        }
+    };
+    let mut pass = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_PASSCODE, 1);
+    pass.put_text(&core::array::from_fn::<u8, 32, _>(|i| i as u8 * 7 + 1));
+    assert_eq!(d.call(&mut b, open, pass).op, protocol::OK);
+    let _ = b.vsync(&mut d);
+    enter_pin(&mut b, &mut d, "1357");
+    enter_pin(&mut b, &mut d, "1357");
+    assert_ne!(d.state(&mut b) & protocol::ST_PIN_SET, 0);
+    assert_eq!(d.call(&mut b, server::RUNTIME_BADGE, protocol::Message::new(protocol::EXECUTE, protocol::POWER, 1)).op, protocol::OK);
+    let _ = b.vsync(&mut d);
+    let sync_wake = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+    assert_eq!(d.call(&mut b, open, sync_wake).op, protocol::OK);
+    let _ = b.vsync(&mut d);
+    assert!(!b.zc_hw_active && (d.state(&mut b) & protocol::ST_LOCKED) != 0);
+    enter_pin(&mut b, &mut d, "0000");
+    enter_pin(&mut b, &mut d, "1357");
+    assert_eq!(d.state(&mut b) & protocol::ST_LOCKED, 0);
+    b.fill_open_gpu(0, SCREEN, 0xff22_4488);
+    let mut show4 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    show4.arg = (H << 16) | W;
+    show4.data[0] = 0;
+    show4.data[1] = 1;
+    assert_eq!(d.call(&mut b, open, show4).op, protocol::OK);
+    assert!(b.vsync(&mut d));
+    assert_eq!(b.zc_dma_hw_h, trusted::BAND_H);
+
+    // Enable active voice (`SYNC_VOICE`) so non-covering side droplet renders in rows ~200..400,
+    // driving two consecutive `DMA0` flips across both `fb[0]` and `fb[1]`.
+    for i in 0..4u32 {
+        let mut sync_v = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+        sync_v.put_text(b"Scroll");
+        sync_v.data[24..28].copy_from_slice(&(status0 + i).to_le_bytes());
+        sync_v.tail[4] = protocol::VOICE_ACTIVE;
+        b.now += 20_000_000;
+        b.clock += 20;
+        assert_eq!(d.call(&mut b, open, sync_v).op, protocol::OK);
+        let _ = b.vsync(&mut d);
+        b.now += 20_000_000;
+        b.clock += 20;
+        d.tick(&mut b);
+        let _ = b.vsync(&mut d);
+    }
+    assert!(b.zc_dma_hw_h > trusted::BAND_H, "DMA0 grew below BAND_H for side droplet");
+    // Across all DMA0 flips while droplet grows below BAND_H, row 120 (outside droplet, inside `72..dma_h`)
+    // must be 100% transparent in `SCANOUT` (`0x0000_0000`), revealing `0xff22_4488`, never stale Lock UI!
+    assert_eq!(b.fb[b.fb_front & 1][(120 * W + 360) as usize], 0x0000_0000);
+    assert_eq!(b.shown_pixel(360, 120), 0xff22_4488);
+    // Step another flip onto the alternate buffer and re-check transparency on row 120.
+    b.now += 20_000_000;
+    b.clock += 20;
+    d.tick(&mut b);
+    let _ = b.vsync(&mut d);
+    assert_eq!(b.fb[b.fb_front & 1][(120 * W + 360) as usize], 0x0000_0000);
+    assert_eq!(b.shown_pixel(360, 120), 0xff22_4488);
+}

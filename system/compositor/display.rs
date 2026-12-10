@@ -91,6 +91,17 @@ pub trait Hardware {
     fn open_layer_shadow_latched(&self) -> bool {
         false
     }
+    /// Whether the hardware overlay stage (`DMA0`) alpha-blends transparent ARGB8888
+    /// `SCANOUT` over full-screen `VIG0` (`OPEN_SURFACE[0/1]` rows `0..1600`).
+    fn open_layer_alpha(&self) -> bool {
+        false
+    }
+    /// Inform hardware overlay pipe (`DMA0`) how many rows from row 0 it should scan (`BAND_H..=H`).
+    fn set_overlay_height(&mut self, _h: u32) {}
+    /// Active overlay height in rows (`0` unless dual-pipe alpha overlay is active).
+    fn overlay_height(&self) -> u32 {
+        0
+    }
     /// Rectangle `r` of the Open Runtime's surface `buf` (mapped cached) back
     /// to memory, where the layer reads it.
     fn clean_open(&mut self, _buf: usize, _r: Rect) {}
@@ -106,6 +117,11 @@ pub trait Hardware {
     /// transaction). None: they are painted in scanout over a copy of the rows, as before.
     fn open_surface(&mut self, _buf: usize) -> Option<&[u32]> {
         None
+    }
+    /// Like `open_surface`, but scopes any read-only CPU cache invalidation to rows `y0..y1`
+    /// when `gpu_dma[buf]` is active (avoiding 4.6 MiB invalidation for a 72-row `band_ink` read).
+    fn open_surface_rows(&mut self, buf: usize, _y0: u32, _y1: u32) -> Option<&[u32]> {
+        self.open_surface(buf)
     }
     /// Write `px` into scanout's row `y` from column `x0` on (one store a pixel, in order: scanout
     /// may be device memory, where every access must be aligned to its own size).
@@ -125,6 +141,11 @@ pub trait Hardware {
     }
     /// Block briefly until any pending scanout flip completes (only for synchronous clear/classic).
     fn wait_scanout_ready(&mut self) {}
+    /// Poll whether a double-buffered `VIG0` hardware flip just latched at VSync
+    /// before the `FRAME_SIGNAL` IRQ ran, allowing `frame_done` to retire early cleanly.
+    fn scanout_poll_hw(&mut self) -> bool {
+        false
+    }
     /// Complete an overdue double-buffered scanout flip if VSync IRQ was delayed.
     fn scanout_poll_late(&mut self) -> bool {
         false
@@ -330,6 +351,8 @@ pub struct Compositor {
     pub overlay_wanted: bool,
     /// What of the app's frames the composition left to the overlay's print since its last.
     pub overlay_left: Rect,
+    /// Deferred layer->scanout copy when transitioning off zero-copy while `DMA0` flip is in flight.
+    uncover_copy: Option<(usize, Rect)>,
 }
 
 impl Compositor {
@@ -350,6 +373,20 @@ impl Compositor {
             overlay: Rect::new(0, 0, 0, 0),
             overlay_wanted: false,
             overlay_left: Rect::new(0, 0, 0, 0),
+            uncover_copy: None,
+        }
+    }
+
+    /// Complete any deferred layer->scanout background copy once `hw.scanout_ready()` becomes true.
+    pub fn flush_uncover_copy(&mut self, hw: &mut impl Hardware) {
+        if !hw.scanout_ready() {
+            return;
+        }
+        if let Some((buf, rows)) = self.uncover_copy.take() {
+            let t0 = hw.ticks();
+            copy_open(hw, buf, rows);
+            hw.scanout_wrote(rows);
+            self.record(hw, t0, rows.area(), rows.y0, rows.y1, false);
         }
     }
 
@@ -386,12 +423,13 @@ impl Compositor {
     /// over goes on the layer now and the old front is the runtime's again.
     /// True if one did.
     pub fn frame_done(&mut self, hw: &mut impl Hardware, late: bool) -> bool {
-        if late && hw.scanout_poll_late() {
+        let hw_vblank = late && hw.scanout_poll_hw();
+        if late && !hw_vblank && hw.scanout_poll_late() {
             self.flips = self.flips.wrapping_add(1);
             self.late_flips = self.late_flips.wrapping_add(1);
         }
         let Some((buf, since)) = self.pending else { return false };
-        if late && hw.ticks().wrapping_sub(since) < FLIP_LATE_MS * hw.ticks_per_ms() {
+        if late && !hw_vblank && hw.ticks().wrapping_sub(since) < FLIP_LATE_MS * hw.ticks_per_ms() {
             return false;
         }
         self.pending = None;
@@ -405,7 +443,7 @@ impl Compositor {
         }
         self.front = Some(buf);
         self.flips = self.flips.wrapping_add(1);
-        if late {
+        if late && !hw_vblank {
             self.late_flips = self.late_flips.wrapping_add(1);
         }
         true
@@ -423,9 +461,11 @@ impl Compositor {
         // top with the band printed over it) and the layer shows the rest; while the agent's
         // liquid lies over the client's rows there is no layer (the liquid is printed in scanout
         // over the client's pixels: a layer over scanout would hide it).
-        let want = if hw.has_open_layer() && shown && self.overlay.is_empty() && self.ring == [0; 4] {
+        let alpha = hw.open_layer_alpha();
+        let blocking_overlay = !alpha && (!self.overlay.is_empty() || self.ring != [0; 4]);
+        let want = if hw.has_open_layer() && shown && !blocking_overlay {
             planes::open_layer_rows(&self.scene, open)
-                .map(|r| if self.scene.under() { Rect::new(r.x0, r.y0.max(self.scene.band_rows()), r.x1, r.y1) } else { r })
+                .map(|r| if self.scene.under() && !alpha { Rect::new(r.x0, r.y0.max(self.scene.band_rows()), r.x1, r.y1) } else { r })
                 .filter(|r| !r.is_empty())
         } else {
             None
@@ -454,13 +494,19 @@ impl Compositor {
             let still = want.is_none() && self.scene.front() == self.layer_client && self.scene.is_on() && !rows.is_empty();
             if let (true, Some(buf)) = (still, self.front) {
                 hw.wait_scanout_ready();
-                let t0 = hw.ticks();
-                copy_open(hw, buf, rows);
-                hw.scanout_wrote(rows);
-                self.record(hw, t0, rows.area(), rows.y0, rows.y1, false);
+                if hw.open_layer_shadow_latched() && !hw.scanout_ready() {
+                    self.uncover_copy = Some((buf, rows));
+                } else {
+                    self.uncover_copy = None;
+                    let t0 = hw.ticks();
+                    copy_open(hw, buf, rows);
+                    hw.scanout_wrote(rows);
+                    self.record(hw, t0, rows.area(), rows.y0, rows.y1, false);
+                }
             }
         }
         if let (Some(r), Some(buf)) = (want, self.front) {
+            self.uncover_copy = None;
             hw.clean_open(buf, r);
             if hw.open_layer(Some(r), buf) {
                 self.layer = Some(r);
@@ -492,6 +538,7 @@ impl Compositor {
                 self.front = Some(buf);
             }
         }
+        self.uncover_copy = None;
         let shown = self.scene.submit(client, Rect::new(0, first, CLASSIC_W as u32, end))?;
         hw.wait_scanout_ready();
         let t0 = hw.ticks();
@@ -567,15 +614,17 @@ impl Compositor {
             self.scene.damage.clear();
             return;
         };
-        if !hw.scanout_ready() {
+        let allowed = self.scene.client_region();
+        // The layer shows the surface itself: its changed rows need only
+        // reach memory (Display's clean), and scanout is not written, so
+        // `DMA0` (`!hw.scanout_ready()`) never blocks `OpenRT` updates.
+        let layer = self.layer.filter(|l| *l == allowed);
+        if layer.is_none() && !hw.scanout_ready() {
             return;
         }
+        let beam = if hw.scanout_double_buffered() { no_beam::<H> } else { beam };
         let t0 = hw.ticks();
-        let allowed = self.scene.client_region();
         let (mut pixels, mut lo, mut hi) = (0, H, 0);
-        // The layer shows the surface itself: its changed rows need only
-        // reach memory (Display's clean), and scanout is not written.
-        let layer = self.layer.filter(|l| *l == allowed);
         // under the band the rows are left for the band's own step (`recopy_top`), which
         // copies them and prints the band over them at once
         let under = layer.is_none() && self.scene.under();
@@ -714,6 +763,7 @@ impl Compositor {
                 self.front = Some(buf);
             }
         }
+        self.uncover_copy = None;
         hw.wait_scanout_ready();
         let t0 = hw.ticks();
         if let Some(d) = hw.scanout().get_mut(..PIXELS) {

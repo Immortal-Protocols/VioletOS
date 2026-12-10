@@ -1405,6 +1405,10 @@ impl Motion {
         self.retry = Some(now + 1_000_000);
     }
 
+    pub fn clear_retry(&mut self) {
+        self.retry = None;
+    }
+
     /// A finger came down in the strip (or the margin above it): undecided until it moves.
     pub fn grab(&mut self, x: i32, y: i32, now: u64) {
         if let Mode::Held(_) | Mode::Follow { .. } = self.mode {
@@ -3980,5 +3984,31 @@ mod tests {
         assert_eq!(Lip::back_after(0.9, 0.0, 0.865), Some(0.0));
         // thrown down hard it still comes back (critically damped, from below 0.02 it does)
         assert!(Lip::back_after(0.75, -5.0, 0.865).is_some());
+    }
+
+    #[test]
+    fn gpu_face_row_piecewise_split_matches_tile_face_row() {
+        let tall_tile = Tile { x: 24, y: 300, w: 328, h: 400 };
+        let short_tile = Tile { x: 24, y: 300, w: 328, h: 160 };
+        let rect = Tile { x: 60, y: 120, w: 600, h: 1333 };
+        for tile in [tall_tile, short_tile] {
+            let fy0 = tile.face_row(rect, rect.y);
+            let fy_end = tile.face_row(rect, rect.y + rect.h);
+            let height_i = (rect.h * tile.w / rect.w.max(1)).max(1);
+            let piece_split = (fy_end - fy0) != height_i;
+            assert_eq!(piece_split, tile.h > ONE_TILE_ROW + 1 && height_i != tile.h);
+            let split_dy = (((height_i / 2) * rect.w + tile.w - 1) / tile.w).clamp(0, rect.h);
+            for dy in [0, 1, split_dy - 1, split_dy, rect.h - 1] {
+                let expected = tile.face_row(rect, rect.y + dy) as f32;
+                let step = tile.w as f32 / rect.w as f32;
+                let off = if piece_split && dy >= split_dy {
+                    fy_end as f32 - rect.h as f32 * step
+                } else {
+                    fy0 as f32
+                };
+                let got = off + dy as f32 * step;
+                assert!((got - expected).abs() <= 1.1, "dy={dy} got={got} expected={expected}");
+            }
+        }
     }
 }

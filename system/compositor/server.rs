@@ -153,6 +153,10 @@ pub trait Board: Hardware {
     fn ring_next_meta(&mut self) -> Option<(i32, i32, bool, u8)> {
         self.ring_next().map(|(x, y, d)| (x, y, d, 0))
     }
+    /// Same as `ring_next_meta`, plus hardware timestamp in monotonic ns (`0` if unavailable).
+    fn ring_next_meta_ns(&mut self) -> Option<(i32, i32, bool, u8, u64)> {
+        self.ring_next_meta().map(|(x, y, d, meta)| (x, y, d, meta, 0))
+    }
     /// Next multi-touch snapshot Touch put in its interrupt ring (Fogona), oldest first.
     fn ring_mt_next(&mut self) -> Option<TouchSample> {
         None
@@ -345,6 +349,8 @@ struct Job {
     /// copied into scanout and painted over there).
     buf: usize,
     cached: bool,
+    /// True when DMA0 hardware alpha-blends transparent ARGB8888 `SCANOUT` over full-screen `VIG0`.
+    alpha_overlay: bool,
 }
 
 impl Job {
@@ -369,6 +375,7 @@ impl Job {
         dw: None,
         buf: 0,
         cached: false,
+        alpha_overlay: false,
     };
 }
 
@@ -571,9 +578,11 @@ pub struct Display {
     band: Band,
     /// What the band showed when it was last drawn (None: draw it).
     drawn_band: Option<(Mode, Band)>,
-    /// The band is drawn over the app's own pixels (a board without a hardware layer, the app
-    /// in front): the app has every row.
+    /// The band is drawn over the app's own pixels (a board without a hardware layer, or one with
+    /// hardware alpha overlay `DMA0`, while the app is in front): the app has every row.
     over_app: bool,
+    /// True once transparent ARGB8888 overlay pixels have been painted into `SCANOUT` while `open_layer_alpha()`.
+    alpha_band_live: bool,
     /// Pixel V10 dual-ear top voice glow animation state.
     voice: VoiceState,
     /// The island between the agent's two sides (round 22).
@@ -720,6 +729,7 @@ impl Display {
             band,
             drawn_band: None,
             over_app: false,
+            alpha_band_live: false,
             voice: VoiceState::default(),
             island: IslandState::default(),
             edge: ui::Edge::new(),
@@ -847,18 +857,34 @@ impl Display {
         }
 
         let layer = self.comp.layer.zip(self.comp.front);
+        let ov_h = if hw.open_layer_alpha() { hw.overlay_height() } else { 0 };
         let captured = grant_prompt || snapshot_rgb(|rgb| {
+            let tmp = row_buf();
             for (i, dst) in rgb.chunks_exact_mut(SNAPSHOT_W * 3).enumerate() {
                 let y = i * 2;
-                let src = match layer {
-                    Some((r, buf)) if (r.y0..r.y1).contains(&(y as u32)) => {
-                        let Some(src) = hw.open_surface(buf) else { return false };
-                        &src[y * W as usize..(y + 1) * W as usize]
+                let has_layer = matches!(layer, Some((r, _)) if (r.y0..r.y1).contains(&(y as u32)));
+                if has_layer {
+                    let (_, buf) = layer.unwrap();
+                    let Some(src) = hw.open_surface_rows(buf, y as u32, y as u32 + 1) else { return false };
+                    let at = y * W as usize;
+                    if (y as u32) < ov_h {
+                        tmp[..W as usize].copy_from_slice(&src[at..at + W as usize]);
+                        let ov = hw.scanout_row(y);
+                        for (x, pixel) in dst.chunks_exact_mut(3).enumerate() {
+                            let sx = x * 2;
+                            let p = ui::overlay_blend(tmp[sx], ov[sx]);
+                            pixel.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+                        }
+                        continue;
                     }
-                    _ => hw.scanout_row(y),
-                };
-                for (&p, pixel) in src.iter().step_by(2).zip(dst.chunks_exact_mut(3)) {
-                    pixel.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+                    for (&p, pixel) in src[at..at + W as usize].iter().step_by(2).zip(dst.chunks_exact_mut(3)) {
+                        pixel.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+                    }
+                } else {
+                    let src = hw.scanout_row(y);
+                    for (&p, pixel) in src.iter().step_by(2).zip(dst.chunks_exact_mut(3)) {
+                        pixel.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+                    }
                 }
             }
             true
@@ -1104,7 +1130,7 @@ impl Display {
             // on VSync can never starve Open for 100 ms.
             let b = self.comp.back();
             let open_queued = !self.comp.scene.damage.is_empty();
-            let back_ready = b.ready && (!hw.scanout_double_buffered() || hw.scanout_ready() || !open_queued);
+            let back_ready = b.ready && (b.layer || !hw.scanout_double_buffered() || hw.scanout_ready() || !open_queued);
             r.data[0] = b.buf as u8;
             r.data[1] = back_ready as u8;
             r.data[2] = b.layer as u8;
@@ -1585,15 +1611,17 @@ impl Display {
         }
         let mut out = Message::result(0);
         let mut n = 0usize;
+        let mut hw_times_us = [0u64; TOUCH_REPORTS];
         // b[5]: REPORT_CANCELLED, the contact was cancelled under it (a lift Display owes it,
         // not the finger's); 0x80 | slot, the primary contact's multi-touch slot
-        let mut push = |x: i32, y: i32, down: bool, meta: u8, n: &mut usize| {
+        let mut push = |x: i32, y: i32, down: bool, meta: u8, t_ns: u64, n: &mut usize| {
             let mut b = [0u8; 6];
             b[..2].copy_from_slice(&(x.clamp(0, 0xffff) as u16).to_le_bytes());
             b[2..4].copy_from_slice(&(y.clamp(0, 0xffff) as u16).to_le_bytes());
             b[4] = down as u8;
             b[5] = meta;
             Self::put_report(&mut out, *n, b);
+            hw_times_us[*n] = if t_ns != 0 { (t_ns / 1000).max(1) } else { 0 };
             *n += 1;
         };
         // the contact Display cancelled under it ends before anything else is said (swipe
@@ -1601,20 +1629,20 @@ impl Display {
         // press reads as its move, so a swipe from the bottom edge is not seen)
         if core::mem::take(&mut self.lift_owed) {
             let (x, y) = self.last_xy;
-            push(x, y, false, REPORT_CANCELLED, &mut n);
+            push(x, y, false, REPORT_CANCELLED, 0, &mut n);
         }
         // (a press on the band may be handed over: room for it and the move that hands it)
         let room = |n: usize, band: bool| n + (band as usize) < TOUCH_REPORTS;
         let mut ring_primary_seen = false;
         while room(n, self.band_press.is_some()) {
-            let Some((x, y, down, slot_meta)) = hw.ring_next_meta() else { break };
+            let Some((x, y, down, slot_meta, t_ns)) = hw.ring_next_meta_ns() else { break };
             ring_primary_seen = true;
             self.sampled = Some((x, y, down));
             if let Some((x, y, down)) = self.panel(x, y, down, now) {
                 if let Some((bx, by)) = self.band_down.take() {
-                    push(bx, by, true, slot_meta, &mut n);
+                    push(bx, by, true, slot_meta, t_ns, &mut n);
                 }
-                push(x, y, down, slot_meta, &mut n);
+                push(x, y, down, slot_meta, t_ns, &mut n);
             }
         }
         let mut ring_mt_seen = false;
@@ -1634,22 +1662,22 @@ impl Display {
                     if !s.2 && self.down && on_screen && (s.0, s.1) != (0, 0) && (s.0, s.1) != self.last_xy && room(n + 1, self.band_press.is_some()) {
                         if let Some((x, y, down)) = self.panel(s.0, s.1, true, now) {
                             if let Some((bx, by)) = self.band_down.take() {
-                                push(bx, by, true, meta, &mut n);
+                                push(bx, by, true, meta, 0, &mut n);
                             }
-                            push(x, y, down, meta, &mut n);
+                            push(x, y, down, meta, 0, &mut n);
                         }
                     }
                     if let Some((x, y, down)) = self.panel(s.0, s.1, s.2, now) {
                         if let Some((bx, by)) = self.band_down.take() {
-                            push(bx, by, true, meta, &mut n);
+                            push(bx, by, true, meta, 0, &mut n);
                         }
-                        push(x, y, down, meta, &mut n);
+                        push(x, y, down, meta, 0, &mut n);
                     }
                 }
                 self.route_mt_slots(&ms, now);
             }
         }
-        out.arg = n as u32;
+        pack_touch_times(n, &hw_times_us, &mut out.key, &mut out.arg, &mut out.tail[4..8]);
         out
     }
 
@@ -1886,6 +1914,9 @@ impl Display {
             self.ask_drawn = 0;
             // answered over the app: the question goes on its own way out (`ask_frame`), from where it stood
             self.ask_out_ns = if from == Mode::Prompt && mode == Mode::App && self.ui.studio && cfg!(band_over_app) && self.ask_last.is_some() { now.max(1) } else { 0 };
+            if self.ask_out_ns != 0 {
+                self.comp.scene.set_cover(true);
+            }
             self.band_press = None;
         }
         let wait = self.ui.pass.not_before.saturating_sub(now).div_ceil(1_000_000_000);
@@ -1894,10 +1925,9 @@ impl Display {
             self.dirty |= mode != Mode::App;
         }
         // The band over the app (the owner, 3 December: "it should flow beyond that, at the whole
-        // screen"): on a board whose app rows are copied (no hardware layer) the app has every
-        // row, and the band is the time, the charge and the lamps drawn over its pixels, with no
-        // ground of its own. System UI keeps its own band.
-        self.over_app = cfg!(band_over_app) && mode == Mode::App && !hw.has_open_layer();
+        // screen"): on a board whose app rows are copied, or with alpha-blended `DMA0`, the app has
+        // every row, and the band is the time, charge, and lamps over its pixels. System UI keeps its own band.
+        self.over_app = cfg!(band_over_app) && mode == Mode::App && (!hw.has_open_layer() || hw.open_layer_alpha());
         self.comp.scene.set_band(BAND_H);
         self.comp.scene.set_under(self.over_app);
         if mode == Mode::App && self.focused && !self.off {
@@ -1934,7 +1964,10 @@ impl Display {
         // The hardware layer (planes.rs) off before system UI is drawn under
         // it, and while the Open Runtime is not in front or the screen is
         // off; on again once the client's rows are its own.
-        self.comp.sync_layer(hw, if self.focused && !self.off { OPEN } else { 0 });
+        self.comp.sync_layer(hw, if self.focused && !self.off && self.ask_out_ns == 0 { OPEN } else { 0 });
+        if !self.over_app || !hw.open_layer_alpha() || self.comp.layer.is_none() || self.ask_out_ns != 0 {
+            self.alpha_band_live = false;
+        }
         self.draw(hw, mode, now);
     }
 
@@ -2078,7 +2111,7 @@ impl Display {
         if cover != self.droplet_cover {
             self.droplet_cover = cover;
             // covered, the app's contact under it reaches no one: it is owed a lift
-            if self.comp.scene.set_cover(cover || mode != Mode::App) == Some(OPEN) {
+            if self.comp.scene.set_cover(cover || mode != Mode::App || self.ask_out_ns != 0) == Some(OPEN) {
                 self.lift_owed = true;
             }
             self.drop_dirty = true;
@@ -2111,8 +2144,9 @@ impl Display {
     fn see_page<B: Board>(&mut self, hw: &mut B, buf: usize, shown: bool) {
         const AT: [(u32, u32); 3] = [(6, 600), (6, 1000), (W - 7, 800)];
         let mut px = [0u32; 3];
-        if let Some(s) = hw.open_surface(buf) {
+        if hw.open_surface_rows(buf, 0, 0).is_some() {
             for (k, &(x, y)) in AT.iter().enumerate() {
+                let Some(s) = hw.open_surface_rows(buf, y, y + 1) else { return };
                 px[k] = s.get((y * W + x) as usize).copied().unwrap_or(0);
             }
         } else if shown && AT.iter().all(|&(x, y)| printed().cover(x, y) <= 0.0 && self.droplet.cover(x, y) <= 0.0) {
@@ -2223,16 +2257,21 @@ impl Display {
         if !hw.scanout_ready() {
             return;
         }
-        // the liquid over the client's rows: no layer over scanout while it shows (the layer's
-        // rows are given back to scanout from the surface first: Compositor::sync_layer)
-        if !self.comp.overlay.is_empty() && self.comp.layer.is_some() {
+        // the liquid over the client's rows: no layer over scanout while it shows unless hardware
+        // alpha-blends DMA0 over VIG0 (otherwise the layer's rows are given back first: sync_layer)
+        if !self.comp.overlay.is_empty() && self.comp.layer.is_some() && !hw.open_layer_alpha() {
             self.comp.sync_layer(hw, OPEN);
         }
-        // what is printed over reads what lies under it: the buffer as it will be shown
-        hw.scanout_sync_back();
-        let left = self.comp.overlay_left;
-        let top = self.comp.top_wanted;
-        let ring_left = self.comp.ring_left;
+        let alpha_layer = hw.open_layer_alpha() && self.comp.layer.is_some();
+        let entering_alpha = alpha_layer && !self.alpha_band_live;
+        if entering_alpha {
+            self.band_dirty = true;
+            self.drawn_band = None;
+            if self.droplet.visible() {
+                self.drop_dirty = true;
+                self.drop_force = true;
+            }
+        }
         let Some(buf) = self.comp.shown_buf() else {
             self.comp.overlay_left = Rect::new(0, 0, 0, 0);
             self.comp.overlay_wanted = false;
@@ -2244,11 +2283,15 @@ impl Display {
             self.band_dirty = true;
         }
         let launching = self.droplet.phase == ui::droplet::LAUNCH;
+        let left = self.comp.overlay_left;
+        let top = self.comp.top_wanted;
+        let ring_left = self.comp.ring_left;
         // (pouring, the band's rows wait for the fade: they do not make a print that cannot wait)
         let app = !left.is_empty() || (top && !launching) || ring_left;
-        let force = self.drop_force;
+        let force = self.drop_force || entering_alpha;
         let due = (self.band_dirty || self.drop_dirty) && (self.pace.after(self.frame_now, self.printed_frame) || (self.print_at != 0 && now >= self.print_at));
         if !app && !force && !due {
+            hw.scanout_sync_back();
             return;
         }
         let drawn_now = self.droplet.visible() && !self.droplet.waiting();
@@ -2279,8 +2322,34 @@ impl Display {
         job.dn = if drawn_now { ui::dots_box(&self.droplet) } else { None };
         job.dw = if was { ui::dots_box(printed()) } else { None };
         job.buf = buf;
-        job.cached = hw.open_surface(buf).is_some();
+        job.alpha_overlay = alpha_layer && !launching;
+        job.cached = hw.open_surface_rows(buf, 0, 0).is_some();
         let (jb, jd) = (job.band, job.drop);
+        // its rows: the band's, and the liquid's as it stands and as it was printed
+        let band_span = if jb { (0, job.band_rows) } else { (H, 0) };
+        let mut drop_span = (H, 0);
+        if !left.is_empty() {
+            drop_span = hull(drop_span, (left.y0, left.y1));
+        }
+        if job.ring || self.comp.ring != [0; 4] {
+            drop_span = (0, H);
+        }
+        if jd || alpha_layer {
+            if drawn_now {
+                let (_, a, _, b) = self.droplet.bounds();
+                drop_span = hull(drop_span, (a, b));
+            }
+            if was {
+                let (_, a, _, b) = printed().bounds();
+                drop_span = hull(drop_span, (a, b));
+            }
+        }
+        if alpha_layer {
+            hw.set_overlay_height(BAND_H.max(drop_span.1).min(H));
+        }
+        // what is printed over reads what lies under it: the buffer as it will be shown (and
+        // extends alpha clear below BAND_H if `dma_h > BAND_H`)
+        hw.scanout_sync_back();
         if job.top {
             let c = cols();
             if drawn_now { ui::reach_columns(&self.droplet, &mut c[0]) } else { c[0].fill(0.0) }
@@ -2291,38 +2360,25 @@ impl Display {
             job.ink = self.band_ink(hw, job);
             self.ink = job.ink;
         }
-        // its rows: the band's, and the liquid's as it stands and as it was printed
-        let band_span = if jb { (0, job.band_rows) } else { (H, 0) };
-        let mut drop_span = (H, 0);
-        if !left.is_empty() {
-            drop_span = hull(drop_span, (left.y0, left.y1));
-        }
-        if job.ring {
-            drop_span = (0, H);
-        }
-        if jd {
-            if drawn_now {
-                let (_, a, _, b) = self.droplet.bounds();
-                drop_span = hull(drop_span, (a, b));
-            }
-            if was {
-                let (_, a, _, b) = printed().bounds();
-                drop_span = hull(drop_span, (a, b));
-            }
-        }
         let t0 = hw.ticks();
         let mut pixels = 0u64;
         let (mut band_done, mut drop_done) = (false, false);
         let mut rows = (H, 0);
         if app || force {
             // what the composition left is given back now (the rest of the frame is on the
-            // screen already): in the beam's order, never waiting long
+            // screen already): in the beam's order, never waiting long (no wait on double-buffered `SCANOUT[back]`)
             let (y0, y1) = hull(band_span, drop_span);
-            beam_write(hw, B::scan_line, y0, y1.max(y0), |hw, a, b| {
-                for y in a..b {
+            if hw.scanout_double_buffered() {
+                for y in y0..y1 {
                     pixels += self.print_row(hw, y, job) as u64;
                 }
-            });
+            } else {
+                beam_write(hw, B::scan_line, y0, y1.max(y0), |hw, a, b| {
+                    for y in a..b {
+                        pixels += self.print_row(hw, y, job) as u64;
+                    }
+                });
+            }
             rows = (y0, y1);
             (band_done, drop_done) = (jb, jd);
         } else {
@@ -2369,6 +2425,9 @@ impl Display {
             self.band_dirty = false;
             self.drawn_band = Some(band);
             self.comp.top_wanted = false;
+            if alpha_layer {
+                self.alpha_band_live = true;
+            }
         } else if !band_want {
             self.drawn_band = Some(band);
         }
@@ -2413,6 +2472,9 @@ impl Display {
     /// seam between two states). Waited for here when that is within SPIN_NS; else false, and
     /// Display comes back when it will be (`print_at`).
     fn beam_ready<B: Board>(&mut self, hw: &mut B, y0: u32, y1: u32, j: &Job) -> bool {
+        if hw.scanout_double_buffered() {
+            return true;
+        }
         let line = hw.scan_line();
         let t = hw.now_ns();
         let Some((line, lines)) = self.pace.read(line, t) else { return true };
@@ -2483,7 +2545,7 @@ impl Display {
             return ui::band_ink(|x, y| mix_px(last, colour, cover(x, y)), self.ink);
         }
         if j.cached {
-            if let Some(s) = hw.open_surface(j.buf) {
+            if let Some(s) = hw.open_surface_rows(j.buf, 16, 48) {
                 return ui::band_ink(|x, y| mix_px(s.get((y * W + x) as usize).copied().unwrap_or(0), colour, cover(x, y)), self.ink);
             }
         }
@@ -2603,9 +2665,16 @@ impl Display {
                 };
             }
             hw.put_row(y, a, &row[a as usize..b as usize]);
+        } else if j.alpha_overlay {
+            row[a as usize..b as usize].fill(0x0000_0000);
+            {
+                let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
+                self.lay(&mut pen, y, j, cn);
+            }
+            hw.put_row(y, a, &row[a as usize..b as usize]);
         } else if j.cached {
             let at = (y * W) as usize;
-            match hw.open_surface(j.buf).and_then(|s| s.get(at + a as usize..at + b as usize)) {
+            match hw.open_surface_rows(j.buf, y, y + 1).and_then(|s| s.get(at + a as usize..at + b as usize)) {
                 Some(s) => row[a as usize..b as usize].copy_from_slice(s),
                 None => row[a as usize..b as usize].fill(0xff00_0000),
             }
@@ -2677,7 +2746,7 @@ impl Display {
             return false;
         }
         let Some(buf) = self.comp.shown_buf() else { return false };
-        if hw.open_surface(buf).is_none() {
+        if hw.open_surface_rows(buf, 0, 0).is_none() {
             return false;
         }
         if !hw.scanout_ready() {
@@ -2687,15 +2756,17 @@ impl Display {
         if self.ask_drawn != 0 && now < self.ask_drawn + self.pace.period / 2 && !(self.print_at != 0 && now >= self.print_at) {
             return true;
         }
-        if let Some(line) = hw.scan_line() {
-            let t = hw.now_ns();
-            if let Some(line) = self.pace.read(Some(line), t) {
-                // every row: copied, its scrim, a strip's share of the card (half again a plain
-                // print's cost a pixel)
-                let row = (self.row_ns as u64 + W as u64 * self.px_ps as u64 / 1000) * 3 / 2;
-                let need = display::beam_need(self.pace.line_ns(), |_| row, H);
-                if !self.beam_fits(hw, line, t, 0, H, need) {
-                    return true;
+        if !hw.scanout_double_buffered() {
+            if let Some(line) = hw.scan_line() {
+                let t = hw.now_ns();
+                if let Some(line) = self.pace.read(Some(line), t) {
+                    // every row: copied, its scrim, a strip's share of the card (half again a plain
+                    // print's cost a pixel)
+                    let row = (self.row_ns as u64 + W as u64 * self.px_ps as u64 / 1000) * 3 / 2;
+                    let need = display::beam_need(self.pace.line_ns(), |_| row, H);
+                    if !self.beam_fits(hw, line, t, 0, H, need) {
+                        return true;
+                    }
                 }
             }
         }
@@ -2733,7 +2804,7 @@ impl Display {
             for r in y..y1 {
                 let row = row_buf();
                 let at = (r * W) as usize;
-                match hw.open_surface(buf).and_then(|s| s.get(at..at + W as usize)) {
+                match hw.open_surface_rows(buf, r, r + 1).and_then(|s| s.get(at..at + W as usize)) {
                     Some(s) => row.copy_from_slice(s),
                     None => row.fill(0xff00_0000),
                 }
@@ -2765,6 +2836,13 @@ impl Display {
                 self.ask_out_ns = 0;
                 self.ask_last = None;
                 self.drawn_band = None;
+                self.comp.scene.set_cover(self.droplet_cover);
+                self.comp.sync_layer(hw, if self.focused && !self.off { OPEN } else { 0 });
+                if hw.open_layer_alpha() && self.comp.layer.is_some() {
+                    self.over_app = cfg!(band_over_app);
+                    self.alpha_band_live = false;
+                    return false;
+                }
             } else {
                 self.ask_ns = 0;
             }
@@ -2779,9 +2857,17 @@ impl Display {
     }
 
     fn draw<B: Board>(&mut self, hw: &mut B, mode: Mode, now: u64) {
-        if !self.focused || self.off || !hw.scanout_ready() {
+        if !self.focused || self.off {
             return;
         }
+        // In dual-pipe zero-copy mode, `VIG0` (`OPEN_SURFACE`) must never wait on `DMA0` (`fb_pending`).
+        if self.over_app && self.comp.layer.is_some() && !self.comp.scene.damage.is_empty() {
+            self.comp.compose_open_with(hw, B::scan_line);
+        }
+        if !hw.scanout_ready() {
+            return;
+        }
+        self.comp.flush_uncover_copy(hw);
         let clip = self.comp.scene.system_region();
         if mode == Mode::App && self.ask_out_ns != 0 {
             if self.ask_frame(hw, now) {

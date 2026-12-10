@@ -140,6 +140,8 @@ const LM_BLEND0_CONST_ALPHA: usize = 0x024;
 const LM_BLEND1_OP: usize = 0x038;
 const LM_BLEND1_CONST_ALPHA: usize = 0x03c;
 const LM_BLEND_OPAQUE_OP: u32 = 0x0000_0100;
+/// SM6225 DPU v6 LM stage blend: SRC_A * FG + (1 - SRC_A) * BG (`FG_ALPHA_FG_PIXEL | BG_ALPHA_FG_PIXEL | BG_INV_ALPHA`).
+const LM_BLEND_ALPHA_OP: u32 = 0x0000_0602;
 const LM_BLEND_OPAQUE_ALPHA: u32 = 0x00ff_0000;
 const INTF_TIMING_EN: usize = 0x800;
 /// INTF_1's frame and line counters on (bits 0 and 1): the flips wait on the frame count and
@@ -250,25 +252,32 @@ struct Board {
     sequence: u32,
     /// Optional GPU BLIT_2D offload state (0 = unprobed, 1 = active, 2 = unavailable).
     gpu_state: u8,
-    /// Whether Open surface 0/1 was written directly to DRAM by GPU DMA.
+    /// Whether Open surface 0/1 was written directly to DRAM by GPU DMA, and any RO cache rows
+    /// that must be invalidated (`dc civac`) before Display CPU reads them.
     gpu_dma: [bool; 2],
+    open_ro_stale: [Damage; 2],
     /// Moto G Play 2024: the rows of cached scanout Display touched since
     /// its cache was last swept over them (scanout_cache.rs).
     #[cfg(fogona_cached_scanout)]
     touched: scanout_cache::Touched,
-    /// Fogona MDSS double-buffered page-flipping + zero-copy dual-pipe state.
+    /// Fogona MDSS double-buffered page-flipping + zero-copy dual-pipe state:
+    /// `fb_pending` holds `(buf, since_ticks, fc_arm, flush_bit)`.
+    /// `zc_pending` holds `(open_buf, since_ticks, fc_arm)`.
     scanout_db: bool,
     fb_front: usize,
     fb_back: usize,
-    fb_pending: Option<(usize, u32)>,
+    fb_pending: Option<(usize, u32, u32, u32)>,
     fb_dirty: bool,
     fb_stale: [Damage; 2],
-    /// Zero-copy MDSS dual-pipe (SSPP_VIG0 -> OPEN_SURFACE[0/1], SSPP_DMA0 -> SCANOUT[0/1]).
+    alpha_clean_h: [u32; 2],
+    /// Zero-copy MDSS dual-pipe (SSPP_VIG0 -> OPEN_SURFACE[0/1], SSPP_DMA0 -> alpha SCANOUT[0/1]).
     zc_ready: bool,
     zc_hw_active: bool,
     zc_target: Option<(Rect, usize)>,
     zc_dirty: bool,
-    zc_pending: Option<(usize, u32)>,
+    zc_pending: Option<(usize, u32, u32)>,
+    zc_dma_want_h: u32,
+    zc_dma_hw_h: u32,
     zc_flips: u32,
     gpu_blits: u32,
     fg_boot_layer0: u32,
@@ -401,11 +410,14 @@ fn fg_program_pipe(base: usize, w: u32, h: u32, out_y: u32, addr: u32) {
     mdss_w32(base + SSPP_SW_PIX_EXT_C3_REQ, sz);
 }
 
-fn fg_setup_lm_opaque() {
+fn fg_setup_lm(stage1_alpha: bool) {
     mdss_w32(FG_LM_0 + LM_BLEND0_CONST_ALPHA, LM_BLEND_OPAQUE_ALPHA);
     mdss_w32(FG_LM_0 + LM_BLEND0_OP, LM_BLEND_OPAQUE_OP);
     mdss_w32(FG_LM_0 + LM_BLEND1_CONST_ALPHA, LM_BLEND_OPAQUE_ALPHA);
-    mdss_w32(FG_LM_0 + LM_BLEND1_OP, LM_BLEND_OPAQUE_OP);
+    mdss_w32(
+        FG_LM_0 + LM_BLEND1_OP,
+        if stage1_alpha { LM_BLEND_ALPHA_OP } else { LM_BLEND_OPAQUE_OP },
+    );
 }
 
 fn fg_clear_layer_ext() {
@@ -490,6 +502,136 @@ impl Board {
             self.gpu_state = if rep.op == OK && rep.value == 0x0601_0001 { 1 } else { 2 };
         }
         self.gpu_state == 1
+    }
+
+    fn invalidate_open(&mut self, buf: usize, y0: u32, y1: u32) {
+        #[cfg(target_arch = "aarch64")]
+        if y0 < y1 {
+            let idx = buf & 1;
+            let want = Rect::new(0, y0, W, y1.min(scene::H));
+            let mut hit = Damage::new();
+            for piece in self.open_ro_stale[idx].rects() {
+                let sub = piece.intersect(&want);
+                if !sub.is_empty() {
+                    hit.add(sub);
+                }
+            }
+            if !hit.is_empty() {
+                let surface = OPEN_SURFACE[idx];
+                for piece in hit.rects() {
+                    self.open_ro_stale[idx].subtract(*piece);
+                    let a = surface + (piece.y0 * W) as usize * 4;
+                    let end = surface + (piece.y1 * W) as usize * 4;
+                    unsafe { dcache(a, end, true); }
+                }
+            }
+        }
+        let _ = (buf, y0, y1);
+    }
+
+    fn hw_flip_done(&self, _since: u32, fc_arm: u32, fbit: u32, from_irq: bool) -> bool {
+        let fc_now = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
+        let flush_reg = mdss_r32(FG_CTL_0 + CTL_FLUSH);
+        (flush_reg & fbit) == 0 && (from_irq || fc_now != fc_arm)
+    }
+
+    fn retire_fb_flip(&mut self, from_irq: bool) -> bool {
+        if !self.scanout_double_buffered() {
+            return false;
+        }
+        let mut fb_retired = false;
+        if let Some((buf, since, fc_arm, fbit)) = self.fb_pending {
+            if self.hw_flip_done(since, fc_arm, fbit, from_irq) {
+                self.fb_pending = None;
+                self.fb_front = buf;
+                self.fb_back = 1 - buf;
+                fb_retired = true;
+            }
+        }
+        if let Some((0xff, since, fc_arm)) = self.zc_pending {
+            if self.hw_flip_done(since, fc_arm, CTL_FLUSH_VIG0, from_irq) {
+                self.zc_pending = None;
+            }
+        }
+        fb_retired
+    }
+
+    fn retire_zc_flip(&mut self, from_irq: bool) -> Option<usize> {
+        if !self.scanout_double_buffered() {
+            return None;
+        }
+        let (open_buf, since, fc_arm) = self.zc_pending?;
+        if self.hw_flip_done(since, fc_arm, CTL_FLUSH_VIG0, from_irq) {
+            self.zc_pending = None;
+            return Some(open_buf);
+        }
+        None
+    }
+
+    fn zero_fb_rows(&mut self, fb: usize, y0: u32, y1: u32) {
+        if y0 >= y1 {
+            return;
+        }
+        let base = SCANOUT_BUFFERS[fb & 1];
+        let start = (y0 * W) as usize;
+        let len = ((y1.min(scene::H) - y0) * W) as usize;
+        let dst = unsafe { core::slice::from_raw_parts_mut((base as *mut u32).add(start), len) };
+        blit::fill(dst, 0x0000_0000);
+    }
+
+    fn sync_fb_back(&mut self, max_h: u32) {
+        let (front, back) = (self.fb_front & 1, self.fb_back & 1);
+        let max_h = max_h.min(scene::H);
+        let region = Rect::new(0, 0, W, max_h);
+        if self.zc_target.is_some() {
+            let copy_limit = self.alpha_clean_h[front].min(max_h);
+            if max_h > copy_limit {
+                // `fb_front` was not maintained transparent past `copy_limit` (e.g. Lock/Prompt
+                // or earlier shrunk DMA0 window): zero stale rows on `fb_back` instead of copying,
+                // and mark them stale on `fb_front` so `fb_front` syncs when it later becomes back.
+                let clear_y0 = trusted::BAND_H.min(max_h).max(copy_limit);
+                if clear_y0 < max_h {
+                    let clear_r = Rect::new(0, clear_y0, W, max_h);
+                    self.zero_fb_rows(back, clear_y0, max_h);
+                    self.fb_stale[back].subtract(clear_r);
+                    self.fb_stale[front].add(clear_r);
+                }
+            }
+            let back_clean = self.alpha_clean_h[back];
+            if back_clean < copy_limit {
+                // This buffer previously held opaque Lock/Prompt UI (or a smaller DMA0 height)
+                // up to `back_clean`: pull clean transparent rows from `fb_front` before flipping.
+                let dirty_y0 = back_clean.max(trusted::BAND_H.min(copy_limit));
+                if dirty_y0 < copy_limit {
+                    self.fb_stale[back].add(Rect::new(0, dirty_y0, W, copy_limit));
+                }
+            }
+            let copy_rect = Rect::new(0, 0, W, copy_limit);
+            let mut want_sync = Damage::new();
+            for piece in self.fb_stale[back].rects() {
+                let hit = piece.intersect(&copy_rect);
+                if !hit.is_empty() {
+                    want_sync.add(hit);
+                }
+            }
+            self.fb_stale[back].subtract(copy_rect);
+            for piece in want_sync.rects() {
+                self.copy_fb_rect(front, back, *piece);
+            }
+            self.alpha_clean_h[back] = max_h;
+            return;
+        }
+        let mut sync = Damage::new();
+        for piece in self.fb_stale[back].rects() {
+            let hit = piece.intersect(&region);
+            if !hit.is_empty() {
+                sync.add(hit);
+            }
+        }
+        self.fb_stale[back].subtract(region);
+        for piece in sync.rects() {
+            self.copy_fb_rect(front, back, *piece);
+        }
     }
 
     fn copy_fb_rect(&mut self, src_fb: usize, dst_fb: usize, r: Rect) {
@@ -621,6 +763,7 @@ impl Board {
         let pipe_act = mdss_r32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE);
         if cur_addr != FG_SCANOUT_PA[0] || (pipe_act & CTL_FETCH_DMA0) != 0 {
             fg_program_pipe(FG_VIG0, W, scene::H, 0, FG_SCANOUT_PA[0]);
+            fg_setup_lm(false);
             mdss_w32(FG_CTL_0 + CTL_LAYER_0, single_layer0);
             fg_clear_layer_ext();
             mdss_w32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE, CTL_FETCH_VIG0);
@@ -645,10 +788,13 @@ impl Board {
         self.fb_stale[0].clear();
         self.fb_stale[1].clear();
         self.fb_stale[1].add(SCREEN);
+        self.alpha_clean_h = [0; 2];
         self.zc_hw_active = false;
         self.zc_target = None;
         self.zc_dirty = false;
         self.zc_pending = None;
+        self.zc_dma_want_h = trusted::BAND_H;
+        self.zc_dma_hw_h = 0;
 
         // Verify apps-smmu CB3 Stage-1 RO confinement before enabling zero-copy VIG0->OPEN_SURFACE.
         // Mask CBn_FSR to actual fault bits (0xc000_01fe); bit 10 (0x400) is RO AArch64 FORMAT.
@@ -666,7 +812,8 @@ impl Board {
             if (clk1 & 1) != 0 && (clk1 & (1 << 8)) == 0 {
                 mdss_w32(FG_MDP_TOP + MDP_CLK_CTRL1, clk1 | (1 << 8));
             }
-            // Pre-initialize unstaged SSPP_DMA0 format, QoS, and CDP mirroring live VIG0.
+            // Pre-initialize unstaged SSPP_DMA0 format (with SRCC3_EN bit 8 for ARGB8888 alpha),
+            // QoS, and CDP mirroring live VIG0.
             let fmt = mdss_r32(FG_VIG0 + SSPP_SRC_FORMAT);
             let unpack = mdss_r32(FG_VIG0 + SSPP_UNPACK_PATTERN);
             let op_mode = mdss_r32(FG_VIG0 + SSPP_OP_MODE);
@@ -677,7 +824,7 @@ impl Board {
             let qos_ctrl = mdss_r32(FG_VIG0 + SSPP_QOS_CTRL);
             let cdp = mdss_r32(FG_VIG0 + SSPP_CDP_CNTL);
 
-            mdss_w32(FG_DMA0 + SSPP_SRC_FORMAT, if fmt != 0 { fmt } else { 0x0002_36ff });
+            mdss_w32(FG_DMA0 + SSPP_SRC_FORMAT, (if fmt != 0 { fmt } else { 0x0002_36ff }) | (1 << 8));
             mdss_w32(FG_DMA0 + SSPP_UNPACK_PATTERN, if unpack != 0 { unpack } else { 0x0302_0001 });
             mdss_w32(FG_DMA0 + SSPP_OP_MODE, op_mode & 0x8000_0000);
             mdss_w32(FG_DMA0 + SSPP_DECIMATION, 0);
@@ -766,7 +913,7 @@ impl Board {
         let (front_w, pend_w, back_w) = if FLIPS && self.scanout_db {
             (
                 (self.fb_front & 0xff) as u32,
-                self.fb_pending.map_or(0xff, |(b, _)| b as u32 & 0xff),
+                self.fb_pending.map_or(0xff, |(b, _, _, _)| b as u32 & 0xff),
                 (self.fb_back & 0xff) as u32,
             )
         } else {
@@ -953,6 +1100,7 @@ impl Hardware for Board {
         unsafe { ticks_per_ms }
     }
     fn open_rows(&mut self, buf: usize, r: Rect) {
+        self.invalidate_open(buf, r.y0, r.y1);
         let n = (r.x1 - r.x0) as usize;
         let surface = OPEN_SURFACE[buf & 1];
         let dst_base = self.fb_back_va();
@@ -972,15 +1120,17 @@ impl Hardware for Board {
         }
     }
     fn set_open_gpu_dma(&mut self, buf: usize, gpu_dma: bool) {
-        self.gpu_dma[buf & 1] = gpu_dma;
+        let idx = buf & 1;
+        self.gpu_dma[idx] = gpu_dma;
+        if gpu_dma {
+            self.open_ro_stale[idx].add(SCREEN);
+        }
     }
     fn open_surface(&mut self, buf: usize) -> Option<&[u32]> {
-        // Mapped here read-only and cached on every board (supervisor.c
-        // `open_surface`). Its lines in this cache are never stale: the
-        // runtime cleans and invalidates the rows it has the GPU write
-        // before it hands them to the GPU (runtime/open/scanout.rs
-        // `target_gpu`), and Display reads only the surface shown, which
-        // the runtime does not write (flip.rs).
+        self.open_surface_rows(buf, 0, scene::H)
+    }
+    fn open_surface_rows(&mut self, buf: usize, y0: u32, y1: u32) -> Option<&[u32]> {
+        self.invalidate_open(buf, y0, y1);
         Some(unsafe { core::slice::from_raw_parts(OPEN_SURFACE[buf & 1] as *const u32, PIXELS) })
     }
     fn put_row(&mut self, y: u32, x0: u32, px: &[u32]) {
@@ -1092,11 +1242,20 @@ impl Hardware for Board {
     fn open_layer_shadow_latched(&self) -> bool {
         FLIPS && self.zc_ready
     }
+    fn open_layer_alpha(&self) -> bool {
+        FLIPS && self.zc_ready
+    }
+    fn set_overlay_height(&mut self, h: u32) {
+        self.zc_dma_want_h = h.clamp(trusted::BAND_H, scene::H);
+    }
+    fn overlay_height(&self) -> u32 {
+        if FLIPS && self.zc_hw_active { self.zc_dma_hw_h } else { 0 }
+    }
     fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
         if FLIPS && self.zc_ready {
             return match rows {
                 Some(r) => {
-                    if r.is_empty() || r.x0 != 0 || r.x1 != W || r.y1 != scene::H || r.y0 == 0 {
+                    if r.is_empty() || r.x0 != 0 || r.x1 != W || r.y1 != scene::H || r.y0 >= r.y1 {
                         return false;
                     }
                     let want = Some((r, buf & 1));
@@ -1108,9 +1267,7 @@ impl Hardware for Board {
                     true
                 }
                 None => {
-                    // Drain any in-flight VSync flip so SCANOUT[fb_back] is free
-                    // for immediate Trusted UI / Prompt painting before mode switch.
-                    self.wait_scanout_ready();
+                    self.retire_fb_flip(false);
                     if self.zc_hw_active || self.zc_target.is_some() {
                         self.zc_target = None;
                         self.zc_dirty = true;
@@ -1247,47 +1404,50 @@ impl Hardware for Board {
         FLIPS && self.scanout_db
     }
     fn scanout_ready(&self) -> bool {
-        !self.scanout_double_buffered() || (self.fb_pending.is_none() && self.zc_pending.is_none())
+        !self.scanout_double_buffered() || self.fb_pending.is_none()
     }
     fn wait_scanout_ready(&mut self) {
+        if self.scanout_double_buffered() {
+            self.retire_fb_flip(false);
+        }
+    }
+    fn scanout_poll_hw(&mut self) -> bool {
         if !self.scanout_double_buffered() {
-            return;
+            return false;
         }
-        let fb_p = self.fb_pending.take();
-        let zc_p = self.zc_pending.take();
-        if fb_p.is_none() && zc_p.is_none() {
-            return;
+        let _ = self.retire_fb_flip(false);
+        if matches!(self.zc_pending, Some((0 | 1, _, _))) {
+            if let Some(open_buf) = self.retire_zc_flip(false) {
+                self.zc_flips = self.zc_flips.wrapping_add(1);
+                if self.fb_pending.is_none() && self.zc_pending.is_none() {
+                    self.want_frame_done(false);
+                }
+                let _ = open_buf;
+                return true;
+            }
         }
-        self.want_frame_done(false);
-        let fc0 = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
-        let start = self.ticks();
-        let limit = 25 * self.ticks_per_ms().max(1);
-        while mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT) == fc0 && self.ticks().wrapping_sub(start) < limit {}
-        mdss_w32(FG_MDP_TOP + MDP_INTR_CLEAR, 0xffff_ffff);
-        if let Some((buf, _)) = fb_p {
-            self.fb_front = buf;
-            self.fb_back = 1 - buf;
-        }
+        false
     }
     fn scanout_poll_late(&mut self) -> bool {
         if !self.scanout_double_buffered() {
             return false;
         }
+        let _ = self.retire_fb_flip(false);
         let limit = FLIP_LATE_MS * self.ticks_per_ms().max(1);
         let now = self.ticks();
-        let fb_late = self.fb_pending.is_some_and(|(_, since)| now.wrapping_sub(since) >= limit);
-        let zc_late = self.zc_pending.is_some_and(|(_, since)| now.wrapping_sub(since) >= limit);
+        let fb_late = self.fb_pending.is_some_and(|(_, since, _, _)| now.wrapping_sub(since) >= limit);
+        let zc_late = self.zc_pending.is_some_and(|(_, since, _)| now.wrapping_sub(since) >= limit);
         if !fb_late && !zc_late {
             return false;
         }
         if fb_late {
-            if let Some((buf, _)) = self.fb_pending.take() {
+            if let Some((buf, _, _, _)) = self.fb_pending.take() {
                 self.fb_front = buf;
                 self.fb_back = 1 - buf;
             }
         }
         let zc_open = if zc_late {
-            self.zc_pending.take().map(|(b, _)| b)
+            self.zc_pending.take().map(|(b, _, _)| b)
         } else {
             None
         };
@@ -1307,56 +1467,64 @@ impl Hardware for Board {
         let (front, back) = (self.fb_front & 1, self.fb_back & 1);
         self.fb_stale[back].subtract(r);
         self.fb_stale[front].add(r);
+        if self.zc_target.is_none() && r.y1 > trusted::BAND_H {
+            self.alpha_clean_h[back] = 0;
+        }
         self.fb_dirty = true;
     }
     fn scanout_sync_back(&mut self) {
-        if !self.scanout_double_buffered() || self.fb_pending.is_some() {
+        if !self.scanout_double_buffered() {
             return;
         }
-        let (front, back) = (self.fb_front & 1, self.fb_back & 1);
-        let sync = self.fb_stale[back].take();
-        for piece in sync.rects() {
-            self.copy_fb_rect(front, back, *piece);
+        let _ = self.retire_fb_flip(false);
+        if self.fb_pending.is_some() {
+            return;
         }
+        let want_h = if self.zc_target.is_some() {
+            self.zc_dma_want_h.clamp(trusted::BAND_H, scene::H)
+        } else {
+            scene::H
+        };
+        self.sync_fb_back(want_h);
     }
     fn scanout_commit(&mut self) {
-        if !self.scanout_double_buffered() || self.fb_pending.is_some() || self.zc_pending.is_some() {
+        if !self.scanout_double_buffered() {
             return;
         }
-        if !self.fb_dirty && !self.zc_dirty {
+        let _ = self.retire_fb_flip(false);
+        if !self.fb_dirty && !self.zc_dirty && self.zc_dma_want_h == self.zc_dma_hw_h {
             return;
         }
         let now = self.ticks();
         let (front, back) = (self.fb_front & 1, self.fb_back & 1);
-        if let Some((rows, open_buf)) = self.zc_target {
-            let vig0_addr = FG_OPEN_SURFACE_PA[open_buf & 1] + rows.y0 * W * 4;
-            let band_h = rows.y0;
-            let body_h = rows.y1 - rows.y0;
-            let fb_update = self.fb_dirty;
-            let dma0_fb = if fb_update {
-                let band_rect = Rect::new(0, 0, W, band_h);
-                let mut band_sync = Damage::new();
-                for piece in self.fb_stale[back].rects() {
-                    let hit = piece.intersect(&band_rect);
-                    if !hit.is_empty() {
-                        band_sync.add(hit);
-                    }
-                }
-                self.fb_stale[back].subtract(band_rect);
-                for piece in band_sync.rects() {
-                    self.copy_fb_rect(front, back, *piece);
-                }
-                self.fb_dirty = false;
-                back
-            } else {
-                front
-            };
-            let zc_update = self.zc_dirty;
-            self.zc_dirty = false;
+        if let Some((_, open_buf)) = self.zc_target {
+            let vig0_addr = FG_OPEN_SURFACE_PA[open_buf & 1];
+            let dma_h = self.zc_dma_want_h.clamp(trusted::BAND_H, scene::H);
             if !self.zc_hw_active {
-                fg_program_pipe(FG_VIG0, W, body_h, band_h, vig0_addr);
-                fg_program_pipe(FG_DMA0, W, band_h, 0, FG_SCANOUT_PA[dma0_fb]);
-                fg_setup_lm_opaque();
+                if self.fb_pending.is_some() || self.zc_pending.is_some() {
+                    return;
+                }
+                let mut fb_update = self.fb_dirty;
+                let dma0_fb = if fb_update {
+                    self.sync_fb_back(dma_h);
+                    self.fb_dirty = false;
+                    back
+                } else if self.alpha_clean_h[front] < dma_h {
+                    // Never stage stale opaque Lock/Prompt pixels onto DMA0 when activating dual-pipe.
+                    self.zero_fb_rows(back, 0, dma_h);
+                    self.fb_stale[back].subtract(Rect::new(0, 0, W, dma_h));
+                    self.fb_stale[front].add(Rect::new(0, 0, W, dma_h));
+                    self.alpha_clean_h[back] = dma_h;
+                    fb_update = true;
+                    back
+                } else {
+                    front
+                };
+                self.zc_dirty = false;
+                let fc_arm = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
+                fg_program_pipe(FG_VIG0, W, scene::H, 0, vig0_addr);
+                fg_program_pipe(FG_DMA0, W, dma_h, 0, FG_SCANOUT_PA[dma0_fb]);
+                fg_setup_lm(true);
                 mdss_w32(FG_CTL_0 + CTL_LAYER_0, CTL_LAYER0_DUAL);
                 fg_clear_layer_ext();
                 mdss_w32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE, CTL_FETCH_VIG0 | CTL_FETCH_DMA0);
@@ -1365,42 +1533,75 @@ impl Hardware for Board {
                     CTL_FLUSH_VIG0 | CTL_FLUSH_DMA0 | CTL_FLUSH_LM0 | CTL_FLUSH_CTL,
                 );
                 self.zc_hw_active = true;
-                self.zc_pending = Some((open_buf & 1, now));
+                self.zc_dma_hw_h = dma_h;
+                self.zc_pending = Some((open_buf & 1, now, fc_arm));
                 if fb_update {
-                    self.fb_pending = Some((back, now));
+                    self.fb_pending = Some((back, now, fc_arm, CTL_FLUSH_DMA0));
                 }
-            } else {
-                let mut flush = CTL_FLUSH_CTL;
-                if zc_update {
-                    mdss_w32(FG_VIG0 + SSPP_SRC0_ADDR, vig0_addr);
-                    flush |= CTL_FLUSH_VIG0;
-                    self.zc_pending = Some((open_buf & 1, now));
-                }
-                if fb_update {
-                    mdss_w32(FG_DMA0 + SSPP_SRC0_ADDR, FG_SCANOUT_PA[back]);
+                self.want_frame_done(true);
+                return;
+            }
+            // Steady-state dual-pipe: `VIG0` (`OPEN_SURFACE`) and `DMA0` (`SCANOUT`) commit independently.
+            let dma_resize = dma_h != self.zc_dma_hw_h;
+            let do_zc = self.zc_dirty && self.zc_pending.is_none();
+            let do_fb = (self.fb_dirty || dma_resize) && self.fb_pending.is_none();
+            if !do_zc && !do_fb {
+                return;
+            }
+            let mut flush = CTL_FLUSH_CTL;
+            if do_zc {
+                self.zc_dirty = false;
+                mdss_w32(FG_VIG0 + SSPP_SRC0_ADDR, vig0_addr);
+                flush |= CTL_FLUSH_VIG0;
+            }
+            let mut new_fb_pending = None;
+            if do_fb {
+                let target_dma_fb = if self.fb_dirty {
+                    self.sync_fb_back(dma_h);
+                    self.fb_dirty = false;
+                    new_fb_pending = Some(back);
+                    back
+                } else {
+                    new_fb_pending = Some(front);
+                    front
+                };
+                if dma_resize {
+                    fg_program_pipe(FG_DMA0, W, dma_h, 0, FG_SCANOUT_PA[target_dma_fb]);
+                    self.zc_dma_hw_h = dma_h;
+                    flush |= CTL_FLUSH_DMA0 | CTL_FLUSH_LM0;
+                } else {
+                    mdss_w32(FG_DMA0 + SSPP_SRC0_ADDR, FG_SCANOUT_PA[target_dma_fb]);
                     flush |= CTL_FLUSH_DMA0;
-                    self.fb_pending = Some((back, now));
                 }
-                mdss_w32(FG_CTL_0 + CTL_FLUSH, flush);
+            }
+            let fc_arm = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
+            mdss_w32(FG_CTL_0 + CTL_FLUSH, flush);
+            if do_zc {
+                self.zc_pending = Some((open_buf & 1, now, fc_arm));
+            }
+            if let Some(fb_b) = new_fb_pending {
+                self.fb_pending = Some((fb_b, now, fc_arm, CTL_FLUSH_DMA0));
             }
             self.want_frame_done(true);
             return;
         }
 
+        if self.fb_pending.is_some() || (self.zc_hw_active && self.zc_pending.is_some()) {
+            return;
+        }
         let fb_update = self.fb_dirty;
         let target_fb = if fb_update {
-            let sync = self.fb_stale[back].take();
-            for piece in sync.rects() {
-                self.copy_fb_rect(front, back, *piece);
-            }
+            self.sync_fb_back(scene::H);
             self.fb_dirty = false;
             back
         } else {
             front
         };
-        self.zc_dirty = false;
         if self.zc_hw_active {
+            self.zc_dirty = false;
+            let fc_arm = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
             fg_program_pipe(FG_VIG0, W, scene::H, 0, FG_SCANOUT_PA[target_fb]);
+            fg_setup_lm(false);
             mdss_w32(FG_CTL_0 + CTL_LAYER_0, self.fg_boot_layer0);
             fg_clear_layer_ext();
             mdss_w32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE, CTL_FETCH_VIG0);
@@ -1409,16 +1610,20 @@ impl Hardware for Board {
                 CTL_FLUSH_VIG0 | CTL_FLUSH_DMA0 | CTL_FLUSH_LM0 | CTL_FLUSH_CTL,
             );
             self.zc_hw_active = false;
+            self.zc_dma_hw_h = 0;
             if fb_update {
-                self.fb_pending = Some((back, now));
+                self.fb_pending = Some((back, now, fc_arm, CTL_FLUSH_VIG0));
             } else {
-                self.zc_pending = Some((0xff, now));
+                self.zc_pending = Some((0xff, now, fc_arm));
             }
         } else if fb_update {
+            self.zc_dirty = false;
+            let fc_arm = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
             mdss_w32(FG_VIG0 + SSPP_SRC0_ADDR, FG_SCANOUT_PA[back]);
             mdss_w32(FG_CTL_0 + CTL_FLUSH, CTL_FLUSH_VIG0 | CTL_FLUSH_CTL);
-            self.fb_pending = Some((back, now));
+            self.fb_pending = Some((back, now, fc_arm, CTL_FLUSH_VIG0));
         } else {
+            self.zc_dirty = false;
             return;
         }
         self.want_frame_done(true);
@@ -1427,9 +1632,9 @@ impl Hardware for Board {
 
 impl Board {
     /// The end-of-frame interrupt arrived (or a stray one: OVL0 says no frame
-    /// completed, as with the wrong polarity). True: a surface went on the
-    /// layer, and the Open Runtime may draw into the other.
-    fn frame_signal(&mut self, d: &mut server::Display) -> bool {
+    /// completed, as with the wrong polarity). Returns `(flipped, wake_open)` where
+    /// `flipped` says `d.tick` already ran and `wake_open` says the Open Runtime may draw.
+    fn frame_signal(&mut self, d: &mut server::Display) -> (bool, bool) {
         if FLIPS && self.scanout_db {
             self.frame_masked = true;
             self.frame_irqs = self.frame_irqs.wrapping_add(1);
@@ -1441,20 +1646,18 @@ impl Board {
                 fg_clear_stray_mdss_irqs();
             }
             let mut flipped = false;
+            let mut open_reclaimed = false;
             if done {
-                if let Some((buf, _)) = self.fb_pending.take() {
-                    self.fb_front = buf;
-                    self.fb_back = 1 - buf;
-                    flipped = true;
-                }
-                let zc_done = self.zc_pending.take();
+                let fb_ret = self.retire_fb_flip(true);
+                let zc_ret = self.retire_zc_flip(true);
+                flipped = fb_ret || zc_ret.is_some();
                 let mut comp_done = false;
-                if let Some((open_buf, _)) = zc_done {
+                if let Some(open_buf) = zc_ret {
                     if open_buf != 0xff {
                         comp_done = d.comp.frame_done(self, false);
+                        open_reclaimed = comp_done;
                     }
                     self.zc_flips = self.zc_flips.wrapping_add(1);
-                    flipped = true;
                 }
                 if flipped && !comp_done {
                     d.comp.flips = d.comp.flips.wrapping_add(1);
@@ -1469,7 +1672,7 @@ impl Board {
             if self.frame_wanted && self.frame_masked && self.frame_strays < 16 {
                 self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
             }
-            return flipped;
+            return (flipped, open_reclaimed);
         }
         self.frame_masked = true;
         self.frame_irqs = self.frame_irqs.wrapping_add(1);
@@ -1491,7 +1694,7 @@ impl Board {
         if self.frame_wanted && self.frame_strays < 16 {
             self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
         }
-        flipped
+        (flipped, flipped)
     }
 
     /// The beam (Moto G Play 2024): the line since row 0 of the panel's
@@ -1522,6 +1725,18 @@ impl Board {
     }
 }
 
+/// Convert a 32-bit `CNTVCT_EL0` low-word touch sample timestamp to 64-bit monotonic ns.
+fn ring_ticks_ns(sample_ticks32: u32) -> u64 {
+    let (now_ticks, freq) = counter();
+    let age_ticks = (now_ticks as u32).wrapping_sub(sample_ticks32);
+    let ticks64 = if age_ticks < 0x8000_0000 {
+        now_ticks.saturating_sub(u64::from(age_ticks))
+    } else {
+        now_ticks
+    };
+    (ticks64 / freq) * 1_000_000_000 + (ticks64 % freq) * 1_000_000_000 / freq
+}
+
 impl server::Board for Board {
     fn now_ns(&mut self) -> u64 {
         clock_ns()
@@ -1532,7 +1747,7 @@ impl server::Board for Board {
     fn ring_live(&mut self) -> bool {
         ring(1) == RING_LIVE
     }
-    fn ring_next_meta(&mut self) -> Option<(i32, i32, bool, u8)> {
+    fn ring_next_meta_ns(&mut self) -> Option<(i32, i32, bool, u8, u64)> {
         if !self.ring_live() {
             return None;
         }
@@ -1557,7 +1772,11 @@ impl server::Board for Board {
         } else {
             0
         };
-        Some((ring(at) as i32, ring(at + 1) as i32, down, slot_meta))
+        let t_ns = ring_ticks_ns(ring(at + 3));
+        Some((ring(at) as i32, ring(at + 1) as i32, down, slot_meta, t_ns))
+    }
+    fn ring_next_meta(&mut self) -> Option<(i32, i32, bool, u8)> {
+        self.ring_next_meta_ns().map(|(x, y, d, m, _)| (x, y, d, m))
     }
     fn ring_next(&mut self) -> Option<(i32, i32, bool)> {
         self.ring_next_meta().map(|(x, y, d, _)| (x, y, d))
@@ -1644,6 +1863,7 @@ pub fn run() -> ! {
         sequence: 0,
         gpu_state: 0,
         gpu_dma: [false; 2],
+        open_ro_stale: [Damage::new(), Damage::new()],
         #[cfg(fogona_cached_scanout)]
         touched: scanout_cache::Touched::new(),
         scanout_db: false,
@@ -1652,11 +1872,14 @@ pub fn run() -> ! {
         fb_pending: None,
         fb_dirty: false,
         fb_stale: [Damage::new(), Damage::new()],
+        alpha_clean_h: [0; 2],
         zc_ready: false,
         zc_hw_active: false,
         zc_target: None,
         zc_dirty: false,
         zc_pending: None,
+        zc_dma_want_h: trusted::BAND_H,
+        zc_dma_hw_h: 0,
         zc_flips: 0,
         gpu_blits: 0,
         fg_boot_layer0: (1 << 24) | (2 << 0),
@@ -1699,14 +1922,18 @@ pub fn run() -> ! {
             // the Open Runtime is woken to draw into the other. Touch's,
             // while nothing covers the Open Runtime's rows, is passed on to
             // it (it asks for its touches); otherwise the reports are read here.
-            let flipped = badge & FRAME_SIGNAL != 0 && board.frame_signal(&mut d);
+            let (flipped, wake_open_flip) = if badge & FRAME_SIGNAL != 0 {
+                board.frame_signal(&mut d)
+            } else {
+                (false, false)
+            };
             let flips_before = d.comp.flips;
             let wake_open = badge & TOUCH_SIGNAL != 0 && d.touch_arrived(&mut board);
             if badge & TIMER_BADGE != 0 && !flipped {
                 d.tick(&mut board);
             }
             let late_flipped = !flipped && d.comp.flips != flips_before;
-            if wake_open || flipped || late_flipped {
+            if wake_open || wake_open_flip || late_flipped {
                 unsafe { worker_signal(SLOT_OPEN_WAKE) };
             }
             let now = board.now_ns();

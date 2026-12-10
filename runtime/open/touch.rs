@@ -56,21 +56,21 @@ impl Ring {
         self.multi = value & ST_MULTI != 0;
     }
 
-    /// The reports Display has for this process (`sample`: and the
-    /// controller's state now), in order: x, y, down, cancel, primary slot (`Report`).
-    pub fn take(&mut self, sample: bool) -> ([Report; TOUCH_REPORTS], usize) {
+    /// Like `take`, plus unpacked hardware sample times in monotonic ns (`0` if unavailable).
+    pub fn take_timed(&mut self, sample: bool, now_ns: u64) -> ([Report; TOUCH_REPORTS], [u64; TOUCH_REPORTS], usize) {
         let mut out = [(0, 0, false, false, None); TOUCH_REPORTS];
+        let mut hw_ns = [0u64; TOUCH_REPORTS];
         let r = Message::new(EXECUTE, SCREEN_TOUCH, sample as u32 * TOUCH_SAMPLE).call(sys::SLOT_DISPLAY);
         self.signalled = false;
         self.note_status(r.value);
         if sample {
-            self.polled_ns = sys::now_ns();
+            self.polled_ns = now_ns;
         }
         if r.op != OK {
-            return (out, 0);
+            return (out, hw_ns, 0);
         }
         let text = r.text();
-        let n = (r.arg as usize).min(TOUCH_REPORTS);
+        let n = (r.arg as usize & 0xf).min(TOUCH_REPORTS);
         for (k, o) in out.iter_mut().enumerate().take(n) {
             let b = &text[k * 6..k * 6 + 6];
             // (b[5]: protocol.rs REPORT_CANCELLED; 0x80 | slot, the primary contact's slot)
@@ -78,8 +78,23 @@ impl Ring {
             *o = (u16::from_le_bytes([b[0], b[1]]) as i32, u16::from_le_bytes([b[2], b[3]]) as i32, b[4] != 0, b[4] == 0 && b[5] & REPORT_CANCELLED != 0, slot_id);
         }
         if n > 0 {
-            self.last_ns = sys::now_ns();
+            let mut times_us = [0u64; TOUCH_REPORTS];
+            if unpack_touch_times(n, r.key, r.arg, &r.tail[4..8], now_ns / 1000, &mut times_us) {
+                for k in 0..n {
+                    hw_ns[k] = times_us[k].saturating_mul(1000);
+                }
+                self.last_ns = hw_ns[n - 1];
+            } else {
+                self.last_ns = now_ns;
+            }
         }
+        (out, hw_ns, n)
+    }
+
+    /// The reports Display has for this process (`sample`: and the
+    /// controller's state now), in order: x, y, down, cancel, primary slot (`Report`).
+    pub fn take(&mut self, sample: bool) -> ([Report; TOUCH_REPORTS], usize) {
+        let (out, _, n) = self.take_timed(sample, sys::now_ns());
         (out, n)
     }
 

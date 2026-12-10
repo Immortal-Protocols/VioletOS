@@ -98,10 +98,10 @@ fn shift_still(st: &mut glide::Still, shift: i32, home: &mut bento::Home, s: &ui
     let strip = if n >= y1 - y0 {
         tiles
     } else if shift > 0 {
-        c.px.copy_within((y0 + n) * w..y1 * w, y0 * w);
+        violet::canvas::copy_within_u32(&mut c.px, (y0 + n) * w, y1 * w, y0 * w);
         Rect::new(0, tiles.y1 - n as i32, tiles.x1, tiles.y1)
     } else {
-        c.px.copy_within(y0 * w..(y1 - n) * w, (y0 + n) * w);
+        violet::canvas::copy_within_u32(&mut c.px, y0 * w, (y1 - n) * w, (y0 + n) * w);
         Rect::new(0, tiles.y0, tiles.x1, tiles.y0 + n as i32)
     };
     home.still = true;
@@ -421,7 +421,7 @@ fn unblur(c: &mut Canvas) {
         let mut e = e.borrow_mut();
         if e.rows > 0 {
             let n = e.rows * c.w;
-            c.px[..n].copy_from_slice(&e.clean[..n]);
+            violet::canvas::copy_u32(&mut c.px[..n], &e.clean[..n]);
             e.rows = 0;
         }
     });
@@ -505,17 +505,17 @@ fn glaze(c: &mut Canvas, r: Rect, home: &bento::Home, s: &ui::State) -> Rect {
         for y in 0..band {
             let at = y * w;
             if y >= e.rows {
-                e.clean[at..at + w].copy_from_slice(&c.px[at..at + w]);
+                violet::canvas::copy_u32(&mut e.clean[at..at + w], &c.px[at..at + w]);
             } else if (fresh.y0..fresh.y1).contains(&(y as i32)) {
                 let (x0, x1) = (at + fresh.x0 as usize, at + fresh.x1 as usize);
-                e.clean[x0..x1].copy_from_slice(&c.px[x0..x1]);
+                violet::canvas::copy_u32(&mut e.clean[x0..x1], &c.px[x0..x1]);
             }
         }
         if let Some(scroll) = scroll {
             e.glass.draw(&e.clean[..need * w], &mut c.px[..need * w], w, scroll, tint);
         }
         if e.rows > need {
-            c.px[need * w..e.rows * w].copy_from_slice(&e.clean[need * w..e.rows * w]);
+            violet::canvas::copy_u32(&mut c.px[need * w..e.rows * w], &e.clean[need * w..e.rows * w]);
         }
         e.rows = need;
         e.drawn = key;
@@ -528,11 +528,15 @@ fn glaze(c: &mut Canvas, r: Rect, home: &bento::Home, s: &ui::State) -> Rect {
 /// The tiles moved from `was` to `home.scroll`: what is on screen is moved with them and only
 /// the strip that comes into view (and the mark at the foot, which stays) is drawn anew.
 /// Drawing every tile for every frame took most of a frame on the phone.
-fn scroll_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, screen: &mut Screen, was: f32, whole: bool) {
+fn scroll_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, screen: &mut Screen, was: f32, whole: bool) -> bool {
     // the tiles run to the top of the glass, under the band and the soft edge
+    screen.begin_frame();
     unblur(c);
     if move_tiles(c, home, s, fonts, was, whole) {
         show(c, screen, Rect::new(0, 0, violet::W as i32, violet::H as i32), home, s);
+        true
+    } else {
+        false
     }
 }
 
@@ -549,12 +553,22 @@ fn move_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, 
         home.draw(c, fonts, s, r);
     } else if shift != 0 {
         let w = c.w;
-        let (y0, y1) = (r.y0 as usize, r.y1 as usize);
+        let (y0, mut y1) = (r.y0 as usize, r.y1 as usize);
         let n = shift.unsigned_abs() as usize;
+        // Skip copying the static Studio setup footer rows when scrolling down because `foot`
+        // below covers `card.y0 - n .. r.y1` completely via `draw_setup`.
+        let skip_setup_copy = shift > 0
+            && s.setup_shown()
+            && !home.editing
+            && violet::faceplate::studio::on()
+            && bento::Home::setup_card_rect().y0 > r.y0 + n as i32;
+        if skip_setup_copy {
+            y1 = bento::Home::setup_card_rect().y0 as usize;
+        }
         if shift > 0 {
-            c.px.copy_within((y0 + n) * w..y1 * w, y0 * w);
+            violet::canvas::copy_within_u32(&mut c.px, (y0 + n) * w, y1 * w, y0 * w);
         } else {
-            c.px.copy_within(y0 * w..(y1 - n) * w, (y0 + n) * w);
+            violet::canvas::copy_within_u32(&mut c.px, y0 * w, (y1 - n) * w, (y0 + n) * w);
         }
         let strip = if shift > 0 { Rect::new(0, r.y1 - n as i32, r.x1, r.y1) } else { Rect::new(0, r.y0, r.x1, r.y0 + n as i32) };
         let mut foot = Rect::new(0, 0, 0, 0);
@@ -955,6 +969,8 @@ fn main() {
     const DISPLAY_PERIOD: Duration = Duration::from_micros(16_667);
     let mut tremble = Instant::now();
     let mut pull_needs_draw = false;
+    let mut drag_was_scroll: Option<f32> = None;
+    let mut frame_due_at: Option<Instant> = None;
     let mut deferred_event = None;
     let mut on_keys = false;
     // A finger that came down in the bottom edge while searching: where, and whether it has
@@ -1028,56 +1044,57 @@ fn main() {
             && drag.is_none()
             && pull.is_none();
         sync_sound_watch(&sound_watch, pictures_active, &s.apps, &s.running);
-        let mut frame_paced_wait = false;
-        let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.gliding() && !p.held())) {
-            frame_paced_wait = true;
-            violet::frame::due()
-        } else if focused && (grid.moving() || home.editing || home.foot.key_moving()) {
-            // a throw, or edit mode (its tremble, a carried tile, the key at the foot), or that
-            // key going down after it: a frame for every frame of the panel
-            frame_paced_wait = true;
-            violet::frame::due()
-        } else if let Some(t) = told.filter(|_| focused && landing.is_none()) {
-            // a landing told ahead: woken to make it ready
-            t.due().saturating_duration_since(Instant::now())
-        } else if focused && (landing.is_some() || press.as_ref().is_some_and(|p| p.moving()) || s.sheet.as_ref().is_some_and(|sh| sh.moving() || sh.animating(Instant::now()))
-            || hold.as_ref().is_some_and(|m| m.animating(Instant::now())) || renaming.as_ref().is_some_and(|r| r.moving()) || resized.is_some()
-            || whats_new_screen.as_ref().is_some_and(|wn| wn.animating(Instant::now()))) {
-            // the tile an application landed in, a tile pressed: a frame for every frame of the
-            // panel
-            frame_paced_wait = true;
-            violet::frame::due()
-        } else if focused && whats_new_screen.is_some() && !violet::faceplate::look().settings.is("reduce", "on") {
-            Duration::from_millis(120)
-        } else if focused && (drag.is_some() || on_keys || polling || !ahead_done) {
-            // a finger down (a long press is told by the time), an answer from the status
-            // worker awaited, search's picture still drawn ahead a strip a frame: a frame of
-            // the panel at a time
-            DISPLAY_PERIOD
-        } else if focused {
-            // at rest: until the next frame of a film in sight, the next level of a sound,
-            // the next poll, or what is waited for; nothing at sixty a second (diag-perf
-            // perf-10: it woke sixty times a second to look at its pictures, and eight while
-            // the agent spoke, so the films and the tiles moving with a sound stepped)
+        let need_paced = focused
+            && ((pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.gliding() && !p.held())))
+                || grid.moving()
+                || home.editing
+                || home.foot.key_moving()
+                || drag_was_scroll.is_some()
+                || (told.is_none()
+                    && (landing.is_some()
+                        || press.as_ref().is_some_and(|p| p.moving())
+                        || s.sheet.as_ref().is_some_and(|sh| sh.moving() || sh.animating(Instant::now()))
+                        || hold.as_ref().is_some_and(|m| m.animating(Instant::now()))
+                        || renaming.as_ref().is_some_and(|r| r.moving())
+                        || resized.is_some()
+                        || whats_new_screen.as_ref().is_some_and(|wn| wn.animating(Instant::now())))));
+        let timeout = if need_paced {
             let now = Instant::now();
-            // (the pictures are looked at only on Home itself: not under search, edit mode or
-            // the power sheet, where a film or a sound woke Home for nothing)
-            let film = pictures_active.then(|| home.next_film(&s, boot_at.elapsed().as_secs_f64() * 1000.0)).flatten().map(|ms| Duration::from_secs_f64(ms.max(0.0) / 1000.0 + 0.0005));
-            let sounding = pictures_active && s.apps.iter().any(|a| tells(&a.name) && s.running.contains(&a.path()));
-            let sound = sounding.then(|| (last_sound + SOUND_PERIOD).saturating_duration_since(now));
-            let agent_poll = (last_agent + agent_period(&s)).saturating_duration_since(now);
-            let status_poll = (last_status + STATUS_PERIOD).saturating_duration_since(now);
-            let open = pending_open.as_ref().map(|o| o.3.saturating_duration_since(now));
-            [film, sound, Some(agent_poll), Some(status_poll), open, Some(Duration::from_secs(1))].into_iter().flatten().min().unwrap_or(DISPLAY_PERIOD)
+            let deadline = *frame_due_at.get_or_insert_with(|| now + screen.vsync_due().unwrap_or_else(violet::frame::due));
+            deadline.saturating_duration_since(now)
         } else {
-            Duration::from_secs(1)
+            frame_due_at = None;
+            if let Some(t) = told.filter(|_| focused && landing.is_none()) {
+                // a landing told ahead: woken to make it ready
+                t.due().saturating_duration_since(Instant::now())
+            } else if focused && whats_new_screen.is_some() && !violet::faceplate::look().settings.is("reduce", "on") {
+                Duration::from_millis(120)
+            } else if focused && (drag.is_some() || on_keys || polling || !ahead_done) {
+                // a finger down (a long press is told by the time), an answer from the status
+                // worker awaited, search's picture still drawn ahead a strip a frame: a frame of
+                // the panel at a time
+                DISPLAY_PERIOD
+            } else if focused {
+                // at rest: until the next frame of a film in sight, the next level of a sound,
+                // the next poll, or what is waited for; nothing at sixty a second (diag-perf
+                // perf-10: it woke sixty times a second to look at its pictures, and eight while
+                // the agent spoke, so the films and the tiles moving with a sound stepped)
+                let now = Instant::now();
+                // (the pictures are looked at only on Home itself: not under search, edit mode or
+                // the power sheet, where a film or a sound woke Home for nothing)
+                let film = pictures_active.then(|| home.next_film(&s, boot_at.elapsed().as_secs_f64() * 1000.0)).flatten().map(|ms| Duration::from_secs_f64(ms.max(0.0) / 1000.0 + 0.0005));
+                let sounding = pictures_active && s.apps.iter().any(|a| tells(&a.name) && s.running.contains(&a.path()));
+                let sound = sounding.then(|| (last_sound + SOUND_PERIOD).saturating_duration_since(now));
+                let agent_poll = (last_agent + agent_period(&s)).saturating_duration_since(now);
+                let status_poll = (last_status + STATUS_PERIOD).saturating_duration_since(now);
+                let open = pending_open.as_ref().map(|o| o.3.saturating_duration_since(now));
+                [film, sound, Some(agent_poll), Some(status_poll), open, Some(Duration::from_secs(1))].into_iter().flatten().min().unwrap_or(DISPLAY_PERIOD)
+            } else {
+                Duration::from_secs(1)
+            }
         };
         let timeout = home.keyboard.next_tick().filter(|_| home.searching).map_or(timeout, |at| timeout.min(at.saturating_duration_since(Instant::now())));
         let timeout = renaming.as_ref().and_then(|r| r.keyboard.next_tick()).map_or(timeout, |at| timeout.min(at.saturating_duration_since(Instant::now())));
-        // Record the single frame deadline from our one `violet::frame::due()` call above.
-        // Calling `frame::due()` a second time in the same iteration would see `said == next`
-        // and defer by a full extra 16.7 ms VSync period (locking motion to 30 Hz).
-        let frame_deadline = frame_paced_wait.then(|| Instant::now() + timeout);
         // Paint the latest finger position. Keep the release, next press or
         // lifecycle event in order, even when several moves arrive during a draw.
         let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
@@ -1105,7 +1122,7 @@ fn main() {
                 show(&mut c, &mut screen, r, &home, &s);
             }
         }
-        if matches!(&event, Ok(e) if e.kind == TOUCH_MOVE) && drag.as_ref().is_some_and(|d| d.moved) && !on_keys && hold.is_none() && renaming.is_none() && s.sheet.is_none() && whats_new_screen.is_none() {
+        if matches!(&event, Ok(e) if e.kind == TOUCH_MOVE) && (drag.as_ref().is_some_and(|d| d.moved) || edge.is_some()) && !on_keys && hold.is_none() && renaming.is_none() && s.sheet.is_none() && whats_new_screen.is_none() {
             while let Ok(next) = events.try_recv() {
                 if next.kind != TOUCH_MOVE {
                     deferred_event = Some(next);
@@ -1292,6 +1309,8 @@ fn main() {
                 focused = false;
                 pull = None;
                 drag = None;
+                drag_was_scroll = None;
+                frame_due_at = None;
                 s.sheet = None;
                 sheet_under = None;
                 hold = None;
@@ -1323,6 +1342,7 @@ fn main() {
             // memory is low and Home is behind: the canvases made ahead for edit mode are let
             // go (made again, one a frame, once Home is at rest in front)
             Ok(e) if e.low_memory() => {
+                home.clear_tile_cache();
                 if !home.editing {
                     drop_still(&mut flat, &mut stage);
                     drop_still(&mut was_flat, &mut stage);
@@ -1735,23 +1755,24 @@ fn main() {
             Ok(e) if e.kind == TOUCH_DOWN && home.searching && e.y >= violet::H as i32 - violet::faceplate::px(34.0) => {
                 edge = Some((e.x, e.y, false));
             }
-            Ok(e) if edge.is_some() && e.kind != TOUCH_DOWN => {
-                let Some((ox, oy, closed)) = edge else { continue };
+            Ok(e) if edge.is_some() && e.kind != TOUCH_DOWN => 'edge_arm: {
+                let Some((ox, oy, closed)) = edge else { break 'edge_arm };
                 if closed {
                     if e.kind == TOUCH_UP {
                         edge = None;
                     }
-                    continue;
+                    break 'edge_arm;
                 }
                 let (dx, dy) = (e.x - ox, e.y - oy);
                 let slop = violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP);
                 if -dy > slop && -dy > dx.abs() {
                     close_search(&mut pull, &mut c, &mut home, &s, &fonts);
+                    pull_needs_draw = true;
                     edge = if e.kind == TOUCH_UP { None } else { Some((ox, oy, true)) };
-                    continue;
+                    break 'edge_arm;
                 }
                 if e.kind == TOUCH_MOVE && dx * dx + dy * dy < slop * slop {
-                    continue;
+                    break 'edge_arm;
                 }
                 edge = None;
                 on_keys = e.kind != TOUCH_UP;
@@ -1760,7 +1781,7 @@ fn main() {
                 keys.extend(home.keyboard.touch(e.kind, e.x, e.y - kb, &home.query.clone()));
                 pull_needs_draw |= typed(&mut home, &s, keys, &mut c, &fonts, &mut screen, pull.as_mut());
             }
-            Ok(e) if e.kind == TOUCH_DOWN => {
+            Ok(e) if e.kind == TOUCH_DOWN => 'down_arm: {
                 // (the keyboard still rising with search is touched where it is drawn)
                 let kb = pull.as_ref().map_or(0, |p| p.kb_shift());
                 if home.searching && e.y >= violet::keyboard::TOP + kb {
@@ -1768,10 +1789,14 @@ fn main() {
                     on_keys = true;
                     let keys = home.keyboard.touch(TOUCH_DOWN, e.x, e.y - kb, &home.query.clone());
                     pull_needs_draw |= typed(&mut home, &s, keys, &mut c, &fonts, &mut screen, pull.as_mut());
-                    continue;
+                    break 'down_arm;
                 }
                 // tiles still moving are caught where they are: that touch presses nothing
                 let now = Instant::now();
+                if let Some(was) = drag_was_scroll.take() {
+                    showed_frame |= scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
+                    frame_due_at = None;
+                }
                 grid.resize(grid_view(), home.max_scroll_for(&s));
                 if !grid.moving() {
                     grid.set(home.scroll);
@@ -1818,7 +1843,7 @@ fn main() {
                 // (search still opening or closing: the touch presses nothing, as a touch that
                 // catches a coasting list; drawing the tile pressed at rest over the moving frame
                 // was a flash)
-                if home.editing || caught || pull.is_some() {s.pressed=None;continue;}
+                if home.editing || caught || pull.is_some() { s.pressed = None; break 'down_arm; }
                 s.pressed = home.hit_with(&s, e.x, e.y);
                 // (9 Dec) the agent's key (or the bar's microphone) pressed: it grows as the
                 // island does under a finger and settles back when it is let go (key.rs `pulse_at`)
@@ -2060,7 +2085,9 @@ fn main() {
                             d.search_pull = Some(dy - past);
                             d.search_pull_blocked = false;
                             grid.set(0.0);
-                            scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
+                            let was = drag_was_scroll.take().unwrap_or(was);
+                            showed_frame |= scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
+                            frame_due_at = None;
                             if pull.is_none() {
                                 pull = Some(begin_pull(&mut c, &mut home, &s, &fonts));
                             }
@@ -2068,12 +2095,23 @@ fn main() {
                                 p.follow(past);
                             }
                             pull_needs_draw = true;
-                            continue;
+                        } else {
+                            // Coalesce 120 Hz TOUCH_MOVE drags to the panel's VSync grid without
+                            // calling `frame::due()` twice across iterations without a present.
+                            let now = Instant::now();
+                            let was = drag_was_scroll.take().unwrap_or(was);
+                            let deadline = *frame_due_at.get_or_insert_with(|| now + screen.vsync_due().unwrap_or_else(violet::frame::due));
+                            if now >= deadline {
+                                frame_due_at = None;
+                                if scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false) {
+                                    showed_frame = true;
+                                } else {
+                                    screen.skip_frame();
+                                }
+                            } else {
+                                drag_was_scroll = Some(was);
+                            }
                         }
-                        // Present drag-scroll immediately on TOUCH_MOVE (1:1 finger tracking;
-                        // `screen.show()` paces to VSync while queued moves coalesce above).
-                        scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
-                        showed_frame = true;
                     } else {
                         grid.sample(e.y as f32 / violet::faceplate::SCALE, stamp(&e));
                     }
@@ -2237,7 +2275,11 @@ fn main() {
                 }
                 continue;
             }
-            Ok(e) if e.kind == TOUCH_UP => {
+            Ok(e) if e.kind == TOUCH_UP => 'up_arm: {
+                if let Some(was) = drag_was_scroll.take() {
+                    showed_frame |= scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
+                    frame_due_at = None;
+                }
                 // (9 Dec) a press of the agent's key ends: its pulse settles back from where it is
                 home.key_motion.lift(violet::frame::time());
                 if let Some(d) = drag.as_ref() {
@@ -2255,9 +2297,10 @@ fn main() {
                         // finger's speed; search stays open
                         if let Some(p) = pull.as_mut() {
                             p.stretch_up(stamp(&e), Instant::now());
+                            pull_needs_draw = true;
                         }
                         s.pressed = None;
-                        continue;
+                        break 'up_arm;
                     }
                     if let Some(p) = pull.as_mut().filter(|p| p.target.is_none()) {
                         if d.search_pull.is_some() {
@@ -2266,13 +2309,14 @@ fn main() {
                             p.release(d.trail.release(e.x, e.y, stamp(&e)).1);
                             home.searching = p.target == Some(1.);
                             if !home.searching { home.query.clear(); }
-                            continue;
+                            pull_needs_draw = true;
+                            break 'up_arm;
                         }
                         pull = None;
                         s.pressed = home.hit_with(&s, d.start_x, d.start_y);
                         draw(&mut c,&mut s,&home,&glance,&mut screen);
                     }
-                    if d.moved { s.pressed = None; continue; }
+                    if d.moved { s.pressed = None; break 'up_arm; }
                 }
                 let up = home.hit_with(&s, e.x, e.y);
                 let pressed = s.pressed.take();
@@ -2292,25 +2336,27 @@ fn main() {
                 }
                 if home.searching && pressed.is_none() && up.is_none() {
                     close_search(&mut pull, &mut c, &mut home, &s, &fonts);
-                    continue;
+                    pull_needs_draw = true;
+                    break 'up_arm;
                 }
                 if let Some(i) = pressed.filter(|&i| up == Some(i)) {
                     if i == bento::CLEAR {
                         home.query.clear();
                         home.searching = true;
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
-                        continue;
+                        break 'up_arm;
                     }
                     if i == bento::SEARCH {
                         if !home.searching {
                             let p = pull.get_or_insert_with(|| begin_pull(&mut c, &mut home, &s, &fonts));
                             p.settle(true,0.);
                             home.searching = true;
-                            continue;
+                            pull_needs_draw = true;
+                            break 'up_arm;
                         }
                         home.searching = true;
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
-                        continue;
+                        break 'up_arm;
                     }
                     if let Some(r) = home.tile_rect(i).filter(|_| !home.searching && !released) {
                         home.draw(&mut c, &fonts, &s, r);
@@ -2318,7 +2364,7 @@ fn main() {
                     }
                     if i == bento::ASK {
                         if open_agent_draft_from(&home.query, Some(home.ask_key(&s.apps))).is_err(){ s.launch_error=Some("Couldn’t open Agent".into()); }
-                        continue;
+                        break 'up_arm;
                     }
                     if i == ui::SETUP {
                         violet::haptic("tick");
@@ -2348,11 +2394,11 @@ fn main() {
                             s.launch_error = Some(format!("Couldn’t open app · {reason}"));
                             draw(&mut c, &mut s, &home, &glance, &mut screen);
                         }
-                        continue;
+                        break 'up_arm;
                     }
                     if i == ui::LOCK {
                         println!("home: lock -> {}", violet::sys("lock").trim());
-                        continue;
+                        break 'up_arm;
                     }
                     // Compact Studio update card: two-tap in-place flow right on Home
                     // (Tap 1 on Available -> downloads & verifies in place on Home;
@@ -2381,7 +2427,7 @@ fn main() {
                                 // Downloading or verifying in place: stay right on Home.
                             }
                         }
-                        continue;
+                        break 'up_arm;
                     }
                     // (9 Dec) the build on Home opens the agent (os/shell.js: haptic tick, os.agent.open)
                     if i == ui::BUILD {
@@ -2390,7 +2436,7 @@ fn main() {
                         if violet::sys("open /apps/agent") != "ok" {
                             s.launch_error = Some("Couldn’t open Agent".into());
                         }
-                        continue;
+                        break 'up_arm;
                     }
                     // (9 Dec) the agent's key at Home's foot opens the agent (os/agentkey.js: haptic
                     // commit) out of the key itself: the runtime grows the agent's app from the
@@ -2406,7 +2452,7 @@ fn main() {
                         if violet::sys(&command) != "ok" {
                             s.launch_error = Some("Couldn’t open Agent".into());
                         }
-                        continue;
+                        break 'up_arm;
                     }
                     // the bar's microphone talks at once (unpaired, the agent's page asks to pair)
                     if i == ui::AGENT_MIC {
@@ -2431,7 +2477,7 @@ fn main() {
                         let r = key::area();
                         home.draw(&mut c, &fonts, &s, r);
                         show(&mut c, &mut screen, r, &home, &s);
-                        continue;
+                        break 'up_arm;
                     }
                     if i == ui::MIC {
                         match s.agent.phase {
@@ -2475,7 +2521,7 @@ fn main() {
                                 show(&mut c, &mut screen, r, &home, &s);
                             }
                         }
-                        continue;
+                        break 'up_arm;
                     }
                     if i == ui::MIC_END {
                         send_agent_cmd(&mut cmd_seq, "end");
@@ -2484,11 +2530,11 @@ fn main() {
                         let r = bento::mic();
                         home.draw(&mut c, &fonts, &s, r);
                         show(&mut c, &mut screen, r, &home, &s);
-                        continue;
+                        break 'up_arm;
                     }
                     if i == ui::MIC_OPEN {
                         let _ = violet::sys("open /apps/agent");
-                        continue;
+                        break 'up_arm;
                     }
                     let (name, path) = match s.apps.get(i) {
                         Some(a) => (a.name.clone(), a.path()),
@@ -2496,11 +2542,12 @@ fn main() {
                     };
                     // (os/shell.js open(); the Community tile too, which opens its page in the Store)
                     violet::haptic("press");
-                    if s.apps.get(i).is_some_and(edit::open_suggestion){continue;}
+                    if s.apps.get(i).is_some_and(edit::open_suggestion) { break 'up_arm; }
                     if home.searching {
                         close_search(&mut pull, &mut c, &mut home, &s, &fonts);
+                        pull_needs_draw = true;
                         pending_open = Some((name, path, i, Instant::now() + Duration::from_millis(240)));
-                        continue;
+                        break 'up_arm;
                     }
                     println!("home: opening {}", name);
                     home.layout.used(&name);
@@ -2540,10 +2587,8 @@ fn main() {
                 home.layout.opened(&name);
             }
         }
-        let frame_due = focused && match frame_deadline {
-            Some(deadline) => timed_out || Instant::now() >= deadline,
-            None => true,
-        };
+        let had_deadline = frame_due_at.is_some();
+        let frame_due = focused && frame_due_at.is_none_or(|d| timed_out || Instant::now() >= d);
         if focused {
             if let Some(p) = pull.as_mut() {
                 // Keep motion_ms current while pulling so post-dismiss doesn't trigger a
@@ -2553,15 +2598,20 @@ fn main() {
                 let settling = p.gliding();
                 if frame_due && ((settling && !p.held()) || pull_needs_draw) {
                     pull_needs_draw = false;
+                    frame_due_at = None;
                     let now = violet::frame::time();
                     let done = settling && p.step_at(now);
                     // (the frame at rest is drawn too: the last step's frame may stand a pixel
                     // short of it, and nothing draws Home again while search is open)
+                    if !p.held() {
+                        screen.begin_frame();
+                    }
                     let drawing = Instant::now();
                     let r = p.draw(&mut c, &mut home, &s, &fonts);
                     let drawn = drawing.elapsed().as_secs_f32() * 1000.0;
                     PULLING.store(true, std::sync::atomic::Ordering::Relaxed);
                     show(&mut c, &mut screen, r, &home, &s);
+                    showed_frame = true;
                     let ms = drawing.elapsed().as_secs_f32() * 1000.0;
                     pull_meter.0 += 1;
                     if pull_meter.0 == 1 {
@@ -2584,18 +2634,26 @@ fn main() {
                         println!("home: pull {} frames, first {:.1} ms, longest {:.1} ms (drawn {:.1}, shown {:.1})", pull_meter.0, pull_meter.1, pull_meter.2, pull_meter.3, pull_meter.4);
                         pull_meter = (0, 0.0, 0.0, 0.0, 0.0);
                     }
+                } else if frame_due && had_deadline && !showed_frame {
+                    frame_due_at = None;
+                    screen.skip_frame();
                 }
                 continue;
             }
         }
         pull_needs_draw = false;
         let frame_now = if frame_due { violet::frame::time() } else { Instant::now() };
+        if frame_due {
+            frame_due_at = None;
+            if let Some(was) = drag_was_scroll.take() {
+                showed_frame |= scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
+            }
+        }
         if frame_due && grid.moving() && drag.is_none() {
             let was = home.scroll;
             grid.step(frame_now);
             home.scroll = grid.shown().max(0.0);
-            scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
-            showed_frame = true;
+            showed_frame |= scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
             // the coast after the finger has gone, for the log: frames and how even
             let now = Instant::now();
             if coast.0 == 0 {
@@ -3161,6 +3219,9 @@ fn main() {
                 showed_frame = true;
             }
         }
+        if frame_due && had_deadline && !showed_frame {
+            screen.skip_frame();
+        }
         // while a finger or a throw moves the tiles, nothing else is drawn or asked for;
         // keep motion_ms current so post-coast doesn't trigger a simultaneous burst of stale
         // film frames across every tile on screen.
@@ -3573,6 +3634,89 @@ mod preview {
         }));
         let mut copy = Canvas::new(W, H);
         time("  (the copy of search's picture it no longer makes)", 100, Box::new(|_| copy.px.copy_from_slice(&screen.px)));
+    }
+
+    /// 18-app Studio scroll + glaze benchmark: `cargo test -p home --release -- --ignored --nocapture scroll_frame_time`.
+    #[test]
+    #[ignore]
+    fn scroll_frame_time() {
+        use std::time::Instant;
+        use violet::{Canvas, Fonts, Rect, H, W};
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(violet::faceplate::look::PHONE_BASE));
+        let fonts = Fonts::faceplate();
+        let s = many();
+        let mut home = super::bento::Home::new();
+        home.arrange(&s.apps);
+        let max = home.max_scroll();
+        let whole = Rect::new(0, 0, W as i32, H as i32);
+        let mut cv = Canvas::new(W, H);
+        home.draw(&mut cv, &fonts, &s, whole);
+        let t0 = Instant::now();
+        let frames = 120usize;
+        for f in 0..frames {
+            let was = home.scroll;
+            let next = ((f as f32 * 7.5) % max).max(0.0);
+            home.scroll = super::bento::snap_within(next, max);
+            super::unblur(&mut cv);
+            super::move_tiles(&mut cv, &home, &s, &fonts, was, false);
+            super::glaze(&mut cv, whole, &home, &s);
+        }
+        println!("18-app Studio scroll+glaze (cached): {:.3} ms a frame", t0.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        let mut s_wifi = many();
+        s_wifi.setup = super::ui::Setup::Wifi;
+        home.scroll = 0.0;
+        home.clear_tile_cache();
+        home.draw(&mut cv, &fonts, &s_wifi, whole);
+        let t_w = Instant::now();
+        for f in 0..frames {
+            let was = home.scroll;
+            let next = ((f as f32 * 7.5) % max).max(0.0);
+            home.scroll = super::bento::snap_within(next, max);
+            super::unblur(&mut cv);
+            super::move_tiles(&mut cv, &home, &s_wifi, &fonts, was, false);
+            super::glaze(&mut cv, whole, &home, &s_wifi);
+        }
+        println!("18-app Studio+WifiSetup scroll+glaze (cached): {:.3} ms a frame", t_w.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        let t1 = Instant::now();
+        for _ in 0..frames {
+            home.clear_tile_cache();
+            home.draw(&mut cv, &fonts, &s, whole);
+        }
+        println!("18-app Studio whole redraw (cold uncached): {:.3} ms a frame", t1.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        let t2 = Instant::now();
+        for _ in 0..frames {
+            home.draw(&mut cv, &fonts, &s, whole);
+        }
+        println!("18-app Studio whole redraw (warm TileCache): {:.3} ms a frame", t2.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+    }
+
+    #[test]
+    fn move_tiles_with_studio_setup_matches_whole_draw() {
+        use violet::{Canvas, Fonts, Rect, H, W};
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(violet::faceplate::look::PHONE_BASE));
+        let fonts = Fonts::faceplate();
+        let mut s = many();
+        s.setup = super::ui::Setup::Wifi;
+        let mut home = super::bento::Home::new();
+        home.arrange(&s.apps);
+        let max = home.max_scroll_for(&s);
+        let whole = Rect::new(0, 0, W as i32, H as i32);
+        let mut strip_cv = Canvas::new(W, H);
+        let mut whole_cv = Canvas::new(W, H);
+        home.draw(&mut strip_cv, &fonts, &s, whole);
+        super::glaze(&mut strip_cv, whole, &home, &s);
+        for next in [6.0, 14.0, 28.0, 48.0, 96.0, 40.0, 10.0, 0.0] {
+            let was = home.scroll;
+            home.scroll = super::bento::snap_within(next, max);
+            super::unblur(&mut strip_cv);
+            assert!(super::move_tiles(&mut strip_cv, &home, &s, &fonts, was, false) || home.scroll == was);
+            super::glaze(&mut strip_cv, whole, &home, &s);
+            home.draw(&mut whole_cv, &fonts, &s, whole);
+            super::glaze(&mut whole_cv, whole, &home, &s);
+            assert!(strip_cv.px[..] == whole_cv.px[..], "pixel mismatch at scroll {}", home.scroll);
+        }
     }
 
     /// The pull to search filmed frame by frame on the Mac, as the phone would show it: slow

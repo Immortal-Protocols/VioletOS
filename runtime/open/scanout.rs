@@ -196,8 +196,8 @@ impl Beam {
         if !self.have_hw_frame {
             self.have_hw_frame = true;
             self.hw_frame = hw_frame;
-            self.frame_ns = now;
             self.period_ns = seed_period;
+            self.frame_ns = self.vsync_at(now).unwrap_or(now);
             self.line = line;
             self.raw_line = raw;
             self.moved_ns = now;
@@ -205,8 +205,9 @@ impl Beam {
         }
         let df = hw_frame.wrapping_sub(self.hw_frame);
         if df != 0 {
+            let hw_vsync = self.vsync_at(now).unwrap_or(now);
             if df == 1 && self.frame_ns != 0 {
-                let p = now.saturating_sub(self.frame_ns);
+                let p = hw_vsync.saturating_sub(self.frame_ns);
                 if (8_000_000..=25_000_000).contains(&p) {
                     self.period_ns = if self.period_ns == 0 || (self.period_ns > 13_500_000 && p < 12_500_000) {
                         p
@@ -217,7 +218,7 @@ impl Beam {
             }
             self.hw_frame = hw_frame;
             self.frame = self.frame.wrapping_add(u64::from(df));
-            self.frame_ns = now;
+            self.frame_ns = hw_vsync;
         } else if self.period_ns == 0 {
             self.period_ns = seed_period;
         }
@@ -311,7 +312,7 @@ impl Beam {
         let (v_total, seed) = super::display::timings();
         let raw = super::display::raw_line();
         let period = if self.period_ns != 0 { self.period_ns } else { seed };
-        (raw < v_total).then(|| now.saturating_sub(u64::from(raw) * period / u64::from(v_total)))
+        (raw <= v_total).then(|| now.saturating_sub(u64::from(raw.min(v_total)) * period / u64::from(v_total)))
     }
     #[cfg(not(any(all(fogona_board, not(fogona_beam)), all(fogona_beam, not(moto_board)))))]
     pub fn vsync_at(&self, _now: u64) -> Option<u64> {
@@ -329,6 +330,18 @@ impl Beam {
         };
         (ns / 1000) as u32
     }
+
+    /// Next panel VSync wakeup deadline (plus 200 us guard), phase-locked to `vsync_at`.
+    pub fn next_vsync_ns(&self, now: u64) -> u64 {
+        let period = u64::from(self.period_us()) * 1000;
+        if let Some(vsync) = self.vsync_at(now) {
+            let elapsed = now.saturating_sub(vsync);
+            let step = if elapsed >= period { elapsed / period + 1 } else { 1 };
+            vsync + step * period + 200_000
+        } else {
+            self.frame_ns + period + 200_000
+        }
+    }
 }
 
 /// The two surfaces: which one is drawn into (flip.rs).
@@ -342,6 +355,14 @@ static mut DRAWN_SINCE: u64 = 0;
 /// Whether each compositor surface was last written by GPU DMA (`target_gpu`)
 /// rather than the CPU (`target`), so CPU<->GPU transitions clean/invalidate once.
 static mut GPU_OWNED: [bool; 2] = [false, false];
+
+/// Identity `(pid, presents, shown)` of the full-frame image currently held in
+/// each `OPEN_SURFACE` (`0`/`1`), cleared whenever that buffer becomes a draw
+/// target or receives partial writes. Allows GPU staging directly from DRAM.
+static mut OPEN_CLEAN: [Option<(u32, u32, u32)>; 2] = [None, None];
+/// True when CPU writes on `OPEN_SURFACE[buf]` have already been flushed to
+/// DRAM (`dc cvac` / `dc civac`) so GPU reads see current pixels.
+static mut OPEN_FLUSHED: [bool; 2] = [false, false];
 
 /// Rows y0..y1 of surface `buf` cleaned to memory (whole rows), and with
 /// `invalidate` out of every cache too (Display's included: by address, the
@@ -467,10 +488,7 @@ pub fn ready() -> bool {
     flip().ready
 }
 
-/// Before writing x0..x1 of rows y0..y1 (and perhaps more) of a frame: the
-/// back surface's address, with what it lacked of the latest frame carried
-/// over from the other; None while Display still reads it (ask again later).
-pub fn target(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<usize> {
+fn wait_back_ready(log_timeout: bool) -> Option<&'static mut Flip> {
     let f = flip();
     if !f.ready {
         ask();
@@ -484,20 +502,45 @@ pub fn target(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<usize> {
         if now - *since < FLIP_WAIT_NS {
             return None;
         }
-        // Display never said it was free (no end of the panel's frame):
-        // drawn into anyway, as with one surface.
-        crate::log!("screen: the back surface was not given back in {} ms", FLIP_WAIT_NS / 1_000_000);
+        if log_timeout {
+            // Display never said it was free (no end of the panel's frame):
+            // drawn into anyway, as with one surface.
+            crate::log!("screen: the back surface was not given back in {} ms", FLIP_WAIT_NS / 1_000_000);
+        }
         f.force();
     }
     unsafe { *core::ptr::addr_of_mut!(WAITING_SINCE) = 0 };
+    Some(f)
+}
+
+fn copy_carried_area(from: usize, to: usize, a: Area) {
+    let owned = unsafe { &*core::ptr::addr_of!(GPU_OWNED) };
+    if owned[from & 1] {
+        maintain_rows(from, a.y0, a.y1, true);
+    }
+    if owned[to & 1] {
+        maintain_rows(to, a.y0, a.y1, true);
+    }
+    let n = (a.x1 - a.x0) as usize * 4;
+    for y in a.y0..a.y1 {
+        let at = (y as usize * 720 + a.x0 as usize) * 4;
+        sys::copy_words((surface(to) + at) as *mut u8, (surface(from) + at) as *const u8, n);
+    }
+}
+
+/// Before writing x0..x1 of rows y0..y1 (and perhaps more) of a frame: the
+/// back surface's address, with what it lacked of the latest frame carried
+/// over from the other; None while Display still reads it (ask again later).
+pub fn target(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<usize> {
+    let f = wait_back_ready(true)?;
     let idx = f.begin(Area::new(x0, y0, x1, y1), |from, to, a| {
-        let n = (a.x1 - a.x0) as usize * 4;
-        for y in a.y0..a.y1 {
-            let at = (y as usize * 720 + a.x0 as usize) * 4;
-            sys::copy_words((surface(to) + at) as *mut u8, (surface(from) + at) as *const u8, n);
-        }
+        copy_carried_area(from, to, a);
         dirtied(to, a.y0, a.y1);
     })?;
+    unsafe {
+        (*core::ptr::addr_of_mut!(OPEN_CLEAN))[idx & 1] = None;
+        (*core::ptr::addr_of_mut!(OPEN_FLUSHED))[idx & 1] = false;
+    }
     let owned = unsafe { &mut *core::ptr::addr_of_mut!(GPU_OWNED) };
     if owned[idx & 1] {
         clean_invalidate_surface(idx);
@@ -507,48 +550,30 @@ pub fn target(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<usize> {
     Some(surface(idx))
 }
 
-/// Acquire the back surface index (0 or 1) for a zero-copy GPU DMA blit into
-/// rows `y0..y1`, cleaning+invalidating once when transitioning from CPU draws.
-pub fn target_gpu(y0: u32, y1: u32) -> Option<usize> {
-    let f = flip();
-    if !f.ready {
-        ask();
-    }
-    if !f.ready {
-        let now = sys::now_ns();
-        let since = unsafe { &mut *core::ptr::addr_of_mut!(WAITING_SINCE) };
-        if *since == 0 {
-            *since = now;
-        }
-        if now - *since < FLIP_WAIT_NS {
-            return None;
-        }
-        f.force();
-    }
-    unsafe { *core::ptr::addr_of_mut!(WAITING_SINCE) = 0 };
+/// Acquire the back surface index (`0` or `1`) for a zero-copy GPU DMA write
+/// covering `x0..x1`, rows `y0..y1`, managing CPU/GPU cache handoff safely.
+pub fn target_gpu_rect(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<usize> {
+    let f = wait_back_ready(false)?;
     let mut carried = Area::EMPTY;
-    let idx = f.begin(Area::new(0, y0, 720, y1), |from, to, a| {
-        let n = (a.x1 - a.x0) as usize * 4;
-        for y in a.y0..a.y1 {
-            let at = (y as usize * 720 + a.x0 as usize) * 4;
-            sys::copy_words((surface(to) + at) as *mut u8, (surface(from) + at) as *const u8, n);
-        }
+    let idx = f.begin(Area::new(x0, y0, x1, y1), |from, to, a| {
+        copy_carried_area(from, to, a);
         carried = carried.union(a);
     })?;
+    unsafe {
+        (*core::ptr::addr_of_mut!(OPEN_CLEAN))[idx & 1] = None;
+        (*core::ptr::addr_of_mut!(OPEN_FLUSHED))[idx & 1] = false;
+    }
     let owned = unsafe { &mut *core::ptr::addr_of_mut!(GPU_OWNED) };
     if !owned[idx & 1] {
         clean_invalidate_surface(idx);
         owned[idx & 1] = true;
         all_clean(idx);
     } else if cfg!(fogona_board) {
-        // The GPU's already. The rows carried over by the processor go to
-        // memory (Display, told the frame is in DRAM, has the GPU copy them
-        // without a clean); and Display read the rows the GPU is about to
-        // write two frames ago (the band's, a copy by the processor): its
-        // cache must not keep them, or it reads them back stale
-        // (services/display/process.rs `open_surface`).
+        // The GPU's already. Carried rows written by the processor are cleaned
+        // + invalidated to memory, and Display may have cached rows GPU will
+        // overwrite (`services/display/process.rs` `open_surface`).
         if !carried.is_empty() {
-            maintain_rows(idx, carried.y0, carried.y1, false);
+            maintain_rows(idx, carried.y0, carried.y1, true);
         }
         maintain_rows(idx, y0, y1, true);
         all_clean(idx);
@@ -556,12 +581,76 @@ pub fn target_gpu(y0: u32, y1: u32) -> Option<usize> {
     Some(idx)
 }
 
+/// Acquire the back surface index (0 or 1) for a zero-copy GPU DMA blit into
+/// rows `y0..y1`, cleaning+invalidating once when transitioning from CPU draws.
+pub fn target_gpu(y0: u32, y1: u32) -> Option<usize> {
+    target_gpu_rect(0, y0, 720, y1)
+}
+
+/// Record that `flip().back` holds the complete frame of `(pid, presents, shown)`.
+pub fn mark_clean_current(pid: u32, presents: u32, shown: u32) {
+    let b = flip().back & 1;
+    unsafe {
+        (*core::ptr::addr_of_mut!(OPEN_CLEAN))[b] = Some((pid, presents, shown));
+    }
+}
+
+/// Return the `OPEN_SURFACE` index (`0` or `1`) already holding a complete,
+/// unmodified copy of `(pid, presents, shown)` if still intact.
+pub fn find_clean_surface(pid: u32, presents: u32, shown: u32) -> Option<usize> {
+    let clean = unsafe { &*core::ptr::addr_of!(OPEN_CLEAN) };
+    (0..2).find(|&i| clean[i] == Some((pid, presents, shown)))
+}
+
+/// Push any pending CPU writes on `OPEN_SURFACE[buf]` out to DRAM before the
+/// GPU stages directly from `OPEN_SURF_PA[buf]`.
+pub fn clean_for_gpu_read(buf: usize) {
+    let b = buf & 1;
+    let owned = unsafe { &*core::ptr::addr_of!(GPU_OWNED) };
+    let flushed = unsafe { &mut *core::ptr::addr_of_mut!(OPEN_FLUSHED) };
+    if !owned[b] && !flushed[b] {
+        maintain_rows(b, 0, LINES, false);
+        flushed[b] = true;
+    }
+}
+
+/// Clean and invalidate CPU cache lines for `buf` after using the GPU-owned
+/// back surface as a temporary CPU bounce buffer before GPU staging/draw.
+pub fn clean_invalidate_back(buf: usize) {
+    clean_invalidate_surface(buf);
+    unsafe {
+        (*core::ptr::addr_of_mut!(OPEN_FLUSHED))[buf & 1] = true;
+    }
+}
+
+/// Transition an already-acquired GPU back buffer (`target_gpu_rect`) to CPU
+/// ownership if GPU compositing falls back to CPU `render_motion`.
+pub fn fallback_cpu_target(buf: usize) -> usize {
+    let owned = unsafe { &mut *core::ptr::addr_of_mut!(GPU_OWNED) };
+    if owned[buf & 1] {
+        clean_invalidate_surface(buf);
+        owned[buf & 1] = false;
+        all_clean(buf);
+    }
+    unsafe {
+        (*core::ptr::addr_of_mut!(OPEN_CLEAN))[buf & 1] = None;
+        (*core::ptr::addr_of_mut!(OPEN_FLUSHED))[buf & 1] = false;
+    }
+    surface(buf)
+}
+
 /// x0..x1 of rows y0..y1 of the back surface were written (after `target`;
 /// or by the GPU, after `target_gpu`: those rows are in memory).
 pub fn wrote(x0: u32, y0: u32, x1: u32, y1: u32) {
     let f = flip();
-    if !unsafe { (*core::ptr::addr_of!(GPU_OWNED))[f.back & 1] } {
+    let b = f.back & 1;
+    let gpu = unsafe { (*core::ptr::addr_of!(GPU_OWNED))[b] };
+    if !gpu {
         dirtied(f.back, y0, y1);
+    }
+    unsafe {
+        (*core::ptr::addr_of_mut!(OPEN_CLEAN))[b] = None;
+        (*core::ptr::addr_of_mut!(OPEN_FLUSHED))[b] = gpu;
     }
     f.wrote(Area::new(x0, y0, x1, y1.min(LINES)));
 }
@@ -626,8 +715,9 @@ pub fn show_drawn(beam: &mut Beam, covered: bool) -> bool {
             }
         }
     }
+    let gpu_dma = unsafe { (*core::ptr::addr_of!(GPU_OWNED))[flip().back & 1] };
     clear_drawn();
-    show();
+    show_with_flags(gpu_dma);
     true
 }
 
