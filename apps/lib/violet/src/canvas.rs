@@ -28,6 +28,315 @@ pub fn mix_w(a: Color, b: Color, w: u32) -> Color {
     0xff00_0000 | rb | g
 }
 
+/// Fill `dst` with uniform color `c`, using 64-byte NEON stores on Arm and AArch64.
+pub fn fill_u32(dst: &mut [u32], c: Color) {
+    #[cfg(target_arch = "arm")]
+    {
+        let blocks = dst.len() / 16;
+        if blocks != 0 {
+            unsafe {
+                core::arch::asm!(
+                    ".fpu neon",
+                    "vdup.32 q0, {c}",
+                    "vmov q1, q0",
+                    "2:",
+                    "vst1.32 {{d0-d3}}, [{d}]!",
+                    "vst1.32 {{d0-d3}}, [{d}]!",
+                    "subs {n}, {n}, #1",
+                    "bne 2b",
+                    d = inout(reg) dst.as_mut_ptr() => _,
+                    c = in(reg) c,
+                    n = inout(reg) blocks => _,
+                    out("q0") _,
+                    out("q1") _,
+                    options(nostack),
+                );
+            }
+        }
+        dst[blocks * 16..].fill(c);
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        let lead = ((16 - (dst.as_ptr() as usize & 15)) & 15) >> 2;
+        if dst.len() >= lead + 16 {
+            if lead != 0 {
+                dst[..lead].fill(c);
+            }
+            let blocks = (dst.len() - lead) / 16;
+            unsafe {
+                core::arch::asm!(
+                    "dup v0.4s, {c:w}",
+                    "mov v1.16b, v0.16b",
+                    "mov v2.16b, v0.16b",
+                    "mov v3.16b, v0.16b",
+                    "2:",
+                    "st1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{d}], #64",
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    d = inout(reg) dst.as_mut_ptr().add(lead) => _,
+                    c = in(reg) c,
+                    n = inout(reg) blocks => _,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    options(nostack),
+                );
+            }
+            let done = lead + blocks * 16;
+            if done < dst.len() {
+                dst[done..].fill(c);
+            }
+            return;
+        }
+    }
+    #[cfg(not(target_arch = "arm"))]
+    dst.fill(c);
+}
+
+/// Copy `src` into `dst`, using 64-byte NEON preloaded transfers on Arm and AArch64.
+pub fn copy_u32(dst: &mut [u32], src: &[u32]) {
+    assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "arm")]
+    {
+        let blocks = dst.len() / 16;
+        if blocks != 0 {
+            unsafe {
+                core::arch::asm!(
+                    ".fpu neon",
+                    "2:",
+                    "pld [{s}, #256]",
+                    "vld1.32 {{d0-d3}}, [{s}]!",
+                    "vld1.32 {{d4-d7}}, [{s}]!",
+                    "vst1.32 {{d0-d3}}, [{d}]!",
+                    "vst1.32 {{d4-d7}}, [{d}]!",
+                    "subs {n}, {n}, #1",
+                    "bne 2b",
+                    d = inout(reg) dst.as_mut_ptr() => _,
+                    s = inout(reg) src.as_ptr() => _,
+                    n = inout(reg) blocks => _,
+                    out("q0") _,
+                    out("q1") _,
+                    out("q2") _,
+                    out("q3") _,
+                    options(nostack),
+                );
+            }
+        }
+        dst[blocks * 16..].copy_from_slice(&src[blocks * 16..]);
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        let lead = ((16 - (dst.as_ptr() as usize & 15)) & 15) >> 2;
+        if dst.len() >= lead + 16 {
+            if lead != 0 {
+                dst[..lead].copy_from_slice(&src[..lead]);
+            }
+            let blocks = (dst.len() - lead) / 16;
+            unsafe {
+                core::arch::asm!(
+                    "2:",
+                    "prfm pldl1keep, [{s}, #256]",
+                    "ld1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{s}], #64",
+                    "st1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{d}], #64",
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    d = inout(reg) dst.as_mut_ptr().add(lead) => _,
+                    s = inout(reg) src.as_ptr().add(lead) => _,
+                    n = inout(reg) blocks => _,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    options(nostack),
+                );
+            }
+            let done = lead + blocks * 16;
+            if done < dst.len() {
+                dst[done..].copy_from_slice(&src[done..]);
+            }
+            return;
+        }
+    }
+    #[cfg(not(target_arch = "arm"))]
+    dst.copy_from_slice(src);
+}
+
+/// Overlap-safe copy within `buf` from `src..end` to `dst..`, using 64-byte NEON transfers
+/// on Arm and AArch64 instead of single-word `memmove`.
+pub fn copy_within_u32(buf: &mut [u32], src: usize, end: usize, dst: usize) {
+    let len = end.checked_sub(src).expect("copy_within_u32: src > end");
+    assert!(end <= buf.len() && dst.checked_add(len).is_some_and(|e| e <= buf.len()));
+    if len == 0 || src == dst {
+        return;
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        let blocks = len / 16;
+        if blocks != 0 {
+            if dst < src && src - dst >= 16 {
+                let ptr = buf.as_mut_ptr();
+                unsafe {
+                    core::arch::asm!(
+                        ".fpu neon",
+                        "2:",
+                        "pld [{s}, #256]",
+                        "vld1.32 {{d0-d3}}, [{s}]!",
+                        "vld1.32 {{d4-d7}}, [{s}]!",
+                        "vst1.32 {{d0-d3}}, [{d}]!",
+                        "vst1.32 {{d4-d7}}, [{d}]!",
+                        "subs {n}, {n}, #1",
+                        "bne 2b",
+                        d = inout(reg) ptr.add(dst) => _,
+                        s = inout(reg) ptr.add(src) => _,
+                        n = inout(reg) blocks => _,
+                        out("q0") _,
+                        out("q1") _,
+                        out("q2") _,
+                        out("q3") _,
+                        options(nostack),
+                    );
+                }
+                let done = blocks * 16;
+                if done < len {
+                    buf.copy_within(src + done..end, dst + done);
+                }
+                return;
+            }
+            if dst > src && dst - src >= 16 {
+                let ptr = buf.as_mut_ptr();
+                unsafe {
+                    core::arch::asm!(
+                        ".fpu neon",
+                        "2:",
+                        "sub {s}, {s}, #64",
+                        "sub {d}, {d}, #64",
+                        "pld [{s}, #-256]",
+                        "vld1.32 {{d0-d3}}, [{s}]",
+                        "add {t}, {s}, #32",
+                        "vld1.32 {{d4-d7}}, [{t}]",
+                        "vst1.32 {{d0-d3}}, [{d}]",
+                        "add {t}, {d}, #32",
+                        "vst1.32 {{d4-d7}}, [{t}]",
+                        "subs {n}, {n}, #1",
+                        "bne 2b",
+                        d = inout(reg) ptr.add(dst + len) => _,
+                        s = inout(reg) ptr.add(src + len) => _,
+                        n = inout(reg) blocks => _,
+                        t = out(reg) _,
+                        out("q0") _,
+                        out("q1") _,
+                        out("q2") _,
+                        out("q3") _,
+                        options(nostack),
+                    );
+                }
+                let rem = len - blocks * 16;
+                if rem != 0 {
+                    buf.copy_within(src..src + rem, dst);
+                }
+                return;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if dst < src && src - dst >= 16 {
+            let lead = ((16 - (buf[dst..].as_ptr() as usize & 15)) & 15) >> 2;
+            if len >= lead + 16 {
+                if lead != 0 {
+                    buf.copy_within(src..src + lead, dst);
+                }
+                let blocks = (len - lead) / 16;
+                let ptr = buf.as_mut_ptr();
+                unsafe {
+                    core::arch::asm!(
+                        "2:",
+                        "prfm pldl1keep, [{s}, #256]",
+                        "ld1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{s}], #64",
+                        "st1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{d}], #64",
+                        "subs {n}, {n}, #1",
+                        "b.ne 2b",
+                        d = inout(reg) ptr.add(dst + lead) => _,
+                        s = inout(reg) ptr.add(src + lead) => _,
+                        n = inout(reg) blocks => _,
+                        out("v0") _,
+                        out("v1") _,
+                        out("v2") _,
+                        out("v3") _,
+                        options(nostack),
+                    );
+                }
+                let done = lead + blocks * 16;
+                if done < len {
+                    buf.copy_within(src + done..end, dst + done);
+                }
+                return;
+            }
+        }
+        if dst > src && dst - src >= 16 {
+            let tail = ((buf[dst + len..].as_ptr() as usize) & 15) >> 2;
+            if len >= tail + 16 {
+                if tail != 0 {
+                    buf.copy_within(end - tail..end, dst + len - tail);
+                }
+                let rem_len = len - tail;
+                let blocks = rem_len / 16;
+                let ptr = buf.as_mut_ptr();
+                unsafe {
+                    core::arch::asm!(
+                        "2:",
+                        "sub {s}, {s}, #64",
+                        "sub {d}, {d}, #64",
+                        "prfum pldl1keep, [{s}, #-256]",
+                        "ld1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{s}]",
+                        "st1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{d}]",
+                        "subs {n}, {n}, #1",
+                        "b.ne 2b",
+                        d = inout(reg) ptr.add(dst + rem_len) => _,
+                        s = inout(reg) ptr.add(src + rem_len) => _,
+                        n = inout(reg) blocks => _,
+                        out("v0") _,
+                        out("v1") _,
+                        out("v2") _,
+                        out("v3") _,
+                        options(nostack),
+                    );
+                }
+                let rem = rem_len - blocks * 16;
+                if rem != 0 {
+                    buf.copy_within(src..src + rem, dst);
+                }
+                return;
+            }
+        }
+    }
+    buf.copy_within(src..end, dst);
+}
+
+/// Blend uniform color `c` over every pixel in `dst` with integer weight `w` in `0..=256`.
+#[inline]
+pub fn blend_slice_w(dst: &mut [u32], c: Color, w: u32) {
+    if w == 0 {
+        return;
+    }
+    if w >= 256 {
+        fill_u32(dst, c | 0xff00_0000);
+        return;
+    }
+    let v = 256 - w;
+    let c_rb = (c & 0x00ff_00ff) * w + 0x0080_0080;
+    let c_g = (c & 0x0000_ff00) * w + 0x0000_8000;
+    for p in dst.iter_mut() {
+        let a = *p;
+        let rb = (((a & 0x00ff_00ff) * v + c_rb) >> 8) & 0x00ff_00ff;
+        let g = (((a & 0x0000_ff00) * v + c_g) >> 8) & 0x0000_ff00;
+        *p = 0xff00_0000 | rb | g;
+    }
+}
+
 /// The weight `mix` uses for an 8-bit coverage a (exactly (a / 255 * 256) as u32).
 const fn coverage_weights() -> [u16; 256] {
     let mut t = [0u16; 256];
@@ -224,8 +533,33 @@ impl Canvas {
         let (w, x0, x1) = (self.w, r.x0 as usize, r.x1 as usize);
         for y in r.y0..r.y1 {
             let row = y as usize * w;
-            self.px[row + x0..row + x1].fill(c);
+            fill_u32(&mut self.px[row + x0..row + x1], c);
         }
+    }
+
+    /// Blend uniform color `c` with integer weight `w` (`0..=256`) across row `y` within `x0..x1`
+    /// clipped to `self.clip` (pixel-exact with `blend_w` without per-pixel bounds/branch checks).
+    pub fn blend_span_weight(&mut self, y: i32, x0: i32, x1: i32, c: Color, w: u32) {
+        if w == 0 || y < self.clip.y0 || y >= self.clip.y1 {
+            return;
+        }
+        let lo = x0.max(self.clip.x0);
+        let hi = x1.min(self.clip.x1);
+        if lo >= hi {
+            return;
+        }
+        let row = y as usize * self.w;
+        blend_slice_w(&mut self.px[row + lo as usize..row + hi as usize], c, w);
+    }
+
+    /// Blend uniform color `c` with 8-bit coverage `a` (`0..=255`) across row `y` within `x0..x1`
+    /// clipped to `self.clip` (pixel-exact with `blend8`).
+    pub fn blend_span8(&mut self, y: i32, x0: i32, x1: i32, c: Color, a: u8) {
+        if a == 0 {
+            return;
+        }
+        let w = if a == 255 { 256 } else { WEIGHT[a as usize] as u32 };
+        self.blend_span_weight(y, x0, x1, c, w);
     }
 
     /// Draw c over a pixel with coverage a (0..1).
@@ -309,16 +643,21 @@ impl Canvas {
         }
         let ri = (radius.ceil() as i32).min(r.width() / 2).min(r.height() / 2).max(0);
         let radius = radius.min(ri as f32);
+        let solid_c = c | 0xff00_0000;
+        let alpha_w = if alpha >= 1.0 { 256 } else { (alpha * 256.0) as u32 };
         let solid = |s: &mut Canvas, q: Rect| {
             if alpha >= 1.0 {
-                s.fill(q, c)
+                s.fill(q, c);
             } else {
-                let w = (alpha * 256.0) as u32;
                 let q = q.intersect(s.clip);
+                if q.is_empty() {
+                    return;
+                }
+                let (stride, x0, x1) = (s.w, q.x0 as usize, q.x1 as usize);
                 for y in q.y0..q.y1 {
-                    for x in q.x0..q.x1 {
-                        s.blend_w(x, y, c, w);
-                    }
+                    let row = y as usize * stride;
+                    let dst = &mut s.px[row + x0..row + x1];
+                    blend_slice_w(dst, c, alpha_w);
                 }
             }
         };
@@ -327,6 +666,7 @@ impl Canvas {
         solid(self, Rect::new(r.x1 - ri, r.y0 + ri, r.x1, r.y1 - ri));
         // The four corners: per row, the pixels well inside the arc are solid
         // and only the edge pixels need their distance to the centre.
+        let stride = self.w;
         for (cx, cy, xs, ys) in [
             (r.x0 as f32 + radius, r.y0 as f32 + radius, r.x0, r.y0),
             (r.x1 as f32 - radius, r.y0 as f32 + radius, r.x1 - ri, r.y0),
@@ -341,19 +681,24 @@ impl Canvas {
                 let dy = y as f32 + 0.5 - cy;
                 let (in0, in1) = span(cx, inner_half(radius, dy));
                 let (in0, in1) = (in0.clamp(corner.x0, corner.x1), in1.clamp(corner.x0, corner.x1));
+                let row = &mut self.px[y as usize * stride..y as usize * stride + stride];
                 if in0 < in1 {
-                    if alpha >= 1.0 {
-                        self.fill(Rect::new(in0, y, in1, y + 1), c | 0xff00_0000);
-                    } else {
-                        let w = (alpha * 256.0) as u32;
-                        for x in in0..in1 {
-                            self.blend_w(x, y, c, w);
-                        }
-                    }
+                    let dst = &mut row[in0 as usize..in1 as usize];
+                    let w = if alpha >= 1.0 { 256 } else { alpha_w };
+                    blend_slice_w(dst, c, w);
                 }
                 for x in (corner.x0..in0.max(corner.x0)).chain(in1.max(in0)..corner.x1) {
                     let d = ((x as f32 + 0.5 - cx).powi(2) + dy.powi(2)).sqrt() - radius;
-                    self.blend(x, y, c, alpha * coverage(d));
+                    let a = alpha * coverage(d);
+                    if a > 0.0 {
+                        let p = &mut row[x as usize];
+                        if a >= 1.0 {
+                            *p = solid_c;
+                        } else {
+                            let w = (a * 256.0) as u32;
+                            *p = if w >= 256 { solid_c } else { mix_w(*p, c, w) };
+                        }
+                    }
                 }
             }
         }
@@ -480,7 +825,7 @@ impl Canvas {
         }
         for y in r.y0..r.y1 {
             let (a, b) = (y as usize * self.w + r.x0 as usize, y as usize * self.w + r.x1 as usize);
-            self.px[a..b].copy_from_slice(&from.px[a..b]);
+            copy_u32(&mut self.px[a..b], &from.px[a..b]);
         }
     }
 }
@@ -591,13 +936,41 @@ mod tests {
         for &(r, radius, alpha) in &[
             (Rect::new(10, 20, 180, 150), 30.0, 1.0),
             (Rect::new(10, 20, 180, 150), 22.0, 0.5),
+            (Rect::new(0, 0, 200, 200), 0.0, 0.18),
             (Rect::new(40, 40, 50, 46), 9.0, 1.0),
             (Rect::new(-10, -5, 60, 70), 38.0, 1.0),
+            (Rect::new(-10, -5, 60, 70), 38.0, 0.42),
         ] {
             let (mut a, mut b) = pair();
             a.round_rect_alpha(r, radius, rgb(90, 80, 200), alpha);
             reference_round_rect(&mut b, r, radius, rgb(90, 80, 200), alpha);
             assert!(a.px[..] == b.px[..], "round rect {r:?} {radius} {alpha}");
+        }
+    }
+
+    #[test]
+    fn round_rect_alpha_clipped_matches_reference() {
+        let clips = [
+            Rect::new(0, 0, 200, 200),
+            Rect::new(15, 25, 160, 130),
+            Rect::new(10, 20, 35, 45),
+            Rect::new(155, 125, 195, 175),
+            Rect::new(185, 185, 200, 200),
+        ];
+        for &clip in &clips {
+            for &(r, radius, alpha) in &[
+                (Rect::new(10, 20, 180, 150), 26.0, 0.37),
+                (Rect::new(10, 20, 180, 150), 0.0, 0.18),
+                (Rect::new(-12, 8, 170, 210), 34.0, 0.73),
+                (Rect::new(10, 20, 180, 150), 26.0, 1.0),
+            ] {
+                let (mut a, mut b) = pair();
+                a.set_clip(clip);
+                b.set_clip(clip);
+                a.round_rect_alpha(r, radius, rgb(90, 80, 200), alpha);
+                reference_round_rect(&mut b, r, radius, rgb(90, 80, 200), alpha);
+                assert!(a.px[..] == b.px[..], "clipped round rect clip={clip:?} r={r:?} radius={radius} alpha={alpha}");
+            }
         }
     }
 
@@ -621,5 +994,65 @@ mod tests {
             let float = (a as f32 / 255.0 * 256.0) as u32;
             assert_eq!(WEIGHT[a as usize] as u32, float, "coverage {a}");
         }
+    }
+
+    #[test]
+    fn fast_span_and_copy_match_scalar() {
+        for off in 0usize..5 {
+            for len in [0usize, 1, 15, 16, 17, 19, 20, 63, 64, 65, 259] {
+                let mut got = vec![0xdead_beefu32; off + len + 4];
+                fill_u32(&mut got[off..off + len], 0x1234_5678);
+                assert!(got[..off].iter().all(|&p| p == 0xdead_beef));
+                assert!(got[off..off + len].iter().all(|&p| p == 0x1234_5678));
+                assert!(got[off + len..].iter().all(|&p| p == 0xdead_beef));
+
+                let src: Vec<u32> = (0..len)
+                    .map(|i| 0xff00_0000 | ((i as u32).wrapping_mul(1103515245) & 0x00ff_ffff))
+                    .collect();
+                copy_u32(&mut got[off..off + len], &src);
+                assert_eq!(&got[off..off + len], &src[..]);
+                assert!(got[..off].iter().all(|&p| p == 0xdead_beef));
+                assert!(got[off + len..].iter().all(|&p| p == 0xdead_beef));
+            }
+        }
+        for &(total, src, len, dst) in &[
+            (128usize, 40usize, 64usize, 0usize),
+            (128, 0, 64, 40),
+            (128, 10, 100, 12),
+            (128, 12, 100, 10),
+            (128, 20, 77, 3),
+            (128, 3, 77, 20),
+            (128, 19, 69, 3),
+            (128, 3, 69, 19),
+            (128, 21, 69, 6),
+            (128, 6, 69, 21),
+            (128, 18, 69, 3),
+            (128, 3, 69, 18),
+        ] {
+            for base_off in 0usize..4 {
+                let init: Vec<u32> = (0..base_off + total).map(|i| i as u32 + 1).collect();
+                let mut a = init.clone();
+                let mut b = init;
+                copy_within_u32(&mut a[base_off..], src, src + len, dst);
+                b[base_off..].copy_within(src..src + len, dst);
+                assert_eq!(a, b, "copy_within_u32 mismatch ({base_off}, {total}, {src}, {len}, {dst})");
+            }
+        }
+        let mut c1 = Canvas::new(40, 10);
+        let mut c2 = Canvas::new(40, 10);
+        for (i, p) in c1.px.iter_mut().enumerate() {
+            let v = 0xff00_0000 | ((i as u32 * 97) & 0x00ff_ffff);
+            *p = v;
+            c2.px[i] = v;
+        }
+        c1.set_clip(Rect::new(3, 2, 35, 8));
+        c2.set_clip(Rect::new(3, 2, 35, 8));
+        for y in 0..10 {
+            c1.blend_span8(y, 1, 38, rgb(240, 238, 230), (y * 27) as u8);
+            for x in 1..38 {
+                c2.blend8(x, y, rgb(240, 238, 230), (y * 27) as u8);
+            }
+        }
+        assert_eq!(c1.px[..], c2.px[..]);
     }
 }

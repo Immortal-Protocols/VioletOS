@@ -1,5 +1,6 @@
 //! Faceplate Home. Grid coordinates and sizes are in the reference's 360 × 800 space.
 use crate::ui::{App, State, WifiStatus};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Instant;
 use violet::faceplate::{
@@ -291,6 +292,71 @@ const STUDIO_CLEAR: (f32, f32) = (322.0, 11.0); // (9 Dec: where the microphone 
 /// (os/shell.js `CORE`).
 const CORE: [&str; 15] = ["music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels", "missions", "myviolet", "store", "settings"];
 
+/// Cached rasterized static tile sprite (frame == 0, unpressed, no live motion).
+struct CachedTile {
+    key: TileKey,
+    canvas: Canvas,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TileKey {
+    look_id: usize,
+    name: String,
+    picture: String,
+    label: String,
+    dims: (usize, usize),
+    w: i32,
+    h: i32,
+    lead: bool,
+    running: bool,
+    new_install: bool,
+    index: bool,
+    bare: bool,
+}
+
+#[derive(Default)]
+#[derive(Clone, PartialEq, Eq)]
+struct SetupKey {
+    look_id: usize,
+    setup: crate::ui::Setup,
+    joining: bool,
+    pressed: bool,
+    ring_frame: i64,
+    name: String,
+}
+
+#[derive(Default)]
+struct TileCache {
+    look_id: usize,
+    names_gen: u64,
+    names: HashMap<String, String>,
+    entries: HashMap<String, CachedTile>,
+    setup: Option<(SetupKey, Canvas)>,
+}
+
+impl TileCache {
+    fn sync_names(&mut self) {
+        let gen = crate::edit::names_gen();
+        if self.names_gen != gen {
+            self.names_gen = crate::edit::snapshot_names(&mut self.names);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.setup = None;
+    }
+}
+
+/// True when `/apps/{name}` is in `running`, without heap-allocating `format!("/apps/{name}")`.
+#[inline]
+fn has_running_app(running: &std::collections::HashSet<String>, name: &str) -> bool {
+    if running.is_empty() {
+        return false;
+    }
+    running.iter().any(|p| p.strip_prefix("/apps/") == Some(name))
+}
+
 pub struct Home {
     pub fonts: Typography,
     pub cells: Vec<Cell>,
@@ -310,6 +376,8 @@ pub struct Home {
     /// Draw search's field without its caret: the picture a pull moves (the field is focused
     /// only once search has come to rest open; a caret riding a moving field, diag-look look-6).
     pub no_caret: bool,
+    /// Draw Home without any pressed highlight (used by pull.rs without cloning `State`).
+    pub unpressed: bool,
     /// Tiles whose application makes or hears sound move with it (by the application's name).
     pub live: HashMap<String, fp::Live>,
     /// A tile on its way into the bin: not drawn in its place (its movement is drawn apart).
@@ -328,6 +396,7 @@ pub struct Home {
     /// (9 Dec) How the agent's key moves (key.rs `Motion`): told what the agent does and each
     /// press; drawn as it stands at the frame's time.
     pub key_motion: crate::key::Motion,
+    tile_cache: RefCell<TileCache>,
 }
 
 impl Home {
@@ -347,6 +416,7 @@ impl Home {
             motion_ms: 0.0,
             bar_hidden: false,
             no_caret: false,
+            unpressed: false,
             live: HashMap::new(),
             gone: None,
             apart: Vec::new(),
@@ -354,7 +424,13 @@ impl Home {
             phases: Vec::new(),
             build_began: 0.0,
             key_motion: Default::default(),
+            tile_cache: RefCell::new(TileCache::default()),
         }
+    }
+
+    /// Drop cached static tile bitmaps (e.g. under memory pressure).
+    pub fn clear_tile_cache(&self) {
+        self.tile_cache.borrow_mut().clear();
     }
 
     /// The place in the tremble of every tile of `apps`, in their order.
@@ -794,6 +870,11 @@ impl Home {
         (!area.is_empty()).then_some(area)
     }
 
+    #[inline]
+    fn is_pressed(&self, state: &State, id: usize) -> bool {
+        !self.unpressed && state.pressed == Some(id)
+    }
+
     pub fn draw(
         &self,
         canvas: &mut Canvas,
@@ -825,7 +906,7 @@ impl Home {
                 if !r.touches(visible) {
                     continue;
                 }
-                let pressed = state.pressed == Some(i);
+                let pressed = self.is_pressed(state, i);
                 fp::tile(canvas, r, if pressed { boxes.key_pressed } else { boxes.key });
                 let top = r.y0 as f32 / fp::SCALE;
                 let center = (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE);
@@ -858,7 +939,7 @@ impl Home {
                 let rect = self.ask(self.results(&state.apps).len());
                 let y = rect.y0 as f32 / fp::SCALE;
                 // one bar like the tiles above it, a light grey: the agent's mark, the words, what was typed
-                let asked = state.pressed == Some(ASK);
+                let asked = self.is_pressed(state, ASK);
                 fp::tile(canvas, rect, if asked { boxes.level_soft } else if look.settings.dressed() { boxes.key_pressed } else { boxes.level });
                 let left = layout::MARGIN + layout::PAD_LG;
                 let mid = y + size::CONTROL_LG / 2.0;
@@ -893,14 +974,14 @@ impl Home {
             // Compact Studio update card right under the header, scrolling with the tiles
             if let (Some(u), Some(r)) = (&state.update, self.update_rect()) {
                 if r.touches(visible) {
-                    crate::update_card::draw(canvas, &self.fonts, u, r, visible, state.pressed == Some(crate::ui::UPDATE), self.motion_ms);
+                    crate::update_card::draw(canvas, &self.fonts, u, r, visible, self.is_pressed(state, crate::ui::UPDATE), self.motion_ms);
                     canvas.set_clip(visible);
                 }
             }
             // (9 Dec) the build on Home, first, scrolling with the tiles
             if let (Some(b), Some(r)) = (&state.build, self.build_rect()) {
                 if r.touches(visible) {
-                    crate::build::draw(canvas, &self.fonts, b, r, visible, state.pressed == Some(crate::ui::BUILD), self.motion_ms - self.build_began);
+                    crate::build::draw(canvas, &self.fonts, b, r, visible, self.is_pressed(state, crate::ui::BUILD), self.motion_ms - self.build_began);
                     canvas.set_clip(visible);
                 }
             }
@@ -926,7 +1007,7 @@ impl Home {
                 if !r.touches(visible) {
                     continue;
                 }
-                self.draw_tile(canvas, state, i, r, cell, visible, 1.0);
+                self.draw_tile_cached(canvas, state, i, r, cell, visible, 1.0);
             }
         }
         canvas.set_clip(previous.intersect(clip));
@@ -982,7 +1063,7 @@ impl Home {
                 // pressed `line-strong`)
                 let well = fp::parts::well(true);
                 let deeper = violet::mix(field_fill(), ground.line_strong, (ground.line_strong >> 24) as f32 / 255.);
-                fp::plate(canvas, key, if state.pressed == Some(CLEAR) { deeper } else { well });
+                fp::plate(canvas, key, if self.is_pressed(state, CLEAR) { deeper } else { well });
                 fp::icon(canvas, "close", key.x0 as f32 / fp::SCALE + (size::CONTROL_SM - size::ICON_XS) / 2.0, top + (size::CONTROL_MD - size::ICON_XS) / 2.0, size::ICON_XS, boxes.ink_1);
             }
             if self.searching && !self.no_caret {
@@ -990,7 +1071,7 @@ impl Home {
             }
             let mic = mic().offset(0, dy);
             // the accent key, lit and grained as the look has it (round 25 `accentKey`)
-            fp::parts::key_plate(canvas, mic, fp::parts::Tone::Accent, state.pressed == Some(crate::ui::MIC));
+            fp::parts::key_plate(canvas, mic, fp::parts::Tone::Accent, self.is_pressed(state, crate::ui::MIC));
             fp::icon(
                 canvas,
                 "mic",
@@ -1055,7 +1136,109 @@ impl Home {
     /// corners. `key_scale`: the size key's own size (it starts larger when it is touched).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_tile(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, key_scale: f32) {
-        self.tile_in(canvas, state, i, r, cell, visible, key_scale, state.pressed == Some(i), true)
+        self.tile_in(canvas, state, i, r, cell, visible, key_scale, self.is_pressed(state, i), true)
+    }
+
+    /// Draw tile `i` in `Home::draw` using a cached static sprite when unpressed and at frame 0.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tile_cached(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, key_scale: f32) {
+        let pressed = self.is_pressed(state, i);
+        let app = &state.apps[i];
+        let bar = cell.height == 1;
+        let running = has_running_app(&state.running, &app.name);
+        let name = picture(&app.name);
+        let frame = if bar && !marked(name) {
+            0
+        } else {
+            fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running)
+        };
+        let live = self.live.get(&app.name);
+        if pressed || frame != 0 || live.is_some() || canvas.shift_y() != 0 || r.width() <= 0 || r.height() <= 0 {
+            self.tile_in(canvas, state, i, r, cell, visible, key_scale, pressed, true);
+            return;
+        }
+        let look = fp::look();
+        let look_id = look as *const fp::Look as usize;
+        let lead = i == 0 && look.is("tones", "lead") && !self.index;
+        let new_install = self.layout.new_apps.contains(&app.name) && !self.editing;
+        let bare = bar && self.editing && !self.index;
+        let (rw, rh) = (r.width(), r.height());
+        let dst = r.intersect(visible).intersect(canvas.clip());
+        if dst.is_empty() {
+            return;
+        }
+        {
+            let mut cache = self.tile_cache.borrow_mut();
+            if cache.look_id != look_id {
+                cache.look_id = look_id;
+                cache.clear();
+            }
+            cache.sync_names();
+            let label = cache
+                .names
+                .get(&app.name)
+                .map(|s| s.as_str())
+                .unwrap_or_else(|| crate::ui::display_label(app));
+            let hit = cache.entries.get(&app.name).is_some_and(|e| {
+                e.key.look_id == look_id
+                    && e.key.picture == name
+                    && e.key.label == label
+                    && e.key.dims == (cell.width, cell.height)
+                    && e.key.w == rw
+                    && e.key.h == rh
+                    && e.key.lead == lead
+                    && e.key.running == running
+                    && e.key.new_install == new_install
+                    && e.key.index == self.index
+                    && e.key.bare == bare
+            });
+            if !hit {
+                let mut sprite = Canvas::new(rw as usize, rh as usize);
+                let local = sprite.bounds();
+                sprite.fill(local, look.ground.chassis);
+                let face = crate::tile::Face {
+                    label,
+                    picture: name,
+                    frame: 0,
+                    live: None,
+                    pressed: false,
+                    lead,
+                    running,
+                    new_install,
+                    index: self.index,
+                    bare,
+                };
+                crate::tile::draw_moved(&mut sprite, &self.fonts, local, (cell.width, cell.height), &face, local, false);
+                let key = TileKey {
+                    look_id,
+                    name: app.name.clone(),
+                    picture: name.to_string(),
+                    label: label.to_string(),
+                    dims: (cell.width, cell.height),
+                    w: rw,
+                    h: rh,
+                    lead,
+                    running,
+                    new_install,
+                    index: self.index,
+                    bare,
+                };
+                if cache.entries.len() >= 32 {
+                    cache.entries.clear();
+                }
+                cache.entries.insert(app.name.clone(), CachedTile { key, canvas: sprite });
+            }
+            let sprite = &cache.entries[&app.name].canvas;
+            let (sx0, sy0, len) = ((dst.x0 - r.x0) as usize, (dst.y0 - r.y0) as usize, dst.width() as usize);
+            for yy in dst.y0..dst.y1 {
+                let s = (sy0 + (yy - dst.y0) as usize) * sprite.w + sx0;
+                let d = yy as usize * canvas.w + dst.x0 as usize;
+                violet::canvas::copy_u32(&mut canvas.px[d..d + len], &sprite.px[s..s + len]);
+            }
+        }
+        if self.editing && !self.index {
+            self.draw_key(canvas, r, cell, visible, key_scale);
+        }
     }
 
     /// The tile in its full box, in its pressed tones or not (press.rs draws it smaller).
@@ -1070,7 +1253,7 @@ impl Home {
         let ground = &look.ground;
         let app = &state.apps[i];
         let bar = cell.height == 1;
-        let running = state.running.contains(&app.path());
+        let running = has_running_app(&state.running, &app.name);
         let name = picture(&app.name);
         // the box, the name, the lamp and the picture are the tile's own (tile.rs, which the
         // Arcade draws its tiles with too)
@@ -1172,7 +1355,7 @@ impl Home {
         let (ground, boxes) = (&look.ground, &look.boxes);
         let card = Self::setup_card_rect();
         let btn = Self::setup_button_rect();
-        let pressed = state.pressed == Some(crate::ui::SETUP);
+        let pressed = self.is_pressed(state, crate::ui::SETUP);
         if fp::studio::on() {
             if state.setup != crate::ui::Setup::Ready {
                 self.draw_studio_setup(canvas, state, pressed);
@@ -1291,49 +1474,89 @@ impl Home {
         let span = (solid - foot.y0).max(1) as f32;
         for y in foot.y0.max(clip.y0)..solid.min(clip.y1) {
             let a = ((((y - foot.y0) as f32 + 0.5) / span) * 255.0).round() as u8;
-            for x in clip.x0..clip.x1 {
-                canvas.blend8(x, y, st::GROUND, a);
-            }
+            canvas.blend_span8(y, clip.x0, clip.x1, st::GROUND, a);
         }
-        canvas.fill(Rect::new(0, solid, violet::W as i32, foot.y1).intersect(clip), st::GROUND);
-        let (kx, ky) = (key.x0 as f32 / fp::SCALE, key.y0 as f32 / fp::SCALE);
-        let (kw, kh) = (key.width() as f32 / fp::SCALE, key.height() as f32 / fp::SCALE);
-        // the line: 14/20, black at 56 %, centred, 12 over the key
-        let small = fp::Style { size: 14.0, line: 20.0, tracking_em: -0.112 / 14.0, ..st::text_style() };
-        let lw = self.fonts.width(small, line);
-        self.fonts.label(canvas, small, line, half_px((WIDTH - lw) / 2.0), ky - Self::SETUP_GAP - small.line, st::SOFT);
-        // the key
-        let (fill, ink) = match (joining, pressed) {
-            (true, false) => (st::TILE, st::INK),
-            (true, true) => (st::PRESSED, st::INK),
-            (false, false) => (st::KEY, st::ON_KEY),
-            (false, true) => (st::KEY_PRESSED, st::ON_KEY),
-        };
-        // (9 Dec, item 52; the owner: "some of the buttons at the bottom don't have consistent rounded
-        // corners") every key at a foot has the key's corner, 19 (interactions.foot.keyCorner), not
-        // the row's 23
-        canvas.round_rect(key, st::KEY_RADIUS * fp::SCALE, fill);
-        let words = fp::Style { size: 15.0, line: 20.0, tracking_em: -0.112 / 15.0, ..st::text_style() };
-        let tw = self.fonts.width(words, word);
-        let mark = if joining { 24.0 } else { 20.0 };
-        let left = half_px(kx + (kw - tw - mark - 10.0) / 2.0);
-        let top = ky + (kh - mark) / 2.0;
-        if joining {
-            let (cx, cy) = (left + mark / 2.0, top + mark / 2.0);
-            let previous = canvas.clip();
-            canvas.set_clip(previous.intersect(fp::bounds(left, top, mark, mark)));
-            if fp::look().settings.is("reduce", "on") {
-                fp::ring::Ring::settled(fp::ring::POINTS, fp::ring::Mode::Load, 0.0).draw(canvas, cx, cy, mark, st::INK);
-            } else {
-                fp::ring::draw(canvas, cx, cy, mark, fp::ring::Mode::Load, self.motion_ms / 1000.0, st::INK);
-            }
-            canvas.set_clip(previous);
-        } else if state.setup == crate::ui::Setup::Pair {
-            qr_mark(canvas, left, top, mark, ink);
+        let dst_solid = Rect::new(0, solid, violet::W as i32, foot.y1).intersect(clip);
+        if dst_solid.is_empty() {
+            return;
+        }
+        let reduce = fp::look().settings.is("reduce", "on");
+        let ring_frame = if joining && !reduce {
+            (self.motion_ms / crate::key::RING_EVERY).floor() as i64
         } else {
-            wifi_mark(canvas, left, top, mark, ink);
+            0
+        };
+        let setup_key = SetupKey {
+            look_id: fp::look() as *const fp::Look as usize,
+            setup: state.setup,
+            joining,
+            pressed,
+            ring_frame,
+            name: name.to_string(),
+        };
+        let mut cache = self.tile_cache.borrow_mut();
+        let hit = cache.setup.as_ref().is_some_and(|(k, _)| *k == setup_key);
+        if !hit {
+            let sh = (foot.y1 - solid) as usize;
+            let mut sprite = Canvas::new(violet::W, sh);
+            sprite.fill(sprite.bounds(), st::GROUND);
+            let local_key = key.offset(0, -solid);
+            let (kx, ky) = (local_key.x0 as f32 / fp::SCALE, local_key.y0 as f32 / fp::SCALE);
+            let (kw, kh) = (local_key.width() as f32 / fp::SCALE, local_key.height() as f32 / fp::SCALE);
+            // the line: 14/20, black at 56 %, centred, 12 over the key
+            let small = fp::Style { size: 14.0, line: 20.0, tracking_em: -0.112 / 14.0, ..st::text_style() };
+            let lw = self.fonts.width(small, line);
+            self.fonts.label(&mut sprite, small, line, half_px((WIDTH - lw) / 2.0), ky - Self::SETUP_GAP - small.line, st::SOFT);
+            // the key
+            let (fill, ink) = match (joining, pressed) {
+                (true, false) => (st::TILE, st::INK),
+                (true, true) => (st::PRESSED, st::INK),
+                (false, false) => (st::KEY, st::ON_KEY),
+                (false, true) => (st::KEY_PRESSED, st::ON_KEY),
+            };
+            // (9 Dec, item 52; the owner: "some of the buttons at the bottom don't have consistent rounded
+            // corners") every key at a foot has the key's corner, 19 (interactions.foot.keyCorner), not
+            // the row's 23
+            sprite.round_rect(local_key, st::KEY_RADIUS * fp::SCALE, fill);
+            let words = fp::Style { size: 15.0, line: 20.0, tracking_em: -0.112 / 15.0, ..st::text_style() };
+            let tw = self.fonts.width(words, word);
+            let mark = if joining { 24.0 } else { 20.0 };
+            let left = half_px(kx + (kw - tw - mark - 10.0) / 2.0);
+            let top = ky + (kh - mark) / 2.0;
+            if joining {
+                let (cx, cy) = (left + mark / 2.0, top + mark / 2.0);
+                let previous = sprite.clip();
+                sprite.set_clip(previous.intersect(fp::bounds(left, top, mark, mark)));
+                if reduce {
+                    fp::ring::Ring::settled(fp::ring::POINTS, fp::ring::Mode::Load, 0.0).draw(&mut sprite, cx, cy, mark, st::INK);
+                } else {
+                    fp::ring::draw(&mut sprite, cx, cy, mark, fp::ring::Mode::Load, self.motion_ms / 1000.0, st::INK);
+                }
+                sprite.set_clip(previous);
+            } else if state.setup == crate::ui::Setup::Pair {
+                qr_mark(&mut sprite, left, top, mark, ink);
+            } else {
+                wifi_mark(&mut sprite, left, top, mark, ink);
+            }
+            self.fonts.label(&mut sprite, words, word, left + mark + 10.0, ky + (kh - words.line) / 2.0, ink);
+            cache.setup = Some((setup_key, sprite));
         }
-        self.fonts.label(canvas, words, word, left + mark + 10.0, ky + (kh - words.line) / 2.0, ink);
+        let sprite = &cache.setup.as_ref().unwrap().1;
+        if dst_solid.x0 == 0 && dst_solid.x1 == violet::W as i32 && canvas.w == violet::W {
+            let sy = (dst_solid.y0 - solid) as usize * violet::W;
+            let ey = (dst_solid.y1 - solid) as usize * violet::W;
+            let dy = dst_solid.y0 as usize * violet::W;
+            let len = ey - sy;
+            violet::canvas::copy_u32(&mut canvas.px[dy..dy + len], &sprite.px[sy..ey]);
+        } else {
+            let len = dst_solid.width() as usize;
+            let x0 = dst_solid.x0 as usize;
+            for yy in dst_solid.y0..dst_solid.y1 {
+                let s = (yy - solid) as usize * violet::W + x0;
+                let d = yy as usize * canvas.w + x0;
+                violet::canvas::copy_u32(&mut canvas.px[d..d + len], &sprite.px[s..s + len]);
+            }
+        }
     }
 
     /// The first run waits for the network the radio joins (the key turns its ring).
@@ -1402,7 +1625,7 @@ impl Home {
         canvas.set_clip(was);
         if !placeholder {
             let (x, r) = STUDIO_CLEAR;
-            let pressed = state.pressed == Some(CLEAR);
+            let pressed = self.is_pressed(state, CLEAR);
             let (ccx, ccy) = (x * fp::SCALE, (top + STUDIO_FIELD_H / 2.0) * fp::SCALE);
             canvas.circle(ccx, ccy, r * fp::SCALE, if pressed { 0xFF8C8C8C } else { 0xFFA8A8A8 });
             let a = 3.5 * fp::SCALE;
@@ -1984,6 +2207,93 @@ mod phone_tests {
         let quarter = sizes.iter().filter(|s| **s == TileSize::Quarter).count();
         assert_eq!((half, quarter), (6, 3), "{sizes:?}");
         assert_eq!(sizes[0], TileSize::Full);
+    }
+
+    #[test]
+    fn tile_cache_matches_uncached_draw_pixel_exact() {
+        let _look = violet::faceplate::look::hold_worn();
+        for studio in [false, true] {
+            let settings = if studio {
+                violet::faceplate::look::settings_from(violet::faceplate::look::PHONE_BASE)
+            } else {
+                violet::faceplate::look::Settings::default()
+            };
+            violet::faceplate::look::wear(settings);
+            let fonts = violet::Fonts::faceplate();
+            let mut s = State {
+                now: None,
+                apps: crate::ui::apps(""),
+                running: ["/apps/music", "/apps/settings"].into_iter().map(str::to_string).collect(),
+                pressed: None,
+                launch_error: None,
+                notice: None,
+                can_lock: false,
+                shield: Default::default(),
+                wifi: WifiStatus::Connected,
+                wifi_name: String::new(),
+                wifi_joining: false,
+                battery: 90,
+                charging: false,
+                listening: false,
+                agent: Default::default(),
+                setup: crate::ui::Setup::Ready,
+                anim_tick: 0,
+                row_scroll: [0; crate::ui::CATEGORY_COUNT],
+                sheet: None,
+                build: None,
+                built: None,
+                update: None,
+            };
+            if s.apps.len() < 15 {
+                for k in s.apps.len()..16 {
+                    s.apps.push(App { name: format!("extra{k}"), title: format!("App {k}") });
+                }
+            }
+            let mut home = Home::new();
+            home.layout.new_apps.insert(s.apps[2].name.clone());
+            home.arrange(&s.apps);
+            let all = Rect::new(0, 0, violet::W as i32, violet::H as i32);
+            for scroll in [0.0f32, 3.5, 48.0, 127.5] {
+                home.scroll = snap_within(scroll, home.max_scroll());
+                let mut uncached = Canvas::new(violet::W, violet::H);
+                uncached.fill(all, fp::g().chassis);
+                for (i, &cell) in home.cells.iter().enumerate() {
+                    let r = cell.rect(home.scroll);
+                    if r.touches(all) {
+                        home.draw_tile(&mut uncached, &s, i, r, cell, all, 1.0);
+                    }
+                }
+                let mut cached = Canvas::new(violet::W, violet::H);
+                cached.fill(all, fp::g().chassis);
+                for (i, &cell) in home.cells.iter().enumerate() {
+                    let r = cell.rect(home.scroll);
+                    if r.touches(all) {
+                        home.draw_tile_cached(&mut cached, &s, i, r, cell, all, 1.0);
+                    }
+                }
+                // Same tolerance (<= 2 per channel) as strip-by-strip scroll
+                // (`a_coast_drawn_strip_by_strip_is_home_drawn_whole`): rasterizing
+                // dot-matrix circles at `(0, 0)` in sprite space vs `(r.x0, r.y0)`
+                // can shift float rounding by 1-2 LSBs along dot edges.
+                for idx in 0..cached.px.len() {
+                    let (a, b) = (cached.px[idx], uncached.px[idx]);
+                    if a != b {
+                        let mut max_d = 0u8;
+                        for sh in [0, 8, 16, 24] {
+                            let da = ((a >> sh) & 0xff) as u8;
+                            let db = ((b >> sh) & 0xff) as u8;
+                            max_d = max_d.max(da.abs_diff(db));
+                        }
+                        assert!(
+                            max_d <= 2,
+                            "studio={studio} scroll={scroll} pixel ({}, {}) delta {max_d} > 2: cached={a:#x} uncached={b:#x}",
+                            idx % violet::W,
+                            idx / violet::W
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

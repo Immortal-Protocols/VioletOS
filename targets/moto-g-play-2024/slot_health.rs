@@ -61,6 +61,9 @@ pub const INACTIVE_TYPE_GUID: [u8; 16] = [
 const BOOT_A_UTF16: &[u8; 12] = b"b\0o\0o\0t\0_\0a\0";
 const BOOT_B_UTF16: &[u8; 12] = b"b\0o\0o\0t\0_\0b\0";
 
+/// Maximum signed-OTA Fogona Android v4 boot image bytes (`96 MiB` partition minus 4 KiB VOT1 manifest tail).
+pub const BOOT_V4_MAX_BYTES: u64 = (96 * 1024 * 1024) - 4096;
+
 /// Expected first-sector header magic for a critical target-slot firmware partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartMagic {
@@ -717,10 +720,35 @@ fn commit_gpt_update(
     Ok(changed)
 }
 
+/// Return exact page-aligned Android v4 payload bytes (`header + kernel + ramdisk`),
+/// enforcing `<= BOOT_V4_MAX_BYTES`.
+pub fn v4_image_bytes(kernel_size: u32, ramdisk_size: u32) -> Result<u64, ()> {
+    let page = 4096u64;
+    let align = |n: u32| -> Result<u64, ()> {
+        u64::from(n)
+            .checked_add(page - 1)
+            .map(|v| (v / page) * page)
+            .ok_or(())
+    };
+    let k_aligned = align(kernel_size)?;
+    let r_aligned = align(ramdisk_size)?;
+    let total = page
+        .checked_add(k_aligned)
+        .and_then(|v| v.checked_add(r_aligned))
+        .ok_or(())?;
+    if total > BOOT_V4_MAX_BYTES {
+        return Err(());
+    }
+    Ok(total)
+}
+
 /// Validate the Android boot header v4 (sector 0) and ARM64 + `FGIMAGE1`
 /// kernel header (sector 8 = offset 4096) of a Fogona boot image.
-/// Returns `Ok(kernel_size)` if valid.
-pub fn validate_v4_image_head(sector0: &Sector, kernel_head: &Sector) -> Result<u32, ()> {
+/// Returns `Ok((kernel_size, ramdisk_size, total_bytes))` if valid.
+pub fn validate_v4_image_head_with_sizes(
+    sector0: &Sector,
+    kernel_head: &Sector,
+) -> Result<(u32, u32, u64), ()> {
     let kernel_size = u32le(sector0, 8);
     let ramdisk_size = u32le(sector0, 12);
     let header_size = u32le(sector0, 20);
@@ -728,7 +756,6 @@ pub fn validate_v4_image_head(sector0: &Sector, kernel_head: &Sector) -> Result<
     if &sector0[..8] != b"ANDROID!"
         || header_version != 4
         || header_size != 1584
-        || ramdisk_size != 0
         || kernel_size < 104
         || &kernel_head[56..60] != b"ARM\x64"
         || &kernel_head[64..72] != b"FGIMAGE1"
@@ -736,7 +763,15 @@ pub fn validate_v4_image_head(sector0: &Sector, kernel_head: &Sector) -> Result<
     {
         return Err(());
     }
-    Ok(kernel_size)
+    let total = v4_image_bytes(kernel_size, ramdisk_size)?;
+    Ok((kernel_size, ramdisk_size, total))
+}
+
+/// Validate the Android boot header v4 (sector 0) and ARM64 + `FGIMAGE1`
+/// kernel header (sector 8 = offset 4096) of a Fogona boot image.
+/// Returns `Ok(kernel_size)` if valid.
+pub fn validate_v4_image_head(sector0: &Sector, kernel_head: &Sector) -> Result<u32, ()> {
+    validate_v4_image_head_with_sizes(sector0, kernel_head).map(|(k, _, _)| k)
 }
 
 /// Read `boot_a` (LUN 3) or `boot_b` (LUN 5) bounds and current byte-54 state
@@ -1025,6 +1060,97 @@ fn has_distinct_active_guids(
     Ok(false)
 }
 
+/// On SM6225 ABL, any non-empty `init_boot_<slot>` overrides `boot_<slot>`'s v4 ramdisk
+/// (`HasInitBootRamdisk=1`). Before switching slots to an image carrying `ramdisk_size > 0`,
+/// stub `init_boot_<target>` with a 4 KiB empty v4 header (`ramdisk_size = 0`) while leaving
+/// `init_boot_<running>` untouched for rollback. Returns `Ok(false)` when `init_boot_<target>`
+/// is absent in GPT or already an empty v4 stub.
+fn stub_target_init_boot_for_ramdisk(
+    d: &mut (impl Media + ?Sized),
+    capacity: u32,
+    target: BootSlot,
+) -> Result<bool, ()> {
+    let gpt = ValidGpt::load(d, capacity)?;
+    let mut crc_primary = !0u32;
+    let mut crc_backup = !0u32;
+    let mut init_bounds: Option<(u64, u64)> = None;
+    let boot_utf16 = match target {
+        BootSlot::A => BOOT_A_UTF16,
+        BootSlot::B => BOOT_B_UTF16,
+    };
+
+    for i in 0..gpt.bytes.div_ceil(512) {
+        let mut a = d.get(gpt.primary.entries + i)?;
+        let mut b = d.get(gpt.backup.entries + i)?;
+        let n = (gpt.bytes - i * 512).min(512) as usize;
+        crc_primary = crc_update(crc_primary, &a[..n]);
+        crc_backup = crc_update(crc_backup, &b[..n]);
+        for (j, e) in a[..n].chunks_exact_mut(128).enumerate() {
+            let b_ent = &mut b[j * 128..(j + 1) * 128];
+            let populated = e[..16] != [0; 16] && b_ent[..16] != [0; 16];
+            if is_interrupted_guid_swap(e, b_ent) {
+                e[..16].fill(0);
+                b_ent[..16].fill(0);
+            }
+            if &e[56..68] == boot_utf16 && e[68..128].iter().all(|&v| v == 0) {
+                e[54] = 0;
+                b_ent[54] = 0;
+            }
+            if !populated {
+                continue;
+            }
+            if name_matches_suffixed(&e[56..128], "init_boot", target) {
+                let start = u64le(e, 32);
+                let part_last = u64le(e, 40);
+                if init_bounds.is_some()
+                    || start < gpt.first
+                    || start > part_last
+                    || part_last > gpt.end
+                {
+                    return Err(());
+                }
+                init_bounds = Some((start, part_last));
+            }
+        }
+        if a != b {
+            return Err(());
+        }
+    }
+    let primary_ok = u32le(&gpt.primary.header, 88) == !crc_primary;
+    let backup_ok = u32le(&gpt.backup.header, 88) == !crc_backup;
+    if !primary_ok && !backup_ok {
+        return Err(());
+    }
+    let Some((start, _part_last)) = init_bounds else {
+        return Ok(false);
+    };
+    let base_sec = start.checked_mul(8).ok_or(())?;
+    let mut stub_s0 = [0u8; 512];
+    stub_s0[..8].copy_from_slice(b"ANDROID!");
+    stub_s0[20..24].copy_from_slice(&1584u32.to_le_bytes());
+    stub_s0[40..44].copy_from_slice(&4u32.to_le_bytes());
+    let zero = [0u8; 512];
+
+    let mut already_stub = d.get(base_sec)? == stub_s0;
+    if already_stub {
+        for sec in 1..8u64 {
+            if d.get(base_sec + sec)? != zero {
+                already_stub = false;
+                break;
+            }
+        }
+    }
+    if already_stub {
+        return Ok(false);
+    }
+
+    d.save(base_sec, &stub_s0)?;
+    for sec in 1..8u64 {
+        d.save(base_sec + sec, &zero)?;
+    }
+    Ok(true)
+}
+
 /// Commit an A<->B active-slot switch from `running` to `target = running.other()`:
 /// 1. Verifies `running` is proven (`successful == true && !unbootable`).
 /// 2. Re-verifies the staged Android v4 + `ARM\x64` + `FGIMAGE1` image head on `target`.
@@ -1051,14 +1177,29 @@ pub fn switch_active_slot_luns(
         Ok((attr, loc.type_guid, loc.guids_diverged))
     })?;
 
-    let (target_attr, target_guid, target_diverged, target_distinct_guids) =
+    let (target_attr, target_guid, target_diverged, target_distinct_guids, target_ramdisk_size) =
         luns.with_lun(target.boot_lun(), |d, cap| {
             let loc = locate(d, cap, TargetFilter::for_slot(target))?;
             let android = d.get(loc.boot_start * 8)?;
             let image = d.get(loc.boot_start * 8 + 8)?;
-            validate_v4_image_head(&android, &image)?;
+            let (_k_sz, rd_sz, total_bytes) = validate_v4_image_head_with_sizes(&android, &image)?;
+            let part_blocks = loc
+                .boot_last
+                .checked_sub(loc.boot_start)
+                .and_then(|n| n.checked_add(1))
+                .ok_or(())?;
+            let part_bytes = part_blocks.checked_mul(4096).ok_or(())?;
+            if total_bytes.checked_add(512).ok_or(())? > part_bytes {
+                return Err(());
+            }
             let distinct = has_distinct_active_guids(d, &loc)?;
-            Ok((SlotAttr(loc.authoritative_attr()), loc.type_guid, loc.guids_diverged, distinct))
+            Ok((
+                SlotAttr(loc.authoritative_attr()),
+                loc.type_guid,
+                loc.guids_diverged,
+                distinct,
+                rd_sz,
+            ))
         })?;
 
     let need_activate_target =
@@ -1078,6 +1219,15 @@ pub fn switch_active_slot_luns(
     } else {
         None
     };
+
+    // Ensure SM6225 ABL does not override the target slot's boot v4 ramdisk with a stock
+    // `init_boot_<target>` ramdisk; done before Step 1 while `target` is still unbootable
+    // and `running` (`init_boot_<running>`) remains completely untouched for rollback.
+    if target_ramdisk_size > 0 {
+        luns.with_lun(target.boot_lun(), |d, cap| {
+            stub_target_init_boot_for_ramdisk(d, cap, target).map(|_| ())
+        })?;
+    }
 
     // Crash-safe commit ordering (never creates a dual-active window and always
     // keeps active Qualcomm Type GUIDs on at least one LUN's primary GPT):

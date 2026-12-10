@@ -44,9 +44,9 @@ enum { IRQ_SLOT = 9, OPEN_SLOT = 10, TCB_SLOT = 11, IRQ_BADGE = 1u << 20, RING_C
        MT_MAGIC = 0x31544d52 /* "RMT1" */, MT_CAP = 32, MT_HDR = 260, MT_DATA = 264,
        MT_WORDS = 14, HEARTBEAT = 1023 };
 #define ring ((volatile unsigned *)0x09007000)
-static void push_meta(unsigned x, unsigned y, bool down, bool any_down, bool has_id, unsigned primary_id) {
+static void push_meta_at(unsigned x, unsigned y, bool down, bool any_down, bool has_id, unsigned primary_id, unsigned stamped_ticks) {
     /* Word 0: the supervisor's mark, 1: LIVE, 2: samples written; then
-       4 words a sample: x, y, flags, the counter's low word when read.
+       4 words a sample: x, y, flags, the counter's low word when latched.
        flags bit 0: down (compatible with Moto's 0/1 word),
              bit 1: any_down, bit 7: has_id, bits 11:8: primary_id. */
     unsigned flags = (down ? 1u : 0u)
@@ -54,9 +54,12 @@ static void push_meta(unsigned x, unsigned y, bool down, bool any_down, bool has
                    | (has_id ? (0x80u | ((primary_id & 0xfu) << 8)) : 0u);
     unsigned n = ring[2];
     volatile unsigned *e = &ring[4 + 4 * (n % RING_CAP)];
-    e[0] = x; e[1] = y; e[2] = flags; e[3] = ticks();
+    e[0] = x; e[1] = y; e[2] = flags; e[3] = stamped_ticks;
     __sync_synchronize();
     ring[2] = n + 1;
+}
+static void push_meta(unsigned x, unsigned y, bool down, bool any_down, bool has_id, unsigned primary_id) {
+    push_meta_at(x, y, down, any_down, has_id, primary_id, ticks());
 }
 #ifdef VIOLET_FOGONA
 static unsigned pack_mt_mr0(bool valid, bool down, bool any_down, unsigned count, unsigned primary_id) {
@@ -127,6 +130,8 @@ void touch_task(void) {
         watchdog_progress();
         bool handled_note = false;
         if (irq && (badge & IRQ_BADGE)) {
+            /* Latch hardware counter right at IRQ wakeup before SPI reads. */
+            unsigned irq_ticks = ticks();
             handled_note = true;
             bool pushed = false;
             /* Word 3 counts interrupts. One that fires 2,000 times without a
@@ -152,6 +157,7 @@ void touch_task(void) {
 #else
                 for (unsigned round = 0; round < 4 && (round == 0 || touch_irq_take()); round++) {
 #endif
+                    unsigned sample_ticks = round == 0 ? irq_ticks : ticks();
 #ifdef VIOLET_FOGONA
                     unsigned x = 0, y = 0, primary_id = 0, count = 0, hx = 0, hy = 0;
                     bool down = false, any_down = false, handoff_up = false;
@@ -161,11 +167,11 @@ void touch_task(void) {
                         continue;
                     if (count > MAX_MT_SLOTS) count = MAX_MT_SLOTS;
                     if (handoff_up) {
-                        push_meta(hx, hy, false, any_down, true, last_primary_id);
+                        push_meta_at(hx, hy, false, any_down, true, last_primary_id, sample_ticks);
                         was_down = false; last_x = hx; last_y = hy; pushed = true;
                     }
                     if (handoff_up || down != was_down || (down && (x != last_x || y != last_y))) {
-                        push_meta(x, y, down, any_down, true, primary_id);
+                        push_meta_at(x, y, down, any_down, true, primary_id, sample_ticks);
                         was_down = down; last_x = x; last_y = y; last_primary_id = primary_id;
                         pushed = true;
                     }
@@ -187,7 +193,7 @@ void touch_task(void) {
                     if (!touch_sample(&x, &y, &down)) continue;
                     /* Only changes: a press, a finger that moved, a release. */
                     if (down == was_down && (!down || (x == last_x && y == last_y))) continue;
-                    push_meta(x, y, down, false, false, 0);
+                    push_meta_at(x, y, down, false, false, 0, sample_ticks);
                     was_down = down; last_x = x; last_y = y; pushed = true;
 #endif
                 }

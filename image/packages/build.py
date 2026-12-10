@@ -339,7 +339,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     env_kv = {
         k: env_snapshot.get(k, "")
         for k in (
-            "VIOLET_ARCH", "VIOLET_BUILD_EPOCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_FLIP",
+            "VIOLET_ARCH", "VIOLET_BUILD_EPOCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_BEAM",
             "VIOLET_PHONE_BAND", "VIOLET_DISPLAY_OVERLAY", "VIOLET_SENTINEL_FAULT",
             "VIOLET_TEST_FAULT", "VIOLET_RELEASE", "VIOLET_CORES", "VIOLET_RELEASE_PARITY",
         )
@@ -427,10 +427,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "--crate-type=staticlib",
             "--target=" + violet_arch.rust_target(),
             "-Cpanic=abort",
-            "-Copt-level=s" if name == "open" and arch == "aarch64" and target in ("qemu", "moto") else
+            "-Copt-level=s" if name == "open" and arch == "aarch64" and target == "moto" else
             "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
             or (arch == "aarch64" and target == "moto")
-            or (arch == "aarch32" and name in ("display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
+            or (arch == "aarch32" and name in ("runtime", "display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
             or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
             "-Clto=fat",
             *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
@@ -451,7 +451,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
             *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage", "display") else []),
             *(["--cfg", "fogona_beam"] if target == "fogona" and name in ("open", "display")
-              and env_snapshot.get("VIOLET_FOGONA_FLIP") != "1" else []),
+              and env_snapshot.get("VIOLET_FOGONA_BEAM") == "1" else []),
             *(["--cfg", "band_over_app"] if name in ("open", "display") and (target == "fogona" or (target == "qemu" and env_snapshot.get("VIOLET_PHONE_BAND") == "1")) else []),
             *(["--cfg", "fogona_fp_rpmb"] if target=="fogona" and name == "storage" and fingerprint_backend else []),
             *(["--cfg", "fp_service"] if name == "display" and fingerprint_backend is not None else []),

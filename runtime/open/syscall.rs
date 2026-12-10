@@ -1911,6 +1911,11 @@ impl Runtime {
                 let deadline = super::sys::now_ns() + 100_000_000;
                 Block(Wait::Vsync { after: self.beam.frame, ptr }, Some(deadline))
             }
+            // SCREEN_IOC_VSYNC_INFO: non-blocking latest hardware VsyncInfo (16 bytes).
+            0x5605 if is_screen => {
+                let info = self.vsync_info();
+                Done(if self.wr(i, ptr, &info) { 0 } else { EFAULT })
+            }
             // AUDIO_IOC_CONFIG: 48 kHz s16, one or two channels.
             0x5610 => {
                 let Some(b) = self.rd(i, ptr, 16) else { return Done(EFAULT) };

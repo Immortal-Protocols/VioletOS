@@ -205,5 +205,58 @@ class AArch64Boot(unittest.TestCase):
             self.assertEqual(boot[offset:offset + 4], stock[offset:offset + 4], offset)
 
 
+class FogonaBootV4Tests(unittest.TestCase):
+    @staticmethod
+    def _load_fogona_build():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "fogona_build_under_test", ROOT / "targets/moto-g-play-2024/build.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_pack_boot_v4_with_ramdisk_and_empty_init_boot_stub(self):
+        fb = self._load_fogona_build()
+        kernel = b"K" * 5000
+        ramdisk = b"R" * 4100
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "boot.img"
+            fb.pack_boot_v4(kernel, out, ramdisk_bytes=ramdisk)
+            data = out.read_bytes()
+            self.assertEqual(len(data), phone_image.v4_payload_length(data))
+            self.assertEqual(len(data), 4096 + 8192 + 8192)
+            k_sz, r_sz, os_ver, hdr_sz = struct.unpack_from("<4I", data, 8)
+            self.assertEqual((k_sz, r_sz, os_ver, hdr_sz), (5000, 4100, 0, phone_image.V4_HEADER_SIZE))
+            self.assertEqual(struct.unpack_from("<I", data, 40)[0], 4)
+            self.assertEqual(data[4096:4096 + 5000], kernel)
+            self.assertEqual(data[4096 + 8192:4096 + 8192 + 4100], ramdisk)
+
+            stub = Path(d) / "empty_init_boot.img"
+            fb.pack_empty_init_boot_v4(stub)
+            sdata = stub.read_bytes()
+            self.assertEqual(len(sdata), 4096)
+            self.assertEqual(sdata[:8], b"ANDROID!")
+            self.assertEqual(struct.unpack_from("<4I", sdata, 8), (0, 0, 0, 1584))
+            self.assertEqual(struct.unpack_from("<I", sdata, 40)[0], 4)
+            self.assertEqual(sdata[1584:], b"\0" * (4096 - 1584))
+
+    def test_abl_dynamic_fdt_budget_and_96mib_ceiling(self):
+        fb = self._load_fogona_build()
+        self.assertEqual(fb.FOGONA_ABL_LEGACY_FDT_PA, 0x44bdf000)
+        self.assertLessEqual(fb.abl_fdt_pa(2_009_545), 0x44bdf000)
+        self.assertGreater(fb.abl_fdt_pa(0), fb.abl_fdt_pa(20 * 1024 * 1024))
+        self.assertEqual(fb.resolve_initfs_layout("auto", 0x41100000), "image")
+        self.assertEqual(fb.resolve_initfs_layout("auto", 0x44bdf000), "image")
+        self.assertEqual(fb.resolve_initfs_layout("auto", 0x44bdf001), "ramdisk")
+        self.assertEqual(fb.resolve_initfs_layout("ramdisk", 0x41100000), "ramdisk")
+        with self.assertRaisesRegex(ValueError, "0x44bdf000"):
+            fb.resolve_initfs_layout("image", 0x44bdf001)
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "too-big.img"
+            with self.assertRaisesRegex(ValueError, "96 MiB"):
+                fb.pack_boot_v4(bytes(fb.FOGONA_BOOT_V4_MAX_BYTES), out)
+
+
 if __name__ == "__main__":
     unittest.main()

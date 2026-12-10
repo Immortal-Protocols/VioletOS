@@ -1447,6 +1447,7 @@ static void fg_handle_setup(void) {
       unsigned len = 0;
       if (fg_fb_top_mapped && wVal < 1600u) {
         unsigned long row_va = 0;
+        unsigned long overlay_va = 0;
         if (fg_mdss_root_mapped) {
           unsigned vig0_addr = *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x14u);
           unsigned vig0_out_y = (*(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x10u) >> 16) & 0xffffu;
@@ -1456,6 +1457,15 @@ static void fg_handle_setup(void) {
             if (fg_open_surf_mapped & (1u << idx)) {
               row_va = (unsigned long)(FG_VA_OPEN_SURF_BASE + idx * SURFACE_STEP) +
                        (unsigned long)wVal * 720ul * 4ul;
+            }
+            if ((pipe_act & 1u) && fg_mdss_ro_mapped) {
+              unsigned dma0_out_y = (*(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x10u) >> 16) & 0xffffu;
+              unsigned dma0_out_h = (*(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x0cu) >> 16) & 0xffffu;
+              if (wVal >= dma0_out_y && wVal < dma0_out_y + dma0_out_h) {
+                unsigned dma0_addr = *(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x14u);
+                unsigned fb_va = (fg_fb1_top_mapped && dma0_addr == FG_PA_FB1) ? FG_VA_FB1_TOP : FG_VA_FB_TOP;
+                overlay_va = (unsigned long)fb_va + (unsigned long)(wVal - dma0_out_y) * 720ul * 4ul;
+              }
             }
           } else if ((vig0_addr & 0xff000000u) == 0xd6000000u && wVal < vig0_out_y &&
                      (pipe_act & 1u) && fg_mdss_ro_mapped) {
@@ -1470,10 +1480,24 @@ static void fg_handle_setup(void) {
           row_va = (unsigned long)FG_VA_FB_TOP + (unsigned long)wVal * 720ul * 4ul;
         }
         volatile unsigned *row = (volatile unsigned *)row_va;
+        volatile unsigned *ov = (volatile unsigned *)overlay_va;
         len = 360u * 3u;
         if (len > wLen) len = wLen;
         for (unsigned i = 0; i < len / 3u; i++) {
           unsigned px = row[i * 2u];
+          if (ov) {
+            unsigned opx = ov[i * 2u];
+            unsigned a = (opx >> 24) & 0xffu;
+            if (a == 255u) {
+              px = opx;
+            } else if (a > 0u) {
+              unsigned ia = 255u - a;
+              unsigned r = (((opx >> 16) & 0xffu) * a + ((px >> 16) & 0xffu) * ia + 127u) / 255u;
+              unsigned g = (((opx >> 8) & 0xffu) * a + ((px >> 8) & 0xffu) * ia + 127u) / 255u;
+              unsigned b = ((opx & 0xffu) * a + (px & 0xffu) * ia + 127u) / 255u;
+              px = (r << 16) | (g << 8) | b;
+            }
+          }
           fg_ep0_data_buf[i * 3u + 0u] = (unsigned char)((px >> 16) & 0xffu);
           fg_ep0_data_buf[i * 3u + 1u] = (unsigned char)((px >> 8) & 0xffu);
           fg_ep0_data_buf[i * 3u + 2u] = (unsigned char)(px & 0xffu);
@@ -2265,6 +2289,9 @@ static void fogona_map_devices(void) {
   /* seL4 checks a nonzero SMC badge against the requested function ID. */
   check(seL4_CNode_Mint(procs[POWER].task.caps, 14, CAP_BITS, seL4_CapInitThreadCNode,
                         seL4_CapSMC, SEL4_DEPTH, seL4_AllRights, 0xc2000902u));
+  /* PSCI SYSTEM_RESET (0x84000009) for warm reboot (e.g. OTA slot switch). */
+  check(seL4_CNode_Mint(procs[POWER].task.caps, 16, CAP_BITS, seL4_CapInitThreadCNode,
+                        seL4_CapSMC, SEL4_DEPTH, seL4_AllRights, 0x84000009u));
 #ifdef FOGONA_FP_SERVICE
   if (procs[FINGERPRINT].task.pd) {
     /* Least-privilege badged SMC caps for FINGERPRINT (slots 16..27 + 6..8;

@@ -363,13 +363,16 @@ mod tests {
         for who in EVERYONE {
             let mut rt = runtime(ALL, who);
             // Sleep, wake and shut down: the launcher, and the Open Runtime for
-            // the power key and power off. (Values past 2 are nobody's.)
+            // the power key and power off. Warm reboot (3): Open Runtime only.
+            // (Values past 3 are nobody's.)
             for value in 0..=2 {
                 assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, value) == Some(8), who == LAUNCHER || who == OPEN_APPS, "POWER {value} by {who}");
                 // (A sleep locks: start the next check unlocked and awake.)
                 (rt.asleep, rt.locked, rt.slept, rt.focus) = (false, false, false, who);
             }
-            assert!(denied(&mut rt, who, EXECUTE, POWER, 3));
+            assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, 3) == Some(8), who == OPEN_APPS, "POWER 3 by {who}");
+            (rt.asleep, rt.locked, rt.slept, rt.focus) = (false, false, false, who);
+            assert!(denied(&mut rt, who, EXECUTE, POWER, 4));
             // The power key: the Open Runtime polls it.
             assert_eq!(lane_of(&mut rt, who, GET, POWER_KEY, 0) == Some(8), who == OPEN_APPS, "POWER_KEY by {who}");
             (rt.asleep, rt.locked, rt.slept, rt.focus) = (false, false, false, who);

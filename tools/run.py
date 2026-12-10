@@ -250,6 +250,13 @@ def main(viewer, watchdog=False):
                         monitor.command("quit")
                         guest.wait(timeout=3)
                         return 0
+                    if power==3:
+                        with ram.open("r+b") as mem:
+                            mem.seek(0x09002004)
+                            mem.write((0).to_bytes(4, "little"))
+                        monitor.command("system_reset")
+                        asleep=False;waiting_for_wake=False
+                        continue
                     if power==0:waiting_for_wake=False
                     # Asleep, the guest is paused until the power key is pressed
                     # again; it then sees the press and turns the screen back on.

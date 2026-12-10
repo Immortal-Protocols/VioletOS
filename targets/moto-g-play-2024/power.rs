@@ -352,6 +352,13 @@ pub fn command(value: u32) -> Message {
             }, || unsafe { fogona_power_off() });
             Message::error(OFFLINE) // A successful power-off never returns.
         }
+        3 => {
+            extern "C" {
+                fn fogona_reboot();
+            }
+            unsafe { fogona_reboot() };
+            Message::error(OFFLINE) // A successful warm reboot never returns.
+        }
         _ => Message::error(INVALID),
     }
 }

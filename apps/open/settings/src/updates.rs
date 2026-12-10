@@ -458,8 +458,6 @@ pub struct App {
     trial: bool,
     pressed: bool,
     back: bool,
-    whats_new_pressed: bool,
-    has_whats_new: bool,
     /// How far its two keys have gone down: on the spring `press`, not in one frame. 0 the
     /// back key, 1 Download and install.
     presses: parts::Presses,
@@ -480,8 +478,6 @@ impl App {
             trial: false,
             pressed: false,
             back: false,
-            whats_new_pressed: false,
-            has_whats_new: false,
             presses: parts::Presses::default(),
             fonts: Typography::load(),
             apps: 0,
@@ -501,8 +497,6 @@ impl App {
     pub fn enter(&mut self) {
         self.exit = false;
         self.pressed = false;
-        self.whats_new_pressed = false;
-        self.has_whats_new = std::path::Path::new("/etc/whats-new.json").is_file();
         // (the page is seen anew: a key held as it went is at rest)
         self.presses.clear();
         let info = violet::sys("update info");
@@ -607,7 +601,7 @@ impl App {
         y += parts::wrap(f, fp::t().label, &line_of(phase).0, FULL - 2.0 * layout::PAD).len() as f32 * fp::t().label.line + gap;
         let note = y;
         y += parts::note_height(f, NOTE, FULL) + gap;
-        let key = (URL.is_some() && !matches!(phase, Phase::Ready(_))).then_some(y);
+        let key = (URL.is_some() || matches!(phase, Phase::Ready(_))).then_some(y);
         (list, bar, line, note, key)
     }
 
@@ -627,39 +621,42 @@ impl App {
         (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= top && y < top + key_h()
     }
 
-    fn on_whats_new(&self, x: f32, y: f32) -> bool {
-        self.has_whats_new && studio::on() && (238.0..348.0).contains(&x) && (38.0..82.0).contains(&y)
+    fn restart(&mut self) {
+        println!("settings: update ready -> power reboot");
+        let answer = violet::sys("power reboot");
+        println!("settings: power reboot -> {answer}");
+        if answer != "ok" {
+            let fallback = violet::sys("power off");
+            println!("settings: power reboot fallback power off -> {fallback}");
+        }
     }
-
     pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.on_key(x, y) && !self.busy();
                 self.back = studio::back_hit_any(x, y);
-                self.whats_new_pressed = self.on_whats_new(x, y) && !self.busy();
                 // Download and install (strong) and the back key (square) are felt as they go down
-                if self.pressed || self.back || self.whats_new_pressed {
+                if self.pressed || self.back {
                     violet::faceplate::feel::haptic("press");
                 }
             }
             TOUCH_MOVE => {
                 self.pressed &= self.on_key(x, y);
                 self.back &= studio::back_hit_any(x, y);
-                self.whats_new_pressed &= self.on_whats_new(x, y);
             }
             TOUCH_UP => {
                 if self.back && studio::back_hit_any(x, y) && !self.busy() {
                     self.exit = true;
-                } else if self.whats_new_pressed && self.on_whats_new(x, y) && !self.busy() {
-                    let _ = violet::sys("set ui.whatsnew open");
-                    let _ = violet::sys("open /apps/home");
                 } else if self.pressed && self.on_key(x, y) {
-                    self.start();
+                    if matches!(self.phase(), Phase::Ready(_)) {
+                        self.restart();
+                    } else {
+                        self.start();
+                    }
                 }
                 self.pressed = false;
                 self.back = false;
-                self.whats_new_pressed = false;
             }
             _ => {}
         }
@@ -675,7 +672,6 @@ impl App {
     pub fn cancel_touch(&mut self) {
         self.pressed = false;
         self.back = false;
-        self.whats_new_pressed = false;
     }
 
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
@@ -685,10 +681,6 @@ impl App {
             // (9 Dec) in Studio the page is the build of the system the phone runs
             parts::ground(c);
             studio::head(c, f, "Updates", self.back, self.presses.travel(0, self.back));
-            if self.has_whats_new && !self.busy() {
-                let p = if self.whats_new_pressed { 1.0f32 } else { 0.0f32 };
-                fp::studio::key(c, f, 238.0, 38.0, 110.0, 44.0, "What\u{2019}s new", false, p, 0.0, |_, _, _, _, _| {});
-            }
             build::draw(c, f, &phase, self.system, self.apps, URL.is_some(), self.pressed, self.born.elapsed().as_secs_f64());
             fp::home_indicator(c);
             return;
@@ -737,6 +729,8 @@ impl App {
                 parts::key_moving(c, f, x, y, FULL, h, "", None, Tone::Strong, false, self.presses.travel(1, false));
                 let b = fp::b();
                 super::faceplate::spinner(c, x + FULL / 2.0, y + h / 2.0, fp::tokens::size::ICON_MD, b.on_strong, b.strong);
+            } else if matches!(phase, Phase::Ready(_)) {
+                parts::large_key_moving(c, f, (x, y, FULL, h), "Restart to update", "power", Tone::Strong, self.pressed, self.presses.travel(1, self.pressed));
             } else {
                 parts::large_key_moving(c, f, (x, y, FULL, h), "Download and install", "download", Tone::Strong, self.pressed, self.presses.travel(1, self.pressed));
             }
@@ -767,8 +761,7 @@ fn line_of(phase: &Phase) -> (String, bool) {
         Phase::Downloading { done, total } => (format!("Downloading\u{2026} {}%", (done * 80 / (*total).max(1)).min(80)), false),
         Phase::Verifying { done, total } => (format!("Verifying\u{2026} {}%", (80 + u64::from(*done) * 20 / u64::from(*total).max(1)).min(99)), false),
         Phase::UpToDate(v) => (format!("VioletOS version {v} is up to date"), false),
-        // (the phone has no restart and is to have none: it is powered off and on)
-        Phase::Ready(v) => (format!("Version {v} is ready. Power the phone off and on to start it."), false),
+        Phase::Ready(v) => (format!("Version {v} is ready. Tap to restart."), false),
         Phase::Failed(e) => (e.clone(), true),
     }
 }
@@ -860,7 +853,7 @@ mod build {
     /// download arrow (nothing asked yet: the card is the key that asks).
     pub fn card_words(phase: &Phase, server: bool) -> (&'static str, String, &'static str) {
         match phase {
-            Phase::Ready(v) => ("Ready", format!("Version {v}: power the phone off and on"), "tick"),
+            Phase::Ready(v) => ("Tap to restart", format!("Version {v} is ready to start"), "tick"),
             Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } => ("", "the phone keeps working meanwhile".into(), "ring"),
             Phase::Failed(e) => ("Not updated", e.clone(), "download"),
             Phase::Idle if server => ("Download and install", "Violet OS, installed on this phone".into(), "download"),
@@ -868,9 +861,11 @@ mod build {
         }
     }
 
-    /// The card is the key that asks for an update when there is a server and nothing is on its way.
+    /// The card is the key that asks for an update (when there is a server and nothing is on its
+    /// way) or restarts into a staged update once ready.
     pub fn pressable(phase: &Phase, server: bool) -> bool {
-        server && !matches!(phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } | Phase::Ready(_))
+        matches!(phase, Phase::Ready(_))
+            || (server && !matches!(phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. }))
     }
 
     /// The card's second line: one line, cut with "…" (a pill never grows).
@@ -972,9 +967,10 @@ mod build {
             assert_eq!(card_words(&Phase::Idle, false).0, "Up to date");
             assert_eq!(card_words(&Phase::UpToDate(2), true).0, "Up to date");
             assert_eq!(card_words(&Phase::Idle, true).0, "Download and install");
-            assert_eq!(card_words(&Phase::Ready(3), true).1, "Version 3: power the phone off and on");
-            assert!(pressable(&Phase::Idle, true) && pressable(&Phase::Failed("x".into()), true) && pressable(&Phase::UpToDate(2), true));
-            assert!(!pressable(&Phase::Idle, false) && !pressable(&Phase::Ready(3), true) && !pressable(&Phase::Checking, true));
+            assert_eq!(card_words(&Phase::Ready(3), true).0, "Tap to restart");
+            assert_eq!(card_words(&Phase::Ready(3), true).1, "Version 3 is ready to start");
+            assert!(pressable(&Phase::Idle, true) && pressable(&Phase::Failed("x".into()), true) && pressable(&Phase::UpToDate(2), true) && pressable(&Phase::Ready(3), true) && pressable(&Phase::Ready(3), false));
+            assert!(!pressable(&Phase::Idle, false) && !pressable(&Phase::Checking, true));
         }
     }
 }

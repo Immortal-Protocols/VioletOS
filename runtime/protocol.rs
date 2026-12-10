@@ -502,6 +502,66 @@ pub const SCREEN_SHOW: u32 = 0x5c02;
 pub const SCREEN_TOUCH: u32 = 0x5c03;
 pub const TOUCH_SAMPLE: u32 = 1;
 pub const TOUCH_REPORTS: usize = 6;
+/// `SCREEN_TOUCH` reply `arg` bit 31: hardware `CNTVCT` timestamps are packed into
+/// `key` (low 32b of last sample `t_us`), `tail[4..8]` + `arg[4..31]` (high 9b of
+/// 41-bit `last_us` followed by up to five 10-bit `64 us`-quantized inter-report deltas).
+pub const TOUCH_HAS_TIME: u32 = 1 << 31;
+const TOUCH_TIME_BITS: u32 = 41;
+const TOUCH_TIME_MASK: u64 = (1u64 << TOUCH_TIME_BITS) - 1;
+
+/// Pack `n` hardware report timestamps (microseconds, monotonic) into `SCREEN_TOUCH` reply fields.
+/// Leaves `out.key = 0`, `out.tail[4..8] = 0`, `out.arg = n as u32` when no hw timestamps exist.
+pub fn pack_touch_times(n: usize, times_us: &[u64], key: &mut u32, arg: &mut u32, tail4_8: &mut [u8]) {
+    let count = n.min(TOUCH_REPORTS).min(times_us.len());
+    *key = 0;
+    *arg = count as u32;
+    tail4_8[..4].copy_from_slice(&[0; 4]);
+    if count == 0 || times_us[count - 1] == 0 {
+        return;
+    }
+    let last_us = times_us[count - 1];
+    let mut recon = last_us;
+    let mut deltas = 0u64;
+    for k in (0..(count - 1)).rev() {
+        let prev = if times_us[k] != 0 { times_us[k] } else { recon };
+        let dt_us = recon.saturating_sub(prev);
+        let dt_q = ((dt_us.saturating_add(32)) >> 6).min(0x3ff);
+        recon = recon.saturating_sub(dt_q << 6);
+        deltas |= dt_q << (k * 10);
+    }
+    let extra = ((last_us >> 32) & 0x1ff) | (deltas << 9);
+    *key = last_us as u32;
+    tail4_8[..4].copy_from_slice(&(extra as u32).to_le_bytes());
+    *arg = (count as u32) | (((extra >> 32) as u32) << 4) | TOUCH_HAS_TIME;
+}
+
+/// Unpack hardware timestamps (microseconds, unwrapped against `now_us`) from `SCREEN_TOUCH`.
+/// Returns `false` when the reply carries no hardware timestamps (`TOUCH_HAS_TIME == 0`).
+pub fn unpack_touch_times(n: usize, key: u32, arg: u32, tail4_8: &[u8], now_us: u64, out_us: &mut [u64; TOUCH_REPORTS]) -> bool {
+    if (arg & TOUCH_HAS_TIME) == 0 || n == 0 || n > TOUCH_REPORTS || tail4_8.len() < 4 {
+        return false;
+    }
+    let lo_extra = u32::from_le_bytes([tail4_8[0], tail4_8[1], tail4_8[2], tail4_8[3]]);
+    let hi_extra = (arg >> 4) & 0x07ff_ffff;
+    let extra = u64::from(lo_extra) | (u64::from(hi_extra) << 32);
+    let last_lo41 = u64::from(key) | ((extra & 0x1ff) << 32);
+    let age41 = (now_us & TOUCH_TIME_MASK).wrapping_sub(last_lo41) & TOUCH_TIME_MASK;
+    let last_us = if now_us < (1u64 << TOUCH_TIME_BITS) && age41 > (1u64 << (TOUCH_TIME_BITS - 1)) {
+        last_lo41
+    } else if age41 < (1u64 << (TOUCH_TIME_BITS - 1)) {
+        now_us.saturating_sub(age41)
+    } else {
+        now_us
+    };
+    let deltas = extra >> 9;
+    out_us[n - 1] = last_us;
+    for k in (0..(n - 1)).rev() {
+        let dt_q = (deltas >> (k * 10)) & 0x3ff;
+        out_us[k] = out_us[k + 1].saturating_sub(dt_q << 6);
+    }
+    true
+}
+
 /// A SCREEN_TOUCH report's sixth byte: REPORT_CANCELLED on a lift Display owes for a contact
 /// it cancelled under the app (not the finger's release: nothing is decided by it); 0x80 | slot,
 /// the primary contact's multi-touch slot; 0 from older Displays.

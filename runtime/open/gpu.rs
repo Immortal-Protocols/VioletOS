@@ -13,17 +13,19 @@ use super::vma::Va;
 use super::Runtime;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+#[cfg(not(small_catalog))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "../../services/gpu/proto.rs"]
 pub mod proto;
 
+#[cfg(not(small_catalog))]
 static PRESENT: AtomicBool = AtomicBool::new(false);
 
 /// Probe `SLOT_GPU` once at Open Runtime startup. Returns true only when the
 /// optional GPU service (component 30) is wired and reports an active GPU.
 pub fn probe() -> bool {
-    #[cfg(target_os = "none")]
+    #[cfg(all(target_os = "none", not(small_catalog)))]
     {
         if !sys::gpu_probe() {
             PRESENT.store(false, Ordering::Relaxed);
@@ -38,14 +40,22 @@ pub fn probe() -> bool {
         PRESENT.store(ok, Ordering::Relaxed);
         ok
     }
-    #[cfg(not(target_os = "none"))]
+    #[cfg(any(not(target_os = "none"), small_catalog))]
     {
         false
     }
 }
 
+#[inline(always)]
 pub fn present() -> bool {
-    PRESENT.load(Ordering::Relaxed)
+    #[cfg(small_catalog)]
+    {
+        false
+    }
+    #[cfg(not(small_catalog))]
+    {
+        PRESENT.load(Ordering::Relaxed)
+    }
 }
 
 #[cfg(target_os = "none")]
@@ -111,6 +121,7 @@ pub struct GpuClient {
     app_idx: usize,
     bos: Vec<GemBo>,
     next_queue: u32,
+    submitted_fence: u32,
     completed_fence: u32,
 }
 
@@ -120,6 +131,7 @@ impl GpuClient {
             app_idx,
             bos: Vec::new(),
             next_queue: 1,
+            submitted_fence: 0,
             completed_fence: 0,
         }
     }
@@ -188,11 +200,17 @@ impl GpuClient {
         if seqno == 0 || seqno <= self.completed_fence {
             return 0;
         }
+        if !proto::fence_is_submitted(seqno, self.submitted_fence) {
+            return EINVAL;
+        }
         let rep = ipc_call(crate::protocol::Message::new(
             proto::OP_WAIT_FENCE,
             seqno,
             timeout_ms.clamp(1, 5000),
         ));
+        if rep.key > self.submitted_fence {
+            self.submitted_fence = rep.key;
+        }
         if rep.key > self.completed_fence {
             self.completed_fence = rep.key;
         }
@@ -498,6 +516,9 @@ impl GpuClient {
             return EINVAL;
         }
         let fence = rep.key;
+        if fence > self.submitted_fence {
+            self.submitted_fence = fence;
+        }
 
         for &(bo_pos, bflags) in &submit_bos {
             self.bos[bo_pos].last_fence = fence;
@@ -563,6 +584,9 @@ impl GpuClient {
         if rep.op != crate::protocol::OK {
             return EINVAL;
         }
+        if rep.key > self.submitted_fence {
+            self.submitted_fence = rep.key;
+        }
         if rep.key > self.completed_fence {
             self.completed_fence = rep.key;
         }
@@ -582,4 +606,71 @@ impl Drop for GpuClient {
         }
         self.bos.clear();
     }
+}
+
+/// Cached `(pid, presents, shown)` tags currently held in GPU staging slots
+/// (`STAGE_HOME`, `STAGE_APP`, `STAGE_CLOSING`).
+static mut STAGE_CACHE: [Option<(u32, u32, u32)>; proto::STAGE_SLOTS] =
+    [None; proto::STAGE_SLOTS];
+
+/// True when GPU staging slot `slot` already holds `(pid, presents, shown)`.
+pub fn is_staged(slot: u32, pid: u32, presents: u32, shown: u32) -> bool {
+    let idx = slot as usize;
+    idx < proto::STAGE_SLOTS
+        && unsafe { (*core::ptr::addr_of!(STAGE_CACHE))[idx] } == Some((pid, presents, shown))
+}
+
+/// Record `(pid, presents, shown)` in GPU staging slot `slot` after a
+/// successful `stage_surface`.
+pub fn note_staged(slot: u32, pid: u32, presents: u32, shown: u32) {
+    let idx = slot as usize;
+    if idx < proto::STAGE_SLOTS {
+        unsafe { (*core::ptr::addr_of_mut!(STAGE_CACHE))[idx] = Some((pid, presents, shown)) };
+    }
+}
+
+/// Drop cached staging entries belonging to `pid` (e.g. when a process exits).
+pub fn invalidate_pid(pid: u32) {
+    let cache = unsafe { &mut *core::ptr::addr_of_mut!(STAGE_CACHE) };
+    for entry in cache.iter_mut() {
+        if matches!(*entry, Some((p, _, _)) if p == pid) {
+            *entry = None;
+        }
+    }
+}
+
+/// Clear all GPU staging cache entries.
+pub fn clear_stage_cache() {
+    unsafe { *core::ptr::addr_of_mut!(STAGE_CACHE) = [None; proto::STAGE_SLOTS] };
+}
+
+/// Stage rows `y0..y0+h` from `OPEN_SURFACE[src_surf]` (`0`/`1`) into GPU-private
+/// staging slot `slot` (`STAGE_HOME`, `STAGE_APP`, `STAGE_CLOSING`).
+pub fn stage_surface(slot: u32, src_surf: u32, y0: u32, h: u32) -> bool {
+    if !present() || slot as usize >= proto::STAGE_SLOTS || src_surf > 1 {
+        return false;
+    }
+    let rep = ipc_call(
+        crate::protocol::Message::new(proto::OP_STAGE_SURFACE, slot, src_surf)
+            .with_arg((y0 << 16) | (h & 0xffff)),
+    );
+    if rep.op != crate::protocol::OK {
+        unsafe { (*core::ptr::addr_of_mut!(STAGE_CACHE))[slot as usize] = None };
+        return false;
+    }
+    true
+}
+
+/// Dispatch one hardware motion compositing frame (`OP_MOTION_COMPOSIT`) writing
+/// directly into `OPEN_SURF_PA[cmd.dst_surf]`.
+pub fn motion_composite(cmd: &proto::MotionGpuCmd) -> bool {
+    if !present() {
+        return false;
+    }
+    let win = window_mut();
+    unsafe {
+        core::ptr::write_unaligned(win.as_mut_ptr() as *mut proto::MotionGpuCmd, *cmd);
+    }
+    let rep = ipc_call(crate::protocol::Message::new(proto::OP_MOTION_COMPOSIT, cmd.dst_surf, 0));
+    rep.op == crate::protocol::OK
 }

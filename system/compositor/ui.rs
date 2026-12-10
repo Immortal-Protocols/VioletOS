@@ -914,6 +914,11 @@ fn round_rect<B: Hardware>(p: &mut Pen<B>, x: u32, y: u32, w: u32, h: u32, color
     }
 }
 
+/// Composite a straight-alpha overlay pixel `ov` (`0xAARRGGBB`) over opaque `bg`.
+pub fn overlay_blend(bg: u32, ov: u32) -> u32 {
+    status_band::source_over(0xff00_0000 | bg, ov, ov >> 24)
+}
+
 /// `parts` one after another into `out`; how many bytes.
 fn join(out: &mut [u8], parts: &[&[u8]]) -> usize {
     let mut n = 0;

@@ -146,11 +146,51 @@ impl Surface {
         let page = self.pages[offset / PAGE];
         (super::pool::page_va(page) + offset % PAGE) as *mut u8
     }
-    fn copy_span(&self, mut offset:usize, mut dest:usize, mut bytes:usize){
-        while bytes!=0{
-            let chunk=(PAGE-offset%PAGE).min(bytes);
-            sys::copy_words(dest as *mut u8,self.byte(offset),chunk);
-            offset+=chunk;dest+=chunk;bytes-=chunk;
+    fn copy_span(&self, mut offset: usize, mut dest: usize, mut bytes: usize) {
+        while bytes != 0 {
+            let chunk = (PAGE - offset % PAGE).min(bytes);
+            let src = self.byte(offset);
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            unsafe {
+                let blocks = chunk / 64;
+                let mut d = dest as *mut u8;
+                let mut s = src as *const u8;
+                if blocks != 0 {
+                    core::arch::asm!(
+                        "2:",
+                        "prfm pldl1keep, [{s}, #256]",
+                        "ld1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{s}], #64",
+                        "st1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{d}], #64",
+                        "subs {n}, {n}, #1",
+                        "b.ne 2b",
+                        d = inout(reg) d,
+                        s = inout(reg) s,
+                        n = inout(reg) blocks => _,
+                        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                        options(nostack),
+                    );
+                }
+                let rem = chunk & 63;
+                if rem != 0 {
+                    sys::copy_words(d, s, rem);
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            sys::copy_words(dest as *mut u8, src, chunk);
+            offset += chunk;
+            dest += chunk;
+            bytes -= chunk;
+        }
+    }
+    fn dim_span(&self, mut offset: usize, out: &mut [u32], keep: u32) {
+        let mut pos = 0usize;
+        while pos < out.len() {
+            let chunk_bytes = (PAGE - offset % PAGE).min((out.len() - pos) * 4);
+            let n = chunk_bytes / 4;
+            let src = unsafe { core::slice::from_raw_parts(self.byte(offset) as *const u32, n) };
+            super::motion_draw::dim_copy(&mut out[pos..pos + n], src, keep);
+            offset += n * 4;
+            pos += n;
         }
     }
 }
@@ -161,6 +201,15 @@ impl super::motion_draw::Frame for Shown<'_> {
     fn read(&self, y: usize, x0: usize, out: &mut [u32]) {
         let s = self.0;
         s.copy_span(s.shown as usize * BUFFER_BYTES + y * STRIDE + x0 * 4, out.as_mut_ptr() as usize, out.len() * 4);
+    }
+    fn read_dim(&self, y: usize, x0: usize, out: &mut [u32], keep: u32) {
+        let s = self.0;
+        let off = s.shown as usize * BUFFER_BYTES + y * STRIDE + x0 * 4;
+        if keep < 32 {
+            s.dim_span(off, out, keep);
+        } else {
+            s.copy_span(off, out.as_mut_ptr() as usize, out.len() * 4);
+        }
     }
 }
 
@@ -173,8 +222,8 @@ struct Half {
     state: super::motion_draw::HalfState,
 }
 
-/// Half rows made a frame (about a millisecond on the phone for all of them).
-const HALF_ROWS: usize = super::motion_draw::HH / 2;
+/// Half rows made a frame (spread over 4 frames so no single close frame spikes).
+const HALF_ROWS: usize = super::motion_draw::HH / 4;
 
 /// The next part of `app`'s frame made half size (`Half`), and the whole of it once it may be
 /// drawn from. None also when there is no room for it: the window is then sampled as it was,
@@ -203,8 +252,8 @@ fn half_step<'h>(half: &'h mut Option<Half>, owner: u32, app: &Surface) -> Optio
 // app still closing under this one), and only the cut is drawn. `small`: the app's frame made
 // half size, when it is made.
 #[inline(never)]
-fn render_motion(dst: usize, app: Option<&Surface>, small: Option<&[u32]>, home: &Surface, motion: &super::app_motion::Motion, band: u32, corner: i32, over: bool) {
-    use super::motion_draw::{draw, Plan, Rect};
+fn render_motion(dst: usize, app: Option<&Surface>, small: Option<&[u32]>, home: &Surface, motion: &super::app_motion::Motion, band: u32, corner: i32, over: bool, clip: Option<super::motion_draw::Rect>) {
+    use super::motion_draw::{draw_clipped, Plan, Rect};
     let look = motion.look(corner);
     let rect = |t: super::app_motion::Tile| Rect { x: t.x, y: t.y, w: t.w, h: t.h };
     // With no tile of its own on the glass (the middle: an app opened from search, the agent or
@@ -232,7 +281,244 @@ fn render_motion(dst: usize, app: Option<&Surface>, small: Option<&[u32]>, home:
     // the writable back buffer, all of it (scanout `target`)
     let dst = unsafe { core::slice::from_raw_parts_mut(dst as *mut u32, WIDTH * HEIGHT) };
     let face = |y: i32| motion.tile.face_row(look.rect, y);
-    draw(dst, &plan, app.map(Shown).as_ref(), &Shown(home), small, face);
+    draw_clipped(dst, &plan, clip, app.map(Shown).as_ref(), &Shown(home), small, face);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_motion_cpu(
+    dst: usize,
+    half: &mut Option<Half>,
+    motion: &super::app_motion::Motion,
+    app: Option<&Surface>,
+    home: &Surface,
+    under: Option<(&super::app_motion::Motion, &Surface)>,
+    home_surface: Option<&Surface>,
+    small_soon: bool,
+    band: u32,
+    corner: i32,
+    clip: Option<super::motion_draw::Rect>,
+) {
+    let small = match (app, small_soon) {
+        (Some(a), true) => half_step(half, motion.owner, a),
+        _ => {
+            if let Some(h) = half.as_mut() {
+                h.state.rest();
+            }
+            None
+        }
+    };
+    match (under, home_surface) {
+        (Some((c, c_app)), Some(h)) => {
+            render_motion(dst, Some(c_app), None, h, c, band, corner, false, None);
+            render_motion(dst, app, small, home, motion, band, corner, true, None);
+        }
+        _ => render_motion(dst, app, small, home, motion, band, corner, false, clip),
+    }
+}
+
+fn motion_gpu_layer(
+    motion: &super::app_motion::Motion,
+    corner: i32,
+    home: &Surface,
+    has_app: bool,
+    over: bool,
+    app_slot: u8,
+    home_slot: u8,
+) -> super::gpu::proto::MotionGpuLayer {
+    let look = motion.look(corner);
+    let tile = motion.tile;
+    let plain = look.plain.min(256);
+    let cover = if has_app { look.cover.min(256 - plain) } else { 256 - plain };
+    let clean = cover > 0 && motion.at_home && look.hole.is_some();
+    let tone = if plain > 0 || clean {
+        super::motion_draw::box_tone(
+            &Shown(home),
+            super::motion_draw::Rect { x: tile.x, y: tile.y, w: tile.w, h: tile.h },
+        )
+    } else {
+        0
+    };
+    super::gpu::proto::MotionGpuLayer {
+        rect_x: look.rect.x,
+        rect_y: look.rect.y,
+        rect_w: look.rect.w,
+        rect_h: look.rect.h,
+        tile_x: tile.x,
+        tile_y: tile.y,
+        tile_w: tile.w,
+        tile_h: tile.h,
+        corner: look.corner,
+        cover,
+        plain,
+        face_keep: if !motion.at_home && !over { look.keep.min(32) } else { 32 },
+        tone,
+        ground: if clean { motion.ground.unwrap_or(0xff00_0000) } else { 0 },
+        fy0: tile.face_row(look.rect, look.rect.y),
+        fy_end: tile.face_row(look.rect, look.rect.y + look.rect.h),
+        has_app: u8::from(has_app),
+        in_place: u8::from(!motion.at_home),
+        over: u8::from(over),
+        clean_ground: u8::from(clean),
+        app_slot,
+        home_slot,
+        _pad: [0, 0],
+    }
+}
+
+fn bounce_to_back(surf: &Surface, dst_idx: usize) {
+    surf.copy_span(
+        surf.shown as usize * BUFFER_BYTES,
+        super::scanout::surface(dst_idx),
+        STRIDE * HEIGHT,
+    );
+    super::scanout::clean_invalidate_back(dst_idx);
+}
+
+enum GpuMotionOutcome {
+    Done { tx0: u32, ty0: u32, tx1: u32, ty1: u32, dt_ns: u64 },
+    Busy,
+    FallbackPreTarget,
+    FallbackPostTarget { dst: usize, tx0: u32, ty0: u32, tx1: u32, ty1: u32, widened: bool },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_gpu_motion(
+    motion: &super::app_motion::Motion,
+    app: Option<&Surface>,
+    home_id: u32,
+    home: &Surface,
+    home_pid: u32,
+    under: Option<(&super::app_motion::Motion, &Surface)>,
+    home_surface: Option<&Surface>,
+    band: u32,
+    corner: i32,
+    dirty_clip: Option<super::motion_draw::Rect>,
+) -> GpuMotionOutcome {
+    use super::gpu::proto::{STAGE_APP, STAGE_CLOSING, STAGE_HOME, MotionGpuCmd};
+    if !super::gpu::present() {
+        return GpuMotionOutcome::FallbackPreTarget;
+    }
+    let two_layers = matches!((under, home_surface), (Some(_), Some(_)));
+    if two_layers && home_id != home_pid {
+        return GpuMotionOutcome::FallbackPreTarget;
+    }
+
+    let bg_surf = match (under, home_surface) {
+        (Some(_), Some(h)) => h,
+        _ => home,
+    };
+    let reqs: [Option<(u32, u32, &Surface)>; 3] = [
+        Some((STAGE_HOME, home_id, bg_surf)),
+        app.map(|a| (STAGE_APP, motion.owner, a)),
+        match (under, home_surface) {
+            (Some((c, c_app)), Some(_)) => Some((STAGE_CLOSING, c.owner, c_app)),
+            _ => None,
+        },
+    ];
+
+    let mut needs_bounce = false;
+    for entry in reqs.iter().flatten() {
+        let &(slot, pid, surf) = entry;
+        if super::gpu::is_staged(slot, pid, surf.presents, surf.shown) {
+            continue;
+        }
+        if let Some(clean_buf) = super::scanout::find_clean_surface(pid, surf.presents, surf.shown) {
+            super::scanout::clean_for_gpu_read(clean_buf);
+            if !super::gpu::stage_surface(slot, clean_buf as u32, 0, HEIGHT as u32) {
+                return GpuMotionOutcome::FallbackPreTarget;
+            }
+            super::gpu::note_staged(slot, pid, surf.presents, surf.shown);
+        } else {
+            needs_bounce = true;
+        }
+    }
+
+    let (tx0, ty0, tx1, ty1) = if needs_bounce {
+        (0u32, 0u32, WIDTH as u32, HEIGHT as u32)
+    } else {
+        match dirty_clip {
+            Some(c) => (c.x as u32, c.y as u32, (c.x + c.w) as u32, (c.y + c.h) as u32),
+            None => (0, band, WIDTH as u32, HEIGHT as u32),
+        }
+    };
+
+    let Some(dst_idx) = super::scanout::target_gpu_rect(tx0, ty0, tx1, ty1) else {
+        return GpuMotionOutcome::Busy;
+    };
+
+    let t0 = sys::now_ns();
+    if needs_bounce {
+        for entry in reqs.iter().flatten() {
+            let &(slot, pid, surf) = entry;
+            if super::gpu::is_staged(slot, pid, surf.presents, surf.shown) {
+                continue;
+            }
+            bounce_to_back(surf, dst_idx);
+            if !super::gpu::stage_surface(slot, dst_idx as u32, 0, HEIGHT as u32) {
+                let dst = super::scanout::fallback_cpu_target(dst_idx);
+                return GpuMotionOutcome::FallbackPostTarget { dst, tx0, ty0, tx1, ty1, widened: true };
+            }
+            super::gpu::note_staged(slot, pid, surf.presents, surf.shown);
+        }
+    }
+
+    let behind_m = match (under, home_surface) {
+        (Some((c, _)), Some(_)) => c,
+        _ => motion,
+    };
+    let b_look = behind_m.look(corner);
+    let (has_hole, hole_x, hole_y, hole_w, hole_h, hole_ground) =
+        match b_look.hole.zip(behind_m.ground) {
+            Some((h, g)) => (1, h.x, h.y, h.w, h.h, g),
+            None => (0, 0, 0, 0, 0, 0),
+        };
+    let (layer_count, layers) = match (under, home_surface) {
+        (Some((c, _)), Some(h)) => (
+            2,
+            [
+                motion_gpu_layer(c, corner, h, true, false, STAGE_CLOSING as u8, STAGE_HOME as u8),
+                motion_gpu_layer(motion, corner, home, app.is_some(), true, STAGE_APP as u8, STAGE_HOME as u8),
+            ],
+        ),
+        _ => (
+            1,
+            [
+                motion_gpu_layer(motion, corner, home, app.is_some(), false, STAGE_APP as u8, STAGE_HOME as u8),
+                Default::default(),
+            ],
+        ),
+    };
+    let cmd = MotionGpuCmd {
+        dst_surf: dst_idx as u32,
+        clip_x0: tx0 as i32,
+        clip_y0: ty0 as i32,
+        clip_x1: tx1 as i32,
+        clip_y1: ty1 as i32,
+        home_slot: STAGE_HOME,
+        zoom: b_look.zoom,
+        keep: b_look.keep,
+        ground: behind_m.ground.unwrap_or(0xff00_0000),
+        has_hole,
+        hole_x,
+        hole_y,
+        hole_w,
+        hole_h,
+        hole_ground,
+        layer_count,
+        layers,
+    };
+    if !super::gpu::motion_composite(&cmd) {
+        let dst = super::scanout::fallback_cpu_target(dst_idx);
+        return GpuMotionOutcome::FallbackPostTarget {
+            dst,
+            tx0,
+            ty0,
+            tx1,
+            ty1,
+            widened: needs_bounce,
+        };
+    }
+    GpuMotionOutcome::Done { tx0, ty0, tx1, ty1, dt_ns: sys::now_ns().saturating_sub(t0) }
 }
 
 
@@ -363,7 +649,15 @@ impl MotionMeter {
             Tenths::ms(self.busy_max),
             Tenths::ms(self.handed),
             match (what, self.nudge) {
-                ("close", n) if n > 0.0 => alloc::format!(", landed in its tile, which gave {} %", Tenths((n * 1000.0 + 0.5) as u64)),
+                ("close", n) if n > 0.0 => {
+                    let tenths = (n * 1000.0 + 0.5) as u64;
+                    let mut s = String::from(", landed in its tile, which gave ");
+                    super::appstore::push_u64(&mut s, tenths / 10);
+                    s.push('.');
+                    super::appstore::push_u64(&mut s, tenths % 10);
+                    s.push_str(" %");
+                    s
+                }
                 ("close", _) => String::from(", landed in the middle (no tile)"),
                 _ => String::new(),
             },
@@ -422,9 +716,84 @@ const LIP_PAGE_FROM: f32 = 0.88;
 /// stands while what the surface holds changes.
 const LIP_COVER: f32 = 0.872;
 
+/// Last drawn motion rectangle and background parameters (`keep`, `zoom`, `hole`), enabling
+/// pixel-exact dirty-rect updates whenever Home behind the window is unchanged between frames.
+#[derive(Clone, Copy)]
+struct MotionDirty {
+    rect: super::motion_draw::Rect,
+    home_pid: u32,
+    home_presents: u32,
+    band: u32,
+    keep: u32,
+    zoom: u32,
+    hole: Option<(super::motion_draw::Rect, u32)>,
+}
+
+/// Cached parsed contents of `/tmp/.home-tiles`, refreshed only when the raw bytes change.
+#[derive(Default)]
+struct HomeTilesCache {
+    raw: Vec<u8>,
+    valid: bool,
+    ground: Option<u32>,
+    corner: Option<i32>,
+    tiles: Vec<(String, super::app_motion::Tile)>,
+}
+
+impl HomeTilesCache {
+    fn sync(&mut self, data: Option<&[u8]>) {
+        match data {
+            None => {
+                if self.valid {
+                    self.raw.clear();
+                    self.tiles.clear();
+                    self.ground = None;
+                    self.corner = None;
+                    self.valid = false;
+                }
+            }
+            Some(bytes) => {
+                if self.valid && self.raw.as_slice() == bytes {
+                    return;
+                }
+                self.raw.clear();
+                self.raw.extend_from_slice(bytes);
+                self.tiles.clear();
+                let text = core::str::from_utf8(bytes).unwrap_or("");
+                self.ground = super::app_motion::ground_of(text);
+                self.corner = super::app_motion::corner_of(text);
+                for line in text.lines() {
+                    let mut words = line.split_whitespace();
+                    let Some(path) = words.next() else { continue };
+                    if path == "ground" || path == "corner" {
+                        continue;
+                    }
+                    if let Some(t) = super::app_motion::Tile::read(&mut words).filter(|t| t.on_glass()) {
+                        self.tiles.push((String::from(path), t));
+                    }
+                }
+                self.valid = true;
+            }
+        }
+    }
+}
+
+/// A cold `open` whose `Motion::opening()` frame 0 has already started while `launch()`
+/// is deferred until frame 0 is presented.
+struct PendingOpen {
+    caller: usize,
+    path: String,
+    pid: u32,
+}
+
 #[derive(Default)]
 pub struct Shell {
     motion: Option<super::app_motion::Motion>,
+    /// Dirty-rect state for the previous motion frame when Home behind it is static.
+    motion_dirty: Option<MotionDirty>,
+    /// Cached parsed `/tmp/.home-tiles`.
+    home_tiles: HomeTilesCache,
+    /// Cold app open deferred until frame 0 of `Motion::opening()` has been shown.
+    pending_open: Option<PendingOpen>,
     /// A finger holding the agent's screen from the bottom edge.
     lip: Option<LipHold>,
     /// Let go short, the agent's screen goes back to 1 over Home's frame: whose, and when its
@@ -683,40 +1052,48 @@ pub mod fp {
     pub fn status_line() -> String {
         fence(Ordering::Acquire);
         let state = state_name(get(1));
-        let hwid = get(2);
-        let gpio83 = get(3);
-        let touch = get(4);
-        let touch_seq = get(5);
-        let gesture = get(6);
-        let hold_ms = get(7);
         let cnt = (get(8) as usize).min(5);
-        let mut ids = String::new();
-        for i in 0..cnt {
-            if i > 0 {
-                ids.push(',');
+        let mut s = String::from("ready=1 hwid=");
+        super::super::appstore::push_hex(&mut s, get(2));
+        s.push_str(" state=");
+        s.push_str(state);
+        super::push_kv_list(&mut s, &[
+            (" gpio83=", get(3) as u64),
+            (" touch=", get(4) as u64),
+            (" touch_seq=", get(5) as u64),
+            (" gesture=", get(6) as u64),
+            (" hold_ms=", get(7) as u64),
+            (" enrolled=", cnt as u64),
+        ]);
+        s.push_str(" ids=");
+        if cnt == 0 {
+            s.push('-');
+        } else {
+            for i in 0..cnt {
+                if i > 0 {
+                    s.push(',');
+                }
+                super::super::appstore::push_u64(&mut s, u64::from(get(9 + i)));
             }
-            let _ = core::fmt::write(&mut ids, format_args!("{}", get(9 + i)));
         }
-        if ids.is_empty() {
-            ids.push('-');
-        }
-        let op_kind = get(15);
-        let op_st = op_status_name(get(16));
-        let rem = get(17);
-        let steps = get(18);
-        let last_id = get(19);
-        let score = get(20);
-        let db_bytes = get(21);
-        let saved = get(22);
-        let err = get(23);
-        let km = get(25);
-        let hat = get(26);
-        let event_seq = get(27);
-        alloc::format!(
-            "ready=1 hwid=0x{:x} state={} gpio83={} touch={} touch_seq={} gesture={} hold_ms={} enrolled={} ids={} op={} op_status={} rem={} steps={} last_id={} score={} db_bytes={} saved={} km={} hat={} event_seq={} err=0x{:x}\n",
-            hwid, state, gpio83, touch, touch_seq, gesture, hold_ms, cnt, ids,
-            op_kind, op_st, rem, steps, last_id, score, db_bytes, saved, km, hat, event_seq, err
-        )
+        super::push_kv_u(&mut s, " op=", u64::from(get(15)));
+        s.push_str(" op_status=");
+        s.push_str(op_status_name(get(16)));
+        super::push_kv_list(&mut s, &[
+            (" rem=", get(17) as u64),
+            (" steps=", get(18) as u64),
+            (" last_id=", get(19) as u64),
+            (" score=", get(20) as u64),
+            (" db_bytes=", get(21) as u64),
+            (" saved=", get(22) as u64),
+            (" km=", get(25) as u64),
+            (" hat=", get(26) as u64),
+            (" event_seq=", get(27) as u64),
+        ]);
+        s.push_str(" err=");
+        super::super::appstore::push_hex(&mut s, get(23));
+        s.push('\n');
+        s
     }
 
     pub fn command(line: &str) -> String {
@@ -931,12 +1308,20 @@ impl Runtime {
     /// Programs under /apps: titled apps first, then the rest, each sorted.
     pub fn app_entries(&self) -> Vec<String> {
         let titled: Vec<String> = self.titles().into_iter().map(|(n, _)| n).collect();
-        let others = self.fs.list("/apps").into_iter().map(|(n, _)| n)
-            .filter(|n| !n.starts_with('.') && !titled.contains(n) && alloc::format!("/apps/{}", n) != super::HOME_APP);
-        titled.iter().cloned().filter(|n| self.fs.stat(&alloc::format!("/apps/{}", n)).is_some())
-            .chain(others)
-            .map(|n| alloc::format!("/apps/{}", n))
-            .collect()
+        let mut out: Vec<String> = titled
+            .iter()
+            .filter(|n| self.fs.stat(&super::appstore::app_path(n)).is_some())
+            .map(|n| super::appstore::app_path(n))
+            .collect();
+        for (n, _) in self.fs.list("/apps") {
+            if !n.starts_with('.') && !titled.contains(&n) {
+                let p = super::appstore::app_path(&n);
+                if p != super::HOME_APP {
+                    out.push(p);
+                }
+            }
+        }
+        out
     }
 
     /// Start the Home app, if there is one. It stays running; "home" shows it.
@@ -1015,7 +1400,7 @@ impl Runtime {
         fill(42, HOME_Y, WIDTH - 84, 150, PANEL);
         text(78, HOME_Y + 54, "HOME", 7, INK);
         self.draw_shield_status();
-        super::scanout::show_drawn();
+        super::scanout::show_drawn(&mut self.beam, super::trusted_ui::covers());
     }
 
     /// One line under the title: the companion link and the live Shields.
@@ -1023,13 +1408,13 @@ impl Runtime {
         fill(42, 190, WIDTH - 84, 40, BG);
         let linked = self.sentinel.online();
         let frozen = self.apps.iter().flatten().filter(|a| a.frozen.is_some()).count();
-        let line = alloc::format!(
-            "SHIELD {} - {} RULE{} - {} FROZEN",
-            if linked { "LINKED" } else { "OFFLINE" },
-            self.shield.active(),
-            if self.shield.active() == 1 { "" } else { "S" },
-            frozen
-        );
+        let rules = self.shield.active();
+        let mut line = String::from("SHIELD ");
+        line.push_str(if linked { "LINKED" } else { "OFFLINE" });
+        push_kv_u(&mut line, " - ", rules as u64);
+        line.push_str(if rules == 1 { " RULE - " } else { " RULES - " });
+        super::appstore::push_u64(&mut line, frozen as u64);
+        line.push_str(" FROZEN");
         text(42, 196, &line, 3, if frozen > 0 { ALERT } else if linked { OK_GREEN } else { ACCENT });
     }
 
@@ -1408,30 +1793,43 @@ impl Runtime {
         };
         s.copy_span(s.shown as usize * BUFFER_BYTES, dst, STRIDE * HEIGHT);
         super::scanout::wrote(0, 0, WIDTH as u32, HEIGHT as u32);
+        if let Some(app) = from.and_then(|n| self.apps[n].as_ref()) {
+            super::scanout::mark_clean_current(app.pid, s.presents, s.shown);
+        }
         super::scanout::show();
         true
+    }
+
+    /// Refresh the cached parsed `/tmp/.home-tiles` if its raw contents changed.
+    fn sync_home_tiles(&mut self) {
+        let cache = &mut self.shell.home_tiles;
+        if self.fs.with(HOME_TILES, |d| cache.sync(Some(d))).is_none() {
+            cache.sync(None);
+        }
     }
 
     /// The tile an app goes home into: the one Home shows for it now (its list, written whenever
     /// something came in front of it: after a scroll, a resize in edit mode, for an app opened
     /// from search, the agent or another app); else the tile it was opened from; None: the
     /// middle of the glass.
-    fn home_tile(&self, i: usize, owner: u32) -> Option<super::app_motion::Tile> {
-        use super::app_motion::Tile;
-        let listed = self.fs.with(HOME_TILES, |d| Tile::from_home(core::str::from_utf8(d).unwrap_or(""), |path| self.started_from(i, path))).flatten();
+    fn home_tile(&mut self, i: usize, owner: u32) -> Option<super::app_motion::Tile> {
+        self.sync_home_tiles();
+        let listed = self.shell.home_tiles.tiles.iter().find_map(|(path, t)| self.started_from(i, path).then_some(*t));
         let opened_from = self.shell.origin.filter(|&(pid, t)| pid == owner && t.on_glass()).map(|(_, t)| t);
         listed.or(opened_from)
     }
 
     /// Home's ground (0xAARRGGBB), the first line of its list of tiles ("ground 0x..."): the
     /// tile's place is filled with it while the app's window is away from it.
-    fn home_ground(&self) -> Option<u32> {
-        self.fs.with(HOME_TILES, |d| super::app_motion::ground_of(core::str::from_utf8(d).unwrap_or(""))).flatten()
+    fn home_ground(&mut self) -> Option<u32> {
+        self.sync_home_tiles();
+        self.shell.home_tiles.ground
     }
 
     /// The corner of Home's tiles (device px), from its list of tiles ("corner N").
-    fn home_corner(&self) -> Option<i32> {
-        self.fs.with(HOME_TILES, |d| super::app_motion::corner_of(core::str::from_utf8(d).unwrap_or(""))).flatten()
+    fn home_corner(&mut self) -> Option<i32> {
+        self.sync_home_tiles();
+        self.shell.home_tiles.corner
     }
 
     /// Home's surface, once it has drawn.
@@ -1475,8 +1873,15 @@ impl Runtime {
             }
         }
         self.shell.meter = MotionMeter::default();
+        self.shell.motion_dirty = None;
         self.hand_to_home();
         true
+    }
+
+    pub(super) fn clear_motion_retry(&mut self) {
+        if let Some(m) = self.shell.motion.as_mut() {
+            m.clear_retry();
+        }
     }
 
     pub(super) fn motion_deadline(&self, now: u64) -> Option<u64> {
@@ -1500,6 +1905,54 @@ impl Runtime {
         self.shell.motion.is_none_or(|m| m.shows_app()) && self.shell.lip.is_none() && self.shell.lip_back.is_none()
     }
 
+    /// Whether a deferred cold `open` is ready to launch (frame 0 has been drawn and shown).
+    pub(super) fn pending_open_ready(&self) -> bool {
+        self.shell.pending_open.is_some()
+            && (self.shell.meter.frames >= 1 || self.shell.motion.is_none())
+            && super::scanout::drawn_pending().is_none()
+    }
+
+    /// Complete a deferred cold `open` once frame 0 of `Motion::opening()` has been presented.
+    pub(super) fn pending_open_tick(&mut self) {
+        if !self.pending_open_ready() {
+            return;
+        }
+        let Some(p) = self.shell.pending_open.take() else { return };
+        if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, &p.path)) {
+            if let Some(pid) = self.apps[n].as_ref().map(|a| a.pid) {
+                if let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == p.pid) {
+                    m.owner = pid;
+                }
+            }
+            if self.foreground != Some(n) {
+                self.front(Some(n), true);
+                self.shield_fronted(p.caller, n);
+                self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
+            }
+            return;
+        }
+        match self.launch_with_pid(&p.path, &[], Some(p.caller), Some(p.pid)) {
+            Ok(n) => {
+                self.front(Some(n), true);
+                self.shield_fronted(p.caller, n);
+                if self.shell.motion.is_none_or(|m| m.owner != p.pid) {
+                    fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND);
+                }
+            }
+            Err(e) => {
+                crate::log!("deferred open {} failed: {}", p.path, e);
+                if self.shell.motion.is_some_and(|m| m.owner == p.pid) {
+                    self.shell.motion = None;
+                    self.shell.closing = None;
+                    self.shell.motion_dirty = None;
+                    if let Some(h) = self.home {
+                        self.refresh(h);
+                    }
+                }
+            }
+        }
+    }
+
     // Never inlined: its movements (a KiB each, the finger's samples) stay out of the event
     // loop's own frame (see render_motion).
     #[inline(never)]
@@ -1508,6 +1961,7 @@ impl Runtime {
         self.lip_tick(now);
         let Some(mut motion) = self.shell.motion else {
             self.shell.closing = None;
+            self.shell.motion_dirty = None;
             // (no window: the next small one draws from the half frame once it is its own)
             if let Some(h) = self.shell.half.as_mut() {
                 h.state.rest();
@@ -1516,10 +1970,11 @@ impl Runtime {
         };
         // The app the movement is about: in front while it opens or is dragged, behind Home
         // once its closing is decided (hand_to_home).
-        let alive = self.apps.iter().flatten().any(|a| a.pid == motion.owner);
+        let pending_owner = self.shell.pending_open.as_ref().is_some_and(|p| p.pid == motion.owner);
+        let alive = pending_owner || self.apps.iter().flatten().any(|a| a.pid == motion.owner);
         let front_pid = self.foreground.and_then(|i| self.apps[i].as_ref()).map(|a| a.pid);
         let home_pid = self.home.and_then(|i| self.apps[i].as_ref()).map(|a| a.pid);
-        let in_place = front_pid == Some(motion.owner) || (motion.goal == 0.0 && front_pid.is_some() && front_pid == home_pid);
+        let in_place = pending_owner || front_pid == Some(motion.owner) || (motion.goal == 0.0 && front_pid.is_some() && front_pid == home_pid);
         if !self.focused || super::trusted_ui::covers() || !alive || !in_place {
             // (a finger the edge strip held: the rest of its contact is no one's until it lifts)
             if motion.has_contact() && self.shell.held {
@@ -1528,6 +1983,7 @@ impl Runtime {
             }
             self.shell.motion = None;
             self.shell.closing = None;
+            self.shell.motion_dirty = None;
             return;
         }
         // A finger resting undecided in the edge strip has become a press: the app's, from where
@@ -1535,6 +1991,9 @@ impl Runtime {
         if let Some(((ox, oy), (x, y))) = motion.press_due(now) {
             let shows = motion.shows_app();
             self.shell.motion = (!shows).then_some(motion);
+            if shows {
+                self.shell.motion_dirty = None;
+            }
             if let Some(i) = self.foreground.filter(|_| self.shell.held) {
                 let t = now / 1000;
                 self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_DOWN, code: 0, x: ox, y: oy, value: 0 });
@@ -1550,27 +2009,24 @@ impl Runtime {
         if motion.draw_deadline(now).is_none_or(|due| now < due) { return; }
         let owner = self.apps.iter().flatten().find(|a| a.pid == motion.owner);
         let period = (u64::from(self.beam.period_us()) * 1000).max(1_000_000);
-        // The movement is read at the refresh its frame is shown on, on the panel's own grid, not
-        // whenever the loop reaches this (after the poll, the touches and the band, which wander
-        // by milliseconds from frame to frame): it wakes half a refresh ahead to draw (budget),
-        // and a frame begun with less than an eighth of one left is the next refresh's (a frame
-        // draws in 3 to 8 ms: with a quarter a wake 5 ms late gave up a whole refresh, a 24 to
-        // 28 ms gap at the start of a cold open on the phone). The grid is the movement's own,
-        // from its first frame: the beam's frame_ns is when the loop noticed the scan line wrap,
-        // which after an idle can sit anywhere in the frame, and anchored there the first
-        // frames of a movement lost a refresh.
-        // With page-flipped scanout (Display's two buffers and the layer's surfaces, flipped on
-        // the panel's VSync) a frame shows from the VSync after its present, and the surface it
-        // was drawn in is free again only at the VSync after that: the grid is the panel's, so
-        // each frame is drawn half a refresh before its VSync and never waits for its surface.
-        let vsync = if super::scanout::double_buffered() { self.beam.vsync_at(now) } else { None };
-        let budget = period / 2;
-        let at = motion.frame_at(now, period, period / 8, vsync);
+        // Lock motion frames to the panel's VSync on both double-buffered scanout and
+        // `fogona_beam` (where `Beam::vsync_at` returns `INTF_1` `Pos::frame_start()`).
+        // On `fogona_beam`, active scanout is rows 0..1600 (~9.2 ms) followed by VBlank (~7.5 ms):
+        // waking 3/4 of a period ahead (~4.2 ms after VSync) draws into the back buffer during
+        // active scanout so `clean_back()` finishes BEFORE VBlank starts and `show_drawn()`
+        // commits cleanly at `leave_row` instead of missing VBlank and stalling 33 ms.
+        let vsync = if super::scanout::double_buffered() || cfg!(fogona_beam) { self.beam.vsync_at(now) } else { None };
+        let budget = if cfg!(fogona_beam) { period * 3 / 4 } else if super::scanout::double_buffered() { period.saturating_sub(400_000) } else { period / 2 };
+        let least = if super::scanout::double_buffered() { period / 4 } else { period / 8 };
+        let at = motion.frame_at(now, period, least, vsync);
         let drawn = |pid: u32| self.apps.iter().flatten().find(|a| a.pid == pid).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let app = owner.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let home_surface = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         // round it: Home, or the app that opened it while that one is still there to draw
-        let home = motion.under.and_then(|pid| drawn(pid)).or(home_surface);
+        let (home_id, home) = match motion.under.and_then(|pid| drawn(pid).map(|s| (pid, s))) {
+            Some(pair) => (pair.0, Some(pair.1)),
+            None => (home_pid.unwrap_or(0), home_surface),
+        };
         // (counted from when the movement shows: a finger resting in the edge strip, a tap there
         // that goes to the app, is not a movement; it once read as a close begun 35 s early)
         if self.shell.meter.began == 0 && !motion.shows_app() {
@@ -1583,7 +2039,7 @@ impl Runtime {
         if motion.goal == 1.0 {
             self.shell.meter.app_drawn(app.is_some(), now);
         }
-        let done = motion.advance(at);
+        let done = motion.advance(at) && !pending_owner;
         // An app still closing under this one goes on into its tile, read at the same refresh
         // (in place: read twice at one refresh, as after a retry, it does not move).
         let closing_app = self.shell.closing.as_ref().and_then(|c| drawn(c.owner));
@@ -1592,48 +2048,145 @@ impl Runtime {
         }
         let closing_done = self.shell.closing.as_mut().is_some_and(|c| c.advance(at));
         let under = self.shell.closing.as_ref().filter(|_| !closing_done).zip(closing_app);
-        if let (Some(home), true) = (home, motion.dirty || under.is_some()) {
-            // (on the Moto G Play the app's top rows are its own, under the band drawn over them)
-            let band = if cfg!(band_over_app) { 0 } else { super::sysui::BAND_H };
-            let Some(dst) = super::scanout::target(0, band, W as u32, H as u32) else {
-                // Leave the last visible position and spring time intact while Display owns the buffer.
-                if self.shell.meter.busy_from == 0 {
-                    self.shell.meter.busy_from = now;
-                }
-                self.shell.motion.as_mut().unwrap().retry_at(now);
-                return;
-            };
-            // the tile's own corner, as Home draws its tiles (its list's "corner"); 8 logical
-            // from a Home that does not say (os/shell.js uses 8 / s0 whatever the look says)
-            let corner = motion.corner.unwrap_or(16);
-            let t0 = sys::now_ns();
-            // the app's frame made half size, a part a frame, while its window is on its way to
-            // small (app_motion SMALL_SOON); drawn from once it is whole
-            let small = match (app, motion.look(corner).small_soon) {
-                (Some(a), true) => half_step(&mut self.shell.half, motion.owner, a),
-                _ => {
-                    // (not small: the next small window draws from it once it is its own again)
-                    if let Some(h) = self.shell.half.as_mut() {
-                        h.state.rest();
-                    }
+        // When `done == true`, the landing path below calls `refresh()` / `show_home()` in this
+        // same tick, which copies the final full-screen frame; skip `render_motion` here so we
+        // never overwrite 4.6 MB twice on the landing frame.
+        if !done {
+            if let (Some(home), true) = (home, motion.dirty || under.is_some()) {
+                // (on the Moto G Play the app's top rows are its own, under the band drawn over them)
+                let band = if cfg!(band_over_app) { 0 } else { super::sysui::BAND_H };
+                // the tile's own corner, as Home draws its tiles (its list's "corner"); 8 logical
+                // from a Home that does not say (os/shell.js uses 8 / s0 whatever the look says)
+                let corner = motion.corner.unwrap_or(16);
+                let look = motion.look(corner);
+                let curr_rect = super::motion_draw::Rect { x: look.rect.x, y: look.rect.y, w: look.rect.w, h: look.rect.h };
+                let look_hole = look.hole.zip(motion.ground).map(|(t, g)| (super::motion_draw::Rect { x: t.x, y: t.y, w: t.w, h: t.h }, g));
+                let can_dirty = under.is_none();
+                let dirty_clip = if can_dirty && !self.shell.dirty {
+                    self.shell.motion_dirty
+                        .filter(|d| {
+                            d.home_pid == home_id
+                                && d.home_presents == home.presents
+                                && d.band == band
+                                && d.keep == look.keep
+                                && d.zoom == look.zoom
+                                && d.hole == look_hole
+                        })
+                        .map(|prev| {
+                            let x0 = prev.rect.x.min(curr_rect.x).clamp(0, W);
+                            let y0 = prev.rect.y.min(curr_rect.y).max(band as i32).clamp(0, H);
+                            let x1 = (prev.rect.x + prev.rect.w).max(curr_rect.x + curr_rect.w).clamp(x0, W);
+                            let y1 = (prev.rect.y + prev.rect.h).max(curr_rect.y + curr_rect.h).clamp(y0, H);
+                            super::motion_draw::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+                        })
+                        .filter(|c| c.w > 0 && c.h > 0)
+                } else {
                     None
+                };
+                let outcome = try_gpu_motion(
+                    &motion,
+                    app,
+                    home_id,
+                    home,
+                    home_pid.unwrap_or(0),
+                    under,
+                    home_surface,
+                    band,
+                    corner,
+                    dirty_clip,
+                );
+                let (mx0, my0, mx1, my1, frame_ns) = match outcome {
+                    GpuMotionOutcome::Busy => {
+                        if self.shell.meter.busy_from == 0 {
+                            self.shell.meter.busy_from = now;
+                        }
+                        self.shell.motion.as_mut().unwrap().retry_at(now);
+                        return;
+                    }
+                    GpuMotionOutcome::Done { tx0, ty0, tx1, ty1, dt_ns } => {
+                        if let Some(h) = self.shell.half.as_mut() {
+                            h.state.rest();
+                        }
+                        (tx0, ty0, tx1, ty1, dt_ns)
+                    }
+                    GpuMotionOutcome::FallbackPreTarget => {
+                        let (tx0, ty0, tx1, ty1) = match dirty_clip {
+                            Some(c) => (c.x as u32, c.y as u32, (c.x + c.w) as u32, (c.y + c.h) as u32),
+                            None => (0, band, W as u32, H as u32),
+                        };
+                        let Some(dst) = super::scanout::target(tx0, ty0, tx1, ty1) else {
+                            // Leave the last visible position and spring time intact while Display owns the buffer.
+                            if self.shell.meter.busy_from == 0 {
+                                self.shell.meter.busy_from = now;
+                            }
+                            self.shell.motion.as_mut().unwrap().retry_at(now);
+                            return;
+                        };
+                        let t0 = sys::now_ns();
+                        render_motion_cpu(
+                            dst,
+                            &mut self.shell.half,
+                            &motion,
+                            app,
+                            home,
+                            under,
+                            home_surface,
+                            look.small_soon,
+                            band,
+                            corner,
+                            dirty_clip,
+                        );
+                        (tx0, ty0, tx1, ty1, sys::now_ns().saturating_sub(t0))
+                    }
+                    GpuMotionOutcome::FallbackPostTarget { dst, tx0, ty0, tx1, ty1, widened } => {
+                        let t0 = sys::now_ns();
+                        let cpu_clip = if widened { None } else { dirty_clip };
+                        render_motion_cpu(
+                            dst,
+                            &mut self.shell.half,
+                            &motion,
+                            app,
+                            home,
+                            under,
+                            home_surface,
+                            look.small_soon,
+                            band,
+                            corner,
+                            cpu_clip,
+                        );
+                        (tx0, ty0, tx1, ty1, sys::now_ns().saturating_sub(t0))
+                    }
+                };
+                // Keep dirty strips >= 64 rows full-width so Display uses GPU A2D blit + `clean_back()`
+                // on `fogona_beam`; `Flip::begin` already carried any stale side strips into `back`.
+                if my1 >= my0 + 64 {
+                    super::scanout::mark_dirty(0, my0, W as u32, my1);
+                } else {
+                    super::scanout::mark_dirty(mx0, my0, mx1, my1);
                 }
-            };
-            match (under, home_surface) {
-                (Some((c, c_app)), Some(h)) => {
-                    render_motion(dst, Some(c_app), None, h, c, band, corner, false);
-                    render_motion(dst, app, small, home, &motion, band, corner, true);
-                }
-                _ => render_motion(dst, app, small, home, &motion, band, corner, false),
+                self.shell.motion_dirty = can_dirty.then_some(MotionDirty {
+                    rect: curr_rect,
+                    home_pid: home_id,
+                    home_presents: home.presents,
+                    band,
+                    keep: look.keep,
+                    zoom: look.zoom,
+                    hole: look_hole,
+                });
+                self.shell.meter.frame(now, frame_ns);
             }
-            super::scanout::mark_dirty(0, band, W as u32, H as u32);
-            self.shell.meter.frame(now, sys::now_ns().saturating_sub(t0));
         }
+        let done_ns = sys::now_ns();
+        let painted_at = if super::scanout::double_buffered() && done_ns + 400_000 > at {
+            at + (done_ns + 400_000 - at).div_ceil(period) * period
+        } else {
+            at
+        };
         motion.dirty = false;
-        motion.painted(at, period, budget);
+        motion.painted(painted_at, period, budget);
         if let Some(c) = self.shell.closing.as_mut() {
             c.dirty = false;
-            c.painted(at, period, budget);
+            c.painted(painted_at, period, budget);
         }
         // (after the frame: Home hears of the landing as this frame goes up)
         self.tell_landing(&motion, at);
@@ -1648,6 +2201,8 @@ impl Runtime {
             self.shell.motion = None;
             // (an app closing under it is covered now)
             self.shell.closing = None;
+            self.shell.motion_dirty = None;
+            super::scanout::clear_drawn();
             if motion.landed() {
                 self.shell.meter.nudge = if motion.at_home { motion.nudge() } else { 0.0 };
                 self.landed_in_tile(motion.at_home, motion.tile, motion.landed_code(), motion.owner, now);
@@ -1769,6 +2324,7 @@ impl Runtime {
             m.corner = corner;
         }
         self.shell.meter = MotionMeter::default();
+        self.shell.motion_dirty = None;
         true
     }
 
@@ -2154,6 +2710,7 @@ impl Runtime {
             None => ([x0, y0, x1, y1], sys::now_ns(), 0),
         });
         s.copy = Some(s.copy.map_or([x0, y0, x1, y1], union));
+        self.shell.motion_dirty = None;
         self.flush_present(i);
     }
 
@@ -2167,7 +2724,9 @@ impl Runtime {
     /// the beam does not matter. True when nothing is left pending.
     pub fn flush_present(&mut self, i: usize) -> bool {
         let on_screen = self.focused && self.foreground == Some(i) && self.app_shown();
-        let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return true };
+        let Some(app_entry) = self.apps[i].as_mut() else { return true };
+        let pid = app_entry.pid;
+        let Some(s) = app_entry.surface.as_mut() else { return true };
         if s.pending.is_none() {
             return true;
         }
@@ -2195,6 +2754,9 @@ impl Runtime {
                 }
             }
             super::scanout::wrote(x0, y0, x1, y1);
+            if x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32 {
+                super::scanout::mark_clean_current(pid, s.presents, s.shown);
+            }
             s.copy = None;
             if let Some(p) = s.pending.as_mut() {
                 p.2 += sys::now_ns() - t;
@@ -2250,6 +2812,8 @@ impl Runtime {
         let n = 2 * BUFFER_BYTES / PAGE;
         while self.pool.available() < n && self.foreground == Some(i) && self.reclaim(None) {}
         let pages = super::memory::surface(i, n).map_err(|_| super::syscall::ENOMEM)?;
+        let pid = self.apps[i].as_ref().unwrap().pid;
+        super::gpu::invalidate_pid(pid);
         self.apps[i].as_mut().unwrap().surface = Some(Surface { pages, shown: 0, has_frame: false, presents: 0, pending: None, copy: None });
         Ok(())
     }
@@ -2348,13 +2912,16 @@ impl Runtime {
         }
     }
 
-    /// VsyncInfo for SCREEN_IOC_WAIT_VSYNC: sequence, period in µs, and when
-    /// the frame started in µs of the monotonic clock.
-    pub fn vsync_info(&self) -> [u8; 16] {
+    /// VsyncInfo for SCREEN_IOC_WAIT_VSYNC / SCREEN_IOC_VSYNC_INFO: sequence,
+    /// period in µs, and hardware VSync start in µs of CLOCK_MONOTONIC.
+    pub fn vsync_info(&mut self) -> [u8; 16] {
+        let now = super::sys::now_ns();
+        self.beam.tick();
+        let ts_us = self.beam.vsync_at(now).unwrap_or(self.beam.frame_ns) / 1000;
         let mut b = [0u8; 16];
         b[0..4].copy_from_slice(&(self.beam.frame as u32).to_le_bytes());
         b[4..8].copy_from_slice(&self.beam.period_us().to_le_bytes());
-        b[8..16].copy_from_slice(&(self.beam.frame_ns / 1000).to_le_bytes());
+        b[8..16].copy_from_slice(&ts_us.to_le_bytes());
         b
     }
 
@@ -2701,6 +3268,23 @@ impl Runtime {
         audio_write(*channels, pending, at, &data) as i32
     }
 
+    fn is_trusted_installer(&self, i: usize) -> bool {
+        self.apps[i].as_ref().is_some_and(|a| {
+            !a.new_hash
+                && !self.fs.from_layer(&a.path)
+                && matches!(
+                    a.path.as_str(),
+                    super::HOME_APP | super::wifi::SETTINGS_APP | super::appstore::INSTALLER | super::STORE_APP
+                )
+        })
+    }
+
+    fn is_image_installer(&self, i: usize) -> bool {
+        self.apps[i].as_ref().is_some_and(|a| {
+            !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::appstore::INSTALLER
+        })
+    }
+
     /// A command written to /dev/violet/sys. Answers are read back from it.
     pub fn system(&mut self, i: usize, line: &str) -> String {
         // The capability each command needs (policy.rs `sys_cap`).
@@ -2746,15 +3330,13 @@ impl Runtime {
                 String::from("ok\n")
             }
             // The list of every program in /apps.
-            // "power off" and "power sheet" (power.rs); plain "power" is Power's state
+            // "power off", "power reboot" and "power sheet" (power.rs); plain "power" is Power's state
             // (powerctl.rs, below).
-            Some("power") if matches!(line.split_whitespace().nth(1), Some("off" | "sheet")) => self.power_command(i, &mut words),
+            Some("power") if matches!(line.split_whitespace().nth(1), Some("off" | "reboot" | "sheet")) => self.power_command(i, &mut words),
             Some("location") if words.next().is_none() && self.foreground == Some(i) && self.focused && !super::trusted_ui::covers() => self.location.read(i, sys::now_ns()),
             Some("location") => String::from("unavailable\n"),
             // What the phone is (Settings › About › Device).
-            Some("device") if words.next().is_none() => {
-                alloc::format!("{}\n", device_label(cfg!(fogona_board), cfg!(moto_board)))
-            }
+            Some("device") if words.next().is_none() => line_nl(device_label(cfg!(fogona_board), cfg!(moto_board))),
             Some("apps") => {
                 self.set_foreground(None);
                 self.shell.dirty = true;
@@ -2764,7 +3346,15 @@ impl Runtime {
             // The host (btlink.rs): ready, and how many bonds it keeps.
             Some("bluetooth") => {
                 let (ready, bonds) = super::btlink::status();
-                alloc::format!("on={} open={} host={} bonds={}\n", super::hci::up() as u32, super::hci::is_open() as u32, ready as u32, bonds)
+                let mut s = String::new();
+                push_kv_list(&mut s, &[
+                    ("on=", super::hci::up() as u64),
+                    (" open=", super::hci::is_open() as u64),
+                    (" host=", ready as u64),
+                    (" bonds=", bonds as u64),
+                ]);
+                s.push('\n');
+                s
             }
             // Phone Internet (runtime/open/wifi.rs).
             Some("relay") => {
@@ -2781,6 +3371,9 @@ impl Runtime {
             Some("open") => match words.next() {
                 Some(path) => {
                     let tile = if self.home == Some(i) && self.foreground == Some(i) && self.focused { super::app_motion::Tile::read(&mut words) } else { None };
+                    if self.shell.pending_open.as_ref().is_some_and(|p| p.path == path) {
+                        return String::from("ok\n");
+                    }
                     if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, path)) {
                         if self.foreground != Some(n) {
                             // in front, with Violet Shield told who put it there
@@ -2789,13 +3382,50 @@ impl Runtime {
                         }
                         return String::from("ok\n");
                     }
+                    // Fast synchronous validation so invalid/missing apps still return "error ...".
+                    if let Err(e) = self.can_launch(path) {
+                        return alloc::format!("error {}\n", e);
+                    }
+                    // When Home is visible, start `Motion::opening()` frame 0 immediately and
+                    // defer the heavy `launch()` until after frame 0 is presented.
+                    let can_animate = self.home_surface().is_some()
+                        && self.focused
+                        && !super::trusted_ui::covers()
+                        && !(path == "/apps/agent" && tile.is_none());
+                    if can_animate {
+                        use super::app_motion::{Motion, Tile};
+                        let opener = self.foreground;
+                        let closing = self.shell.motion.is_some_and(|m| m.goal == 0.0 && !m.has_contact());
+                        let pid = self.next_pid;
+                        self.next_pid += 1;
+                        self.shell.closing = if closing { self.shell.motion.take() } else { None };
+                        let under = opener
+                            .filter(|&o| Some(o) != self.home)
+                            .and_then(|o| self.apps[o].as_ref())
+                            .filter(|a| a.surface.as_ref().is_some_and(|s| s.has_frame))
+                            .map(|a| a.pid);
+                        if let Some(t) = tile {
+                            self.shell.origin = Some((pid, t));
+                        }
+                        let (ground, corner) = (self.home_ground(), self.home_corner());
+                        let mut m = Motion::opening(pid, tile.unwrap_or(Tile::fallback()), sys::now_ns());
+                        m.at_home = tile.is_some();
+                        m.under = if tile.is_some() { None } else { under };
+                        m.ground = ground;
+                        m.corner = corner;
+                        self.shell.motion = Some(m);
+                        self.shell.motion_dirty = None;
+                        self.shell.meter = MotionMeter::default();
+                        self.shell.pending_open = Some(PendingOpen { caller: i, path: String::from(path), pid });
+                        return String::from("ok\n");
+                    }
                     match self.launch(path, &[], Some(i)) {
                         Ok(n) => {
                             // in front, with Violet Shield told who put it there
                             if !self.bring_moving(i, n, tile) { fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND); }
                             String::from("ok\n")
                         }
-                        Err(e) => alloc::format!("error {}\n", e),
+                        Err(e) => err_line(&e),
                     }
                 }
                 None => String::from("error usage: open PATH\n"),
@@ -2809,22 +3439,27 @@ impl Runtime {
                 self.meter = super::meter::Meter { since: now, current: super::meter::OTHER, ..Default::default() };
                 report
             }
-            Some("frames") => alloc::format!("{} {}", super::touch::describe(&self.ring), self.frames.report(sys::now_ns())),
+            Some("frames") => {
+                let mut s = super::touch::describe(&self.ring);
+                s.push(' ');
+                s.push_str(&self.frames.report(sys::now_ns()));
+                s
+            }
             // `bench tap X Y N`: N synthetic presses on the app in front;
             // `bench drag X Y DY N`: N drags of DY pixels over 250 ms each.
             // The foreground app's name, without capturing any pixels (agent only).
             Some("front") => {
-                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
-                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::appstore::INSTALLER
-                });
-                if !image_agent {
+                if !self.is_image_installer(i) {
                     return String::from("error only the agent may query the foreground app\n");
                 }
                 if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
                     return String::from("error unavailable\n");
                 }
                 let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
-                return alloc::format!("ok {}\n", front);
+                let mut out = String::from("ok ");
+                out.push_str(front);
+                out.push('\n');
+                return out;
             }
             // Explicit screen-share control: revoke immediately or query active share.
             Some("screen-access") => {
@@ -2841,7 +3476,12 @@ impl Runtime {
                 }
                 Some("status") => {
                     return match super::trusted_ui::screen_share_active() {
-                        Some((_, owner, one_shot)) => alloc::format!("active {} {}\n", owner, if one_shot { "once" } else { "app" }),
+                        Some((_, owner, one_shot)) => {
+                            let mut s = String::from("active ");
+                            s.push_str(&owner);
+                            s.push_str(if one_shot { " once\n" } else { " app\n" });
+                            s
+                        }
                         None => String::from("off\n"),
                     };
                 }
@@ -2854,89 +3494,15 @@ impl Runtime {
             // /tmp/.agent-screen; "gesture X1 Y1 X2 Y2 MS" touches the screen.
             // Only the boot-image agent (/apps/agent) may use them.
             Some(verb @ ("screenshot" | "gesture")) => {
-                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
-                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::appstore::INSTALLER
-                });
-                if !image_agent {
+                if !self.is_image_installer(i) {
                     return String::from("error only the agent sees and touches the screen\n");
                 }
-                if verb == "screenshot" && words.clone().next() == Some("display") {
-                    words.next();
-                    let requester = self.apps[i].as_ref().unwrap().pid;
-                    return self.screenshot_display(requester, words);
-                }
                 if verb == "screenshot" {
-                    // Always clear any previously staged frame before checking authorization.
-                    let _ = self.fs.unlink("/tmp/.agent-screen", false);
-                }
-                if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
-                    return String::from("error the open apps are not on screen\n");
-                }
-                if verb == "screenshot" {
-                    let one_shot = match words.next() {
-                        None | Some("app") => false,
-                        Some("once") => true,
-                        _ => return String::from("error usage: screenshot [app|once]\n"),
-                    };
-                    let Some(fg) = self.foreground else {
-                        return String::from("error no_foreground_app\n");
-                    };
-                    let Some((fg_pid, fg_owner, fg_name)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone(), a.name.clone())) else {
-                        return String::from("error no_foreground_app\n");
-                    };
-                    let fg_image = self.profile(fg).origin == super::policy::Origin::Image;
-                    let fg_priv = fg_image
-                        && (self.holds(fg, Cap::System)
-                            || self.holds(fg, Cap::WifiAdmin)
-                            || self.holds(fg, Cap::Hci)
-                            || self.holds(fg, Cap::Biometrics));
-                    if !super::sysui::screen_share_target_allowed(&fg_owner, fg_image, fg_priv) {
-                        return String::from("error sensitive_ui\n");
-                    }
-                    match super::trusted_ui::screen_share_consume(fg_pid, &fg_owner) {
-                        Ok(_) => {}
-                        Err("wrong_app") => return String::from("error wrong_app\n"),
-                        Err("revoked") => return String::from("error revoked\n"),
-                        Err(_) => {
-                            let reason = self.request_screen_share(fg, one_shot);
-                            return alloc::format!("error {}\n", reason);
-                        }
-                    }
-                    let Some(s) = self.apps[fg].as_ref().and_then(|a| a.surface.as_ref()) else {
-                        return String::from("error no_frame\n");
-                    };
-                    if !s.has_frame {
-                        return String::from("error no_frame\n");
-                    }
-                    let cap_bytes = (WIDTH / 2) * (HEIGHT / 2) * 3;
-                    let mut rgb = Vec::new();
-                    if rgb.try_reserve_exact(cap_bytes).is_err() {
-                        return String::from("error no_memory\n");
-                    }
-                    let mut row = [0u32; WIDTH];
-                    let base = s.shown as usize * BUFFER_BYTES;
-                    for y in (0..HEIGHT).step_by(2) {
-                        s.copy_span(base + y * STRIDE, row.as_mut_ptr() as usize, STRIDE);
-                        for &p in row.iter().step_by(2) {
-                            rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
-                        }
-                    }
-                    if let Some(f) = self.fs.writable("/tmp/.agent-screen", true, true, 0) {
-                        *f = rgb;
-                    }
-                    return alloc::format!("ok {} {} {} {} {}\n", WIDTH / 2, HEIGHT / 2, WIDTH, HEIGHT, fg_name);
-                }
-                let v: Vec<i32> = words.map(|w| w.parse::<i32>().unwrap_or(-1)).collect();
-                let inside = |x: i32, y: i32| (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y);
-                match v.as_slice() {
-                    &[x1, y1, x2, y2, ms] if inside(x1, y1) && inside(x2, y2) && (0..=3000).contains(&ms) => {
-                        if self.gesture.is_some() {
-                            return String::from("error a gesture is in progress\n");
-                        }
-                        self.gesture = Some(super::frames::Gesture { from: (x1, y1), to: (x2, y2), ms: ms.max(60) as u64, start_ns: 0 });
-                        String::from("ok\n")
-                    }
-                    _ => String::from("error usage: gesture X1 Y1 X2 Y2 MS\n"),
+                    self.sys_screenshot(i, words)
+                } else if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
+                    String::from("error the open apps are not on screen\n")
+                } else {
+                    self.sys_gesture(words)
                 }
             }
             // A line for the Bluetooth host from the Mac's USB client; its
@@ -2968,70 +3534,11 @@ impl Runtime {
             // app with the system capability (the agent, which takes installs from
             // the paired Mac and alone may write the staged program, and Settings)
             // gives them (checked above, policy.rs `sys_cap`).
-            Some(verb @ ("install" | "uninstall")) => {
-                let Some(name) = words.next().filter(|n| super::appstore::valid_name(n)) else {
-                    return alloc::format!("error usage: {} NAME{}\n", verb, if verb == "install" { " TITLE" } else { "" });
-                };
-                let installed = alloc::format!("/apps/{}", name);
-                let image = self.fs.stat(&installed).is_some() && !self.fs.from_layer(&installed);
-                if image || installed == super::appstore::INSTALLER || self.book.reserved(name) {
-                    return String::from("error a built-in app has that name\n");
-                }
-                let title: Vec<&str> = words.collect();
-                let now = (self.clock(0) / 1_000_000_000) as u32;
-                let _lowered = sys::Lowered::new();
-                let running = (0..MAX_APPS).find(|&n| self.started_from(n, &installed));
-                let r = if verb == "install" {
-                    self.store.install(self.fs.local_mut(), &mut super::data::AppWindow, name, &title.join(" "), now).map(|(bytes, after_restart)| {
-                        // A successful install invalidates only this app's old process.
-                        if let Some(n) = running {
-                            self.reap(n);
-                        }
-                        // A new program under this name is asked afresh (its /data stays).
-                        self.forget_consent(name);
-                        alloc::format!("ok {}{}\n", bytes, if after_restart { " after-restart" } else { "" })
-                    })
-                } else {
-                    // A running copy ends first.
-                    if let Some(n) = running {
-                        self.reap(n);
-                    }
-                    // Its answers and /data go too, so a later app of that name starts afresh.
-                    self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name).map(|_| {
-                        self.forget_app(name);
-                        String::from("ok\n")
-                    })
-                };
-                match r {
-                    Ok(s) => {
-                        self.apps_changed();
-                        crate::log!("{} {}", verb, name);
-                        s
-                    }
-                    Err(e) => alloc::format!("error {}\n", e),
-                }
-            }
-            Some("install-app") => {
-                let (Some(name), Some(digest)) = (words.next(), words.next()) else {
-                    return String::from("error missing download details\n");
-                };
-                let title = words.collect::<Vec<_>>().join(" ");
-                if title.is_empty() || title.chars().any(char::is_control) || matches!(name, "python" | "agent") || self.book.reserved(name) {
-                    return String::from("error invalid app details\n");
-                }
-                let now = (self.clock(0) / 1_000_000_000) as u32;
-                let _lowered = sys::Lowered::new();
-                match self.store.add_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now) {
-                    Ok(added) => {
-                        if added {
-                            self.forget_consent(name);
-                        }
-                        self.apps_changed();
-                        String::from("ok\n")
-                    }
-                    Err(e) => alloc::format!("error {e}\n"),
-                }
-            }
+            Some(verb @ ("install" | "uninstall")) => self.sys_install(verb, &mut words),
+            Some("install-app") => match self.sys_install_app(i, &mut words) {
+                Ok(()) => String::from("ok\n"),
+                Err(e) => err_line(e),
+            },
             Some("installed") => self.store.list(),
             // Settings › Privacy: what every app was answered when the system asked for one of its
             // powers (manifest.rs `consents`), and an answer taken back. Settings only
@@ -3051,11 +3558,22 @@ impl Runtime {
             }
             // App memory: the pool left, and what each running app holds (its pages,
             // its screen surface), in KiB. "@sys memory" over USB.
-            Some("memory") => alloc::format!("{}\n", self.memory_report(i)),
+            Some("memory") => {
+                let mut out = self.memory_report(i);
+                out.push('\n');
+                out
+            }
             Some("running") => {
                 // (an app warmed behind Home and never opened is not running for it)
-                let paths: Vec<&str> = self.apps.iter().flatten().filter(|a| !a.warm).map(|a| self.started_as(&a.path)).collect();
-                alloc::format!("{}\n", paths.join(" "))
+                let mut out = String::new();
+                for a in self.apps.iter().flatten().filter(|a| !a.warm) {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(self.started_as(&a.path));
+                }
+                out.push('\n');
+                out
             }
             // Live voice glow state from the Agent app (or USB diagnostics):
             // "voice ACTIVE MUTED OUT_U8 IN_U8"
@@ -3075,48 +3593,14 @@ impl Runtime {
             // /data/settings, so apps can share a preference (Weather's city, which
             // Home shows) without opening each other's private /data files.
             Some("get") => match words.next().filter(|k| setting_key(k)) {
-                Some(key) => alloc::format!("{}\n", self.setting(key).unwrap_or_default()),
+                Some(key) => {
+                    let mut out = self.setting(key).unwrap_or_default();
+                    out.push('\n');
+                    out
+                }
                 None => String::from("error\n"),
             },
-            Some("set") => match (words.next().filter(|k| setting_key(k)), words.next()) {
-                (Some(key), Some(value)) if value.len() <= 64 && words.next().is_none() => {
-                    if is_ephemeral_setting(key) {
-                        self.ephemeral_settings.insert(String::from(key), String::from(value));
-                        if key == "agent.cmd" {
-                            super::trusted_ui::on_voice_cmd(value, sys::now_ns());
-                        }
-                        String::from("ok\n")
-                    } else {
-                        if key == "fp.edgeRows" {
-                            super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
-                        }
-                        if key == "fp.agentDrop" || key == "fp.form" || key == "fp.agentKey" {
-                            super::trusted_ui::drop_top_set();
-                        }
-                        if key == "time.city" {
-                            if let Ok(city) = value.parse::<usize>() {
-                                super::trusted_ui::time_city_set(city);
-                            }
-                        }
-                        if key == "fp.unlock" {
-                            super::trusted_ui::fp_unlock_set(matches!(value.trim(), "1" | "on" | "true"));
-                        }
-                        if key == "time.24h" {
-                            super::trusted_ui::time_24h_set(matches!(value, "1" | "on" | "true"));
-                        }
-                        let mut lines: Vec<String> = self.settings_text().lines()
-                            .filter(|l| l.split_once('=').map_or(false, |(k, _)| k != key)).map(String::from).collect();
-                        lines.push(alloc::format!("{}={}", key, value));
-                        let text = lines.join("\n") + "\n";
-                        if text.len() <= 4096 && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
-                            String::from("ok\n")
-                        } else {
-                            String::from("error\n")
-                        }
-                    }
-                }
-                _ => String::from("error\n"),
-            },
+            Some("set") => self.sys_set(words),
             // Off unless Settings turned the Mac link on (shield.rs `LINK_FILE`).
             Some("shield-agent") if !self.shield.link => String::from("error off"),
             Some("shield-agent") =>
@@ -3134,110 +3618,11 @@ impl Runtime {
             // Violet Shield's link to the paired Mac, on or off (Settings › Phone Link).
             Some("shield-link") => self.shield_link_sys(words.next()),
             // Violet Shield: the companion link, live rules and frozen apps, for Home.
-            Some("shield") => {
-                let frozen: Vec<&str> = self.apps.iter().flatten().filter(|a| a.frozen.is_some()).map(|a| a.name.as_str()).collect();
-                alloc::format!(
-                    "on={} linked={} rules={} frozen={} warnings={}\n",
-                    self.shield.link as u32,
-                    self.sentinel.online() as u32,
-                    self.shield.active(),
-                    if frozen.is_empty() { String::from("-") } else { frozen.join(",") },
-                    self.sentinel.warnings
-                )
-            }
-            Some("status") => {
-                let power = request(GET, POWER, 0);
-                let volume = request(GET, VOLUME, 0);
-                // listening=1 while the agent holds the microphone (in front or not);
-                // paired=1 once the agent has a Mac (Home asks to pair until then).
-                alloc::format!(
-                    "battery={} volume={} headphones={} focused={} listening={} paired={} emulator={}{}{}\n",
-                    if power.op == OK { power.value as i32 } else { -1 },
-                    if volume.op == OK { volume.value as i32 } else { -1 },
-                    (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u32,
-                    (self.focused && self.foreground == Some(i)) as u32,
-                    self.background_listener().is_some() as u32,
-                    self.agent_paired() as u32,
-                    (!cfg!(any(moto_board, fogona_board))) as u32,
-                    // Display prints the band (and the agent's edge) over the app's own top rows:
-                    // an app leaves its own edge to it (the agent's screen)
-                    if cfg!(band_over_app) { " band=over" } else { "" },
-                    {
-                        #[cfg(fogona_usb_status)]
-                        { alloc::format!(" usb_phase={}", unsafe { (0x09b10000 as *const u32).read_volatile() }) }
-                        #[cfg(not(fogona_usb_status))]
-                        { "" }
-                    }
-                )
-            }
-            Some("volume") if line.split_whitespace().nth(1).map_or(false, |w| w == "up" || w == "down") => {
-                let step = if words.next() == Some("up") { VOLUME_UP } else { VOLUME_DOWN };
-                let r = request(EXECUTE, VOLUME, step);
-                if r.op == OK { alloc::format!("volume={}\n", r.value) } else { String::from("error\n") }
-            }
-            Some("volume") => {
-                let level = words.next().and_then(|w| w.parse::<u32>().ok()).unwrap_or(u32::MAX);
-                let r = request(EXECUTE, VOLUME, level);
-                if r.op == OK { alloc::format!("volume={}\n", r.value) } else { String::from("error\n") }
-            }
-            // Audio state in one line: output, volume, playback and microphone.
-            Some("audio") => {
-                let volume = request(GET, VOLUME, 0);
-                let playback = request(GET, PLAYBACK, 0);
-                let mic = request(GET, MICROPHONE, 0);
-                if volume.op != OK {
-                    return String::from("error no audio\n");
-                }
-                let f = volume.arg;
-                let outcome = match playback.arg & PLAYBACK_OUTCOME {
-                    PLAYBACK_PLAYED => "played",
-                    PLAYBACK_STOPPED => "stopped",
-                    PLAYBACK_NO_OUTPUT => "no-output",
-                    _ => "ready",
-                };
-                let mode = match mic.arg & MIC_MODE {
-                    MIC_LISTEN => "listen",
-                    MIC_RECORD => "record",
-                    _ => "off",
-                };
-                alloc::format!(
-                    "volume={} max={} headphones={} speaker={} headphone_out={} mic={} playing={} outcome={} mic_mode={} mic_level={} recording_ms={}\n",
-                    volume.value, VOLUME_MAX, (f & AUDIO_HEADPHONES != 0) as u32, (f & AUDIO_SPEAKER_OUT != 0) as u32,
-                    (f & AUDIO_HEADPHONE_OUT != 0) as u32, (f & AUDIO_MIC != 0) as u32,
-                    if playback.op == OK { sound_name(playback.value) } else { "none" }, outcome, mode,
-                    if mic.op == OK { mic.value } else { 0 },
-                    if mic.op == OK { (mic.arg >> 16) * 10 } else { 0 }
-                )
-            }
-            // "sound chime", "sound tone 440 1500", "sound recording", "sound stop".
-            Some("sound") => {
-                let name = words.next().unwrap_or("");
-                let sound = match name {
-                    "stop" => SOUND_STOP,
-                    "click" => SOUND_CLICK,
-                    "chime" => SOUND_CHIME,
-                    "alert" => SOUND_ALERT,
-                    "tone" => SOUND_TONE,
-                    "recording" => SOUND_RECORDING,
-                    _ => return String::from("error usage: sound stop|click|chime|alert|tone HZ MS|recording\n"),
-                };
-                let hz = words.next().and_then(|w| w.parse::<u32>().ok()).unwrap_or(440).min(0xffff);
-                let ms = words.next().and_then(|w| w.parse::<u32>().ok()).unwrap_or(1500).min(0xffff);
-                let arg = if sound == SOUND_TONE { hz | ms << 16 } else { 0 };
-                let r = super::request_with(EXECUTE, PLAYBACK, sound, arg);
-                if r.op == OK { String::from("ok\n") } else { alloc::format!("error {}\n", r.op) }
-            }
-            // "mic record" (up to four seconds), "mic listen", "mic off".
-            Some("mic") => {
-                let mode = match words.next() {
-                    Some("record") => MIC_RECORD,
-                    Some("listen") => MIC_LISTEN,
-                    Some("off") => MIC_OFF,
-                    _ => return String::from("error usage: mic record|listen|off\n"),
-                };
-                let r = request(EXECUTE, MICROPHONE, mode);
-                if r.op == OK { String::from("ok\n") } else { alloc::format!("error {}\n", r.op) }
-            }
+            Some("shield") => self.sys_shield_summary(),
+            Some("status") => self.sys_status(i),
+            Some("volume") => self.sys_volume(line, words),
+            // Audio state in one line, sound playback, and microphone control.
+            Some(verb @ ("audio" | "sound" | "mic")) => self.sys_audio(verb, words),
             Some("launch") => match words.next() {
                 Some(path) => match self.launch(path, &[], Some(i)) {
                     Ok(n) => {
@@ -3245,7 +3630,7 @@ impl Runtime {
                         self.shield_fronted(i, n); // Violet Shield: who put it in front
                         String::from("ok\n")
                     }
-                    Err(e) => alloc::format!("error {}\n", e),
+                    Err(e) => err_line(&e),
                 },
                 None => String::from("error usage: launch PATH\n"),
             },
@@ -3261,8 +3646,7 @@ impl Runtime {
             }
             Some("time") if words.next().is_none() => super::timesync::command(sys::now_ns()),
             Some("log") => {
-                let rest: Vec<&str> = words.collect();
-                crate::log!("{}", rest.join(" "));
+                crate::log!("{}", join_words(&mut words));
                 String::from("ok\n")
             }
             // The passcode, locking, secure prompts and notifications (trusted_ui.rs).
@@ -3270,11 +3654,15 @@ impl Runtime {
                 if self.foreground != Some(i) {
                     String::from("error not in front\n")
                 } else {
-                    match words.next() {
-                        Some("flip") => alloc::format!("{}\n", camera::flip()),
-                        Some("facing") => alloc::format!("{}\n", camera::facing()),
-                        _ => String::from("error unknown\n"),
-                    }
+                    let val = match words.next() {
+                        Some("flip") => camera::flip(),
+                        Some("facing") => camera::facing(),
+                        _ => return String::from("error unknown\n"),
+                    };
+                    let mut s = String::new();
+                    super::appstore::push_u64(&mut s, u64::from(val));
+                    s.push('\n');
+                    s
                 }
             }
             Some(verb @ ("passcode" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
@@ -3314,5 +3702,538 @@ pub fn device_label(fogona: bool, moto: bool) -> &'static str {
         "Violet phone"
     } else {
         "QEMU"
+    }
+}
+
+#[inline(never)]
+fn err_line(msg: &str) -> String {
+    let mut s = String::with_capacity(7 + msg.len());
+    s.push_str("error ");
+    s.push_str(msg);
+    s.push('\n');
+    s
+}
+
+#[inline(never)]
+fn line_nl(val: &str) -> String {
+    let mut s = String::with_capacity(val.len() + 1);
+    s.push_str(val);
+    s.push('\n');
+    s
+}
+
+#[inline(never)]
+fn join_words(words: &mut core::str::SplitWhitespace<'_>) -> String {
+    let mut out = String::new();
+    for w in words {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out
+}
+
+#[inline(never)]
+fn push_kv_u(s: &mut String, k: &str, v: u64) {
+    s.push_str(k);
+    super::appstore::push_u64(s, v);
+}
+
+#[inline(never)]
+fn push_kv_i(s: &mut String, k: &str, v: i64) {
+    s.push_str(k);
+    super::appstore::push_i64(s, v);
+}
+
+#[inline(never)]
+fn push_kv_str(s: &mut String, k: &str, v: &str) {
+    s.push_str(k);
+    s.push_str(v);
+}
+
+#[inline(never)]
+fn push_kv_list(s: &mut String, pairs: &[(&str, u64)]) {
+    for &(k, v) in pairs {
+        push_kv_u(s, k, v);
+    }
+}
+
+#[inline(never)]
+fn ok_or_op(op: u32) -> String {
+    if op == OK {
+        String::from("ok\n")
+    } else {
+        let mut s = String::from("error ");
+        super::appstore::push_u64(&mut s, u64::from(op));
+        s.push('\n');
+        s
+    }
+}
+
+#[inline(never)]
+fn chunk_path(owner: &str) -> String {
+    let mut p = String::with_capacity(19 + owner.len());
+    p.push_str("/data/");
+    p.push_str(owner);
+    p.push_str(".bundle-chunk");
+    p
+}
+
+fn invalid_title(title: &str) -> bool {
+    title.is_empty() || title.chars().any(char::is_control)
+}
+
+impl Runtime {
+    fn can_install_name(&self, name: &str) -> bool {
+        !matches!(name, "python" | "agent")
+            && !self.fs.local().has_image_app(name)
+            && !self.book.reserved(name)
+    }
+
+    #[inline(never)]
+    fn reap_named(&mut self, name: &str) {
+        let installed = super::appstore::app_path(name);
+        if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, &installed)) {
+            self.reap(n);
+        }
+    }
+
+    #[inline(never)]
+    fn finish_app_change(&mut self, name: &str, wipe_data: bool) {
+        if wipe_data {
+            self.forget_app(name);
+        } else {
+            self.forget_consent(name);
+        }
+        self.apps_changed();
+    }
+
+    #[inline(never)]
+    fn sys_screenshot(&mut self, i: usize, mut words: core::str::SplitWhitespace<'_>) -> String {
+        if words.clone().next() == Some("display") {
+            words.next();
+            let requester = self.apps[i].as_ref().unwrap().pid;
+            return self.screenshot_display(requester, words);
+        }
+        let _ = self.fs.unlink("/tmp/.agent-screen", false);
+        if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
+            return String::from("error the open apps are not on screen\n");
+        }
+        let one_shot = match words.next() {
+            None | Some("app") => false,
+            Some("once") => true,
+            _ => return String::from("error usage: screenshot [app|once]\n"),
+        };
+        let Some(fg) = self.foreground else {
+            return String::from("error no_foreground_app\n");
+        };
+        let Some((fg_pid, fg_owner, fg_name)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone(), a.name.clone())) else {
+            return String::from("error no_foreground_app\n");
+        };
+        let fg_image = self.profile(fg).origin == super::policy::Origin::Image;
+        let fg_priv = fg_image
+            && (self.holds(fg, Cap::System)
+                || self.holds(fg, Cap::WifiAdmin)
+                || self.holds(fg, Cap::Hci)
+                || self.holds(fg, Cap::Biometrics));
+        if !super::sysui::screen_share_target_allowed(&fg_owner, fg_image, fg_priv) {
+            return String::from("error sensitive_ui\n");
+        }
+        match super::trusted_ui::screen_share_consume(fg_pid, &fg_owner) {
+            Ok(_) => {}
+            Err("wrong_app") => return String::from("error wrong_app\n"),
+            Err("revoked") => return String::from("error revoked\n"),
+            Err(_) => {
+                let reason = self.request_screen_share(fg, one_shot);
+                return err_line(reason);
+            }
+        }
+        let Some(s) = self.apps[fg].as_ref().and_then(|a| a.surface.as_ref()) else {
+            return String::from("error no_frame\n");
+        };
+        if !s.has_frame {
+            return String::from("error no_frame\n");
+        }
+        let cap_bytes = (WIDTH / 2) * (HEIGHT / 2) * 3;
+        let mut rgb = Vec::new();
+        if rgb.try_reserve_exact(cap_bytes).is_err() {
+            return String::from("error no_memory\n");
+        }
+        let mut row = [0u32; WIDTH];
+        let base = s.shown as usize * BUFFER_BYTES;
+        for y in (0..HEIGHT).step_by(2) {
+            s.copy_span(base + y * STRIDE, row.as_mut_ptr() as usize, STRIDE);
+            for &p in row.iter().step_by(2) {
+                rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+            }
+        }
+        if let Some(f) = self.fs.writable("/tmp/.agent-screen", true, true, 0) {
+            *f = rgb;
+        }
+        let mut out = String::from("ok");
+        push_kv_list(&mut out, &[
+            (" ", (WIDTH / 2) as u64),
+            (" ", (HEIGHT / 2) as u64),
+            (" ", WIDTH as u64),
+            (" ", HEIGHT as u64),
+        ]);
+        out.push(' ');
+        out.push_str(&fg_name);
+        out.push('\n');
+        out
+    }
+
+    #[inline(never)]
+    fn sys_gesture(&mut self, words: core::str::SplitWhitespace<'_>) -> String {
+        let v: Vec<i32> = words.map(|w| w.parse::<i32>().unwrap_or(-1)).collect();
+        let inside = |x: i32, y: i32| (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y);
+        match v.as_slice() {
+            &[x1, y1, x2, y2, ms] if inside(x1, y1) && inside(x2, y2) && (0..=3000).contains(&ms) => {
+                if self.gesture.is_some() {
+                    return String::from("error a gesture is in progress\n");
+                }
+                self.gesture = Some(super::frames::Gesture { from: (x1, y1), to: (x2, y2), ms: ms.max(60) as u64, start_ns: 0 });
+                String::from("ok\n")
+            }
+            _ => String::from("error usage: gesture X1 Y1 X2 Y2 MS\n"),
+        }
+    }
+
+    #[inline(never)]
+    fn sys_set(&mut self, mut words: core::str::SplitWhitespace<'_>) -> String {
+        let (Some(key), Some(value)) = (words.next().filter(|k| setting_key(k)), words.next()) else {
+            return String::from("error\n");
+        };
+        if value.len() > 64 || words.next().is_some() {
+            return String::from("error\n");
+        }
+        if is_ephemeral_setting(key) {
+            self.ephemeral_settings.insert(String::from(key), String::from(value));
+            if key == "agent.cmd" {
+                super::trusted_ui::on_voice_cmd(value, sys::now_ns());
+            }
+            return String::from("ok\n");
+        }
+        if key == "fp.edgeRows" {
+            super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
+        }
+        if key == "fp.agentDrop" || key == "fp.form" || key == "fp.agentKey" {
+            super::trusted_ui::drop_top_set();
+        }
+        if key == "time.city" {
+            if let Ok(city) = value.parse::<usize>() {
+                super::trusted_ui::time_city_set(city);
+            }
+        }
+        if key == "fp.unlock" {
+            super::trusted_ui::fp_unlock_set(matches!(value.trim(), "1" | "on" | "true"));
+        }
+        if key == "time.24h" {
+            super::trusted_ui::time_24h_set(matches!(value, "1" | "on" | "true"));
+        }
+        let mut text = String::new();
+        for l in self.settings_text().lines() {
+            if l.split_once('=').is_some_and(|(k, _)| k != key) {
+                text.push_str(l);
+                text.push('\n');
+            }
+        }
+        text.push_str(key);
+        text.push('=');
+        text.push_str(value);
+        text.push('\n');
+        if text.len() <= 4096 && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+            String::from("ok\n")
+        } else {
+            String::from("error\n")
+        }
+    }
+
+    #[inline(never)]
+    fn sys_shield_summary(&self) -> String {
+        let mut s = String::new();
+        push_kv_list(&mut s, &[
+            ("on=", self.shield.link as u64),
+            (" linked=", self.sentinel.online() as u64),
+            (" rules=", self.shield.active() as u64),
+        ]);
+        s.push_str(" frozen=");
+        let mut any = false;
+        for a in self.apps.iter().flatten().filter(|a| a.frozen.is_some()) {
+            if any {
+                s.push(',');
+            }
+            any = true;
+            s.push_str(&a.name);
+        }
+        if !any {
+            s.push('-');
+        }
+        push_kv_u(&mut s, " warnings=", self.sentinel.warnings as u64);
+        s.push('\n');
+        s
+    }
+
+    #[inline(never)]
+    fn sys_status(&mut self, i: usize) -> String {
+        let power = request(GET, POWER, 0);
+        let volume = request(GET, VOLUME, 0);
+        let mut s = String::new();
+        push_kv_i(&mut s, "battery=", if power.op == OK { i64::from(power.value as i32) } else { -1 });
+        push_kv_i(&mut s, " volume=", if volume.op == OK { i64::from(volume.value as i32) } else { -1 });
+        push_kv_list(&mut s, &[
+            (" headphones=", (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u64),
+            (" focused=", (self.focused && self.foreground == Some(i)) as u64),
+            (" listening=", self.background_listener().is_some() as u64),
+            (" paired=", self.agent_paired() as u64),
+            (" emulator=", (!cfg!(any(moto_board, fogona_board))) as u64),
+        ]);
+        if cfg!(band_over_app) {
+            s.push_str(" band=over");
+        }
+        #[cfg(fogona_usb_status)]
+        push_kv_u(&mut s, " usb_phase=", u64::from(unsafe { (0x09b10000 as *const u32).read_volatile() }));
+        s.push('\n');
+        s
+    }
+
+    #[inline(never)]
+    fn sys_volume(&self, line: &str, mut words: core::str::SplitWhitespace<'_>) -> String {
+        let r = if line.split_whitespace().nth(1).is_some_and(|w| w == "up" || w == "down") {
+            let step = if words.next() == Some("up") { VOLUME_UP } else { VOLUME_DOWN };
+            request(EXECUTE, VOLUME, step)
+        } else {
+            let level = words.next().and_then(|w| w.parse::<u32>().ok()).unwrap_or(u32::MAX);
+            request(EXECUTE, VOLUME, level)
+        };
+        if r.op == OK {
+            let mut s = String::new();
+            push_kv_u(&mut s, "volume=", u64::from(r.value));
+            s.push('\n');
+            s
+        } else {
+            String::from("error\n")
+        }
+    }
+
+    #[inline(never)]
+    fn sys_audio(&self, verb: &str, mut words: core::str::SplitWhitespace<'_>) -> String {
+        match verb {
+            "audio" => {
+                let volume = request(GET, VOLUME, 0);
+                let playback = request(GET, PLAYBACK, 0);
+                let mic = request(GET, MICROPHONE, 0);
+                if volume.op != OK {
+                    return String::from("error no audio\n");
+                }
+                let f = volume.arg;
+                let outcome = match playback.arg & PLAYBACK_OUTCOME {
+                    PLAYBACK_PLAYED => "played",
+                    PLAYBACK_STOPPED => "stopped",
+                    PLAYBACK_NO_OUTPUT => "no-output",
+                    _ => "ready",
+                };
+                let mode = match mic.arg & MIC_MODE {
+                    MIC_LISTEN => "listen",
+                    MIC_RECORD => "record",
+                    _ => "off",
+                };
+                let mut s = String::new();
+                push_kv_list(&mut s, &[
+                    ("volume=", u64::from(volume.value)),
+                    (" max=", u64::from(VOLUME_MAX)),
+                    (" headphones=", (f & AUDIO_HEADPHONES != 0) as u64),
+                    (" speaker=", (f & AUDIO_SPEAKER_OUT != 0) as u64),
+                    (" headphone_out=", (f & AUDIO_HEADPHONE_OUT != 0) as u64),
+                    (" mic=", (f & AUDIO_MIC != 0) as u64),
+                ]);
+                push_kv_str(&mut s, " playing=", if playback.op == OK { sound_name(playback.value) } else { "none" });
+                push_kv_str(&mut s, " outcome=", outcome);
+                push_kv_str(&mut s, " mic_mode=", mode);
+                push_kv_list(&mut s, &[
+                    (" mic_level=", if mic.op == OK { u64::from(mic.value) } else { 0 }),
+                    (" recording_ms=", if mic.op == OK { u64::from((mic.arg >> 16) * 10) } else { 0 }),
+                ]);
+                s.push('\n');
+                s
+            }
+            "sound" => {
+                let sound = match words.next().unwrap_or("") {
+                    "stop" => SOUND_STOP,
+                    "click" => SOUND_CLICK,
+                    "chime" => SOUND_CHIME,
+                    "alert" => SOUND_ALERT,
+                    "tone" => SOUND_TONE,
+                    "recording" => SOUND_RECORDING,
+                    _ => return String::from("error usage: sound stop|click|chime|alert|tone HZ MS|recording\n"),
+                };
+                let hz = words.next().and_then(|w| w.parse::<u32>().ok()).unwrap_or(440).min(0xffff);
+                let ms = words.next().and_then(|w| w.parse::<u32>().ok()).unwrap_or(1500).min(0xffff);
+                let arg = if sound == SOUND_TONE { hz | ms << 16 } else { 0 };
+                ok_or_op(super::request_with(EXECUTE, PLAYBACK, sound, arg).op)
+            }
+            _ => {
+                let mode = match words.next() {
+                    Some("record") => MIC_RECORD,
+                    Some("listen") => MIC_LISTEN,
+                    Some("off") => MIC_OFF,
+                    _ => return String::from("error usage: mic record|listen|off\n"),
+                };
+                ok_or_op(request(EXECUTE, MICROPHONE, mode).op)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn remove_installed(&mut self, name: &str, protect_image: bool) -> Result<(), &'static str> {
+        let installed = super::appstore::app_path(name);
+        let has_image = self.fs.local().has_image_app(name);
+        let has_store_entry = self.store.entries.iter().any(|e| e.name == name && !e.package);
+        let image = protect_image && self.fs.stat(&installed).is_some() && !self.fs.from_layer(&installed) && !has_store_entry;
+        let blocked_name = if protect_image {
+            installed == super::appstore::INSTALLER
+        } else {
+            matches!(name, "python" | "agent" | "home" | "settings" | "store")
+        };
+        if blocked_name || (!has_store_entry && (has_image || image || self.book.reserved(name))) {
+            return Err("a built-in app has that name");
+        }
+        self.reap_named(name);
+        self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
+        self.finish_app_change(name, !(has_image || self.book.reserved(name)));
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn sys_install(&mut self, verb: &str, words: &mut core::str::SplitWhitespace<'_>) -> String {
+        let Some(name) = words.next().filter(|n| super::appstore::valid_name(n)) else {
+            return err_line(if verb == "install" { "usage: install NAME TITLE" } else { "usage: uninstall NAME" });
+        };
+        let title = join_words(words);
+        let now = (self.clock(0) / 1_000_000_000) as u32;
+        let _lowered = sys::Lowered::new();
+        let res = if verb == "install" {
+            let installed = super::appstore::app_path(name);
+            let has_image = self.fs.local().has_image_app(name);
+            let has_store_entry = self.store.entries.iter().any(|e| e.name == name && !e.package);
+            let image = self.fs.stat(&installed).is_some() && !self.fs.from_layer(&installed) && !has_store_entry;
+            if installed == super::appstore::INSTALLER || has_image || image || self.book.reserved(name) {
+                return String::from("error a built-in app has that name\n");
+            }
+            self.store.install(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, now).map(|(bytes, after_restart)| {
+                self.reap_named(name);
+                self.finish_app_change(name, false);
+                let mut out = String::from("ok ");
+                super::appstore::push_u64(&mut out, bytes as u64);
+                if after_restart {
+                    out.push_str(" after-restart");
+                }
+                out.push('\n');
+                out
+            })
+        } else {
+            self.remove_installed(name, true).map(|()| String::from("ok\n"))
+        };
+        match res {
+            Ok(s) => {
+                crate::log!("{} {}", verb, name);
+                s
+            }
+            Err(e) => err_line(e),
+        }
+    }
+
+    #[inline(never)]
+    fn check_install_name(&self, name: &str, max_len: usize) -> Result<(), &'static str> {
+        if !super::appstore::valid_name(name) || name.len() > max_len || !self.can_install_name(name) {
+            return Err("invalid app details");
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn sys_install_app(&mut self, i: usize, words: &mut core::str::SplitWhitespace<'_>) -> Result<(), &'static str> {
+        let first = words.next();
+        if first.is_some_and(|w| w.starts_with('.')) && !self.is_trusted_installer(i) {
+            return Err("not allowed");
+        }
+        let owner = self.apps[i].as_ref().map_or(String::new(), |a| a.owner.clone());
+        if first == Some(".bundle-abort") {
+            if let Some(name) = words.next() {
+                self.store.abort_bundle_upload(name);
+            }
+            let _ = self.fs.unlink(&chunk_path(&owner), false);
+            return Ok(());
+        }
+        let now = (self.clock(0) / 1_000_000_000) as u32;
+        let _lowered = sys::Lowered::new();
+        match first {
+            Some(".remove") => {
+                let name = words
+                    .next()
+                    .filter(|n| super::appstore::valid_name(n) && words.next().is_none())
+                    .ok_or("bad arguments")?;
+                self.remove_installed(name, false)
+            }
+            Some(".bundle-chunk") => {
+                let (Some(name), Some(off_s)) = (words.next(), words.next()) else {
+                    return Err("bad arguments");
+                };
+                let offset = off_s.parse::<u32>().map_err(|_| "invalid offset")?;
+                let title = join_words(words);
+                self.check_install_name(name, super::appstore::NEW_NAME)?;
+                if offset == 0 && invalid_title(&title) {
+                    return Err("invalid app details");
+                }
+                let path = chunk_path(&owner);
+                let data = self.fs.with(&path, |d| d.to_vec()).ok_or("chunk missing")?;
+                let _ = self.fs.unlink(&path, false);
+                if data.is_empty() || data.len() > (super::appstore::WINDOW_SECTORS as usize) * 512 {
+                    return Err("bad chunk size");
+                }
+                self.store.push_bundle_chunk(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, offset, &data, now)?;
+                Ok(())
+            }
+            Some(".bundle-end") => {
+                let (Some(name), Some(len_s), Some(digest)) = (words.next(), words.next(), words.next()) else {
+                    return Err("bad arguments");
+                };
+                let total_len = len_s.parse::<u32>().map_err(|_| "invalid length")?;
+                let expected = super::appstore::parse_hex32(digest).ok_or("bad download digest")?;
+                if !self.can_install_name(name) {
+                    return Err("invalid app details");
+                }
+                self.store.push_bundle_finish_verified(self.fs.local_mut(), &mut super::data::AppWindow, name, total_len, expected, now)?;
+                self.reap_named(name);
+                self.finish_app_change(name, false);
+                Ok(())
+            }
+            _ => {
+                let replace = first == Some(".update");
+                let (Some(name), Some(digest)) = (if replace { words.next() } else { first }, words.next()) else {
+                    return Err("missing download details");
+                };
+                let title = join_words(words);
+                self.check_install_name(name, super::appstore::NEW_NAME)?;
+                if invalid_title(&title) {
+                    return Err("invalid app details");
+                }
+                let changed = if replace {
+                    self.store.update_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)?
+                } else {
+                    self.store.add_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)?
+                };
+                if changed {
+                    if replace {
+                        self.reap_named(name);
+                    }
+                    self.finish_app_change(name, false);
+                } else if !replace {
+                    self.apps_changed();
+                }
+                Ok(())
+            }
+        }
     }
 }

@@ -140,6 +140,8 @@ pub const PAGE_RESUME: i32 = i32::MIN;
 const PER_APP_PAGES: usize = 2 * device::BUFFER_BYTES / sys::PAGE + 2 * sys::MIB_PAGES;
 /// The Home app: started at boot and shown whenever no other app is in front.
 pub const HOME_APP: &str = "/apps/home";
+/// The built-in Store app, allowed to update/uninstall Store-installed apps.
+pub const STORE_APP: &str = "/apps/store";
 
 const APP_CNODE_BITS: u32 = 8;
 /// Pages of the pool kept for the runtime's own heap.
@@ -747,9 +749,63 @@ impl Runtime {
         }
     }
 
+    /// Fast synchronous validation before starting a cold `open` animation so invalid or
+    /// missing paths still return `"error ..."` immediately without blocking on SHA-256 or
+    /// bundle loading.
+    pub(super) fn can_launch(&self, path: &str) -> Result<(), String> {
+        let st = self.fs.stat(path).ok_or_else(|| {
+            let name = path.strip_prefix("/apps/").and_then(|n| n.split('/').next()).unwrap_or("");
+            match self.store.checking(name) {
+                Some(pct) => alloc::format!("{} is still being checked after the restart ({}% done)", path, pct),
+                None => alloc::format!("{} not found", path),
+            }
+        })?;
+        let mut program = String::from(path);
+        if st.mode & fs::S_IFMT == fs::S_IFDIR {
+            if let Some(ep) = self.fs.local().resolve_app_entry(path) {
+                program = String::from(ep);
+            } else {
+                for main in ["main", "main.py"] {
+                    let p = alloc::format!("{}/{}", path, main);
+                    if self.fs.stat(&p).is_some() {
+                        program = p;
+                        break;
+                    }
+                }
+            }
+        }
+        let via = self.bundle_via_loader(&program);
+        if via.is_some() {
+            if self.fs.contents(procmgr::elf::LOADER).is_none() {
+                return Err(alloc::format!("{} not found", procmgr::elf::LOADER));
+            }
+        } else if let Some(image) = self.fs.contents(&program) {
+            if image.starts_with(b"#!") {
+                let line_end = image.iter().position(|&b| b == b'\n').unwrap_or(image.len());
+                let line = core::str::from_utf8(&image[2..line_end]).map_err(|_| String::from("bad #! line"))?;
+                let interp = line.split_whitespace().next().ok_or_else(|| String::from("empty #! line"))?;
+                if self.fs.contents(interp).is_none() && self.fs.local().bundle_file(interp).is_none() {
+                    return Err(alloc::format!("{} not found", interp));
+                }
+            } else if program.ends_with(".py") && self.fs.contents("/bin/python3").is_none() {
+                return Err(String::from("/bin/python3 not found"));
+            }
+        } else if self.fs.local().bundle_file(&program).is_none() {
+            return Err(String::from("not a file"));
+        }
+        if self.app_limit.min(self.untypeds.len()) == 0 {
+            return Err(String::from("too many apps running"));
+        }
+        Ok(())
+    }
+
     /// Start a program from the file system. Scripts name their interpreter
     /// on a "#!" line; a ".py" file without one runs under /bin/python3.
     pub fn launch(&mut self, path: &str, args: &[String], caller: Option<usize>) -> Result<usize, String> {
+        self.launch_with_pid(path, args, caller, None)
+    }
+
+    pub(super) fn launch_with_pid(&mut self, path: &str, args: &[String], caller: Option<usize>, preset_pid: Option<u32>) -> Result<usize, String> {
         // Loading a program can take a while; Audio and Radio keep running.
         let _lowered = sys::Lowered::new();
         let began = sys::now_ns();
@@ -902,8 +958,11 @@ impl Runtime {
             self.release_objects(index, core::mem::take(&mut space.object_slots));
             return Err(String::from("out of memory"));
         };
-        let pid = self.next_pid;
-        self.next_pid += 1;
+        let pid = preset_pid.unwrap_or_else(|| {
+            let p = self.next_pid;
+            self.next_pid += 1;
+            p
+        });
         let mut app = App {
             pid,
             name,
@@ -2053,11 +2112,20 @@ impl Runtime {
     fn take_touches(&mut self, sample: bool) {
         // (at most eight batches: drain_reports)
         let mut reports = [(0i32, 0i32, false, false, None); 8 * TOUCH_REPORTS];
+        let mut hw_times_ns = [0u64; 8 * TOUCH_REPORTS];
+        let mut time_len = 0usize;
         let prev = self.ring.last_ns;
-        let (n, all) = app_motion::drain_reports(TOUCH_REPORTS, &mut reports, |first| self.ring.take(sample && first));
         let now = sys::now_ns();
+        let (n, all) = app_motion::drain_reports(TOUCH_REPORTS, &mut reports, |first| {
+            let (batch, times, count) = self.ring.take_timed(sample && first, now);
+            let copy_n = count.min(hw_times_ns.len() - time_len);
+            hw_times_ns[time_len..time_len + copy_n].copy_from_slice(&times[..copy_n]);
+            time_len += copy_n;
+            (batch, count)
+        });
         // the fingers beside the first, for an app that asked for several (violet::enable_multitouch)
         let mt = self.ring.multi.then(|| self.ring.take_slots());
+        let mut last_t = 0u64;
         for (k, &(x, y, down, cancel, slot)) in reports[..n].iter().enumerate() {
             if cancel {
                 // a lift Display owes for a contact it took away: the contact ends, nothing of it
@@ -2065,7 +2133,13 @@ impl Runtime {
                 self.touch_lost("Display took the contact away");
                 continue;
             }
-            self.touch_with_slot(x, y, down, slot, mt.is_none(), app_motion::report_time(prev, now, k, n));
+            let t_ns = if hw_times_ns[k] != 0 {
+                hw_times_ns[k].max(last_t)
+            } else {
+                app_motion::report_time(prev, now, k, n).max(last_t)
+            };
+            last_t = t_ns;
+            self.touch_with_slot(x, y, down, slot, mt.is_none(), t_ns);
         }
         if let Some((slots, m)) = mt {
             self.touch_slots(&slots[..m], now);
@@ -2171,9 +2245,17 @@ impl Runtime {
         let mut busy_since = 0u64;
         loop {
             let mut handled = 0;
-            while handled < 64 {
+            let mut queue_empty = false;
+            loop {
+                // Cap fault batching while shell motion is active or touch arrived so
+                // motion/touch deadlines are never starved by background syscalls.
+                let limit = if self.shell_moving() || self.ring.signalled { 8 } else { 64 };
+                if handled >= limit {
+                    break;
+                }
                 let r = sys::receive(false);
                 if r.badge == 0 {
+                    queue_empty = true;
                     break;
                 }
                 if r.badge & sys::NOTIFY_BADGES != 0 {
@@ -2181,7 +2263,7 @@ impl Runtime {
                         sys::timer_disarm(); // an expiry that came while we worked
                     }
                     if r.badge & sys::TOUCH_BADGE != 0 {
-                        self.ring.signalled = true;
+                        self.on_wake_badge();
                     }
                     continue;
                 }
@@ -2193,9 +2275,8 @@ impl Runtime {
                 handled += 1;
             }
             self.meter.passes += 1;
-            // Timers, and signals for threads not in a call (syscall.rs): with
-            // fewer than 64 handled, the fault queue was found empty.
-            self.signal_pass(handled < 64);
+            // Timers, and signals for threads not in a call (syscall.rs).
+            self.signal_pass(queue_empty);
             let now = sys::now_ns();
             if self.stats.since == 0 {
                 self.stats.since = now;
@@ -2260,8 +2341,11 @@ impl Runtime {
             self.warm_tick(now);
             self.flush_presents();
             self.location.tick(self.foreground.filter(|_| self.focused && !trusted_ui::covers()), now);
-            // What the runtime drew itself this pass, through Display.
-            scanout::show_drawn();
+            // What the runtime drew itself this pass, through Display (routed through
+            // `beam.clear_of()` + `clean_back()` on `fogona_beam`).
+            scanout::show_drawn(&mut self.beam, trusted_ui::covers());
+            // Launch any deferred cold `open` once frame 0 of `Motion::opening()` is shown.
+            self.pending_open_tick();
             // Before the waiters: an app back in front runs again this pass.
             self.lifecycle_tick(now);
             net::linger_tick(now);
@@ -2305,6 +2389,16 @@ impl Runtime {
         }
     }
 
+    fn on_wake_badge(&mut self) {
+        self.ring.signalled = true;
+        if !scanout::ready() && scanout::double_buffered() {
+            scanout::ask();
+            if scanout::ready() {
+                self.clear_motion_retry();
+            }
+        }
+    }
+
     /// Nothing left to do this pass. With the timer, sleep until the next
     /// Runtime poll, thread deadline or frame, or until an app calls; at
     /// EVENT_PRIORITY the wake-up runs ahead of the polling services. Without
@@ -2324,7 +2418,7 @@ impl Runtime {
         self.meter.slept_ns += woke - now;
         self.stats.pass_start = 0; // a pass measures work, not sleep
         if r.badge & sys::TOUCH_BADGE != 0 {
-            self.ring.signalled = true;
+            self.on_wake_badge();
         }
         if r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0 {
             let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
@@ -2353,7 +2447,20 @@ impl Runtime {
         if let Some(due) = self.motion_deadline(now) {
             wake = wake.min(due);
         }
-        let next_frame = self.beam.frame_ns + u64::from(self.beam.period_us()) * 1000 + 200_000;
+        if let Some([_, y0, _, y1]) = scanout::drawn_pending() {
+            let wait = if scanout::layered() || scanout::double_buffered() {
+                0
+            } else if let Some((ry0, ry1)) = sysui::app_rows(y0, y1, trusted_ui::covers()) {
+                self.beam.wait_ns(ry0, ry1).max(50_000)
+            } else {
+                0
+            };
+            wake = wake.min(now + wait);
+        }
+        if self.pending_open_ready() {
+            wake = now;
+        }
+        let next_frame = self.beam.next_vsync_ns(now);
         for app in self.apps.iter().flatten().filter(|a| a.life.state != lifecycle::State::Frozen) {
             if let Some(([_, y0, _, y1], _, _)) = app.surface.as_ref().and_then(|s| s.pending) {
                 // Just as the beam leaves the rows; or soon, while Display

@@ -17,6 +17,12 @@ fogona_image_stamp:
     .ascii "FGIMAGE1"
     .space 32
 
+    .global fogona_initfs_meta
+fogona_initfs_meta:
+    .ascii "FGINITFS"
+    .quad 0                         // initfs.cpio byte length (patched by build.py)
+    .space 32                       // SHA-256 of initfs.cpio (patched by build.py)
+
 entry:
     msr     daifset, #0xf
     mov     x19, x0                 // FDT
@@ -266,4 +272,114 @@ psci_reset:
     dsb     sy
     ldr     x0, =0x84000009
     smc     #0
+    ret
+
+    .globl fg_loader_dcache_on
+fg_loader_dcache_on:
+    // x0 = lo_l0 PA, x1 = MAIR_VALUE, x2 = tcr (MMU+D+I on at EL1; tables clean).
+    dsb     sy
+    msr     mair_el1, x1
+    msr     tcr_el1, x2
+    msr     ttbr0_el1, x0
+    msr     ttbr1_el1, xzr
+    isb
+    tlbi    vmalle1
+    ic      iallu
+    dsb     sy
+    isb
+    mrs     x9, sctlr_el1
+    bic     x9, x9, #(1 << 19)      // clear WXN
+    bic     x9, x9, #(1 << 25)      // clear EE
+    orr     x9, x9, #(1 << 0)       // M: MMU on
+    orr     x9, x9, #(1 << 2)       // C: D-cache on
+    orr     x9, x9, #(1 << 12)      // I: I-cache on
+    msr     sctlr_el1, x9
+    isb
+    ret
+
+    .globl fg_loader_dcache_off
+fg_loader_dcache_off:
+    // Clean+invalidate [x0..x1) and [x2..x3) with allocation disabled first,
+    // using registers only (zero stack writes) before disabling M|I.
+    mrs     x9, sctlr_el1
+    bic     x9, x9, #(1 << 2)       // C: stop D-cache allocations while VA->PA stays active
+    msr     sctlr_el1, x9
+    isb
+    bic     x9, x0, #63
+1:  cmp     x9, x1
+    b.hs    2f
+    dc      civac, x9
+    add     x9, x9, #64
+    b       1b
+2:  bic     x9, x2, #63
+3:  cmp     x9, x3
+    b.hs    4f
+    dc      civac, x9
+    add     x9, x9, #64
+    b       3b
+4:  dsb     sy
+    mrs     x9, sctlr_el1
+    bic     x9, x9, #(1 << 0)       // M: MMU off
+    bic     x9, x9, #(1 << 12)      // I: I-cache off
+    msr     sctlr_el1, x9
+    isb
+    tlbi    vmalle1
+    ic      iallu
+    dsb     sy
+    isb
+    ret
+
+    .globl fg_ufs_cache_off
+fg_ufs_cache_off:
+    // Clean+invalidate WB ranges in x0 (struct HwCacheExitArgs *) with zero stack/RAM stores:
+    //   +0x00 sctlr, +0x08 mair, +0x10 tcr, +0x18 ttbr0, +0x20 count (<= 8),
+    //   +0x30 ranges[i] = { uint64_t start, end }.
+    // 1. Load saved sysregs into x10..x13 and clean descriptor cache lines to PoC while C=1.
+    ldp     x10, x11, [x0, #0x00]   // x10=sctlr, x11=mair
+    ldp     x12, x13, [x0, #0x10]   // x12=tcr,   x13=ttbr0
+    ldr     x14, [x0, #0x20]        // x14=count
+    cmp     x14, #8
+    b.ls    0f
+    mov     x14, #8
+0:  add     x15, x0, #0x30
+    lsl     x16, x14, #4
+    add     x16, x15, x16
+    bic     x17, x0, #63
+1:  cmp     x17, x16
+    b.hs    2f
+    dc      cvac, x17
+    add     x17, x17, #64
+    b       1b
+2:  dsb     sy
+    // 2. Clear SCTLR_EL1.C FIRST while MMU stays on and no stores occur.
+    mrs     x9, sctlr_el1
+    bic     x9, x9, #(1 << 2)
+    msr     sctlr_el1, x9
+    isb
+    // 3. Clean+invalidate all touched WB ranges (including [_start, _image_end) last).
+3:  cbz     x14, 5f
+    ldp     x16, x17, [x15], #16
+    sub     x14, x14, #1
+    cmp     x16, x17
+    b.hs    3b
+    bic     x16, x16, #63
+4:  dc      civac, x16
+    add     x16, x16, #64
+    cmp     x16, x17
+    b.lo    4b
+    b       3b
+5:  dsb     sy
+    // 4. Restore SCTLR_EL1 (M=0, C=0, original I), flush TLB/IC, restore MAIR/TCR/TTBR0.
+    msr     sctlr_el1, x10
+    dsb     sy
+    isb
+    tlbi    vmalle1
+    ic      iallu
+    dsb     sy
+    isb
+    msr     mair_el1, x11
+    msr     tcr_el1, x12
+    msr     ttbr0_el1, x13
+    dsb     sy
+    isb
     ret

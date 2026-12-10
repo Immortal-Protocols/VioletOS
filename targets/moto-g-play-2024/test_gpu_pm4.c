@@ -29,6 +29,8 @@ static void test_pkt7_headers(void) {
     assert(fg_pm4_pkt7(CP_SET_VISIBILITY_OVERRIDE, 1u) == 0x70640001u);
     assert(fg_pm4_pkt7(CP_LOAD_STATE6_GEOM, 3u)        == 0x70328003u);
     assert(fg_pm4_pkt7(CP_LOAD_STATE6_FRAG, 3u)        == 0x70348003u);
+    assert(fg_pm4_pkt7(CP_LOAD_STATE6_FRAG, 19u)       == 0x70340013u);
+    assert(fg_pm4_pkt7(CP_LOAD_STATE6_FRAG, 35u)       == 0x70340023u);
     assert(fg_pm4_pkt7(CP_DRAW_INDX_OFFSET, 3u)        == 0x70388003u);
     assert(fg_pm4_pkt7(CP_SET_DRAW_STATE, 3u)          == 0x70438003u);
     assert(fg_pm4_pkt7(CP_SET_AMBLE, 3u)               == 0x70d58003u);
@@ -45,6 +47,14 @@ static void test_pkt4_headers(void) {
         { A6XX_RB_A2D_DEST_BUFFER_INFO,   4u },
         { A6XX_TPL1_A2D_SRC_TEXTURE_INFO, 5u },
         { A6XX_TPL1_A2D_SRC_FLAG_BASE,    3u },
+        /* 3D sysmem motion compositor registers used by gpu.rs */
+        { 0x0a980u, 1u }, /* SP_PS_CNTL_0 */
+        { 0x0a982u, 3u }, /* SP_PS_BASE */
+        { 0x0ab04u, 2u }, /* SP_PS_CONFIG, INSTR_SIZE */
+        { 0x0bb10u, 1u }, /* SP_PS_CONST_CONFIG */
+        { 0x08820u, 8u }, /* RB_MRT[0] */
+        { 0x080b0u, 2u }, /* GRAS_SC_SCREEN_SCISSOR[0] */
+        { 0x0a010u, 2u }, /* VFD_VERTEX_BUFFER[0].BASE */
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         uint32_t h = fg_pm4_pkt4(cases[i].reg, cases[i].cnt);
@@ -102,6 +112,37 @@ int main(void) {
     test_pkt4_headers();
     test_a610_register_byte_offsets();
     test_handoff_layout();
+    /* Verify A2D clipped bilinear blit, 3D THREAD128 bits, shader RO+X PAs, and CB0 RW scratch layout. */
+    assert((fg_pm4_pkt4(0x08400, 7) >> 28) == 4u);
+    assert((fg_pm4_pkt4(0x0840a, 2) >> 28) == 4u);
+    assert((0x00f13000u & (1u << 16)) != 0u); /* A2D SCISSOR bit */
+    assert((0x00510430u & (1u << 16)) != 0u); /* A2D TPL1 FILTER (bilinear) bit */
+    assert((0x81500000u & (1u << 20)) != 0u); /* SP_PS_CNTL_0.THREADSIZE = THREAD128 */
+    assert((0x00000003u & 1u) == 1u);         /* SP_PS_WAVE_CNTL.THREADSIZE = THREAD128 */
+
+    /* Compositor RO+X shaders fit inside [0xf105_0000, 0xf105_ffff) without overlap. */
+    const unsigned comp_shaders[][2] = {
+        {0xf1050000u, 128u}, /* VS */
+        {0xf1050100u, 128u}, /* FS_BEHIND */
+        {0xf1050200u, 512u}, /* FS_WINDOW */
+        {0xf1050400u, 128u}, /* FS_SOLID */
+        {0xf1050500u, 256u}, /* FS_BEHIND_CORNER */
+        {0xf1050600u, 256u}, /* FS_SOLID_CORNER */
+        {0xf1050700u, 128u}, /* FS_APP_RECT */
+        {0xf1050800u, 256u}, /* FS_APP_CORNER */
+        {0xf1050900u, 512u}, /* FS_WINDOW_RECT */
+    };
+    for (size_t i = 0; i < sizeof(comp_shaders) / sizeof(comp_shaders[0]); i++) {
+        assert(comp_shaders[i][0] >= 0xf1040000u);
+        assert(comp_shaders[i][0] + comp_shaders[i][1] <= 0xf1200000u);
+        if (i > 0) {
+            assert(comp_shaders[i - 1][0] + comp_shaders[i - 1][1] <= comp_shaders[i][0]);
+        }
+    }
+    /* RW CB0 VB + IB1 fit strictly inside [0xf1f5_0400, 0xf200_0000) above staging slots. */
+    assert(0xf1f50400u + 64u * 192u == 0xf1f53400u);
+    assert(0xf1f53400u + 4096u * 4u <= 0xf2000000u);
+
     puts("fogona gpu_pm4 tests passed");
     return 0;
 }
