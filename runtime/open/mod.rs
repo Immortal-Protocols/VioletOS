@@ -973,6 +973,7 @@ impl Runtime {
         // ends one each time, and slots and kernel memory are never freed.
         let reuse = app.threads.iter().position(|t| !t.alive && t.reply.is_none());
         let slot = reuse.unwrap_or(app.threads.len());
+        let tier = sys::tier_thread(tier, slot);
         // The app's CNode holds one badged fault endpoint per thread.
         if slot >= (1 << APP_CNODE_BITS) - 2 {
             return Err(-11);
@@ -1038,6 +1039,7 @@ impl Runtime {
         let app = self.apps[index].as_mut().unwrap();
         let reuse = app.threads.iter().position(|t| !t.alive && t.reply.is_none());
         let slot = reuse.unwrap_or(app.threads.len());
+        let tier = sys::tier_thread(tier, slot);
         if slot >= (1 << APP_CNODE_BITS) - 2 {
             return Err(-11);
         }
@@ -1980,8 +1982,8 @@ impl Runtime {
         for i in 0..self.apps.len() {
             let (old, new) = (self.tier_with(before, i), self.tier_with(front, i));
             let Some(app) = self.apps[i].as_ref().filter(|_| old != new) else { continue };
-            for t in app.threads.iter().filter(|t| t.alive && (t.sc != 0 || !sys::mcs())) {
-                let _ = sys::tcb_schedule(t.tcb, t.sc, 0, new);
+            for (k, t) in app.threads.iter().enumerate().filter(|(_, t)| t.alive && (t.sc != 0 || !sys::mcs())) {
+                let _ = sys::tcb_schedule(t.tcb, t.sc, 0, sys::tier_thread(new, k));
             }
         }
         self.tiered = front;

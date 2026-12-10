@@ -148,6 +148,17 @@ pub type Beam<H> = fn(&mut H) -> Option<(u32, u32)>;
 /// MARGIN), and how far ahead of it, past those, a write that outruns it starts.
 pub const BEAM_MARGIN: u32 = 32;
 const BEAM_LEAD: u32 = 16;
+/// (9 Dec, night, the owner: "text zigzags when scrolling fast") what the beam did to writes, counted for
+/// the phone's status page (words 445-447): writes in the beam's order with no beam to read, waits for the
+/// beam to leave rows that ran out (those rows written under it: a tear), and prints let go while the beam
+/// was on their rows (server.rs `beam_fits`).
+pub static BEAM_NONE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static BEAM_LATE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static BEAM_FORCED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+fn count(c: &core::sync::atomic::AtomicU32) {
+    c.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// A write never waits longer than this for the beam to leave the rows it was on.
 const BEAM_WAIT_MS: u32 = 2;
 
@@ -226,7 +237,11 @@ pub fn beam_leave<H: Hardware>(hw: &mut H, beam: Beam<H>, y0: u32, y1: u32) {
     let (t0, per) = (hw.ticks(), hw.ticks_per_ms().max(1));
     loop {
         let Some((line, _)) = beam(hw) else { return };
-        if line >= y1 || line + BEAM_MARGIN < y0 || hw.ticks().wrapping_sub(t0) >= BEAM_WAIT_MS * per {
+        if line >= y1 || line + BEAM_MARGIN < y0 {
+            return;
+        }
+        if hw.ticks().wrapping_sub(t0) >= BEAM_WAIT_MS * per {
+            count(&BEAM_LATE);
             return;
         }
     }
@@ -234,7 +249,11 @@ pub fn beam_leave<H: Hardware>(hw: &mut H, beam: Beam<H>, y0: u32, y1: u32) {
 
 /// Rows y0..y1 by `write(hw, a, b)` (rows a..b, top down) in the beam's order (`beam_runs`).
 pub fn beam_write<H: Hardware>(hw: &mut H, beam: Beam<H>, y0: u32, y1: u32, mut write: impl FnMut(&mut H, u32, u32)) {
-    let runs = beam_runs(beam(hw).map(|(l, _)| l), y0, y1);
+    let line = beam(hw).map(|(l, _)| l);
+    if line.is_none() {
+        count(&BEAM_NONE);
+    }
+    let runs = beam_runs(line, y0, y1);
     for (k, &(a, b)) in runs.iter().enumerate() {
         if a >= b {
             continue;

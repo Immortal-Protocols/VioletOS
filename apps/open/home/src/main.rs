@@ -21,6 +21,7 @@ mod still;
 mod tile;
 mod tremble;
 mod ui;
+mod update_card;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -562,6 +563,19 @@ fn latest_notice(lines: &str) -> Option<String> {
 }
 
 fn open_agent_draft(request: &str) -> std::io::Result<()> {
+    open_agent_draft_from(request, None)
+}
+
+/// (9 Dec, night, the owner: "when I tap Ask Violet it just opens instantly") the agent grows out
+/// of the key it was asked from, as an app out of its tile: the key is told to the runtime as the
+/// agent's tile in Home's list of tiles (land.rs TILES), which Home writes whole again when it is
+/// shown, so the line goes with the search.
+fn open_agent_draft_from(request: &str, from: Option<violet::Rect>) -> std::io::Result<()> {
+    if let Some(r) = from {
+        let list = std::fs::read_to_string(land::TILES).unwrap_or_default();
+        let list: String = list.lines().filter(|l| !l.starts_with("/apps/agent ")).map(|l| format!("{l}\n")).collect();
+        let _ = std::fs::write(land::TILES, format!("{list}/apps/agent {} {} {} {}\n", r.x0, r.y0, r.width(), r.height()));
+    }
     violet::faceplate::write_agent_draft(request)?;
     if violet::sys("open /apps/agent") != "ok" {
         return Err(std::io::Error::other("Couldn’t open Agent"));
@@ -631,6 +645,15 @@ fn take_build(home: &mut bento::Home, s: &mut ui::State, build: Option<violet::f
     moved
 }
 
+fn take_update(home: &mut bento::Home, s: &mut ui::State, banner: Option<update_card::Banner>) -> bool {
+    s.update = banner;
+    let moved = update_card::show(s.update.as_ref());
+    if moved {
+        home.arrange(&s.apps);
+    }
+    moved
+}
+
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let events = violet::events().expect("no events");
@@ -659,6 +682,7 @@ fn main() {
         sheet: None,
         build: None,
         built: None,
+        update: None,
     };
     let mut drag: Option<Drag> = None;
     let mut home = bento::Home::new();
@@ -701,6 +725,16 @@ fn main() {
         s.agent = parsed;
     };
     let boot_at = Instant::now();
+    let discovered_update = update_card::spawn_checker();
+    let read_update_banner = {
+        let discovered_update = std::sync::Arc::clone(&discovered_update);
+        move || -> Option<update_card::Banner> {
+            let setting = violet::sys("get ui.update");
+            let found = *discovered_update.lock().unwrap();
+            update_card::resolve(&setting, found, update_card::current_system_version())
+        }
+    };
+    let read_update_for_status = read_update_banner.clone();
     let status = move |s: &mut ui::State| {
         s.apps = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
         let st = violet::fields(&violet::sys("status"));
@@ -739,6 +773,7 @@ fn main() {
         s.setup = ui::Setup::needed(&w, st.get("paired").map(|v| v == "1"));
         // (9 Dec) the build on Home, as the agent tells it (build.rs)
         s.build = violet::faceplate::building::read();
+        s.update = read_update_for_status();
         poll_agent(s, true);
     };
     let draw = |c: &mut Canvas, s: &mut ui::State, home: &bento::Home, glance: &Option<Glance>, screen: &mut Screen| {
@@ -762,6 +797,7 @@ fn main() {
         show(c, screen, all, home, s);
     };
     status(&mut s);
+    update_card::show(s.update.as_ref());
     build::show(s.build.as_ref());
     let mut installed=s.apps.clone();
     home.layout.record_installations(&installed);
@@ -966,6 +1002,7 @@ fn main() {
                 }
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 // (9 Dec) the build on Home as it is now (the tiles stand under it)
+                take_update(&mut home, &mut s, read_update_banner());
                 take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
                 // the games their owner put on Home in the Arcade (or took off) since
                 home.layout.games=games::read();
@@ -1246,6 +1283,13 @@ fn main() {
                 violet::haptic("tick");
                 let name = m.name.clone();
                 match hit {
+                    // (your own application) its source opened, or made private: the menu closes
+                    hold::Hit::Source => {
+                        hold::set_open_source(&name, !hold::open_source(&name));
+                        if let Some(m) = hold.as_mut() {
+                            m.close(Instant::now());
+                        }
+                    }
                     hold::Hit::Rename | hold::Hit::Edit => {
                         // the menu goes at once: Home as it stood, the tile at rest
                         let Some(m) = hold.take() else { continue };
@@ -1267,6 +1311,7 @@ fn main() {
                                 renaming = Some(r);
                             }
                             hold::Hit::Edit => edit_now = true,
+                            hold::Hit::Source => {}
                         }
                         let all = c.bounds();
                         show(&mut c, &mut screen, all, &home, &s);
@@ -1969,7 +2014,7 @@ fn main() {
                         show(&mut c, &mut screen, r, &home, &s);
                     }
                     if i == bento::ASK {
-                        if open_agent_draft(&home.query).is_err(){ s.launch_error=Some("Couldn’t open Agent".into()); }
+                        if open_agent_draft_from(&home.query, Some(home.ask_key(&s.apps))).is_err(){ s.launch_error=Some("Couldn’t open Agent".into()); }
                         continue;
                     }
                     if i == ui::SETUP {
@@ -2004,6 +2049,35 @@ fn main() {
                     }
                     if i == ui::LOCK {
                         println!("home: lock -> {}", violet::sys("lock").trim());
+                        continue;
+                    }
+                    // Compact Studio update card: two-tap flow (Tap 1 -> open Settings › Updates
+                    // and start downloading; Tap 2 when Ready -> power off into new A/B slot)
+                    if i == ui::UPDATE {
+                        violet::haptic("tick");
+                        match s.update {
+                            Some(update_card::Banner::Ready(_)) => {
+                                println!("home: update ready -> power off");
+                                if violet::sys("power off") != "ok" {
+                                    let _ = violet::sys("set ui.settings updates");
+                                    let _ = violet::sys("open /apps/settings");
+                                }
+                            }
+                            Some(update_card::Banner::Available(_)) => {
+                                println!("home: update available -> settings updates-start");
+                                let _ = violet::sys("set ui.settings updates-start");
+                                if violet::sys("open /apps/settings") != "ok" {
+                                    s.launch_error = Some("Couldn\u{2019}t open Settings".into());
+                                }
+                            }
+                            _ => {
+                                println!("home: update downloading -> settings updates");
+                                let _ = violet::sys("set ui.settings updates");
+                                if violet::sys("open /apps/settings") != "ok" {
+                                    s.launch_error = Some("Couldn\u{2019}t open Settings".into());
+                                }
+                            }
+                        }
                         continue;
                     }
                     // (9 Dec) the build on Home opens the agent (os/shell.js: haptic tick, os.agent.open)
@@ -2550,7 +2624,14 @@ fn main() {
             });
             c.copy_rows(under, r.y0, r.y1);
             home.draw_done(&mut c);
-            show(&mut c, &mut screen, r, &home, &s);
+            if !home.foot.key_moving() && s.setup_shown() {
+                // (10 Dec, on the phone) the key is down: the first run's foot comes back with it. The
+                // copy under the key is Home without that foot, and left as it was it stood until the
+                // next whole drawing (the foot gone, its fade in strips over the drawings, seconds on)
+                draw(&mut c, &mut s, &home, &glance, &mut screen);
+            } else {
+                show(&mut c, &mut screen, r, &home, &s);
+            }
         }
         // (kept while the key is on the glass: at Done it is still up and not yet moving, its
         // spring set off at the top of the next pass, and Home under it was copied there)
@@ -2829,6 +2910,10 @@ fn main() {
                 }
             }
             // (9 Dec) the build on Home's picture, drawn by a pen round and round, or growing
+            if let Some(r) = home.changed_update(&s, before) {
+                home.draw(&mut c, &fonts, &s, r);
+                dirty = dirty.union(r);
+            }
             if let Some(r) = home.changed_build(&s, before) {
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
@@ -2890,9 +2975,11 @@ fn main() {
             );
             s.agent = update.agent;
             let build = s.build.clone();
+            let prev_update = s.update.clone();
             let mut moved = false;
             if full {
-                moved = take_build(&mut home, &mut s, update.build, boot_at);
+                moved |= take_update(&mut home, &mut s, update.update);
+                moved |= take_build(&mut home, &mut s, update.build, boot_at);
                 installed=update.apps;
                 s.apps=home.layout.visible(&installed,visit);
                 s.running = update.running;
@@ -2934,6 +3021,7 @@ fn main() {
                 || can_lock != s.can_lock
                 || setup != s.setup
                 || build != s.build
+                || prev_update != s.update
             {
                 // (not the agent's state: Home shows nothing of it, and while the agent spoke its
                 // level changed at every poll, eight times a second, and Home was drawn whole
@@ -3353,6 +3441,7 @@ mod preview {
             sheet: None,
             build: None,
             built: None,
+            update: None,
         }
     }
 

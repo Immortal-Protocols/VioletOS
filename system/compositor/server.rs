@@ -63,6 +63,11 @@ const FRAME_NS: u64 = 16_666_667;
 const ASK_OMEGA: f32 = core::f32::consts::TAU / 0.344;
 const ASK_REST: f32 = 9.23;
 const ASK_SCRIM: f32 = 0.18;
+/// The agent's liquid poured round the whole screen (edgeSpan scoop): off, the droplet alone.
+const POUR_ROUND: bool = false;
+/// (9 Dec, the owner: "pop-ups should ... ease out") answered, the question goes as a sheet goes
+/// (Faceplate fp-sheet): back under the foot on the OS's closing glide, 0.32 s, critically damped.
+const ASK_OUT_OMEGA: f32 = core::f32::consts::TAU / 0.32;
 const ASK_STRIP: u32 = 16;
 /// A paced print whose rows the beam is on waits for it this long at most, there and then;
 /// longer, Display comes back when the beam will have left them (its timer).
@@ -655,6 +660,10 @@ pub struct Display {
     /// drawn (`ask_frame`).
     ask_ns: u64,
     ask_drawn: u64,
+    /// The question last shown (its words, whether it was the snapshot's, whether it was ongoing)
+    /// and, once answered, when it began to go (`ask_frame` draws it on its way out).
+    ask_last: Option<(Option<trusted::Ask>, bool, bool)>,
+    ask_out_ns: u64,
     /// Seconds of back-off last drawn.
     wait: u64,
     /// For the Open Runtime's next SYNC: EV_* bits, and the pid answered.
@@ -754,6 +763,8 @@ impl Display {
             scrim: false,
             ask_ns: 0,
             ask_drawn: 0,
+            ask_last: None,
+            ask_out_ns: 0,
             wait: 0,
             events: 0,
             answered: 0,
@@ -1873,6 +1884,8 @@ impl Display {
             // lock screen or the pad it stands at once, as before
             self.ask_ns = if self.scrim && self.ui.studio && cfg!(band_over_app) { now.max(1) } else { 0 };
             self.ask_drawn = 0;
+            // answered over the app: the question goes on its own way out (`ask_frame`), from where it stood
+            self.ask_out_ns = if from == Mode::Prompt && mode == Mode::App && self.ui.studio && cfg!(band_over_app) && self.ask_last.is_some() { now.max(1) } else { 0 };
             self.band_press = None;
         }
         let wait = self.ui.pass.not_before.saturating_sub(now).div_ceil(1_000_000_000);
@@ -1910,7 +1923,10 @@ impl Display {
         }
         // the edge: the agent is there with it as its form, on a board whose band is printed over
         // the app (the band's time and charge give way to it)
-        let edge_on = self.over_app && self.island.edged && self.focused && !self.off;
+        // (9 Dec, night, the owner: "get rid of the agent scooping around the phone; I just want the agent
+        // sitting there like we had it, just a liquid thing on the side"; faceplate edgeSpan 'drop') the
+        // droplet alone: nothing is poured round the screen
+        let edge_on = POUR_ROUND && self.over_app && self.island.edged && self.focused && !self.off;
         self.band_dirty |= edge_on != self.edge_on;
         self.edge_on = edge_on;
         self.settle_droplet(mode, now, fresh);
@@ -2426,7 +2442,11 @@ impl Display {
         }
         loop {
             let Some((l, _)) = hw.scan_line() else { return true };
-            if display::beam_fit(l, lines, line_ns, y0, y1, need).is_none() || hw.now_ns().saturating_sub(t) >= 2 * SPIN_NS {
+            if display::beam_fit(l, lines, line_ns, y0, y1, need).is_none() {
+                return true;
+            }
+            if hw.now_ns().saturating_sub(t) >= 2 * SPIN_NS {
+                display::BEAM_FORCED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return true;
             }
         }
@@ -2616,6 +2636,10 @@ impl Display {
             return;
         }
         let band_row = y < j.band_rows;
+        // (a dark band ink: a light ground under it) the soft edge what scrolls goes under
+        if band_row && !self.edge_on && self.band.studio && ui::luma(j.ink) < 128 {
+            ui::head_fade(pen, y);
+        }
         if band_row && !self.edge_on {
             ui::paint_over(pen, self.band.status, self.band.indicators, &j.voice, j.ink, self.band.studio);
         } else if band_row {
@@ -2677,13 +2701,23 @@ impl Display {
         }
         self.print_at = 0;
         let t = hw.now_ns().max(now);
-        let wt = ASK_OMEGA * (t.saturating_sub(self.ask_ns) as f32 * 1e-9);
+        let leaving = self.ask_out_ns != 0;
+        let (from, omega) = if leaving { (self.ask_out_ns, ASK_OUT_OMEGA) } else { (self.ask_ns, ASK_OMEGA) };
+        let wt = omega * (t.saturating_sub(from) as f32 * 1e-9);
         let still = wt >= ASK_REST;
-        let p = if still { 1.0 } else { 1.0 - (1.0 + wt) * ui::expf(-wt) };
-        let ask = if self.ui.snapshot_prompt { None } else { self.ui.prompt };
-        let ongoing = self.snapshot.grant_prompt;
-        if ask.is_none() && !self.ui.snapshot_prompt {
+        let q = if still { 1.0 } else { 1.0 - (1.0 + wt) * ui::expf(-wt) };
+        // coming in, the share of the way to its place; going, of the way left (`ask_last`)
+        let p = if leaving { 1.0 - q } else { q };
+        let (ask, snap, ongoing) = match (leaving, self.ask_last) {
+            (true, Some(last)) => last,
+            (true, None) => return false,
+            _ => (if self.ui.snapshot_prompt { None } else { self.ui.prompt }, self.ui.snapshot_prompt, self.snapshot.grant_prompt),
+        };
+        if ask.is_none() && !snap {
             return false;
+        }
+        if !leaving {
+            self.ask_last = Some((ask, snap, ongoing));
         }
         // where the card stands at its place, and so how far under it it stands now: at 0 wholly
         // under the screen's foot
@@ -2726,7 +2760,14 @@ impl Display {
         self.dirty = false;
         self.drawn_band = Some((Mode::Prompt, self.band));
         if still {
-            self.ask_ns = 0;
+            if leaving {
+                // gone: the app's own rows from here (its damage is composed as the cover went)
+                self.ask_out_ns = 0;
+                self.ask_last = None;
+                self.drawn_band = None;
+            } else {
+                self.ask_ns = 0;
+            }
         }
         true
     }
@@ -2742,6 +2783,13 @@ impl Display {
             return;
         }
         let clip = self.comp.scene.system_region();
+        if mode == Mode::App && self.ask_out_ns != 0 {
+            if self.ask_frame(hw, now) {
+                return;
+            }
+            self.ask_out_ns = 0;
+            self.ask_last = None;
+        }
         if mode == Mode::Prompt && self.ask_ns != 0 {
             if self.ask_frame(hw, now) {
                 return;

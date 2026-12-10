@@ -866,7 +866,9 @@ mod tests {
         sim.enter();
         // tile 1 carried and let go over the bin (main.rs): it is gone, its pixels the bin's
         let mid = |sim: &Sim, i: usize| { let r = sim.home.tile_rect(i).unwrap(); ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2) };
-        let (x, y) = mid(&sim, 1);
+        // (the first tile that may be taken off Home: Recorder, Settings and the Store stay)
+        let first = (1..sim.s.apps.len()).find(|&i| !crate::edit::protected(&sim.s.apps[i].name)).unwrap();
+        let (x, y) = mid(&sim, first);
         sim.down(x, y);
         sim.moved(x + 14, y);
         sim.frame();

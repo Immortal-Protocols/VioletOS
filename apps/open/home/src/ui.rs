@@ -23,6 +23,8 @@ pub const BUILD: usize = usize::MAX - 10;
 /// (9 Dec) The agent's key at the foot of Home (key.rs), and the bar's microphone in it.
 pub const AGENT_KEY: usize = usize::MAX - 11;
 pub const AGENT_MIC: usize = usize::MAX - 12;
+/// Compact Studio update card right under the header when an OTA update is available/downloading/ready.
+pub const UPDATE: usize = usize::MAX - 13;
 
 /// Apps that ship in /apps (kept for test compatibility).
 pub const BUILT_IN: [(&str, &str); 5] = [
@@ -161,6 +163,8 @@ pub struct State {
     pub build: Option<violet::faceplate::building::Build>,
     /// (9 Dec) The app last built and installed, and when Home heard it was (key.rs `installed`).
     pub built: Option<(String, std::time::Instant)>,
+    /// System OTA update banner right under the header (`update_card.rs`).
+    pub update: Option<crate::update_card::Banner>,
 }
 
 impl State {

@@ -285,6 +285,21 @@ pub fn back(cv: &mut Canvas, pressed: bool, travel: f32) {
     fp::icon(cv, "chevron-left", x + (side - CHEVRON) / 2.0, y + (side - CHEVRON) / 2.0, CHEVRON, ink());
 }
 
+/// (9 Dec, night) The back key floating over the rows that run on under it: `over` (0 to 1, the
+/// head edge's share) turns it white with a one-point ring of 8 % ink, as Music's (st::round_key_over).
+pub fn back_over(cv: &mut Canvas, pressed: bool, travel: f32, over: f32) {
+    let over = over.clamp(0.0, 1.0);
+    if over <= 0.0 {
+        return back(cv, pressed, travel);
+    }
+    let (x, y, side) = BACK;
+    let t = travel;
+    cv.round_rect(st::rect(x + t - 1.0, y + t - 1.0, side - 2.0 * t + 2.0, side - 2.0 * t + 2.0), (st::KEY_RADIUS - t + 1.0) * fp::SCALE, violet::mix(st::GROUND, violet::mix(st::GROUND, 0xFF000000, 0.08), over));
+    let rest = violet::mix(fp::b().key, st::GROUND, over);
+    cv.round_rect(st::rect(x + t, y + t, side - 2.0 * t, side - 2.0 * t), (st::KEY_RADIUS - t) * fp::SCALE, if pressed { st::PRESSED } else { rest });
+    fp::icon(cv, "chevron-left", x + (side - CHEVRON) / 2.0, y + (side - CHEVRON) / 2.0, CHEVRON, ink());
+}
+
 pub fn back_hit(x: f32, y: f32) -> bool {
     let (bx, by, side) = BACK;
     x >= bx - 4.0 && x < bx + side + 16.0 && y >= by - 8.0 && y < by + side + 8.0

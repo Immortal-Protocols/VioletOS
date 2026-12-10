@@ -33,15 +33,18 @@ fn new_code() -> String {
 }
 
 /// The page another app asked Settings to open at ("ui.settings", an in-RAM
-/// setting; Home sets "wifi" for its Connect to Wi-Fi button), taken once.
-fn requested_section() -> Option<Section> {
+/// setting; Home sets "wifi", "updates", or "updates-start"), taken once.
+/// Returns `(section, auto_start_update)`.
+fn requested_section() -> Option<(Section, bool)> {
     let asked = violet::sys("get ui.settings");
-    let section = match asked.trim() {
-        "wifi" => Section::Wifi,
+    let res = match asked.trim() {
+        "wifi" => (Section::Wifi, false),
+        "updates" => (Section::Updates, false),
+        "updates-start" => (Section::Updates, true),
         _ => return None,
     };
     let _ = violet::sys("set ui.settings -");
-    Some(section)
+    Some(res)
 }
 
 fn status() -> Status {
@@ -679,8 +682,11 @@ fn main() {
         app.keep_relay();
     }
     app.refresh();
-    if let Some(section) = requested_section() {
+    if let Some((section, auto_start)) = requested_section() {
         app.go(section);
+        if auto_start && section == Section::Updates {
+            app.updates.start();
+        }
     }
     println!("settings: ready, city={}", CITIES[app.status.city]);
     let draw = |c: &mut Canvas, app: &App| {
@@ -854,8 +860,13 @@ fn main() {
                 let requested = requested_section();
                 if std::mem::take(&mut app.screen_access_asked) && requested.is_none() {
                     app.refresh();
+                } else if let Some((section, auto_start)) = requested {
+                    app.go(section);
+                    if auto_start && section == Section::Updates {
+                        app.updates.start();
+                    }
                 } else {
-                    app.go(requested.unwrap_or(app.section));
+                    app.go(app.section);
                 }
                 if let Some((kind, was)) = app.passcode_asked.take() {
                     // the design's notices at the end of a passcode flow (os/system.js)

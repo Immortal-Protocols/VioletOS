@@ -525,6 +525,23 @@ impl Agent {
         self.send(0x10, v.to_string().as_bytes());
     }
 
+    /// (9 Dec, night, the owner: "messages sometimes don't reach the agent") words for the agent go over
+    /// both paths: the direct one can die without a word (a NAT forgets it) while it still counts as up,
+    /// and what went into it was lost. Sealed once, the Mac opens each counter once (Secure.swift
+    /// `replay`), so the copy that arrives second is dropped there.
+    fn send_json_sure(&mut self, v: Value) {
+        let Some(s) = self.session.as_mut() else { return };
+        let body = v.to_string();
+        let mut plain = Vec::with_capacity(body.len() + 1);
+        plain.push(0x10);
+        plain.extend_from_slice(body.as_bytes());
+        let m = s.seal(&plain);
+        if let (Some(d), Some(_)) = (&self.direct, &self.direct_up) {
+            let _ = d.send(direct::Cmd::Send(m.clone()));
+        }
+        self.relay_send(m);
+    }
+
     fn offer_hello(&mut self) {
         let mode = if self.paired() { secure::SESSION } else { secure::PAIRING };
         // Pairing with a code the Mac showed: prove we read its secret.

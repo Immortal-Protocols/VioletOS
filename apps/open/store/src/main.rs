@@ -46,6 +46,18 @@ const SHEET_KEY: &str = "__sheet__";
 
 /// The catalogue as the handset has it now: what is here, what the image's manifests say,
 /// and the cached/live `topic:violetos` GitHub apps.
+/// Put `pkg_id` on the list of your own applications (`fp.mineApps`, comma separated).
+fn mark_mine(pkg_id: &str) {
+    let now = violet::sys("get fp.mineApps");
+    let now = now.trim();
+    let mut names: Vec<&str> = if now.starts_with("error") { Vec::new() } else { now.split(',').filter(|n| !n.is_empty() && *n != "-").collect() };
+    if pkg_id.is_empty() || pkg_id.contains([',', ' ']) || names.contains(&pkg_id) {
+        return;
+    }
+    names.push(pkg_id);
+    violet::sys(&format!("set fp.mineApps {}", names.join(",")));
+}
+
 fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
     let mut all = catalogue::build_with_remote(&read("/apps/.home"), &read("/apps/.manifests"), remote);
@@ -525,7 +537,8 @@ struct Store {
     shot: Option<Canvas>,
     /// A game that has arrived is in the Arcade, and a notice says so: its name, and its way
     /// in and out (it drops in on the glide and goes back up, as every notice does).
-    notice: Option<(String, parts::Dropping)>,
+    /// a notice from the top: its first words (strong), the rest, and its movement
+    notice: Option<(String, String, parts::Dropping)>,
 }
 
 impl Store {
@@ -619,6 +632,11 @@ impl Store {
                 }
                 github::WorkerMsg::InstallDone(outcome) => match outcome {
                     github::InstallOutcome::Ok { key, pkg_id } => {
+                        // (9 Dec, night) one of your own applications: Home's hold menu then offers its
+                        // Open source (hold.rs `rows_for` reads `fp.mineApps`)
+                        if self.entries.iter().any(|e| e.key == key && e.mine()) {
+                            mark_mine(&pkg_id);
+                        }
                         self.fetching.remove(&key);
                         self.downloading.remove(&key);
                         self.no_release.remove(&key);
@@ -708,8 +726,8 @@ impl Store {
             self.downloading.remove(&key);
             // a game goes to the Arcade (round 25); the Arcade holds it from here
             if let Some(game) = self.entries.iter().find(|e| e.key == key && e.game()) {
-                let was = self.notice.take().map(|(_, n)| n);
-                self.notice = Some((game.title.clone(), parts::Dropping::new(NOTICE, was, Instant::now())));
+                let was = self.notice.take().map(|(_, _, n)| n);
+                self.notice = Some((game.title.clone(), "is in the Arcade".into(), parts::Dropping::new(NOTICE, was, Instant::now())));
             }
             self.landed.insert(key, Instant::now());
         }
@@ -792,7 +810,10 @@ impl Store {
     /// Where the rows of a list begin in Studio (a search, or a list opened from the first page,
     /// under its line back).
     fn list_top(&self) -> f32 {
-        let top = self.field_top() + fp::studio::FIELD_H + studio::BELOW_FIELD;
+        // (9 Dec, night, the owner: "the results should have the same top padding as the All, Games,
+        // Tools, Media switch") a search's results stand where the switch stands, 12 under the field
+        let under = if self.query.trim().is_empty() { studio::BELOW_FIELD } else { studio::SWITCH_UNDER_FIELD };
+        let top = self.field_top() + fp::studio::FIELD_H + under;
         if self.drill.is_some() && self.query.trim().is_empty() { top + studio::BACK_H } else { top }
     }
 
@@ -1143,7 +1164,7 @@ impl Store {
         match fp::ask_agent(request) {
             Ok(()) => true,
             Err(_) => {
-                self.message = "Couldn’t open the agent".into();
+                self.tell("Couldn’t open the agent");
                 false
             }
         }
@@ -1152,7 +1173,7 @@ impl Store {
     fn open(&mut self, id: &str) {
         let _ = violet::sys(&format!("set home.restore {id}"));
         if fp::request_open(id).is_err() {
-            self.message = "Couldn’t open this application".into()
+            self.tell("Couldn’t open this application")
         }
     }
 
@@ -1338,7 +1359,7 @@ impl Store {
                             self.entries = catalog(&self.remote);
                         }
                     } else if !mine_page(&entry.id) {
-                        self.message = "Couldn’t open My Violet".into();
+                        self.tell("Couldn’t open My Violet");
                     }
                     return;
                 }
@@ -1731,15 +1752,15 @@ impl Store {
             self.page = None;
         }
         // the notice moves only on its way in and out: standing, it asks for no frames
-        if let Some((_, notice)) = self.notice.as_mut() {
+        if let Some((_, _, notice)) = self.notice.as_mut() {
             notice.step(now, held_ms().is_some());
         }
-        let gone = self.notice.as_ref().is_some_and(|(_, n)| n.gone());
+        let gone = self.notice.as_ref().is_some_and(|(_, _, n)| n.gone());
         if gone {
             self.notice = None;
         }
         // (and the frame it has gone in, drawn without it)
-        let noticing = gone || self.notice.as_ref().is_some_and(|(_, n)| n.moving());
+        let noticing = gone || self.notice.as_ref().is_some_and(|(_, _, n)| n.moving());
         let clocks = held_ms().is_none() && (!self.fetching.is_empty() || !self.landed.is_empty() || self.building.is_some());
         // (a key on its way down or back, drawn where its spring has it)
         let pressing = self.presses.moving();
@@ -1874,7 +1895,7 @@ impl Store {
         let now = Instant::now();
         let keys = self.keyboard.next_tick().filter(|_| self.typing.is_some()).map(|at| at.saturating_duration_since(now));
         // a notice that stands wakes the screen when it is time for it to go
-        let notice = self.notice.as_ref().and_then(|(_, n)| n.due(now)).filter(|_| held_ms().is_none());
+        let notice = self.notice.as_ref().and_then(|(_, _, n)| n.due(now)).filter(|_| held_ms().is_none());
         let worker = (self.refreshing || !self.downloading.is_empty()).then_some(Duration::from_millis(60));
         // a press held back in the list, or a quick tap waiting for its flash to be over
         let held = self.held.wait(now);
@@ -2035,7 +2056,16 @@ impl Store {
             // a search that found nothing offers to build it (os.offer, the system's bar)
             let frame = self.film_step();
             self.film_drawn.set(frame);
-            parts::offer(cv, f, studio::X, self.row_top(0), studio::W, "Build", self.query.trim(), frame, false, self.pressed == Some(Target::Build));
+            // (9 Dec, night, the owner: "that should be the Build with Violet thing, that's always there
+            // when you search something and there are no results") Studio's black key with the agent's
+            // ring, as search's Ask Violet: the words it builds from in it
+            let _ = frame;
+            let style = fp::Style { mono: false, size: 15.0, line: 20.0, weight: 400, tracking_em: 0.0, uppercase: false };
+            let words = fp::parts::one_line_text(f, style, &format!("Build with Violet: {}", self.query.trim()), studio::W - 48.0 - 38.0);
+            let t = 0.0;
+            fp::studio::key(cv, f, studio::X, self.row_top(0), studio::W, 63.0, &words, true, self.pressed == Some(Target::Build), 28.0, |cv, x, top, side, ink| {
+                fp::ring::draw(cv, x + side / 2.0, top + side / 2.0, side, fp::ring::Mode::Hand, t, ink);
+            });
         } else {
             self.draw_studio_rows(cv, f, low);
         }
@@ -2346,6 +2376,18 @@ impl Store {
         reach
     }
 
+    /// (9 Dec, night, the owner: "redesign the Couldn't open My Violet pop-up") in Studio what could not
+    /// be done comes down from the top as the system's notice and leaves again (the Arcade's notice,
+    /// parts::notice); the classic look keeps its line at the foot.
+    fn tell(&mut self, words: &str) {
+        if fp::studio::on() {
+            let was = self.notice.take().map(|(_, _, n)| n);
+            self.notice = Some((words.to_string(), String::new(), parts::Dropping::new(NOTICE, was, Instant::now())));
+        } else {
+            self.message = words.into();
+        }
+    }
+
     /// Something could not be done: said on the strong surface, its foot at `foot`.
     fn draw_message(&self, cv: &mut Canvas, f: &Typography, foot: f32) {
         let (h, label) = (size::CONTROL_MD, fp::t().label);
@@ -2363,8 +2405,8 @@ impl Store {
             self.presses.let_go();
         }
         self.draw_screen(cv, f, old);
-        if let Some((name, n)) = &self.notice {
-            parts::notice(cv, f, name, "is in the Arcade", None, false, n.top());
+        if let Some((name, rest, n)) = &self.notice {
+            parts::notice(cv, f, name, rest, None, false, n.top());
         }
     }
 
@@ -3064,9 +3106,9 @@ mod tests {
             s.entries[i].installed = true;
         }
         s.arrivals();
-        assert_eq!(s.notice.as_ref().map(|(name, _)| name.as_str()), Some("Moon Lander"));
+        assert_eq!(s.notice.as_ref().map(|(name, _, _)| name.as_str()), Some("Moon Lander"));
         // it drops in from above on the glide, and standing it asks for no frames
-        let n = s.notice.as_ref().unwrap().1;
+        let n = s.notice.as_ref().unwrap().2;
         assert!(n.moving() && n.top() < parts::NOTICE_TOP);
         // nothing is said of Weather: on the handset Home shows only what is built for it
         s.notice = None;

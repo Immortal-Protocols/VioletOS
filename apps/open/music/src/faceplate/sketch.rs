@@ -62,7 +62,7 @@ mod tests {
     #[test]
     fn every_genre_has_the_browsers_drawing_at_both_sizes() {
         for name in DRAWN {
-            for side in [56.0] {
+            for side in [56.0, 112.0] {
                 assert!(pixels::has(name, side * SCALE), "{name} at {side}");
             }
         }

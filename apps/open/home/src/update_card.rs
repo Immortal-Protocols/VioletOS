@@ -1,0 +1,350 @@
+//! Compact Studio Home card shown right under the header whenever a signed
+//! VioletOS system update is available, downloading, or staged and ready to
+//! restart. Mirrors `build.rs`: occupies `room()` above the bento tiles and
+//! scrolls with them.
+use std::cell::Cell;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use violet::faceplate::{self as fp, parts, studio as st, tokens::layout, Typography};
+use violet::{Canvas, Color, Rect};
+
+/// Card height (Studio standard 64 pt row; 76 pt while showing the 3 pt progress bar).
+pub const HEIGHT: f32 = 64.0;
+pub const HEIGHT_PROGRESS: f32 = 76.0;
+const RADIUS: f32 = st::ROW_RADIUS;
+const ICON_X: f32 = 20.0;
+const ICON_SIZE: f32 = 30.0;
+const WORDS_X: f32 = 62.0;
+const WORDS_RIGHT: f32 = 40.0;
+const LINE_IN: f32 = 20.0;
+const LINE_UP: f32 = 10.0;
+const LINE_H: f32 = 3.0;
+const CHEVRON_RIGHT: f32 = 20.0;
+/// Subtle 3-frame hand-drawn squiggly boil interval (ms).
+pub const BOIL_EVERY: f64 = 260.0;
+
+const TRACK: Color = 0xFFD6D6D6;
+
+pub const UPDATE_URL: Option<&str> = option_env!("VIOLET_UPDATE_URL");
+pub const SYSTEM_VERSION: Option<&str> = option_env!("VIOLET_SYSTEM_VERSION");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Banner {
+    /// A newer signed system version is advertised by the OTA feed.
+    Available(u32),
+    /// Settings is currently downloading or verifying the update.
+    Downloading { version: u32, pct: u8 },
+    /// Settings has staged the update into the inactive A/B slot.
+    Ready(u32),
+}
+
+impl Banner {
+    pub fn height(&self) -> f32 {
+        match self {
+            Banner::Downloading { .. } => HEIGHT_PROGRESS,
+            Banner::Available(_) | Banner::Ready(_) => HEIGHT,
+        }
+    }
+
+    pub fn parse_setting(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() || s == "-" {
+            return None;
+        }
+        let mut parts = s.split('|');
+        match parts.next()? {
+            "avail" => Some(Banner::Available(parts.next()?.parse().ok()?)),
+            "dl" => {
+                let version = parts.next()?.parse().ok()?;
+                let pct = parts.next()?.parse::<u8>().ok()?.min(100);
+                Some(Banner::Downloading { version, pct })
+            }
+            "ready" => Some(Banner::Ready(parts.next()?.parse().ok()?)),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn format_setting(&self) -> String {
+        match *self {
+            Banner::Available(v) => format!("avail|{v}"),
+            Banner::Downloading { version, pct } => format!("dl|{version}|{}", pct.min(100)),
+            Banner::Ready(v) => format!("ready|{v}"),
+        }
+    }
+}
+
+thread_local! {
+    /// Height currently reserved by the update card above Home's tiles (`0.0` when hidden).
+    static RESERVED: Cell<f32> = const { Cell::new(0.0) };
+}
+
+pub fn shown() -> bool {
+    RESERVED.with(Cell::get) > 0.0
+}
+
+pub fn show(banner: Option<&Banner>) -> bool {
+    let next = banner.map_or(0.0, Banner::height);
+    let prev = RESERVED.with(|r| r.replace(next));
+    (prev - next).abs() > 0.5
+}
+
+pub fn room() -> f32 {
+    let h = RESERVED.with(Cell::get);
+    if h > 0.0 {
+        h + layout::SEAM
+    } else {
+        0.0
+    }
+}
+
+pub fn rest(top: f32) -> Rect {
+    let h = RESERVED.with(Cell::get).max(HEIGHT);
+    fp::bounds(
+        layout::MARGIN,
+        top,
+        fp::tokens::device::HANDSET.width - 2.0 * layout::MARGIN,
+        h,
+    )
+}
+
+pub fn frame(ms: f64) -> u8 {
+    if fp::look().settings.is("reduce", "on") {
+        return 0;
+    }
+    ((ms.max(0.0) / BOIL_EVERY).floor() as u64 % 3) as u8
+}
+
+pub fn next(ms: f64) -> Option<f64> {
+    if fp::look().settings.is("reduce", "on") {
+        return None;
+    }
+    Some(BOIL_EVERY - ms.max(0.0).rem_euclid(BOIL_EVERY))
+}
+
+pub fn icon_area(r: Rect) -> Rect {
+    let s = fp::SCALE;
+    let x0 = r.x0 + ((ICON_X - 4.0) * s).round() as i32;
+    let y0 = r.y0 + (((HEIGHT - ICON_SIZE) * 0.5 - 4.0) * s).round() as i32;
+    let side = ((ICON_SIZE + 8.0) * s).round() as i32;
+    Rect::new(x0, y0, x0 + side, y0 + side)
+}
+
+/// Extract the numeric `version` field from a schema-1 OTA `feed.json`.
+pub fn parse_feed_version(body: &str) -> Option<u32> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let ver = v.get("version")?.as_u64()?;
+    u32::try_from(ver).ok()
+}
+
+pub fn current_system_version() -> Option<u32> {
+    SYSTEM_VERSION.and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+/// Resolve the effective banner from `ui.update` (published by Settings while
+/// downloading/ready) and the background feed check's discovered version.
+pub fn resolve(setting: &str, discovered: Option<u32>, current: Option<u32>) -> Option<Banner> {
+    if let Some(b) = Banner::parse_setting(setting) {
+        // Ignore stale ready/avail banners if the running system already caught up.
+        if let Some(cur) = current {
+            match b {
+                Banner::Available(v) | Banner::Ready(v) if v <= cur => return None,
+                _ => {}
+            }
+        }
+        return Some(b);
+    }
+    match (discovered, current) {
+        (Some(v), Some(cur)) if v > cur => Some(Banner::Available(v)),
+        _ => None,
+    }
+}
+
+/// Spawn a quiet background thread that checks `VIOLET_UPDATE_URL` for a newer
+/// signed system version. Never blocks Home's UI loop.
+pub fn spawn_checker() -> Arc<Mutex<Option<u32>>> {
+    let latest: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    let (Some(url), Some(cur)) = (UPDATE_URL, current_system_version()) else {
+        return latest;
+    };
+    if !url.starts_with("https://") {
+        return latest;
+    }
+    let out = Arc::clone(&latest);
+    std::thread::spawn(move || {
+        // Wait briefly for network + NTP after boot before the first probe.
+        std::thread::sleep(Duration::from_secs(6));
+        let mut backoff = 15u64;
+        loop {
+            match violet::http::request_with_limit("GET", url, &[("User-Agent", "VioletOS-Home/1.0")], &[], 16 << 10) {
+                Ok(resp) if resp.status == 200 => {
+                    if let Some(ver) = parse_feed_version(&resp.text()) {
+                        let next = (ver > cur).then_some(ver);
+                        *out.lock().unwrap() = next;
+                    }
+                    // Checked cleanly; re-check every 15 minutes.
+                    std::thread::sleep(Duration::from_secs(15 * 60));
+                }
+                _ => {
+                    std::thread::sleep(Duration::from_secs(backoff));
+                    backoff = (backoff * 2).min(300);
+                }
+            }
+        }
+    });
+    latest
+}
+
+/// Draw a hand-drawn squiggly update mark (broken circular halo + downward arrow)
+/// matching Studio's rough-marker aesthetic with subtle 3-frame boil.
+fn draw_squiggly_icon(cv: &mut Canvas, x: f32, y: f32, size: f32, ink: Color, boil: u8) {
+    let s = fp::SCALE;
+    let k = size / 36.0;
+    let stroke = (2.6 * k * s).max(1.5);
+
+    // Deterministic micro-jitter per boil frame (<= 0.55 logical pt)
+    let j = |idx: usize| -> (f32, f32) {
+        let h = ((idx as u32).wrapping_mul(37) ^ (boil as u32).wrapping_mul(101)) % 9;
+        let dx = ((h % 3) as f32 - 1.0) * 0.42;
+        let dy = ((h / 3) as f32 - 1.0) * 0.42;
+        (dx, dy)
+    };
+    let pt = |px: f32, py: f32, idx: usize| -> (f32, f32) {
+        let (dx, dy) = j(idx);
+        ((x + (px + dx) * k) * s, (y + (py + dy) * k) * s)
+    };
+
+    // Organic squiggly outer halo (open slightly on the lower-left like a quick marker stroke)
+    let halo: [(f32, f32); 13] = [
+        (7.8, 16.8),
+        (8.6, 11.4),
+        (13.0, 7.6),
+        (18.6, 6.8),
+        (24.4, 8.2),
+        (28.2, 12.6),
+        (29.0, 18.2),
+        (27.6, 23.8),
+        (23.4, 27.8),
+        (17.8, 29.0),
+        (12.4, 27.6),
+        (8.8, 24.4),
+        (7.8, 21.4),
+    ];
+    for i in 0..halo.len() - 1 {
+        let a = pt(halo[i].0, halo[i].1, i);
+        let b = pt(halo[i + 1].0, halo[i + 1].1, i + 1);
+        cv.line(a.0, a.1, b.0, b.1, stroke, ink);
+    }
+
+    // Slightly curved vertical arrow stem
+    let stem: [(f32, f32); 4] = [(18.2, 11.4), (17.9, 15.2), (18.3, 19.0), (18.0, 22.6)];
+    for i in 0..stem.len() - 1 {
+        let a = pt(stem[i].0, stem[i].1, 20 + i);
+        let b = pt(stem[i + 1].0, stem[i + 1].1, 21 + i);
+        cv.line(a.0, a.1, b.0, b.1, stroke, ink);
+    }
+
+    // Hand-drawn arrowhead
+    let head: [(f32, f32); 5] = [
+        (13.5, 18.6),
+        (15.8, 20.8),
+        (18.1, 23.0),
+        (20.5, 20.7),
+        (22.8, 18.3),
+    ];
+    for i in 0..head.len() - 1 {
+        let a = pt(head[i].0, head[i].1, 30 + i);
+        let b = pt(head[i + 1].0, head[i + 1].1, 31 + i);
+        cv.line(a.0, a.1, b.0, b.1, stroke, ink);
+    }
+}
+
+fn draw_chevron(cv: &mut Canvas, cx: f32, cy: f32, ink: Color) {
+    let s = fp::SCALE;
+    let w = 1.8 * s;
+    cv.line((cx - 2.5) * s, (cy - 4.5) * s, (cx + 2.0) * s, cy * s, w, ink);
+    cv.line((cx + 2.0) * s, cy * s, (cx - 2.5) * s, (cy + 4.5) * s, w, ink);
+}
+
+pub fn draw(
+    cv: &mut Canvas,
+    f: &Typography,
+    banner: &Banner,
+    r: Rect,
+    visible: Rect,
+    pressed: bool,
+    ms: f64,
+) {
+    let s = fp::SCALE;
+    let clip = cv.clip();
+    cv.set_clip(clip.intersect(visible));
+
+    let fill = if pressed { st::PRESSED } else { st::TILE };
+    cv.round_rect(r, RADIUS * s, fill);
+
+    let x0 = r.x0 as f32 / s;
+    let y0 = r.y0 as f32 / s;
+    let w = (r.x1 - r.x0) as f32 / s;
+
+    let (title, sub, pct): (&str, String, Option<u8>) = match *banner {
+        Banner::Available(v) => ("Update available", format!("VioletOS {v} \u{00B7} Tap to install"), None),
+        Banner::Downloading { pct, .. } => ("Updating VioletOS", format!("Downloading\u{2026} {pct}%"), Some(pct)),
+        Banner::Ready(_) => ("Tap to restart", "VioletOS Fogona is ready".to_string(), None),
+    };
+
+    let icon_y = y0 + (HEIGHT - ICON_SIZE) * 0.5;
+    draw_squiggly_icon(cv, x0 + ICON_X, icon_y, ICON_SIZE, st::INK, frame(ms));
+
+    let text_w = (w - WORDS_X - WORDS_RIGHT).max(40.0);
+    let style = st::text_style();
+    parts::clip(cv, f, style, title, x0 + WORDS_X, y0 + 13.0, text_w, st::INK);
+    parts::clip(cv, f, style, &sub, x0 + WORDS_X, y0 + 33.0, text_w, st::SOFT);
+
+    if let Some(pct) = pct {
+        let bar_x = x0 + LINE_IN;
+        let bar_w = (w - 2.0 * LINE_IN).max(20.0);
+        let bar_y = y0 + HEIGHT_PROGRESS - LINE_UP - LINE_H;
+        let track = fp::bounds(bar_x, bar_y, bar_w, LINE_H);
+        cv.round_rect(track, (LINE_H * 0.5) * s, TRACK);
+        let fill_w = (bar_w * (pct as f32 / 100.0)).max(LINE_H);
+        let done = fp::bounds(bar_x, bar_y, fill_w.min(bar_w), LINE_H);
+        cv.round_rect(done, (LINE_H * 0.5) * s, st::INK);
+    } else {
+        draw_chevron(cv, x0 + w - CHEVRON_RIGHT, y0 + HEIGHT * 0.5, st::FAINT);
+    }
+
+    cv.set_clip(clip);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_feed_version_and_setting_roundtrip() {
+        let json = r#"{"schema":1,"board":"fogona","version":5,"bundle_url":"https://downloads.tellviolet.com/os/fogona/fogona-v5.vota"}"#;
+        assert_eq!(parse_feed_version(json), Some(5));
+        assert_eq!(parse_feed_version("not json"), None);
+
+        for b in [
+            Banner::Available(5),
+            Banner::Downloading { version: 5, pct: 42 },
+            Banner::Ready(5),
+        ] {
+            let s = b.format_setting();
+            assert_eq!(Banner::parse_setting(&s), Some(b));
+        }
+        assert_eq!(Banner::parse_setting("-"), None);
+    }
+
+    #[test]
+    fn resolve_prefers_live_settings_state_and_hides_stale() {
+        assert_eq!(resolve("", Some(5), Some(4)), Some(Banner::Available(5)));
+        assert_eq!(resolve("", Some(4), Some(4)), None);
+        assert_eq!(resolve("dl|5|60", Some(5), Some(4)), Some(Banner::Downloading { version: 5, pct: 60 }));
+        assert_eq!(resolve("ready|5", Some(5), Some(4)), Some(Banner::Ready(5)));
+        // Once running version catches up to 5, stale ready|5 hides automatically.
+        assert_eq!(resolve("ready|5", Some(5), Some(5)), None);
+    }
+}

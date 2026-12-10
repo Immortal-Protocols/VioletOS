@@ -2444,12 +2444,13 @@ impl Agent {
             return;
         }
         if self.session.is_none() {
-            self.composer.message = "Waiting for the paired Mac".into();
+            // (9 Dec, night) not left standing in the field: kept, and sent the moment the Mac is there
+            self.submit_handoff(message);
             return;
         }
         // handing words to the agent (agent.js `say`)
         fp::feel::haptic("press");
-        self.send_json(serde_json::json!({"t":"typed","text":message}));
+        self.send_json_sure(serde_json::json!({"t":"typed","text":message}));
         self.composer.typing = false;
         self.composer.draft.clear();
         self.composer.attachments.clear();
@@ -2505,7 +2506,7 @@ impl Agent {
         if self.session.is_some() {
             self.pending_send = None;
             fp::feel::haptic("press");
-            self.send_json(serde_json::json!({"t": "typed", "text": request}));
+            self.send_json_sure(serde_json::json!({"t": "typed", "text": request}));
             self.composer.message.clear();
         } else {
             self.pending_send = Some(request);
@@ -2527,7 +2528,7 @@ impl Agent {
         }
         let Some(request) = self.pending_send.take() else { return };
         fp::feel::haptic("press");
-        self.send_json(serde_json::json!({"t": "typed", "text": request}));
+        self.send_json_sure(serde_json::json!({"t": "typed", "text": request}));
         self.composer.message.clear();
         self.dirty = true;
     }
