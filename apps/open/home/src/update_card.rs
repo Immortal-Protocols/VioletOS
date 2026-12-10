@@ -376,7 +376,7 @@ pub fn start_in_place_update(version_hint: u32) {
 
 /// Draw a hand-drawn squiggly update mark (broken circular halo + downward arrow)
 /// matching Studio's rough-marker aesthetic with subtle 3-frame boil.
-fn draw_squiggly_icon(cv: &mut Canvas, x: f32, y: f32, size: f32, ink: Color, boil: u8) {
+pub(crate) fn draw_squiggly_icon(cv: &mut Canvas, x: f32, y: f32, size: f32, ink: Color, boil: u8) {
     let s = fp::SCALE;
     let k = size / 36.0;
     let stroke = (2.6 * k * s).max(1.5);

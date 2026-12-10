@@ -81,3 +81,19 @@ Dedicated Fogona handsets run VioletOS across two boot slots (`boot_a` and `boot
 2. **Return a dev phone to official production OTAs:**
    - **Fastest (if your other slot still holds the Release image):** Switch active slot in Fastboot (`fastboot set_active a` or `b`) and reboot.
    - **Otherwise:** Flash an official signed Release `boot.img` over USB (`fastboot flash boot_a <release-boot.img>`). Your `/data`, apps, and pairings stay intact, and your handset is immediately back on Key ID 1 official OTAs.
+
+---
+
+## "What's new" Release Notes (LLM-Generated)
+
+Before cutting a production OS OTA release (`tools/publish_ota.py`), generate the phone's one-time **"What's new"** screen notes using a two-pass LLM workflow:
+
+```bash
+python3 tools/whats_new.py generate --version <N> --date "10 December"
+python3 tools/whats_new.py validate image/whats-new/v<N>.json
+```
+
+1. **Pass 1 (Draft):** `tools/whats_new.py` gathers commits since the previous `os-v*` git tag and invokes the local LLM CLI (`codex` or `claude`) to draft the top 3 owner-facing phone features (plain sentence case, <= 75 chars, valid Studio marker picture).
+2. **Pass 2 (Fact-check):** A second LLM pass checks every line against the codebase (feature exists, reachable on that handset, exact UI labels) and writes `image/whats-new/v<N>.json`.
+3. **Pack & graceful fallback:** `tools/build_initfs.py` automatically packs `image/whats-new/v<VIOLET_SYSTEM_VERSION>.json` into `/etc/whats-new.json` inside the signed image. If notes are missing for a version, the build still succeeds cleanly and Home simply skips the screen.
+4. **Tagging:** Tag shipped OS versions as `os-v<N>` so the next release automatically scopes its commit range.
