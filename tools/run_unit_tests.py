@@ -1556,9 +1556,32 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("ellis_smc", ["targets/moto-g-pure/test_ellis_smc.c", "targets/moto-g-pure/test_ellis_reference.c"], "build/tests/bootchain/ellis-smc", [*sys_c_flags, "-Werror"]),
         ("ellis_park", ["targets/moto-g-pure/test_ellis_park.c"], "build/tests/bootchain/ellis-park", [*sys_c_flags, "-Werror", "-pthread"]),
         ("radio_memory", ["targets/moto-g-pure/test_radio_memory.c"], "build/tests/bootchain/radio-memory", ["-std=c11", "-Wall", "-Wextra", "-Werror"]),
+        ("fogona_mmu", ["targets/moto-g-play-2024/test_fg_mmu.c"], "build/tests/bootchain/fogona-mmu", ["-std=c11", "-Wall", "-Wextra", "-Werror"]),
     ]
     for name, srcs, outp, flags in c_tests:
         add_cc_test(dag, cas, cc_bin, name, [REPO / s for s in srcs], REPO / outp, flags)
+    bearssl_dir = REPO / "build/sel4/bearssl-0.6"
+    add_cc_test(
+        dag, cas, cc_bin, "fogona_ufs_fw",
+        [
+            REPO / "targets/moto-g-play-2024/test_ufs_fw.c",
+            REPO / "targets/moto-g-play-2024/loader/ufs_fw.c",
+            REPO / "targets/moto-g-play-2024/loader/lz4.c",
+            bearssl_dir / "src/hash/sha2small.c",
+            bearssl_dir / "src/codec/dec32be.c",
+            bearssl_dir / "src/codec/enc32be.c",
+        ],
+        REPO / "build/tests/fogona-ufs-fw",
+        [
+            "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+            "-DFG_HOST_TEST=1",
+            "-DBR_USE_UNIX_TIME=0", "-DBR_USE_URANDOM=0", "-DBR_USE_GETENTROPY=0",
+            "-I", str(REPO / "targets/moto-g-play-2024"),
+            "-I", str(bearssl_dir / "inc"),
+            "-I", str(bearssl_dir / "src"),
+        ],
+        deps=["prep:bearssl"], priority=12,
+    )
 
     # --- All Python test scripts ---
     python_scripts: list[tuple[str, list[str], int]] = [
@@ -1572,6 +1595,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("test_model_daemon", ["companion/mac/voice/violet_voice/tests/test_model_daemon.py"], 8),
         ("test_wifi_soak", ["targets/moto-g-play-2024/test_wifi_soak.py"], 12),
         ("test_speaker_graph", ["targets/moto-g-play-2024/test_speaker_graph.py"], 12),
+        ("test_fw_manifest", ["targets/moto-g-play-2024/test_fw_manifest.py"], 12),
         ("test_net_layout", ["tools/test_net_layout.py"], 15),
         ("test_net_relay", ["tools/test_net_relay.py"], 12),
         ("test_power_tables", ["tools/test_power_tables.py"], 15),

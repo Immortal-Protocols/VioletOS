@@ -184,6 +184,64 @@ static int memshare_memory_probe(void (*log_value)(const char *, unsigned long))
     return !status && !result;
 }
 
+int fogona_modem_pas_prepare(const unsigned char *mdt, unsigned mdt_size,
+                             unsigned long base, unsigned long span,
+                             void (*log_value)(const char *, unsigned long))
+{
+    if (!mdt || mdt_size != METADATA_SIZE || base != MODEM_BASE ||
+        span == 0ul || span > MODEM_END - MODEM_BASE)
+        return -1;
+    uint64_t result;
+    log_value("modem: querying PAS ", MODEM_PERIPHERAL);
+    uint64_t error = scm(SCM_INFO_FAST, 1, 0x02000201u, 0, 0, 0, &result);
+    if (error || result != 1) {
+        log_value("modem: PAS unavailable ", error ? error : result);
+        return -2;
+    }
+    copy_to(METADATA_PA, mdt, METADATA_SIZE);
+    log_value("modem: init image ", METADATA_PA);
+    // SCM arginfo 0x82 means two arguments, a scalar and a read/write buffer.
+    error = scm(SCM_PAS_INIT_IMAGE, 0x82, MODEM_PERIPHERAL, METADATA_PA, 0, 0, &result);
+    if (error || result) {
+        log_value("modem: init failed ", error ? error : result);
+        return -3;
+    }
+    log_value("modem: memory setup ", span);
+    error = scm(SCM_PAS_MEM_SETUP, 3, MODEM_PERIPHERAL, MODEM_BASE, span, 0, &result);
+    if (error || result) {
+        log_value("modem: memory setup failed ", error ? error : result);
+        return -4;
+    }
+    return 0;
+}
+
+void fogona_modem_pas_finish(unsigned count, void (*log_value)(const char *, unsigned long))
+{
+#ifdef FOGONA_WLAN_LOADER
+    (void)count;
+    /* Start the remote only once seL4 has initialized the interrupt
+       controller and the supervisor has wired its Radio and timer. */
+    if (rfs_memory_probe(log_value) && memshare_memory_probe(log_value)) {
+        volatile struct FgWlanHandoff *handoff = (void *)(uintptr_t)FG_WLAN_HANDOFF;
+        __asm__ volatile("dsb sy" ::: "memory");
+        handoff->ready = FG_WLAN_PREPARED;
+    }
+#else
+    uint64_t result;
+    log_value("modem: authenticating ", count);
+    uint64_t error = scm(SCM_PAS_AUTH_AND_RESET, 1, MODEM_PERIPHERAL, 0, 0, 0, &result);
+    if (error || result) log_value("modem: authentication failed ", error ? error : result);
+    else {
+        log_value("modem: PAS accepted the image ", MODEM_PERIPHERAL);
+        extern __attribute__((visibility("hidden"))) unsigned rfs_enabled;
+        extern int rfs_prepare(void (*log_value)(const char *, unsigned long));
+        rfs_enabled = rfs_memory_probe(log_value) && rfs_prepare(log_value);
+        memshare_enabled = rfs_enabled && memshare_memory_probe(log_value);
+        fogona_modem_glink(log_value);
+    }
+#endif
+}
+
 void fogona_modem_boot(const unsigned char *image, unsigned long size,
                        void (*log_value)(const char *, unsigned long))
 {
@@ -220,53 +278,14 @@ void fogona_modem_boot(const unsigned char *image, unsigned long size,
         return;
     }
 
-    uint64_t result;
-    log_value("modem: querying PAS ", MODEM_PERIPHERAL);
-    uint64_t error = scm(SCM_INFO_FAST, 1, 0x02000201u, 0, 0, 0, &result);
-    if (error || result != 1) {
-        log_value("modem: PAS unavailable ", error ? error : result);
-        return;
-    }
-    copy_to(METADATA_PA, image + metadata, METADATA_SIZE);
-    log_value("modem: init image ", METADATA_PA);
-    // SCM arginfo 0x82 means two arguments, a scalar and a read/write buffer.
-    error = scm(SCM_PAS_INIT_IMAGE, 0x82, MODEM_PERIPHERAL, METADATA_PA, 0, 0, &result);
-    if (error || result) {
-        log_value("modem: init failed ", error ? error : result);
-        return;
-    }
     unsigned long span = (end - MODEM_BASE + 4095u) & ~4095ul;
-    log_value("modem: memory setup ", span);
-    error = scm(SCM_PAS_MEM_SETUP, 3, MODEM_PERIPHERAL, MODEM_BASE, span, 0, &result);
-    if (error || result) {
-        log_value("modem: memory setup failed ", error ? error : result);
+    if (fogona_modem_pas_prepare(image + metadata, METADATA_SIZE, MODEM_BASE, span, log_value) != 0)
         return;
-    }
     for (unsigned i = 0; i < count; ++i) {
         const unsigned char *record = image + 16 + 16 * i;
         unsigned pa = u32(record), memory = u32(record + 4), len = u32(record + 12);
         copy_to(pa, image + u32(record + 8), len);
         zero_to((unsigned long)pa + len, memory - len);
     }
-#ifdef FOGONA_WLAN_LOADER
-    /* Start the remote only once seL4 has initialized the interrupt
-       controller and the supervisor has wired its Radio and timer. */
-    if (rfs_memory_probe(log_value) && memshare_memory_probe(log_value)) {
-        volatile struct FgWlanHandoff *handoff = (void *)(uintptr_t)FG_WLAN_HANDOFF;
-        __asm__ volatile("dsb sy" ::: "memory");
-        handoff->ready = FG_WLAN_PREPARED;
-    }
-#else
-    log_value("modem: authenticating ", count);
-    error = scm(SCM_PAS_AUTH_AND_RESET, 1, MODEM_PERIPHERAL, 0, 0, 0, &result);
-    if (error || result) log_value("modem: authentication failed ", error ? error : result);
-    else {
-        log_value("modem: PAS accepted the image ", MODEM_PERIPHERAL);
-        extern __attribute__((visibility("hidden"))) unsigned rfs_enabled;
-        extern int rfs_prepare(void (*log_value)(const char *, unsigned long));
-        rfs_enabled = rfs_memory_probe(log_value) && rfs_prepare(log_value);
-        memshare_enabled = rfs_enabled && memshare_memory_probe(log_value);
-        fogona_modem_glink(log_value);
-    }
-#endif
+    fogona_modem_pas_finish(count, log_value);
 }

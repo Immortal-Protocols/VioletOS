@@ -525,55 +525,30 @@ class TestBootASafetyInvariants(unittest.TestCase):
                         ["fastboot", "-s", "ZL8326V44M", "flash", part, "/tmp/boot.img"]
                     )
 
-    def test_init_boot_a_stub_safety_gate(self) -> None:
-        import struct
-
-        hdr = bytearray(4096)
-        hdr[:8] = b"ANDROID!"
-        struct.pack_into("<I", hdr, 20, 1584)
-        struct.pack_into("<I", hdr, 40, 4)
-
+    def test_init_boot_partitions_always_refused_over_fastboot(self) -> None:
+        for cmd in (
+            ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_a", "/tmp/empty_init_boot.img"],
+            ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_b", "/tmp/empty_init_boot.img"],
+            ["fastboot", "-s", "ZL8326V44M", "erase", "init_boot_a"],
+            ["fastboot", "-s", "ZL8326V44M", "erase", "init_boot_b"],
+        ):
+            with self.subTest(cmd=cmd):
+                with self.assertRaises(vd.SafetyError):
+                    vd.validate_fastboot_command(cmd)
         with tempfile.TemporaryDirectory() as td:
-            valid_stub = Path(td) / "empty_init_boot.img"
-            valid_stub.write_bytes(hdr)
-
-            bad_ramdisk = bytearray(hdr)
-            struct.pack_into("<I", bad_ramdisk, 12, 4096)
-            bad_rd_path = Path(td) / "nonempty_init_boot.img"
-            bad_rd_path.write_bytes(bad_ramdisk)
-
-            too_long = Path(td) / "too_long.img"
-            too_long.write_bytes(bytes(hdr) + b"\0")
-
-            # Valid empty stub allowed ONLY when allow_init_boot_a_stub=True on init_boot_a.
-            vd.validate_fastboot_command(
-                ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_a", str(valid_stub)],
-                allow_init_boot_a_stub=True,
-            )
-            # Without explicit opt-in, even the valid empty stub is refused.
-            with self.assertRaises(vd.SafetyError):
-                vd.validate_fastboot_command(
-                    ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_a", str(valid_stub)],
-                )
-            # Non-empty ramdisk, wrong length, or init_boot_b ALWAYS refused even with opt-in.
-            for cmd in (
-                ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_a", str(bad_rd_path)],
-                ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_a", str(too_long)],
-                ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_b", str(valid_stub)],
-            ):
-                with self.assertRaises(vd.SafetyError, msg=cmd):
-                    vd.validate_fastboot_command(cmd, allow_init_boot_a_stub=True)
-
-            plan = vd.build_handset_plan(
-                ROOT,
-                serial="ZL8326V44M",
-                out_dir=Path(td),
-                stub_init_boot_a=True,
-            )
+            plan = vd.build_handset_plan(ROOT, serial="ZL8326V44M", out_dir=Path(td))
             self.assertEqual(
-                plan["flash_steps"][3],
-                ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_a", str(Path(td).resolve() / "empty_init_boot.img")],
+                plan["flash_steps"],
+                [
+                    ["fastboot", "devices"],
+                    ["fastboot", "-s", "ZL8326V44M", "getvar", "product"],
+                    ["fastboot", "-s", "ZL8326V44M", "getvar", "current-slot"],
+                    ["fastboot", "-s", "ZL8326V44M", "flash", "boot_a", str(Path(td).resolve() / "boot.img")],
+                    ["fastboot", "-s", "ZL8326V44M", "reboot"],
+                ],
             )
+            with self.assertRaises(SystemExit):
+                vd.build_parser().parse_args(["handset", "--stub-init-boot-a"])
 
     def test_forbidden_verbs_and_missing_serial_raise_safety_error(self) -> None:
         bad_cmds = [

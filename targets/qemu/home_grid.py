@@ -4,9 +4,10 @@ ORDER = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps"
          "arcade", "chess", "meld", "health", "pixels",
          "violet-repos", "store", "settings", "community", "ladybird", "missions"]
 STUDIO_ORDER = [
-    "missions", "locomo", "music", "recorder", "compass", "calculator",
-    "notes", "faceplate-notes", "arcade", "health", "violet-repos", "store",
-    "settings", "myviolet", "maps", "chess", "meld", "pixels", "community", "ladybird",
+    "missions", "store", "violet-repos", "arcade", "settings", "locomo", "music",
+    "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
+    "myviolet", "maps", "chess", "meld", "hypernova", "moonlander", "pixels",
+    "community", "ladybird",
 ]
 STEP, LEFT, TOP, SEAM = 170, 24, 80, 8
 
@@ -21,11 +22,6 @@ STUDIO_ON_HOME = {
     "myviolet", "bitchat", "abi64", "sounds",
 }
 GAMES = {"chess", "meld", "hypernova", "moonlander", "orbit", "stack", "bastion", "skybreak", "violetcity"}
-STUDIO_CATALOG = [
-    ("browser", "Browser", "ladybird"),
-    ("camera", "Camera", "obskura"),
-    ("messages", "Messages", "buzz"),
-]
 
 
 def _cpio_file(cpio, target):
@@ -86,7 +82,6 @@ def apps(cpio, studio=False):
     """Visible tiles on Home matching edit.rs::Layout::visible_on on phone."""
     image = manifests(cpio) | {"community"}
     on_home = STUDIO_ON_HOME if studio else ON_HOME
-    titles = {n: t for n, t in _titled_pairs(cpio)}
     visible = [n for n in _ui_apps(cpio, studio=studio)
                if n not in GAMES and (n not in image or n in on_home)]
     if not studio:
@@ -97,16 +92,6 @@ def apps(cpio, studio=False):
     if "myviolet" in visible:
         visible.remove("myviolet")
         visible.append("myviolet")
-    for cid, label, alias in STUDIO_CATALOG:
-        here = any(
-            n == cid
-            or n == alias
-            or titles.get(n, "").lower() == label.lower()
-            or (cid == "messages" and n == "bitchat")
-            for n in visible
-        )
-        if not here:
-            visible.append(f"suggest-{cid}")
     return visible
 
 

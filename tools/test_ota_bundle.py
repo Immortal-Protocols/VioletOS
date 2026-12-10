@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -288,6 +289,52 @@ class Bundle(unittest.TestCase):
                 bad_path.write_bytes(bad_img)
                 with self.assertRaises(ValueError):
                     ota_bundle.fogona_image(bad_path)
+
+    def test_fogona_v4_with_ramdisk_fginitfs_and_96mib_ceiling(self):
+        ramdisk = b"070701" + b"R" * 4994  # unaligned 5000 bytes
+        kernel = bytearray(4096)
+        kernel[0x38:0x3c] = b"ARM\x64"
+        kernel[64:104] = b"FGIMAGE1" + bytes([0x5a] * 32)
+        kernel[104:112] = b"FGINITFS"
+        struct.pack_into("<Q", kernel, 112, len(ramdisk))
+        kernel[120:152] = hashlib.sha256(ramdisk).digest()
+        note = ota_bundle.VERSION_NOTE + struct.pack("<2I", 7, 7 ^ 0xffffffff)
+        kernel[256:256 + len(note)] = note
+
+        hdr = bytearray(phone_image.V4_PAGE_SIZE)
+        hdr[:8] = b"ANDROID!"
+        struct.pack_into("<2I", hdr, 8, len(kernel), len(ramdisk))
+        struct.pack_into("<I", hdr, 20, phone_image.V4_HEADER_SIZE)
+        struct.pack_into("<I", hdr, 40, 4)
+        v4 = bytes(hdr) + bytes(kernel) + ramdisk + bytes(-len(ramdisk) % phone_image.V4_PAGE_SIZE)
+        self.assertEqual(phone_image.v4_payload_length(v4), 4096 + 4096 + 8192)
+
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            boot = d / "boot-rd.img"
+            boot.write_bytes(v4)
+            payload = ota_bundle.fogona_image(boot)
+            self.assertEqual(len(payload), len(v4))
+            self.assertEqual(ota_bundle.image_version(payload), 7)
+
+            fogo_keys = Keys(d, target="fogona")
+            data = ota_bundle.bundle(fogo_keys.dev, 7, ota_bundle.LAYOUT_ANDROID_V4, payload)
+            self.assertEqual(ota_bundle.verify(data, fogo_keys.points, "fogona"), 7)
+
+            # Tampered ramdisk byte fails FGINITFS SHA-256 check in fogona_image().
+            tampered = bytearray(v4)
+            tampered[8192] ^= 0x01
+            bad_boot = d / "boot-bad-rd.img"
+            bad_boot.write_bytes(tampered)
+            with self.assertRaisesRegex(ValueError, "FGINITFS"):
+                ota_bundle.fogona_image(bad_boot)
+
+            # Oversized boot.img exceeding the slot ceiling is rejected cleanly.
+            over_boot = d / "boot-over.img"
+            over_boot.write_bytes(v4)
+            with mock.patch.object(ota_bundle, "FOGONA_BOOT_V4_MAX_BYTES", len(v4) - 4096):
+                with self.assertRaisesRegex(ValueError, "96 MiB"):
+                    ota_bundle.fogona_image(over_boot)
 
 
 class Feed(unittest.TestCase):

@@ -15,6 +15,8 @@
 #define SEGMENTS_MAX 37u
 #define DSP_LOG "adsp: "
 #define DSP_BOOT fogona_audio_boot
+#define DSP_PAS_PREPARE fogona_audio_pas_prepare
+#define DSP_PAS_FINISH fogona_audio_pas_finish
 #else
 #define DSP_BASE 0x4ab00000ul
 #define DSP_END 0x51400000ul
@@ -25,6 +27,8 @@
 #define SEGMENTS_MAX 32u
 #define DSP_LOG "modem: "
 #define DSP_BOOT fogona_modem_boot
+#define DSP_PAS_PREPARE fogona_modem_pas_prepare
+#define DSP_PAS_FINISH fogona_modem_pas_finish
 #endif
 
 /* Qualcomm SiP calls using the 64-bit SMCCC convention. */
@@ -76,6 +80,54 @@ static uint64_t scm(unsigned id, unsigned args, uint64_t a, uint64_t b, uint64_t
     return x0;
 }
 
+int DSP_PAS_PREPARE(const unsigned char *mdt, unsigned mdt_size,
+                    unsigned long base, unsigned long span,
+                    void (*log_value)(const char *, unsigned long))
+{
+    if (!mdt || mdt_size != METADATA_SIZE || base != DSP_BASE ||
+        span == 0ul || span > DSP_END - DSP_BASE)
+        return -1;
+    uint64_t result;
+    log_value(DSP_LOG "querying PAS ", PERIPHERAL);
+    uint64_t error = scm(SCM_INFO_FAST, 1, 0x02000201u, 0, 0, &result);
+    if (error || result != 1) {
+        log_value(DSP_LOG "PAS unavailable ", error ? error : result);
+        return -2;
+    }
+    copy_to(METADATA_PA, mdt, METADATA_SIZE);
+    log_value(DSP_LOG "init image ", METADATA_PA);
+    // SCM arginfo 0x82 means two arguments, a scalar and a read/write buffer.
+    error = scm(SCM_PAS_INIT_IMAGE, 0x82, PERIPHERAL, METADATA_PA, 0, &result);
+    if (error || result) {
+        log_value(DSP_LOG "init failed ", error ? error : result);
+        return -3;
+    }
+    log_value(DSP_LOG "memory setup ", span);
+    error = scm(SCM_PAS_MEM_SETUP, 3, PERIPHERAL, DSP_BASE, span, &result);
+    if (error || result) {
+        log_value(DSP_LOG "memory setup failed ", error ? error : result);
+        return -4;
+    }
+    return 0;
+}
+
+void DSP_PAS_FINISH(unsigned count, void (*log_value)(const char *, unsigned long))
+{
+    uint64_t result;
+    log_value(DSP_LOG "authenticating ", count);
+    uint64_t error = scm(SCM_PAS_AUTH_AND_RESET, 1, PERIPHERAL, 0, 0, &result);
+    if (error || result) log_value(DSP_LOG "authentication failed ", error ? error : result);
+    else {
+        log_value(DSP_LOG "PAS accepted the image ", PERIPHERAL);
+#ifdef FOGONA_AUDIO_DSP
+        extern void fogona_audio_glink(void (*)(const char *, unsigned long));
+        fogona_audio_glink(log_value);
+#else
+        fogona_modem_glink(log_value);
+#endif
+    }
+}
+
 void DSP_BOOT(const unsigned char *image, unsigned long size,
                        void (*log_value)(const char *, unsigned long))
 {
@@ -112,28 +164,9 @@ void DSP_BOOT(const unsigned char *image, unsigned long size,
         return;
     }
 
-    uint64_t result;
-    log_value(DSP_LOG "querying PAS ", PERIPHERAL);
-    uint64_t error = scm(SCM_INFO_FAST, 1, 0x02000201u, 0, 0, &result);
-    if (error || result != 1) {
-        log_value(DSP_LOG "PAS unavailable ", error ? error : result);
-        return;
-    }
-    copy_to(METADATA_PA, image + metadata, METADATA_SIZE);
-    log_value(DSP_LOG "init image ", METADATA_PA);
-    // SCM arginfo 0x82 means two arguments, a scalar and a read/write buffer.
-    error = scm(SCM_PAS_INIT_IMAGE, 0x82, PERIPHERAL, METADATA_PA, 0, &result);
-    if (error || result) {
-        log_value(DSP_LOG "init failed ", error ? error : result);
-        return;
-    }
     unsigned long span = (end - DSP_BASE + 4095u) & ~4095ul;
-    log_value(DSP_LOG "memory setup ", span);
-    error = scm(SCM_PAS_MEM_SETUP, 3, PERIPHERAL, DSP_BASE, span, &result);
-    if (error || result) {
-        log_value(DSP_LOG "memory setup failed ", error ? error : result);
+    if (DSP_PAS_PREPARE(image + metadata, METADATA_SIZE, DSP_BASE, span, log_value) != 0)
         return;
-    }
     for (unsigned i = 0; i < count; ++i) {
         const unsigned char *record = image + 16 + 16 * i;
         unsigned pa = u32(record), memory = u32(record + 4), len = u32(record + 12);
@@ -141,16 +174,5 @@ void DSP_BOOT(const unsigned char *image, unsigned long size,
         volatile unsigned char *tail = (volatile unsigned char *)(unsigned long)(pa + len);
         for (unsigned j = len; j < memory; ++j) *tail++ = 0;
     }
-    log_value(DSP_LOG "authenticating ", count);
-    error = scm(SCM_PAS_AUTH_AND_RESET, 1, PERIPHERAL, 0, 0, &result);
-    if (error || result) log_value(DSP_LOG "authentication failed ", error ? error : result);
-    else {
-        log_value(DSP_LOG "PAS accepted the image ", PERIPHERAL);
-#ifdef FOGONA_AUDIO_DSP
-        extern void fogona_audio_glink(void (*)(const char *, unsigned long));
-        fogona_audio_glink(log_value);
-#else
-        fogona_modem_glink(log_value);
-#endif
-    }
+    DSP_PAS_FINISH(count, log_value);
 }

@@ -31,6 +31,17 @@ REPO = HERE.parents[1]
 ARCH = "aarch64"
 ROOT_PA = 0xc0400000
 ROOT_BYTES = 0x200000
+FOGONA_BOOT_PARTITION_BYTES = 96 * 1024 * 1024
+FOGONA_BOOT_MANIFEST_RESERVE = 4096
+FOGONA_BOOT_V4_MAX_BYTES = FOGONA_BOOT_PARTITION_BYTES - FOGONA_BOOT_MANIFEST_RESERVE
+FOGONA_ABL_KERNEL_BASE = 0x40000000
+FOGONA_ABL_KERNEL_END = 0x45700000
+FOGONA_ABL_LEGACY_FDT_PA = 0x44bdf000
+FOGONA_ABL_VENDOR_RAMDISK_BYTES = 7_544_559
+FOGONA_ABL_DTB_RESERVE = 0x00200000
+FOGONA_ABL_PAGE_GUARD = 4096
+FOGONA_ABL_BOOTCONFIG_RESERVE = 4096
+FOGONA_ABL_FDT_SAFETY_MARGIN = 8192
 
 
 def firmware_cache():
@@ -57,7 +68,10 @@ def daily_inputs(args):
     missing = []
     for name, (rel, how) in CACHED.items():
         if getattr(args, name) is None:
-            setattr(args, name, cache / rel)
+            cand = cache / rel
+            if name == "wlan_firmware" and not cand.is_file() and (cache / "wlan-firmware.tar").is_file():
+                cand = cache / "wlan-firmware.tar"
+            setattr(args, name, cand)
         if not getattr(args, name).is_file():
             missing.append(f"  {getattr(args, name)}\n    build/sel4/venv/bin/python targets/moto-g-play-2024/{how.format(cache=cache)}")
     if missing:
@@ -233,20 +247,75 @@ def build_kernel(out, timeout_sec=0, cores=8):
     return kernel
 
 
-def pack_boot_v4(image_bytes, out_path):
-    """Pack an uncompressed AArch64 Image into an unsigned Android boot header v4 boot.img."""
+def _page_align(size, page=4096):
+    return ((size + page - 1) // page) * page
+
+
+def abl_fdt_pa(ramdisk_bytes_len):
+    """Conservative SM6225 ABL live FDT PA after loading vendor + boot ramdisks."""
+    ramdisk_span = (
+        _page_align(
+            FOGONA_ABL_VENDOR_RAMDISK_BYTES
+            + ramdisk_bytes_len
+            + FOGONA_ABL_BOOTCONFIG_RESERVE
+        )
+        + FOGONA_ABL_PAGE_GUARD
+    )
+    ramdisk_pa = FOGONA_ABL_KERNEL_END - ramdisk_span
+    return ramdisk_pa - (
+        FOGONA_ABL_DTB_RESERVE + FOGONA_ABL_PAGE_GUARD + FOGONA_ABL_FDT_SAFETY_MARGIN
+    )
+
+
+def resolve_initfs_layout(requested, embedded_end_pa):
+    """Resolve `initfs_layout` ('auto'|'image'|'ramdisk') given embedded loader end PA."""
+    if requested not in ("auto", "image", "ramdisk"):
+        raise ValueError(f"unsupported initfs_layout: {requested!r}")
+    if requested == "ramdisk":
+        return "ramdisk"
+    if embedded_end_pa <= FOGONA_ABL_LEGACY_FDT_PA:
+        return "image"
+    if requested == "image":
+        raise ValueError(
+            f"embedded loader extent {embedded_end_pa:#x} exceeds legacy ABL FDT "
+            f"{FOGONA_ABL_LEGACY_FDT_PA:#x}; use --initfs-layout ramdisk or auto"
+        )
+    return "ramdisk"
+
+
+def pack_boot_v4(image_bytes, out_path, ramdisk_bytes=b""):
+    """Pack an uncompressed AArch64 Image and optional ramdisk into Android boot v4."""
     page = 4096
     hdr_size = 1584
     hdr = bytearray(page)
     hdr[0:8] = b"ANDROID!"
     struct.pack_into("<I", hdr, 8, len(image_bytes))   # kernel_size
-    struct.pack_into("<I", hdr, 12, 0)                 # ramdisk_size
+    struct.pack_into("<I", hdr, 12, len(ramdisk_bytes))  # ramdisk_size
     struct.pack_into("<I", hdr, 16, 0)                 # os_version
     struct.pack_into("<I", hdr, 20, hdr_size)          # header_size
     struct.pack_into("<I", hdr, 40, 4)                 # header_version = 4
     struct.pack_into("<I", hdr, 1580, 0)               # signature_size = 0
-    pad = (-len(image_bytes)) % page
-    out_path.write_bytes(bytes(hdr) + image_bytes + bytes(pad))
+    kernel_pad = (-len(image_bytes)) % page
+    ramdisk_pad = (-len(ramdisk_bytes)) % page
+    payload = (
+        bytes(hdr)
+        + image_bytes
+        + bytes(kernel_pad)
+        + ramdisk_bytes
+        + bytes(ramdisk_pad)
+    )
+    if len(payload) > FOGONA_BOOT_V4_MAX_BYTES:
+        raise ValueError(
+            f"boot.img {len(payload):#x} exceeds 96 MiB slot + VOT1 tail ceiling "
+            f"({FOGONA_BOOT_V4_MAX_BYTES:#x})"
+        )
+    out_path.write_bytes(payload)
+    return out_path
+
+
+def pack_empty_init_boot_v4(out_path):
+    """Pack a 4 KiB empty Android boot v4 stub (ramdisk_size=0) for init_boot_<slot>."""
+    return pack_boot_v4(b"", out_path)
 
 
 def pack_fptz(data):
@@ -290,7 +359,11 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=False, initfs_layout="auto"):
+    if firmware_source not in ("ufs", "embed"):
+        raise ValueError(f"unsupported firmware_source: {firmware_source!r}")
+    if initfs_layout not in ("auto", "image", "ramdisk"):
+        raise ValueError(f"unsupported initfs_layout: {initfs_layout!r}")
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -472,10 +545,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         saved_skip = os.environ.get("VIOLET_OPEN_SKIP")
         saved_extra = os.environ.get("VIOLET_OPEN_EXTRA_APPS")
         if saved_skip is None:
-            # Clean-boot starter lineup: home + agent (system), Missions + Apps (store) + Arcade +
-            # Settings (Home tiles), and Hypernova + Meld + Moon Lander (inside Arcade).
-            # Music, My Violet, and FingerID are dropped from the default clean boot (Fingerprint ID
-            # is moving into Settings; other apps install from Apps/Store).
+            # Clean-boot starter lineup (same for cellular IPA and non-IPA builds since
+            # initfs.cpio lives in boot v4 ramdisk and modem/adsp load from UFS):
+            # home + agent (system), Missions + Apps (store) + Arcade + Settings (Home tiles),
+            # and Hypernova + Meld + Moon Lander (inside Arcade). Optional apps install from Store.
             os.environ["VIOLET_OPEN_SKIP"] = (
                 "ladybird,gputest,community,recorder,maps,notes,pixels,compass,chess,"
                 "calculator,health,themes,sounds,photosync,bitchat,music,myviolet,fingerid"
@@ -532,7 +605,21 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         print("Building without physical touch firmware. See targets/moto-g-play-2024/README.md.",
               file=sys.stderr)
         touch_fw_inc = 'touch_fw_blob:\ntouch_fw_blob_end:\n'
-    modem_inc = 'modem_blob:\nmodem_blob_end:\n'
+    has_dsp_fw = (wlan_firmware is not None or audio_firmware is not None)
+    use_ufs_fw = has_dsp_fw and firmware_source == "ufs"
+    use_embed_lz4 = has_dsp_fw and firmware_source == "embed"
+    fw_mod = module("fogona_fw_manifest", HERE / "fw_manifest.py") if has_dsp_fw else None
+    manifest_inc = ""
+    if fw_mod is not None:
+        manifest_path = out / "fw-manifest.bin"
+        manifest_path.write_bytes(fw_mod.build_manifest(
+            wlan_firmware, audio_firmware, allow_any_signed=allow_any_signed_modem
+        ))
+        manifest_inc = (
+            '.balign 16\n.global fg_fw_manifest_blob,fg_fw_manifest_blob_end\n'
+            f'fg_fw_manifest_blob: .incbin "{manifest_path}"\nfg_fw_manifest_blob_end:\n'
+        )
+    modem_inc = '.balign 16\n.global modem_blob,modem_blob_end\nmodem_blob:\nmodem_blob_end:\n'
     ipa_inc = 'ipa_fw_blob:\nipa_fw_blob_end:\n'
     if ipa_firmware is not None:
         ipa_mod = module("fogona_ipa_firmware", HERE / "ipa_firmware.py")
@@ -541,14 +628,14 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         ipa_inc = ('.balign 16\n.global ipa_fw_blob,ipa_fw_blob_end\n'
                    f'ipa_fw_blob: .incbin "{ipa_blob}"\nipa_fw_blob_end:\n')
     if wlan_firmware is not None:
-        modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
-        modem_blob = out / "modem.bin"
-        modem.pack(wlan_firmware, modem_blob)
-        if audio_firmware is not None:
-            packed = out / "modem-pages.bin"
-            packed.write_bytes(modem.pack_pages(modem_blob.read_bytes()))
-            modem_blob = packed
-        modem_inc = f'modem_blob: .incbin "{modem_blob}"\nmodem_blob_end:\n'
+        if use_embed_lz4:
+            modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
+            modem_raw = out / "modem.bin"
+            modem.pack(wlan_firmware, modem_raw)
+            modem_blob = out / "modem.bin.fgz4"
+            fw_mod.pack_embed_fgz4(modem_raw, modem_blob)
+            modem_inc = ('.balign 16\n.global modem_blob,modem_blob_end\n'
+                         f'modem_blob: .incbin "{modem_blob}"\nmodem_blob_end:\n')
         with tarfile.open(wlan_firmware) as archive:
             for symbol, name, allowed in (
                 ("rfs_fsg_blob", "modem_fsg", {
@@ -574,20 +661,29 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                     content = source.read()
                 if (len(content), hashlib.sha256(content).hexdigest()) not in allowed:
                     raise SystemExit(f"Unexpected Fogona RETUS firmware digest for {name}")
-                blob.write_bytes(content)
+                if name == "wlanmdsp.mbn" and use_ufs_fw:
+                    modem_inc += f'.balign 16\n.global {symbol},{symbol}_end\n{symbol}:\n{symbol}_end:\n'
+                    continue
+                if name == "wlanmdsp.mbn" and use_embed_lz4:
+                    lz4_blob = out / f"{name}.fgz4"
+                    lz4_blob.write_bytes(fw_mod.fgz4_compress(content))
+                    blob = lz4_blob
+                else:
+                    blob.write_bytes(content)
                 modem_inc += (f'.balign 16\n.global {symbol},{symbol}_end\n'
                               f'{symbol}: .incbin "{blob}"\n{symbol}_end:\n')
     audio_inc = ""
     if audio_firmware is not None:
-        modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
-        audio_blob = out / "adsp.bin"
-        modem.pack(audio_firmware, audio_blob, audio=True)
-        if wlan_firmware is not None:
-            packed = out / "adsp-pages.bin"
-            packed.write_bytes(modem.pack_pages(audio_blob.read_bytes()))
-            audio_blob = packed
-        audio_inc = ('.balign 16\n.global audio_blob,audio_blob_end\n'
-                     f'audio_blob: .incbin "{audio_blob}"\naudio_blob_end:\n')
+        if use_ufs_fw:
+            audio_inc = '.balign 16\n.global audio_blob,audio_blob_end\naudio_blob:\naudio_blob_end:\n'
+        else:
+            modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
+            audio_raw = out / "adsp.bin"
+            modem.pack(audio_firmware, audio_raw, audio=True)
+            audio_blob = out / "adsp.bin.fgz4"
+            fw_mod.pack_embed_fgz4(audio_raw, audio_blob)
+            audio_inc = ('.balign 16\n.global audio_blob,audio_blob_end\n'
+                         f'audio_blob: .incbin "{audio_blob}"\naudio_blob_end:\n')
     if speaker_acdb is not None:
         if audio_firmware is None:
             raise ValueError("--speaker-acdb requires the audio DSP trial")
@@ -646,30 +742,32 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                 raise SystemExit(f"Missing Adreno 610 firmware blob: {fpath}")
             gpu_inc += (f'.balign 16\n.global {sym},{sym}_end\n'
                         f'{sym}: .incbin "{fpath}"\n{sym}_end:\n')
-    (out / "loader-payload.S").write_text(
+    payload_base = (
         '.section .payload,"a"\n'
         '.balign 16\n.global kernel_elf,kernel_elf_end\n'
         f'kernel_elf: .incbin "{kernel / "kernel.elf"}"\nkernel_elf_end:\n'
         '.balign 16\n.global root_bin,root_bin_end\n'
         f'root_bin: .incbin "{out / "root.bin"}"\nroot_bin_end:\n'
-        '.balign 16\n.global initfs_cpio,initfs_cpio_end\n'
-        f'initfs_cpio: .incbin "{initfs_path}"\ninitfs_cpio_end:\n'
         '.balign 16\n.global vrk_blob,vrk_blob_end\n'
         f'vrk_blob: .incbin "{vrk_path}"\nvrk_blob_end:\n'
         '.balign 16\n.global touch_fw_blob,touch_fw_blob_end\n'
         f'{touch_fw_inc}'
-        '.balign 16\n.global modem_blob,modem_blob_end\n'
-        f'{modem_inc}{ipa_inc}{audio_inc}{fp_inc}{gpu_inc}'
+        f'{manifest_inc}{modem_inc}{ipa_inc}{audio_inc}{fp_inc}{gpu_inc}'
     )
     loader_flags = [
         cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
         "-mstrict-align", "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
+        "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
         f"-DVIOLET_CORES={cores}",
         f"-DROOT_PA={ROOT_PA:#x}ul", f"-DROOT_BYTES={ROOT_BYTES:#x}ul", f"-DROOT_ENTRY={root_entry:#x}ul",
     ]
     if wlan_firmware is not None:
         loader_flags += ["-DFOGONA_WLAN_LOADER", "-I", wlan]
+    if use_ufs_fw:
+        loader_flags.append("-DFOGONA_UFS_FIRMWARE")
+    if use_embed_lz4:
+        loader_flags.append("-DFOGONA_EMBED_LZ4")
     if ipa_firmware is not None:
         loader_flags += ["-DFOGONA_IPA_FIRMWARE"]
     if daily_audio:
@@ -690,15 +788,34 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         loader_flags += ["-DFOGONA_GPU"]
     run(loader_flags + ["-c", HERE / "loader/head.S", "-o", "loader-head.o"])
     run(loader_flags + ["-c", HERE / "loader/loader.c", "-o", "loader-main.o"])
-    loader_objects = ["loader-modem.o", "loader-modem-smem.o"]
+    run(loader_flags + ["-c", loader_dir / "strings.c", "-o", "loader-strings.o"])
+    bearssl_flags = loader_flags + [
+        "-DBR_USE_UNIX_TIME=0", "-DBR_USE_URANDOM=0", "-DBR_USE_GETENTROPY=0",
+        "-I", bearssl / "src",
+    ]
+    for obj_name, src in (
+        ("loader-sha2small.o", bearssl / "src/hash/sha2small.c"),
+        ("loader-dec32be.o", bearssl / "src/codec/dec32be.c"),
+        ("loader-enc32be.o", bearssl / "src/codec/enc32be.c"),
+    ):
+        run(bearssl_flags + ["-c", src, "-o", obj_name])
+    loader_objects = [
+        "loader-strings.o", "loader-sha2small.o", "loader-dec32be.o", "loader-enc32be.o",
+    ]
+    if use_ufs_fw:
+        run(loader_flags + ["-Wall", "-Wextra", "-Werror", "-c", HERE / "loader/ufs_fw.c", "-o", "loader-ufs-fw.o"])
+        loader_objects.append("loader-ufs-fw.o")
+    if use_embed_lz4:
+        run(loader_flags + ["-Wall", "-Wextra", "-Werror", "-c", HERE / "loader/lz4.c", "-o", "loader-lz4.o"])
+        loader_objects.append("loader-lz4.o")
     if wlan_firmware is not None:
         run(loader_flags + ["-c", wlan / "modem_boot.c", "-o", "loader-modem.o"])
         run(loader_flags + ["-c", wlan / "bootstrap.c", "-o", "loader-wlan.o"])
-        run(loader_flags + ["-c", loader_dir / "strings.c", "-o", "loader-strings.o"])
-        loader_objects = ["loader-modem.o", "loader-wlan.o", "loader-strings.o"]
+        loader_objects.extend(["loader-modem.o", "loader-wlan.o"])
     else:
         run(loader_flags + ["-c", HERE / "loader/modem.c", "-o", "loader-modem.o"])
         run(loader_flags + ["-c", HERE / "loader/modem_smem.c", "-o", "loader-modem-smem.o"])
+        loader_objects.extend(["loader-modem.o", "loader-modem-smem.o"])
     if fp_probe:
         run(loader_flags + ["-Wall", "-Wextra", "-Werror", "-c", HERE / "loader/fp_probe.c", "-o", "loader-fp-probe.o"])
         loader_objects.append("loader-fp-probe.o")
@@ -717,30 +834,69 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if gpu_firmware is not None:
         run(loader_flags + ["-c", HERE / "loader/gpu.c", "-o", "loader-gpu.o"])
         loader_objects.append("loader-gpu.o")
-    run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
-    run([
-        ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",
-        *(["--defsym=fogona_loader_base=0x40000000"] if wlan_firmware is not None or audio_firmware is not None else []),
-        "loader-head.o", "loader-main.o", *loader_objects, "loader-payload.o", "-o", "loader.elf",
-    ])
-    run([objcopy, "-O", "binary", "loader.elf", "Image"])
-    image_bytes = (out / "Image").read_bytes()
-    if image_bytes[0x38:0x3c] != b"ARM\x64":
-        sys.exit("fogona loader Image missing ARM64 magic")
-    if wlan_firmware or audio_firmware or fp_probe or fp_service:
-        extent, = struct.unpack_from("<Q", image_bytes, 16)
-        fdt_pa = 0x44bdf000
-        if max(len(image_bytes), extent) > fdt_pa - 0x40000000:
-            raise ValueError(
-                f"loader extent {0x40000000 + max(len(image_bytes), extent):#x} "
-                f"would overlap live ABL FDT at {fdt_pa:#x}"
+    def link_loader_image(embed_initfs):
+        initfs_inc = (
+            '.balign 16\n.global initfs_cpio,initfs_cpio_end\n'
+            + (
+                f'initfs_cpio: .incbin "{initfs_path}"\ninitfs_cpio_end:\n'
+                if embed_initfs
+                else 'initfs_cpio:\ninitfs_cpio_end:\n'
             )
+        )
+        (out / "loader-payload.S").write_text(payload_base + initfs_inc)
+        run(loader_flags + ["-c", out / "loader-payload.S", "-o", "loader-payload.o"])
+        run([
+            ld, "-z", "max-page-size=4096", "-T", HERE / "loader/link.ld",
+            *(["--defsym=fogona_loader_base=0x40000000"] if wlan_firmware is not None or audio_firmware is not None else []),
+            "loader-head.o", "loader-main.o", *loader_objects, "loader-payload.o", "-o", "loader.elf",
+        ])
+        run([objcopy, "-O", "binary", "loader.elf", "Image"])
+        data = (out / "Image").read_bytes()
+        if data[0x38:0x3c] != b"ARM\x64":
+            sys.exit("fogona loader Image missing ARM64 magic")
+        ext, = struct.unpack_from("<Q", data, 16)
+        return data, ext
+
+    initfs_bytes = initfs_path.read_bytes()
+    want_embed_first = initfs_layout in ("auto", "image")
+    image_bytes, extent = link_loader_image(want_embed_first)
+    loader_end_pa = FOGONA_ABL_KERNEL_BASE + max(len(image_bytes), extent)
+    resolved_layout = resolve_initfs_layout(initfs_layout, loader_end_pa)
+    if want_embed_first and resolved_layout == "ramdisk":
+        image_bytes, extent = link_loader_image(False)
+
     boot_img = out / "boot.img"
     if image_bytes[64:104] != b"FGIMAGE1" + bytes(32):
         raise ValueError("missing loader build stamp")
+    if image_bytes[104:152] != b"FGINITFS" + bytes(40):
+        raise ValueError("missing loader initfs metadata stamp")
+
+    if resolved_layout == "ramdisk":
+        fdt_pa = abl_fdt_pa(len(initfs_bytes))
+        max_loader_extent = fdt_pa - FOGONA_ABL_KERNEL_BASE
+        if max(len(image_bytes), extent) > max_loader_extent:
+            raise ValueError(
+                f"loader extent {FOGONA_ABL_KERNEL_BASE + max(len(image_bytes), extent):#x} "
+                f"would overlap dynamic ABL FDT at {fdt_pa:#x} "
+                f"(ramdisk={len(initfs_bytes):,} B)"
+            )
+        initfs_meta = struct.pack("<Q", len(initfs_bytes)) + hashlib.sha256(initfs_bytes).digest()
+        image_bytes = image_bytes[:112] + initfs_meta + image_bytes[152:]
+        ramdisk_bytes = initfs_bytes
+    else:
+        fdt_pa = FOGONA_ABL_LEGACY_FDT_PA
+        ramdisk_bytes = b""
+
     image_bytes = image_bytes[:72] + hashlib.sha256(image_bytes).digest() + image_bytes[104:]
-    pack_boot_v4(image_bytes, boot_img)
-    print(f"fogona: built {boot_img} ({len(boot_img.read_bytes()):,} bytes, cores={cores}, timeout={timeout_sec}s)")
+    pack_boot_v4(image_bytes, boot_img, ramdisk_bytes=ramdisk_bytes)
+    pack_empty_init_boot_v4(out / "empty_init_boot.img")
+    print(
+        f"fogona: built {boot_img} ({len(boot_img.read_bytes()):,} bytes, "
+        f"kernel={len(image_bytes):,}, ramdisk={len(ramdisk_bytes):,}, "
+        f"initfs={resolved_layout}, fdt_budget={fdt_pa:#x}, "
+        f"fw={firmware_source if has_dsp_fw else 'none'}, "
+        f"cores={cores}, timeout={timeout_sec}s)"
+    )
     return boot_img
 
 
@@ -766,6 +922,12 @@ def main():
     p.add_argument("--fp-radio-raw", type=Path, help="override stock fogona radio.raw path for --fp-probe/--fp-service TA extraction")
     p.add_argument("--gpu-firmware", type=Path, help="directory containing Adreno 610 SQE firmware (a630_sqe.fw, and default for a610_zap.{mdt,b02})")
     p.add_argument("--gpu-zap-dir", type=Path, help="optional directory containing Motorola-signed a610_zap.{mdt,b02} (defaults to --gpu-firmware)")
+    p.add_argument("--firmware-source", choices=("ufs", "embed"), default="ufs",
+                   help="load modem/adsp/wlanmdsp verified from UFS modem_{a,b} (default: ufs) or embed FGZ4 blobs")
+    p.add_argument("--allow-any-signed-modem", action="store_true",
+                   help="opt-in override allowing non-allowlisted PAS-signed modem/adsp builds from UFS")
+    p.add_argument("--initfs-layout", choices=("auto", "image", "ramdisk"), default="auto",
+                   help="place initfs.cpio in Image when below 0x44bdf000 (auto, default), force image, or boot v4 ramdisk (for OTA / stubbed init_boot)")
     args = p.parse_args()
     if not 1 <= args.cores <= 8:
         p.error("--cores must be between 1 and 8")
@@ -779,7 +941,7 @@ def main():
         cached_ipa = firmware_cache() / "ipa-firmware.tar"
         if cached_ipa.exists():
             args.ipa_firmware = cached_ipa
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware, firmware_source=args.firmware_source, allow_any_signed_modem=args.allow_any_signed_modem, initfs_layout=args.initfs_layout)
 
 
 if __name__ == "__main__":
