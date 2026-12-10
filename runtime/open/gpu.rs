@@ -13,17 +13,19 @@ use super::vma::Va;
 use super::Runtime;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+#[cfg(not(small_catalog))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "../../services/gpu/proto.rs"]
 pub mod proto;
 
+#[cfg(not(small_catalog))]
 static PRESENT: AtomicBool = AtomicBool::new(false);
 
 /// Probe `SLOT_GPU` once at Open Runtime startup. Returns true only when the
 /// optional GPU service (component 30) is wired and reports an active GPU.
 pub fn probe() -> bool {
-    #[cfg(target_os = "none")]
+    #[cfg(all(target_os = "none", not(small_catalog)))]
     {
         if !sys::gpu_probe() {
             PRESENT.store(false, Ordering::Relaxed);
@@ -38,14 +40,22 @@ pub fn probe() -> bool {
         PRESENT.store(ok, Ordering::Relaxed);
         ok
     }
-    #[cfg(not(target_os = "none"))]
+    #[cfg(any(not(target_os = "none"), small_catalog))]
     {
         false
     }
 }
 
+#[inline(always)]
 pub fn present() -> bool {
-    PRESENT.load(Ordering::Relaxed)
+    #[cfg(small_catalog)]
+    {
+        false
+    }
+    #[cfg(not(small_catalog))]
+    {
+        PRESENT.load(Ordering::Relaxed)
+    }
 }
 
 #[cfg(target_os = "none")]
