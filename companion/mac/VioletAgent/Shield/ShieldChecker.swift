@@ -120,7 +120,12 @@ private final class ShieldEngine: @unchecked Sendable {
 /// One phone's Sentinel streams, evidence, novelty history, UI and files.
 /// The SOCKS server owns a separate instance for its local emulator.
 final class Shield {
-    static let shared = Shield(dataDirectory: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
+    static func defaultDataDirectory() -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Violet Agent/shield", isDirectory: true)
+    }
+
+    static let shared = Shield(dataDirectory: Shield.defaultDataDirectory())
     let ui = ShieldUI()
     private let engine = ShieldEngine.shared
     var queue: DispatchQueue { engine.queue }
@@ -784,7 +789,9 @@ final class Shield {
                 }
                 results.append(r)
             }
-            let out = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("shield-selftest.json")
+            let dir = Self.defaultDataDirectory()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let out = dir.appendingPathComponent("shield-selftest.json")
             if let d = try? JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted, .sortedKeys]) { try? d.write(to: out) }
         }
     }
