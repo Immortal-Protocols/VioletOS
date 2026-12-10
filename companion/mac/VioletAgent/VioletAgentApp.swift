@@ -9,6 +9,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static let shared = HostModel()
     func applicationWillTerminate(_ notification: Notification) {
+        EmulatorControlServer.shared.stop()
         VioletGlassDaemon.shared.stop()
         AppUpdater.shared.stop()
         Emulator.shared.stop()
@@ -31,8 +32,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         AppDelegate.shared.start()
         if PreviewScreen.requested == nil && Snapshot.directory == nil {
-            AppUpdater.shared.start()
+            if !AgentIsolation.isIsolated {
+                AppUpdater.shared.start()
+            }
             VioletGlassDaemon.shared.start()
+            EmulatorControlServer.shared.start(emulator: Emulator.shared)
         }
         // `--emulator`: the VioletOS emulator starts with the app
         if CommandLine.arguments.contains("--emulator") { Emulator.shared.start() }
@@ -63,10 +67,14 @@ struct VioletAgentApp: App {
                 AgentWindow(host: AppDelegate.shared)
             }
         }
+        .defaultAppStorage(AgentIsolation.defaults)
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 980, height: 760)
         .windowResizability(.contentMinSize)
-        Settings { HostPrivacySettings() }
+        Settings {
+            HostPrivacySettings()
+                .defaultAppStorage(AgentIsolation.defaults)
+        }
     }
 }
 

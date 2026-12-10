@@ -65,10 +65,11 @@ final class HostModel: ObservableObject {
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let env = ProcessInfo.processInfo.environment
+        let explicitSupport = AgentIsolation.requestedSupportDirectory
         let profile = Store.profile
-        support = base.appendingPathComponent(profile.isEmpty ? "Violet Agent" : "Violet Agent \(profile)")
+        support = explicitSupport ?? base.appendingPathComponent(profile.isEmpty ? "Violet Agent" : "Violet Agent \(profile)")
         codexHome = env["VIOLET_AGENT_CODEX_HOME"].map { URL(fileURLWithPath: $0) }
-            ?? (!profile.isEmpty ? support : base.appendingPathComponent("Violet Agent"))
+            ?? (AgentIsolation.isIsolated ? support : base.appendingPathComponent("Violet Agent"))
                 .appendingPathComponent("Codex")
         let envRepo = (env["VIOLET_REPO"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let infoRepo = (Bundle.main.object(forInfoDictionaryKey: "VioletRepoPath") as? String ?? "")
@@ -99,11 +100,11 @@ final class HostModel: ObservableObject {
             : support.appendingPathComponent("agent-workspace-template", isDirectory: true)
         let isolatedCompanion = !hasLocalCheckout
             || BundledEmulatorSource.discover() != nil
-            || (!profile.isEmpty && profile != "Dev")
+            || AgentIsolation.isIsolated
         localCompanionDirectory = isolatedCompanion
             ? support.appendingPathComponent("local-companion", isDirectory: true)
             : repo.appendingPathComponent("build/local-companion", isDirectory: true)
-        voiceEnvironmentTarget = hasLocalCheckout
+        voiceEnvironmentTarget = (hasLocalCheckout && !AgentIsolation.isIsolated)
             ? repo.appendingPathComponent("build/voice-env", isDirectory: true)
             : support.appendingPathComponent("voice-env", isDirectory: true)
         let stored = Store.initial
@@ -313,6 +314,9 @@ final class HostModel: ObservableObject {
         for staleKey in tenants.keys where !validKeys.contains(staleKey) {
             tenants[staleKey]?.close()
             tenants.removeValue(forKey: staleKey)
+        }
+        if AgentIsolation.isIsolated, commandTarget == nil {
+            commandTarget = phone.key
         }
         attach(phone)
         let after = shownPhone?.key

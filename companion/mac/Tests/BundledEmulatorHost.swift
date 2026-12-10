@@ -93,7 +93,9 @@ enum BundledEmulatorHost {
         precondition(args.contains { $0.contains("addr=0x49003000") && $0.contains(storage.rootKeyURL.path) })
         precondition(args.contains { $0.contains("addr=0x48000000") && $0.contains("qemu64.bin") })
         precondition(args.contains { $0.contains("addr=0x4a000000") && $0.contains("initfs.cpio") })
-        precondition(args.contains { $0.contains("addr=0x49004004,data=7") })
+        precondition(args.contains { $0.contains("addr=0x47870000,data=1279672918") })
+        precondition(args.contains { $0.contains("addr=0x47870004,data=7") })
+        precondition(args.contains { $0.contains("addr=0x47870008,data=4294967288") })
 
         // Path traversal outside Helpers/emulator must be rejected.
         makeWritableRecursively(contents)

@@ -62,7 +62,7 @@ final class AppUpdater: NSObject, ObservableObject {
     private var downloadedBytes: UInt64 = 0
     private var expectedBytes: UInt64?
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = AgentIsolation.defaults) {
         self.defaults = defaults
         self.automaticChecksEnabled = Store.profile != "Dev" && UpdaterPolicy.automaticChecksDefault(in: defaults)
         super.init()

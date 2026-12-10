@@ -193,8 +193,15 @@ def assemble_app(
         glass_out = helpers_dir / "violet-glass"
         subprocess.run(["bash", str(glass_build), str(glass_out)], check=True)
 
+    def _bundle_emulator_supervisor() -> None:
+        sup_build = repo_root / "companion" / "mac" / "EmulatorSupervisor" / "build.sh"
+        if not sup_build.is_file():
+            return
+        sup_out = helpers_dir / "emulator-supervisor"
+        subprocess.run(["bash", str(sup_build), str(sup_out)], check=True)
+
     # Run independent bundle population steps concurrently using APFS clones
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
         futs = [
             pool.submit(_stage_and_bundle_clis),
             pool.submit(_stage_and_bundle_shield),
@@ -202,6 +209,7 @@ def assemble_app(
             pool.submit(_embed_sparkle),
             pool.submit(_bundle_emu),
             pool.submit(_bundle_violet_glass),
+            pool.submit(_bundle_emulator_supervisor),
         ]
         for fut in futs:
             fut.result()

@@ -274,7 +274,7 @@ enum Look: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var name: String { self == .studio ? "Studio" : self == .liquid ? "Liquid glass" : "Violet" }
     /// Studio is the default: white, flat grey tiles, black keys (taste/studio)
-    static var current: Look { Look(rawValue: UserDefaults.standard.string(forKey: "look") ?? "") ?? .studio }
+    static var current: Look { Look(rawValue: AgentIsolation.defaults.string(forKey: "look") ?? "") ?? .studio }
 }
 
 /// The talk key's colour.
@@ -292,7 +292,7 @@ enum KeyTone: String, CaseIterable, Identifiable {
     }
     /// what stands on it
     var onFill: Color { self == .black ? Violet.onKey : .white }
-    static var current: KeyTone { KeyTone(rawValue: UserDefaults.standard.string(forKey: "keyTone") ?? "") ?? .black }
+    static var current: KeyTone { KeyTone(rawValue: AgentIsolation.defaults.string(forKey: "keyTone") ?? "") ?? .black }
 }
 
 /// The window as ChatGPT's and Codex's are: an empty unified toolbar under a hidden title, so the Mac draws its own
@@ -328,7 +328,7 @@ enum Theme: String, CaseIterable, Identifiable {
     case aluminium, sage, paper, mist, olive, slate, graphite, felt, night
     var id: String { rawValue }
     var name: String { rawValue.capitalized }
-    static var current: Theme { Theme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .aluminium }
+    static var current: Theme { Theme(rawValue: AgentIsolation.defaults.string(forKey: "theme") ?? "") ?? .aluminium }
 
     /// light and dark of each tone (the ink's softer levels are its alphas)
     struct Palette {
@@ -369,7 +369,7 @@ enum Texture: String, CaseIterable, Identifiable {
     case none, grain, pile
     var id: String { rawValue }
     var name: String { self == .none ? "None" : rawValue.capitalized }
-    static var current: Texture { Texture(rawValue: UserDefaults.standard.string(forKey: "texture") ?? "") ?? .none }
+    static var current: Texture { Texture(rawValue: AgentIsolation.defaults.string(forKey: "texture") ?? "") ?? .none }
 
     /// strength, light and dark (taste/grounds: grain .02 / .035, pile .025 / .05)
     func alpha(dark: Bool) -> CGFloat {

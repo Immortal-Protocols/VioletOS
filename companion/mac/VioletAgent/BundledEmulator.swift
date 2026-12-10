@@ -22,11 +22,51 @@ struct BundledEmulatorManifest: Codable, Equatable {
 }
 
 struct EmulatorImagePlan: Codable, Equatable {
+    struct Verified: Codable, Equatable {
+        var version: Int?
+        var kernel: [UInt64]?
+        var root: [UInt64]?
+        var apps: [UInt64]?
+
+        init(
+            version: Int? = nil,
+            kernel: [UInt64]? = nil,
+            root: [UInt64]? = nil,
+            apps: [UInt64]? = nil
+        ) {
+            self.version = version
+            self.kernel = kernel
+            self.root = root
+            self.apps = apps
+        }
+    }
+
     var board: String?
     var image: String
     var load: UInt64
     var entry: UInt64
     var cores: Int?
+    var verified: Verified?
+
+    init(
+        board: String? = nil,
+        image: String,
+        load: UInt64,
+        entry: UInt64,
+        cores: Int? = nil,
+        verified: Verified? = nil
+    ) {
+        self.board = board
+        self.image = image
+        self.load = load
+        self.entry = entry
+        self.cores = cores
+        self.verified = verified
+    }
+
+    var verifiedAppsBound: Bool {
+        verified?.apps != nil
+    }
 }
 
 struct BundledEmulatorSource: Equatable {
@@ -38,6 +78,27 @@ struct BundledEmulatorSource: Equatable {
     let imageBinary: URL
     let initfs: URL
     let rollbackFloor: Int?
+
+    var supervisorBinary: URL? {
+        Self.locateSupervisor(relativeToQemuBinary: qemuBinary)
+    }
+
+    static func locateSupervisor(
+        relativeToQemuBinary qemuBinary: URL? = nil,
+        bundleURL: URL = Bundle.main.bundleURL
+    ) -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let qemuBinary {
+            candidates.append(
+                qemuBinary.deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("emulator-supervisor")
+            )
+        }
+        candidates.append(bundleURL.appendingPathComponent("Contents/Helpers/emulator-supervisor"))
+        return candidates.first { fm.isExecutableFile(atPath: $0.path) }
+    }
 
     /// Discover a valid read-only bundled emulator:
     /// 1. `VIOLET_BUNDLED_EMULATOR_DIR` environment override (for tests/debugging)
@@ -156,7 +217,7 @@ struct BundledEmulatorSource: Equatable {
         )
     }
 
-    private static func isInside(_ url: URL, directory: URL) -> Bool {
+    static func isInside(_ url: URL, directory: URL) -> Bool {
         let dirPath = directory.path.hasSuffix("/") ? directory.path : directory.path + "/"
         return url.path == directory.path || url.path.hasPrefix(dirPath)
     }
@@ -313,20 +374,36 @@ enum BundledEmulatorCommand {
         qmpSocketURL: URL,
         networks: [VirtualNetwork] = defaultNetworks
     ) -> [String] {
+        arguments(
+            resolved: ResolvedEmulatorSource(stock: source),
+            storage: storage,
+            ramURL: ramURL,
+            qmpSocketURL: qmpSocketURL,
+            networks: networks
+        )
+    }
+
+    static func arguments(
+        resolved: ResolvedEmulatorSource,
+        storage: EmulatorStorage.Prepared,
+        ramURL: URL,
+        qmpSocketURL: URL,
+        networks: [VirtualNetwork] = defaultNetworks
+    ) -> [String] {
         func esc(_ url: URL) -> String {
             url.path.replacingOccurrences(of: ",", with: ",,")
         }
 
-        let cores = max(1, source.plan.cores ?? source.manifest.cores)
+        let cores = max(1, resolved.plan.cores ?? resolved.manifest.cores)
         var args: [String] = []
-        if let shareDir = source.qemuShareDir {
+        if let shareDir = resolved.qemuShareDir {
             args += ["-L", shareDir.path]
         }
         args += [
-            "-machine", source.manifest.machine,
-            "-cpu", source.manifest.cpu,
+            "-machine", resolved.manifest.machine,
+            "-cpu", resolved.manifest.cpu,
             "-accel", "tcg",
-            "-m", source.manifest.memory,
+            "-m", resolved.manifest.memory,
             "-smp", String(cores),
             "-display", "none",
             "-monitor", "none",
@@ -341,19 +418,22 @@ enum BundledEmulatorCommand {
             "-drive", "if=none,id=packages,format=raw,file=\(esc(storage.packagesURL))",
             "-device", "virtio-blk-device,drive=packages,bus=virtio-mmio-bus.24",
             "-device", String(format: "loader,file=%@,addr=0x%llx,force-raw=on", esc(storage.rootKeyURL), EmulatorStorage.rootKeyAddress),
-            "-device", String(format: "loader,file=%@,addr=0x%llx,force-raw=on", esc(source.imageBinary), source.plan.load),
-            "-device", String(format: "loader,addr=0x%llx,cpu-num=0", source.plan.entry),
+            "-device", String(format: "loader,file=%@,addr=0x%llx,force-raw=on", esc(resolved.imageBinary), resolved.plan.load),
+            "-device", String(format: "loader,addr=0x%llx,cpu-num=0", resolved.plan.entry),
         ]
 
-        if let floor = source.rollbackFloor {
-            // Verified boot rollback floor (tools/boot_manifest.py: 0x4900_4000 magic + floor)
-            let floorMagic: UInt32 = 0x464C_5231 // "FLR1"
-            args += ["-device", "loader,addr=0x49004000,data=\(floorMagic),data-len=4"]
-            args += ["-device", "loader,addr=0x49004004,data=\(UInt32(clamping: floor)),data-len=4"]
+        if let floor = resolved.rollbackFloor {
+            // Verified boot rollback floor (tools/boot_manifest.py: FLOOR_ADDRESS 0x47870000, FLOOR_MAGIC "VBFL")
+            let floorMagic: UInt32 = 0x4C46_4256 // "VBFL"
+            let clamped = UInt32(clamping: floor)
+            let inverse = clamped ^ 0xFFFF_FFFF
+            args += ["-device", "loader,addr=0x47870000,data=\(floorMagic),data-len=4"]
+            args += ["-device", "loader,addr=0x47870004,data=\(clamped),data-len=4"]
+            args += ["-device", "loader,addr=0x47870008,data=\(inverse),data-len=4"]
         }
 
         args += [
-            "-device", "loader,file=\(esc(source.initfs)),addr=0x4a000000,force-raw=on",
+            "-device", "loader,file=\(esc(resolved.initfs)),addr=0x4a000000,force-raw=on",
         ]
 
         // Discoverable virtual Wi-Fi networks (matching tools/run.py)
@@ -392,7 +472,7 @@ enum BundledEmulatorCommand {
         }
 
         args += [
-            "-object", "memory-backend-file,id=ram,size=\(source.manifest.memory),mem-path=\(esc(ramURL)),share=on",
+            "-object", "memory-backend-file,id=ram,size=\(resolved.manifest.memory),mem-path=\(esc(ramURL)),share=on",
             "-machine", "memory-backend=ram",
             "-serial", "stdio",
             "-qmp", "unix:\(esc(qmpSocketURL)),server=on,wait=off",
@@ -447,6 +527,7 @@ enum BundledEmulatorCommand {
 /// (`/data/agent` -> `http://agent-relay.violet`) on the emulator disk only, with zero guest rebuild
 /// and without touching any physical phone pairing.
 enum EmulatorProvisioner {
+    static let pushLock = NSLock()
     static let windowOffset: off_t = 0x4910_0000 - 0x4000_0000
     static let windowSize = 0x11000
     static let blockSize = 65536
@@ -534,7 +615,7 @@ enum EmulatorProvisioner {
         return Data(text.utf8)
     }
 
-    /// Push `data` to `/data/<rel>` (where `name` is `"data/<rel>"`) through the guest's
+    /// Push `data` to `/data/<rel>` or `"bundle/<app>[\\t<title>]"` through the guest's
     /// shared-RAM install window (`0x49100000`), followed by an EOF commit block.
     static func pushData(
         ramURL: URL,
@@ -545,6 +626,9 @@ enum EmulatorProvisioner {
         blockTimeoutSeconds: TimeInterval = 10,
         cancelled: () -> Bool = { false }
     ) -> Bool {
+        pushLock.lock()
+        defer { pushLock.unlock() }
+
         let encodedName = Array(name.utf8)
         guard !encodedName.isEmpty, encodedName.count < 192 else { return false }
 

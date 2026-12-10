@@ -71,7 +71,7 @@ final class AgentModel: ObservableObject {
     private let codexBuildOffersKey: String
     private let githubSharingDismissedKey: String
     private lazy var codexBuildOffers: CodexBuildOffers = {
-        guard let data = UserDefaults.standard.data(forKey: codexBuildOffersKey),
+        guard let data = AgentIsolation.defaults.data(forKey: codexBuildOffersKey),
               let history = try? JSONDecoder().decode(CodexBuildOffers.self, from: data) else {
             return CodexBuildOffers()
         }
@@ -295,7 +295,7 @@ final class AgentModel: ObservableObject {
         let suffix = phone.key == host.legacyWorkspaceOwner ? "" : "." + phone.key
         codexBuildOffersKey = "codexBuildOffers" + suffix
         githubSharingDismissedKey = "githubSharingDismissed" + suffix
-        githubSharingDismissed = UserDefaults.standard.bool(forKey: githubSharingDismissedKey)
+        githubSharingDismissed = AgentIsolation.defaults.bool(forKey: githubSharingDismissedKey)
         self.phone = phone
         support = directory
         missionStore = MissionBuildStore(directory: directory.appendingPathComponent("mission-builds"))
@@ -1839,7 +1839,7 @@ final class AgentModel: ObservableObject {
               codexSignIn == .required || (!codexInstalled && codexSignIn == .checking),
               codexBuildOffers.recordOffer(at: Date()) else { return }
         if let data = try? JSONEncoder().encode(codexBuildOffers) {
-            UserDefaults.standard.set(data, forKey: codexBuildOffersKey)
+            AgentIsolation.defaults.set(data, forKey: codexBuildOffersKey)
         }
         showingCodexBuildOffer = true
         let text = "This build is taking a while. Sign in with ChatGPT for faster builds next time."
@@ -1857,7 +1857,7 @@ final class AgentModel: ObservableObject {
 
     func dismissGitHubSharing() {
         githubSharingDismissed = true
-        UserDefaults.standard.set(true, forKey: githubSharingDismissedKey)
+        AgentIsolation.defaults.set(true, forKey: githubSharingDismissedKey)
     }
 
     private static func stripURLs(_ text: String) -> String {

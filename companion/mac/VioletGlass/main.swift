@@ -18,7 +18,7 @@ private func printUsage() {
 
     Options:
       --bind <addr>             IPv4 bind address (default: 127.0.0.1)
-      --port <port>             TCP port (default: 7842)
+      --port <port>             TCP port (default: 7842, 0 for ephemeral)
       --token <secret>          Bearer auth token (or env VIOLET_GLASS_TOKEN; mandatory for non-loopback bind)
       --allow-test-port <port>  Allow SSRF guard to fetch loopback on <port> (QA testing only, repeatable)
       -h, --help                Show this help
@@ -50,7 +50,7 @@ private func parseArgs() -> GlassConfig {
             config.bindAddress = args[i]
         case "--port":
             i += 1
-            guard i < args.count, let p = UInt16(args[i]), p > 0 else {
+            guard i < args.count, let p = UInt16(args[i]) else {
                 fputs("[VioletGlass] Invalid value for --port\n", stderr)
                 exit(2)
             }
@@ -133,9 +133,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        let activePort = srv.boundPort
+        fputs("VIOLET_GLASS_PORT=\(activePort)\n", stdout)
+        fflush(stdout)
         let authStatus = (config.token != nil) ? "bearer-required" : "open-loopback"
         let testPorts = config.allowTestPorts.isEmpty ? "none" : config.allowTestPorts.sorted().map(String.init).joined(separator: ",")
-        fputs("[VioletGlass] Listening on http://\(config.bindAddress):\(config.port) (auth=\(authStatus), test_ports=\(testPorts), sandbox=non-persistent)\n", stderr)
+        fputs("[VioletGlass] Listening on http://\(config.bindAddress):\(activePort) (auth=\(authStatus), test_ports=\(testPorts), sandbox=non-persistent)\n", stderr)
         fflush(stderr)
     }
 

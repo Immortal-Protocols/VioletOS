@@ -438,6 +438,9 @@ enum InklingAssetProbe {
     static let runtimeDirectoryName = "nanoattention-0.3.76"
 
     static func assetsDirectory(appSupport: URL? = nil) -> URL {
+        if appSupport == nil, let explicit = AgentIsolation.requestedSupportDirectory {
+            return explicit.appendingPathComponent("Inkling", isDirectory: true)
+        }
         let base = appSupport ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("Violet Agent/Inkling", isDirectory: true)
     }

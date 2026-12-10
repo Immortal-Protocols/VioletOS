@@ -144,8 +144,7 @@ enum Store {
     private static let service = "com.immortal.violet.agent"
     /// VIOLET_AGENT_PROFILE keeps a separate identity and pairing (the QEMU test uses "test").
     static var profile: String {
-        ProcessInfo.processInfo.environment["VIOLET_AGENT_PROFILE"]
-            ?? (Bundle.main.object(forInfoDictionaryKey: "VioletAgentProfile") as? String ?? "")
+        AgentIsolation.profile
     }
 
     private static var account: String {
@@ -155,14 +154,16 @@ enum Store {
     // The login keychain uses legacy access controls. Disable their prompts
     // before any companion keychain access, including the Shield signer.
     private static let noninteractive = SecKeychainSetUserInteractionAllowed(false) == errSecSuccess
-    /// the keys as the Keychain holds them; nil when it won't give them to this build
-    private static let fromKeychain = load()
-    /// A development profile (VIOLET_AGENT_PROFILE) that the Keychain refuses (an ad-hoc signed build can't read an
-    /// item another signature made) keeps its own keys in a private file in its support folder, so it can still pair
-    /// a phone or the emulator. The installed app, with no profile, only ever uses the Keychain.
+    /// the keys as the Keychain holds them; nil when bypassed (`--support-dir`) or refused.
+    private static let fromKeychain = AgentIsolation.requestedSupportDirectory == nil ? load() : nil
+    /// An isolated support dir (`--support-dir`) or a development profile (`VIOLET_AGENT_PROFILE`)
+    /// refused by the Keychain keeps its keys in `<support>/pairing-keys.json`.
     static let initial = fromKeychain ?? loadFile()
 
     private static var file: URL? {
+        if let explicit = AgentIsolation.requestedSupportDirectory {
+            return explicit.appendingPathComponent("pairing-keys.json")
+        }
         let p = profile
         guard !p.isEmpty else { return nil }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -183,7 +184,11 @@ enum Store {
     private static func writeFile(_ saved: Saved) -> Bool {
         guard let file, let data = try? JSONEncoder().encode(saved) else { return false }
         let fm = FileManager.default
-        try? fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.createDirectory(
+            at: file.deletingLastPathComponent(),
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         guard fm.createFile(atPath: file.path, contents: data, attributes: [.posixPermissions: 0o600]) else { return false }
         return true
     }

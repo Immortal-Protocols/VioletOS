@@ -45,8 +45,8 @@ final class MacChat: ObservableObject {
     }
     /// the account's models (from ChatGPT, once it has started), and the one and the thinking level chosen
     @Published private(set) var models: [ChatModel] = []
-    @Published private(set) var model = UserDefaults.standard.string(forKey: "violet.chat.model") ?? "gpt-6.2-sol"
-    @Published private(set) var effort = UserDefaults.standard.string(forKey: "violet.chat.effort") ?? "high"
+    @Published private(set) var model = AgentIsolation.defaults.string(forKey: "violet.chat.model") ?? "gpt-6.2-sol"
+    @Published private(set) var effort = AgentIsolation.defaults.string(forKey: "violet.chat.effort") ?? "high"
     /// the thinking levels the picker offers ("ultra" hands work to other agents, which a chat without tools has none of)
     static let efforts = ["low", "medium", "high", "xhigh", "max"]
     static func effortName(_ e: String) -> String {
@@ -61,7 +61,7 @@ final class MacChat: ObservableObject {
     /// Answers with this model from the next message on (the chat carries on).
     func choose(model id: String) {
         model = id
-        UserDefaults.standard.set(id, forKey: "violet.chat.model")
+        AgentIsolation.defaults.set(id, forKey: "violet.chat.model")
         codex?.use(model: id)
         // a level the new model does not offer falls to the nearest one it does
         if let m = models.first(where: { $0.id == id }), !m.efforts.contains(effort),
@@ -73,7 +73,7 @@ final class MacChat: ObservableObject {
     /// Thinks this hard from the next message on.
     func choose(effort e: String) {
         effort = e
-        UserDefaults.standard.set(e, forKey: "violet.chat.effort")
+        AgentIsolation.defaults.set(e, forKey: "violet.chat.effort")
         codex?.effort = e
     }
 
@@ -119,7 +119,68 @@ final class MacChat: ObservableObject {
     done), end with one line of this form, which the app shows as a plan: PLAN: <step> | <step> | <step> (three to \
     seven short steps, each a few words, in the order you would do them). Never both a BUILD and a PLAN line. \
     Be warm and direct.
+
+    Emulator & OS control: you have direct in-app tools (`emulator_status`, `emulator_screenshot`, `emulator_input`, \
+    `emulator_logs`, `emulator_apps`, `emulator_os_patch_initfs`, `emulator_os_reset`, `emulator_reboot`) to inspect, \
+    drive, and modify the live VioletOS emulator without touching the signed `.app` bundle. When you have write access \
+    to a VioletOS checkout (check `emulator_status` for `repoPath`), you can edit built-in OS apps such as \
+    `apps/open/home`, rebuild one app quickly with `python3 tools/violet_emu.py build-app <name> --offline`, apply the \
+    built binary live with `emulator_os_patch_initfs` (which updates the mutable `initfs.cpio` override and reboots \
+    the emulator), and verify visually with `emulator_screenshot`.
     """
+
+    private static let emulatorTools: [[String: Any]] = [
+        ["type": "function", "name": "emulator_status",
+         "description": "Get live status of the Mac VioletOS emulator (running state, OS layer stock/override/checkout, boot health, paired status, supportDir, control socket, and local VioletOS repoPath if available).",
+         "inputSchema": ["type": "object", "properties": [String: Any]()]],
+        ["type": "function", "name": "emulator_screenshot",
+         "description": "Capture a live 720x1600 PNG screenshot from the running VioletOS emulator framebuffer and save it to a file path (returned in JSON).",
+         "inputSchema": ["type": "object", "properties": [
+            "outputPath": ["type": "string", "description": "Optional absolute output PNG path (defaults to a temp file in the workspace)"]],
+                         "required": [String]()]],
+        ["type": "function", "name": "emulator_input",
+         "description": "Send touch or hardware key input to the running VioletOS emulator.",
+         "inputSchema": ["type": "object", "properties": [
+            "action": ["type": "string", "enum": ["tap", "swipe", "home", "power_key", "wake"]],
+            "x": ["type": "integer", "description": "X pixel (0..719) for tap"],
+            "y": ["type": "integer", "description": "Y pixel (0..1599) for tap"],
+            "x1": ["type": "integer", "description": "Start X pixel for swipe"],
+            "y1": ["type": "integer", "description": "Start Y pixel for swipe"],
+            "x2": ["type": "integer", "description": "End X pixel for swipe"],
+            "y2": ["type": "integer", "description": "End Y pixel for swipe"],
+            "durationMs": ["type": "integer", "description": "Duration in ms for swipe or hold"]],
+                         "required": ["action"]]],
+        ["type": "function", "name": "emulator_logs",
+         "description": "Read recent emulator logs (serial, runtime, qemu, host, or agent).",
+         "inputSchema": ["type": "object", "properties": [
+            "source": ["type": "string", "enum": ["serial", "runtime", "qemu", "host", "agent"]],
+            "tail": ["type": "integer", "description": "Number of lines to return (default 100)"]],
+                         "required": ["source"]]],
+        ["type": "function", "name": "emulator_os_patch_initfs",
+         "description": "Patch the mutable initfs.cpio OS override (e.g. replace apps/home with a newly built AArch64 ELF binary) and reboot the emulator cleanly.",
+         "inputSchema": ["type": "object", "properties": [
+            "path": ["type": "string", "description": "Entry path inside initfs.cpio, e.g. apps/home"],
+            "sourcePath": ["type": "string", "description": "Absolute path to the built binary or file on disk"],
+            "base": ["type": "string", "enum": ["active", "stock"], "description": "Base initfs to patch (default active)"],
+            "reboot": ["type": "boolean", "description": "Reboot emulator immediately (default true)"]],
+                         "required": ["path", "sourcePath"]]],
+        ["type": "function", "name": "emulator_os_reset",
+         "description": "Reset the emulator OS override back to bundled Stock OS (preserving /data and installed user apps) and reboot.",
+         "inputSchema": ["type": "object", "properties": [
+            "reboot": ["type": "boolean", "description": "Reboot emulator immediately (default true)"]]]],
+        ["type": "function", "name": "emulator_reboot",
+         "description": "Start or cleanly reboot the VioletOS emulator.",
+         "inputSchema": ["type": "object", "properties": [String: Any]()]],
+        ["type": "function", "name": "emulator_apps",
+         "description": "List, install, launch, or uninstall apps on the VioletOS emulator.",
+         "inputSchema": ["type": "object", "properties": [
+            "action": ["type": "string", "enum": ["list", "install", "launch", "uninstall"]],
+            "name": ["type": "string", "description": "App package name"],
+            "title": ["type": "string", "description": "Optional display title for install"],
+            "binaryPath": ["type": "string", "description": "Absolute path to built ELF/script/VBDL1 file for install"],
+            "launch": ["type": "boolean", "description": "Launch immediately after install"]],
+                         "required": ["action"]]],
+    ]
 
     /// The answer without its build line, and the app it proposes, if any.
     static func split(_ text: String) -> (text: String, proposal: (title: String, brief: String)?) {
@@ -184,9 +245,15 @@ final class MacChat: ObservableObject {
         let login = CodexLogin(home: codexHome, binary: binary)
         try? login.prepare()
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let localRepo: URL? = AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : Emulator.shared.root
+        let chatWorkspace = localRepo ?? workspace
+        let chatSandbox = localRepo != nil ? "workspace-write" : "read-only"
         // the model and thinking level chosen in the picker (by default ChatGPT's newest, thinking it through on the
         // standard tier: a real answer, not an instant one); a change applies from the next message
-        let c = Codex("chat", workspace: workspace, instructions: Self.instructions, tools: [], sandbox: "read-only", effort: effort, fast: false)
+        let c = Codex("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: Self.emulatorTools, sandbox: chatSandbox, effort: effort, fast: false)
+        c.onTool = { [weak self] name, args, done in
+            self?.handleEmulatorTool(name: name, args: args, localRepo: localRepo, done: done)
+        }
         c.use(model: model)
         c.modelPerTurn = true
         c.onModels = { [weak self] list in
@@ -327,6 +394,194 @@ final class MacChat: ObservableObject {
         // dated from now, in their order: the current chat shows what was said since it began
         lines = saved.enumerated().map { i, l in Line(id: UUID().uuidString, user: l.user, text: l.text, at: now.addingTimeInterval(Double(i + 1) * 0.001)) }
         earlier = saved.map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
+    }
+
+    private func handleEmulatorTool(
+        name: String,
+        args: [String: Any],
+        localRepo: URL?,
+        done: @escaping ([String: Any]) -> Void
+    ) {
+        func reply(_ ok: Bool, _ payload: [String: Any]) {
+            let text: String
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+               let str = String(data: data, encoding: .utf8) {
+                text = str
+            } else {
+                text = ok ? "{\"ok\":true}" : "{\"ok\":false}"
+            }
+            DispatchQueue.main.async {
+                done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
+            }
+        }
+
+        Task { @MainActor in
+            let emu = Emulator.shared
+            do {
+                switch name {
+                case "emulator_status":
+                    let os = emu.currentOSStatus()
+                    var out: [String: Any] = [
+                        "ok": true,
+                        "running": emu.state == .running,
+                        "on": emu.on,
+                        "emulatorPaired": AppDelegate.shared.emulatorTenant != nil,
+                        "emulatorOnline": AppDelegate.shared.emulatorTenant?.online ?? false,
+                        "layer": os.layer.rawValue,
+                        "overrideActive": os.overrideActive,
+                        "bootVerified": os.bootState.verified,
+                        "supportDir": emu.supportDirectory.path,
+                        "socketPath": EmulatorControlServer.shared.socketPath ?? "",
+                    ]
+                    if let localRepo {
+                        out["repoPath"] = localRepo.path
+                        out["canModifyOS"] = true
+                    } else {
+                        out["canModifyOS"] = false
+                    }
+                    reply(true, out)
+
+                case "emulator_screenshot":
+                    guard let png = emu.captureScreenshotPNG() else {
+                        reply(false, ["ok": false, "error": "Emulator is not running or framebuffer unavailable."])
+                        return
+                    }
+                    let target: URL
+                    if let raw = args["outputPath"] as? String, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        target = URL(fileURLWithPath: raw)
+                    } else {
+                        target = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("violet-emu-shot-\(UUID().uuidString.prefix(8)).png")
+                    }
+                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try png.write(to: target, options: .atomic)
+                    reply(true, ["ok": true, "path": target.path, "bytes": png.count, "width": Emulator.width, "height": Emulator.height])
+
+                case "emulator_input":
+                    let action = (args["action"] as? String ?? "").lowercased()
+                    switch action {
+                    case "tap":
+                        let x = args["x"] as? Int ?? 360
+                        let y = args["y"] as? Int ?? 800
+                        let hold = args["durationMs"] as? Int ?? 60
+                        try await emu.tap(x: x, y: y, holdMs: hold)
+                        reply(true, ["ok": true, "action": "tap", "x": x, "y": y])
+                    case "swipe":
+                        let x1 = args["x1"] as? Int ?? 360
+                        let y1 = args["y1"] as? Int ?? 1200
+                        let x2 = args["x2"] as? Int ?? 360
+                        let y2 = args["y2"] as? Int ?? 400
+                        let dur = args["durationMs"] as? Int ?? 320
+                        try await emu.swipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: dur)
+                        reply(true, ["ok": true, "action": "swipe"])
+                    case "home":
+                        try await emu.homeGesture()
+                        reply(true, ["ok": true, "action": "home"])
+                    case "power_key":
+                        let hold = args["durationMs"] as? Int ?? 120
+                        let ok = emu.pressPowerKey(holdMs: hold)
+                        reply(ok, ["ok": ok, "action": "power_key"])
+                    case "wake":
+                        let ok = emu.wake()
+                        reply(ok, ["ok": ok, "action": "wake"])
+                    default:
+                        reply(false, ["ok": false, "error": "Unsupported input action: \(action)"])
+                    }
+
+                case "emulator_logs":
+                    let source = (args["source"] as? String ?? "runtime").lowercased()
+                    let tail = max(1, min(1000, args["tail"] as? Int ?? 100))
+                    let logs = try emu.readLogs(source: source, tail: tail)
+                    reply(true, ["ok": true, "source": source, "path": logs.path, "text": logs.text])
+
+                case "emulator_os_patch_initfs":
+                    guard let entryPath = args["path"] as? String, !entryPath.isEmpty,
+                          let sourcePath = args["sourcePath"] as? String, !sourcePath.isEmpty else {
+                        reply(false, ["ok": false, "error": "Missing required 'path' or 'sourcePath'."])
+                        return
+                    }
+                    let base = (args["base"] as? String) ?? "active"
+                    let reboot = (args["reboot"] as? Bool) ?? true
+                    let data = try Data(contentsOf: URL(fileURLWithPath: sourcePath))
+                    let mode: UInt32 = entryPath.hasPrefix("apps/") && !entryPath.hasPrefix("apps/.") ? 0o100755 : 0o100644
+                    let op = EmulatorCPIO.PatchOperation(setFiles: [(path: entryPath, data: data, mode: mode)])
+                    let res = try await emu.patchInitfs(base: base, operation: op, rebootIfRunning: reboot)
+                    reply(true, [
+                        "ok": true,
+                        "layer": res.status.layer.rawValue,
+                        "entryCount": res.entryCount,
+                        "byteCount": res.byteCount,
+                        "rebooted": res.rebooted,
+                    ])
+
+                case "emulator_os_reset":
+                    let reboot = (args["reboot"] as? Bool) ?? true
+                    let res = try await emu.resetOS(rebootIfRunning: reboot)
+                    reply(true, ["ok": true, "layer": res.status.layer.rawValue, "rebooted": res.rebooted])
+
+                case "emulator_reboot":
+                    if emu.on {
+                        try await emu.reboot()
+                    } else {
+                        try await emu.startAndReport()
+                    }
+                    reply(true, ["ok": true, "state": emu.state == .running ? "running" : "starting"])
+
+                case "emulator_apps":
+                    let action = (args["action"] as? String ?? "list").lowercased()
+                    switch action {
+                    case "list":
+                        let inv = emu.listApps()
+                        reply(true, [
+                            "ok": true,
+                            "online": inv.online,
+                            "apps": inv.apps.map { ["name": $0.name, "title": $0.title, "builtIn": $0.builtIn] },
+                            "initfsApps": inv.initfsApps.map { ["name": $0.name, "title": $0.title] },
+                        ])
+                    case "install":
+                        guard let appName = args["name"] as? String, !appName.isEmpty,
+                              let binaryPath = args["binaryPath"] as? String, !binaryPath.isEmpty else {
+                            reply(false, ["ok": false, "error": "Missing 'name' or 'binaryPath'."])
+                            return
+                        }
+                        let raw = try Data(contentsOf: URL(fileURLWithPath: binaryPath))
+                        let isVBDL = raw.starts(with: Data("VBDL1\0\0\0".utf8))
+                        let title = args["title"] as? String
+                        let launch = (args["launch"] as? Bool) ?? true
+                        let res = try await emu.installApp(
+                            name: appName,
+                            title: title,
+                            bundleData: isVBDL ? raw : nil,
+                            binaryData: isVBDL ? nil : raw,
+                            manifestText: nil,
+                            launch: launch
+                        )
+                        reply(true, ["ok": true, "method": res.method, "rebooted": res.rebooted, "launched": res.launched])
+                    case "launch":
+                        guard let appName = args["name"] as? String, !appName.isEmpty else {
+                            reply(false, ["ok": false, "error": "Missing 'name'."])
+                            return
+                        }
+                        let pkg = try await emu.launchApp(name: appName)
+                        reply(true, ["ok": true, "launched": pkg ?? appName])
+                    case "uninstall":
+                        guard let appName = args["name"] as? String, !appName.isEmpty else {
+                            reply(false, ["ok": false, "error": "Missing 'name'."])
+                            return
+                        }
+                        let msg = try await emu.uninstallApp(name: appName)
+                        reply(true, ["ok": true, "message": msg])
+                    default:
+                        reply(false, ["ok": false, "error": "Unsupported apps action: \(action)"])
+                    }
+
+                default:
+                    reply(false, ["ok": false, "error": "Unknown emulator tool '\(name)'."])
+                }
+            } catch {
+                reply(false, ["ok": false, "error": error.localizedDescription])
+            }
+        }
     }
 
     /// Signs this Mac out of ChatGPT (`codex logout` with the app's Codex home).

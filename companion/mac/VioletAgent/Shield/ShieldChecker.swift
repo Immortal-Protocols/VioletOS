@@ -249,7 +249,7 @@ final class Shield {
         if let model {
             snap.modelState = "EmbeddingGemma 2 (270M, int8) + hybrid head"
             snap.computeUnits = model.computeUnits
-            if UserDefaults.standard.bool(forKey: "shieldSelfTest") { selfTest() }
+            if AgentIsolation.defaults.bool(forKey: "shieldSelfTest") { selfTest() }
         } else if let error {
             snap.modelState = "model unavailable: \(error) (Tier 0 only)"
         }

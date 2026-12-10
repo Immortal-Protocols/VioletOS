@@ -87,6 +87,13 @@ def bundle_runtime(repo_root: Path, resources_dir: Path) -> None:
     single_files = [
         "tools/agent_build.py",
         "tools/build_initfs.py",
+        "tools/violet_build_cas.py",
+        "tools/plain_path.py",
+        "tools/font_trim.py",
+        "tools/relro_seal.rs",
+        "tools/no-unwind.ld",
+        "tools/violet_emu.py",
+        "tools/vbundle.py",
         "tools/elf_check.py",
         "tools/locomo_usb_sync.py",
         "tools/chariot-relay/relay.py",

@@ -1,60 +1,227 @@
-// The VioletOS emulator inside the app: the same QEMU phone `make phone` opens (tools/run.py, the handset's look),
-// with this app as its viewer. run.py starts the viewer with the path of the guest's RAM and reads touches from its
-// output; a small script stands in for the SDL viewer, hands the path to the app and passes on the touches the app
-// writes into a pipe. The app reads the 720 × 1600 frame straight from the guest's RAM (tools/emulator/viewer.c),
-// so what the panel shows is the phone itself, not a picture of it.
+// The VioletOS emulator inside the app: runs the bundled QEMU phone via `emulator-supervisor`
+// (or a local checkout via `tools/run.py`), inspects/drives guest RAM directly via
+// `EmulatorRAMInspector`, manages layered OS overrides & boot watchdog via `EmulatorOSStore`,
+// and embeds `PhonePanel` + `EmulatorScreen` with Studio controls.
 import AppKit
 import Combine
+import Foundation
 import SwiftUI
+
+enum EmulatorControlError: Error, LocalizedError {
+    case invalidRequest(String)
+    case notFound(String)
+    case conflict(String)
+    case unavailable(String)
+    case internalError(String)
+
+    var httpStatus: Int {
+        switch self {
+        case .invalidRequest: return 400
+        case .notFound: return 404
+        case .conflict: return 409
+        case .unavailable: return 503
+        case .internalError: return 500
+        }
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidRequest(let msg),
+             .notFound(let msg),
+             .conflict(let msg),
+             .unavailable(let msg),
+             .internalError(let msg):
+            return msg
+        }
+    }
+}
 
 final class Emulator: ObservableObject {
     enum State: Equatable { case off, missing, starting, running, failed(String) }
 
     static let shared = Emulator()
     static let width = 720, height = 1600
-    private static let pitch = width * 4
-    /// where the frame sits in guest RAM (0x79450000 in the guest, RAM from 0x40000000)
-    private static let frameOffset: off_t = 0x7945_0000 - 0x4000_0000
-
-    private static let ramSize: off_t = 1024 * 1024 * 1024
+    static let ramSize: off_t = EmulatorRAMInspector.ramSize
 
     @Published private(set) var state: State = .off
     @Published private(set) var frame: CGImage?
+    @Published private(set) var osStatus: EmulatorOSStatus
+    @Published private(set) var compositorTelemetry: EmulatorCompositorTelemetry?
+    @Published private(set) var powerState: EmulatorPowerState?
+    @Published private(set) var lastActionError: String?
+    @Published var watchdogBannerDismissed = false
+
+    let supportDirectory: URL
+    let processGuard: EmulatorProcessGuard
+    let osStore: EmulatorOSStore
+    let ramInspector = EmulatorRAMInspector()
+
+    var logsDirectory: URL { supportDirectory.appendingPathComponent("emulator/logs", isDirectory: true) }
+    var serialLogURL: URL { logsDirectory.appendingPathComponent("serial.log") }
+    var runtimeLogURL: URL { logsDirectory.appendingPathComponent("runtime.log") }
+    var qemuLogURL: URL { logsDirectory.appendingPathComponent("qemu.log") }
+    var controlSocketURL: URL {
+        AgentIsolation.shortSocketURL(
+            preferred: supportDirectory.appendingPathComponent("emulator/control.sock"),
+            prefix: "va"
+        )
+    }
+    var controlManifestURL: URL {
+        supportDirectory.appendingPathComponent("emulator/control.json")
+    }
 
     private var process: Process?
+    private var processExitWaiters: [() -> Void] = []
+    private var leashWriteHandle: FileHandle?
     private var folder: URL?
     private var ramPath: String?
-    private var touches: FileHandle?
+    private var touchFD: Int32 = -1
+    private let touchLock = NSLock()
+    private var activeQMPURL: URL?
+    private var activeQMPNeedsCleanup = false
+    private var activeSessionUUID: String?
+    private var activePIDRecord: EmulatorProcessGuard.PIDRecord?
+    private var activeUsesSupervisor = false
+    private var activeLayer: EmulatorOSLayer = .stock
     private var netRelay: EmulatorNetRelay?
-    private var map: UnsafeMutableRawPointer?
-    private var mapLength = 0
     private var timer: Timer?
     private var lastSeq: UInt32 = .max
     private var lastFull = Date.distantPast
+    private var lastSlowPoll = Date.distantPast
     private var stopping = false
+    private var intentionalRestart = false
     private var awaitingProvisioning = false
+    private var bootHealthyRecorded = false
+    private var bootStartUptime: DispatchTime = .now()
+    private var firstFrameAtUptime: DispatchTime?
+    private var serialLogStartOffset: UInt64 = 0
+    private var runtimeLogStartOffset: UInt64 = 0
+    private var launchBootPendingVerify = false
+    private var launchHasHomeInInitfs = true
+    private var launchHasAgentInInitfs = true
+    private var launchHasProvisionedState = false
+    private var homeStartedAtUptime: DispatchTime?
     private var launchGeneration = 0
     private var lastWritten = Date.distantPast
+    private var lifecycleBusy = false
+    private var lifecycleWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private static let bootTimeoutSeconds: TimeInterval = 45.0
+    private static let maxLogFileBytes: Int = 2 * 1024 * 1024
+
+    private init() {
+        let support = AgentIsolation.effectiveSupportDirectory()
+        self.supportDirectory = support
+        self.processGuard = EmulatorProcessGuard(supportDirectory: support)
+        self.osStore = EmulatorOSStore(supportDirectory: support)
+        let b = BundledEmulatorSource.discover()
+        let resolved = osStore.resolve(
+            bundled: b,
+            envRoot: Self.envRootURL(),
+            chosenRoot: Self.chosenRootURL(),
+            localCheckout: nil
+        )
+        self.osStatus = osStore.status(bundled: b, resolved: resolved)
+
+        if !Self.isNonDaemonInvocation {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.refreshOSStatus()
+                EmulatorControlServer.shared.start(emulator: self)
+                NotificationCenter.default.addObserver(
+                    forName: NSApplication.willTerminateNotification,
+                    object: nil,
+                    queue: .main
+                ) { _ in
+                    EmulatorControlServer.shared.stop()
+                }
+            }
+        }
+    }
+
+    private static var isNonDaemonInvocation: Bool {
+        let args = CommandLine.arguments
+        return args.contains("--ring-frames")
+            || args.contains("--app-icon")
+            || args.contains("--preview")
+            || Snapshot.directory != nil
+    }
 
     /// Bundled read-only emulator shipped inside the app (`Contents/Resources/Emulator` + `Contents/Helpers/emulator`).
     var bundled: BundledEmulatorSource? {
         BundledEmulatorSource.discover()
     }
 
-    /// A VioletOS checkout with the emulator built (build/sel4/qemu-aarch64): VIOLET_EMULATOR_ROOT, the one you chose,
-    /// or the local checkout if this app is running from one.
+    private static func envRootURL() -> URL? {
+        guard let raw = ProcessInfo.processInfo.environment["VIOLET_EMULATOR_ROOT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
+    }
+
+    private static func chosenRootURL() -> URL? {
+        guard let raw = AgentIsolation.defaults.string(forKey: "emulatorRoot")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
+    }
+
+    /// A VioletOS checkout with the emulator built (`build/sel4/qemu-aarch64`): `VIOLET_EMULATOR_ROOT`,
+    /// the one chosen by the user, or the local checkout if this app is running from one.
     var root: URL? {
         let fm = FileManager.default
-        let chosen = UserDefaults.standard.string(forKey: "emulatorRoot").map { URL(fileURLWithPath: $0) }
-        let env = ProcessInfo.processInfo.environment["VIOLET_EMULATOR_ROOT"].map { URL(fileURLWithPath: $0) }
         let localCheckout = AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : nil
-        return [env, chosen, localCheckout].compactMap { $0 }.first {
+        return [Self.envRootURL(), Self.chosenRootURL(), localCheckout].compactMap { $0 }.first {
             fm.fileExists(atPath: $0.appendingPathComponent("tools/run.py").path)
                 && fm.fileExists(atPath: $0.appendingPathComponent("build/sel4/qemu-aarch64/qemu64.json").path)
         }
     }
 
-    var on: Bool { state == .starting || state == .running }
+    func resolveSource() -> ResolvedEmulatorSource? {
+        let localCheckout = AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : nil
+        return osStore.resolve(
+            bundled: bundled,
+            envRoot: Self.envRootURL(),
+            chosenRoot: Self.chosenRootURL(),
+            localCheckout: localCheckout
+        )
+    }
+
+    func refreshOSStatus() {
+        let b = bundled
+        let resolved = resolveSource()
+        let updated = osStore.status(bundled: b, resolved: resolved)
+        if Thread.isMainThread {
+            osStatus = updated
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.osStatus = updated
+            }
+        }
+    }
+
+    func currentOSStatus() -> EmulatorOSStatus {
+        osStore.status(bundled: bundled, resolved: resolveSource())
+    }
+
+    var on: Bool { !stopping && (state == .starting || state == .running) }
+
+    var stateName: String {
+        switch state {
+        case .off: return "off"
+        case .missing: return "missing"
+        case .starting: return "starting"
+        case .running: return "running"
+        case .failed: return "failed"
+        }
+    }
+
+    var failureMessage: String? {
+        if case .failed(let msg) = state { return msg }
+        return nil
+    }
 
     /// a Python new enough for the build tools: the checkout's own venv first, then uv's, Homebrew's, or system Python
     static func python(in root: URL?) -> String? {
@@ -66,24 +233,390 @@ final class Emulator: ObservableObject {
         return candidates.compactMap { $0 }.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    func start() {
-        guard !on else { return }
-        if let source = bundled {
-            startBundled(source)
-            return
+    // MARK: - Lifecycle Serialization
+
+    @MainActor
+    private func enterLifecycleGate() async {
+        while lifecycleBusy {
+            await withCheckedContinuation { cont in
+                lifecycleWaiters.append(cont)
+            }
         }
-        guard let root else { state = .missing; return }
-        startFromCheckout(root)
+        lifecycleBusy = true
     }
 
-    /// Launch the self-contained bundled QEMU + VioletOS image directly (zero Python, zero Homebrew,
-    /// zero repo checkout; bundle resources stay strictly read-only, writable disk lives in Application Support).
-    private func startBundled(_ source: BundledEmulatorSource) {
+    @MainActor
+    private func leaveLifecycleGate() {
+        lifecycleBusy = false
+        if !lifecycleWaiters.isEmpty {
+            let next = lifecycleWaiters.removeFirst()
+            next.resume()
+        }
+    }
+
+    func start() {
+        let run: () -> Void = { [weak self] in
+            guard let self else { return }
+            if !Self.isNonDaemonInvocation {
+                EmulatorControlServer.shared.start(emulator: self)
+            }
+            if self.stopping || self.lifecycleBusy {
+                Task { @MainActor [weak self] in
+                    try? await self?.startAndReport()
+                }
+                return
+            }
+            guard !self.on else { return }
+            self.startNow()
+        }
+        if Thread.isMainThread {
+            run()
+        } else {
+            DispatchQueue.main.async(execute: run)
+        }
+    }
+
+    @MainActor
+    func startAndReport() async throws {
+        await enterLifecycleGate()
+        defer { leaveLifecycleGate() }
+        if !Self.isNonDaemonInvocation {
+            EmulatorControlServer.shared.start(emulator: self)
+        }
+        if stopping {
+            await stopAndWaitUnlocked(deactivateHost: true)
+        }
+        if on { return }
+        startNow()
+        if case .failed(let why) = state {
+            throw EmulatorControlError.internalError(why)
+        }
+        if state == .missing {
+            throw EmulatorControlError.unavailable("No VioletOS emulator image is available.")
+        }
+    }
+
+    private func startNow() {
+        guard !on else { return }
+        lastActionError = nil
+        guard let resolved = resolveSource() else {
+            state = .missing
+            refreshOSStatus()
+            return
+        }
+        if resolved.usesBundledQemu {
+            startWithResolved(resolved)
+        } else if let checkoutRoot = resolved.checkoutRoot {
+            startFromCheckout(checkoutRoot, resolved: resolved)
+        } else {
+            state = .missing
+            refreshOSStatus()
+        }
+    }
+
+    func stop() {
+        let run: () -> Void = { [weak self] in
+            guard let self else { return }
+            if !self.lifecycleBusy, let p = self.process {
+                self.stopping = true
+                self.intentionalRestart = false
+                self.closeTouchFD()
+                self.closeLeashPipe()
+                if self.activeQMPURL == nil && p.isRunning {
+                    p.terminate()
+                }
+            }
+            Task { @MainActor [weak self] in
+                await self?.stopAndWait(deactivateHost: true)
+            }
+        }
+        if Thread.isMainThread {
+            run()
+        } else {
+            DispatchQueue.main.async(execute: run)
+        }
+    }
+
+    @MainActor
+    func stopAndWait(deactivateHost: Bool = true) async {
+        await enterLifecycleGate()
+        defer { leaveLifecycleGate() }
+        await stopAndWaitUnlocked(deactivateHost: deactivateHost)
+    }
+
+    @MainActor
+    private func stopAndWaitUnlocked(deactivateHost: Bool) async {
+        guard let p = process else {
+            teardown(deactivateHost: deactivateHost)
+            state = .off
+            stopping = false
+            return
+        }
+        stopping = true
+        intentionalRestart = !deactivateHost
+        let activePID = p.processIdentifier
+        let pidRec = activePIDRecord ?? processGuard.readPIDRecord()
+        let qmpURL = activeQMPURL
+        let hadSupervisorLeash = activeUsesSupervisor
+
+        closeTouchFD()
+        closeLeashPipe()
+
+        if p.isRunning {
+            p.terminationHandler = nil
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                var completed = false
+                let finish: () -> Void = {
+                    guard !completed else { return }
+                    completed = true
+                    cont.resume()
+                }
+                processExitWaiters.append(finish)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    // Stage 1 (1.5s): QMP quit directly if unsupervised, or wait for supervisor's QMP quit via leash EOF.
+                    if !hadSupervisorLeash, let qmpURL {
+                        _ = EmulatorQMP.quit(socketURL: qmpURL, timeout: 1.5)
+                    }
+                    let qmpDeadline = DispatchTime.now() + 1.5
+                    while p.isRunning && DispatchTime.now() < qmpDeadline {
+                        Thread.sleep(forTimeInterval: 0.025)
+                    }
+
+                    // Stage 2 (1.5s): SIGTERM
+                    if p.isRunning {
+                        p.terminate()
+                        let termDeadline = DispatchTime.now() + 1.5
+                        while p.isRunning && DispatchTime.now() < termDeadline {
+                            Thread.sleep(forTimeInterval: 0.025)
+                        }
+                    }
+
+                    // Stage 3 (1.0s): SIGKILL + wait until dead
+                    if p.isRunning {
+                        if activePID > 1 {
+                            _ = Darwin.kill(activePID, SIGKILL)
+                        }
+                        if let pidRec, pidRec.qemuPid > 1 {
+                            _ = Darwin.kill(pidRec.qemuPid, SIGKILL)
+                        }
+                    }
+                    if let pidRec, pidRec.qemuPid > 1 {
+                        _ = EmulatorProcessGuard.waitUntilDead(
+                            pid: pidRec.qemuPid,
+                            expectedStartTimeUsec: pidRec.qemuStartTimeUsec,
+                            timeout: 1.0
+                        )
+                    } else if activePID > 1 {
+                        _ = EmulatorProcessGuard.waitUntilDead(pid: activePID, timeout: 1.0)
+                    }
+                    DispatchQueue.main.async {
+                        finish()
+                    }
+                }
+            }
+        }
+        finishProcessExitWaiters()
+        teardown(deactivateHost: deactivateHost)
+        state = .off
+        stopping = false
+        intentionalRestart = false
+    }
+
+    @MainActor
+    func reboot() async throws {
+        await enterLifecycleGate()
+        defer { leaveLifecycleGate() }
+        let wasRunning = on || process != nil
+        if wasRunning {
+            await stopAndWaitUnlocked(deactivateHost: false)
+        }
+        startNow()
+        if case .failed(let why) = state {
+            throw EmulatorControlError.internalError(why)
+        }
+        if state == .missing {
+            throw EmulatorControlError.unavailable("No VioletOS emulator image is available.")
+        }
+    }
+
+    @MainActor
+    func hardReset() async throws {
+        await enterLifecycleGate()
+        defer { leaveLifecycleGate() }
+        guard on, let qmpURL = activeQMPURL else {
+            throw EmulatorControlError.conflict("Emulator is not running with an active QMP socket.")
+        }
+        let ok = await Task.detached(priority: .userInitiated) {
+            EmulatorQMP.systemReset(socketURL: qmpURL, timeout: 3.0)
+        }.value
+        guard ok else {
+            throw EmulatorControlError.internalError("QMP system_reset failed or timed out.")
+        }
+        lastSeq = .max
+        bootHealthyRecorded = false
+        bootStartUptime = .now()
+        firstFrameAtUptime = nil
+        homeStartedAtUptime = nil
+        serialLogStartOffset = Self.currentFileSize(serialLogURL)
+        runtimeLogStartOffset = Self.currentFileSize(runtimeLogURL)
+        launchHasProvisionedState = EmulatorProvisioner.loadState(in: supportDirectory.appendingPathComponent("emulator", isDirectory: true)) != nil
+        osStore.recordBootLaunch(layer: activeLayer)
+        let refreshedStatus = osStore.status(bundled: bundled, resolved: resolveSource())
+        launchBootPendingVerify = refreshedStatus.bootState.pendingVerify
+        state = .starting
+        osStatus = refreshedStatus
+    }
+
+    @MainActor
+    func resetOS(rebootIfRunning: Bool = true) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
+        await enterLifecycleGate()
+        defer { leaveLifecycleGate() }
+        let wasRunning = on || process != nil
+        if wasRunning && rebootIfRunning {
+            await stopAndWaitUnlocked(deactivateHost: false)
+        }
+        try osStore.resetOS(bundled: bundled)
+        watchdogBannerDismissed = false
+        lastActionError = nil
+        refreshOSStatus()
+        var didReboot = false
+        if wasRunning && rebootIfRunning {
+            startNow()
+            didReboot = true
+            if case .failed(let why) = state {
+                throw EmulatorControlError.internalError(why)
+            }
+        }
+        return (osStore.status(bundled: bundled, resolved: resolveSource()), didReboot)
+    }
+
+    @MainActor
+    func factoryResetDisk(restartIfWasRunning: Bool = false) async throws -> Bool {
+        await enterLifecycleGate()
+        defer { leaveLifecycleGate() }
+        let wasRunning = on || process != nil
+        if wasRunning {
+            await stopAndWaitUnlocked(deactivateHost: true)
+        }
+        let diskURL = supportDirectory.appendingPathComponent("emulator/emulator.disk")
+        let reap = processGuard.reapOrphanIfNeeded(expectedDiskURL: diskURL)
+        if reap == .skippedOwnedByLiveInstance {
+            throw EmulatorControlError.conflict("Another Violet Agent instance owns this emulator disk.")
+        }
+        // Disconnect and forget ONLY the emulator pairing (never any paired physical handset).
+        if let emuPhone = AppDelegate.shared.emulatorPhone, emuPhone.isEmulator {
+            AppDelegate.shared.forget(emuPhone.key)
+        }
+        try EmulatorOSStore.factoryResetDisk(supportDirectory: supportDirectory)
+        lastActionError = nil
+        refreshOSStatus()
+        if restartIfWasRunning && wasRunning {
+            startNow()
+            return true
+        }
+        return false
+    }
+
+    @MainActor
+    func applyOS(
+        initfsSource: URL?,
+        imageSource: URL?,
+        planSource: URL?,
+        rollbackFloorSource: URL?,
+        description: String?,
+        rebootIfRunning: Bool = true
+    ) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
+        await enterLifecycleGate()
+        defer { leaveLifecycleGate() }
+
+        let status = try osStore.applyOverride(
+            initfsSource: initfsSource,
+            imageSource: imageSource,
+            planSource: planSource,
+            rollbackFloorSource: rollbackFloorSource,
+            description: description,
+            bundled: bundled
+        )
+        watchdogBannerDismissed = false
+        lastActionError = nil
+        osStatus = status
+
+        let wasRunning = on || process != nil
+        var didReboot = false
+        if wasRunning && rebootIfRunning {
+            await stopAndWaitUnlocked(deactivateHost: false)
+            startNow()
+            didReboot = true
+            if case .failed(let why) = state {
+                throw EmulatorControlError.internalError(why)
+            }
+        }
+        return (osStore.status(bundled: bundled, resolved: resolveSource()), didReboot)
+    }
+
+    @MainActor
+    func patchInitfs(
+        base: String = "active",
+        operation: EmulatorCPIO.PatchOperation,
+        rebootIfRunning: Bool = true
+    ) async throws -> (status: EmulatorOSStatus, entryCount: Int, byteCount: Int, rebooted: Bool) {
+        await enterLifecycleGate()
+        defer { leaveLifecycleGate() }
+
+        let bundledSource = bundled
+        let patchResult = try await Task.detached(priority: .userInitiated) { [osStore] in
+            try osStore.patchInitfs(base: base, operation: operation, bundled: bundledSource)
+        }.value
+
+        watchdogBannerDismissed = false
+        lastActionError = nil
+        osStatus = patchResult.status
+
+        let wasRunning = on || process != nil
+        var didReboot = false
+        if wasRunning && rebootIfRunning {
+            await stopAndWaitUnlocked(deactivateHost: false)
+            startNow()
+            didReboot = true
+            if case .failed(let why) = state {
+                throw EmulatorControlError.internalError(why)
+            }
+        }
+        let freshStatus = osStore.status(bundled: bundled, resolved: resolveSource())
+        osStatus = freshStatus
+        return (freshStatus, patchResult.entryCount, patchResult.byteCount, didReboot)
+    }
+
+    // MARK: - Launch Paths
+
+    private func startWithResolved(_ resolved: ResolvedEmulatorSource) {
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent("violet-emulator-\(UUID().uuidString.prefix(8))")
+        let sessionUUID = UUID().uuidString
+        let dir = fm.temporaryDirectory.appendingPathComponent("violet-emulator-\(sessionUUID.prefix(8))")
         do {
-            let storage = try EmulatorStorage(supportDirectory: AppDelegate.shared.support).prepare()
+            let storage = try EmulatorStorage(supportDirectory: supportDirectory).prepare()
+
+            let reap = processGuard.reapOrphanIfNeeded(expectedDiskURL: storage.diskURL)
+            if reap == .skippedOwnedByLiveInstance {
+                state = .failed("Another Violet Agent instance is using this emulator disk.")
+                return
+            }
+
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.createDirectory(at: logsDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            Self.rotateLogIfNeeded(serialLogURL, maxBytes: Self.maxLogFileBytes)
+            Self.rotateLogIfNeeded(qemuLogURL, maxBytes: Self.maxLogFileBytes)
+            Self.rotateLogIfNeeded(runtimeLogURL, maxBytes: Self.maxLogFileBytes)
+            Self.ensureLogFile(serialLogURL)
+            Self.ensureLogFile(qemuLogURL)
+            serialLogStartOffset = Self.currentFileSize(serialLogURL)
+            runtimeLogStartOffset = Self.currentFileSize(runtimeLogURL)
+            let initfsEntries = (try? EmulatorCPIO.summarize(at: resolved.initfs)) ?? []
+            launchHasHomeInInitfs = initfsEntries.contains { $0.path == "apps/home" || $0.path.hasPrefix("apps/home/") }
+            launchHasAgentInInitfs = initfsEntries.contains { $0.path == "apps/agent" || $0.path.hasPrefix("apps/agent/") }
+            launchHasProvisionedState = (EmulatorProvisioner.loadState(in: storage.directory) != nil)
+            firstFrameAtUptime = nil
+            homeStartedAtUptime = nil
 
             let macPubHex = AppDelegate.shared.identity.publicKey.rawRepresentation.hex
             let existingState = EmulatorProvisioner.loadState(in: storage.directory)
@@ -94,58 +627,151 @@ final class Emulator: ObservableObject {
             }
 
             let ramURL = dir.appendingPathComponent("guest.ram")
-            let ramFD = open(ramURL.path, O_RDWR | O_CREAT | O_EXCL, 0o600)
+            let ramFD = Darwin.open(ramURL.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
             guard ramFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             let truncRes = ftruncate(ramFD, Self.ramSize)
-            close(ramFD)
+            Darwin.close(ramFD)
             guard truncRes == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
 
             let relay = EmulatorNetRelay(ramURL: ramURL, localCompanionDirectory: AppDelegate.shared.localCompanionDirectory)
             try relay.start()
             netRelay = relay
 
-            let qmpURL = dir.appendingPathComponent("power.sock")
-            let stdinPipe = Pipe()
-            touches = stdinPipe.fileHandleForWriting
+            let preferredQMP = dir.appendingPathComponent("power.sock")
+            let qmpURL = AgentIsolation.shortSocketURL(preferred: preferredQMP, prefix: "vq")
+            let qmpRelocated = qmpURL.standardizedFileURL != preferredQMP.standardizedFileURL
+            if qmpRelocated {
+                try? fm.removeItem(at: qmpURL)
+            }
 
-            let p = Process()
-            p.executableURL = source.qemuBinary
-            p.arguments = BundledEmulatorCommand.arguments(
-                source: source,
+            let qemuArgs = BundledEmulatorCommand.arguments(
+                resolved: resolved,
                 storage: storage,
                 ramURL: ramURL,
                 qmpSocketURL: qmpURL
             )
+
+            let p = Process()
+            var readEndToCloseInParent: FileHandle?
+            let usingSupervisor: Bool
+
+            if let supervisorBin = resolved.supervisorBinary {
+                usingSupervisor = true
+                let touchFIFO = dir.appendingPathComponent("touch.fifo")
+                guard Darwin.mkfifo(touchFIFO.path, 0o600) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                let fd = Darwin.open(touchFIFO.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+                guard fd >= 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                AgentIsolation.setCloseOnExec(fd)
+                setTouchFD(fd)
+
+                let leash = Pipe()
+                AgentIsolation.setCloseOnExec(leash.fileHandleForReading.fileDescriptor)
+                AgentIsolation.setCloseOnExec(leash.fileHandleForWriting.fileDescriptor)
+                leashWriteHandle = leash.fileHandleForWriting
+                readEndToCloseInParent = leash.fileHandleForReading
+
+                p.executableURL = supervisorBin
+                p.arguments = [
+                    "--parent-pid", String(getpid()),
+                    "--qmp-socket", qmpURL.path,
+                    "--serial-log", serialLogURL.path,
+                    "--qemu-log", qemuLogURL.path,
+                    "--touch-fifo", touchFIFO.path,
+                    "--pid-file", processGuard.pidFileURL.path,
+                    "--disk-path", storage.diskURL.path,
+                    "--session-dir", dir.path,
+                    "--session-uuid", sessionUUID,
+                    "--",
+                    resolved.qemuBinary.path,
+                ] + qemuArgs
+                p.standardInput = leash
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = try Self.openLogHandleForAppend(qemuLogURL)
+            } else {
+                usingSupervisor = false
+                let stdinPipe = Pipe()
+                let writeFD = Darwin.dup(stdinPipe.fileHandleForWriting.fileDescriptor)
+                guard writeFD >= 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                AgentIsolation.setCloseOnExec(writeFD)
+                setTouchFD(writeFD)
+                try? stdinPipe.fileHandleForWriting.close()
+
+                p.executableURL = resolved.qemuBinary
+                p.arguments = qemuArgs
+                p.standardInput = stdinPipe
+                p.standardOutput = try Self.openLogHandleForAppend(serialLogURL)
+                p.standardError = try Self.openLogHandleForAppend(qemuLogURL)
+            }
+
             p.currentDirectoryURL = storage.directory
             p.environment = [
                 "HOME": NSHomeDirectory(),
                 "TMPDIR": fm.temporaryDirectory.path,
                 "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             ]
-            p.standardInput = stdinPipe
-            let log = dir.appendingPathComponent("log")
-            fm.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
-            p.standardError = try FileHandle(forWritingTo: log)
-            p.standardOutput = FileHandle.nullDevice
-            p.terminationHandler = { [weak self] _ in
-                DispatchQueue.main.async {
-                    guard let self, self.process === p else { return }
-                    let said = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
-                    let last = said.split(separator: "\n").suffix(2).joined(separator: " ")
-                    self.teardown()
-                    self.state = self.stopping ? .off : .failed(last.isEmpty ? "The emulator stopped." : String(last.prefix(200)))
-                    self.stopping = false
-                }
-            }
-            try p.run()
+
             launchGeneration += 1
             let gen = launchGeneration
+            let logURLForExit = qemuLogURL
+
+            p.terminationHandler = { [weak self] exitedProc in
+                DispatchQueue.main.async {
+                    guard let self, self.process === exitedProc else { return }
+                    self.handleProcessExited(
+                        gen: gen,
+                        exitCode: exitedProc.terminationStatus,
+                        fallbackLogURL: logURLForExit
+                    )
+                }
+            }
+
+            try p.run()
+            try? readEndToCloseInParent?.close()
+
             process = p
             folder = dir
             ramPath = ramURL.path
+            activeQMPURL = qmpURL
+            activeQMPNeedsCleanup = qmpRelocated
+            activeSessionUUID = sessionUUID
+            activeUsesSupervisor = usingSupervisor
+            activeLayer = resolved.layer
             awaitingProvisioning = needsProvisioning
-            state = .starting
+            bootHealthyRecorded = false
+            bootStartUptime = .now()
             stopping = false
+            intentionalRestart = false
+            state = .starting
+
+            if !usingSupervisor {
+                let qPid = p.processIdentifier
+                let record = EmulatorProcessGuard.PIDRecord(
+                    supervisorPid: 0,
+                    qemuPid: qPid,
+                    qemuPgid: Darwin.getpgid(qPid),
+                    qemuStartTimeUsec: EmulatorProcessGuard.processStartTimeUsec(pid: qPid) ?? 0,
+                    diskPath: storage.diskURL.path,
+                    qmpSocketPath: qmpURL.path,
+                    sessionDir: dir.path,
+                    sessionUUID: sessionUUID
+                )
+                try? processGuard.writePIDRecord(record)
+                activePIDRecord = record
+            } else {
+                activePIDRecord = nil
+            }
+
+            _ = ramInspector.attach(ramURL: ramURL)
+            osStore.recordBootLaunch(layer: resolved.layer)
+            let bootStatus = osStore.status(bundled: bundled, resolved: resolved)
+            launchBootPendingVerify = bootStatus.bootState.pendingVerify
+            osStatus = bootStatus
             AppDelegate.shared.setEmulatorActive(true)
             timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
 
@@ -178,23 +804,17 @@ final class Emulator: ObservableObject {
                             guard let self, self.launchGeneration == gen, !self.stopping else { return }
                             NSLog("Violet emulator: provisioning saved; rebooting into paired session")
                             AppDelegate.shared.registerProvisionedEmulator(publicKeyHex: desired.emulatorPublicKeyHex)
-                            let oldProcess = self.process
-                            self.process = nil
-                            oldProcess?.terminationHandler = nil
-                            try? self.touches?.close()
-                            self.touches = nil
-                            if oldProcess?.isRunning == true {
-                                oldProcess?.terminate()
-                                oldProcess?.waitUntilExit()
+                            Task { @MainActor [weak self] in
+                                guard let self, self.launchGeneration == gen, !self.stopping else { return }
+                                await self.performProvisioningReboot(gen: gen)
                             }
-                            self.teardown(deactivateHost: false)
-                            self.startBundled(source)
                         }
                     } else {
                         NSLog("Violet emulator: first-boot provisioning skipped or timed out (wifi=%d agent=%d)", wifiOK ? 1 : 0, agentOK ? 1 : 0)
                         DispatchQueue.main.async {
                             guard let self, self.launchGeneration == gen else { return }
                             self.awaitingProvisioning = false
+                            self.bootStartUptime = .now()
                         }
                     }
                 }
@@ -205,24 +825,39 @@ final class Emulator: ObservableObject {
         }
     }
 
-    private func startFromCheckout(_ root: URL) {
+    @MainActor
+    private func performProvisioningReboot(gen: Int) async {
+        await enterLifecycleGate()
+        defer { leaveLifecycleGate() }
+        guard launchGeneration == gen, !stopping else { return }
+        await stopAndWaitUnlocked(deactivateHost: false)
+        startNow()
+    }
+
+    private func startFromCheckout(_ root: URL, resolved: ResolvedEmulatorSource) {
         let fm = FileManager.default
-        // the emulator finds this app through build/local-companion in its own checkout (tools/net_relay.py): when
-        // it runs from another checkout (or clean-Mac Application Support), point that folder at this app's.
-        let mine = AppDelegate.shared.localCompanionDirectory
-        let theirs = root.appendingPathComponent("build/local-companion")
-        if theirs.standardizedFileURL != mine.standardizedFileURL,
-           (try? fm.destinationOfSymbolicLink(atPath: theirs.path)) != mine.path {
-            try? fm.createDirectory(at: mine, withIntermediateDirectories: true)
-            if (try? theirs.checkResourceIsReachable()) == true, (try? fm.destinationOfSymbolicLink(atPath: theirs.path)) == nil {
-                try? fm.moveItem(at: theirs, to: theirs.appendingPathExtension("own"))
+        if !AgentIsolation.isIsolated {
+            // Only symlink repo/build/local-companion when running non-isolated against a local checkout.
+            let mine = AppDelegate.shared.localCompanionDirectory
+            let theirs = root.appendingPathComponent("build/local-companion")
+            if theirs.standardizedFileURL != mine.standardizedFileURL,
+               (try? fm.destinationOfSymbolicLink(atPath: theirs.path)) != mine.path {
+                try? fm.createDirectory(at: mine, withIntermediateDirectories: true)
+                if (try? theirs.checkResourceIsReachable()) == true, (try? fm.destinationOfSymbolicLink(atPath: theirs.path)) == nil {
+                    try? fm.moveItem(at: theirs, to: theirs.appendingPathExtension("own"))
+                }
+                try? fm.removeItem(at: theirs)
+                try? fm.createSymbolicLink(at: theirs, withDestinationURL: mine)
             }
-            try? fm.removeItem(at: theirs)
-            try? fm.createSymbolicLink(at: theirs, withDestinationURL: mine)
         }
-        let dir = fm.temporaryDirectory.appendingPathComponent("violet-emulator-\(UUID().uuidString.prefix(8))")
+        let sessionUUID = UUID().uuidString
+        let dir = fm.temporaryDirectory.appendingPathComponent("violet-emulator-\(sessionUUID.prefix(8))")
         do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.createDirectory(at: logsDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            Self.rotateLogIfNeeded(qemuLogURL, maxBytes: Self.maxLogFileBytes)
+            Self.ensureLogFile(qemuLogURL)
+
             let pipe = dir.appendingPathComponent("touch")
             guard mkfifo(pipe.path, 0o600) == 0 else { throw CocoaError(.fileWriteUnknown) }
             let viewer = dir.appendingPathComponent("viewer")
@@ -233,10 +868,10 @@ final class Emulator: ObservableObject {
             exec cat "$VIOLET_VIEWER_TOUCH"
             """.write(to: viewer, atomically: true, encoding: .utf8)
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: viewer.path)
-            // read and write, so opening it does not wait for the reader
-            let fd = open(pipe.path, O_RDWR)
+            let fd = Darwin.open(pipe.path, O_RDWR | O_CLOEXEC)
             guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
-            touches = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            AgentIsolation.setCloseOnExec(fd)
+            setTouchFD(fd)
 
             let p = Process()
             if let python = Self.python(in: root) {
@@ -253,28 +888,49 @@ final class Emulator: ObservableObject {
             env["VIOLET_VIEWER_RAM"] = dir.appendingPathComponent("ram-path").path
             env["VIOLET_VIEWER_TOUCH"] = pipe.path
             p.environment = env
-            let log = dir.appendingPathComponent("log")
-            fm.createFile(atPath: log.path, contents: nil)
-            p.standardError = try FileHandle(forWritingTo: log)
+            p.standardError = try Self.openLogHandleForAppend(qemuLogURL)
             p.standardOutput = FileHandle.nullDevice
-            p.terminationHandler = { [weak self] _ in
+
+            launchGeneration += 1
+            let gen = launchGeneration
+            let logURLForExit = qemuLogURL
+            p.terminationHandler = { [weak self] exitedProc in
                 DispatchQueue.main.async {
-                    guard let self, self.process === p else { return }
-                    let said = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
-                    let last = said.split(separator: "\n").suffix(2).joined(separator: " ")
-                    self.teardown()
-                    self.state = self.stopping ? .off : .failed(last.isEmpty ? "The emulator stopped." : String(last.prefix(200)))
-                    self.stopping = false
+                    guard let self, self.process === exitedProc else { return }
+                    self.handleProcessExited(
+                        gen: gen,
+                        exitCode: exitedProc.terminationStatus,
+                        fallbackLogURL: logURLForExit
+                    )
                 }
             }
             try p.run()
-            launchGeneration += 1
             process = p
             folder = dir
             ramPath = nil
+            activeQMPURL = nil
+            activeQMPNeedsCleanup = false
+            activeSessionUUID = sessionUUID
+            activeUsesSupervisor = false
+            activeLayer = resolved.layer
             awaitingProvisioning = false
-            state = .starting
+            bootHealthyRecorded = false
+            bootStartUptime = .now()
+            firstFrameAtUptime = nil
+            serialLogStartOffset = Self.currentFileSize(serialLogURL)
+            runtimeLogStartOffset = Self.currentFileSize(runtimeLogURL)
+            let initfsEntries = (try? EmulatorCPIO.summarize(at: resolved.initfs)) ?? []
+            launchHasHomeInInitfs = initfsEntries.contains { $0.path == "apps/home" || $0.path.hasPrefix("apps/home/") }
+            launchHasAgentInInitfs = initfsEntries.contains { $0.path == "apps/agent" || $0.path.hasPrefix("apps/agent/") }
+            launchHasProvisionedState = EmulatorProvisioner.loadState(in: supportDirectory.appendingPathComponent("emulator", isDirectory: true)) != nil
+            homeStartedAtUptime = nil
             stopping = false
+            intentionalRestart = false
+            state = .starting
+            osStore.recordBootLaunch(layer: resolved.layer)
+            let bootStatus = osStore.status(bundled: bundled, resolved: resolved)
+            launchBootPendingVerify = bootStatus.bootState.pendingVerify
+            osStatus = bootStatus
             AppDelegate.shared.setEmulatorActive(true)
             timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
         } catch {
@@ -283,29 +939,330 @@ final class Emulator: ObservableObject {
         }
     }
 
-    func stop() {
-        guard let process else {
-            teardown()
-            state = .off
-            return
-        }
-        stopping = true
-        try? touches?.close()
-        touches = nil
-        process.terminate()
+    // MARK: - Touch & Gestures
+
+    /// A touch on the screen, normalized x and y from 0 to 1; up when `down` is false.
+    func touch(x: Double, y: Double, down: Bool) {
+        let px = max(0, min(Self.width - 1, Int(x * Double(Self.width))))
+        let py = max(0, min(Self.height - 1, Int(y * Double(Self.height))))
+        _ = touchPixel(x: px, y: py, down: down)
     }
 
-    /// A touch on the screen, x and y from 0 to 1; up when `down` is false.
-    func touch(x: Double, y: Double, down: Bool) {
-        guard state == .running, let touches else { return }
+    @discardableResult
+    func touchPixel(x: Int, y: Int, down: Bool) -> Bool {
+        guard on else { return false }
         var report = [UInt8](repeating: 0, count: 6)
         if down {
-            let px = max(0, min(Self.width - 1, Int(x * Double(Self.width))))
-            let py = max(0, min(Self.height - 1, Int(y * Double(Self.height))))
+            let px = max(0, min(Self.width - 1, x))
+            let py = max(0, min(Self.height - 1, y))
             report = [9, UInt8(px >> 4), UInt8(py >> 4), UInt8(((px & 15) << 4) | (py & 15)), 1, 1]
         }
-        try? touches.write(contentsOf: Data(report))
+        touchLock.lock()
+        defer { touchLock.unlock() }
+        guard touchFD >= 0 else { return false }
+        return report.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            var off = 0
+            while off < raw.count {
+                let n = Darwin.write(touchFD, base.advanced(by: off), raw.count - off)
+                if n > 0 { off += n }
+                else if n < 0 && errno == EINTR { continue }
+                else { return false }
+            }
+            return true
+        }
     }
+
+    func tap(x: Int, y: Int, holdMs: Int = 60) async throws {
+        guard on else { throw EmulatorControlError.conflict("Emulator is not running.") }
+        guard touchPixel(x: x, y: y, down: true) else {
+            throw EmulatorControlError.unavailable("Touch channel is not ready.")
+        }
+        let ms = max(10, min(2000, holdMs))
+        try? await Task.sleep(for: .milliseconds(ms))
+        _ = touchPixel(x: 0, y: 0, down: false)
+    }
+
+    func swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 350) async throws {
+        guard on else { throw EmulatorControlError.conflict("Emulator is not running.") }
+        let clampedMs = max(60, min(3000, durationMs))
+        let steps = max(4, min(24, clampedMs / 25))
+        guard touchPixel(x: x1, y: y1, down: true) else {
+            throw EmulatorControlError.unavailable("Touch channel is not ready.")
+        }
+        let stepNs = clampedMs / steps
+        for i in 1...steps {
+            try? await Task.sleep(for: .milliseconds(stepNs))
+            let t = Double(i) / Double(steps)
+            let cx = Int((Double(x1) + Double(x2 - x1) * t).rounded())
+            let cy = Int((Double(y1) + Double(y2 - y1) * t).rounded())
+            _ = touchPixel(x: cx, y: cy, down: true)
+        }
+        try? await Task.sleep(for: .milliseconds(25))
+        _ = touchPixel(x: 0, y: 0, down: false)
+    }
+
+    func homeGesture() async throws {
+        guard on else { throw EmulatorControlError.conflict("Emulator is not running.") }
+        // Matches `targets/qemu/faceplate_viewer.py::swipe_home`.
+        guard touchPixel(x: 359, y: 1586, down: true) else {
+            throw EmulatorControlError.unavailable("Touch channel is not ready.")
+        }
+        try? await Task.sleep(for: .milliseconds(100))
+        for y in [1520, 1450, 1350, 1200, 1000, 840] {
+            _ = touchPixel(x: 359, y: y, down: true)
+            try? await Task.sleep(for: .milliseconds(35))
+        }
+        _ = touchPixel(x: 0, y: 0, down: false)
+    }
+
+    // MARK: - Power, Screenshots, Logs, Apps & Data
+
+    func pressPowerKey(holdMs: Int = 120) -> Bool {
+        let ok = ramInspector.pressPowerKey(holdMs: holdMs)
+        publishPowerState(ramInspector.readPowerState())
+        return ok
+    }
+
+    func wake() -> Bool {
+        let ok = ramInspector.wake()
+        publishPowerState(ramInspector.readPowerState())
+        return ok
+    }
+
+    func setBattery(percent: Int) -> Bool {
+        let ok = ramInspector.setBattery(percent: percent)
+        publishPowerState(ramInspector.readPowerState())
+        return ok
+    }
+
+    private func publishPowerState(_ next: EmulatorPowerState?) {
+        if Thread.isMainThread {
+            powerState = next
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.powerState = next
+            }
+        }
+    }
+
+    func captureScreenshotPNG() -> Data? {
+        ramInspector.framebufferPNG()
+    }
+
+    @MainActor
+    func capturePhoneLinkScreenshotPNG() async throws -> Data {
+        guard let tenant = AppDelegate.shared.emulatorTenant, tenant.online else {
+            throw EmulatorControlError.unavailable("Emulator PhoneLink is not online.")
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            tenant.capturePhoneScreen { ok, err in
+                if ok,
+                   let img = tenant.activeMirrorFrame,
+                   let tiff = img.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    cont.resume(returning: png)
+                } else {
+                    cont.resume(throwing: EmulatorControlError.unavailable(err ?? "PhoneLink screen unavailable."))
+                }
+            }
+        }
+    }
+
+    func readLogs(source: String, tail: Int = 200) throws -> (path: String, lines: [String], text: String) {
+        let clampedTail = max(1, min(5000, tail))
+        let url: URL
+        switch source {
+        case "serial":
+            url = serialLogURL
+        case "runtime":
+            if ramInspector.isAttached {
+                ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
+            }
+            url = runtimeLogURL
+        case "qemu":
+            url = qemuLogURL
+        case "host":
+            url = supportDirectory.appendingPathComponent("host.log")
+        case "agent":
+            let tenantSupport: URL? = Thread.isMainThread
+                ? AppDelegate.shared.emulatorTenant?.support
+                : DispatchQueue.main.sync { AppDelegate.shared.emulatorTenant?.support }
+            if let tenantSupport {
+                url = tenantSupport.appendingPathComponent("agent.log")
+            } else {
+                url = supportDirectory.appendingPathComponent("agent.log")
+            }
+        default:
+            throw EmulatorControlError.invalidRequest("Unknown log source '\(source)'. Expected serial|runtime|qemu|host|agent.")
+        }
+
+        let lines = Self.readTrailingLines(from: url, count: clampedTail)
+        let text = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
+        return (url.path, lines, text)
+    }
+
+    func listInitfs(base: String = "active") throws -> (path: String, entries: [CPIOEntrySummary]) {
+        let initfsURL: URL
+        if base == "stock" {
+            guard let bundled else { throw EmulatorControlError.unavailable("Stock bundled initfs.cpio is not available.") }
+            initfsURL = bundled.initfs
+        } else {
+            guard let resolved = resolveSource() else {
+                throw EmulatorControlError.unavailable("No active emulator OS source found.")
+            }
+            initfsURL = resolved.initfs
+        }
+        let entries = try EmulatorCPIO.summarize(at: initfsURL)
+        return (initfsURL.path, entries)
+    }
+
+    @MainActor
+    func listApps() -> (online: Bool, freeBytes: Int64?, pythonInstalled: Bool?, apps: [PhoneApp], initfsApps: [(name: String, title: String)]) {
+        let tenant = AppDelegate.shared.emulatorTenant
+        if let tenant, tenant.online, tenant.phoneApps.isEmpty && !tenant.phoneAppsSyncing {
+            tenant.refreshPhoneApps()
+        }
+        let initfsApps = Self.readInitfsHomeApps(initfsURL: resolveSource()?.initfs)
+        return (
+            online: tenant?.online ?? false,
+            freeBytes: tenant?.phoneAppsFreeBytes,
+            pythonInstalled: tenant?.phoneAppsPythonInstalled,
+            apps: tenant?.phoneApps ?? [],
+            initfsApps: initfsApps
+        )
+    }
+
+    @MainActor
+    func installApp(
+        name: String,
+        title: String?,
+        bundleData: Data?,
+        binaryData: Data?,
+        manifestText: String?,
+        launch: Bool
+    ) async throws -> (method: String, rebooted: Bool, launched: Bool) {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty,
+              !cleanName.contains("/"),
+              !cleanName.contains(".."),
+              !cleanName.contains("\t") else {
+            throw EmulatorControlError.invalidRequest("Invalid app name '\(name)'.")
+        }
+
+        if let resolved = resolveSource(),
+           Self.isBuiltInInitfsApp(name: cleanName, initfsURL: resolved.initfs) {
+            guard let binaryData, bundleData == nil else {
+                throw EmulatorControlError.invalidRequest(
+                    "'\(cleanName)' is a built-in ROM app in initfs.cpio; provide a binaryPath or use /v1/os/initfs/patch."
+                )
+            }
+            var setFiles: [(path: String, data: Data, mode: UInt32)] = [
+                (path: "apps/\(cleanName)", data: binaryData, mode: 0o100755),
+            ]
+            if let manifestText {
+                setFiles.append((path: "apps/.manifests/\(cleanName)", data: Data(manifestText.utf8), mode: 0o100644))
+            }
+            var titles: [String: String] = [:]
+            if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                titles[cleanName] = title
+            }
+            let op = EmulatorCPIO.PatchOperation(setFiles: setFiles, removePaths: [], homeTitles: titles)
+            let patched = try await patchInitfs(base: "active", operation: op, rebootIfRunning: true)
+            return (method: "initfs", rebooted: patched.rebooted, launched: false)
+        }
+
+        guard ramInspector.isAttached else {
+            throw EmulatorControlError.conflict("Emulator must be running with RAM attached to install user apps.")
+        }
+
+        let payload: Data
+        if let bundleData {
+            guard bundleData.starts(with: Data("VBDL1\0\0\0".utf8)) else {
+                throw EmulatorControlError.invalidRequest("Bundle file is not a valid VBDL1 archive.")
+            }
+            payload = bundleData
+        } else if let binaryData {
+            payload = try EmulatorVBDL1.packSingleApp(name: cleanName, binaryData: binaryData, manifestText: manifestText)
+        } else {
+            throw EmulatorControlError.invalidRequest("Provide either bundlePath or binaryPath/dataBase64.")
+        }
+
+        let ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
+            ramInspector.pushBundle(name: cleanName, title: title, vbdlData: payload)
+        }.value
+        guard ok else {
+            throw EmulatorControlError.internalError("Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.")
+        }
+
+        AppDelegate.shared.emulatorTenant?.refreshPhoneApps()
+
+        var launched = false
+        if launch {
+            _ = try await launchApp(name: cleanName)
+            launched = true
+        }
+        return (method: "vbdl1", rebooted: false, launched: launched)
+    }
+
+    @MainActor
+    func launchApp(name: String) async throws -> String? {
+        guard let tenant = AppDelegate.shared.emulatorTenant, tenant.online else {
+            throw EmulatorControlError.unavailable("Emulator PhoneLink is not online yet.")
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            tenant.openAppOnPhone(name) { ok, _, pkg, reason in
+                if ok {
+                    cont.resume(returning: pkg)
+                } else {
+                    cont.resume(throwing: EmulatorControlError.internalError(reason ?? "Could not launch \(name)."))
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func uninstallApp(name: String) async throws -> String {
+        guard let tenant = AppDelegate.shared.emulatorTenant, tenant.online else {
+            throw EmulatorControlError.unavailable("Emulator PhoneLink is not online yet.")
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            tenant.uninstallPhoneApp(name) { ok, msg in
+                if ok {
+                    cont.resume(returning: msg)
+                } else {
+                    cont.resume(throwing: EmulatorControlError.internalError(msg))
+                }
+            }
+        }
+    }
+
+    func pushData(relativePath: String, data: Data) throws -> String {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = trimmed.hasPrefix("/") ? String(trimmed.dropFirst()) : trimmed
+        let cleanRel = stripped.hasPrefix("data/") ? String(stripped.dropFirst("data/".count)) : stripped
+        let segments = cleanRel.split(separator: "/", omittingEmptySubsequences: false)
+        guard !cleanRel.isEmpty,
+              !cleanRel.hasPrefix("."),
+              !cleanRel.contains("\0"),
+              segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+            throw EmulatorControlError.invalidRequest("Unsafe /data relative path '\(relativePath)'.")
+        }
+        let pushName = "data/\(cleanRel)"
+        guard pushName.utf8.count < 192 else {
+            throw EmulatorControlError.invalidRequest("Destination path '\(pushName)' exceeds 191 bytes.")
+        }
+        guard ramInspector.isAttached else {
+            throw EmulatorControlError.conflict("Emulator must be running with RAM attached to push /data files.")
+        }
+        guard ramInspector.pushData(name: pushName, data: data) else {
+            throw EmulatorControlError.internalError("Failed to push '\(pushName)' over shared RAM.")
+        }
+        return pushName
+    }
+
+    // MARK: - Checkout Choose / Build
 
     /// Choose a VioletOS checkout that has the emulator built.
     func choose() {
@@ -315,8 +1272,9 @@ final class Emulator: ObservableObject {
         panel.prompt = "Use this folder"
         panel.message = "Choose a VioletOS checkout with the emulator built (build/sel4/qemu-aarch64)."
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        UserDefaults.standard.set(url.path, forKey: "emulatorRoot")
+        AgentIsolation.defaults.set(url.path, forKey: "emulatorRoot")
         state = .off
+        refreshOSStatus()
         start()
     }
 
@@ -332,107 +1290,440 @@ final class Emulator: ObservableObject {
         NSWorkspace.shared.open(script)
     }
 
-    // MARK: the frame
+    // MARK: - Frame & Watchdog Tick
 
     private func tick() {
-        if awaitingProvisioning { return }
-        if map == nil { attach() }
-        guard let map else { return }
-        let dirty = map.advanced(by: Self.pitch * Self.height).assumingMemoryBound(to: UInt32.self)
-        let hasDirtyMagic = dirty[0] == 0x5452_4944
-        if state == .starting && !hasDirtyMagic && !hasVisiblePixels(in: map) {
+        if awaitingProvisioning {
+            if Date().timeIntervalSince(lastSlowPoll) >= 0.5 {
+                lastSlowPoll = Date()
+                if ramInspector.isAttached {
+                    ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
+                }
+                if let refusal = scanSerialForBootRefusal() {
+                    let gen = launchGeneration
+                    let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
+                    Task { @MainActor [weak self] in
+                        await self?.handleWatchdogFailure(reason: refusal, serialTail: tail, gen: gen)
+                    }
+                }
+            }
             return
         }
-        let seq = hasDirtyMagic ? dirty[3] : 0
-        // a frame when the guest says rows changed, and every half second anyway
-        guard seq != lastSeq || Date().timeIntervalSince(lastFull) > 0.5 else { return }
-        lastSeq = seq
-        lastFull = Date()
-        let data = Data(bytes: map, count: Self.pitch * Self.height)
-        guard let provider = CGDataProvider(data: data as CFData),
-              let image = CGImage(width: Self.width, height: Self.height, bitsPerComponent: 8, bitsPerPixel: 32,
-                                  bytesPerRow: Self.pitch, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                  bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue),
-                                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return }
-        frame = image
-        if state == .starting { state = .running; NSLog("Violet emulator: first frame") }
-        // VIOLET_EMULATOR_FRAME=FILE.png: the frame as the app reads it, every few seconds (to check the viewer)
-        if let out = ProcessInfo.processInfo.environment["VIOLET_EMULATOR_FRAME"], Date().timeIntervalSince(lastWritten) > 3 {
-            lastWritten = Date()
-            let rep = NSBitmapImageRep(cgImage: image)
-            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+
+        if !ramInspector.isAttached {
+            attachRAMIfReady()
+        }
+
+        let now = Date()
+        let force = now.timeIntervalSince(lastFull) > 0.5
+        if let polled = ramInspector.pollFramebufferIfChanged(
+            lastSeq: lastSeq,
+            force: force,
+            requireVisibleContent: state == .starting
+        ) {
+            lastSeq = polled.seq
+            lastFull = now
+            frame = polled.image
+            if state == .starting {
+                state = .running
+                firstFrameAtUptime = firstFrameAtUptime ?? .now()
+                NSLog("Violet emulator: first frame")
+            }
+            if let out = ProcessInfo.processInfo.environment["VIOLET_EMULATOR_FRAME"],
+               now.timeIntervalSince(lastWritten) > 3 {
+                lastWritten = now
+                let rep = NSBitmapImageRep(cgImage: polled.image)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+            }
+        }
+
+        if now.timeIntervalSince(lastSlowPoll) >= 0.5 {
+            lastSlowPoll = now
+            if ramInspector.isAttached {
+                ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
+                compositorTelemetry = ramInspector.readCompositorTelemetry()
+                powerState = ramInspector.readPowerState()
+            }
+            checkBootWatchdog()
         }
     }
 
-    private func hasVisiblePixels(in map: UnsafeMutableRawPointer) -> Bool {
-        let totalWords = (Self.pitch * Self.height) / MemoryLayout<UInt32>.size
-        let words = map.assumingMemoryBound(to: UInt32.self)
-        // Sample across the framebuffer in O(1) (~1100 words) to detect first drawn content.
-        var i = 0
-        while i < totalWords {
-            if (words[i] & 0x00FF_FFFF) != 0 { return true }
-            i += 1024
-        }
-        return false
-    }
-
-    /// Maps the frame once the RAM file path is known (immediately for bundled, or once the viewer script reports it).
-    private func attach() {
-        let path: String
+    private func attachRAMIfReady() {
+        let path: String?
         if let direct = ramPath {
             path = direct
         } else if let folder,
-                  let reported = try? String(contentsOf: folder.appendingPathComponent("ram-path"), encoding: .utf8),
+                  let reported = try? String(contentsOf: folder.appendingPathComponent("ram-path"), encoding: .utf8)
+                      .trimmingCharacters(in: .whitespacesAndNewlines),
                   !reported.isEmpty {
             path = reported
         } else {
+            path = nil
+        }
+        guard let path else { return }
+        _ = ramInspector.attach(ramURL: URL(fileURLWithPath: path))
+    }
+
+    private func checkBootWatchdog() {
+        let gen = launchGeneration
+        if let refusal = scanSerialForBootRefusal() {
+            let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
+            Task { @MainActor [weak self] in
+                await self?.handleWatchdogFailure(reason: refusal, serialTail: tail, gen: gen)
+            }
             return
         }
-        let fd = open(path, O_RDWR)
-        guard fd >= 0 else { return }
-        defer { close(fd) }
-        let length = Self.pitch * Self.height + 4096
-        let p = mmap(nil, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, Self.frameOffset)
-        guard let p, p != MAP_FAILED else { return }
-        map = p
-        mapLength = length
+
+        if !bootHealthyRecorded {
+            let displayAlive = (state == .running)
+                || (ramInspector.readDirtyState()?.hasMagic == true)
+                || ramInspector.hasVisiblePixels()
+            let emulatorOnline = AppDelegate.shared.emulatorTenant?.online ?? false
+
+            if launchBootPendingVerify {
+                if !launchHasHomeInInitfs {
+                    let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
+                    Task { @MainActor [weak self] in
+                        await self?.handleWatchdogFailure(reason: "initfs.cpio missing apps/home", serialTail: tail, gen: gen)
+                    }
+                    return
+                }
+
+                let runtimeText = readLogText(at: runtimeLogURL, fromOffset: runtimeLogStartOffset)
+                let serialText = readLogText(at: serialLogURL, fromOffset: serialLogStartOffset)
+                if let failureReason = detectUserspaceBootFailure(runtimeText: runtimeText, serialText: serialText) {
+                    let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
+                    Task { @MainActor [weak self] in
+                        await self?.handleWatchdogFailure(reason: failureReason, serialTail: tail, gen: gen)
+                    }
+                    return
+                }
+
+                let homeStarted = runtimeText.contains("started /apps/home as pid ")
+                if homeStarted && homeStartedAtUptime == nil {
+                    homeStartedAtUptime = .now()
+                }
+                let requiresOnlineAgent = launchHasAgentInInitfs && launchHasProvisionedState
+                let livenessSatisfied: Bool
+                if requiresOnlineAgent {
+                    livenessSatisfied = emulatorOnline && homeStarted && displayAlive
+                } else if state == .running,
+                          !awaitingProvisioning,
+                          ramInspector.hasOLOGActivity(),
+                          homeStarted,
+                          (compositorTelemetry?.frames ?? 0) > 5,
+                          let frameAt = firstFrameAtUptime {
+                    let dwellNs = DispatchTime.now().uptimeNanoseconds &- frameAt.uptimeNanoseconds
+                    livenessSatisfied = DispatchTime.now() >= frameAt && dwellNs >= 4_000_000_000
+                } else {
+                    livenessSatisfied = false
+                }
+
+                if livenessSatisfied {
+                    bootHealthyRecorded = true
+                    launchBootPendingVerify = false
+                    osStore.recordBootHealthy()
+                    refreshOSStatus()
+                    return
+                }
+            } else {
+                let guestAlive = ramInspector.hasOLOGActivity() || emulatorOnline
+                if displayAlive && guestAlive {
+                    bootHealthyRecorded = true
+                    osStore.recordBootHealthy()
+                    refreshOSStatus()
+                    return
+                }
+            }
+
+            let elapsedNs = DispatchTime.now().uptimeNanoseconds &- bootStartUptime.uptimeNanoseconds
+            let limitNs = UInt64(Self.bootTimeoutSeconds * 1_000_000_000)
+            if DispatchTime.now() >= bootStartUptime && elapsedNs >= limitNs {
+                let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
+                Task { @MainActor [weak self] in
+                    await self?.handleWatchdogFailure(
+                        reason: "Emulator boot timed out after \(Int(Self.bootTimeoutSeconds))s.",
+                        serialTail: tail,
+                        gen: gen
+                    )
+                }
+            }
+        }
+    }
+
+    private func detectUserspaceBootFailure(runtimeText: String, serialText: String) -> String? {
+        if !launchHasHomeInInitfs {
+            return "initfs.cpio missing apps/home"
+        }
+        if serialText.contains("VioletOS loader: boot refused") {
+            return "VioletOS loader: boot refused"
+        }
+        if runtimeText.contains("could not start Home:") || runtimeText.contains("could not start /apps/home") {
+            return "Custom initfs.cpio failed to launch /apps/home."
+        }
+        if launchHasAgentInInitfs && launchHasProvisionedState && runtimeText.contains("could not start the agent:") {
+            return "Custom initfs.cpio failed to launch /apps/agent."
+        }
+        for line in runtimeText.split(separator: "\n") {
+            if line.contains("/apps/home (pid ")
+                && (line.contains("exited with status") || line.contains("fault ") || line.contains("bad memory access") || line.contains(": closed")) {
+                return "Custom /apps/home terminated unexpectedly during boot."
+            }
+        }
+        return nil
+    }
+
+    private func readLogText(at url: URL, fromOffset offset: UInt64) -> String {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        guard fileSize > offset else { return "" }
+        try? fh.seek(toOffset: offset)
+        let chunk = (try? fh.read(upToCount: 256 * 1024)) ?? Data()
+        return String(decoding: chunk, as: UTF8.self)
+    }
+
+    @MainActor
+    private func handleWatchdogFailure(reason: String, serialTail: String, gen: Int) async {
+        guard launchGeneration == gen, !stopping, !intentionalRestart, !bootHealthyRecorded else { return }
+        await enterLifecycleGate()
+        defer { leaveLifecycleGate() }
+        guard launchGeneration == gen, !stopping, !intentionalRestart, !bootHealthyRecorded else { return }
+
+        await stopAndWaitUnlocked(deactivateHost: true)
+        let reverted = osStore.recordBootFailure(reason: reason, serialTail: serialTail, maxAttempts: 2)
+        if reverted {
+            watchdogBannerDismissed = false
+        }
+        refreshOSStatus()
+        state = .failed(reverted ? "\(reason) (auto-reverted to previous/stock OS)" : reason)
+    }
+
+    @MainActor
+    private func handleProcessExited(gen: Int, exitCode: Int32, fallbackLogURL: URL) {
+        finishProcessExitWaiters()
+        guard launchGeneration == gen else { return }
+
+        if ramInspector.isAttached {
+            ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
+        }
+
+        let wasStopping = stopping
+        let wasIntentional = intentionalRestart
+        let wasHealthy = bootHealthyRecorded
+        let refusal = scanSerialForBootRefusal()
+        let serialTail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
+        let qemuTail = Self.readTrailingLines(from: fallbackLogURL, count: 4).joined(separator: " ")
+
+        teardown(deactivateHost: !wasIntentional)
+
+        if wasStopping || wasIntentional {
+            state = .off
+            stopping = false
+            intentionalRestart = false
+            return
+        }
+
+        let reason: String
+        if let refusal {
+            reason = refusal
+        } else if !qemuTail.isEmpty {
+            reason = String(qemuTail.prefix(220))
+        } else {
+            reason = "The emulator stopped unexpectedly (status \(exitCode))."
+        }
+
+        var reverted = false
+        if !wasHealthy {
+            reverted = osStore.recordBootFailure(reason: reason, serialTail: serialTail, maxAttempts: 2)
+            if reverted {
+                watchdogBannerDismissed = false
+            }
+        }
+        refreshOSStatus()
+        state = .failed(reverted ? "\(reason) (auto-reverted to previous/stock OS)" : reason)
+        stopping = false
+        intentionalRestart = false
+    }
+
+    private func scanSerialForBootRefusal() -> String? {
+        guard let fh = try? FileHandle(forReadingFrom: serialLogURL) else { return nil }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        guard fileSize > serialLogStartOffset else { return nil }
+        try? fh.seek(toOffset: serialLogStartOffset)
+        let chunk = (try? fh.read(upToCount: 256 * 1024)) ?? Data()
+        let text = String(decoding: chunk, as: UTF8.self)
+        for line in text.split(separator: "\n") where line.contains("VioletOS loader: boot refused") {
+            return String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
+    // MARK: - Helpers & Teardown
+
+    private func setTouchFD(_ fd: Int32) {
+        touchLock.lock()
+        let old = touchFD
+        touchFD = fd
+        touchLock.unlock()
+        if old >= 0 {
+            Darwin.close(old)
+        }
+    }
+
+    private func closeTouchFD() {
+        setTouchFD(-1)
+    }
+
+    private func closeLeashPipe() {
+        try? leashWriteHandle?.close()
+        leashWriteHandle = nil
+    }
+
+    private func finishProcessExitWaiters() {
+        let waiters = processExitWaiters
+        processExitWaiters.removeAll()
+        for waiter in waiters {
+            waiter()
+        }
     }
 
     private func teardown(deactivateHost: Bool = true) {
         timer?.invalidate()
         timer = nil
+        if ramInspector.isAttached {
+            ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
+        }
+        ramInspector.detach()
         netRelay?.stop()
         netRelay = nil
-        if let map { munmap(map, mapLength) }
-        map = nil
         frame = nil
-        try? touches?.close()
-        touches = nil
+        compositorTelemetry = nil
+        powerState = nil
+        closeTouchFD()
+        closeLeashPipe()
         process = nil
         ramPath = nil
         awaitingProvisioning = false
-        if let folder { try? FileManager.default.removeItem(at: folder) }
+        if activeQMPNeedsCleanup, let qmp = activeQMPURL {
+            try? FileManager.default.removeItem(at: qmp)
+            let parent = qmp.deletingLastPathComponent()
+            if (try? FileManager.default.contentsOfDirectory(atPath: parent.path))?.isEmpty == true {
+                try? FileManager.default.removeItem(at: parent)
+            }
+        }
+        activeQMPURL = nil
+        activeQMPNeedsCleanup = false
+        activeUsesSupervisor = false
+        if let sid = activeSessionUUID {
+            processGuard.removePIDRecord(matchingSessionUUID: sid)
+        }
+        activeSessionUUID = nil
+        activePIDRecord = nil
+        if let folder {
+            try? FileManager.default.removeItem(at: folder)
+        }
         folder = nil
         lastSeq = .max
         if deactivateHost {
             AppDelegate.shared.setEmulatorActive(false)
         }
     }
+
+    private static func ensureLogFile(_ url: URL) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+    }
+
+    private static func rotateLogIfNeeded(_ url: URL, maxBytes: Int) {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.intValue,
+              size > maxBytes else {
+            return
+        }
+        let rotated = url.appendingPathExtension("1")
+        try? fm.removeItem(at: rotated)
+        if (try? fm.moveItem(at: url, to: rotated)) == nil {
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    private static func currentFileSize(_ url: URL) -> UInt64 {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+    }
+
+    private static func openLogHandleForAppend(_ url: URL) throws -> FileHandle {
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        AgentIsolation.setCloseOnExec(fd)
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    private static func readTrailingLines(from url: URL, count: Int) -> [String] {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        guard fileSize > 0 else { return [] }
+        let maxRead: UInt64 = 512 * 1024
+        let start = fileSize > maxRead ? (fileSize - maxRead) : 0
+        try? fh.seek(toOffset: start)
+        let data = (try? fh.readToEnd()) ?? Data()
+        var text = String(decoding: data, as: UTF8.self)
+        if start > 0, let firstNL = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: firstNL)...])
+        }
+        var lines = text.components(separatedBy: "\n")
+        if lines.last == "" { lines.removeLast() }
+        if lines.count <= count { return lines }
+        return Array(lines.suffix(count))
+    }
+
+    private static func readInitfsHomeApps(initfsURL: URL?) -> [(name: String, title: String)] {
+        guard let initfsURL, let entries = try? EmulatorCPIO.readEntries(from: initfsURL) else {
+            return []
+        }
+        guard let home = entries.first(where: { $0.path == "apps/.home" }),
+              let text = String(data: home.data, encoding: .utf8) else {
+            return []
+        }
+        var out: [(name: String, title: String)] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { continue }
+            out.append((String(parts[0]), String(parts[1])))
+        }
+        return out
+    }
+
+    private static func isBuiltInInitfsApp(name: String, initfsURL: URL) -> Bool {
+        guard let entries = try? EmulatorCPIO.summarize(at: initfsURL) else { return false }
+        return entries.contains { $0.path == "apps/\(name)" || $0.path.hasPrefix("apps/\(name)/") }
+    }
 }
 
-/// The panel on the right: the phone, live. It opens when your agent starts building and shows the emulator, so you
-/// watch the app arrive and can tap through it.
+/// The panel on the right: the phone, live, with Studio status badges, quick controls, and inspector sheet.
 struct PhonePanel: View {
     @ObservedObject var emulator: Emulator
     /// what is being built now, if anything
     let building: BuilderSummary?
     let close: () -> Void
+    @State private var showingControls = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Violet").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
+                    HStack(spacing: 6) {
+                        Text("Violet").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
+                        EmulatorLayerBadge(status: emulator.osStatus)
+                    }
                     Text(line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
                 }
                 Spacer()
@@ -444,9 +1735,21 @@ struct PhonePanel: View {
                     .buttonStyle(RoundKey(dark: false, size: 28)).help("Hide the phone  ⌘3")
             }
             .frame(height: 52)
+
+            if let fallback = emulator.osStatus.bootState.lastFallbackReason, !emulator.watchdogBannerDismissed {
+                EmulatorFallbackBanner(reason: fallback) {
+                    emulator.watchdogBannerDismissed = true
+                }
+                .padding(.bottom, 6)
+            }
+
             Spacer(minLength: 8)
             screen.frame(maxWidth: .infinity)
             Spacer(minLength: 8)
+
+            EmulatorQuickControlsRow(emulator: emulator, openControls: { showingControls = true })
+                .padding(.bottom, 10)
+
             if let b = building {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -466,6 +1769,9 @@ struct PhonePanel: View {
         .background(Violet.side)
         .overlay(alignment: .leading) { Rectangle().fill(Violet.line).frame(width: 1) }
         .animation(Violet.spring, value: building?.id)
+        .sheet(isPresented: $showingControls) {
+            EmulatorControlsView(emulator: emulator, close: { showingControls = false })
+        }
     }
 
     private var line: String {
@@ -478,7 +1784,7 @@ struct PhonePanel: View {
         }
     }
 
-    private var screen: some View { EmulatorScreen(emulator: emulator).frame(maxHeight: 640) }
+    private var screen: some View { EmulatorScreen(emulator: emulator).frame(maxHeight: 610) }
 }
 
 /// The phone's screen, live: the emulator's frame in a phone's body, taps passed through; before it runs, what to do
@@ -520,6 +1826,7 @@ struct EmulatorScreen: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
+
     /// the dark screen before the emulator shows its own
     @ViewBuilder private var idle: some View {
         VStack(spacing: 14) {
@@ -550,7 +1857,6 @@ struct EmulatorScreen: View {
         .environment(\.colorScheme, .dark)
     }
 }
-
 
 private struct ShowPhoneKey: EnvironmentKey { static let defaultValue: () -> Void = {} }
 extension EnvironmentValues {
