@@ -96,6 +96,17 @@ impl GlassConfig {
                 return Some(Self { base_url, token: None });
             }
         }
+        // On VioletOS handsets, default to the local Agent PhoneLink Glass proxy
+        // (127.0.0.1:7842) so every paired Violet gets `• Live` automatically with
+        // zero manual configuration.
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            return Some(Self {
+                base_url: "http://127.0.0.1:7842".to_string(),
+                token: None,
+            });
+        }
+        #[cfg(not(all(target_os = "linux", not(test))))]
         None
     }
 

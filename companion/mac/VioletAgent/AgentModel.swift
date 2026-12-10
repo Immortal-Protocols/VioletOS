@@ -2361,6 +2361,12 @@ final class AgentModel: ObservableObject {
 
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
+        case "glass_req":
+            VioletGlassProxy.handle(o) { [weak self] payload, bulk in
+                DispatchQueue.main.async {
+                    self?.link.send(payload, bulk: bulk)
+                }
+            }
         case "publisher_proof":
             guard online, let peer = phone?.key, let id = o["id"] as? String else { return }
             MainActor.assumeIsolated { publisher.receive(peer: peer, id: id, proof: o["proof"] as? String) }

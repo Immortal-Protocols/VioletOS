@@ -10,6 +10,7 @@ mod control;
 mod dust;
 mod faceplate;
 mod direct;
+mod glass;
 mod link;
 mod llm;
 mod locomo;
@@ -72,6 +73,8 @@ enum Msg {
     /// An app's request for the Mac's model (llm.rs), and an app that gave up on one.
     Llm(llm::Request),
     LlmCancel(u32),
+    /// Ladybird's VioletGlass HTTP/1.1 request over local loopback (glass.rs).
+    Glass(glass::Request),
 }
 
 /// What the phone remembers: its identity and the Mac it trusts.
@@ -229,6 +232,7 @@ struct Agent {
     python_requested: Option<Instant>,
     locomo: locomo::Locomo,
     llm: llm::Broker,
+    glass: glass::Broker,
     /// The newest installed app: (name, title).
     built: Option<(String, String)>,
     listening: Arc<AtomicBool>,
@@ -316,6 +320,7 @@ pub(crate) fn test_agent() -> Agent {
         python_requested: None,
         locomo: locomo::Locomo::default(),
         llm: llm::Broker::default(),
+        glass: glass::Broker::default(),
         built: None,
         listening: Arc::new(AtomicBool::new(false)),
         muted: true,
@@ -774,6 +779,7 @@ impl Agent {
             }
             "locomo_status" | "locomo_track" | "locomo_end" => self.locomo.record(&v),
             "llm_delta" | "llm_status" | "llm_result" => self.llm.answer(&v),
+            "glass_resp" | "glass_chunk" | "glass_end" => self.glass.answer(&v),
             "llm_available" => self.llm.available = v["enabled"] == true,
             "hello" => {
                 self.llm.available = v["llm"] == true;
@@ -1646,6 +1652,7 @@ fn main() {
         python_requested: None,
         locomo: locomo::Locomo::default(),
         llm: llm::Broker::default(),
+        glass: glass::Broker::default(),
         built: None,
         listening,
         // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
@@ -1679,6 +1686,10 @@ fn main() {
     {
         let (submit, cancel) = (a.tx.clone(), a.tx.clone());
         llm::serve(move |r| submit.send(Msg::Llm(r)).is_ok(), move |id| { let _ = cancel.send(Msg::LlmCancel(id)); });
+    }
+    {
+        let submit = a.tx.clone();
+        glass::serve(move |r| submit.send(Msg::Glass(r)).is_ok());
     }
     // For the pictures of the agent's screens on the Mac: a conversation to show
     // (`VIOLET_AGENT_TALK`, lines split by `|`, yours starting with `>`), a listening agent
@@ -1768,6 +1779,11 @@ fn main() {
                 Msg::LlmCancel(id) => {
                     if a.llm.cancel(id) {
                         a.send_json(json!({"t": "llm_cancel", "id": id}));
+                    }
+                }
+                Msg::Glass(r) => {
+                    if let Some(msg) = a.glass.start(r, a.session.is_some()) {
+                        a.send_json(msg);
                     }
                 }
                 Msg::Local(result) => {
