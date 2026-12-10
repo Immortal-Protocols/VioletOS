@@ -262,25 +262,32 @@ mod simd {
             unsafe {
                 let alpha = vdupq_n_u32(0xff00_0000);
                 let c256 = vdupq_n_u16(256);
+                let w_idx: uint8x16_t = vld1q_u8([0u8, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3].as_ptr());
+                let rp = app_row.as_ptr();
+                let wp = app_w.as_ptr();
                 let op = out.as_mut_ptr();
                 while i + 4 <= n {
                     let x = left + i;
-                    let c0 = app_x[x] as usize;
-                    let c1 = app_x[x + 1] as usize;
-                    let c2 = app_x[x + 2] as usize;
-                    let c3 = app_x[x + 3] as usize;
-                    let p0_arr = [app_row[c0], app_row[c1], app_row[c2], app_row[c3]];
-                    let p1_arr = [app_row[c0 + 1], app_row[c1 + 1], app_row[c2 + 1], app_row[c3 + 1]];
-                    let p0 = vld1q_u8(p0_arr.as_ptr() as *const u8);
-                    let p1 = vld1q_u8(p1_arr.as_ptr() as *const u8);
-                    let w0 = app_w[x] as u16;
-                    let w1 = app_w[x + 1] as u16;
-                    let w2 = app_w[x + 2] as u16;
-                    let w3 = app_w[x + 3] as u16;
-                    let w_lo_arr = [w0, w0, w0, w0, w1, w1, w1, w1];
-                    let w_hi_arr = [w2, w2, w2, w2, w3, w3, w3, w3];
-                    let w_lo = vld1q_u16(w_lo_arr.as_ptr());
-                    let w_hi = vld1q_u16(w_hi_arr.as_ptr());
+                    let c0 = *app_x.get_unchecked(x) as usize;
+                    let c1 = *app_x.get_unchecked(x + 1) as usize;
+                    let c2 = *app_x.get_unchecked(x + 2) as usize;
+                    let c3 = *app_x.get_unchecked(x + 3) as usize;
+                    // Load each (app_row[c], app_row[c + 1]) pair in a single 64-bit load,
+                    // then deinterleave into p0 = [p0_0..p0_3] and p1 = [p1_0..p1_3].
+                    let ab01 = vreinterpretq_u32_u64(vcombine_u64(
+                        vld1_u64(rp.add(c0) as *const u64),
+                        vld1_u64(rp.add(c1) as *const u64),
+                    ));
+                    let ab23 = vreinterpretq_u32_u64(vcombine_u64(
+                        vld1_u64(rp.add(c2) as *const u64),
+                        vld1_u64(rp.add(c3) as *const u64),
+                    ));
+                    let p0 = vreinterpretq_u8_u32(vuzp1q_u32(ab01, ab23));
+                    let p1 = vreinterpretq_u8_u32(vuzp2q_u32(ab01, ab23));
+                    let w4 = core::ptr::read_unaligned(wp.add(x) as *const u32);
+                    let w16 = vqtbl1q_u8(vreinterpretq_u8_u32(vdupq_n_u32(w4)), w_idx);
+                    let w_lo = vmovl_u8(vget_low_u8(w16));
+                    let w_hi = vmovl_u8(vget_high_u8(w16));
                     let v_lo = vsubq_u16(c256, w_lo);
                     let v_hi = vsubq_u16(c256, w_hi);
                     let lo = vshrn_n_u16::<8>(vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(p0)), v_lo), vmovl_u8(vget_low_u8(p1)), w_lo));
@@ -401,12 +408,18 @@ impl HalfState {
 }
 
 /// Home made smaller behind the window: for each column of the glass the column of Home's frame
-/// it shows (−1: round Home, the ground), and the row Home's frame last read for it.
+/// it shows (−1: round Home, the ground), contiguous run lengths for bulk copy, and the row span
+/// Home's frame last read for it.
 struct Behind {
     k: f32,
     cols: [i16; W],
+    run_end: [u16; W],
+    x_lo: usize,
+    x_hi: usize,
     row: [u32; W],
     held: usize,
+    held_x0: usize,
+    held_x1: usize,
     ground: u32,
 }
 
@@ -415,11 +428,29 @@ impl Behind {
         let k = zoom.clamp(512, 1024) as f32 / 1024.0;
         let mut cols = [0i16; W];
         let c = W as f32 / 2.0;
+        let mut x_lo = W;
+        let mut x_hi = 0usize;
         for (x, col) in cols.iter_mut().enumerate() {
             let sx = c + (x as f32 + 0.5 - c) / k;
-            *col = if sx < 0.0 || sx >= W as f32 { -1 } else { sx as i16 };
+            if sx < 0.0 || sx >= W as f32 {
+                *col = -1;
+            } else {
+                *col = sx as i16;
+                if x_lo == W {
+                    x_lo = x;
+                }
+                x_hi = x + 1;
+            }
         }
-        Behind { k, cols, row: [0; W], held: usize::MAX, ground }
+        let mut run_end = [0u16; W];
+        for x in (x_lo..x_hi).rev() {
+            run_end[x] = if x + 1 < x_hi && cols[x + 1] == cols[x] + 1 {
+                run_end[x + 1]
+            } else {
+                (x + 1) as u16
+            };
+        }
+        Behind { k, cols, run_end, x_lo, x_hi, row: [0; W], held: usize::MAX, held_x0: 0, held_x1: 0, ground }
     }
 
     /// The row of Home's frame row `y` of the glass shows (None: round Home).
@@ -429,32 +460,57 @@ impl Behind {
         (sy >= 0.0 && sy < H as f32).then_some(sy as usize)
     }
 
-    /// `home_span`, of Home made smaller: nearest pixels (a scale this near whole moves no
-    /// more than a pixel's width at its edges), the hole where its place falls, then darkened.
+    /// `home_span`, of Home made smaller: nearest pixels copied in contiguous runs (only reading
+    /// the columns of Home actually visible in `x0..x1`), the hole filled after, then dimmed.
     fn span<F: Frame + ?Sized>(&mut self, home: &F, row: &mut [u32], y: usize, x0: usize, x1: usize, keep: u32, hole: Option<(Rect, u32)>) {
         if x0 >= x1 {
             return;
         }
+        let ground_dim = if keep < 32 { dim(self.ground, keep) } else { self.ground };
         match self.source_row(y) {
-            None => row[x0..x1].fill(self.ground),
+            None => row[x0..x1].fill(ground_dim),
             Some(sy) => {
-                if self.held != sy {
-                    home.read(sy, 0, &mut self.row);
-                    self.held = sy;
+                let ix0 = x0.max(self.x_lo).min(x1);
+                let ix1 = x1.min(self.x_hi).max(ix0);
+                if x0 < ix0 {
+                    row[x0..ix0].fill(ground_dim);
                 }
-                let in_hole = hole.filter(|(h, _)| (sy as i32) >= h.y && (sy as i32) < h.y + h.h);
-                for x in x0..x1 {
-                    let c = self.cols[x];
-                    row[x] = match in_hole {
-                        Some((h, g)) if c >= 0 && (c as i32) >= h.x && (c as i32) < h.x + h.w => g,
-                        _ if c < 0 => self.ground,
-                        _ => self.row[c as usize],
-                    };
+                if ix1 < x1 {
+                    row[ix1..x1].fill(ground_dim);
+                }
+                if ix0 >= ix1 {
+                    return;
+                }
+                let sc0 = self.cols[ix0] as usize;
+                let sc1 = self.cols[ix1 - 1] as usize + 1;
+                if self.held != sy || sc0 < self.held_x0 || sc1 > self.held_x1 {
+                    home.read(sy, sc0, &mut self.row[sc0..sc1]);
+                    self.held = sy;
+                    self.held_x0 = sc0;
+                    self.held_x1 = sc1;
+                }
+                let mut x = ix0;
+                while x < ix1 {
+                    let stop = ix1.min(self.run_end[x] as usize);
+                    let sx = self.cols[x] as usize;
+                    row[x..stop].copy_from_slice(&self.row[sx..sx + (stop - x)]);
+                    x = stop;
+                }
+                if let Some((h, g)) = hole.filter(|(h, _)| (sy as i32) >= h.y && (sy as i32) < h.y + h.h) {
+                    // Find glass columns in `ix0..ix1` whose source column falls inside `h.x..h.x+h.w`.
+                    let (hx0, hx1) = (h.x, h.x + h.w);
+                    if (self.cols[ix1 - 1] as i32) >= hx0 && (self.cols[ix0] as i32) < hx1 {
+                        let a = ix0 + self.cols[ix0..ix1].partition_point(|&c| (c as i32) < hx0);
+                        let b = a + self.cols[a..ix1].partition_point(|&c| (c as i32) < hx1);
+                        if a < b {
+                            row[a..b].fill(g);
+                        }
+                    }
+                }
+                if keep < 32 {
+                    simd::dim_slice(&mut row[ix0..ix1], keep);
                 }
             }
-        }
-        if keep < 32 {
-            simd::dim_slice(&mut row[x0..x1], keep);
         }
     }
 }
@@ -682,8 +738,8 @@ pub fn draw_clipped<A: Frame + ?Sized, B: Frame + ?Sized>(
         }
         // The two rows the window's row falls between, mixed by how far it lies toward the
         // second, over the columns sampled only (from the first to one past the last).
-        let (sy, wy) = between_rows(y - r.y, src_w, rw, src_h);
         if smooth && cover < 256 {
+            let (sy, wy) = between_rows(y - r.y, src_w, rw, src_h);
             let (a0, a1) = (span0, span1);
             // rows sy and sy + 1 in `rows`, each read at most once while it is needed
             let fetch = |want: usize, rows: &mut [[u32; W]; 2], held: &mut [usize; 2]| -> usize {
@@ -753,6 +809,8 @@ pub fn draw_clipped<A: Frame + ?Sized, B: Frame + ?Sized>(
             if face_keep < 32 {
                 simd::dim_slice(&mut row[wleft..wright], face_keep);
             }
+        } else if cover == 0 && plain == 256 {
+            row[wleft..wright].fill(tone);
         } else {
             let inv = 256 - cover - plain;
             let fw = cover * face_keep / 32;
@@ -765,12 +823,19 @@ pub fn draw_clipped<A: Frame + ?Sized, B: Frame + ?Sized>(
                     }
                 }
             }
-            if fw > 0 {
-                for (dst, x) in face_out[..wn].iter_mut().zip(wleft..wright) {
-                    *dst = face_samples[cover_x[x] as usize];
+            let face_slice: &[u32] = if fw > 0 {
+                if plan.in_place {
+                    &face_samples[wleft..wright]
+                } else {
+                    for (dst, x) in face_out[..wn].iter_mut().zip(wleft..wright) {
+                        *dst = face_samples[cover_x[x] as usize];
+                    }
+                    &face_out[..wn]
                 }
-            }
-            simd::blend_cover(&mut row[wleft..wright], &app_out[..wn], &face_out[..wn], fw, inv, plain, tone);
+            } else {
+                &face_out[..wn]
+            };
+            simd::blend_cover(&mut row[wleft..wright], &app_out[..wn], face_slice, fw, inv, plain, tone);
         }
     }
 }
@@ -1084,6 +1149,56 @@ mod tests {
         let mut full = vec![0u32; W * H];
         draw(&mut full, &p_curr, Some(&app[..]), &home[..], None, |y| y);
         assert_eq!(clipped, full, "dirty-rect draw must be pixel-identical to full-screen draw");
+
+        // Also verify dirty-rect + zoomed/dimmed/hole background (SWIPE_CARD close path).
+        let hole = Some((Rect { x: 24, y: 700, w: 328, h: 330 }, 0xff10_2030));
+        let p_prev_z = Plan { corner: 28, cover: 64, keep: 21, zoom: 973, hole, ..plan(prev) };
+        let p_curr_z = Plan { corner: 24, cover: 128, keep: 21, zoom: 973, hole, ..plan(curr) };
+        let mut clipped_z = vec![0u32; W * H];
+        draw(&mut clipped_z, &p_prev_z, Some(&app[..]), &home[..], None, |y| y);
+        draw_clipped(&mut clipped_z, &p_curr_z, Some(dirty), Some(&app[..]), &home[..], None, |y| y);
+        let mut full_z = vec![0u32; W * H];
+        draw(&mut full_z, &p_curr_z, Some(&app[..]), &home[..], None, |y| y);
+        assert_eq!(clipped_z, full_z, "dirty-rect draw with zoom+dim+hole must be pixel-identical");
+    }
+
+    #[test]
+    fn behind_span_run_copy_matches_scalar_reference() {
+        let home = frame(55);
+        let hole = Some((Rect { x: 24, y: 700, w: 328, h: 330 }, 0xff11_2233));
+        let ground = 0xff05_0607;
+        for (zoom, keep) in [(973u32, 21u32), (998, 32), (960, 17)] {
+            let mut b = Behind::new(zoom, ground);
+            let k = zoom.clamp(512, 1024) as f32 / 1024.0;
+            let (cx, cy) = (W as f32 / 2.0, H as f32 / 2.0);
+            for y in [0usize, 15, 40, 700, 850, 1560, 1599] {
+                let mut got = vec![0u32; W];
+                // Split row into left and right spans as `draw` does around a window.
+                b.span(&home[..], &mut got, y, 0, 123, keep, hole);
+                b.span(&home[..], &mut got, y, 541, W, keep, hole);
+                let sy_f = cy + (y as f32 + 0.5 - cy) / k;
+                let sy = (sy_f >= 0.0 && sy_f < H as f32).then_some(sy_f as usize);
+                for x in (0..123).chain(541..W) {
+                    let want = match sy {
+                        None => dim(ground, keep),
+                        Some(sy) => {
+                            let sx_f = cx + (x as f32 + 0.5 - cx) / k;
+                            let px = if sx_f < 0.0 || sx_f >= W as f32 {
+                                ground
+                            } else {
+                                let sx = sx_f as usize;
+                                match hole {
+                                    Some((h, g)) if (sy as i32) >= h.y && (sy as i32) < h.y + h.h && (sx as i32) >= h.x && (sx as i32) < h.x + h.w => g,
+                                    _ => home[sy * W + sx],
+                                }
+                            };
+                            if keep < 32 { dim(px, keep) } else { px }
+                        }
+                    };
+                    assert_eq!(got[x], want, "Behind::span zoom={zoom} keep={keep} y={y} x={x}");
+                }
+            }
+        }
     }
 
     /// Mac timings of one frame (`cargo`-less: rustc --test -O ... -- --ignored --nocapture).

@@ -173,8 +173,8 @@ struct Half {
     state: super::motion_draw::HalfState,
 }
 
-/// Half rows made a frame (about a millisecond on the phone for all of them).
-const HALF_ROWS: usize = super::motion_draw::HH / 2;
+/// Half rows made a frame (spread over 4 frames so no single close frame spikes).
+const HALF_ROWS: usize = super::motion_draw::HH / 4;
 
 /// The next part of `app`'s frame made half size (`Half`), and the whole of it once it may be
 /// drawn from. None also when there is no room for it: the window is then sampled as it was,
@@ -422,14 +422,17 @@ const LIP_PAGE_FROM: f32 = 0.88;
 /// stands while what the surface holds changes.
 const LIP_COVER: f32 = 0.872;
 
-/// Last drawn motion rectangle when Home behind it is completely static
-/// (`keep == 32 && hole.is_none() && zoom >= 1024`), enabling dirty-rect updates.
+/// Last drawn motion rectangle and background parameters (`keep`, `zoom`, `hole`), enabling
+/// pixel-exact dirty-rect updates whenever Home behind the window is unchanged between frames.
 #[derive(Clone, Copy)]
 struct MotionDirty {
     rect: super::motion_draw::Rect,
     home_pid: u32,
     home_presents: u32,
     band: u32,
+    keep: u32,
+    zoom: u32,
+    hole: Option<(super::motion_draw::Rect, u32)>,
 }
 
 /// Cached parsed contents of `/tmp/.home-tiles`, refreshed only when the raw bytes change.
@@ -1657,8 +1660,12 @@ impl Runtime {
         let period = (u64::from(self.beam.period_us()) * 1000).max(1_000_000);
         // Lock motion frames to the panel's VSync on both double-buffered scanout and
         // `fogona_beam` (where `Beam::vsync_at` returns `INTF_1` `Pos::frame_start()`).
+        // On `fogona_beam`, active scanout is rows 0..1600 (~9.2 ms) followed by VBlank (~7.5 ms):
+        // waking 3/4 of a period ahead (~4.2 ms after VSync) draws into the back buffer during
+        // active scanout so `clean_back()` finishes BEFORE VBlank starts and `show_drawn()`
+        // commits cleanly at `leave_row` instead of missing VBlank and stalling 33 ms.
         let vsync = if super::scanout::double_buffered() || cfg!(fogona_beam) { self.beam.vsync_at(now) } else { None };
-        let budget = period / 2;
+        let budget = if cfg!(fogona_beam) { period * 3 / 4 } else { period / 2 };
         let at = motion.frame_at(now, period, period / 8, vsync);
         let drawn = |pid: u32| self.apps.iter().flatten().find(|a| a.pid == pid).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let app = owner.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
@@ -1701,10 +1708,18 @@ impl Runtime {
                 let corner = motion.corner.unwrap_or(16);
                 let look = motion.look(corner);
                 let curr_rect = super::motion_draw::Rect { x: look.rect.x, y: look.rect.y, w: look.rect.w, h: look.rect.h };
-                let static_bg = under.is_none() && look.keep >= 32 && look.hole.is_none() && look.zoom >= 1024;
-                let dirty_clip = if static_bg && !self.shell.dirty {
+                let look_hole = look.hole.zip(motion.ground).map(|(t, g)| (super::motion_draw::Rect { x: t.x, y: t.y, w: t.w, h: t.h }, g));
+                let can_dirty = under.is_none();
+                let dirty_clip = if can_dirty && !self.shell.dirty {
                     self.shell.motion_dirty
-                        .filter(|d| d.home_pid == home_id && d.home_presents == home.presents && d.band == band)
+                        .filter(|d| {
+                            d.home_pid == home_id
+                                && d.home_presents == home.presents
+                                && d.band == band
+                                && d.keep == look.keep
+                                && d.zoom == look.zoom
+                                && d.hole == look_hole
+                        })
                         .map(|prev| {
                             let x0 = prev.rect.x.min(curr_rect.x).clamp(0, W);
                             let y0 = prev.rect.y.min(curr_rect.y).max(band as i32).clamp(0, H);
@@ -1755,11 +1770,14 @@ impl Runtime {
                 } else {
                     super::scanout::mark_dirty(tx0, ty0, tx1, ty1);
                 }
-                self.shell.motion_dirty = static_bg.then_some(MotionDirty {
+                self.shell.motion_dirty = can_dirty.then_some(MotionDirty {
                     rect: curr_rect,
                     home_pid: home_id,
                     home_presents: home.presents,
                     band,
+                    keep: look.keep,
+                    zoom: look.zoom,
+                    hole: look_hole,
                 });
                 self.shell.meter.frame(now, sys::now_ns().saturating_sub(t0));
             }
