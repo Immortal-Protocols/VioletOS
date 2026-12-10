@@ -469,7 +469,16 @@ fn detect_running_slot_identifies_a_or_b_and_refuses_ram_trial_or_dual_active() 
     assert_eq!(validate_v4_image_head(&bad_hsz, &s8), Err(()));
     let mut ramdisk = s0;
     ramdisk[12..16].copy_from_slice(&4096u32.to_le_bytes());
-    assert_eq!(validate_v4_image_head(&ramdisk, &s8), Err(()));
+    assert_eq!(validate_v4_image_head(&ramdisk, &s8), Ok(4096));
+    let mut ramdisk_max = s0;
+    ramdisk_max[12..16].copy_from_slice(&((96 * 1024 * 1024) - 12288u32).to_le_bytes());
+    assert_eq!(validate_v4_image_head(&ramdisk_max, &s8), Ok(4096));
+    let mut ramdisk_over = s0;
+    ramdisk_over[12..16].copy_from_slice(&((96 * 1024 * 1024) - 8192u32).to_le_bytes());
+    assert_eq!(validate_v4_image_head(&ramdisk_over, &s8), Err(()));
+    let mut ramdisk_wrap = s0;
+    ramdisk_wrap[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(validate_v4_image_head(&ramdisk_wrap, &s8), Err(()));
     let mut tiny = s0;
     tiny[8..12].copy_from_slice(&100u32.to_le_bytes());
     assert_eq!(validate_v4_image_head(&tiny, &s8), Err(()));
@@ -1052,4 +1061,267 @@ fn fogona_ab_gpt_power_cut_sweep_preserves_valid_gpt_bootable_slot_and_converges
         images > 20 && bootable_a > 0 && bootable_b > 0 && switch_converged > 20,
         "images={images} a={bootable_a} b={bootable_b} converged={switch_converged}"
     );
+}
+
+fn make_v4_ramdisk_image(kernel_size: u32, ramdisk_size: u32, stamp_seed: u8) -> (Vec<u8>, [u8; 40]) {
+    let k_aligned = ((kernel_size as usize) + 4095) & !4095;
+    let r_aligned = ((ramdisk_size as usize) + 4095) & !4095;
+    let total = 4096 + k_aligned + r_aligned;
+    let (mut s0, s8, stamp) = v4_head(kernel_size, stamp_seed);
+    s0[12..16].copy_from_slice(&ramdisk_size.to_le_bytes());
+    let mut img = vec![0u8; total];
+    img[..512].copy_from_slice(&s0);
+    img[4096..4096 + 512].copy_from_slice(&s8);
+    for (i, b) in img[4096 + 512..].iter_mut().enumerate() {
+        *b = stamp_seed.wrapping_add((i & 0xff) as u8);
+    }
+    (img, stamp)
+}
+
+fn build_boot_lun_with_init_boot(
+    slot: slot_health::BootSlot,
+    boot_attr: u8,
+    use_inactive_guids: bool,
+    stamp_seed: u8,
+    init_boot_ramdisk_size: u32,
+) -> (Disk, u32, [u8; 40], u64, u64) {
+    let suf = match slot {
+        slot_health::BootSlot::A => "a",
+        slot_health::BootSlot::B => "b",
+    };
+    let cap = 256u32;
+    let mut names: Vec<String> = slot_health::REQUIRED_BOOT_LUN_PARTS
+        .iter()
+        .map(|(base, _)| format!("{base}_{suf}"))
+        .collect();
+    names.push(format!("init_boot_{suf}"));
+    names.push(format!("boot_{suf}"));
+
+    let mut specs = Vec::new();
+    let mut next_blk = 4u64;
+    for (i, n) in names.iter().enumerate() {
+        let is_boot = i == names.len() - 1;
+        let len_blks = if is_boot { 64u64 } else { 2u64 };
+        let guid = if use_inactive_guids {
+            slot_health::INACTIVE_TYPE_GUID
+        } else {
+            active_guid_for(i)
+        };
+        specs.push(PartSpec {
+            name: n,
+            guid,
+            first_blk: next_blk,
+            last_blk: next_blk + len_blks - 1,
+            attr: if is_boot { boot_attr } else { 0 },
+        });
+        next_blk += len_blks;
+    }
+    let init_boot_sec = specs[specs.len() - 2].first_blk * 8;
+    let boot_sec = specs[specs.len() - 1].first_blk * 8;
+    let mut disk = build_gpt_lun(cap, &specs);
+    for (i, &(_, magic)) in slot_health::REQUIRED_BOOT_LUN_PARTS.iter().enumerate() {
+        disk.sectors.insert(specs[i].first_blk * 8, magic_sector(magic));
+    }
+    let mut ib_s0 = [0u8; 512];
+    ib_s0[..8].copy_from_slice(b"ANDROID!");
+    ib_s0[12..16].copy_from_slice(&init_boot_ramdisk_size.to_le_bytes());
+    ib_s0[20..24].copy_from_slice(&1584u32.to_le_bytes());
+    ib_s0[40..44].copy_from_slice(&4u32.to_le_bytes());
+    ib_s0[256] = 0x5a;
+    disk.sectors.insert(init_boot_sec, ib_s0);
+    for sec in 1..8u64 {
+        disk.sectors.insert(init_boot_sec + sec, [if init_boot_ramdisk_size > 0 { 0xa5 } else { 0 }; 512]);
+    }
+    let (s0, s8, stamp) = v4_head(4096, stamp_seed);
+    disk.sectors.insert(boot_sec, s0);
+    disk.sectors.insert(boot_sec + 8, s8);
+    (disk, cap, stamp, init_boot_sec, boot_sec)
+}
+
+#[test]
+fn fogona_ramdisk_ab_switch_stubs_only_target_init_boot_and_preserves_running_slot() {
+    use super::slotwrite::{sha256::Sha256, FogonaAbUpdater};
+    use slot_health::{
+        detect_running_slot_luns, mark, verify_slot_firmware_luns, BootSlot, UNBOOTABLE_ATTR,
+    };
+
+    for start_slot in [BootSlot::A, BootSlot::B] {
+        let target_slot = start_slot.other();
+        let (x1, cap1) = build_xbl_lun(BootSlot::A, true);
+        let (x2, cap2) = build_xbl_lun(BootSlot::B, true);
+        let (b3, cap3, stamp_a, init_a_sec, boot_a_sec) = if start_slot == BootSlot::A {
+            build_boot_lun_with_init_boot(BootSlot::A, 0x47, false, 0x11, 2_009_545)
+        } else {
+            build_boot_lun_with_init_boot(BootSlot::A, UNBOOTABLE_ATTR, true, 0x11, 2_009_545)
+        };
+        let (b5, cap5, stamp_b, init_b_sec, boot_b_sec) = if start_slot == BootSlot::B {
+            build_boot_lun_with_init_boot(BootSlot::B, 0x47, false, 0x22, 2_009_545)
+        } else {
+            build_boot_lun_with_init_boot(BootSlot::B, UNBOOTABLE_ATTR, true, 0x22, 2_009_545)
+        };
+        let target_first_sector = if target_slot == BootSlot::A { boot_a_sec } else { boot_b_sec };
+        let mut dev = FogonaUfs {
+            lun1: x1,
+            cap1,
+            lun2: x2,
+            cap2,
+            lun3: b3,
+            cap3,
+            lun5: b5,
+            cap5,
+            boot_lun_en: start_slot.ufs_boot_lun_en(),
+            flushes: 0,
+            running: start_slot,
+            target_first_sector,
+        };
+        let run_stamp = if start_slot == BootSlot::A { stamp_a } else { stamp_b };
+        let (run_init_sec, tgt_init_sec) = if start_slot == BootSlot::A {
+            (init_a_sec, init_b_sec)
+        } else {
+            (init_b_sec, init_a_sec)
+        };
+        let run_init_before: Vec<Sector> = {
+            let rd = if start_slot == BootSlot::A { &dev.lun3 } else { &dev.lun5 };
+            (0..8u64).map(|i| rd.sectors[&(run_init_sec + i)]).collect()
+        };
+
+        assert_eq!(verify_slot_firmware_luns(&mut dev, target_slot), Ok(()));
+        let info = detect_running_slot_luns(&mut dev, &run_stamp).unwrap();
+        let mut u = FogonaAbUpdater::new(Some((info.running.slot.index(), info.target.sectors)));
+        let (img, new_stamp) = make_v4_ramdisk_image(4096, 16384, 0x77);
+        let sectors = (img.len() / 512) as u32;
+        u.write_bytes(&mut dev, info.target.sectors - 1, &[0x99u8; 512]).unwrap();
+        u.write_bytes(&mut dev, 0, &img).unwrap();
+        assert_eq!(u.hash(&mut dev, 0, sectors), Ok(sectors));
+        let mut h = Sha256::new();
+        h.update(&img);
+        u.switch(&mut dev, sectors, &h.finish()).unwrap();
+
+        // Target init_boot_<target> is stubbed to a clean 4 KiB empty boot v4 header (`ramdisk_size = 0`).
+        let tgt_lun = if target_slot == BootSlot::A { &dev.lun3 } else { &dev.lun5 };
+        let stub_s0 = tgt_lun.sectors[&tgt_init_sec];
+        assert_eq!(&stub_s0[..8], b"ANDROID!");
+        assert_eq!(u32::from_le_bytes(stub_s0[8..12].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(stub_s0[12..16].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(stub_s0[20..24].try_into().unwrap()), 1584);
+        assert_eq!(u32::from_le_bytes(stub_s0[40..44].try_into().unwrap()), 4);
+        assert_eq!(stub_s0[256], 0);
+        for sec in 1..8u64 {
+            assert_eq!(tgt_lun.sectors[&(tgt_init_sec + sec)], [0u8; 512]);
+        }
+
+        // Running slot's init_boot_<running> is untouched for rollback!
+        let run_lun = if start_slot == BootSlot::A { &dev.lun3 } else { &dev.lun5 };
+        for i in 0..8u64 {
+            assert_eq!(run_lun.sectors[&(run_init_sec + i)], run_init_before[i as usize]);
+        }
+
+        // Mark new slot successful and verify re-staging onto the previously running slot works too.
+        {
+            let (td, tcap) = dev.lun_mut(target_slot.boot_lun()).unwrap();
+            assert_eq!(mark(td, tcap, &new_stamp), Ok(true));
+        }
+        let info_back = dev.open_ab(&new_stamp).unwrap();
+        assert_eq!(info_back.running.slot, target_slot);
+    }
+}
+
+#[test]
+fn fogona_ramdisk_switch_stubs_init_boot_even_with_interrupted_guid_swap() {
+    use slot_health::{switch_active_slot, BootSlot, INACTIVE_TYPE_GUID, UNBOOTABLE_ATTR};
+
+    let (mut lun3, cap3, _, _, _) =
+        build_boot_lun_with_init_boot(BootSlot::A, 0x47, false, 0x11, 2_009_545);
+    let (mut lun5, cap5, _, init_b_sec, boot_b_sec) =
+        build_boot_lun_with_init_boot(BootSlot::B, UNBOOTABLE_ATTR, true, 0x22, 2_009_545);
+
+    // Stage a non-zero ramdisk v4 image into boot_b.
+    let (img, _) = make_v4_ramdisk_image(4096, 16384, 0x77);
+    for (sec_idx, chunk) in img.chunks_exact(512).enumerate() {
+        lun5.sectors
+            .insert(boot_b_sec + sec_idx as u64, chunk.try_into().unwrap());
+    }
+
+    // Simulate an interrupted GUID swap on LUN 5 where the backup GPT already holds active
+    // Type GUIDs on init_boot_b & boot_b (indices 13 & 14 -> entry block sector 3) while the
+    // primary GPT still holds INACTIVE_TYPE_GUID.
+    let init_idx = slot_health::REQUIRED_BOOT_LUN_PARTS.len();
+    let boot_idx = init_idx + 1;
+    let backup_tbl_sec = (u64::from(cap5) - 2) * 8;
+    let mut backup_entries = [0u8; 4096];
+    for s in 0..8usize {
+        backup_entries[s * 512..(s + 1) * 512]
+            .copy_from_slice(&lun5.sectors[&(backup_tbl_sec + s as u64)]);
+    }
+    assert_eq!(
+        &backup_entries[init_idx * 128..init_idx * 128 + 16],
+        &INACTIVE_TYPE_GUID
+    );
+    backup_entries[init_idx * 128..init_idx * 128 + 16]
+        .copy_from_slice(&active_guid_for(init_idx));
+    backup_entries[boot_idx * 128..boot_idx * 128 + 16]
+        .copy_from_slice(&active_guid_for(boot_idx));
+    for (s, chunk) in backup_entries.chunks_exact(512).enumerate() {
+        lun5.sectors
+            .insert(backup_tbl_sec + s as u64, chunk.try_into().unwrap());
+    }
+    let backup_hdr_sec = (u64::from(cap5) - 1) * 8;
+    let mut bh = lun5.sectors[&backup_hdr_sec];
+    bh[88..92].copy_from_slice(&crc32(&backup_entries).to_le_bytes());
+    bh[16..20].fill(0);
+    let bh_crc = crc32(&bh[..92]);
+    bh[16..20].copy_from_slice(&bh_crc.to_le_bytes());
+    lun5.sectors.insert(backup_hdr_sec, bh);
+
+    switch_active_slot(&mut lun3, cap3, &mut lun5, cap5, BootSlot::A).unwrap();
+
+    // Verify init_boot_b was still detected and stubbed despite the interrupted GUID swap!
+    let stub_s0 = lun5.sectors[&init_b_sec];
+    assert_eq!(&stub_s0[..8], b"ANDROID!");
+    assert_eq!(u32::from_le_bytes(stub_s0[8..12].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(stub_s0[12..16].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(stub_s0[20..24].try_into().unwrap()), 1584);
+    assert_eq!(u32::from_le_bytes(stub_s0[40..44].try_into().unwrap()), 4);
+    for sec in 1..8u64 {
+        assert_eq!(lun5.sectors[&(init_b_sec + sec)], [0u8; 512]);
+    }
+}
+
+#[test]
+fn fogona_ab_updater_enforces_96_mib_and_partition_capacity_ceiling() {
+    use super::slotwrite::{Error, FogonaAbUpdater};
+    use slot_health::BootSlot;
+
+    let (mut dev, stamp_a, _) = FogonaUfs::new(BootSlot::A, 0x11, 0x22);
+    let info = dev.open_ab(&stamp_a).unwrap();
+    let mut u = FogonaAbUpdater::new(Some((info.running.slot.index(), info.target.sectors)));
+
+    // Accepts non-zero ramdisk_size that fits both BOOT_V4_MAX_BYTES and `(cap - 1) * 512`.
+    let (fit_img, _) = make_v4_ramdisk_image(4096, 8192, 0x33);
+    assert_eq!(u.write_bytes(&mut dev, 0, &fit_img), Ok(()));
+
+    // Rejects header whose padded kernel + ramdisk exceeds `(cap - 1) * 512`.
+    let (mut dev2, stamp_a2, _) = FogonaUfs::new(BootSlot::A, 0x11, 0x22);
+    let mut u2 = FogonaAbUpdater::new(Some((info.running.slot.index(), info.target.sectors)));
+    let mut too_big_part = fit_img[..9 * 512].to_vec();
+    let cap_bytes = u32::try_from((u64::from(info.target.sectors) - 1) * 512).unwrap();
+    too_big_part[12..16].copy_from_slice(&cap_bytes.to_le_bytes());
+    assert_eq!(
+        u2.write_bytes(&mut dev2, 0, &too_big_part),
+        Err(Error::Metadata(super::slotwrite::slot::Error::Magic))
+    );
+
+    // Rejects header exceeding global 96 MiB - 4 KiB ceiling even on a large partition, and u32 overflow.
+    let large_cap_sectors: u32 = 196_608;
+    for bad_ramdisk in [96 * 1024 * 1024 - 8192u32, u32::MAX] {
+        let (mut dev3, _, _) = FogonaUfs::new(BootSlot::A, 0x11, 0x22);
+        let mut u3 = FogonaAbUpdater::new(Some((info.running.slot.index(), large_cap_sectors)));
+        let mut bad = fit_img[..512].to_vec();
+        bad[12..16].copy_from_slice(&bad_ramdisk.to_le_bytes());
+        assert_eq!(
+            u3.write_bytes(&mut dev3, 0, &bad),
+            Err(Error::Metadata(super::slotwrite::slot::Error::Magic))
+        );
+    }
+    let _ = stamp_a2;
 }

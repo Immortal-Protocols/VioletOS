@@ -114,19 +114,35 @@ def moto_image(boot):
     return data[:v2_payload_length(data)]
 
 
+FOGONA_BOOT_V4_MAX_BYTES = (96 * 1024 * 1024) - 4096
+FGINITFS_MAGIC = b"FGINITFS"
+
+
 def fogona_image(boot):
     """Validate and return a Fogona Android boot v4 slot image."""
     sys.path.insert(0, str(ROOT / "tools"))
     from phone_image import V4_PAGE_SIZE, v4_payload_length
     data = Path(boot).read_bytes()
     payload = data[:v4_payload_length(data)]
+    if len(payload) > FOGONA_BOOT_V4_MAX_BYTES:
+        raise ValueError(
+            f"Fogona boot image ({len(payload)} bytes) exceeds 96 MiB slot + VOT1 tail ceiling "
+            f"({FOGONA_BOOT_V4_MAX_BYTES} bytes)"
+        )
     if len(payload) < V4_PAGE_SIZE + 104:
         raise ValueError("Fogona boot image kernel is truncated")
-    kernel = payload[V4_PAGE_SIZE:]
+    kernel_size, ramdisk_size = struct.unpack_from("<2I", payload, 8)
+    kernel = payload[V4_PAGE_SIZE:V4_PAGE_SIZE + kernel_size]
     if kernel[0x38:0x3c] != b"ARM\x64":
         raise ValueError("Fogona boot image kernel is missing ARM64 magic")
     if kernel[64:72] != FGIMAGE_MAGIC or kernel[72:104] == bytes(32):
         raise ValueError("Fogona boot image kernel is missing a valid FGIMAGE1 stamp")
+    if ramdisk_size and len(kernel) >= 152 and kernel[104:112] == FGINITFS_MAGIC:
+        ramdisk_off = V4_PAGE_SIZE + kernel_size + (-kernel_size % V4_PAGE_SIZE)
+        ramdisk = payload[ramdisk_off:ramdisk_off + ramdisk_size]
+        recorded_len, = struct.unpack_from("<Q", kernel, 112)
+        if recorded_len != ramdisk_size or hashlib.sha256(ramdisk).digest() != kernel[120:152]:
+            raise ValueError("Fogona boot image FGINITFS metadata does not match boot v4 ramdisk")
     return payload
 
 

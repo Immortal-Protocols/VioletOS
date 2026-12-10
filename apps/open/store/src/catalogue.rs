@@ -86,6 +86,12 @@ pub struct Entry {
     pub fetched: u32,
     /// (8 Dec) One of yours: when it was made, and whether its source is open.
     pub made: Option<(&'static str, bool)>,
+    /// True when the handset image carries a manifest for this app in `/apps/.manifests`.
+    pub built_in: bool,
+    /// Size in bytes reported by `APPSTORE` (`violet::sys("installed")`), if Store/Agent installed it.
+    pub installed_bytes: Option<u64>,
+    /// True when Store/Agent installed this app (`installed_bytes.is_some()`) and it is not built in.
+    pub removable: bool,
 }
 
 impl Entry {
@@ -122,7 +128,7 @@ const KNOWN: &[Known] = &[
     Known { title: "Weather", picture: "weather", ids: &["weather"], kind: Kind::Tools, maker: AGENT, line: "The sky over where you are, for the next hours and days.", uses: &["net", "location"], from: None, fetched: 18420 },
     Known { title: "Browser", picture: "browser", ids: &["ladybird", "browser"], kind: Kind::Tools, maker: "LadybirdBrowser", line: "The web, drawn by Ladybird.", uses: &["net"], from: Some("github.com/LadybirdBrowser/ladybird"), fetched: 15210 },
     Known { title: "Camera", picture: "camera", ids: &["obskura", "camera"], kind: Kind::Media, maker: AGENT, line: "Stills from the lens at the back, kept on the phone.", uses: &["camera"], from: Some("github.com/wonderdawg/violetos-obskura"), fetched: 12980 },
-    Known { title: "Messages", picture: "messages", ids: &["buzz", "messages"], kind: Kind::Tools, maker: AGENT, line: "Letters to people near you, from phone to phone, without a network.", uses: &["net"], from: None, fetched: 9640 },
+    Known { title: "Messages", picture: "messages", ids: &["buzz", "messages", "bitchat"], kind: Kind::Tools, maker: AGENT, line: "Letters to people near you, from phone to phone, without a network.", uses: &["net"], from: None, fetched: 9640 },
     // round 29: Community is not built yet (its first version was taken off); its tile on Home
     // opens its page here, "not built yet", and the agent's key
     Known { title: "Community", picture: "community", ids: &["community"], kind: Kind::Tools, maker: AGENT, line: "The people who build the system: where they are, who is at work now, and what each has given.", uses: &["net"], from: None, fetched: 6120 },
@@ -160,6 +166,31 @@ pub fn caps_of(manifests: &str, id: &str) -> Option<Vec<String>> {
     caps
 }
 
+/// Whether `/apps/.manifests` declares an `@id` section for a built-in image app.
+pub fn has_manifest(manifests: &str, id: &str) -> bool {
+    manifests.lines().any(|line| line.strip_prefix('@').is_some_and(|name| name.trim() == id))
+}
+
+/// Parse `violet::sys("installed")` output (`NAME<TAB>BYTES<TAB>TITLE[\tpackage]`) into
+/// per-app installed byte sizes, skipping `.free`, invalid lines, and `package` runtimes.
+pub fn parse_installed_sizes(installed: &str) -> std::collections::HashMap<String, u64> {
+    let mut sizes = std::collections::HashMap::new();
+    for line in installed.lines() {
+        let mut parts = line.split('\t');
+        let Some(name) = parts.next() else { continue };
+        let Some(bytes_str) = parts.next() else { continue };
+        let Some(_title) = parts.next() else { continue };
+        let flag = parts.next();
+        if name.is_empty() || name.starts_with('.') || flag == Some("package") {
+            continue;
+        }
+        if let Ok(bytes) = bytes_str.trim().parse::<u64>() {
+            sizes.insert(name.to_string(), bytes);
+        }
+    }
+    sizes
+}
+
 /// The catalogue from the applications on the handset ("NAME<TAB>TITLE" lines of
 /// `/apps/.home`) and the image's manifests: the design's catalogue in its order, each one
 /// that is here under its own name, then the rest of what is here by name.
@@ -170,6 +201,12 @@ pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
 /// Merge installed apps (`/apps/.home` + `/apps/.manifests`), curated `KNOWN` metadata, and
 /// live/cached `topic:violetos` GitHub repositories without duplicates.
 pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> Vec<Entry> {
+    build_with_state(home, manifests, "", remote)
+}
+
+/// Build the Store catalogue including `APPSTORE` installed byte sizes (`violet::sys("installed")`)
+/// so removable Store/Agent-installed apps are distinguished from built-in image apps.
+pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[RemoteRepo]) -> Vec<Entry> {
     let mut here: Vec<Entry> = Vec::new();
     for row in home.lines() {
         let Some((id, title)) = row.split_once('\t') else { continue };
@@ -177,7 +214,7 @@ pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> 
             continue;
         }
         if !here.iter().any(|e| e.id == id) {
-            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None, fetched: 0, made: None });
+            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None, fetched: 0, made: None, built_in: false, installed_bytes: None, removable: false });
         }
     }
     here.sort_by_key(|e| e.title.to_lowercase());
@@ -207,6 +244,9 @@ pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> 
             from: None,
             fetched: 0,
             made: None,
+            built_in: false,
+            installed_bytes: None,
+            removable: false,
         });
         entry.key = k.picture.into();
         entry.title = k.title.into();
@@ -252,6 +292,9 @@ pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> 
             from: None,
             fetched: 0,
             made: None,
+            built_in: false,
+            installed_bytes: None,
+            removable: false,
         });
         entry.key = r.pkg_id.clone();
         if entry.title.is_empty() || !entry.installed {
@@ -267,8 +310,17 @@ pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> 
         out.push(entry);
     }
     out.extend(here);
+    let installed_sizes = parse_installed_sizes(installed);
     // what the image's manifest says comes before what the catalogue says
     for entry in out.iter_mut().filter(|e| e.installed) {
+        // When Store::list() state is available (at least `.free\t...`), any
+        // installed app without an APPSTORE entry is a built-in image app even
+        // if it has no `@id` section in `/apps/.manifests` (e.g. `community`).
+        let built_in = has_manifest(manifests, &entry.id)
+            || (!installed.is_empty() && !installed_sizes.contains_key(&entry.id));
+        entry.built_in = built_in;
+        entry.installed_bytes = installed_sizes.get(&entry.id).copied();
+        entry.removable = !built_in && entry.installed_bytes.is_some();
         if let Some(caps) = caps_of(manifests, &entry.id) {
             entry.uses = caps;
         }
@@ -567,5 +619,35 @@ mod tests {
         let wifi = all.iter().find(|e| e.key == "wifispeed").unwrap();
         assert!(!wifi.installed);
         assert_eq!(wifi.kind, Some(Kind::Tools));
+    }
+
+    #[test]
+    fn installed_state_distinguishes_built_in_vs_removable_and_merges_bitchat() {
+        let home = "ladybird\tLadybird\nmoonlander\tMoon Lander\nbitchat\tbitchat\ncommunity\tCommunity\n";
+        let manifests = "@ladybird\ncaps: net\n@bitchat\ncaps: hci\n";
+        let installed = "python\t15406558\tPython\tpackage\nmoonlander\t262144\tMoon Lander\nladybird\t2999800\tLadybird\n.free\t1048576\t\n";
+        let all = build_with_state(home, manifests, installed, &[]);
+
+        let sizes = parse_installed_sizes(installed);
+        assert_eq!(sizes.get("moonlander"), Some(&262144));
+        assert!(!sizes.contains_key("python"));
+        assert!(!sizes.contains_key(".free"));
+
+        let browser = all.iter().find(|e| e.key == "browser").unwrap();
+        assert!(browser.installed && browser.built_in);
+        assert!(!browser.removable, "built-in image manifest overrides APPSTORE removability");
+
+        let community = all.iter().find(|e| e.key == "community").unwrap();
+        assert!(community.installed && community.built_in && !community.removable, "manifestless initfs apps with no APPSTORE entry stay built-in");
+
+        let lander = all.iter().find(|e| e.key == "moonlander").unwrap();
+        assert!(lander.installed && !lander.built_in && lander.removable);
+        assert_eq!(lander.installed_bytes, Some(262144));
+
+        assert_eq!(all.iter().filter(|e| e.id == "bitchat").count(), 1);
+        let messages = all.iter().find(|e| e.key == "messages").unwrap();
+        assert_eq!(messages.id, "bitchat");
+        assert!(messages.installed && messages.built_in && !messages.removable);
+        assert_eq!(messages.uses, ["hci"]);
     }
 }

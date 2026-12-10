@@ -900,10 +900,18 @@ pub fn numerals_width(value: &str, height: f32) -> f32 {
     (cols.saturating_sub(1)) as f32 * pitch
 }
 
-/// The picture an application's name stands for now: Notes has five to choose from.
+/// The picture an application's name stands for now: Notes has five to choose from,
+/// and `ladybird`/`bitchat` map to their Faceplate icons (`browser`/`messages`).
 pub fn picture_name(name: &str) -> String {
-    let choice = look().settings.get("notesIcon");
-    if name == "notes" && choice != "page" { format!("notes-{choice}") } else { name.to_string() }
+    match name {
+        "notes" => {
+            let choice = look().settings.get("notesIcon");
+            if choice != "page" { format!("notes-{choice}") } else { name.to_string() }
+        }
+        "ladybird" => "browser".to_string(),
+        "bitchat" => "messages".to_string(),
+        _ => name.to_string(),
+    }
 }
 
 /// An application's picture in a box `side` square whose top left is (x, y), held where

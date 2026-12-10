@@ -323,22 +323,48 @@ impl FogonaAbUpdater {
         self.slot.ok_or(Error::Unavailable)?;
         m.running_proven().map_err(|_| Error::Io)
     }
-    fn check_v4_sector0(sector0: &[u8]) -> bool {
+    const BOOT_V4_MAX_BYTES: u64 = (96 * 1024 * 1024) - 4096;
+
+    fn v4_total_bytes(sector0: &[u8]) -> Option<u64> {
         if sector0.len() < 512 || &sector0[..8] != b"ANDROID!" {
-            return false;
+            return None;
         }
         let u32le = |off: usize| u32::from_le_bytes(sector0[off..off + 4].try_into().unwrap());
-        u32le(40) == 4 && u32le(20) == 1584 && u32le(12) == 0 && u32le(8) >= 104
+        let kernel_size = u32le(8);
+        let ramdisk_size = u32le(12);
+        let header_size = u32le(20);
+        let header_version = u32le(40);
+        if header_version != 4 || header_size != 1584 || kernel_size < 104 {
+            return None;
+        }
+        let page = 4096u64;
+        let align = |n: u32| u64::from(n).checked_add(page - 1).map(|v| (v / page) * page);
+        let total = page
+            .checked_add(align(kernel_size)?)?
+            .checked_add(align(ramdisk_size)?)?;
+        (total <= Self::BOOT_V4_MAX_BYTES).then_some(total)
     }
-    fn validate_incoming_head(m: &impl FogonaSlotMedium, data: &[u8]) -> Result<(), Error> {
+
+    fn check_v4_sector0(sector0: &[u8], cap: u32) -> bool {
+        let Some(total) = Self::v4_total_bytes(sector0) else {
+            return false;
+        };
+        let Some(slot_bytes) = cap.checked_sub(1).map(|s| u64::from(s) * 512) else {
+            return false;
+        };
+        total <= slot_bytes
+    }
+
+    fn validate_incoming_head(m: &impl FogonaSlotMedium, data: &[u8], cap: u32) -> Result<(), Error> {
+        if !Self::check_v4_sector0(&data[..512], cap) {
+            return Err(Error::Metadata(slot::Error::Magic));
+        }
         if data.len() >= 9 * 512 {
             let s0: &Sector = data[..512].try_into().unwrap();
             let s8: &Sector = data[8 * 512..9 * 512].try_into().unwrap();
             m.validate_head(s0, s8).map_err(|_| Error::Metadata(slot::Error::Magic))
-        } else if Self::check_v4_sector0(&data[..512]) {
-            Ok(())
         } else {
-            Err(Error::Metadata(slot::Error::Magic))
+            Ok(())
         }
     }
     pub fn write_bytes(&mut self, m: &mut impl FogonaSlotMedium, first: u32, data: &[u8]) -> Result<(), Error> {
@@ -369,11 +395,11 @@ impl FogonaAbUpdater {
             if first != 0 {
                 return Err(Error::Order);
             }
-            Self::validate_incoming_head(m, data)?;
+            Self::validate_incoming_head(m, data, cap)?;
             m.guard_target_unbootable().map_err(|_| Error::Io)?;
             self.guarded = true;
         } else if first == 0 {
-            Self::validate_incoming_head(m, data)?;
+            Self::validate_incoming_head(m, data, cap)?;
         }
         m.write_target_run(first, data).map_err(|_| Error::Io)
     }

@@ -60,7 +60,8 @@ fn mark_mine(pkg_id: &str) {
 
 fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
-    let mut all = catalogue::build_with_remote(&read("/apps/.home"), &read("/apps/.manifests"), remote);
+    let installed = violet::sys("installed");
+    let mut all = catalogue::build_with_state(&read("/apps/.home"), &read("/apps/.manifests"), &installed, remote);
     all.extend(yours(&mine::State::read()));
     all
 }
@@ -84,6 +85,9 @@ fn yours(state: &mine::State) -> Vec<Entry> {
             from: None,
             fetched: 0,
             made: Some((a.made, state.open(i))),
+            built_in: false,
+            installed_bytes: None,
+            removable: false,
         })
         .collect()
 }
@@ -112,6 +116,8 @@ fn picture(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32,
         name
     } else {
         match name {
+            "ladybird" => "browser",
+            "bitchat" => "messages",
             "locomo" => "music",
             "obskura" | "kino" | "afterglow" => "camera",
             "wifispeed" => "globe",
@@ -143,6 +149,19 @@ fn picture(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32,
 fn scrolls(target: Target) -> bool {
     matches!(target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build)
         || (studio_on() && matches!(target, Target::Search | Target::Kind(_) | Target::Yours | Target::SeeAll | Target::Switch(_) | Target::Back))
+}
+
+fn page_scrolls(target: Target) -> bool {
+    matches!(target, Target::PageBody | Target::PageUpdate | Target::PageRemove)
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        let mb10 = (bytes * 10 + (1024 * 1024) / 2) / (1024 * 1024);
+        format!("{}.{} MB", mb10 / 10, mb10 % 10)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024).max(1))
+    }
 }
 
 /// (8 Dec) What a row's capsule says in Studio, and whether it is the black one: Get, nothing
@@ -270,6 +289,10 @@ struct Page {
     list: fp::scroll::Scroller,
     /// How far what scrolls reaches, as last drawn.
     content: f32,
+    /// Two-tap safeguard on removing an installed app from Store.
+    confirm_remove: bool,
+    /// Scroll-independent vertical hit bands `(target, doc_y0, doc_y1)` for Page rows.
+    action_bands: std::cell::RefCell<Vec<(Target, f32, f32)>>,
 }
 
 impl Page {
@@ -277,7 +300,16 @@ impl Page {
     fn new(id: &str, from: f32) -> Self {
         let mut at = Glide::at(from);
         at.to(0.0, true, 0.0, Instant::now());
-        Self { id: id.into(), at, leaving: false, scroll: 0.0, list: fp::scroll::Scroller::new(1.0, 0.0), content: 0.0 }
+        Self {
+            id: id.into(),
+            at,
+            leaving: false,
+            scroll: 0.0,
+            list: fp::scroll::Scroller::new(1.0, 0.0),
+            content: 0.0,
+            confirm_remove: false,
+            action_bands: std::cell::RefCell::new(Vec::new()),
+        }
     }
 
     /// Back to its place (opening) or away to the right (closing), on the one glide (0.35 s
@@ -433,6 +465,8 @@ enum Target {
     PageBack,
     PageGet,
     PageAsk,
+    PageUpdate,
+    PageRemove,
     PageGrip,
     PageBody,
 }
@@ -499,6 +533,8 @@ struct Store {
     fetching: HashMap<String, Instant>,
     /// Active direct GitHub downloads/installs by entry key (or `SHEET_KEY`).
     downloading: HashMap<String, github::InstallStage>,
+    /// Active Store-triggered removals by entry key.
+    removing: HashSet<String>,
     /// Entries whose GitHub repo had no matching `.elf` release asset (offer Agent fallback).
     no_release: HashSet<String>,
     /// Remote `topic:violetos` catalog entries (cached + refreshed from GitHub).
@@ -570,6 +606,7 @@ impl Store {
             sheet: Glide::at(0.0),
             fetching: HashMap::new(),
             downloading: HashMap::new(),
+            removing: HashSet::new(),
             no_release: HashSet::new(),
             remote,
             refreshing: false,
@@ -639,6 +676,7 @@ impl Store {
                         }
                         self.fetching.remove(&key);
                         self.downloading.remove(&key);
+                        self.removing.remove(&key);
                         self.no_release.remove(&key);
                         self.asked.insert(pkg_id);
                         if key != SHEET_KEY {
@@ -654,9 +692,23 @@ impl Store {
                         self.message.clear();
                         self.rebuild_catalog();
                     }
+                    github::InstallOutcome::Uninstalled { key, pkg_id } => {
+                        self.fetching.remove(&key);
+                        self.downloading.remove(&key);
+                        self.removing.remove(&key);
+                        self.asked.remove(&key);
+                        self.asked.remove(&pkg_id);
+                        self.landed.remove(&key);
+                        self.message.clear();
+                        if self.page.as_ref().is_some_and(|p| p.id == key) {
+                            self.close_page(0.0);
+                        }
+                        self.rebuild_catalog();
+                    }
                     github::InstallOutcome::NoRelease { key, repo, reason } => {
                         self.fetching.remove(&key);
                         self.downloading.remove(&key);
+                        self.removing.remove(&key);
                         self.message = reason;
                         if key == SHEET_KEY {
                             self.sheet_busy = false;
@@ -671,6 +723,7 @@ impl Store {
                     github::InstallOutcome::Error { key, message } => {
                         self.fetching.remove(&key);
                         self.downloading.remove(&key);
+                        self.removing.remove(&key);
                         if key == SHEET_KEY {
                             self.sheet_busy = false;
                         }
@@ -739,7 +792,7 @@ impl Store {
     fn leave(&mut self) {
         self.suggestion = None;
         self.suggested = None;
-        self.fetching.retain(|k, _| self.downloading.contains_key(k));
+        self.fetching.retain(|k, _| self.downloading.contains_key(k) || self.removing.contains(k));
         self.down = None;
         self.pressed = None;
         self.held.cancel();
@@ -936,6 +989,17 @@ impl Store {
         // width, iOS's, since 9 Dec: fp::back::edge)
         if x < fp::back::edge() {
             return Target::PageGrip;
+        }
+        let (top, foot) = self.page_window();
+        if (top..foot).contains(&y) && (layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
+            if let Some(page) = self.page.as_ref() {
+                let doc_y = y + page.scroll;
+                for &(target, y0, y1) in page.action_bands.borrow().iter() {
+                    if (y0..y1).contains(&doc_y) {
+                        return target;
+                    }
+                }
+            }
         }
         Target::PageBody
     }
@@ -1227,6 +1291,37 @@ impl Store {
         self.ask_agent_for(entry);
     }
 
+    /// Update an already installed non-built-in app from its GitHub repository without removing its `/data`.
+    fn update_installed(&mut self, entry: &Entry) {
+        if !entry.installed || !entry.removable || self.fetching.contains_key(&entry.key) {
+            return;
+        }
+        let Some(repo) = entry.from.as_deref().and_then(github::normalize_repo) else { return };
+        fp::feel::haptic("press");
+        self.fetching.insert(entry.key.clone(), Instant::now());
+        self.downloading.insert(entry.key.clone(), github::InstallStage::Checking);
+        let branch = self.known_branch(&repo);
+        github::spawn_update(
+            self.worker_tx.clone(),
+            entry.key.clone(),
+            repo,
+            Some(entry.id.clone()),
+            Some(entry.title.clone()),
+            branch,
+        );
+    }
+
+    /// Remove a Store/Agent-installed app from `APPSTORE`.
+    fn remove_installed(&mut self, entry: &Entry) {
+        if !entry.installed || !entry.removable || self.fetching.contains_key(&entry.key) {
+            return;
+        }
+        fp::feel::haptic("commit");
+        self.fetching.insert(entry.key.clone(), Instant::now());
+        self.removing.insert(entry.key.clone());
+        github::spawn_uninstall(self.worker_tx.clone(), entry.key.clone(), entry.id.clone());
+    }
+
     /// Open the page of one application: it comes in from the right on the glide (round 27).
     fn inspect(&mut self, id: &str) {
         if self.page.as_ref().is_some_and(|p| !p.leaving) {
@@ -1328,6 +1423,11 @@ impl Store {
         if self.typing == Some(Field::Search) && !matches!(target, Target::Search | Target::Clear) {
             self.typing = None;
         }
+        if target != Target::PageRemove {
+            if let Some(page) = self.page.as_mut() {
+                page.confirm_remove = false;
+            }
+        }
         match target {
             Target::Search | Target::Clear => {
                 if target == Target::Clear {
@@ -1370,7 +1470,7 @@ impl Store {
                     } else {
                         self.fetch(&entry);
                     }
-                } else if entry.installed && state == KeyState::Open {
+                } else if entry.installed && state == KeyState::Open && !entry.removable {
                     self.open(&entry.id);
                 } else {
                     // anywhere but its key: its page, from the right
@@ -1413,6 +1513,27 @@ impl Store {
             Target::PageAsk => {
                 if let Some(entry) = self.page_entry().cloned() {
                     self.ask(&format!("Tell me about {}", entry.title));
+                }
+            }
+            Target::PageUpdate => {
+                if let Some(entry) = self.page_entry().cloned() {
+                    self.update_installed(&entry);
+                }
+            }
+            Target::PageRemove => {
+                let Some(entry) = self.page_entry().cloned() else { return };
+                if !entry.installed || !entry.removable || self.fetching.contains_key(&entry.key) {
+                    return;
+                }
+                let armed = self.page.as_ref().is_some_and(|p| p.confirm_remove);
+                if armed {
+                    if let Some(page) = self.page.as_mut() {
+                        page.confirm_remove = false;
+                    }
+                    self.remove_installed(&entry);
+                } else if let Some(page) = self.page.as_mut() {
+                    fp::feel::haptic("tick");
+                    page.confirm_remove = true;
                 }
             }
             Target::PageGrip | Target::PageBody => {}
@@ -1484,13 +1605,15 @@ impl Store {
                 }
                 let target = self.hit(x, y);
                 // (in Studio a row is pressed too: its tile a step deeper)
-                self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::SheetCancel | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk)
+                self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::SheetCancel | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk | Target::PageUpdate | Target::PageRemove)
                     || (studio_on() && matches!(target, Target::Row(_) | Target::Yours)))
                 .then_some(target);
                 // only a key that does something answers a touch
                 let busy = match target {
                     Target::RowKey(i) => self.results().get(i).is_some_and(|e| self.state(e) == KeyState::Busy),
-                    Target::PageGet => self.page_entry().is_some_and(|e| self.state(e) == KeyState::Busy),
+                    Target::PageGet | Target::PageUpdate | Target::PageRemove => {
+                        self.page_entry().is_some_and(|e| self.fetching.contains_key(&e.key) || self.state(e) == KeyState::Busy)
+                    }
                     _ => false,
                 };
                 if busy {
@@ -1498,7 +1621,7 @@ impl Store {
                 }
                 // what is in the list waits until the finger stays still or lifts, as it may be
                 // the start of a scroll; a key outside it is pressed at once
-                self.pressed = self.held.down(self.pressed, scrolls(target), now);
+                self.pressed = self.held.down(self.pressed, scrolls(target) || page_scrolls(target), now);
                 // the strong, accent and square keys are felt as they go down (fp-button)
                 if let Some(feel) = self.pressed.and_then(key_feel) {
                     fp::feel::haptic(feel);
@@ -1529,14 +1652,14 @@ impl Store {
                     resume = Some((self.sheet.target, self.sheet.target <= 0.0));
                     self.sheet.set(from);
                 }
-                if let Some(page) = self.page.as_mut().filter(|_| matches!(target, Target::PageBody | Target::PageGrip)) {
+                if let Some(page) = self.page.as_mut().filter(|_| page_scrolls(target) || target == Target::PageGrip) {
                     if target == Target::PageGrip && page.at.moving() {
                         // so is a page on its way, by its grip
                         resume = Some((page.at.target, page.at.target <= 0.0));
                         page.at.set(page.at.value);
                     }
                     from = page.at.value;
-                    if target == Target::PageBody {
+                    if page_scrolls(target) {
                         // what scrolls on a page is caught as the list is
                         page.list.resize(page_foot - page_top, page_most);
                         if !page.list.moving() {
@@ -1549,7 +1672,7 @@ impl Store {
                     }
                 }
                 let target = match (caught, target) {
-                    (true, Target::PageBody) => Target::PageBody,
+                    (true, t) if page_scrolls(t) => Target::PageBody,
                     (true, _) => Target::List,
                     (false, t) => t,
                 };
@@ -1583,7 +1706,7 @@ impl Store {
                     // only what scrolls under the finger keeps its samples (not the page's grip)
                     let scrolls = scrolls(down.target);
                     match (down.target, self.page.as_mut()) {
-                        (Target::PageBody, Some(page)) => page.list.sample(y, t_us),
+                        (t, Some(page)) if page_scrolls(t) => page.list.sample(y, t_us),
                         (_, _) if scrolls => self.list.sample(y, t_us),
                         _ => {}
                     }
@@ -1611,7 +1734,7 @@ impl Store {
                         }
                         true
                     }
-                    Target::PageBody => {
+                    t if page_scrolls(t) => {
                         if let Some(page) = self.page.as_mut() {
                             page.list.moved(y, t_us);
                             page.scroll = page.list.offset();
@@ -1651,8 +1774,10 @@ impl Store {
                     // let go: the list goes on, or comes back from past an end
                     self.list.up(fp::scroll::stamp(self.stamp, now), now);
                 }
-                if let (Target::PageBody, Some(page)) = (down.target, self.page.as_mut()) {
-                    page.list.up(fp::scroll::stamp(self.stamp, now), now);
+                if let (t, Some(page)) = (down.target, self.page.as_mut()) {
+                    if page_scrolls(t) {
+                        page.list.up(fp::scroll::stamp(self.stamp, now), now);
+                    }
                 }
                 if !down.dragged {
                     if let Some(target) = flash {
@@ -2310,14 +2435,16 @@ impl Store {
             y += name.line;
         }
         y += layout::STACK_MD;
-        // fetched, size, version: the handset has none of these figures, and where a figure is
-        // missing the design prints its own sign for it
+        // fetched, size, version: size is real for Store/Agent-installed apps (`installed` list);
+        // fetched and version remain the design's missing-value dash on the handset.
         let fact_w = (FULL - 2.0 * layout::SEAM) / 3.0;
+        let size_val = entry.installed_bytes.map(format_size);
         for (i, label) in ["fetched", "size", "version"].iter().enumerate() {
             let fx = x + i as f32 * (fact_w + layout::SEAM);
             fp::plate(cv, fp::bounds(fx, y, fact_w, fact_h()), bx.key);
             f.label(cv, t.fine, label, fx + layout::PAD, y + layout::PAD, bx.ink_2);
-            f.label(cv, t.title, MISSING, fx + layout::PAD, y + layout::PAD + t.fine.line + space::S4, bx.ink_1);
+            let val = if i == 1 { size_val.as_deref().unwrap_or(MISSING) } else { MISSING };
+            f.label(cv, t.title, val, fx + layout::PAD, y + layout::PAD + t.fine.line + space::S4, bx.ink_1);
         }
         y += fact_h() + layout::STACK_MD;
         // a line about it
@@ -2344,6 +2471,46 @@ impl Store {
         y = parts::group_label(cv, f, label, x, y, FULL);
         if !rows.is_empty() {
             y = *parts::list(cv, f, x, y, FULL, &rows, None).last().unwrap_or(&y);
+        }
+        let mut action_targets = Vec::new();
+        let mut action_rows = Vec::new();
+        if entry.installed && entry.removable {
+            let busy = self.fetching.contains_key(&entry.key);
+            let removing = self.removing.contains(&entry.key);
+            let armed = self.page.as_ref().is_some_and(|p| p.confirm_remove);
+            if entry.from.as_deref().and_then(github::normalize_repo).is_some() {
+                let word = if busy && !removing { "Updating…" } else { "Update" };
+                action_targets.push(Target::PageUpdate);
+                action_rows.push(Row::new(word).icon("refresh"));
+            }
+            let remove_word = if removing {
+                "Removing…"
+            } else if armed {
+                "Tap again to remove"
+            } else {
+                "Remove application"
+            };
+            action_targets.push(Target::PageRemove);
+            let mut r = Row::new(remove_word).icon("trash");
+            if armed && !removing {
+                r = r.caption("Removes this application and its data");
+            }
+            action_rows.push(r);
+        }
+        let mut bands = Vec::new();
+        if !action_rows.is_empty() {
+            y += layout::STACK_MD;
+            let pressed = action_targets.iter().position(|target| self.pressed == Some(*target));
+            let tops = parts::list(cv, f, x, y, FULL, &action_rows, pressed);
+            for (idx, target) in action_targets.iter().copied().enumerate() {
+                if let (Some(&t_y), Some(&b_y)) = (tops.get(idx), tops.get(idx + 1)) {
+                    bands.push((target, t_y + scroll, b_y + scroll));
+                }
+            }
+            y = *tops.last().unwrap_or(&y);
+        }
+        if let Some(page) = self.page.as_ref() {
+            *page.action_bands.borrow_mut() = bands;
         }
         let reach = y + scroll - top;
         cv.set_shift_y(shift);
@@ -3252,5 +3419,63 @@ mod tests {
         assert!(!s.sheet_busy);
         assert!(s.address.is_empty());
         assert!(s.message.is_empty());
+    }
+
+    #[test]
+    fn removable_app_opens_page_with_update_and_two_tap_remove() {
+        let mut s = store();
+        s.entries = catalogue::build_with_state(
+            "ladybird\tLadybird\nnotes\tNotes\n",
+            "@notes\ncaps:\n",
+            "ladybird\t26214400\tBrowser\n",
+            &[],
+        );
+        let b_idx = s.results().iter().position(|e| e.key == "browser").unwrap();
+        // Tapping the row opens Page for a removable app (unlike built-in apps).
+        s.tap(Target::Row(b_idx));
+        assert_eq!(s.page.as_ref().map(|p| p.id.as_str()), Some("browser"));
+        s.page.as_mut().unwrap().at.value = 0.0;
+
+        // Drawing the Page computes hit bands for Update and Remove application.
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let f = Typography::load();
+        let entry = s.page_entry().unwrap().clone();
+        let reach = s.draw_page(&mut cv, &f, &entry, 0.0);
+        s.page.as_mut().unwrap().content = reach;
+        let scroll = s.page_most_scroll();
+        s.page.as_mut().unwrap().scroll = scroll;
+
+        let bands = s.page.as_ref().unwrap().action_bands.borrow().clone();
+        assert_eq!(bands.len(), 2);
+        assert_eq!(bands[0].0, Target::PageUpdate);
+        assert_eq!(bands[1].0, Target::PageRemove);
+        let update_y = (bands[0].1 + bands[0].2) / 2.0 - scroll;
+        let remove_y = (bands[1].1 + bands[1].2) / 2.0 - scroll;
+        assert_eq!(s.hit(180.0, update_y), Target::PageUpdate);
+        assert_eq!(s.hit(180.0, remove_y), Target::PageRemove);
+
+        // First Remove tap arms confirmation; second tap starts removal.
+        s.tap(Target::PageRemove);
+        assert!(s.page.as_ref().unwrap().confirm_remove);
+        assert!(!s.removing.contains("browser"));
+        s.tap(Target::PageRemove);
+        assert!(s.removing.contains("browser"));
+        assert!(s.fetching.contains_key("browser"));
+
+        // Built-in app Page renders no Update/Remove bands.
+        let _ = s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::Uninstalled {
+            key: "browser".into(),
+            pkg_id: "ladybird".into(),
+        }));
+        assert!(s.poll_worker());
+        assert!(!s.removing.contains("browser"));
+        assert!(s.page.as_ref().unwrap().leaving);
+
+        s.entries = catalogue::build_with_state("notes\tNotes\n", "@notes\ncaps:\n", "", &[]);
+        s.page = Some(Page::new("notes", 0.0));
+        let notes_entry = s.page_entry().unwrap().clone();
+        s.draw_page(&mut cv, &f, &notes_entry, 0.0);
+        assert!(s.page.as_ref().unwrap().action_bands.borrow().is_empty());
+        assert_eq!(format_size(26_214_400), "25.0 MB");
     }
 }
