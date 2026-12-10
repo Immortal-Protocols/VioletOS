@@ -9,6 +9,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static let shared = HostModel()
     func applicationWillTerminate(_ notification: Notification) {
+        VioletGlassDaemon.shared.stop()
         AppUpdater.shared.stop()
         Emulator.shared.stop()
         AppDelegate.shared.stop()
@@ -31,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppDelegate.shared.start()
         if PreviewScreen.requested == nil && Snapshot.directory == nil {
             AppUpdater.shared.start()
+            VioletGlassDaemon.shared.start()
         }
         // `--emulator`: the VioletOS emulator starts with the app
         if CommandLine.arguments.contains("--emulator") { Emulator.shared.start() }

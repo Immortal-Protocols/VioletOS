@@ -398,6 +398,7 @@ def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
             or p.name.startswith("gh-")
             or p.name == "gh"
             or p.name == "qemu-system-aarch64"
+            or p.name == "violet-glass"
         )
         and inspect_macho(p) is not None
     ]

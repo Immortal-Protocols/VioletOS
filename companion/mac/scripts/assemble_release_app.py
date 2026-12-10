@@ -186,14 +186,22 @@ def assemble_app(
             timestamp=False,
         )
 
+    def _bundle_violet_glass() -> None:
+        glass_build = repo_root / "companion" / "mac" / "VioletGlass" / "build.sh"
+        if not glass_build.is_file():
+            return
+        glass_out = helpers_dir / "violet-glass"
+        subprocess.run(["bash", str(glass_build), str(glass_out)], check=True)
+
     # Run independent bundle population steps concurrently using APFS clones
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         futs = [
             pool.submit(_stage_and_bundle_clis),
             pool.submit(_stage_and_bundle_shield),
             pool.submit(_bundle_rt),
             pool.submit(_embed_sparkle),
             pool.submit(_bundle_emu),
+            pool.submit(_bundle_violet_glass),
         ]
         for fut in futs:
             fut.result()
