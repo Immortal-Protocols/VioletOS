@@ -430,7 +430,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "-Copt-level=s" if name == "open" and arch == "aarch64" and target == "moto" else
             "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
             or (arch == "aarch64" and target == "moto")
-            or (arch == "aarch32" and name in ("display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
+            or (arch == "aarch32" and name in ("runtime", "display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
             or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
             "-Clto=fat",
             *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
