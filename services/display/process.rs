@@ -319,6 +319,9 @@ impl PerfStats {
         self.vsync_flip_us_max = self.vsync_flip_us_max.max(us);
     }
     fn write_status(&self, tpm: u32) {
+        if !cfg!(any(moto_board, fogona_board)) {
+            return;
+        }
         let page = STATUS as *mut u32;
         let put = |i: usize, v: u32| unsafe { page.add(i).write_volatile(v) };
         put(FG_DISP_PERF_OFF + 1, tpm);
