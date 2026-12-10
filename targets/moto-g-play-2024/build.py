@@ -290,7 +290,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, perf_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -357,6 +357,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         if not daily_audio:
             raise ValueError("--audio-bench requires the daily audio image")
         defines.append("-DFOGONA_AUDIO_BENCH")
+    if perf_bench:
+        defines.append("-DFOGONA_PERF_BENCH")
     if daily_audio:
         defines.append("-DFOGONA_DAILY_AUDIO")
     fp_objects = []
@@ -759,6 +761,7 @@ def main():
     p.add_argument("--audio-firmware", type=Path, help="the signed Khaje audio DSP firmware tar (default: the shared firmware cache)")
     p.add_argument("--ipa-firmware", type=Path, help="optional signed SM6225 ipa_fws firmware tar (from extract_ipa.py)")
     p.add_argument("--audio-bench", action="store_true", help="allow bounded microphone capture and route overrides over diagnostic USB")
+    p.add_argument("--perf-bench", action="store_true", help="include 120 Hz touch replay (0x53), perf telemetry (0x50), and 8-core load meters over diagnostic USB")
     p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
     p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
     p.add_argument("--fp-probe", action="store_true", help="include Phase 1 read-only UFS/GPIO/QSEECOM fingerprint probe in the EL1 loader")
@@ -779,7 +782,7 @@ def main():
         cached_ipa = firmware_cache() / "ipa-firmware.tar"
         if cached_ipa.exists():
             args.ipa_firmware = cached_ipa
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, perf_bench=args.perf_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware)
 
 
 if __name__ == "__main__":

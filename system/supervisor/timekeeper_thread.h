@@ -109,7 +109,12 @@ static void tk_main(void) {
     // The timer is level-triggered: move it on before taking the interrupt again.
     unsigned value = tk_timer_value(now, next);
 #ifdef VIOLET_FOGONA
+#ifdef FOGONA_PERF_BENCH
+    extern unsigned fogona_tk_max_ticks(unsigned long long now, unsigned per_ms);
+    unsigned fg_max = fogona_tk_max_ticks(now, tk_per_ms);
+#else
     unsigned fg_max = 5u * tk_per_ms;
+#endif
     if (fg_max && (!value || value > fg_max)) value = fg_max;
 #endif
     tk_program(value);

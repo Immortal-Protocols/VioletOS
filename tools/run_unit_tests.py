@@ -1565,6 +1565,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("test_install_inkling", ["companion/mac/voice/violet_voice/tests/test_install_inkling.py"], 1),
         ("test_chariot_host", ["tools/chariot-host/test_host.py"], 5),
         ("test_boot_manifest", ["tools/test_boot_manifest.py"], 5),
+        ("test_fogona_bench", ["tools/test_fogona_bench.py"], 5),
         ("test_ota_bundle", ["tools/test_ota_bundle.py"], 5),
         ("test_package_format", ["image/packages/test_package_format.py"], 5),
         ("test_local_inkling", ["companion/mac/voice/violet_voice/tests/test_local_inkling.py"], 8),

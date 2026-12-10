@@ -217,6 +217,146 @@ const MT_HDR: usize = 260;
 const MT_DATA: usize = 264;
 const MT_WORDS: usize = 14;
 
+const FG_DISP_PERF_OFF: usize = 450;
+const FG_DISP_PERF_MAGIC: u32 = 0x4450_4631; // "DPF1"
+
+#[derive(Default)]
+struct PerfStats {
+    clean_count: u32,
+    clean_us_sum: u32,
+    clean_us_max: u32,
+    clean_hist: [u32; 8],
+    gpu_blit_count: u32,
+    gpu_blit_us_sum: u32,
+    gpu_blit_us_max: u32,
+    gpu_blit_hist: [u32; 8],
+    cpu_copy_count: u32,
+    cpu_copy_us_sum: u32,
+    cpu_copy_us_max: u32,
+    touch_to_commit_count: u32,
+    touch_to_commit_us_sum: u32,
+    touch_to_commit_us_max: u32,
+    touch_to_commit_hist: [u32; 8],
+    touch_to_flip_count: u32,
+    touch_to_flip_us_sum: u32,
+    touch_to_flip_us_max: u32,
+    touch_to_flip_hist: [u32; 8],
+    vsync_flip_count: u32,
+    vsync_flip_us_sum: u32,
+    vsync_flip_us_max: u32,
+    budget_us_sum: u32,
+    budget_frames_seen: u32,
+    last_touch_ticks: u32,
+    last_flip_ticks: u32,
+    pending_touch_ticks: Option<u32>,
+    pending_flip_touch_ticks: Option<u32>,
+    pending_flip_commit_ticks: Option<u32>,
+    last_present_y: u32,
+}
+
+impl PerfStats {
+    #[inline(always)]
+    fn ticks_us(dt: u32, tpm: u32) -> u32 {
+        let per = tpm.max(1) as u64;
+        ((dt as u64).saturating_mul(1000) / per) as u32
+    }
+    #[inline(always)]
+    fn add_hist_ms(h: &mut [u32; 8], us: u32) {
+        let b = if us < 1000 { 0 }
+        else if us < 2000 { 1 }
+        else if us < 4000 { 2 }
+        else if us < 8000 { 3 }
+        else if us < 16_000 { 4 }
+        else if us < 33_000 { 5 }
+        else if us < 66_000 { 6 }
+        else { 7 };
+        h[b] = h[b].wrapping_add(1);
+    }
+    #[inline(always)]
+    fn add_hist_subms(h: &mut [u32; 8], us: u32) {
+        let b = if us < 250 { 0 }
+        else if us < 500 { 1 }
+        else if us < 1000 { 2 }
+        else if us < 2000 { 3 }
+        else if us < 4000 { 4 }
+        else if us < 8000 { 5 }
+        else if us < 16_000 { 6 }
+        else { 7 };
+        h[b] = h[b].wrapping_add(1);
+    }
+    fn rec_clean(&mut self, us: u32) {
+        self.clean_count = self.clean_count.wrapping_add(1);
+        self.clean_us_sum = self.clean_us_sum.wrapping_add(us);
+        self.clean_us_max = self.clean_us_max.max(us);
+        Self::add_hist_subms(&mut self.clean_hist, us);
+    }
+    fn rec_gpu_blit(&mut self, us: u32) {
+        self.gpu_blit_count = self.gpu_blit_count.wrapping_add(1);
+        self.gpu_blit_us_sum = self.gpu_blit_us_sum.wrapping_add(us);
+        self.gpu_blit_us_max = self.gpu_blit_us_max.max(us);
+        Self::add_hist_subms(&mut self.gpu_blit_hist, us);
+    }
+    fn rec_cpu_copy(&mut self, us: u32) {
+        self.cpu_copy_count = self.cpu_copy_count.wrapping_add(1);
+        self.cpu_copy_us_sum = self.cpu_copy_us_sum.wrapping_add(us);
+        self.cpu_copy_us_max = self.cpu_copy_us_max.max(us);
+    }
+    fn rec_touch_to_commit(&mut self, us: u32) {
+        self.touch_to_commit_count = self.touch_to_commit_count.wrapping_add(1);
+        self.touch_to_commit_us_sum = self.touch_to_commit_us_sum.wrapping_add(us);
+        self.touch_to_commit_us_max = self.touch_to_commit_us_max.max(us);
+        Self::add_hist_ms(&mut self.touch_to_commit_hist, us);
+    }
+    fn rec_touch_to_flip(&mut self, us: u32) {
+        self.touch_to_flip_count = self.touch_to_flip_count.wrapping_add(1);
+        self.touch_to_flip_us_sum = self.touch_to_flip_us_sum.wrapping_add(us);
+        self.touch_to_flip_us_max = self.touch_to_flip_us_max.max(us);
+        Self::add_hist_ms(&mut self.touch_to_flip_hist, us);
+    }
+    fn rec_vsync_flip(&mut self, us: u32) {
+        self.vsync_flip_count = self.vsync_flip_count.wrapping_add(1);
+        self.vsync_flip_us_sum = self.vsync_flip_us_sum.wrapping_add(us);
+        self.vsync_flip_us_max = self.vsync_flip_us_max.max(us);
+    }
+    fn write_status(&self, tpm: u32) {
+        if !cfg!(any(moto_board, fogona_board)) {
+            return;
+        }
+        let page = STATUS as *mut u32;
+        let put = |i: usize, v: u32| unsafe { page.add(i).write_volatile(v) };
+        put(FG_DISP_PERF_OFF + 1, tpm);
+        put(FG_DISP_PERF_OFF + 2, self.clean_count);
+        put(FG_DISP_PERF_OFF + 3, self.clean_us_sum);
+        put(FG_DISP_PERF_OFF + 4, self.clean_us_max);
+        put(FG_DISP_PERF_OFF + 5, self.gpu_blit_count);
+        put(FG_DISP_PERF_OFF + 6, self.gpu_blit_us_sum);
+        put(FG_DISP_PERF_OFF + 7, self.gpu_blit_us_max);
+        put(FG_DISP_PERF_OFF + 8, self.cpu_copy_count);
+        put(FG_DISP_PERF_OFF + 9, self.cpu_copy_us_sum);
+        put(FG_DISP_PERF_OFF + 10, self.cpu_copy_us_max);
+        put(FG_DISP_PERF_OFF + 11, self.touch_to_commit_count);
+        put(FG_DISP_PERF_OFF + 12, self.touch_to_commit_us_sum);
+        put(FG_DISP_PERF_OFF + 13, self.touch_to_commit_us_max);
+        put(FG_DISP_PERF_OFF + 14, self.touch_to_flip_count);
+        put(FG_DISP_PERF_OFF + 15, self.touch_to_flip_us_sum);
+        put(FG_DISP_PERF_OFF + 16, self.touch_to_flip_us_max);
+        put(FG_DISP_PERF_OFF + 17, self.vsync_flip_count);
+        put(FG_DISP_PERF_OFF + 18, self.vsync_flip_us_sum);
+        put(FG_DISP_PERF_OFF + 19, self.vsync_flip_us_max);
+        put(FG_DISP_PERF_OFF + 20, self.budget_us_sum);
+        put(FG_DISP_PERF_OFF + 21, self.last_touch_ticks);
+        put(FG_DISP_PERF_OFF + 22, self.last_flip_ticks);
+        for i in 0..8 {
+            put(FG_DISP_PERF_OFF + 23 + i, self.touch_to_flip_hist[i]);
+            put(FG_DISP_PERF_OFF + 31 + i, self.touch_to_commit_hist[i]);
+            put(FG_DISP_PERF_OFF + 39 + i, self.gpu_blit_hist[i]);
+            put(FG_DISP_PERF_OFF + 47 + i, self.clean_hist[i]);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        put(FG_DISP_PERF_OFF, FG_DISP_PERF_MAGIC);
+    }
+}
+
 struct Board {
     /// Reports of the ring read so far (None: not looked at yet).
     read: Option<u32>,
@@ -278,6 +418,8 @@ struct Board {
     lit: u32,
     /// (9 Dec) What the last backlight command came to on the G Play (`fg_dcs_brightness`).
     lit_dsi: u32,
+    /// Per-stage instrumentation counters (published at STATUS[450..]).
+    perf: PerfStats,
 }
 
 fn mdss_r32(addr: usize) -> u32 {
@@ -500,12 +642,16 @@ impl Board {
         if r.x0 == 0 && r.x1 == W && h >= 1 && self.ensure_gpu_active() {
             // OP_BLIT_2D(BLIT_SCANOUT_COPY = 4): key = src_fb, arg = (y0 << 16) | h
             // Avoids slow uncached CPU reads from SCANOUT_BUFFERS[src_fb] for any full-width strip.
+            let t0 = unsafe { ticks() };
             let rep = Message::new(0x10, src_fb as u32, 4).with_arg((r.y0 << 16) | h).call(SLOT_GPU);
             if rep.op == OK {
+                let dt = unsafe { ticks() }.wrapping_sub(t0);
+                self.perf.rec_gpu_blit(PerfStats::ticks_us(dt, unsafe { ticks_per_ms }));
                 self.gpu_blits = self.gpu_blits.wrapping_add(1);
                 return;
             }
         }
+        let t0 = unsafe { ticks() };
         let n = (r.x1 - r.x0) as usize;
         let src_base = SCANOUT_BUFFERS[src_fb & 1];
         let dst_base = SCANOUT_BUFFERS[dst_fb & 1];
@@ -521,6 +667,8 @@ impl Board {
                 copy64(dst, src, n);
             }
         }
+        let dt = unsafe { ticks() }.wrapping_sub(t0);
+        self.perf.rec_cpu_copy(PerfStats::ticks_us(dt, unsafe { ticks_per_ms }));
     }
 
     /// The engine, read once at start; a layer for the Open Runtime only in
@@ -803,6 +951,7 @@ impl Board {
         for (i, w) in d.comp.budget.words().iter().enumerate() {
             put(5 + i, *w);
         }
+        self.perf.write_status(unsafe { ticks_per_ms });
         if cfg!(moto_board) {
             let larb = |r: usize| unsafe { ((LARB0 + r) as *const u32).read_volatile() };
             // Words 16-143 DISP_OVL0 0x000-0x1ff, 144-175 0xf40-0xfbf (the
@@ -953,6 +1102,8 @@ impl Hardware for Board {
         unsafe { ticks_per_ms }
     }
     fn open_rows(&mut self, buf: usize, r: Rect) {
+        self.perf.last_present_y = (r.y0.saturating_add(r.y1) / 2).min(scene::H.saturating_sub(1));
+        let t0 = unsafe { ticks() };
         let n = (r.x1 - r.x0) as usize;
         let surface = OPEN_SURFACE[buf & 1];
         let dst_base = self.fb_back_va();
@@ -970,6 +1121,8 @@ impl Hardware for Board {
                 copy64(dst, src, n);
             }
         }
+        let dt = unsafe { ticks() }.wrapping_sub(t0);
+        self.perf.rec_cpu_copy(PerfStats::ticks_us(dt, unsafe { ticks_per_ms }));
     }
     fn set_open_gpu_dma(&mut self, buf: usize, gpu_dma: bool) {
         self.gpu_dma[buf & 1] = gpu_dma;
@@ -1003,10 +1156,13 @@ impl Hardware for Board {
         if !self.ensure_gpu_active() || r.x0 != 0 || r.x1 != W || r.y0 >= r.y1 || (r.y1 - r.y0) < 64 {
             return false;
         }
+        self.perf.last_present_y = (r.y0.saturating_add(r.y1) / 2).min(scene::H.saturating_sub(1));
         let idx = buf & 1;
+        let mut clean_ticks = 0u32;
         if !self.gpu_dma[idx] {
             #[cfg(target_arch = "aarch64")]
             {
+                let ct0 = unsafe { ticks() };
                 let surface = OPEN_SURFACE[idx];
                 let (mut a, end) = (surface + (r.y0 * W) as usize * 4, surface + (r.y1 * W) as usize * 4);
                 unsafe {
@@ -1020,13 +1176,17 @@ impl Hardware for Board {
                     }
                     core::arch::asm!("dsb sy");
                 }
+                clean_ticks = clean_ticks.wrapping_add(unsafe { ticks() }.wrapping_sub(ct0));
             }
         }
         let h = r.y1 - r.y0;
         let target = if FLIPS && self.scanout_db && (self.fb_back & 1) == 1 { 3 } else { 2 };
+        let bt0 = unsafe { ticks() };
         let rep = Message::new(0x10, idx as u32, target).with_arg((r.y0 << 16) | h).call(SLOT_GPU);
         let ok = rep.op == OK;
         if ok {
+            let bdt = unsafe { ticks() }.wrapping_sub(bt0);
+            self.perf.rec_gpu_blit(PerfStats::ticks_us(bdt, unsafe { ticks_per_ms }));
             self.gpu_blits = self.gpu_blits.wrapping_add(1);
         }
         // Cached scanout: the GPU wrote these rows in memory behind this
@@ -1035,13 +1195,19 @@ impl Hardware for Board {
         // would be stale, and written back over the GPU's pixels.
         #[cfg(all(fogona_cached_scanout, target_arch = "aarch64"))]
         if ok {
+            let ct1 = unsafe { ticks() };
             for (s0, s1) in self.touched.swept(r.y0, r.y1) {
                 unsafe { dcache(SCANOUT + (s0 * W) as usize * 4, SCANOUT + (s1 * W) as usize * 4, true) };
             }
+            clean_ticks = clean_ticks.wrapping_add(unsafe { ticks() }.wrapping_sub(ct1));
+        }
+        if clean_ticks != 0 {
+            self.perf.rec_clean(PerfStats::ticks_us(clean_ticks, unsafe { ticks_per_ms }));
         }
         ok
     }
     fn clean(&mut self, y0: u32, y1: u32) {
+        let ct0 = unsafe { ticks() };
         // Moto G Play 2024, scanout cached: the rows to memory, where the
         // display engine reads them, and out of this cache (the GPU writes
         // the same memory behind it: scanout_cache.rs). (The tail words, the
@@ -1057,6 +1223,11 @@ impl Hardware for Board {
         }
         // QEMU models no cache: its viewer reads guest memory as written.
         if !cfg!(moto_board) {
+            #[cfg(fogona_cached_scanout)]
+            if y0 < y1 {
+                let dt = unsafe { ticks() }.wrapping_sub(ct0);
+                self.perf.rec_clean(PerfStats::ticks_us(dt, unsafe { ticks_per_ms }));
+            }
             return;
         }
         let (mut a, end) = (SCANOUT + (y0 * W) as usize * 4, SCANOUT + (y1 * W) as usize * 4);
@@ -1081,6 +1252,8 @@ impl Hardware for Board {
             unsafe { vspace_clean(SLOT_VSPACE, a, next) };
             a = next;
         }
+        let dt = unsafe { ticks() }.wrapping_sub(ct0);
+        self.perf.rec_clean(PerfStats::ticks_us(dt, unsafe { ticks_per_ms }));
     }
     fn glyph(&self, c: u8) -> Option<[u8; 5]> {
         let (alphabet, glyphs) = font::tables();
@@ -1147,6 +1320,7 @@ impl Hardware for Board {
             if cfg!(fogona_board) && self.gpu_dma[idx] {
                 return;
             }
+            let ct0 = unsafe { ticks() };
             let surface = OPEN_SURFACE[idx];
             let (mut a, end) = (surface + (r.y0 * W) as usize * 4, surface + (r.y1 * W) as usize * 4);
             unsafe {
@@ -1160,6 +1334,8 @@ impl Hardware for Board {
                 }
                 core::arch::asm!("dsb sy");
             }
+            let dt = unsafe { ticks() }.wrapping_sub(ct0);
+            self.perf.rec_clean(PerfStats::ticks_us(dt, unsafe { ticks_per_ms }));
         }
         let _ = (buf, r);
     }
@@ -1464,7 +1640,17 @@ impl Board {
                 self.want_frame_done(false);
             }
             if flipped {
+                let t_flip = unsafe { ticks() };
+                let tpm = unsafe { ticks_per_ms };
+                self.perf.last_flip_ticks = t_flip;
+                if let Some(tc) = self.perf.pending_flip_commit_ticks.take() {
+                    self.perf.rec_vsync_flip(PerfStats::ticks_us(t_flip.wrapping_sub(tc), tpm));
+                }
+                if let Some(tt) = self.perf.pending_flip_touch_ticks.take() {
+                    self.perf.rec_touch_to_flip(PerfStats::ticks_us(t_flip.wrapping_sub(tt), tpm));
+                }
                 d.tick(self);
+                self.perf.write_status(tpm);
             }
             if self.frame_wanted && self.frame_masked && self.frame_strays < 16 {
                 self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
@@ -1557,6 +1743,11 @@ impl server::Board for Board {
         } else {
             0
         };
+        let ts = ring(at + 3);
+        self.perf.last_touch_ticks = ts;
+        if self.perf.pending_touch_ticks.is_none() {
+            self.perf.pending_touch_ticks = Some(ts);
+        }
         Some((ring(at) as i32, ring(at + 1) as i32, down, slot_meta))
     }
     fn ring_next(&mut self) -> Option<(i32, i32, bool)> {
@@ -1662,6 +1853,7 @@ pub fn run() -> ! {
         fg_boot_layer0: (1 << 24) | (2 << 0),
         lit: 0,
         lit_dsi: 0,
+        perf: PerfStats::default(),
     };
     board.probe();
     // The beam's registers and its burst (4 ms), once, before anything is
@@ -1714,7 +1906,39 @@ pub fn run() -> ! {
             board.beam_check();
             continue;
         }
+        let frames_before = d.comp.budget.frames;
+        let was_pending = board.scanout_pending();
         d.call(&mut board, badge, m).reply();
+        // Record commit & touch-to-photon latency when a frame was composed/committed.
+        if d.comp.budget.frames != frames_before {
+            let tpm = unsafe { ticks_per_ms };
+            let commit_ticks = unsafe { ticks() };
+            let comp_us = scene::ticks_us(d.comp.budget.last, tpm);
+            board.perf.budget_us_sum = board.perf.budget_us_sum.wrapping_add(comp_us);
+            board.perf.budget_frames_seen = d.comp.budget.frames;
+            if let Some(tt) = board.perf.pending_touch_ticks.take() {
+                let tc_us = PerfStats::ticks_us(commit_ticks.wrapping_sub(tt), tpm);
+                board.perf.rec_touch_to_commit(tc_us);
+                if board.scanout_pending() || was_pending {
+                    board.perf.pending_flip_touch_ticks = Some(tt);
+                    board.perf.pending_flip_commit_ticks = Some(commit_ticks);
+                } else {
+                    board.perf.last_flip_ticks = commit_ticks;
+                    let beam_us = if let Some((line, vtotal)) = board.beam_line() {
+                        let ty = board.perf.last_present_y;
+                        let rem = if line <= ty { ty - line } else { vtotal.saturating_sub(line).saturating_add(ty) };
+                        rem.saturating_mul(16_667) / vtotal.max(1)
+                    } else {
+                        0
+                    };
+                    board.perf.rec_vsync_flip(beam_us);
+                    board.perf.rec_touch_to_flip(tc_us.saturating_add(beam_us));
+                }
+            } else if board.scanout_pending() && !was_pending {
+                board.perf.pending_flip_commit_ticks = Some(commit_ticks);
+            }
+            board.perf.write_status(tpm);
+        }
         // After the answer: the caller does not wait for the status page.
         let now = board.now_ns();
         board.publish(&d, now);

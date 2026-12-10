@@ -81,6 +81,276 @@ static int dump_req(libusb_device_handle *h, uint8_t req) {
     return 0;
 }
 
+struct fg_touch_step {
+    uint32_t dt_us;
+    uint16_t x;
+    uint16_t y_down;
+};
+
+struct fg_perf_snapshot {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size_bytes;
+    uint32_t num_cores;
+    uint64_t cntvct_now;
+    uint64_t cntfrq;
+    uint64_t reset_cntvct;
+    uint32_t tk_ticks;
+    uint32_t usb_polls;
+    uint32_t usb_ep0_err;
+    uint32_t usb_reset;
+    uint32_t touch_irqs;
+    uint32_t touch_ring_wr;
+    uint32_t touch_ok;
+    uint32_t touch_err;
+    uint32_t touch_irq_lo;
+    uint32_t replay_active;
+    uint32_t replay_idx;
+    uint32_t replay_count;
+    uint32_t replay_max_gap_us;
+    uint32_t replay_last_err_us;
+    uint32_t replay_elapsed_us;
+    uint32_t little_mhz;
+    uint32_t big_mhz;
+    int32_t big_temp_mc;
+    int32_t little_temp_mc;
+    uint32_t disp_seq;
+    uint32_t disp_flips_all;
+    uint32_t disp_irqs_all;
+    uint32_t disp_zc_flips;
+    uint32_t disp_gpu_blits;
+    uint32_t disp_beam_none;
+    uint32_t disp_beam_late;
+    uint32_t disp_beam_forced;
+    uint32_t disp_scan;
+    uint32_t disp_cnt_en;
+    uint32_t disp_budget_frames;
+    uint32_t disp_budget_over;
+    uint32_t disp_budget_max_ticks;
+    uint32_t disp_budget_pixels_kib;
+    uint32_t disp_ticks_per_ms;
+    uint32_t disp_clean_count;
+    uint32_t disp_clean_us_sum;
+    uint32_t disp_clean_us_max;
+    uint32_t disp_gpu_blit_count;
+    uint32_t disp_gpu_blit_us_sum;
+    uint32_t disp_gpu_blit_us_max;
+    uint32_t disp_cpu_copy_count;
+    uint32_t disp_cpu_copy_us_sum;
+    uint32_t disp_cpu_copy_us_max;
+    uint32_t disp_touch_to_commit_count;
+    uint32_t disp_touch_to_commit_us_sum;
+    uint32_t disp_touch_to_commit_us_max;
+    uint32_t disp_touch_to_flip_count;
+    uint32_t disp_touch_to_flip_us_sum;
+    uint32_t disp_touch_to_flip_us_max;
+    uint32_t disp_vsync_flip_count;
+    uint32_t disp_vsync_flip_us_sum;
+    uint32_t disp_vsync_flip_us_max;
+    uint32_t disp_budget_us_sum;
+    uint32_t disp_last_touch_ticks;
+    uint32_t disp_last_flip_ticks;
+    uint32_t disp_touch_to_flip_hist[8];
+    uint32_t disp_touch_to_commit_hist[8];
+    uint32_t disp_gpu_blit_hist[8];
+    uint32_t disp_clean_hist[8];
+    uint32_t gpu_ops;
+    uint32_t gpu_blit_count;
+    uint32_t gpu_blit_us_sum;
+    uint32_t gpu_blit_us_max;
+    uint32_t gpu_submit_count;
+    uint32_t gpu_wait_count;
+    uint32_t gpu_wait_us_sum;
+    uint32_t gpu_wait_us_max;
+    uint32_t gpu_irq_count;
+    uint32_t gpu_yield_count;
+    uint32_t gpu_faults;
+    uint32_t gpu_ticks_per_ms;
+    uint32_t core_runs[8];
+    uint64_t core_window[8];
+    uint64_t core_busy[8];
+};
+
+static uint64_t mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static void print_u32_array(const uint32_t *a, size_t n) {
+    putchar('[');
+    for (size_t i = 0; i < n; i++) printf("%s%u", i ? "," : "", a[i]);
+    putchar(']');
+}
+
+static void print_u64_array(const uint64_t *a, size_t n) {
+    putchar('[');
+    for (size_t i = 0; i < n; i++) printf("%s%llu", i ? "," : "", (unsigned long long)a[i]);
+    putchar(']');
+}
+
+static int cmd_perf(libusb_device_handle *h, int do_reset, int as_json) {
+    if (do_reset) {
+        int rc = libusb_control_transfer(h, 0x40, 0x50, 1, 0, NULL, 0, 1000);
+        if (rc < 0) return rc;
+    }
+    struct fg_perf_snapshot s;
+    int got = libusb_control_transfer(h, 0xc0, 0x50, 0, 0, (unsigned char *)&s, sizeof(s), 1000);
+    if (got < 0) return got;
+    if (got != (int)sizeof(s) || s.magic != 0x50464731u || s.size_bytes != sizeof(s)) {
+        fprintf(stderr, "perf: unexpected reply (%d vs %zu, magic=0x%x, sz=%u)\n",
+                got, sizeof(s), s.magic, s.size_bytes);
+        return LIBUSB_ERROR_IO;
+    }
+    if (as_json) {
+        printf("{\"version\":%u,\"num_cores\":%u,\"cntvct_now\":%llu,\"cntfrq\":%llu,\"reset_cntvct\":%llu,"
+               "\"tk_ticks\":%u,\"usb_polls\":%u,\"usb_ep0_err\":%u,\"usb_reset\":%u,"
+               "\"touch_irqs\":%u,\"touch_ring_wr\":%u,\"touch_ok\":%u,\"touch_err\":%u,\"touch_irq_lo\":%u,"
+               "\"replay\":{\"active\":%u,\"idx\":%u,\"count\":%u,\"max_gap_us\":%u,\"last_err_us\":%u,\"elapsed_us\":%u},"
+               "\"little_mhz\":%u,\"big_mhz\":%u,\"big_temp_mc\":%d,\"little_temp_mc\":%d,"
+               "\"disp\":{\"seq\":%u,\"flips_all\":%u,\"irqs_all\":%u,\"zc_flips\":%u,\"gpu_blits\":%u,"
+               "\"beam_none\":%u,\"beam_late\":%u,\"beam_forced\":%u,\"scan\":%u,\"cnt_en\":%u,"
+               "\"budget_frames\":%u,\"budget_over\":%u,\"budget_max_ticks\":%u,\"budget_pixels_kib\":%u,"
+               "\"ticks_per_ms\":%u,\"clean_count\":%u,\"clean_us_sum\":%u,\"clean_us_max\":%u,"
+               "\"gpu_blit_count\":%u,\"gpu_blit_us_sum\":%u,\"gpu_blit_us_max\":%u,"
+               "\"cpu_copy_count\":%u,\"cpu_copy_us_sum\":%u,\"cpu_copy_us_max\":%u,"
+               "\"touch_to_commit_count\":%u,\"touch_to_commit_us_sum\":%u,\"touch_to_commit_us_max\":%u,"
+               "\"touch_to_flip_count\":%u,\"touch_to_flip_us_sum\":%u,\"touch_to_flip_us_max\":%u,"
+               "\"vsync_flip_count\":%u,\"vsync_flip_us_sum\":%u,\"vsync_flip_us_max\":%u,"
+               "\"budget_us_sum\":%u,\"last_touch_ticks\":%u,\"last_flip_ticks\":%u,\"touch_to_flip_hist\":",
+               s.version, s.num_cores, (unsigned long long)s.cntvct_now, (unsigned long long)s.cntfrq,
+               (unsigned long long)s.reset_cntvct, s.tk_ticks, s.usb_polls, s.usb_ep0_err, s.usb_reset,
+               s.touch_irqs, s.touch_ring_wr, s.touch_ok, s.touch_err, s.touch_irq_lo,
+               s.replay_active, s.replay_idx, s.replay_count, s.replay_max_gap_us, s.replay_last_err_us, s.replay_elapsed_us,
+               s.little_mhz, s.big_mhz, s.big_temp_mc, s.little_temp_mc,
+               s.disp_seq, s.disp_flips_all, s.disp_irqs_all, s.disp_zc_flips, s.disp_gpu_blits,
+               s.disp_beam_none, s.disp_beam_late, s.disp_beam_forced, s.disp_scan, s.disp_cnt_en,
+               s.disp_budget_frames, s.disp_budget_over, s.disp_budget_max_ticks, s.disp_budget_pixels_kib,
+               s.disp_ticks_per_ms, s.disp_clean_count, s.disp_clean_us_sum, s.disp_clean_us_max,
+               s.disp_gpu_blit_count, s.disp_gpu_blit_us_sum, s.disp_gpu_blit_us_max,
+               s.disp_cpu_copy_count, s.disp_cpu_copy_us_sum, s.disp_cpu_copy_us_max,
+               s.disp_touch_to_commit_count, s.disp_touch_to_commit_us_sum, s.disp_touch_to_commit_us_max,
+               s.disp_touch_to_flip_count, s.disp_touch_to_flip_us_sum, s.disp_touch_to_flip_us_max,
+               s.disp_vsync_flip_count, s.disp_vsync_flip_us_sum, s.disp_vsync_flip_us_max,
+               s.disp_budget_us_sum, s.disp_last_touch_ticks, s.disp_last_flip_ticks);
+        print_u32_array(s.disp_touch_to_flip_hist, 8);
+        printf(",\"touch_to_commit_hist\":");
+        print_u32_array(s.disp_touch_to_commit_hist, 8);
+        printf(",\"gpu_blit_hist\":");
+        print_u32_array(s.disp_gpu_blit_hist, 8);
+        printf(",\"clean_hist\":");
+        print_u32_array(s.disp_clean_hist, 8);
+        printf("},\"gpu\":{\"ops\":%u,\"blit_count\":%u,\"blit_us_sum\":%u,\"blit_us_max\":%u,"
+               "\"submit_count\":%u,\"wait_count\":%u,\"wait_us_sum\":%u,\"wait_us_max\":%u,"
+               "\"irq_count\":%u,\"yield_count\":%u,\"faults\":%u,\"ticks_per_ms\":%u},"
+               "\"core_runs\":",
+               s.gpu_ops, s.gpu_blit_count, s.gpu_blit_us_sum, s.gpu_blit_us_max,
+               s.gpu_submit_count, s.gpu_wait_count, s.gpu_wait_us_sum, s.gpu_wait_us_max,
+               s.gpu_irq_count, s.gpu_yield_count, s.gpu_faults, s.gpu_ticks_per_ms);
+        print_u32_array(s.core_runs, 8);
+        printf(",\"core_window\":");
+        print_u64_array(s.core_window, 8);
+        printf(",\"core_busy\":");
+        print_u64_array(s.core_busy, 8);
+        printf("}\n");
+    } else {
+        printf("cntvct=%llu tk_ticks=%u usb_polls=%u ep0_err=%u touch_irqs=%u ring_wr=%u ok=%u err=%u\n",
+               (unsigned long long)s.cntvct_now, s.tk_ticks, s.usb_polls, s.usb_ep0_err,
+               s.touch_irqs, s.touch_ring_wr, s.touch_ok, s.touch_err);
+        printf("cpu_mhz=%u/%u temp_mc=%d/%d beam=%u/%u/%u flips=%u irqs=%u gpu_ops=%u gpu_wait_us=%u/%u yield=%u\n",
+               s.little_mhz, s.big_mhz, s.little_temp_mc, s.big_temp_mc,
+               s.disp_beam_none, s.disp_beam_late, s.disp_beam_forced, s.disp_flips_all, s.disp_irqs_all,
+               s.gpu_ops, s.gpu_wait_us_sum, s.gpu_wait_us_max, s.gpu_yield_count);
+        for (uint32_t c = 0; c < s.num_cores && c < 8u; c++) {
+            double pct = s.core_window[c] ? (100.0 * (double)s.core_busy[c] / (double)s.core_window[c]) : 0.0;
+            printf("core%u: runs=%u busy=%.2f%%\n", c, s.core_runs[c], pct);
+        }
+    }
+    fflush(stdout);
+    return 0;
+}
+
+static size_t read_touch_steps(FILE *in, struct fg_touch_step *out, size_t max_steps) {
+    char line[256];
+    size_t n = 0;
+    while (n < max_steps && fgets(line, sizeof(line), in)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '\n' || *p == '#') continue;
+        unsigned dt_us = 0, x = 0, y = 0, down = 0;
+        if (sscanf(p, "%u %u %u %u", &dt_us, &x, &y, &down) == 4) {
+            out[n].dt_us = dt_us;
+            out[n].x = (uint16_t)(x & 0x7fffu);
+            out[n].y_down = (uint16_t)((y & 0x7fffu) | (down ? 0x8000u : 0u));
+            n++;
+        }
+    }
+    return n;
+}
+
+static int cmd_touch_replay(libusb_device_handle *h) {
+    struct fg_touch_step steps[1024];
+    size_t n = read_touch_steps(stdin, steps, 1024);
+    if (!n) {
+        fprintf(stderr, "touch-replay: empty step stream on stdin\n");
+        return LIBUSB_ERROR_INVALID_PARAM;
+    }
+    int rc = libusb_control_transfer(h, 0x40, 0x53, 0, 0, NULL, 0, 1000);
+    if (rc < 0) return rc;
+    for (size_t off = 0; off < n; off += 440) {
+        size_t cnt = n - off < 440 ? n - off : 440;
+        uint16_t bytes = (uint16_t)(cnt * sizeof(steps[0]));
+        rc = libusb_control_transfer(h, 0x40, 0x53, 1, (uint16_t)off,
+                                     (unsigned char *)&steps[off], bytes, 2000);
+        if (rc != (int)bytes) return rc < 0 ? rc : LIBUSB_ERROR_IO;
+    }
+    rc = libusb_control_transfer(h, 0x40, 0x53, 2, 0, NULL, 0, 1000);
+    if (rc < 0) return rc;
+    uint32_t st[6] = {1, 0, (uint32_t)n, 0, 0, 0};
+    uint64_t deadline = mono_us() + 25000000ull;
+    while (mono_us() < deadline) {
+        usleep(5000);
+        int got = libusb_control_transfer(h, 0xc0, 0x53, 0, 0, (unsigned char *)st, sizeof(st), 1000);
+        if (got < 0) return got;
+        if (got != (int)sizeof(st)) return LIBUSB_ERROR_IO;
+        if (st[0] == 0) break;
+    }
+    if (st[0] != 0) {
+        fprintf(stderr, "touch-replay: timed out at idx=%u/%u\n", st[1], st[2]);
+        return LIBUSB_ERROR_TIMEOUT;
+    }
+    printf("{\"idx\":%u,\"count\":%u,\"max_gap_us\":%u,\"last_err_us\":%u,\"elapsed_us\":%u}\n",
+           st[1], st[2], st[3], st[4], st[5]);
+    fflush(stdout);
+    return 0;
+}
+
+static int cmd_touch_stream(libusb_device_handle *h) {
+    struct fg_touch_step steps[1024];
+    size_t n = read_touch_steps(stdin, steps, 1024);
+    if (!n) return LIBUSB_ERROR_INVALID_PARAM;
+    uint64_t t_next = mono_us(), t_start = t_next, max_usb_us = 0, sum_usb_us = 0;
+    for (size_t i = 0; i < n; i++) {
+        t_next += steps[i].dt_us;
+        uint64_t now = mono_us();
+        if (t_next > now) usleep((useconds_t)(t_next - now));
+        uint16_t x = steps[i].x & 0x7fffu;
+        uint16_t y = steps[i].y_down & 0x7fffu;
+        uint16_t down = (steps[i].y_down >> 15) & 1u;
+        uint64_t u0 = mono_us();
+        int rc = libusb_control_transfer(h, 0x40, 0x54, (uint16_t)(x | (down << 15)), y, NULL, 0, 1000);
+        uint64_t du = mono_us() - u0;
+        if (du > max_usb_us) max_usb_us = du;
+        sum_usb_us += du;
+        if (rc < 0) return rc;
+    }
+    printf("{\"count\":%zu,\"elapsed_us\":%llu,\"usb_avg_us\":%llu,\"usb_max_us\":%llu}\n",
+           n, (unsigned long long)(mono_us() - t_start),
+           (unsigned long long)(sum_usb_us / n), (unsigned long long)max_usb_us);
+    fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int has_loc = 0;
     uint32_t want_loc = 0;
@@ -198,6 +468,17 @@ int main(int argc, char **argv) {
             printf("\n=== Kernel/Loader Log ===\n");
             rc = dump_req(h, 0x52);
         }
+    } else if (strcmp(cmd, "perf") == 0) {
+        int do_reset = 0, as_json = 0;
+        for (int a = argi + 1; a < argc; a++) {
+            if (!strcmp(argv[a], "--reset")) do_reset = 1;
+            else if (!strcmp(argv[a], "--json")) as_json = 1;
+        }
+        rc = cmd_perf(h, do_reset, as_json);
+    } else if (strcmp(cmd, "touch-replay") == 0) {
+        rc = cmd_touch_replay(h);
+    } else if (strcmp(cmd, "touch-stream") == 0) {
+        rc = cmd_touch_stream(h);
     } else if (strcmp(cmd, "touch") == 0 && argi + 3 < argc) {
         uint16_t x = (uint16_t)atoi(argv[argi + 1]);
         uint16_t y = (uint16_t)atoi(argv[argi + 2]);
@@ -340,7 +621,7 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--location HEX] [list|status|perf [--reset|--json]|wifi-health|log|all|touch X Y DOWN|touch-replay|touch-stream|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     if (rc < 0) fprintf(stderr, "%s: %s\n", cmd, libusb_error_name(rc));
