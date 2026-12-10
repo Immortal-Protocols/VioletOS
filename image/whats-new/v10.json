@@ -1,0 +1,30 @@
+{
+  "version": "10",
+  "date": "10 December",
+  "features": [
+    {
+      "title": "A new look",
+      "line": "Home, Settings and your apps now share one plain white design.",
+      "phones": "both",
+      "mark": "settings"
+    },
+    {
+      "title": "Updates on Home",
+      "line": "Home shows Update available and installs updates right in place.",
+      "phones": "play",
+      "mark": "store"
+    },
+    {
+      "title": "Live browser",
+      "line": "Ladybird opens sites live through your paired Mac automatically.",
+      "phones": "both",
+      "mark": "browser"
+    },
+    {
+      "title": "Power key",
+      "line": "Hold the power key to bring up Violet. Press it twice to power off.",
+      "phones": "both",
+      "mark": "build"
+    }
+  ]
+}
