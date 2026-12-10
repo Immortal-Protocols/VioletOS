@@ -196,6 +196,7 @@ enum { FINGERPRINT = FILES + 1, FP_SLOT_STORAGE = 5,
 // 48 MiB GPU DRAM window; Open Runtime talks to it over OPEN_SLOT_GPU + a
 // 64 KiB shared window for /dev/dri/renderD128 (drm/msm).
 enum { GPU = FINGERPRINT + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
+       GPU_SLOT_NOTE = 3,
        GPU_IRQ_GIC = 209, GPU_IRQ_BADGE = 1u << 24,
        GPU_OPEN_WINDOW = 0x09300000, OPEN_GPU_WINDOW = 0x091d0000,
        GPU_OPEN_PAGES = 16, GPU_MMIO_VA = 0x0a000000, GPU_DRAM_VA = 0x10000000 };
@@ -2373,6 +2374,8 @@ static void wire(void) {
           !seL4_TCB_BindNotification(procs[GPU].task.thread, gpu_note)) {
         check(seL4_CNode_Copy(procs[GPU].task.caps, GPU_SLOT_IRQ, CAP_BITS,
                               seL4_CapInitThreadCNode, gpu_irq, SEL4_DEPTH, seL4_AllRights));
+        check(seL4_CNode_Copy(procs[GPU].task.caps, GPU_SLOT_NOTE, CAP_BITS,
+                              seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH, seL4_CanRead));
       }
     }
 #endif

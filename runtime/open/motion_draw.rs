@@ -13,6 +13,11 @@
 //! plain box (`plain`, its tone `box_tone`), never under the face's name and picture.
 pub const W: usize = 720;
 pub const H: usize = 1600;
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../services/gpu/proto.rs"]
+mod gpu_proto_test;
 /// The half-size frame: `halve` makes it, `draw` samples it.
 pub const HW: usize = W / 2;
 pub const HH: usize = H / 2;
@@ -98,11 +103,9 @@ fn mix(a: u32, b: u32, w: u32) -> u32 {
     0xff00_0000 | rb | g
 }
 
-/// The window is sampled between pixels below this part of its size (4/5, as numerator and
-/// denominator): there its text and lines would crawl most, and it costs at most two thirds of
-/// a whole screen's pixels. (Bilinear over the whole screen took a draw from 6 to 15 ms on the
-/// phone, and frames were lost.)
-const SMOOTH_BELOW: (i32, i32) = (4, 5);
+/// Sample between pixels (`between`) whenever a motion frame scales away from
+/// 1:1 (`rw != wi`), avoiding the 4/5 nearest-to-bilinear quality pop while
+/// keeping exact 1:1 unscaled frames (`rw == wi`) on the fast copy path.
 
 /// Where the middle of pixel `d` of a window `rw` wide falls in a frame `src` wide, in 256ths
 /// of the frame's pixels: its column (at most `src` − 2) and how far toward the next.
@@ -740,10 +743,9 @@ pub fn draw_clipped<A: Frame + ?Sized, B: Frame + ?Sized>(
     let rw = r.w.max(1);
     // the frame the app is read from: its own, or half size
     let (src_w, src_h) = if small.is_some() { (HW as i32, HH as i32) } else { (wi, hi) };
-    // Between pixels while the window is under SMOOTH_BELOW of its size (or sampled from the
-    // half frame); larger, nearest, as most of its columns are its own there and the phone
-    // could not draw it between pixels in a frame.
-    let smooth = small.is_some() || rw * SMOOTH_BELOW.1 < wi * SMOOTH_BELOW.0;
+    // Between pixels whenever the window is scaled away from 1:1 (or sampled
+    // from the half frame), eliminating the 4/5 quality pop on motion frames.
+    let smooth = small.is_some() || rw != wi;
     // The columns sampled: the app's (in its frame's pixels, and how far toward the next) and
     // the face's.
     let mut app_x = [0u16; W];
@@ -1364,5 +1366,33 @@ mod tests {
             }
             println!("{name}: {:.3} ms a frame", t.elapsed().as_secs_f64() * 1e3 / n as f64);
         }
+    }
+
+    #[test]
+    fn scaled_above_four_fifths_uses_bilinear_without_quality_pop() {
+        let (app, home) = (frame(11), frame(12));
+        // 600px > 576px (previously nearest under SMOOTH_BELOW = 4/5): now smoothly interpolated.
+        let rect = Rect { x: 60, y: 100, w: 600, h: 1333 };
+        let mut dst = vec![0u32; W * H];
+        let p = Plan { rect, keep: 32, ..plan(rect) };
+        draw(&mut dst, &p, Some(&app[..]), &home[..], None, |y| y);
+        let y = 500;
+        let x = 200;
+        let (sx, wx) = between(x - rect.x, W as i32, rect.w);
+        let (sy, wy) = between_rows(y - rect.y, W as i32, rect.w, H as i32);
+        let a = |c: usize, r: usize| app[r * W + c];
+        let want = mix(mix(a(sx, sy), a(sx, sy + 1), wy), mix(a(sx + 1, sy), a(sx + 1, sy + 1), wy), wx);
+        assert_eq!(dst[y as usize * W + x as usize], want);
+    }
+
+    #[test]
+    fn gpu_proto_fence_and_motion_cmd_bounds() {
+        use super::gpu_proto_test;
+        assert!(gpu_proto_test::fence_is_submitted(0, 0));
+        assert!(gpu_proto_test::fence_is_submitted(5, 5));
+        assert!(!gpu_proto_test::fence_is_submitted(6, 5));
+        assert!(!gpu_proto_test::fence_is_submitted(u32::MAX, 10));
+        assert!(core::mem::size_of::<gpu_proto_test::MotionGpuCmd>() <= gpu_proto_test::WINDOW_BYTES);
+        assert_eq!(gpu_proto_test::COMP_MAX_QUADS, 64);
     }
 }

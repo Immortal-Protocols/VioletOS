@@ -284,6 +284,243 @@ fn render_motion(dst: usize, app: Option<&Surface>, small: Option<&[u32]>, home:
     draw_clipped(dst, &plan, clip, app.map(Shown).as_ref(), &Shown(home), small, face);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_motion_cpu(
+    dst: usize,
+    half: &mut Option<Half>,
+    motion: &super::app_motion::Motion,
+    app: Option<&Surface>,
+    home: &Surface,
+    under: Option<(&super::app_motion::Motion, &Surface)>,
+    home_surface: Option<&Surface>,
+    small_soon: bool,
+    band: u32,
+    corner: i32,
+    clip: Option<super::motion_draw::Rect>,
+) {
+    let small = match (app, small_soon) {
+        (Some(a), true) => half_step(half, motion.owner, a),
+        _ => {
+            if let Some(h) = half.as_mut() {
+                h.state.rest();
+            }
+            None
+        }
+    };
+    match (under, home_surface) {
+        (Some((c, c_app)), Some(h)) => {
+            render_motion(dst, Some(c_app), None, h, c, band, corner, false, None);
+            render_motion(dst, app, small, home, motion, band, corner, true, None);
+        }
+        _ => render_motion(dst, app, small, home, motion, band, corner, false, clip),
+    }
+}
+
+fn motion_gpu_layer(
+    motion: &super::app_motion::Motion,
+    corner: i32,
+    home: &Surface,
+    has_app: bool,
+    over: bool,
+    app_slot: u8,
+    home_slot: u8,
+) -> super::gpu::proto::MotionGpuLayer {
+    let look = motion.look(corner);
+    let tile = motion.tile;
+    let plain = look.plain.min(256);
+    let cover = if has_app { look.cover.min(256 - plain) } else { 256 - plain };
+    let clean = cover > 0 && motion.at_home && look.hole.is_some();
+    let tone = if plain > 0 || clean {
+        super::motion_draw::box_tone(
+            &Shown(home),
+            super::motion_draw::Rect { x: tile.x, y: tile.y, w: tile.w, h: tile.h },
+        )
+    } else {
+        0
+    };
+    super::gpu::proto::MotionGpuLayer {
+        rect_x: look.rect.x,
+        rect_y: look.rect.y,
+        rect_w: look.rect.w,
+        rect_h: look.rect.h,
+        tile_x: tile.x,
+        tile_y: tile.y,
+        tile_w: tile.w,
+        tile_h: tile.h,
+        corner: look.corner,
+        cover,
+        plain,
+        face_keep: if !motion.at_home && !over { look.keep.min(32) } else { 32 },
+        tone,
+        ground: if clean { motion.ground.unwrap_or(0xff00_0000) } else { 0 },
+        fy0: tile.face_row(look.rect, look.rect.y),
+        fy_end: tile.face_row(look.rect, look.rect.y + look.rect.h),
+        has_app: u8::from(has_app),
+        in_place: u8::from(!motion.at_home),
+        over: u8::from(over),
+        clean_ground: u8::from(clean),
+        app_slot,
+        home_slot,
+        _pad: [0, 0],
+    }
+}
+
+fn bounce_to_back(surf: &Surface, dst_idx: usize) {
+    surf.copy_span(
+        surf.shown as usize * BUFFER_BYTES,
+        super::scanout::surface(dst_idx),
+        STRIDE * HEIGHT,
+    );
+    super::scanout::clean_invalidate_back(dst_idx);
+}
+
+enum GpuMotionOutcome {
+    Done { tx0: u32, ty0: u32, tx1: u32, ty1: u32, dt_ns: u64 },
+    Busy,
+    FallbackPreTarget,
+    FallbackPostTarget { dst: usize, tx0: u32, ty0: u32, tx1: u32, ty1: u32, widened: bool },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_gpu_motion(
+    motion: &super::app_motion::Motion,
+    app: Option<&Surface>,
+    home_id: u32,
+    home: &Surface,
+    home_pid: u32,
+    under: Option<(&super::app_motion::Motion, &Surface)>,
+    home_surface: Option<&Surface>,
+    band: u32,
+    corner: i32,
+    dirty_clip: Option<super::motion_draw::Rect>,
+) -> GpuMotionOutcome {
+    use super::gpu::proto::{STAGE_APP, STAGE_CLOSING, STAGE_HOME, MotionGpuCmd};
+    if !super::gpu::present() {
+        return GpuMotionOutcome::FallbackPreTarget;
+    }
+    let two_layers = matches!((under, home_surface), (Some(_), Some(_)));
+    if two_layers && home_id != home_pid {
+        return GpuMotionOutcome::FallbackPreTarget;
+    }
+
+    let bg_surf = match (under, home_surface) {
+        (Some(_), Some(h)) => h,
+        _ => home,
+    };
+    let reqs: [Option<(u32, u32, &Surface)>; 3] = [
+        Some((STAGE_HOME, home_id, bg_surf)),
+        app.map(|a| (STAGE_APP, motion.owner, a)),
+        match (under, home_surface) {
+            (Some((c, c_app)), Some(_)) => Some((STAGE_CLOSING, c.owner, c_app)),
+            _ => None,
+        },
+    ];
+
+    let mut needs_bounce = false;
+    for entry in reqs.iter().flatten() {
+        let &(slot, pid, surf) = entry;
+        if super::gpu::is_staged(slot, pid, surf.presents, surf.shown) {
+            continue;
+        }
+        if let Some(clean_buf) = super::scanout::find_clean_surface(pid, surf.presents, surf.shown) {
+            super::scanout::clean_for_gpu_read(clean_buf);
+            if !super::gpu::stage_surface(slot, clean_buf as u32, 0, HEIGHT as u32) {
+                return GpuMotionOutcome::FallbackPreTarget;
+            }
+            super::gpu::note_staged(slot, pid, surf.presents, surf.shown);
+        } else {
+            needs_bounce = true;
+        }
+    }
+
+    let (tx0, ty0, tx1, ty1) = if needs_bounce {
+        (0u32, 0u32, WIDTH as u32, HEIGHT as u32)
+    } else {
+        match dirty_clip {
+            Some(c) => (c.x as u32, c.y as u32, (c.x + c.w) as u32, (c.y + c.h) as u32),
+            None => (0, band, WIDTH as u32, HEIGHT as u32),
+        }
+    };
+
+    let Some(dst_idx) = super::scanout::target_gpu_rect(tx0, ty0, tx1, ty1) else {
+        return GpuMotionOutcome::Busy;
+    };
+
+    let t0 = sys::now_ns();
+    if needs_bounce {
+        for entry in reqs.iter().flatten() {
+            let &(slot, pid, surf) = entry;
+            if super::gpu::is_staged(slot, pid, surf.presents, surf.shown) {
+                continue;
+            }
+            bounce_to_back(surf, dst_idx);
+            if !super::gpu::stage_surface(slot, dst_idx as u32, 0, HEIGHT as u32) {
+                let dst = super::scanout::fallback_cpu_target(dst_idx);
+                return GpuMotionOutcome::FallbackPostTarget { dst, tx0, ty0, tx1, ty1, widened: true };
+            }
+            super::gpu::note_staged(slot, pid, surf.presents, surf.shown);
+        }
+    }
+
+    let behind_m = match (under, home_surface) {
+        (Some((c, _)), Some(_)) => c,
+        _ => motion,
+    };
+    let b_look = behind_m.look(corner);
+    let (has_hole, hole_x, hole_y, hole_w, hole_h, hole_ground) =
+        match b_look.hole.zip(behind_m.ground) {
+            Some((h, g)) => (1, h.x, h.y, h.w, h.h, g),
+            None => (0, 0, 0, 0, 0, 0),
+        };
+    let (layer_count, layers) = match (under, home_surface) {
+        (Some((c, _)), Some(h)) => (
+            2,
+            [
+                motion_gpu_layer(c, corner, h, true, false, STAGE_CLOSING as u8, STAGE_HOME as u8),
+                motion_gpu_layer(motion, corner, home, app.is_some(), true, STAGE_APP as u8, STAGE_HOME as u8),
+            ],
+        ),
+        _ => (
+            1,
+            [
+                motion_gpu_layer(motion, corner, home, app.is_some(), false, STAGE_APP as u8, STAGE_HOME as u8),
+                Default::default(),
+            ],
+        ),
+    };
+    let cmd = MotionGpuCmd {
+        dst_surf: dst_idx as u32,
+        clip_x0: tx0 as i32,
+        clip_y0: ty0 as i32,
+        clip_x1: tx1 as i32,
+        clip_y1: ty1 as i32,
+        home_slot: STAGE_HOME,
+        zoom: b_look.zoom,
+        keep: b_look.keep,
+        ground: behind_m.ground.unwrap_or(0xff00_0000),
+        has_hole,
+        hole_x,
+        hole_y,
+        hole_w,
+        hole_h,
+        hole_ground,
+        layer_count,
+        layers,
+    };
+    if !super::gpu::motion_composite(&cmd) {
+        let dst = super::scanout::fallback_cpu_target(dst_idx);
+        return GpuMotionOutcome::FallbackPostTarget {
+            dst,
+            tx0,
+            ty0,
+            tx1,
+            ty1,
+            widened: needs_bounce,
+        };
+    }
+    GpuMotionOutcome::Done { tx0, ty0, tx1, ty1, dt_ns: sys::now_ns().saturating_sub(t0) }
+}
+
 
 impl Shell {
     /// Arm for taps now unless a finger is already down (it must lift first).
@@ -1500,6 +1737,9 @@ impl Runtime {
         };
         s.copy_span(s.shown as usize * BUFFER_BYTES, dst, STRIDE * HEIGHT);
         super::scanout::wrote(0, 0, WIDTH as u32, HEIGHT as u32);
+        if let Some(app) = from.and_then(|n| self.apps[n].as_ref()) {
+            super::scanout::mark_clean_current(app.pid, s.presents, s.shown);
+        }
         super::scanout::show();
         true
     }
@@ -1787,44 +2027,86 @@ impl Runtime {
                 } else {
                     None
                 };
-                let (tx0, ty0, tx1, ty1) = match dirty_clip {
-                    Some(c) => (c.x as u32, c.y as u32, (c.x + c.w) as u32, (c.y + c.h) as u32),
-                    None => (0, band, W as u32, H as u32),
-                };
-                let Some(dst) = super::scanout::target(tx0, ty0, tx1, ty1) else {
-                    // Leave the last visible position and spring time intact while Display owns the buffer.
-                    if self.shell.meter.busy_from == 0 {
-                        self.shell.meter.busy_from = now;
+                let outcome = try_gpu_motion(
+                    &motion,
+                    app,
+                    home_id,
+                    home,
+                    home_pid.unwrap_or(0),
+                    under,
+                    home_surface,
+                    band,
+                    corner,
+                    dirty_clip,
+                );
+                let (mx0, my0, mx1, my1, frame_ns) = match outcome {
+                    GpuMotionOutcome::Busy => {
+                        if self.shell.meter.busy_from == 0 {
+                            self.shell.meter.busy_from = now;
+                        }
+                        self.shell.motion.as_mut().unwrap().retry_at(now);
+                        return;
                     }
-                    self.shell.motion.as_mut().unwrap().retry_at(now);
-                    return;
-                };
-                let t0 = sys::now_ns();
-                // the app's frame made half size, a part a frame, while its window is on its way to
-                // small (app_motion SMALL_SOON); drawn from once it is whole
-                let small = match (app, look.small_soon) {
-                    (Some(a), true) => half_step(&mut self.shell.half, motion.owner, a),
-                    _ => {
-                        // (not small: the next small window draws from it once it is its own again)
+                    GpuMotionOutcome::Done { tx0, ty0, tx1, ty1, dt_ns } => {
                         if let Some(h) = self.shell.half.as_mut() {
                             h.state.rest();
                         }
-                        None
+                        (tx0, ty0, tx1, ty1, dt_ns)
+                    }
+                    GpuMotionOutcome::FallbackPreTarget => {
+                        let (tx0, ty0, tx1, ty1) = match dirty_clip {
+                            Some(c) => (c.x as u32, c.y as u32, (c.x + c.w) as u32, (c.y + c.h) as u32),
+                            None => (0, band, W as u32, H as u32),
+                        };
+                        let Some(dst) = super::scanout::target(tx0, ty0, tx1, ty1) else {
+                            // Leave the last visible position and spring time intact while Display owns the buffer.
+                            if self.shell.meter.busy_from == 0 {
+                                self.shell.meter.busy_from = now;
+                            }
+                            self.shell.motion.as_mut().unwrap().retry_at(now);
+                            return;
+                        };
+                        let t0 = sys::now_ns();
+                        render_motion_cpu(
+                            dst,
+                            &mut self.shell.half,
+                            &motion,
+                            app,
+                            home,
+                            under,
+                            home_surface,
+                            look.small_soon,
+                            band,
+                            corner,
+                            dirty_clip,
+                        );
+                        (tx0, ty0, tx1, ty1, sys::now_ns().saturating_sub(t0))
+                    }
+                    GpuMotionOutcome::FallbackPostTarget { dst, tx0, ty0, tx1, ty1, widened } => {
+                        let t0 = sys::now_ns();
+                        let cpu_clip = if widened { None } else { dirty_clip };
+                        render_motion_cpu(
+                            dst,
+                            &mut self.shell.half,
+                            &motion,
+                            app,
+                            home,
+                            under,
+                            home_surface,
+                            look.small_soon,
+                            band,
+                            corner,
+                            cpu_clip,
+                        );
+                        (tx0, ty0, tx1, ty1, sys::now_ns().saturating_sub(t0))
                     }
                 };
-                match (under, home_surface) {
-                    (Some((c, c_app)), Some(h)) => {
-                        render_motion(dst, Some(c_app), None, h, c, band, corner, false, None);
-                        render_motion(dst, app, small, home, &motion, band, corner, true, None);
-                    }
-                    _ => render_motion(dst, app, small, home, &motion, band, corner, false, dirty_clip),
-                }
                 // Keep dirty strips >= 64 rows full-width so Display uses GPU A2D blit + `clean_back()`
                 // on `fogona_beam`; `Flip::begin` already carried any stale side strips into `back`.
-                if ty1 >= ty0 + 64 {
-                    super::scanout::mark_dirty(0, ty0, W as u32, ty1);
+                if my1 >= my0 + 64 {
+                    super::scanout::mark_dirty(0, my0, W as u32, my1);
                 } else {
-                    super::scanout::mark_dirty(tx0, ty0, tx1, ty1);
+                    super::scanout::mark_dirty(mx0, my0, mx1, my1);
                 }
                 self.shell.motion_dirty = can_dirty.then_some(MotionDirty {
                     rect: curr_rect,
@@ -1835,7 +2117,7 @@ impl Runtime {
                     zoom: look.zoom,
                     hole: look_hole,
                 });
-                self.shell.meter.frame(now, sys::now_ns().saturating_sub(t0));
+                self.shell.meter.frame(now, frame_ns);
             }
         }
         let done_ns = sys::now_ns();
@@ -2386,7 +2668,9 @@ impl Runtime {
     /// the beam does not matter. True when nothing is left pending.
     pub fn flush_present(&mut self, i: usize) -> bool {
         let on_screen = self.focused && self.foreground == Some(i) && self.app_shown();
-        let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return true };
+        let Some(app_entry) = self.apps[i].as_mut() else { return true };
+        let pid = app_entry.pid;
+        let Some(s) = app_entry.surface.as_mut() else { return true };
         if s.pending.is_none() {
             return true;
         }
@@ -2414,6 +2698,9 @@ impl Runtime {
                 }
             }
             super::scanout::wrote(x0, y0, x1, y1);
+            if x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32 {
+                super::scanout::mark_clean_current(pid, s.presents, s.shown);
+            }
             s.copy = None;
             if let Some(p) = s.pending.as_mut() {
                 p.2 += sys::now_ns() - t;
@@ -2469,6 +2756,8 @@ impl Runtime {
         let n = 2 * BUFFER_BYTES / PAGE;
         while self.pool.available() < n && self.foreground == Some(i) && self.reclaim(None) {}
         let pages = super::memory::surface(i, n).map_err(|_| super::syscall::ENOMEM)?;
+        let pid = self.apps[i].as_ref().unwrap().pid;
+        super::gpu::invalidate_pid(pid);
         self.apps[i].as_mut().unwrap().surface = Some(Surface { pages, shown: 0, has_frame: false, presents: 0, pending: None, copy: None });
         Ok(())
     }

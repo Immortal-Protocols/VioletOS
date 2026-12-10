@@ -28,7 +28,7 @@ pub fn run() -> ! {
     loop {
         let (badge, req) = Message::receive(SLOT_SERVER);
         if badge & GPU_IRQ_BADGE != 0 {
-            gpu.on_irq();
+            let _ = gpu.on_irq();
             // A notification wakeup carries no caller reply cap.
             if badge == GPU_IRQ_BADGE {
                 continue;
@@ -130,6 +130,9 @@ fn dispatch_open(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
             }
         }
         proto::OP_WAIT_FENCE => {
+            if !gpu.is_fence_submitted(req.key) {
+                return Message::error(INVALID);
+            }
             let (ok, done, status, fsr) = gpu.wait_fence(req.key, req.value);
             let op = if ok { OK } else { BUSY };
             Message::new(op, done, status).with_arg(fsr)
@@ -142,6 +145,23 @@ fn dispatch_open(gpu: &mut gpu_backend::Gpu, req: &Message) -> Message {
                 return Message::error(DENIED);
             }
             match gpu.blit_bo_to_surface(req.key, req.value, y0, h) {
+                Ok(seqno) => Message::new(OK, seqno, 0),
+                Err(code) => Message::error(code),
+            }
+        }
+        proto::OP_STAGE_SURFACE => {
+            let y0 = req.arg >> 16;
+            let h = req.arg & 0xffff;
+            match gpu.stage_open_surface(req.key, req.value, y0, h) {
+                Ok(seqno) => Message::new(OK, seqno, 0),
+                Err(code) => Message::error(code),
+            }
+        }
+        proto::OP_MOTION_COMPOSIT => {
+            let cmd = unsafe {
+                core::ptr::read_unaligned(window().as_ptr() as *const proto::MotionGpuCmd)
+            };
+            match gpu.motion_composite(&cmd) {
                 Ok(seqno) => Message::new(OK, seqno, 0),
                 Err(code) => Message::error(code),
             }
