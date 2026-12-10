@@ -1,0 +1,12 @@
+{
+  "version": "12",
+  "date": "10 December",
+  "features": [
+    {
+      "title": "What\u2019s new",
+      "line": "Update descriptions can now span three lines.",
+      "phones": "both",
+      "mark": "settings"
+    }
+  ]
+}
