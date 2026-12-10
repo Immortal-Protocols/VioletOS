@@ -312,6 +312,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypernova"
+version = "0.1.0"
+dependencies = [
+ "violet",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -389,6 +396,13 @@ dependencies = [
 
 [[package]]
 name = "missions"
+version = "0.1.0"
+dependencies = [
+ "violet",
+]
+
+[[package]]
+name = "moonlander"
 version = "0.1.0"
 dependencies = [
  "violet",
