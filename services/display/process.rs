@@ -160,6 +160,7 @@ const DSI_INT_CTRL: usize = 0x110;
 /// PT_BASE, the protect page, the display ports translated, then the faults
 /// since boot.
 const M4U_RECORD: usize = 0x0981_2000;
+const FP_STATE: usize = 0x0981_3000;
 /// Where scanout and the Open Runtime's surfaces are (supervisor.c): 8 MiB
 /// each, one after the other.
 const SCANOUT_PA: u32 = 0x7945_0000;
@@ -1743,6 +1744,25 @@ impl server::Board for Board {
     }
     fn scan_line(&mut self) -> Option<(u32, u32)> {
         self.beam_line()
+    }
+    fn fp_state(&mut self) -> Option<server::FpState> {
+        if !cfg!(fp_service) {
+            return None;
+        }
+        let word = |idx: usize| unsafe { ((FP_STATE + idx * 4) as *const u32).read_volatile() };
+        let magic = word(0);
+        if magic != 0x3130_5046 {
+            return None;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        Some(server::FpState {
+            magic,
+            enrolled_cnt: word(8),
+            op_kind: word(15),
+            op_status: word(16),
+            last_id: word(19),
+            event_seq: word(27),
+        })
     }
     fn ring_live(&mut self) -> bool {
         ring(1) == RING_LIVE

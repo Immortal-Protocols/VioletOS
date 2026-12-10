@@ -190,7 +190,8 @@ enum { FILES = NET + 1, OPEN_SLOT_FILES = 27, FILES_SLOT_RUNTIME = 2, FILES_SLOT
 enum { FINGERPRINT = FILES + 1, FP_SLOT_STORAGE = 5,
        FP_CMD_VA = 0x09300000, FP_STORAGE_VA = 0x09310000, FP_STATE_VA = 0x09320000,
        STORAGE_FP_WINDOW = 0x0d350000,
-       OPEN_FP_STATE_VA = 0x09121000, OPEN_FP_CMD_VA = 0x091c0000 };
+       OPEN_FP_STATE_VA = 0x09121000, OPEN_FP_CMD_VA = 0x091c0000,
+       DISPLAY_FP_STATE_VA = 0x09813000 };
 // Optional EL0 GPU service (31, services/gpu/), AArch64 only when built with
 // a GPU backend (Fogona --gpu-firmware). Owns GPU MMIO, SMMU CB0, and the
 // 48 MiB GPU DRAM window; Open Runtime talks to it over OPEN_SLOT_GPU + a
@@ -2437,6 +2438,8 @@ static void wire(void) {
     map_shared(state_frame, &procs[FINGERPRINT].task, FP_STATE_VA, seL4_AllRights);
     if (procs[OPEN_RT].task.pd)
       map_shared(state_frame, &procs[OPEN_RT].task, OPEN_FP_STATE_VA, seL4_CanRead);
+    if (procs[DISPLAY].task.pd)
+      map_shared(state_frame, &procs[DISPLAY].task, DISPLAY_FP_STATE_VA, seL4_CanRead);
 #ifdef VIOLET_FOGONA
     fogona_fp_attach(state_frame, cmd_frame);
 #endif

@@ -547,11 +547,12 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         if saved_skip is None:
             # Clean-boot starter lineup (same for cellular IPA and non-IPA builds since
             # initfs.cpio lives in boot v4 ramdisk and modem/adsp load from UFS):
-            # home + agent (system), Missions + Apps (store) + Arcade + Settings (Home tiles),
-            # and Hypernova + Meld + Moon Lander (inside Arcade). Optional apps install from Store.
+            # home + agent (system), Missions + Apps (store) + Arcade + Settings (Home tiles;
+            # Fingerprint ID is integrated into Settings), and Hypernova + Meld + Moon Lander
+            # (inside Arcade). Optional apps install from Apps/Store.
             os.environ["VIOLET_OPEN_SKIP"] = (
                 "ladybird,gputest,community,recorder,maps,notes,pixels,compass,chess,"
-                "calculator,health,themes,sounds,photosync,bitchat,music,myviolet,fingerid"
+                "calculator,health,themes,sounds,photosync,bitchat,music,myviolet"
             )
         if gpu_firmware is not None:
             gpu_apps = str(HERE / "gpu-apps")
@@ -709,12 +710,18 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     fp_inc = ""
     if fp_probe or fp_service:
         fp_dir = out / "fp-ta"
-        py = REPO / "build/sel4/venv/bin/python3"
-        extract_cmd = [py, HERE / "extract_fp_ta.py", "--out-dir", fp_dir]
-        if fp_radio_raw is not None:
-            extract_cmd += ["--radio-raw", fp_radio_raw]
-        run(extract_cmd)
         fpc_blob = fp_dir / "fpctzapp.fpta"
+        need_extract = (
+            fp_radio_raw is not None
+            or not fpc_blob.is_file()
+            or (fp_probe and not (fp_dir / "fngap64.fpta").is_file())
+        )
+        if need_extract:
+            py = REPO / "build/sel4/venv/bin/python3"
+            extract_cmd = [py, HERE / "extract_fp_ta.py", "--out-dir", fp_dir]
+            if fp_radio_raw is not None:
+                extract_cmd += ["--radio-raw", fp_radio_raw]
+            run(extract_cmd)
         if fp_service and not fp_probe:
             packed_fpc = fp_dir / "fpctzapp.fptz"
             packed_fpc.write_bytes(pack_fptz(fpc_blob.read_bytes()))

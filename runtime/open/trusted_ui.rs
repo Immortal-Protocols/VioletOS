@@ -97,6 +97,7 @@ struct State {
     /// Cached `time.city` index (`0..20`, default 0 = San Francisco) and `time.24h` (default false = 12-hour).
     pub(super) time_city: Option<usize>,
     pub(super) time_24h: Option<bool>,
+    pub(super) fp_unlock: Option<bool>,
     battery_checked: Option<u64>,
     battery_present: bool,
     /// Its charge, percent (the band's battery pill prints it: bars.js `.bat`).
@@ -137,6 +138,7 @@ fn st() -> &'static mut State {
             drop_top: None,
             time_city: None,
             time_24h: None,
+            fp_unlock: None,
             battery_checked: None,
             battery_present: false,
             battery_percent: 0,
@@ -180,6 +182,21 @@ pub fn shown_over() -> bool {
 }
 pub fn locked() -> bool {
     st().word & ST_LOCKED != 0
+}
+/// Notify Display whether fingerprint lock-screen unlock is enabled.
+pub fn fp_unlock_set(on: bool) -> bool {
+    let r = call(Message::new(EXECUTE, SCREEN_FP, on as u32));
+    if r.op == OK {
+        st().fp_unlock = Some(r.arg == 1);
+        true
+    } else {
+        false
+    }
+}
+/// True when lock-screen fingerprint unlock should actively arm identification.
+pub fn fp_armed() -> bool {
+    let w = st().word;
+    locked() && (w & ST_OPENED != 0) && (w & ST_FP_LOCKOUT == 0) && st().fp_unlock == Some(true)
 }
 /// Display's state word as it last answered.
 pub fn word() -> u32 {
@@ -564,6 +581,10 @@ impl Runtime {
         if st().time_24h.is_none() {
             st().time_24h = Some(self.setting("time.24h").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")));
         }
+        if st().fp_unlock.is_none() && opened() {
+            let on = self.setting("fp.unlock").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+            fp_unlock_set(on);
+        }
         let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
         let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
         let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 };
@@ -682,7 +703,11 @@ impl Runtime {
             note("idle");
         }
         if events & EV_CHANGED != 0 {
-            note(if st().word & ST_PIN_SET != 0 { "passcode set" } else { "passcode off" });
+            let set = st().word & ST_PIN_SET != 0;
+            note(if set { "passcode set" } else { "passcode off" });
+            if !set {
+                fp_unlock_set(false);
+            }
         }
         // A Bluetooth pairing prompt's answer goes to the host (bluetooth.rs
         // `PairPrompt`; AArch32: on AArch64 it is the Bluetooth service's).

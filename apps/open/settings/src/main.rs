@@ -3,6 +3,7 @@
 //! passcode, power off, and About. Everything but Wi-Fi, Bluetooth and Updates
 //! is a page of the Faceplate menu (faceplate.rs).
 mod bluetooth;
+mod fingerprint;
 mod pages;
 mod faceplate;
 mod wifi;
@@ -39,6 +40,7 @@ fn requested_section() -> Option<(Section, bool)> {
     let asked = violet::sys("get ui.settings");
     let res = match asked.trim() {
         "wifi" => (Section::Wifi, false),
+        "fingerprint" => (Section::Fingerprint, false),
         "updates" => (Section::Updates, false),
         "updates-start" => (Section::Updates, true),
         _ => return None,
@@ -56,6 +58,7 @@ fn status() -> Status {
     // what the shield does is asked only while it is on: the page shows it then alone
     let on = sh.get("on").is_some_and(|v| v == "1");
     let screen = violet::fields(&violet::sys("screen-access status"));
+    let (fp_ready, fp_enrolled, fp_unlock) = fingerprint::probe_summary();
     let mut out = Status {
         shield_mode: if on { pages::parse_shield_mode(&violet::sys("shield-mode")) } else { None },
         uses: None,
@@ -82,6 +85,9 @@ fn status() -> Status {
         minute: violet::time::now_utc() / 60,
         installed: pages::parse_installed(&violet::sys("installed")),
         passcode: violet::fields(&violet::sys("passcode")).get("set").is_some_and(|v| v == "1"),
+        fp_ready,
+        fp_enrolled,
+        fp_unlock,
         update_ready: false,
         agent_paired: violet::sys("get agent.ui").starts_with("1|"),
         screen_access: screen.get("on").is_some_and(|v| v == "1"),
@@ -108,6 +114,7 @@ struct App {
     wifi: wifi::App,
     bt: bluetooth::App,
     updates: updates::App,
+    fp: fingerprint::App,
     code: String,
     relay_on: bool,
     /// The system's keypad was asked to set or remove the passcode: what it was before.
@@ -147,6 +154,11 @@ impl App {
         }
         if section == Section::Updates {
             self.updates.enter();
+        }
+        if section == Section::Fingerprint {
+            self.fp.enter(self.status.passcode);
+        } else {
+            self.fp.leave();
         }
     }
 
@@ -364,6 +376,7 @@ impl App {
             Section::Wifi => self.wifi.at_top(),
             Section::Bluetooth => self.bt.at_top(),
             Section::Updates => self.updates.at_top(),
+            Section::Fingerprint => self.fp.at_top(),
         }
     }
 
@@ -375,6 +388,7 @@ impl App {
             Section::Wifi => self.wifi.draw(cv, fonts),
             Section::Bluetooth => self.bt.draw(cv, fonts),
             Section::Updates => self.updates.draw(cv, fonts),
+            Section::Fingerprint => self.fp.draw(cv, fonts),
         }
     }
 
@@ -394,6 +408,7 @@ impl App {
             Section::Wifi => self.wifi.cancel_touch(),
             Section::Bluetooth => self.bt.pressed = None,
             Section::Updates => self.updates.cancel_touch(),
+            Section::Fingerprint => self.fp.cancel_touch(),
         }
     }
 
@@ -433,6 +448,15 @@ impl App {
             Section::Bluetooth => {
                 self.bt.touch(kind, x, y);
                 if self.bt.exit {
+                    self.go(Section::Menu);
+                }
+            }
+            Section::Fingerprint => {
+                self.fp.touch(kind, x, y);
+                if let Some(kind) = self.fp.pending_passcode.take() {
+                    self.act(faceplate::Action::Passcode(kind));
+                }
+                if self.fp.exit {
                     self.go(Section::Menu);
                 }
             }
@@ -672,6 +696,7 @@ fn main() {
         wifi: wifi::App::new(),
         bt: bluetooth::App::new(),
         updates: updates::App::new(),
+        fp: fingerprint::App::new(),
         code,
         relay_on,
         passcode_asked: None,
@@ -695,6 +720,7 @@ fn main() {
             Section::Wifi => app.wifi.draw(c, &fonts),
             Section::Bluetooth => app.bt.draw(c, &fonts),
             Section::Updates => app.updates.draw(c, &fonts),
+            Section::Fingerprint => app.fp.draw(c, &fonts),
         }
     };
     // A page from the right, and back (spring::Glide, the one movement): it is drawn one frame
@@ -816,6 +842,7 @@ fn main() {
             // a key on its way down or back
             Section::Wifi => app.wifi.moving(),
             Section::Updates => app.updates.moving(),
+            Section::Fingerprint => app.fp.moving(),
         };
         if moving {
             // a thumb or a key is on its way: one frame at a time until it rests
@@ -824,7 +851,8 @@ fn main() {
         }
         let animating = (app.section == Section::Wifi && app.wifi.animating())
             || app.section == Section::Bluetooth
-            || (app.section == Section::Updates && app.updates.animating());
+            || (app.section == Section::Updates && app.updates.animating())
+            || (app.section == Section::Fingerprint && app.fp.animating());
         if app.section == Section::Menu {
             let ticked = app.menu.tick();
             // behind another application the offer's film does not play on: no frame, and no
@@ -854,6 +882,9 @@ fn main() {
         while let Some(e) = next {
             if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
                 behind = true;
+                if app.section == Section::Fingerprint {
+                    app.fp.set_behind(true, app.status.passcode);
+                }
             } else if e.focus_gained() {
                 behind = false;
                 violet::faceplate::refresh();
@@ -866,12 +897,24 @@ fn main() {
                         app.updates.start();
                     }
                 } else {
-                    app.go(app.section);
+                    app.refresh();
+                    if app.section == Section::Fingerprint {
+                        app.fp.set_behind(false, app.status.passcode);
+                    } else {
+                        app.go(app.section);
+                    }
                 }
                 if let Some((kind, was)) = app.passcode_asked.take() {
                     // the design's notices at the end of a passcode flow (os/system.js)
                     match (kind, was, app.status.passcode) {
-                        ("off", true, false) => app.menu.tell("Passcode off", ""),
+                        ("off", true, false) => {
+                            let _ = violet::sys("set fp.unlock 0");
+                            app.refresh();
+                            if app.section == Section::Fingerprint {
+                                app.fp.set_behind(false, false);
+                            }
+                            app.menu.tell("Passcode off", "");
+                        }
                         ("set", false, true) => app.menu.tell("Passcode set", ""),
                         _ => {}
                     }
@@ -901,6 +944,9 @@ fn main() {
                 // A Bluetooth keyboard types the password too.
                 app.wifi.hardware_key(k);
                 dirty = true;
+            } else if let (Section::Fingerprint, Some(k)) = (app.section, violet::keyboard::from_event(&e)) {
+                app.fp.hardware_key(k);
+                dirty = true;
             }
             next = events.try_recv().ok();
         }
@@ -911,6 +957,14 @@ fn main() {
             dirty |= app.wifi.tick(&mut wifi_poll);
         } else if app.section == Section::Bluetooth {
             dirty |= app.bt.tick();
+        } else if app.section == Section::Fingerprint {
+            dirty |= app.fp.tick();
+            if let Some(kind) = app.fp.pending_passcode.take() {
+                app.act(faceplate::Action::Passcode(kind));
+            }
+            if app.fp.exit {
+                app.go(Section::Menu);
+            }
         } else if last_poll.elapsed() >= Duration::from_secs(if app.menu.on_link() { 1 } else { 3 }) {
             last_poll = Instant::now();
             let before = app.status.clone();
@@ -939,6 +993,7 @@ mod swipe_back {
             wifi: wifi::App::new(),
             bt: bluetooth::App::new(),
             updates: updates::App::new(),
+            fp: fingerprint::App::new(),
             code: "3FA94C0B17DE".into(),
             relay_on: false,
             passcode_asked: None,

@@ -71,6 +71,13 @@ impl Runtime {
     /// capacitive Finger-ID button transitions and deliver KEY_FINGER events
     /// to the foreground app when unlocked and uncovered.
     pub fn fp_tick(&mut self) {
+        super::device::fp::sync_lock_sensor(
+            self.fp,
+            trusted_ui::locked(),
+            trusted_ui::covers(),
+            self.power.asleep,
+            trusted_ui::fp_armed(),
+        );
         if !super::device::fp::present(self.fp) {
             return;
         }
@@ -99,6 +106,7 @@ impl Runtime {
     pub(super) fn screen_off(&mut self) {
         // With a passcode set, the trusted UI's lock screen is what comes back.
         trusted_ui::screen_off();
+        super::device::fp::sync_lock_sensor(self.fp, trusted_ui::locked(), true, true, false);
         if self.focused {
             if let Some(i) = self.foreground {
                 self.lifecycle(i, LIFECYCLE_FOCUS_LOST);
@@ -117,6 +125,13 @@ impl Runtime {
     pub(super) fn screen_on(&mut self) {
         self.power.asleep = false;
         trusted_ui::screen_on();
+        super::device::fp::sync_lock_sensor(
+            self.fp,
+            trusted_ui::locked(),
+            trusted_ui::covers(),
+            false,
+            trusted_ui::fp_armed(),
+        );
         log!("screen on");
         request(EXECUTE, POWER, 0);
     }

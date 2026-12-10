@@ -523,8 +523,8 @@ pub fn band_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice
 
 /// The lock screen or the passcode pad, below the band. `wait`: seconds of
 /// back-off left; `notes` and `warnings`: counts the lock screen shows (never
-/// who sent a notification or what it says).
-pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, notes: u32, warnings: u32) {
+/// who sent a notification or what it says). `fp_note`: optional biometric hint.
+pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, notes: u32, warnings: u32, fp_note: &str) {
     let pass = &ui.pass;
     p.rect(0, BAND_H, W, H - BAND_H, BG);
     p.centered(150, pass.title().as_bytes(), 5, INK);
@@ -557,6 +557,10 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
             let mut buf = [0u8; 40];
             let n = join(&mut buf, &[b"SHIELD WARNINGS: ", trusted::dec(warnings as u64, &mut digits)]);
             p.centered(490, &buf[..n], 3, AMBER);
+        }
+        if !fp_note.is_empty() {
+            let color = if fp_note == "TOUCH SENSOR TO UNLOCK" { INK } else { ALERT };
+            p.centered(540, fp_note.as_bytes(), 3, color);
         }
     } else {
         p.centered(440, b"ON THE SYSTEM KEYPAD", 3, ACCENT);

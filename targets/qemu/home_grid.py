@@ -181,7 +181,7 @@ def leave_to_home(press=lambda: tap(100, 113), timeout=10):
     until("back on Home", lambda: home_shown() > n, timeout)
 HOME_SCROLL_LIMIT = int(_os.environ.get("HOME_SCROLL_LIMIT", "0"))
 _home_scroll = 0
-def _drag(y0, y1, settle=0.11):
+def _drag(y0, y1, settle=0.15):
     import time as _t
     x = 360
     pkt = lambda yy: bytes([9, x >> 4, yy >> 4, ((x & 15) << 4) | (yy & 15), 1, 1])
@@ -238,12 +238,12 @@ def open_icon(name):
     if name not in HOME_ICONS:
         fail(f"{name} is not on Home")
     if _home_opened_app:
-        # When an app closes back to Home, focus_gained() -> home.arrange() clamps
-        # home.scroll to Bento's setup-less max_scroll() (HOME_SCROLL_LIMIT + 32).
+        # When an app closes back to Home, focus_gained() preserves home.scroll within
+        # home.max_scroll_for(&s) (including the first-run setup card's +356 px when active).
         import time as _t
         until("Home back in front", lambda: home_shown() > _home_shown_seen, 15)
         _t.sleep(.05)
-        _home_scroll = min(_home_scroll, HOME_SCROLL_LIMIT + 32)
+        _home_scroll = min(_home_scroll, HOME_SCROLL_LIMIT + 32 + (356 if _home_setup_settled else 0))
         _home_opened_app = False
     x, y = HOME_ICONS[name]
     limit = HOME_SCROLL_LIMIT + (356 if y - HOME_SCROLL_LIMIT >= 1220 else 0)

@@ -635,6 +635,9 @@ pub const SHARE_CONSUME: u32 = 1;
 /// count), and the last chunk consumes the authorization. The signed Agent's
 /// process ID is in request data[0..4] on all operations.
 pub const SCREEN_SNAPSHOT: u32 = 0x5c0c;
+/// Enable or disable fingerprint lock-screen unlock (value 1 on, 0 off).
+/// Refused (`DENIED`) while locked or in passcode entry. Reply arg is 1 if on.
+pub const SCREEN_FP: u32 = 0x5c0e;
 pub const SNAPSHOT_BEGIN: u32 = 0;
 pub const SNAPSHOT_STATUS: u32 = 1;
 pub const SNAPSHOT_READ: u32 = 2;
@@ -685,6 +688,8 @@ pub const ST_CHECKING: u32 = 1 << 16;
 pub const ST_MULTI: u32 = 1 << 17;
 /// Display holds an active user-authorized app-scoped screen share grant.
 pub const ST_SCREEN_SHARE: u32 = 1 << 18;
+/// Lock-screen fingerprint attempts exhausted until unlocked by passcode.
+pub const ST_FP_LOCKOUT: u32 = 1 << 19;
 /// The passcode was set, changed or removed (ST_PIN_SET says which).
 pub const EV_CHANGED: u32 = 1;
 /// The passcode opened the volume just now: load /data.

@@ -608,10 +608,17 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             } else {
                 vec![(Row::new("Set passcode").icon("keys").trail(Trail::Chevron), Act::Passcode("set"))]
             };
-            // ("Fingerprint" and "Lock after" wait until the system has them)
+            let fp_row = (
+                Row::new("Fingerprint")
+                    .icon("finger")
+                    .value(pages::fp_summary(st))
+                    .trail(Trail::Chevron),
+                Act::System(Section::Fingerprint),
+            );
             vec![
                 lit(None, vec![(state, Act::None, if st.passcode { Lamp::On } else { Lamp::None })]),
                 rows(None, keys),
+                rows(None, vec![fp_row]),
                 // (handset.js at a445383 `lock`; what it says is the phone's: 4 figures at least, a
                 // wait after five wrong ones that doubles, runtime/open/trusted_ui.rs)
                 Part::Note("A passcode is typed on the system\u{2019}s own keypad, so no application ever sees it. Four figures at least; after five wrong ones the phone makes you wait, longer each time."),
@@ -768,6 +775,7 @@ fn root_rest(st: &Status) -> Vec<Part> {
             rows: [
                 studio::on().then(|| nav("Privacy", "eye", String::new(), Act::Open(Page::Privacy))),
                 Some(nav("Passcode", "lock", if st.passcode { "On" } else { "Off" }.into(), Act::Open(Page::Passcode))),
+                studio::on().then(|| nav("Fingerprint", "finger", pages::fp_summary(st), Act::System(Section::Fingerprint))),
                 Some(nav("Date and time", "clock", CITIES[st.city.min(CITIES.len() - 1)].into(), Act::Open(Page::Time))),
             ]
             .into_iter()
@@ -2085,8 +2093,12 @@ impl Menu {
                 .filter(|(name, _)| name.to_lowercase().contains(&query))
                 .take(12)
                 .map(|(name, at)| {
-                    let value = if name == title(at) { String::new() } else { title(at).to_string() };
-                    (Row::new(name).value(value).trail(Trail::Chevron), Act::Open(at))
+                    if name == "Fingerprint" {
+                        (Row::new(name).value(title(at).to_string()).trail(Trail::Chevron), Act::System(Section::Fingerprint))
+                    } else {
+                        let value = if name == title(at) { String::new() } else { title(at).to_string() };
+                        (Row::new(name).value(value).trail(Trail::Chevron), Act::Open(at))
+                    }
                 })
                 .collect();
             return if rows.is_empty() { vec![Part::Offer] } else { vec![self::rows(None, rows)] };

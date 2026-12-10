@@ -54,7 +54,7 @@ fn part(parts: &mut BTreeMap<&'static str, (u32, Duration)>, name: &'static str,
 }
 
 pub fn apps() -> Vec<ui::App> {
-    "music recorder calculator compass notes maps chess health pixels store settings arcade agent community fingerid bitchat"
+    "music recorder calculator compass notes maps chess health pixels store settings arcade agent community bitchat"
         .split(' ')
         .map(|n| ui::App { name: n.into(), title: n.into() })
         .collect()

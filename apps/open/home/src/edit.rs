@@ -251,7 +251,7 @@ impl Layout {
             // a game lives in the Arcade; it has a tile on Home only if its owner put one there
             // (Round 25), and then whether it was hidden before does not matter
             .filter(|a| if crate::games::is_game(&a.name) { self.games.contains(&a.name) } else {
-                // Image apps follow `on_home` (keeping unbuilt/internal image apps like fingerid,
+                // Image apps follow `on_home` (keeping unbuilt/internal image apps like
                 // bitchat, community off Home); user-installed apps (present in `/apps/.home` and
                 // not in `/apps/.manifests`) appear on Home unless hidden by the user.
                 // (no manifests to read, as on the Mac that draws the owner's scenes: everything is
@@ -347,6 +347,7 @@ pub fn on_home(name: &str) -> bool {
             name,
             "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
                 | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
+                | "abi64" | "sounds"
         );
     }
     matches!(

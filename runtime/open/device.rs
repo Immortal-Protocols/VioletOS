@@ -1114,6 +1114,38 @@ pub mod fp {
             _ => String::from("error unknown bio command\n"),
         }
     }
+
+    static mut LOCK_SENSOR_ARMED: bool = false;
+    static mut COVERED_CANCELED: bool = false;
+
+    /// Synchronize sensor operating mode with Display lock-screen / sleep state.
+    pub fn sync_lock_sensor(mapped: bool, locked: bool, covered: bool, asleep: bool, fp_armed: bool) {
+        if !present(mapped) {
+            return;
+        }
+        unsafe {
+            // Stop any app-initiated enrollment when covered by system UI or sleeping.
+            if (covered || asleep) && !COVERED_CANCELED && get(1) == 4 {
+                send_cmd(3, 0); // CMD_ENROL_CANCEL
+            }
+            COVERED_CANCELED = covered || asleep;
+
+            let want_identify = !asleep && locked && fp_armed && get(8) > 0;
+            if want_identify {
+                if !LOCK_SENSOR_ARMED || get(1) != 5 {
+                    send_cmd(4, 0); // CMD_IDENTIFY_START
+                    LOCK_SENSOR_ARMED = true;
+                }
+            } else if LOCK_SENSOR_ARMED {
+                if asleep {
+                    send_cmd(8, 0); // CMD_DEEP_SLEEP
+                } else {
+                    send_cmd(1, 0); // CMD_WAKEUP_ARM
+                }
+                LOCK_SENSOR_ARMED = false;
+            }
+        }
+    }
 }
 
 /// The microphone stream from Audio, in the pages after the PCM ring
@@ -3893,6 +3925,9 @@ impl Runtime {
             if let Ok(city) = value.parse::<usize>() {
                 super::trusted_ui::time_city_set(city);
             }
+        }
+        if key == "fp.unlock" {
+            super::trusted_ui::fp_unlock_set(matches!(value.trim(), "1" | "on" | "true"));
         }
         if key == "time.24h" {
             super::trusted_ui::time_24h_set(matches!(value, "1" | "on" | "true"));

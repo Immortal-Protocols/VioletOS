@@ -454,6 +454,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
               and env_snapshot.get("VIOLET_FOGONA_BEAM") == "1" else []),
             *(["--cfg", "band_over_app"] if name in ("open", "display") and (target == "fogona" or (target == "qemu" and env_snapshot.get("VIOLET_PHONE_BAND") == "1")) else []),
             *(["--cfg", "fogona_fp_rpmb"] if target=="fogona" and name == "storage" and fingerprint_backend else []),
+            *(["--cfg", "fp_service"] if name == "display" and fingerprint_backend is not None else []),
             *(["--cfg", "fogona_gpu"] if gpu_backend is not None and name == "display" else []),
             *(["--cfg", "sha2_instructions"] if target=="fogona" and name == "open" else []),
             *(["--cfg", "motion_slow"] if name == "open" and env_snapshot.get("VIOLET_MOTION_SLOW") == "1" else []),

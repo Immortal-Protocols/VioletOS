@@ -10,6 +10,7 @@ pub enum Section {
     Wifi,
     Bluetooth,
     Updates,
+    Fingerprint,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -193,6 +194,9 @@ pub struct Status {
     pub minute: i64,
     pub installed: Vec<Installed>,
     pub passcode: bool,
+    pub fp_ready: bool,
+    pub fp_enrolled: u32,
+    pub fp_unlock: bool,
     /// An update is staged: the next start runs it (Settings › Updates).
     pub update_ready: bool,
     /// The agent is paired with a Mac (it says so in "agent.ui": "1|…").
@@ -225,6 +229,22 @@ pub struct Status {
     /// Every application's answers to the system's questions (Settings › Privacy), read while
     /// that page is open; None while the system has not said.
     pub consents: Option<Vec<Consent>>,
+}
+
+pub fn fp_summary(s: &Status) -> String {
+    if !s.fp_ready {
+        return String::from("Unavailable");
+    }
+    if !s.passcode {
+        return if s.fp_enrolled > 0 { format!("{} enrolled", s.fp_enrolled) } else { String::from("Set passcode") };
+    }
+    if s.fp_enrolled == 0 {
+        String::from("Off")
+    } else if s.fp_unlock {
+        format!("{} enrolled", s.fp_enrolled)
+    } else {
+        format!("{} \u{b7} Off", s.fp_enrolled)
+    }
 }
 
 /// The days and months as Faceplate's Date and time page writes them (en-GB, lowercase by

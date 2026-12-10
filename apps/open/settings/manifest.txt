@@ -1,7 +1,8 @@
 # What Settings may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
 # net: it downloads system updates (src/updates.rs, src/fetch.rs).
 # bluetooth: Settings › Bluetooth pairs and forgets devices (src/bluetooth.rs).
-caps: net wifi-admin system audio-out bluetooth
+# biometrics: Settings › Fingerprint enrolls, tests, and manages side-sensor templates (src/fingerprint.rs).
+caps: net wifi-admin system audio-out bluetooth biometrics
 # Saved networks and the Phone Internet choice (also read by runtime/open/wifi.rs),
 # and the certificates Enterprise Wi-Fi networks are checked against.
 data: networks relay certificates
