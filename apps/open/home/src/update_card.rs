@@ -33,8 +33,10 @@ pub const SYSTEM_VERSION: Option<&str> = option_env!("VIOLET_SYSTEM_VERSION");
 pub enum Banner {
     /// A newer signed system version is advertised by the OTA feed.
     Available(u32),
-    /// Settings is currently downloading or verifying the update.
+    /// Settings is currently downloading the update (0-80% of the single loader).
     Downloading { version: u32, pct: u8 },
+    /// Settings is verifying the staged image (80-99% of the single loader).
+    Verifying { version: u32, pct: u8 },
     /// Settings has staged the update into the inactive A/B slot.
     Ready(u32),
 }
@@ -42,7 +44,7 @@ pub enum Banner {
 impl Banner {
     pub fn height(&self) -> f32 {
         match self {
-            Banner::Downloading { .. } => HEIGHT_PROGRESS,
+            Banner::Downloading { .. } | Banner::Verifying { .. } => HEIGHT_PROGRESS,
             Banner::Available(_) | Banner::Ready(_) => HEIGHT,
         }
     }
@@ -60,6 +62,11 @@ impl Banner {
                 let pct = parts.next()?.parse::<u8>().ok()?.min(100);
                 Some(Banner::Downloading { version, pct })
             }
+            "ver" => {
+                let version = parts.next()?.parse().ok()?;
+                let pct = parts.next()?.parse::<u8>().ok()?.min(100);
+                Some(Banner::Verifying { version, pct })
+            }
             "ready" => Some(Banner::Ready(parts.next()?.parse().ok()?)),
             _ => None,
         }
@@ -70,6 +77,7 @@ impl Banner {
         match *self {
             Banner::Available(v) => format!("avail|{v}"),
             Banner::Downloading { version, pct } => format!("dl|{version}|{}", pct.min(100)),
+            Banner::Verifying { version, pct } => format!("ver|{version}|{}", pct.min(100)),
             Banner::Ready(v) => format!("ready|{v}"),
         }
     }
@@ -290,6 +298,7 @@ pub fn draw(
     let (title, sub, pct): (&str, String, Option<u8>) = match *banner {
         Banner::Available(v) => ("Update available", format!("VioletOS {v} \u{00B7} Tap to install"), None),
         Banner::Downloading { pct, .. } => ("Updating VioletOS", format!("Downloading\u{2026} {pct}%"), Some(pct)),
+        Banner::Verifying { pct, .. } => ("Updating VioletOS", format!("Verifying\u{2026} {pct}%"), Some(pct)),
         Banner::Ready(_) => ("Tap to restart", "VioletOS Fogona is ready".to_string(), None),
     };
 
@@ -330,6 +339,7 @@ mod tests {
         for b in [
             Banner::Available(5),
             Banner::Downloading { version: 5, pct: 42 },
+            Banner::Verifying { version: 5, pct: 88 },
             Banner::Ready(5),
         ] {
             let s = b.format_setting();
