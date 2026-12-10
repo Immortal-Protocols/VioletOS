@@ -624,6 +624,11 @@ impl Runtime {
                 }
                 self.forward(who, POWER_LANE, m, io)
             }
+            // Warm reboot (3): Open Runtime only (Home and Settings after OTA staging).
+            (EXECUTE, POWER) if who == OPEN_APPS && m.value == 3 => {
+                self.wake(io);
+                self.forward(who, POWER_LANE, m, io)
+            }
             // Wake locks for open apps (the Open Runtime names the app in arg).
             (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_LOCK => {
                 self.forward(who, POWER_LANE, m, io)

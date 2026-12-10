@@ -2952,9 +2952,9 @@ impl Runtime {
                 String::from("ok\n")
             }
             // The list of every program in /apps.
-            // "power off" and "power sheet" (power.rs); plain "power" is Power's state
+            // "power off", "power reboot" and "power sheet" (power.rs); plain "power" is Power's state
             // (powerctl.rs, below).
-            Some("power") if matches!(line.split_whitespace().nth(1), Some("off" | "sheet")) => self.power_command(i, &mut words),
+            Some("power") if matches!(line.split_whitespace().nth(1), Some("off" | "reboot" | "sheet")) => self.power_command(i, &mut words),
             Some("location") if words.next().is_none() && self.foreground == Some(i) && self.focused && !super::trusted_ui::covers() => self.location.read(i, sys::now_ns()),
             Some("location") => String::from("unavailable\n"),
             // What the phone is (Settings › About › Device).

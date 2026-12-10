@@ -4,7 +4,7 @@
 // where tools/run.py (sleep, shutdown) and targets/qemu/test_power.py read them.
 //
 //   word 0  host   battery percent
-//   word 1  guest  0 awake, 1 suspend, 2 power off
+//   word 1  guest  0 awake, 1 suspend, 2 power off, 3 reboot
 //   word 2  host   temperature in milli-degrees C; 0: no sensor (thermal
 //                  control off), 0xffffffff: the sensor fails to answer
 //   word 3  host   CPU load percent + 1; 0: not supplied (assume full load)

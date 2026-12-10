@@ -2356,13 +2356,13 @@ fn main() {
                     }
                     // Compact Studio update card: two-tap in-place flow right on Home
                     // (Tap 1 on Available -> downloads & verifies in place on Home;
-                    //  Tap 2 on Ready -> powers off cleanly into the staged A/B slot)
+                    //  Tap 2 on Ready -> warm-reboots cleanly into the staged A/B slot)
                     if i == ui::UPDATE {
                         violet::haptic("tick");
                         match s.update {
                             Some(update_card::Banner::Ready(_)) => {
-                                println!("home: update ready -> power off");
-                                if violet::sys("power off") != "ok" {
+                                println!("home: update ready -> power reboot");
+                                if violet::sys("power reboot") != "ok" && violet::sys("power off") != "ok" {
                                     let _ = violet::sys("set ui.settings updates");
                                     let _ = violet::sys("open /apps/settings");
                                 }
