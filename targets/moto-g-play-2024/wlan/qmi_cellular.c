@@ -1597,6 +1597,7 @@ static struct {
 } cell;
 
 static uint32_t qmi_bearer_gen = 1u;
+static uint8_t cell_modem_resetting;
 
 static void cell_bump_bearer_gen(void)
 {
@@ -1661,7 +1662,9 @@ static uint8_t cell_compute_bars(uint8_t registered, int16_t rsrp_dbm, int16_t r
 
 static void cell_update_state(void)
 {
-    if (cell.st.wds_up != 0) {
+    if (cell_modem_resetting) {
+        cell.st.state = FG_CELL_STATE_ERROR;
+    } else if (cell.st.wds_up != 0) {
         cell.st.state = FG_CELL_STATE_ONLINE;
     } else if (cell.st.probe_only || cell.st.enabled == 2u) {
         cell.st.state = (cell.dms.up || cell.uim.up || cell.nas.up)
@@ -1727,6 +1730,7 @@ static void cell_clear_wds_addresses(int clear_v4, int clear_v6)
 
 void fg_cell_qmi_reset(void)
 {
+    cell_modem_resetting = 0u;
     FgQmiSendFn saved_send = cell.send_fn ? cell.send_fn : fg_qrtr_send;
     FgQmiLookupFn saved_lookup = cell.lookup_fn ? cell.lookup_fn : fg_qrtr_service_lookup;
     void (*saved_log)(const char *, unsigned long) = cell.log_fn;
@@ -3033,9 +3037,60 @@ static void cell_tick_wds_one(struct WdsClientState *wc, unsigned long now_ms, i
     }
 }
 
+void fg_cell_qmi_on_modem_reset(int resetting)
+{
+    if (!cell.send_fn) fg_cell_qmi_reset();
+    cell_modem_resetting = (uint8_t)(resetting != 0);
+    if (!cell_modem_resetting) {
+        cell_update_state();
+        return;
+    }
+    fg_cell_qmi_on_service(QMI_SVC_WDS, 0u, cell.wds.node, cell.wds.port, 0);
+    fg_cell_qmi_on_service(QMI_SVC_NAS, 0u, cell.nas.node, cell.nas.port, 0);
+    fg_cell_qmi_on_service(QMI_SVC_PDC, 0u, cell.pdc.node, cell.pdc.port, 0);
+    fg_cell_qmi_on_service(QMI_SVC_UIM, 0u, cell.uim.node, cell.uim.port, 0);
+    fg_cell_qmi_on_service(QMI_SVC_DMS, 0u, cell.dms.node, cell.dms.port, 0);
+    cell.dms_wait.waiting = 0u;
+    cell.uim_wait.waiting = 0u;
+    cell.pdc_wait.waiting = 0u;
+    cell.nas_wait.waiting = 0u;
+    cell.wds_c[0].wait.waiting = 0u;
+    cell.wds_c[1].wait.waiting = 0u;
+    cell.st.dms_mode = 0xffu;
+    cell.st.nas_registered = 0u;
+    cell.st.ps_attached = 0u;
+    cell.st.roaming = 0u;
+    cell.st.rat = 0u;
+    cell.st.rsrp_dbm = 0;
+    cell.st.rsrq_db = 0;
+    cell.st.snr_tenth_db = 0;
+    cell.st.rssi_dbm = 0;
+    cell_clear_rf_band();
+    cell_clear_chan_rate();
+    cell_clear_wds_addresses(1, 1);
+#ifdef FOGONA_RADIO
+    if (cell.ipa_clk_voted) {
+        fg_cell_ipa_set_clock_active(0);
+        fg_ipa_clock_vote(0);
+        cell.ipa_clk_voted = 0u;
+    }
+#endif
+    cell_update_state();
+}
+
 void fg_cell_qmi_tick(unsigned long now_ms)
 {
     if (!cell.send_fn) fg_cell_qmi_reset();
+    if (cell_modem_resetting) {
+#ifdef FOGONA_RADIO
+        if (cell.ipa_clk_voted) {
+            fg_cell_ipa_set_clock_active(0);
+            fg_ipa_clock_vote(0);
+            cell.ipa_clk_voted = 0u;
+        }
+#endif
+        return;
+    }
     cell_sync_registry();
     cell_tick_dms(now_ms);
     cell_tick_uim(now_ms);

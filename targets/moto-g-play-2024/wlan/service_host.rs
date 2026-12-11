@@ -149,6 +149,14 @@ mod hardware {
     #[no_mangle]
     extern "C" fn cell_netif_apply_config(_: *const CellBearerCfg) -> i32 { 0 }
     #[no_mangle]
+    extern "C" fn cell_netif_close() {
+        with(|h| {
+            h.cell_online = false;
+            h.cell_default = false;
+            h.cell_clat = false;
+        });
+    }
+    #[no_mangle]
     extern "C" fn cell_netif_sync_route(wifi_online: i32, _: i32) -> i32 {
         with(|h| {
             h.cell_sync_calls += 1;
@@ -687,4 +695,59 @@ fn active_burst_gate_yields_through_grace_window_and_idles_after() {
     assert!(gate.should_yield(true, start, grace));
     assert!(gate.should_yield(false, start.wrapping_add(2), grace));
     assert!(!gate.should_yield(false, start.wrapping_add(3), grace));
+}
+
+#[test]
+fn modem_fatal_ssr_tears_down_wifi_and_cellular_to_offline() {
+    let _lock = SERIAL.lock().unwrap();
+    let a = ap(1, 1, 6);
+    let mut r = radio(&[a]);
+    hardware::with(|h| {
+        h.cell_qmi = c_zero_init();
+        h.cell_qmi.enabled = 1;
+        h.cell_qmi.state = 5;
+        h.cell_qmi.wds_up = 2;
+        h.cell_online = true;
+        h.cell_default = false;
+        h.cell_clat = true;
+        h.sockets_online_calls.clear();
+        h.cell_route_calls.clear();
+    });
+    let token = join(&mut r, a);
+    complete(&mut r, 1);
+    assert_eq!(r.dispatch(&token).op, OK);
+    assert_eq!(r.connected, a.profile_id());
+
+    // Simulate MPSS fatal SSR while both Wi-Fi was connected and Cellular was online:
+    // transport becomes unavailable, leave_step succeeds cleanly (no permanent drain wedge),
+    // cellular netif closes, and sockets transition to offline (0 -> ENETUNREACH).
+    r.recovery = Some((r.active_profile().unwrap(), 0, 2));
+    hardware::with(|h| {
+        h.stopped = false;
+        h.cell_qmi.state = 6; /* FG_CELL_STATE_ERROR */
+        h.cell_qmi.wds_up = 0;
+    });
+    assert!(r.sync_transport_available(false));
+    assert!(!r.available);
+    assert_eq!(r.connected, 0);
+    assert!(r.recovery.is_none());
+    hardware::with(|h| assert_eq!(h.stage, 1));
+
+    // Draining must finish cleanly without returning to an endless wedge even with stopped == false.
+    r.advance(10);
+    assert!(!r.draining);
+    assert!(r.recovery.is_none());
+
+    // Simulate Radio::run socket online arbitration once transport is dead.
+    let cell_up = r.available && unsafe { cell_netif_is_online() } != 0;
+    let online = r.available && (r.connected != 0 || cell_up);
+    assert!(!cell_up);
+    assert!(!online);
+    unsafe { open_sockets_poll(SOCKETS, online as u32) };
+    hardware::with(|h| {
+        assert!(!h.cell_online);
+        assert_eq!(h.sockets_online_calls.last().copied(), Some(0));
+    });
+    r.sync_cellular();
+    hardware::with(|h| assert!(!h.cell_online));
 }

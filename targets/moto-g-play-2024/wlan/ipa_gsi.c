@@ -213,6 +213,7 @@ static int modem_fatal_latched(void)
 static void latch_modem_resetting(void)
 {
     s_ipa.stats.modem_resetting = 1u;
+    s_ipa.stats.clock_active = 0u;
     s_ipa.stats.gsi_ready = 0u;
     s_ipa.stats.sram_initialized = 0u;
     s_ipa.stats.wda_configured = 0u;
@@ -2035,6 +2036,7 @@ void fg_cell_set_modem_resetting(int resetting)
 {
     if (resetting) {
         latch_modem_resetting();
+        ipa_notify_smp2p_clock(0);
     } else {
         s_ipa.stats.modem_resetting = 0u;
         if (s_ipa.stats.clock_active && s_ipa.stats.initialized &&
@@ -2623,9 +2625,9 @@ static void step_qmi_handshake(void)
 void fg_cell_ipa_poll(void)
 {
     if (!s_ipa.stats.initialized || modem_fatal_latched()) {
-        if (s_ipa.stats.initialized) {
-            if (!s_ipa.stats.modem_resetting) latch_modem_resetting();
-            s_ipa.stats.bus_guard_blocks++;
+        if (s_ipa.stats.initialized && !s_ipa.stats.modem_resetting) {
+            latch_modem_resetting();
+            ipa_notify_smp2p_clock(0);
             publish_handoff_to(s_ipa.handoff_va);
         }
         return;
@@ -2697,6 +2699,10 @@ int fg_cell_qmap_tx(uint8_t mux_id, const uint8_t *ip_pkt, uint16_t len)
     uint16_t buf_slot, qlen = 0u;
     int rc;
 
+    if ((s_ipa.stats.modem_resetting || s_ipa.hw_configured) && !bus_access_allowed()) {
+        publish_handoff_to(s_ipa.handoff_va);
+        return -1;
+    }
     if (!fg_cell_ipa_ready()) return -1;
     if (s_ipa.stats.tx_flow_paused) return -2;
     if (tx_inflight_count() >= FG_IPA_TX_MAX_INFLIGHT) return -2;

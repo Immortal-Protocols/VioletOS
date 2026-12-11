@@ -498,6 +498,24 @@ static unsigned fg_append_str(unsigned char *dst, unsigned pos, unsigned cap, co
   while (*s && pos < cap) dst[pos++] = (unsigned char)*s++;
   return pos;
 }
+static unsigned fg_append_ascii(unsigned char *dst, unsigned pos, unsigned cap,
+                                const char *k, const volatile void *raw, unsigned max_len,
+                                int dash_if_empty) {
+  const volatile unsigned char *src = (const volatile unsigned char *)raw;
+  if (!src[0] && !dash_if_empty) return pos;
+  pos = fg_append_str(dst, pos, cap, k);
+  if (!src[0]) {
+    if (pos < cap) dst[pos++] = '-';
+  } else {
+    for (unsigned j = 0; j < max_len && pos < cap; ++j) {
+      unsigned char c = src[j];
+      if (!c) break;
+      dst[pos++] = (c >= 0x20u && c < 0x7fu) ? c : '.';
+    }
+  }
+  if (pos < cap) dst[pos++] = '\n';
+  return pos;
+}
 static unsigned fg_append_hex(unsigned char *dst, unsigned pos, unsigned cap, unsigned long v) {
   static const char d[] = "0123456789abcdef";
   pos = fg_append_str(dst, pos, cap, "0x");
@@ -1159,17 +1177,34 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
                          ((unsigned long)mcd->mmi_smem_status << 32) |
                          ((unsigned long)(mcd->mmi_smem_rev & 0xffffu) << 16) |
                          (unsigned long)(mcd->mmi_smem_radio & 0xffffu));
-        p = fg_append_str(dst, p, cap, "cell_mmi_dev ");
-        if (!mcd->mmi_smem_dev[0]) {
-          if (p < cap) dst[p++] = '-';
-        } else {
-          for (unsigned j = 0; j < sizeof(mcd->mmi_smem_dev) && p < cap; ++j) {
-            unsigned char c = (unsigned char)mcd->mmi_smem_dev[j];
-            if (!c) break;
-            dst[p++] = (c >= 0x20u && c < 0x7fu) ? c : '.';
-          }
-        }
-        if (p < cap) dst[p++] = '\n';
+        p = fg_append_ascii(dst, p, cap, "cell_mmi_dev ", mcd->mmi_smem_dev,
+                            sizeof(mcd->mmi_smem_dev), 1);
+      }
+    }
+    {
+      const volatile struct FgFwInfoHandoff *fwi =
+          (const volatile struct FgFwInfoHandoff *)((uintptr_t)fg_wlan_status + FG_FW_INFO_HANDOFF_OFFSET);
+      if (fwi->magic == FG_FW_INFO_HANDOFF_MAGIC) {
+        p = fg_append_kv(dst, p, cap, "fw_src       ",
+                         ((unsigned long)fwi->fw_source << 24) |
+                         ((unsigned long)(uint8_t)fwi->matched_entry << 16) |
+                         ((unsigned long)fwi->allow_any_signed << 8) |
+                         ((unsigned long)fwi->used_fallback_slot << 4) |
+                         (fwi->loaded_lun & 0xfu));
+        p = fg_append_kv(dst, p, cap, "fw_m_mdt     ", fwi->modem_mdt_sha32);
+        p = fg_append_kv(dst, p, cap, "fw_modem_sha ", fwi->modem_sha32);
+        p = fg_append_kv(dst, p, cap, "fw_wlan_sha  ", fwi->wlanmdsp_sha32);
+        p = fg_append_ascii(dst, p, cap, "fw_label     ", fwi->label, sizeof(fwi->label), 1);
+      }
+      const volatile struct FgCrashDiagHandoff *cr =
+          (const volatile struct FgCrashDiagHandoff *)((uintptr_t)fg_wlan_status + FG_CRASH_DIAG_HANDOFF_OFFSET);
+      if (cr->magic == FG_CRASH_DIAG_HANDOFF_MAGIC && cr->flags) {
+        p = fg_append_kv(dst, p, cap, "cell_crash_fl ",
+                         ((unsigned long)cr->crash_uptime_ms << 32) |
+                         ((unsigned long)(cr->smem611_len & 0xffffu) << 16) |
+                         (cr->flags & 0xffffu));
+        p = fg_append_ascii(dst, p, cap, "cell_crash_421 ", cr->smem421, sizeof(cr->smem421), 0);
+        p = fg_append_ascii(dst, p, cap, "cell_crash_611 ", cr->smem611, sizeof(cr->smem611), 0);
       }
     }
     const volatile struct FgIpaHandoff *ih =
