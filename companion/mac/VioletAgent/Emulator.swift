@@ -3677,9 +3677,7 @@ extension Emulator {
             let input = try Self.decodeCapabilityInput(AppRollbackInput.self, from: argumentsData)
             let res = try await rollbackHotSwap(
                 name: input.name,
-                toStock: input.toStock,
-                launch: input.launch,
-                persist: input.persist
+                toStock: input.toStock
             )
             return .json(try Self.encodeCapabilityJSON(res))
 
@@ -3724,7 +3722,7 @@ extension Emulator {
                 "bytes": data.count,
             ]))
 
-        case .status, .osStatus, .osInitfsList, .screenshot, .logs, .appsList, .glassStatus, .shmStats, .capabilitiesList:
+        case .status, .osStatus, .osInitfsList, .screenshot, .logs, .appsList, .glassStatus, .shmStats, .capabilitiesList, .uiTree, .uiRegionColor:
             throw CapabilityError.internalError("Fast-read capability '\(capability.rawValue)' routed to execute().")
         }
     }
@@ -3760,7 +3758,7 @@ extension Emulator {
         }
 
         // Preflight Command Line Tools only when no hermetic toolchain is active.
-        if HermeticToolchain.shared.toolchainDirectory == nil {
+        if !HermeticToolchain.shared.isAvailable {
             let clt = try? await Self.runSubprocess(
                 executableURL: URL(fileURLWithPath: "/usr/bin/xcode-select"),
                 arguments: ["-p"],
@@ -3883,6 +3881,61 @@ extension Emulator {
             "workspacePath": validatedWS.path,
         ]
         return try Self.encodeCapabilityJSONObject(out)
+    }
+
+    @MainActor
+    func installApp(
+        name: String,
+        title: String? = nil,
+        bundleData: Data? = nil,
+        binaryData: Data? = nil,
+        manifestText: String? = nil,
+        launch: Bool = false
+    ) async throws -> (method: String, ok: Bool) {
+        let cleanName = try CapabilityPathValidator.validateAppName(name)
+        guard ramInspector.isAttached else {
+            throw CapabilityError.conflict("Emulator must be running with RAM attached to install user apps.")
+        }
+        let payload: Data
+        if let bundleData {
+            guard bundleData.starts(with: Data("VBDL1\0\0\0".utf8)) else {
+                throw CapabilityError.invalidArgument("Bundle file is not a valid VBDL1 archive.")
+            }
+            payload = bundleData
+        } else if let binaryData {
+            try EmulatorCPIO.validateAArch64ELF(binaryData)
+            if binaryData.starts(with: Data("#!".utf8)) {
+                try await AppDelegate.shared.ensureEmulatorPythonAndFont()
+            }
+            payload = try EmulatorVBDL1.packSingleApp(
+                name: cleanName,
+                binaryData: binaryData,
+                manifestText: manifestText
+            )
+        } else {
+            throw CapabilityError.invalidArgument("Provide either bundleData or binaryData.")
+        }
+        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok: Bool
+        let method: String
+        if ramInspector.shmRing.isGuestReady {
+            method = "vshm"
+            ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
+                ramInspector.shmRing.installArtifact(name: cleanName, title: cleanTitle, data: payload, rawELF: false).ok
+            }.value
+        } else {
+            method = "ram"
+            ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
+                ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: payload)
+            }.value
+        }
+        guard ok else {
+            throw CapabilityError.internalError("Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.")
+        }
+        if launch {
+            _ = try? await launchApp(name: cleanName)
+        }
+        return (method: method, ok: true)
     }
 
     private func executeAppsInstall(
