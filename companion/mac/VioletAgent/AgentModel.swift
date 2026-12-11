@@ -2331,7 +2331,12 @@ final class AgentModel: ObservableObject {
                 phonePythonHTTPS = nil
                 phoneChecksPython = false
                 phoneMulaw = false
-                if let key = phone?.key { appModel.drop(phone: key) }
+                if let key = phone?.key {
+                    appModel.drop(phone: key)
+                    if phone?.relay != PhoneLink.emulatorRelay {
+                        host.phoneTwinSync.handlePhoneOffline(phoneKey: key)
+                    }
+                }
             }
             agent.phone(online: up)
             if up {
@@ -2385,6 +2390,10 @@ final class AgentModel: ObservableObject {
             }
         case .appImage(let data):
             if let key = phone?.key { appModel.part(data, phone: key) }
+        case .twinChunk(let reqID, let offset, let data):
+            if let p = phone, p.relay != PhoneLink.emulatorRelay {
+                host.phoneTwinSync.handleFetchChunk(phoneKey: p.key, reqID: reqID, offset: offset, data: data)
+            }
         case .shield(let data):
             guard let session = shieldSession else { return }
             shield.receiveAgent(data, session: session) { [weak self] warning in
@@ -2692,6 +2701,24 @@ final class AgentModel: ObservableObject {
         case "accept_offer", "dismiss_offer", "offer_status":
             let arch = phoneArch ?? phone?.architecture ?? "aarch64"
             host.promotionService.handlePhoneMessage(o, fromPhoneKey: phone?.key, targetArch: arch)
+        case "phone_state_changed":
+            if let p = phone, p.relay != PhoneLink.emulatorRelay,
+               let gen = PhoneTwinSyncEngine.parseUInt64(o["generation"]) {
+                let commit = (o["base_commit"] as? String) ?? ""
+                host.phoneTwinSync.handleStateChanged(phoneKey: p.key, generation: gen, baseCommit: commit)
+            }
+        case "twin_manifest":
+            if let p = phone, p.relay != PhoneLink.emulatorRelay {
+                host.phoneTwinSync.handleManifestResponse(phoneKey: p.key, json: o)
+            }
+        case "twin_fetch_start":
+            if let p = phone, p.relay != PhoneLink.emulatorRelay {
+                host.phoneTwinSync.handleFetchStart(phoneKey: p.key, json: o)
+            }
+        case "twin_fetch_end":
+            if let p = phone, p.relay != PhoneLink.emulatorRelay {
+                host.phoneTwinSync.handleFetchEnd(phoneKey: p.key, json: o)
+            }
         case "overlay_status":
             if let enrolled = o["enrolled"] as? Bool { overlayEnrolled = enrolled }
             if let base = o["base"] as? String, !base.isEmpty { overlayBaseHex = base.lowercased() }
@@ -2768,6 +2795,17 @@ final class AgentModel: ObservableObject {
                 phoneHelloDone = true
                 runQueuedMission()
                 missionBuilds.suffix(12).forEach(sendMissionStatus)
+                if let p = phone, p.relay != PhoneLink.emulatorRelay,
+                   let twinSupported = o["twin"] as? Bool, twinSupported,
+                   let gen = PhoneTwinSyncEngine.parseUInt64(o["state_generation"]) {
+                    let baseCommit = (o["base_commit"] as? String) ?? ""
+                    host.phoneTwinSync.handlePhoneHello(
+                        phoneKey: p.key,
+                        baseCommit: baseCommit,
+                        stateGeneration: gen,
+                        twinSupported: true
+                    )
+                }
                 deliverReadyMission()
                 if phone?.isEmulator != true, let peer = phone?.key {
                     let macName = Host.current().localizedName ?? "Your Mac"
