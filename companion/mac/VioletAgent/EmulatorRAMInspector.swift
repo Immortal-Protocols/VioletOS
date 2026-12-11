@@ -14,6 +14,18 @@ struct EmulatorCompositorTelemetry: Codable, Equatable {
     let maxTicks: UInt32
     let totalTicks: UInt32
     let kilopixels: UInt32
+
+    var lastFrameMs: Double {
+        ticksPerMs > 0 ? Double(lastTicks) / Double(ticksPerMs) : 0
+    }
+
+    var maxFrameMs: Double {
+        ticksPerMs > 0 ? Double(maxTicks) / Double(ticksPerMs) : 0
+    }
+
+    var avgFrameMs: Double {
+        (frames > 0 && ticksPerMs > 0) ? (Double(totalTicks) / Double(frames)) / Double(ticksPerMs) : 0
+    }
 }
 
 struct EmulatorPowerState: Codable, Equatable {
@@ -200,15 +212,16 @@ final class EmulatorRAMInspector {
         return Self.makeCGImage(from: pixels)
     }
 
-    /// Snapshot only when dirty sequence changed or `force == true` (for 30 Hz UI polling).
+    /// Snapshot only when dirty sequence changed or `force == true` (for 60 Hz UI polling).
     func pollFramebufferIfChanged(
         lastSeq: UInt32,
         force: Bool,
         requireVisibleContent: Bool
-    ) -> (image: CGImage, seq: UInt32, hasDirtyMagic: Bool)? {
+    ) -> (image: CGImage, seq: UInt32, hasDirtyMagic: Bool, seqChanged: Bool)? {
         var snapshotData: Data?
         var nextSeq: UInt32 = 0
         var hasDirtyMagic = false
+        var seqChanged = false
 
         lock.lock()
         if let fb = framebufferRegion {
@@ -216,7 +229,8 @@ final class EmulatorRAMInspector {
             hasDirtyMagic = UInt32(littleEndian: dirty[0]) == Self.dirtyMagic
             if !requireVisibleContent || hasDirtyMagic || Self.sampleVisiblePixels(in: fb.view) {
                 nextSeq = hasDirtyMagic ? UInt32(littleEndian: dirty[3]) : 0
-                if nextSeq != lastSeq || force {
+                seqChanged = (nextSeq != lastSeq)
+                if seqChanged || force {
                     snapshotData = Data(bytes: fb.view, count: Self.framebufferBytes)
                 }
             }
@@ -224,7 +238,7 @@ final class EmulatorRAMInspector {
         lock.unlock()
 
         guard let snapshotData, let image = Self.makeCGImage(from: snapshotData) else { return nil }
-        return (image, nextSeq, hasDirtyMagic)
+        return (image, nextSeq, hasDirtyMagic, seqChanged)
     }
 
     func framebufferPNG() -> Data? {

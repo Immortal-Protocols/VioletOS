@@ -36,6 +36,13 @@ enum EmulatorControlError: Error, LocalizedError {
     }
 }
 
+struct EmulatorBootMetrics: Codable, Equatable {
+    var accel: String
+    var firstFrameMs: Int?
+    var homeStartedMs: Int?
+    var bootHealthyMs: Int?
+}
+
 final class Emulator: ObservableObject {
     enum State: Equatable { case off, missing, starting, running, failed(String) }
 
@@ -49,11 +56,17 @@ final class Emulator: ObservableObject {
     @Published private(set) var compositorTelemetry: EmulatorCompositorTelemetry?
     @Published private(set) var powerState: EmulatorPowerState?
     @Published private(set) var lastActionError: String?
+    @Published private(set) var activeAccelerator: EmulatorAccelerator = .tcg
+    @Published private(set) var configuredAccelPolicy: EmulatorAccelPolicy = .auto
+    @Published private(set) var accelFallbackReason: String?
+    @Published private(set) var pollFPS: Double = 0
+    @Published private(set) var bootMetrics: EmulatorBootMetrics?
     @Published var watchdogBannerDismissed = false
 
     let supportDirectory: URL
     let processGuard: EmulatorProcessGuard
     let osStore: EmulatorOSStore
+    let hvfStore: EmulatorHVFStore
     let ramInspector = EmulatorRAMInspector()
 
     var logsDirectory: URL { supportDirectory.appendingPathComponent("emulator/logs", isDirectory: true) }
@@ -96,12 +109,21 @@ final class Emulator: ObservableObject {
     private var firstFrameAtUptime: DispatchTime?
     private var serialLogStartOffset: UInt64 = 0
     private var runtimeLogStartOffset: UInt64 = 0
+    private var qemuLogStartOffset: UInt64 = 0
     private var launchBootPendingVerify = false
     private var launchHasHomeInInitfs = true
     private var launchHasAgentInInitfs = true
     private var launchHasProvisionedState = false
     private var homeStartedAtUptime: DispatchTime?
+    private var bootHealthyAtUptime: DispatchTime?
     private var launchGeneration = 0
+    private var stopEpoch: UInt64 = 0
+    private var watchdogDispatchedForGen = -1
+    private var activeResolved: ResolvedEmulatorSource?
+    private var activeHVFFingerprint: EmulatorHVFStore.Fingerprint?
+    private var effectiveLaunchPolicy: EmulatorAccelPolicy = .auto
+    private var fallbackAttemptedForSession = false
+    private var pollFrameTimestampsNs: [UInt64] = []
     private var lastWritten = Date.distantPast
     private var lifecycleBusy = false
     private var lifecycleWaiters: [CheckedContinuation<Void, Never>] = []
@@ -114,6 +136,9 @@ final class Emulator: ObservableObject {
         self.supportDirectory = support
         self.processGuard = EmulatorProcessGuard(supportDirectory: support)
         self.osStore = EmulatorOSStore(supportDirectory: support)
+        self.hvfStore = EmulatorHVFStore(supportDirectory: support)
+        let policy = EmulatorAccelPolicy.resolvePolicy(defaults: AgentIsolation.defaults)
+        self.configuredAccelPolicy = policy
         let b = BundledEmulatorSource.discover()
         let resolved = osStore.resolve(
             bundled: b,
@@ -122,6 +147,13 @@ final class Emulator: ObservableObject {
             localCheckout: nil
         )
         self.osStatus = osStore.status(bundled: b, resolved: resolved)
+        if policy == .tcg {
+            self.activeAccelerator = .tcg
+        } else if let r = resolved, r.usesBundledQemu {
+            self.activeAccelerator = EmulatorHVFPreflight.check(qemuBinary: r.qemuBinary).supported ? .hvf : .tcg
+        } else {
+            self.activeAccelerator = EmulatorHVFPreflight.isHostHypervisorSupported ? .hvf : .tcg
+        }
 
         if !Self.isNonDaemonInvocation {
             DispatchQueue.main.async { [weak self] in
@@ -254,6 +286,33 @@ final class Emulator: ObservableObject {
         }
     }
 
+    func setAccelPolicy(_ policy: EmulatorAccelPolicy, clearFallbackCache: Bool = true) {
+        let apply: () -> Void = { [weak self] in
+            guard let self else { return }
+            AgentIsolation.defaults.set(policy.rawValue, forKey: EmulatorAccelPolicy.defaultsKey)
+            self.configuredAccelPolicy = EmulatorAccelPolicy.resolvePolicy(defaults: AgentIsolation.defaults)
+            self.accelFallbackReason = nil
+            if clearFallbackCache && policy != .tcg {
+                self.hvfStore.clear()
+            }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
+    @MainActor
+    func retryWithHVF() async throws {
+        setAccelPolicy(.auto, clearFallbackCache: true)
+        if on || process != nil {
+            try await reboot(accelOverride: .auto)
+        } else {
+            try await startAndReport(accelOverride: .auto)
+        }
+    }
+
     func start() {
         let run: () -> Void = { [weak self] in
             guard let self else { return }
@@ -277,7 +336,7 @@ final class Emulator: ObservableObject {
     }
 
     @MainActor
-    func startAndReport() async throws {
+    func startAndReport(accelOverride: EmulatorAccelPolicy? = nil) async throws {
         await enterLifecycleGate()
         defer { leaveLifecycleGate() }
         if !Self.isNonDaemonInvocation {
@@ -287,7 +346,7 @@ final class Emulator: ObservableObject {
             await stopAndWaitUnlocked(deactivateHost: true)
         }
         if on { return }
-        startNow()
+        startNow(accelOverride: accelOverride)
         if case .failed(let why) = state {
             throw EmulatorControlError.internalError(why)
         }
@@ -296,7 +355,7 @@ final class Emulator: ObservableObject {
         }
     }
 
-    private func startNow() {
+    private func startNow(accelOverride: EmulatorAccelPolicy? = nil) {
         guard !on else { return }
         lastActionError = nil
         guard let resolved = resolveSource() else {
@@ -305,9 +364,9 @@ final class Emulator: ObservableObject {
             return
         }
         if resolved.usesBundledQemu {
-            startWithResolved(resolved)
+            startWithResolved(resolved, accelOverride: accelOverride)
         } else if let checkoutRoot = resolved.checkoutRoot {
-            startFromCheckout(checkoutRoot, resolved: resolved)
+            startFromCheckout(checkoutRoot, resolved: resolved, accelOverride: accelOverride)
         } else {
             state = .missing
             refreshOSStatus()
@@ -317,6 +376,7 @@ final class Emulator: ObservableObject {
     func stop() {
         let run: () -> Void = { [weak self] in
             guard let self else { return }
+            self.stopEpoch &+= 1
             if !self.lifecycleBusy, let p = self.process {
                 self.stopping = true
                 self.intentionalRestart = false
@@ -346,6 +406,9 @@ final class Emulator: ObservableObject {
 
     @MainActor
     private func stopAndWaitUnlocked(deactivateHost: Bool) async {
+        if deactivateHost {
+            stopEpoch &+= 1
+        }
         guard let p = process else {
             teardown(deactivateHost: deactivateHost)
             state = .off
@@ -423,14 +486,14 @@ final class Emulator: ObservableObject {
     }
 
     @MainActor
-    func reboot() async throws {
+    func reboot(accelOverride: EmulatorAccelPolicy? = nil) async throws {
         await enterLifecycleGate()
         defer { leaveLifecycleGate() }
         let wasRunning = on || process != nil
         if wasRunning {
             await stopAndWaitUnlocked(deactivateHost: false)
         }
-        startNow()
+        startNow(accelOverride: accelOverride)
         if case .failed(let why) = state {
             throw EmulatorControlError.internalError(why)
         }
@@ -452,13 +515,20 @@ final class Emulator: ObservableObject {
         guard ok else {
             throw EmulatorControlError.internalError("QMP system_reset failed or timed out.")
         }
+        launchGeneration += 1
+        watchdogDispatchedForGen = -1
         lastSeq = .max
         bootHealthyRecorded = false
         bootStartUptime = .now()
         firstFrameAtUptime = nil
         homeStartedAtUptime = nil
+        bootHealthyAtUptime = nil
+        pollFrameTimestampsNs.removeAll()
+        pollFPS = 0
+        bootMetrics = EmulatorBootMetrics(accel: activeAccelerator.rawValue, firstFrameMs: nil, homeStartedMs: nil, bootHealthyMs: nil)
         serialLogStartOffset = Self.currentFileSize(serialLogURL)
         runtimeLogStartOffset = Self.currentFileSize(runtimeLogURL)
+        qemuLogStartOffset = Self.currentFileSize(qemuLogURL)
         launchHasProvisionedState = EmulatorProvisioner.loadState(in: supportDirectory.appendingPathComponent("emulator", isDirectory: true)) != nil
         osStore.recordBootLaunch(layer: activeLayer)
         let refreshedStatus = osStore.status(bundled: bundled, resolved: resolveSource())
@@ -476,6 +546,7 @@ final class Emulator: ObservableObject {
             await stopAndWaitUnlocked(deactivateHost: false)
         }
         try osStore.resetOS(bundled: bundled)
+        hvfStore.clearTransientFailure()
         watchdogBannerDismissed = false
         lastActionError = nil
         refreshOSStatus()
@@ -494,6 +565,7 @@ final class Emulator: ObservableObject {
     func factoryResetDisk(restartIfWasRunning: Bool = false) async throws -> Bool {
         await enterLifecycleGate()
         defer { leaveLifecycleGate() }
+        stopEpoch &+= 1
         let wasRunning = on || process != nil
         if wasRunning {
             await stopAndWaitUnlocked(deactivateHost: true)
@@ -508,6 +580,7 @@ final class Emulator: ObservableObject {
             AppDelegate.shared.forget(emuPhone.key)
         }
         try EmulatorOSStore.factoryResetDisk(supportDirectory: supportDirectory)
+        hvfStore.clear()
         lastActionError = nil
         refreshOSStatus()
         if restartIfWasRunning && wasRunning {
@@ -589,7 +662,82 @@ final class Emulator: ObservableObject {
 
     // MARK: - Launch Paths
 
-    private func startWithResolved(_ resolved: ResolvedEmulatorSource) {
+    private func chooseAccelerator(
+        for resolved: ResolvedEmulatorSource,
+        policy: EmulatorAccelPolicy,
+        forcedAccelerator: EmulatorAccelerator?,
+        existingFallbackReason: String?
+    ) -> (accel: EmulatorAccelerator?, fingerprint: EmulatorHVFStore.Fingerprint?, fallbackReason: String?, failureReason: String?) {
+        let cores = max(1, resolved.plan.cores ?? resolved.manifest.cores)
+        if let forcedAccelerator {
+            let fp = (forcedAccelerator == .hvf)
+                ? EmulatorHVFStore.makeFingerprint(
+                    qemuBinary: resolved.qemuBinary,
+                    imageBinary: resolved.imageBinary,
+                    initfs: resolved.initfs,
+                    cores: cores,
+                    manifestDigests: resolved.manifest.sha256,
+                    usesStockImageDigests: resolved.layer == .stock
+                )
+                : nil
+            return (forcedAccelerator, fp, existingFallbackReason, nil)
+        }
+        if policy == .tcg {
+            return (.tcg, nil, nil, nil)
+        }
+
+        let preflight = EmulatorHVFPreflight.check(qemuBinary: resolved.qemuBinary)
+        if !preflight.supported {
+            let reason = preflight.reason ?? "Apple Hypervisor (HVF) is unavailable."
+            if policy == .hvf {
+                return (nil, nil, nil, reason)
+            }
+            return (.tcg, nil, reason, nil)
+        }
+
+        let fp = EmulatorHVFStore.makeFingerprint(
+            qemuBinary: resolved.qemuBinary,
+            imageBinary: resolved.imageBinary,
+            initfs: resolved.initfs,
+            cores: cores,
+            manifestDigests: resolved.manifest.sha256,
+            usesStockImageDigests: resolved.layer == .stock
+        )
+        if policy == .auto {
+            let skip = hvfStore.shouldSkipHVF(for: fp)
+            if skip.skip {
+                return (.tcg, fp, skip.reason ?? "Previous HVF boot failed for this image.", nil)
+            }
+        }
+        return (.hvf, fp, nil, nil)
+    }
+
+    private func startWithResolved(
+        _ resolved: ResolvedEmulatorSource,
+        forcedAccelerator: EmulatorAccelerator? = nil,
+        fallbackReason: String? = nil,
+        accelOverride: EmulatorAccelPolicy? = nil,
+        isFallbackRetry: Bool = false
+    ) {
+        let policy = accelOverride ?? EmulatorAccelPolicy.resolvePolicy(defaults: AgentIsolation.defaults)
+        configuredAccelPolicy = EmulatorAccelPolicy.resolvePolicy(defaults: AgentIsolation.defaults)
+        if !isFallbackRetry {
+            fallbackAttemptedForSession = false
+        }
+
+        let selection = chooseAccelerator(
+            for: resolved,
+            policy: policy,
+            forcedAccelerator: forcedAccelerator,
+            existingFallbackReason: fallbackReason
+        )
+        guard let chosenAccel = selection.accel else {
+            activeAccelerator = .tcg
+            accelFallbackReason = nil
+            state = .failed(selection.failureReason ?? "HVF is unavailable.")
+            return
+        }
+
         let fm = FileManager.default
         let sessionUUID = UUID().uuidString
         let dir = fm.temporaryDirectory.appendingPathComponent("violet-emulator-\(sessionUUID.prefix(8))")
@@ -611,12 +759,17 @@ final class Emulator: ObservableObject {
             Self.ensureLogFile(qemuLogURL)
             serialLogStartOffset = Self.currentFileSize(serialLogURL)
             runtimeLogStartOffset = Self.currentFileSize(runtimeLogURL)
+            qemuLogStartOffset = Self.currentFileSize(qemuLogURL)
             let initfsEntries = (try? EmulatorCPIO.summarize(at: resolved.initfs)) ?? []
             launchHasHomeInInitfs = initfsEntries.contains { $0.path == "apps/home" || $0.path.hasPrefix("apps/home/") }
             launchHasAgentInInitfs = initfsEntries.contains { $0.path == "apps/agent" || $0.path.hasPrefix("apps/agent/") }
             launchHasProvisionedState = (EmulatorProvisioner.loadState(in: storage.directory) != nil)
             firstFrameAtUptime = nil
             homeStartedAtUptime = nil
+            bootHealthyAtUptime = nil
+            pollFrameTimestampsNs.removeAll()
+            pollFPS = 0
+            watchdogDispatchedForGen = -1
 
             let macPubHex = AppDelegate.shared.identity.publicKey.rawRepresentation.hex
             let existingState = EmulatorProvisioner.loadState(in: storage.directory)
@@ -648,7 +801,8 @@ final class Emulator: ObservableObject {
                 resolved: resolved,
                 storage: storage,
                 ramURL: ramURL,
-                qmpSocketURL: qmpURL
+                qmpSocketURL: qmpURL,
+                accelerator: chosenAccel
             )
 
             let p = Process()
@@ -742,6 +896,12 @@ final class Emulator: ObservableObject {
             activeSessionUUID = sessionUUID
             activeUsesSupervisor = usingSupervisor
             activeLayer = resolved.layer
+            activeResolved = resolved
+            activeHVFFingerprint = selection.fingerprint
+            activeAccelerator = chosenAccel
+            effectiveLaunchPolicy = policy
+            accelFallbackReason = selection.fallbackReason
+            bootMetrics = EmulatorBootMetrics(accel: chosenAccel.rawValue, firstFrameMs: nil, homeStartedMs: nil, bootHealthyMs: nil)
             awaitingProvisioning = needsProvisioning
             bootHealthyRecorded = false
             bootStartUptime = .now()
@@ -773,7 +933,7 @@ final class Emulator: ObservableObject {
             launchBootPendingVerify = bootStatus.bootState.pendingVerify
             osStatus = bootStatus
             AppDelegate.shared.setEmulatorActive(true)
-            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.tick() }
 
             if needsProvisioning {
                 let desired = EmulatorProvisioner.makeState(existing: existingState, macPublicKeyHex: macPubHex)
@@ -814,7 +974,6 @@ final class Emulator: ObservableObject {
                         DispatchQueue.main.async {
                             guard let self, self.launchGeneration == gen else { return }
                             self.awaitingProvisioning = false
-                            self.bootStartUptime = .now()
                         }
                     }
                 }
@@ -830,11 +989,12 @@ final class Emulator: ObservableObject {
         await enterLifecycleGate()
         defer { leaveLifecycleGate() }
         guard launchGeneration == gen, !stopping else { return }
+        let priorPolicy = effectiveLaunchPolicy
         await stopAndWaitUnlocked(deactivateHost: false)
-        startNow()
+        startNow(accelOverride: priorPolicy)
     }
 
-    private func startFromCheckout(_ root: URL, resolved: ResolvedEmulatorSource) {
+    private func startFromCheckout(_ root: URL, resolved: ResolvedEmulatorSource, accelOverride: EmulatorAccelPolicy? = nil) {
         let fm = FileManager.default
         if !AgentIsolation.isIsolated {
             // Only symlink repo/build/local-companion when running non-isolated against a local checkout.
@@ -882,11 +1042,14 @@ final class Emulator: ObservableObject {
                 p.arguments = ["python3", "tools/run.py", viewer.path]
             }
             p.currentDirectoryURL = root
+            let policy = accelOverride ?? EmulatorAccelPolicy.resolvePolicy(defaults: AgentIsolation.defaults)
+            configuredAccelPolicy = EmulatorAccelPolicy.resolvePolicy(defaults: AgentIsolation.defaults)
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
             env["VIOLET_PHONE_BAND"] = "1"
             env["VIOLET_VIEWER_RAM"] = dir.appendingPathComponent("ram-path").path
             env["VIOLET_VIEWER_TOUCH"] = pipe.path
+            env["VIOLET_EMULATOR_ACCEL"] = policy.rawValue
             p.environment = env
             p.standardError = try Self.openLogHandleForAppend(qemuLogURL)
             p.standardOutput = FileHandle.nullDevice
@@ -913,12 +1076,25 @@ final class Emulator: ObservableObject {
             activeSessionUUID = sessionUUID
             activeUsesSupervisor = false
             activeLayer = resolved.layer
+            activeResolved = resolved
+            activeHVFFingerprint = nil
+            effectiveLaunchPolicy = policy
+            fallbackAttemptedForSession = false
+            let checkoutAccel: EmulatorAccelerator = (policy == .tcg) ? .tcg : (EmulatorHVFPreflight.isHostHypervisorSupported ? .hvf : .tcg)
+            activeAccelerator = checkoutAccel
+            accelFallbackReason = nil
+            bootMetrics = EmulatorBootMetrics(accel: checkoutAccel.rawValue, firstFrameMs: nil, homeStartedMs: nil, bootHealthyMs: nil)
             awaitingProvisioning = false
             bootHealthyRecorded = false
             bootStartUptime = .now()
             firstFrameAtUptime = nil
+            bootHealthyAtUptime = nil
+            pollFrameTimestampsNs.removeAll()
+            pollFPS = 0
+            watchdogDispatchedForGen = -1
             serialLogStartOffset = Self.currentFileSize(serialLogURL)
             runtimeLogStartOffset = Self.currentFileSize(runtimeLogURL)
+            qemuLogStartOffset = Self.currentFileSize(qemuLogURL)
             let initfsEntries = (try? EmulatorCPIO.summarize(at: resolved.initfs)) ?? []
             launchHasHomeInInitfs = initfsEntries.contains { $0.path == "apps/home" || $0.path.hasPrefix("apps/home/") }
             launchHasAgentInInitfs = initfsEntries.contains { $0.path == "apps/agent" || $0.path.hasPrefix("apps/agent/") }
@@ -932,7 +1108,7 @@ final class Emulator: ObservableObject {
             launchBootPendingVerify = bootStatus.bootState.pendingVerify
             osStatus = bootStatus
             AppDelegate.shared.setEmulatorActive(true)
-            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.tick() }
         } catch {
             teardown()
             state = .failed("The emulator couldn’t start: \(error.localizedDescription)")
@@ -1292,6 +1468,54 @@ final class Emulator: ObservableObject {
 
     // MARK: - Frame & Watchdog Tick
 
+    private static func elapsedMs(from start: DispatchTime, to end: DispatchTime) -> Int {
+        guard end >= start else { return 0 }
+        let ns = end.uptimeNanoseconds &- start.uptimeNanoseconds
+        return Int(ns / 1_000_000)
+    }
+
+    private func recordPresentedFrameTimestamp() {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        pollFrameTimestampsNs.append(nowNs)
+        let windowNs: UInt64 = 2_000_000_000
+        let cutoff = nowNs > windowNs ? nowNs - windowNs : 0
+        pollFrameTimestampsNs.removeAll { $0 < cutoff }
+        if pollFrameTimestampsNs.count >= 2,
+           let first = pollFrameTimestampsNs.first,
+           nowNs > first {
+            let spanSec = Double(nowNs - first) / 1_000_000_000.0
+            if spanSec > 0.05 {
+                pollFPS = Double(pollFrameTimestampsNs.count - 1) / spanSec
+            }
+        } else {
+            pollFPS = Double(pollFrameTimestampsNs.count)
+        }
+    }
+
+    private func decayIdlePollFPS() {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let windowNs: UInt64 = 2_000_000_000
+        let cutoff = nowNs > windowNs ? nowNs - windowNs : 0
+        pollFrameTimestampsNs.removeAll { $0 < cutoff }
+        if pollFrameTimestampsNs.isEmpty {
+            if pollFPS != 0 { pollFPS = 0 }
+        }
+    }
+
+    private func dispatchWatchdogFailure(reason: String, serialTail: String, gen: Int) {
+        guard watchdogDispatchedForGen != gen else { return }
+        watchdogDispatchedForGen = gen
+        let expectedStop = stopEpoch
+        Task { @MainActor [weak self] in
+            await self?.handleWatchdogFailure(
+                reason: reason,
+                serialTail: serialTail,
+                gen: gen,
+                expectedStopEpoch: expectedStop
+            )
+        }
+    }
+
     private func tick() {
         if awaitingProvisioning {
             if Date().timeIntervalSince(lastSlowPoll) >= 0.5 {
@@ -1299,12 +1523,21 @@ final class Emulator: ObservableObject {
                 if ramInspector.isAttached {
                     ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
                 }
+                let gen = launchGeneration
                 if let refusal = scanSerialForBootRefusal() {
-                    let gen = launchGeneration
                     let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
-                    Task { @MainActor [weak self] in
-                        await self?.handleWatchdogFailure(reason: refusal, serialTail: tail, gen: gen)
-                    }
+                    dispatchWatchdogFailure(reason: refusal, serialTail: tail, gen: gen)
+                    return
+                }
+                let elapsedNs = DispatchTime.now().uptimeNanoseconds &- bootStartUptime.uptimeNanoseconds
+                let limitNs = UInt64(Self.bootTimeoutSeconds * 1_000_000_000)
+                if DispatchTime.now() >= bootStartUptime && elapsedNs >= limitNs {
+                    let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
+                    dispatchWatchdogFailure(
+                        reason: "Emulator boot timed out after \(Int(Self.bootTimeoutSeconds))s.",
+                        serialTail: tail,
+                        gen: gen
+                    )
                 }
             }
             return
@@ -1324,10 +1557,15 @@ final class Emulator: ObservableObject {
             lastSeq = polled.seq
             lastFull = now
             frame = polled.image
+            if polled.seqChanged {
+                recordPresentedFrameTimestamp()
+            }
             if state == .starting {
                 state = .running
-                firstFrameAtUptime = firstFrameAtUptime ?? .now()
-                NSLog("Violet emulator: first frame")
+                let firstAt = firstFrameAtUptime ?? .now()
+                firstFrameAtUptime = firstAt
+                bootMetrics?.firstFrameMs = Self.elapsedMs(from: bootStartUptime, to: firstAt)
+                NSLog("Violet emulator: first frame (%@, %d ms)", activeAccelerator.rawValue, bootMetrics?.firstFrameMs ?? -1)
             }
             if let out = ProcessInfo.processInfo.environment["VIOLET_EMULATOR_FRAME"],
                now.timeIntervalSince(lastWritten) > 3 {
@@ -1339,6 +1577,7 @@ final class Emulator: ObservableObject {
 
         if now.timeIntervalSince(lastSlowPoll) >= 0.5 {
             lastSlowPoll = now
+            decayIdlePollFPS()
             if ramInspector.isAttached {
                 ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
                 compositorTelemetry = ramInspector.readCompositorTelemetry()
@@ -1368,10 +1607,16 @@ final class Emulator: ObservableObject {
         let gen = launchGeneration
         if let refusal = scanSerialForBootRefusal() {
             let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
-            Task { @MainActor [weak self] in
-                await self?.handleWatchdogFailure(reason: refusal, serialTail: tail, gen: gen)
-            }
+            dispatchWatchdogFailure(reason: refusal, serialTail: tail, gen: gen)
             return
+        }
+
+        let runtimeText = readLogText(at: runtimeLogURL, fromOffset: runtimeLogStartOffset)
+        let homeStarted = runtimeText.contains("started /apps/home as pid ")
+        if homeStarted && homeStartedAtUptime == nil {
+            let nowUp = DispatchTime.now()
+            homeStartedAtUptime = nowUp
+            bootMetrics?.homeStartedMs = Self.elapsedMs(from: bootStartUptime, to: nowUp)
         }
 
         if !bootHealthyRecorded {
@@ -1383,26 +1628,17 @@ final class Emulator: ObservableObject {
             if launchBootPendingVerify {
                 if !launchHasHomeInInitfs {
                     let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
-                    Task { @MainActor [weak self] in
-                        await self?.handleWatchdogFailure(reason: "initfs.cpio missing apps/home", serialTail: tail, gen: gen)
-                    }
+                    dispatchWatchdogFailure(reason: "initfs.cpio missing apps/home", serialTail: tail, gen: gen)
                     return
                 }
 
-                let runtimeText = readLogText(at: runtimeLogURL, fromOffset: runtimeLogStartOffset)
                 let serialText = readLogText(at: serialLogURL, fromOffset: serialLogStartOffset)
                 if let failureReason = detectUserspaceBootFailure(runtimeText: runtimeText, serialText: serialText) {
                     let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
-                    Task { @MainActor [weak self] in
-                        await self?.handleWatchdogFailure(reason: failureReason, serialTail: tail, gen: gen)
-                    }
+                    dispatchWatchdogFailure(reason: failureReason, serialTail: tail, gen: gen)
                     return
                 }
 
-                let homeStarted = runtimeText.contains("started /apps/home as pid ")
-                if homeStarted && homeStartedAtUptime == nil {
-                    homeStartedAtUptime = .now()
-                }
                 let requiresOnlineAgent = launchHasAgentInInitfs && launchHasProvisionedState
                 let livenessSatisfied: Bool
                 if requiresOnlineAgent {
@@ -1420,8 +1656,14 @@ final class Emulator: ObservableObject {
                 }
 
                 if livenessSatisfied {
+                    let nowUp = DispatchTime.now()
                     bootHealthyRecorded = true
+                    bootHealthyAtUptime = nowUp
+                    bootMetrics?.bootHealthyMs = Self.elapsedMs(from: bootStartUptime, to: nowUp)
                     launchBootPendingVerify = false
+                    if activeAccelerator == .hvf, let fp = activeHVFFingerprint {
+                        hvfStore.recordHealthy(fingerprint: fp)
+                    }
                     osStore.recordBootHealthy()
                     refreshOSStatus()
                     return
@@ -1429,7 +1671,13 @@ final class Emulator: ObservableObject {
             } else {
                 let guestAlive = ramInspector.hasOLOGActivity() || emulatorOnline
                 if displayAlive && guestAlive {
+                    let nowUp = DispatchTime.now()
                     bootHealthyRecorded = true
+                    bootHealthyAtUptime = nowUp
+                    bootMetrics?.bootHealthyMs = Self.elapsedMs(from: bootStartUptime, to: nowUp)
+                    if activeAccelerator == .hvf, let fp = activeHVFFingerprint {
+                        hvfStore.recordHealthy(fingerprint: fp)
+                    }
                     osStore.recordBootHealthy()
                     refreshOSStatus()
                     return
@@ -1440,13 +1688,11 @@ final class Emulator: ObservableObject {
             let limitNs = UInt64(Self.bootTimeoutSeconds * 1_000_000_000)
             if DispatchTime.now() >= bootStartUptime && elapsedNs >= limitNs {
                 let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
-                Task { @MainActor [weak self] in
-                    await self?.handleWatchdogFailure(
-                        reason: "Emulator boot timed out after \(Int(Self.bootTimeoutSeconds))s.",
-                        serialTail: tail,
-                        gen: gen
-                    )
-                }
+                dispatchWatchdogFailure(
+                    reason: "Emulator boot timed out after \(Int(Self.bootTimeoutSeconds))s.",
+                    serialTail: tail,
+                    gen: gen
+                )
             }
         }
     }
@@ -1484,15 +1730,105 @@ final class Emulator: ObservableObject {
     }
 
     @MainActor
-    private func handleWatchdogFailure(reason: String, serialTail: String, gen: Int) async {
-        guard launchGeneration == gen, !stopping, !intentionalRestart, !bootHealthyRecorded else { return }
+    private func performHVFFallbackToTCG(
+        expectedGen: Int,
+        expectedStopEpoch: UInt64,
+        resolved: ResolvedEmulatorSource,
+        policy: EmulatorAccelPolicy,
+        reason: String
+    ) async {
+        guard launchGeneration == expectedGen,
+              stopEpoch == expectedStopEpoch,
+              !stopping,
+              !intentionalRestart else {
+            return
+        }
         await enterLifecycleGate()
         defer { leaveLifecycleGate() }
-        guard launchGeneration == gen, !stopping, !intentionalRestart, !bootHealthyRecorded else { return }
+        guard launchGeneration == expectedGen,
+              stopEpoch == expectedStopEpoch,
+              !stopping,
+              !intentionalRestart else {
+            return
+        }
+        fallbackAttemptedForSession = true
+        let fbReason = "HVF unavailable (\(reason)); running on TCG."
+        NSLog("Violet emulator: %@", fbReason)
+        startWithResolved(
+            resolved,
+            forcedAccelerator: .tcg,
+            fallbackReason: fbReason,
+            accelOverride: policy,
+            isFallbackRetry: true
+        )
+    }
+
+    @MainActor
+    private func handleWatchdogFailure(
+        reason: String,
+        serialTail: String,
+        gen: Int,
+        expectedStopEpoch: UInt64
+    ) async {
+        guard launchGeneration == gen,
+              stopEpoch == expectedStopEpoch,
+              !stopping,
+              !intentionalRestart,
+              !bootHealthyRecorded else {
+            return
+        }
+        await enterLifecycleGate()
+        defer { leaveLifecycleGate() }
+        guard launchGeneration == gen,
+              stopEpoch == expectedStopEpoch,
+              !stopping,
+              !intentionalRestart,
+              !bootHealthyRecorded else {
+            return
+        }
+
+        if activeAccelerator == .hvf,
+           effectiveLaunchPolicy == .auto,
+           !fallbackAttemptedForSession,
+           let resolvedForRetry = activeResolved {
+            let fp = activeHVFFingerprint
+            let pendingVerify = launchBootPendingVerify
+            let policy = effectiveLaunchPolicy
+            await stopAndWaitUnlocked(deactivateHost: false)
+            guard launchGeneration == gen,
+                  stopEpoch == expectedStopEpoch,
+                  !stopping,
+                  !intentionalRestart else {
+                return
+            }
+            if let fp {
+                let kind: EmulatorHVFStore.FailureKind = reason.contains("timed out")
+                    ? .watchdogTimeout
+                    : (reason.contains("boot refused") ? .bootRefusal : .bootFailure)
+                hvfStore.recordFailure(
+                    fingerprint: fp,
+                    kind: kind,
+                    reason: reason,
+                    isOverridePendingVerify: pendingVerify
+                )
+            }
+            fallbackAttemptedForSession = true
+            let fbReason = "HVF boot failed (\(reason)); fell back to TCG."
+            NSLog("Violet emulator: %@", fbReason)
+            startWithResolved(
+                resolvedForRetry,
+                forcedAccelerator: .tcg,
+                fallbackReason: fbReason,
+                accelOverride: policy,
+                isFallbackRetry: true
+            )
+            return
+        }
 
         await stopAndWaitUnlocked(deactivateHost: true)
         let reverted = osStore.recordBootFailure(reason: reason, serialTail: serialTail, maxAttempts: 2)
         if reverted {
+            hvfStore.clearTransientFailure()
             watchdogBannerDismissed = false
         }
         refreshOSStatus()
@@ -1513,7 +1849,55 @@ final class Emulator: ObservableObject {
         let wasHealthy = bootHealthyRecorded
         let refusal = scanSerialForBootRefusal()
         let serialTail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
-        let qemuTail = Self.readTrailingLines(from: fallbackLogURL, count: 4).joined(separator: " ")
+        let qemuText = readLogText(at: fallbackLogURL, fromOffset: qemuLogStartOffset)
+        var qemuLines = qemuText.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if qemuLines.count > 4 { qemuLines = Array(qemuLines.suffix(4)) }
+        let qemuTail = qemuLines.joined(separator: " ")
+
+        let canFallbackToTCG = (activeAccelerator == .hvf)
+            && !wasHealthy
+            && !wasStopping
+            && !wasIntentional
+            && effectiveLaunchPolicy == .auto
+            && !fallbackAttemptedForSession
+            && activeResolved != nil
+
+        if canFallbackToTCG, let resolvedForRetry = activeResolved {
+            let expectedStop = stopEpoch
+            let fp = activeHVFFingerprint
+            let pendingVerify = launchBootPendingVerify
+            let policy = effectiveLaunchPolicy
+            let reason: String
+            if let refusal {
+                reason = refusal
+            } else if !qemuTail.isEmpty {
+                reason = String(qemuTail.prefix(220))
+            } else {
+                reason = "HVF exited (status \(exitCode))."
+            }
+            if let fp {
+                hvfStore.recordFailure(
+                    fingerprint: fp,
+                    kind: refusal != nil ? .bootRefusal : .hypervisorExit,
+                    reason: reason,
+                    isOverridePendingVerify: pendingVerify
+                )
+            }
+            teardown(deactivateHost: false)
+            stopping = false
+            intentionalRestart = false
+            state = .starting
+            Task { @MainActor [weak self] in
+                await self?.performHVFFallbackToTCG(
+                    expectedGen: gen,
+                    expectedStopEpoch: expectedStop,
+                    resolved: resolvedForRetry,
+                    policy: policy,
+                    reason: reason
+                )
+            }
+            return
+        }
 
         teardown(deactivateHost: !wasIntentional)
 
@@ -1537,6 +1921,7 @@ final class Emulator: ObservableObject {
         if !wasHealthy {
             reverted = osStore.recordBootFailure(reason: reason, serialTail: serialTail, maxAttempts: 2)
             if reverted {
+                hvfStore.clearTransientFailure()
                 watchdogBannerDismissed = false
             }
         }
@@ -1601,6 +1986,8 @@ final class Emulator: ObservableObject {
         frame = nil
         compositorTelemetry = nil
         powerState = nil
+        pollFPS = 0
+        pollFrameTimestampsNs.removeAll()
         closeTouchFD()
         closeLeashPipe()
         process = nil
@@ -1627,6 +2014,9 @@ final class Emulator: ObservableObject {
         folder = nil
         lastSeq = .max
         if deactivateHost {
+            activeResolved = nil
+            activeHVFFingerprint = nil
+            fallbackAttemptedForSession = false
             AppDelegate.shared.setEmulatorActive(false)
         }
     }
@@ -1723,6 +2113,13 @@ struct PhonePanel: View {
                     HStack(spacing: 6) {
                         Text("Violet").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
                         EmulatorLayerBadge(status: emulator.osStatus)
+                        if emulator.on || emulator.state == .running {
+                            EmulatorAccelBadge(
+                                accel: emulator.activeAccelerator,
+                                degraded: emulator.accelFallbackReason != nil,
+                                reason: emulator.accelFallbackReason
+                            )
+                        }
                     }
                     Text(line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
                 }

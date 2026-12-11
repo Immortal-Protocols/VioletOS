@@ -31,7 +31,7 @@ final class EmulatorControlServer {
     private static let maxBodyBytes = 16 * 1024 * 1024
     private static let maxCPIOBytes = EmulatorCPIO.maxArchiveBytes
     private static let capabilities = [
-        "status", "lifecycle", "power", "screenshot", "input", "logs",
+        "status", "lifecycle", "accel", "power", "screenshot", "input", "logs",
         "os.status", "os.initfs.list", "os.initfs.patch", "os.apply", "os.reset",
         "disk.reset", "apps", "data.push", "glass.status",
     ]
@@ -343,14 +343,20 @@ final class EmulatorControlServer {
             case ("GET", "/v1/status"):
                 return try handleStatus(emulator: emulator)
             case ("POST", "/v1/start"):
-                try awaitMain { try await emulator.startAndReport() }
+                let obj = try optionalJSONDict(req.body)
+                let accelOverride = try parseOptionalAccelPolicy(obj["accel"])
+                try awaitMain { try await emulator.startAndReport(accelOverride: accelOverride) }
                 return try handleStatus(emulator: emulator)
             case ("POST", "/v1/stop"):
                 awaitMain { await emulator.stopAndWait(deactivateHost: true) }
                 return jsonDict(["ok": true, "state": "off"])
             case ("POST", "/v1/reboot"):
-                try awaitMain { try await emulator.reboot() }
+                let obj = try optionalJSONDict(req.body)
+                let accelOverride = try parseOptionalAccelPolicy(obj["accel"])
+                try awaitMain { try await emulator.reboot(accelOverride: accelOverride) }
                 return try handleStatus(emulator: emulator)
+            case ("POST", "/v1/accel"):
+                return try handleAccel(req: req, emulator: emulator)
             case ("POST", "/v1/hard-reset"):
                 try awaitMain { try await emulator.hardReset() }
                 return try handleStatus(emulator: emulator)
@@ -455,8 +461,63 @@ final class EmulatorControlServer {
         }
     }
 
+    private func parseOptionalAccelPolicy(_ value: Any?) throws -> EmulatorAccelPolicy? {
+        guard let raw = value as? String else {
+            if value != nil, !(value is NSNull) {
+                throw EmulatorControlError.invalidRequest("Expected string for 'accel' ('auto', 'hvf', or 'tcg').")
+            }
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        guard let policy = EmulatorAccelPolicy.parse(trimmed) else {
+            throw EmulatorControlError.invalidRequest("Invalid accelerator policy '\(trimmed)'. Expected auto, hvf, or tcg.")
+        }
+        return policy
+    }
+
+    private func handleAccel(req: HTTPRequest, emulator: Emulator) throws -> HTTPResponse {
+        let obj = try requiredJSONDict(req.body)
+        if (obj["retryHVF"] as? Bool) == true || (obj["action"] as? String) == "retry" {
+            try awaitMain { try await emulator.retryWithHVF() }
+            return try handleStatus(emulator: emulator)
+        }
+        if let raw = (obj["policy"] as? String) ?? (obj["accel"] as? String) {
+            guard let policy = EmulatorAccelPolicy.parse(raw) else {
+                throw EmulatorControlError.invalidRequest("Invalid accelerator policy '\(raw)'. Expected auto, hvf, or tcg.")
+            }
+            let clearCache = (obj["clearFallbackCache"] as? Bool) ?? true
+            let shouldReboot = (obj["reboot"] as? Bool) ?? false
+            awaitMain { emulator.setAccelPolicy(policy, clearFallbackCache: clearCache) }
+            if shouldReboot {
+                try awaitMain { try await emulator.reboot(accelOverride: policy) }
+            }
+            return try handleStatus(emulator: emulator)
+        }
+        if (obj["clearFallbackCache"] as? Bool) == true {
+            awaitMain {
+                emulator.setAccelPolicy(emulator.configuredAccelPolicy, clearFallbackCache: true)
+            }
+            return try handleStatus(emulator: emulator)
+        }
+        throw EmulatorControlError.invalidRequest("Provide 'policy' ('auto', 'hvf', or 'tcg') or 'retryHVF'.")
+    }
+
     private func handleStatus(emulator: Emulator) throws -> HTTPResponse {
-        let mainSnap = mainSync { () -> (state: String, on: Bool, running: Bool, error: String?, emuPaired: Bool, emuOnline: Bool, physPaired: Bool) in
+        let mainSnap = mainSync { () -> (
+            state: String,
+            on: Bool,
+            running: Bool,
+            error: String?,
+            emuPaired: Bool,
+            emuOnline: Bool,
+            physPaired: Bool,
+            accel: String,
+            accelPolicy: String,
+            accelFallbackReason: String?,
+            pollFPS: Double,
+            bootMetrics: EmulatorBootMetrics?
+        ) in
             let host = AppDelegate.shared
             return (
                 emulator.stateName,
@@ -465,7 +526,12 @@ final class EmulatorControlServer {
                 emulator.failureMessage,
                 host.emulatorPhone != nil,
                 host.emulatorTenant?.online ?? false,
-                host.physicalPhone != nil
+                host.physicalPhone != nil,
+                emulator.activeAccelerator.rawValue,
+                emulator.configuredAccelPolicy.rawValue,
+                emulator.accelFallbackReason,
+                emulator.pollFPS,
+                emulator.bootMetrics
             )
         }
         let os = emulator.currentOSStatus()
@@ -482,6 +548,9 @@ final class EmulatorControlServer {
             "state": mainSnap.state,
             "on": mainSnap.on,
             "running": mainSnap.running,
+            "accel": mainSnap.accel,
+            "accelPolicy": mainSnap.accelPolicy,
+            "pollFPS": (mainSnap.pollFPS * 10.0).rounded() / 10.0,
             "ramAttached": emulator.ramInspector.isAttached,
             "emulatorPaired": mainSnap.emuPaired,
             "emulatorOnline": mainSnap.emuOnline,
@@ -496,8 +565,17 @@ final class EmulatorControlServer {
             ],
         ]
         if let err = mainSnap.error { dict["error"] = err }
+        if let reason = mainSnap.accelFallbackReason { dict["accelFallbackReason"] = reason }
+        if let bm = mainSnap.bootMetrics { dict["bootMetrics"] = try encodeToJSONObject(bm) }
         if let power { dict["power"] = try encodeToJSONObject(power) }
-        if let cmps { dict["compositor"] = try encodeToJSONObject(cmps) }
+        if let cmps {
+            dict["compositor"] = try encodeToJSONObject(cmps)
+            dict["compositorMs"] = [
+                "lastMs": cmps.lastFrameMs,
+                "avgMs": cmps.avgFrameMs,
+                "maxMs": cmps.maxFrameMs,
+            ]
+        }
         if let pidRec { dict["pidRecord"] = try encodeToJSONObject(pidRec) }
         return jsonDict(dict)
     }

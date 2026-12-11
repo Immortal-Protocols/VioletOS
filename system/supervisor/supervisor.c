@@ -1854,8 +1854,14 @@ static void open_runtime(void) {
 #else
   // The image QEMU loads at 0x4a000000, read-only at 0x10000000, then the pool.
   mapping = t;
+#if VM_AARCH64
+  device_attrs = seL4_ARM_PageCacheable;
+#endif
   for (unsigned off = 0; off < 0x06000000; off += 0x01000000)
     map_device_rights(0x4a000000 + off, 0x10000000 + off, 24, seL4_CanRead);
+#if VM_AARCH64
+  device_attrs = 0;
+#endif
   // 128 MiB at 0x50000000 (the block ends at a hole at 0x5f000000) and 256 MiB
   // at 0x60000000, below the framebuffer. The Open Runtime cuts them into pages.
   give_pm(PM_SLOT_POOL, device_untyped(0x50000000, 27));
@@ -2054,8 +2060,11 @@ static void camera_frames(void) {
     attrs = seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever;
 #else
     seL4_Word frame_pa = 0x78000000u + off;
+    device_attrs = seL4_ARM_PageCacheable;
     device(CAMERA, frame_pa, frame_va, CAMERA_FRAME_BITS);
+    device_attrs = 0;
     frame = WINDOW_FIRST;
+    attrs = seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever;
 #endif
 #else
     device(CAMERA, 0x78000000 + off, 0x0b000000 + off, 20);
@@ -2135,6 +2144,9 @@ static void wire(void) {
   // Device untypeds must be consumed in ascending physical address order.
   for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
     unsigned bits = devices[i].bits ? devices[i].bits : 12;
+#if VM_AARCH64
+    device_attrs = devices[i].pa >= 0x40000000 ? seL4_ARM_PageCacheable : 0;
+#endif
     // A 64 KiB frame waits unmapped (made at one spare address here) for its process.
     device(0, devices[i].pa,
            bits == 16 ? 0x0c0f0000 : devices[i].id ? 0x0c000000 + i * PAGE : devices[i].va, bits);
@@ -2149,6 +2161,9 @@ static void wire(void) {
     if (bits == 16) check(seL4_ARM_Page_Unmap(devices[i].frame));
 #endif
   }
+#if VM_AARCH64
+  device_attrs = seL4_ARM_PageCacheable;
+#endif
   report = device(0, 0x49300000, 0x09100000, 12);
 #if VM_AARCH64
   // 2 MiB windows, so a catalog may be as large as the handset's
@@ -2159,6 +2174,7 @@ static void wire(void) {
   inbox = device(0, 0x49800000, 0x09800000, 20);
   local_catalog = device(0, 0x49a00000, 0x09a00000, 21);
   new_catalog = device(0, 0x49c00000, 0x09c00000, 21);
+  device_attrs = 0;
 #else
   const struct archive *staged = device(0, 0x49400000, 0x09400000, 20);
   const struct archive *previous = device(0, 0x49500000, 0x09500000, 20);
@@ -2505,10 +2521,11 @@ static void wire(void) {
     // stray write there cannot destroy the only copy of the key.
     seL4_CapRights_t rights = d.pa == 0x49003000 ? seL4_CanRead : seL4_AllRights;
 #if VM_AARCH64
+    seL4_ARM_VMAttributes attrs = seL4_ARM_ExecuteNever;
+    if (d.pa >= 0x40000000) attrs |= seL4_ARM_PageCacheable;
     for (unsigned k = 0; k < d.pieces; k++) {
       check(seL4_ARM_Page_Unmap(d.frame + k));
-      check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits), rights,
-                              seL4_ARM_ExecuteNever));
+      check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits), rights, attrs));
     }
 #else
     check(seL4_ARM_Page_Unmap(d.frame));
@@ -2527,7 +2544,11 @@ static void wire(void) {
                             devices[i].frame, SEL4_DEPTH, seL4_CanRead));
       ensure_table(&procs[SENTINEL].task, SENTINEL_ROOT_KEY);
       check(seL4_ARM_Page_Map(copy, procs[SENTINEL].task.pd, SENTINEL_ROOT_KEY, seL4_CanRead,
+#if VM_AARCH64
+                              seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
+#else
                               seL4_ARM_ExecuteNever));
+#endif
     }
 #endif
 #else

@@ -634,19 +634,21 @@ final class EmulatorOSStore {
             rollbackFloor = value
         }
 
-        let fallbackManifest = bundled?.manifest ?? BundledEmulatorManifest(
+        let boardSpec = hasRunPy ? Self.loadCheckoutBoardSpec(repoRoot: standardized, boardName: plan.board ?? "qemu64") : nil
+        let fallbackManifest = BundledEmulatorManifest(
             schemaVersion: 1,
             arch: "aarch64",
-            qemuBinary: "qemu-system-aarch64",
-            qemuShareDir: nil,
+            qemuBinary: bundled?.manifest.qemuBinary ?? "qemu-system-aarch64",
+            qemuShareDir: bundled?.manifest.qemuShareDir,
             imageDir: ".",
             imagePlan: "qemu64.json",
             initfs: "initfs.cpio",
-            machine: "virt,gic-version=3",
-            cpu: "cortex-a53",
-            cores: plan.cores ?? 4,
-            memory: "1G",
-            version: nil,
+            machine: boardSpec?.machine ?? bundled?.manifest.machine ?? "virt,gic-version=3",
+            cpu: boardSpec?.cpu ?? bundled?.manifest.cpu ?? "cortex-a53",
+            accel: bundled?.manifest.accel,
+            cores: plan.cores ?? boardSpec?.cores ?? bundled?.manifest.cores ?? 4,
+            memory: boardSpec?.memory ?? bundled?.manifest.memory ?? "1G",
+            version: bundled?.manifest.version,
             sha256: nil
         )
 
@@ -1007,6 +1009,24 @@ final class EmulatorOSStore {
         if Darwin.rename(tmp.path, url.path) != 0 {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+    }
+
+    private static func loadCheckoutBoardSpec(repoRoot: URL, boardName: String) -> (machine: String?, cpu: String?, cores: Int?, memory: String?)? {
+        guard !boardName.isEmpty, !boardName.contains("/"), !boardName.contains("..") else { return nil }
+        let boardURL = repoRoot
+            .appendingPathComponent("targets/board", isDirectory: true)
+            .appendingPathComponent("\(boardName).json")
+        guard let data = try? Data(contentsOf: boardURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let emu = obj["emulator"] as? [String: Any]
+        return (
+            machine: emu?["machine"] as? String,
+            cpu: obj["cpu"] as? String,
+            cores: obj["cores"] as? Int,
+            memory: emu?["memory"] as? String
+        )
     }
 
     private static func sha256File(_ url: URL) -> String? {

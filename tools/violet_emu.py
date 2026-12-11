@@ -451,13 +451,15 @@ def cmd_ctl(args: argparse.Namespace) -> int:
         print(json.dumps(_ctl_json(sock_path, "GET", "/v1/status"), indent=2))
         return 0
     if sub == "start":
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/start", {}), indent=2))
+        payload = {"accel": args.accel} if args.accel else {}
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/start", payload), indent=2))
         return 0
     if sub == "stop":
         print(json.dumps(_ctl_json(sock_path, "POST", "/v1/stop", {}), indent=2))
         return 0
     if sub == "reboot":
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/reboot", {}), indent=2))
+        payload = {"accel": args.accel} if args.accel else {}
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/reboot", payload), indent=2))
         return 0
     if sub == "hard-reset":
         print(json.dumps(_ctl_json(sock_path, "POST", "/v1/hard-reset", {}), indent=2))
@@ -649,6 +651,35 @@ def cmd_ctl(args: argparse.Namespace) -> int:
     if sub == "glass" and args.glass_cmd == "status":
         print(json.dumps(_ctl_json(sock_path, "GET", "/v1/glass/status"), indent=2))
         return 0
+    if sub == "accel":
+        if args.retry_hvf:
+            print(json.dumps(_ctl_json(sock_path, "POST", "/v1/accel", {"retryHVF": True}), indent=2))
+            return 0
+        if args.policy or args.clear_cache:
+            payload: dict[str, object] = {}
+            if args.policy:
+                payload["policy"] = args.policy
+            if args.clear_cache:
+                payload["clearFallbackCache"] = True
+            if args.reboot:
+                payload["reboot"] = True
+            print(json.dumps(_ctl_json(sock_path, "POST", "/v1/accel", payload), indent=2))
+            return 0
+        status = _ctl_json(sock_path, "GET", "/v1/status")
+        summary = {
+            "ok": status.get("ok", True),
+            "state": status.get("state"),
+            "accel": status.get("accel"),
+            "accelPolicy": status.get("accelPolicy"),
+        }
+        if "accelFallbackReason" in status:
+            summary["accelFallbackReason"] = status["accelFallbackReason"]
+        if "bootMetrics" in status:
+            summary["bootMetrics"] = status["bootMetrics"]
+        if "pollFPS" in status:
+            summary["pollFPS"] = status["pollFPS"]
+        print(json.dumps(summary, indent=2))
+        return 0
 
     raise SystemExit(f"Unknown ctl subcommand: {sub}")
 
@@ -677,9 +708,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     csp = p_ctl.add_subparsers(dest="ctl_cmd", required=True)
     csp.add_parser("status")
-    csp.add_parser("start")
+    c_start = csp.add_parser("start")
+    c_start.add_argument("--accel", choices=("auto", "hvf", "tcg"), help="Override emulator accelerator policy")
     csp.add_parser("stop")
-    csp.add_parser("reboot")
+    c_reboot = csp.add_parser("reboot")
+    c_reboot.add_argument("--accel", choices=("auto", "hvf", "tcg"), help="Override emulator accelerator policy")
     csp.add_parser("hard-reset")
 
     c_pkey = csp.add_parser("power-key")
@@ -765,6 +798,12 @@ def build_parser() -> argparse.ArgumentParser:
     c_glass = csp.add_parser("glass")
     glass_sp = c_glass.add_subparsers(dest="glass_cmd", required=True)
     glass_sp.add_parser("status")
+
+    c_accel = csp.add_parser("accel", help="Query or configure emulator accelerator policy (auto|hvf|tcg)")
+    c_accel.add_argument("policy", nargs="?", choices=("auto", "hvf", "tcg"), help="Accelerator policy")
+    c_accel.add_argument("--clear-cache", action="store_true", help="Clear persisted HVF fallback state")
+    c_accel.add_argument("--reboot", action="store_true", help="Reboot emulator immediately to apply")
+    c_accel.add_argument("--retry-hvf", action="store_true", help="Clear fallback state and retry booting with HVF")
 
     return p
 
