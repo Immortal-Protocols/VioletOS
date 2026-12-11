@@ -67,7 +67,8 @@ _Static_assert(FG_IPA_RX_SLOTS == FG_IPA_TRE_COUNT, "MODEM RX ring/slot mismatch
 _Static_assert(FG_IPA_TX_MAX_INFLIGHT < FG_IPA_TX_SLOTS &&
                FG_IPA_TX_MAX_INFLIGHT < FG_IPA_TRE_COUNT,
                "TX max inflight must stay below ring and slot counts");
-_Static_assert(DMA_OFF_END <= FG_IPA_DMA_MIN_BYTES && DMA_OFF_END <= FG_IPA_DMA_BYTES,
+_Static_assert((size_t)DMA_OFF_END <= (size_t)FG_IPA_DMA_MIN_BYTES &&
+               (size_t)DMA_OFF_END <= (size_t)FG_IPA_DMA_BYTES,
                "IPA DMA layout exceeds arena");
 
 struct FgIpaChannelRing {
