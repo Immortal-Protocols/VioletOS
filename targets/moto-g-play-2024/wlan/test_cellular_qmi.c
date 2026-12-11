@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "memory.h"
@@ -2933,6 +2934,135 @@ static void test_nas_rf_band_and_wds_channel_rate(void)
     assert(fg_cell_qmi_status(&st) && !st.rf_band_valid && st.lte_band == 0u && st.lte_earfcn == 0u);
 }
 
+static void test_smem_crash_611_and_ssr_teardown(void)
+{
+    /* 1. Verify SMEM v12 TOC lookup finds both uncached item 421 and cached item 611 (descending). */
+    enum { SMEM_SZ = 0x200000u, TOC_OFF = 0x1ff000u, PRT_OFF = 0x030000u, PRT_SZ = 0x010000u };
+    uint8_t *smem = (uint8_t *)calloc(1u, SMEM_SZ);
+    assert(smem != 0);
+
+    uint8_t *toc = smem + TOC_OFF;
+    put_le32(toc + 0u, 0x434f5424u); /* "$TOC" */
+    put_le32(toc + 4u, 1u);
+    put_le32(toc + 8u, 1u);
+    uint8_t *te = toc + 32u;
+    put_le32(te + 0u, PRT_OFF);
+    put_le32(te + 4u, PRT_SZ);
+    put_le32(te + 8u, 0u);
+    put_le32(te + 12u, 0x00010000u); /* APPS-MPSS */
+    put_le32(te + 16u, 64u);         /* 64-byte cacheline */
+
+    uint8_t *prt = smem + PRT_OFF;
+    put_le32(prt + 0u, 0x54525024u); /* "$PRT" */
+    put_le32(prt + 4u, 0x00010000u);
+    put_le32(prt + 8u, PRT_SZ);
+
+    /* Uncached item 421 at offset 32. */
+    static const char s421[] = "rflm_diag_error.cc:323:RFLM fatal err - see rflm_diag_error_info";
+    uint32_t l421 = (uint32_t)((sizeof(s421) + 7u) & ~7u);
+    put_le32(prt + 32u + 0u, (421u << 16) | 0xa5a5u);
+    put_le32(prt + 32u + 4u, l421);
+    put_le32(prt + 32u + 8u, l421 - (uint32_t)sizeof(s421));
+    memcpy(prt + 32u + 16u, s421, sizeof(s421));
+    put_le32(prt + 12u, 32u + 16u + l421); /* offset_free_uncached */
+
+    /* Cached items descending from PRT_SZ with 64-byte aligned headers: item 610 then item 611. */
+    uint32_t cpos = PRT_SZ - 64u;
+    uint32_t c610_len = 128u;
+    put_le32(prt + cpos + 0u, (610u << 16) | 0xa5a5u);
+    put_le32(prt + cpos + 4u, c610_len);
+    put_le32(prt + cpos + 8u, 0u);
+    cpos -= c610_len + 64u;
+
+    static const char s611[] =
+        "err_smem_ver: 1\n"
+        "EF:rflm_diag_error.cc:323:DM handle exhausted id=0x19\n"
+        "Registers:\nSP=0x4c102000\nFP=0x4c102040\nPC=0xc0e1e818\nSSR=0x00000007\nBADVA=0x0\nLR=0xc0e1e900\n"
+        "StackDump: 0xdeadbeef 0xcafebabe\n";
+    uint32_t c611_len = (uint32_t)((sizeof(s611) + 63u) & ~63u);
+    put_le32(prt + cpos + 0u, (611u << 16) | 0xa5a5u);
+    put_le32(prt + cpos + 4u, c611_len);
+    put_le32(prt + cpos + 8u, c611_len - (uint32_t)sizeof(s611));
+    memcpy(prt + (cpos - c611_len), s611, sizeof(s611));
+    put_le32(prt + 16u, cpos - c611_len); /* offset_free_cached */
+
+    char buf[192];
+    unsigned raw_len = 0u, cached = 99u;
+    assert(fg_smem_lookup_crash_item_test(smem, 421u, buf, sizeof(buf), &raw_len, &cached) == 1);
+    assert(cached == 0u && strcmp(buf, s421) == 0);
+
+    assert(fg_smem_lookup_crash_item_test(smem, 611u, buf, sizeof(buf), &raw_len, &cached) == 1);
+    assert(cached == 1u && raw_len == sizeof(s611));
+    assert(strstr(buf, "EF:rflm_diag_error.cc:323:DM handle exhausted id=0x19") != 0);
+    assert(strstr(buf, "| Registers: SP=0x4c102000") != 0);
+    assert(strstr(buf, "PC=0xc0e1e818") != 0);
+    assert(strstr(buf, "| StackDump") != 0);
+    free(smem);
+
+    /* 2. Verify SMP2P fatal teardown clears QRTR servers, resets QMI to ERROR, and stops QMI TX. */
+    fg_modem_reset_fatal_test();
+    memset(&fake_modem, 0, sizeof(fake_modem));
+    fg_cell_qmi_reset();
+    fg_cell_qmi_set_transport(fake_qmi_send, fg_qrtr_service_lookup);
+
+    uint8_t qrtr_frame[64];
+    static const struct { uint32_t svc; uint32_t port; } svcs[] = {
+        { QMI_SVC_DMS, 0x2002u },
+        { QMI_SVC_UIM, 0x200bu },
+        { QMI_SVC_NAS, 0x2003u },
+        { QMI_SVC_WDS, 0x2001u },
+    };
+    for (unsigned i = 0u; i < 4u; ++i) {
+        unsigned qf = build_qrtr_ctrl_server(qrtr_frame, 4u, svcs[i].svc, 1u, 0u, svcs[i].port);
+        fg_qrtr_dispatch_test_frame(qrtr_frame, qf, test_logger);
+    }
+    unsigned lk_node = 0u, lk_port = 0u, lk_inst = 0u;
+    assert(fg_qrtr_service_lookup(QMI_SVC_WDS, &lk_node, &lk_port, &lk_inst) == 1);
+    fg_cell_set_enabled(1);
+    pump_fsm(12u, 2000u);
+
+    struct FgCellQmiStatus st_pre;
+    assert(fg_cell_qmi_status(&st_pre) && st_pre.wds_up != 0u && st_pre.state == FG_CELL_STATE_ONLINE);
+    uint32_t tx_before = st_pre.qmi_tx_count;
+
+    uint32_t rx_words[85];
+    memset(rx_words, 0, sizeof(rx_words));
+    rx_words[0] = 0x504d5324u;
+    rx_words[1] = 1u;
+    rx_words[2] = 1u << 16;
+    rx_words[3] = (1u << 16) | 16u;
+    rx_words[5] = 0x76616c73u; /* "slave-kernel" */
+    rx_words[6] = 0x656b2d65u;
+    rx_words[7] = 0x6c656e72u;
+    rx_words[8] = 0u;
+    rx_words[9] = 0x7u;        /* bit 0 fatal ERR_FATAL */
+    struct FgWlanHandoff st_ho;
+    memset(&st_ho, 0, sizeof(st_ho));
+    st_ho.modem_sampled = 1u;
+    st_ho.modem_state = 0x6u;
+    fg_smp2p_scan_peer_words(rx_words, sizeof(rx_words), &st_ho);
+
+    assert(st_ho.modem_changes == 1u && st_ho.modem_state == 0x7u);
+    assert(fg_qrtr_service_lookup(QMI_SVC_WDS, &lk_node, &lk_port, &lk_inst) == 0);
+    assert(fg_qrtr_service_lookup(QMI_SVC_DMS, &lk_node, &lk_port, &lk_inst) == 0);
+    assert(fg_qrtr_service_lookup(QMI_SVC_NAS, &lk_node, &lk_port, &lk_inst) == 0);
+
+    struct FgCellQmiStatus st_post;
+    assert(fg_cell_qmi_status(&st_post));
+    assert(st_post.state == FG_CELL_STATE_ERROR);
+    assert(st_post.wds_up == 0u && st_post.nas_registered == 0u &&
+           st_post.ipv4_addr == 0u && st_post.rf_band_valid == 0u);
+    fg_cell_qmi_tick(mock_time_ms + 5000u);
+    assert(fg_cell_qmi_status(&st_post) && st_post.qmi_tx_count == tx_before);
+
+    struct FgCrashDiagHandoff cr;
+    fg_modem_crash_diag_copy(&cr);
+    assert(cr.magic == FG_CRASH_DIAG_HANDOFF_MAGIC && (cr.flags & FG_CRASH_FLAG_SMP2P_FATAL) != 0u);
+
+    fg_modem_reset_fatal_test();
+    fg_cell_qmi_reset();
+}
+
 int main(void)
 {
     test_glink_reassembly();
@@ -2949,6 +3079,7 @@ int main(void)
     test_dms_cap_modem_preseed_and_diag();
     test_bearer_generation_and_poll();
     test_nas_rf_band_and_wds_channel_rate();
+    test_smem_crash_611_and_ssr_teardown();
     puts("test_cellular_qmi: all assertions passed");
     return 0;
 }

@@ -62,6 +62,7 @@ extern "C" {
         ready_fn: Option<unsafe extern "C" fn() -> i32>,
     );
     fn cell_netif_apply_config(cfg: *const CellBearerCfg) -> i32;
+    fn cell_netif_close();
     fn cell_netif_sync_route(wifi_online: i32, wifi_hosting: i32) -> i32;
     fn cell_netif_poll();
     fn cell_netif_is_online() -> i32;
@@ -377,6 +378,26 @@ impl Radio {
         sample
     }
 
+    fn sync_transport_available(&mut self, transport_up: bool) -> bool {
+        let was_available = self.available;
+        self.available = transport_up;
+        if was_available && !self.available {
+            self.recovery = None;
+            if self.connected != 0 {
+                self.close_link();
+            } else {
+                unsafe { fg_radio_stage(1) };
+            }
+            unsafe {
+                if cell_netif_is_online() != 0 {
+                    cell_netif_close();
+                    cell_netif_sync_route(0, 0);
+                }
+            }
+        }
+        was_available && !self.available
+    }
+
     fn close_link(&mut self) {
         self.connected = 0;
         self.publish_signal();
@@ -385,9 +406,9 @@ impl Radio {
         unsafe {
             station_net_close();
             cell_netif_sync_route(0, 0);
-            let cell_up = (cell_netif_is_online() != 0) as u32;
+            let cell_up = (self.available && cell_netif_is_online() != 0) as u32;
             open_sockets_poll(SOCKETS, cell_up);
-            fg_radio_stage(2);
+            fg_radio_stage(if self.available { 2 } else { 1 });
         }
     }
 
@@ -395,15 +416,21 @@ impl Radio {
         unsafe {
             fg_cell_qmi_poll();
             let gen = fg_cell_bearer_generation();
-            if gen != self.cell_gen {
-                let mut st: FgCellQmiStatus = c_zero_init();
-                if fg_cell_qmi_status(&mut st) != 0 {
+            let mut st: FgCellQmiStatus = c_zero_init();
+            let have_st = fg_cell_qmi_status(&mut st) != 0;
+            if !self.available || (have_st && st.state == 6) {
+                if cell_netif_is_online() != 0 {
+                    cell_netif_close();
+                }
+                self.cell_gen = gen;
+            } else if gen != self.cell_gen {
+                if have_st {
                     let cfg = bearer_from_qmi(&st);
                     cell_netif_apply_config(&cfg);
                     self.cell_gen = gen;
                 }
             }
-            if self.connected == 0 {
+            if self.connected == 0 && cell_netif_is_online() != 0 {
                 cell_netif_poll();
             }
             let wifi_up = (self.connected != 0 && station_net_has_address() != 0) as i32;
@@ -621,9 +648,16 @@ impl Radio {
 
     fn advance(&mut self, now: u32) {
         if self.draining {
-            self.draining = unsafe { fg_driver_leave_step() } != 1;
+            let step = unsafe { fg_driver_leave_step() };
+            self.draining = self.available && step != 1;
         }
-        if self.job.is_none() && !self.waiting && !self.draining {
+        if !self.available {
+            self.recovery = None;
+            if self.connected != 0 {
+                self.close_link();
+            }
+        }
+        if self.job.is_none() && !self.waiting && !self.draining && self.available {
             if let Some((_, n, since)) = &self.recovery {
                 if elapsed(*since, now, [500, 2000, 4000][*n]) {
                     let (profile, n, _) = self.recovery.take().unwrap();
@@ -906,7 +940,7 @@ pub fn run() -> ! {
         let now = unsafe { ticks() };
         let cell_online = unsafe {
             fg_driver_poll();
-            state.available = available && fg_driver_available() != 0;
+            state.sync_transport_available(available && fg_driver_available() != 0);
             if state.connected != 0 {
                 if fg_driver_link() == 1 {
                     station_net_poll();
@@ -919,6 +953,7 @@ pub fn run() -> ! {
             }
             let cell_up_before = cell_netif_is_online() != 0;
             if state.connected == 0
+                && state.available
                 && cell_up_before
                 && fg_cell_ipa_ready() != 0
                 && fg_cell_bearer_generation() == state.cell_gen
@@ -931,8 +966,8 @@ pub fn run() -> ! {
                 last_qmi_ticks = now;
             }
             state.advance(now);
-            let cell_up = cell_netif_is_online() != 0;
-            let online = state.connected != 0 || cell_up;
+            let cell_up = state.available && cell_netif_is_online() != 0;
+            let online = state.available && (state.connected != 0 || cell_up);
             if cell_up {
                 fg_cell_ipa_tx_batch(1);
             }

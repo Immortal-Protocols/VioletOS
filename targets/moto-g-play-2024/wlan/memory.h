@@ -222,8 +222,54 @@ struct FgCellDiagHandoff {
     uint8_t  mmi_smem_dev[16];
 };
 
+#define FG_FW_INFO_HANDOFF_MAGIC   0x46574931u /* "FWI1" */
+#define FG_FW_INFO_HANDOFF_OFFSET  1152u
+
+enum {
+    FG_FW_SRC_EMBED        = 1u,
+    FG_FW_SRC_UFS          = 2u,
+    FG_FW_SRC_UFS_FALLBACK = 3u,
+};
+
+struct FgFwInfoHandoff {
+    uint32_t magic;
+    uint8_t  fw_source;         /* FG_FW_SRC_* */
+    int8_t   matched_entry;     /* FGFW1 index or -1 */
+    uint8_t  allow_any_signed;
+    uint8_t  used_fallback_slot;
+    uint32_t loaded_lun;
+    uint32_t modem_mdt_sha32;   /* big-endian first 4 bytes of modem.mdt SHA-256 */
+    uint32_t modem_sha32;       /* big-endian first 4 bytes of modem segments SHA-256 */
+    uint32_t wlanmdsp_sha32;    /* big-endian first 4 bytes of wlanmdsp.mbn SHA-256 */
+    char     label[24];
+};
+
+#define FG_CRASH_DIAG_HANDOFF_MAGIC  0x43525348u /* "CRSH" */
+#define FG_CRASH_DIAG_HANDOFF_OFFSET 1200u
+
+enum {
+    FG_CRASH_FLAG_SMEM421        = 1u << 0,
+    FG_CRASH_FLAG_SMEM611        = 1u << 1,
+    FG_CRASH_FLAG_SMEM611_CACHED = 1u << 2,
+    FG_CRASH_FLAG_SMP2P_FATAL    = 1u << 3,
+    FG_CRASH_FLAG_GLINK_SSR      = 1u << 4,
+    FG_CRASH_FLAG_PDR_DOWN       = 1u << 5,
+    FG_CRASH_FLAG_TRANSPORT_ERR  = 1u << 6,
+};
+
+struct FgCrashDiagHandoff {
+    uint32_t magic;
+    uint32_t flags;             /* FG_CRASH_FLAG_* */
+    uint32_t smem611_len;       /* raw SMEM 611 payload length observed */
+    uint32_t crash_uptime_ms;   /* uptime in ms when fatal teardown latched */
+    char     smem421[88];       /* full SMEM 421 crash string */
+    char     smem611[232];      /* sanitized SMEM 611 ERR_LOG_SMEM_ITEM summary */
+};
+
 _Static_assert(sizeof(struct FgWlanHandoff) <= 512, "WLAN header overlaps audio link");
-_Static_assert(FG_WIFI_TOTALS_OFFSET + sizeof(struct FgWifiTotals) <= FG_CELL_HANDOFF_OFFSET, "Wi-Fi totals overlap cellular handoff");
+_Static_assert(FG_WIFI_TOTALS_OFFSET + sizeof(struct FgWifiTotals) <= FG_FW_INFO_HANDOFF_OFFSET, "Wi-Fi totals overlap firmware info handoff");
+_Static_assert(FG_FW_INFO_HANDOFF_OFFSET + sizeof(struct FgFwInfoHandoff) <= FG_CRASH_DIAG_HANDOFF_OFFSET, "Firmware info handoff overlaps crash diag handoff");
+_Static_assert(FG_CRASH_DIAG_HANDOFF_OFFSET + sizeof(struct FgCrashDiagHandoff) <= FG_CELL_HANDOFF_OFFSET, "Crash diag handoff overlaps cellular handoff");
 _Static_assert(FG_IPA_HANDOFF_OFFSET + sizeof(struct FgIpaHandoff) <= FG_RFS_PRESEED_HANDOFF_OFFSET, "IPA handoff overlaps RFS preseed handoff");
 _Static_assert(FG_RFS_PRESEED_HANDOFF_OFFSET + sizeof(struct FgRfsPreseedHandoff) <= FG_CELL_DIAG_HANDOFF_OFFSET, "RFS preseed overlaps cellular diag handoff");
 _Static_assert(FG_CELL_DIAG_HANDOFF_OFFSET + sizeof(struct FgCellDiagHandoff) <= 4096, "Cellular diag handoff exceeds page");

@@ -1221,6 +1221,22 @@ static void test_smp2p_modem_fatal_blocks_ipa(void)
     assert(ih->modem_resetting == 1u);
     assert(fg_cell_ipa_ready() == 0);
     assert(fg_ipa_can_dma() == 0);
+
+    /* Passive polling while latched must NOT spin bus_guard_blocks into an artificial error storm. */
+    struct FgIpaStats st;
+    fg_cell_ipa_stats(&st);
+    uint32_t blocks_before = st.bus_guard_blocks;
+    uint32_t err_before = ih->errors;
+    for (unsigned i = 0u; i < 50u; ++i)
+        fg_cell_ipa_poll();
+    fg_cell_ipa_stats(&st);
+    assert(st.bus_guard_blocks == blocks_before && ih->errors == err_before);
+
+    /* An actual data-plane TX attempt during fatal reset increments bus_guard_blocks by exactly 1. */
+    uint8_t dummy_pkt[24] = {0x45, 0};
+    assert(fg_cell_qmap_tx(1u, dummy_pkt, sizeof(dummy_pkt)) == -1);
+    fg_cell_ipa_stats(&st);
+    assert(st.bus_guard_blocks == blocks_before + 1u && ih->errors == blocks_before + 1u);
 }
 
 static void test_dpm_open_port_and_wda_0x46_recovery(void)

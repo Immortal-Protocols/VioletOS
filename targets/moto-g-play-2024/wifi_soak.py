@@ -16,9 +16,10 @@ FAILURES = (
 )
 REPLIES = "wifi_rekeys"
 WITNESS = "wifi_gtk_install_seen"
+OPTIONAL_FAILURES = ("modem_state_changes",)
 COUNTERS = (*FAILURES, REPLIES, "wifi_dhcp_ok", "wifi_tx_submitted", "wifi_rx_delivered")
 REQUIRED = {*COUNTERS, "wifi_stage"}
-ALLOWED = REQUIRED | {WITNESS, "wifi_keepalive_submissions"}
+ALLOWED = REQUIRED | {WITNESS, "wifi_keepalive_submissions", *OPTIONAL_FAILURES}
 NUMBER = re.compile(rb"(?:0[xX][0-9a-fA-F]{1,8}|[0-9]{1,10})")
 
 
@@ -94,12 +95,12 @@ class Soak:
         if delta["wifi_dhcp_ok"]:
             self.issues["lease_changed"] += 1
         if (previous["wifi_stage"] == page["wifi_stage"] == 6 and previous["wifi_dhcp_ok"] > 0
-                and not delta["wifi_dhcp_ok"] and not any(delta[k] for k in FAILURES)
+                and not delta["wifi_dhcp_ok"] and not any(delta.get(k) for k in FAILURES + OPTIONAL_FAILURES)
                 and delta.get(WITNESS) == 1):
             self.witnessed = True
 
     def result(self):
-        failures = {k: self.deltas[k] for k in FAILURES if self.deltas[k]}
+        failures = {k: self.deltas[k] for k in FAILURES + OPTIONAL_FAILURES if self.deltas[k]}
         if self.witnessed:
             gtk = "confirmed_during_interval"
         elif self.baseline_witness == 1:

@@ -117,6 +117,21 @@ class SoakTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in sleep.call_args_list],[30,15])
         self.assertEqual(json.loads(output.getvalue())["elapsed_s"],45)
 
+    def test_modem_state_changes_fails_soak_and_blocks_witness(self):
+        base = sample(modem_state_changes=0, **{w.WITNESS: 0})
+        crashed = sample(
+            modem_state_changes=1,
+            wifi_tx_submitted=5,
+            wifi_rx_delivered=5,
+            **{w.WITNESS: 1},
+        )
+        r = observe(base, crashed)
+        self.assertEqual(r["outcome"], "failure_observed")
+        self.assertEqual(r["failures"], {"modem_state_changes": 1})
+        self.assertNotEqual(r["gtk"], "confirmed_during_interval")
+        raw = "\n".join(f"{k} 0x{v:x}" for k, v in crashed.items()).encode("ascii")
+        self.assertEqual(w.parse_page(raw), crashed)
+
 
 if __name__ == "__main__":
     unittest.main()
