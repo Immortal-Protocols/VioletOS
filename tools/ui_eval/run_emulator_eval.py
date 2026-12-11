@@ -94,7 +94,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Run non-fragile VioletOS Emulator E2E eval suite.")
     ap.add_argument("--support-dir", required=True, type=Path, help="Isolated Violet Agent support directory")
     ap.add_argument("--app-pid", type=int, default=None, help="Target isolated Violet Agent PID for AX checks")
-    ap.add_argument("--target-app", default="settings", help="Home tile package to tap semantically (default: settings)")
+    ap.add_argument("--target-app", default="music", help="Home tile package to tap semantically (default: music)")
     ap.add_argument("--rounds", type=int, default=3, help="Repeated rounds to measure flake rate (default: 3)")
     ap.add_argument("--artifacts-dir", type=Path, default=Path("/tmp/violet-emulator-eval-artifacts"))
     ap.add_argument("--skip-ax", action="store_true", help="Skip macOS AX window perturbation checks")
@@ -106,13 +106,13 @@ def main() -> int:
     ctl = EmulatorControlClient.from_control_json(ctl_json)
 
     status = wait_until(
-        lambda: (s := ctl.status()) if s.get("running") and s.get("ramAttached") else None,
+        lambda: (lambda s: s if s.get("running") and s.get("ramAttached") else None)(ctl.status()),
         timeout_s=45.0,
         description="emulator running with guest.ram attached",
         diagnostics=ctl.status,
     )
     shm = wait_until(
-        lambda: (st := ctl.shm_stats()) if st.get("guestReady") else None,
+        lambda: (lambda st: st if st.get("guestReady") else None)(ctl.shm_stats()),
         timeout_s=30.0,
         description="VSHM guest ring ready",
         diagnostics=ctl.shm_stats,
@@ -132,9 +132,12 @@ def main() -> int:
             trust = ax.check_trust()
             if not trust.get("trusted"):
                 raise RuntimeError("macOS Accessibility permission not granted for AX driver.")
+            if not ax.find(ax_id="phone_panel"):
+                ax.click("topbar.phone_panel_toggle")
+                ax.wait_for("phone_panel", timeout_s=5.0)
             report["axPerturbation"] = run_window_perturbation(
                 ax,
-                required_ids=["composer.input", "topbar.phone_panel_toggle", "emulator.screen", "emulator.quick.controls"],
+                required_ids=["composer.input", "topbar.phone_panel_toggle", "phone_panel", "sidebar.nav.apps"],
             )
 
     failures = 0
