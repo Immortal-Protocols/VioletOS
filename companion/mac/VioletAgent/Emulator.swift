@@ -154,6 +154,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     private var bootHealthyAtUptime: DispatchTime?
     private var launchGeneration = 0
     private var twinAppliedLaunchGeneration = -1
+    private var lastTwinApplyAllPersisted = false
     private var stopEpoch: UInt64 = 0
     private var watchdogDispatchedForGen = -1
     private var activeResolved: ResolvedEmulatorSource?
@@ -5062,11 +5063,18 @@ extension Emulator: PhoneTwinPreviewApplier {
         guard shmReady else {
             throw PhoneTwinError.applyFailed("Preview emulator VSHM is not ready yet.")
         }
-        try await Task.detached(priority: .userInitiated) { [ramInspector] in
-            for name in removedAppNames {
+        let allPersisted: Bool = try await Task.detached(priority: .userInitiated) { [ramInspector] in
+            let metadataNames: Set<String> = [".home", ".manifests"]
+            let regularRemovals = removedAppNames.filter { !metadataNames.contains($0) }
+            let metadataRemovals = removedAppNames.filter { metadataNames.contains($0) }
+            let regularApps = addedOrUpdatedApps.filter { !metadataNames.contains($0.name) }
+            let metadataFiles = addedOrUpdatedApps.filter { metadataNames.contains($0.name) }
+            var persistedAll = true
+
+            for name in regularRemovals {
                 _ = ramInspector.shmRing.uninstallApp(name: name)
             }
-            for item in addedOrUpdatedApps {
+            for item in regularApps {
                 let data = try Data(contentsOf: item.fileURL)
                 // Phone Twin mirrors unpacked /apps/<name> entries (raw ELFs or #! scripts).
                 // Only route through the VBDL1 bundle installer if the payload actually starts with "VBDL1".
@@ -5077,6 +5085,24 @@ extension Emulator: PhoneTwinPreviewApplier {
                 if !res.ok {
                     throw PhoneTwinError.applyFailed(res.errorMessage ?? "Failed to install mirrored app '\(item.name)' into Preview.")
                 }
+                if (res.json?["persisted"] as? Bool) != true {
+                    persistedAll = false
+                }
+            }
+            // Apply `/apps/.home` and `/apps/.manifests` AFTER installing app binaries so exact
+            // tile order and display-name casing from the phone are preserved verbatim.
+            for item in metadataFiles {
+                let data = try Data(contentsOf: item.fileURL)
+                let res = ramInspector.shmRing.installArtifact(name: item.name, title: item.name, data: data, rawELF: true)
+                if !res.ok {
+                    throw PhoneTwinError.applyFailed(res.errorMessage ?? "Failed to apply mirrored '\(item.path)' into Preview.")
+                }
+                if (res.json?["persisted"] as? Bool) != true {
+                    persistedAll = false
+                }
+            }
+            for name in metadataRemovals {
+                _ = ramInspector.shmRing.uninstallApp(name: name)
             }
             if let prefsFileURL {
                 let prefsData = try Data(contentsOf: prefsFileURL)
@@ -5087,19 +5113,46 @@ extension Emulator: PhoneTwinPreviewApplier {
             } else if clearPrefs {
                 _ = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
             }
+            return persistedAll
         }.value
         await MainActor.run {
+            self.lastTwinApplyAllPersisted = allPersisted
             self.twinAppliedLaunchGeneration = self.currentLaunchGeneration()
         }
+    }
+
+    func readPersistedTwinDiskState() async -> TwinDiskState? {
+        guard ramInspector.isAttached && ramInspector.shmRing.isGuestReady else { return nil }
+        return await Task.detached(priority: .userInitiated) { [ramInspector] in
+            let res = ramInspector.shmRing.readData(relativePath: "twin_disk_state.json", maxLen: 4096)
+            guard res.ok, !res.data.isEmpty else { return nil }
+            return try? JSONDecoder().decode(TwinDiskState.self, from: res.data)
+        }.value
+    }
+
+    func writePersistedTwinDiskState(_ state: TwinDiskState?) async {
+        let shouldPersist = await MainActor.run { self.lastTwinApplyAllPersisted }
+        guard ramInspector.isAttached && ramInspector.shmRing.isGuestReady else { return }
+        await Task.detached(priority: .userInitiated) { [ramInspector] in
+            if let state, shouldPersist, let data = try? JSONEncoder().encode(state) {
+                _ = ramInspector.shmRing.pushData(relativePath: "twin_disk_state.json", data: data)
+            } else {
+                _ = ramInspector.shmRing.pushData(relativePath: "twin_disk_state.json", data: Data())
+            }
+        }.value
     }
 
     func resetPreviewToStock(mirroredAppNames: [String]) async throws {
         let shmReady = ramInspector.isAttached && ramInspector.shmRing.isGuestReady
         if shmReady {
             await Task.detached(priority: .userInitiated) { [ramInspector] in
-                for name in mirroredAppNames {
+                let metadataNames: Set<String> = [".home", ".manifests"]
+                for name in mirroredAppNames where !metadataNames.contains(name) {
                     _ = ramInspector.shmRing.uninstallApp(name: name)
                 }
+                _ = ramInspector.shmRing.uninstallApp(name: ".home")
+                _ = ramInspector.shmRing.uninstallApp(name: ".manifests")
+                _ = ramInspector.shmRing.pushData(relativePath: "twin_disk_state.json", data: Data())
                 _ = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
                 _ = ramInspector.shmRing.pushData(relativePath: "home.layout", data: Data())
             }.value

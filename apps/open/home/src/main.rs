@@ -1486,6 +1486,9 @@ fn main() {
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
                 let look_changed = violet::faceplate::refresh();
                 home.index = violet::faceplate::look().is("home", "index");
+                if !home.editing && drag.is_none() {
+                    home.layout = edit::Layout::load();
+                }
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 let prev = s.apps.clone();
                 let prev_mac_offer = s.mac_offer.clone();

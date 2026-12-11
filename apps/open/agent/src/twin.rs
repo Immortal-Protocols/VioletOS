@@ -108,6 +108,9 @@ pub fn validate_app_path(path: &str) -> bool {
     if rel.bytes().any(|b| b == 0 || b == b'\\' || b < 0x20 || b == 0x7f) {
         return false;
     }
+    if matches!(path, "/apps/.home" | "/apps/.manifests") {
+        return true;
+    }
     let mut last_seg = "";
     for seg in rel.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
@@ -558,7 +561,10 @@ mod tests {
         let b = FakeBackend::new(7, "94e87cde1234567890abcdef1234567890abcdef");
         b.put_app("/apps/zeta", b"zeta-bytes".to_vec());
         b.put_app("/apps/alpha", b"alpha-bytes".to_vec());
+        b.put_app("/apps/.home", b"zeta\tZeta App\nalpha\tAlpha App\n".to_vec());
+        b.put_app("/apps/.manifests", b"@home\ncaps: system\n".to_vec());
         b.put_app("/apps/.agent-install", b"staging".to_vec());
+        b.put_app("/apps/.home.part", b"partial".to_vec());
         b.put_app("/apps/bad.tmp", b"temp".to_vec());
         b.put_app("/apps/secret.key", b"priv".to_vec());
         b.put_app("/apps/agent", b"agent-bin".to_vec());
@@ -572,22 +578,24 @@ mod tests {
         assert_eq!(m1["base_commit"], "94e87cde1234567890abcdef1234567890abcdef");
         assert_eq!(m1["prefs_sha256"], sha256_hex(b"time.24h=1\n"));
         let apps = m1["apps"].as_array().unwrap();
-        assert_eq!(apps.len(), 2);
-        assert_eq!(apps[0]["path"], "/apps/alpha");
-        assert_eq!(apps[0]["size"], 11);
-        assert_eq!(apps[0]["sha256"], sha256_hex(b"alpha-bytes"));
-        assert_eq!(apps[1]["path"], "/apps/zeta");
-        assert_eq!(b.open_count.get(), 2);
+        assert_eq!(apps.len(), 4);
+        assert_eq!(apps[0]["path"], "/apps/.home");
+        assert_eq!(apps[1]["path"], "/apps/.manifests");
+        assert_eq!(apps[2]["path"], "/apps/alpha");
+        assert_eq!(apps[2]["size"], 11);
+        assert_eq!(apps[2]["sha256"], sha256_hex(b"alpha-bytes"));
+        assert_eq!(apps[3]["path"], "/apps/zeta");
+        assert_eq!(b.open_count.get(), 4);
 
         // Second call at same generation must hit SHA-256 cache with 0 disk opens.
         let m2 = eng.build_manifest(&b, Some(&json!(12)));
         assert_eq!(m2["apps"], m1["apps"]);
-        assert_eq!(b.open_count.get(), 2);
+        assert_eq!(b.open_count.get(), 4);
 
         // Generation bump invalidates cache.
         b.gen.set(8);
         let _ = eng.build_manifest(&b, None);
-        assert_eq!(b.open_count.get(), 4);
+        assert_eq!(b.open_count.get(), 8);
     }
 
     #[test]
@@ -667,7 +675,10 @@ mod tests {
             "/apps/./good",
             "/apps//good",
             "/apps/.agent-install",
-            "/apps/.manifests",
+            "/apps/.home.part",
+            "/apps/.homex",
+            "/apps/.home/x",
+            "/apps/.manifests.tmp",
             "/apps/agent",
             "/apps/foo.tmp",
             "/apps/foo.staging",

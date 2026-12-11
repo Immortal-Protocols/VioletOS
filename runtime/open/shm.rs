@@ -542,6 +542,23 @@ mod imp {
                 }
                 CMD_UNINSTALL_APP => {
                     let name = text.strip_prefix("/apps/").unwrap_or(text);
+                    if matches!(name, ".home" | ".manifests") {
+                        let path = appstore::app_path(name);
+                        let twin_data_path = if name == ".home" { "/data/.twin-home" } else { "/data/.twin-manifests" };
+                        {
+                            let _lowered = sys::Lowered::new();
+                            let _ = self.fs.unlink(twin_data_path, false);
+                            let _ = data::sync(&mut self.fs);
+                        }
+                        if let Some(orig) = self.fs.image_contents(&path).map(|d| d.to_vec()) {
+                            if let Some(f) = self.fs.writable(&path, true, true, 0) {
+                                *f = orig;
+                            }
+                            self.apps_changed();
+                        }
+                        let resp = alloc::format!("{{\"ok\":true,\"restored\":\"{}\"}}", path);
+                        return (0, 0, 0, resp.into_bytes());
+                    }
                     if !appstore::valid_name(name) {
                         return (-22, 0, 0, format_err_json("invalid app name"));
                     }
@@ -572,11 +589,12 @@ mod imp {
                     let (n_bytes, t_bytes) = split_nul_pair(payload);
                     let name = core::str::from_utf8(n_bytes).unwrap_or("").trim();
                     let title = core::str::from_utf8(t_bytes).unwrap_or("").trim();
-                    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+                    let raw_elf = cmd.flags & CMD_FLAG_RAW_ELF != 0;
+                    let is_twin_meta = raw_elf && matches!(name, ".home" | ".manifests");
+                    if name.is_empty() || name.contains('/') || (name.starts_with('.') && !is_twin_meta) {
                         return (-22, 0, 0, format_err_json("invalid install name"));
                     }
                     let title = if title.is_empty() { name } else { title };
-                    let raw_elf = cmd.flags & CMD_FLAG_RAW_ELF != 0;
                     if !raw_elf {
                         self.store.abort_bundle_upload(name);
                     }
@@ -647,8 +665,8 @@ mod imp {
                     } else {
                         None
                     };
-                    let ok = if pi.raw_elf {
-                        if pi.replace {
+                    let (ok, persisted) = if pi.raw_elf {
+                        if pi.replace && !matches!(pi.name.as_str(), ".home" | ".manifests") {
                             self.reap_named(&pi.name);
                         }
                         self.finish_raw_app_install_titled(&pi.name, &pi.title, total_len as usize)
@@ -679,13 +697,16 @@ mod imp {
                                 self.reap_named(&pi.name);
                             }
                             self.finish_app_change(&pi.name, false);
-                            true
+                            (true, true)
                         } else {
-                            false
+                            (false, false)
                         }
                     };
                     if ok {
-                        let resp = alloc::format!("{{\"ok\":true,\"name\":\"{}\",\"bytes\":{}}}", pi.name, total_len);
+                        let resp = alloc::format!(
+                            "{{\"ok\":true,\"name\":\"{}\",\"bytes\":{},\"persisted\":{}}}",
+                            pi.name, total_len, persisted
+                        );
                         (0, total_len, 0, resp.into_bytes())
                     } else {
                         (-5, 0, 0, format_err_json("install commit failed"))

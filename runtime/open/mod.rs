@@ -606,7 +606,15 @@ impl Runtime {
                 log!("files: a fault in the file bridge (probe) restarted it alone: the request got {}, then {} restart, /data kept {}", got, data::restarts(), data::kept());
             }
             btlink::data_ready();
-            appstore::Store::load(fs.local_mut(), &mut data::AppWindow)
+            let store = appstore::Store::load(fs.local_mut(), &mut data::AppWindow);
+            for (src, dst) in [("/data/.twin-home", appstore::TITLES), ("/data/.twin-manifests", manifest::MANIFESTS)] {
+                if let Some(bytes) = fs.with(src, |d| d.to_vec()).filter(|d| !d.is_empty()) {
+                    if let Some(f) = fs.writable(dst, true, true, 0) {
+                        *f = bytes;
+                    }
+                }
+            }
+            store
         } else {
             log!("/data: closed until the passcode is typed");
             appstore::Store::default()
@@ -693,6 +701,15 @@ impl Runtime {
         self.book = manifest::Book::load(&mut self.fs);
         self.overlay_load();
         self.twin_load();
+        // Restore persisted Phone Twin `/apps/.home` and `/apps/.manifests` metadata from `/data`
+        // after `Store::load` so QEMU Preview boots directly with exact mirrored tile order & casing.
+        for (src, dst) in [("/data/.twin-home", appstore::TITLES), ("/data/.twin-manifests", manifest::MANIFESTS)] {
+            if let Some(bytes) = self.fs.with(src, |d| d.to_vec()).filter(|d| !d.is_empty()) {
+                if let Some(f) = self.fs.writable(dst, true, true, 0) {
+                    *f = bytes;
+                }
+            }
+        }
         // The Shield's mode is read from /data again (guard.rs).
         self.shield.loaded = false;
         if !listed {
@@ -1915,6 +1932,8 @@ impl Runtime {
         // and notifying Home) so Preview visually mirrors the phone's theme, Studio mode, and prefs.
         if rel == "twin_prefs.blob" && offset == 0 && !append {
             self.apply_twin_prefs_blob(data, now);
+        } else if rel == "twin_disk_state.json" && offset == 0 && !append {
+            let _ = data::sync(&mut self.fs);
         }
         true
     }
@@ -1935,8 +1954,21 @@ impl Runtime {
             }
         }
         let mut new_rev: u64 = 0;
+        let mut twin_home_layout: Option<String> = None;
         if let Ok(raw) = core::str::from_utf8(data) {
-            let filtered = twin::filter_mirrorable_prefs(raw);
+            let mut prefs_only = String::with_capacity(raw.len());
+            for line in raw.lines() {
+                if let Some(layout_json) = line.strip_prefix("twin.home_layout=") {
+                    let trimmed = layout_json.trim();
+                    if !trimmed.is_empty() && trimmed.len() <= 16 * 1024 {
+                        twin_home_layout = Some(String::from(trimmed));
+                    }
+                    continue;
+                }
+                prefs_only.push_str(line);
+                prefs_only.push('\n');
+            }
+            let filtered = twin::filter_mirrorable_prefs(&prefs_only);
             for line in filtered.lines() {
                 let Some((k, v)) = line.split_once('=') else { continue };
                 if k == "fp.rev" {
@@ -1944,6 +1976,9 @@ impl Runtime {
                 }
                 entries.insert(String::from(k), String::from(v));
             }
+        }
+        if let Some(layout_json) = twin_home_layout {
+            let _ = self.fs.replace("/data/home.layout", layout_json.as_bytes(), now);
         }
         // Always advance `fp.rev` so Faceplate apps (especially Home) reload look/theme/Studio state.
         let bumped_rev = old_rev.max(new_rev).saturating_add(1);
@@ -2031,7 +2066,8 @@ impl Runtime {
 
     /// Shared raw `/apps/<name>` staging helper used by both `usb_installs` and VSHM.
     pub(super) fn install_raw_app_chunk_slice(&mut self, name: &str, offset: usize, data: &[u8]) -> bool {
-        let valid = !name.is_empty() && !name.contains('/') && !name.starts_with('.');
+        let is_twin_meta = matches!(name, ".home" | ".manifests");
+        let valid = !name.is_empty() && !name.contains('/') && (!name.starts_with('.') || is_twin_meta);
         if !valid {
             return false;
         }
@@ -2064,27 +2100,75 @@ impl Runtime {
 
     /// Commits a staged raw `/apps/.<name>.part` install to `/apps/<name>`.
     pub(super) fn finish_raw_app_install(&mut self, name: &str, total_len: usize) -> bool {
-        self.finish_raw_app_install_titled(name, name, total_len)
+        self.finish_raw_app_install_titled(name, name, total_len).0
     }
 
-    /// Commits a staged raw `/apps/.<name>.part` install to `/apps/<name>`, updates `/apps/.home`
-    /// for non-image apps, and broadcasts `LIFECYCLE_APPS_CHANGED` so Home refreshes live.
-    pub(super) fn finish_raw_app_install_titled(&mut self, name: &str, title: &str, total_len: usize) -> bool {
-        let valid = !name.is_empty() && !name.contains('/') && !name.starts_with('.');
-        if !valid || total_len == 0 {
-            return false;
+    /// Commits a staged raw `/apps/.<name>.part` install to `/apps/<name>`, persisting to
+    /// `emulator.disk` (`appstore` or `/data/.twin-*`) when storage is available, updates
+    /// `/apps/.home` for non-image apps, and broadcasts `LIFECYCLE_APPS_CHANGED`.
+    /// Returns `(ok, persisted_to_disk)`.
+    pub(super) fn finish_raw_app_install_titled(&mut self, name: &str, title: &str, total_len: usize) -> (bool, bool) {
+        let is_twin_meta = matches!(name, ".home" | ".manifests");
+        let valid = !name.is_empty() && !name.contains('/') && (!name.starts_with('.') || is_twin_meta);
+        if !valid || (!is_twin_meta && total_len == 0) {
+            return (false, false);
         }
         let path = alloc::format!("/apps/{}", name);
         let staged = alloc::format!("/apps/.{}.part", name);
-        let ok = self.fs.contents(&staged).map_or(false, |d| d.len() == total_len) && self.fs.rename(&staged, &path).is_ok();
+        if self.fs.contents(&staged).map_or(true, |d| d.len() != total_len) {
+            return (false, false);
+        }
+        let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+        if is_twin_meta {
+            let bytes = self.fs.contents(&staged).map(|d| d.to_vec()).unwrap_or_default();
+            if self.fs.rename(&staged, &path).is_err() {
+                return (false, false);
+            }
+            let twin_data_path = if name == ".home" { "/data/.twin-home" } else { "/data/.twin-manifests" };
+            let persisted = {
+                let _lowered = sys::Lowered::new();
+                self.fs.replace(twin_data_path, &bytes, now) && data::sync(&mut self.fs)
+            };
+            log!("installed {} ({} bytes, persisted={})", path, total_len, persisted);
+            self.apps_changed();
+            return (true, persisted);
+        }
+
+        // Persist non-image raw apps into `self.store` (`userdata` / `emulator.disk`) so
+        // Preview restarts boot directly from disk without redundant VSHM re-pushes.
+        if !self.fs.local().has_image_app(name) {
+            let mut staged_bytes = self.fs.writable(&staged, false, false, now).map(core::mem::take);
+            if let Some(mut bytes) = staged_bytes.take() {
+                let res = {
+                    let _lowered = sys::Lowered::new();
+                    self.store.install_bytes(self.fs.local_mut(), &mut data::AppWindow, name, title, now, &mut bytes)
+                };
+                match res {
+                    Ok(_) => {
+                        let _ = self.fs.unlink(&staged, false);
+                        log!("installed {} ({} bytes, persisted=true)", path, total_len);
+                        self.finish_app_change(name, false);
+                        return (true, true);
+                    }
+                    Err(why) => {
+                        log!("store persist {} fell back to RAM ({})", path, why);
+                        if let Some(f) = self.fs.writable(&staged, true, true, now) {
+                            *f = bytes;
+                        }
+                    }
+                }
+            }
+        }
+
+        let ok = self.fs.rename(&staged, &path).is_ok();
         if ok {
-            log!("installed {} ({} bytes)", path, total_len);
+            log!("installed {} ({} bytes, persisted=false)", path, total_len);
             if !self.fs.local().has_image_app(name) {
                 self.upsert_home_title(name, title);
             }
             self.finish_app_change(name, false);
         }
-        ok
+        (ok, false)
     }
 
     #[cfg(any(moto_board, fogona_board, all(qemu_board, target_arch = "aarch64")))]

@@ -161,6 +161,12 @@ struct TwinAppApplyItem: Equatable, Sendable {
     let size: UInt64
 }
 
+struct TwinDiskState: Codable, Equatable, Sendable {
+    let phoneKey: String
+    let generation: UInt64
+    let baseCommit: String
+}
+
 protocol PhoneTwinPreviewApplier: AnyObject, Sendable {
     func applyTwinDelta(
         addedOrUpdatedApps: [TwinAppApplyItem],
@@ -170,6 +176,14 @@ protocol PhoneTwinPreviewApplier: AnyObject, Sendable {
     ) async throws
 
     func resetPreviewToStock(mirroredAppNames: [String]) async throws
+
+    func readPersistedTwinDiskState() async -> TwinDiskState?
+    func writePersistedTwinDiskState(_ state: TwinDiskState?) async
+}
+
+extension PhoneTwinPreviewApplier {
+    func readPersistedTwinDiskState() async -> TwinDiskState? { nil }
+    func writePersistedTwinDiskState(_ state: TwinDiskState?) async {}
 }
 
 // MARK: - Content-Addressed Store & Atomic Snapshot Manager
@@ -239,10 +253,14 @@ final class PhoneTwinStore: @unchecked Sendable {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Validates an opaque phone app path (`/apps/<name>`). Rejects traversal, dotfiles, `.tmp`, and nested slashes.
+    /// Validates an opaque phone app path (`/apps/<name>`). Rejects traversal, unknown dotfiles, `.tmp`, and nested slashes,
+    /// while explicitly allowing `/apps/.home` and `/apps/.manifests` metadata files.
     static func validateAppPath(_ rawPath: String) -> String? {
         guard rawPath.hasPrefix("/apps/") else { return nil }
         let name = String(rawPath.dropFirst("/apps/".count))
+        if name == ".home" || name == ".manifests" {
+            return name
+        }
         guard !name.isEmpty,
               name.utf8.count <= 96,
               !name.hasPrefix("."),
@@ -418,6 +436,7 @@ final class PhoneTwinStore: @unchecked Sendable {
             // Link/copy every app in the manifest into staging/apps/<name>.
             var applyItems: [TwinAppApplyItem] = []
             let deltaNames = Set(delta.addedOrUpdatedApps.compactMap(\.safeAppName))
+            let hasAppDelta = !delta.addedOrUpdatedApps.isEmpty || !delta.removedAppNames.isEmpty
             for entry in manifest.apps {
                 guard let name = entry.safeAppName else {
                     throw PhoneTwinError.unsafePath("Unsafe app path '\(entry.path)'.")
@@ -428,7 +447,8 @@ final class PhoneTwinStore: @unchecked Sendable {
                 }
                 let dst = appsDir.appendingPathComponent(name)
                 try linkOrCopy(from: src, to: dst)
-                if deltaNames.contains(name) {
+                let isTwinMeta = (name == ".home" || name == ".manifests")
+                if deltaNames.contains(name) || (hasAppDelta && isTwinMeta) {
                     applyItems.append(TwinAppApplyItem(
                         name: name,
                         path: entry.path,
@@ -1013,6 +1033,11 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                     prefsFileURL: staging.prefsURL,
                     clearPrefs: delta.clearPrefs
                 )
+                await applier.writePersistedTwinDiskState(TwinDiskState(
+                    phoneKey: phoneKey,
+                    generation: manifest.stateGeneration,
+                    baseCommit: manifest.baseCommit
+                ))
             }
             try store.commitStaging(staging)
         } catch {
@@ -1057,11 +1082,21 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
     /// Re-applies the persisted mirrored snapshot from the local content-addressed blob cache
     /// into a freshly booted QEMU Preview session (zero network traffic).
+    /// When Preview's virtual disk (`emulator.disk`) already holds this exact `(phoneKey, generation, baseCommit)`,
+    /// skips all redundant VSHM binary re-pushes (0 ms no-op).
     func reapplyCachedMirrorIfNeeded() async {
-        let (mode, manifest, inFlight) = stateLock.withLock {
-            (persisted.mode, persisted.appliedManifest, syncInFlight)
+        let (mode, phoneKey, manifest, inFlight) = stateLock.withLock {
+            (persisted.mode, persisted.phoneKey, persisted.appliedManifest, syncInFlight)
         }
         guard mode == .mirrored, let manifest, !inFlight, let applier else {
+            return
+        }
+        if let phoneKey,
+           let diskState = await applier.readPersistedTwinDiskState(),
+           diskState.phoneKey == phoneKey,
+           diskState.generation == manifest.stateGeneration,
+           diskState.baseCommit == manifest.baseCommit {
+            onLog?("Phone Twin: disk already at gen \(manifest.stateGeneration) (\(manifest.baseCommit.prefix(8))) — skipping redundant VSHM re-push.")
             return
         }
         // Build a full delta from nil -> manifest so every cached mirrored app + prefs blob is applied.
@@ -1075,6 +1110,13 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                     prefsFileURL: staging.prefsURL,
                     clearPrefs: false
                 )
+                if let phoneKey {
+                    await applier.writePersistedTwinDiskState(TwinDiskState(
+                        phoneKey: phoneKey,
+                        generation: manifest.stateGeneration,
+                        baseCommit: manifest.baseCommit
+                    ))
+                }
                 try store.commitStaging(staging)
                 onLog?("Phone Twin: re-applied cached mirror (gen \(manifest.stateGeneration), \(manifest.apps.count) apps) into Preview.")
             } catch {

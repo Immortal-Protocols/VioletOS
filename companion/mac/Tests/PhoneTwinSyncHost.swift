@@ -185,6 +185,16 @@ private final class MockPreviewApplier: PhoneTwinPreviewApplier, @unchecked Send
     var prefsBlob: Data? = nil
     var resetCalls: [[String]] = []
     var failNextApply = false
+    var applyCount = 0
+    var diskState: TwinDiskState? = nil
+
+    func readPersistedTwinDiskState() async -> TwinDiskState? {
+        lock.withLock { diskState }
+    }
+
+    func writePersistedTwinDiskState(_ state: TwinDiskState?) async {
+        lock.withLock { diskState = state }
+    }
 
     func applyTwinDelta(
         addedOrUpdatedApps: [TwinAppApplyItem],
@@ -209,6 +219,7 @@ private final class MockPreviewApplier: PhoneTwinPreviewApplier, @unchecked Send
         let loadedPrefs = try prefsFileURL.map { try Data(contentsOf: $0) }
 
         lock.withLock {
+            applyCount += 1
             for name in removedAppNames {
                 installedApps.removeValue(forKey: name)
             }
@@ -230,6 +241,7 @@ private final class MockPreviewApplier: PhoneTwinPreviewApplier, @unchecked Send
                 installedApps.removeValue(forKey: name)
             }
             prefsBlob = nil
+            diskState = nil
         }
     }
 }
@@ -608,12 +620,29 @@ struct PhoneTwinSyncHost {
 
             // 9. Red-Team Path Validation
             try expect(PhoneTwinStore.validateAppPath("/apps/valid_app") == "valid_app", "Valid app path accepted")
+            try expect(PhoneTwinStore.validateAppPath("/apps/.home") == ".home", "/apps/.home metadata accepted")
+            try expect(PhoneTwinStore.validateAppPath("/apps/.manifests") == ".manifests", "/apps/.manifests metadata accepted")
             try expect(PhoneTwinStore.validateAppPath("/apps/../etc/passwd") == nil, "Path traversal rejected")
             try expect(PhoneTwinStore.validateAppPath("/apps/sub/dir") == nil, "Nested path rejected")
-            try expect(PhoneTwinStore.validateAppPath("/apps/.hidden") == nil, "Dotfile rejected")
+            try expect(PhoneTwinStore.validateAppPath("/apps/.hidden") == nil, "Unknown dotfile rejected")
+            try expect(PhoneTwinStore.validateAppPath("/apps/.agent-install") == nil, "Staging dotfile rejected")
+            try expect(PhoneTwinStore.validateAppPath("/apps/.home.part") == nil, ".home.part rejected")
+            try expect(PhoneTwinStore.validateAppPath("/apps/.homex") == nil, ".homex rejected")
+            try expect(PhoneTwinStore.validateAppPath("/apps/.home/x") == nil, ".home/x rejected")
             try expect(PhoneTwinStore.validateAppPath("/apps/stage.tmp") == nil, ".tmp staging file rejected")
             try expect(PhoneTwinStore.validateAppPath("/apps/agent.key") == nil, "Key file rejected")
             try expect(PhoneTwinStore.validateAppPath("/data/agent") == nil, "Non-/apps/ path rejected")
+
+            // 9b. Disk-persistence fast-path: reapplyCachedMirrorIfNeeded skips VSHM re-push when diskState matches
+            let countBeforeMatch = applier.applyCount
+            await engine.reapplyCachedMirrorIfNeeded()
+            try expect(applier.applyCount == countBeforeMatch, "Matching diskState must skip redundant VSHM re-push (0 applies)")
+
+            // When diskState is missing (e.g. fresh emulator.disk), reapplyCachedMirrorIfNeeded MUST re-apply
+            applier.diskState = nil
+            await engine.reapplyCachedMirrorIfNeeded()
+            try expect(applier.applyCount == countBeforeMatch + 1, "Missing diskState must trigger cached mirror re-apply")
+            try expect(applier.diskState?.generation == 6, "Re-apply must restore diskState generation")
 
             // 10. One-Click Reset Preview to Stock VioletOS
             let sReset = try await engine.resetToStock()

@@ -88,9 +88,10 @@ pub fn resolve_base_commit(commit_file: Option<&[u8]>, base_os_digest: &[u8; 32]
 
 /// Strict path validator for the `/apps/` mirror boundary.
 ///
-/// Accepts only clean `/apps/<name>` paths without traversal, dotfiles,
-/// transient/staging suffixes, or private key/secret suffixes, and excludes
-/// `/apps/agent` itself.
+/// Accepts clean `/apps/<name>` paths without traversal, unknown dotfiles,
+/// transient/staging suffixes, or private key/secret suffixes, excludes
+/// `/apps/agent` itself, and explicitly allows `/apps/.home` and
+/// `/apps/.manifests` metadata files.
 pub fn is_mirrorable_app_path(path: &str) -> bool {
     let Some(rel) = path.strip_prefix("/apps/") else {
         return false;
@@ -103,6 +104,9 @@ pub fn is_mirrorable_app_path(path: &str) -> bool {
     }
     if path == "/apps/agent" {
         return false;
+    }
+    if matches!(path, "/apps/.home" | "/apps/.manifests") {
+        return true;
     }
     // Validate every path segment: no empty segments (`//`), no `.` or `..`, no dotfiles.
     let mut last_seg = "";

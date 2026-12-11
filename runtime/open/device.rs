@@ -3622,6 +3622,13 @@ impl Runtime {
                         paths.insert(p);
                     }
                 }
+                for meta in [super::appstore::TITLES, super::manifest::MANIFESTS] {
+                    if super::twin::is_mirrorable_app_path(meta)
+                        && self.fs.stat(meta).is_some_and(|st| st.mode & super::fs::S_IFMT == super::fs::S_IFREG)
+                    {
+                        paths.insert(String::from(meta));
+                    }
+                }
                 let mut out = String::new();
                 for p in paths {
                     out.push_str(&p);
@@ -3633,7 +3640,20 @@ impl Runtime {
                 if !self.is_image_installer(i) {
                     return String::from("error only the agent may read twin prefs\n");
                 }
-                super::twin::filter_mirrorable_prefs(&self.settings_text())
+                let mut out = super::twin::filter_mirrorable_prefs(&self.settings_text());
+                if let Some(raw_layout) = self.fs.with("/data/home.layout", |d| d.to_vec()) {
+                    if raw_layout.len() <= 16 * 1024 {
+                        if let Ok(text) = core::str::from_utf8(&raw_layout) {
+                            let one_line = text.trim();
+                            if !one_line.is_empty() && !one_line.contains('\n') && !one_line.contains('\r') {
+                                out.push_str("twin.home_layout=");
+                                out.push_str(one_line);
+                                out.push('\n');
+                            }
+                        }
+                    }
+                }
+                out
             }
             // App memory: the pool left, and what each running app holds (its pages,
             // its screen surface), in KiB. "@sys memory" over USB.

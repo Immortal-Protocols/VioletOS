@@ -47,12 +47,12 @@ fn base_commit_resolution_and_digest_fallback() {
 
 #[test]
 fn red_team_app_path_filtering() {
-    // Legitimate opaque `/apps/` entries (user apps & signed overlays).
-    for ok in ["/apps/weather", "/apps/my-app_2", "/apps/home", "/apps/v1.2"] {
+    // Legitimate opaque `/apps/` entries (user apps, signed overlays, and Home/manifest metadata).
+    for ok in ["/apps/weather", "/apps/my-app_2", "/apps/home", "/apps/v1.2", "/apps/.home", "/apps/.manifests"] {
         assert!(twin::is_mirrorable_app_path(ok), "should allow {ok}");
     }
 
-    // Traversal, dotfiles, transient/staging files, private keys/secrets, and `/apps/agent`.
+    // Traversal, unknown dotfiles, transient/staging files, private keys/secrets, and `/apps/agent`.
     for bad in [
         "",
         "/",
@@ -67,8 +67,10 @@ fn red_team_app_path_filtering() {
         "/apps//foo",
         "/apps/foo/bar/../../etc/passwd",
         "/apps/.agent-install",
-        "/apps/.manifests",
-        "/apps/.home",
+        "/apps/.home.part",
+        "/apps/.homex",
+        "/apps/.home/x",
+        "/apps/.manifests.tmp",
         "/apps/.hidden",
         "/apps/sub/.hidden",
         "/apps/foo.tmp",
