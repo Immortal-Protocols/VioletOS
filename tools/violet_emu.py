@@ -623,6 +623,8 @@ def cmd_ctl(args: argparse.Namespace) -> int:
                 "title": args.title or args.name,
                 "launch": args.launch,
             }
+            if args.reboot:
+                payload["reboot"] = True
             with fp.open("rb") as fh:
                 magic = fh.read(8)
             if fp.suffix == ".vbdl" or magic == b"VBDL1\0\0\0":
@@ -633,6 +635,28 @@ def cmd_ctl(args: argparse.Namespace) -> int:
                     payload["manifestPath"] = str(Path(args.manifest).expanduser().resolve())
             print(json.dumps(_ctl_json(sock_path, "POST", "/v1/apps/install", payload), indent=2))
             return 0
+        if apps_sub == "hotswap":
+            fp = Path(args.file).expanduser().resolve()
+            if not fp.is_file():
+                raise SystemExit(f"App file not found: {fp}")
+            payload = {
+                "name": args.name,
+                "binaryPath": str(fp),
+                "launch": not args.no_launch,
+                "persist": not args.no_persist,
+            }
+            if args.title:
+                payload["title"] = args.title
+            res = _ctl_json(sock_path, "POST", "/v1/apps/hotswap", payload)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok", False) else 1
+        if apps_sub == "rollback":
+            payload = {"toStock": not args.lkg}
+            if args.name:
+                payload["name"] = args.name
+            res = _ctl_json(sock_path, "POST", "/v1/apps/rollback", payload)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok", False) else 1
         if apps_sub == "launch":
             print(json.dumps(_ctl_json(sock_path, "POST", "/v1/apps/launch", {"name": args.name}), indent=2))
             return 0
@@ -784,6 +808,16 @@ def build_parser() -> argparse.ArgumentParser:
     c_ainst.add_argument("--title")
     c_ainst.add_argument("--manifest")
     c_ainst.add_argument("--launch", action="store_true")
+    c_ainst.add_argument("--reboot", action="store_true")
+    c_ahot = apps_sp.add_parser("hotswap")
+    c_ahot.add_argument("name")
+    c_ahot.add_argument("file")
+    c_ahot.add_argument("--title")
+    c_ahot.add_argument("--no-launch", action="store_true")
+    c_ahot.add_argument("--no-persist", action="store_true")
+    c_aroll = apps_sp.add_parser("rollback")
+    c_aroll.add_argument("--name")
+    c_aroll.add_argument("--lkg", action="store_true")
     c_alaunch = apps_sp.add_parser("launch")
     c_alaunch.add_argument("name")
     c_auninst = apps_sp.add_parser("uninstall")

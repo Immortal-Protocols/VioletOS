@@ -121,12 +121,12 @@ final class MacChat: ObservableObject {
     Be warm and direct.
 
     Emulator & OS control: you have direct in-app tools (`emulator_status`, `emulator_screenshot`, `emulator_input`, \
-    `emulator_logs`, `emulator_apps`, `emulator_os_patch_initfs`, `emulator_os_reset`, `emulator_reboot`) to inspect, \
+    `emulator_logs`, `emulator_apps`, `emulator_hotswap`, `emulator_os_patch_initfs`, `emulator_os_reset`, `emulator_reboot`) to inspect, \
     drive, and modify the live VioletOS emulator without touching the signed `.app` bundle. When you have write access \
     to a VioletOS checkout (check `emulator_status` for `repoPath`), you can edit built-in OS apps such as \
     `apps/open/home`, rebuild one app quickly with `python3 tools/violet_emu.py build-app <name> --offline`, apply the \
-    built binary live with `emulator_os_patch_initfs` (which updates the mutable `initfs.cpio` override and reboots \
-    the emulator), and verify visually with `emulator_screenshot`.
+    built AArch64 PIE binary live in tens of milliseconds without rebooting using `emulator_hotswap` (falling back to \
+    `emulator_os_patch_initfs` + reboot when VHSP is unavailable or changing non-app assets), and verify visually with `emulator_screenshot`.
     """
 
     private static let emulatorTools: [[String: Any]] = [
@@ -156,6 +156,15 @@ final class MacChat: ObservableObject {
             "source": ["type": "string", "enum": ["serial", "runtime", "qemu", "host", "agent"]],
             "tail": ["type": "integer", "description": "Number of lines to return (default 100)"]],
                          "required": ["source"]]],
+        ["type": "function", "name": "emulator_hotswap",
+         "description": "Live RAM hot-swap a built-in VioletOS app ELF via the 16 MiB VHSP window (zero reboot) and persist to initfs override asynchronously.",
+         "inputSchema": ["type": "object", "properties": [
+            "name": ["type": "string", "description": "Built-in app name (e.g. home, arcade)"],
+            "binaryPath": ["type": "string", "description": "Absolute path to rebuilt AArch64 PIE ELF binary"],
+            "title": ["type": "string", "description": "Optional display title override"],
+            "launch": ["type": "boolean", "description": "Relaunch app immediately after swapping (default true)"],
+            "persist": ["type": "boolean", "description": "Persist patched binary to override/initfs.cpio in background (default true)"]],
+                         "required": ["name", "binaryPath"]]],
         ["type": "function", "name": "emulator_os_patch_initfs",
          "description": "Patch the mutable initfs.cpio OS override (e.g. replace apps/home with a newly built AArch64 ELF binary) and reboot the emulator cleanly.",
          "inputSchema": ["type": "object", "properties": [
@@ -172,13 +181,15 @@ final class MacChat: ObservableObject {
          "description": "Start or cleanly reboot the VioletOS emulator.",
          "inputSchema": ["type": "object", "properties": [String: Any]()]],
         ["type": "function", "name": "emulator_apps",
-         "description": "List, install, launch, or uninstall apps on the VioletOS emulator.",
+         "description": "List, install, hotswap, rollback, launch, or uninstall apps on the VioletOS emulator.",
          "inputSchema": ["type": "object", "properties": [
-            "action": ["type": "string", "enum": ["list", "install", "launch", "uninstall"]],
+            "action": ["type": "string", "enum": ["list", "install", "hotswap", "rollback", "launch", "uninstall"]],
             "name": ["type": "string", "description": "App package name"],
-            "title": ["type": "string", "description": "Optional display title for install"],
-            "binaryPath": ["type": "string", "description": "Absolute path to built ELF/script/VBDL1 file for install"],
-            "launch": ["type": "boolean", "description": "Launch immediately after install"]],
+            "title": ["type": "string", "description": "Optional display title for install/hotswap"],
+            "binaryPath": ["type": "string", "description": "Absolute path to built ELF/script/VBDL1 file for install/hotswap"],
+            "launch": ["type": "boolean", "description": "Launch immediately after install/hotswap"],
+            "persist": ["type": "boolean", "description": "Persist hotswap to override/initfs.cpio (default true)"],
+            "toStock": ["type": "boolean", "description": "For rollback: revert to bundled stock (default true) instead of last-known-good"]],
                          "required": ["action"]]],
     ]
 
@@ -427,6 +438,8 @@ final class MacChat: ObservableObject {
                         "on": emu.on,
                         "emulatorPaired": AppDelegate.shared.emulatorTenant != nil,
                         "emulatorOnline": AppDelegate.shared.emulatorTenant?.online ?? false,
+                        "ramAttached": emu.ramInspector.isAttached,
+                        "vhspReady": emu.vhspReady,
                         "layer": os.layer.rawValue,
                         "overrideActive": os.overrideActive,
                         "bootVerified": os.bootState.verified,
@@ -517,6 +530,39 @@ final class MacChat: ObservableObject {
                     let logs = try emu.readLogs(source: source, tail: tail)
                     reply(true, ["ok": true, "source": source, "path": logs.path, "text": logs.text])
 
+                case "emulator_hotswap":
+                    guard let appName = args["name"] as? String, !appName.isEmpty,
+                          let binaryPath = args["binaryPath"] as? String, !binaryPath.isEmpty else {
+                        reply(false, ["ok": false, "error": "Missing required 'name' or 'binaryPath'."])
+                        return
+                    }
+                    let data = try Data(contentsOf: URL(fileURLWithPath: binaryPath), options: .mappedIfSafe)
+                    let title = args["title"] as? String
+                    let launch = (args["launch"] as? Bool) ?? true
+                    let persist = (args["persist"] as? Bool) ?? true
+                    let res = try await emu.hotSwapApp(
+                        name: appName,
+                        binaryData: data,
+                        title: title,
+                        launch: launch,
+                        persist: persist
+                    )
+                    reply(res.ok && !res.rolledBack, [
+                        "ok": res.ok,
+                        "appName": res.appName,
+                        "rolledBack": res.rolledBack,
+                        "status": Int(res.status),
+                        "statusLabel": res.statusLabel,
+                        "newPID": Int(res.newPID),
+                        "rollbackSeq": Int(res.rollbackSeq),
+                        "hostMs": res.hostMs,
+                        "guestSwapMs": res.guestSwapMs,
+                        "guestFirstFrameMs": res.guestFirstFrameMs,
+                        "frameAdvanced": res.frameAdvanced,
+                        "persisted": res.persisted,
+                        "detail": res.detail,
+                    ])
+
                 case "emulator_os_patch_initfs":
                     guard let entryPath = args["path"] as? String, !entryPath.isEmpty,
                           let sourcePath = args["sourcePath"] as? String, !sourcePath.isEmpty else {
@@ -560,6 +606,7 @@ final class MacChat: ObservableObject {
                             "online": inv.online,
                             "apps": inv.apps.map { ["name": $0.name, "title": $0.title, "builtIn": $0.builtIn] },
                             "initfsApps": inv.initfsApps.map { ["name": $0.name, "title": $0.title] },
+                            "initfsAppNames": emu.listInitfsAppNames(),
                         ])
                     case "install":
                         guard let appName = args["name"] as? String, !appName.isEmpty,
@@ -580,6 +627,49 @@ final class MacChat: ObservableObject {
                             launch: launch
                         )
                         reply(true, ["ok": true, "method": res.method, "rebooted": res.rebooted, "launched": res.launched])
+                    case "hotswap":
+                        guard let appName = args["name"] as? String, !appName.isEmpty,
+                              let binaryPath = args["binaryPath"] as? String, !binaryPath.isEmpty else {
+                            reply(false, ["ok": false, "error": "Missing 'name' or 'binaryPath'."])
+                            return
+                        }
+                        let raw = try Data(contentsOf: URL(fileURLWithPath: binaryPath), options: .mappedIfSafe)
+                        let title = args["title"] as? String
+                        let launch = (args["launch"] as? Bool) ?? true
+                        let persist = (args["persist"] as? Bool) ?? true
+                        let res = try await emu.hotSwapApp(
+                            name: appName,
+                            binaryData: raw,
+                            title: title,
+                            launch: launch,
+                            persist: persist
+                        )
+                        reply(res.ok && !res.rolledBack, [
+                            "ok": res.ok,
+                            "appName": res.appName,
+                            "rolledBack": res.rolledBack,
+                            "status": Int(res.status),
+                            "statusLabel": res.statusLabel,
+                            "newPID": Int(res.newPID),
+                            "rollbackSeq": Int(res.rollbackSeq),
+                            "hostMs": res.hostMs,
+                            "guestSwapMs": res.guestSwapMs,
+                            "guestFirstFrameMs": res.guestFirstFrameMs,
+                            "frameAdvanced": res.frameAdvanced,
+                            "persisted": res.persisted,
+                            "detail": res.detail,
+                        ])
+                    case "rollback":
+                        let toStock = (args["toStock"] as? Bool) ?? true
+                        let res = try await emu.rollbackHotSwap(name: args["name"] as? String, toStock: toStock)
+                        reply(true, [
+                            "ok": res.ok,
+                            "appName": res.appName,
+                            "rolledBack": res.rolledBack,
+                            "status": Int(res.status),
+                            "persisted": res.persisted,
+                            "detail": res.detail,
+                        ])
                     case "launch":
                         guard let appName = args["name"] as? String, !appName.isEmpty else {
                             reply(false, ["ok": false, "error": "Missing 'name'."])

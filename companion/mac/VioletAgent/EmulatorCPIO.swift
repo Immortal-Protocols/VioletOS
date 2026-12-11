@@ -162,6 +162,11 @@ enum EmulatorCPIO {
     }
 
     static func write(entries: [CPIOEntry], to destination: URL) throws {
+        _ = try writeWithSummary(entries: entries, to: destination)
+    }
+
+    @discardableResult
+    static func writeWithSummary(entries: [CPIOEntry], to destination: URL) throws -> (entryCount: Int, byteCount: Int) {
         var dirModes: [String: UInt32] = [:]
         var files: [String: CPIOEntry] = [:]
 
@@ -225,12 +230,17 @@ enum EmulatorCPIO {
         }
 
         try writeAtomically(blob, to: destination)
+        return (allDirs.count + files.count, blob.count)
     }
 
-    static func validateAArch64ELF(_ data: Data) throws {
+    static func validateAArch64ELF(_ data: Data, requireELF: Bool = false) throws {
         guard data.count >= 4,
               data[0] == 0x7F, data[1] == 0x45, data[2] == 0x4C, data[3] == 0x46 else {
-            // Non-ELF files (scripts, manifests, fonts, data) are allowed.
+            // Non-ELF files (scripts, manifests, fonts, data) are allowed in CPIO archives,
+            // while live RAM hot-swap requires an actual AArch64 PIE ELF binary.
+            if requireELF {
+                throw CPIOError.invalidELF("missing 0x7F ELF magic (only AArch64 PIE ELFs are supported)")
+            }
             return
         }
         guard data.count >= 64 else {
@@ -405,8 +415,20 @@ enum EmulatorCPIO {
                 combined.append(dirEntry)
             }
         }
-        try write(entries: combined, to: outputURL)
-        return try validateArchive(at: outputURL)
+        let summary = try writeWithSummary(entries: combined, to: outputURL)
+        if validateELFs {
+            return try validateArchive(at: outputURL)
+        }
+        return summary
+    }
+
+    static func readEntry(path rawPath: String, from url: URL) throws -> CPIOEntry? {
+        let target = try normalizePath(rawPath)
+        return try readEntries(from: url).first { $0.path == target }
+    }
+
+    static func validateAArch64PIEELF(_ data: Data) throws {
+        try validateAArch64ELF(data, requireELF: true)
     }
 
     // MARK: - Internal parsing & serialization

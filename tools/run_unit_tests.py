@@ -1452,16 +1452,16 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
                 "#[no_mangle] pub extern \"C\" fn component_main(identity:u32){let _=identity;process::run()}\n"
             ).encode(),
         )
-        with ThreadPoolExecutor(2) as pool:
+        with ThreadPoolExecutor(3) as pool:
             res = list(pool.map(
-                lambda tgt: cas.compile_rustc(
+                lambda spec: cas.compile_rustc(
                     rustc_bin,
-                    ["--edition=2021", "--crate-type=lib", "--emit=metadata", f"--target={tgt}", "-Cpanic=abort", str(open_dir / "open.rs")],
-                    open_dir / f"open-{tgt}.rmeta", cwd=REPO,
+                    ["--edition=2021", "--crate-type=lib", "--emit=metadata", f"--target={spec[0]}", "-Cpanic=abort", *spec[1], str(open_dir / "open.rs")],
+                    open_dir / f"open-{spec[0]}{spec[2]}.rmeta", cwd=REPO,
                     extra_env={"VIOLET_GLYPHS_RS": str((open_dir / "glyphs.rs").resolve())},
                     cc_bin=cc_bin, mode=0o644,
                 ),
-                ("armv7a-none-eabi", "aarch64-unknown-none"),
+                [("armv7a-none-eabi", [], ""), ("aarch64-unknown-none", [], ""), ("aarch64-unknown-none", ["--cfg", "qemu_board"], "-qemu")],
             ))
         errs = [err for ok, err, _ in res if not ok]
         return not errs, "\n".join(errs)
@@ -1508,6 +1508,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("arch_host", "runtime/arch/tests/host.rs", "build/tests/aarch64/arch_host", ["-A", "dead_code"], ["-q"], None, 15),
         ("qemu64_host", "targets/qemu64/tests/host.rs", "build/tests/aarch64/qemu64_host", ["-A", "dead_code"], ["-q"], None, 15),
         ("policy_host", "runtime/open/tests/policy_host.rs", "build/tests/policy/host", [], [], None, 10),
+        ("hotswap_host", "runtime/open/tests/hotswap_host.rs", "build/tests/hotswap/hotswap_host", [], [], None, 10),
         ("sentinel_host", "system/sentinel/tests/sentinel_host.rs", "build/tests/sentinel/sentinel_host", ["-A", "dead_code"], [], None, 12),
     ]
     for name, src, outp, flags, rargs, d, prio in standalone_rust:

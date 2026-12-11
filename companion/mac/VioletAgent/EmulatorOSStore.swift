@@ -188,6 +188,7 @@ final class EmulatorOSStore {
     var overrideDirectory: URL { osDirectory.appendingPathComponent("override", isDirectory: true) }
     var previousDirectory: URL { osDirectory.appendingPathComponent("previous", isDirectory: true) }
     var quarantineDirectory: URL { osDirectory.appendingPathComponent("quarantine", isDirectory: true) }
+    var hotswapLKGDirectory: URL { osDirectory.appendingPathComponent(".hotswap-lkg", isDirectory: true) }
     var metadataURL: URL { osDirectory.appendingPathComponent("meta.json") }
     var bootStateURL: URL { osDirectory.appendingPathComponent("boot-state.json") }
 
@@ -299,6 +300,251 @@ final class EmulatorOSStore {
         return (status, result.entryCount, result.byteCount)
     }
 
+    @discardableResult
+    func persistHotSwappedApp(
+        name: String,
+        elfData: Data,
+        title: String? = nil,
+        bundled: BundledEmulatorSource?,
+        fallbackBaseInitfs: URL? = nil
+    ) throws -> EmulatorOSStatus {
+        let cleanName = try validatedHotSwapAppName(name)
+        try EmulatorCPIO.validateAArch64PIEELF(elfData)
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        let fm = FileManager.default
+        let overrideInitfs = overrideDirectory.appendingPathComponent("initfs.cpio")
+        let hasOverrideInitfs = fm.fileExists(atPath: overrideInitfs.path)
+        let baseInitfsURL: URL
+        if hasOverrideInitfs {
+            baseInitfsURL = overrideInitfs
+        } else if let bundled {
+            baseInitfsURL = bundled.initfs
+        } else if let fallbackBaseInitfs, fm.fileExists(atPath: fallbackBaseInitfs.path) {
+            baseInitfsURL = fallbackBaseInitfs
+        } else {
+            throw EmulatorOSStoreError.missingStockBundle
+        }
+
+        let effImage = effectiveImageURLForAppsBindingLocked(bundled: bundled)
+        let effPlan = effectivePlanForAppsBindingLocked(bundled: bundled)
+        if effImage == nil, let effPlan, effPlan.verifiedAppsBound {
+            throw EmulatorOSStoreError.appsBoundMismatch(
+                "Active qemu64.json declares verified.apps binding; update qemu64.bin and qemu64.json together."
+            )
+        }
+
+        try fm.createDirectory(at: osDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: hotswapLKGDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let key = Self.hotSwapLKGKey(for: cleanName)
+        let lkgMetaURL = hotswapLKGDirectory.appendingPathComponent("\(key).json")
+        let lkgBinURL = hotswapLKGDirectory.appendingPathComponent("\(key).bin")
+
+        // Capture pre-hotswap LKG once (without disturbing override/previous/) before overwriting override/initfs.cpio.
+        if !fm.fileExists(atPath: lkgMetaURL.path) {
+            let extracted = try Self.extractAppEntryAndTitle(appName: cleanName, from: baseInitfsURL)
+            let isStock = !hasOverrideInitfs && (bundled != nil)
+            let lkgEntry = HotSwapLKGEntry(
+                appName: cleanName,
+                isStock: isStock,
+                hadAppBefore: extracted.entry != nil,
+                mode: extracted.entry?.mode ?? 0o100755,
+                hadTitleBefore: extracted.title != nil,
+                previousTitle: extracted.title
+            )
+            if !isStock, let prevData = extracted.entry?.data {
+                try prevData.write(to: lkgBinURL, options: .atomic)
+            } else if fm.fileExists(atPath: lkgBinURL.path) {
+                try? fm.removeItem(at: lkgBinURL)
+            }
+            let encoded = try Self.jsonEncoder.encode(lkgEntry)
+            try encoded.write(to: lkgMetaURL, options: .atomic)
+        }
+
+        let tmpDir = osDirectory.appendingPathComponent(".hotswap-stage-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        var titles: [String: String] = [:]
+        if let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanTitle.isEmpty {
+            titles[cleanName] = cleanTitle
+        }
+        let op = EmulatorCPIO.PatchOperation(
+            setFiles: [(path: "apps/\(cleanName)", data: elfData, mode: 0o100755)],
+            removePaths: [],
+            homeTitles: titles
+        )
+        let stagedInitfs = tmpDir.appendingPathComponent("initfs.cpio")
+        _ = try EmulatorCPIO.patch(
+            baseURL: baseInitfsURL,
+            outputURL: stagedInitfs,
+            operation: op,
+            validateELFs: false
+        )
+
+        if let effImage {
+            try verifyAppsUnboundLocked(
+                effImage: effImage,
+                effInitfs: stagedInitfs,
+                effectivePlan: effPlan,
+                updatingInitfsOnly: true
+            )
+        }
+
+        return try writeOverrideInitfsInPlaceLocked(
+            stagedInitfs: stagedInitfs,
+            description: "Live hot-swap: \(cleanName)",
+            bundled: bundled
+        )
+    }
+
+    @discardableResult
+    func revertHotSwappedApp(
+        name: String,
+        toStock: Bool = false,
+        bundled: BundledEmulatorSource?
+    ) throws -> EmulatorOSStatus {
+        let cleanName = try validatedHotSwapAppName(name)
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        let fm = FileManager.default
+        let overrideInitfs = overrideDirectory.appendingPathComponent("initfs.cpio")
+        let key = Self.hotSwapLKGKey(for: cleanName)
+        let lkgMetaURL = hotswapLKGDirectory.appendingPathComponent("\(key).json")
+        let lkgBinURL = hotswapLKGDirectory.appendingPathComponent("\(key).bin")
+
+        func clearAppLKG() {
+            try? fm.removeItem(at: lkgMetaURL)
+            try? fm.removeItem(at: lkgBinURL)
+        }
+
+        guard fm.fileExists(atPath: overrideInitfs.path) else {
+            clearAppLKG()
+            return statusLocked(bundled: bundled, resolved: nil)
+        }
+
+        let storedLKG: HotSwapLKGEntry? = (try? Data(contentsOf: lkgMetaURL))
+            .flatMap { try? Self.jsonDecoder.decode(HotSwapLKGEntry.self, from: $0) }
+
+        var replacementEntry: (data: Data, mode: UInt32)?
+        var removeAppPath = false
+        var restoreTitle: String?
+
+        if !toStock, let lkg = storedLKG, !lkg.isStock {
+            if lkg.hadAppBefore {
+                guard let prevData = try? Data(contentsOf: lkgBinURL) else {
+                    throw EmulatorOSStoreError.missingStockBundle
+                }
+                replacementEntry = (data: prevData, mode: lkg.mode)
+            } else {
+                removeAppPath = true
+            }
+            if lkg.hadTitleBefore {
+                restoreTitle = lkg.previousTitle
+            }
+        } else {
+            guard let bundled else {
+                clearAppLKG()
+                throw EmulatorOSStoreError.missingStockBundle
+            }
+            let stock = try Self.extractAppEntryAndTitle(appName: cleanName, from: bundled.initfs)
+            if let stockEntry = stock.entry {
+                replacementEntry = (data: stockEntry.data, mode: stockEntry.mode)
+            } else {
+                removeAppPath = true
+            }
+            if let stockTitle = stock.title {
+                restoreTitle = stockTitle
+            }
+        }
+
+        let tmpDir = osDirectory.appendingPathComponent(".hotswap-revert-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        var setFiles: [(path: String, data: Data, mode: UInt32)] = []
+        var removePaths: [String] = []
+        if let replacementEntry {
+            setFiles.append((path: "apps/\(cleanName)", data: replacementEntry.data, mode: replacementEntry.mode))
+        } else if removeAppPath {
+            removePaths.append("apps/\(cleanName)")
+        }
+        var homeTitles: [String: String] = [:]
+        if let restoreTitle, !restoreTitle.isEmpty, !removeAppPath {
+            homeTitles[cleanName] = restoreTitle
+        }
+
+        let stagedInitfs = tmpDir.appendingPathComponent("initfs.cpio")
+        _ = try EmulatorCPIO.patch(
+            baseURL: overrideInitfs,
+            outputURL: stagedInitfs,
+            operation: EmulatorCPIO.PatchOperation(setFiles: setFiles, removePaths: removePaths, homeTitles: homeTitles),
+            validateELFs: false
+        )
+
+        if let effImage = effectiveImageURLForAppsBindingLocked(bundled: bundled) {
+            try verifyAppsUnboundLocked(
+                effImage: effImage,
+                effInitfs: stagedInitfs,
+                effectivePlan: effectivePlanForAppsBindingLocked(bundled: bundled),
+                updatingInitfsOnly: true
+            )
+        }
+
+        // If reverting restored initfs.cpio to byte-identical stock and no other override files exist,
+        // collapse `override/` back to stock without touching `previous/`.
+        let hasOtherOverrides = ["qemu64.bin", "qemu64.json", "rollback-floor"].contains {
+            fm.fileExists(atPath: overrideDirectory.appendingPathComponent($0).path)
+        }
+        if !hasOtherOverrides,
+           let bundled,
+           let stockSha = stockDigestLocked(for: bundled.initfs, key: "initfs", in: bundled.manifest),
+           let stagedSha = Self.sha256File(stagedInitfs),
+           stagedSha == stockSha {
+            try? fm.removeItem(at: overrideInitfs)
+            if !hasOverrideLocked() {
+                try? fm.removeItem(at: overrideDirectory)
+            }
+            var meta = loadMetadataLocked() ?? EmulatorOSMetadata()
+            meta.overrideImageSha256 = nil
+            meta.overrideInitfsSha256 = nil
+            meta.overrideDescription = nil
+            meta.stockVersion = bundled.manifest.version
+            meta.stockImageSha256 = stockDigestLocked(for: bundled.imageBinary, key: "image", in: bundled.manifest)
+            meta.stockInitfsSha256 = stockSha
+            meta.updatedAt = Date()
+            try? saveMetadataLocked(meta)
+
+            var boot = loadBootStateLocked()
+            boot.pendingVerify = false
+            boot.verified = true
+            boot.attempts = 0
+            boot.lastError = nil
+            try? saveBootStateLocked(boot)
+            clearAppLKG()
+            return statusLocked(bundled: bundled, resolved: nil)
+        }
+
+        let status = try writeOverrideInitfsInPlaceLocked(
+            stagedInitfs: stagedInitfs,
+            description: "Reverted \(cleanName) (\(toStock ? "stock" : "last-known-good"))",
+            bundled: bundled
+        )
+        clearAppLKG()
+        return status
+    }
+
+    func clearHotSwapLKG() {
+        lock.lock()
+        defer { lock.unlock() }
+        try? FileManager.default.removeItem(at: hotswapLKGDirectory)
+    }
+
     func resetOS(bundled: BundledEmulatorSource? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -309,6 +555,9 @@ final class EmulatorOSStore {
         }
         if fm.fileExists(atPath: previousDirectory.path) {
             try? fm.removeItem(at: previousDirectory)
+        }
+        if fm.fileExists(atPath: hotswapLKGDirectory.path) {
+            try? fm.removeItem(at: hotswapLKGDirectory)
         }
 
         var meta = loadMetadataLocked() ?? EmulatorOSMetadata()
@@ -801,20 +1050,12 @@ final class EmulatorOSStore {
         }
 
         // Fail fast if `qemu64.bin` binds `/apps` (`VBM1` `APPS_BOUND = 1`) and initfs does not match.
-        if let vbm = Self.parseBootManifest(in: effImage), vbm.appsBound {
-            let initfsData = try Data(contentsOf: effInitfs, options: .mappedIfSafe)
-            let initfsDigest = Data(SHA256.hash(data: initfsData))
-            if UInt64(initfsData.count) != UInt64(vbm.appsLen) || initfsDigest != vbm.appsDigest {
-                throw EmulatorOSStoreError.appsBoundMismatch(
-                    "initfs.cpio (\(initfsData.count) B) does not match VBM1 bound /apps digest (\(vbm.appsLen) B)."
-                )
-            }
-        } else if let effectivePlan, effectivePlan.verifiedAppsBound,
-                  initfsSource != nil, imageSource == nil, planSource == nil {
-            throw EmulatorOSStoreError.appsBoundMismatch(
-                "Active qemu64.json declares verified.apps binding; update qemu64.bin and qemu64.json together."
-            )
-        }
+        try verifyAppsUnboundLocked(
+            effImage: effImage,
+            effInitfs: effInitfs,
+            effectivePlan: effectivePlan,
+            updatingInitfsOnly: initfsSource != nil && imageSource == nil && planSource == nil
+        )
 
         try fm.createDirectory(at: osDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let staging = osDirectory.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
@@ -859,6 +1100,7 @@ final class EmulatorOSStore {
             }
             try fm.moveItem(at: overrideDirectory, to: previousDirectory)
         }
+        try? fm.removeItem(at: hotswapLKGDirectory)
         try fm.moveItem(at: staging, to: overrideDirectory)
 
         let existingMeta = loadMetadataLocked() ?? EmulatorOSMetadata()
@@ -878,6 +1120,135 @@ final class EmulatorOSStore {
         } else if meta.overrideDescription == nil {
             meta.overrideDescription = "Custom OS override"
         }
+        meta.updatedAt = Date()
+        try saveMetadataLocked(meta)
+
+        var boot = loadBootStateLocked()
+        boot.pendingVerify = true
+        boot.verified = false
+        boot.attempts = 0
+        boot.lastError = nil
+        try saveBootStateLocked(boot)
+
+        return statusLocked(bundled: bundled, resolved: nil)
+    }
+
+    private struct HotSwapLKGEntry: Codable {
+        var appName: String
+        var isStock: Bool
+        var hadAppBefore: Bool
+        var mode: UInt32
+        var hadTitleBefore: Bool
+        var previousTitle: String?
+    }
+
+    private func validatedHotSwapAppName(_ name: String) throws -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains(".."),
+              !trimmed.contains("\t"),
+              !trimmed.contains("\n"),
+              !trimmed.hasPrefix(".") else {
+            throw CPIOError.invalidPath(name)
+        }
+        return trimmed
+    }
+
+    private static func hotSwapLKGKey(for appName: String) -> String {
+        Data(appName.utf8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func extractAppEntryAndTitle(
+        appName: String,
+        from initfsURL: URL
+    ) throws -> (entry: CPIOEntry?, title: String?) {
+        let entries = try EmulatorCPIO.readEntries(from: initfsURL)
+        let targetPath = "apps/\(appName)"
+        let entry = entries.first { $0.path == targetPath && !$0.isDirectory }
+        var title: String?
+        if let homeData = entries.first(where: { $0.path == "apps/.home" })?.data,
+           let text = String(data: homeData, encoding: .utf8) {
+            for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+                if parts.count == 2, String(parts[0]) == appName {
+                    title = String(parts[1])
+                    break
+                }
+            }
+        }
+        return (entry, title)
+    }
+
+    private func effectiveImageURLForAppsBindingLocked(bundled: BundledEmulatorSource?) -> URL? {
+        let fm = FileManager.default
+        let ovImage = overrideDirectory.appendingPathComponent("qemu64.bin")
+        if fm.fileExists(atPath: ovImage.path) {
+            return ovImage
+        }
+        if let bundled, fm.fileExists(atPath: bundled.imageBinary.path) {
+            return bundled.imageBinary
+        }
+        return nil
+    }
+
+    private func effectivePlanForAppsBindingLocked(bundled: BundledEmulatorSource?) -> EmulatorImagePlan? {
+        let fm = FileManager.default
+        let ovPlan = overrideDirectory.appendingPathComponent("qemu64.json")
+        if fm.fileExists(atPath: ovPlan.path),
+           let data = try? Data(contentsOf: ovPlan),
+           let plan = try? Self.jsonDecoder.decode(EmulatorImagePlan.self, from: data) {
+            return plan
+        }
+        return bundled?.plan
+    }
+
+    private func verifyAppsUnboundLocked(
+        effImage: URL,
+        effInitfs: URL,
+        effectivePlan: EmulatorImagePlan?,
+        updatingInitfsOnly: Bool
+    ) throws {
+        if let vbm = Self.parseBootManifest(in: effImage), vbm.appsBound {
+            let initfsData = try Data(contentsOf: effInitfs, options: .mappedIfSafe)
+            let initfsDigest = Data(SHA256.hash(data: initfsData))
+            if UInt64(initfsData.count) != UInt64(vbm.appsLen) || initfsDigest != vbm.appsDigest {
+                throw EmulatorOSStoreError.appsBoundMismatch(
+                    "initfs.cpio (\(initfsData.count) B) does not match VBM1 bound /apps digest (\(vbm.appsLen) B)."
+                )
+            }
+        } else if let effectivePlan, effectivePlan.verifiedAppsBound, updatingInitfsOnly {
+            throw EmulatorOSStoreError.appsBoundMismatch(
+                "Active qemu64.json declares verified.apps binding; update qemu64.bin and qemu64.json together."
+            )
+        }
+    }
+
+    private func writeOverrideInitfsInPlaceLocked(
+        stagedInitfs: URL,
+        description: String,
+        bundled: BundledEmulatorSource?
+    ) throws -> EmulatorOSStatus {
+        let fm = FileManager.default
+        try fm.createDirectory(at: overrideDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let dst = overrideDirectory.appendingPathComponent("initfs.cpio")
+        if fm.fileExists(atPath: dst.path) {
+            _ = try fm.replaceItemAt(dst, withItemAt: stagedInitfs, backupItemName: nil, options: .usingNewMetadataOnly)
+        } else {
+            try fm.moveItem(at: stagedInitfs, to: dst)
+        }
+
+        var meta = loadMetadataLocked() ?? EmulatorOSMetadata()
+        meta.schemaVersion = 1
+        if let bundled {
+            meta.stockVersion = bundled.manifest.version
+            meta.stockImageSha256 = stockDigestLocked(for: bundled.imageBinary, key: "image", in: bundled.manifest)
+            meta.stockInitfsSha256 = stockDigestLocked(for: bundled.initfs, key: "initfs", in: bundled.manifest)
+        }
+        let ovImg = overrideDirectory.appendingPathComponent("qemu64.bin")
+        meta.overrideImageSha256 = fm.fileExists(atPath: ovImg.path) ? Self.sha256File(ovImg) : nil
+        meta.overrideInitfsSha256 = Self.sha256File(dst)
+        meta.overrideDescription = description
         meta.updatedAt = Date()
         try saveMetadataLocked(meta)
 

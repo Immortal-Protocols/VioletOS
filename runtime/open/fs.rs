@@ -225,6 +225,37 @@ impl Fs {
         self.hidden.remove(path);
     }
 
+    /// Take an existing resident writable overlay buffer for `path` without copying.
+    pub fn take_layer(&mut self, path: &str) -> Option<Vec<u8>> {
+        let l = self.layer.get(path)?;
+        if l.mode & S_IFMT == S_IFDIR || l.remote_size.is_some() {
+            return None;
+        }
+        self.layer.remove(path).map(|entry| entry.data)
+    }
+
+    /// Replace or create a non-directory writable overlay entry for `path` in O(1) ownership transfer.
+    pub fn replace_layer_vec(&mut self, path: &str, data: Vec<u8>) -> bool {
+        if !self.dirs.contains(parent(path)) || !keepable(path) {
+            return false;
+        }
+        let existing_layer_mode = self.layer.get(path).map(|l| l.mode);
+        if let Some(m) = existing_layer_mode {
+            if m & S_IFMT == S_IFDIR {
+                return false;
+            }
+        }
+        let mode = existing_layer_mode
+            .or_else(|| self.image.get(path).map(|e| e.mode))
+            .unwrap_or(S_IFREG | 0o755);
+        self.hidden.remove(path);
+        self.layer.insert(
+            String::from(path),
+            Layer { data, mode, mtime: 0, remote_size: None },
+        );
+        true
+    }
+
     pub fn stat(&self, path: &str) -> Option<Stat> {
         if path.starts_with("/dev/violet/") || matches!(path, "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty") {
             return Some(Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: inode(path) });

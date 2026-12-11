@@ -28,12 +28,12 @@ final class EmulatorControlServer {
     }
 
     private static let maxHeaderBytes = 64 * 1024
-    private static let maxBodyBytes = 16 * 1024 * 1024
+    private static let maxBodyBytes = 24 * 1024 * 1024
     private static let maxCPIOBytes = EmulatorCPIO.maxArchiveBytes
     private static let capabilities = [
         "status", "lifecycle", "accel", "power", "screenshot", "input", "logs",
         "os.status", "os.initfs.list", "os.initfs.patch", "os.apply", "os.reset",
-        "disk.reset", "apps", "data.push", "glass.status",
+        "disk.reset", "apps", "apps.hotswap", "data.push", "glass.status",
     ]
 
     private let stateLock = NSLock()
@@ -238,7 +238,7 @@ final class EmulatorControlServer {
             let resp = dispatch(req)
             sendResponse(fd: fd, status: resp.status, contentType: resp.contentType, body: resp.body)
         } catch ServerError.payloadTooLarge {
-            sendError(fd: fd, status: 413, message: "Request body exceeds 16 MiB limit.")
+            sendError(fd: fd, status: 413, message: "Request body exceeds 24 MiB limit.")
         } catch ServerError.badRequest(let msg) {
             sendError(fd: fd, status: 400, message: msg)
         } catch {
@@ -426,6 +426,10 @@ final class EmulatorControlServer {
                 return handleListApps(emulator: emulator)
             case ("POST", "/v1/apps/install"):
                 return try handleInstallApp(req: req, emulator: emulator)
+            case ("POST", "/v1/apps/hotswap"):
+                return try handleHotSwapApp(req: req, emulator: emulator)
+            case ("POST", "/v1/apps/rollback"):
+                return try handleRollbackHotSwap(req: req, emulator: emulator)
             case ("POST", "/v1/apps/launch"):
                 let obj = try requiredJSONDict(req.body)
                 guard let name = obj["name"] as? String, !name.isEmpty else {
@@ -458,6 +462,17 @@ final class EmulatorControlServer {
             default:
                 return jsonError(status: 404, message: "Unknown endpoint \(req.method) \(req.path).")
             }
+        } catch let err as EmulatorHotSwapError {
+            let status: Int
+            switch err {
+            case .notAttached, .guestNotReady:
+                status = 409
+            case .invalidAppName, .payloadTooLarge, .invalidBinary:
+                status = 400
+            case .timedOut:
+                status = 500
+            }
+            return jsonError(status: status, message: err.localizedDescription)
         } catch let err as EmulatorControlError {
             return jsonError(status: err.httpStatus, message: err.localizedDescription)
         } catch let err as CPIOError {
@@ -524,7 +539,10 @@ final class EmulatorControlServer {
             accelPolicy: String,
             accelFallbackReason: String?,
             pollFPS: Double,
-            bootMetrics: EmulatorBootMetrics?
+            bootMetrics: EmulatorBootMetrics?,
+            vhspReady: Bool,
+            lastHotSwap: EmulatorHotSwapResult?,
+            hotswapNotice: String?
         ) in
             let host = AppDelegate.shared
             return (
@@ -539,14 +557,26 @@ final class EmulatorControlServer {
                 emulator.configuredAccelPolicy.rawValue,
                 emulator.accelFallbackReason,
                 emulator.pollFPS,
-                emulator.bootMetrics
+                emulator.bootMetrics,
+                emulator.vhspReady,
+                emulator.lastHotSwap,
+                emulator.hotswapRollbackNotice
             )
         }
         let os = emulator.currentOSStatus()
         let power = emulator.ramInspector.readPowerState()
         let cmps = emulator.ramInspector.readCompositorTelemetry()
+        let vhsp = emulator.ramInspector.readHotSwapState()
         let pidRec = emulator.processGuard.readPIDRecord()
         let glass = VioletGlassDaemon.shared.statusSnapshot
+        let vhspReady = mainSnap.vhspReady || (vhsp?.magicValid == true && vhsp?.ready == true)
+
+        var hotswapDict: [String: Any] = [
+            "ready": vhspReady,
+        ]
+        if let vhsp { hotswapDict["state"] = try encodeToJSONObject(vhsp) }
+        if let last = mainSnap.lastHotSwap { hotswapDict["last"] = try encodeToJSONObject(last) }
+        if let notice = mainSnap.hotswapNotice { hotswapDict["notice"] = notice }
 
         var dict: [String: Any] = [
             "ok": true,
@@ -560,6 +590,8 @@ final class EmulatorControlServer {
             "accelPolicy": mainSnap.accelPolicy,
             "pollFPS": (mainSnap.pollFPS * 10.0).rounded() / 10.0,
             "ramAttached": emulator.ramInspector.isAttached,
+            "vhspReady": vhspReady,
+            "hotswap": hotswapDict,
             "emulatorPaired": mainSnap.emuPaired,
             "emulatorOnline": mainSnap.emuOnline,
             "physicalPhonePaired": mainSnap.physPaired,
@@ -881,8 +913,10 @@ final class EmulatorControlServer {
     }
 
     private func handleListApps(emulator: Emulator) -> HTTPResponse {
-        let snap = mainSync { emulator.listApps() }
-        let appsPayload: [[String: Any]] = snap.apps.map { app in
+        let snap = mainSync {
+            (list: emulator.listApps(), initfsNames: emulator.listInitfsAppNames())
+        }
+        let appsPayload: [[String: Any]] = snap.list.apps.map { app in
             var row: [String: Any] = [
                 "name": app.name,
                 "title": app.title,
@@ -892,17 +926,18 @@ final class EmulatorControlServer {
             if let bytes = app.bytes { row["bytes"] = bytes }
             return row
         }
-        let initfsPayload: [[String: Any]] = snap.initfsApps.map {
+        let initfsPayload: [[String: Any]] = snap.list.initfsApps.map {
             ["name": $0.name, "title": $0.title]
         }
         var out: [String: Any] = [
             "ok": true,
-            "online": snap.online,
+            "online": snap.list.online,
             "apps": appsPayload,
             "initfsApps": initfsPayload,
+            "initfsAppNames": snap.initfsNames,
         ]
-        if let free = snap.freeBytes { out["freeBytes"] = free }
-        if let py = snap.pythonInstalled { out["pythonInstalled"] = py }
+        if let free = snap.list.freeBytes { out["freeBytes"] = free }
+        if let py = snap.list.pythonInstalled { out["pythonInstalled"] = py }
         return jsonDict(out)
     }
 
@@ -913,6 +948,7 @@ final class EmulatorControlServer {
         }
         let title = obj["title"] as? String
         let launch = (obj["launch"] as? Bool) ?? false
+        let forceReboot = (obj["reboot"] as? Bool) ?? false
 
         let bundleData: Data?
         if let bPath = obj["bundlePath"] as? String, !bPath.isEmpty {
@@ -951,7 +987,8 @@ final class EmulatorControlServer {
                 bundleData: bundleData,
                 binaryData: binaryData,
                 manifestText: manifestText,
-                launch: launch
+                launch: launch,
+                allowHotSwap: !forceReboot
             )
         }
         return jsonDict([
@@ -961,6 +998,55 @@ final class EmulatorControlServer {
             "rebooted": res.rebooted,
             "launched": res.launched,
         ])
+    }
+
+    private func handleHotSwapApp(req: HTTPRequest, emulator: Emulator) throws -> HTTPResponse {
+        let obj = try requiredJSONDict(req.body)
+        guard let name = obj["name"] as? String, !name.isEmpty else {
+            throw EmulatorControlError.invalidRequest("Missing 'name' field.")
+        }
+        let title = obj["title"] as? String
+        let launch = (obj["launch"] as? Bool) ?? true
+        let persist = (obj["persist"] as? Bool) ?? true
+        let binaryData = try loadPayloadData(
+            sourcePath: obj["binaryPath"] as? String,
+            base64: obj["dataBase64"] as? String,
+            maxBytes: EmulatorRAMInspector.hotswapMaxPayloadBytes,
+            label: "binaryPath"
+        )
+        let res = try awaitMain {
+            try await emulator.hotSwapApp(
+                name: name,
+                binaryData: binaryData,
+                title: title,
+                launch: launch,
+                persist: persist
+            )
+        }
+        return try jsonCombinedWithCodable(
+            [
+                "name": res.appName,
+                "method": "hotswap",
+                "rebooted": false,
+                "launched": launch && res.ok,
+            ],
+            codable: res
+        )
+    }
+
+    private func handleRollbackHotSwap(req: HTTPRequest, emulator: Emulator) throws -> HTTPResponse {
+        let obj = try optionalJSONDict(req.body)
+        let name = obj["name"] as? String
+        let toStock = (obj["toStock"] as? Bool) ?? true
+        let res = try awaitMain {
+            try await emulator.rollbackHotSwap(name: name, toStock: toStock)
+        }
+        return try jsonCombinedWithCodable(
+            [
+                "name": res.appName,
+            ],
+            codable: res
+        )
     }
 
     private func handleDataPush(req: HTTPRequest, emulator: Emulator) throws -> HTTPResponse {

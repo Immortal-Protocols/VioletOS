@@ -2685,7 +2685,10 @@ impl Runtime {
         }
     }
 
-    pub fn present(&mut self, i: usize, r: PresentRect) {
+    pub fn present(&mut self, i: usize, mut r: PresentRect) {
+        if let Some(full) = self.on_hotswap_present(i, r.buffer_index) {
+            r = full;
+        }
         let on_screen = self.focused && self.foreground == Some(i) && self.app_shown();
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return };
         if r.buffer_index > 1 {
@@ -2697,6 +2700,7 @@ impl Runtime {
         if !on_screen {
             s.pending = None;
             s.copy = None;
+            self.on_hotswap_flushed(i);
             return;
         }
         let x0 = r.x.min(WIDTH as u32);
@@ -2713,7 +2717,9 @@ impl Runtime {
         });
         s.copy = Some(s.copy.map_or([x0, y0, x1, y1], union));
         self.shell.motion_dirty = None;
-        self.flush_present(i);
+        if self.flush_present(i) {
+            self.on_hotswap_flushed(i);
+        }
     }
 
     /// Copy app i's presented rows into the back surface once Display has
@@ -2794,8 +2800,8 @@ impl Runtime {
     /// Presents waiting for the panel to move on.
     pub fn flush_presents(&mut self) {
         for i in 0..MAX_APPS {
-            if self.present_pending(i) {
-                self.flush_present(i);
+            if self.present_pending(i) && self.flush_present(i) {
+                self.on_hotswap_flushed(i);
             }
         }
     }
@@ -3273,7 +3279,7 @@ impl Runtime {
     fn is_trusted_installer(&self, i: usize) -> bool {
         self.apps[i].as_ref().is_some_and(|a| {
             !a.new_hash
-                && !self.fs.from_layer(&a.path)
+                && (!self.fs.from_layer(&a.path) || self.is_hotswap_authentic(&a.path, &a.digest))
                 && matches!(
                     a.path.as_str(),
                     super::HOME_APP | super::wifi::SETTINGS_APP | super::appstore::INSTALLER | super::STORE_APP
@@ -3283,7 +3289,9 @@ impl Runtime {
 
     fn is_image_installer(&self, i: usize) -> bool {
         self.apps[i].as_ref().is_some_and(|a| {
-            !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::appstore::INSTALLER
+            !a.new_hash
+                && (!self.fs.from_layer(&a.path) || self.is_hotswap_authentic(&a.path, &a.digest))
+                && a.path == super::appstore::INSTALLER
         })
     }
 
@@ -3466,7 +3474,8 @@ impl Runtime {
             // Explicit screen-share control: revoke immediately or query active share.
             Some("screen-access") => {
                 let app = self.apps[i].as_ref().unwrap();
-                let image = !app.new_hash && !self.fs.from_layer(&app.path);
+                let image = !app.new_hash
+                    && (!self.fs.from_layer(&app.path) || self.is_hotswap_authentic(&app.path, &app.digest));
                 return self.screen_access_command(app.pid, image && app.path == super::wifi::SETTINGS_APP, image && app.path == super::appstore::INSTALLER, words)
             }
             Some("screen-share") => match words.next() {
@@ -3602,6 +3611,13 @@ impl Runtime {
                 }
                 None => String::from("error\n"),
             },
+            Some("get-prefix") => {
+                let prefix = words.next().filter(|k| setting_key(k));
+                match (prefix, words.next()) {
+                    (Some(prefix), None) => self.sys_get_prefix(prefix),
+                    _ => String::from("error\n"),
+                }
+            }
             Some("set") => self.sys_set(words),
             // Off unless Settings turned the Mac link on (shield.rs `LINK_FILE`).
             Some("shield-agent") if !self.shield.link => String::from("error off"),
@@ -3899,6 +3915,34 @@ impl Runtime {
                 String::from("ok\n")
             }
             _ => String::from("error usage: gesture X1 Y1 X2 Y2 MS\n"),
+        }
+    }
+
+    #[inline(never)]
+    fn sys_get_prefix(&self, prefix: &str) -> String {
+        let mut out = String::new();
+        for l in self.settings_text().lines() {
+            if let Some((k, v)) = l.split_once('=') {
+                if k.starts_with(prefix) && !is_ephemeral_setting(k) {
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(v);
+                    out.push('\n');
+                }
+            }
+        }
+        for (k, v) in &self.ephemeral_settings {
+            if is_ephemeral_setting(k) && k.starts_with(prefix) {
+                out.push_str(k);
+                out.push('=');
+                out.push_str(v);
+                out.push('\n');
+            }
+        }
+        if out.is_empty() {
+            String::from("empty\n")
+        } else {
+            out
         }
     }
 

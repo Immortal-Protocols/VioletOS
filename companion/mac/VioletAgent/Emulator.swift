@@ -62,6 +62,9 @@ final class Emulator: ObservableObject {
     @Published private(set) var accelFallbackReason: String?
     @Published private(set) var pollFPS: Double = 0
     @Published private(set) var bootMetrics: EmulatorBootMetrics?
+    @Published private(set) var lastHotSwap: EmulatorHotSwapResult?
+    @Published private(set) var hotswapRollbackNotice: String?
+    @Published private(set) var vhspReady = false
     @Published var watchdogBannerDismissed = false
 
     let supportDirectory: URL
@@ -105,6 +108,7 @@ final class Emulator: ObservableObject {
     private var lastSeq: UInt32 = .max
     private var lastFull = Date.distantPast
     private var lastSlowPoll = Date.distantPast
+    private var lastHotswapPoll = Date.distantPast
     private var stopping = false
     private var intentionalRestart = false
     private var awaitingProvisioning = false
@@ -131,6 +135,29 @@ final class Emulator: ObservableObject {
     private var lastWritten = Date.distantPast
     private var lifecycleBusy = false
     private var lifecycleWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private struct PendingHotSwapPatch {
+        let generation: UInt64
+        let appName: String
+        let elfData: Data
+        let title: String?
+        let bundled: BundledEmulatorSource?
+        let fallbackInitfs: URL?
+    }
+
+    private let initfsSyncQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "org.violet.emulator.initfs-sync"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .utility
+        return q
+    }()
+    private let hotswapStateLock = NSLock()
+    private var hotswapGeneration: UInt64 = 0
+    private var pendingHotSwapPatches: [String: PendingHotSwapPatch] = [:]
+    private var rolledBackHotSwapGenerations: Set<UInt64> = []
+    private var latestHotSwapGenerationByApp: [String: UInt64] = [:]
+    private var lastObservedRollbackSeq: UInt32 = 0
 
     private static let bootTimeoutSeconds: TimeInterval = 45.0
     private static let maxLogFileBytes: Int = 2 * 1024 * 1024
@@ -413,6 +440,8 @@ final class Emulator: ObservableObject {
         if deactivateHost {
             stopEpoch &+= 1
         }
+        pollVHSPStateAndHandleRollback()
+        await drainInitfsSyncQueue(cancelPending: false)
         guard let p = process else {
             teardown(deactivateHost: deactivateHost)
             state = .off
@@ -493,6 +522,8 @@ final class Emulator: ObservableObject {
     func reboot(accelOverride: EmulatorAccelPolicy? = nil) async throws {
         await enterLifecycleGate()
         defer { leaveLifecycleGate() }
+        pollVHSPStateAndHandleRollback()
+        await drainInitfsSyncQueue(cancelPending: false)
         let wasRunning = on || process != nil
         if wasRunning {
             await stopAndWaitUnlocked(deactivateHost: false)
@@ -516,6 +547,12 @@ final class Emulator: ObservableObject {
         let targetRamURL = ramPath.map { URL(fileURLWithPath: $0) }
         ramInspector.shmRing.rotateSessionBeforeReset(ramURL: targetRamURL)
         shmTelemetry = nil
+        pollVHSPStateAndHandleRollback()
+        await drainInitfsSyncQueue(cancelPending: false)
+        ramInspector.clearVHSPForReset()
+        lastObservedRollbackSeq = 0
+        vhspReady = false
+        lastHotSwap = nil
         let ok = await Task.detached(priority: .userInitiated) {
             EmulatorQMP.systemReset(socketURL: qmpURL, timeout: 3.0)
         }.value
@@ -548,6 +585,9 @@ final class Emulator: ObservableObject {
     func resetOS(rebootIfRunning: Bool = true) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
         await enterLifecycleGate()
         defer { leaveLifecycleGate() }
+        await drainInitfsSyncQueue(cancelPending: true)
+        hotswapRollbackNotice = nil
+        lastHotSwap = nil
         let wasRunning = on || process != nil
         if wasRunning && rebootIfRunning {
             await stopAndWaitUnlocked(deactivateHost: false)
@@ -573,6 +613,9 @@ final class Emulator: ObservableObject {
         await enterLifecycleGate()
         defer { leaveLifecycleGate() }
         stopEpoch &+= 1
+        await drainInitfsSyncQueue(cancelPending: true)
+        hotswapRollbackNotice = nil
+        lastHotSwap = nil
         let wasRunning = on || process != nil
         if wasRunning {
             await stopAndWaitUnlocked(deactivateHost: true)
@@ -608,6 +651,9 @@ final class Emulator: ObservableObject {
     ) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
         await enterLifecycleGate()
         defer { leaveLifecycleGate() }
+        await drainInitfsSyncQueue(cancelPending: true)
+        hotswapRollbackNotice = nil
+        lastHotSwap = nil
 
         let status = try osStore.applyOverride(
             initfsSource: initfsSource,
@@ -642,6 +688,9 @@ final class Emulator: ObservableObject {
     ) async throws -> (status: EmulatorOSStatus, entryCount: Int, byteCount: Int, rebooted: Bool) {
         await enterLifecycleGate()
         defer { leaveLifecycleGate() }
+        await drainInitfsSyncQueue(cancelPending: true)
+        hotswapRollbackNotice = nil
+        lastHotSwap = nil
 
         let bundledSource = bundled
         let patchResult = try await Task.detached(priority: .userInitiated) { [osStore] in
@@ -1427,7 +1476,8 @@ final class Emulator: ObservableObject {
         bundleData: Data?,
         binaryData: Data?,
         manifestText: String?,
-        launch: Bool
+        launch: Bool,
+        allowHotSwap: Bool = true
     ) async throws -> (method: String, rebooted: Bool, launched: Bool) {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty,
@@ -1443,6 +1493,22 @@ final class Emulator: ObservableObject {
                 throw EmulatorControlError.invalidRequest(
                     "'\(cleanName)' is a built-in ROM app in initfs.cpio; provide a binaryPath or use /v1/os/initfs/patch."
                 )
+            }
+            if allowHotSwap && on && ramInspector.isVHSPAvailable() {
+                let res = try await hotSwapApp(
+                    name: cleanName,
+                    binaryData: binaryData,
+                    title: title,
+                    launch: launch,
+                    persist: true
+                )
+                guard res.ok && !res.rolledBack else {
+                    let msg = res.detail.isEmpty
+                        ? "Live hot-swap for '\(cleanName)' failed (\(res.statusLabel))."
+                        : res.detail
+                    throw EmulatorControlError.internalError(msg)
+                }
+                return (method: "hotswap", rebooted: false, launched: launch)
             }
             var setFiles: [(path: String, data: Data, mode: UInt32)] = [
                 (path: "apps/\(cleanName)", data: binaryData, mode: 0o100755),
@@ -1721,6 +1787,11 @@ final class Emulator: ObservableObject {
                 let rep = NSBitmapImageRep(cgImage: polled.image)
                 try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
             }
+        }
+
+        if ramInspector.isAttached && now.timeIntervalSince(lastHotswapPoll) >= 0.1 {
+            lastHotswapPoll = now
+            pollVHSPStateAndHandleRollback()
         }
 
         if now.timeIntervalSince(lastSlowPoll) >= 0.5 {
@@ -2132,6 +2203,8 @@ final class Emulator: ObservableObject {
             ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
         }
         ramInspector.detach()
+        lastObservedRollbackSeq = 0
+        vhspReady = false
         netRelay?.stop()
         netRelay = nil
         frame = nil
@@ -2248,6 +2321,357 @@ final class Emulator: ObservableObject {
         guard let entries = try? EmulatorCPIO.summarize(at: initfsURL) else { return false }
         return entries.contains { $0.path == "apps/\(name)" || $0.path.hasPrefix("apps/\(name)/") }
     }
+
+    func listInitfsAppNames() -> [String] {
+        guard let initfsURL = resolveSource()?.initfs,
+              let entries = try? EmulatorCPIO.summarize(at: initfsURL) else {
+            return []
+        }
+        var names: [String] = []
+        for entry in entries where !entry.isDirectory && entry.isExecutable && entry.path.hasPrefix("apps/") {
+            let tail = String(entry.path.dropFirst("apps/".count))
+            guard !tail.isEmpty, !tail.contains("/"), !tail.hasPrefix(".") else { continue }
+            names.append(tail)
+        }
+        return names.sorted()
+    }
+
+    @MainActor
+    func clearHotSwapNotice() {
+        hotswapRollbackNotice = nil
+    }
+
+    @MainActor
+    func hotSwapApp(
+        name: String,
+        binaryData: Data,
+        title: String? = nil,
+        launch: Bool = true,
+        persist: Bool = true
+    ) async throws -> EmulatorHotSwapResult {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty,
+              !cleanName.contains("/"),
+              !cleanName.contains(".."),
+              !cleanName.contains("\t"),
+              !cleanName.contains("\n"),
+              !cleanName.hasPrefix(".") else {
+            throw EmulatorControlError.invalidRequest("Invalid hot-swap app name '\(name)'.")
+        }
+        guard on, ramInspector.isAttached else {
+            throw EmulatorControlError.conflict("Emulator must be running with RAM attached for live hot-swap.")
+        }
+
+        let gen = allocateHotSwapGeneration(for: cleanName)
+        let inspector = ramInspector
+        let result: EmulatorHotSwapResult
+        do {
+            result = try await Task.detached(priority: .userInitiated) {
+                try inspector.hotSwap(name: cleanName, elfData: binaryData, launch: launch)
+            }.value
+        } catch let err as EmulatorHotSwapError {
+            switch err {
+            case .notAttached, .guestNotReady:
+                throw EmulatorControlError.conflict(err.localizedDescription)
+            case .invalidAppName, .payloadTooLarge, .invalidBinary:
+                throw EmulatorControlError.invalidRequest(err.localizedDescription)
+            case .timedOut:
+                throw EmulatorControlError.internalError(err.localizedDescription)
+            }
+        }
+
+        if result.rollbackSeq > lastObservedRollbackSeq {
+            lastObservedRollbackSeq = result.rollbackSeq
+        }
+        vhspReady = ramInspector.isVHSPAvailable()
+        lastHotSwap = result
+
+        if result.rolledBack {
+            markHotSwapGenerationRolledBack(appName: cleanName, generation: gen)
+            let msg = result.detail.isEmpty
+                ? "Live hot-swap for '\(cleanName)' crashed and rolled back to last good version."
+                : result.detail
+            hotswapRollbackNotice = msg
+            return result
+        }
+
+        guard result.ok else {
+            return result
+        }
+
+        hotswapRollbackNotice = nil
+        lastActionError = nil
+        if persist {
+            enqueueInitfsPersistence(
+                generation: gen,
+                appName: cleanName,
+                elfData: binaryData,
+                title: title,
+                resultTimestamp: result.timestamp
+            )
+        }
+        return result
+    }
+
+    @MainActor
+    func rollbackHotSwap(name: String? = nil, toStock: Bool = true) async throws -> EmulatorHotSwapResult {
+        let rawName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetName: String
+        if let rawName, !rawName.isEmpty {
+            targetName = rawName
+        } else if let prev = lastHotSwap?.appName, !prev.isEmpty {
+            targetName = prev
+        } else {
+            throw EmulatorControlError.invalidRequest("Specify an app name to roll back.")
+        }
+        guard !targetName.contains("/"),
+              !targetName.contains(".."),
+              !targetName.contains("\t"),
+              !targetName.contains("\n"),
+              !targetName.hasPrefix(".") else {
+            throw EmulatorControlError.invalidRequest("Invalid hot-swap app name '\(targetName)'.")
+        }
+
+        let liveVHSP = on && ramInspector.isAttached && ramInspector.isVHSPAvailable()
+        if !liveVHSP {
+            guard osStatus.layer == .override else {
+                throw EmulatorControlError.conflict("Emulator is not running with VHSP ready and no OS override exists.")
+            }
+            markLatestHotSwapRolledBack(appName: targetName)
+            await drainInitfsSyncQueue(cancelPending: false)
+            let bundledSource = bundled
+            let status = try await Task.detached(priority: .userInitiated) { [osStore] in
+                try osStore.revertHotSwappedApp(name: targetName, toStock: toStock, bundled: bundledSource)
+            }.value
+            osStatus = status
+            let offlineResult = EmulatorHotSwapResult(
+                appName: targetName,
+                ok: true,
+                rolledBack: true,
+                status: 1,
+                statusLabel: "rolled_back",
+                newPID: 0,
+                rollbackSeq: lastObservedRollbackSeq,
+                hostMs: 0,
+                guestSwapMs: 0,
+                guestFirstFrameMs: 0,
+                frameAdvanced: false,
+                persisted: true,
+                detail: "Reverted '\(targetName)' in initfs override while emulator was stopped.",
+                timestamp: Date()
+            )
+            lastHotSwap = offlineResult
+            hotswapRollbackNotice = offlineResult.detail
+            return offlineResult
+        }
+
+        markLatestHotSwapRolledBack(appName: targetName)
+        let inspector = ramInspector
+        var result: EmulatorHotSwapResult
+        do {
+            result = try await Task.detached(priority: .userInitiated) {
+                try inspector.rollbackHotSwap(appName: targetName, toStock: toStock)
+            }.value
+        } catch let err as EmulatorHotSwapError {
+            switch err {
+            case .notAttached, .guestNotReady:
+                throw EmulatorControlError.conflict(err.localizedDescription)
+            case .invalidAppName, .payloadTooLarge, .invalidBinary:
+                throw EmulatorControlError.invalidRequest(err.localizedDescription)
+            case .timedOut:
+                throw EmulatorControlError.internalError(err.localizedDescription)
+            }
+        }
+
+        if result.rollbackSeq > lastObservedRollbackSeq {
+            lastObservedRollbackSeq = result.rollbackSeq
+        }
+        vhspReady = ramInspector.isVHSPAvailable()
+
+        let bundledSource = bundled
+        enqueueInitfsRevert(appName: targetName, toStock: toStock, bundled: bundledSource)
+        await drainInitfsSyncQueue(cancelPending: false)
+        result.persisted = true
+        lastHotSwap = result
+        hotswapRollbackNotice = result.detail.isEmpty
+            ? "Reverted '\(targetName)' to \(toStock ? "stock" : "last-known-good")."
+            : result.detail
+        return result
+    }
+
+    private func allocateHotSwapGeneration(for appName: String) -> UInt64 {
+        hotswapStateLock.lock()
+        defer { hotswapStateLock.unlock() }
+        hotswapGeneration &+= 1
+        let gen = hotswapGeneration
+        latestHotSwapGenerationByApp[appName] = gen
+        return gen
+    }
+
+    private func markHotSwapGenerationRolledBack(appName: String, generation: UInt64) {
+        hotswapStateLock.lock()
+        rolledBackHotSwapGenerations.insert(generation)
+        if let pending = pendingHotSwapPatches[appName], pending.generation <= generation {
+            pendingHotSwapPatches.removeValue(forKey: appName)
+        }
+        hotswapStateLock.unlock()
+    }
+
+    private func markLatestHotSwapRolledBack(appName: String) {
+        hotswapStateLock.lock()
+        if let gen = latestHotSwapGenerationByApp[appName] {
+            rolledBackHotSwapGenerations.insert(gen)
+        }
+        pendingHotSwapPatches.removeValue(forKey: appName)
+        hotswapStateLock.unlock()
+    }
+
+    private func enqueueInitfsPersistence(
+        generation: UInt64,
+        appName: String,
+        elfData: Data,
+        title: String?,
+        resultTimestamp: Date
+    ) {
+        let fallback = resolveSource()?.initfs
+        let bundledSource = bundled
+        hotswapStateLock.lock()
+        pendingHotSwapPatches[appName] = PendingHotSwapPatch(
+            generation: generation,
+            appName: appName,
+            elfData: elfData,
+            title: title,
+            bundled: bundledSource,
+            fallbackInitfs: fallback
+        )
+        hotswapStateLock.unlock()
+
+        initfsSyncQueue.addOperation { [weak self] in
+            guard let self else { return }
+            self.hotswapStateLock.lock()
+            guard let patch = self.pendingHotSwapPatches[appName], patch.generation == generation else {
+                self.hotswapStateLock.unlock()
+                return
+            }
+            if self.rolledBackHotSwapGenerations.contains(generation) {
+                self.pendingHotSwapPatches.removeValue(forKey: appName)
+                self.hotswapStateLock.unlock()
+                return
+            }
+            self.pendingHotSwapPatches.removeValue(forKey: appName)
+            self.hotswapStateLock.unlock()
+
+            do {
+                let status = try self.osStore.persistHotSwappedApp(
+                    name: patch.appName,
+                    elfData: patch.elfData,
+                    title: patch.title,
+                    bundled: patch.bundled,
+                    fallbackBaseInitfs: patch.fallbackInitfs
+                )
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.osStatus = status
+                    if var cur = self.lastHotSwap,
+                       cur.appName == patch.appName,
+                       cur.timestamp == resultTimestamp,
+                       !cur.rolledBack {
+                        cur.persisted = true
+                        self.lastHotSwap = cur
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.lastActionError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func enqueueInitfsRevert(appName: String, toStock: Bool, bundled: BundledEmulatorSource?) {
+        let store = self.osStore
+        initfsSyncQueue.addOperation { [weak self] in
+            do {
+                let status = try store.revertHotSwappedApp(
+                    name: appName,
+                    toStock: toStock,
+                    bundled: bundled
+                )
+                DispatchQueue.main.async { [weak self] in
+                    self?.osStatus = status
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.lastActionError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func pollVHSPStateAndHandleRollback() {
+        guard ramInspector.isAttached else {
+            vhspReady = false
+            return
+        }
+        guard let st = ramInspector.readHotSwapState() else {
+            vhspReady = false
+            return
+        }
+        vhspReady = st.magicValid && st.ready
+        guard st.magicValid, st.rollbackSeq > lastObservedRollbackSeq else {
+            return
+        }
+        lastObservedRollbackSeq = st.rollbackSeq
+        let rawRolled = st.rollbackApp.isEmpty ? st.appName : st.rollbackApp
+        let rolledApp = rawRolled.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = st.detail.isEmpty
+            ? "Hot-swap for '\(rolledApp.isEmpty ? "app" : rolledApp)' crashed during probation and rolled back on guest."
+            : st.detail
+        hotswapRollbackNotice = detail
+        if var cur = lastHotSwap, rolledApp.isEmpty || cur.appName == rolledApp {
+            cur = EmulatorHotSwapResult(
+                appName: cur.appName,
+                ok: false,
+                rolledBack: true,
+                status: st.status,
+                statusLabel: cur.statusLabel,
+                newPID: st.newPID,
+                rollbackSeq: st.rollbackSeq,
+                hostMs: cur.hostMs,
+                guestSwapMs: cur.guestSwapMs,
+                guestFirstFrameMs: cur.guestFirstFrameMs,
+                frameAdvanced: cur.frameAdvanced,
+                persisted: false,
+                detail: detail,
+                timestamp: cur.timestamp
+            )
+            lastHotSwap = cur
+        }
+        guard !rolledApp.isEmpty else { return }
+        markLatestHotSwapRolledBack(appName: rolledApp)
+        enqueueInitfsRevert(appName: rolledApp, toStock: false, bundled: bundled)
+    }
+
+    private func resetPendingHotSwapPatches() {
+        hotswapStateLock.lock()
+        hotswapGeneration &+= 1
+        pendingHotSwapPatches.removeAll()
+        hotswapStateLock.unlock()
+    }
+
+    @MainActor
+    private func drainInitfsSyncQueue(cancelPending: Bool) async {
+        if cancelPending {
+            resetPendingHotSwapPatches()
+        }
+        let queue = initfsSyncQueue
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                queue.waitUntilAllOperationsAreFinished()
+                cont.resume()
+            }
+        }
+    }
 }
 
 /// The panel on the right: the phone, live, with Studio status badges, quick controls, and inspector sheet.
@@ -2289,6 +2713,12 @@ struct PhonePanel: View {
             if let fallback = emulator.osStatus.bootState.lastFallbackReason, !emulator.watchdogBannerDismissed {
                 EmulatorFallbackBanner(reason: fallback) {
                     emulator.watchdogBannerDismissed = true
+                }
+                .padding(.bottom, 6)
+            }
+            if let rollbackNotice = emulator.hotswapRollbackNotice {
+                EmulatorFallbackBanner(reason: rollbackNotice) {
+                    emulator.clearHotSwapNotice()
                 }
                 .padding(.bottom, 6)
             }
