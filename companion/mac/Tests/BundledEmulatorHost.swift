@@ -14,6 +14,8 @@ enum BundledEmulatorHost {
         try testNetRelayMemoryBridge()
         try testEmulatorProvisionerAndDataPush()
         try testChatTargetingPreservesPhysicalPhone()
+        try testDiscoverCachingAndExplicitOverride()
+        try testLocalEmulatorRegistrationIdempotency()
         print("BundledEmulatorHost: all tests passed")
     }
 
@@ -423,6 +425,76 @@ enum BundledEmulatorHost {
         precondition(saved.phones[0].key == physicalKey && saved.phones[0].isPrimary == true)
         precondition(saved.activeShownPhone(emulatorActive: true, emulatorRelay: PhoneLink.emulatorRelay)?.key == emuKey2)
         precondition(saved.activeShownPhone(emulatorActive: false, emulatorRelay: PhoneLink.emulatorRelay)?.key == physicalKey)
+    }
+
+    // MARK: 7. Default BundledEmulatorSource.discover() caching vs explicit-arg uncached discovery
+
+    private static func testDiscoverCachingAndExplicitOverride() throws {
+        // Default no-arg discover() is cached and stable across repeated calls.
+        let firstDefault = BundledEmulatorSource.discover()
+        let secondDefault = BundledEmulatorSource.discover()
+        precondition(firstDefault == secondDefault)
+
+        // Explicit-argument discover(bundleResourceURL:environment:) stays uncached for tests.
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("violet-discover-cache-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let res = tmp.appendingPathComponent("Resources", isDirectory: true)
+        try fm.createDirectory(at: res, withIntermediateDirectories: true)
+
+        precondition(BundledEmulatorSource.discover(bundleResourceURL: res, environment: [:]) == nil)
+
+        let emuDir = res.appendingPathComponent("Emulator", isDirectory: true)
+        let imageDir = emuDir.appendingPathComponent("image", isDirectory: true)
+        try fm.createDirectory(at: imageDir, withIntermediateDirectories: true)
+        let qemuBin = emuDir.appendingPathComponent("qemu-system-aarch64")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: qemuBin)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: qemuBin.path)
+        try Data([0x01, 0x02]).write(to: imageDir.appendingPathComponent("kernel.bin"))
+        try Data([0x03, 0x04]).write(to: imageDir.appendingPathComponent("initfs.bin"))
+        let plan = EmulatorImagePlan(board: "qemu-aarch64", image: "kernel.bin", load: 0x4008_0000, entry: 0x4008_0000, cores: 4)
+        try JSONEncoder().encode(plan).write(to: imageDir.appendingPathComponent("qemu64.json"))
+        let manifest = BundledEmulatorManifest(
+            schemaVersion: 1, arch: "aarch64", qemuBinary: "qemu-system-aarch64", qemuShareDir: nil,
+            imageDir: "image", imagePlan: "image/qemu64.json", initfs: "image/initfs.bin",
+            machine: "virt", cpu: "cortex-a53", cores: 4, memory: "1024M", version: "1", sha256: nil
+        )
+        try JSONEncoder().encode(manifest).write(to: emuDir.appendingPathComponent("manifest.json"))
+
+        let discovered = BundledEmulatorSource.discover(bundleResourceURL: res, environment: [:])
+        precondition(discovered != nil, "Explicit-arg discover() must remain uncached and observe new fixtures")
+        precondition(discovered?.qemuBinary == qemuBin.standardizedFileURL)
+    }
+
+    // MARK: 8. Idempotent local emulator registration fast path
+
+    private static func testLocalEmulatorRegistrationIdempotency() throws {
+        let physicalKey = String(repeating: "a", count: 64)
+        let emuKey1 = String(repeating: "b", count: 64)
+        let emuKey2 = String(repeating: "c", count: 64)
+
+        var saved = Saved(seed: String(repeating: "9", count: 64), phones: [])
+        _ = saved.paired(PairedPhone(key: physicalKey, name: "Violet phone", relay: Store.productionRelay))
+
+        // Before registration: fast path must not match.
+        precondition(!saved.hasRegisteredLocalEmulator(key: emuKey1, relay: PhoneLink.emulatorRelay))
+
+        // After registration: fast path matches so relaunch skips Store.save() Keychain IPC.
+        _ = saved.registerLocalEmulator(key: emuKey1, relay: PhoneLink.emulatorRelay)
+        precondition(saved.hasRegisteredLocalEmulator(key: emuKey1, relay: PhoneLink.emulatorRelay))
+
+        // If a stale emulator entry or modified metadata exists, fast path must return false.
+        saved.phones[1].discreetOnMac = true
+        precondition(!saved.hasRegisteredLocalEmulator(key: emuKey1, relay: PhoneLink.emulatorRelay))
+        _ = saved.registerLocalEmulator(key: emuKey1, relay: PhoneLink.emulatorRelay)
+        precondition(saved.hasRegisteredLocalEmulator(key: emuKey1, relay: PhoneLink.emulatorRelay))
+
+        // Different emulator key requires re-registration.
+        precondition(!saved.hasRegisteredLocalEmulator(key: emuKey2, relay: PhoneLink.emulatorRelay))
+        _ = saved.registerLocalEmulator(key: emuKey2, relay: PhoneLink.emulatorRelay)
+        precondition(saved.hasRegisteredLocalEmulator(key: emuKey2, relay: PhoneLink.emulatorRelay))
+        precondition(!saved.hasRegisteredLocalEmulator(key: emuKey1, relay: PhoneLink.emulatorRelay))
     }
 
     // MARK: Helpers

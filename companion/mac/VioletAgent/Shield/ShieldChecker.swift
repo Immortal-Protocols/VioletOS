@@ -182,11 +182,11 @@ final class Shield {
 
     /// At launch: where files go and the signing key. Shield stays off.
     func start(emulatorKey: URL? = nil, dataDirectory: URL? = nil) {
-        queue.sync {
+        queue.async {
             if let dataDirectory { self.dataDirectory = dataDirectory }
-            engine.signer = ShieldSigner(emulatorKey: emulatorKey)
-            snap.signer = engine.signer?.keyDescription ?? ""
-            showOff()
+            self.engine.signer = ShieldSigner(emulatorKey: emulatorKey)
+            self.snap.signer = self.engine.signer?.keyDescription ?? ""
+            self.showOff()
         }
     }
 
