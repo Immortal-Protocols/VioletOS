@@ -1264,12 +1264,19 @@ final class AgentModel: ObservableObject {
 
     private func launchBuilder(login: CodexLogin, architecture: String, ready: @escaping (String?) -> Void) {
         let isEmulator = phone?.isEmulator == true
+        let canModifyOS = isEmulator && (host.effectiveLocalRepo != nil || Emulator.shared.osWorkspaceURL != nil)
+        let builderAudience = CapabilityCatalog.builderAudience(canModifyOS: canModifyOS)
         let tools = isEmulator
-            ? (Self.builderTools + CapabilityCatalog.codexTools(for: .emulatorBuilder))
+            ? (Self.builderTools + CapabilityCatalog.codexTools(for: builderAudience))
             : Self.builderTools
-        let instructions = isEmulator
-            ? (Self.builderInstructions + " When building for the local VioletOS emulator, you may use `emulator_apps_launch`, `emulator_screenshot` (saves PNGs under screenshots/ inside this workspace), `emulator_input_tap`, `emulator_input_swipe`, `emulator_input_home`, `emulator_logs`, `emulator_status`, and `emulator_apps_list` to verify the built app visually after `install_app`.")
-            : Self.builderInstructions
+        let instructions: String
+        if isEmulator && canModifyOS {
+            instructions = Self.builderInstructions + " When building for the local VioletOS Preview simulator, you have unified user-app AND OS-edit capabilities: use `emulator_os_build_app` (emu-fast), `emulator_apps_hotswap`, `emulator_apps_rollback`, `emulator_os_reset` for built-in OS edits (e.g. home tiles, music, settings), and `emulator_apps_launch`, `emulator_screenshot` (saves PNGs under screenshots/ inside this workspace), `emulator_ui_tree`, `emulator_ui_region_color`, `emulator_input_tap`, `emulator_input_swipe`, `emulator_input_home`, `emulator_logs`, `emulator_status`, and `emulator_apps_list` to verify visually."
+        } else if isEmulator {
+            instructions = Self.builderInstructions + " When building for the local VioletOS emulator, you may use `emulator_apps_launch`, `emulator_screenshot` (saves PNGs under screenshots/ inside this workspace), `emulator_input_tap`, `emulator_input_swipe`, `emulator_input_home`, `emulator_logs`, `emulator_status`, and `emulator_apps_list` to verify the built app visually after `install_app`."
+        } else {
+            instructions = Self.builderInstructions
+        }
         let builder = Codex("builder", workspace: workspace, instructions: instructions, tools: tools)
         builder.architecture = architecture
         var denied = [support.deletingLastPathComponent(), codexHome]
@@ -1348,8 +1355,8 @@ final class AgentModel: ObservableObject {
                 return
             }
             if let spec = CapabilityCatalog.spec(forToolName: tool) {
-                guard isEmulator, spec.audiences.contains(.emulatorBuilder) else {
-                    return done(CapabilityError.forbidden("Tool '\(tool)' is only available when building for the local VioletOS emulator.").aiToolPayload())
+                guard isEmulator, spec.audiences.contains(builderAudience) else {
+                    return done(CapabilityError.forbidden("Tool '\(tool)' is not available for this builder target.").aiToolPayload())
                 }
                 var normalizedArgs = args
                 if spec.id == .screenshot {
@@ -1362,7 +1369,7 @@ final class AgentModel: ObservableObject {
                     normalizedArgs["format"] = "json"
                 }
                 let context = CapabilityExecutionContext(
-                    caller: .emulatorBuilder,
+                    caller: builderAudience,
                     supportDirectory: Emulator.shared.supportDirectory,
                     activeWorkspace: self.workspace,
                     localRepo: self.host.effectiveLocalRepo,
@@ -2593,8 +2600,15 @@ final class AgentModel: ObservableObject {
     @Published private(set) var publisherConnectionID: UUID?
     var publisherAvailable: Bool { publisherConnectionID != nil }
 
+    func sendPhoneJSON(_ payload: [String: Any], bulk: Bool = false) {
+        link.send(payload, bulk: bulk)
+    }
+
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
+        case "accept_offer", "dismiss_offer", "offer_status":
+            let arch = phoneArch ?? phone?.architecture ?? "aarch64"
+            host.promotionService.handlePhoneMessage(o, fromPhoneKey: phone?.key, targetArch: arch)
         case "glass_req":
             VioletGlassProxy.handle(o) { [weak self] payload, bulk in
                 DispatchQueue.main.async {
@@ -2648,6 +2662,15 @@ final class AgentModel: ObservableObject {
                 runQueuedMission()
                 missionBuilds.suffix(12).forEach(sendMissionStatus)
                 deliverReadyMission()
+                if phone?.isEmulator != true, let peer = phone?.key {
+                    let macName = Host.current().localizedName ?? "Your Mac"
+                    let baseVersion = o["version"] as? Int ?? 0
+                    host.promotionService.flushQueuedOffers(
+                        forPhoneKey: peer,
+                        macName: macName,
+                        baseVersion: baseVersion
+                    )
+                }
             }
         case "ensure_python":
             let peer = phone?.key

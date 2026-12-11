@@ -25,6 +25,9 @@ pub const AGENT_KEY: usize = usize::MAX - 11;
 pub const AGENT_MIC: usize = usize::MAX - 12;
 /// Compact Studio update card right under the header when an OTA update is available/downloading/ready.
 pub const UPDATE: usize = usize::MAX - 13;
+/// Personal "From your Mac" staged offer card right below `UPDATE`, and its right-edge `×` dismiss target.
+pub const MAC_OFFER: usize = usize::MAX - 14;
+pub const MAC_OFFER_DISMISS: usize = usize::MAX - 15;
 
 /// Apps that ship in /apps (kept for test compatibility).
 pub const BUILT_IN: [(&str, &str); 5] = [
@@ -165,6 +168,10 @@ pub struct State {
     pub built: Option<(String, std::time::Instant)>,
     /// System OTA update banner right under the header (`update_card.rs`).
     pub update: Option<crate::update_card::Banner>,
+    /// Personal "From your Mac" staged offer card (`mac_offer.rs`).
+    pub mac_offer: Option<crate::mac_offer::Offer>,
+    /// Confirmation sheet for installing a personal OS build (`mac_offer.rs`).
+    pub offer_sheet: Option<crate::mac_offer::ConfirmSheet>,
 }
 
 impl State {

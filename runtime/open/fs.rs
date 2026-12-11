@@ -218,6 +218,11 @@ impl Fs {
                 .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
         })
     }
+    /// True when `path` exists in the boot `initfs` image and is currently
+    /// shadowed by a writable overlay entry in `self.layer`.
+    pub fn is_shadowed_image(&self, path: &str) -> bool {
+        self.image.contains_key(path) && self.layer.contains_key(path) && !self.hidden.contains(path)
+    }
     /// Drop any writable overlay/tombstone for `path` so a built-in `self.image`
     /// entry underneath becomes directly visible again.
     pub fn unshadow(&mut self, path: &str) {

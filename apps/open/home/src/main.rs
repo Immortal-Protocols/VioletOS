@@ -12,6 +12,7 @@ mod glide;
 mod hold;
 mod key;
 mod land;
+mod mac_offer;
 mod press;
 mod pull;
 mod remove;
@@ -763,6 +764,18 @@ fn take_update(home: &mut bento::Home, s: &mut ui::State, banner: Option<update_
     moved
 }
 
+fn take_mac_offer(home: &mut bento::Home, s: &mut ui::State, offer: Option<mac_offer::Offer>) -> bool {
+    if offer.is_none() {
+        s.offer_sheet = None;
+    }
+    s.mac_offer = offer;
+    let moved = mac_offer::show(s.mac_offer.as_ref());
+    if moved {
+        home.arrange(&s.apps);
+    }
+    moved
+}
+
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let events = violet::events().expect("no events");
@@ -792,6 +805,8 @@ fn main() {
         build: None,
         built: None,
         update: None,
+        mac_offer: None,
+        offer_sheet: None,
     };
     let mut drag: Option<Drag> = None;
     let mut home = bento::Home::new();
@@ -830,6 +845,7 @@ fn main() {
             parsed.thinking = violet::sys("get agent.isle").split('|').nth(2) == Some("1");
         }
         s.agent = parsed;
+        s.mac_offer = mac_offer::Offer::read();
     };
     let boot_at = Instant::now();
     let discovered_update = update_card::spawn_checker();
@@ -907,6 +923,7 @@ fn main() {
     };
     status_with_nonvisual(&mut s, false);
     update_card::show(s.update.as_ref());
+    mac_offer::show(s.mac_offer.as_ref());
     build::show(s.build.as_ref());
     let mut installed=s.apps.clone();
     home.layout.record_installations(&installed);
@@ -1199,6 +1216,7 @@ fn main() {
                 installed = ui::apps(&catalog_raw);
                 // (9 Dec) the build on Home as it is now (the tiles stand under it)
                 take_update(&mut home, &mut s, read_update_banner());
+                take_mac_offer(&mut home, &mut s, mac_offer::Offer::read());
                 take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
                 // the games their owner put on Home in the Arcade (or took off) since
                 home.layout.games=games::read();
@@ -1699,6 +1717,59 @@ fn main() {
                         wn.draw(&mut c, &home.fonts, now);
                     }
                     show(&mut c, &mut screen, all, &home, &s);
+                }
+            }
+            Ok(e) if s.offer_sheet.is_some() && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) => {
+                match e.kind {
+                    TOUCH_DOWN => {
+                        if let Some(sh) = s.offer_sheet.as_mut() {
+                            sh.pressed = sh.hit(e.x, e.y);
+                            if sh.pressed.is_some() {
+                                violet::haptic("press");
+                            }
+                        }
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    }
+                    TOUCH_MOVE => {
+                        if let Some(sh) = s.offer_sheet.as_mut() {
+                            if sh.pressed.is_some() && sh.hit(e.x, e.y) != sh.pressed {
+                                sh.pressed = None;
+                                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                            }
+                        }
+                    }
+                    TOUCH_UP => {
+                        let action = s.offer_sheet.as_mut().and_then(|sh| {
+                            let p = sh.pressed.take();
+                            if p.is_some() && sh.hit(e.x, e.y) == p {
+                                p
+                            } else {
+                                None
+                            }
+                        });
+                        match action {
+                            Some(mac_offer::SheetHit::Install) => {
+                                violet::haptic("commit");
+                                println!("home: personal OS offer confirmed -> offer_accept");
+                                send_agent_cmd(&mut cmd_seq, "offer_accept");
+                                s.offer_sheet = None;
+                                if let Some(mut o) = s.mac_offer.clone() {
+                                    o.state = mac_offer::OfferState::Installing(0);
+                                    if take_mac_offer(&mut home, &mut s, Some(o)) {
+                                        drop_still(&mut flat, &mut stage);
+                                        drop_landing(&mut landing, &mut stage);
+                                    }
+                                }
+                            }
+                            Some(mac_offer::SheetHit::Dismiss) => {
+                                violet::haptic("tick");
+                                s.offer_sheet = None;
+                            }
+                            None => {}
+                        }
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    }
+                    _ => {}
                 }
             }
             Ok(e) if e.kind == TOUCH_DOWN && s.sheet.is_some() => {
@@ -2430,6 +2501,45 @@ fn main() {
                             }
                             _ => {
                                 // Downloading or verifying in place: stay right on Home.
+                            }
+                        }
+                        break 'up_arm;
+                    }
+                    // Personal "From your Mac" staged offer card (`mac_offer.rs`)
+                    if i == ui::MAC_OFFER_DISMISS {
+                        violet::haptic("tick");
+                        println!("home: mac_offer dismissed");
+                        send_agent_cmd(&mut cmd_seq, "offer_dismiss");
+                        if take_mac_offer(&mut home, &mut s, None) {
+                            drop_still(&mut flat, &mut stage);
+                            drop_landing(&mut landing, &mut stage);
+                        }
+                        s.pressed = None;
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        break 'up_arm;
+                    }
+                    if i == ui::MAC_OFFER {
+                        violet::haptic("tick");
+                        if let Some(offer) = s.mac_offer.clone() {
+                            if !offer.is_installing() {
+                                match offer.kind {
+                                    mac_offer::OfferKind::App => {
+                                        println!("home: mac_offer app accepted -> offer_accept");
+                                        send_agent_cmd(&mut cmd_seq, "offer_accept");
+                                        let mut next = offer;
+                                        next.state = mac_offer::OfferState::Installing(0);
+                                        if take_mac_offer(&mut home, &mut s, Some(next)) {
+                                            drop_still(&mut flat, &mut stage);
+                                            drop_landing(&mut landing, &mut stage);
+                                        }
+                                    }
+                                    mac_offer::OfferKind::Os => {
+                                        println!("home: mac_offer os -> opening confirmation sheet");
+                                        s.offer_sheet = Some(mac_offer::ConfirmSheet::new(offer));
+                                    }
+                                }
+                                s.pressed = None;
+                                draw(&mut c, &mut s, &home, &glance, &mut screen);
                             }
                         }
                         break 'up_arm;
@@ -3404,7 +3514,8 @@ fn main() {
             s.agent = update.agent;
             let build = s.build.clone();
             let prev_update = s.update.clone();
-            let mut moved = false;
+            let prev_mac_offer = s.mac_offer.clone();
+            let mut moved = take_mac_offer(&mut home, &mut s, update.mac_offer);
             if full {
                 moved |= take_update(&mut home, &mut s, update.update);
                 moved |= take_build(&mut home, &mut s, update.build, boot_at);
@@ -3443,6 +3554,7 @@ fn main() {
                 || (s.setup_shown() && (wifi != s.wifi || wifi_name != s.wifi_name || wifi_joining != s.wifi_joining))
                 || build != s.build
                 || prev_update != s.update
+                || prev_mac_offer != s.mac_offer
                 || (cfg!(target_os = "macos") && (tick != shown_tick || wifi != s.wifi || battery != s.battery));
             let running_changed = running != s.running;
             let _ = (&shield, charging, listening, &notice, can_lock);
@@ -3977,6 +4089,8 @@ mod preview {
             build: None,
             built: None,
             update: None,
+            mac_offer: None,
+            offer_sheet: None,
         }
     }
 

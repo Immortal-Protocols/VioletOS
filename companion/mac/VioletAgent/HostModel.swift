@@ -43,6 +43,8 @@ final class HostModel: ObservableObject {
     let pairingKeysAvailable: Bool
     let appModel = AppModelService()
     let buildServices = HostBuildServices()
+    let promotionService: PromotionService
+    let simulatorBuildCoordinator: SimulatorBuildCoordinator
     var legacyWorkspaceOwner: String? { saved.legacyWorkspaceOwner }
     private let logLock = NSLock()
     private let emulatorContextLock = NSLock()
@@ -128,6 +130,8 @@ final class HostModel: ObservableObject {
             : support.appendingPathComponent("voice-env", isDirectory: true)
         let stored = Store.initial
         let initial = stored ?? Saved(seed: "", phones: [])
+        promotionService = PromotionService(supportDirectory: support)
+        simulatorBuildCoordinator = SimulatorBuildCoordinator(promotionService: promotionService)
         pairingKeysAvailable = stored != nil
         identity = Store.identity(initial)
         saved = initial
@@ -229,6 +233,50 @@ final class HostModel: ObservableObject {
             return MacFacts.live(installed: installed, volume: FileManager.default.homeDirectoryForCurrentUser)
         })
         onboarding.startLocalInstall = { [weak self] in self?.installAllLocalVoice() }
+
+        promotionService.sendPhoneJSON = { [weak self] phoneKey, payload in
+            guard let self, let tenant = self.tenants[phoneKey], tenant.online else { return false }
+            tenant.sendPhoneJSON(payload)
+            return true
+        }
+        promotionService.releaseDeployHandler = { [weak self] promotion, phoneKey, targetArch, done in
+            guard let self else {
+                done(false, "Host unavailable.")
+                return
+            }
+            self.simulatorBuildCoordinator.deployPromotionToPhysicalPhone(
+                promotion: promotion,
+                phoneKey: phoneKey,
+                targetArch: targetArch,
+                host: self,
+                done: done
+            )
+        }
+        promotionService.onRevertOSEdit = { promo in
+            Task { @MainActor in
+                let ctx = CapabilityExecutionContext(
+                    caller: .ui,
+                    supportDirectory: Emulator.shared.supportDirectory,
+                    activeWorkspace: AppDelegate.shared.emulatorTenant?.workspace,
+                    localRepo: AppDelegate.shared.effectiveLocalRepo,
+                    activePhoneKey: AppDelegate.shared.emulatorPhone?.key,
+                    isEmulatorTarget: true
+                )
+                if promo.kind == .osOverlay {
+                    _ = await Emulator.shared.coordinator.executeCodexTool(
+                        name: "emulator_apps_rollback",
+                        arguments: ["name": promo.targetName, "toStock": true, "launch": true, "persist": true],
+                        context: ctx
+                    )
+                } else if promo.kind == .osFull {
+                    _ = await Emulator.shared.coordinator.executeCodexTool(
+                        name: "emulator_os_reset",
+                        arguments: ["reboot": true],
+                        context: ctx
+                    )
+                }
+            }
+        }
     }
 
     /// The paired physical Violet phone, if any (never the local emulator).
@@ -315,6 +363,75 @@ final class HostModel: ObservableObject {
             artifactURL: artifactURL,
             bytes: bytes
         )
+        promotionService.stage(
+            kind: .app,
+            targetName: name,
+            title: title,
+            summary: "Verified in Preview",
+            artifactPath: artifactURL?.path,
+            workspacePath: workspace?.path
+        )
+    }
+
+    /// Promotes a staged draft to the paired physical Violet phone (or queues it cleanly if offline).
+    func promoteDraftToPhysicalPhone(id: String, done: @escaping (Bool, String) -> Void) {
+        guard let physical = DeviceCoexistence.explicitSendToVioletTarget(phones: saved.phones),
+              let tenant = tenants[physical.key] else {
+            done(false, "Pair a Violet phone first to send changes to it.")
+            return
+        }
+        let macName = Host.current().localizedName ?? "Your Mac"
+        if !tenant.online {
+            do {
+                _ = try promotionService.offerToPhone(
+                    id: id,
+                    phoneKey: physical.key,
+                    macName: macName,
+                    isPhoneOnline: false
+                )
+                done(true, "Queued for \(physical.displayName) — will send when it connects.")
+            } catch {
+                done(false, error.localizedDescription)
+            }
+            return
+        }
+        let arch = tenant.phoneArch ?? physical.architecture ?? "aarch64"
+        promotionService.promoteNow(id: id, phoneKey: physical.key, targetArch: arch, done: done)
+    }
+
+    /// Promotes all currently active staged drafts to the paired physical Violet phone (or queues them if offline).
+    func promoteAllActiveToPhysicalPhone(done: @escaping (Bool, String) -> Void) {
+        let active = promotionService.activePromotions
+        guard !active.isEmpty else {
+            done(true, "Everything is already in sync.")
+            return
+        }
+        guard let physical = DeviceCoexistence.explicitSendToVioletTarget(phones: saved.phones) else {
+            done(false, "Pair a Violet phone first to send changes to it.")
+            return
+        }
+        let group = DispatchGroup()
+        var failures: [String] = []
+        let lock = NSLock()
+        for item in active {
+            group.enter()
+            promoteDraftToPhysicalPhone(id: item.id) { ok, msg in
+                if !ok {
+                    lock.lock()
+                    failures.append("\(item.title): \(msg)")
+                    lock.unlock()
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            if failures.isEmpty {
+                let online = self.physicalTenant?.online ?? false
+                done(true, online ? "Sent \(active.count) item(s) to \(physical.displayName)." : "Queued \(active.count) item(s) for \(physical.displayName).")
+            } else {
+                done(false, failures.joined(separator: " "))
+            }
+        }
     }
 
     /// True when this Mac can boot the bundled or local-checkout VioletOS emulator.

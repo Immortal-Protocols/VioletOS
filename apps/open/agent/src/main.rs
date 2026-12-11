@@ -226,6 +226,10 @@ struct Agent {
     /// (violet::faceplate::building): the last stage the Mac reported, "-" once installed. None
     /// until a build is heard of (a restarted agent leaves what Home was told alone).
     home_build: Option<String>,
+    /// Active personal "From your Mac" staged offer persisted at `/data/agent.offer.json`.
+    staged_offer: Option<StagedOffer>,
+    /// Compact `agent.offer` value (`KIND|STATE|PCT|TITLE` or `-`) to publish to Home.
+    offer_pub: Option<String>,
     /// The agent's words so far this turn, shown as they arrive.
     partial: Option<String>,
     install: Option<Install>,
@@ -315,6 +319,8 @@ pub(crate) fn test_agent() -> Agent {
         lines: Vec::new(),
         mission_builds: Default::default(),
         home_build: None,
+        staged_offer: None,
+        offer_pub: None,
         partial: None,
         install: None,
         python_requested: None,
@@ -663,7 +669,23 @@ impl Agent {
         self.status = self.connected();
         let listening = !self.muted;
         let device = handshake_device_name(self.emulator);
-        self.send_json(json!({"t": "hello", "publisher_workspace": publisher::workspace(), "name": device, "version": 1, "listening": listening, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on, "speak_mac_replies": self.speak_mac_replies}));
+        self.send_json(json!({
+            "t": "hello",
+            "publisher_workspace": publisher::workspace(),
+            "name": device,
+            "version": 1,
+            "listening": listening,
+            "python": has_python(),
+            "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(),
+            "python_arch": true,
+            "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" },
+            "board": board_name(self.emulator),
+            "staged_offers": true,
+            "custom_os_ota": custom_os_ota_supported(),
+            "speech_mulaw": true,
+            "shield": self.shield_on,
+            "speak_mac_replies": self.speak_mac_replies
+        }));
         if self.pending_mic_wake || (self.home_session && !self.muted) {
             self.pending_mic_wake = false;
             self.pending_mic_since = None;
@@ -860,6 +882,9 @@ impl Agent {
             }
             "dictation" => self.dictation_reply(&v),
             "mission_build" => self.receive_mission_build(&v),
+            "staged_offer" => self.receive_staged_offer(&v),
+            "offer_status" => self.receive_offer_status(&v),
+            "clear_offer" | "staged_offer_clear" => self.clear_staged_offer(),
             "transcript" => {
                 let user = v["who"] == "user";
                 let words = text("text");
@@ -996,6 +1021,21 @@ impl Agent {
         let deflate = v["encoding"] == "deflate";
         let bytes = v["bytes"].as_u64().map_or(size, |b| b as usize);
         let sha256 = v["sha256"].as_str().unwrap_or("").to_string();
+        if let Some(offer) = self.staged_offer.as_mut() {
+            let matches_offer = offer.kind == "app"
+                && (offer.target_name == name
+                    || offer.state == "installing"
+                    || request.as_deref() == Some(offer.offer_id.as_str()));
+            if matches_offer {
+                offer.state = "installing".into();
+                offer.pct = 20;
+                offer.persist();
+                let compact = offer.compact_setting();
+                let offer_id = offer.offer_id.clone();
+                self.offer_pub = Some(compact);
+                self.send_json(json!({"t": "offer_status", "offer_id": offer_id, "state": "installing", "pct": 20}));
+            }
+        }
         self.install = Some(Install { name, request, title, size, bytes, sha256, deflate, data: vec![0; size], started: Instant::now() });
     }
 
@@ -1052,6 +1092,29 @@ impl Agent {
         self.activity = Activity::Listening;
         let error = r.strip_prefix("error ").unwrap_or("").to_string();
         self.send_json(json!({"t": "installed", "name": i.name, "request": i.request, "ok": ok, "error": error, "ms": ms, "restart": restart}));
+        if let Some(offer) = self.staged_offer.clone() {
+            let matches_offer = offer.kind == "app"
+                && (offer.target_name == i.name
+                    || offer.state == "installing"
+                    || i.request.as_deref() == Some(offer.offer_id.as_str()));
+            if matches_offer {
+                if ok {
+                    self.send_json(json!({"t": "offer_status", "offer_id": offer.offer_id, "state": "installed", "pct": 100}));
+                    self.clear_staged_offer();
+                } else {
+                    if let Some(cur) = self.staged_offer.as_mut() {
+                        cur.state = "failed".into();
+                        cur.pct = 0;
+                        if !error.is_empty() {
+                            cur.summary = error.clone();
+                        }
+                        cur.persist();
+                        self.offer_pub = Some(cur.compact_setting());
+                    }
+                    self.send_json(json!({"t": "offer_status", "offer_id": offer.offer_id, "state": "failed", "pct": 0, "message": error}));
+                }
+            }
+        }
     }
 
     fn stop_speaking(&mut self, tell: bool) {
@@ -1234,8 +1297,175 @@ impl Agent {
                 self.end_voice_session(true);
                 true
             }
+            "offer_accept" => {
+                self.accept_staged_offer();
+                false
+            }
+            "offer_dismiss" => {
+                self.dismiss_staged_offer();
+                false
+            }
+            "revert_custom_os" => {
+                self.revert_custom_os();
+                false
+            }
             _ => false,
         }
+    }
+
+    /// Receive a Mac → Phone `staged_offer` (single-slot latest-draft-wins; supports `supersedes`).
+    pub(crate) fn receive_staged_offer(&mut self, v: &Value) {
+        let Some(offer) = StagedOffer::from_json(v, &self.mac_name()) else {
+            return;
+        };
+        if let Some(prev) = &self.staged_offer {
+            let supersedes = v["supersedes"].as_str().unwrap_or("");
+            if !supersedes.is_empty() && supersedes == prev.offer_id {
+                println!("agent: staged_offer {} supersedes {}", offer.offer_id, prev.offer_id);
+            } else {
+                println!("agent: staged_offer {} replaces {}", offer.offer_id, prev.offer_id);
+            }
+        } else {
+            println!("agent: staged_offer {} ({}) \"{}\"", offer.offer_id, offer.kind, offer.title);
+        }
+        offer.persist();
+        let compact = offer.compact_setting();
+        let offer_id = offer.offer_id.clone();
+        let state = offer.state.clone();
+        let pct = offer.pct;
+        self.staged_offer = Some(offer);
+        self.offer_pub = Some(compact);
+        self.send_json(json!({
+            "t": "offer_status",
+            "offer_id": offer_id,
+            "state": state,
+            "pct": pct
+        }));
+    }
+
+    /// Receive a Mac → Phone `offer_status` update (progress, installed, failed, cleared).
+    pub(crate) fn receive_offer_status(&mut self, v: &Value) {
+        let state = v["state"].as_str().unwrap_or("").trim();
+        let incoming_id = v["offer_id"].as_str().unwrap_or("");
+        let Some(cur) = self.staged_offer.as_mut() else {
+            return;
+        };
+        if !incoming_id.is_empty() && incoming_id != cur.offer_id {
+            return;
+        }
+        match state {
+            "installing" | "downloading" | "verifying" => {
+                cur.state = "installing".into();
+                if let Some(p) = v["pct"].as_u64() {
+                    cur.pct = (p.min(100)) as u8;
+                }
+                if let Some(msg) = v["message"].as_str().filter(|s| !s.trim().is_empty()) {
+                    cur.summary = msg.trim().to_string();
+                }
+                cur.persist();
+                self.offer_pub = Some(cur.compact_setting());
+            }
+            "installed" | "applied" => {
+                let was_os = cur.kind == "os";
+                let mac_name = cur.mac_name.clone();
+                let title = cur.title.clone();
+                let summary = cur.summary.clone();
+                let raw_kind = cur.raw_kind.clone();
+                let target_name = cur.target_name.clone();
+                let base_version = cur.base_version;
+                let local_seq = cur.local_seq;
+                if was_os {
+                    persist_custom_os(&mac_name, &title, &summary, &raw_kind, &target_name, base_version, local_seq);
+                }
+                violet::faceplate::feel::haptic("success");
+                self.clear_staged_offer();
+            }
+            "cleared" | "superseded" | "reverted" => {
+                self.clear_staged_offer();
+            }
+            "failed" => {
+                cur.state = "failed".into();
+                cur.pct = 0;
+                if let Some(msg) = v["message"].as_str().filter(|s| !s.trim().is_empty()) {
+                    cur.summary = msg.trim().to_string();
+                }
+                cur.persist();
+                self.offer_pub = Some(cur.compact_setting());
+                violet::faceplate::feel::haptic("error");
+            }
+            "ready" => {
+                cur.state = "ready".into();
+                cur.pct = 0;
+                cur.persist();
+                self.offer_pub = Some(cur.compact_setting());
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn clear_staged_offer(&mut self) {
+        self.staged_offer = None;
+        StagedOffer::clear_files();
+        self.offer_pub = Some("-".into());
+    }
+
+    /// Home → Agent `offer_accept`: transition in-place to installing and notify Mac.
+    pub(crate) fn accept_staged_offer(&mut self) {
+        let Some(offer) = self.staged_offer.as_mut() else {
+            return;
+        };
+        offer.state = "installing".into();
+        offer.pct = 0;
+        offer.persist();
+        let compact = offer.compact_setting();
+        let offer_id = offer.offer_id.clone();
+        let kind = offer.raw_kind.clone();
+        let target_name = offer.target_name.clone();
+        self.offer_pub = Some(compact);
+        println!("agent: accept_offer {offer_id} ({kind})");
+        self.send_json(json!({
+            "t": "accept_offer",
+            "offer_id": offer_id,
+            "kind": kind,
+            "target_name": target_name
+        }));
+        self.send_json(json!({
+            "t": "offer_status",
+            "offer_id": offer_id,
+            "state": "installing",
+            "pct": 0
+        }));
+    }
+
+    /// Home → Agent `offer_dismiss`: clear offer locally and notify Mac.
+    pub(crate) fn dismiss_staged_offer(&mut self) {
+        let Some(offer) = self.staged_offer.take() else {
+            self.clear_staged_offer();
+            return;
+        };
+        StagedOffer::clear_files();
+        self.offer_pub = Some("-".into());
+        println!("agent: dismiss_offer {}", offer.offer_id);
+        self.send_json(json!({
+            "t": "dismiss_offer",
+            "offer_id": offer.offer_id,
+            "kind": offer.raw_kind,
+            "target_name": offer.target_name
+        }));
+    }
+
+    /// Settings → Agent `revert_custom_os`: unshadow any active overlay, clear custom OS metadata, and notify Mac.
+    pub(crate) fn revert_custom_os(&mut self) {
+        let r = violet::sys("overlay revert");
+        println!("agent: revert_custom_os overlay revert -> {}", r.trim());
+        clear_custom_os();
+        if self.staged_offer.as_ref().is_some_and(|o| o.kind == "os") {
+            self.clear_staged_offer();
+        }
+        self.send_json(json!({
+            "t": "revert_custom_os",
+            "board": board_name(self.emulator)
+        }));
     }
 
     /// Read the Mac's code with the camera instead of showing ours.
@@ -1664,6 +1894,8 @@ fn main() {
         lines: Vec::new(),
         mission_builds: Default::default(),
         home_build: None,
+        staged_offer: None,
+        offer_pub: None,
         partial: None,
         install: None,
         python_requested: None,
@@ -1697,6 +1929,16 @@ fn main() {
     };
     // one edge on a phone whose band Display prints over the app: Display's (display-agent-8)
     a.composer.edge_by_display = status.get("band").is_some_and(|v| v == "over");
+    // Hydrate any persisted "From your Mac" staged offer and custom OS status for Home / Settings.
+    if let Some(offer) = StagedOffer::load_persisted() {
+        offer.persist_tmp();
+        a.offer_pub = Some(offer.compact_setting());
+        a.staged_offer = Some(offer);
+    } else {
+        let _ = std::fs::remove_file(OFFER_TMP_PATH);
+        a.offer_pub = Some("-".into());
+    }
+    hydrate_custom_os_setting();
     a.receive_handoff();
     let mut touch_start=None;
     a.connect();
@@ -1728,6 +1970,7 @@ fn main() {
     let mut last_ui_pub = String::new();
     let mut last_isle = String::new();
     let mut last_home_build: Option<String> = None;
+    let mut last_offer_pub: Option<String> = None;
     let mut last_line_pub = String::new();
     // How long the loop may wait for news: 20 ms, or less when a frame is due sooner on the
     // panel's grid (violet::frame::due); and a finger's news, drawn on the next frame of the
@@ -1948,6 +2191,13 @@ fn main() {
                 last_home_build = a.home_build.clone();
                 if let Some(value) = &a.home_build {
                     let _ = violet::sys(&format!("set {} {value}", violet::faceplate::building::KEY));
+                }
+            }
+            // Personal "From your Mac" staged offer for Home (`agent.offer`: KIND|STATE|PCT|TITLE or -)
+            if a.offer_pub.is_some() && a.offer_pub != last_offer_pub {
+                last_offer_pub = a.offer_pub.clone();
+                if let Some(value) = &a.offer_pub {
+                    let _ = violet::sys(&format!("set {OFFER_KEY} {value}"));
                 }
             }
             if ui_pub != last_ui_pub {
@@ -2539,6 +2789,221 @@ mod tests {
 
 fn handshake_device_name(emulator: bool) -> &'static str {
     if emulator { "VioletOS emulator" } else { "Violet phone" }
+}
+
+const OFFER_DATA_PATH: &str = "/data/agent.offer.json";
+const OFFER_TMP_PATH: &str = "/tmp/.agent-offer.json";
+const CUSTOM_OS_DATA_PATH: &str = "/data/custom_os.json";
+const OFFER_KEY: &str = "agent.offer";
+const CUSTOM_OS_KEY: &str = "agent.custom_os";
+
+/// Whether this handset has an inactive A/B boot slot suitable for custom OS OTA (`slot >= 2`).
+fn custom_os_ota_supported() -> bool {
+    violet::fields(&violet::sys("update info"))
+        .get("slot")
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|sectors| sectors >= 2)
+}
+
+/// Target hardware board advertised in PhoneLink `hello` (`fogona`, `pure`, or `qemu`).
+fn board_name(emulator: bool) -> &'static str {
+    if let Some(b) = option_env!("VIOLET_BOARD") {
+        if !b.trim().is_empty() {
+            return b;
+        }
+    }
+    if emulator {
+        "qemu"
+    } else if cfg!(target_pointer_width = "64") {
+        "fogona"
+    } else {
+        "pure"
+    }
+}
+
+fn encode_setting_token(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .replace(['|', '\n', '\r', '\t'], " ")
+        .trim()
+        .replace(' ', "~")
+        .chars()
+        .take(max_chars)
+        .collect();
+    if cleaned.is_empty() {
+        "-".into()
+    } else {
+        cleaned
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StagedOffer {
+    pub offer_id: String,
+    /// Normalized offer kind for Home: `"app"` or `"os"`.
+    pub kind: String,
+    /// Raw protocol kind (`"app"`, `"os"`, `"os_overlay"`, `"os_full"`).
+    pub raw_kind: String,
+    pub target_name: String,
+    pub title: String,
+    pub summary: String,
+    pub mac_name: String,
+    /// `"ready"`, `"installing"`, or `"failed"`.
+    pub state: String,
+    pub pct: u8,
+    pub base_version: Option<u32>,
+    pub local_seq: Option<u64>,
+    pub requires_restart: bool,
+}
+
+impl StagedOffer {
+    pub(crate) fn from_json(v: &Value, default_mac: &str) -> Option<Self> {
+        let offer_id = v["offer_id"].as_str().unwrap_or("").trim().to_string();
+        if offer_id.is_empty() {
+            return None;
+        }
+        let raw_kind = v["kind"].as_str().unwrap_or("app").trim().to_string();
+        let kind = match raw_kind.as_str() {
+            "os" | "os_overlay" | "os_full" => "os".to_string(),
+            _ => "app".to_string(),
+        };
+        let target_name = v["target_name"].as_str().unwrap_or("").trim().to_string();
+        let title = v["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| if !target_name.is_empty() { target_name.clone() } else if kind == "os" { "Personal OS build".into() } else { "New app".into() });
+        let summary = v["summary"].as_str().unwrap_or("").trim().to_string();
+        let mac_name = v["mac_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_mac)
+            .to_string();
+        let state = match v["state"].as_str().unwrap_or("ready") {
+            "installing" => "installing".to_string(),
+            "failed" => "failed".to_string(),
+            _ => "ready".to_string(),
+        };
+        let pct = v["pct"].as_u64().unwrap_or(0).min(100) as u8;
+        let base_version = v["base_version"].as_u64().and_then(|n| u32::try_from(n).ok());
+        let local_seq = v["local_seq"].as_u64();
+        let requires_restart = v["requires_restart"]
+            .as_bool()
+            .unwrap_or_else(|| raw_kind == "os_full");
+        Some(Self {
+            offer_id,
+            kind,
+            raw_kind,
+            target_name,
+            title,
+            summary,
+            mac_name,
+            state,
+            pct,
+            base_version,
+            local_seq,
+            requires_restart,
+        })
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "offer_id": self.offer_id,
+            "kind": self.kind,
+            "raw_kind": self.raw_kind,
+            "target_name": self.target_name,
+            "title": self.title,
+            "summary": self.summary,
+            "mac_name": self.mac_name,
+            "state": self.state,
+            "pct": self.pct,
+            "base_version": self.base_version,
+            "local_seq": self.local_seq,
+            "requires_restart": self.requires_restart,
+        })
+    }
+
+    /// Compact ephemeral setting value `KIND|STATE|PCT|TITLE` (whitespace-free).
+    pub(crate) fn compact_setting(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.kind,
+            self.state,
+            self.pct.min(100),
+            encode_setting_token(&self.title, 48)
+        )
+    }
+
+    pub(crate) fn load_persisted() -> Option<Self> {
+        let raw = std::fs::read_to_string(OFFER_DATA_PATH).ok()?;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        Self::from_json(&v, "Your Mac")
+    }
+
+    pub(crate) fn persist(&self) {
+        let body = self.to_json().to_string();
+        let _ = std::fs::write(OFFER_DATA_PATH, &body);
+        let _ = std::fs::write(OFFER_TMP_PATH, &body);
+    }
+
+    pub(crate) fn persist_tmp(&self) {
+        let _ = std::fs::write(OFFER_TMP_PATH, self.to_json().to_string());
+    }
+
+    pub(crate) fn clear_files() {
+        let _ = std::fs::remove_file(OFFER_DATA_PATH);
+        let _ = std::fs::remove_file(OFFER_TMP_PATH);
+    }
+}
+
+fn persist_custom_os(
+    mac_name: &str,
+    title: &str,
+    summary: &str,
+    raw_kind: &str,
+    target_name: &str,
+    base_version: Option<u32>,
+    local_seq: Option<u64>,
+) {
+    let payload = json!({
+        "mac_name": mac_name,
+        "title": title,
+        "summary": summary,
+        "kind": raw_kind,
+        "target_name": target_name,
+        "base_version": base_version,
+        "local_seq": local_seq,
+    });
+    let _ = std::fs::write(CUSTOM_OS_DATA_PATH, payload.to_string());
+    let val = format!(
+        "{}|{}",
+        encode_setting_token(mac_name, 32),
+        encode_setting_token(title, 40)
+    );
+    let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} {val}"));
+}
+
+fn clear_custom_os() {
+    let _ = std::fs::remove_file(CUSTOM_OS_DATA_PATH);
+    let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} -"));
+}
+
+fn hydrate_custom_os_setting() {
+    if let Ok(raw) = std::fs::read_to_string(CUSTOM_OS_DATA_PATH) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            let mac = v["mac_name"].as_str().unwrap_or("Your Mac");
+            let title = v["title"].as_str().unwrap_or("Personal build");
+            let val = format!(
+                "{}|{}",
+                encode_setting_token(mac, 32),
+                encode_setting_token(title, 40)
+            );
+            let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} {val}"));
+            return;
+        }
+    }
+    let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} -"));
 }
 
 /// What Display is told of the agent's island and liquid (runtime/open/trusted_ui.rs
