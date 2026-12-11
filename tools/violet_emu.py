@@ -139,17 +139,22 @@ def _configured_build_env(rust_target: str | None = None) -> dict[str, str]:
             env.setdefault("RUSTC", str(rustc))
             extra_bins.insert(0, rustc.parent)
 
-    # Reuse sibling checkout cargo crate cache if local build/cargo-home is absent.
+    # Reuse the fullest build/cargo-home crate cache across checkouts (e.g., if
+    # local build/cargo-home only has font_atlas crates while main checkout has all crates).
     if "CARGO_HOME" not in env:
-        local_ch = ROOT / "build/cargo-home"
-        if local_ch.is_dir():
-            env["CARGO_HOME"] = str(local_ch)
-        else:
-            for root in _checkout_roots()[1:]:
-                sib_ch = root / "build/cargo-home"
-                if sib_ch.is_dir():
-                    env["CARGO_HOME"] = str(sib_ch)
-                    break
+        cargo_candidates = [root / "build/cargo-home" for root in _checkout_roots()]
+        best_ch: Path | None = None
+        best_count = -1
+        for ch in cargo_candidates:
+            if not ch.is_dir():
+                continue
+            cache_dir = ch / "registry/cache"
+            crate_count = sum(1 for _ in cache_dir.rglob("*.crate")) if cache_dir.is_dir() else 0
+            if crate_count > best_count:
+                best_ch = ch
+                best_count = crate_count
+        if best_ch is not None:
+            env["CARGO_HOME"] = str(best_ch)
 
     for bin_dir in reversed(extra_bins):
         s = str(bin_dir)
@@ -379,23 +384,78 @@ def _resolve_support_dir(args: argparse.Namespace) -> Path:
     return app_support / folder
 
 
-def _resolve_control_socket(args: argparse.Namespace) -> Path:
+def _is_pid_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _read_live_control_meta(ctl_json: Path) -> dict | None:
+    if not ctl_json.is_file():
+        return None
+    try:
+        meta = json.loads(ctl_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    if not _is_pid_alive(meta.get("pid")):
+        return None
+    return meta
+
+
+def _resolve_control_target(args: argparse.Namespace) -> tuple[Path, str | None]:
+    explicit_token = getattr(args, "token", None) or os.environ.get("VIOLET_CONTROL_TOKEN") or None
     if getattr(args, "socket", None):
-        return Path(args.socket).expanduser().resolve()
+        sock_path = Path(args.socket).expanduser().resolve()
+        sibling_json = sock_path.parent / "control.json"
+        meta = _read_live_control_meta(sibling_json)
+        if meta is None:
+            # Socket may have been relocated to /tmp/va-... by shortSocketURL; check support_dir/emulator/control.json.
+            support_meta = _read_live_control_meta(_resolve_support_dir(args) / "emulator/control.json")
+            if support_meta is not None:
+                recorded_sock = support_meta.get("socketPath")
+                if recorded_sock and Path(recorded_sock).expanduser().resolve() == sock_path:
+                    meta = support_meta
+        token = explicit_token or (meta.get("authToken") if isinstance(meta, dict) else None)
+        return sock_path, token
+
     support_dir = _resolve_support_dir(args)
     ctl_json = support_dir / "emulator/control.json"
     if ctl_json.is_file():
-        meta = json.loads(ctl_json.read_text(encoding="utf-8"))
-        sock_path = meta.get("socketPath")
-        if sock_path:
-            return Path(sock_path)
+        try:
+            raw_meta = json.loads(ctl_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Invalid control manifest {ctl_json}: {exc}") from exc
+        if not isinstance(raw_meta, dict) or not _is_pid_alive(raw_meta.get("pid")):
+            pid_val = raw_meta.get("pid") if isinstance(raw_meta, dict) else None
+            raise SystemExit(
+                f"Stale control manifest ({ctl_json}; dead pid {pid_val!r}). "
+                "Start Violet Agent or pass --socket."
+            )
+        sock_path_str = raw_meta.get("socketPath")
+        sock_path = Path(sock_path_str) if sock_path_str else (support_dir / "emulator/control.sock")
+        token = explicit_token or raw_meta.get("authToken")
+        return sock_path, token
+
     fallback = support_dir / "emulator/control.sock"
     if fallback.exists():
-        return fallback
+        return fallback, explicit_token
     raise SystemExit(
         f"Emulator control socket not found ({ctl_json} missing). "
         "Start Violet Agent or pass --support-dir / --profile / --socket."
     )
+
+
+def _resolve_control_socket(args: argparse.Namespace) -> Path:
+    sock_path, _ = _resolve_control_target(args)
+    return sock_path
 
 
 def _ctl_request(
@@ -405,9 +465,12 @@ def _ctl_request(
     body_obj: dict | None = None,
     *,
     timeout: float = 120.0,
+    auth_token: str | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     conn = UnixHTTPConnection(str(sock_path), timeout=timeout)
     headers: dict[str, str] = {"Host": "localhost"}
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
     body_bytes: bytes | None = None
     if body_obj is not None:
         body_bytes = json.dumps(body_obj).encode("utf-8")
@@ -430,8 +493,16 @@ def _ctl_json(
     body_obj: dict | None = None,
     *,
     timeout: float = 120.0,
+    auth_token: str | None = None,
 ) -> dict:
-    status, _, raw = _ctl_request(sock_path, method, path, body_obj, timeout=timeout)
+    status, _, raw = _ctl_request(
+        sock_path,
+        method,
+        path,
+        body_obj,
+        timeout=timeout,
+        auth_token=auth_token,
+    )
     text = raw.decode("utf-8", errors="replace")
     try:
         parsed = json.loads(text) if text.strip() else {}
@@ -444,39 +515,54 @@ def _ctl_json(
 
 
 def cmd_ctl(args: argparse.Namespace) -> int:
-    sock_path = _resolve_control_socket(args)
+    sock_path, auth_token = _resolve_control_target(args)
     sub = args.ctl_cmd
 
+    if sub == "capabilities":
+        print(json.dumps(_ctl_json(sock_path, "GET", "/v1/capabilities", auth_token=auth_token), indent=2))
+        return 0
     if sub == "status":
-        print(json.dumps(_ctl_json(sock_path, "GET", "/v1/status"), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "GET", "/v1/status", auth_token=auth_token), indent=2))
         return 0
     if sub == "start":
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/start", {}), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/start", {}, auth_token=auth_token), indent=2))
         return 0
     if sub == "stop":
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/stop", {}), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/stop", {}, auth_token=auth_token), indent=2))
         return 0
     if sub == "reboot":
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/reboot", {}), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/reboot", {}, auth_token=auth_token), indent=2))
         return 0
     if sub == "hard-reset":
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/hard-reset", {}), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/hard-reset", {}, auth_token=auth_token), indent=2))
         return 0
     if sub == "power-key":
         print(
             json.dumps(
-                _ctl_json(sock_path, "POST", "/v1/power", {"action": "key", "holdMs": args.hold_ms}),
+                _ctl_json(
+                    sock_path,
+                    "POST",
+                    "/v1/power",
+                    {"action": "key", "holdMs": args.hold_ms},
+                    auth_token=auth_token,
+                ),
                 indent=2,
             )
         )
         return 0
     if sub == "wake":
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/power", {"action": "wake"}), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/power", {"action": "wake"}, auth_token=auth_token), indent=2))
         return 0
     if sub == "battery":
         print(
             json.dumps(
-                _ctl_json(sock_path, "POST", "/v1/power", {"action": "battery", "percent": args.percent}),
+                _ctl_json(
+                    sock_path,
+                    "POST",
+                    "/v1/power",
+                    {"action": "battery", "percent": args.percent},
+                    auth_token=auth_token,
+                ),
                 indent=2,
             )
         )
@@ -485,7 +571,7 @@ def cmd_ctl(args: argparse.Namespace) -> int:
         query = urllib.parse.urlencode(
             {"format": "json" if args.json else "png", "source": args.source}
         )
-        status, headers, raw = _ctl_request(sock_path, "GET", f"/v1/screenshot?{query}")
+        status, headers, raw = _ctl_request(sock_path, "GET", f"/v1/screenshot?{query}", auth_token=auth_token)
         if status >= 400:
             sys.stderr.write(raw.decode("utf-8", errors="replace") + "\n")
             return 1
@@ -504,11 +590,11 @@ def cmd_ctl(args: argparse.Namespace) -> int:
         payload = {"x": args.x, "y": args.y}
         if args.hold_ms is not None:
             payload["holdMs"] = args.hold_ms
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/input/tap", payload), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/input/tap", payload, auth_token=auth_token), indent=2))
         return 0
     if sub == "touch":
         payload = {"x": args.x, "y": args.y, "down": args.down == "down"}
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/input/touch", payload), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/input/touch", payload, auth_token=auth_token), indent=2))
         return 0
     if sub == "swipe":
         payload = {
@@ -518,14 +604,14 @@ def cmd_ctl(args: argparse.Namespace) -> int:
             "y2": args.y2,
             "durationMs": args.duration,
         }
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/input/swipe", payload), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/input/swipe", payload, auth_token=auth_token), indent=2))
         return 0
     if sub == "home":
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/input/home", {}), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/input/home", {}, auth_token=auth_token), indent=2))
         return 0
     if sub == "logs":
         query = urllib.parse.urlencode({"source": args.source, "tail": args.tail})
-        res = _ctl_json(sock_path, "GET", f"/v1/logs?{query}")
+        res = _ctl_json(sock_path, "GET", f"/v1/logs?{query}", auth_token=auth_token)
         if args.json:
             print(json.dumps(res, indent=2))
         elif "text" in res:
@@ -542,10 +628,28 @@ def cmd_ctl(args: argparse.Namespace) -> int:
     if sub == "os":
         os_sub = args.os_cmd
         if os_sub == "status":
-            print(json.dumps(_ctl_json(sock_path, "GET", "/v1/os/status"), indent=2))
+            print(json.dumps(_ctl_json(sock_path, "GET", "/v1/os/status", auth_token=auth_token), indent=2))
             return 0
         if os_sub == "initfs-list":
-            print(json.dumps(_ctl_json(sock_path, "GET", "/v1/os/initfs/list"), indent=2))
+            query = urllib.parse.urlencode({"base": args.base})
+            print(json.dumps(_ctl_json(sock_path, "GET", f"/v1/os/initfs/list?{query}", auth_token=auth_token), indent=2))
+            return 0
+        if os_sub == "build-app":
+            payload: dict[str, object] = {
+                "name": args.name,
+                "arch": args.arch,
+                "offline": not args.no_offline,
+                "patchInitfs": not args.no_patch,
+                "reboot": not args.no_reboot,
+            }
+            if args.title:
+                payload["title"] = args.title
+            print(
+                json.dumps(
+                    _ctl_json(sock_path, "POST", "/v1/os/build-app", payload, timeout=300.0, auth_token=auth_token),
+                    indent=2,
+                )
+            )
             return 0
         if os_sub == "patch-initfs":
             sets = []
@@ -577,7 +681,12 @@ def cmd_ctl(args: argparse.Namespace) -> int:
                 "titles": titles,
                 "reboot": not args.no_reboot,
             }
-            print(json.dumps(_ctl_json(sock_path, "POST", "/v1/os/initfs/patch", payload), indent=2))
+            print(
+                json.dumps(
+                    _ctl_json(sock_path, "POST", "/v1/os/initfs/patch", payload, timeout=300.0, auth_token=auth_token),
+                    indent=2,
+                )
+            )
             return 0
         if os_sub == "apply":
             payload: dict[str, object] = {"reboot": not args.no_reboot}
@@ -591,12 +700,23 @@ def cmd_ctl(args: argparse.Namespace) -> int:
                 payload["rollbackFloorPath"] = str(Path(args.rollback_floor).expanduser().resolve())
             if args.description:
                 payload["description"] = args.description
-            print(json.dumps(_ctl_json(sock_path, "POST", "/v1/os/apply", payload), indent=2))
+            print(
+                json.dumps(
+                    _ctl_json(sock_path, "POST", "/v1/os/apply", payload, timeout=300.0, auth_token=auth_token),
+                    indent=2,
+                )
+            )
             return 0
         if os_sub == "reset":
             print(
                 json.dumps(
-                    _ctl_json(sock_path, "POST", "/v1/os/reset", {"reboot": not args.no_reboot}),
+                    _ctl_json(
+                        sock_path,
+                        "POST",
+                        "/v1/os/reset",
+                        {"reboot": not args.no_reboot},
+                        auth_token=auth_token,
+                    ),
                     indent=2,
                 )
             )
@@ -604,13 +724,28 @@ def cmd_ctl(args: argparse.Namespace) -> int:
 
     if sub == "disk" and args.disk_cmd == "reset":
         payload = {"confirm": True, "reboot": not args.no_reboot}
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/disk/reset", payload), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/disk/reset", payload, auth_token=auth_token), indent=2))
         return 0
 
     if sub == "apps":
         apps_sub = args.apps_cmd
         if apps_sub == "list":
-            print(json.dumps(_ctl_json(sock_path, "GET", "/v1/apps"), indent=2))
+            print(json.dumps(_ctl_json(sock_path, "GET", "/v1/apps", auth_token=auth_token), indent=2))
+            return 0
+        if apps_sub == "build":
+            payload = {"name": args.name}
+            if args.title:
+                payload["title"] = args.title
+            if args.language:
+                payload["language"] = args.language
+            if args.workspace:
+                payload["workspacePath"] = str(Path(args.workspace).expanduser().resolve())
+            print(
+                json.dumps(
+                    _ctl_json(sock_path, "POST", "/v1/apps/build", payload, timeout=300.0, auth_token=auth_token),
+                    indent=2,
+                )
+            )
             return 0
         if apps_sub == "install":
             fp = Path(args.file).expanduser().resolve()
@@ -629,13 +764,23 @@ def cmd_ctl(args: argparse.Namespace) -> int:
                 payload["binaryPath"] = str(fp)
                 if args.manifest:
                     payload["manifestPath"] = str(Path(args.manifest).expanduser().resolve())
-            print(json.dumps(_ctl_json(sock_path, "POST", "/v1/apps/install", payload), indent=2))
+            print(json.dumps(_ctl_json(sock_path, "POST", "/v1/apps/install", payload, auth_token=auth_token), indent=2))
             return 0
         if apps_sub == "launch":
-            print(json.dumps(_ctl_json(sock_path, "POST", "/v1/apps/launch", {"name": args.name}), indent=2))
+            print(
+                json.dumps(
+                    _ctl_json(sock_path, "POST", "/v1/apps/launch", {"name": args.name}, auth_token=auth_token),
+                    indent=2,
+                )
+            )
             return 0
         if apps_sub == "uninstall":
-            print(json.dumps(_ctl_json(sock_path, "POST", "/v1/apps/uninstall", {"name": args.name}), indent=2))
+            print(
+                json.dumps(
+                    _ctl_json(sock_path, "POST", "/v1/apps/uninstall", {"name": args.name}, auth_token=auth_token),
+                    indent=2,
+                )
+            )
             return 0
 
     if sub == "data" and args.data_cmd == "push":
@@ -643,11 +788,11 @@ def cmd_ctl(args: argparse.Namespace) -> int:
         if not fp.is_file():
             raise SystemExit(f"Data file not found: {fp}")
         payload = {"relPath": args.rel.lstrip("/"), "sourcePath": str(fp)}
-        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/data/push", payload), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "POST", "/v1/data/push", payload, auth_token=auth_token), indent=2))
         return 0
 
     if sub == "glass" and args.glass_cmd == "status":
-        print(json.dumps(_ctl_json(sock_path, "GET", "/v1/glass/status"), indent=2))
+        print(json.dumps(_ctl_json(sock_path, "GET", "/v1/glass/status", auth_token=auth_token), indent=2))
         return 0
 
     raise SystemExit(f"Unknown ctl subcommand: {sub}")
@@ -674,8 +819,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctl.add_argument("--support-dir", help="Explicit Violet Agent support directory")
     p_ctl.add_argument("--profile", help="Violet Agent profile name (e.g. DevPreview, Dev)")
     p_ctl.add_argument("--socket", help="Explicit path to control.sock")
+    p_ctl.add_argument("--token", help="Explicit Bearer control auth token (or set VIOLET_CONTROL_TOKEN)")
 
     csp = p_ctl.add_subparsers(dest="ctl_cmd", required=True)
+    csp.add_parser("capabilities")
     csp.add_parser("status")
     csp.add_parser("start")
     csp.add_parser("stop")
@@ -720,7 +867,15 @@ def build_parser() -> argparse.ArgumentParser:
     c_os = csp.add_parser("os")
     os_sp = c_os.add_subparsers(dest="os_cmd", required=True)
     os_sp.add_parser("status")
-    os_sp.add_parser("initfs-list")
+    c_ilist = os_sp.add_parser("initfs-list")
+    c_ilist.add_argument("--base", default="active", choices=("active", "stock"))
+    c_obuild = os_sp.add_parser("build-app")
+    c_obuild.add_argument("name")
+    c_obuild.add_argument("--arch", default="aarch64", choices=("aarch64", "aarch32"))
+    c_obuild.add_argument("--no-offline", action="store_true")
+    c_obuild.add_argument("--no-patch", action="store_true")
+    c_obuild.add_argument("--title")
+    c_obuild.add_argument("--no-reboot", action="store_true")
     c_opatch = os_sp.add_parser("patch-initfs")
     c_opatch.add_argument("--base", default="active", choices=("active", "stock"))
     c_opatch.add_argument("--set", action="append", help="PATH=HOST_FILE (repeatable)")
@@ -745,6 +900,11 @@ def build_parser() -> argparse.ArgumentParser:
     c_apps = csp.add_parser("apps")
     apps_sp = c_apps.add_subparsers(dest="apps_cmd", required=True)
     apps_sp.add_parser("list")
+    c_abuild = apps_sp.add_parser("build")
+    c_abuild.add_argument("name")
+    c_abuild.add_argument("--title")
+    c_abuild.add_argument("--language", choices=("python", "rust"))
+    c_abuild.add_argument("--workspace")
     c_ainst = apps_sp.add_parser("install")
     c_ainst.add_argument("name")
     c_ainst.add_argument("file")

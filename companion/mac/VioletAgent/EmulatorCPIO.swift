@@ -149,16 +149,46 @@ enum EmulatorCPIO {
     }
 
     static func summarize(at url: URL) throws -> [CPIOEntrySummary] {
-        let entries = try readEntries(from: url)
-        return entries.map { entry in
-            CPIOEntrySummary(
-                path: entry.path,
-                size: entry.data.count,
-                mode: entry.mode,
-                isDirectory: entry.isDirectory,
-                isExecutable: !entry.isDirectory && (entry.mode & 0o111) != 0
-            )
+        try summarizeHeaderOnly(at: url)
+    }
+
+    static func summarizeHeaderOnly(at url: URL) throws -> [CPIOEntrySummary] {
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        if data.count > maxArchiveBytes {
+            throw CPIOError.archiveTooLarge(data.count, maxArchiveBytes)
         }
+        var summaries: [CPIOEntrySummary] = []
+        try scanArchiveHeaders(data) { norm, mode, mtime, filesize, _ in
+            _ = mtime
+            let isDir = (mode & sIfMt) == sIfDir
+            summaries.append(CPIOEntrySummary(
+                path: norm,
+                size: filesize,
+                mode: mode,
+                isDirectory: isDir,
+                isExecutable: !isDir && (mode & 0o111) != 0
+            ))
+        }
+        return summaries
+    }
+
+    static func readEntry(named targetPath: String, in url: URL) throws -> CPIOEntry? {
+        let normalizedTarget = try normalizePath(targetPath)
+        guard !normalizedTarget.isEmpty else { return nil }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        if data.count > maxArchiveBytes {
+            throw CPIOError.archiveTooLarge(data.count, maxArchiveBytes)
+        }
+        var matched: CPIOEntry?
+        try scanArchiveHeaders(data) { norm, mode, mtime, filesize, dataStart in
+            guard norm == normalizedTarget else { return }
+            let isDir = (mode & sIfMt) == sIfDir
+            let payload = (!isDir && filesize > 0)
+                ? data.subdata(in: dataStart..<(dataStart + filesize))
+                : Data()
+            matched = CPIOEntry(path: norm, mode: mode, data: payload, mtime: mtime, isDirectory: isDir)
+        }
+        return matched
     }
 
     static func write(entries: [CPIOEntry], to destination: URL) throws {
@@ -411,8 +441,10 @@ enum EmulatorCPIO {
 
     // MARK: - Internal parsing & serialization
 
-    private static func parseArchive(_ data: Data) throws -> [CPIOEntry] {
-        var entries: [CPIOEntry] = []
+    private static func scanArchiveHeaders(
+        _ data: Data,
+        visitor: (_ normPath: String, _ mode: UInt32, _ mtime: UInt32, _ filesize: Int, _ dataStart: Int) throws -> Void
+    ) throws {
         var cursor = 0
         var sawTrailer = false
 
@@ -423,8 +455,6 @@ enum EmulatorCPIO {
             for i in 0..<6 where data[cursor + i] != newcMagic[i] {
                 throw CPIOError.invalidMagic
             }
-            // Fields: ino(8), mode(8), uid(8), gid(8), nlink(8), mtime(8), filesize(8),
-            // devmajor(8), devminor(8), rdevmajor(8), rdevminor(8), namesize(8), check(8).
             let mode = try parseHex32(data, at: cursor + 14, field: "c_mode")
             let mtime = try parseHex32(data, at: cursor + 46, field: "c_mtime")
             let filesizeU32 = try parseHex32(data, at: cursor + 54, field: "c_filesize")
@@ -467,14 +497,20 @@ enum EmulatorCPIO {
             if norm.isEmpty {
                 continue
             }
-
-            let payload = filesize > 0 ? data.subdata(in: dataStart..<(dataStart + filesize)) : Data()
-            let isDir = (mode & sIfMt) == sIfDir
-            entries.append(CPIOEntry(path: norm, mode: mode, data: payload, mtime: mtime, isDirectory: isDir))
+            try visitor(norm, mode, mtime, filesize, dataStart)
         }
 
         guard sawTrailer else {
             throw CPIOError.missingTrailer
+        }
+    }
+
+    private static func parseArchive(_ data: Data) throws -> [CPIOEntry] {
+        var entries: [CPIOEntry] = []
+        try scanArchiveHeaders(data) { norm, mode, mtime, filesize, dataStart in
+            let payload = filesize > 0 ? data.subdata(in: dataStart..<(dataStart + filesize)) : Data()
+            let isDir = (mode & sIfMt) == sIfDir
+            entries.append(CPIOEntry(path: norm, mode: mode, data: payload, mtime: mtime, isDirectory: isDir))
         }
         return entries
     }
@@ -581,7 +617,7 @@ enum EmulatorVBDL1 {
     private static let flagExec: UInt16 = 1
 
     static func packSingleApp(name: String, binaryData: Data, manifestText: String? = nil) throws -> Data {
-        guard !name.isEmpty, name.count <= 64,
+        guard !name.isEmpty, name.count <= 12,
               name != ".", name != "..",
               !name.contains("/"), !name.contains("\\"), !name.contains("\0"),
               name.utf8.allSatisfy({

@@ -13,9 +13,9 @@ enum BuyVioletVisibility {
     static let emulatorRelay = "http://agent-relay.violet"
 
     static func isEmulator(relay: String, name: String) -> Bool {
+        _ = name
         let trimmedRelay = relay.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if trimmedRelay == emulatorRelay { return true }
-        return name.localizedCaseInsensitiveContains("emulator")
+        return trimmedRelay == emulatorRelay
     }
 
     static func isEmulator(_ phone: PairedPhone) -> Bool {

@@ -3,6 +3,7 @@
 // Foundation + CryptoKit + CommonCrypto only so Tests/BundledEmulatorHost.swift runs it directly.
 import CommonCrypto
 import CryptoKit
+import Darwin
 import Foundation
 
 struct BundledEmulatorManifest: Codable, Equatable {
@@ -561,10 +562,20 @@ enum EmulatorProvisioner {
 
     static func saveState(_ state: State, in emulatorDirectory: URL) throws {
         let data = try JSONEncoder().encode(state)
-        let url = stateURL(in: emulatorDirectory)
         let fm = FileManager.default
-        guard fm.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+        try fm.createDirectory(
+            at: emulatorDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let url = stateURL(in: emulatorDirectory)
+        let tmp = emulatorDirectory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
+        guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
             throw CocoaError(.fileWriteUnknown)
+        }
+        if Darwin.rename(tmp.path, url.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 
@@ -653,6 +664,26 @@ enum EmulatorProvisioner {
         var fileOffset = 0
         for (idx, block) in blocks.enumerated() {
             if cancelled() { return false }
+
+            // Red-Team #3: wait for ctrl[0] == ctrl[1] idle mailbox handshake before touching +0x1000.
+            let idleDeadline = Date().addingTimeInterval(idx == 0 ? firstTimeoutSeconds : blockTimeoutSeconds)
+            var mailboxIdle = false
+            while true {
+                if cancelled() { return false }
+                OSMemoryBarrier()
+                let reqSeq = UInt32(littleEndian: ctrl[0])
+                let ackSeq = UInt32(littleEndian: ctrl[1])
+                if reqSeq == ackSeq {
+                    mailboxIdle = true
+                    break
+                }
+                if Date() >= idleDeadline {
+                    break
+                }
+                usleep(2000)
+            }
+            if !mailboxIdle { return false }
+
             if !block.isEmpty {
                 block.withUnsafeBytes { raw in
                     if let base = raw.baseAddress {

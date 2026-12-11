@@ -87,7 +87,8 @@ struct EmulatorQuickControlsRow: View {
     var body: some View {
         HStack(spacing: 6) {
             Button {
-                if emulator.on { emulator.stop() } else { emulator.start() }
+                let cap: CapabilityID = emulator.on ? .stop : .start
+                Task { _ = try? await emulator.runUICapability(cap) }
             } label: {
                 Image(systemName: emulator.on ? "stop.fill" : "play.fill")
             }
@@ -95,7 +96,7 @@ struct EmulatorQuickControlsRow: View {
             .help(emulator.on ? "Stop emulator" : "Start emulator")
 
             Button {
-                Task { try? await emulator.reboot() }
+                Task { _ = try? await emulator.runUICapability(.reboot) }
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
@@ -104,7 +105,7 @@ struct EmulatorQuickControlsRow: View {
             .help("Reboot emulator")
 
             Button {
-                Task { try? await emulator.homeGesture() }
+                Task { _ = try? await emulator.runUICapability(.inputHome) }
             } label: {
                 Image(systemName: "house")
             }
@@ -113,7 +114,10 @@ struct EmulatorQuickControlsRow: View {
             .help("Home gesture")
 
             Button {
-                _ = emulator.pressPowerKey(holdMs: 120)
+                Task {
+                    let data = (try? JSONEncoder().encode(PowerKeyInput(holdMs: 120))) ?? Data()
+                    _ = try? await emulator.runUICapability(.powerKey, inputData: data)
+                }
             } label: {
                 Image(systemName: "lock.iphone")
             }
@@ -213,13 +217,14 @@ struct EmulatorControlsView: View {
                 }
             }
 
-            if let actionStatus {
+            if let bannerText = actionStatus ?? emulator.lastActionError {
+                let isErr = actionStatus != nil ? actionIsError : true
                 HStack(spacing: 8) {
-                    Image(systemName: actionIsError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(actionIsError ? Violet.problemInk : Violet.live)
-                    Text(actionStatus)
+                    Image(systemName: isErr ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(isErr ? Violet.problemInk : Violet.live)
+                    Text(bannerText)
                         .font(Violet.text(12.5))
-                        .foregroundStyle(actionIsError ? Violet.problemInk : Violet.ink)
+                        .foregroundStyle(isErr ? Violet.problemInk : Violet.ink)
                         .lineLimit(2)
                     Spacer()
                 }
@@ -227,7 +232,7 @@ struct EmulatorControlsView: View {
                 .padding(.vertical, 8)
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(actionIsError ? Violet.problemTile : Violet.fill)
+                        .fill(isErr ? Violet.problemTile : Violet.fill)
                 )
             }
 
@@ -254,7 +259,8 @@ struct EmulatorControlsView: View {
         .alert("Factory Reset Emulator Disk?", isPresented: $confirmFactoryReset) {
             Button("Factory Reset Disk", role: .destructive) {
                 runAction {
-                    _ = try await emulator.factoryResetDisk(restartIfWasRunning: false)
+                    let data = try JSONEncoder().encode(DiskResetInput(confirm: true, reboot: false))
+                    _ = try await emulator.runUICapability(.diskReset, inputData: data)
                     return "Emulator disk, installed apps, and /data were reset. Start the emulator to re-provision."
                 }
             }
@@ -350,8 +356,10 @@ struct EmulatorControlsView: View {
 
                 Button("Reset OS to Stock") {
                     runAction {
-                        let res = try await emulator.resetOS(rebootIfRunning: true)
-                        return res.rebooted ? "Reset OS to Stock and rebooted emulator." : "Reset OS to Stock (kept /data and user apps)."
+                        let data = try JSONEncoder().encode(OSResetInput(reboot: true))
+                        let payload = try await emulator.runUICapability(.osReset, inputData: data)
+                        let rebooted = Self.boolField("rebooted", in: payload) ?? false
+                        return rebooted ? "Reset OS to Stock and rebooted emulator." : "Reset OS to Stock (kept /data and user apps)."
                     }
                 }
                 .buttonStyle(Pill(kind: .plain, height: 28))
@@ -359,7 +367,7 @@ struct EmulatorControlsView: View {
 
                 Button("Hard Reset") {
                     runAction {
-                        try await emulator.hardReset()
+                        _ = try await emulator.runUICapability(.hardReset)
                         return "Issued QMP system_reset."
                     }
                 }
@@ -516,7 +524,7 @@ struct EmulatorControlsView: View {
     }
 
     private func reloadLogs() {
-        if let res = try? emulator.readLogs(source: selectedLog.rawValue, tail: 300) {
+        if let res = try? emulator.readLogsSync(source: selectedLog.rawValue, tail: 300) {
             logText = res.text
         }
     }
@@ -561,18 +569,29 @@ struct EmulatorControlsView: View {
 
         let summaryNames = [initfsURL, imageURL, planURL, floorURL].compactMap { $0?.lastPathComponent }.joined(separator: ", ")
         runAction {
-            let res = try await emulator.applyOS(
-                initfsSource: initfsURL,
-                imageSource: imageURL,
-                planSource: planURL,
-                rollbackFloorSource: floorURL,
+            let input = ApplyOSInput(
+                initfsPath: initfsURL?.path,
+                imagePath: imageURL?.path,
+                planPath: planURL?.path,
+                rollbackFloorPath: floorURL?.path,
                 description: "Applied \(summaryNames)",
-                rebootIfRunning: true
+                reboot: true
             )
-            return res.rebooted
+            let data = try JSONEncoder().encode(input)
+            let payload = try await emulator.runUICapability(.osApply, inputData: data)
+            let rebooted = Self.boolField("rebooted", in: payload) ?? false
+            return rebooted
                 ? "Applied \(summaryNames) and rebooted emulator."
                 : "Applied \(summaryNames) to Custom OS override."
         }
+    }
+
+    private static func boolField(_ key: String, in payload: CapabilityResponsePayload) -> Bool? {
+        guard case .json(let data) = payload,
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return dict[key] as? Bool
     }
 
     private func runAction(_ work: @escaping () async throws -> String) {

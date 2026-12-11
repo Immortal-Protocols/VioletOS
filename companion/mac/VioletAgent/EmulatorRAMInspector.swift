@@ -94,6 +94,7 @@ final class EmulatorRAMInspector {
 
     private let lock = NSLock()
     private let pushLock = NSLock()
+    private let logFileLock = NSLock()
     private var attachedURL: URL?
     private var generation: UInt64 = 0
     private var framebufferRegion: MappedRegion?
@@ -386,6 +387,43 @@ final class EmulatorRAMInspector {
         return true
     }
 
+    @discardableResult
+    func pressPowerKeyAsync(holdMs: Int = 80) async -> Bool {
+        let clampedMs = max(0, min(5000, holdMs))
+        guard let gen = pressPowerKeyDown() else {
+            return false
+        }
+        if clampedMs > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(clampedMs) * 1_000_000)
+        }
+        releasePowerKey(expectedGeneration: gen)
+        return true
+    }
+
+    private func pressPowerKeyDown() -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let pw = powerRegion else { return nil }
+        let gen = generation
+        let words = pw.view.assumingMemoryBound(to: UInt32.self)
+        words[17] = UInt32(1).littleEndian
+        let prevPresses = UInt32(littleEndian: words[18])
+        words[18] = (prevPresses &+ 1).littleEndian
+        OSMemoryBarrier()
+        Self.atomicOrWord(words.advanced(by: 13), bit: 1)
+        return gen
+    }
+
+    private func releasePowerKey(expectedGeneration gen: UInt64) {
+        lock.lock()
+        if generation == gen, let pw2 = powerRegion {
+            let words2 = pw2.view.assumingMemoryBound(to: UInt32.self)
+            words2[17] = 0
+            OSMemoryBarrier()
+        }
+        lock.unlock()
+    }
+
     private static func atomicOrWord(_ ptr: UnsafeMutablePointer<UInt32>, bit: UInt32) {
         let iptr = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: Int32.self)
         let leBit = bit.littleEndian
@@ -413,6 +451,9 @@ final class EmulatorRAMInspector {
     /// handling ring wraparound and rotating the log file above `maxLogBytes`.
     @discardableResult
     func drainRuntimeLog(to logFileURL: URL, maxLogBytes: Int = defaultLogRotationBytes) -> Int {
+        logFileLock.lock()
+        defer { logFileLock.unlock() }
+
         let chunk: Data?
         lock.lock()
         chunk = drainOLOGChunkLocked()

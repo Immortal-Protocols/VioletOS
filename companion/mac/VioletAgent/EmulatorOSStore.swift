@@ -21,6 +21,7 @@ struct EmulatorBootState: Codable, Equatable {
     var lastFallbackReason: String? = nil
     var lastBootStartedAt: Date? = nil
     var lastHealthyAt: Date? = nil
+    var pendingDigest: String? = nil
 
     init(
         pendingVerify: Bool = false,
@@ -31,7 +32,8 @@ struct EmulatorBootState: Codable, Equatable {
         lastFallbackAt: Date? = nil,
         lastFallbackReason: String? = nil,
         lastBootStartedAt: Date? = nil,
-        lastHealthyAt: Date? = nil
+        lastHealthyAt: Date? = nil,
+        pendingDigest: String? = nil
     ) {
         self.pendingVerify = pendingVerify
         self.verified = verified
@@ -42,6 +44,7 @@ struct EmulatorBootState: Codable, Equatable {
         self.lastFallbackReason = lastFallbackReason
         self.lastBootStartedAt = lastBootStartedAt
         self.lastHealthyAt = lastHealthyAt
+        self.pendingDigest = pendingDigest
     }
 }
 
@@ -146,6 +149,7 @@ enum EmulatorOSStoreError: Error, LocalizedError, Equatable {
     case invalidPatchBase(String)
     case missingStockBundle
     case appsBoundMismatch(String)
+    case shadowedByExternalRoot(String)
 
     var errorDescription: String? {
         switch self {
@@ -165,6 +169,8 @@ enum EmulatorOSStoreError: Error, LocalizedError, Equatable {
             return "Bundled stock VioletOS emulator assets are unavailable."
         case .appsBoundMismatch(let detail):
             return "OS verification mismatch (/apps bound): \(detail)"
+        case .shadowedByExternalRoot(let detail):
+            return detail
         }
     }
 }
@@ -191,7 +197,20 @@ final class EmulatorOSStore {
     var metadataURL: URL { osDirectory.appendingPathComponent("meta.json") }
     var bootStateURL: URL { osDirectory.appendingPathComponent("boot-state.json") }
 
+    private struct StatCacheKey: Equatable {
+        let ino: UInt64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: off_t
+    }
+
+    private struct StatCacheEntry {
+        let key: StatCacheKey
+        let sha256: String
+    }
+
     private let lock = NSLock()
+    private var digestCache: [String: StatCacheEntry] = [:]
     private static let jsonDecoder = JSONDecoder()
     private static let jsonEncoder: JSONEncoder = {
         let enc = JSONEncoder()
@@ -201,6 +220,7 @@ final class EmulatorOSStore {
 
     init(supportDirectory: URL) {
         self.supportDirectory = supportDirectory.standardizedFileURL
+        cleanupStaleTempDirs()
     }
 
     // MARK: - Resolution
@@ -218,11 +238,20 @@ final class EmulatorOSStore {
 
     func status(
         bundled: BundledEmulatorSource?,
-        resolved: ResolvedEmulatorSource? = nil
+        resolved: ResolvedEmulatorSource? = nil,
+        envRoot: URL? = nil,
+        chosenRoot: URL? = nil,
+        localCheckout: URL? = nil
     ) -> EmulatorOSStatus {
         lock.lock()
         defer { lock.unlock() }
-        return statusLocked(bundled: bundled, resolved: resolved)
+        return statusLocked(
+            bundled: bundled,
+            resolved: resolved,
+            envRoot: envRoot,
+            chosenRoot: chosenRoot,
+            localCheckout: localCheckout
+        )
     }
 
     // MARK: - Mutation & OS Layering
@@ -234,7 +263,11 @@ final class EmulatorOSStore {
         planSource: URL? = nil,
         rollbackFloorSource: URL? = nil,
         description: String? = nil,
-        bundled: BundledEmulatorSource?
+        bundled: BundledEmulatorSource?,
+        envRoot: URL? = nil,
+        chosenRoot: URL? = nil,
+        localCheckout: URL? = nil,
+        allowWhenShadowed: Bool = false
     ) throws -> EmulatorOSStatus {
         lock.lock()
         defer { lock.unlock() }
@@ -244,7 +277,11 @@ final class EmulatorOSStore {
             planSource: planSource,
             rollbackFloorSource: rollbackFloorSource,
             description: description,
-            bundled: bundled
+            bundled: bundled,
+            envRoot: envRoot,
+            chosenRoot: chosenRoot,
+            localCheckout: localCheckout,
+            allowWhenShadowed: allowWhenShadowed
         )
     }
 
@@ -252,10 +289,18 @@ final class EmulatorOSStore {
     func patchInitfs(
         base: String = "active",
         operation: EmulatorCPIO.PatchOperation,
-        bundled: BundledEmulatorSource?
+        bundled: BundledEmulatorSource?,
+        envRoot: URL? = nil,
+        chosenRoot: URL? = nil,
+        localCheckout: URL? = nil,
+        allowWhenShadowed: Bool = false
     ) throws -> (status: EmulatorOSStatus, entryCount: Int, byteCount: Int) {
         lock.lock()
         defer { lock.unlock() }
+
+        if !allowWhenShadowed, let shadowReason = externalShadowDescriptionLocked(envRoot: envRoot, chosenRoot: chosenRoot, bundled: bundled) {
+            throw EmulatorOSStoreError.shadowedByExternalRoot(shadowReason)
+        }
 
         let fm = FileManager.default
         let overrideInitfs = overrideDirectory.appendingPathComponent("initfs.cpio")
@@ -267,8 +312,8 @@ final class EmulatorOSStore {
         case "active", "":
             if fm.fileExists(atPath: overrideInitfs.path) {
                 baseURL = overrideInitfs
-            } else if let bundled {
-                baseURL = bundled.initfs
+            } else if let resolved = resolveLocked(bundled: bundled, envRoot: envRoot, chosenRoot: chosenRoot, localCheckout: localCheckout) {
+                baseURL = resolved.initfs
             } else {
                 throw EmulatorOSStoreError.missingStockBundle
             }
@@ -294,7 +339,11 @@ final class EmulatorOSStore {
             planSource: nil,
             rollbackFloorSource: nil,
             description: "Patched initfs.cpio (\(result.entryCount) entries)",
-            bundled: bundled
+            bundled: bundled,
+            envRoot: envRoot,
+            chosenRoot: chosenRoot,
+            localCheckout: localCheckout,
+            allowWhenShadowed: allowWhenShadowed
         )
         return (status, result.entryCount, result.byteCount)
     }
@@ -310,6 +359,7 @@ final class EmulatorOSStore {
         if fm.fileExists(atPath: previousDirectory.path) {
             try? fm.removeItem(at: previousDirectory)
         }
+        digestCache.removeAll()
 
         var meta = loadMetadataLocked() ?? EmulatorOSMetadata()
         meta.overrideImageSha256 = nil
@@ -328,6 +378,7 @@ final class EmulatorOSStore {
             boot.verified = true
             boot.attempts = 0
             boot.lastError = nil
+            boot.pendingDigest = nil
             try saveBootStateLocked(boot)
         }
     }
@@ -357,6 +408,7 @@ final class EmulatorOSStore {
         boot.verified = true
         boot.attempts = 0
         boot.lastError = nil
+        boot.pendingDigest = nil
         boot.lastHealthyAt = Date()
         try? saveBootStateLocked(boot)
     }
@@ -382,29 +434,29 @@ final class EmulatorOSStore {
             return false
         }
 
-        // Quarantine the broken override, then restore `previous/` if non-empty, else stock.
-        quarantineOverrideLocked(reason: reason, serialTail: serialTail)
-
+        // Red-Team #1: swap `previous/ <-> override/` atomically FIRST when `previous/` exists,
+        // then quarantine the failing tree so `override/` is never transiently absent on crash.
         let restoredPrevious: Bool
         if hasFilesLocked(in: previousDirectory) {
             do {
-                if fm.fileExists(atPath: overrideDirectory.path) {
-                    try fm.removeItem(at: overrideDirectory)
-                }
-                try fm.moveItem(at: previousDirectory, to: overrideDirectory)
+                try swapDirectoriesLocked(previousDirectory, overrideDirectory)
+                quarantineDirectoryLocked(previousDirectory, reason: reason, serialTail: serialTail)
                 restoredPrevious = true
             } catch {
+                quarantineDirectoryLocked(overrideDirectory, reason: reason, serialTail: serialTail)
                 restoredPrevious = false
             }
         } else {
+            quarantineDirectoryLocked(overrideDirectory, reason: reason, serialTail: serialTail)
             restoredPrevious = false
         }
+        digestCache.removeAll()
 
         var meta = loadMetadataLocked() ?? EmulatorOSMetadata()
         let img = overrideDirectory.appendingPathComponent("qemu64.bin")
         let initfs = overrideDirectory.appendingPathComponent("initfs.cpio")
-        meta.overrideImageSha256 = fm.fileExists(atPath: img.path) ? Self.sha256File(img) : nil
-        meta.overrideInitfsSha256 = fm.fileExists(atPath: initfs.path) ? Self.sha256File(initfs) : nil
+        meta.overrideImageSha256 = fm.fileExists(atPath: img.path) ? sha256FileLocked(img) : nil
+        meta.overrideInitfsSha256 = fm.fileExists(atPath: initfs.path) ? sha256FileLocked(initfs) : nil
         if !restoredPrevious {
             meta.overrideDescription = nil
         } else {
@@ -415,6 +467,7 @@ final class EmulatorOSStore {
 
         let now = Date()
         boot.lastFallbackAt = now
+        boot.pendingDigest = nil
         if restoredPrevious {
             boot.pendingVerify = true
             boot.verified = false
@@ -668,9 +721,17 @@ final class EmulatorOSStore {
 
     private func statusLocked(
         bundled: BundledEmulatorSource?,
-        resolved: ResolvedEmulatorSource?
+        resolved: ResolvedEmulatorSource?,
+        envRoot: URL? = nil,
+        chosenRoot: URL? = nil,
+        localCheckout: URL? = nil
     ) -> EmulatorOSStatus {
-        let active = resolved ?? resolveLocked(bundled: bundled, envRoot: nil, chosenRoot: nil, localCheckout: nil)
+        let active = resolved ?? resolveLocked(
+            bundled: bundled,
+            envRoot: envRoot,
+            chosenRoot: chosenRoot,
+            localCheckout: localCheckout
+        )
         let meta = loadMetadataLocked()
         let boot = loadBootStateLocked()
 
@@ -681,8 +742,8 @@ final class EmulatorOSStore {
         let activeInit = active?.initfs
         let activeImgBytes = activeImg.flatMap { fileSizeLocked($0) }
         let activeInitBytes = activeInit.flatMap { fileSizeLocked($0) }
-        let activeImgSha = activeImg.flatMap { Self.sha256File($0) }
-        let activeInitSha = activeInit.flatMap { Self.sha256File($0) }
+        let activeImgSha = activeImg.flatMap { sha256FileLocked($0) }
+        let activeInitSha = activeInit.flatMap { sha256FileLocked($0) }
 
         let vbm = activeImg.flatMap { Self.parseBootManifest(in: $0) }
         let appsBound = (vbm?.appsBound ?? false) || (active?.plan.verifiedAppsBound ?? false)
@@ -718,10 +779,17 @@ final class EmulatorOSStore {
         planSource: URL?,
         rollbackFloorSource: URL?,
         description: String?,
-        bundled: BundledEmulatorSource?
+        bundled: BundledEmulatorSource?,
+        envRoot: URL? = nil,
+        chosenRoot: URL? = nil,
+        localCheckout: URL? = nil,
+        allowWhenShadowed: Bool = false
     ) throws -> EmulatorOSStatus {
         guard initfsSource != nil || imageSource != nil || planSource != nil || rollbackFloorSource != nil else {
             throw EmulatorOSStoreError.missingInput
+        }
+        if !allowWhenShadowed, let shadowReason = externalShadowDescriptionLocked(envRoot: envRoot, chosenRoot: chosenRoot, bundled: bundled) {
+            throw EmulatorOSStoreError.shadowedByExternalRoot(shadowReason)
         }
 
         let fm = FileManager.default
@@ -779,17 +847,21 @@ final class EmulatorOSStore {
         let currentOvImage = overrideDirectory.appendingPathComponent("qemu64.bin")
         let currentOvPlan = overrideDirectory.appendingPathComponent("qemu64.json")
 
+        let fallbackSource = resolveLocked(bundled: bundled, envRoot: envRoot, chosenRoot: chosenRoot, localCheckout: localCheckout)
         let effectiveInitfs = initfsSource
             ?? (fm.fileExists(atPath: currentOvInitfs.path) ? currentOvInitfs : nil)
             ?? bundled?.initfs
+            ?? fallbackSource?.initfs
         let effectiveImage = imageSource
             ?? (fm.fileExists(atPath: currentOvImage.path) ? currentOvImage : nil)
             ?? bundled?.imageBinary
+            ?? fallbackSource?.imageBinary
         let effectivePlan: EmulatorImagePlan? = decodedPlan
             ?? (fm.fileExists(atPath: currentOvPlan.path)
                 ? (try? Data(contentsOf: currentOvPlan)).flatMap { try? Self.jsonDecoder.decode(EmulatorImagePlan.self, from: $0) }
                 : nil)
             ?? bundled?.plan
+            ?? fallbackSource?.plan
 
         guard let effImage = effectiveImage, fm.fileExists(atPath: effImage.path) else {
             throw EmulatorOSStoreError.missingStockBundle
@@ -850,14 +922,45 @@ final class EmulatorOSStore {
             try fm.copyItem(at: rollbackFloorSource, to: dst)
         }
 
-        // Preserve previous active override before replacing `override/`.
-        if hasOverrideLocked() {
-            if fm.fileExists(atPath: previousDirectory.path) {
-                try fm.removeItem(at: previousDirectory)
+        // Red-Team #1: persist boot-state.json (pendingVerify=true, verified=false, pendingDigest=v2)
+        // atomically BEFORE touching `override/`, then use rename or RENAME_SWAP.
+        let stagedImg = staging.appendingPathComponent("qemu64.bin")
+        let stagedInit = staging.appendingPathComponent("initfs.cpio")
+        let stagedImgSha = fm.fileExists(atPath: stagedImg.path) ? sha256FileLocked(stagedImg) : sha256FileLocked(effImage)
+        let stagedInitSha = fm.fileExists(atPath: stagedInit.path) ? sha256FileLocked(stagedInit) : sha256FileLocked(effInitfs)
+        let pendingDigest = "\(stagedImgSha ?? ""):\(stagedInitSha ?? "")"
+
+        let previousBootState = loadBootStateLocked()
+        var nextBoot = previousBootState
+        nextBoot.pendingVerify = true
+        nextBoot.verified = false
+        nextBoot.attempts = 0
+        nextBoot.lastError = nil
+        nextBoot.pendingDigest = pendingDigest
+        try saveBootStateLocked(nextBoot)
+
+        do {
+            if !hasOverrideLocked() {
+                if fm.fileExists(atPath: overrideDirectory.path) {
+                    try fm.removeItem(at: overrideDirectory)
+                }
+                if Darwin.rename(staging.path, overrideDirectory.path) != 0 {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            } else {
+                try swapDirectoriesLocked(staging, overrideDirectory)
+                if fm.fileExists(atPath: previousDirectory.path) {
+                    try fm.removeItem(at: previousDirectory)
+                }
+                if Darwin.rename(staging.path, previousDirectory.path) != 0 {
+                    try? fm.moveItem(at: staging, to: previousDirectory)
+                }
             }
-            try fm.moveItem(at: overrideDirectory, to: previousDirectory)
+        } catch {
+            try? saveBootStateLocked(previousBootState)
+            throw error
         }
-        try fm.moveItem(at: staging, to: overrideDirectory)
+        digestCache.removeAll()
 
         let existingMeta = loadMetadataLocked() ?? EmulatorOSMetadata()
         var meta = existingMeta
@@ -869,8 +972,8 @@ final class EmulatorOSStore {
         }
         let ovImg = overrideDirectory.appendingPathComponent("qemu64.bin")
         let ovInit = overrideDirectory.appendingPathComponent("initfs.cpio")
-        meta.overrideImageSha256 = fm.fileExists(atPath: ovImg.path) ? Self.sha256File(ovImg) : nil
-        meta.overrideInitfsSha256 = fm.fileExists(atPath: ovInit.path) ? Self.sha256File(ovInit) : nil
+        meta.overrideImageSha256 = fm.fileExists(atPath: ovImg.path) ? sha256FileLocked(ovImg) : nil
+        meta.overrideInitfsSha256 = fm.fileExists(atPath: ovInit.path) ? sha256FileLocked(ovInit) : nil
         if let description, !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             meta.overrideDescription = description
         } else if meta.overrideDescription == nil {
@@ -879,25 +982,24 @@ final class EmulatorOSStore {
         meta.updatedAt = Date()
         try saveMetadataLocked(meta)
 
-        var boot = loadBootStateLocked()
-        boot.pendingVerify = true
-        boot.verified = false
-        boot.attempts = 0
-        boot.lastError = nil
-        try saveBootStateLocked(boot)
-
-        return statusLocked(bundled: bundled, resolved: nil)
+        return statusLocked(
+            bundled: bundled,
+            resolved: nil,
+            envRoot: envRoot,
+            chosenRoot: chosenRoot,
+            localCheckout: localCheckout
+        )
     }
 
-    private func quarantineOverrideLocked(reason: String, serialTail: String) {
+    private func quarantineDirectoryLocked(_ targetDir: URL, reason: String, serialTail: String) {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: overrideDirectory.path) else { return }
+        guard fm.fileExists(atPath: targetDir.path) else { return }
         try? fm.createDirectory(at: quarantineDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let dest = quarantineDirectory.appendingPathComponent("fail-\(stamp)-\(UUID().uuidString.prefix(6))", isDirectory: true)
         do {
-            try fm.moveItem(at: overrideDirectory, to: dest)
+            try fm.moveItem(at: targetDir, to: dest)
             let report = """
             timestamp: \(stamp)
             reason: \(reason)
@@ -907,7 +1009,7 @@ final class EmulatorOSStore {
             """
             try? Data(report.utf8).write(to: dest.appendingPathComponent("failure.txt"), options: .atomic)
         } catch {
-            try? fm.removeItem(at: overrideDirectory)
+            try? fm.removeItem(at: targetDir)
         }
 
         // Retain at most 5 quarantined entries.
@@ -923,6 +1025,57 @@ final class EmulatorOSStore {
             }
             for old in sorted.prefix(items.count - 5) {
                 try? fm.removeItem(at: old)
+            }
+        }
+    }
+
+    private func swapDirectoriesLocked(_ a: URL, _ b: URL) throws {
+        if Darwin.renamex_np(a.path, b.path, UInt32(RENAME_SWAP)) == 0 {
+            return
+        }
+        let err = errno
+        guard err == ENOTSUP || err == EINVAL else {
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        // Fallback on filesystems without RENAME_SWAP support.
+        let fm = FileManager.default
+        let backup = osDirectory.appendingPathComponent(".swap-bak-\(UUID().uuidString)", isDirectory: true)
+        try? fm.removeItem(at: backup)
+        try fm.moveItem(at: b, to: backup)
+        do {
+            try fm.moveItem(at: a, to: b)
+            try fm.moveItem(at: backup, to: a)
+        } catch {
+            if !fm.fileExists(atPath: b.path) && fm.fileExists(atPath: backup.path) {
+                try? fm.moveItem(at: backup, to: b)
+            }
+            throw error
+        }
+    }
+
+    private func externalShadowDescriptionLocked(
+        envRoot: URL?,
+        chosenRoot: URL?,
+        bundled: BundledEmulatorSource?
+    ) -> String? {
+        if let envRoot, resolveExternalLocked(envRoot, bundled: bundled) != nil {
+            return "External VIOLET_EMULATOR_ROOT (\(envRoot.path)) shadows os/override; clear it or pass allowWhenShadowed."
+        }
+        if let chosenRoot, resolveExternalLocked(chosenRoot, bundled: bundled) != nil {
+            return "Selected checkout (\(chosenRoot.path)) shadows os/override; clear it or pass allowWhenShadowed."
+        }
+        return nil
+    }
+
+    private func cleanupStaleTempDirs() {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: osDirectory, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for item in items {
+            let name = item.lastPathComponent
+            if name.hasPrefix(".staging-") || name.hasPrefix(".patch-") || name.hasPrefix(".swap-bak-") {
+                try? fm.removeItem(at: item)
             }
         }
     }
@@ -963,7 +1116,7 @@ final class EmulatorOSStore {
         if let precomputed = manifest.sha256?[key], !precomputed.isEmpty {
             return precomputed
         }
-        return Self.sha256File(url)
+        return sha256FileLocked(url)
     }
 
     private func loadMetadataLocked() -> EmulatorOSMetadata? {
@@ -1007,6 +1160,26 @@ final class EmulatorOSStore {
         if Darwin.rename(tmp.path, url.path) != 0 {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+    }
+
+    private func sha256FileLocked(_ url: URL) -> String? {
+        var st = Darwin.stat()
+        guard stat(url.path, &st) == 0 else {
+            digestCache.removeValue(forKey: url.path)
+            return nil
+        }
+        let key = StatCacheKey(
+            ino: UInt64(st.st_ino),
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            size: st.st_size
+        )
+        if let hit = digestCache[url.path], hit.key == key {
+            return hit.sha256
+        }
+        guard let digest = Self.sha256File(url) else { return nil }
+        digestCache[url.path] = StatCacheEntry(key: key, sha256: digest)
+        return digest
     }
 
     private static func sha256File(_ url: URL) -> String? {

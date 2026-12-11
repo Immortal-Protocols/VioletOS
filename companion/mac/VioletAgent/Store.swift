@@ -1,6 +1,7 @@
 // The Mac's identity and the phones it is paired with, kept in the login
 // Keychain so a restart (or a move to another network) needs no new scan.
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
@@ -184,13 +185,18 @@ enum Store {
     private static func writeFile(_ saved: Saved) -> Bool {
         guard let file, let data = try? JSONEncoder().encode(saved) else { return false }
         let fm = FileManager.default
+        let parent = file.deletingLastPathComponent()
         try? fm.createDirectory(
-            at: file.deletingLastPathComponent(),
+            at: parent,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        guard fm.createFile(atPath: file.path, contents: data, attributes: [.posixPermissions: 0o600]) else { return false }
-        return true
+        let tmp = parent.appendingPathComponent(".\(file.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
+        guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            return false
+        }
+        return Darwin.rename(tmp.path, file.path) == 0
     }
 
     private static var item: [String: Any] {

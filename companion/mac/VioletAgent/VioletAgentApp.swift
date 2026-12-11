@@ -36,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 AppUpdater.shared.start()
             }
             VioletGlassDaemon.shared.start()
-            EmulatorControlServer.shared.start(emulator: Emulator.shared)
+            AppDelegate.shared.startEmulatorControlServer()
         }
         // `--emulator`: the VioletOS emulator starts with the app
         if CommandLine.arguments.contains("--emulator") { Emulator.shared.start() }

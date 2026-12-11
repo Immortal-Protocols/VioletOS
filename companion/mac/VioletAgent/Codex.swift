@@ -153,7 +153,8 @@ final class Codex {
             guard let self else { return }
             if let err { return ready(err) }
             self.write(["method": "initialized", "params": [String: Any]()])
-            self.call("account/read", ["refreshToken": true]) { r, err in
+            let handleAccount: ([String: Any]?, String?) -> Void = { [weak self] r, err in
+                guard let self else { return }
                 if let err {
                     account(false)
                     return ready("Could not check ChatGPT sign-in: \(err)")
@@ -172,6 +173,17 @@ final class Codex {
                     self.tier = self.tier(for: chosen)
                     self.onModels(models)
                     if self.isAppAnswerer { ready(nil) } else { self.newThread(ready) }
+                }
+            }
+            // Check local/stored session first without forcing concurrent OAuth refresh storms;
+            // only request refreshToken=true if no signed-in account is currently present.
+            self.call("account/read", ["refreshToken": false]) { [weak self] r, err in
+                guard let self else { return }
+                let signedIn = err == nil && (r?["account"] as? [String: Any])?["type"] as? String == "chatgpt"
+                if signedIn {
+                    handleAccount(r, nil)
+                } else {
+                    self.call("account/read", ["refreshToken": true], handleAccount)
                 }
             }
         }
