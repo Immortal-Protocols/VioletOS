@@ -5,6 +5,7 @@
 import AppKit
 import Combine
 import Foundation
+import QuartzCore
 import SwiftUI
 
 enum EmulatorControlError: Error, LocalizedError, CapabilityErrorConvertible {
@@ -63,7 +64,12 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     @Published private(set) var state: State = .off {
         didSet { syncInputChannelAccepting() }
     }
-    @Published private(set) var frame: CGImage?
+    private(set) var frame: CGImage?
+    private final class WeakLayer {
+        weak var layer: CALayer?
+        init(_ layer: CALayer) { self.layer = layer }
+    }
+    private var surfaceLayers: [ObjectIdentifier: WeakLayer] = [:]
     @Published private(set) var osStatus: EmulatorOSStatus
     @Published private(set) var compositorTelemetry: EmulatorCompositorTelemetry?
     @Published private(set) var powerState: EmulatorPowerState?
@@ -601,6 +607,38 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         }
     }
 
+    // MARK: - Direct CALayer presentation
+
+    func attachSurface(_ layer: CALayer) {
+        let id = ObjectIdentifier(layer)
+        surfaceLayers[id] = WeakLayer(layer)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.contents = frame
+        CATransaction.commit()
+    }
+
+    func detachSurface(_ layer: CALayer) {
+        surfaceLayers.removeValue(forKey: ObjectIdentifier(layer))
+    }
+
+    private func pushFrameToSurfaces(_ image: CGImage?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        var stale: [ObjectIdentifier] = []
+        for (id, weakBox) in surfaceLayers {
+            if let layer = weakBox.layer {
+                layer.contents = image
+            } else {
+                stale.append(id)
+            }
+        }
+        CATransaction.commit()
+        for id in stale {
+            surfaceLayers.removeValue(forKey: id)
+        }
+    }
+
     func stop() {
         _ = bumpStopEpoch()
         setStoppingSnapshot(true)
@@ -609,6 +647,21 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             await self.coordinator.lifecycleLane.run {
                 await self.stopAndWaitUnlocked(deactivateHost: true)
             }
+        }
+    }
+
+    /// Bounded synchronous teardown for `applicationWillTerminate`, ensuring QEMU and its
+    /// net relay are cleanly reaped before the app exits.
+    func stopForTermination() {
+        _ = bumpStopEpoch()
+        stopping = true
+        setStoppingSnapshot(true)
+        let oldProcess = process
+        teardown(deactivateHost: true)
+        state = .off
+        if let oldProcess, oldProcess.isRunning {
+            oldProcess.terminationHandler = nil
+            oldProcess.terminate()
         }
     }
 
@@ -2039,9 +2092,14 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             force: force,
             requireVisibleContent: state == .starting
         ) {
+            let hadFrame = (frame != nil)
             lastSeq = polled.seq
             lastFull = now
             frame = polled.image
+            pushFrameToSurfaces(polled.image)
+            if !hadFrame {
+                objectWillChange.send()
+            }
             if polled.seqChanged {
                 recordPresentedFrameTimestamp()
             }
@@ -2542,6 +2600,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         netRelay?.stop()
         netRelay = nil
         frame = nil
+        pushFrameToSurfaces(nil)
         compositorTelemetry = nil
         powerState = nil
         pollFPS = 0
@@ -4893,6 +4952,55 @@ private struct PromotionStagingPopover: View {
     }
 }
 
+/// Direct `CALayer` surface for 60 Hz emulator frames — avoids SwiftUI diffing and `Image` churn.
+private struct EmulatorSurfaceView: NSViewRepresentable {
+    let emulator: Emulator
+
+    final class SurfaceNSView: NSView {
+        weak var emulator: Emulator?
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layerContentsRedrawPolicy = .never
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override func makeBackingLayer() -> CALayer {
+            let l = CALayer()
+            l.contentsGravity = .resizeAspect
+            l.magnificationFilter = .trilinear
+            l.minificationFilter = .trilinear
+            l.actions = ["contents": NSNull()]
+            return l
+        }
+        deinit {
+            if let l = layer {
+                emulator?.detachSurface(l)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> SurfaceNSView {
+        let view = SurfaceNSView()
+        view.emulator = emulator
+        if let layer = view.layer {
+            emulator.attachSurface(layer)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: SurfaceNSView, context: Context) {
+        if nsView.emulator !== emulator {
+            if let layer = nsView.layer {
+                nsView.emulator?.detachSurface(layer)
+                nsView.emulator = emulator
+                emulator.attachSurface(layer)
+            } else {
+                nsView.emulator = emulator
+            }
+        }
+    }
+}
+
 /// The phone's screen, live: the emulator's frame in a phone's body, taps passed through; before it runs, what to do
 /// (or, with `still`, Violet's Home as the emulator showed it, for a page that shows the phone before it is paired).
 struct EmulatorScreen: View {
@@ -4917,8 +5025,8 @@ struct EmulatorScreen: View {
                     )
                 ZStack {
                     Color(white: 0.09)
-                    if let frame = emulator.frame {
-                        Image(decorative: frame, scale: 1).resizable().interpolation(.high)
+                    if emulator.state == .running || emulator.frame != nil {
+                        EmulatorSurfaceView(emulator: emulator)
                             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
                                 .onChanged { v in
                                     screenFocused = true

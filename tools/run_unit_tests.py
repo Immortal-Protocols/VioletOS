@@ -1544,6 +1544,30 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("fogona_htt_rx", ["targets/moto-g-play-2024/wlan/test_htt_rx.c"], "build/tests/fogona-htt-rx", wlan_c_flags),
         ("fogona_gtk_witness", ["targets/moto-g-play-2024/wlan/test_gtk_witness.c"], "build/tests/fogona-gtk-witness", wlan_c_flags),
         ("fogona_ce_rx", ["targets/moto-g-play-2024/wlan/test_ce_rx.c"], "build/tests/fogona-ce-rx", wlan_c_flags),
+        ("fogona_smem_mmi_info", ["targets/moto-g-play-2024/wlan/test_smem_mmi_info.c"], "build/tests/fogona-smem-mmi-info", [*wlan_c_flags, "-Werror"]),
+        (
+            "fogona_ipa_qmap",
+            [
+                "targets/moto-g-play-2024/wlan/test_ipa_qmap.c",
+                "targets/moto-g-play-2024/wlan/qmap.c",
+                "targets/moto-g-play-2024/wlan/ipa_gsi.c",
+                "targets/moto-g-play-2024/wlan/qmi_cellular.c",
+            ],
+            "build/tests/fogona-ipa-qmap",
+            ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-DFG_HOST_TEST=1", "-I", "targets/moto-g-play-2024/wlan"],
+        ),
+        (
+            "fogona_cellular_qmi",
+            [
+                "targets/moto-g-play-2024/wlan/test_cellular_qmi.c",
+                "targets/moto-g-play-2024/wlan/qmi_cellular.c",
+                "targets/moto-g-play-2024/wlan/firmware_services.c",
+                "targets/moto-g-play-2024/wlan/modem_smem.c",
+                "targets/moto-g-play-2024/wlan/radio_platform.c",
+            ],
+            "build/tests/fogona-cellular-qmi",
+            ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2", "-DFG_HOST_TEST=1", "-I", "targets/moto-g-play-2024/wlan"],
+        ),
         ("sockets_c", ["targets/moto-g-pure/ip/test/test_sockets.c"], "build/tests/netcaps/sockets_c", sock_flags),
         ("sockets_c_wide", ["targets/moto-g-pure/ip/test/test_sockets.c"], "build/tests/netcaps/sockets_c_wide", ["-DVIOLET_WIDE_SOCKETS", *sock_flags]),
         ("sockets_c_fogona", ["targets/moto-g-pure/ip/test/test_sockets.c"], "build/tests/netcaps/sockets_c_fogona", ["-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS", *sock_flags]),
@@ -1656,6 +1680,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("LocalModelsStatusHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", ts / "LocalModelsStatusHost.swift"], REPO / "build/tests/companion-local-models/host", 10),
         ("OnboardingHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "Onboarding.swift", ts / "OnboardingHost.swift"], REPO / "build/tests/companion-onboarding/host", 10),
         ("MacTypedAudioHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "VoiceBackend.swift", va / "BroAgent.swift", ts / "MacTypedAudioHost.swift"], REPO / "build/tests/companion-mac-typed-audio/host", 8),
+        ("BroGatingHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "VoiceBackend.swift", va / "BroAgent.swift", ts / "BroGatingHost.swift"], REPO / "build/tests/companion-bro-gating/host", 8),
         # 9 newly wired pure-Foundation standalone host tests:
         ("BundledEmulatorHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", va / "Direct.swift", va / "Relay.swift", va / "PhoneLink.swift", va / "LocalRelayServer.swift", va / "EmulatorNetRelay.swift", va / "EmulatorCPIO.swift", va / "EmulatorOSStore.swift", va / "EmulatorShmRing.swift", va / "BundledEmulator.swift", ts / "BundledEmulatorHost.swift"], REPO / "build/tests/companion-emulator/bundled", 1),
         ("EmulatorControlHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", va / "Direct.swift", va / "Relay.swift", va / "PhoneLink.swift", va / "LocalRelayServer.swift", va / "EmulatorNetRelay.swift", va / "EmulatorCPIO.swift", va / "EmulatorOSStore.swift", va / "EmulatorShmRing.swift", va / "BundledEmulator.swift", va / "EmulatorProcessGuard.swift", va / "EmulatorQMP.swift", va / "EmulatorRAMInspector.swift", ts / "EmulatorControlHost.swift"], REPO / "build/tests/companion-emulator/control", 0),

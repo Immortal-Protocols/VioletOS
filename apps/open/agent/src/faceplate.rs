@@ -3425,7 +3425,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         a.saved.peer = Some([9; 32]);
         a.session = Some(phone_s);
-        a.link = Some(tx);
+        a.link = Some(crate::link::Outbox::from_sender(tx));
         let path = std::env::temp_dir().join(format!(".faceplate-ask-unit-{}", std::process::id()));
         let path_s = path.to_string_lossy().into_owned();
         std::fs::write(&path, "Draft a note about missions").unwrap();
@@ -3520,7 +3520,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         a.saved.peer = Some([9; 32]);
         a.session = Some(phone_s);
-        a.link = Some(tx);
+        a.link = Some(crate::link::Outbox::from_sender(tx));
         a.composer.draft = "old draft".into();
         a.composer.typing = true;
         let path = std::env::temp_dir().join(format!(".faceplate-send-now-{}", std::process::id()));
@@ -3547,7 +3547,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         a.saved.peer = Some([9; 32]);
         a.relay_up = true;
-        a.link = Some(tx);
+        a.link = Some(crate::link::Outbox::from_sender(tx));
         let path = std::env::temp_dir().join(format!(".faceplate-send-queue-{}", std::process::id()));
         let path_s = path.to_string_lossy().into_owned();
         std::fs::write(&path, "Execute Mission #42").unwrap();
@@ -3576,7 +3576,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         a.saved.peer = Some([9; 32]);
         a.session = Some(phone_s);
-        a.link = Some(tx);
+        a.link = Some(crate::link::Outbox::from_sender(tx));
         let empty = std::env::temp_dir().join(format!(".faceplate-send-empty-{}", std::process::id()));
         std::fs::write(&empty, "   \n").unwrap();
         a.receive_send_from(&empty.to_string_lossy());

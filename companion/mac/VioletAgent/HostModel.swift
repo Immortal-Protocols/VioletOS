@@ -21,7 +21,7 @@ final class HostModel: ObservableObject {
     @Published private(set) var importingInkling = false
     @Published private(set) var hostDownloadingVoiceModels = false
     @Published private(set) var hostLocomoInstalling = false
-    @Published private(set) var emulatorActive = false
+    private(set) var emulatorActive = false
     var localModelsSummary: LocalModelsSummary { LocalModelsSummary(entries: localModels) }
     private var emulatorShieldCancellable: AnyCancellable?
     private let activeFixtureMode = ModelInstallFixtureMode.fromEnvironment()
@@ -556,6 +556,16 @@ final class HostModel: ObservableObject {
         guard pairingKeysAvailable,
               publicKeyHex.count == 64,
               Data(hex: publicKeyHex)?.count == 32 else { return }
+        // Fast path: strict no-op when the emulator is already saved with matching metadata,
+        // no stale emulator entries or tenants exist, and its tenant is already attached.
+        // Avoids redundant `@Published` mutations and synchronous login Keychain IPC (`Store.save`).
+        if saved.hasRegisteredLocalEmulator(key: publicKeyHex, relay: PhoneLink.emulatorRelay),
+           tenants[publicKeyHex] != nil {
+            let validKeys = Set(saved.phones.map(\.key))
+            if tenants.keys.allSatisfy({ validKeys.contains($0) }) {
+                return
+            }
+        }
         let before = shownPhone?.key
         let known = saved.phones.map(\.key)
         if before != publicKeyHex {
@@ -584,7 +594,7 @@ final class HostModel: ObservableObject {
         }
     }
 
-    func refreshLocalModels() {
+    func refreshLocalModels(forceProbe: Bool = false) {
         if let fixture = activeFixtureMode {
             let input = fixtureLocalModelsInput(for: fixture)
             let updated = LocalModelInventory.build(input)
@@ -592,6 +602,15 @@ final class HostModel: ObservableObject {
                 localModels = updated
             }
             return
+        }
+
+        let hasBroToken = BroAgent.hasPairToken()
+        for tenant in tenants.values {
+            let needsBroReconcile = tenant.backendKind == .bro && !hasBroToken
+            let broEntryMismatch = hasBroToken != tenant.localModels.contains(where: { $0.id == "bro-voice" })
+            if forceProbe || needsBroReconcile || broEntryMismatch {
+                tenant.refreshLocalModels(forceProbe: forceProbe, notifyHost: false)
+            }
         }
 
         var inventories: [[LocalModelEntry]] = saved.phones.compactMap { tenants[$0.key]?.localModels }
@@ -606,7 +625,7 @@ final class HostModel: ObservableObject {
         let modelSetupEnabled = !CommandLine.arguments.contains("--no-speech")
         let anyVoiceReady = tenants.values.contains(where: \.voiceReady)
         let anyVoiceStarting = tenants.values.contains(where: \.voiceStarting)
-        let anyBroSelected = !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
+        let anyBroSelected = BroAgent.hasPairToken() && !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
 
         modelInstaller.reconcileRuntime(ModelInstallRuntimeState(
             inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
@@ -978,7 +997,7 @@ final class HostModel: ObservableObject {
         Task { @MainActor in
             _ = await buildServices.warm(repo: repo, template: workspaceTemplate, log: support.appendingPathComponent("workspace-setup.log"))
         }
-        for p in saved.phones { attach(p) }
+        for p in saved.phones { attach(p, refreshModels: false) }
         let key: URL? = ProcessInfo.processInfo.environment["VIOLET_SHIELD_KEY"].map { URL(fileURLWithPath: $0) }
             ?? (hasLocalCheckout ? repo.appendingPathComponent("build/shield/companion-signing.pem") : nil)
         Shield.shared.start(emulatorKey: key, dataDirectory: support.appendingPathComponent("phones/emulator-socks/shield"))
@@ -1021,7 +1040,7 @@ final class HostModel: ObservableObject {
         local?.stop()
     }
 
-    private func attach(_ p: PairedPhone) {
+    private func attach(_ p: PairedPhone, refreshModels: Bool = true) {
         guard p.key.count == 64, Data(hex: p.key)?.count == 32 else {
             issue = "A saved phone has an invalid pairing key."
             return
@@ -1044,7 +1063,9 @@ final class HostModel: ObservableObject {
             configureCommands(for: tenant)
             tenant.connect(localPort: localPort)
             refreshEmulatorContextSnapshot()
-            refreshLocalModels()
+            if refreshModels {
+                refreshLocalModels()
+            }
         } catch {
             issue = "Couldn’t open the profile for \(p.displayName). \(error.localizedDescription)"
         }

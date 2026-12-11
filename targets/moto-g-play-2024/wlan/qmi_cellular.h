@@ -405,6 +405,14 @@ void fg_tftp_diag_snapshot(struct FgCellDiagHandoff *out);
 unsigned fg_rmtfs_diag(void);
 unsigned fg_memshare_diag(uint32_t *last_bytes);
 unsigned fg_modem_crash_copy(char *out, unsigned cap);
+struct FgCrashDiagHandoff;
+void fg_modem_crash_diag_copy(struct FgCrashDiagHandoff *out);
+#ifdef FG_HOST_TEST
+void fg_modem_reset_fatal_test(void);
+#endif
+int fg_smem_lookup_crash_item_test(const uint8_t *smem_buf, unsigned id,
+                                   char *out, unsigned cap,
+                                   unsigned *len_out, unsigned *is_cached_out);
 void fg_smp2p_ipa_set_clock(int enabled);
 unsigned fg_smp2p_ipa_rx_state(void);
 void fg_radio_log_pin_crash(const char *reason);
@@ -538,6 +546,7 @@ void fg_cell_qmi_set_transport(FgQmiSendFn send_fn, FgQmiLookupFn lookup_fn);
 void fg_cell_qmi_set_logger(void (*log_fn)(const char *, unsigned long));
 void fg_cell_qmi_on_service(unsigned service, unsigned instance,
                             unsigned node, unsigned port, int alive);
+void fg_cell_qmi_on_modem_reset(int resetting);
 void fg_cell_qmi_on_rx(unsigned dst_port, unsigned src_node, unsigned src_port,
                        const uint8_t *data, unsigned bytes);
 void fg_cell_qmi_tick(unsigned long now_ms);

@@ -90,11 +90,15 @@ struct LoadResult {
     result: Result<LoadPayload, String>,
 }
 
-const GLASS_OFFLINE_BACKOFF: Duration = Duration::from_secs(20);
+const GLASS_OFFLINE_BACKOFF: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavMode {
     Auto,
+    /// Link click originating inside an active `• Live` page: stay Live unless
+    /// the target is a never-escalate host (YouTube/LAN) or explicitly pinned Native,
+    /// while still falling back gracefully to Native if Glass is offline.
+    AutoPreferLive,
     ForceNative,
     ForceGlass,
 }
@@ -107,6 +111,7 @@ enum GlassInteractionKind {
 
 struct GlassInteractionResult {
     tab_id: u64,
+    generation: u64,
     session: String,
     kind: GlassInteractionKind,
     result: Result<(VdsPage, Option<DecodedImage>, Option<InitialTile>), String>,
@@ -409,7 +414,11 @@ impl GlassTileWorker {
                 .recent_done
                 .iter()
                 .any(|(s, q, i)| *s == job.session && *q == job.seq && *i == job.idx);
-            if !is_running && !is_done {
+            let is_queued = guard
+                .pending
+                .iter()
+                .any(|p| p.session == job.session && p.seq == job.seq && p.idx == job.idx);
+            if !is_running && !is_done && !is_queued {
                 guard.pending.push_back(job);
             }
         }
@@ -418,12 +427,18 @@ impl GlassTileWorker {
         }
     }
 
+    fn clear_pending(&self) {
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending.clear();
+    }
+
     fn mark_applied(&self, session: &str, seq: u64, idx: u32) {
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .recent_done
-            .retain(|(s, q, i)| !(s == session && *q == seq && *i == idx));
+            .retain(|(s, q, i)| !(s == session && *i == idx && *q <= seq));
     }
 
     fn clear(&self) {
@@ -458,6 +473,7 @@ const MAX_TILE_RETRIES: u8 = 2;
 
 struct GlassTabState {
     session: String,
+    nav_gen: u64,
     mode: GlassMode,
     sticky_canvas: bool,
     page: VdsPage,
@@ -876,6 +892,7 @@ struct Browser {
     glass_scroll_worker: Option<GlassScrollWorker>,
     glass_tile_worker: Option<GlassTileWorker>,
     glass_tabs: HashMap<u64, GlassTabState>,
+    glass_loading_tabs: HashMap<u64, (u64, String)>,
     glass_session_seq: u64,
     escalated_hosts: HashSet<String>,
     native_override_hosts: HashSet<String>,
@@ -939,6 +956,7 @@ impl Browser {
             glass_scroll_worker,
             glass_tile_worker,
             glass_tabs: HashMap::new(),
+            glass_loading_tabs: HashMap::new(),
             glass_session_seq: 0,
             escalated_hosts: HashSet::new(),
             native_override_hosts: HashSet::new(),
@@ -953,11 +971,35 @@ impl Browser {
         b
     }
 
+    fn glass_ready(&self) -> bool {
+        self.glass_config.is_some()
+            && self
+                .glass_backoff_until
+                .is_none_or(|until| Instant::now() >= until)
+    }
+
+    fn prefer_live_for(&self, url: &Url) -> bool {
+        let norm = Store::normalize_host(url.host());
+        let user_pinned_live =
+            self.store.is_live_host(url.host()) || self.escalated_hosts.contains(&norm);
+        let user_pinned_native = self.native_override_hosts.contains(&norm);
+        vds::should_prefer_live(url, user_pinned_native, user_pinned_live)
+    }
+
     fn glass_badge_for_current(&self) -> GlassBadge {
-        if self.tabs.current().location == Location::Start {
+        let tab = self.tabs.current();
+        if tab.location == Location::Start {
             return GlassBadge::Hidden;
         }
-        if let Some(gs) = self.glass_tabs.get(&self.tabs.current().id) {
+        if let Some(load_gen) = tab.loading_gen
+            && self
+                .glass_loading_tabs
+                .get(&tab.id)
+                .is_some_and(|(g, _)| *g == load_gen)
+        {
+            return GlassBadge::LiveVds;
+        }
+        if let Some(gs) = self.glass_tabs.get(&tab.id) {
             return match gs.mode {
                 GlassMode::Tiles => GlassBadge::LiveVds,
                 GlassMode::Canvas => GlassBadge::LiveCanvas,
@@ -981,26 +1023,49 @@ impl Browser {
                 .is_some_and(|gs| gs.mode == GlassMode::Canvas)
     }
 
+    fn retire_glass_session_id(&self, session: String) {
+        if session.is_empty() {
+            return;
+        }
+        if let Some(cfg) = self.glass_config.clone() {
+            std::thread::spawn(move || {
+                GlassClient::new(cfg).close(&session);
+            });
+        }
+    }
+
     fn alloc_glass_session(&mut self, tab_id: u64) -> String {
-        if let Some(gs) = self.glass_tabs.get(&tab_id) {
+        let inflight_load_session = self.glass_loading_tabs.remove(&tab_id).map(|(_, s)| s);
+        let inflight_tap = self
+            .glass_tabs
+            .get(&tab_id)
+            .is_some_and(|gs| gs.interaction_inflight);
+        let superseding_inflight = inflight_load_session.is_some() || inflight_tap;
+        if !superseding_inflight
+            && let Some(gs) = self.glass_tabs.get(&tab_id)
+        {
             return gs.session.clone();
+        }
+        if let Some(old_sess) = inflight_load_session {
+            self.retire_glass_session_id(old_sess);
+        } else if inflight_tap
+            && let Some(old_sess) = self.glass_tabs.get(&tab_id).map(|gs| gs.session.clone())
+        {
+            self.retire_glass_session_id(old_sess);
         }
         self.glass_session_seq = self.glass_session_seq.saturating_add(1);
         format!("lb-t{tab_id}-s{}", self.glass_session_seq)
     }
 
     fn close_glass_session(&mut self, tab_id: u64) {
+        self.glass_loading_tabs.remove(&tab_id);
         if self.tabs.current().id == tab_id
             && let Some(tw) = &self.glass_tile_worker
         {
             tw.clear();
         }
-        if let Some(gs) = self.glass_tabs.remove(&tab_id)
-            && let Some(cfg) = self.glass_config.clone()
-        {
-            std::thread::spawn(move || {
-                GlassClient::new(cfg).close(&gs.session);
-            });
+        if let Some(gs) = self.glass_tabs.remove(&tab_id) {
+            self.retire_glass_session_id(gs.session);
         }
     }
 
@@ -1161,9 +1226,19 @@ impl Browser {
         bypass_cache: bool,
         nav_mode: NavMode,
     ) {
+        let to = match to {
+            Location::Web(u) => Location::Web(url::unwrap_redirect_url(u)),
+            Location::Start => Location::Start,
+        };
         let is_active = self.tabs.current().id == tab_id;
         if is_active {
             self.close_keyboard();
+            if let Some(tw) = &self.glass_tile_worker {
+                tw.clear_pending();
+            }
+            if let Some(sw) = &self.glass_scroll_worker {
+                sw.cancel_pending();
+            }
         }
         self.generation += 1;
         let load_gen = self.generation;
@@ -1172,34 +1247,46 @@ impl Browser {
         }
         println!("ladybird: navigate {}", to.text());
 
+        let was_glass = self.glass_tabs.contains_key(&tab_id);
         if matches!(to, Location::Start) || nav_mode == NavMode::ForceNative {
             self.close_glass_session(tab_id);
         }
 
-        let session = if matches!(to, Location::Web(_)) && self.glass_config.is_some() {
-            self.alloc_glass_session(tab_id)
-        } else {
-            String::new()
-        };
         let glass_cfg = self.glass_config.clone();
         let dark = fp::look().settings.is("appearance", "dark");
-        let glass_ready = glass_cfg.is_some()
-            && self
-                .glass_backoff_until
-                .is_none_or(|until| Instant::now() >= until);
+        let glass_ready = self.glass_ready();
         let prefer_live = match &to {
             Location::Web(u) => {
-                let norm = Store::normalize_host(u.host());
-                let user_pinned_live =
-                    self.store.is_live_host(u.host()) || self.escalated_hosts.contains(&norm);
-                let user_pinned_native = self.native_override_hosts.contains(&norm);
-                vds::should_prefer_live(u, user_pinned_native, user_pinned_live)
+                if nav_mode == NavMode::AutoPreferLive {
+                    let norm = Store::normalize_host(u.host());
+                    let user_pinned_native = self.native_override_hosts.contains(&norm);
+                    !vds::is_never_escalate_host(u) && !user_pinned_native
+                } else {
+                    self.prefer_live_for(u)
+                }
             }
             Location::Start => false,
         };
         let try_glass_first = nav_mode == NavMode::ForceGlass
-            || (nav_mode == NavMode::Auto && glass_ready && prefer_live);
-        let was_glass = self.glass_tabs.contains_key(&tab_id);
+            || (matches!(nav_mode, NavMode::Auto | NavMode::AutoPreferLive)
+                && glass_ready
+                && prefer_live);
+        let can_use_glass = matches!(to, Location::Web(_))
+            && glass_cfg.is_some()
+            && (try_glass_first
+                || (matches!(nav_mode, NavMode::Auto | NavMode::AutoPreferLive) && glass_ready));
+        let session = if can_use_glass {
+            self.alloc_glass_session(tab_id)
+        } else {
+            self.glass_loading_tabs.remove(&tab_id);
+            String::new()
+        };
+        if matches!(to, Location::Web(_)) && try_glass_first {
+            self.glass_loading_tabs
+                .insert(tab_id, (load_gen, session.clone()));
+        } else {
+            self.glass_loading_tabs.remove(&tab_id);
+        }
 
         let Some(tab) = self.tabs.by_id_mut(tab_id) else { return };
         if push_history {
@@ -1299,7 +1386,7 @@ impl Browser {
                     } else {
                         net::load_with_fallback(&url_clone, upgraded_from_bare, cancel_ref, load_gen)
                     };
-                    let glass_ctx = if nav_mode == NavMode::Auto
+                    let glass_ctx = if matches!(nav_mode, NavMode::Auto | NavMode::AutoPreferLive)
                         && glass_ready
                         && !glass_unavailable
                         && !try_glass_first
@@ -1341,6 +1428,7 @@ impl Browser {
         }
         tab.loading_gen = None;
         tab.status.clear();
+        self.glass_loading_tabs.remove(&loaded.tab_id);
 
         if loaded.glass_unavailable {
             self.glass_backoff_until = Some(Instant::now() + GLASS_OFFLINE_BACKOFF);
@@ -1547,6 +1635,7 @@ impl Browser {
                     loaded.tab_id,
                     GlassTabState {
                         session: session.clone(),
+                        nav_gen: loaded.generation,
                         mode,
                         sticky_canvas,
                         page,
@@ -1705,11 +1794,14 @@ impl Browser {
     /// are cached or queued on the dedicated background `GlassTileWorker`.
     fn ensure_tiles_for_scroll(&mut self) {
         let tab_id = self.tabs.current().id;
+        if self.tabs.current().loading_gen.is_some() {
+            return;
+        }
         let Some(worker) = &self.glass_tile_worker else { return };
         let view_h = self.view_height().max(64.0);
         let scroll_y = self.flow.offset().clamp(0.0, self.max_scroll());
         let Some(gs) = self.glass_tabs.get(&tab_id) else { return };
-        if gs.mode != GlassMode::Tiles {
+        if gs.mode != GlassMode::Tiles || gs.interaction_inflight {
             return;
         }
         let tile_h = gs.page.tile_h.max(64.0);
@@ -1748,6 +1840,8 @@ impl Browser {
         }
         if !jobs.is_empty() {
             worker.sync_desired(jobs);
+        } else {
+            worker.clear_pending();
         }
     }
 
@@ -1777,6 +1871,7 @@ impl Browser {
                 gs.failed_tiles.clear();
             }
             if let Some(img) = msg.frame {
+                self.glass_backoff_until = None;
                 gs.failed_tiles.remove(&msg.idx);
                 let tile_h = gs.page.tile_h.max(64.0);
                 let center_idx = ((scroll_y + view_h * 0.5) / tile_h).floor() as i32;
@@ -1948,6 +2043,7 @@ impl Browser {
         }
         gs.page.scroll_y = msg.scroll_y;
         gs.page.seq = msg.seq;
+        self.glass_backoff_until = None;
         println!(
             "ladybird: glass frame {}x{} scroll={:.0} mode={} seq={}{}{}",
             fw,
@@ -1976,6 +2072,7 @@ impl Browser {
         }
         gs.interaction_inflight = true;
         let session = gs.session.clone();
+        let nav_gen = gs.nav_gen;
         let msg_tx = self.msg_tx.clone();
         std::thread::spawn(move || {
             let client = GlassClient::new(cfg);
@@ -1985,6 +2082,7 @@ impl Browser {
             });
             let _ = msg_tx.send(MainMsg::GlassInteraction(GlassInteractionResult {
                 tab_id,
+                generation: nav_gen,
                 session,
                 kind: GlassInteractionKind::Tap,
                 result,
@@ -1998,6 +2096,7 @@ impl Browser {
         let Some(gs) = self.glass_tabs.get_mut(&tab_id) else { return };
         gs.interaction_inflight = true;
         let session = gs.session.clone();
+        let nav_gen = gs.nav_gen;
         let msg_tx = self.msg_tx.clone();
         std::thread::spawn(move || {
             let client = GlassClient::new(cfg);
@@ -2007,6 +2106,7 @@ impl Browser {
             });
             let _ = msg_tx.send(MainMsg::GlassInteraction(GlassInteractionResult {
                 tab_id,
+                generation: nav_gen,
                 session,
                 kind: GlassInteractionKind::Input,
                 result,
@@ -2019,8 +2119,18 @@ impl Browser {
         let matches_session = self
             .glass_tabs
             .get(&msg.tab_id)
-            .is_some_and(|gs| gs.session == msg.session);
-        if !matches_session {
+            .is_some_and(|gs| gs.session == msg.session && gs.nav_gen == msg.generation);
+        let tab_loading = self
+            .tabs
+            .by_id_mut(msg.tab_id)
+            .is_some_and(|t| t.loading_gen.is_some());
+        if !matches_session || tab_loading {
+            if let Some(gs) = self.glass_tabs.get_mut(&msg.tab_id)
+                && gs.session == msg.session
+                && gs.nav_gen == msg.generation
+            {
+                gs.interaction_inflight = false;
+            }
             return false;
         }
         if let Some(gs) = self.glass_tabs.get_mut(&msg.tab_id) {
@@ -2029,9 +2139,11 @@ impl Browser {
 
         match msg.result {
             Ok((mut page, frame, initial_tile)) => {
+                self.glass_backoff_until = None;
                 let reader = vds::vds_to_reader(&page);
                 let mode = page.mode;
                 let page_scroll = page.scroll_y;
+                let settling = page.settling;
                 let focused_id = page.focused_input.clone();
                 let focused_inp = focused_id
                     .as_deref()
@@ -2050,26 +2162,58 @@ impl Browser {
                 }
 
                 let mut url_changed = false;
+                let mut visit_record: Option<(String, String)> = None;
                 if let Some(tab) = self.tabs.by_id_mut(msg.tab_id) {
-                    if let Some(new_url) = Url::parse(&page.url)
-                        && tab.location != Location::Web(new_url.clone())
-                    {
-                        url_changed = true;
-                        tab.location = Location::Web(new_url.clone());
-                        tab.security = if new_url.https {
-                            SecurityKind::SecureHttps
-                        } else {
-                            SecurityKind::InsecureHttp
-                        };
+                    if let Some(new_url) = Url::parse(&page.url) {
+                        let new_loc = Location::Web(new_url.clone());
+                        if tab.location != new_loc {
+                            url_changed = true;
+                            if tab.location != Location::Start && !tab.location.same_document(&new_loc) {
+                                let prev_loc = tab.location.clone();
+                                let prev_scroll = tab.scroll;
+                                tab.back_stack.push((prev_loc, prev_scroll));
+                                tab.forward_stack.clear();
+                            }
+                            tab.location = new_loc;
+                            tab.security = if new_url.https {
+                                SecurityKind::SecureHttps
+                            } else {
+                                SecurityKind::InsecureHttp
+                            };
+                            let url_doc = new_url.document();
+                            let title = if page.title.trim().is_empty() {
+                                host_label(&url_doc)
+                            } else {
+                                page.title.trim().to_string()
+                            };
+                            visit_record = Some((title, url_doc));
+                        }
                     }
                     if !page.title.trim().is_empty() {
                         tab.title = page.title.trim().to_string();
+                    } else if let Some((ref title, _)) = visit_record {
+                        tab.title = title.clone();
                     }
                     tab.layout = None;
                     tab.reader = reader;
                     if url_changed {
                         tab.scroll = page_scroll;
                     }
+                }
+                if let Some((title, url_doc)) = visit_record {
+                    let logged_h = fp::px(page.h).max(1);
+                    println!(
+                        "ladybird: loaded {} status=200 elements={} rules=0 links={} height={} title={:?} parse=0ms layout=0ms glass={} bytes={}",
+                        url_doc,
+                        page.tile_count,
+                        page.links.len(),
+                        logged_h,
+                        title,
+                        mode.as_str(),
+                        page.raw_bytes,
+                    );
+                    self.store.record_visit(&title, &url_doc);
+                    self.save_store();
                 }
 
                 let mut seq_bumped = false;
@@ -2114,6 +2258,29 @@ impl Browser {
                     gs.page = page;
                 }
 
+                if url_changed
+                    && settling
+                    && let Some(cfg) = self.glass_config.clone()
+                {
+                    let msg_tx = self.msg_tx.clone();
+                    let ref_tab = msg.tab_id;
+                    let ref_gen = msg.generation;
+                    let ref_sess = msg.session;
+                    std::thread::spawn(move || {
+                        let client = GlassClient::new(cfg);
+                        let res = client.refresh(&ref_sess).map(|p| {
+                            let (f, init_tile) = fetch_glass_frames(&client, &p);
+                            (p, f, init_tile)
+                        });
+                        let _ = msg_tx.send(MainMsg::GlassRefresh(GlassRefreshResult {
+                            tab_id: ref_tab,
+                            generation: ref_gen,
+                            session: ref_sess,
+                            result: res,
+                        }));
+                    });
+                }
+
                 if is_active {
                     if seq_bumped
                         && let Some(tw) = &self.glass_tile_worker
@@ -2149,6 +2316,9 @@ impl Browser {
             }
             Err(e) => {
                 println!("ladybird: glass interaction error: {e}");
+                if is_active {
+                    self.ensure_tiles_for_scroll();
+                }
                 false
             }
         }
@@ -2158,19 +2328,20 @@ impl Browser {
     /// preserving the user's current scroll position and never interrupting active form/address edits.
     fn apply_glass_refresh(&mut self, msg: GlassRefreshResult) -> bool {
         let is_active = self.tabs.current().id == msg.tab_id;
-        if is_active && (!matches!(self.edit, EditMode::None) || self.generation != msg.generation) {
+        if is_active && !matches!(self.edit, EditMode::None) {
             return false;
         }
         let matches_session = self
             .glass_tabs
             .get(&msg.tab_id)
-            .is_some_and(|gs| gs.session == msg.session);
+            .is_some_and(|gs| gs.session == msg.session && gs.nav_gen == msg.generation);
         if !matches_session {
             return false;
         }
         let Ok((mut page, frame, initial_tile)) = msg.result else {
             return false;
         };
+        self.glass_backoff_until = None;
         let mode = page.mode;
         let sticky_canvas = page.sticky_canvas;
         let page_scroll = page.scroll_y;
@@ -2187,6 +2358,17 @@ impl Browser {
         );
 
         if let Some(tab) = self.tabs.by_id_mut(msg.tab_id) {
+            if let Some(new_url) = Url::parse(&page.url) {
+                let new_loc = Location::Web(new_url.clone());
+                if tab.location != new_loc {
+                    tab.location = new_loc;
+                    tab.security = if new_url.https {
+                        SecurityKind::SecureHttps
+                    } else {
+                        SecurityKind::InsecureHttp
+                    };
+                }
+            }
             if !page.title.trim().is_empty() {
                 tab.title = page.title.trim().to_string();
             }
@@ -2249,6 +2431,15 @@ impl Browser {
 
     fn restore_from_bfcache(&mut self, target: &Location, restore_scroll: f32) -> bool {
         let tab_id = self.tabs.current().id;
+        if let Location::Web(u) = target
+            && self.glass_ready()
+            && self.prefer_live_for(u)
+        {
+            // Never regress Back/Forward to a stale Native bfcache snapshot when this host
+            // should load in `• Live` (unless the user explicitly pinned Native).
+            let _ = self.tabs.current_mut().take_bfcache(target);
+            return false;
+        }
         let Some(entry) = self.tabs.current_mut().take_bfcache(target) else {
             return false;
         };
@@ -2330,8 +2521,10 @@ impl Browser {
 
     fn reload_or_stop(&mut self) {
         if self.tabs.current().loading_gen.is_some() {
+            let tab_id = self.tabs.current().id;
             self.generation += 1;
             self.cancel_gen.store(self.generation, Ordering::Relaxed);
+            self.glass_loading_tabs.remove(&tab_id);
             let tab = self.tabs.current_mut();
             tab.loading_gen = None;
             tab.status.clear();
@@ -2351,7 +2544,7 @@ impl Browser {
             Location::Web(u) => u.clone(),
             Location::Start => Url::parse("http://start/").unwrap(),
         };
-        base.join(href)
+        base.join(href).map(url::unwrap_redirect_url)
     }
 
     fn follow_href(&mut self, href: &str) {
@@ -2381,10 +2574,16 @@ impl Browser {
             self.sync_scroller();
             return;
         }
-        // Live-First `NavMode::Auto` already opens modern sites (including subdomains like
-        // shop.ford.com) directly in `• Live` while keeping YouTube / lite hosts Native and
-        // falling back gracefully to Native if the Mac companion goes offline.
-        self.navigate(Location::Web(target), true, None);
+        // Keep links clicked inside an active `• Live` page in `• Live` (while still
+        // keeping YouTube / LAN / user-pinned-Native hosts Native and falling back
+        // gracefully to Native if the Mac companion is offline).
+        let tab_id = self.tabs.current().id;
+        let nav_mode = if self.glass_tabs.contains_key(&tab_id) {
+            NavMode::AutoPreferLive
+        } else {
+            NavMode::Auto
+        };
+        self.navigate_tab_mode(tab_id, Location::Web(target), true, None, false, false, nav_mode);
     }
 
     fn open_video(&mut self, source: VideoSource) {
@@ -4604,5 +4803,180 @@ mod tests {
             interpret("violet os browser").unwrap().0.document(),
             "https://lite.duckduckgo.com/lite/?q=violet+os+browser"
         );
+    }
+
+    #[test]
+    fn live_first_loading_pill_bfcache_skip_and_tap_history() {
+        let (msg_tx, _msg_rx) = mpsc::channel::<MainMsg>();
+        let mut b = Browser::new(msg_tx, "/tmp/ladybird-test-live-nav.json".into());
+        b.glass_config = Some(GlassConfig {
+            base_url: "http://127.0.0.1:7842".into(),
+            token: None,
+        });
+        let tab_id = b.tabs.current().id;
+
+        // 1. Loaded Native DDG Lite page shows `Native` pill; resolving DDG redirect unwraps directly.
+        let ddg_url = Url::parse("https://lite.duckduckgo.com/lite/?q=ford+bronco").unwrap();
+        b.tabs.current_mut().location = Location::Web(ddg_url.clone());
+        assert_eq!(b.glass_badge_for_current(), GlassBadge::Native);
+        let unwrapped = b
+            .resolve_href("//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.ford.com%2Fsuvs%2Fbronco%2F&rut=123")
+            .unwrap();
+        assert_eq!(unwrapped.document(), "https://www.ford.com/suvs/bronco/");
+
+        // 2. While a Live-First load is in progress from a Native page, pill shows `• Live` (never flashes `Native`).
+        b.tabs.current_mut().loading_gen = Some(7);
+        b.glass_loading_tabs.insert(tab_id, (7, "lb-t1-s1".into()));
+        assert_eq!(b.glass_badge_for_current(), GlassBadge::LiveVds);
+
+        // Stopping reverts pill cleanly back to `Native`.
+        b.reload_or_stop();
+        assert_eq!(b.glass_badge_for_current(), GlassBadge::Native);
+        assert!(b.glass_loading_tabs.is_empty());
+
+        // 3. Stale Native bfcache for a Live-First host is skipped when Glass is ready,
+        //    but honored when the user explicitly pinned Native OR for a Native-default host.
+        let ford_loc = Location::Web(Url::parse("https://www.ford.com/").unwrap());
+        let hn_loc = Location::Web(Url::parse("https://news.ycombinator.com/").unwrap());
+        {
+            let tab = b.tabs.current_mut();
+            tab.location = ford_loc.clone();
+            tab.layout = Some(layout::Layout::default());
+            tab.save_current_to_bfcache();
+            tab.location = hn_loc.clone();
+            tab.layout = Some(layout::Layout::default());
+            tab.save_current_to_bfcache();
+        }
+        assert!(
+            !b.restore_from_bfcache(&ford_loc, 0.0),
+            "stale Native bfcache for Live-First host must be skipped when Glass is ready"
+        );
+        assert!(
+            b.restore_from_bfcache(&hn_loc, 0.0),
+            "Native-default host must still restore instant bfcache"
+        );
+
+        // Re-save ford.com in bfcache and pin Native -> bfcache restores cleanly.
+        {
+            let tab = b.tabs.current_mut();
+            tab.location = ford_loc.clone();
+            tab.layout = Some(layout::Layout::default());
+            tab.save_current_to_bfcache();
+        }
+        b.native_override_hosts.insert(Store::normalize_host("www.ford.com"));
+        assert!(
+            b.restore_from_bfcache(&ford_loc, 0.0),
+            "user-pinned Native host must honor bfcache"
+        );
+        b.native_override_hosts.remove(&Store::normalize_host("www.ford.com"));
+
+        // 4. Live page `/v1/tap` navigation pushes back_stack, clears forward_stack & backoff,
+        //    and ignores stale generation responses.
+        let tesla_url = Url::parse("https://www.tesla.com/").unwrap();
+        let page1 = vds::parse_vds_json(
+            br##"{"v":2,"session":"lb-t1-s2","url":"https://www.tesla.com/","title":"Tesla","bg":"#000000","w":360,"h":2000,"vw":360,"vh":636,"scroll_y":0,"seq":1,"mode":"tiles","tile_h":636,"tile_count":4,"links":[],"inputs":[]}"##,
+        )
+        .unwrap();
+        b.tabs.current_mut().loading_gen = Some(10);
+        b.apply_loaded(LoadResult {
+            tab_id,
+            generation: 10,
+            location: Location::Web(tesla_url.clone()),
+            restore_scroll: Some(0.0),
+            glass_unavailable: false,
+            result: Ok(LoadPayload::Glass {
+                page: page1,
+                frame: None,
+                initial_tile: None,
+                fetch_ms: 12,
+                auto_escalated: false,
+            }),
+        });
+        b.tabs.current_mut().back_stack.clear();
+        b.tabs
+            .current_mut()
+            .forward_stack
+            .push((Location::Web(Url::parse("https://example.com/old").unwrap()), 0.0));
+        b.glass_backoff_until = Some(Instant::now() + GLASS_OFFLINE_BACKOFF);
+
+        // Stale generation tap must be ignored.
+        let stale_page = vds::parse_vds_json(
+            br##"{"v":2,"session":"lb-t1-s2","url":"https://www.tesla.com/stale","title":"Stale","bg":"#000000","w":360,"h":1200,"vw":360,"vh":636,"scroll_y":0,"seq":2,"mode":"tiles","tile_h":636,"tile_count":2,"links":[],"inputs":[]}"##,
+        )
+        .unwrap();
+        assert!(!b.apply_glass_interaction(GlassInteractionResult {
+            tab_id,
+            generation: 9,
+            session: "lb-t1-s2".into(),
+            kind: GlassInteractionKind::Tap,
+            result: Ok((stale_page, None, None)),
+        }));
+        assert_eq!(b.tabs.current().location, Location::Web(tesla_url.clone()));
+
+        // Current generation tap navigating to /modely updates location, pushes back_stack, clears forward_stack & backoff.
+        let modely_page = vds::parse_vds_json(
+            br##"{"v":2,"session":"lb-t1-s2","url":"https://www.tesla.com/modely","title":"Model Y | Tesla","bg":"#000000","w":360,"h":2400,"vw":360,"vh":636,"scroll_y":0,"seq":2,"mode":"tiles","tile_h":636,"tile_count":4,"links":[],"inputs":[]}"##,
+        )
+        .unwrap();
+        assert!(b.apply_glass_interaction(GlassInteractionResult {
+            tab_id,
+            generation: 10,
+            session: "lb-t1-s2".into(),
+            kind: GlassInteractionKind::Tap,
+            result: Ok((modely_page, None, None)),
+        }));
+        assert_eq!(
+            b.tabs.current().location,
+            Location::Web(Url::parse("https://www.tesla.com/modely").unwrap())
+        );
+        assert_eq!(b.tabs.current().title, "Model Y | Tesla");
+        assert_eq!(b.tabs.current().back_stack.len(), 1);
+        assert_eq!(b.tabs.current().back_stack[0].0, Location::Web(tesla_url));
+        assert!(b.tabs.current().forward_stack.is_empty());
+        assert!(b.glass_backoff_until.is_none());
+
+        // 5. Idle session reuse vs superseding in-flight session allocates a fresh session ID.
+        assert_eq!(b.alloc_glass_session(tab_id), "lb-t1-s2");
+        b.glass_loading_tabs.insert(tab_id, (11, "lb-t1-s2".into()));
+        let fresh_sess = b.alloc_glass_session(tab_id);
+        assert_ne!(fresh_sess, "lb-t1-s2", "superseding an in-flight load must allocate a fresh session");
+    }
+
+    #[test]
+    fn tile_worker_deduplicates_jobs_and_handles_bumped_seq_applied() {
+        let state = Arc::new((
+            Mutex::new(TileQueueState {
+                pending: VecDeque::new(),
+                in_flight: Some(("s1".into(), 1, 0)),
+                recent_done: VecDeque::from([("s1".into(), 1, 1)]),
+                shutdown: true,
+            }),
+            Condvar::new(),
+        ));
+        let worker = GlassTileWorker { state: Arc::clone(&state) };
+        let make = |idx| TileJob {
+            tab_id: 1,
+            session: "s1".into(),
+            seq: 1,
+            idx,
+            tile_h: 636.0,
+        };
+        worker.sync_desired(vec![make(0), make(1), make(2), make(2), make(3)]);
+        {
+            let guard = state.0.lock().unwrap();
+            let idxs: Vec<u32> = guard.pending.iter().map(|j| j.idx).collect();
+            assert_eq!(idxs, vec![2, 3], "in-flight idx=0, recent_done idx=1, and duplicate idx=2 must be skipped");
+        }
+        // Server returning bumped seq=2 for idx=1 must still clear recent_done (seq=1 <= 2).
+        worker.mark_applied("s1", 2, 1);
+        {
+            let guard = state.0.lock().unwrap();
+            assert!(guard.recent_done.is_empty());
+        }
+        worker.clear_pending();
+        {
+            let guard = state.0.lock().unwrap();
+            assert!(guard.pending.is_empty());
+        }
     }
 }

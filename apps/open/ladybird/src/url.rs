@@ -562,6 +562,65 @@ pub fn interpret_address(text: &str) -> Option<(Url, bool)> {
     Url::parse(&format!("https://lite.duckduckgo.com/lite/?q={query}")).map(|u| (u, false))
 }
 
+/// Unwrap DuckDuckGo outbound redirect wrapper URLs (`duckduckgo.com/l/?uddg=...`)
+/// into their direct `http(s)` destination so search-result taps show the real host
+/// immediately, route directly via Live-First, and save a full redirect round-trip.
+/// Rejects non-http(s), malformed, or private/local unwrapped targets.
+pub fn unwrap_redirect_url(url: Url) -> Url {
+    let host = url.host().to_ascii_lowercase();
+    if host != "duckduckgo.com" && !host.ends_with(".duckduckgo.com") {
+        return url;
+    }
+    let Some((path_only, query)) = url.path.split_once('?') else {
+        return url;
+    };
+    if path_only != "/l" && path_only != "/l/" {
+        return url;
+    }
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "uddg"
+            && !v.is_empty()
+        {
+            if let Some(decoded) = percent_decode_utf8(v)
+                && let Some(target) = Url::parse(&decoded)
+                && !target.is_private_or_local_host()
+            {
+                return target;
+            }
+            break;
+        }
+    }
+    url
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
 fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     (text.len() >= prefix.len()
         && text.is_char_boundary(prefix.len())
@@ -787,5 +846,45 @@ mod tests {
         assert!(interpret_address("javascript:alert(1)").is_none());
         assert!(interpret_address("file:///etc/passwd").is_none());
         assert!(interpret_address("data:text/html,hi").is_none());
+    }
+
+    #[test]
+    fn unwraps_duckduckgo_redirect_urls_safely() {
+        let ddg = Url::parse(
+            "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.ford.com%2Fsuvs%2Fbronco%2F%3Fref%3D1&rut=abc123",
+        )
+        .unwrap();
+        assert_eq!(
+            unwrap_redirect_url(ddg).document(),
+            "https://www.ford.com/suvs/bronco/?ref=1"
+        );
+
+        let lite_ddg = Url::parse(
+            "https://lite.duckduckgo.com/l/?kh=-1&uddg=https%3A%2F%2Fwww.tesla.com%2Fmodely",
+        )
+        .unwrap();
+        assert_eq!(
+            unwrap_redirect_url(lite_ddg).document(),
+            "https://www.tesla.com/modely"
+        );
+
+        // Dangerous or private/local unwrapped targets must NOT be unwrapped.
+        let bad_scheme = Url::parse("https://duckduckgo.com/l/?uddg=javascript%3Aalert(1)").unwrap();
+        assert_eq!(
+            unwrap_redirect_url(bad_scheme.clone()).document(),
+            bad_scheme.document()
+        );
+        let local_target =
+            Url::parse("https://duckduckgo.com/l/?uddg=http%3A%2F%2F127.0.0.1%3A7842%2Fhealth").unwrap();
+        assert_eq!(
+            unwrap_redirect_url(local_target.clone()).document(),
+            local_target.document()
+        );
+
+        // Normal DDG search results and non-DDG `/l/` URLs remain untouched.
+        let search = Url::parse("https://lite.duckduckgo.com/lite/?q=ford+bronco").unwrap();
+        assert_eq!(unwrap_redirect_url(search.clone()), search);
+        let other = Url::parse("https://example.com/l/?uddg=https%3A%2F%2Fford.com%2F").unwrap();
+        assert_eq!(unwrap_redirect_url(other.clone()), other);
     }
 }

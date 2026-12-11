@@ -982,14 +982,14 @@ struct HostLocalModelsView: View {
                 onResumeInstall: host.resumeInstall,
                 onRetryInstall: host.retryInstall,
                 onStartModel: host.startModel,
-                onRefresh: host.refreshLocalModels
+                onRefresh: { host.refreshLocalModels(forceProbe: true) }
             ),
             scrolls: scrolls,
             heading: heading
         )
         .onAppear {
             host.setModelsViewVisible(true)
-            host.refreshLocalModels()
+            host.refreshLocalModels(forceProbe: true)
         }
         .onDisappear {
             host.setModelsViewVisible(false)

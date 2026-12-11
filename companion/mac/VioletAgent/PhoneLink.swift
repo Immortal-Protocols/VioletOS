@@ -8,6 +8,10 @@ import Foundation
 protocol PhoneRelay: AnyObject {
     func send(_ data: Data)
     func stop()
+    func flushNow()
+}
+extension PhoneRelay {
+    func flushNow() {}
 }
 extension RelayLink: PhoneRelay {}
 
@@ -316,6 +320,9 @@ final class PhoneLink {
     func send(_ json: [String: Any], bulk: Bool = false) {
         guard let d = try? JSONSerialization.data(withJSONObject: json) else { return }
         send(kind: 0x10, d, bulk: bulk)
+        if direct?.isOpen != true, let kind = json["t"] as? String, kind == "glass_resp" || kind == "glass_end" {
+            relay?.flushNow()
+        }
     }
 
     private var bulkQueue: [Data] = []

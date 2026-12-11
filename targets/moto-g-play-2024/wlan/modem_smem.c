@@ -348,6 +348,22 @@ static void qrtr_registry_update(unsigned is_new, unsigned service, unsigned ins
     }
 }
 
+static void fg_qrtr_clear_services(void)
+{
+    for (unsigned i = 0; i < MAX_QRTR_SERVICES; ++i) {
+        if (!qrtr_services[i].active) continue;
+        unsigned svc = qrtr_services[i].service;
+        unsigned inst = qrtr_services[i].instance;
+        unsigned node = qrtr_services[i].node;
+        unsigned port = qrtr_services[i].port;
+        qrtr_services[i].active = 0;
+        if (svc == 0x42 && !node && wlan_notifier_port == port) wlan_notifier_port = 0;
+        if (svc == LOC_SERVICE && !node && loc.port == port) loc = (struct LocState){0};
+        if (svc == WLFW_SERVICE && !node && wlfw_service_port == port) wlfw_service_port = 0;
+        fg_cell_qmi_on_service(svc, inst, node, port, 0);
+    }
+}
+
 int fg_qrtr_register_client(unsigned local_port, FgQrtrRxCallback cb)
 {
     if (local_port < QRTR_PORT_MIN || local_port > QRTR_PORT_MAX) return 0;
@@ -449,12 +465,18 @@ static void record_glink_other_channel(struct Item rx, unsigned body, unsigned n
     }
 }
 
+static uint16_t glink_ssr_channel;
+static uint8_t glink_ssr_open_seen;
+
 static void handle_glink_other_open(volatile uint32_t *ctrl, struct Item tx,
                                     struct Item rx, unsigned channel,
                                     unsigned body, unsigned name_bytes)
 {
-    if (glink_name_is(rx, body, name_bytes, "glink_ssr"))
+    if (glink_name_is(rx, body, name_bytes, "glink_ssr")) {
+        glink_ssr_channel = (uint16_t)channel;
+        glink_ssr_open_seen = 1u;
         (void)send(ctrl, tx, GLINK_OPEN_ACK, channel, 0);
+    }
     record_glink_other_channel(rx, body, name_bytes);
 }
 
@@ -1994,6 +2016,12 @@ void fg_qrtr_dispatch_test_frame(const uint8_t *frame, unsigned bytes,
 
 static char fg_modem_crash_reason[128];
 static uint8_t fg_modem_crash_captured;
+static struct FgCrashDiagHandoff fg_crash_diag;
+static uint8_t fg_modem_fatal_seen;
+static uint8_t fg_transport_lost_emitted;
+static unsigned fg_smem611_poll_tries;
+
+static void fg_modem_teardown_transport(volatile struct FgWlanHandoff *status, unsigned trigger_flag);
 
 unsigned fg_modem_crash_copy(char *out, unsigned cap)
 {
@@ -2005,6 +2033,27 @@ unsigned fg_modem_crash_copy(char *out, unsigned cap)
     return i;
 }
 
+void fg_modem_crash_diag_copy(struct FgCrashDiagHandoff *out)
+{
+    if (!out) return;
+    *out = fg_crash_diag;
+}
+
+static void fg_crash_diag_sync(volatile struct FgWlanHandoff *status)
+{
+#ifdef FOGONA_RADIO
+    if (!status) status = (volatile struct FgWlanHandoff *)(uintptr_t)FG_WLAN_HANDOFF;
+    if ((uintptr_t)status == (uintptr_t)FG_WLAN_HANDOFF) {
+        volatile uint8_t *dst =
+            (volatile uint8_t *)(uintptr_t)(FG_WLAN_HANDOFF + FG_CRASH_DIAG_HANDOFF_OFFSET);
+        const uint8_t *src = (const uint8_t *)&fg_crash_diag;
+        for (unsigned i = 0u; i < sizeof(fg_crash_diag); ++i) dst[i] = src[i];
+    }
+#else
+    (void)status;
+#endif
+}
+
 static int fg_is_sfr_init_banner(const char *s)
 {
     static const char pfx[] = "SFR Init:";
@@ -2014,23 +2063,263 @@ static int fg_is_sfr_init_banner(const char *s)
     return 1;
 }
 
+static void fg_copy_sanitized_line(const volatile uint8_t *src, unsigned bytes,
+                                   char *out, unsigned cap)
+{
+    if (!out || !cap) return;
+    unsigned pos = 0u;
+    for (unsigned i = 0u; i < bytes && pos + 1u < cap; ++i) {
+        uint8_t c = src[i];
+        if (!c) break;
+        out[pos++] = (c >= 32u && c < 127u) ? (char)c : '.';
+    }
+    out[pos] = 0;
+}
+
+static const volatile uint8_t *fg_find_substr(const volatile uint8_t *hay, unsigned hlen,
+                                              const char *needle)
+{
+    unsigned nlen = 0u;
+    while (needle[nlen]) ++nlen;
+    if (!nlen || hlen < nlen) return 0;
+    for (unsigned i = 0u; i <= hlen - nlen; ++i) {
+        unsigned j = 0u;
+        while (j < nlen && hay[i + j] == (uint8_t)needle[j]) ++j;
+        if (j == nlen) return hay + i;
+    }
+    return 0;
+}
+
+/* Compact ERR_LOG_SMEM_ITEM (SMEM 611) keeping "EF:..." and "Registers:..." within 191 chars. */
+static void fg_format_smem611(const volatile uint8_t *raw, unsigned bytes,
+                              char *out, unsigned cap)
+{
+    if (!out || !cap) return;
+    out[0] = 0;
+    if (!raw || !bytes) return;
+    unsigned scan = bytes > 4096u ? 4096u : bytes;
+    unsigned slen = 0u;
+    while (slen < scan && raw[slen]) ++slen;
+    if (!slen) return;
+
+    const volatile uint8_t *ef = fg_find_substr(raw, slen, "EF:");
+    const volatile uint8_t *regs = fg_find_substr(raw, slen, "Registers:");
+    const volatile uint8_t *sd = fg_find_substr(raw, slen, "StackDump");
+    unsigned pos = 0u;
+    if (ef) {
+        unsigned rem = slen - (unsigned)(ef - raw);
+        unsigned max_ef = regs ? 72u : (cap - 1u);
+        int prev_space = 0;
+        for (unsigned i = 0u; i < rem && pos + 1u < cap && pos < max_ef; ++i) {
+            uint8_t c = ef[i];
+            if (!c) break;
+            if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+                if (!prev_space && pos > 0u) out[pos++] = ' ';
+                prev_space = 1;
+                if (c == '\n' && pos + 10u < rem && fg_find_substr(ef + i + 1u, rem - i - 1u, "Registers:") == ef + i + 1u)
+                    break;
+            } else {
+                out[pos++] = (c >= 32u && c < 127u) ? (char)c : '.';
+                prev_space = 0;
+            }
+        }
+        while (pos > 0u && out[pos - 1u] == ' ') --pos;
+    }
+    if (regs) {
+        if (pos > 0u && pos + 4u < cap) {
+            out[pos++] = ' ';
+            out[pos++] = '|';
+            out[pos++] = ' ';
+        }
+        unsigned rem = slen - (unsigned)(regs - raw);
+        int prev_space = 0;
+        for (unsigned i = 0u; i < rem && pos + 1u < cap; ++i) {
+            uint8_t c = regs[i];
+            if (!c) break;
+            if (rem - i >= 9u &&
+                regs[i] == 'S' && regs[i+1] == 't' && regs[i+2] == 'a' &&
+                regs[i+3] == 'c' && regs[i+4] == 'k' && regs[i+5] == 'D' &&
+                regs[i+6] == 'u' && regs[i+7] == 'm' && regs[i+8] == 'p')
+                break;
+            if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+                if (!prev_space && pos > 0u) out[pos++] = ' ';
+                prev_space = 1;
+            } else {
+                out[pos++] = (c >= 32u && c < 127u) ? (char)c : '.';
+                prev_space = 0;
+            }
+        }
+        while (pos > 0u && out[pos - 1u] == ' ') --pos;
+    }
+    if (sd && pos + 8u < cap) {
+        if (pos > 0u) {
+            out[pos++] = ' ';
+            out[pos++] = '|';
+            out[pos++] = ' ';
+        }
+        unsigned rem = slen - (unsigned)(sd - raw);
+        int prev_space = 0;
+        for (unsigned i = 0u; i < rem && pos + 1u < cap; ++i) {
+            uint8_t c = sd[i];
+            if (!c) break;
+            if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+                if (!prev_space && pos > 0u) out[pos++] = ' ';
+                prev_space = 1;
+            } else {
+                out[pos++] = (c >= 32u && c < 127u) ? (char)c : '.';
+                prev_space = 0;
+            }
+        }
+        while (pos > 0u && out[pos - 1u] == ' ') --pos;
+    }
+    if (!pos) {
+        int prev_space = 0;
+        for (unsigned i = 0u; i < slen && pos + 1u < cap; ++i) {
+            uint8_t c = raw[i];
+            if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+                if (!prev_space && pos > 0u) out[pos++] = ' ';
+                prev_space = 1;
+            } else {
+                out[pos++] = (c >= 32u && c < 127u) ? (char)c : '.';
+                prev_space = 0;
+            }
+        }
+        while (pos > 0u && out[pos - 1u] == ' ') --pos;
+    }
+    out[pos] = 0;
+}
+
+static int fg_smem_find_in_base(uintptr_t smem_base, unsigned id,
+                                const volatile uint8_t **data_out,
+                                unsigned *bytes_out,
+                                unsigned *is_cached_out)
+{
+    if (!smem_base) return 0;
+    const volatile uint32_t *toc = (const volatile uint32_t *)(smem_base + SMEM_TOC);
+    unsigned count = toc[2];
+    if (toc[0] == 0x434f5424u && toc[1] == 1u && count <= (4096u - 32u) / 48u) {
+        for (unsigned i = 0u; i < count; ++i) {
+            const volatile uint32_t *entry = toc + 8u + 12u * i;
+            unsigned hosts = entry[3];
+            if (hosts != 0xfffefffeu && hosts != 1u && hosts != 0x10000u) continue;
+            unsigned offset = entry[0], size = entry[1], cacheline = entry[4];
+            if ((offset & 4095u) || offset >= SMEM_TOC || size < 32u || size > SMEM_TOC - offset)
+                continue;
+            const volatile uint32_t *part = (const volatile uint32_t *)(smem_base + offset);
+            if (part[0] != 0x54525024u || part[1] != hosts || part[2] != size) continue;
+            unsigned published = part[3], cached = part[4];
+            fence();
+            if (((published | cached) & 3u) || published < 32u || cached < published || cached > size)
+                continue;
+
+            /* Pass 1: uncached items growing upward from offset 32..published. */
+            unsigned pos = 32u;
+            while (published >= pos && published - pos >= 16u) {
+                const volatile uint32_t *pe = part + pos / 4u;
+                unsigned ident = pe[0], length = pe[1], padding = pe[2];
+                unsigned pad_data = padding & 65535u, pad_hdr = padding >> 16;
+                if ((ident & 65535u) != 0xa5a5u || ((length | pad_hdr) & 3u) ||
+                    pad_data > length || pad_hdr > published - pos - 16u ||
+                    length > published - pos - 16u - pad_hdr)
+                    break;
+                if ((ident >> 16) == id && length > pad_data) {
+                    if (data_out) *data_out = (const volatile uint8_t *)part + pos + 16u + pad_hdr;
+                    if (bytes_out) *bytes_out = length - pad_data;
+                    if (is_cached_out) *is_cached_out = 0u;
+                    return 1;
+                }
+                pos += 16u + pad_hdr + length;
+            }
+
+            /* Pass 2: cached items growing downward from size..cached. */
+            unsigned cl = (cacheline >= 16u && cacheline <= 256u &&
+                           (cacheline & (cacheline - 1u)) == 0u) ? cacheline : 32u;
+            unsigned hdr_aligned = (16u + cl - 1u) & ~(cl - 1u);
+            if (cached < size && size >= hdr_aligned) {
+                unsigned cpos = size - hdr_aligned;
+                for (unsigned step = 0u; step < 4096u && cpos >= cached && cpos >= 32u; ++step) {
+                    const volatile uint32_t *pe = part + cpos / 4u;
+                    unsigned ident = pe[0], length = pe[1], padding = pe[2];
+                    unsigned pad_data = padding & 65535u;
+                    if ((ident & 65535u) != 0xa5a5u || (length & 3u) ||
+                        pad_data > length || length > cpos - 32u || (cpos - length) < cached)
+                        break;
+                    if ((ident >> 16) == id && length > pad_data) {
+                        if (data_out) *data_out = (const volatile uint8_t *)part + (cpos - length);
+                        if (bytes_out) *bytes_out = length - pad_data;
+                        if (is_cached_out) *is_cached_out = 1u;
+                        return 1;
+                    }
+                    if (cpos < length + hdr_aligned) break;
+                    cpos -= length + hdr_aligned;
+                }
+            }
+        }
+    }
+
+    if (id < 512u) {
+        const volatile uint32_t *legacy = (const volatile uint32_t *)(smem_base + 208u + id * 16u);
+        unsigned offset = legacy[1], size = legacy[2];
+        if (legacy[0] == 1u && !(legacy[3] & ~3u) && !(offset & 3u) &&
+            offset < SMEM_TOC && size >= 4u && size <= SMEM_TOC - offset) {
+            if (data_out) *data_out = (const volatile uint8_t *)(smem_base + offset);
+            if (bytes_out) *bytes_out = size;
+            if (is_cached_out) *is_cached_out = 0u;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#ifdef FG_HOST_TEST
+int fg_smem_lookup_crash_item_test(const uint8_t *smem_buf, unsigned id,
+                                   char *out, unsigned cap,
+                                   unsigned *len_out, unsigned *is_cached_out)
+{
+    const volatile uint8_t *data = 0;
+    unsigned bytes = 0u, cached = 0u;
+    if (!fg_smem_find_in_base((uintptr_t)smem_buf, id, &data, &bytes, &cached))
+        return 0;
+    if (len_out) *len_out = bytes;
+    if (is_cached_out) *is_cached_out = cached;
+    if (id == 611u)
+        fg_format_smem611(data, bytes, out, cap);
+    else
+        fg_copy_sanitized_line(data, bytes, out, cap);
+    return 1;
+}
+
+void fg_modem_reset_fatal_test(void)
+{
+    fg_modem_crash_reason[0] = 0;
+    fg_modem_crash_captured = 0;
+    fg_crash_diag = (struct FgCrashDiagHandoff){0};
+    fg_modem_fatal_seen = 0;
+    fg_transport_lost_emitted = 0;
+    fg_smem611_poll_tries = 0;
+    glink_ssr_channel = 0;
+    glink_ssr_open_seen = 0;
+}
+#endif
+
 void fg_modem_crash_record(const volatile uint8_t *reason, unsigned bytes)
 {
     char tmp[128];
-    unsigned pos = 0;
-    if (bytes > sizeof(tmp) - 1u)
-        bytes = (unsigned)(sizeof(tmp) - 1u);
-    for (unsigned i = 0; i < bytes; ++i) {
-        uint8_t c = reason[i];
-        if (!c) break;
-        tmp[pos++] = (c >= 32u && c < 127u) ? (char)c : '.';
-    }
-    tmp[pos] = 0;
-    if (!pos) return;
+    fg_copy_sanitized_line(reason, bytes, tmp, (unsigned)sizeof(tmp));
+    if (!tmp[0]) return;
     int is_init = fg_is_sfr_init_banner(tmp);
     if (fg_modem_crash_captured && is_init) return;
-    for (unsigned i = 0; i <= pos; ++i) fg_modem_crash_reason[i] = tmp[i];
+    unsigned i = 0u;
+    for (; tmp[i]; ++i) fg_modem_crash_reason[i] = tmp[i];
+    fg_modem_crash_reason[i] = 0;
     if (!is_init) fg_modem_crash_captured = 1;
+    fg_crash_diag.magic = FG_CRASH_DIAG_HANDOFF_MAGIC;
+    fg_crash_diag.flags |= FG_CRASH_FLAG_SMEM421;
+    unsigned j = 0u;
+    for (; j + 1u < sizeof(fg_crash_diag.smem421) && tmp[j]; ++j)
+        fg_crash_diag.smem421[j] = tmp[j];
+    fg_crash_diag.smem421[j] = 0;
+    fg_crash_diag_sync(0);
 #ifdef FOGONA_RADIO
     fg_radio_log_pin_crash(fg_modem_crash_reason);
 #endif
@@ -2042,44 +2331,31 @@ void live_reason_text(const volatile uint8_t *reason, unsigned bytes);
 
 static void fg_poll_crash_reason(void)
 {
-    if (fg_modem_crash_captured) return;
 #ifndef FG_HOST_TEST
-    volatile uint32_t *toc = word(SMEM_BASE + SMEM_TOC);
-    unsigned count = toc[2];
-    if (toc[0] != 0x434f5424u || toc[1] != 1 || count > (4096 - 32) / 48) return;
-    for (unsigned i = 0; i < count; ++i) {
-        volatile uint32_t *entry = toc + 8 + 12 * i;
-        unsigned hosts = entry[3];
-        if (hosts != 0xfffefffeu && hosts != 1u && hosts != 0x10000u) continue;
-        unsigned offset = entry[0], size = entry[1];
-        if (offset & 4095u || offset >= SMEM_TOC || size < 32 || size > SMEM_TOC - offset) continue;
-        volatile uint32_t *part = word(SMEM_BASE + offset);
-        if (part[0] != 0x54525024u || part[1] != hosts || part[2] != size) continue;
-        struct Item crash = get_item(part, 421, 0);
-        if (crash.size && (crash.words[0] & 255u)) {
-            fg_modem_crash_record((const volatile uint8_t *)crash.words, crash.size);
-            if (fg_modem_crash_captured) {
+    if (!fg_modem_crash_captured) {
+        const volatile uint8_t *d421 = 0;
+        unsigned b421 = 0u, c421 = 0u;
+        if (fg_smem_find_in_base(SMEM_BASE, 421u, &d421, &b421, &c421) && b421 && d421[0]) {
+            fg_modem_crash_record(d421, b421);
 #ifndef FOGONA_RADIO
-                live_reason_text((const volatile uint8_t *)crash.words, crash.size);
+            if (fg_modem_crash_captured) live_reason_text(d421, b421);
 #endif
-                return;
-            }
         }
     }
-
-    /* Legacy global entries follow four 16-byte processor records, a 32-word
-       version array, and four heap-control words. */
-    volatile uint32_t *legacy = word(SMEM_BASE + 208 + 421 * 16);
-    unsigned offset = legacy[1], size = legacy[2];
-    if (legacy[0] == 1 && !(legacy[3] & ~3u) && !(offset & 3u) &&
-        offset < SMEM_TOC && size >= 4 && size <= SMEM_TOC - offset) {
-        volatile uint32_t *buf = word(SMEM_BASE + offset);
-        if (buf[0] & 255u) {
-            fg_modem_crash_record((const volatile uint8_t *)buf, size);
-#ifndef FOGONA_RADIO
-            if (fg_modem_crash_captured)
-                live_reason_text((const volatile uint8_t *)buf, size);
-#endif
+    if (!(fg_crash_diag.flags & FG_CRASH_FLAG_SMEM611) && fg_smem611_poll_tries < 64u) {
+        ++fg_smem611_poll_tries;
+        const volatile uint8_t *d611 = 0;
+        unsigned b611 = 0u, c611 = 0u;
+        if (fg_smem_find_in_base(SMEM_BASE, 611u, &d611, &b611, &c611) && b611) {
+            fg_format_smem611(d611, b611, fg_crash_diag.smem611,
+                              (unsigned)sizeof(fg_crash_diag.smem611));
+            if (fg_crash_diag.smem611[0]) {
+                fg_crash_diag.magic = FG_CRASH_DIAG_HANDOFF_MAGIC;
+                fg_crash_diag.smem611_len = b611;
+                fg_crash_diag.flags |= FG_CRASH_FLAG_SMEM611 |
+                                       (c611 ? FG_CRASH_FLAG_SMEM611_CACHED : 0u);
+                fg_crash_diag_sync(0);
+            }
         }
     }
 #endif
@@ -2369,21 +2645,9 @@ static enum FgTransportOutcome discover_once(void (*log_value)(const char *, uns
                 }
             } else if (command == GLINK_CLOSE) {
                 if (!send(ctrl, tx, GLINK_CLOSE_ACK, channel, 0)) break;
-                if (channel == remote) {
-                    // Our QRTR session is gone. Never reuse channel-owned intents.
-#ifdef FOGONA_RADIO
-                    fg_cell_set_modem_resetting(1);
-#endif
-                    fg_glink_reasm_reset();
-                    fg_tftp_queues_reset();
-                    discovery.said_ipa_host = 0;
-                    for (unsigned i = 0; i < MAX_QRTR_SERVICES; ++i) {
-                        if (qrtr_services[i].active) {
-                            fg_cell_qmi_on_service(qrtr_services[i].service, qrtr_services[i].instance,
-                                                   qrtr_services[i].node, qrtr_services[i].port, 0);
-                            qrtr_services[i].active = 0;
-                        }
-                    }
+                if (channel == remote || (glink_ssr_open_seen && channel == glink_ssr_channel)) {
+                    unsigned flag = (channel == remote) ? FG_CRASH_FLAG_TRANSPORT_ERR : FG_CRASH_FLAG_GLINK_SSR;
+                    fg_modem_teardown_transport(0, flag);
                     ctrl[RX_TAIL] = (tail + length) % rx.size;
                     fence();
                     return FG_TRANSPORT_CHANNEL_CLOSED;
@@ -2571,6 +2835,37 @@ unsigned fg_smp2p_ipa_rx_state(void)
     return smp2p_ipa_rx_val;
 }
 
+static void fg_modem_teardown_transport(volatile struct FgWlanHandoff *status, unsigned trigger_flag)
+{
+    fg_modem_fatal_seen = 1u;
+    fg_crash_diag.magic = FG_CRASH_DIAG_HANDOFF_MAGIC;
+    fg_crash_diag.flags |= trigger_flag;
+    if (!fg_crash_diag.crash_uptime_ms)
+        fg_crash_diag.crash_uptime_ms = (uint32_t)fg_modem_now_ms();
+    fg_poll_crash_reason();
+    fg_qrtr_clear_services();
+    fg_cell_qmi_on_modem_reset(1);
+    fg_glink_reasm_reset();
+    fg_tftp_queues_reset();
+    discovery.said_ipa_host = 0;
+    discovery.running = 0;
+    wlfw_stage = WLFW_FAILED;
+#ifdef FOGONA_RADIO
+    keepalive_configured = no_ack_streak = 0;
+    peer_authorized = 0;
+    supplicant_state = 0;
+    station_stage = JOIN_FAILED;
+    fg_cell_set_modem_resetting(1);
+    fg_gtk_left(&gtk_witness);
+    FG_WIFI_METRICS->keepalive_interval = 0;
+    if (!fg_transport_lost_emitted) {
+        fg_transport_lost_emitted = 1u;
+        fg_wifi_event(FG_TRANSPORT_LOST, trigger_flag);
+    }
+#endif
+    fg_crash_diag_sync(status);
+}
+
 void fg_smp2p_scan_peer_words(const volatile uint32_t *words, unsigned size_bytes,
                               volatile struct FgWlanHandoff *status)
 {
@@ -2591,13 +2886,8 @@ void fg_smp2p_scan_peer_words(const volatile uint32_t *words, unsigned size_byte
                 status->modem_state = value;
                 status->modem_sampled = 1;
             }
-            if (value & 1u) {
-#ifdef FOGONA_RADIO
-                fg_cell_set_modem_resetting(1);
-#endif
-                if (!fg_modem_crash_captured)
-                    fg_poll_crash_reason();
-            }
+            if (value & 1u)
+                fg_modem_teardown_transport(status, FG_CRASH_FLAG_SMP2P_FATAL);
         } else if (entry[0] == 0x00617069u && entry[1] == 0u &&
                    entry[2] == 0u && !(entry[3] & 255u)) {
             unsigned value = entry[4];
@@ -2652,6 +2942,20 @@ int fg_driver_start(void)
     smp2p_ipa_rx_sampled = 0u;
     fg_modem_crash_reason[0] = 0;
     fg_modem_crash_captured = 0;
+    fg_modem_fatal_seen = 0;
+    fg_transport_lost_emitted = 0;
+    fg_smem611_poll_tries = 0;
+    glink_ssr_channel = 0;
+    glink_ssr_open_seen = 0;
+    fg_crash_diag = (struct FgCrashDiagHandoff){0};
+    fg_crash_diag_sync(0);
+    wlfw_stage = WLFW_NEW;
+    wlfw_txn = wlfw_segment = wlfw_seen_msa = 0;
+    station_stage = JOIN_IDLE;
+    supplicant_state = 0;
+    peer_authorized = 0;
+    station_selected = 0;
+    keepalive_configured = no_ack_streak = 0;
     fg_radio_log_pin_crash(0);
     fg_glink_reasm_reset();
     fg_tftp_queues_reset();
@@ -2687,7 +2991,13 @@ void fg_driver_poll(void)
     extern void fg_audio_poll(void);
     fg_audio_poll();
 #endif
-    if (!discovery.running) return;
+    if (!discovery.running) {
+        if (fg_modem_fatal_seen && !(fg_crash_diag.flags & FG_CRASH_FLAG_SMEM611) &&
+            fg_smem611_poll_tries < 64u) {
+            fg_poll_crash_reason();
+        }
+        return;
+    }
     /* One service step processes at most one modem control frame and one
      * completion per receive pipe. Keep the caller responsive while polling. */
     /* Publish all the TX frames and the updated RX tail before ringing the
@@ -2695,6 +3005,10 @@ void fg_driver_poll(void)
     volatile struct FgWlanHandoff *status = (void *)(uintptr_t)FG_WLAN_HANDOFF;
     ++status->poll_enter;
     fg_sample_modem(status);
+    if (fg_modem_fatal_seen) {
+        status->poll_exit = status->poll_enter;
+        return;
+    }
     notify_batch = 1;
     enum FgTransportOutcome outcome = discover_once(fg_radio_log);
     int running = outcome == FG_TRANSPORT_RUNNING;
@@ -2702,6 +3016,10 @@ void fg_driver_poll(void)
     if (notify_pending) {
         notify_pending = 0;
         notify_glink();
+    }
+    if (fg_modem_fatal_seen) {
+        status->poll_exit = status->poll_enter;
+        return;
     }
     // WMI_TLV_STA_KEEPALIVE_CMDID, firmware NULL-frame method, VDEV 0.
     // The second TLV is mandatory; its unused ARP fields remain zero.
@@ -2720,14 +3038,11 @@ void fg_driver_poll(void)
         }
     }
     if (!running) {
-        if ((status->modem_state & 1u) && !fg_modem_crash_captured)
-            fg_poll_crash_reason();
-        fg_cell_set_modem_resetting(1);
-        fg_gtk_left(&gtk_witness);
-        FG_WIFI_METRICS->keepalive_interval = 0;
-        fg_wifi_event(FG_TRANSPORT_LOST, outcome);
+        fg_modem_teardown_transport(status, (status->modem_state & 1u)
+                                            ? FG_CRASH_FLAG_SMP2P_FATAL
+                                            : FG_CRASH_FLAG_TRANSPORT_ERR);
     }
-    discovery.running = running;
+    discovery.running = running && !fg_modem_fatal_seen;
     status->poll_exit = status->poll_enter;
 }
 
@@ -2800,36 +3115,41 @@ int fg_driver_leave_step(void)
         key_head = key_tail = key_installed = eapol_length = secret_ready = 0;
         ethernet_head = ethernet_tail = 0;
     }
-    if (!discovery.running) return -1;
-    if (vdev_up) {
-        if (!fg_station_command(0x5007, 0x5e, 4)) return 0;
-        vdev_up = 0;
-    }
-    if (peer_created) {
-        if (!fg_station_command(0x6002, 0x62, 12)) return 0;
-        peer_created = 0;
-    }
-    if (vdev_started) {
-        if (!station_stopped) {
-            // A delayed reply has no transaction ID. Keep only one STOP in
-            // flight so its acknowledgment can never apply to a subsequent link.
-            if (!stop_pending) {
-                if (!fg_station_command(0x5006, 0x5d, 4)) return 0;
-                stop_pending = 1;
-                stop_due = read_counter() + read_cntfrq();
-            }
-            if (!stop_reported && read_counter() >= stop_due) {
-                stop_reported = 1;
-                fg_wifi_event(FG_STOP_TIMEOUT, 0);
-            }
-            return 0;
+    if (discovery.running) {
+        if (vdev_up) {
+            if (!fg_station_command(0x5007, 0x5e, 4)) return 0;
+            vdev_up = 0;
         }
-        // The stopped VDEV has released the DMA frames. A completion still
-        // queued on HTT must not free the next link's frame at the same slot.
+        if (peer_created) {
+            if (!fg_station_command(0x6002, 0x62, 12)) return 0;
+            peer_created = 0;
+        }
+        if (vdev_started) {
+            if (!station_stopped) {
+                // A delayed reply has no transaction ID. Keep only one STOP in
+                // flight so its acknowledgment can never apply to a subsequent link.
+                if (!stop_pending) {
+                    if (!fg_station_command(0x5006, 0x5d, 4)) return 0;
+                    stop_pending = 1;
+                    stop_due = read_counter() + read_cntfrq();
+                }
+                if (!stop_reported && read_counter() >= stop_due) {
+                    stop_reported = 1;
+                    fg_wifi_event(FG_STOP_TIMEOUT, 0);
+                }
+                return 0;
+            }
+            // The stopped VDEV has released the DMA frames. A completion still
+            // queued on HTT must not free the next link's frame at the same slot.
+            station_tx_in_use = 0;
+            FG_WIFI_METRICS->tx_slots = 0;
+            station_tx_base = (station_tx_base + 16) % 1024;
+            vdev_started = station_stopped = stop_pending = 0;
+        }
+    } else {
         station_tx_in_use = 0;
         FG_WIFI_METRICS->tx_slots = 0;
-        station_tx_base = (station_tx_base + 16) % 1024;
-        vdev_started = station_stopped = stop_pending = 0;
+        vdev_up = peer_created = vdev_started = station_stopped = stop_pending = 0;
     }
     leaving = stop_reported = 0;
     station_open = auth_refused = eapol_m1_count = 0;

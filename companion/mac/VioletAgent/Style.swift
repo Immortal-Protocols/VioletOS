@@ -299,13 +299,23 @@ enum KeyTone: String, CaseIterable, Identifiable {
 /// close, minimise and zoom buttons further in from the corner (centred in the 52-point bar) and rounds the
 /// window's corners as it rounds every window with a toolbar.
 struct WindowChrome: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async { if let w = view.window { Self.apply(to: w) } }
-        return view
+    final class ChromeView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let w = window, w.toolbar == nil {
+                WindowChrome.apply(to: w)
+            }
+        }
     }
-    func updateNSView(_ view: NSView, context: Context) {
-        DispatchQueue.main.async { if let w = view.window, w.toolbar == nil { Self.apply(to: w) } }
+
+    func makeNSView(context: Context) -> ChromeView {
+        ChromeView()
+    }
+
+    func updateNSView(_ view: ChromeView, context: Context) {
+        if let w = view.window, w.toolbar == nil {
+            Self.apply(to: w)
+        }
     }
 
     static func apply(to w: NSWindow) {

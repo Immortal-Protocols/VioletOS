@@ -60,7 +60,6 @@ struct AgentShell<PhonePage: View>: View {
         showBuyVioletOverride ?? DeviceCoexistence.shouldShowBuyViolet(phones: host.saved.phones)
     }
 
-    @ObservedObject private var emulator = Emulator.shared
     @ObservedObject private var updater = AppUpdater.shared
     @ObservedObject private var router = ShellRouter.shared
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
@@ -71,7 +70,7 @@ struct AgentShell<PhonePage: View>: View {
     private func showPhone() {
         router.panel = true
         withAnimation(Violet.glide) { phonePanel = true }
-        if !emulator.on && Snapshot.directory == nil { emulator.start() }
+        if !Emulator.shared.on && Snapshot.directory == nil { Emulator.shared.start() }
     }
 
     private func hidePhone() {
@@ -204,7 +203,7 @@ struct AgentShell<PhonePage: View>: View {
             router.carry = false
             if carried {
                 // pairing swapped the conversation under the user: they stay where they were
-                if router.panel || emulator.on { phonePanel = true }
+                if router.panel || Emulator.shared.on { phonePanel = true }
                 if let last = router.last {
                     tab = last.tab
                     switch last.place {
@@ -292,7 +291,7 @@ struct AgentShell<PhonePage: View>: View {
                 // on Violet phone the phone is the page itself, so the panel slides away; back on Agent it slides in
                 ZStack {
                     if panelShown {
-                        PhonePanel(emulator: emulator, building: runningBuild, close: hidePhone)
+                        PhonePanel(emulator: Emulator.shared, building: runningBuild, close: hidePhone)
                             .id(stamp)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
@@ -453,10 +452,7 @@ struct AgentShell<PhonePage: View>: View {
                 VStack(spacing: 22) {
                     PairingGuide(host: AppDelegate.shared, preview: PreviewScreen.requested != nil || onboarding.fixture.fresh)
                     // no phone in the hand: the emulator on this Mac is one, and builds go to it
-                    if !emulator.on {
-                        Button("No phone? Start the emulator") { go(.emulator) }
-                            .buttonStyle(.plain).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
-                    }
+                    UnpairedEmulatorHintButton { go(.emulator) }
                 }
                 .padding(.top, 110)
                 .padding(.bottom, 60)
@@ -474,7 +470,7 @@ struct AgentShell<PhonePage: View>: View {
 
     private func pairedPhysicalPhone(_ physical: PairedPhone, online: Bool) -> some View {
             HStack(alignment: .top, spacing: 48) {
-                EmulatorScreen(emulator: emulator, still: !emulator.on)
+                PairedPhoneEmulatorScreen()
                     .frame(width: 290, height: 620)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(physical.displayName).font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
@@ -488,16 +484,8 @@ struct AgentShell<PhonePage: View>: View {
                         .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 14)
-                    HStack(spacing: 6) {
-                        if emulator.on {
-                            Button("Turn the emulator off") { emulator.stop() }.buttonStyle(Pill(height: 34))
-                                .accessibilityIdentifier("violet_tab.emulator.toggle")
-                        } else {
-                            Button("Start the emulator") { emulator.start() }.buttonStyle(Pill(kind: .dark, height: 34))
-                                .accessibilityIdentifier("violet_tab.emulator.toggle")
-                        }
-                    }
-                    .padding(.top, 18)
+                    PairedPhoneEmulatorButton()
+                        .padding(.top, 18)
                     section("On it") {
                         let made = builders.filter { $0.origin.isPhysical && $0.build.status == .done }
                         if made.isEmpty {
@@ -542,7 +530,7 @@ struct AgentShell<PhonePage: View>: View {
 
     private var statusLine: String {
         if let phone { return phone.online ? "Connected · \(phone.state)" : "Not connected" }
-        switch emulator.state {
+        switch Emulator.shared.state {
         case .running: return "Not paired · the emulator is running"
         case .starting: return "Not paired · the emulator is starting"
         default: return "Not paired yet"
@@ -1307,5 +1295,39 @@ struct Shortcut: View {
     init(_ keys: String) { self.keys = keys }
     var body: some View {
         Text(keys).font(.system(size: 11.5)).foregroundStyle(Violet.inkFaint).monospacedDigit()
+    }
+}
+
+/// Isolated `Emulator` observers for the Violet phone tab so `AgentShell` never re-evaluates on emulator state changes.
+private struct PairedPhoneEmulatorScreen: View {
+    @ObservedObject private var emulator = Emulator.shared
+    var body: some View {
+        EmulatorScreen(emulator: emulator, still: !emulator.on)
+    }
+}
+
+private struct PairedPhoneEmulatorButton: View {
+    @ObservedObject private var emulator = Emulator.shared
+    var body: some View {
+        HStack(spacing: 6) {
+            if emulator.on {
+                Button("Turn the emulator off") { emulator.stop() }.buttonStyle(Pill(height: 34))
+                    .accessibilityIdentifier("violet_tab.emulator.toggle")
+            } else {
+                Button("Start the emulator") { emulator.start() }.buttonStyle(Pill(kind: .dark, height: 34))
+                    .accessibilityIdentifier("violet_tab.emulator.toggle")
+            }
+        }
+    }
+}
+
+private struct UnpairedEmulatorHintButton: View {
+    @ObservedObject private var emulator = Emulator.shared
+    let action: () -> Void
+    var body: some View {
+        if !emulator.on {
+            Button("No phone? Start the emulator", action: action)
+                .buttonStyle(.plain).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+        }
     }
 }

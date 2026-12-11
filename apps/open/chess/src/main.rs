@@ -9,6 +9,8 @@
 //! greys, each side a row of 64 that is white while it waits and grey while it is to move,
 //! the choice of the other side Studio's switch of 56 and New game the black key of 63
 //! (chess.js, `[data-form="studio"]`; handoff/screens/owner-chess*.json).
+mod history;
+mod history_view;
 mod motion;
 mod pieces;
 mod rules;
@@ -458,6 +460,7 @@ enum Target {
     /// The other side: a friend (0) or the phone (1).
     Other(usize),
     NewGame,
+    History,
     /// A piece a pawn may become.
     Become(usize),
     Scrim,
@@ -466,6 +469,7 @@ enum Target {
 struct Game {
     pos: Position,
     legal: Vec<Move>,
+    record: history::Record,
     picked: Option<usize>,
     /// Since when the points of the picked piece open.
     picked_at: Instant,
@@ -508,6 +512,7 @@ impl Game {
         let mut game = Self {
             pos,
             legal,
+            record: history::Record::new(),
             picked: None,
             picked_at: Instant::now(),
             promotion: None,
@@ -650,7 +655,9 @@ impl Game {
 
     fn make(&mut self, m: Move, piece: u8, carried: bool) {
         let t = table();
+        let mut ply = history::Ply::new(&self.pos, &self.legal, m, piece);
         self.elapsed[(self.pos.turn < 0) as usize] = self.clock(self.pos.turn);
+        self.record.elapsed_secs = self.elapsed.map(|elapsed| elapsed.as_secs());
         let moved = self.pos.board[m.from];
         let hit = m.passing.unwrap_or(m.to);
         let taken = self.pos.board[hit];
@@ -668,6 +675,8 @@ impl Game {
         }
         self.pos = self.pos.play(m, piece);
         self.legal = self.pos.moves();
+        ply.finish(&self.pos, &self.legal);
+        self.record.add(ply, &self.pos, &self.legal, self.phone);
         self.last = Some(m);
         self.turn_start = Instant::now();
         self.picked = None;
@@ -730,6 +739,8 @@ impl Game {
             Target::Other(parts::segment_at(x, layout::MARGIN, FULL, 2))
         } else if across && (t.new_game..t.new_game + t.new_h).contains(&y) {
             Target::NewGame
+        } else if across && (history_view::entry_top(t.seats)..history_view::entry_top(t.seats) + history_view::KEY_HEIGHT).contains(&y) {
+            Target::History
         } else {
             Target::Nothing
         }
@@ -758,7 +769,7 @@ impl Game {
                 fp::feel::haptic("commit");
                 self.fresh()
             }
-            Target::Nothing => {}
+            Target::Nothing | Target::History => {}
         }
     }
 
@@ -1125,6 +1136,7 @@ fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
         parts::segmented(cv, f, layout::MARGIN, t.seats, FULL, &OTHERS, g.seat.value, g.phone as usize, false);
         parts::key_moving(cv, f, layout::MARGIN, t.new_game, FULL, t.new_h, "New game", None, Tone::Strong, g.pressed, g.presses.travel(0, g.pressed));
     }
+    history_view::draw_entry(cv, f, t.seats);
     fp::home_indicator(cv);
     if g.sheet_shown {
         draw_sheet(g, cv, &t);
@@ -1137,6 +1149,26 @@ fn main() {
     let fonts = Typography::load();
     // who the other side is, as it was chosen last; how the figures are drawn
     let mut game = Game::new(violet::sys(&format!("get {PHONE_SETTING}")).trim() == "on");
+    let (mut archived, can_save) = match history::load() {
+        Ok(Some(saved)) => {
+            game.pos = saved.replay.position;
+            game.legal = saved.replay.legal;
+            game.last = saved.replay.last;
+            game.captured = saved.replay.captured;
+            game.elapsed = saved.current.elapsed_secs.map(Duration::from_secs);
+            game.record = saved.current;
+            game.lit = [Fade::at(game.lit_now(-1)), Fade::at(game.lit_now(1))];
+            (saved.archived, true)
+        }
+        Ok(None) => (Vec::new(), true),
+        Err(error) => {
+            eprintln!("chess: cannot load history: {error}");
+            (Vec::new(), false)
+        }
+    };
+    let mut last_save = (archived.len(), game.record.plies.len());
+    let mut save_failed = !can_save;
+    let mut history_view: Option<history_view::View> = None;
     let dots = || violet::sys(&format!("get {PIECES_SETTING}")).trim() == "dots";
     game.dots = dots();
     let mut cv = screen.canvas();
@@ -1158,10 +1190,20 @@ fn main() {
         }
         was_moving = moving;
         if active && dirty {
-            draw(&game, &mut cv, &fonts);
+            if let Some(view) = &history_view {
+                view.draw(&mut cv, &fonts, &archived, &game.record, save_failed);
+            } else {
+                draw(&game, &mut cv, &fonts);
+            }
             screen.show_all(&cv);
             drawn = Some(game.face());
             dirty = false;
+        }
+        let revision = (archived.len(), game.record.plies.len());
+        if can_save && revision != last_save {
+            last_save = revision;
+            save_failed = history::save(&archived, &game.record).is_err();
+            dirty |= history_view.is_some();
         }
         // New game is turned on its spring as it is drawn (let go, or the finger slid off it
         // while it stood all the way down): it moves from this frame on, so the next frame is
@@ -1204,12 +1246,22 @@ fn main() {
             // (New game, held as the game went behind, is at rest when it is seen again)
             game.presses.clear();
             down = None;
+            if let Some(view) = &mut history_view {
+                view.cancel_touch();
+            }
             continue;
         }
         if !active {
             continue;
         }
         let (x, y) = (event.x as f32 / fp::SCALE, event.y as f32 / fp::SCALE);
+        if let Some(view) = &mut history_view {
+            if view.touch(event.kind, x, y, &archived, &game.record) {
+                history_view = None;
+            }
+            dirty = true;
+            continue;
+        }
         match event.kind {
             device::TOUCH_DOWN => {
                 let target = game.hit(x, y);
@@ -1257,7 +1309,14 @@ fn main() {
                     }
                     game.carry = None;
                 } else if (x - sx).hypot(y - sy) < motion::CARRY_SLOP || (target == Target::NewGame && pressed) {
-                    game.tap(target);
+                    if target == Target::History {
+                        history_view = Some(history_view::View::new(&archived, &game.record));
+                    } else {
+                        if target == Target::NewGame && !game.record.plies.is_empty() {
+                            archived.push(std::mem::replace(&mut game.record, history::Record::new()));
+                        }
+                        game.tap(target);
+                    }
                 }
                 dirty = true;
             }

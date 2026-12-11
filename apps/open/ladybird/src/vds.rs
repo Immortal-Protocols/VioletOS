@@ -48,8 +48,9 @@ pub const GLASS_URL_FILE: &str = "/data/glass.url";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
 const READ_TIMEOUT: Duration = Duration::from_secs(25);
+const TILE_READ_TIMEOUT: Duration = Duration::from_secs(25);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(6);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 // ---------------------------------------------------------------------------
 // Glass endpoint discovery
@@ -999,20 +1000,20 @@ pub fn should_prefer_live(url: &Url, user_pinned_native: bool, user_pinned_live:
     !is_native_default_host(url)
 }
 
-/// Returns `true` when an error from `GlassClient::open` means the Mac companion /
+/// Returns `true` ONLY when an error from `GlassClient::open` means the Mac companion /
 /// PhoneLink Glass proxy itself is unreachable or offline (so `Auto` mode should enter a
 /// short backoff and fall back immediately to standalone Native Zero-JS).
-/// Returns `false` for policy/target rejections (`401`, `403 ssrf_blocked`, etc.).
+/// Returns `false` for single-page timeouts (`HTTP 504`, socket read timeout), upstream
+/// render/proxy errors (`HTTP 500`/`502`, `render_error`), and policy rejections (`401`, `403`).
 pub fn is_glass_unavailable_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    lower.contains("violetglass request failed")
+    lower.contains("connection refused")
         || lower.contains("mac companion not connected")
-        || lower.contains("http 502")
+        || lower.contains("violet-glass unavailable")
+        || lower.contains("agent unavailable")
         || lower.contains("http 503")
-        || lower.contains("http 504")
-        || lower.contains("connection refused")
-        || lower.contains("timed out")
         || lower.contains("unreachable")
+        || lower.contains("no route to host")
 }
 
 /// Inspect a native HTTP response and its RAW parsed DOM (before `hydrate::try_hydrate_spa_fallback`)
@@ -1423,7 +1424,7 @@ impl GlassClient {
                 true,
                 MAX_VDS_FRAME_BYTES,
                 CONNECT_TIMEOUT,
-                Duration::from_secs(12),
+                TILE_READ_TIMEOUT,
             )
             .map_err(|e| format!("tile fetch failed: {e}"))?;
         if status == 401 {
@@ -1523,7 +1524,7 @@ impl GlassClient {
             body.as_bytes(),
             true,
             false,
-            true,
+            false,
             4096,
             CLOSE_TIMEOUT,
             CLOSE_TIMEOUT,
@@ -1670,12 +1671,23 @@ impl GlassClient {
                     }
                     return Ok((status, headers, resp_body));
                 }
-                Err(e) if fresh => return Err(e),
+                Err(e) if fresh || !is_stale_keepalive_error(&e) => return Err(e),
                 Err(_) => continue,
             }
         }
         Err(io::Error::other("glass request failed after retry"))
     }
+}
+
+fn is_stale_keepalive_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+    )
 }
 
 fn exchange_glass_http(
@@ -1780,7 +1792,9 @@ fn exchange_glass_http(
         framed = false;
     }
 
-    if !resp_body.is_empty()
+    if resp_body.len() >= 2
+        && resp_body[0] == 0x1f
+        && resp_body[1] == 0x8b
         && header("content-encoding").is_some_and(|v| {
             v.split(',')
                 .any(|p| matches!(p.trim().to_ascii_lowercase().as_str(), "gzip" | "x-gzip"))
@@ -2326,11 +2340,55 @@ mod tests {
             assert!(!should_prefer_live(&u, false, true), "{never_url} must never escalate");
         }
 
-        // Offline / proxy-unavailable classification vs policy rejection.
+        // True companion-offline errors trigger short global backoff; single-page
+        // timeouts (504 / os error 11), upstream 502/render errors, and policy blocks do NOT.
         assert!(is_glass_unavailable_error("VioletGlass request failed: connection refused"));
+        assert!(is_glass_unavailable_error("VioletGlass request failed: Connection refused (os error 111)"));
         assert!(is_glass_unavailable_error("VioletGlass HTTP 503: Mac companion not connected"));
-        assert!(is_glass_unavailable_error("VioletGlass returned HTTP 502"));
+        assert!(is_glass_unavailable_error("VioletGlass HTTP 503: violet-glass unavailable"));
+        assert!(is_glass_unavailable_error("VioletGlass HTTP 503: agent unavailable"));
+        assert!(is_glass_unavailable_error("VioletGlass returned HTTP 503"));
+        assert!(is_glass_unavailable_error("VioletGlass request failed: Network is unreachable"));
+        assert!(!is_glass_unavailable_error("VioletGlass returned HTTP 504"));
+        assert!(!is_glass_unavailable_error("VioletGlass HTTP 504: timeout"));
+        assert!(!is_glass_unavailable_error("VioletGlass returned HTTP 502"));
+        assert!(!is_glass_unavailable_error("VioletGlass HTTP 500: render_error"));
+        assert!(!is_glass_unavailable_error(
+            "VioletGlass request failed: Resource temporarily unavailable (os error 11)"
+        ));
+        assert!(!is_glass_unavailable_error("VioletGlass request failed: operation timed out"));
         assert!(!is_glass_unavailable_error("VioletGlass rejected token (HTTP 401)"));
         assert!(!is_glass_unavailable_error("VioletGlass blocked request (ssrf_blocked)"));
+    }
+
+    #[test]
+    fn glass_http_tolerates_pre_decompressed_gzip_header() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = r##"{"v":1,"session":"s1","url":"https://ford.com/","title":"Ford","bg":"#ffffff","w":360,"h":1200,"vw":360,"vh":636,"scroll_y":0,"seq":1,"mode":"tiles","tile_h":636,"tile_count":2,"ops":[],"links":[],"inputs":[],"focused_input":null}"##;
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 2048];
+            let _ = sock.read(&mut req);
+            // Simulate an older URLSession proxy that decompressed gzip into plain JSON
+            // while leaving `Content-Encoding: gzip` on the response header.
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let client = GlassClient::new(GlassConfig {
+            base_url: format!("http://127.0.0.1:{port}"),
+            token: None,
+        });
+        let page = client.open("s1", "https://ford.com/", 360, 636, 2, "tiles", false).unwrap();
+        assert_eq!(page.title, "Ford");
+        assert_eq!(page.mode, GlassMode::Tiles);
+        server.join().unwrap();
     }
 }

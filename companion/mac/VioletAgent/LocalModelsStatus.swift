@@ -679,15 +679,16 @@ enum LocalModelInventory {
 
     static func build(_ input: LocalModelsInput) -> [LocalModelEntry] {
         var entries: [LocalModelEntry] = []
+        let broActive = input.voiceBackendIsBro && input.bro.hasPairToken
 
-        if input.voiceBackendIsBro {
+        if broActive {
             entries.append(broEntry(input.bro))
         }
 
         entries.append(inklingEntry(input))
         entries.append(contentsOf: voiceSpeechEntries(input))
 
-        if !input.voiceBackendIsBro && input.bro.hasPairToken {
+        if !broActive && input.bro.hasPairToken {
             entries.append(broEntry(input.bro))
         }
 
@@ -754,7 +755,8 @@ enum LocalModelInventory {
             submodels.append("Speculative draft: DFlash2")
         }
 
-        let isThinking = !input.voiceBackendIsBro && speech.voiceReady && speech.activity == "thinking"
+        let broActive = input.voiceBackendIsBro && input.bro.hasPairToken
+        let isThinking = !broActive && speech.voiceReady && speech.activity == "thinking"
         let isLocalBuilding = input.builder.building && !input.builder.usingCodex
         let isAnsweringApp: Bool = {
             if case .localChat = input.appModel.backend, input.appModel.activeApp != nil { return true }
@@ -791,15 +793,15 @@ enum LocalModelInventory {
             state = .starting
             isLoaded = false
             detail = "Starting on 127.0.0.1:\(nano.port)…"
-        } else if !speech.speechEnabled && !input.voiceBackendIsBro {
+        } else if !speech.speechEnabled && !broActive {
             state = .paused
             isLoaded = false
             detail = nano.checkpointInstalled ? "Local inference paused" : "Checkpoint not installed"
-        } else if let err = nano.lastError ?? speech.startupError, !err.isEmpty, !input.voiceBackendIsBro {
+        } else if let err = nano.lastError ?? speech.startupError, !err.isEmpty, !broActive {
             state = .unavailable
             isLoaded = false
             detail = err
-        } else if input.voiceBackendIsBro {
+        } else if broActive {
             state = .off
             isLoaded = false
             detail = nano.checkpointInstalled ? "Standby (Bro voice selected)" : "Not active"
@@ -821,7 +823,7 @@ enum LocalModelInventory {
         } else if !nano.checkpointInstalled || !nano.runtimeInstalled {
             action = .installInkling
             secondaryAction = nil
-        } else if speech.speechEnabled && !input.voiceBackendIsBro {
+        } else if speech.speechEnabled && !broActive {
             action = .retryInkling
             secondaryAction = .openInklingFolder
         } else {
@@ -847,7 +849,7 @@ enum LocalModelInventory {
 
     private static func voiceSpeechEntries(_ input: LocalModelsInput) -> [LocalModelEntry] {
         let s = input.speech
-        let broActive = input.voiceBackendIsBro
+        let broActive = input.voiceBackendIsBro && input.bro.hasPairToken
         let downloadingTarget = downloadTargetID(for: s.downloadTitle)
         let progressText = byteRangeString(bytes: s.downloadBytes, totalBytes: s.downloadTotalBytes)
         let stage = startupStage(for: s.startupDetail)
@@ -1034,7 +1036,7 @@ enum LocalModelInventory {
             state = .off
             isLoaded = false
             activeTask = nil
-            detail = bro.hasPairToken ? "Configured at \(bro.endpoint)" : "Not selected"
+            detail = "Configured at \(bro.endpoint)"
         } else if let err = bro.error, !err.isEmpty {
             state = .unavailable
             isLoaded = false
@@ -1062,11 +1064,6 @@ enum LocalModelInventory {
             isLoaded = false
             activeTask = nil
             detail = "Standby · \(bro.endpoint)"
-        } else if !bro.hasPairToken {
-            state = .unavailable
-            isLoaded = false
-            activeTask = nil
-            detail = "Missing ~/.config/pixel-voice/pair-token"
         } else {
             state = .off
             isLoaded = false

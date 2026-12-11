@@ -139,6 +139,7 @@ final class AgentModel: ObservableObject {
     private var shieldSession: UUID?
     private var idleSince: Date?
     private var started = false
+    private var reconcilingBroAvailability = false
     /// Active voice backend: VoiceAgent (Local Inkling / Inkling + Codex) or BroAgent (pixel-voice).
     private var agent: any VoiceBackend = VoiceAgent()
     @Published var voiceInstructions: VoiceInstructionSnapshot?
@@ -314,7 +315,7 @@ final class AgentModel: ObservableObject {
         codexHome = host.codexHome
         phoneArch = phone.architecture
         agentName = phone.agentName ?? "Violet"
-        backendKind = AgentBackendKind.parse(phone.backend) ?? .local
+        backendKind = AgentBackendKind.resolved(fromStored: phone.backend, hasBroPairToken: BroAgent.hasPairToken())
         hasMadeFirstApp = host.saved.phonesWithFirstApp?.contains(phone.key) == true
         link = PhoneLink(identity: host.identity) { [weak self] e in self?.on(e) }
         let fm = FileManager.default
@@ -333,7 +334,8 @@ final class AgentModel: ObservableObject {
         refreshLocalModels(forceProbe: true)
     }
 
-    func refreshLocalModels(forceProbe: Bool = false) {
+    func refreshLocalModels(forceProbe: Bool = false, notifyHost: Bool = true) {
+        reconcileBroAvailability()
         let now = Date()
         let probe: InklingAssetProbe.Inspection
         if !forceProbe, let cached = cachedInklingProbe, now.timeIntervalSince(cached.at) < 2.0 {
@@ -455,7 +457,7 @@ final class AgentModel: ObservableObject {
         let updated = LocalModelInventory.build(input)
         if updated != localModels {
             localModels = updated
-            host.refreshLocalModels()
+            if notifyHost { host.refreshLocalModels() }
         }
     }
 
@@ -475,10 +477,19 @@ final class AgentModel: ObservableObject {
         for (i, a) in args.enumerated() where a == "--say-after-install" && i + 1 < args.count { afterInstall.append(args[i + 1]) }
         if args.contains("--record-mic") { recording = Data() }
         if let i = args.firstIndex(of: "--name"), i + 1 < args.count { agentName = args[i + 1]; updateProfile { $0.agentName = agentName } }
-        if let i = args.firstIndex(of: "--backend"), i + 1 < args.count, let kind = AgentBackendKind.parse(args[i + 1]) {
-            backendKind = kind
-        textTurnStatus = .idle
-            updateProfile { $0.backend = kind.rawValue }
+        if let i = args.firstIndex(of: "--backend"), i + 1 < args.count, let parsed = AgentBackendKind.parse(args[i + 1]) {
+            let target = AgentBackendKind.resolved(parsed, hasBroPairToken: BroAgent.hasPairToken())
+            if parsed == .bro && target != .bro {
+                log("Ignoring --backend bro: pixel-voice pair token is unavailable; using \(target.rawValue)")
+                if backendKind == .bro {
+                    backendKind = target
+                    textTurnStatus = .idle
+                }
+            } else {
+                backendKind = target
+                textTurnStatus = .idle
+                updateProfile { $0.backend = target.rawValue }
+            }
         }
         for (i, a) in args.enumerated() where a == "--install" && i + 1 < args.count {
             if let eq = args[i + 1].firstIndex(of: "=") {
@@ -494,6 +505,7 @@ final class AgentModel: ObservableObject {
 
     func start() {
         guard !started, phone != nil else { return }
+        reconcileBroAvailability()
         started = true
         idleSince = nil
         let args = CommandLine.arguments
@@ -824,22 +836,56 @@ final class AgentModel: ObservableObject {
     /// Voice server state for this profile: identity, journal, transcripts, instructions.
     var voiceProfile: URL { support.appendingPathComponent("voice") }
 
-    func setBackend(_ kind: AgentBackendKind) {
-        guard kind != backendKind else { return }
-        log("Switching voice backend from \(backendKind.rawValue) to \(kind.rawValue)")
-        agent.terminate()
+    private func resetVoiceBackend(to target: AgentBackendKind) {
+        let wasReconciling = reconcilingBroAvailability
+        reconcilingBroAvailability = true
+        defer { reconcilingBroAvailability = wasReconciling }
+        let previousAgent = agent
+        agent = VoiceAgent()
         voiceReady = false
         voiceStarting = false
-        refreshVoiceInstructions()
         inklingStartupError = nil
-        backendKind = kind
-        updateProfile { $0.backend = kind.rawValue }
-        switch kind {
+        textTurnStatus = .idle
+        backendKind = target
+        if target == .local {
+            speechState = speechEnabled ? "Starting Violet…" : "No agent (--no-speech)"
+        }
+        previousAgent.terminate()
+        refreshVoiceInstructions()
+    }
+
+    @discardableResult
+    private func reconcileBroAvailability() -> Bool {
+        guard !reconcilingBroAvailability else { return false }
+        guard backendKind == .bro && !BroAgent.hasPairToken() else { return false }
+        reconcilingBroAvailability = true
+        defer { reconcilingBroAvailability = false }
+        log("Pixel-voice pair token unavailable; switching voice backend from bro to local")
+        resetVoiceBackend(to: .local)
+        if started && speechEnabled {
+            if voiceModelsDownloaded { startVoiceModels() }
+            else { downloadVoiceModels() }
+        }
+        return true
+    }
+
+    func setBackend(_ kind: AgentBackendKind) {
+        let target = AgentBackendKind.resolved(kind, hasBroPairToken: BroAgent.hasPairToken())
+        if kind == .bro && target != .bro {
+            log("Rejecting voice backend switch to bro: pixel-voice pair token is unavailable")
+        }
+        guard target != backendKind else { return }
+        log("Switching voice backend from \(backendKind.rawValue) to \(target.rawValue)")
+        resetVoiceBackend(to: target)
+        updateProfile { $0.backend = target.rawValue }
+        switch target {
         case .bro:
             if speechEnabled { startBro() }
         case .local:
-            if voiceModelsDownloaded { startVoiceModels() }
-            else { downloadVoiceModels() }
+            if started && speechEnabled {
+                if voiceModelsDownloaded { startVoiceModels() }
+                else { downloadVoiceModels() }
+            }
         }
         refreshLocalModels()
     }
@@ -903,6 +949,10 @@ final class AgentModel: ObservableObject {
     private var broBuildReceipt: URL { support.appendingPathComponent("bro-build-receipt.json") }
 
     private func startBro() {
+        guard BroAgent.hasPairToken() else {
+            reconcileBroAvailability()
+            return
+        }
         let bro = BroAgent(buildReceipt: broBuildReceipt)
         agent = bro
         wireBackend(bro, label: "Bro")
@@ -2240,7 +2290,13 @@ final class AgentModel: ObservableObject {
     }
 
     func tick() {
-        guard started else { return }
+        let changedBro = reconcileBroAvailability()
+        if !started {
+            if changedBro || BroAgent.hasPairToken() != localModels.contains(where: { $0.id == "bro-voice" }) {
+                refreshLocalModels()
+            }
+            return
+        }
         // Keep a disconnected phone's worker briefly for reconnects and background results.
         if !online, phone?.isPrimary != true, let idleSince, Date().timeIntervalSince(idleSince) > 600,
            building == nil, !locomoRunning, terminalLogin == nil, !downloadingVoiceModels {

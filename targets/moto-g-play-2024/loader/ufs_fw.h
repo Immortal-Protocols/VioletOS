@@ -33,6 +33,12 @@
 #define FG_ADSP_MAX_SEGS 37u
 #define FG_ADSP_PERIPH 1u
 
+#define FG_IPA_FW_BASE 0x55600000u
+#define FG_IPA_FW_LIMIT 0x00010000u
+#define FG_IPA_PAS_ID 15u
+#define FG_IPA_MAX_SEGS 16u
+#define FG_IPA_BLOB_MAGIC 0x46415049u /* "IPAF" */
+
 enum {
     FG_UFS_FW_OK = 0,
     FG_UFS_FW_ERR_ARGS = -1,
@@ -149,6 +155,9 @@ struct FgUfsFwRequest {
     uint8_t *adsp_dst;  /* NULL -> write directly to physical segment PA */
     uint32_t adsp_cap;
 
+    uint8_t *ipa_blob_dst; /* Optional buffer for packed "IPAF" blob from image/ipa_fws.* */
+    uint32_t ipa_blob_cap;
+
     uint8_t *stage_buf; /* Optional scratch staging (e.g. APPS_PA 96 MiB) so full */
     uint32_t stage_cap; /* FGFW1 SHA-256 verification completes BEFORE pas_prepare(). */
 
@@ -159,6 +168,7 @@ struct FgUfsFwRequest {
     int want_modem;
     int want_adsp;
     int want_wlanmdsp;
+    int want_ipa;
 };
 
 struct FgUfsFwResult {
@@ -168,10 +178,16 @@ struct FgUfsFwResult {
     int matched_entry;
     int used_fallback_slot;
     uint32_t wlanmdsp_size;
+    uint32_t ipa_blob_size;
     uint32_t modem_span;
     uint32_t modem_segs;
     uint32_t adsp_span;
     uint32_t adsp_segs;
+    uint32_t modem_mdt_sha32;
+    uint32_t modem_sha32;
+    uint32_t wlanmdsp_sha32;
+    uint8_t allow_any_signed;
+    char matched_label[16];
     uint8_t modem_mdt_head[FG_MODEM_MDT_SIZE];
     uint8_t adsp_mdt_head[FG_ADSP_MDT_SIZE];
 };

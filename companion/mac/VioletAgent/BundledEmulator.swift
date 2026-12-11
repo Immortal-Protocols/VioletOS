@@ -504,12 +504,29 @@ struct BundledEmulatorSource: Equatable {
         return candidates.first { fm.isExecutableFile(atPath: $0.path) }
     }
 
-    /// Discover a valid read-only bundled emulator:
+    private static let cachedDefault: BundledEmulatorSource? = discoverUncached(
+        bundleResourceURL: Bundle.main.resourceURL,
+        environment: ProcessInfo.processInfo.environment
+    )
+
+    /// Cached default discovery (avoids repeated disk reads / JSON decoding on every SwiftUI body pass).
+    static func discover() -> BundledEmulatorSource? {
+        cachedDefault
+    }
+
+    /// Discover a valid read-only bundled emulator with explicit bundle/environment overrides (uncached, for tests).
     /// 1. `VIOLET_BUNDLED_EMULATOR_DIR` environment override (for tests/debugging)
     /// 2. `<bundleResourceURL>/Emulator` (shipped inside `Violet Agent.app/Contents/Resources/Emulator`)
     static func discover(
         bundleResourceURL: URL? = Bundle.main.resourceURL,
         environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> BundledEmulatorSource? {
+        discoverUncached(bundleResourceURL: bundleResourceURL, environment: environment)
+    }
+
+    private static func discoverUncached(
+        bundleResourceURL: URL?,
+        environment: [String: String]
     ) -> BundledEmulatorSource? {
         var candidates: [URL] = []
         if let envDir = environment["VIOLET_BUNDLED_EMULATOR_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),

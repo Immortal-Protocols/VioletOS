@@ -118,6 +118,15 @@ struct Saved: Codable {
         return phones.first { $0.isPrimary == true } ?? phones.first
     }
 
+    /// True when the local emulator entry is already registered with the exact expected metadata
+    /// and no stale local-emulator entries exist (so re-registering would be a no-op).
+    func hasRegisteredLocalEmulator(key: String, relay: String) -> Bool {
+        guard !phones.contains(where: { $0.relay == relay && $0.key != key }) else { return false }
+        return phones.contains(where: {
+            $0.key == key && $0.relay == relay && $0.name == "VioletOS emulator" && $0.discreetOnMac == false
+        })
+    }
+
     /// Register or refresh the local emulator pairing without disturbing any physical phone
     /// pairing or its `isPrimary` flag.
     @discardableResult

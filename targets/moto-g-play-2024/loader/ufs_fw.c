@@ -761,6 +761,111 @@ static int fg_commit_staged_dsp(const struct FgDspLayout *layout,
     return 0;
 }
 
+/* Pack image/ipa_fws.{mdt,bNN} from UFS modem ext4 into the loader's "IPAF" blob format
+ * (matches targets/moto-g-play-2024/ipa_firmware.py). Returns 0 on success, <0 if absent/invalid. */
+static int fg_ufs_pack_ipa_blob(const struct fp_ext4_fs *fs, const struct FgExt4Ctx *ctx,
+                                uint32_t image_ino, uint8_t *dst, uint32_t cap,
+                                uint32_t *size_out)
+{
+    if (!dst || !size_out || cap < 24u + 16u * FG_IPA_MAX_SEGS + 52u) return -1;
+    *size_out = 0u;
+
+    /* Temporarily read ipa_fws.mdt at the tail of dst or directly after max header+records. */
+    uint32_t mdt_tmp_off = 24u + 16u * FG_IPA_MAX_SEGS;
+    uint32_t mdt_len = 0u;
+    if (fg_stream_ext4_file(fs, ctx, image_ino, "ipa_fws.mdt",
+                            dst + mdt_tmp_off, cap - mdt_tmp_off, &mdt_len, NULL) != 0) {
+        return -2;
+    }
+    const uint8_t *mdt_tmp = dst + mdt_tmp_off;
+    if (mdt_len < 52u ||
+        mdt_tmp[0] != 0x7fu || mdt_tmp[1] != 'E' || mdt_tmp[2] != 'L' || mdt_tmp[3] != 'F' ||
+        mdt_tmp[4] != 1u || fg_le16(mdt_tmp + 16u) != 2u || fg_le16(mdt_tmp + 18u) != 164u) {
+        return -3;
+    }
+    uint32_t phoff = fg_le32(mdt_tmp + 28u);
+    uint16_t phentsize = fg_le16(mdt_tmp + 42u);
+    uint16_t phnum = fg_le16(mdt_tmp + 44u);
+    if (phentsize != 32u || phnum == 0u || phoff + (uint32_t)phnum * 32u > mdt_len) {
+        return -4;
+    }
+
+    struct {
+        uint32_t target_pa;
+        uint32_t memsz;
+        uint32_t filesz;
+        uint16_t idx;
+    } segs[FG_IPA_MAX_SEGS];
+    uint32_t nseg = 0u;
+    uint32_t min_end = 0u;
+    for (uint16_t i = 0u; i < phnum; ++i) {
+        const uint8_t *ph = mdt_tmp + phoff + (uint32_t)i * 32u;
+        uint32_t ptype = fg_le32(ph + 0u);
+        uint32_t pa = fg_le32(ph + 12u);
+        uint32_t fsz = fg_le32(ph + 16u);
+        uint32_t msz = fg_le32(ph + 20u);
+        if (ptype != 1u || (fsz == 0u && msz == 0u)) continue;
+        if (fsz > msz || nseg >= FG_IPA_MAX_SEGS) return -5;
+        uint32_t target_pa = (pa >= FG_IPA_FW_BASE) ? pa : (FG_IPA_FW_BASE + pa);
+        if (target_pa < FG_IPA_FW_BASE ||
+            (uint64_t)(target_pa - FG_IPA_FW_BASE) + msz > FG_IPA_FW_LIMIT) {
+            return -6;
+        }
+        uint32_t seg_end = (target_pa - FG_IPA_FW_BASE) + msz;
+        if (seg_end > min_end) min_end = seg_end;
+        segs[nseg].target_pa = target_pa;
+        segs[nseg].memsz = msz;
+        segs[nseg].filesz = fsz;
+        segs[nseg].idx = i;
+        nseg++;
+    }
+    if (nseg == 0u) return -7;
+
+    uint32_t span = (min_end + 0xfffu) & ~0xfffu;
+    if (span == 0u || span > FG_IPA_FW_LIMIT) return -8;
+
+    uint32_t mdt_off = 24u + nseg * 16u;
+    if (mdt_off + mdt_len > cap) return -9;
+    /* Compact MDT down from mdt_tmp_off to mdt_off (mdt_off <= mdt_tmp_off, forward copy safe). */
+    for (uint32_t i = 0u; i < mdt_len; ++i) dst[mdt_off + i] = dst[mdt_tmp_off + i];
+
+    uint32_t cur = mdt_off + mdt_len;
+    fg_put_le32(dst + 0u, FG_IPA_BLOB_MAGIC);
+    fg_put_le32(dst + 4u, mdt_len);
+    fg_put_le32(dst + 8u, nseg);
+    fg_put_le32(dst + 12u, FG_IPA_FW_BASE);
+    fg_put_le32(dst + 16u, span);
+    fg_put_le32(dst + 20u, FG_IPA_PAS_ID);
+
+    for (uint32_t i = 0u; i < nseg; ++i) {
+        uint32_t seg_off = cur;
+        uint32_t fsz = segs[i].filesz;
+        if (fsz > 0u) {
+            if (cur + fsz > cap) return -10;
+            char name[16];
+            name[0] = 'i'; name[1] = 'p'; name[2] = 'a'; name[3] = '_';
+            name[4] = 'f'; name[5] = 'w'; name[6] = 's'; name[7] = '.';
+            name[8] = 'b';
+            name[9] = (char)('0' + (segs[i].idx / 10u));
+            name[10] = (char)('0' + (segs[i].idx % 10u));
+            name[11] = '\0';
+            uint32_t got = 0u;
+            if (fg_stream_ext4_file(fs, ctx, image_ino, name,
+                                    dst + cur, cap - cur, &got, NULL) != 0 || got != fsz) {
+                return -11;
+            }
+            cur += fsz;
+        }
+        uint8_t *rec = dst + 24u + i * 16u;
+        fg_put_le32(rec + 0u, segs[i].target_pa);
+        fg_put_le32(rec + 4u, segs[i].memsz);
+        fg_put_le32(rec + 8u, seg_off);
+        fg_put_le32(rec + 12u, fsz);
+    }
+    *size_out = cur;
+    return 0;
+}
+
 static void fg_log_mismatch(const struct FgUfsFwRequest *req, const char *kind,
                             uint32_t wlan_sz, const uint8_t wlan_sha[32],
                             const uint8_t modem_mdt_sha[32], const uint8_t modem_sha[32],
@@ -1017,9 +1122,34 @@ static int fg_try_slot(const struct FgUfsFwIo *io, const struct FgUfsFwRequest *
 
     if (use_stage && stage_dirty) fg_zero_bytes(req->stage_buf, stage_dirty);
 
+    res->ipa_blob_size = 0u;
+    if (req->want_ipa && req->ipa_blob_dst && req->ipa_blob_cap > 0u) {
+        uint32_t ipa_sz = 0u;
+        int ipa_rc = fg_ufs_pack_ipa_blob(&fs, &ctx, image_ino,
+                                          req->ipa_blob_dst, req->ipa_blob_cap, &ipa_sz);
+        if (ipa_rc == 0) {
+            res->ipa_blob_size = ipa_sz;
+            fg_log(req, "ufs_fw: ipa_fws   ", ipa_sz);
+        } else {
+            fg_log(req, "ufs_fw: ipa_skip  ", (unsigned long)(long)ipa_rc);
+        }
+    }
+
     res->loaded_lun = part->lun;
     res->matched_entry = matched;
     res->wlanmdsp_size = wlan_sz;
+    res->modem_mdt_sha32 = req->want_modem ? (uint32_t)(fg_be64(modem_mdt_sha) >> 32) : 0u;
+    res->modem_sha32 = req->want_modem ? (uint32_t)(fg_be64(modem_sha) >> 32) : 0u;
+    res->wlanmdsp_sha32 = req->want_wlanmdsp ? (uint32_t)(fg_be64(wlan_sha) >> 32) : 0u;
+    res->allow_any_signed = (uint8_t)((mhdr->flags & FG_FW_FLAG_ALLOW_ANY_SIGNED) != 0u);
+    fg_zero_bytes((uint8_t *)res->matched_label, sizeof(res->matched_label));
+    if (matched >= 0) {
+        struct FgFwManifestEntry me;
+        if (fg_fw_manifest_entry(req->manifest, req->manifest_bytes, (uint32_t)matched, &me) == 0)
+            fg_copy_bytes((uint8_t *)res->matched_label, me.label, sizeof(res->matched_label));
+    } else if (res->allow_any_signed) {
+        fg_copy_bytes((uint8_t *)res->matched_label, (const uint8_t *)"allow-any", 10u);
+    }
     return FG_UFS_FW_OK;
 }
 
@@ -1062,6 +1192,11 @@ int fg_ufs_load_firmware(const struct FgUfsFwIo *io,
         res->adsp_segs = 0u;
         res->wlanmdsp_size = 0u;
         res->matched_entry = -1;
+        res->modem_mdt_sha32 = 0u;
+        res->modem_sha32 = 0u;
+        res->wlanmdsp_sha32 = 0u;
+        res->allow_any_signed = 0u;
+        fg_zero_bytes((uint8_t *)res->matched_label, sizeof(res->matched_label));
         fg_log(req, "ufs_fw: trying lun ", cands[i]->lun);
         int pas_called = 0;
         int err = fg_try_slot(io, req, &mhdr, cands[i], res, &pas_called);
@@ -1076,6 +1211,12 @@ int fg_ufs_load_firmware(const struct FgUfsFwIo *io,
         res->adsp_span = 0u;
         res->adsp_segs = 0u;
         res->wlanmdsp_size = 0u;
+        res->matched_entry = -1;
+        res->modem_mdt_sha32 = 0u;
+        res->modem_sha32 = 0u;
+        res->wlanmdsp_sha32 = 0u;
+        res->allow_any_signed = 0u;
+        fg_zero_bytes((uint8_t *)res->matched_label, sizeof(res->matched_label));
         fg_log(req, "ufs_fw: slot rejected ", (unsigned long)(-err));
         last_err = err;
         /* Never re-enter PAS MEM_SETUP on another slot after PAS has already been touched. */
@@ -1143,6 +1284,10 @@ int fg_ufs_build_mmu_pt(struct FgPtPool *pt, uint64_t img0, uint64_t img1,
     if (req && req->stage_buf && req->stage_cap) {
         uint64_t b = (uint64_t)(uintptr_t)req->stage_buf;
         map_err |= fg_pt_map_range(pt, b, b + req->stage_cap, FG_MMU_ATTR_WB_DATA);
+    }
+    if (req && req->want_ipa && req->ipa_blob_dst && req->ipa_blob_cap) {
+        uint64_t b = (uint64_t)(uintptr_t)req->ipa_blob_dst;
+        map_err |= fg_pt_map_range(pt, b, b + req->ipa_blob_cap, FG_MMU_ATTR_WB_DATA);
     }
     return map_err;
 }
@@ -1298,6 +1443,10 @@ static void hw_cache_enter(struct HwCacheSaved *sv, int dma_cached,
         uint64_t b = (uint64_t)(uintptr_t)req->stage_buf;
         hw_inv_range(b, b + req->stage_cap);
     }
+    if (req && req->want_ipa && req->ipa_blob_dst && req->ipa_blob_cap) {
+        uint64_t b = (uint64_t)(uintptr_t)req->ipa_blob_dst;
+        hw_inv_range(b, b + req->ipa_blob_cap);
+    }
     if (dma_cached) hw_inv_range(HW_UFS_RUN_BUF, HW_UFS_RUN_BUF + 0x40000ull);
     hw_inv_range((uint64_t)_start, (uint64_t)_image_end);
     __asm__ volatile("tlbi vmalle1; ic iallu; dsb sy; isb" ::: "memory");
@@ -1367,6 +1516,10 @@ static void hw_cache_exit(const struct HwCacheSaved *sv, const struct FgUfsFwReq
         if (req && req->stage_buf && req->stage_cap) {
             uint64_t sb = (uint64_t)(uintptr_t)req->stage_buf;
             hw_push_range(&args, sb, sb + req->stage_cap);
+        }
+        if (req && req->want_ipa && req->ipa_blob_dst && req->ipa_blob_cap) {
+            uint64_t ib = (uint64_t)(uintptr_t)req->ipa_blob_dst;
+            hw_push_range(&args, ib, ib + req->ipa_blob_cap);
         }
     }
     if (dma_cached) hw_push_range(&args, HW_UFS_RUN_BUF, HW_UFS_RUN_BUF + 0x40000ull);

@@ -16,7 +16,23 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 7842;
 const MAX_REQ_BODY: usize = 512 << 10;
 const MAX_RESP_BODY: usize = 2 << 20;
-const TIMEOUT: Duration = Duration::from_secs(26);
+// Stay under Ladybird's 25 s read timeout so timeouts surface as HTTP 504
+// rather than raw EAGAIN (os error 11).
+const TIMEOUT: Duration = Duration::from_secs(24);
+// Close/health requests must never linger in `pending` for 24 s or keep
+// `in_flight()` stuck > 0 behind a slow page open.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(4);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn request_timeout(method: &str, path: &str) -> Duration {
+    if method == "POST" && (path == "/v1/close" || path.starts_with("/v1/close?")) {
+        CLOSE_TIMEOUT
+    } else if path == "/health" {
+        HEALTH_TIMEOUT
+    } else {
+        TIMEOUT
+    }
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -41,17 +57,51 @@ struct Pending {
     reply: Sender<Response>,
     chunks: Vec<u8>,
     started: Instant,
+    timeout: Duration,
 }
 
 #[derive(Default)]
 pub struct Broker {
     pending: HashMap<String, Pending>,
+    last_activity: Option<Instant>,
 }
 
 impl Broker {
+    /// Drop any timed-out pending requests so `pending` and `in_flight()` stay accurate.
+    pub fn evict_expired(&mut self) {
+        self.pending.retain(|_, p| p.started.elapsed() < p.timeout);
+    }
+
+    /// Number of non-expired VioletGlass requests currently awaiting a response from the Mac.
+    pub fn in_flight(&self) -> usize {
+        self.pending.values().filter(|p| p.started.elapsed() < p.timeout).count()
+    }
+
+    /// True if a VioletGlass request or response was processed within `window`.
+    pub fn recently_active(&self, window: Duration) -> bool {
+        self.last_activity.is_some_and(|at| at.elapsed() < window)
+    }
+
+    /// Remove a pending request (e.g. after its local HTTP handler timed out).
+    pub fn cancel(&mut self, id: &str) -> bool {
+        self.pending.remove(id).is_some()
+    }
+
+    /// Immediately fail all in-flight requests with HTTP 503 when the Mac session drops,
+    /// instead of letting clients hang until their 24 s timeout.
+    pub fn fail_all_offline(&mut self) {
+        for (_, p) in self.pending.drain() {
+            let _ = p.reply.send(Response {
+                status: 503,
+                content_type: "application/json".into(),
+                content_encoding: None,
+                body: br#"{"error":"Mac companion not connected"}"#.to_vec(),
+            });
+        }
+    }
+
     pub fn start(&mut self, r: Request, connected: bool) -> Option<Value> {
-        // Evict stale pending requests older than TIMEOUT.
-        self.pending.retain(|_, p| p.started.elapsed() < TIMEOUT);
+        self.evict_expired();
         if !connected {
             let _ = r.reply.send(Response {
                 status: 503,
@@ -61,6 +111,9 @@ impl Broker {
             });
             return None;
         }
+        let timeout = request_timeout(&r.method, &r.path);
+        let now = Instant::now();
+        self.last_activity = Some(now);
         let mut msg = json!({
             "t": "glass_req",
             "id": r.id,
@@ -81,7 +134,8 @@ impl Broker {
             Pending {
                 reply: r.reply,
                 chunks: Vec::new(),
-                started: Instant::now(),
+                started: now,
+                timeout,
             },
         );
         Some(msg)
@@ -92,6 +146,7 @@ impl Broker {
         match v["t"].as_str() {
             Some("glass_chunk") => {
                 if let Some(p) = self.pending.get_mut(id) {
+                    self.last_activity = Some(Instant::now());
                     if let Some(bytes) = v["data"].as_str().and_then(b64_decode) {
                         if p.chunks.len() + bytes.len() <= MAX_RESP_BODY {
                             p.chunks.extend_from_slice(&bytes);
@@ -101,6 +156,7 @@ impl Broker {
             }
             Some("glass_end") => {
                 if let Some(p) = self.pending.remove(id) {
+                    self.last_activity = Some(Instant::now());
                     let status = v["status"].as_u64().unwrap_or(200) as u16;
                     let content_type = v["content_type"]
                         .as_str()
@@ -120,6 +176,7 @@ impl Broker {
             }
             Some("glass_resp") => {
                 if let Some(p) = self.pending.remove(id) {
+                    self.last_activity = Some(Instant::now());
                     let status = v["status"].as_u64().unwrap_or(200) as u16;
                     let content_type = v["content_type"]
                         .as_str()
@@ -146,11 +203,13 @@ impl Broker {
     }
 }
 
-pub fn serve<F>(submit: F)
+pub fn serve<F, C>(submit: F, cancel: C)
 where
     F: Fn(Request) -> bool + Send + Sync + 'static,
+    C: Fn(String) + Send + Sync + 'static,
 {
     let submit = std::sync::Arc::new(submit);
+    let cancel = std::sync::Arc::new(cancel);
     std::thread::spawn(move || {
         let Ok(listener) = TcpListener::bind(("127.0.0.1", PORT)) else {
             eprintln!("agent: glass proxy could not bind 127.0.0.1:{PORT}");
@@ -158,12 +217,13 @@ where
         };
         for conn in listener.incoming().flatten() {
             let submit = std::sync::Arc::clone(&submit);
-            std::thread::spawn(move || handle_client(conn, &*submit));
+            let cancel = std::sync::Arc::clone(&cancel);
+            std::thread::spawn(move || handle_client(conn, &*submit, &*cancel));
         }
     });
 }
 
-fn handle_client<F: Fn(Request) -> bool>(mut stream: TcpStream, submit: &F) {
+fn handle_client<F: Fn(Request) -> bool, C: Fn(String)>(mut stream: TcpStream, submit: &F, cancel: &C) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(cloned) = stream.try_clone() else { return };
@@ -217,7 +277,11 @@ fn handle_client<F: Fn(Request) -> bool>(mut stream: TcpStream, submit: &F) {
         return;
     }
 
+    let started = Instant::now();
+    let req_timeout = request_timeout(&method, &path);
+    let req_label = format!("{method} {path}");
     let id = format!("g{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    let cancel_id = id.clone();
     let (tx, rx) = mpsc::channel();
     let req = Request {
         id,
@@ -232,15 +296,29 @@ fn handle_client<F: Fn(Request) -> bool>(mut stream: TcpStream, submit: &F) {
         write_http(&mut stream, 503, "application/json", None, br#"{"error":"agent unavailable"}"#);
         return;
     }
-    match rx.recv_timeout(TIMEOUT) {
-        Ok(resp) => write_http(
-            &mut stream,
-            resp.status,
-            &resp.content_type,
-            resp.content_encoding.as_deref(),
-            &resp.body,
-        ),
-        Err(_) => write_http(&mut stream, 504, "application/json", None, br#"{"error":"glass timeout"}"#),
+    match rx.recv_timeout(req_timeout) {
+        Ok(resp) => {
+            if resp.status >= 400 || started.elapsed() >= Duration::from_secs(5) {
+                println!(
+                    "agent: glass {req_label} -> {} ({} ms, {} B)",
+                    resp.status,
+                    started.elapsed().as_millis(),
+                    resp.body.len()
+                );
+            }
+            write_http(
+                &mut stream,
+                resp.status,
+                &resp.content_type,
+                resp.content_encoding.as_deref(),
+                &resp.body,
+            );
+        }
+        Err(_) => {
+            cancel(cancel_id);
+            println!("agent: glass {req_label} -> 504 timeout ({} ms)", started.elapsed().as_millis());
+            write_http(&mut stream, 504, "application/json", None, br#"{"error":"glass timeout"}"#);
+        }
     }
 }
 
@@ -357,5 +435,93 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.content_type, "image/jpeg");
         assert_eq!(resp.body, b"hello world");
+        assert_eq!(broker.in_flight(), 0);
+        assert!(broker.recently_active(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn in_flight_eviction_cancel_and_close_timeout() {
+        assert_eq!(request_timeout("POST", "/v1/close"), CLOSE_TIMEOUT);
+        assert_eq!(request_timeout("POST", "/v1/close?session=s1"), CLOSE_TIMEOUT);
+        assert_eq!(request_timeout("GET", "/health"), HEALTH_TIMEOUT);
+        assert_eq!(request_timeout("POST", "/v1/open"), TIMEOUT);
+
+        let mut broker = Broker::default();
+        assert_eq!(broker.in_flight(), 0);
+        assert!(!broker.recently_active(Duration::from_secs(5)));
+
+        // Offline request does not mark active or leave pending.
+        let (tx0, rx0) = mpsc::channel();
+        assert!(broker.start(
+            Request {
+                id: "g0".into(),
+                method: "POST".into(),
+                path: "/v1/open".into(),
+                content_type: None,
+                accept_encoding: None,
+                body: Vec::new(),
+                reply: tx0,
+            },
+            false,
+        ).is_none());
+        assert_eq!(rx0.recv_timeout(Duration::from_secs(1)).unwrap().status, 503);
+        assert_eq!(broker.in_flight(), 0);
+        assert!(!broker.recently_active(Duration::from_secs(5)));
+
+        // Cancel immediately clears in_flight.
+        let (tx1, _rx1) = mpsc::channel();
+        assert!(broker.start(
+            Request {
+                id: "g1".into(),
+                method: "POST".into(),
+                path: "/v1/close".into(),
+                content_type: None,
+                accept_encoding: None,
+                body: Vec::new(),
+                reply: tx1,
+            },
+            true,
+        ).is_some());
+        assert_eq!(broker.in_flight(), 1);
+        assert!(broker.recently_active(Duration::from_secs(5)));
+        assert!(broker.cancel("g1"));
+        assert_eq!(broker.in_flight(), 0);
+
+        // Expired entries are ignored by in_flight() and purged by evict_expired().
+        let (tx2, _rx2) = mpsc::channel();
+        broker.pending.insert(
+            "stale".into(),
+            Pending {
+                reply: tx2,
+                chunks: Vec::new(),
+                started: Instant::now() - Duration::from_secs(30),
+                timeout: CLOSE_TIMEOUT,
+            },
+        );
+        assert_eq!(broker.in_flight(), 0);
+        broker.evict_expired();
+        assert!(broker.pending.is_empty());
+    }
+
+    #[test]
+    fn fail_all_offline_unblocks_pending_with_503() {
+        let mut broker = Broker::default();
+        let (tx, rx) = mpsc::channel();
+        assert!(broker.start(
+            Request {
+                id: "g9".into(),
+                method: "GET".into(),
+                path: "/v1/tile?idx=0".into(),
+                content_type: None,
+                accept_encoding: None,
+                body: Vec::new(),
+                reply: tx,
+            },
+            true,
+        ).is_some());
+        assert_eq!(broker.in_flight(), 1);
+        broker.fail_all_offline();
+        assert_eq!(broker.in_flight(), 0);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap().status, 503);
     }
 }
