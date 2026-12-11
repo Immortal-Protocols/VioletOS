@@ -1,0 +1,18 @@
+{
+  "version": "16",
+  "date": "10 December",
+  "features": [
+    {
+      "title": "Faster Violet Glass",
+      "line": "Web pages in Ladybird stream more reliably from your Mac over Wi-Fi or remote relay.",
+      "phones": "both",
+      "mark": "browser"
+    },
+    {
+      "title": "Steadier cellular modem",
+      "line": "Loads modem IPA firmware cleanly from storage to prevent 20-minute resets.",
+      "phones": "play",
+      "mark": "wifi"
+    }
+  ]
+}
