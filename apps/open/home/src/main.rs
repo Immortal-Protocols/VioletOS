@@ -1484,6 +1484,8 @@ fn main() {
             // gives way under it and comes back (land.rs)
             // (taken back: the app was caught again before it arrived)
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
+                let look_changed = violet::faceplate::refresh();
+                home.index = violet::faceplate::look().is("home", "index");
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 let prev = s.apps.clone();
                 let prev_mac_offer = s.mac_offer.clone();
@@ -1498,7 +1500,8 @@ fn main() {
                     grid.set(0.0);
                 }
                 s.apps = home.layout.visible(&installed, visit);
-                if prev != s.apps || moved || prev_mac_offer != s.mac_offer {
+                home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
+                if prev != s.apps || moved || prev_mac_offer != s.mac_offer || look_changed {
                     art.prepare(&fonts, &s.apps);
                     home.arrange(&s.apps);
                     drop_landing(&mut landing, &mut stage);

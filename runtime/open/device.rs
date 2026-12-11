@@ -1285,7 +1285,7 @@ impl Runtime {
     pub fn agent_paired(&self) -> bool {
         self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true)
     }
-    fn settings_text(&self) -> String {
+    pub(super) fn settings_text(&self) -> String {
         self.fs.with(SETTINGS, |d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
     pub(super) fn setting(&self, key: &str) -> Option<String> {

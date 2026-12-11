@@ -153,6 +153,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     private var homeStartedAtUptime: DispatchTime?
     private var bootHealthyAtUptime: DispatchTime?
     private var launchGeneration = 0
+    private var twinAppliedLaunchGeneration = -1
     private var stopEpoch: UInt64 = 0
     private var watchdogDispatchedForGen = -1
     private var activeResolved: ResolvedEmulatorSource?
@@ -2074,6 +2075,13 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 compositorTelemetry = ramInspector.readCompositorTelemetry()
                 powerState = ramInspector.readPowerState()
                 shmTelemetry = ramInspector.shmRing.readTelemetry()
+                let bootGen = currentLaunchGeneration()
+                if state == .running, ramInspector.shmRing.isGuestReady, twinAppliedLaunchGeneration != bootGen {
+                    twinAppliedLaunchGeneration = bootGen
+                    Task.detached(priority: .utility) {
+                        await AppDelegate.shared.phoneTwinSync.reapplyCachedMirrorIfNeeded()
+                    }
+                }
             }
             checkBootWatchdog()
         }
@@ -4435,7 +4443,14 @@ struct PhonePanel: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text("Violet").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
-                        EmulatorLayerBadge(status: emulator.osStatus)
+                        if phoneTwin.status.mode == .mirrored {
+                            EmulatorTwinBadge(generation: phoneTwin.status.appliedGeneration)
+                            if emulator.osStatus.layer != .stock {
+                                EmulatorLayerBadge(status: emulator.osStatus)
+                            }
+                        } else {
+                            EmulatorLayerBadge(status: emulator.osStatus)
+                        }
                         if emulator.on || emulator.state == .running {
                             EmulatorAccelBadge(
                                 accel: emulator.activeAccelerator,
@@ -4512,7 +4527,7 @@ struct PhonePanel: View {
                         .foregroundStyle(Violet.inkSoft)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    Button(twinActionBusy ? "Resetting…" : "Reset Preview to stock VioletOS") {
+                    Button(twinActionBusy ? "Resetting…" : "Stock OS") {
                         twinActionBusy = true
                         Task { @MainActor in
                             defer { twinActionBusy = false }
@@ -4523,6 +4538,28 @@ struct PhonePanel: View {
                     .disabled(twinActionBusy || phoneTwin.status.syncing)
                     .help("Clear mirrored phone state and return Preview to stock VioletOS")
                     .accessibilityIdentifier("phone_twin.reset_stock")
+                }
+                .padding(.bottom, 6)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("phone_twin.status_row")
+            } else if let mirrorPhoneKey = phoneTwin.status.phoneKey ?? host.physicalPhone?.key {
+                HStack(spacing: 6) {
+                    Text("Stock OS")
+                        .font(Violet.text(11))
+                        .foregroundStyle(Violet.inkSoft)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button(twinActionBusy || phoneTwin.status.syncing ? "Mirroring…" : "Mirror phone") {
+                        twinActionBusy = true
+                        Task { @MainActor in
+                            defer { twinActionBusy = false }
+                            _ = try? await phoneTwin.syncNow(phoneKey: mirrorPhoneKey, force: true)
+                        }
+                    }
+                    .buttonStyle(Pill(kind: .dark, height: 22))
+                    .disabled(twinActionBusy || phoneTwin.status.syncing)
+                    .help("Mirror your physical Violet phone's apps and appearance into Preview")
+                    .accessibilityIdentifier("phone_twin.sync_now")
                 }
                 .padding(.bottom, 6)
                 .accessibilityElement(children: .contain)
@@ -5011,9 +5048,19 @@ extension Emulator: PhoneTwinPreviewApplier {
         prefsFileURL: URL?,
         clearPrefs: Bool
     ) async throws {
-        let shmReady = ramInspector.isAttached && ramInspector.shmRing.isGuestReady
+        var shmReady = ramInspector.isAttached && ramInspector.shmRing.isGuestReady
+        if !shmReady {
+            // Wait briefly for QEMU to finish booting VSHM rather than silently dropping the delta.
+            for _ in 0..<48 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if ramInspector.isAttached && ramInspector.shmRing.isGuestReady {
+                    shmReady = true
+                    break
+                }
+            }
+        }
         guard shmReady else {
-            return
+            throw PhoneTwinError.applyFailed("Preview emulator VSHM is not ready yet.")
         }
         try await Task.detached(priority: .userInitiated) { [ramInspector] in
             for name in removedAppNames {
@@ -5041,6 +5088,9 @@ extension Emulator: PhoneTwinPreviewApplier {
                 _ = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
             }
         }.value
+        await MainActor.run {
+            self.twinAppliedLaunchGeneration = self.currentLaunchGeneration()
+        }
     }
 
     func resetPreviewToStock(mirroredAppNames: [String]) async throws {
@@ -5051,6 +5101,7 @@ extension Emulator: PhoneTwinPreviewApplier {
                     _ = ramInspector.shmRing.uninstallApp(name: name)
                 }
                 _ = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
+                _ = ramInspector.shmRing.pushData(relativePath: "home.layout", data: Data())
             }.value
         }
         let running = await MainActor.run { self.on }

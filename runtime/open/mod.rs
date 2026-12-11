@@ -1910,7 +1910,123 @@ impl Runtime {
             }
             pos += chunk;
         }
+        // Phone Twin pushes non-secret shared preferences to `/data/twin_prefs.blob`.
+        // Apply them into `/data/.settings` (preserving local/excluded keys, bumping `fp.rev`,
+        // and notifying Home) so Preview visually mirrors the phone's theme, Studio mode, and prefs.
+        if rel == "twin_prefs.blob" && offset == 0 && !append {
+            self.apply_twin_prefs_blob(data, now);
+        }
         true
+    }
+
+    /// Apply a Phone Twin preferences blob (`key=value\n`, or empty to clear mirrored prefs)
+    /// into `/data/.settings`, preserving excluded/local keys and bumping `fp.rev` so Home refreshes.
+    fn apply_twin_prefs_blob(&mut self, data: &[u8], now: u32) {
+        let mut entries: alloc::collections::BTreeMap<String, String> = alloc::collections::BTreeMap::new();
+        let mut old_rev: u64 = 0;
+        for line in self.settings_text().lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            if k == "fp.rev" {
+                old_rev = old_rev.max(v.trim().parse::<u64>().unwrap_or(0));
+            }
+            // Keep all local/excluded keys untouched (network, wifi, agent, ui, security, etc.).
+            if twin::is_excluded_pref_entry(k, v) {
+                entries.insert(String::from(k), String::from(v));
+            }
+        }
+        let mut new_rev: u64 = 0;
+        if let Ok(raw) = core::str::from_utf8(data) {
+            let filtered = twin::filter_mirrorable_prefs(raw);
+            for line in filtered.lines() {
+                let Some((k, v)) = line.split_once('=') else { continue };
+                if k == "fp.rev" {
+                    new_rev = new_rev.max(v.trim().parse::<u64>().unwrap_or(0));
+                }
+                entries.insert(String::from(k), String::from(v));
+            }
+        }
+        // Always advance `fp.rev` so Faceplate apps (especially Home) reload look/theme/Studio state.
+        let bumped_rev = old_rev.max(new_rev).saturating_add(1);
+        let mut rev_str = String::new();
+        twin::push_u64(&mut rev_str, bumped_rev);
+        entries.insert(String::from("fp.rev"), rev_str);
+
+        let mut merged = String::new();
+        for (k, v) in entries {
+            if merged.len() + k.len() + 1 + v.len() + 1 > twin::MAX_PREFS_BYTES {
+                break;
+            }
+            merged.push_str(&k);
+            merged.push('=');
+            merged.push_str(&v);
+            merged.push('\n');
+        }
+        if self.fs.replace(manifest::SETTINGS, merged.as_bytes(), now) {
+            let _ = data::sync(&mut self.fs);
+            self.apps_changed();
+            log!("twin prefs applied to {} (fp.rev={}, {} bytes)", manifest::SETTINGS, bumped_rev, merged.len());
+        }
+    }
+
+    /// Ensure `/apps/.home` contains `<name>\t<title>` for a RAM-installed raw app so Home displays it.
+    pub(super) fn upsert_home_title(&mut self, name: &str, title: &str) {
+        let clean = if title.is_empty() { name } else { title };
+        let old = self.fs.contents(appstore::TITLES)
+            .map(|d| String::from_utf8_lossy(d).into_owned())
+            .unwrap_or_default();
+        let mut out = String::new();
+        let mut found = false;
+        for line in old.lines() {
+            let existing = line.split('\t').next().unwrap_or("");
+            if existing.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            if existing == name {
+                out.push_str(name);
+                out.push('\t');
+                out.push_str(clean);
+                found = true;
+            } else {
+                out.push_str(line);
+            }
+        }
+        if !found {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(name);
+            out.push('\t');
+            out.push_str(clean);
+        }
+        out.push('\n');
+        if let Some(f) = self.fs.writable(appstore::TITLES, true, true, 0) {
+            *f = out.into_bytes();
+        }
+    }
+
+    /// Remove `<name>` from `/apps/.home` when a RAM-installed raw app is uninstalled.
+    pub(super) fn remove_home_title(&mut self, name: &str) {
+        let Some(old) = self.fs.contents(appstore::TITLES).map(|d| String::from_utf8_lossy(d).into_owned()) else {
+            return;
+        };
+        let mut out = String::new();
+        for line in old.lines() {
+            let existing = line.split('\t').next().unwrap_or("");
+            if existing.is_empty() || existing == name {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        out.push('\n');
+        if let Some(f) = self.fs.writable(appstore::TITLES, true, true, 0) {
+            *f = out.into_bytes();
+        }
     }
 
     /// Shared raw `/apps/<name>` staging helper used by both `usb_installs` and VSHM.
@@ -1948,6 +2064,12 @@ impl Runtime {
 
     /// Commits a staged raw `/apps/.<name>.part` install to `/apps/<name>`.
     pub(super) fn finish_raw_app_install(&mut self, name: &str, total_len: usize) -> bool {
+        self.finish_raw_app_install_titled(name, name, total_len)
+    }
+
+    /// Commits a staged raw `/apps/.<name>.part` install to `/apps/<name>`, updates `/apps/.home`
+    /// for non-image apps, and broadcasts `LIFECYCLE_APPS_CHANGED` so Home refreshes live.
+    pub(super) fn finish_raw_app_install_titled(&mut self, name: &str, title: &str, total_len: usize) -> bool {
         let valid = !name.is_empty() && !name.contains('/') && !name.starts_with('.');
         if !valid || total_len == 0 {
             return false;
@@ -1957,7 +2079,10 @@ impl Runtime {
         let ok = self.fs.contents(&staged).map_or(false, |d| d.len() == total_len) && self.fs.rename(&staged, &path).is_ok();
         if ok {
             log!("installed {} ({} bytes)", path, total_len);
-            self.shell.dirty = true;
+            if !self.fs.local().has_image_app(name) {
+                self.upsert_home_title(name, title);
+            }
+            self.finish_app_change(name, false);
         }
         ok
     }

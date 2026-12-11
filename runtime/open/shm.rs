@@ -551,7 +551,21 @@ mod imp {
                             let resp = alloc::format!("{{\"ok\":true,\"uninstalled\":\"{}\"}}", name);
                             (0, 0, 0, resp.into_bytes())
                         }
-                        Err(e) => (-1, 0, 0, format_err_json(e)),
+                        Err(e) => {
+                            // Phone Twin mirrors raw `/apps/<name>` entries into RAM `self.fs`
+                            // (outside `self.store`). Support uninstalling them cleanly too.
+                            let path = appstore::app_path(name);
+                            if !self.fs.local().has_image_app(name) && self.fs.stat(&path).is_some() {
+                                self.reap_named(name);
+                                let _ = self.fs.unlink(&path, false);
+                                self.remove_home_title(name);
+                                self.finish_app_change(name, true);
+                                let resp = alloc::format!("{{\"ok\":true,\"uninstalled\":\"{}\"}}", name);
+                                (0, 0, 0, resp.into_bytes())
+                            } else {
+                                (-1, 0, 0, format_err_json(e))
+                            }
+                        }
                     }
                 }
                 CMD_INSTALL_BEGIN => {
@@ -634,7 +648,10 @@ mod imp {
                         None
                     };
                     let ok = if pi.raw_elf {
-                        self.finish_raw_app_install(&pi.name, total_len as usize)
+                        if pi.replace {
+                            self.reap_named(&pi.name);
+                        }
+                        self.finish_raw_app_install_titled(&pi.name, &pi.title, total_len as usize)
                     } else {
                         let _lowered = sys::Lowered::new();
                         let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;

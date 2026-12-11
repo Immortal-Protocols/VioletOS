@@ -1053,6 +1053,39 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         )
     }
 
+    // MARK: - Re-apply Cached Mirror on Preview Boot / Restart
+
+    /// Re-applies the persisted mirrored snapshot from the local content-addressed blob cache
+    /// into a freshly booted QEMU Preview session (zero network traffic).
+    func reapplyCachedMirrorIfNeeded() async {
+        let (mode, manifest, inFlight) = stateLock.withLock {
+            (persisted.mode, persisted.appliedManifest, syncInFlight)
+        }
+        guard mode == .mirrored, let manifest, !inFlight, let applier else {
+            return
+        }
+        // Build a full delta from nil -> manifest so every cached mirrored app + prefs blob is applied.
+        let fullDelta = PhoneTwinStore.computeDelta(previous: nil, next: manifest)
+        do {
+            let staging = try store.prepareStaging(manifest: manifest, delta: fullDelta)
+            do {
+                try await applier.applyTwinDelta(
+                    addedOrUpdatedApps: staging.appItems,
+                    removedAppNames: [],
+                    prefsFileURL: staging.prefsURL,
+                    clearPrefs: false
+                )
+                try store.commitStaging(staging)
+                onLog?("Phone Twin: re-applied cached mirror (gen \(manifest.stateGeneration), \(manifest.apps.count) apps) into Preview.")
+            } catch {
+                store.discardStaging(staging)
+                onLog?("Phone Twin: cached mirror re-apply failed: \(error.localizedDescription)")
+            }
+        } catch {
+            onLog?("Phone Twin: cached mirror staging skipped: \(error.localizedDescription)")
+        }
+    }
+
     // MARK: - Reset Preview to Stock VioletOS
 
     @discardableResult
