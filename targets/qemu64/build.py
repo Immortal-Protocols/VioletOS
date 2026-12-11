@@ -114,8 +114,9 @@ def boot_image(out, board, kernel, root, root_entry, common, run, verify=None):
     loader_pa = address("loader")
     tables_pa = loader_pa + layout.PAGE
     tables, lower, upper = layout.boot_tables(tables_pa, kernel_va, address("kernel"), address("kernel", "size"))
+    distributor = boards.number(board["devices"]["gic_distributor"]["pa"], "gic")
     redistributor = boards.number(board["devices"]["gic_redistributor"]["pa"], "gic")
-    defines = {"GICR_IGROUPR0": redistributor + 0x10080, "TABLE_LOWER": lower, "TABLE_UPPER": upper,
+    defines = {"GICD_BASE": distributor, "GICR_IGROUPR0": redistributor + 0x10080, "TABLE_LOWER": lower, "TABLE_UPPER": upper,
                "CORES": cores(board),
                "ROOT_PA_START": address("root"), "ROOT_PA_END": address("root") + len(root),
                "ROOT_PV_OFFSET": address("root") - root_va, "ROOT_ENTRY": root_entry, "KERNEL_ENTRY": kernel_entry}

@@ -305,11 +305,15 @@ static unsigned heartbeat;
 #endif
 #ifdef VIOLET_FOGONA
 enum { TOUCH_GIC_IRQ = 259, TOUCH_INJECT_BADGE = 1u << 21, TOUCH_EVENT_PRIORITY = 151 };
+#elif defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA) && VM_AARCH64 && !defined(VIOLET_TEST_ISOLATION)
+enum { TOUCH_GIC_IRQ = 33, TOUCH_EVENT_PRIORITY = 151, TOUCH_RING_VA = 0x0c0e0000 };
 #else
 enum { TOUCH_GIC_IRQ = 203, TOUCH_EVENT_PRIORITY = OPEN_EVENT_PRIORITY };
 #endif
 enum { TOUCH_IRQ_BADGE = 1u << 20, OPEN_TOUCH_BADGE = 1u << 26,
-       TOUCH_SLOT_IRQ = 9, TOUCH_SLOT_OPEN = 10, TOUCH_SLOT_TCB = 11 };
+       OPEN_SHM_BADGE = 1u << 25,
+       TOUCH_SLOT_IRQ = 9, TOUCH_SLOT_OPEN = 10, TOUCH_SLOT_TCB = 11,
+       TOUCH_SLOT_SHM_WAKE = 12 };
 static struct process procs[TOTAL];
 // Whether Storage takes requests yet: a page Storage writes STORAGE_SERVING
 // into when it reaches its request loop (services/storage/storage.rs
@@ -1094,6 +1098,21 @@ static struct device_page devices[] = {
     {OPEN_RT, 0x4910c000, 0x0950c000, 0}, {OPEN_RT, 0x4910d000, 0x0950d000, 0},
     {OPEN_RT, 0x4910e000, 0x0950e000, 0}, {OPEN_RT, 0x4910f000, 0x0950f000, 0},
     {OPEN_RT, 0x49110000, 0x09510000, 0},
+    // Unified QEMU shared-memory ring (VSHM, 448 KiB at 0x49120000..0x4918ffff,
+    // 16 KiB-aligned): Display-only touch frames/acks first, then Open Runtime
+    // control/event/log/cmd/bulk pages.
+    {DISPLAY, 0x49120000, 0x09808000, 0}, {DISPLAY, 0x49121000, 0x09809000, 0},
+    {DISPLAY, 0x49122000, 0x0980a000, 0},
+    {OPEN_RT, 0x49124000, 0x09524000, 0},
+    {OPEN_RT, 0x49128000, 0x09528000, 0},
+    {OPEN_RT, 0x49129000, 0x09529000, 0}, {OPEN_RT, 0x4912a000, 0x0952a000, 0},
+    {OPEN_RT, 0x4912b000, 0x0952b000, 0}, {OPEN_RT, 0x4912c000, 0x0952c000, 0},
+    {OPEN_RT, 0x49130000, 0x09530000, 0, 16},
+    {OPEN_RT, 0x49140000, 0x09540000, 0, 16},
+    {OPEN_RT, 0x49150000, 0x09550000, 0, 16},
+    {OPEN_RT, 0x49160000, 0x09560000, 0, 16},
+    {OPEN_RT, 0x49170000, 0x09570000, 0, 16},
+    {OPEN_RT, 0x49180000, 0x09580000, 0, 16},
 #endif
     {STORAGE, 0x49200000, 0x0b000000, 0},
     {RADIO, 0x49201000, 0x09002000, 0},   {RADIO, 0x49202000, 0x09005000, 0},
@@ -1746,15 +1765,16 @@ static void open_runtime(void) {
     display_open_wake_granted = true;
   }
 #endif
-#if defined(VIOLET_MOTO) || defined(VIOLET_FOGONA)
+#if defined(VIOLET_MOTO) || defined(VIOLET_FOGONA) || (defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA) && VM_AARCH64 && !defined(VIOLET_TEST_ISOLATION))
   // Touch interrupts (services/touch/events.c): the controller's interrupt line
-  // (Moto EINT 10 -> GIC 203; Fogona TLMM summary GPIO80 -> GIC 259) reaches
-  // Touch's bound notification. Touch reads each report as it arrives into a
-  // ring Display maps read-only at 0x09807000 (Display routes every touch,
-  // system/compositor/server.rs), then signals Display's notification. While
-  // nothing covers the Open Runtime's rows Display passes the signal on to the
-  // Open Runtime's, which asks Display for its touches; while the lock screen,
-  // the pad or a prompt is up it reads them itself and the Open Runtime is not
+  // (Moto EINT 10 -> GIC 203; Fogona TLMM summary GPIO80 -> GIC 259; QEMU
+  // PL011 UART0 RX/RT doorbell -> GIC 33) reaches Touch's bound notification.
+  // Touch reads each report (or VSHM doorbell) as it arrives and signals
+  // Display's notification (and on QEMU VSHM cmd/bulk doorbells, OPEN_RT via
+  // TOUCH_SLOT_SHM_WAKE without waking Display or leaking timing). While nothing
+  // covers the Open Runtime's rows Display passes the signal on to the Open
+  // Runtime's, which asks Display for its touches; while the lock screen, the
+  // pad or a prompt is up it reads them itself and the Open Runtime is not
   // woken. (Without Display's notification Touch signals the Open Runtime.)
   // The mark in word 0 tells Touch its capabilities are in place.
   if (procs[TOUCH].package) {
@@ -1800,6 +1820,9 @@ static void open_runtime(void) {
         } else {
           grant(&procs[TOUCH].task, TOUCH_SLOT_OPEN, wake, OPEN_TOUCH_BADGE, false);
         }
+#if defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA) && VM_AARCH64
+        grant(&procs[TOUCH].task, TOUCH_SLOT_SHM_WAKE, wake, OPEN_SHM_BADGE, false);
+#endif
 #ifdef VIOLET_FOGONA
         seL4_CPtr badged_inject = next_slot++;
         check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged_inject, SEL4_DEPTH,
@@ -2517,9 +2540,11 @@ static void wire(void) {
     if (d.id == OPEN_RT && bt_page(d.va)) t = bt_task(t);
     if (!t || !t->pd)
       continue;
-    // The root key blob (crypt cluster) is read-only to Storage, so a
-    // stray write there cannot destroy the only copy of the key.
-    seL4_CapRights_t rights = d.pa == 0x49003000 ? seL4_CanRead : seL4_AllRights;
+    // The root key blob (crypt cluster) and host-to-guest VSHM rings are
+    // read-only to their guest processes so a bug cannot overwrite them.
+    bool ro = d.pa == 0x49003000 || d.pa == 0x49120000 || d.pa == 0x49121000 ||
+              d.pa == 0x49124000 || (d.pa >= 0x49140000 && d.pa <= 0x49180000);
+    seL4_CapRights_t rights = ro ? seL4_CanRead : seL4_AllRights;
 #if VM_AARCH64
     seL4_ARM_VMAttributes attrs = seL4_ARM_ExecuteNever;
     if (d.pa >= 0x40000000) attrs |= seL4_ARM_PageCacheable;

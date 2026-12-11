@@ -430,6 +430,7 @@ final class MacChat: ObservableObject {
                         "layer": os.layer.rawValue,
                         "overrideActive": os.overrideActive,
                         "bootVerified": os.bootState.verified,
+                        "shm": emu.ramInspector.shmRing.statsSnapshot(),
                         "supportDir": emu.supportDirectory.path,
                         "socketPath": EmulatorControlServer.shared.socketPath ?? "",
                     ]
@@ -484,6 +485,28 @@ final class MacChat: ObservableObject {
                     case "wake":
                         let ok = emu.wake()
                         reply(ok, ["ok": ok, "action": "wake"])
+                    case "text":
+                        guard let text = args["text"] as? String else {
+                            reply(false, ["ok": false, "error": "Missing 'text' argument."])
+                            return
+                        }
+                        let res = try await emu.sendText(text)
+                        reply(res.ok, ["ok": res.ok, "action": "text", "events": res.arg0, "roundTripUs": res.roundTripUs])
+                    case "key":
+                        let code = UInt16(clamping: max(0, args["code"] as? Int ?? Int(EmulatorShmRing.keyHome)))
+                        let actionVal = UInt32(args["keyAction"] as? Int ?? 2)
+                        let res = try await emu.sendKey(code: code, action: actionVal)
+                        reply(res.ok, ["ok": res.ok, "action": "key", "code": code, "roundTripUs": res.roundTripUs])
+                    case "multitouch":
+                        let rawContacts = (args["contacts"] as? [[String: Any]]) ?? []
+                        let contacts: [ShmTouchContact] = rawContacts.prefix(EmulatorShmRing.maxContacts).compactMap { c in
+                            guard let x = c["x"] as? Int, let y = c["y"] as? Int else { return nil }
+                            let slot = UInt8(clamping: max(0, min(15, c["slot"] as? Int ?? 0)))
+                            let st = UInt8(clamping: max(1, min(3, c["state"] as? Int ?? 2)))
+                            return ShmTouchContact(x: x, y: y, slotId: slot, state: st)
+                        }
+                        let sent = emu.sendMultiTouch(contacts: contacts, resetAll: contacts.isEmpty)
+                        reply(sent.ok, ["ok": sent.ok, "action": "multitouch", "seq": sent.seq])
                     default:
                         reply(false, ["ok": false, "error": "Unsupported input action: \(action)"])
                     }

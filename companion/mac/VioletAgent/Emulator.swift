@@ -55,6 +55,7 @@ final class Emulator: ObservableObject {
     @Published private(set) var osStatus: EmulatorOSStatus
     @Published private(set) var compositorTelemetry: EmulatorCompositorTelemetry?
     @Published private(set) var powerState: EmulatorPowerState?
+    @Published private(set) var shmTelemetry: ShmTelemetry?
     @Published private(set) var lastActionError: String?
     @Published private(set) var activeAccelerator: EmulatorAccelerator = .tcg
     @Published private(set) var configuredAccelPolicy: EmulatorAccelPolicy = .auto
@@ -90,6 +91,9 @@ final class Emulator: ObservableObject {
     private var ramPath: String?
     private var touchFD: Int32 = -1
     private let touchLock = NSLock()
+    private var primaryTouchDown = false
+    private var lastTouchX = 0
+    private var lastTouchY = 0
     private var activeQMPURL: URL?
     private var activeQMPNeedsCleanup = false
     private var activeSessionUUID: String?
@@ -509,6 +513,9 @@ final class Emulator: ObservableObject {
         guard on, let qmpURL = activeQMPURL else {
             throw EmulatorControlError.conflict("Emulator is not running with an active QMP socket.")
         }
+        let targetRamURL = ramPath.map { URL(fileURLWithPath: $0) }
+        ramInspector.shmRing.rotateSessionBeforeReset(ramURL: targetRamURL)
+        shmTelemetry = nil
         let ok = await Task.detached(priority: .userInitiated) {
             EmulatorQMP.systemReset(socketURL: qmpURL, timeout: 3.0)
         }.value
@@ -785,6 +792,8 @@ final class Emulator: ObservableObject {
             let truncRes = ftruncate(ramFD, Self.ramSize)
             Darwin.close(ramFD)
             guard truncRes == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+
+            _ = EmulatorShmRing.prepareGuestRAMBeforeLaunch(ramURL: ramURL)
 
             let relay = EmulatorNetRelay(ramURL: ramURL, localCompanionDirectory: AppDelegate.shared.localCompanionDirectory)
             try relay.start()
@@ -1127,10 +1136,32 @@ final class Emulator: ObservableObject {
     @discardableResult
     func touchPixel(x: Int, y: Int, down: Bool) -> Bool {
         guard on else { return false }
+        let px = max(0, min(Self.width - 1, x))
+        let py = max(0, min(Self.height - 1, y))
+        if ramInspector.shmRing.isDisplayReady {
+            touchLock.lock()
+            let state: UInt8
+            let tx: Int
+            let ty: Int
+            if down {
+                state = primaryTouchDown ? 2 : 1
+                tx = px
+                ty = py
+                lastTouchX = px
+                lastTouchY = py
+                primaryTouchDown = true
+            } else {
+                state = 3
+                tx = (x == 0 && y == 0) ? lastTouchX : px
+                ty = (x == 0 && y == 0) ? lastTouchY : py
+                primaryTouchDown = false
+            }
+            touchLock.unlock()
+            let contact = ShmTouchContact(x: tx, y: ty, slotId: 0, state: state)
+            return ramInspector.shmRing.sendTouchFrame(contacts: [contact], resetAll: !down).ok
+        }
         var report = [UInt8](repeating: 0, count: 6)
         if down {
-            let px = max(0, min(Self.width - 1, x))
-            let py = max(0, min(Self.height - 1, y))
             report = [9, UInt8(px >> 4), UInt8(py >> 4), UInt8(((px & 15) << 4) | (py & 15)), 1, 1]
         }
         touchLock.lock()
@@ -1146,6 +1177,44 @@ final class Emulator: ObservableObject {
                 else { return false }
             }
             return true
+        }
+    }
+
+    @discardableResult
+    func sendMultiTouch(contacts: [ShmTouchContact], resetAll: Bool = false) -> (ok: Bool, seq: UInt32) {
+        guard on, ramInspector.shmRing.isDisplayReady else { return (false, 0) }
+        return ramInspector.shmRing.sendTouchFrame(contacts: contacts, resetAll: resetAll)
+    }
+
+    func sendText(_ text: String) async throws -> ShmCmdResult {
+        guard on, ramInspector.shmRing.isGuestReady else {
+            throw EmulatorControlError.unavailable("Emulator VSHM command ring is not ready.")
+        }
+        return await Task.detached(priority: .userInteractive) { [ramInspector] in
+            ramInspector.shmRing.pushText(text)
+        }.value
+    }
+
+    func sendKey(code: UInt16, action: UInt32 = 2) async throws -> ShmCmdResult {
+        guard on, ramInspector.shmRing.isGuestReady else {
+            throw EmulatorControlError.unavailable("Emulator VSHM command ring is not ready.")
+        }
+        return await Task.detached(priority: .userInteractive) { [ramInspector] in
+            ramInspector.shmRing.sendKey(code: code, action: action)
+        }.value
+    }
+
+    func sendTextAsync(_ text: String) {
+        guard on, ramInspector.shmRing.isGuestReady else { return }
+        Task.detached(priority: .userInteractive) { [ramInspector] in
+            _ = ramInspector.shmRing.pushText(text)
+        }
+    }
+
+    func sendKeyAsync(_ code: UInt16, action: UInt32 = 2) {
+        guard on, ramInspector.shmRing.isGuestReady else { return }
+        Task.detached(priority: .userInteractive) { [ramInspector] in
+            _ = ramInspector.shmRing.sendKey(code: code, action: action)
         }
     }
 
@@ -1180,6 +1249,16 @@ final class Emulator: ObservableObject {
 
     func homeGesture() async throws {
         guard on else { throw EmulatorControlError.conflict("Emulator is not running.") }
+        if ramInspector.shmRing.isGuestReady {
+            let res = await Task.detached(priority: .userInteractive) { [ramInspector] in
+                ramInspector.shmRing.goHome()
+            }.value
+            if !res.ok {
+                throw EmulatorControlError.internalError(res.errorMessage ?? "Failed to go Home via VSHM.")
+            }
+            shmTelemetry = ramInspector.shmRing.readTelemetry()
+            return
+        }
         // Matches `targets/qemu/faceplate_viewer.py::swipe_home`.
         guard touchPixel(x: 359, y: 1586, down: true) else {
             throw EmulatorControlError.unavailable("Touch channel is not ready.")
@@ -1195,13 +1274,24 @@ final class Emulator: ObservableObject {
     // MARK: - Power, Screenshots, Logs, Apps & Data
 
     func pressPowerKey(holdMs: Int = 120) -> Bool {
+        if holdMs < 400, ramInspector.shmRing.isGuestReady {
+            let ok = ramInspector.shmRing.power(op: 2).ok
+            shmTelemetry = ramInspector.shmRing.readTelemetry()
+            publishPowerState(ramInspector.readPowerState())
+            return ok
+        }
         let ok = ramInspector.pressPowerKey(holdMs: holdMs)
         publishPowerState(ramInspector.readPowerState())
         return ok
     }
 
     func wake() -> Bool {
-        let ok = ramInspector.wake()
+        var ok = false
+        if ramInspector.shmRing.isGuestReady {
+            ok = ramInspector.shmRing.power(op: 0).ok
+            shmTelemetry = ramInspector.shmRing.readTelemetry()
+        }
+        ok = ramInspector.wake() || ok
         publishPowerState(ramInspector.readPowerState())
         return ok
     }
@@ -1296,11 +1386,31 @@ final class Emulator: ObservableObject {
 
     @MainActor
     func listApps() -> (online: Bool, freeBytes: Int64?, pythonInstalled: Bool?, apps: [PhoneApp], initfsApps: [(name: String, title: String)]) {
+        let initfsApps = Self.readInitfsHomeApps(initfsURL: resolveSource()?.initfs)
         let tenant = AppDelegate.shared.emulatorTenant
+        if ramInspector.shmRing.isGuestReady {
+            let res = ramInspector.shmRing.listApps()
+            if res.ok, let json = res.json, let rawApps = json["apps"] as? [[String: Any]] {
+                let initNames = Set(initfsApps.map(\.name))
+                let parsed: [PhoneApp] = rawApps.compactMap { row in
+                    guard let name = row["name"] as? String else { return nil }
+                    let title = (row["title"] as? String) ?? name
+                    let running = (row["running"] as? Bool) ?? false
+                    let builtIn = name == "home" || name == "settings" || name == "agent" || initNames.contains(name)
+                    return PhoneApp(name: name, title: title, bytes: nil, builtIn: builtIn, runningOnPhone: running)
+                }
+                return (
+                    online: true,
+                    freeBytes: tenant?.phoneAppsFreeBytes,
+                    pythonInstalled: parsed.contains(where: { $0.name == "python" }),
+                    apps: parsed,
+                    initfsApps: initfsApps
+                )
+            }
+        }
         if let tenant, tenant.online, tenant.phoneApps.isEmpty && !tenant.phoneAppsSyncing {
             tenant.refreshPhoneApps()
         }
-        let initfsApps = Self.readInitfsHomeApps(initfsURL: resolveSource()?.initfs)
         return (
             online: tenant?.online ?? false,
             freeBytes: tenant?.phoneAppsFreeBytes,
@@ -1365,9 +1475,16 @@ final class Emulator: ObservableObject {
             throw EmulatorControlError.invalidRequest("Provide either bundlePath or binaryPath/dataBase64.")
         }
 
-        let ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
-            ramInspector.pushBundle(name: cleanName, title: title, vbdlData: payload)
-        }.value
+        let ok: Bool
+        if ramInspector.shmRing.isGuestReady {
+            ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
+                ramInspector.shmRing.installArtifact(name: cleanName, title: title, data: payload, rawELF: false).ok
+            }.value
+        } else {
+            ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
+                ramInspector.pushBundle(name: cleanName, title: title, vbdlData: payload)
+            }.value
+        }
         guard ok else {
             throw EmulatorControlError.internalError("Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.")
         }
@@ -1384,6 +1501,18 @@ final class Emulator: ObservableObject {
 
     @MainActor
     func launchApp(name: String) async throws -> String? {
+        if ramInspector.shmRing.isGuestReady {
+            let res = await Task.detached(priority: .userInteractive) { [ramInspector] in
+                ramInspector.shmRing.launchApp(name: name)
+            }.value
+            shmTelemetry = ramInspector.shmRing.readTelemetry()
+            if res.ok {
+                return (res.json?["path"] as? String) ?? "/apps/\(name)"
+            }
+            if res.status == -2 || res.status == -22 || res.status == -5 {
+                throw EmulatorControlError.notFound(res.errorMessage ?? "Could not launch \(name).")
+            }
+        }
         guard let tenant = AppDelegate.shared.emulatorTenant, tenant.online else {
             throw EmulatorControlError.unavailable("Emulator PhoneLink is not online yet.")
         }
@@ -1400,6 +1529,18 @@ final class Emulator: ObservableObject {
 
     @MainActor
     func uninstallApp(name: String) async throws -> String {
+        if ramInspector.shmRing.isGuestReady {
+            let res = await Task.detached(priority: .userInitiated) { [ramInspector] in
+                ramInspector.shmRing.uninstallApp(name: name)
+            }.value
+            if res.ok {
+                AppDelegate.shared.emulatorTenant?.refreshPhoneApps()
+                return "Uninstalled \(name)"
+            }
+            if res.status == -1 || res.status == -22 {
+                throw EmulatorControlError.invalidRequest(res.errorMessage ?? "Could not uninstall \(name).")
+            }
+        }
         guard let tenant = AppDelegate.shared.emulatorTenant, tenant.online else {
             throw EmulatorControlError.unavailable("Emulator PhoneLink is not online yet.")
         }
@@ -1431,6 +1572,13 @@ final class Emulator: ObservableObject {
         }
         guard ramInspector.isAttached else {
             throw EmulatorControlError.conflict("Emulator must be running with RAM attached to push /data files.")
+        }
+        if ramInspector.shmRing.isGuestReady {
+            let res = ramInspector.shmRing.pushData(relativePath: cleanRel, data: data)
+            guard res.ok else {
+                throw EmulatorControlError.internalError(res.errorMessage ?? "Failed to push '\(pushName)' over VSHM.")
+            }
+            return pushName
         }
         guard ramInspector.pushData(name: pushName, data: data) else {
             throw EmulatorControlError.internalError("Failed to push '\(pushName)' over shared RAM.")
@@ -1582,6 +1730,7 @@ final class Emulator: ObservableObject {
                 ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
                 compositorTelemetry = ramInspector.readCompositorTelemetry()
                 powerState = ramInspector.readPowerState()
+                shmTelemetry = ramInspector.shmRing.readTelemetry()
             }
             checkBootWatchdog()
         }
@@ -1948,9 +2097,11 @@ final class Emulator: ObservableObject {
     // MARK: - Helpers & Teardown
 
     private func setTouchFD(_ fd: Int32) {
+        ramInspector.shmRing.setDoorbellFD(fd)
         touchLock.lock()
         let old = touchFD
         touchFD = fd
+        primaryTouchDown = false
         touchLock.unlock()
         if old >= 0 {
             Darwin.close(old)
@@ -1988,6 +2139,7 @@ final class Emulator: ObservableObject {
         powerState = nil
         pollFPS = 0
         pollFrameTimestampsNs.removeAll()
+        shmTelemetry = nil
         closeTouchFD()
         closeLeashPipe()
         process = nil
@@ -2105,6 +2257,7 @@ struct PhonePanel: View {
     let building: BuilderSummary?
     let close: () -> Void
     @State private var showingControls = false
+    @State private var quickText = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2144,6 +2297,41 @@ struct PhonePanel: View {
             screen.frame(maxWidth: .infinity)
             Spacer(minLength: 8)
 
+            if emulator.state == .running {
+                HStack(spacing: 6) {
+                    TextField("Type into phone…", text: $quickText)
+                        .textFieldStyle(.plain)
+                        .font(Violet.text(12))
+                        .padding(.horizontal, 9)
+                        .frame(height: 26)
+                        .background(Violet.pill.fill(Violet.fill))
+                        .onSubmit {
+                            let payload = quickText
+                            quickText = ""
+                            if !payload.isEmpty {
+                                emulator.sendTextAsync(payload + "\n")
+                            } else {
+                                emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x28)
+                            }
+                        }
+                    Button {
+                        let payload = quickText
+                        quickText = ""
+                        if !payload.isEmpty {
+                            emulator.sendTextAsync(payload)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(quickText.isEmpty ? Violet.inkFaint : Violet.ink)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(quickText.isEmpty)
+                    .help("Inject text directly via VSHM")
+                }
+                .padding(.bottom, 8)
+            }
+
             EmulatorQuickControlsRow(emulator: emulator, openControls: { showingControls = true })
                 .padding(.bottom, 10)
 
@@ -2176,7 +2364,15 @@ struct PhonePanel: View {
         case .off: return "The emulator is off"
         case .missing: return "No emulator built yet"
         case .starting: return "VioletOS is starting…"
-        case .running: return "VioletOS emulator · live"
+        case .running:
+            if let t = emulator.shmTelemetry {
+                var parts = ["VioletOS · VSHM"]
+                if t.locked { parts.append("locked") }
+                else if t.asleep { parts.append("asleep") }
+                else if !t.fgApp.isEmpty { parts.append(t.fgApp) }
+                return parts.joined(separator: " · ")
+            }
+            return emulator.ramInspector.shmRing.isDisplayReady ? "VioletOS · VSHM" : "VioletOS emulator · live"
         case .failed: return "The emulator stopped"
         }
     }
@@ -2189,6 +2385,9 @@ struct PhonePanel: View {
 struct EmulatorScreen: View {
     @ObservedObject var emulator: Emulator
     var still = false
+    @FocusState private var screenFocused: Bool
+    @State private var optionMultiTouchActive = false
+    @State private var pinchActive = false
 
     /// Violet's Home, as the app read it from the emulator (PhoneHome.png)
     static let home: NSImage? = Bundle.main.image(forResource: "PhoneHome")
@@ -2199,14 +2398,63 @@ struct EmulatorScreen: View {
             let w = (h - 12) * 0.45 + 12
             ZStack {
                 RoundedRectangle(cornerRadius: w * 0.13, style: .continuous).fill(Color(white: 0.06))
-                    .overlay(RoundedRectangle(cornerRadius: w * 0.13, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: w * 0.13, style: .continuous)
+                            .strokeBorder(screenFocused ? Violet.live : Violet.line, lineWidth: screenFocused ? 1.5 : 1)
+                    )
                 ZStack {
                     Color(white: 0.09)
                     if let frame = emulator.frame {
                         Image(decorative: frame, scale: 1).resizable().interpolation(.high)
                             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                                .onChanged { v in emulator.touch(x: v.location.x / (w - 12), y: v.location.y / (h - 12), down: true) }
-                                .onEnded { _ in emulator.touch(x: 0, y: 0, down: false) })
+                                .onChanged { v in
+                                    screenFocused = true
+                                    let nx = max(0.0, min(1.0, Double(v.location.x / (w - 12))))
+                                    let ny = max(0.0, min(1.0, Double(v.location.y / (h - 12))))
+                                    let px = Int((nx * Double(Emulator.width)).rounded())
+                                    let py = Int((ny * Double(Emulator.height)).rounded())
+                                    if NSEvent.modifierFlags.contains(.option), emulator.ramInspector.shmRing.isDisplayReady {
+                                        let st: UInt8 = optionMultiTouchActive ? 2 : 1
+                                        optionMultiTouchActive = true
+                                        _ = emulator.sendMultiTouch(contacts: [
+                                            ShmTouchContact(x: px, y: py, slotId: 0, state: st),
+                                            ShmTouchContact(x: 719 - px, y: 1599 - py, slotId: 1, state: st),
+                                        ])
+                                    } else {
+                                        optionMultiTouchActive = false
+                                        emulator.touch(x: nx, y: ny, down: true)
+                                    }
+                                }
+                                .onEnded { v in
+                                    let nx = max(0.0, min(1.0, Double(v.location.x / (w - 12))))
+                                    let ny = max(0.0, min(1.0, Double(v.location.y / (h - 12))))
+                                    let px = Int((nx * Double(Emulator.width)).rounded())
+                                    let py = Int((ny * Double(Emulator.height)).rounded())
+                                    if optionMultiTouchActive {
+                                        optionMultiTouchActive = false
+                                        _ = emulator.sendMultiTouch(contacts: [
+                                            ShmTouchContact(x: px, y: py, slotId: 0, state: 3),
+                                            ShmTouchContact(x: 719 - px, y: 1599 - py, slotId: 1, state: 3),
+                                        ], resetAll: true)
+                                    } else {
+                                        emulator.touch(x: 0, y: 0, down: false)
+                                    }
+                                })
+                            .simultaneousGesture(MagnifyGesture()
+                                .onChanged { v in
+                                    guard emulator.ramInspector.shmRing.isDisplayReady else { return }
+                                    let st: UInt8 = pinchActive ? 2 : 1
+                                    pinchActive = true
+                                    let dy = max(60, min(680, Int(220.0 * v.magnification)))
+                                    _ = emulator.sendMultiTouch(contacts: [
+                                        ShmTouchContact(x: 360, y: 800 - dy, slotId: 0, state: st),
+                                        ShmTouchContact(x: 360, y: 800 + dy, slotId: 1, state: st),
+                                    ])
+                                }
+                                .onEnded { _ in
+                                    pinchActive = false
+                                    _ = emulator.sendMultiTouch(contacts: [], resetAll: true)
+                                })
                     } else if still, let home = Self.home {
                         Image(nsImage: home).resizable().interpolation(.high)
                     } else {
@@ -2221,6 +2469,46 @@ struct EmulatorScreen: View {
             }
             .frame(width: w, height: h)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .focusable(true)
+            .focusEffectDisabled()
+            .focused($screenFocused)
+            .onKeyPress { press in
+                guard emulator.state == .running, emulator.ramInspector.shmRing.isGuestReady else { return .ignored }
+                switch press.key {
+                case .return:
+                    emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x28)
+                    return .handled
+                case .delete:
+                    emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x2a)
+                    return .handled
+                case .tab:
+                    emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x2b)
+                    return .handled
+                case .escape:
+                    emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x29)
+                    return .handled
+                case .rightArrow:
+                    emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x4f)
+                    return .handled
+                case .leftArrow:
+                    emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x50)
+                    return .handled
+                case .downArrow:
+                    emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x51)
+                    return .handled
+                case .upArrow:
+                    emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x52)
+                    return .handled
+                default:
+                    if !press.characters.isEmpty,
+                       !press.modifiers.contains(.command),
+                       !press.modifiers.contains(.control) {
+                        emulator.sendTextAsync(press.characters)
+                        return .handled
+                    }
+                    return .ignored
+                }
+            }
         }
     }
 

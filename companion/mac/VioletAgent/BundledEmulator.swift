@@ -914,7 +914,13 @@ enum BundledEmulatorCommand {
         }
 
         // Boot registers: Wi-Fi on, battery 85%, watchdog off, scenario 0
-        for (addr, value) in [("0x49001000", 1), ("0x49002000", 85), ("0x49000000", 0), ("0x49000010", 0)] {
+        for (addr, value) in [
+            ("0x49001000", 1),
+            ("0x49002000", 85),
+            ("0x49000000", 0),
+            ("0x49000010", 0),
+            ("0x4900003c", Int(EmulatorShmRing.dblMagic)),
+        ] {
             args += ["-device", "loader,addr=\(addr),data=\(value),data-len=4"]
         }
 

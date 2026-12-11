@@ -1296,7 +1296,7 @@ impl Runtime {
     }
 
     /// Titles from /apps/.home ("name<TAB>title" lines), for the apps that have one.
-    fn titles(&self) -> Vec<(String, String)> {
+    pub(super) fn titles(&self) -> Vec<(String, String)> {
         let Some(home) = self.fs.contents("/apps/.home") else { return Vec::new() };
         core::str::from_utf8(home)
             .unwrap_or("")
@@ -2516,7 +2516,9 @@ impl Runtime {
 
     pub fn event(&mut self, i: usize, e: InputEvent) {
         if self.foreground == Some(i) && matches!(e.kind, EVENT_TOUCH_DOWN | EVENT_TOUCH_UP) {
-            self.frames.input_delivered(sys::now_ns());
+            let now = sys::now_ns();
+            self.frames.input_delivered(now);
+            self.shm.note_touch_delivered(now);
         }
         if self.foreground == Some(i) && e.kind == EVENT_LIFECYCLE && e.value == LIFECYCLE_FOCUS_GAINED {
             self.frames.focus_at = Some(sys::now_ns());
@@ -3792,7 +3794,7 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn reap_named(&mut self, name: &str) {
+    pub(super) fn reap_named(&mut self, name: &str) {
         let installed = super::appstore::app_path(name);
         if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, &installed)) {
             self.reap(n);
@@ -3800,7 +3802,7 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn finish_app_change(&mut self, name: &str, wipe_data: bool) {
+    pub(super) fn finish_app_change(&mut self, name: &str, wipe_data: bool) {
         if wipe_data {
             self.forget_app(name);
         } else {
@@ -3901,7 +3903,7 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn sys_set(&mut self, mut words: core::str::SplitWhitespace<'_>) -> String {
+    pub(super) fn sys_set(&mut self, mut words: core::str::SplitWhitespace<'_>) -> String {
         let (Some(key), Some(value)) = (words.next().filter(|k| setting_key(k)), words.next()) else {
             return String::from("error\n");
         };
@@ -4086,7 +4088,7 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn remove_installed(&mut self, name: &str, protect_image: bool) -> Result<(), &'static str> {
+    pub(super) fn remove_installed(&mut self, name: &str, protect_image: bool) -> Result<(), &'static str> {
         let installed = super::appstore::app_path(name);
         let has_image = self.fs.local().has_image_app(name);
         let has_store_entry = self.store.entries.iter().any(|e| e.name == name && !e.package);

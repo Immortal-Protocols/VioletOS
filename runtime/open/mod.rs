@@ -66,6 +66,8 @@ pub mod sender;
 pub mod sockets;
 pub mod sort;
 pub mod touch;
+pub mod shm_ring;
+pub mod shm;
 pub mod sysui;
 pub mod mic_policy;
 pub mod trusted_ui;
@@ -157,6 +159,7 @@ impl Log {
             Self::page().add(1).write_volatile(0);
             Self::page().write_volatile(0x474f4c4f); // "OLOG"
         }
+        shm::early_init();
     }
     /// One line of the log (the `log!` macro), with its prefix.
     #[inline(never)]
@@ -175,6 +178,7 @@ impl Log {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             Self::page().add(1).write_volatile(head.wrapping_add(bytes.len() as u32));
         }
+        shm::write_log(bytes);
     }
 }
 #[macro_export]
@@ -397,6 +401,8 @@ pub struct Runtime {
     pub life: lifecycle::Book,
     /// The power key: screen off and on, the power sheet (power.rs).
     pub power: power::Power,
+    /// QEMU-only unified shared-memory ring state (zero-sized elsewhere).
+    pub shm: shm::Shm,
     /// Ephemeral RAM-only shared keys (e.g. `agent.*` live UI IPC) so high-frequency
     /// updates never thrash UFS flash storage.
     screen_access: snapshot::ScreenAccess,
@@ -659,6 +665,7 @@ impl Runtime {
             ring: touch::Ring::default(),
             tiered: None,
             power: power::Power::default(),
+            shm: shm::Shm::new(),
             // Requests made before this boot are not repeated.
             usb_serial: if cfg!(moto_board) { unsafe { (0x0900_1000 as *const u32).read_volatile() } } else { 0 },
             last_flush_ns: 0,
@@ -1735,6 +1742,109 @@ impl Runtime {
     /// window to /apps/NAME. Control words: 0 commit serial (USB), 1 done
     /// serial, 2 result; file offset at byte 16, length at 20, the name from
     /// byte 24.
+    /// Shared /data write helper used by both `usb_installs` and VSHM `CMD_DATA_WRITE`.
+    pub(super) fn install_data_chunk_slice(&mut self, rel: &str, offset: usize, data: &[u8], append: bool) -> bool {
+        if matches!(rel, ".publish-code" | ".publish-key") {
+            let path = if rel == ".publish-key" { "/data/.publish-key" } else { "/data/.publish-code" };
+            let valid = data.len() == 65 && data[32] == b'.' && data.iter().enumerate().all(|(i, b)|
+                i == 32 || b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+            if data.is_empty() {
+                return offset == 65;
+            }
+            let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+            return offset == 0
+                && valid
+                && self.fs.replace(path, data, now)
+                && data::sync(&mut self.fs)
+                && self.fs.saved(path, data);
+        }
+        let valid_data = !rel.is_empty()
+            && !rel.starts_with('/')
+            && !rel.starts_with('.')
+            && rel.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
+        if !valid_data {
+            return false;
+        }
+        let path = alloc::format!("/data/{}", rel);
+        if data.is_empty() && offset > 0 {
+            log!("data-push saved {} ({} bytes)", path, offset);
+            return true;
+        }
+        let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+        #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
+        let rt_who = ();
+        #[cfg(not(all(target_os = "none", not(target_arch = "aarch64"))))]
+        let rt_who = vfs::Who { owner: String::new(), origin: 0, manifest: String::new() };
+        if offset == 0 && !append {
+            let mut cur = String::from("/data");
+            let parts: Vec<&str> = rel.split('/').collect();
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                cur.push('/');
+                cur.push_str(part);
+                let _ = self.fs.mkdir(&cur);
+            }
+            let _ = self.fs.create_as(&rt_who, &path, true, true, now);
+        }
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let chunk = (data.len() - pos).min(56 * 1024);
+            if self.fs.write_as(&rt_who, &path, (offset + pos) as u64, append, &data[pos..pos + chunk], now).is_err() {
+                return false;
+            }
+            pos += chunk;
+        }
+        true
+    }
+
+    /// Shared raw `/apps/<name>` staging helper used by both `usb_installs` and VSHM.
+    pub(super) fn install_raw_app_chunk_slice(&mut self, name: &str, offset: usize, data: &[u8]) -> bool {
+        let valid = !name.is_empty() && !name.contains('/') && !name.starts_with('.');
+        if !valid {
+            return false;
+        }
+        let path = alloc::format!("/apps/{}", name);
+        let staged = alloc::format!("/apps/.{}.part", name);
+        let ok = match self.fs.writable(&staged, true, offset == 0, 0) {
+            Some(file) => {
+                if file.len() < offset {
+                    false
+                } else {
+                    file.truncate(offset);
+                    let want = file.len() + data.len();
+                    let step = if want > file.capacity() { (want - file.len()).max(1 << 20) } else { 0 };
+                    if file.try_reserve_exact(step).is_err() {
+                        log!("not enough memory to install {}", path);
+                        false
+                    } else {
+                        file.extend_from_slice(data);
+                        true
+                    }
+                }
+            }
+            None => false,
+        };
+        if ok && offset == 0 {
+            log!("installing {}", path);
+        }
+        ok
+    }
+
+    /// Commits a staged raw `/apps/.<name>.part` install to `/apps/<name>`.
+    pub(super) fn finish_raw_app_install(&mut self, name: &str, total_len: usize) -> bool {
+        let valid = !name.is_empty() && !name.contains('/') && !name.starts_with('.');
+        if !valid || total_len == 0 {
+            return false;
+        }
+        let path = alloc::format!("/apps/{}", name);
+        let staged = alloc::format!("/apps/.{}.part", name);
+        let ok = self.fs.contents(&staged).map_or(false, |d| d.len() == total_len) && self.fs.rename(&staged, &path).is_ok();
+        if ok {
+            log!("installed {} ({} bytes)", path, total_len);
+            self.shell.dirty = true;
+        }
+        ok
+    }
+
     #[cfg(any(moto_board, fogona_board, all(qemu_board, target_arch = "aarch64")))]
     fn usb_installs(&mut self) {
         let control = 0x0950_0000 as *mut u32;
@@ -1781,68 +1891,9 @@ impl Runtime {
             }
             return;
         }
-        // Station-only provisioning. Acknowledge only a committed, verified code.
-        // Old firmware rejects this hidden path instead of claiming success.
-        if matches!(name.as_str(), "data/.publish-code" | "data/.publish-key") {
-            let path = if name == "data/.publish-key" { "/data/.publish-key" } else { "/data/.publish-code" };
-            let valid = data.len() == 65 && data[32] == b'.' && data.iter().enumerate().all(|(i,b)|
-                i == 32 || b.is_ascii_digit() || (b'a'..=b'f').contains(b));
-            let ok = if len == 0 {
-                offset == 65
-            } else {
-                let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
-                offset == 0 && valid && self.fs.replace(path, data, now)
-                    && data::sync(&mut self.fs)
-                    && self.fs.saved(path, data)
-            };
-            unsafe {
-                control.add(2).write_volatile(if ok { 0 } else { 1 });
-                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-                control.add(1).write_volatile(commit);
-            }
-            return;
-        }
-        // Developer USB push to /data/<rel>: streams directly into disk-backed /data and syncs on EOF.
         if let Some(rel) = name.strip_prefix("data/") {
-            let valid_data = !rel.is_empty()
-                && !rel.starts_with('/')
-                && !rel.starts_with('.')
-                && rel.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
-            let path = alloc::format!("/data/{}", rel);
-            let ok = if !valid_data {
-                false
-            } else if len == 0 && offset > 0 {
-                // Let poll_runtime's async data::flush commit to eMMC without blocking Core 0.
-                log!("usb data-push saved {} ({} bytes)", path, offset);
-                true
-            } else {
-                let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
-                #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
-                let rt_who = ();
-                #[cfg(not(all(target_os = "none", not(target_arch = "aarch64"))))]
-                let rt_who = vfs::Who { owner: String::new(), origin: 0, manifest: String::new() };
-                if offset == 0 {
-                    let mut cur = String::from("/data");
-                    let parts: Vec<&str> = rel.split('/').collect();
-                    for part in &parts[..parts.len().saturating_sub(1)] {
-                        cur.push('/');
-                        cur.push_str(part);
-                        let _ = self.fs.mkdir(&cur);
-                    }
-                    let _ = self.fs.create_as(&rt_who, &path, true, true, now);
-                }
-                let mut written = true;
-                let mut pos = 0usize;
-                while pos < data.len() {
-                    let chunk = (data.len() - pos).min(56 * 1024);
-                    if self.fs.write_as(&rt_who, &path, (offset + pos) as u64, false, &data[pos..pos + chunk], now).is_err() {
-                        written = false;
-                        break;
-                    }
-                    pos += chunk;
-                }
-                written
-            };
+            let slice = if len == 0 { &[][..] } else { data };
+            let ok = self.install_data_chunk_slice(rel, offset, slice, false);
             unsafe {
                 control.add(2).write_volatile(if ok { 0 } else { 1 });
                 core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
@@ -1850,48 +1901,11 @@ impl Runtime {
             }
             return;
         }
-        let path = alloc::format!("/apps/{}", name);
-        // Blocks go to a hidden staging file; an empty block at the end swaps
-        // it into place, so a push that fails leaves the working copy alone.
-        let staged = alloc::format!("/apps/.{}.part", name);
-        let valid = !name.is_empty() && !name.contains('/') && !name.starts_with('.');
-        if valid && len == 0 && offset > 0 {
-            let ok = self.fs.contents(&staged).map_or(false, |d| d.len() == offset) && self.fs.rename(&staged, &path).is_ok();
-            if ok {
-                log!("installed {} ({} bytes)", path, offset);
-                self.shell.dirty = true;
-            }
-            unsafe {
-                control.add(2).write_volatile(if ok { 0 } else { 1 });
-                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-                control.add(1).write_volatile(commit);
-            }
-            return;
-        }
-        let ok = valid && match self.fs.writable(&staged, true, offset == 0, 0) {
-            Some(file) => {
-                if file.len() < offset {
-                    false
-                } else {
-                    file.truncate(offset);
-                    // Grow in 1 MiB steps rather than doubling, and fail the
-                    // install (not the runtime) when the heap is full.
-                    let want = file.len() + data.len();
-                    let step = if want > file.capacity() { (want - file.len()).max(1 << 20) } else { 0 };
-                    if file.try_reserve_exact(step).is_err() {
-                        log!("not enough memory to install {}", path);
-                        false
-                    } else {
-                        file.extend_from_slice(data);
-                        true
-                    }
-                }
-            }
-            None => false,
+        let ok = if len == 0 && offset > 0 {
+            self.finish_raw_app_install(&name, offset)
+        } else {
+            self.install_raw_app_chunk_slice(&name, offset, data)
         };
-        if ok && offset == 0 {
-            log!("installing {}", path);
-        }
         unsafe {
             control.add(2).write_volatile(if ok { 0 } else { 1 });
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
@@ -2241,6 +2255,7 @@ impl Runtime {
     }
 
     fn run(&mut self) -> ! {
+        self.shm_init();
         // Since when the loop has had calls to serve on every pass (cores.rs).
         let mut busy_since = 0u64;
         loop {
@@ -2264,6 +2279,9 @@ impl Runtime {
                     }
                     if r.badge & sys::TOUCH_BADGE != 0 {
                         self.on_wake_badge();
+                    }
+                    if r.badge & sys::SHM_BADGE != 0 {
+                        self.on_shm_badge();
                     }
                     continue;
                 }
@@ -2331,6 +2349,7 @@ impl Runtime {
             self.power_tick(now);
             self.fp_tick();
             self.drain_touch();
+            self.shm_poll();
             // The band, prompts, the passcode pad and the lock screen.
             self.ui_tick(now);
             self.set_tiers();
@@ -2420,6 +2439,9 @@ impl Runtime {
         if r.badge & sys::TOUCH_BADGE != 0 {
             self.on_wake_badge();
         }
+        if r.badge & sys::SHM_BADGE != 0 {
+            self.on_shm_badge();
+        }
         if r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0 {
             let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
             memory::new_call();
@@ -2456,6 +2478,9 @@ impl Runtime {
                 0
             };
             wake = wake.min(now + wait);
+        }
+        if self.shm.has_pending_cmd() {
+            return now;
         }
         if self.pending_open_ready() {
             wake = now;

@@ -253,7 +253,13 @@ final class HostModel: ObservableObject {
     func openApp(on target: AppOpenTarget) {
         switch target {
         case .emulator(let pkg):
-            emulatorTenant?.openAppOnPhone(pkg) { _, _, _, _ in }
+            if Emulator.shared.ramInspector.shmRing.isGuestReady {
+                Task { @MainActor in
+                    _ = try? await Emulator.shared.launchApp(name: pkg)
+                }
+            } else {
+                emulatorTenant?.openAppOnPhone(pkg) { _, _, _, _ in }
+            }
         case .physical(let deviceID, let pkg):
             tenants[deviceID]?.openAppOnPhone(pkg) { _, _, _, _ in }
         }
