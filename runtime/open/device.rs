@@ -2637,7 +2637,8 @@ impl Runtime {
         }
     }
     pub(super) fn apps_changed(&mut self) {
-        self.bump_twin_generation();
+        self.fs.mark_twin_dirty();
+        self.sync_twin_dirty();
         self.shell.dirty = true;
         for i in 0..self.apps.len() {
             if self.apps[i].is_some() {
@@ -3591,6 +3592,7 @@ impl Runtime {
                 if !self.is_image_installer(i) {
                     return String::from("error only the agent may read twin state\n");
                 }
+                self.sync_twin_dirty();
                 let commit = super::twin::resolve_base_commit(
                     self.fs.contents(super::twin::COMMIT_FILE),
                     &self.overlay.base_os_digest,
@@ -4149,7 +4151,6 @@ impl Runtime {
             super::trusted_ui::time_24h_set(matches!(value, "1" | "on" | "true"));
         }
         let prev_raw = self.settings_text();
-        let prev_mirrored = super::twin::filter_mirrorable_prefs(&prev_raw);
         let mut text = String::new();
         for l in prev_raw.lines() {
             if l.split_once('=').is_some_and(|(k, _)| k != key) {
@@ -4162,9 +4163,7 @@ impl Runtime {
         text.push_str(value);
         text.push('\n');
         if text.len() <= 4096 && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
-            if super::twin::filter_mirrorable_prefs(&text) != prev_mirrored {
-                self.bump_twin_generation();
-            }
+            self.sync_twin_dirty();
             String::from("ok\n")
         } else {
             String::from("error\n")
@@ -4174,6 +4173,25 @@ impl Runtime {
     pub fn twin_load(&mut self) {
         let raw = self.fs.with(super::twin::TWIN_GEN_FILE, |d| String::from_utf8_lossy(d).into_owned());
         self.twin.load(raw.as_deref());
+        let mirrored = super::twin::filter_mirrorable_prefs(&self.settings_text());
+        self.twin.seed_mirrored_prefs(&mirrored);
+        let _ = self.fs.take_twin_dirty();
+        let _ = self.fs.take_settings_dirty();
+    }
+
+    /// Flush any pending Phone Twin storage-boundary mutations (`vfs.rs`) into a
+    /// single monotonic `state_generation` bump persisted to `/data/.twin-gen`.
+    pub(super) fn sync_twin_dirty(&mut self) {
+        let mut should_bump = self.fs.take_twin_dirty();
+        if self.fs.take_settings_dirty() {
+            let mirrored = super::twin::filter_mirrorable_prefs(&self.settings_text());
+            if self.twin.update_mirrored_prefs(&mirrored) {
+                should_bump = true;
+            }
+        }
+        if should_bump {
+            self.bump_twin_generation();
+        }
     }
 
     pub(super) fn bump_twin_generation(&mut self) {

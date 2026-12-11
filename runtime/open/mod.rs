@@ -1466,10 +1466,14 @@ impl Runtime {
             sys::FAULT_UNKNOWN_SYSCALL => {
                 if let Some(mrs) = self.enter64(index, &r) {
                     self.syscall(index, slot, &mrs);
+                    self.sync_twin_dirty();
                 }
             }
             #[cfg(not(target_arch = "aarch64"))]
-            sys::FAULT_UNKNOWN_SYSCALL => self.syscall(index, slot, &r.mrs),
+            sys::FAULT_UNKNOWN_SYSCALL => {
+                self.syscall(index, slot, &r.mrs);
+                self.sync_twin_dirty();
+            }
             sys::FAULT_VM => {
                 #[cfg(target_arch = "aarch64")]
                 let (pc, addr) = (sys::wide()[0], arch::enter64::fault_address(sys::wide()[1]));
@@ -1979,6 +1983,8 @@ impl Runtime {
         }
         if let Some(layout_json) = twin_home_layout {
             let _ = self.fs.replace("/data/home.layout", layout_json.as_bytes(), now);
+        } else {
+            let _ = self.fs.unlink("/data/home.layout", false);
         }
         // Always advance `fp.rev` so Faceplate apps (especially Home) reload look/theme/Studio state.
         let bumped_rev = old_rev.max(new_rev).saturating_add(1);

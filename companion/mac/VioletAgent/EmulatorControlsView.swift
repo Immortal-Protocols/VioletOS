@@ -50,7 +50,7 @@ struct EmulatorTwinBadge: View {
             Circle()
                 .fill(Violet.live)
                 .frame(width: 5, height: 5)
-            Text("Mirrored · gen \(generation)")
+            Text("Mirrored")
                 .font(Violet.text(10.5).weight(.medium))
                 .foregroundStyle(Violet.onChosenTile)
         }
@@ -58,6 +58,7 @@ struct EmulatorTwinBadge: View {
         .frame(height: 18)
         .background(Violet.pill.fill(Violet.chosenTile))
         .help("Preview is mirroring your physical Violet phone (generation \(generation)).")
+        .accessibilityLabel("Mirrored, generation \(generation)")
         .accessibilityIdentifier("phone_twin.mode_badge")
     }
 }

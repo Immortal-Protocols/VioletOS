@@ -702,7 +702,13 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         let pausedAtSameGen = (persisted.mode == .stock) && (persisted.pausedAtGeneration == generation)
         let inFlight = syncInFlight
         if inFlight && !alreadyApplied && !pausedAtSameGen {
-            pendingFollowUp = (phoneKey: phoneKey, generation: generation, baseCommit: baseCommit)
+            if let existing = pendingFollowUp,
+               existing.phoneKey == phoneKey,
+               existing.generation > generation {
+                // Keep the higher monotonic generation already queued.
+            } else {
+                pendingFollowUp = (phoneKey: phoneKey, generation: generation, baseCommit: baseCommit)
+            }
         }
         stateLock.unlock()
 
@@ -914,7 +920,12 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                 syncInFlight = false
                 let f = pendingFollowUp
                 pendingFollowUp = nil
-                return f
+                guard let f else { return nil }
+                let alreadySatisfied = (persisted.mode == .mirrored)
+                    && (persisted.phoneKey == f.phoneKey)
+                    && (persisted.appliedGeneration >= f.generation)
+                    && (persisted.appliedBaseCommit == f.baseCommit)
+                return alreadySatisfied ? nil : f
             }
             publishStatus { $0.syncing = false }
 
@@ -926,7 +937,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         }
 
         do {
-            let metrics = try await performSyncAttempt(phoneKey: phoneKey, force: force, retriesRemaining: 1)
+            let metrics = try await performSyncAttempt(phoneKey: phoneKey, force: force, retriesRemaining: 3)
             let cache = store.cacheStats()
             let p = stateLock.withLock { persisted }
             publishStatus {

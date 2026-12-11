@@ -563,11 +563,8 @@ mod imp {
                         return (-22, 0, 0, format_err_json("invalid app name"));
                     }
                     let _lowered = sys::Lowered::new();
-                    match self.remove_installed(name, false) {
-                        Ok(()) => {
-                            let resp = alloc::format!("{{\"ok\":true,\"uninstalled\":\"{}\"}}", name);
-                            (0, 0, 0, resp.into_bytes())
-                        }
+                    let uninstalled = match self.remove_installed(name, false) {
+                        Ok(()) => Ok(()),
                         Err(e) => {
                             // Phone Twin mirrors raw `/apps/<name>` entries into RAM `self.fs`
                             // (outside `self.store`). Support uninstalling them cleanly too.
@@ -577,12 +574,32 @@ mod imp {
                                 let _ = self.fs.unlink(&path, false);
                                 self.remove_home_title(name);
                                 self.finish_app_change(name, true);
-                                let resp = alloc::format!("{{\"ok\":true,\"uninstalled\":\"{}\"}}", name);
-                                (0, 0, 0, resp.into_bytes())
+                                Ok(())
                             } else {
-                                (-1, 0, 0, format_err_json(e))
+                                Err(e)
                             }
                         }
+                    };
+                    match uninstalled {
+                        Ok(()) => {
+                            // Keep persisted Phone Twin `/data/.twin-home` and `/data/.twin-manifests`
+                            // consistent with the uninstall so a restart never resurrects a removed app.
+                            let now = (crate::process::timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+                            if self.fs.stat("/data/.twin-home").is_some() {
+                                if let Some(cur) = self.fs.contents(appstore::TITLES).map(|d| d.to_vec()) {
+                                    let _ = self.fs.replace("/data/.twin-home", &cur, now);
+                                }
+                            }
+                            if self.fs.stat("/data/.twin-manifests").is_some() {
+                                if let Some(cur) = self.fs.contents(crate::process::manifest::MANIFESTS).map(|d| d.to_vec()) {
+                                    let _ = self.fs.replace("/data/.twin-manifests", &cur, now);
+                                }
+                            }
+                            let _ = data::sync(&mut self.fs);
+                            let resp = alloc::format!("{{\"ok\":true,\"uninstalled\":\"{}\"}}", name);
+                            (0, 0, 0, resp.into_bytes())
+                        }
+                        Err(e) => (-1, 0, 0, format_err_json(e)),
                     }
                 }
                 CMD_INSTALL_BEGIN => {

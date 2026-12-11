@@ -159,3 +159,48 @@ a.pref=updated
         "a.pref=updated\nfp.agentKey=capsule\nfp.edgeRows=three\ntime.24h=1\ntime.city=3\nz.pref=hello\n"
     );
 }
+
+#[test]
+fn storage_boundary_path_classification_and_prefs_change_tracking() {
+    use twin::TwinPathKind;
+
+    // Directly tracked storage boundary paths (must auto-bump generation on write/rename/unlink).
+    for tracked in [
+        "/data/home.layout",
+        "/apps/weather",
+        "/apps/.home",
+        "/apps/.manifests",
+    ] {
+        assert_eq!(twin::classify_twin_path(tracked), TwinPathKind::Tracked, "expected Tracked for {tracked}");
+    }
+
+    // Settings boundary (only bumps when mirrorable prefs actually change).
+    assert_eq!(twin::classify_twin_path("/data/.settings"), TwinPathKind::Settings);
+
+    // Ignored paths (staging, secrets, generation file itself, agent binary, tmp).
+    for ignored in [
+        "/data/.twin-gen",
+        "/data/home.layout.tmp",
+        "/data/agent",
+        "/apps/agent",
+        "/apps/.weather.part",
+        "/apps/weather.tmp",
+        "/tmp/foo",
+    ] {
+        assert_eq!(twin::classify_twin_path(ignored), TwinPathKind::Ignored, "expected Ignored for {ignored}");
+    }
+
+    // TwinState mirrored prefs change detection.
+    let mut state = twin::TwinState::new();
+    let baseline = twin::filter_mirrorable_prefs("fp.theme=light\nwifi.ssid=HomeNet\n");
+    state.seed_mirrored_prefs(&baseline);
+
+    // Changing only an excluded key must NOT trigger a bump.
+    let excluded_only = twin::filter_mirrorable_prefs("fp.theme=light\nwifi.ssid=OfficeNet\nagent.cmd=1:talk\n");
+    assert!(!state.update_mirrored_prefs(&excluded_only));
+
+    // Changing a mirrorable pref MUST trigger a bump, and repeating the same value must not.
+    let mirrored_changed = twin::filter_mirrorable_prefs("fp.theme=dark\nwifi.ssid=OfficeNet\n");
+    assert!(state.update_mirrored_prefs(&mirrored_changed));
+    assert!(!state.update_mirrored_prefs(&mirrored_changed));
+}

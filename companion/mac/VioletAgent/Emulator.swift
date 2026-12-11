@@ -4522,11 +4522,13 @@ struct PhonePanel: View {
             }
 
             if phoneTwin.status.mode == .mirrored {
+                let phoneName = host.physicalPhone?.displayName ?? "Violet"
                 HStack(spacing: 6) {
-                    Text("Mirrored · gen \(phoneTwin.status.appliedGeneration)")
+                    Text("Mirrored · \(phoneName)")
                         .font(Violet.text(11))
                         .foregroundStyle(Violet.inkSoft)
                         .lineLimit(1)
+                        .help("Preview is mirroring \(phoneName) (generation \(phoneTwin.status.appliedGeneration)).")
                     Spacer(minLength: 4)
                     Button(twinActionBusy ? "Resetting…" : "Stock OS") {
                         twinActionBusy = true

@@ -22,6 +22,7 @@ pub const MAX_PREFS_BYTES: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TwinState {
     generation: u64,
+    last_mirrored_prefs: Option<String>,
 }
 
 impl Default for TwinState {
@@ -32,7 +33,7 @@ impl Default for TwinState {
 
 impl TwinState {
     pub const fn new() -> Self {
-        Self { generation: 1 }
+        Self { generation: 1, last_mirrored_prefs: None }
     }
 
     /// Restore persisted generation after `/data` opens, clamping to at least 1
@@ -60,12 +61,51 @@ impl TwinState {
         self.generation
     }
 
+    /// Seed the baseline canonical mirrorable preferences snapshot at boot so
+    /// subsequent `/data/.settings` writes only bump generation when a mirrorable
+    /// preference actually changes.
+    pub fn seed_mirrored_prefs(&mut self, canonical_prefs: &str) {
+        self.last_mirrored_prefs = Some(String::from(canonical_prefs));
+    }
+
+    /// Compare a new canonical mirrorable preferences snapshot against the last
+    /// observed snapshot. Returns `true` iff the mirrored prefs changed.
+    pub fn update_mirrored_prefs(&mut self, canonical_prefs: &str) -> bool {
+        if self.last_mirrored_prefs.as_deref() == Some(canonical_prefs) {
+            return false;
+        }
+        self.last_mirrored_prefs = Some(String::from(canonical_prefs));
+        true
+    }
+
     /// Format generation for persistence in `/data/.twin-gen`.
     pub fn format_persisted(&self) -> String {
         let mut s = String::new();
         push_u64(&mut s, self.generation);
         s.push('\n');
         s
+    }
+}
+
+/// Classification of a storage mutation path for the Phone Twin generation boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwinPathKind {
+    /// Not part of the Phone Twin mirror boundary (e.g. `/tmp/*`, `/data/.twin-gen`).
+    Ignored,
+    /// Directly mirrored boundary file (`/data/home.layout` or mirrorable `/apps/*`).
+    Tracked,
+    /// `/data/.settings`: bumps generation only when `filter_mirrorable_prefs` changes.
+    Settings,
+}
+
+/// Classify a VFS path at the storage mutation boundary.
+pub fn classify_twin_path(path: &str) -> TwinPathKind {
+    if path == "/data/.settings" {
+        TwinPathKind::Settings
+    } else if path == "/data/home.layout" || is_mirrorable_app_path(path) {
+        TwinPathKind::Tracked
+    } else {
+        TwinPathKind::Ignored
     }
 }
 
