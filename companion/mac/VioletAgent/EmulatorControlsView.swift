@@ -42,6 +42,87 @@ struct EmulatorLayerBadge: View {
     }
 }
 
+struct EmulatorAccelBadge: View {
+    let accel: EmulatorAccelerator
+    let degraded: Bool
+    let reason: String?
+
+    private var label: String {
+        switch accel {
+        case .hvf: return "HVF"
+        case .tcg: return degraded ? "TCG Fallback" : "TCG"
+        }
+    }
+
+    private var fill: Color {
+        if degraded && accel == .tcg {
+            return Violet.problemTile
+        }
+        switch accel {
+        case .hvf: return Violet.chosenTile
+        case .tcg: return Violet.fill
+        }
+    }
+
+    private var foreground: Color {
+        if degraded && accel == .tcg {
+            return Violet.problemInk
+        }
+        switch accel {
+        case .hvf: return Violet.onChosenTile
+        case .tcg: return Violet.inkSoft
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(accel == .hvf ? Color.green : (degraded ? Violet.problemInk : Violet.inkFaint))
+                .frame(width: 5, height: 5)
+            Text(label)
+                .font(Violet.text(10.5).weight(.medium))
+                .foregroundStyle(foreground)
+        }
+        .padding(.horizontal, 7)
+        .frame(height: 18)
+        .background(Violet.pill.fill(fill))
+        .help(reason ?? accel.description)
+    }
+}
+
+struct EmulatorAccelFallbackBanner: View {
+    let reason: String
+    let busy: Bool
+    let retryHVF: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "bolt.slash.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(Violet.problemInk)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("HVF Unavailable — Running TCG")
+                    .font(Violet.text(11.5).weight(.medium))
+                    .foregroundStyle(Violet.problemInk)
+                Text(reason)
+                    .font(Violet.text(11))
+                    .foregroundStyle(Violet.ink)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            Button("Retry HVF", action: retryHVF)
+                .buttonStyle(Pill(kind: .raised, height: 24))
+                .disabled(busy)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Violet.problemTile)
+        )
+    }
+}
+
 struct EmulatorFallbackBanner: View {
     let reason: String
     let dismiss: () -> Void
@@ -213,6 +294,15 @@ struct EmulatorControlsView: View {
                 }
             }
 
+            if let hvfReason = emulator.accelFallbackReason {
+                EmulatorAccelFallbackBanner(reason: hvfReason, busy: busy) {
+                    runAction {
+                        try await emulator.retryWithHVF()
+                        return "Retrying emulator boot with HVF..."
+                    }
+                }
+            }
+
             if let actionStatus {
                 HStack(spacing: 8) {
                     Image(systemName: actionIsError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
@@ -272,6 +362,11 @@ struct EmulatorControlsView: View {
                         .font(Violet.display(22))
                         .foregroundStyle(Violet.ink)
                     EmulatorLayerBadge(status: status)
+                    EmulatorAccelBadge(
+                        accel: emulator.activeAccelerator,
+                        degraded: emulator.accelFallbackReason != nil,
+                        reason: emulator.accelFallbackReason
+                    )
                 }
                 HStack(spacing: 8) {
                     Circle()
@@ -286,7 +381,12 @@ struct EmulatorControlsView: View {
                             .foregroundStyle(Violet.inkSoft)
                     }
                     if let cmps = emulator.compositorTelemetry, cmps.frames > 0 {
-                        Text("· \(cmps.frames) frames (\(cmps.overBudget) over 8ms)")
+                        let fpsSuffix = emulator.pollFPS >= 1 ? " · \(Int(emulator.pollFPS.rounded())) fps" : ""
+                        Text(String(format: "· %u frames (avg %.1f ms, max %.1f ms)%@", cmps.frames, cmps.avgFrameMs, cmps.maxFrameMs, fpsSuffix))
+                            .font(Violet.text(12).monospacedDigit())
+                            .foregroundStyle(Violet.inkSoft)
+                    } else if emulator.pollFPS >= 1 {
+                        Text("· \(Int(emulator.pollFPS.rounded())) fps")
                             .font(Violet.text(12).monospacedDigit())
                             .foregroundStyle(Violet.inkSoft)
                     }
@@ -314,6 +414,27 @@ struct EmulatorControlsView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 kvRow("Active Layer", layerDescription)
+                kvRow("Accelerator", acceleratorDescription)
+                if let timing = bootTimingDescription {
+                    kvRow("Boot Timing", timing)
+                }
+                HStack(spacing: 10) {
+                    Text("Accel Policy")
+                        .font(Violet.text(12))
+                        .foregroundStyle(Violet.inkSoft)
+                        .frame(width: 96, alignment: .leading)
+                    Picker("Accelerator Policy", selection: accelPolicyBinding) {
+                        ForEach(EmulatorAccelPolicy.allCases, id: \.self) { policy in
+                            Text(policy.displayName).tag(policy)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 320)
+                    .disabled(busy)
+                    Spacer()
+                }
+                .padding(.vertical, 2)
                 if let ver = status.stockVersion, !ver.isEmpty {
                     kvRow("Stock Version", ver)
                 }
@@ -487,6 +608,44 @@ struct EmulatorControlsView: View {
         case .override: return "Custom OS override (os/override)"
         case .checkout: return status.checkoutRoot.map { "Local checkout (\($0))" } ?? "Local checkout"
         }
+    }
+
+    private var acceleratorDescription: String {
+        var parts = [emulator.activeAccelerator.description]
+        if let reason = emulator.accelFallbackReason, !reason.isEmpty {
+            parts.append("Fallback: \(reason)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var bootTimingDescription: String? {
+        guard let bm = emulator.bootMetrics else { return nil }
+        var parts: [String] = []
+        if let ms = bm.firstFrameMs { parts.append("1st frame \(ms) ms") }
+        if let ms = bm.homeStartedMs { parts.append("home \(ms) ms") }
+        if let ms = bm.bootHealthyMs { parts.append("ready \(ms) ms") }
+        guard !parts.isEmpty else { return nil }
+        return "\(bm.accel.uppercased()): " + parts.joined(separator: " · ")
+    }
+
+    private var accelPolicyBinding: Binding<EmulatorAccelPolicy> {
+        Binding(
+            get: { emulator.configuredAccelPolicy },
+            set: { newPolicy in
+                guard newPolicy != emulator.configuredAccelPolicy else { return }
+                let wasRunning = emulator.on
+                emulator.setAccelPolicy(newPolicy, clearFallbackCache: true)
+                if wasRunning {
+                    runAction {
+                        try await emulator.reboot(accelOverride: newPolicy)
+                        return "Switched accelerator policy to \(newPolicy.displayName) and rebooted."
+                    }
+                } else {
+                    actionStatus = "Accelerator policy set to \(newPolicy.displayName)."
+                    actionIsError = false
+                }
+            }
+        )
     }
 
     private func kvRow(_ key: String, _ value: String) -> some View {

@@ -885,11 +885,25 @@ enum EmulatorControlHost {
             ticksPerMs: 62_500, frames: 120, overBudget: 2,
             lastTicks: 500, maxTicks: 900, totalTicks: 50_000, kilopixels: 1152
         ), "CMPS telemetry mismatch: \(String(describing: cmps))")
+        if let cmps {
+            try check(abs(cmps.lastFrameMs - (500.0 / 62_500.0)) < 1e-6, "lastFrameMs mismatch")
+            try check(abs(cmps.maxFrameMs - (900.0 / 62_500.0)) < 1e-6, "maxFrameMs mismatch")
+            try check(abs(cmps.avgFrameMs - ((50_000.0 / 120.0) / 62_500.0)) < 1e-6, "avgFrameMs mismatch")
+        }
+        let hvfCmps = EmulatorCompositorTelemetry(
+            ticksPerMs: 24_000, frames: 10, overBudget: 0,
+            lastTicks: 48_000, maxTicks: 72_000, totalTicks: 360_000, kilopixels: 1152
+        )
+        try check(abs(hvfCmps.lastFrameMs - 2.0) < 1e-6 && abs(hvfCmps.maxFrameMs - 3.0) < 1e-6 && abs(hvfCmps.avgFrameMs - 1.5) < 1e-6,
+                  "24MHz HVF CMPS ms conversion mismatch")
 
         let frame1 = inspector.pollFramebufferIfChanged(lastSeq: 0, force: false, requireVisibleContent: true)
-        try check(frame1 != nil && frame1?.seq == 42 && (frame1?.hasDirtyMagic ?? false), "first framebuffer poll should return seq 42")
+        try check(frame1 != nil && frame1?.seq == 42 && (frame1?.hasDirtyMagic ?? false) && (frame1?.seqChanged ?? false),
+                  "first framebuffer poll should return seq 42 with seqChanged=true")
         let frame2 = inspector.pollFramebufferIfChanged(lastSeq: 42, force: false, requireVisibleContent: true)
         try check(frame2 == nil, "unchanged seq 42 with force=false should return nil")
+        let frame3 = inspector.pollFramebufferIfChanged(lastSeq: 42, force: true, requireVisibleContent: true)
+        try check(frame3 != nil && frame3?.seqChanged == false, "unchanged seq 42 with force=true should return seqChanged=false")
         let png = inspector.framebufferPNG()
         try check(png != nil && (png?.count ?? 0) > 100, "framebufferPNG should produce valid PNG data")
 

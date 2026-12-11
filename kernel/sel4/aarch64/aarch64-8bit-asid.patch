@@ -1,0 +1,239 @@
+--- a/include/arch/arm/arch/64/mode/kernel/vspace.h
++++ b/include/arch/arm/arch/64/mode/kernel/vspace.h
+@@ -23,9 +23,34 @@ void unmapPage(vm_page_size_t page_size, asid_t asid, vptr_t vptr, pptr_t pptr);
+ 
+ void deleteASIDPool(asid_t base, asid_pool_t *pool);
+ void deleteASID(asid_t asid, vspace_root_t *vspace);
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+ hw_asid_t getHWASID(asid_t asid);
+ #endif
++#if !defined(CONFIG_ARM_HYPERVISOR_SUPPORT) && defined(CONFIG_ARM_8BIT_ASID)
++/* Store the 8-bit hardware ASID and valid bit in asid_map_vspace's unused padding[11:1]. */
++static inline bool_t CONST asid_map_asid_map_vspace_get_stored_vmid_valid(asid_map_t asid_map)
++{
++    assert(asid_map_get_type(asid_map) == asid_map_asid_map_vspace);
++    return (bool_t)((asid_map.words[0] >> 1) & 0x1ull);
++}
++static inline uint64_t CONST asid_map_asid_map_vspace_get_stored_hw_vmid(asid_map_t asid_map)
++{
++    assert(asid_map_get_type(asid_map) == asid_map_asid_map_vspace);
++    return (asid_map.words[0] >> 2) & 0xffull;
++}
++static inline asid_map_t CONST asid_map_asid_map_vspace_set_stored_vmid_valid(asid_map_t asid_map, uint64_t v)
++{
++    assert(asid_map_get_type(asid_map) == asid_map_asid_map_vspace);
++    asid_map.words[0] = (asid_map.words[0] & ~(0x1ull << 1)) | ((v & 0x1ull) << 1);
++    return asid_map;
++}
++static inline asid_map_t CONST asid_map_asid_map_vspace_set_stored_hw_vmid(asid_map_t asid_map, uint64_t v)
++{
++    assert(asid_map_get_type(asid_map) == asid_map_asid_map_vspace);
++    asid_map.words[0] = (asid_map.words[0] & ~(0xffull << 2)) | ((v & 0xffull) << 2);
++    return asid_map;
++}
++#endif
+ 
+ asid_map_t findMapForASID(asid_t asid);
+ 
+--- a/include/arch/arm/arch/64/mode/machine.h
++++ b/include/arch/arm/arch/64/mode/machine.h
+@@ -151,6 +151,9 @@ static inline bool_t checkTCR_EL2(void)
+  * and enabled. */
+ static inline bool_t check16BitASID(void)
+ {
++#ifdef CONFIG_ARM_8BIT_ASID
++    return true;
++#else
+     word_t id_aa64mmfr0_el1 = 0;
+     word_t tcr_el1 = 0;
+ 
+@@ -159,6 +162,7 @@ static inline bool_t check16BitASID(void)
+ 
+     return ID_AA64MMFR0_EL1_ASIDBITS(id_aa64mmfr0_el1) == ID_AA64MMFR0_EL1_ASIDBITS_16 &&
+            (tcr_el1 & TCR_EL1_AS);
++#endif
+ }
+ 
+ static inline void setCurrentKernelVSpaceRoot(ttbr_t ttbr)
+--- a/include/arch/arm/arch/64/mode/model/statedata.h
++++ b/include/arch/arm/arch/64/mode/model/statedata.h
+@@ -32,7 +32,7 @@ extern pte_t armKSGlobalKernelPUD[BIT(PT_INDEX_BITS)] VISIBLE;
+ extern pte_t armKSGlobalKernelPDs[BIT(PT_INDEX_BITS)][BIT(PT_INDEX_BITS)] VISIBLE;
+ extern pte_t armKSGlobalKernelPT[BIT(PT_INDEX_BITS)] VISIBLE;
+ 
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+ 
+ extern asid_t armKSHWASIDTable[BIT(hwASIDBits)] VISIBLE;
+ extern hw_asid_t armKSNextASID VISIBLE;
+--- a/include/arch/arm/arch/64/mode/types.h
++++ b/include/arch/arm/arch/64/mode/types.h
+@@ -15,7 +15,7 @@ compile_assert(long_is_64bits, sizeof(unsigned long) == 8)
+ 
+ typedef uint64_t timestamp_t;
+ 
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+ typedef uint8_t  hw_asid_t;
+ #else
+ typedef uint16_t hw_asid_t;
+--- a/include/arch/arm/armv/armv8-a/64/armv/context_switch.h
++++ b/include/arch/arm/armv/armv8-a/64/armv/context_switch.h
+@@ -21,7 +21,7 @@ static inline void armv_contextSwitch_HWASID(vspace_root_t *vspace, asid_t asid)
+  */
+ static inline void armv_contextSwitch(vspace_root_t *vspace, asid_t asid)
+ {
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+     asid = getHWASID(asid);
+ #endif
+     setCurrentUserVSpaceRoot(ttbr_new(asid, pptr_to_paddr(vspace)));
+--- a/src/arch/arm/64/kernel/vspace.c
++++ b/src/arch/arm/64/kernel/vspace.c
+@@ -912,7 +912,7 @@ static bool_t setVMRootForFlush(vspace_root_t *vspace, asid_t asid)
+ }
+ 
+ 
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+ 
+ static inline asid_pool_t *getPoolPtr(asid_t asid)
+ {
+@@ -962,6 +962,22 @@ static void storeHWASID(asid_t asid, hw_asid_t hw_asid)
+     armKSHWASIDTable[hw_asid] = asid;
+ }
+ 
++#ifdef ENABLE_SMP_SUPPORT
++static inline bool_t asidIsActiveOnAnyCore(asid_t asid)
++{
++    for (word_t c = 0; c < CONFIG_MAX_NUM_NODES; c++) {
++        tcb_t *t = NODE_STATE_ON_CORE(ksCurThread, c);
++        if (t != NULL) {
++            cap_t root = TCB_PTR_CTE_PTR(t, tcbVTable)->cap;
++            if (isValidNativeRoot(root) && cap_vspace_cap_get_capVSMappedASID(root) == asid) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++#endif
++
+ static hw_asid_t findFreeHWASID(void)
+ {
+     word_t hw_asid_offset;
+@@ -976,16 +992,28 @@ static hw_asid_t findFreeHWASID(void)
+             return hw_asid;
+         }
+     }
+-    /* If we've scanned the table without finding a free ASID */
++    /* If we've scanned the table without finding a free ASID,
++     * pick a victim not active on any core. */
+     hw_asid = armKSNextASID;
++#ifdef ENABLE_SMP_SUPPORT
++    for (hw_asid_offset = 0;
++         hw_asid_offset <= (word_t)((hw_asid_t) - 1);
++         hw_asid_offset++) {
++        hw_asid = armKSNextASID + ((hw_asid_t)hw_asid_offset);
++        if (hw_asid != hwASIDReserved && !asidIsActiveOnAnyCore(armKSHWASIDTable[hw_asid])) {
++            break;
++        }
++    }
++#endif
++    assert(hw_asid != hwASIDReserved);
+     invalidateASID(armKSHWASIDTable[hw_asid]);
+ 
+     /* Flush TLB */
+     invalidateTranslationASID(hw_asid);
+     armKSHWASIDTable[hw_asid] = asidInvalid;
+ 
+-    /* Increment the NextASID index, skipping the reserved VMID 0 on wrap */
+-    armKSNextASID++;
++    /* Advance the NextASID cursor past the victim, skipping reserved 0 on wrap */
++    armKSNextASID = (hw_asid_t)(hw_asid + 1);
+     if (armKSNextASID == hwASIDReserved) {
+         armKSNextASID = hwASIDMin;
+     }
+@@ -1071,7 +1099,7 @@ static inline void invalidateTLBByASID(asid_t asid)
+         invalidateSMMUTLBByASID(asid, bind_cb);
+     }
+ #endif
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+     asid_map_t asid_map;
+ 
+     asid_map = findMapForASID(asid);
+@@ -1092,7 +1120,7 @@ static inline void invalidateTLBByASIDVA(asid_t asid, vptr_t vaddr)
+         invalidateSMMUTLBByASIDVA(asid, vaddr, bind_cb);
+     }
+ #endif
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+     asid_map_t asid_map;
+ 
+     asid_map = findMapForASID(asid);
+@@ -1182,7 +1210,7 @@ void deleteASID(asid_t asid, vspace_root_t *vspace)
+         if (asid_map_get_type(asid_map) == asid_map_asid_map_vspace &&
+             (vspace_root_t *)asid_map_asid_map_vspace_get_vspace_root(asid_map) == vspace) {
+             invalidateTLBByASID(asid);
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+             invalidateASIDEntry(asid);
+ #endif
+             poolPtr->array[ASID_LOW(asid)] = asid_map_asid_map_none_new();
+@@ -1202,7 +1230,7 @@ void deleteASIDPool(asid_t asid_base, asid_pool_t *pool)
+             asid_map_t asid_map = pool->array[offset];
+             if (asid_map_get_type(asid_map) == asid_map_asid_map_vspace) {
+                 invalidateTLBByASID(asid_base + offset);
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+                 invalidateASIDEntry(asid_base + offset);
+ #endif
+             }
+--- a/src/arch/arm/64/model/statedata.c
++++ b/src/arch/arm/64/model/statedata.c
+@@ -100,11 +100,10 @@ compile_assert(log_pde_is_correct_preallocated_pde,
+ #ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
+ UP_STATE_DEFINE(vcpu_t, *armHSCurVCPU);
+ UP_STATE_DEFINE(bool_t, armHSVCPUActive);
++#endif
+ 
+-/* The hardware VMID to virtual ASID mapping table.
+- * The ARMv8 supports 8-bit VMID which is used as logical ASID
+- * when the kernel runs in EL2.
+- */
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
++/* The hardware VMID / 8-bit ASID to virtual ASID mapping table. */
+ asid_t armKSHWASIDTable[BIT(hwASIDBits)];
+ hw_asid_t armKSNextASID = hwASIDMin;
+ #endif
+--- a/src/fastpath/fastpath.c
++++ b/src/fastpath/fastpath.c
+@@ -107,7 +107,7 @@ void NORETURN fastpath_call(word_t cptr, word_t msgInfo)
+                  VSPACE_PTR(asid_map_asid_map_vspace_get_vspace_root(asid_map)) != cap_pd)) {
+         slowpath(SysCall);
+     }
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+     /* Ensure the vmid is valid. */
+     if (unlikely(!asid_map_asid_map_vspace_get_stored_vmid_valid(asid_map))) {
+         slowpath(SysCall);
+@@ -398,7 +398,7 @@ void NORETURN fastpath_reply_recv(word_t cptr, word_t msgInfo)
+                  VSPACE_PTR(asid_map_asid_map_vspace_get_vspace_root(asid_map)) != cap_pd)) {
+         slowpath(SysReplyRecv);
+     }
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+     /* Ensure the vmid is valid. */
+     if (unlikely(!asid_map_asid_map_vspace_get_stored_vmid_valid(asid_map))) {
+         slowpath(SysReplyRecv);
+@@ -804,7 +804,7 @@ void NORETURN fastpath_vm_fault(vm_fault_type_t type)
+                  VSPACE_PTR(asid_map_asid_map_vspace_get_vspace_root(asid_map)) != cap_pd)) {
+         vm_fault_slowpath(type);
+     }
+-#ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
++#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_ARM_8BIT_ASID)
+     /* Ensure the vmid is valid. */
+     if (unlikely(!asid_map_asid_map_vspace_get_stored_vmid_valid(asid_map))) {
+         vm_fault_slowpath(type);

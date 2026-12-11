@@ -125,7 +125,7 @@ def prepare(src, base=None):
     `base`: the handset's base device tree (handset_tree); QEMU's otherwise."""
     plat = src / "src/plat/ellis"
     plat.mkdir(exist_ok=True)
-    subprocess.run([sys.executable, BOARD / "gic-single-core.py", src], check=True, env={**os.environ, **GIC_FRAMES})
+    subprocess.run([sys.executable, HERE / "gic-v3-mmio.py", src], check=True, env={**os.environ, **GIC_FRAMES})
     parent = _module("violet_kernel_build", HERE.parent / "build.py")
     parent.update(plat / "config.cmake", (HERE / "config.cmake").read_bytes())
     for name in ("kernel-overlay.dts", "moto-radio-memory.dts", "moto64-memory.dts", "qemu64-memory.dts"):
@@ -151,7 +151,9 @@ def prepare(src, base=None):
     # ellis_timer.h): CNTKCTL_EL1.EL0PTEN follows the running thread's TCB flag.
     parent.update(src / "include/arch/arm/arch/object/ellis_timer.h", (HERE / "ellis_timer.h").read_bytes())
     # The remote call that parks a core for a sleep (ellis-park.patch, power_invoke.h).
-    for patch in (HERE / "linux-svc.patch", HERE / "ellis-wifi.patch", HERE / "ellis-timer.patch", HERE / "ellis-park.patch"):
+    # HVF compatibility on QEMU: 8-bit HW-ASID rotation and dynamic CNTFRQ_EL0 reload.
+    for patch in (HERE / "linux-svc.patch", HERE / "ellis-wifi.patch", HERE / "ellis-timer.patch",
+                  HERE / "ellis-park.patch", HERE / "aarch64-8bit-asid.patch", HERE / "ellis-dynamic-timer.patch"):
         if subprocess.run(["git", "apply", "--reverse", "--check", patch], cwd=src,
                           stderr=subprocess.DEVNULL, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)}).returncode:
             subprocess.run(["git", "apply", patch], cwd=src, check=True,
