@@ -1068,11 +1068,7 @@ impl Agent {
         let sha256 = v["sha256"].as_str().unwrap_or("").to_string();
         self.abort_overlay_install();
         if let Some(offer) = self.staged_offer.as_mut() {
-            let matches_offer = offer.kind == "app"
-                && (offer.target_name == name
-                    || offer.state == "installing"
-                    || request.as_deref() == Some(offer.offer_id.as_str()));
-            if matches_offer {
+            if offer.matches_app_install(&name, &title, request.as_deref()) {
                 offer.state = "installing".into();
                 offer.pct = 20;
                 offer.persist();
@@ -1139,11 +1135,7 @@ impl Agent {
         let error = r.strip_prefix("error ").unwrap_or("").to_string();
         self.send_json(json!({"t": "installed", "name": i.name, "request": i.request, "ok": ok, "error": error, "ms": ms, "restart": restart}));
         if let Some(offer) = self.staged_offer.clone() {
-            let matches_offer = offer.kind == "app"
-                && (offer.target_name == i.name
-                    || offer.state == "installing"
-                    || i.request.as_deref() == Some(offer.offer_id.as_str()));
-            if matches_offer {
+            if offer.matches_app_install(&i.name, &i.title, i.request.as_deref()) {
                 if ok {
                     self.send_json(json!({"t": "offer_status", "offer_id": offer.offer_id, "state": "installed", "pct": 100}));
                     self.clear_staged_offer();
@@ -1483,12 +1475,15 @@ impl Agent {
         }));
     }
 
-    /// Home → Agent `offer_dismiss`: clear offer locally and notify Mac.
+    /// Home → Agent `offer_dismiss`: clear offer locally (even while installing/failed) and notify Mac.
     pub(crate) fn dismiss_staged_offer(&mut self) {
         let Some(offer) = self.staged_offer.take() else {
             self.clear_staged_offer();
             return;
         };
+        if offer.kind == "os" {
+            self.abort_overlay_install();
+        }
         StagedOffer::clear_files();
         self.offer_pub = Some("-".into());
         println!("agent: dismiss_offer {}", offer.offer_id);
@@ -2577,13 +2572,6 @@ fn main() {
                     let _ = violet::sys(&format!("set {} {value}", violet::faceplate::building::KEY));
                 }
             }
-            // Personal "From your Mac" staged offer for Home (`agent.offer`: KIND|STATE|PCT|TITLE or -)
-            if a.offer_pub.is_some() && a.offer_pub != last_offer_pub {
-                last_offer_pub = a.offer_pub.clone();
-                if let Some(value) = &a.offer_pub {
-                    let _ = violet::sys(&format!("set {OFFER_KEY} {value}"));
-                }
-            }
             if ui_pub != last_ui_pub {
                 last_ui_pub = ui_pub.clone();
                 let _ = violet::sys(&format!("set agent.ui {ui_pub}"));
@@ -2601,6 +2589,14 @@ fn main() {
             if clean_line != last_line_pub {
                 last_line_pub = clean_line.clone();
                 let _ = violet::sys(&format!("set agent.line {clean_line}"));
+            }
+        }
+        // Publish personal "From your Mac" staged offer state (`agent.offer`) immediately whenever
+        // it changes (no 100 ms Home-IPC lag between `finish_install` / `offer_dismiss` and Home).
+        if a.offer_pub.is_some() && a.offer_pub != last_offer_pub {
+            last_offer_pub = a.offer_pub.clone();
+            if let Some(value) = &a.offer_pub {
+                let _ = violet::sys(&format!("set {OFFER_KEY} {value}"));
             }
         }
         // Push live audio levels to Display's edge and band (every 33 ms while a voice is live, as
@@ -3376,6 +3372,51 @@ mod tests {
         }));
         let _ = std::fs::remove_file(&stage_path);
     }
+
+    #[test]
+    fn staged_app_offer_matches_install_and_dismiss_clears_installing_state() {
+        use serde_json::json;
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        a.on_json(json!({
+            "t": "staged_offer",
+            "offer_id": "app-pomo-1",
+            "kind": "app",
+            "target_name": "Pomodoro",
+            "title": "Pomodoro"
+        }));
+        let _ = drain_json(&rx, &mut mac_s);
+        let offer = a.staged_offer.as_ref().unwrap();
+        // Matches case-insensitively on target_name, title, or offer_id.
+        assert!(offer.matches_app_install("pomodoro", "Other", None));
+        assert!(offer.matches_app_install("other_slug", "pomodoro", None));
+        assert!(offer.matches_app_install("other_slug", "Other", Some("app-pomo-1")));
+        assert!(!offer.matches_app_install("other_slug", "Other", Some("other-id")));
+
+        // Transition to installing (20%) and verify offer_dismiss clears it immediately.
+        a.accept_staged_offer();
+        assert_eq!(a.staged_offer.as_ref().unwrap().state, "installing");
+        let _ = drain_json(&rx, &mut mac_s);
+
+        a.handle_agent_cmd("offer_dismiss");
+        assert!(a.staged_offer.is_none(), "offer_dismiss must clear installing offer");
+        assert_eq!(a.offer_pub.as_deref(), Some("-"));
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert!(msgs.iter().any(|m| m["t"] == "dismiss_offer" && m["offer_id"] == "app-pomo-1"));
+
+        // Dismissing a failed offer also clears it immediately.
+        a.on_json(json!({
+            "t": "staged_offer",
+            "offer_id": "app-pomo-2",
+            "kind": "app",
+            "target_name": "pomodoro",
+            "title": "Pomodoro",
+            "state": "failed"
+        }));
+        let _ = drain_json(&rx, &mut mac_s);
+        a.handle_agent_cmd("offer_dismiss");
+        assert!(a.staged_offer.is_none(), "offer_dismiss must clear failed offer");
+        assert_eq!(a.offer_pub.as_deref(), Some("-"));
+    }
 }
 
 fn handshake_device_name(emulator: bool) -> &'static str {
@@ -3530,6 +3571,17 @@ impl StagedOffer {
             "local_seq": self.local_seq,
             "requires_restart": self.requires_restart,
         })
+    }
+
+    /// True when an incoming app install (`install` / `install_end`) corresponds to this staged
+    /// app offer, tolerating case differences in `target_name` or `title` as well as active
+    /// `installing` state or matching `offer_id`.
+    pub(crate) fn matches_app_install(&self, name: &str, title: &str, request: Option<&str>) -> bool {
+        self.kind == "app"
+            && (self.state == "installing"
+                || (!self.target_name.is_empty() && self.target_name.eq_ignore_ascii_case(name))
+                || (!self.title.is_empty() && self.title.eq_ignore_ascii_case(title))
+                || (!self.offer_id.is_empty() && request == Some(self.offer_id.as_str())))
     }
 
     /// Compact ephemeral setting value `KIND|STATE|PCT|TITLE` (whitespace-free).

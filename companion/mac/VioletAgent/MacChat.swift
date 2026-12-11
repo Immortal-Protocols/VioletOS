@@ -96,6 +96,8 @@ final class MacChat: ObservableObject {
     private var codex: Codex?
     private var waiting: [String] = []
     private var partial: [String: String] = [:]
+    private var turnTools: Set<String> = []
+    private var turnLineIDs: [String] = []
     private var signingIn: CodexLogin.TerminalCommand?
     /// someone else shows the answer (the preview): the words so far, then the whole answer
     private var listener: ((_ partial: String?, _ final: String?) -> Void)?
@@ -108,12 +110,16 @@ final class MacChat: ObservableObject {
 
     Building apps: the app shows a card with a Build button only for a line of exactly this form, as the last line \
     of your answer: BUILD: <short app name> | <one sentence: what it does and how it is used>. Without that line \
-    there is no button, so never say "tap Build" or offer to build without it. Write it when you propose a new app \
-    for their phone (one screen, what a tap does), when they change what an app you proposed should be (with the \
-    new description), when they ask you to build one, and in your first answer to a message that starts with \
-    "Mission:" for an app mission (for their own idea, choose one small, useful app yourself). Do not write it in \
-    answers that only discuss, ask or chat, and never explain the line. The app builds on their phone or on the \
-    VioletOS emulator, so never say you cannot build.
+    there is no button, so never say "tap Build" or offer to build without it. Write it ONLY when you are proposing \
+    an app that has not been built or installed yet: when you propose a new app for their phone (one screen, what a \
+    tap does), when they change what an app you proposed should be (with the new description), when they ask you to \
+    build one and you have not built or installed it with tools in this turn, and in your first answer to a message \
+    that starts with "Mission:" for an app mission (for their own idea, choose one small, useful app yourself). \
+    NEVER write a BUILD: line when you already built, installed, or hot-swapped the app in the same turn using \
+    tools (`emulator_apps_build`, `emulator_apps_install`, `emulator_os_build_app`, `emulator_apps_hotswap`, etc.) \
+    — the app is already built or installed, so a Build button would be redundant. Do not write it in answers that \
+    only discuss, ask or chat, and never explain the line. The app builds on their phone or on the VioletOS \
+    emulator, so never say you cannot build.
 
     Plans: when you plan work with them (a mission that is not an app, or when they ask how something would be \
     done), end with one line of this form, which the app shows as a plan: PLAN: <step> | <step> | <step> (three to \
@@ -131,21 +137,25 @@ final class MacChat: ObservableObject {
     edit built-in OS apps such as `apps/open/home` and use `emulator_os_build_app` (which builds the app and \
     hot-swaps it live in RAM via VHSP when available, or patches `initfs.cpio` + reboots otherwise) or \
     `emulator_apps_hotswap`, then verify visually with `emulator_screenshot`. For workspace user apps, use \
-    `emulator_apps_build` and `emulator_apps_install` (with `launch: true` when testing on screen).
+    `emulator_apps_build` and `emulator_apps_install` (with `launch: true` when testing on screen). Whenever you \
+    already built, installed, or hot-swapped an app with these tools in this turn, do not emit a `BUILD:` line.
     """
+    /// Build/install/deploy tools that suppress any redundant trailing `BUILD:` proposal card in the same turn.
+    static var buildInstallTools: Set<String> { MacChatProposalPolicy.buildInstallTools }
+
+    static func shouldSuppressProposal(forInvokedTools tools: Set<String>) -> Bool {
+        MacChatProposalPolicy.shouldSuppressProposal(forInvokedTools: tools)
+    }
+
     /// The answer without its build line, and the app it proposes, if any.
-    static func split(_ text: String) -> (text: String, proposal: (title: String, brief: String)?) {
-        var kept: [Substring] = []
-        var proposal: (String, String)?
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let l = line.trimmingCharacters(in: .whitespaces)
-            if l.uppercased().hasPrefix("PLAN:") { continue }
-            if l.uppercased().hasPrefix("BUILD:") {
-                let parts = l.dropFirst(6).split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-                if let title = parts.first, !title.isEmpty { proposal = (title, parts.count > 1 ? parts[1] : title) }
-            } else { kept.append(line) }
-        }
-        return (kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), proposal)
+    /// When `suppressProposal` is true, any `BUILD:` line is still stripped from `text` and `proposal` is always `nil`.
+    static func split(_ text: String, suppressProposal: Bool = false) -> (text: String, proposal: (title: String, brief: String)?) {
+        MacChatProposalPolicy.split(text, suppressProposal: suppressProposal)
+    }
+
+    /// Convenience overload that suppresses proposals automatically when `invokedTools` contains a build/install tool.
+    static func split(_ text: String, invokedTools: Set<String>) -> (text: String, proposal: (title: String, brief: String)?) {
+        MacChatProposalPolicy.split(text, invokedTools: invokedTools)
     }
 
     /// The plan an answer ends with (its PLAN line), if any.
@@ -208,7 +218,8 @@ final class MacChat: ObservableObject {
         // the model and thinking level chosen in the picker (by default ChatGPT's newest, thinking it through on the
         // standard tier: a real answer, not an instant one); a change applies from the next message
         let c = Codex("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: CapabilityCatalog.codexTools(for: .macChat), sandbox: chatSandbox, effort: effort, fast: false)
-        c.onTool = { name, args, done in
+        c.onTool = { [weak self] name, args, done in
+            self?.recordTurnTool(name)
             Task {
                 let context = await MainActor.run { () -> CapabilityExecutionContext in
                     let host = AppDelegate.shared
@@ -256,16 +267,25 @@ final class MacChat: ObservableObject {
         c.onMessage = { [weak self] item, text in
             guard let self else { return }
             self.partial.removeValue(forKey: item)
-            if let listener = self.listener { self.listener = nil; listener(nil, text); return }
+            let suppressProposal = Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
+            if let listener = self.listener {
+                self.listener = nil
+                let delivered = suppressProposal ? Self.split(text, suppressProposal: true).text : text
+                listener(nil, delivered)
+                return
+            }
             self.settledID = item
             self.streaming = nil
             self.thinking = nil
-            let (said, proposal) = Self.split(text)
+            let (said, proposal) = Self.split(text, suppressProposal: suppressProposal)
+            self.turnLineIDs.append(item)
             self.lines.append(Line(id: item, user: false, text: said, at: Date(), proposal: proposal?.title, brief: proposal?.brief,
                                    plan: proposal == nil ? Self.plan(text) : nil))
         }
         c.onTurnEnd = { [weak self] ok in
             guard let self else { return }
+            self.turnTools.removeAll()
+            self.turnLineIDs.removeAll()
             if let listener = self.listener {
                 self.listener = nil
                 listener(nil, self.partial.values.first ?? (ok ? "" : "ChatGPT didn’t finish that answer."))
@@ -284,6 +304,8 @@ final class MacChat: ObservableObject {
             guard let self, self.codex === c else { return }
             self.codex = nil
             self.thinking = nil
+            self.turnTools.removeAll()
+            self.turnLineIDs.removeAll()
             if self.status == .ready || self.status == .starting { self.status = .failed("ChatGPT stopped on this Mac. Send again to restart it.") }
         }
         codex = c
@@ -310,8 +332,22 @@ final class MacChat: ObservableObject {
         })
     }
 
+    private func recordTurnTool(_ name: String) {
+        turnTools.insert(name)
+        guard Self.shouldSuppressProposal(forInvokedTools: turnTools), !turnLineIDs.isEmpty else { return }
+        let ids = Set(turnLineIDs)
+        for i in lines.indices where ids.contains(lines[i].id) && lines[i].proposal != nil {
+            lines[i].proposal = nil
+            lines[i].brief = nil
+        }
+    }
+
     /// An answer from ChatGPT shown by someone else (the preview); nothing is added to this chat's lines.
     func ask(_ text: String, _ update: @escaping (_ partial: String?, _ final: String?) -> Void) {
+        if codex?.activeTurn == nil {
+            turnTools.removeAll()
+            turnLineIDs.removeAll()
+        }
         listener = update
         if status == .ready, let codex { codex.say(text) } else { waiting.append(text); start() }
     }
@@ -332,6 +368,10 @@ final class MacChat: ObservableObject {
         // a chat taken up again: ChatGPT gets what was said before with the first new message
         let said = earlier.map { "Earlier in this chat:\n\($0)\n\nNow: \(text)" } ?? text
         earlier = nil
+        if codex?.activeTurn == nil {
+            turnTools.removeAll()
+            turnLineIDs.removeAll()
+        }
         if status == .ready, let codex { codex.say(said) } else { waiting.append(said); start() }
     }
 
@@ -362,6 +402,8 @@ final class MacChat: ObservableObject {
         thinking = nil
         queued = []
         partial = [:]
+        turnTools.removeAll()
+        turnLineIDs.removeAll()
     }
 
     /// Takes up an earlier chat: its words stand again and the next message carries them to ChatGPT.

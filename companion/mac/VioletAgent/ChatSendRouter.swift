@@ -190,3 +190,56 @@ enum NanoProbePolicy {
         return .failed(errorDetail ?? "connection failed")
     }
 }
+
+/// Pure `MacChat` proposal parsing and build/install-turn suppression policy.
+/// When a turn already built, installed, hot-swapped, or patched an app via Codex tools,
+/// any trailing `BUILD:` markup is still stripped from the message text, and `proposal`
+/// is suppressed so the UI never renders a redundant `"Build it"` `ProposalCard`.
+enum MacChatProposalPolicy {
+    static let buildInstallTools: Set<String> = [
+        "emulator_apps_build",
+        "emulator_apps_install",
+        "emulator_os_build_app",
+        "emulator_apps_hotswap",
+        "emulator_hotswap",
+        "emulator_os_initfs_patch",
+        "emulator_os_patch_initfs",
+        "emulator_os_apply",
+    ]
+
+    static func shouldSuppressProposal(forInvokedTools invokedTools: Set<String>) -> Bool {
+        invokedTools.contains { tool in
+            buildInstallTools.contains(tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+    }
+
+    static func split(
+        _ text: String,
+        suppressProposal: Bool = false
+    ) -> (text: String, proposal: (title: String, brief: String)?) {
+        var kept: [Substring] = []
+        var proposal: (String, String)?
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let l = line.trimmingCharacters(in: .whitespaces)
+            if l.uppercased().hasPrefix("PLAN:") { continue }
+            if l.uppercased().hasPrefix("BUILD:") {
+                if !suppressProposal {
+                    let parts = l.dropFirst(6).split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                    if let title = parts.first, !title.isEmpty {
+                        proposal = (title, parts.count > 1 ? parts[1] : title)
+                    }
+                }
+            } else {
+                kept.append(line)
+            }
+        }
+        return (kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), proposal)
+    }
+
+    static func split(
+        _ text: String,
+        invokedTools: Set<String>
+    ) -> (text: String, proposal: (title: String, brief: String)?) {
+        split(text, suppressProposal: shouldSuppressProposal(forInvokedTools: invokedTools))
+    }
+}

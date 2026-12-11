@@ -8,6 +8,7 @@ enum ChatSendRouterHost {
         try testSendReadinessAndDraftPreservation()
         try testAllThreeMissionStartersMoreChoicesAndCustomIdea()
         try testSharedNanoServerTransient429Policy()
+        try testMacChatProposalSuppressionPolicy()
         print("ChatSendRouterHost: all tests passed")
     }
 
@@ -127,5 +128,50 @@ enum ChatSendRouterHost {
             NanoProbePolicy.classify(statusCode: 500, validPayload: false, errorDetail: "boom", attempt: 0)
                 == .failed("HTTP 500: boom")
         )
+    }
+
+    private static func testMacChatProposalSuppressionPolicy() throws {
+        let replyWithBuild = """
+        I built and installed Tally on your emulator and launched it.
+        BUILD: Tally | A simple tap counter with reset.
+        """
+
+        // 1. No tools invoked: proposal is preserved and BUILD line is stripped from message text.
+        let normal = MacChatProposalPolicy.split(replyWithBuild, invokedTools: [])
+        precondition(normal.text == "I built and installed Tally on your emulator and launched it.")
+        precondition(normal.proposal?.title == "Tally")
+        precondition(normal.proposal?.brief == "A simple tap counter with reset.")
+
+        // 2. Read-only / inspection tools only: proposal is still preserved.
+        let readOnly = MacChatProposalPolicy.split(
+            replyWithBuild,
+            invokedTools: ["emulator_status", "emulator_screenshot", "emulator_apps_list", "emulator_ui_tree"]
+        )
+        precondition(readOnly.proposal?.title == "Tally")
+        precondition(readOnly.text == "I built and installed Tally on your emulator and launched it.")
+
+        // 3. Every build/install/hotswap/OS-patch tool suppresses ProposalCard while still stripping BUILD markup.
+        for tool in [
+            "emulator_apps_build",
+            "emulator_apps_install",
+            "emulator_os_build_app",
+            "emulator_apps_hotswap",
+            "emulator_hotswap",
+            "emulator_os_initfs_patch",
+            "emulator_os_patch_initfs",
+            "emulator_os_apply",
+            "  EMULATOR_APPS_INSTALL  ",
+        ] {
+            precondition(MacChatProposalPolicy.shouldSuppressProposal(forInvokedTools: [tool]), "Expected \(tool) to suppress proposal")
+            let filtered = MacChatProposalPolicy.split(replyWithBuild, invokedTools: ["emulator_status", tool])
+            precondition(filtered.proposal == nil, "Expected nil proposal when \(tool) ran in the turn")
+            precondition(filtered.text == "I built and installed Tally on your emulator and launched it.")
+        }
+
+        // 4. Explicit suppressProposal flag also strips BUILD and PLAN lines and returns nil proposal.
+        let withPlanAndBuild = "Done!\nPLAN: Build | Install | Verify\nbuild: Notes | Quick notes."
+        let suppressed = MacChatProposalPolicy.split(withPlanAndBuild, suppressProposal: true)
+        precondition(suppressed.text == "Done!")
+        precondition(suppressed.proposal == nil)
     }
 }
