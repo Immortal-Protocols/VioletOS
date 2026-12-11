@@ -18,6 +18,7 @@ mod motion;
 mod scan;
 mod publisher;
 mod secure;
+mod twin;
 mod voice;
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -252,6 +253,7 @@ struct Agent {
     partial: Option<String>,
     install: Option<Install>,
     overlay_install: Option<OverlayInstall>,
+    twin: twin::TwinEngine,
     /// Active Trusted UI enrollment poll: `(started_at, last_polled_at)`.
     overlay_enroll_poll: Option<(Instant, Instant)>,
     /// Staging path for incoming signed overlay ELF (matches `runtime/open/overlay.rs:staging_path("/apps/agent")`).
@@ -349,6 +351,7 @@ pub(crate) fn test_agent() -> Agent {
         partial: None,
         install: None,
         overlay_install: None,
+        twin: twin::TwinEngine::new(),
         overlay_enroll_poll: None,
         overlay_stage_path: std::env::temp_dir()
             .join(format!("agent-overlay-test-{}.stage", std::process::id()))
@@ -400,6 +403,7 @@ impl Agent {
         self.generation += 1;
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         self.session = None;
+        self.twin.on_disconnected();
         self.shield_requested = false;
         self.shield_polled = None;
         self.offer = None;
@@ -603,6 +607,7 @@ impl Agent {
                 let had_session = self.session.is_some();
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
+        self.twin.on_disconnected();
                 self.offer = None;
                 self.stop_direct();
                 self.abort_overlay_install();
@@ -623,6 +628,7 @@ impl Agent {
                 self.relay_up = false;
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
+        self.twin.on_disconnected();
                 self.offer = None;
                 self.stop_direct();
                 self.abort_overlay_install();
@@ -706,6 +712,7 @@ impl Agent {
         let listening = !self.muted;
         let device = handshake_device_name(self.emulator);
         let (overlay_enrolled, overlay_base) = self.overlay_status();
+        let (twin_gen, twin_commit) = self.twin.on_connected(&twin::SysTwinBackend);
         self.send_json(json!({
             "t": "hello",
             "publisher_workspace": publisher::workspace(),
@@ -721,6 +728,9 @@ impl Agent {
             "custom_os_ota": custom_os_ota_supported(),
             "overlay_enrolled": overlay_enrolled,
             "overlay_base": overlay_base,
+            "twin": true,
+            "base_commit": twin_commit,
+            "state_generation": twin_gen,
             "speech_mulaw": true,
             "shield": self.shield_on,
             "speak_mac_replies": self.speak_mac_replies
@@ -969,6 +979,16 @@ impl Agent {
             "overlay_status" => self.send_overlay_status("ok"),
             "overlay_install" => self.begin_overlay_install(&v),
             "overlay_install_end" => self.finish_overlay_install(),
+            "twin_manifest" if self.session.is_some() => {
+                let id = v.get("id");
+                let msg = self.twin.build_manifest(&twin::SysTwinBackend, id);
+                self.send_json(msg);
+            }
+            "twin_fetch" if self.session.is_some() => {
+                let mut twin = std::mem::take(&mut self.twin);
+                twin.handle_fetch(&twin::SysTwinBackend, &v, |k, d| self.send(k, d));
+                self.twin = twin;
+            }
             // The installed apps and the room left, for the Mac to list or free space.
             "apps" => {
                 let mut apps = Vec::new();
@@ -993,6 +1013,9 @@ impl Agent {
                 }
                 let error = r.strip_prefix("error ").unwrap_or("").to_string();
                 self.send_json(json!({"t": "uninstalled", "name": name, "ok": ok, "error": error}));
+                if ok {
+                    self.poll_twin(true);
+                }
             }
             "install_end" => self.finish_install(),
             "open" => {
@@ -1134,6 +1157,9 @@ impl Agent {
         self.activity = Activity::Listening;
         let error = r.strip_prefix("error ").unwrap_or("").to_string();
         self.send_json(json!({"t": "installed", "name": i.name, "request": i.request, "ok": ok, "error": error, "ms": ms, "restart": restart}));
+        if ok {
+            self.poll_twin(true);
+        }
         if let Some(offer) = self.staged_offer.clone() {
             if offer.matches_app_install(&i.name, &i.title, i.request.as_deref()) {
                 if ok {
@@ -1840,6 +1866,16 @@ impl Agent {
                 "message": err,
             }));
         }
+        self.poll_twin(true);
+    }
+
+    pub(crate) fn poll_twin(&mut self, force: bool) {
+        if self.session.is_none() {
+            return;
+        }
+        if let Some(ev) = self.twin.poll_change(&twin::SysTwinBackend, force, Instant::now()) {
+            self.send_json(ev);
+        }
     }
 
     /// Read the Mac's code with the camera instead of showing ours.
@@ -2273,6 +2309,7 @@ fn main() {
         partial: None,
         install: None,
         overlay_install: None,
+        twin: twin::TwinEngine::new(),
         overlay_enroll_poll: None,
         overlay_stage_path: OVERLAY_STAGE_PATH.into(),
         overlay_sys_hook: Box::new(|cmd| violet::sys(cmd)),
@@ -2516,6 +2553,7 @@ fn main() {
         a.sync_wakelock();
         a.poll_shield();
         a.poll_overlay_enroll();
+        a.poll_twin(false);
         if a.session.is_none() && a.llm.busy() {
             a.llm.fail_all("offline", "The phone lost its connection to the Mac.");
         }
