@@ -423,7 +423,7 @@ final class PhoneTwinStore: @unchecked Sendable {
     }
 
     /// Materializes a complete staged snapshot from verified `blobs/<sha256>` entries.
-    func prepareStaging(manifest: TwinManifest, delta: TwinDelta) throws -> PreparedStaging {
+    func prepareStaging(manifest: TwinManifest, delta: TwinDelta, forcePrefs: Bool = false) throws -> PreparedStaging {
         lock.lock()
         defer { lock.unlock() }
         try ensureDirectoriesLocked()
@@ -467,7 +467,7 @@ final class PhoneTwinStore: @unchecked Sendable {
                 }
                 let dst = stageDir.appendingPathComponent("prefs.blob")
                 try linkOrCopy(from: src, to: dst)
-                if delta.needsPrefsFetch {
+                if delta.needsPrefsFetch || forcePrefs {
                     stagedPrefsURL = dst
                 }
             }
@@ -926,7 +926,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         }
 
         do {
-            let metrics = try await performSyncAttempt(phoneKey: phoneKey, retriesRemaining: 1)
+            let metrics = try await performSyncAttempt(phoneKey: phoneKey, force: force, retriesRemaining: 1)
             let cache = store.cacheStats()
             let p = stateLock.withLock { persisted }
             publishStatus {
@@ -951,7 +951,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func performSyncAttempt(phoneKey: String, retriesRemaining: Int) async throws -> TwinSyncMetrics {
+    private func performSyncAttempt(phoneKey: String, force: Bool, retriesRemaining: Int) async throws -> TwinSyncMetrics {
         let totalStart = ContinuousClock.now
 
         // 1. Request manifest
@@ -1015,16 +1015,16 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             }
         } catch PhoneTwinError.generationDrift where retriesRemaining > 0 {
             onLog?("Phone Twin: generation drifted mid-fetch; retrying manifest cleanly.")
-            return try await performSyncAttempt(phoneKey: phoneKey, retriesRemaining: retriesRemaining - 1)
+            return try await performSyncAttempt(phoneKey: phoneKey, force: force, retriesRemaining: retriesRemaining - 1)
         } catch PhoneTwinError.sizeMismatch where retriesRemaining > 0 {
             onLog?("Phone Twin: transient transfer size mismatch (e.g. relay/direct handoff); retrying uncached blobs.")
-            return try await performSyncAttempt(phoneKey: phoneKey, retriesRemaining: retriesRemaining - 1)
+            return try await performSyncAttempt(phoneKey: phoneKey, force: force, retriesRemaining: retriesRemaining - 1)
         }
         let fetchMs = durationMs(since: fetchStart)
 
         // 4. Stage & apply atomically to Preview (rollback staging if apply fails)
         let applyStart = ContinuousClock.now
-        let staging = try store.prepareStaging(manifest: manifest, delta: delta)
+        let staging = try store.prepareStaging(manifest: manifest, delta: delta, forcePrefs: force)
         do {
             if let applier {
                 try await applier.applyTwinDelta(
