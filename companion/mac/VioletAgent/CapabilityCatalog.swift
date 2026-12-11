@@ -1494,7 +1494,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/apps/hotswap",
             actionDiscriminator: nil,
             lane: .ramTransfer,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .ui],
             summary: "Live RAM hot-swap a built-in VioletOS app ELF via VHSP (zero reboot) and optionally persist to initfs override.",
             inputSchema: .object(
                 properties: [
@@ -1517,7 +1517,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/apps/rollback",
             actionDiscriminator: nil,
             lane: .ramTransfer,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .ui],
             summary: "Rollback a hot-swapped built-in app to last-known-good or bundled stock.",
             inputSchema: .object(
                 properties: [
