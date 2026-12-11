@@ -3,6 +3,7 @@
 // Physical phones NEVER receive emu-fast or VBDL1 simulator artifacts: promotion always triggers
 // a target-architecture --release rebuild before live delivery.
 import Combine
+import CryptoKit
 import Foundation
 
 enum PromotionKind: String, Codable, Sendable, Hashable {
@@ -38,6 +39,7 @@ enum PromotionSafetyError: Error, LocalizedError, Equatable, Sendable {
     case supersededPromotion(String)
     case physicalPhoneUnavailable(String)
     case releaseBuildFailed(String)
+    case overlaySigningFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -46,9 +48,207 @@ enum PromotionSafetyError: Error, LocalizedError, Equatable, Sendable {
              .promotionNotFound(let msg),
              .supersededPromotion(let msg),
              .physicalPhoneUnavailable(let msg),
-             .releaseBuildFailed(let msg):
+             .releaseBuildFailed(let msg),
+             .overlaySigningFailed(let msg):
             return msg
         }
+    }
+}
+
+/// Manages the dedicated LocalMac P-256 overlay signing key (`<support>/local-mac-overlay.key`, mode `0600`)
+/// and constructs canonical `VOVL1\0` signatures matching `runtime/open/overlay.rs`.
+final class LocalMacOverlaySigner {
+    /// Exact signing domain from `runtime/open/overlay.rs` (`pub const SIGNING_DOMAIN: &[u8] = b"VOVL1\0"`).
+    static let signingDomain = Data([0x56, 0x4F, 0x56, 0x4C, 0x31, 0x00])
+    static let keyFilename = "local-mac-overlay.key"
+
+    let keyURL: URL
+    private let privateKey: P256.Signing.PrivateKey
+
+    init(supportDirectory: URL, fileManager: FileManager = .default) throws {
+        self.keyURL = supportDirectory.appendingPathComponent(Self.keyFilename)
+        if fileManager.fileExists(atPath: keyURL.path),
+           let raw = try? Data(contentsOf: keyURL),
+           let loaded = try? P256.Signing.PrivateKey(rawRepresentation: raw) {
+            self.privateKey = loaded
+            try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+            return
+        }
+        let generated = P256.Signing.PrivateKey()
+        let dir = keyURL.deletingLastPathComponent()
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        try generated.rawRepresentation.write(to: keyURL, options: .atomic)
+        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+        self.privateKey = generated
+    }
+
+    /// 65-byte uncompressed P-256 public key (`0x04 || X(32) || Y(32)`).
+    var uncompressedPublicKey: Data {
+        var out = Data([0x04])
+        out.append(privateKey.publicKey.rawRepresentation)
+        return out
+    }
+
+    /// 130-character lowercase hex string for the 65-byte uncompressed P-256 public key.
+    var publicKeyHex: String {
+        Self.encodeHex(uncompressedPublicKey)
+    }
+
+    /// Maps Mac/PhoneLink arch names to `runtime/open/overlay.rs` `Arch::as_str()` (`"aarch64"` or `"armv7"`).
+    static func overlayArch(from raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "aarch64", "arm64":
+            return "aarch64"
+        case "armv7", "aarch32", "arm", "armhf":
+            return "armv7"
+        default:
+            return nil
+        }
+    }
+
+    /// Maps arch names to `tools/violet_emu.py build-app --arch` (`"aarch64"` or `"aarch32"`).
+    static func buildArch(from raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "aarch64", "arm64":
+            return "aarch64"
+        case "armv7", "aarch32", "arm", "armhf":
+            return "aarch32"
+        default:
+            return nil
+        }
+    }
+
+    /// Exact canonical signing payload matching `runtime/open/overlay.rs:signing_payload`:
+    /// `b"VOVL1\0" || app_name || 0x00 || arch || 0x00 || base_os_digest(32) || local_seq(u64 LE) || sha256(32)`.
+    static func signingPayload(
+        appName: String,
+        arch: String,
+        baseOSDigest: Data,
+        localSeq: UInt64,
+        sha256: Data
+    ) throws -> Data {
+        guard let normalizedArch = overlayArch(from: arch) else {
+            throw PromotionSafetyError.overlaySigningFailed("Unsupported overlay architecture '\(arch)'.")
+        }
+        guard baseOSDigest.count == 32 else {
+            throw PromotionSafetyError.overlaySigningFailed("Invalid base_os_digest length (\(baseOSDigest.count); expected 32 bytes).")
+        }
+        guard sha256.count == 32 else {
+            throw PromotionSafetyError.overlaySigningFailed("Invalid overlay SHA-256 length (\(sha256.count); expected 32 bytes).")
+        }
+        var out = Data()
+        out.reserveCapacity(signingDomain.count + appName.utf8.count + 1 + normalizedArch.utf8.count + 1 + 32 + 8 + 32)
+        out.append(signingDomain)
+        out.append(contentsOf: appName.utf8)
+        out.append(0)
+        out.append(contentsOf: normalizedArch.utf8)
+        out.append(0)
+        out.append(baseOSDigest)
+        var seqLE = localSeq.littleEndian
+        withUnsafeBytes(of: &seqLE) { out.append(contentsOf: $0) }
+        out.append(sha256)
+        return out
+    }
+
+    /// Signs the canonical `VOVL1\0` overlay payload and returns a 64-byte `r || s` signature as 128 lowercase hex chars.
+    func signOverlay(
+        appName: String,
+        arch: String,
+        baseOSHex: String,
+        localSeq: UInt64,
+        sha256: Data
+    ) throws -> String {
+        guard let baseDigest = Self.decodeHex(baseOSHex), baseDigest.count == 32 else {
+            throw PromotionSafetyError.overlaySigningFailed("Invalid or missing phone overlay_base digest.")
+        }
+        let payload = try Self.signingPayload(
+            appName: appName,
+            arch: arch,
+            baseOSDigest: baseDigest,
+            localSeq: localSeq,
+            sha256: sha256
+        )
+        // `runtime/open/overlay.rs:normalize_p256_sig` distinguishes 64-byte raw `r||s` from DER by `sig[0] != 0x30`.
+        // Re-sign if the random ECDSA nonce happens to yield `r[0] == 0x30` (1/256 chance).
+        for _ in 0..<16 {
+            let signature = try privateKey.signature(for: payload)
+            let raw = signature.rawRepresentation
+            if raw.count == 64 && raw.first != 0x30 {
+                return Self.encodeHex(raw)
+            }
+        }
+        let fallback = try privateKey.signature(for: payload)
+        return Self.encodeHex(fallback.derRepresentation)
+    }
+
+    /// Verifies a 64-byte raw `r || s` (or DER) hex signature against the canonical `VOVL1\0` payload and 65-byte uncompressed pubkey hex.
+    static func verifyOverlaySignature(
+        pubkeyHex: String,
+        appName: String,
+        arch: String,
+        baseOSHex: String,
+        localSeq: UInt64,
+        sha256: Data,
+        signatureHex: String
+    ) -> Bool {
+        guard let pubBytes = decodeHex(pubkeyHex), pubBytes.count == 65, pubBytes[0] == 0x04,
+              let pubKey = try? P256.Signing.PublicKey(x963Representation: pubBytes),
+              let baseDigest = decodeHex(baseOSHex), baseDigest.count == 32,
+              let sigBytes = decodeHex(signatureHex),
+              let payload = try? signingPayload(
+                appName: appName,
+                arch: arch,
+                baseOSDigest: baseDigest,
+                localSeq: localSeq,
+                sha256: sha256
+              ) else {
+            return false
+        }
+        if sigBytes.count == 64, let rawSig = try? P256.Signing.ECDSASignature(rawRepresentation: sigBytes) {
+            return pubKey.isValidSignature(rawSig, for: payload)
+        }
+        if let derSig = try? P256.Signing.ECDSASignature(derRepresentation: sigBytes) {
+            return pubKey.isValidSignature(derSig, for: payload)
+        }
+        return false
+    }
+
+    static func sha256Data(of data: Data) -> Data {
+        Data(SHA256.hash(data: data))
+    }
+
+    static func encodeHex(_ data: Data) -> String {
+        let digits: [UInt8] = Array("0123456789abcdef".utf8)
+        var out = [UInt8]()
+        out.reserveCapacity(data.count * 2)
+        for byte in data {
+            out.append(digits[Int(byte >> 4)])
+            out.append(digits[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    static func decodeHex(_ hex: String) -> Data? {
+        let trimmed = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count % 2 == 0 else { return nil }
+        let bytes = Array(trimmed.utf8)
+        var out = Data()
+        out.reserveCapacity(bytes.count / 2)
+        func nibble(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 48...57: return c - 48
+            case 97...102: return c - 97 + 10
+            case 65...70: return c - 65 + 10
+            default: return nil
+            }
+        }
+        var i = 0
+        while i < bytes.count {
+            guard let hi = nibble(bytes[i]), let lo = nibble(bytes[i + 1]) else { return nil }
+            out.append((hi << 4) | lo)
+            i += 2
+        }
+        return out
     }
 }
 
@@ -92,8 +292,13 @@ final class PromotionService: ObservableObject {
     /// Sends a PhoneLink JSON payload to the given physical phone key. Returns true if sent online.
     var sendPhoneJSON: ((_ phoneKey: String, _ payload: [String: Any]) -> Bool)?
 
-    /// Performs a target-architecture `--release` rebuild & live deploy for a physical phone.
+    /// Executes a phone-accepted offer (`accept_offer` from the phone) — NEVER re-sends `staged_offer`.
+    /// For `.app`: streams & installs live over PhoneLink.
+    /// For `.osOverlay`: enrolls key if needed, builds `--release` ELF, signs `VOVL1\0`, and streams via `0x30`.
     /// Signature: (promotion, phoneKey, targetArch, completion(ok, message))
+    var onExecuteAcceptedOffer: ((_ promotion: StagedPromotion, _ phoneKey: String, _ targetArch: String, _ done: @escaping (Bool, String) -> Void) -> Void)?
+
+    /// Legacy alias for `onExecuteAcceptedOffer` (kept for compatibility).
     var releaseDeployHandler: ((_ promotion: StagedPromotion, _ phoneKey: String, _ targetArch: String, _ done: @escaping (Bool, String) -> Void) -> Void)?
 
     /// Optional callback invoked when a staged OS edit is reverted from the Mac UI.
@@ -294,10 +499,13 @@ final class PromotionService: ObservableObject {
                 }
                 return true
             }
+            // Ignore duplicate accept taps while already building/streaming this offer.
+            guard items[idx].state != .promoting else { return true }
             let effectivePhoneKey = phoneKey ?? items[idx].targetPhoneKey
             guard let effectivePhoneKey else { return true }
-            let resolvedArch = (payload["arch"] as? String).flatMap { ["aarch64", "aarch32"].contains($0) ? $0 : nil } ?? targetArch
-            promoteNow(id: offerId, phoneKey: effectivePhoneKey, targetArch: resolvedArch) { _, _ in }
+            let resolvedArch = (payload["arch"] as? String)
+                .flatMap { LocalMacOverlaySigner.buildArch(from: $0) } ?? targetArch
+            executeAcceptedOffer(id: offerId, phoneKey: effectivePhoneKey, targetArch: resolvedArch) { _, _ in }
             return true
 
         case "dismiss_offer":
@@ -370,8 +578,9 @@ final class PromotionService: ObservableObject {
         }
     }
 
-    /// Triggers a target-architecture `--release` rebuild + live deploy for a staged promotion.
-    func promoteNow(
+    /// Executes an accepted offer (triggered by phone `accept_offer`, or directly for `.app` on phones without `staged_offers`).
+    /// NEVER re-sends `staged_offer`.
+    func executeAcceptedOffer(
         id: String,
         phoneKey: String,
         targetArch: String,
@@ -391,9 +600,16 @@ final class PromotionService: ObservableObject {
         let snapshot = items[idx]
         save()
 
-        guard let handler = releaseDeployHandler else {
-            markFailed(id: id, error: "Release promotion handler is not configured.")
-            done(false, "Release promotion handler is not configured.")
+        guard let handler = onExecuteAcceptedOffer ?? releaseDeployHandler else {
+            let err = "Accepted offer execution handler is not configured."
+            markFailed(id: id, error: err)
+            _ = sendPhoneJSON?(phoneKey, [
+                "t": "offer_status",
+                "offer_id": id,
+                "state": "failed",
+                "error": err,
+            ])
+            done(false, err)
             return
         }
 
@@ -403,12 +619,33 @@ final class PromotionService: ObservableObject {
                 return
             }
             if ok {
-                self.markPromoted(id: id)
+                // For `.app`, live PhoneLink install waits for `install_result` before calling `done(true, ...)`.
+                // For `.osOverlay`, keep `.promoting` until the phone's `offer_status` (`installed`/`failed`) arrives
+                // (unless `offer_status` already transitioned the state).
+                if snapshot.kind == .app {
+                    self.markPromoted(id: id)
+                }
             } else {
                 self.markFailed(id: id, error: message)
+                _ = self.sendPhoneJSON?(phoneKey, [
+                    "t": "offer_status",
+                    "offer_id": id,
+                    "state": "failed",
+                    "error": message,
+                ])
             }
             done(ok, message)
         }
+    }
+
+    /// Legacy entry point retained for direct callers; routes to `executeAcceptedOffer`.
+    func promoteNow(
+        id: String,
+        phoneKey: String,
+        targetArch: String,
+        done: @escaping (Bool, String) -> Void
+    ) {
+        executeAcceptedOffer(id: id, phoneKey: phoneKey, targetArch: targetArch, done: done)
     }
 
     func markPromoted(id: String) {

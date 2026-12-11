@@ -20,7 +20,7 @@ mod publisher;
 mod secure;
 mod voice;
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -163,6 +163,24 @@ struct Install {
     started: Instant,
 }
 
+struct OverlayInstall {
+    offer_id: String,
+    name: String,
+    title: String,
+    arch: String,
+    base: String,
+    local_seq: u64,
+    sha256: String,
+    sig: String,
+    size: usize,
+    received: usize,
+    last_pct: u8,
+    stage_path: String,
+    file: std::fs::File,
+    started: Instant,
+    write_error: Option<String>,
+}
+
 struct Agent {
     composer: faceplate::Composer,
     /// (9 Dec) The first run's card over Home (Home asked for it: `ui.agent sheet`), while it is up.
@@ -233,6 +251,13 @@ struct Agent {
     /// The agent's words so far this turn, shown as they arrive.
     partial: Option<String>,
     install: Option<Install>,
+    overlay_install: Option<OverlayInstall>,
+    /// Active Trusted UI enrollment poll: `(started_at, last_polled_at)`.
+    overlay_enroll_poll: Option<(Instant, Instant)>,
+    /// Staging path for incoming signed overlay ELF (matches `runtime/open/overlay.rs:staging_path("/apps/agent")`).
+    overlay_stage_path: String,
+    /// Injectable hook for `overlay ...` runtime sys commands (defaults to `violet::sys`).
+    overlay_sys_hook: Box<dyn FnMut(&str) -> String>,
     python_requested: Option<Instant>,
     locomo: locomo::Locomo,
     llm: llm::Broker,
@@ -323,6 +348,13 @@ pub(crate) fn test_agent() -> Agent {
         offer_pub: None,
         partial: None,
         install: None,
+        overlay_install: None,
+        overlay_enroll_poll: None,
+        overlay_stage_path: std::env::temp_dir()
+            .join(format!("agent-overlay-test-{}.stage", std::process::id()))
+            .display()
+            .to_string(),
+        overlay_sys_hook: Box::new(|_| String::from("enrolled=0 mac=none arch=aarch64 base=0000000000000000000000000000000000000000000000000000000000000000 probation=0 active=none rollbacks=0\n")),
         python_requested: None,
         locomo: locomo::Locomo::default(),
         llm: llm::Broker::default(),
@@ -573,6 +605,8 @@ impl Agent {
                 self.session = None;
                 self.offer = None;
                 self.stop_direct();
+                self.abort_overlay_install();
+                self.overlay_enroll_poll = None;
                 if had_session && (self.home_session || !self.muted || self.speaking) {
                     self.end_voice_session(false);
                 } else {
@@ -591,6 +625,8 @@ impl Agent {
                 self.session = None;
                 self.offer = None;
                 self.stop_direct();
+                self.abort_overlay_install();
+                self.overlay_enroll_poll = None;
                 if had_session && (self.home_session || !self.muted || self.speaking) {
                     self.end_voice_session(false);
                 } else {
@@ -669,6 +705,7 @@ impl Agent {
         self.status = self.connected();
         let listening = !self.muted;
         let device = handshake_device_name(self.emulator);
+        let (overlay_enrolled, overlay_base) = self.overlay_status();
         self.send_json(json!({
             "t": "hello",
             "publisher_workspace": publisher::workspace(),
@@ -682,6 +719,8 @@ impl Agent {
             "board": board_name(self.emulator),
             "staged_offers": true,
             "custom_os_ota": custom_os_ota_supported(),
+            "overlay_enrolled": overlay_enrolled,
+            "overlay_base": overlay_base,
             "speech_mulaw": true,
             "shield": self.shield_on,
             "speak_mac_replies": self.speak_mac_replies
@@ -744,7 +783,9 @@ impl Agent {
             }
             0x30 if body.len() >= 4 => {
                 let offset = u32::from_le_bytes(body[..4].try_into().unwrap()) as u64;
-                if let Some(i) = self.install.as_mut() {
+                if self.overlay_install.is_some() {
+                    self.write_overlay_chunk(offset, &body[4..]);
+                } else if let Some(i) = self.install.as_mut() {
                     let (at, part) = (offset as usize, &body[4..]);
                     if at + part.len() <= i.size {
                         i.data[at..at + part.len()].copy_from_slice(part);
@@ -924,6 +965,10 @@ impl Agent {
                 violet::sys(&format!("notify {text}"));
             }
             "install" => self.begin_install(&v),
+            "overlay_enroll" => self.handle_overlay_enroll(&v),
+            "overlay_status" => self.send_overlay_status("ok"),
+            "overlay_install" => self.begin_overlay_install(&v),
+            "overlay_install_end" => self.finish_overlay_install(),
             // The installed apps and the room left, for the Mac to list or free space.
             "apps" => {
                 let mut apps = Vec::new();
@@ -1021,6 +1066,7 @@ impl Agent {
         let deflate = v["encoding"] == "deflate";
         let bytes = v["bytes"].as_u64().map_or(size, |b| b as usize);
         let sha256 = v["sha256"].as_str().unwrap_or("").to_string();
+        self.abort_overlay_install();
         if let Some(offer) = self.staged_offer.as_mut() {
             let matches_offer = offer.kind == "app"
                 && (offer.target_name == name
@@ -1456,8 +1502,8 @@ impl Agent {
 
     /// Settings → Agent `revert_custom_os`: unshadow any active overlay, clear custom OS metadata, and notify Mac.
     pub(crate) fn revert_custom_os(&mut self) {
-        let r = violet::sys("overlay revert");
-        println!("agent: revert_custom_os overlay revert -> {}", r.trim());
+        let r = (self.overlay_sys_hook)("overlay revert-all");
+        println!("agent: revert_custom_os overlay revert-all -> {}", r.trim());
         clear_custom_os();
         if self.staged_offer.as_ref().is_some_and(|o| o.kind == "os") {
             self.clear_staged_offer();
@@ -1466,6 +1512,339 @@ impl Agent {
             "t": "revert_custom_os",
             "board": board_name(self.emulator)
         }));
+    }
+
+    /// Query runtime `overlay status` and parse `(enrolled, base_os_digest_hex)`.
+    pub(crate) fn overlay_status(&mut self) -> (bool, String) {
+        let raw = (self.overlay_sys_hook)("overlay status");
+        parse_overlay_status(&raw)
+    }
+
+    fn send_overlay_status(&mut self, result: &str) {
+        let (enrolled, base) = self.overlay_status();
+        self.send_json(json!({
+            "t": "overlay_status",
+            "enrolled": enrolled,
+            "base": base,
+            "result": result,
+        }));
+    }
+
+    /// Handle Mac → Phone `overlay_enroll`: trigger unlocked Trusted UI consent and report status.
+    pub(crate) fn handle_overlay_enroll(&mut self, v: &Value) {
+        let pubkey = v["pubkey"].as_str().unwrap_or("").trim();
+        let raw_mac = v["mac_name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let fallback = self.mac_name();
+        let mac_name = raw_mac.unwrap_or(&fallback).replace(['\n', '\r'], " ");
+        let resp = if pubkey.len() != 130 || !pubkey.bytes().all(|b| b.is_ascii_hexdigit()) {
+            String::from("error invalid public key")
+        } else {
+            (self.overlay_sys_hook)(&format!("overlay enroll {} {}", pubkey, mac_name))
+                .trim()
+                .to_string()
+        };
+        let (enrolled, base) = self.overlay_status();
+        println!("agent: overlay_enroll ({mac_name}) -> {resp} (enrolled={enrolled})");
+        self.send_json(json!({
+            "t": "overlay_status",
+            "enrolled": enrolled,
+            "base": base,
+            "result": resp,
+        }));
+        if !enrolled && resp.starts_with("ok") {
+            let now = Instant::now();
+            self.overlay_enroll_poll = Some((now, now));
+        } else {
+            self.overlay_enroll_poll = None;
+        }
+    }
+
+    /// Non-blocking poll for Trusted UI LocalMac enrollment approval.
+    pub(crate) fn poll_overlay_enroll(&mut self) {
+        self.poll_overlay_enroll_at(Instant::now());
+    }
+
+    pub(crate) fn poll_overlay_enroll_at(&mut self, now: Instant) {
+        let Some((started, last)) = self.overlay_enroll_poll else {
+            return;
+        };
+        if self.session.is_none() {
+            self.overlay_enroll_poll = None;
+            return;
+        }
+        if now.saturating_duration_since(started) >= OVERLAY_ENROLL_POLL_TIMEOUT {
+            self.overlay_enroll_poll = None;
+            self.send_overlay_status("timeout");
+            return;
+        }
+        if now.saturating_duration_since(last) < OVERLAY_ENROLL_POLL_EVERY {
+            return;
+        }
+        self.overlay_enroll_poll = Some((started, now));
+        let (enrolled, base) = self.overlay_status();
+        if enrolled {
+            self.overlay_enroll_poll = None;
+            println!("agent: overlay enrollment approved via Trusted UI");
+            self.send_json(json!({
+                "t": "overlay_status",
+                "enrolled": true,
+                "base": base,
+                "result": "ok enrolled",
+            }));
+        }
+    }
+
+    fn abort_overlay_install(&mut self) {
+        if let Some(ov) = self.overlay_install.take() {
+            drop(ov.file);
+            let _ = std::fs::remove_file(&ov.stage_path);
+        }
+    }
+
+    /// Handle Mac → Phone `overlay_install`: open staging file and prepare to receive `0x30` chunks.
+    pub(crate) fn begin_overlay_install(&mut self, v: &Value) {
+        let offer_id = v["offer_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| self.staged_offer.as_ref().map(|o| o.offer_id.clone()))
+            .unwrap_or_default();
+        let name = v["name"].as_str().unwrap_or("").trim().to_string();
+        let arch = v["arch"].as_str().unwrap_or("").trim().to_string();
+        let base = v["base"].as_str().unwrap_or("").trim().to_string();
+        let local_seq = v["local_seq"].as_u64().unwrap_or(0);
+        let sha256 = v["sha256"].as_str().unwrap_or("").trim().to_string();
+        let sig = v["sig"].as_str().unwrap_or("").trim().to_string();
+        let size = v["size"].as_u64().unwrap_or(0) as usize;
+        let title = v["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| self.staged_offer.as_ref().map(|o| o.title.clone()))
+            .unwrap_or_else(|| name.clone());
+
+        let fail = |this: &mut Self, err: String| {
+            println!("agent: overlay_install {name} rejected: {err}");
+            if let Some(cur) = this.staged_offer.as_mut() {
+                if offer_id.is_empty() || cur.offer_id == offer_id || cur.kind == "os" {
+                    cur.state = "failed".into();
+                    cur.pct = 0;
+                    cur.summary = err.clone();
+                    cur.persist();
+                    this.offer_pub = Some(cur.compact_setting());
+                }
+            }
+            this.send_json(json!({
+                "t": "offer_status",
+                "offer_id": offer_id,
+                "state": "failed",
+                "pct": 0,
+                "error": err,
+                "message": err,
+            }));
+        };
+
+        let valid_name = !name.is_empty()
+            && name.len() < 64
+            && name != "agent"
+            && !name.starts_with('.')
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'));
+        if !valid_name
+            || arch.is_empty()
+            || base.len() != 64
+            || !base.bytes().all(|b| b.is_ascii_hexdigit())
+            || sha256.len() != 64
+            || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || sig.is_empty()
+            || !sig.bytes().all(|b| b.is_ascii_hexdigit())
+            || size == 0
+            || size > MAX_OVERLAY_BYTES
+        {
+            fail(self, "error invalid overlay_install metadata".into());
+            return;
+        }
+
+        self.install = None;
+        self.abort_overlay_install();
+        let stage_path = self.overlay_stage_path.clone();
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&stage_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                fail(self, format!("error open staging file: {e}"));
+                return;
+            }
+        };
+
+        self.status = format!("Installing {title}…");
+        self.activity = Activity::Building;
+        self.dirty = true;
+        if let Some(offer) = self.staged_offer.as_mut() {
+            if offer_id.is_empty() || offer.offer_id == offer_id || offer.kind == "os" {
+                offer.state = "installing".into();
+                offer.pct = 0;
+                offer.persist();
+                self.offer_pub = Some(offer.compact_setting());
+            }
+        }
+        self.send_json(json!({
+            "t": "offer_status",
+            "offer_id": offer_id,
+            "state": "installing",
+            "pct": 0,
+        }));
+        println!("agent: overlay_install {name} ({arch}, {size} bytes, seq {local_seq}) -> {stage_path}");
+        self.overlay_install = Some(OverlayInstall {
+            offer_id,
+            name,
+            title,
+            arch,
+            base,
+            local_seq,
+            sha256,
+            sig,
+            size,
+            received: 0,
+            last_pct: 0,
+            stage_path,
+            file,
+            started: Instant::now(),
+            write_error: None,
+        });
+    }
+
+    fn write_overlay_chunk(&mut self, offset: u64, part: &[u8]) {
+        let mut progress_update: Option<(String, u8)> = None;
+        if let Some(ov) = self.overlay_install.as_mut() {
+            if ov.write_error.is_some() || part.is_empty() {
+                return;
+            }
+            let end = offset.saturating_add(part.len() as u64);
+            if end > ov.size as u64 {
+                ov.write_error = Some(format!("overlay chunk out of bounds ({end} > {})", ov.size));
+                return;
+            }
+            if let Err(e) = ov.file.seek(SeekFrom::Start(offset)).and_then(|_| ov.file.write_all(part)) {
+                ov.write_error = Some(format!("overlay write failed: {e}"));
+                return;
+            }
+            ov.received = ov.received.saturating_add(part.len()).min(ov.size);
+            let pct = ((ov.received as u64 * 95) / ov.size.max(1) as u64).min(95) as u8;
+            if pct >= ov.last_pct.saturating_add(10) || (ov.received >= ov.size && pct > ov.last_pct) {
+                ov.last_pct = pct;
+                let _ = ov.file.flush();
+                progress_update = Some((ov.offer_id.clone(), pct));
+            }
+        }
+        if let Some((offer_id, pct)) = progress_update {
+            if let Some(offer) = self.staged_offer.as_mut() {
+                if offer_id.is_empty() || offer.offer_id == offer_id || offer.kind == "os" {
+                    offer.state = "installing".into();
+                    offer.pct = pct;
+                    offer.persist();
+                    self.offer_pub = Some(offer.compact_setting());
+                }
+            }
+            self.send_json(json!({
+                "t": "offer_status",
+                "offer_id": offer_id,
+                "state": "installing",
+                "pct": pct,
+            }));
+        }
+    }
+
+    /// Handle Mac → Phone `overlay_install_end`: flush staging file and run `overlay apply`.
+    pub(crate) fn finish_overlay_install(&mut self) {
+        let Some(mut ov) = self.overlay_install.take() else {
+            return;
+        };
+        let flush_err = ov.file.flush().err().map(|e| format!("flush failed: {e}"));
+        drop(ov.file);
+
+        let resp = if let Some(err) = ov.write_error.or(flush_err) {
+            let _ = std::fs::remove_file(&ov.stage_path);
+            format!("error {err}")
+        } else if ov.received < ov.size {
+            let _ = std::fs::remove_file(&ov.stage_path);
+            format!("error incomplete overlay transfer ({} of {} bytes)", ov.received, ov.size)
+        } else {
+            let cmd = format!(
+                "overlay apply {} {} {} {} {} {}",
+                ov.name, ov.arch, ov.base, ov.local_seq, ov.sha256, ov.sig
+            );
+            (self.overlay_sys_hook)(&cmd).trim().to_string()
+        };
+
+        let ms = ov.started.elapsed().as_millis() as u64;
+        println!("agent: overlay_install {} -> {resp} in {ms} ms", ov.name);
+        self.activity = Activity::Listening;
+        self.dirty = true;
+
+        if resp.starts_with("ok") {
+            violet::faceplate::feel::haptic("success");
+            let (mac_name, title, summary, raw_kind, target_name, base_version, local_seq) =
+                if let Some(cur) = self.staged_offer.as_ref() {
+                    (
+                        cur.mac_name.clone(),
+                        cur.title.clone(),
+                        cur.summary.clone(),
+                        cur.raw_kind.clone(),
+                        if cur.target_name.is_empty() { ov.name.clone() } else { cur.target_name.clone() },
+                        cur.base_version,
+                        cur.local_seq.or(Some(ov.local_seq)),
+                    )
+                } else {
+                    (
+                        self.mac_name(),
+                        ov.title.clone(),
+                        String::new(),
+                        String::from("os_overlay"),
+                        ov.name.clone(),
+                        None,
+                        Some(ov.local_seq),
+                    )
+                };
+            persist_custom_os(&mac_name, &title, &summary, &raw_kind, &target_name, base_version, local_seq);
+            self.clear_staged_offer();
+            self.status = format!("{} is installed", ov.title);
+            self.send_json(json!({
+                "t": "offer_status",
+                "offer_id": ov.offer_id,
+                "state": "installed",
+                "pct": 100,
+            }));
+        } else {
+            let _ = std::fs::remove_file(&ov.stage_path);
+            violet::faceplate::feel::haptic("error");
+            let err = resp.strip_prefix("error ").unwrap_or(&resp).trim().to_string();
+            if let Some(cur) = self.staged_offer.as_mut() {
+                if ov.offer_id.is_empty() || cur.offer_id == ov.offer_id || cur.kind == "os" {
+                    cur.state = "failed".into();
+                    cur.pct = 0;
+                    if !err.is_empty() {
+                        cur.summary = err.clone();
+                    }
+                    cur.persist();
+                    self.offer_pub = Some(cur.compact_setting());
+                }
+            }
+            self.status = format!("Could not install {}", ov.title);
+            self.send_json(json!({
+                "t": "offer_status",
+                "offer_id": ov.offer_id,
+                "state": "failed",
+                "pct": 0,
+                "error": resp,
+                "message": err,
+            }));
+        }
     }
 
     /// Read the Mac's code with the camera instead of showing ours.
@@ -1898,6 +2277,10 @@ fn main() {
         offer_pub: None,
         partial: None,
         install: None,
+        overlay_install: None,
+        overlay_enroll_poll: None,
+        overlay_stage_path: OVERLAY_STAGE_PATH.into(),
+        overlay_sys_hook: Box::new(|cmd| violet::sys(cmd)),
         python_requested: None,
         locomo: locomo::Locomo::default(),
         llm: llm::Broker::default(),
@@ -2137,6 +2520,7 @@ fn main() {
         a.check_pending_mic_timeout(Instant::now());
         a.sync_wakelock();
         a.poll_shield();
+        a.poll_overlay_enroll();
         if a.session.is_none() && a.llm.busy() {
             a.llm.fail_all("offline", "The phone lost its connection to the Mac.");
         }
@@ -2785,6 +3169,213 @@ mod tests {
         assert!(matches!(speech_rx.try_recv(), Ok(super::voice::Speech::Control(ref k, _)) if k == "stop"));
         assert!(a.activity == super::Activity::Listening);
     }
+
+    #[test]
+    fn hello_includes_overlay_enrolled_and_base() {
+        let base_hex = "a".repeat(64);
+        let status_line = format!(
+            "enrolled=1 mac=StudioMac arch=aarch64 base={base_hex} probation=0 active=none rollbacks=0\n"
+        );
+        let (mut a, rx, _, mac, room, _) = connected_agent();
+        a.session = None;
+        a.overlay_sys_hook = Box::new(move |cmd| {
+            if cmd == "overlay status" {
+                status_line.clone()
+            } else {
+                String::from("error unexpected\n")
+            }
+        });
+        a.offer_hello();
+        let offer_msg = rx.try_recv().expect("offer hello sent");
+        let hp = secure::parse_hello(&offer_msg, &room).unwrap();
+        let ans = secure::answer(&mac, secure::MAC, secure::SESSION, &room, None, &hp.x);
+        let ans_msg = ans.message.clone();
+        let mut mac_s = secure::complete(ans, &hp, secure::MAC, &room, &a.me.public(), &mac.public()).unwrap();
+
+        a.on_hello(&ans_msg);
+        let msgs = drain_json(&rx, &mut mac_s);
+        let hello = msgs.iter().find(|m| m["t"] == "hello").expect("hello sent");
+        assert_eq!(hello["overlay_enrolled"], true);
+        assert_eq!(hello["overlay_base"], base_hex);
+    }
+
+    #[test]
+    fn overlay_enroll_triggers_trusted_ui_and_polls_until_approved() {
+        use serde_json::json;
+        let base_hex = "b".repeat(64);
+        let pubkey_hex = format!("04{}", "c".repeat(128));
+        let enrolled_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        {
+            let enrolled_flag = enrolled_flag.clone();
+            let cmds = cmds.clone();
+            let base_hex = base_hex.clone();
+            a.overlay_sys_hook = Box::new(move |cmd| {
+                cmds.lock().unwrap().push(cmd.to_string());
+                if cmd.starts_with("overlay enroll ") {
+                    String::from("ok consent_required\n")
+                } else if cmd == "overlay status" {
+                    let e = usize::from(enrolled_flag.load(Ordering::Relaxed));
+                    format!("enrolled={e} mac=StudioMac arch=aarch64 base={base_hex} probation=0 active=none rollbacks=0\n")
+                } else {
+                    String::from("error unexpected\n")
+                }
+            });
+        }
+
+        a.on_json(json!({
+            "t": "overlay_enroll",
+            "pubkey": pubkey_hex,
+            "mac_name": "Studio Mac"
+        }));
+        let initial = drain_json(&rx, &mut mac_s);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0]["t"], "overlay_status");
+        assert_eq!(initial[0]["enrolled"], false);
+        assert_eq!(initial[0]["base"], base_hex);
+        assert_eq!(initial[0]["result"], "ok consent_required");
+        assert!(a.overlay_enroll_poll.is_some());
+        assert!(cmds.lock().unwrap()[0].starts_with(&format!("overlay enroll {pubkey_hex} Studio Mac")));
+
+        // User approves Trusted UI prompt -> next poll reports enrolled=true and stops polling.
+        enrolled_flag.store(true, Ordering::Relaxed);
+        let (started, _) = a.overlay_enroll_poll.unwrap();
+        a.poll_overlay_enroll_at(started + super::OVERLAY_ENROLL_POLL_EVERY);
+        assert!(a.overlay_enroll_poll.is_none());
+        let approved = drain_json(&rx, &mut mac_s);
+        assert_eq!(approved.len(), 1);
+        assert_eq!(approved[0]["t"], "overlay_status");
+        assert_eq!(approved[0]["enrolled"], true);
+        assert_eq!(approved[0]["base"], base_hex);
+        assert_eq!(approved[0]["result"], "ok enrolled");
+    }
+
+    #[test]
+    fn overlay_install_streams_chunks_and_applies_live_and_handles_errors() {
+        use serde_json::json;
+        let base_hex = "1".repeat(64);
+        let sha_hex = "2".repeat(64);
+        let sig_hex = "3".repeat(128);
+        let stage_path = std::env::temp_dir()
+            .join(format!("agent-overlay-unit-{}.stage", std::process::id()))
+            .display()
+            .to_string();
+        let stage_path_check = stage_path.clone();
+
+        // Success path
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        a.overlay_stage_path = stage_path.clone();
+        let captured_cmd = Arc::new(Mutex::new(String::new()));
+        let captured_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        {
+            let captured_cmd = captured_cmd.clone();
+            let captured_bytes = captured_bytes.clone();
+            let stage_path_check = stage_path_check.clone();
+            a.overlay_sys_hook = Box::new(move |cmd| {
+                if cmd.starts_with("overlay apply ") {
+                    *captured_cmd.lock().unwrap() = cmd.to_string();
+                    *captured_bytes.lock().unwrap() = std::fs::read(&stage_path_check).unwrap_or_default();
+                    let _ = std::fs::remove_file(&stage_path_check);
+                    String::from("ok pid=42\n")
+                } else {
+                    String::from("ok\n")
+                }
+            });
+        }
+
+        a.on_json(json!({
+            "t": "staged_offer",
+            "offer_id": "ov-1",
+            "kind": "os_overlay",
+            "target_name": "home",
+            "title": "Blue Home",
+            "mac_name": "Studio Mac",
+            "local_seq": 7
+        }));
+        let _ = drain_json(&rx, &mut mac_s);
+
+        let payload = b"ELF_OVERLAY_PAYLOAD_BYTES_1234567890".to_vec();
+        a.on_json(json!({
+            "t": "overlay_install",
+            "offer_id": "ov-1",
+            "name": "home",
+            "arch": "aarch64",
+            "base": base_hex,
+            "local_seq": 7,
+            "sha256": sha_hex,
+            "sig": sig_hex,
+            "size": payload.len()
+        }));
+        assert_eq!(a.staged_offer.as_ref().unwrap().state, "installing");
+        assert_eq!(a.staged_offer.as_ref().unwrap().pct, 0);
+
+        for (idx, chunk) in payload.chunks(10).enumerate() {
+            let offset = (idx * 10) as u32;
+            let mut rec = Vec::with_capacity(5 + chunk.len());
+            rec.push(0x30);
+            rec.extend_from_slice(&offset.to_le_bytes());
+            rec.extend_from_slice(chunk);
+            a.on_record(&rec);
+        }
+        assert_eq!(a.staged_offer.as_ref().unwrap().pct, 95);
+
+        a.on_json(json!({"t": "overlay_install_end", "offer_id": "ov-1", "name": "home"}));
+        assert_eq!(
+            *captured_cmd.lock().unwrap(),
+            format!("overlay apply home aarch64 {base_hex} 7 {sha_hex} {sig_hex}")
+        );
+        assert_eq!(*captured_bytes.lock().unwrap(), payload);
+        assert!(a.staged_offer.is_none());
+        assert_eq!(a.offer_pub.as_deref(), Some("-"));
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert!(msgs.iter().any(|m| m["t"] == "offer_status" && m["offer_id"] == "ov-1" && m["state"] == "installed" && m["pct"] == 100));
+
+        // Failure path
+        let (mut b, rx2, mut mac_s2, _, _, _) = connected_agent();
+        b.overlay_stage_path = stage_path.clone();
+        b.overlay_sys_hook = Box::new(|cmd| {
+            if cmd.starts_with("overlay apply ") {
+                String::from("error overlay P-256 signature verification failed\n")
+            } else {
+                String::from("ok\n")
+            }
+        });
+        b.on_json(json!({
+            "t": "staged_offer",
+            "offer_id": "ov-2",
+            "kind": "os_overlay",
+            "target_name": "home",
+            "title": "Bad Sig Home"
+        }));
+        let _ = drain_json(&rx2, &mut mac_s2);
+        b.on_json(json!({
+            "t": "overlay_install",
+            "offer_id": "ov-2",
+            "name": "home",
+            "arch": "aarch64",
+            "base": base_hex,
+            "local_seq": 8,
+            "sha256": sha_hex,
+            "sig": sig_hex,
+            "size": 4
+        }));
+        let mut rec = vec![0x30u8];
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(b"\x7fELF");
+        b.on_record(&rec);
+        b.on_json(json!({"t": "overlay_install_end", "offer_id": "ov-2", "name": "home"}));
+        assert_eq!(b.staged_offer.as_ref().unwrap().state, "failed");
+        let msgs2 = drain_json(&rx2, &mut mac_s2);
+        assert!(msgs2.iter().any(|m| {
+            m["t"] == "offer_status"
+                && m["offer_id"] == "ov-2"
+                && m["state"] == "failed"
+                && m["error"] == "error overlay P-256 signature verification failed"
+        }));
+        let _ = std::fs::remove_file(&stage_path);
+    }
 }
 
 fn handshake_device_name(emulator: bool) -> &'static str {
@@ -2796,6 +3387,23 @@ const OFFER_TMP_PATH: &str = "/tmp/.agent-offer.json";
 const CUSTOM_OS_DATA_PATH: &str = "/data/custom_os.json";
 const OFFER_KEY: &str = "agent.offer";
 const CUSTOM_OS_KEY: &str = "agent.custom_os";
+/// Matches `runtime/open/overlay.rs:staging_path("/apps/agent")`.
+const OVERLAY_STAGE_PATH: &str = "/data/agent.overlay-staging";
+const MAX_OVERLAY_BYTES: usize = 16 << 20;
+const OVERLAY_ENROLL_POLL_EVERY: Duration = Duration::from_millis(250);
+const OVERLAY_ENROLL_POLL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Parse `violet::sys("overlay status")` (`enrolled=0|1 mac=... arch=... base=<64-hex> ...`).
+fn parse_overlay_status(raw: &str) -> (bool, String) {
+    let fields = violet::fields(raw);
+    let enrolled = fields.get("enrolled").is_some_and(|v| v == "1");
+    let base = fields
+        .get("base")
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .cloned()
+        .unwrap_or_default();
+    (enrolled, base)
+}
 
 /// Whether this handset has an inactive A/B boot slot suitable for custom OS OTA (`slot >= 2`).
 fn custom_os_ota_supported() -> bool {

@@ -239,12 +239,12 @@ final class HostModel: ObservableObject {
             tenant.sendPhoneJSON(payload)
             return true
         }
-        promotionService.releaseDeployHandler = { [weak self] promotion, phoneKey, targetArch, done in
+        promotionService.onExecuteAcceptedOffer = { [weak self] promotion, phoneKey, targetArch, done in
             guard let self else {
                 done(false, "Host unavailable.")
                 return
             }
-            self.simulatorBuildCoordinator.deployPromotionToPhysicalPhone(
+            self.simulatorBuildCoordinator.executeAcceptedOffer(
                 promotion: promotion,
                 phoneKey: phoneKey,
                 targetArch: targetArch,
@@ -373,20 +373,28 @@ final class HostModel: ObservableObject {
         )
     }
 
-    /// Promotes a staged draft to the paired physical Violet phone (or queues it cleanly if offline).
+    /// Offers a staged draft to the paired physical Violet phone (or queues it cleanly if offline).
+    /// - `.osOverlay` / `.osFull`: always sends `staged_offer` (state `.offered`); live signed transfer runs on phone `accept_offer`.
+    /// - `.app`: sends `staged_offer` if the phone advertised `staged_offers: true` in `hello`; otherwise installs live immediately.
     func promoteDraftToPhysicalPhone(id: String, done: @escaping (Bool, String) -> Void) {
         guard let physical = DeviceCoexistence.explicitSendToVioletTarget(phones: saved.phones),
               let tenant = tenants[physical.key] else {
             done(false, "Pair a Violet phone first to send changes to it.")
             return
         }
+        guard let promo = promotionService.promotion(id: id) else {
+            done(false, PromotionSafetyError.promotionNotFound("Staged promotion '\(id)' not found.").localizedDescription)
+            return
+        }
         let macName = Host.current().localizedName ?? "Your Mac"
+        let baseVersion = tenant.phoneVersion
         if !tenant.online {
             do {
                 _ = try promotionService.offerToPhone(
                     id: id,
                     phoneKey: physical.key,
                     macName: macName,
+                    baseVersion: baseVersion,
                     isPhoneOnline: false
                 )
                 done(true, "Queued for \(physical.displayName) — will send when it connects.")
@@ -395,8 +403,37 @@ final class HostModel: ObservableObject {
             }
             return
         }
+
+        let shouldOfferFirst: Bool
+        switch promo.kind {
+        case .osOverlay, .osFull:
+            shouldOfferFirst = true
+        case .app:
+            shouldOfferFirst = tenant.phoneSupportsStagedOffers
+        }
+
+        if shouldOfferFirst {
+            do {
+                let offered = try promotionService.offerToPhone(
+                    id: id,
+                    phoneKey: physical.key,
+                    macName: macName,
+                    baseVersion: baseVersion,
+                    isPhoneOnline: true
+                )
+                if offered.state == .offered {
+                    done(true, "Sent offer for \(offered.title) to \(physical.displayName). Tap Install on your phone.")
+                } else {
+                    done(true, "Queued for \(physical.displayName) — will send when it connects.")
+                }
+            } catch {
+                done(false, error.localizedDescription)
+            }
+            return
+        }
+
         let arch = tenant.phoneArch ?? physical.architecture ?? "aarch64"
-        promotionService.promoteNow(id: id, phoneKey: physical.key, targetArch: arch, done: done)
+        promotionService.executeAcceptedOffer(id: id, phoneKey: physical.key, targetArch: arch, done: done)
     }
 
     /// Promotes all currently active staged drafts to the paired physical Violet phone (or queues them if offline).

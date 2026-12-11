@@ -233,6 +233,11 @@ final class AgentModel: ObservableObject {
     private var pythonRestartPeer: String?
     private var pythonAfterRestart: Bool { pythonRestartPeer != nil && pythonRestartPeer == phone?.key }
     @Published private(set) var phoneArch: String?
+    @Published private(set) var phoneSupportsStagedOffers = false
+    @Published private(set) var phoneVersion: Int = 0
+    @Published private(set) var overlayEnrolled = false
+    @Published private(set) var overlayBaseHex: String?
+    private var overlayStatusWaiters: [(Bool, String?) -> Void] = []
     /// The phone counts Python only when it runs there ("python_arch" in its hello):
     /// its answer is then enough, without this Mac's record of what it sent.
     private var phoneChecksPython = false
@@ -2308,6 +2313,11 @@ final class AgentModel: ObservableObject {
                 let interrupted = installs
                 installs.removeAll()
                 for (name, (_, done)) in interrupted { log("install of \(name) cut off"); done(["ok": false, "error": "the phone went offline during the transfer"]) }
+                if !overlayStatusWaiters.isEmpty {
+                    let waiters = overlayStatusWaiters
+                    overlayStatusWaiters.removeAll()
+                    for w in waiters { w(false, "Violet phone went offline while waiting for overlay enrollment.") }
+                }
                 if let delivery = missionDelivery {
                     missionDelivery = nil
                     updateMission(delivery.number) {
@@ -2604,11 +2614,95 @@ final class AgentModel: ObservableObject {
         link.send(payload, bulk: bulk)
     }
 
+    /// Ensures the phone has enrolled this Mac's overlay signing key, sending `overlay_enroll`
+    /// and waiting up to `timeout` seconds for `overlay_status` (`enrolled: true`) if needed.
+    @MainActor
+    func ensureOverlayEnrolled(pubkeyHex: String, macName: String, timeout: TimeInterval = 20) async -> (Bool, String?) {
+        if overlayEnrolled { return (true, nil) }
+        guard online else { return (false, "Violet phone is offline.") }
+        link.send([
+            "t": "overlay_enroll",
+            "pubkey": pubkeyHex,
+            "mac_name": macName,
+        ])
+        log("overlay_enroll sent for \(macName) (waiting up to \(Int(timeout))s for Trusted UI approval)")
+        return await withCheckedContinuation { cont in
+            var resumed = false
+            let resumeOnce: (Bool, String?) -> Void = { ok, err in
+                guard !resumed else { return }
+                resumed = true
+                cont.resume(returning: (ok, err))
+            }
+            overlayStatusWaiters.append(resumeOnce)
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                guard !resumed else { return }
+                if let self, self.overlayEnrolled {
+                    resumeOnce(true, nil)
+                } else {
+                    resumeOnce(false, "Timed out waiting for overlay signing key approval on Violet phone. Unlock your phone and tap Allow.")
+                }
+            }
+        }
+    }
+
+    /// Streams a signed `--release` overlay ELF to the phone using the existing `0x30` chunked bulk stream:
+    /// `overlay_install` start JSON -> `0x30` chunks (4-byte LE offset + payload) -> `overlay_install_end` JSON.
+    @MainActor
+    func streamSignedOverlay(
+        offerId: String,
+        name: String,
+        arch: String,
+        baseHex: String,
+        localSeq: Int,
+        sha256Hex: String,
+        sigHex: String,
+        data: Data
+    ) -> Bool {
+        guard online else { return false }
+        link.send([
+            "t": "overlay_install",
+            "offer_id": offerId,
+            "name": name,
+            "arch": arch,
+            "base": baseHex,
+            "local_seq": localSeq,
+            "sha256": sha256Hex,
+            "sig": sigHex,
+            "size": data.count,
+        ], bulk: true)
+        var offset = 0
+        while offset < data.count {
+            var body = Data()
+            withUnsafeBytes(of: UInt32(offset).littleEndian) { body.append(contentsOf: $0) }
+            body.append(data[offset..<min(offset + Self.bulkPiece, data.count)])
+            link.send(kind: 0x30, body, bulk: true)
+            offset += Self.bulkPiece
+        }
+        link.send([
+            "t": "overlay_install_end",
+            "offer_id": offerId,
+            "name": name,
+        ], bulk: true)
+        log("overlay_install streamed \(name) (\(arch), \(data.count) bytes, seq=\(localSeq))")
+        return true
+    }
+
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
         case "accept_offer", "dismiss_offer", "offer_status":
             let arch = phoneArch ?? phone?.architecture ?? "aarch64"
             host.promotionService.handlePhoneMessage(o, fromPhoneKey: phone?.key, targetArch: arch)
+        case "overlay_status":
+            if let enrolled = o["enrolled"] as? Bool { overlayEnrolled = enrolled }
+            if let base = o["base"] as? String, !base.isEmpty { overlayBaseHex = base.lowercased() }
+            let result = o["result"] as? String
+            log("overlay_status enrolled=\(overlayEnrolled) base=\(overlayBaseHex?.prefix(12) ?? "none") result=\(result ?? "")")
+            let isError = result?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("error") == true
+            if overlayEnrolled || isError {
+                let waiters = overlayStatusWaiters
+                overlayStatusWaiters.removeAll()
+                for w in waiters { w(overlayEnrolled, result) }
+            }
         case "glass_req":
             VioletGlassProxy.handle(o) { [weak self] payload, bulk in
                 DispatchQueue.main.async {
@@ -2628,6 +2722,19 @@ final class AgentModel: ObservableObject {
             if let arch = o["arch"] as? String, ["aarch32", "aarch64"].contains(arch), arch != phoneArch {
                 phoneArch = arch
                 updateProfile { $0.architecture = arch }
+            }
+            if let staged = o["staged_offers"] as? Bool { phoneSupportsStagedOffers = staged }
+            if let ver = o["version"] as? Int { phoneVersion = ver }
+            if let enrolled = o["overlay_enrolled"] as? Bool {
+                overlayEnrolled = enrolled
+                if enrolled && !overlayStatusWaiters.isEmpty {
+                    let waiters = overlayStatusWaiters
+                    overlayStatusWaiters.removeAll()
+                    for w in waiters { w(true, nil) }
+                }
+            }
+            if let base = o["overlay_base"] as? String, !base.isEmpty {
+                overlayBaseHex = base.lowercased()
             }
             if let https = o["python_https"] as? Bool { phonePythonHTTPS = https }
             if let checks = o["python_arch"] as? Bool { phoneChecksPython = checks }

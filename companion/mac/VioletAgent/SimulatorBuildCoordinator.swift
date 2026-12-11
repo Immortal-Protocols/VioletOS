@@ -228,8 +228,7 @@ final class SimulatorBuildCoordinator {
         localRepo: URL,
         supportDirectory: URL
     ) async throws -> URL {
-        let arch = targetArch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard arch == "aarch64" || arch == "aarch32" else {
+        guard let arch = LocalMacOverlaySigner.buildArch(from: targetArch) else {
             throw PromotionSafetyError.releaseBuildFailed("Unsupported physical phone architecture '\(targetArch)'.")
         }
         let script = localRepo.appendingPathComponent("tools/violet_emu.py")
@@ -294,8 +293,11 @@ final class SimulatorBuildCoordinator {
         throw PromotionSafetyError.releaseBuildFailed("Release build for '\(name)' did not return an output artifact path.")
     }
 
-    /// Executes a `--release` target-architecture promotion to the paired physical Violet phone.
-    func deployPromotionToPhysicalPhone(
+    /// Executes a phone-accepted promotion (`accept_offer`) — NEVER re-sends `staged_offer`.
+    /// - `.app`: streams & installs live over PhoneLink via `host.sendAppToPhysicalViolet`.
+    /// - `.osOverlay`: ensures P-256 key enrollment, builds `--release` ELF, signs canonical `VOVL1\0`
+    ///   payload, and streams `overlay_install` + `0x30` chunks + `overlay_install_end`.
+    func executeAcceptedOffer(
         promotion: StagedPromotion,
         phoneKey: String,
         targetArch: String,
@@ -330,23 +332,103 @@ final class SimulatorBuildCoordinator {
                     }
                     return
                 }
+                guard let buildArch = LocalMacOverlaySigner.buildArch(from: targetArch),
+                      let overlayArch = LocalMacOverlaySigner.overlayArch(from: targetArch) else {
+                    await MainActor.run {
+                        done(false, "Unsupported physical phone architecture '\(targetArch)'.")
+                    }
+                    return
+                }
                 do {
+                    // 1. Load or create dedicated LocalMac P-256 signing key (<support>/local-mac-overlay.key, 0600).
+                    let signer = try LocalMacOverlaySigner(supportDirectory: host.support)
+                    let macName = Host.current().localizedName ?? "Your Mac"
+
+                    // 2. Ensure the phone is online and has enrolled this Mac's overlay signing key.
+                    let (enrolledOK, enrollErr, baseHex): (Bool, String?, String?) = await MainActor.run {
+                        guard let tenant = host.tenants[phoneKey], tenant.online else {
+                            return (false, "Violet phone went offline before the signed overlay could be prepared.", nil)
+                        }
+                        return (tenant.overlayEnrolled, nil, tenant.overlayBaseHex)
+                    }
+                    if let enrollErr {
+                        await MainActor.run { done(false, enrollErr) }
+                        return
+                    }
+
+                    var resolvedBaseHex = baseHex
+                    if !enrolledOK {
+                        guard let tenant = await MainActor.run(body: { host.tenants[phoneKey] }) else {
+                            await MainActor.run { done(false, "Violet phone is no longer connected.") }
+                            return
+                        }
+                        let (didEnroll, err) = await tenant.ensureOverlayEnrolled(
+                            pubkeyHex: signer.publicKeyHex,
+                            macName: macName,
+                            timeout: 20
+                        )
+                        guard didEnroll else {
+                            await MainActor.run {
+                                done(false, err ?? "Overlay key enrollment was not approved on Violet phone.")
+                            }
+                            return
+                        }
+                        resolvedBaseHex = await MainActor.run { tenant.overlayBaseHex }
+                    }
+
+                    guard let overlayBaseHex = resolvedBaseHex,
+                          LocalMacOverlaySigner.decodeHex(overlayBaseHex)?.count == 32 else {
+                        await MainActor.run {
+                            done(false, "Violet phone did not report a valid overlay_base OS digest.")
+                        }
+                        return
+                    }
+
+                    // 3. Build target-architecture --release PIE ELF (never emu-fast or VBDL1).
                     let releaseBinary = try await Self.buildReleaseOSApp(
                         name: promotion.targetName,
-                        targetArch: targetArch,
+                        targetArch: buildArch,
                         localRepo: localRepo,
                         supportDirectory: host.support
                     )
                     try PromotionService.validatePhysicalArtifact(url: releaseBinary, profile: "release")
+
+                    // 4. Compute SHA-256 and sign canonical VOVL1\0 payload with LocalMac P-256 key.
+                    let elfData = try Data(contentsOf: releaseBinary)
+                    guard !elfData.isEmpty else {
+                        throw PromotionSafetyError.releaseBuildFailed("Built release ELF for '\(promotion.targetName)' is empty.")
+                    }
+                    let sha256Data = LocalMacOverlaySigner.sha256Data(of: elfData)
+                    let sha256Hex = LocalMacOverlaySigner.encodeHex(sha256Data)
+                    let sigHex = try signer.signOverlay(
+                        appName: promotion.targetName,
+                        arch: overlayArch,
+                        baseOSHex: overlayBaseHex,
+                        localSeq: UInt64(max(1, promotion.localSeq)),
+                        sha256: sha256Data
+                    )
+
+                    // 5. Stream overlay_install -> 0x30 binary chunks -> overlay_install_end over PhoneLink.
                     await MainActor.run {
                         guard let tenant = host.tenants[phoneKey], tenant.online else {
-                            done(false, "Violet phone went offline before the release overlay could be sent.")
+                            done(false, "Violet phone went offline before the signed overlay could be streamed.")
                             return
                         }
-                        let macName = Host.current().localizedName ?? "Your Mac"
-                        let payload = PromotionService.makeStagedOfferPayload(for: promotion, macName: macName)
-                        tenant.sendPhoneJSON(payload)
-                        done(true, "Built release \(targetArch) overlay for \(promotion.title) and sent offer to Violet.")
+                        let streamed = tenant.streamSignedOverlay(
+                            offerId: promotion.id,
+                            name: promotion.targetName,
+                            arch: overlayArch,
+                            baseHex: overlayBaseHex,
+                            localSeq: max(1, promotion.localSeq),
+                            sha256Hex: sha256Hex,
+                            sigHex: sigHex,
+                            data: elfData
+                        )
+                        if streamed {
+                            done(true, "Streamed signed \(overlayArch) overlay for \(promotion.title) to Violet.")
+                        } else {
+                            done(false, "Failed to stream signed overlay to Violet phone.")
+                        }
                     }
                 } catch {
                     await MainActor.run {
@@ -361,15 +443,29 @@ final class SimulatorBuildCoordinator {
                     done(false, "Violet phone is offline. Full OS promotion requires a connected A/B Fogona handset.")
                     return
                 }
-                guard targetArch == "aarch64" else {
+                guard LocalMacOverlaySigner.buildArch(from: targetArch) == "aarch64" else {
                     done(false, "Full custom OS OTA is only supported on A/B aarch64 handsets (disabled on slot-A-only armv7 devices).")
                     return
                 }
-                let macName = Host.current().localizedName ?? "Your Mac"
-                let payload = PromotionService.makeStagedOfferPayload(for: promotion, macName: macName)
-                tenant.sendPhoneJSON(payload)
-                done(true, "Sent custom OS offer for \(promotion.title) to Violet.")
+                done(false, "Full custom OS OTA transfer is not yet wired; use per-app OS overlays for live promotion.")
             }
         }
+    }
+
+    /// Legacy entry point retained for compatibility; forwards to `executeAcceptedOffer`.
+    func deployPromotionToPhysicalPhone(
+        promotion: StagedPromotion,
+        phoneKey: String,
+        targetArch: String,
+        host: HostModel,
+        done: @escaping (Bool, String) -> Void
+    ) {
+        executeAcceptedOffer(
+            promotion: promotion,
+            phoneKey: phoneKey,
+            targetArch: targetArch,
+            host: host,
+            done: done
+        )
     }
 }
