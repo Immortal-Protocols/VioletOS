@@ -199,7 +199,15 @@ struct EmulatorControlsView: View {
     @State private var confirmFactoryReset = false
     @State private var copiedSocket = false
     @State private var autoRefreshLogs = true
+    @State private var hotswapApps: [String] = []
+    @State private var hotswapTargetApp = "home"
+    @State private var hotswapWatchedURL: URL?
+    @State private var autoSwapEnabled = false
+    @State private var watchedLastMtime: Date?
+    @State private var watchedLastSize: Int?
+    @State private var hotswapInFlight = false
     private let logTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
+    private let watchTimer = Timer.publish(every: 0.35, on: .main, in: .common).autoconnect()
 
     private var status: EmulatorOSStatus { emulator.osStatus }
 
@@ -210,6 +218,11 @@ struct EmulatorControlsView: View {
             if let fallback = status.bootState.lastFallbackReason, !emulator.watchdogBannerDismissed {
                 EmulatorFallbackBanner(reason: fallback) {
                     emulator.watchdogBannerDismissed = true
+                }
+            }
+            if let rollbackNotice = emulator.hotswapRollbackNotice {
+                EmulatorFallbackBanner(reason: rollbackNotice) {
+                    emulator.clearHotSwapNotice()
                 }
             }
 
@@ -233,6 +246,7 @@ struct EmulatorControlsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    hotSwapCard
                     osLayerCard
                     logsCard
                     developerSocketCard
@@ -245,11 +259,15 @@ struct EmulatorControlsView: View {
         .background(Violet.ground)
         .onAppear {
             emulator.refreshOSStatus()
+            reloadHotSwapApps()
             reloadLogs()
         }
         .onChange(of: selectedLog) { _, _ in reloadLogs() }
         .onReceive(logTimer) { _ in
             if autoRefreshLogs { reloadLogs() }
+        }
+        .onReceive(watchTimer) { _ in
+            checkWatchedBinaryRebuild()
         }
         .alert("Factory Reset Emulator Disk?", isPresented: $confirmFactoryReset) {
             Button("Factory Reset Disk", role: .destructive) {
@@ -300,6 +318,105 @@ struct EmulatorControlsView: View {
                 .buttonStyle(Pill(kind: .dark, height: 30))
                 .keyboardShortcut(.cancelAction)
         }
+    }
+
+    private var hotSwapCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Caps("LIVE RAM HOT-SWAP (VHSP)")
+                Spacer()
+                Text(emulator.vhspReady ? "VHSP Ready" : (emulator.on ? "Waiting for Guest VHSP" : "Emulator Off"))
+                    .font(Violet.text(11.5))
+                    .foregroundStyle(emulator.vhspReady ? Violet.live : Violet.inkSoft)
+            }
+
+            HStack(spacing: 10) {
+                Text("Target App")
+                    .font(Violet.text(12))
+                    .foregroundStyle(Violet.inkSoft)
+                    .frame(width: 96, alignment: .leading)
+                Picker("Target App", selection: $hotswapTargetApp) {
+                    ForEach(availableHotSwapApps, id: \.self) { app in
+                        Text(app).tag(app)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 180, alignment: .leading)
+                Spacer()
+                Toggle("Auto-Swap on Rebuild", isOn: $autoSwapEnabled)
+                    .toggleStyle(.switch)
+                    .font(Violet.text(12))
+                    .foregroundStyle(Violet.inkSoft)
+                    .onChange(of: autoSwapEnabled) { _, enabled in
+                        if enabled && hotswapWatchedURL == nil {
+                            pickHotSwapELF(triggerSwapImmediately: false)
+                            if hotswapWatchedURL == nil {
+                                autoSwapEnabled = false
+                            }
+                        }
+                    }
+            }
+
+            if let watched = hotswapWatchedURL {
+                kvRow("Watched ELF", watched.path)
+            }
+            if let last = emulator.lastHotSwap {
+                let outcome = last.rolledBack ? "Rolled Back" : (last.ok ? "Live" : last.statusLabel)
+                kvRow("Last Swap", "\(last.appName) · \(outcome) · PID \(last.newPID)")
+                kvRow(
+                    "Timing",
+                    String(
+                        format: "Host %.2f ms · Swap %.2f ms · Frame %.2f ms%@",
+                        last.hostMs,
+                        last.guestSwapMs,
+                        last.guestFirstFrameMs,
+                        last.persisted ? " · Persisted" : ""
+                    )
+                )
+                if !last.detail.isEmpty {
+                    kvRow("Detail", last.detail)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button("Hot-Swap ELF…") {
+                    pickHotSwapELF(triggerSwapImmediately: true)
+                }
+                .buttonStyle(Pill(kind: .raised, height: 28))
+                .disabled(busy || hotswapInFlight || !emulator.vhspReady)
+
+                Button(hotswapWatchedURL == nil ? "Watch ELF…" : "Change Watched ELF…") {
+                    pickHotSwapELF(triggerSwapImmediately: false)
+                }
+                .buttonStyle(Pill(kind: .plain, height: 28))
+                .disabled(busy)
+
+                Button("Revert to Stock") {
+                    let target = hotswapTargetApp
+                    runAction {
+                        let res = try await emulator.rollbackHotSwap(name: target, toStock: true)
+                        reloadHotSwapApps()
+                        return "Reverted '\(res.appName)' to stock (\(res.detail.isEmpty ? res.statusLabel : res.detail))."
+                    }
+                }
+                .buttonStyle(Pill(kind: .plain, height: 28))
+                .disabled(busy || hotswapInFlight || (!emulator.vhspReady && status.layer != .override))
+
+                Spacer()
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
+    }
+
+    private var availableHotSwapApps: [String] {
+        var list = hotswapApps.isEmpty ? ["home"] : hotswapApps
+        if !list.contains(hotswapTargetApp) {
+            list.append(hotswapTargetApp)
+        }
+        return list
     }
 
     private var osLayerCard: some View {
@@ -513,6 +630,89 @@ struct EmulatorControlsView: View {
     private func shortHash(_ hex: String?) -> String {
         guard let hex, !hex.isEmpty else { return "—" }
         return String(hex.prefix(12))
+    }
+
+    private func reloadHotSwapApps() {
+        let apps = emulator.listInitfsAppNames()
+        hotswapApps = apps.isEmpty ? ["home"] : apps
+        if !hotswapApps.contains(hotswapTargetApp) {
+            hotswapTargetApp = hotswapApps.contains("home") ? "home" : (hotswapApps.first ?? "home")
+        }
+    }
+
+    private func pickHotSwapELF(triggerSwapImmediately: Bool) {
+        let panel = NSOpenPanel()
+        panel.title = triggerSwapImmediately ? "Select App ELF for Live Hot-Swap" : "Select ELF to Watch"
+        panel.message = "Choose a built AArch64 PIE ELF binary for '\(hotswapTargetApp)'."
+        panel.prompt = triggerSwapImmediately ? "Hot-Swap" : "Watch"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        hotswapWatchedURL = url
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) {
+            watchedLastMtime = attrs[.modificationDate] as? Date
+            watchedLastSize = (attrs[.size] as? NSNumber)?.intValue
+        }
+        guard triggerSwapImmediately else { return }
+        do {
+            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            performHotSwap(appName: hotswapTargetApp, data: data, sourceLabel: url.lastPathComponent)
+        } catch {
+            actionStatus = error.localizedDescription
+            actionIsError = true
+        }
+    }
+
+    private func checkWatchedBinaryRebuild() {
+        guard autoSwapEnabled,
+              let url = hotswapWatchedURL,
+              !busy,
+              !hotswapInFlight,
+              emulator.vhspReady else {
+            return
+        }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mtime = attrs[.modificationDate] as? Date,
+              let size = (attrs[.size] as? NSNumber)?.intValue,
+              size > 64 else {
+            return
+        }
+        guard mtime != watchedLastMtime || size != watchedLastSize else {
+            return
+        }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              (try? EmulatorCPIO.validateAArch64PIEELF(data)) != nil else {
+            return
+        }
+        watchedLastMtime = mtime
+        watchedLastSize = size
+        performHotSwap(appName: hotswapTargetApp, data: data, sourceLabel: url.lastPathComponent)
+    }
+
+    private func performHotSwap(appName: String, data: Data, sourceLabel: String) {
+        hotswapInFlight = true
+        runAction {
+            defer { hotswapInFlight = false }
+            let res = try await emulator.hotSwapApp(
+                name: appName,
+                binaryData: data,
+                title: nil,
+                launch: true,
+                persist: true
+            )
+            reloadHotSwapApps()
+            if res.rolledBack || !res.ok {
+                let why = res.detail.isEmpty ? res.statusLabel : res.detail
+                throw EmulatorControlError.internalError("Hot-swap rolled back for '\(appName)': \(why)")
+            }
+            return String(
+                format: "Hot-swapped '\(appName)' from \(sourceLabel) in %.2f ms (PID %u).",
+                res.hostMs,
+                res.newPID
+            )
+        }
     }
 
     private func reloadLogs() {

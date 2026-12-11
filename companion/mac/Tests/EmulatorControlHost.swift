@@ -17,6 +17,7 @@ enum EmulatorControlHost {
         try testOSStoreLifecycle()
         try testProcessGuardAndSupervisorSIGKILL()
         try testRAMInspectorAgentIsolationAndVioletGlass()
+        try testHotSwapProtocolAndPersistence()
         print("EmulatorControlHost: all tests passed")
     }
 
@@ -166,7 +167,8 @@ enum EmulatorControlHost {
 
     private static func makeMockVBM1Trailer(
         appsBound: Bool,
-        appsDigest: Data = Data(repeating: 0xAA, count: 32)
+        appsDigest: Data = Data(repeating: 0xAA, count: 32),
+        appsLen: UInt32 = 4096
     ) -> Data {
         var blob = Data(count: 192)
         blob.replaceSubrange(0..<4, with: Data("VBM1".utf8))
@@ -175,7 +177,7 @@ enum EmulatorControlHost {
         blob.replaceSubrange(12..<16, with: Data("qemu".utf8))
         putLE32(&blob, at: 16, 4096) // kernelLen
         putLE32(&blob, at: 20, 4096) // rootLen
-        putLE32(&blob, at: 24, appsBound ? 4096 : 0) // appsLen
+        putLE32(&blob, at: 24, appsBound ? appsLen : 0) // appsLen
         putLE32(&blob, at: 28, appsBound ? 1 : 0) // flags
         blob.replaceSubrange(32..<64, with: Data(repeating: 0x11, count: 32))
         blob.replaceSubrange(64..<96, with: Data(repeating: 0x22, count: 32))
@@ -995,5 +997,247 @@ enum EmulatorControlHost {
         try vgStdin.fileHandleForWriting.close()
         let exited = EmulatorProcessGuard.waitUntilDead(pid: vg.processIdentifier, timeout: 3.0)
         try check(exited, "VioletGlass failed to exit on stdin EOF")
+    }
+
+    // MARK: - 5. Live RAM Hot-Swap (VHSP) Protocol & initfs Override Persistence
+
+    private static func testHotSwapProtocolAndPersistence() throws {
+        let tmp = try makeTempDir(tag: "vhsp")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // 5a. Sparse 1 GiB guest.ram with VHSP + DIRT trailers
+        let ramURL = tmp.appendingPathComponent("guest.ram")
+        let rfd = Darwin.open(ramURL.path, O_RDWR | O_CREAT | O_TRUNC, 0o644)
+        try check(rfd >= 0, "create sparse guest.ram failed")
+        defer { Darwin.close(rfd) }
+        try check(Darwin.ftruncate(rfd, EmulatorRAMInspector.ramSize) == 0, "ftruncate 1 GiB sparse failed")
+
+        let vhspOff = EmulatorRAMInspector.hotswapOffset
+        let dirtyOff = EmulatorRAMInspector.framebufferOffset + off_t(EmulatorRAMInspector.framebufferBytes)
+
+        @Sendable func pwriteU32(_ off: off_t, _ val: UInt32) {
+            var le = val.littleEndian
+            _ = withUnsafeBytes(of: &le) { Darwin.pwrite(rfd, $0.baseAddress!, 4, off) }
+        }
+        @Sendable func pwriteU64(_ off: off_t, _ val: UInt64) {
+            var le = val.littleEndian
+            _ = withUnsafeBytes(of: &le) { Darwin.pwrite(rfd, $0.baseAddress!, 8, off) }
+        }
+        @Sendable func preadU32(_ off: off_t) -> UInt32 {
+            var le: UInt32 = 0
+            _ = withUnsafeMutableBytes(of: &le) { Darwin.pread(rfd, $0.baseAddress!, 4, off) }
+            return UInt32(littleEndian: le)
+        }
+        @Sendable func pwriteBytes(_ off: off_t, _ bytes: [UInt8]) {
+            _ = bytes.withUnsafeBytes { Darwin.pwrite(rfd, $0.baseAddress!, bytes.count, off) }
+        }
+        @Sendable func preadData(_ off: off_t, count: Int) -> Data {
+            var buf = [UInt8](repeating: 0, count: count)
+            let nr = buf.withUnsafeMutableBytes { Darwin.pread(rfd, $0.baseAddress!, count, off) }
+            return nr > 0 ? Data(buf[0..<nr]) : Data()
+        }
+
+        let inspector = EmulatorRAMInspector()
+        try check(inspector.attach(ramURL: ramURL), "EmulatorRAMInspector.attach failed")
+        defer { inspector.detach() }
+
+        try check(!inspector.isVHSPAvailable(), "VHSP must report unavailable before guest sets magic+ready")
+
+        // Seed VHSP + DIRT header
+        pwriteU32(vhspOff + 0x00, EmulatorRAMInspector.vhspMagic)
+        pwriteU32(vhspOff + 0x04, EmulatorRAMInspector.vhspVersion)
+        pwriteU32(vhspOff + 0x08, EmulatorRAMInspector.vhspFlagReady | EmulatorRAMInspector.vhspFlagShadowLaunch)
+        pwriteU32(vhspOff + 0x0C, UInt32(EmulatorRAMInspector.hotswapMaxPayloadBytes))
+        pwriteU32(vhspOff + 0x10, 0) // req_seq
+        pwriteU32(vhspOff + 0x14, 0) // ack_seq
+
+        pwriteU32(dirtyOff + 0, EmulatorRAMInspector.dirtyMagic)
+        pwriteU32(dirtyOff + 12, 10) // initial DIRT.seq
+        try check(inspector.isVHSPAvailable(), "VHSP must report available once guest magic+ready are set")
+
+        // 5b. Preflight validation rejects bad binaries, bad names, and oversize payloads
+        let nonELF = Data("not-an-elf".utf8)
+        let execELF = makeTestELF(eType: 2) // ET_EXEC
+        let wxELF = makeTestELF(eType: 3, seg0Flags: 7) // PF_R|PF_W|PF_X
+        let validELFV1 = makeTestELF(eType: 3)
+        var validELFV2 = makeTestELF(eType: 3)
+        validELFV2[validELFV2.count - 1] = 0x5A
+
+        try checkThrows("VHSP must reject non-ELF payload") {
+            _ = try inspector.hotSwap(name: "home", elfData: nonELF)
+        }
+        try checkThrows("VHSP must reject ET_EXEC") {
+            _ = try inspector.hotSwap(name: "home", elfData: execELF)
+        }
+        try checkThrows("VHSP must reject W^X PT_LOAD") {
+            _ = try inspector.hotSwap(name: "home", elfData: wxELF)
+        }
+        try checkThrows("VHSP must reject path traversal app name") {
+            _ = try inspector.hotSwap(name: "../home", elfData: validELFV1)
+        }
+        try checkThrows("VHSP must reject oversize payload") {
+            let huge = Data(count: EmulatorRAMInspector.hotswapMaxPayloadBytes + 1)
+            _ = try inspector.hotSwap(name: "home", elfData: huge)
+        }
+
+        // 5c. Background mock guest responder thread handling 3 sequential VHSP requests
+        final class ResponderBox: @unchecked Sendable {
+            var stop = false
+            var seenReq1HashOK = false
+            var seenReq2Op: UInt32 = 0
+            var seenReq3Op: UInt32 = 0
+            var errorNote: String?
+        }
+        let box = ResponderBox()
+        let v1Hash = Data(SHA256.hash(data: validELFV1))
+        let guestSem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { guestSem.signal() }
+            var lastAck: UInt32 = 0
+            let deadline = Date().addingTimeInterval(8.0)
+            while !box.stop && Date() < deadline {
+                let req = preadU32(vhspOff + 0x10)
+                if req != lastAck {
+                    let op = preadU32(vhspOff + 0x18)
+                    let payloadLen = Int(preadU32(vhspOff + 0x38))
+                    let shaInHdr = preadData(vhspOff + 0x40, count: 32)
+                    let nameData = preadData(vhspOff + 0x60, count: 64)
+                    let nameEnd = nameData.firstIndex(of: 0) ?? nameData.count
+                    let reqApp = String(decoding: nameData[0..<nameEnd], as: UTF8.self)
+
+                    if req == 1 {
+                        if op != EmulatorRAMInspector.vhspOpSwapApp || reqApp != "home" || payloadLen != validELFV1.count {
+                            box.errorNote = "req1 unexpected op=\(op) app=\(reqApp) len=\(payloadLen)"
+                        } else {
+                            let pay = preadData(vhspOff + off_t(EmulatorRAMInspector.hotswapHeaderBytes), count: payloadLen)
+                            box.seenReq1HashOK = (pay == validELFV1 && shaInHdr == v1Hash)
+                        }
+                        pwriteU32(vhspOff + 0x1C, EmulatorRAMInspector.vhspStatusOK)
+                        pwriteU32(vhspOff + 0x24, 77) // newPID
+                        pwriteU64(vhspOff + 0x28, 950_000) // guest_swap_ns
+                        pwriteU64(vhspOff + 0x30, 3_400_000) // guest_first_frame_ns
+                        pwriteBytes(vhspOff + 0xE0, Array("swapped ok\0".utf8))
+                        pwriteU32(dirtyOff + 12, 11) // advance DIRT.seq
+                        pwriteU32(vhspOff + 0x14, req)
+                    } else if req == 2 {
+                        box.seenReq2Op = op
+                        pwriteU32(vhspOff + 0x1C, EmulatorRAMInspector.vhspStatusRolledBack)
+                        pwriteU32(vhspOff + 0x20, 1) // rollback_seq
+                        pwriteU32(vhspOff + 0x24, 78)
+                        pwriteBytes(vhspOff + 0xA0, Array("home\0".utf8))
+                        pwriteBytes(vhspOff + 0xE0, Array("fault in home_main\0".utf8))
+                        pwriteU32(vhspOff + 0x14, req)
+                    } else if req == 3 {
+                        box.seenReq3Op = op
+                        pwriteU32(vhspOff + 0x1C, EmulatorRAMInspector.vhspStatusOK)
+                        pwriteU32(vhspOff + 0x20, 2) // rollback_seq
+                        pwriteU32(vhspOff + 0x24, 9)
+                        pwriteBytes(vhspOff + 0xE0, Array("restored stock\0".utf8))
+                        pwriteU32(dirtyOff + 12, 12)
+                        pwriteU32(vhspOff + 0x14, req)
+                    }
+                    lastAck = req
+                    if req >= 3 { break }
+                }
+                usleep(200)
+            }
+        }
+
+        let swap1 = try inspector.hotSwap(name: "home", elfData: validELFV1, launch: true)
+        try check(swap1.ok && !swap1.rolledBack, "swap1 must succeed")
+        try check(swap1.newPID == 77 && swap1.frameAdvanced, "swap1 PID/frame mismatch: \(swap1)")
+        try check(swap1.guestSwapMs > 0 && swap1.guestFirstFrameMs > 0, "swap1 timings must be populated")
+        try check(box.seenReq1HashOK && box.errorNote == nil, "guest payload/sha check failed: \(box.errorNote ?? "")")
+
+        let swap2 = try inspector.hotSwap(name: "home", elfData: validELFV2, launch: true)
+        try check(!swap2.ok && swap2.rolledBack && swap2.rollbackSeq == 1, "swap2 crash rollback mismatch: \(swap2)")
+        try check(swap2.detail.contains("fault in home_main"), "swap2 detail mismatch: \(swap2.detail)")
+
+        let rb = try inspector.rollbackHotSwap(appName: "home", toStock: true)
+        try check(rb.ok && rb.rolledBack && rb.rollbackSeq == 2 && rb.newPID == 9, "explicit stock rollback mismatch: \(rb)")
+        box.stop = true
+        _ = guestSem.wait(timeout: .now() + 2.0)
+        try check(box.seenReq3Op == EmulatorRAMInspector.vhspOpUnshadowToStock, "rollback toStock op mismatch")
+
+        inspector.clearVHSPForReset()
+        try check(!inspector.isVHSPAvailable(), "clearVHSPForReset must invalidate VHSP readiness")
+
+        // 5d. EmulatorOSStore persistence, LKG/stock revert, previous/ preservation & VBM1 appsBound check
+        let storeSupport = tmp.appendingPathComponent("store-support", isDirectory: true)
+        let bundledRoot = tmp.appendingPathComponent("Bundled.app/Contents/Resources/Emulator", isDirectory: true)
+        let stockHomeELF = makeTestELF(eType: 3)
+        let bundledInitfs = tmp.appendingPathComponent("stock-initfs.cpio")
+        try EmulatorCPIO.write(entries: [
+            CPIOEntry(path: "apps/home", mode: 0o100755, data: stockHomeELF, mtime: 0, isDirectory: false),
+            CPIOEntry(path: "apps/.home", mode: 0o100644, data: Data("home\tHome\n".utf8), mtime: 0, isDirectory: false),
+        ], to: bundledInitfs)
+        let bundledSrc = try createSourceTree(
+            at: bundledRoot,
+            version: "stock-vhsp-1.0",
+            kernelBytes: Data("K1".utf8) + makeMockVBM1Trailer(appsBound: false),
+            initfsURL: bundledInitfs
+        )
+        let store = EmulatorOSStore(supportDirectory: storeSupport)
+
+        // Stock -> persist hot-swapped home -> revertHotSwappedApp(toStock: true) collapses back to .stock
+        var customELF1 = makeTestELF(eType: 3)
+        customELF1[customELF1.count - 2] = 0x11
+        var customELF2 = makeTestELF(eType: 3)
+        customELF2[customELF2.count - 2] = 0x22
+
+        let stSwapStock = try store.persistHotSwappedApp(name: "home", elfData: customELF1, title: "Home+", bundled: bundledSrc)
+        try check(stSwapStock.layer == .override && stSwapStock.bootState.pendingVerify, "persistHotSwappedApp should create override with pendingVerify")
+        let persistedHome = try EmulatorCPIO.readEntry(path: "apps/home", from: store.overrideDirectory.appendingPathComponent("initfs.cpio"))
+        try check(persistedHome?.data == customELF1, "override/initfs.cpio must contain customELF1")
+
+        let stCollapsed = try store.revertHotSwappedApp(name: "home", toStock: true, bundled: bundledSrc)
+        try check(stCollapsed.layer == .stock && !stCollapsed.overrideActive, "reverting single stock hot-swap should return layer to .stock")
+
+        // Preserve override/previous/ while updating and reverting a hot-swap on top of an existing custom override
+        var v1Home = makeTestELF(eType: 3)
+        v1Home[v1Home.count - 3] = 0xA1
+        var v2Home = makeTestELF(eType: 3)
+        v2Home[v2Home.count - 3] = 0xA2
+
+        let ovV1 = tmp.appendingPathComponent("ov-v1.cpio")
+        try EmulatorCPIO.write(entries: [
+            CPIOEntry(path: "apps/home", mode: 0o100755, data: v1Home, mtime: 0, isDirectory: false),
+            CPIOEntry(path: "apps/.home", mode: 0o100644, data: Data("home\tV1\n".utf8), mtime: 0, isDirectory: false),
+            CPIOEntry(path: "apps/marker", mode: 0o100644, data: Data("prev-marker".utf8), mtime: 0, isDirectory: false),
+        ], to: ovV1)
+        let ovV2 = tmp.appendingPathComponent("ov-v2.cpio")
+        try EmulatorCPIO.write(entries: [
+            CPIOEntry(path: "apps/home", mode: 0o100755, data: v2Home, mtime: 0, isDirectory: false),
+            CPIOEntry(path: "apps/.home", mode: 0o100644, data: Data("home\tV2\n".utf8), mtime: 0, isDirectory: false),
+        ], to: ovV2)
+        _ = try store.applyOverride(initfsSource: ovV1, description: "v1", bundled: bundledSrc)
+        _ = try store.applyOverride(initfsSource: ovV2, description: "v2", bundled: bundledSrc)
+
+        _ = try store.persistHotSwappedApp(name: "home", elfData: customELF1, title: "HS1", bundled: bundledSrc)
+        _ = try store.persistHotSwappedApp(name: "home", elfData: customELF2, title: "HS2", bundled: bundledSrc)
+        let prevMarker = try EmulatorCPIO.readEntry(path: "apps/marker", from: store.previousDirectory.appendingPathComponent("initfs.cpio"))
+        try check(prevMarker?.data == Data("prev-marker".utf8), "persistHotSwappedApp must NOT clobber override/previous/")
+
+        let stRevertLKG = try store.revertHotSwappedApp(name: "home", toStock: false, bundled: bundledSrc)
+        try check(stRevertLKG.layer == .override, "reverting on custom base should stay override at v2")
+        let restoredV2 = try EmulatorCPIO.readEntry(path: "apps/home", from: store.overrideDirectory.appendingPathComponent("initfs.cpio"))
+        let restoredTitle = try EmulatorCPIO.readEntry(path: "apps/.home", from: store.overrideDirectory.appendingPathComponent("initfs.cpio"))
+        try check(restoredV2?.data == v2Home, "LKG revert must restore pre-hotswap v2Home")
+        try check(String(data: restoredTitle?.data ?? Data(), encoding: .utf8)?.contains("home\tV2") == true, "LKG revert must restore v2 title")
+        let prevMarkerAfter = try EmulatorCPIO.readEntry(path: "apps/marker", from: store.previousDirectory.appendingPathComponent("initfs.cpio"))
+        try check(prevMarkerAfter?.data == Data("prev-marker".utf8), "revertHotSwappedApp must NOT clobber override/previous/")
+
+        // VBM1 appsBound must reject hot-swap initfs persistence cleanly
+        let ovV2Data = try Data(contentsOf: ovV2)
+        let boundKernel = tmp.appendingPathComponent("bound-kernel.bin")
+        try (Data("KB".utf8) + makeMockVBM1Trailer(
+            appsBound: true,
+            appsDigest: Data(SHA256.hash(data: ovV2Data)),
+            appsLen: UInt32(ovV2Data.count)
+        )).write(to: boundKernel)
+        _ = try store.applyOverride(initfsSource: ovV2, imageSource: boundKernel, description: "bound", bundled: bundledSrc)
+        try checkThrows("persistHotSwappedApp must reject VBM1 appsBound overrides") {
+            _ = try store.persistHotSwappedApp(name: "home", elfData: customELF1, bundled: bundledSrc)
+        }
     }
 }

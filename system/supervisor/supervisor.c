@@ -1861,6 +1861,23 @@ static void open_runtime(void) {
   give_pm(PM_SLOT_POOL, device_untyped(0x50000000, 27));
   open_surface(0x58000000, 0);
   open_surface(0x58800000, 1);
+#if VM_AARCH64
+  // Live hot-swap of built-in apps from the Mac (runtime/open/hotswap.rs,
+  // VHSP): 16 MiB of guest RAM after the surfaces, a header page and the
+  // program, at 0x18000000 in the Open Runtime, cached (the host writes it
+  // through guest.ram, which QEMU shares with the Mac), never executable.
+  // The emulator only: the handsets have no such window. A read-only copy of
+  // its first frame in the Open Runtime's slot 32 (above REPLY_SLOT = 31 and
+  // below SLOT_DYNAMIC = 64, clear of TK_WAIT_SLOT = 29 / TK_KICK_SLOT = 30)
+  // says it is mapped (the runtime probes the slot before it touches the window).
+  enum { OPEN_SLOT_HOTSWAP = 32 };
+  mapping = t;
+  device_attrs = seL4_ARM_PageCacheable;
+  map_device_rights(0x59000000, 0x18000000, 24, seL4_AllRights);
+  device_attrs = 0;
+  check(seL4_CNode_Copy(t->caps, OPEN_SLOT_HOTSWAP, OPEN_BITS, seL4_CapInitThreadCNode, WINDOW_FIRST, SEL4_DEPTH,
+                        seL4_CanRead));
+#endif
   give_pm(PM_SLOT_POOL + 1, device_untyped(0x60000000, 28));
 #endif
 #else

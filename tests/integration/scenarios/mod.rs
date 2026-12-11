@@ -22,6 +22,7 @@ mod shield;
 mod swap;
 mod encryption;
 mod filebridge;
+mod hotswap;
 mod integrity;
 mod time;
 mod trusted_ui;

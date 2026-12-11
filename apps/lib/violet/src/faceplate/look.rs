@@ -523,27 +523,81 @@ pub fn on_phone() -> bool {
     *ON.get_or_init(|| cfg!(not(target_os = "macos")) && crate::sys("device").starts_with("Moto"))
 }
 
+fn read_prefixed_with(prefix: &str, sys_fn: &mut impl FnMut(&str) -> String) -> Option<std::collections::HashMap<String, String>> {
+    let raw = sys_fn(&format!("get-prefix {prefix}"));
+    if raw == "empty" || raw.is_empty() {
+        return Some(std::collections::HashMap::new());
+    }
+    if raw.starts_with("error") || raw.len() >= 3900 {
+        return None;
+    }
+    let mut map = std::collections::HashMap::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (k, v) = line.split_once('=')?;
+        let key = k.strip_prefix(prefix).unwrap_or(k);
+        map.insert(key.to_string(), v.trim().to_string());
+    }
+    Some(map)
+}
+
 /// Read every setting from the shared settings.
 pub fn read() -> Settings {
+    read_with(&mut crate::sys)
+}
+
+fn stored_in(
+    bulk: &Option<std::collections::HashMap<String, String>>,
+    key: &str,
+    sys_fn: &mut impl FnMut(&str) -> String,
+) -> String {
+    if let Some(map) = bulk {
+        map.get(key).cloned().unwrap_or_default()
+    } else {
+        let value = sys_fn(&format!("get fp.{key}"));
+        if value.starts_with("error") { String::new() } else { value }
+    }
+}
+
+fn store_in(key: &str, value: &str, sys_fn: &mut impl FnMut(&str) -> String) {
+    let _ = sys_fn(&format!("set fp.{key} {value}"));
+}
+
+fn is_qemu_cached(cache: &mut Option<bool>, sys_fn: &mut impl FnMut(&str) -> String) -> bool {
+    *cache.get_or_insert_with(|| {
+        cfg!(not(target_os = "macos")) && {
+            let device = sys_fn("device");
+            device.is_empty() || device.starts_with("QEMU")
+        }
+    })
+}
+
+fn read_with(sys_fn: &mut impl FnMut(&str) -> String) -> Settings {
+    let bulk = read_prefixed_with("fp.", sys_fn);
     let mut settings = Settings::default();
-    let mut take = |key: &str| {
-        let value = stored(key);
+    for key in ["look", "theme", "ground", "box"] {
+        let value = stored_in(&bulk, key, sys_fn);
         if !value.is_empty() {
             settings.put(key, &value);
         }
-    };
-    for key in ["look", "theme", "ground", "box"] {
-        take(key);
     }
     for (key, _) in OPTIONS {
-        take(key);
+        let value = stored_in(&bulk, key, sys_fn);
+        if !value.is_empty() {
+            settings.put(key, &value);
+        }
     }
+    let mut schema_v = stored_in(&bulk, "v", sys_fn).parse::<u32>().unwrap_or(0);
     // settings version 12 (round 20): everyone is moved to the edge once (shell.js); a stored
     // choice of motes no longer names a form and reads as the default, edge
-    if stored("v").parse::<u32>().unwrap_or(0) < 12 {
+    if schema_v < 12 {
         settings.put("agentForm", "edge");
-        store("agentForm", "edge");
-        store("v", "12");
+        store_in("agentForm", "edge", sys_fn);
+        store_in("v", "12", sys_fn);
+        schema_v = 12;
     }
     // version 15 (3 December): a new phone, and every phone once, takes the phone's defaults
     // (PHONE_BASE: Elfenbein, light, the agent's edge; version 13 was the dark one, 14 had no
@@ -551,12 +605,10 @@ pub fn read() -> Settings {
     // (9 Dec) QEMU takes the phone's defaults as they were before Studio (CI's tests tap that look); the phone
     // takes Studio's
     // (no runtime answers on a test machine: `sys` is empty there, as main's tests had it, the classic defaults)
-    let qemu = cfg!(not(target_os = "macos")) && {
-        let device = crate::sys("device");
-        device.is_empty() || device.starts_with("QEMU")
-    };
+    let mut qemu_cached: Option<bool> = None;
     let emulator_studio = option_env!("VIOLET_EMULATOR_STUDIO_DEFAULT") == Some("1");
-    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 15 {
+    if cfg!(not(target_os = "macos")) && schema_v < 15 {
+        let qemu = is_qemu_cached(&mut qemu_cached, sys_fn);
         let base = if qemu && !emulator_studio {
             CLASSIC_PHONE_BASE
         } else if qemu && emulator_studio {
@@ -566,42 +618,45 @@ pub fn read() -> Settings {
         };
         for (key, value) in base {
             settings.put(key, value);
-            store(key, value);
+            store_in(key, value, sys_fn);
         }
-        store("v", "15");
+        store_in("v", "15", sys_fn);
+        schema_v = 15;
     }
     // version 20 (9 December): Mac bundled emulator default (Studio + Scrawl icons), leaving CI QEMU untouched
-    if cfg!(not(target_os = "macos")) && qemu && emulator_studio && stored("v").parse::<u32>().unwrap_or(0) < 20 {
+    if cfg!(not(target_os = "macos")) && schema_v < 20 && emulator_studio && is_qemu_cached(&mut qemu_cached, sys_fn) {
         for (key, value) in EMULATOR_STUDIO_BASE {
             settings.put(key, value);
-            store(key, value);
+            store_in(key, value, sys_fn);
         }
-        store("v", "20");
+        store_in("v", "20", sys_fn);
+        schema_v = 20;
     }
     // version 18 (8 December): every phone once takes Studio, the owner's design (PHONE_BASE)
     // (9 Dec) only on the phone itself: QEMU (the runtime says "QEMU" for `device`) keeps the look the CI's tests
     // are written for, as it was before Studio
-    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 18 && !qemu {
+    if cfg!(not(target_os = "macos")) && schema_v < 18 && !is_qemu_cached(&mut qemu_cached, sys_fn) {
         for (key, value) in PHONE_BASE {
             settings.put(key, value);
-            store(key, value);
+            store_in(key, value, sys_fn);
         }
-        store("v", "18");
+        store_in("v", "18", sys_fn);
+        schema_v = 18;
     }
     // version 19 (9 December, evening): Studio's own colours back on a phone whose theme an unseen
     // list in Settings › Display had changed (Ivory under Studio's parts); a phone not in Studio keeps
     // what it has
-    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 19 && !qemu {
+    if cfg!(not(target_os = "macos")) && schema_v < 19 && !is_qemu_cached(&mut qemu_cached, sys_fn) {
         if settings.get("form") == "studio" {
             for (key, value) in [("theme", "studio"), ("ground", "theme"), ("box", "theme")] {
                 settings.put(key, value);
-                store(key, value);
+                store_in(key, value, sys_fn);
             }
         }
-        store("v", "19");
+        store_in("v", "19", sys_fn);
     }
     for slot in 1..=OWN_PRESETS {
-        let value = stored(&format!("preset{slot}"));
+        let value = stored_in(&bulk, &format!("preset{slot}"), sys_fn);
         let mut parts = value.split('.');
         if let (Some(theme), Some(ground), Some(boxes)) = (parts.next(), parts.next(), parts.next()) {
             settings.own.push(Preset {
@@ -614,11 +669,11 @@ pub fn read() -> Settings {
         }
     }
     for slot in 1..=OWN_ICONS {
-        let id = stored(&format!("icon{slot}"));
+        let id = stored_in(&bulk, &format!("icon{slot}"), sys_fn);
         if id.is_empty() || id == "-" {
             continue;
         }
-        if let Some(rows) = icon_rows(&stored(&format!("iconpic{slot}"))) {
+        if let Some(rows) = icon_rows(&stored_in(&bulk, &format!("iconpic{slot}"), sys_fn)) {
             settings.own_icons.push((id, rows));
         }
     }
@@ -1016,5 +1071,96 @@ mod elfenbein_tests {
         eprintln!("ground {:08x} key {:08x} ink1 {:08x} ink2 {:08x} | box ink1 {:08x} ink2 {:08x}", ground.chassis, boxes.key, ground.ink_1, ground.ink_2, boxes.ink_1, boxes.ink_2);
         assert_eq!(ground.chassis & 0xffffff, 0xe0dfd8);
         assert_eq!(boxes.key & 0xffffff, 0xf3f2ed);
+    }
+}
+
+#[cfg(test)]
+mod bulk_read_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn sample_kv() -> BTreeMap<String, String> {
+        let mut kv = BTreeMap::new();
+        kv.insert("fp.v".into(), "20".into());
+        kv.insert("fp.look".into(), "studio".into());
+        kv.insert("fp.theme".into(), "studio".into());
+        kv.insert("fp.form".into(), "studio".into());
+        kv.insert("fp.iconTheme".into(), "scrawl".into());
+        kv.insert("fp.agentForm".into(), "edge".into());
+        kv.insert("fp.appearance".into(), "dark".into());
+        kv.insert("fp.preset1".into(), "ivory.100.50".into());
+        kv.insert("fp.icon1".into(), "notes".into());
+        kv.insert("fp.iconpic1".into(), "800100000000000000000000000001800000000000000000000000000000ffff".into());
+        kv.insert("fp.names.home".into(), "Start".into());
+        kv
+    }
+
+    fn per_key_sys(kv: &BTreeMap<String, String>, cmd: &str, calls: &mut Vec<String>) -> String {
+        calls.push(cmd.to_string());
+        if cmd == "get-prefix fp." {
+            return "error unknown command".into();
+        }
+        if let Some(k) = cmd.strip_prefix("get ") {
+            return kv.get(k).cloned().unwrap_or_else(|| "error missing".into());
+        }
+        if cmd == "device" {
+            return "QEMU".into();
+        }
+        "ok".into()
+    }
+
+    #[test]
+    fn get_prefix_fp_matches_per_key_gets_and_cuts_ipcs() {
+        let kv = sample_kv();
+        let mut bulk_calls = Vec::new();
+        let mut bulk_sys = |cmd: &str| -> String {
+            bulk_calls.push(cmd.to_string());
+            if cmd == "get-prefix fp." {
+                return kv.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n");
+            }
+            if cmd == "device" {
+                return "QEMU".into();
+            }
+            "ok".into()
+        };
+        let got_bulk = read_with(&mut bulk_sys);
+        assert_eq!(bulk_calls, vec!["get-prefix fp."]);
+
+        let mut fallback_calls = Vec::new();
+        let mut fallback_sys = |cmd: &str| per_key_sys(&kv, cmd, &mut fallback_calls);
+        let got_fallback = read_with(&mut fallback_sys);
+        assert_eq!(got_bulk, got_fallback);
+        assert!(fallback_calls.len() > 40, "expected many per-key fallback calls, got {}", fallback_calls.len());
+    }
+
+    #[test]
+    fn empty_and_truncated_get_prefix_behave_safely() {
+        let mut calls = Vec::new();
+        let s_empty = read_with(&mut |cmd| {
+            calls.push(cmd.to_string());
+            if cmd == "get-prefix fp." { "empty".into() }
+            else if cmd == "device" { "QEMU".into() }
+            else { "ok".into() }
+        });
+        assert_eq!(s_empty.get("agentForm"), "edge");
+
+        let kv = sample_kv();
+        let mut trunc_calls = Vec::new();
+        let got_trunc = read_with(&mut |cmd| {
+            trunc_calls.push(cmd.to_string());
+            if cmd == "get-prefix fp." {
+                let mut big = String::from("fp.theme=navy\n");
+                while big.len() < 3950 {
+                    big.push_str("fp.names.app=App\n");
+                }
+                return big;
+            }
+            if let Some(k) = cmd.strip_prefix("get ") {
+                return kv.get(k).cloned().unwrap_or_else(|| "error missing".into());
+            }
+            if cmd == "device" { "QEMU".into() } else { "ok".into() }
+        });
+        assert_eq!(got_trunc, read_with(&mut |c| per_key_sys(&kv, c, &mut Vec::new())));
+        assert!(trunc_calls.iter().any(|c| c == "get fp.iconpic1"), "truncated prefix response must fall back to per-key gets");
     }
 }

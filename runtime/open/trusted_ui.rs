@@ -992,7 +992,8 @@ impl Runtime {
         let Some(a) = self.apps[i].as_ref() else { return (String::new(), false) };
         // The app's own name: an installed bundle runs as /apps/NAME/bin/....
         let name = a.path.strip_prefix("/apps/").map_or(a.path.as_str(), |r| r.split('/').next().unwrap_or(r));
-        let installed = self.fs.from_layer(&a.path) || a.new_hash;
+        let authentic = !a.new_hash && self.is_hotswap_authentic(&a.path, &a.digest);
+        let installed = (!authentic && self.fs.from_layer(&a.path)) || a.new_hash;
         let listed = core::str::from_utf8(self.fs.contents("/apps/.home").unwrap_or(&[])).unwrap_or("");
         let title = listed.lines().filter(|_| !installed).find_map(|l| l.strip_prefix(name)?.strip_prefix('\t')).unwrap_or(name);
         // in Studio the name as it is written ("Allow Compass to"); the old prompts print capitals
@@ -1005,7 +1006,10 @@ impl Runtime {
         let path = self.apps[i].as_ref().map_or("", |a| a.path.as_str());
         // new_hash: written since boot, or another app's program started by
         // an app (manifest.rs `exec_identity`), which is not that app.
-        let image = self.apps[i].as_ref().is_some_and(|a| !a.new_hash) && !self.fs.from_layer(path);
+        let image = self
+            .apps[i]
+            .as_ref()
+            .is_some_and(|a| !a.new_hash && (!self.fs.from_layer(path) || self.is_hotswap_authentic(path, &a.digest)));
         let is = |p: &str| image && path == p;
         let (home, settings, agent) = (is(super::HOME_APP), is(super::wifi::SETTINGS_APP), is(super::appstore::INSTALLER));
         let covered = covers();

@@ -103,6 +103,7 @@ pub mod sntp;
 pub mod timesync;
 pub mod tz;
 pub mod update;
+pub mod hotswap;
 pub mod lock;
 pub mod power;
 
@@ -401,6 +402,7 @@ pub struct Runtime {
     /// updates never thrash UFS flash storage.
     screen_access: snapshot::ScreenAccess,
     pub ephemeral_settings: alloc::collections::BTreeMap<String, String>,
+    pub hotswap: hotswap::State,
     /// Last time `poll_runtime` kicked idle `/data` write-back (`last_flush_ns`)
     /// and polled `GET FOCUS` (`last_focus_ns`), plus the lock state sent.
     last_flush_ns: u64,
@@ -651,6 +653,7 @@ impl Runtime {
             last_sentinel: 0,
             screen_access: snapshot::ScreenAccess::default(),
             ephemeral_settings: alloc::collections::BTreeMap::new(),
+            hotswap: hotswap::State::new(),
             wifi: wifi::Wifi::default(),
             location: location::Location::default(),
             frames: frames::Frames::default(),
@@ -720,6 +723,10 @@ impl Runtime {
         self.warm_next = now + 400_000_000;
         let Some(h) = self.home else { return };
         if self.foreground != Some(h) || !self.focused || self.shell_moving() || trusted_ui::covers() {
+            return;
+        }
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        if self.hotswap.ready && self.hotswap.is_hot(now) {
             return;
         }
         if now.saturating_sub(self.last_touch_ns) < 1_500_000_000 || self.apps[h].as_ref().is_none_or(|a| a.surface.as_ref().is_none_or(|s| !s.has_frame)) {
@@ -799,13 +806,76 @@ impl Runtime {
         Ok(())
     }
 
+    /// Whether `path` (with content digest `digest`) is an active,
+    /// `VHSP`-authenticated dev hot-swap binary on AArch64 QEMU. Always
+    /// false on physical handsets and 32-bit builds.
+    pub(crate) fn is_hotswap_authentic(&self, path: &str, digest: &[u8; 32]) -> bool {
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        {
+            return self.hotswap.is_authentic(path, digest);
+        }
+        #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+        {
+            let _ = (path, digest);
+            false
+        }
+    }
+
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub fn hotswap_init_boot(&mut self) {}
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub fn hotswap_on_warm_restart(&mut self) {}
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub fn hotswap_has_request(&self) -> bool { false }
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub fn hotswap_poll(&mut self, _now_ns: u64) {}
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub(crate) fn on_hotswap_present(&mut self, _i: usize, _buf_idx: u32) -> Option<abi::PresentRect> { None }
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub(crate) fn on_hotswap_flushed(&mut self, _i: usize) {}
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub(crate) fn on_hotswap_reaped(&mut self, _slot: usize, _path: &str, _pid: u32, _exit_code: Option<i32>, _was_home: bool, _was_front: bool) {}
+
+    pub(super) fn holds_exclusive_hw(&self, i: usize) -> bool {
+        self.apps.get(i).and_then(|a| a.as_ref()).is_some_and(|a| {
+            a.fds.iter().flatten().any(|f| {
+                matches!(
+                    f.borrow().kind,
+                    device::Kind::Mic { revoked: false, .. }
+                        | device::Kind::Audio { .. }
+                        | device::Kind::Camera { .. }
+                        | device::Kind::Hci { .. }
+                        | device::Kind::Bluetooth { .. }
+                )
+            })
+        })
+    }
+
     /// Start a program from the file system. Scripts name their interpreter
     /// on a "#!" line; a ".py" file without one runs under /bin/python3.
     pub fn launch(&mut self, path: &str, args: &[String], caller: Option<usize>) -> Result<usize, String> {
-        self.launch_with_pid(path, args, caller, None)
+        self.launch_with_preset(path, args, caller, None, None)
     }
 
     pub(super) fn launch_with_pid(&mut self, path: &str, args: &[String], caller: Option<usize>, preset_pid: Option<u32>) -> Result<usize, String> {
+        self.launch_with_preset(path, args, caller, preset_pid, None)
+    }
+
+    pub(super) fn launch_with_preset(
+        &mut self,
+        path: &str,
+        args: &[String],
+        caller: Option<usize>,
+        preset_pid: Option<u32>,
+        preset_digest: Option<[u8; 32]>,
+    ) -> Result<usize, String> {
         // Loading a program can take a while; Audio and Radio keep running.
         let _lowered = sys::Lowered::new();
         let began = sys::now_ns();
@@ -849,8 +919,9 @@ impl Runtime {
             None if via.is_some() => &[][..],
             None => self.fs.contents(&program).ok_or("not a file")?,
         };
-        let digest = via.unwrap_or_else(|| sentinel::sha256(image));
-        let new_hash = self.fs.from_layer(&program) || owned_first.is_some() || via.is_some();
+        let digest = via.or(preset_digest).unwrap_or_else(|| sentinel::sha256(image));
+        let authentic = self.is_hotswap_authentic(&program, &digest);
+        let new_hash = !authentic && (self.fs.from_layer(&program) || owned_first.is_some() || via.is_some());
         let owner = self.shield_owner(path, &digest, caller); // Violet Shield
         let measured = program.clone();
         if via.is_some() {
@@ -1197,6 +1268,15 @@ impl Runtime {
             }
             _ => Vec::new(),
         };
+        let meta = self.apps[index].as_ref().map(|a| {
+            (
+                a.path.clone(),
+                a.pid,
+                a.exit_code,
+                self.home == Some(index),
+                self.foreground == Some(index),
+            )
+        });
         let Some(mut app) = self.apps[index].take() else { return };
         // Its descriptors close with it: their peers' waits may end.
         self.waits.full();
@@ -1250,13 +1330,23 @@ impl Runtime {
         self.shield.ring.emit(ev);
         if self.foreground == Some(index) {
             self.foreground = None;
-            self.show_home();
+            let skip_shell = meta.as_ref().is_some_and(|(p, pid, ec, _, _)| {
+                !self.hotswap.suppress_reap
+                    && self.hotswap.should_rollback_on_reap(p, *pid, *ec, sys::now_ns())
+                    && p == HOME_APP
+            });
+            if !skip_shell {
+                self.show_home();
+            }
         }
         for j in helpers {
             if let Some(c) = self.apps[j].as_mut() {
                 c.exit_code.get_or_insert(137);
                 self.reap(j);
             }
+        }
+        if let Some((path, pid, exit_code, was_home, was_front)) = meta {
+            self.on_hotswap_reaped(index, &path, pid, exit_code, was_home, was_front);
         }
     }
 
@@ -1934,6 +2024,7 @@ impl Runtime {
         self.publish_clock();
         self.usb_requests();
         self.usb_installs();
+        self.hotswap_poll(t0);
         // (A large bundle found at start is hashed a window at a time as
         // Storage reads it, and mounted once it checks out: `page_ins`.)
         let t1 = sys::now_ns();
@@ -2033,6 +2124,16 @@ impl Runtime {
     /// app on screen has core 1 and its other processes cores 2 and 3
     /// (cores.rs), so a change of app in front moves both.
     fn set_tiers(&mut self) {
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        let front = self
+            .hotswap
+            .pending
+            .as_ref()
+            .filter(|p| p.want_foreground)
+            .map(|p| p.new_slot)
+            .or(self.foreground)
+            .filter(|_| self.focused);
+        #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
         let front = self.foreground.filter(|_| self.focused);
         if front == self.tiered || (!sys::mcs() && sys::cores() == 1) {
             return;
@@ -2076,10 +2177,18 @@ impl Runtime {
         if self.usb_install_ns != 0 && self.last_poll.wrapping_sub(self.usb_install_ns) < 1_000_000_000 {
             return 1_000_000;
         }
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        if self.hotswap.ready && self.hotswap.is_hot(self.last_poll) {
+            return 1_000_000;
+        }
         if !busy {
             return 50_000_000;
         }
         if self.ring.live() {
+            #[cfg(all(qemu_board, target_arch = "aarch64"))]
+            if self.hotswap.ready && self.focused {
+                return 8_000_000;
+            }
             return 16_000_000;
         }
         // Every sample with a finger down moves last_touch_ns (device.rs).
@@ -2372,6 +2481,7 @@ impl Runtime {
                 self.last_sentinel = now;
                 self.shield_tick(now);
             }
+            self.hotswap_poll(sys::now_ns());
             if handled == 0 {
                 busy_since = 0;
                 self.idle(now);
@@ -2406,6 +2516,10 @@ impl Runtime {
     fn idle(&mut self, now: u64) {
         if !sys::timer_ready() {
             return sys::yield_now();
+        }
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        if self.hotswap.ready && self.hotswap_has_request() {
+            return;
         }
         let sleep = self.next_wake(now).saturating_sub(sys::now_ns());
         if sleep < 50_000 {
@@ -2507,6 +2621,10 @@ impl Runtime {
             wake = wake.min(now + 100_000); // a sync waits on the write-back's passes
         } else if data::busy() || data::waiting() {
             wake = wake.min(now + 1_000_000); // Storage's next piece or answer to the write-back
+        }
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        if let Some(d) = self.hotswap.next_deadline() {
+            wake = wake.min(d);
         }
         wake.min(now + 50_000_000)
     }
@@ -2918,10 +3036,12 @@ pub fn run() -> ! {
             // Set by `settle` below: the runtime, which is never freed or moved.
             let rt = unsafe { &mut *(runtime as *mut Runtime) };
             rt.recover(served);
+            rt.hotswap_on_warm_restart();
             rt.run()
         }
     }
     let rt = boot();
+    rt.hotswap_init_boot();
     contain::STATE.settle(rt as *mut Runtime as usize);
     rt.run()
 }
