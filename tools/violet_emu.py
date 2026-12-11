@@ -175,10 +175,19 @@ def _run_build_app_in_subproc_if_env_needed(args: argparse.Namespace) -> int:
         if args.cargo_target_dir:
             cenv["CARGO_TARGET_DIR"] = str(Path(args.cargo_target_dir).resolve())
         pkg = build_initfs.cargo_package(builtin_dir)
+        profile = getattr(args, "profile", None)
+        if not profile:
+            if cenv.get("VIOLET_RELEASE") == "1" or cenv.get("VIOLET_RELEASE_PARITY") == "1":
+                profile = "release"
+            else:
+                cargo_toml = root / "apps/Cargo.toml"
+                has_emu_fast = cargo_toml.is_file() and "[profile.emu-fast]" in cargo_toml.read_text(encoding="utf-8", errors="ignore")
+                profile = "emu-fast" if has_emu_fast else "release"
+        profile_args = ["--release"] if profile == "release" else ["--profile", profile]
         cmd = [
             str(cargo),
             "build",
-            "--release",
+            *profile_args,
             "--target",
             target,
             "--features",
@@ -191,10 +200,10 @@ def _run_build_app_in_subproc_if_env_needed(args: argparse.Namespace) -> int:
         proc = subprocess.run(cmd, cwd=root / "apps", env=cenv)
         if proc.returncode != 0:
             seconds = round(time.monotonic() - start, 2)
-            print(json.dumps({"ok": False, "name": args.name, "package": pkg, "arch": arch, "seconds": seconds}))
+            print(json.dumps({"ok": False, "name": args.name, "package": pkg, "arch": arch, "profile": profile, "seconds": seconds}))
             return proc.returncode
         target_root = Path(cenv["CARGO_TARGET_DIR"])
-        out_bin = target_root / target / "release" / pkg
+        out_bin = target_root / target / profile / pkg
         data = out_bin.read_bytes()
         elf_check.check({f"apps/{args.name}": data}, fixed_ok=set(), allow_fixed=allow_fixed, arch=arch)
         seconds = round(time.monotonic() - start, 2)
@@ -206,6 +215,7 @@ def _run_build_app_in_subproc_if_env_needed(args: argparse.Namespace) -> int:
                     "name": args.name,
                     "package": pkg,
                     "arch": arch,
+                    "profile": profile,
                     "path": str(out_bin),
                     "bytes": len(data),
                     "seconds": seconds,
@@ -826,6 +836,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--workspace", help="Optional agent workspace directory (delegates to tools/agent_build.py)")
     p_app.add_argument("--cargo-target-dir", help="Override CARGO_TARGET_DIR for built-in app builds")
     p_app.add_argument("--root", help="Optional writable VioletOS workspace/checkout root override")
+    p_app.add_argument("--profile", choices=("emu-fast", "release"), help="Cargo profile for built-in OS app builds (default: emu-fast unless VIOLET_RELEASE=1)")
     p_app.add_argument("--offline", action="store_true", help="Pass --offline to cargo build")
 
     p_os = sp.add_parser("build-os", help="Build full AArch64 QEMU OS (qemu64.bin, qemu64.json, initfs.cpio)")
