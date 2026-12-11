@@ -5021,8 +5021,12 @@ extension Emulator: PhoneTwinPreviewApplier {
             }
             for item in addedOrUpdatedApps {
                 let data = try Data(contentsOf: item.fileURL)
-                let isRawELF = data.count >= 4 && data[0] == 0x7F && data[1] == 0x45 && data[2] == 0x4C && data[3] == 0x46
-                let res = ramInspector.shmRing.installArtifact(name: item.name, title: item.name, data: data, rawELF: isRawELF)
+                // Phone Twin mirrors unpacked /apps/<name> entries (raw ELFs or #! scripts).
+                // Only route through the VBDL1 bundle installer if the payload actually starts with "VBDL1".
+                let isVBundle = data.count >= 5
+                    && data[0] == 0x56 && data[1] == 0x42 && data[2] == 0x44
+                    && data[3] == 0x4C && data[4] == 0x31
+                let res = ramInspector.shmRing.installArtifact(name: item.name, title: item.name, data: data, rawELF: !isVBundle)
                 if !res.ok {
                     throw PhoneTwinError.applyFailed(res.errorMessage ?? "Failed to install mirrored app '\(item.name)' into Preview.")
                 }

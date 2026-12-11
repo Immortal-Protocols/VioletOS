@@ -996,6 +996,9 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         } catch PhoneTwinError.generationDrift where retriesRemaining > 0 {
             onLog?("Phone Twin: generation drifted mid-fetch; retrying manifest cleanly.")
             return try await performSyncAttempt(phoneKey: phoneKey, retriesRemaining: retriesRemaining - 1)
+        } catch PhoneTwinError.sizeMismatch where retriesRemaining > 0 {
+            onLog?("Phone Twin: transient transfer size mismatch (e.g. relay/direct handoff); retrying uncached blobs.")
+            return try await performSyncAttempt(phoneKey: phoneKey, retriesRemaining: retriesRemaining - 1)
         }
         let fetchMs = durationMs(since: fetchStart)
 
