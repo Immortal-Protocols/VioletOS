@@ -3244,6 +3244,24 @@ extension Emulator {
         return try Self.encodeCapabilityJSONObject(out)
     }
 
+    func captureMacWindowScreenshotPNG() async throws -> Data {
+        let png: Data? = await MainActor.run {
+            AppDelegate.shared.captureMainWindowPNG()
+        }
+        guard let png, !png.isEmpty else {
+            throw CapabilityError.unavailable("No visible Violet Agent window available to capture.")
+        }
+        return png
+    }
+
+    func twinStatusJSON() async throws -> Data {
+        let snap = AppDelegate.shared.phoneTwinSync.statusSnapshot()
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        return try enc.encode(snap)
+    }
+
     func osStatusJSON() async throws -> Data {
         try Self.encodeCapabilityJSON(currentOSStatus())
     }
@@ -3530,6 +3548,36 @@ extension Emulator {
             }
             return .json(try Self.encodeCapabilityJSONObject(out))
 
+        case .uiMacSendChat:
+            guard let obj = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+                  let text = obj["text"] as? String else {
+                throw CapabilityError.invalidArgument("Expected JSON object with 'text' string.")
+            }
+            let newChat = (obj["newChat"] as? Bool) ?? false
+            let result: [String: Any] = await MainActor.run {
+                AppDelegate.shared.sendMacChat(text: text, newChat: newChat)
+            }
+            return .json(try Self.encodeCapabilityJSONObject(result))
+
+        case .twinSync:
+            let obj = (try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any]) ?? [:]
+            let force = (obj["force"] as? Bool) ?? false
+            guard let phoneKey = await MainActor.run(body: { AppDelegate.shared.physicalPhone?.key }) else {
+                throw CapabilityError.unavailable("No paired physical Violet phone available for Phone Twin sync.")
+            }
+            let status = try await AppDelegate.shared.phoneTwinSync.syncNow(phoneKey: phoneKey, force: force)
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.sortedKeys]
+            enc.dateEncodingStrategy = .iso8601
+            return .json(try enc.encode(status))
+
+        case .twinResetStock:
+            let status = try await AppDelegate.shared.phoneTwinSync.resetToStock()
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.sortedKeys]
+            enc.dateEncodingStrategy = .iso8601
+            return .json(try enc.encode(status))
+
         case .osInitfsPatch:
             let input = try Self.decodeCapabilityInput(PatchInitfsInput.self, from: argumentsData)
             let pathCtx = context.pathValidatorContext
@@ -3739,7 +3787,7 @@ extension Emulator {
                 "bytes": data.count,
             ]))
 
-        case .status, .osStatus, .osInitfsList, .screenshot, .logs, .appsList, .glassStatus, .shmStats, .capabilitiesList, .uiTree, .uiRegionColor:
+        case .status, .osStatus, .osInitfsList, .screenshot, .logs, .appsList, .glassStatus, .shmStats, .capabilitiesList, .uiTree, .uiRegionColor, .uiMacWindowScreenshot, .twinStatus:
             throw CapabilityError.internalError("Fast-read capability '\(capability.rawValue)' routed to execute().")
         }
     }
@@ -4373,9 +4421,11 @@ struct PhonePanel: View {
     let close: () -> Void
     @ObservedObject private var host = AppDelegate.shared
     @ObservedObject private var promotions = AppDelegate.shared.promotionService
+    @ObservedObject private var phoneTwin = AppDelegate.shared.phoneTwinSync
     @State private var showingControls = false
     @State private var showingPromotionPopover = false
     @State private var promotingAll = false
+    @State private var twinActionBusy = false
     @State private var promotionNotice: String?
     @State private var quickText = ""
 
@@ -4420,6 +4470,63 @@ struct PhonePanel: View {
                     emulator.clearHotSwapNotice()
                 }
                 .padding(.bottom, 6)
+            }
+
+            if let pending = phoneTwin.status.pendingChange {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Violet.live)
+                        .frame(width: 6, height: 6)
+                    Text("Phone changed")
+                        .font(Violet.text(12).weight(.medium))
+                        .foregroundStyle(Violet.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button(twinActionBusy || phoneTwin.status.syncing ? "Refreshing…" : "Refresh") {
+                        guard let key = phoneTwin.status.phoneKey ?? host.physicalPhone?.key else { return }
+                        twinActionBusy = true
+                        Task { @MainActor in
+                            defer { twinActionBusy = false }
+                            _ = try? await phoneTwin.syncNow(phoneKey: key, force: true)
+                        }
+                    }
+                    .buttonStyle(Pill(kind: .dark, height: 24))
+                    .disabled(twinActionBusy || phoneTwin.status.syncing)
+                    .help("Sync Preview to phone generation \(pending.generation)")
+                    .accessibilityIdentifier("phone_twin.refresh")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Violet.line, lineWidth: 1))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("phone_twin.banner")
+                .padding(.bottom, 6)
+                .transition(.opacity)
+            }
+
+            if phoneTwin.status.mode == .mirrored {
+                HStack(spacing: 6) {
+                    Text("Mirrored · gen \(phoneTwin.status.appliedGeneration)")
+                        .font(Violet.text(11))
+                        .foregroundStyle(Violet.inkSoft)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button(twinActionBusy ? "Resetting…" : "Reset Preview to stock VioletOS") {
+                        twinActionBusy = true
+                        Task { @MainActor in
+                            defer { twinActionBusy = false }
+                            _ = try? await phoneTwin.resetToStock()
+                        }
+                    }
+                    .buttonStyle(Pill(kind: .plain, height: 22))
+                    .disabled(twinActionBusy || phoneTwin.status.syncing)
+                    .help("Clear mirrored phone state and return Preview to stock VioletOS")
+                    .accessibilityIdentifier("phone_twin.reset_stock")
+                }
+                .padding(.bottom, 6)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("phone_twin.status_row")
             }
 
             let activeDrafts = promotions.activePromotions
@@ -4480,6 +4587,7 @@ struct PhonePanel: View {
                     .padding(.vertical, 7)
                     .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Violet.line, lineWidth: 1))
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("promotion.bar")
 
                     if let promotionNotice, !promotionNotice.isEmpty {
@@ -4554,9 +4662,10 @@ struct PhonePanel: View {
         .padding(.horizontal, 16)
         .frame(width: 340)
         .frame(maxHeight: .infinity)
-        .accessibilityIdentifier("phone_panel")
         .background(Violet.side)
         .overlay(alignment: .leading) { Rectangle().fill(Violet.line).frame(width: 1) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("phone_panel")
         .animation(Violet.spring, value: building?.id)
         .sheet(isPresented: $showingControls) {
             EmulatorControlsView(emulator: emulator, close: { showingControls = false })
@@ -4892,5 +5001,55 @@ extension EnvironmentValues {
     var showPhone: () -> Void {
         get { self[ShowPhoneKey.self] }
         set { self[ShowPhoneKey.self] = newValue }
+    }
+}
+
+extension Emulator: PhoneTwinPreviewApplier {
+    func applyTwinDelta(
+        addedOrUpdatedApps: [TwinAppApplyItem],
+        removedAppNames: [String],
+        prefsFileURL: URL?,
+        clearPrefs: Bool
+    ) async throws {
+        let shmReady = ramInspector.isAttached && ramInspector.shmRing.isGuestReady
+        guard shmReady else {
+            return
+        }
+        try await Task.detached(priority: .userInitiated) { [ramInspector] in
+            for name in removedAppNames {
+                _ = ramInspector.shmRing.uninstallApp(name: name)
+            }
+            for item in addedOrUpdatedApps {
+                let data = try Data(contentsOf: item.fileURL)
+                let isRawELF = data.count >= 4 && data[0] == 0x7F && data[1] == 0x45 && data[2] == 0x4C && data[3] == 0x46
+                let res = ramInspector.shmRing.installArtifact(name: item.name, title: item.name, data: data, rawELF: isRawELF)
+                if !res.ok {
+                    throw PhoneTwinError.applyFailed(res.errorMessage ?? "Failed to install mirrored app '\(item.name)' into Preview.")
+                }
+            }
+            if let prefsFileURL {
+                let prefsData = try Data(contentsOf: prefsFileURL)
+                let res = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: prefsData)
+                if !res.ok {
+                    throw PhoneTwinError.applyFailed(res.errorMessage ?? "Failed to push mirrored prefs blob into Preview.")
+                }
+            } else if clearPrefs {
+                _ = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
+            }
+        }.value
+    }
+
+    func resetPreviewToStock(mirroredAppNames: [String]) async throws {
+        let shmReady = ramInspector.isAttached && ramInspector.shmRing.isGuestReady
+        if shmReady {
+            await Task.detached(priority: .userInitiated) { [ramInspector] in
+                for name in mirroredAppNames {
+                    _ = ramInspector.shmRing.uninstallApp(name: name)
+                }
+                _ = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
+            }.value
+        }
+        let running = await MainActor.run { self.on }
+        _ = try await resetOS(rebootIfRunning: running)
     }
 }
