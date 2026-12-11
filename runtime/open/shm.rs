@@ -960,6 +960,7 @@ mod imp {
                     let used = self.apps.iter().flatten().count();
                     alloc::format!("apps={} limit={} presents={}\n", used, self.app_limit, self.frames.flips)
                 }
+                Some("ui-tree") => self.sys_ui_tree(),
                 _ => String::from("error unsupported shm query\n"),
             }
         }

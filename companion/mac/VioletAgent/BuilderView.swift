@@ -72,6 +72,7 @@ struct BuilderView: View {
                             }
                             .buttonStyle(Pill(kind: .dark, height: 40))
                             .disabled(!canOpenOnPhone)
+                            .accessibilityIdentifier("builder.open_on_phone")
                         } else {
                             Button(action: showPhone) { Label("Test it", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
                         }
@@ -90,6 +91,7 @@ struct BuilderView: View {
                             }
                             .buttonStyle(Pill(kind: .raised, height: 40))
                             .disabled(!physicalVioletOnline || sendingToViolet)
+                            .accessibilityIdentifier("builder.send_to_violet")
                             .help(physicalVioletOnline ? "Install \(build.title) on \(targetName)" : "Connect \(targetName) to send this app to it")
                         }
                         Button(action: share) { Label("Share to the store", systemImage: "bag") }.buttonStyle(Pill(kind: .raised, height: 40))
@@ -114,7 +116,7 @@ struct BuilderView: View {
                         }
                     case .running, .queued:
                         Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
-                        if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(height: 40)) }
+                        if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(height: 40)).accessibilityIdentifier("builder.stop") }
                     }
                 }
                 .padding(.top, 18)
@@ -274,6 +276,7 @@ struct AppsPage: View {
                             }
                         } label: { HomeTile(app: app) }
                             .buttonStyle(PressScale())
+                            .accessibilityIdentifier("apps.builtin.\(app.packageName)")
                             .help(canOpenOnPhone ? "Open \(app.name) on \(phoneName)" : "Open the phone to try \(app.name)")
                     }
                 }

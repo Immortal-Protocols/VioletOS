@@ -113,6 +113,7 @@ struct EmulatorAccelFallbackBanner: View {
             Button("Retry HVF", action: retryHVF)
                 .buttonStyle(Pill(kind: .raised, height: 24))
                 .disabled(busy)
+                .accessibilityIdentifier("emulator.controls.hvf.retry")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -150,6 +151,7 @@ struct EmulatorFallbackBanner: View {
             }
             .buttonStyle(.plain)
             .help("Dismiss notice")
+            .accessibilityIdentifier("emulator.fallback_banner.dismiss")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -157,6 +159,7 @@ struct EmulatorFallbackBanner: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Violet.problemTile)
         )
+        .accessibilityIdentifier("emulator.fallback_banner")
     }
 }
 
@@ -175,6 +178,7 @@ struct EmulatorQuickControlsRow: View {
             }
             .buttonStyle(RoundKey(dark: false, size: 28))
             .help(emulator.on ? "Stop emulator" : "Start emulator")
+            .accessibilityIdentifier("emulator.quick.start_stop")
 
             Button {
                 Task { _ = try? await emulator.runUICapability(.reboot) }
@@ -184,6 +188,7 @@ struct EmulatorQuickControlsRow: View {
             .buttonStyle(RoundKey(dark: false, size: 28))
             .disabled(!emulator.on)
             .help("Reboot emulator")
+            .accessibilityIdentifier("emulator.quick.reboot")
 
             Button {
                 Task { _ = try? await emulator.runUICapability(.inputHome) }
@@ -193,6 +198,7 @@ struct EmulatorQuickControlsRow: View {
             .buttonStyle(RoundKey(dark: false, size: 28))
             .disabled(!emulator.on)
             .help("Home gesture")
+            .accessibilityIdentifier("emulator.quick.home")
 
             Button {
                 Task {
@@ -205,6 +211,7 @@ struct EmulatorQuickControlsRow: View {
             .buttonStyle(RoundKey(dark: false, size: 28))
             .disabled(!emulator.on)
             .help("Press power key")
+            .accessibilityIdentifier("emulator.quick.power")
 
             Menu {
                 Button("Copy Screenshot PNG") { copyScreenshot() }
@@ -233,6 +240,7 @@ struct EmulatorQuickControlsRow: View {
             }
             .buttonStyle(Pill(kind: .plain, height: 28))
             .help("Open OS layer, logs & developer controls")
+            .accessibilityIdentifier("emulator.quick.controls")
         }
     }
 
@@ -439,6 +447,7 @@ struct EmulatorControlsView: View {
             Button("Done", action: close)
                 .buttonStyle(Pill(kind: .dark, height: 30))
                 .keyboardShortcut(.cancelAction)
+                .accessibilityIdentifier("emulator.controls.done")
         }
     }
 
@@ -471,10 +480,12 @@ struct EmulatorControlsView: View {
                     .textFieldStyle(.roundedBorder)
                     .font(Violet.text(12))
                     .onSubmit { sendTextFromControls(newline: true) }
+                    .accessibilityIdentifier("emulator.controls.shm.text_input")
 
                 Button("Send") { sendTextFromControls(newline: false) }
                     .buttonStyle(Pill(kind: .dark, height: 26))
                     .disabled(busy || !shm.isGuestReady || injectText.isEmpty)
+                    .accessibilityIdentifier("emulator.controls.shm.send")
 
                 Button("⏎") { sendKeyFromControls(EmulatorShmRing.keyHidBase | 0x28, label: "Enter") }
                     .buttonStyle(Pill(kind: .plain, height: 26))
@@ -507,6 +518,7 @@ struct EmulatorControlsView: View {
                 }
                 .buttonStyle(Pill(kind: .plain, height: 26))
                 .disabled(busy || !shm.isGuestReady)
+                .accessibilityIdentifier("emulator.controls.shm.lock")
 
                 Button("Wake") {
                     runAction {
@@ -516,6 +528,7 @@ struct EmulatorControlsView: View {
                 }
                 .buttonStyle(Pill(kind: .plain, height: 26))
                 .disabled(busy || !emulator.on)
+                .accessibilityIdentifier("emulator.controls.shm.wake")
             }
 
             if !installedAppNames.isEmpty {
@@ -566,11 +579,13 @@ struct EmulatorControlsView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .frame(maxWidth: 180, alignment: .leading)
+                .accessibilityIdentifier("emulator.controls.hotswap.target")
                 Spacer()
                 Toggle("Auto-Swap on Rebuild", isOn: $autoSwapEnabled)
                     .toggleStyle(.switch)
                     .font(Violet.text(12))
                     .foregroundStyle(Violet.inkSoft)
+                    .accessibilityIdentifier("emulator.controls.hotswap.autoswap")
                     .onChange(of: autoSwapEnabled) { _, enabled in
                         if enabled && hotswapWatchedURL == nil {
                             pickHotSwapELF(triggerSwapImmediately: false)
@@ -608,12 +623,14 @@ struct EmulatorControlsView: View {
                 }
                 .buttonStyle(Pill(kind: .raised, height: 28))
                 .disabled(busy || hotswapInFlight || !emulator.vhspReady)
+                .accessibilityIdentifier("emulator.controls.hotswap.apply")
 
                 Button(hotswapWatchedURL == nil ? "Watch ELF…" : "Change Watched ELF…") {
                     pickHotSwapELF(triggerSwapImmediately: false)
                 }
                 .buttonStyle(Pill(kind: .plain, height: 28))
                 .disabled(busy)
+                .accessibilityIdentifier("emulator.controls.hotswap.watch")
 
                 Button("Revert to Stock") {
                     let target = hotswapTargetApp
@@ -625,6 +642,7 @@ struct EmulatorControlsView: View {
                 }
                 .buttonStyle(Pill(kind: .plain, height: 28))
                 .disabled(busy || hotswapInFlight || (!emulator.vhspReady && status.layer != .override))
+                .accessibilityIdentifier("emulator.controls.hotswap.rollback")
 
                 Spacer()
             }
@@ -703,6 +721,7 @@ struct EmulatorControlsView: View {
                     .pickerStyle(.segmented)
                     .frame(maxWidth: 320)
                     .disabled(busy)
+                    .accessibilityIdentifier("emulator.controls.hvf.policy")
                     Spacer()
                 }
                 .padding(.vertical, 2)
@@ -757,6 +776,7 @@ struct EmulatorControlsView: View {
                 Button("Apply initfs.cpio / OS Image…") { pickAndApplyOS() }
                     .buttonStyle(Pill(kind: .raised, height: 28))
                     .disabled(busy)
+                    .accessibilityIdentifier("emulator.controls.apply_os")
 
                 Button("Reset OS to Stock") {
                     runAction {
@@ -768,6 +788,7 @@ struct EmulatorControlsView: View {
                 }
                 .buttonStyle(Pill(kind: .plain, height: 28))
                 .disabled(busy || (!status.overrideActive && status.layer == .stock))
+                .accessibilityIdentifier("emulator.controls.reset_stock")
 
                 Button("Hard Reset") {
                     runAction {
@@ -777,12 +798,14 @@ struct EmulatorControlsView: View {
                 }
                 .buttonStyle(Pill(kind: .plain, height: 28))
                 .disabled(busy || !emulator.on)
+                .accessibilityIdentifier("emulator.controls.hard_reset")
 
                 Spacer()
 
                 Button("Factory Reset Disk…") { confirmFactoryReset = true }
                     .buttonStyle(Pill(kind: .plain, height: 28))
                     .disabled(busy)
+                    .accessibilityIdentifier("emulator.controls.factory_reset")
             }
             .padding(.top, 2)
         }

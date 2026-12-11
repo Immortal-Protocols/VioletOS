@@ -3471,6 +3471,14 @@ impl Runtime {
                 out.push('\n');
                 return out;
             }
+            // Semantic UI Tree (`violet.ui_tree.v1`): aggregates live foreground/lock/compositor
+            // state with `/tmp/.ui-tree-<app>.json` (or `/tmp/.home-tiles` fallback for Home).
+            Some("ui-tree") => {
+                if !self.is_image_installer(i) {
+                    return String::from("error only the agent may query ui-tree\n");
+                }
+                return self.sys_ui_tree();
+            }
             // Explicit screen-share control: revoke immediately or query active share.
             Some("screen-access") => {
                 let app = self.apps[i].as_ref().unwrap();
@@ -3694,6 +3702,88 @@ impl Runtime {
             },
             _ => String::from("error unknown command\n"),
         }
+    }
+
+    /// Aggregate live compositor/lock/foreground state with `/tmp/.ui-tree-<app>.json`
+    /// (falling back to `/tmp/.home-tiles` when Home is active and no JSON tree exists yet).
+    pub(super) fn sys_ui_tree(&self) -> String {
+        use core::fmt::Write as _;
+        let fg_app = self
+            .foreground
+            .and_then(|f| self.apps[f].as_ref())
+            .map_or("home", |a| a.name.as_str());
+        let active_app = if fg_app.is_empty() || fg_app == "apps" { "home" } else { fg_app };
+        let locked = super::trusted_ui::locked();
+        let covers = super::trusted_ui::covers();
+        let asleep = self.power.asleep;
+        let focused = self.focused;
+        let frame_seq = self.frames.flips;
+
+        let mut tree_path = String::with_capacity(24 + active_app.len());
+        tree_path.push_str("/tmp/.ui-tree-");
+        tree_path.push_str(active_app);
+        tree_path.push_str(".json");
+
+        let app_tree: Option<String> = self.fs.with(&tree_path, |bytes| {
+            if bytes.len() <= 24 * 1024 {
+                core::str::from_utf8(bytes)
+                    .ok()
+                    .map(|s| s.trim())
+                    .filter(|s| s.starts_with('{') && s.ends_with('}'))
+                    .map(String::from)
+            } else {
+                None
+            }
+        }).flatten();
+
+        let mut out = String::with_capacity(256 + app_tree.as_ref().map_or(256, |s| s.len()));
+        out.push_str("{\"ok\":true,\"schema\":\"violet.ui_tree.v1\",\"active_app\":\"");
+        for ch in active_app.chars() {
+            if ch == '"' || ch == '\\' { out.push('\\'); }
+            out.push(ch);
+        }
+        let _ = core::write!(
+            &mut out,
+            "\",\"focused\":{},\"locked\":{},\"covers\":{},\"asleep\":{},\"frame_seq\":{},\"screen\":[{},{}]",
+            focused, locked, covers, asleep, frame_seq, W, H
+        );
+        if let Some(raw_tree) = app_tree {
+            out.push_str(",\"tree\":");
+            out.push_str(&raw_tree);
+        } else if active_app == "home" {
+            // Synthesize fallback Home tiles from `/tmp/.home-tiles` if Home hasn't written JSON yet.
+            let synth: Option<String> = self.fs.with(HOME_TILES, |bytes| {
+                let text = core::str::from_utf8(bytes).ok()?;
+                let mut s = String::from("{\"schema\":\"violet.ui_tree.v1\",\"app\":\"home\",\"screen\":[720,1600],\"elements\":[");
+                let mut first = true;
+                for line in text.lines() {
+                    let mut it = line.split_whitespace();
+                    let Some(path) = it.next() else { continue };
+                    let Some(pkg) = path.strip_prefix("/apps/") else { continue };
+                    let (Some(x), Some(y), Some(w), Some(h)) = (
+                        it.next().and_then(|v| v.parse::<i32>().ok()),
+                        it.next().and_then(|v| v.parse::<i32>().ok()),
+                        it.next().and_then(|v| v.parse::<i32>().ok()),
+                        it.next().and_then(|v| v.parse::<i32>().ok()),
+                    ) else { continue };
+                    if !first { s.push(','); }
+                    first = false;
+                    let visible = w > 0 && h > 0 && x + w > 0 && x < W as i32 && y + h > 0 && y < H as i32;
+                    let _ = core::write!(
+                        &mut s,
+                        "{{\"id\":\"tile.{pkg}\",\"role\":\"app_tile\",\"package\":\"{pkg}\",\"label\":\"{pkg}\",\"rect\":[{x},{y},{w},{h}],\"visible\":{visible}}}"
+                    );
+                }
+                s.push_str("]}");
+                Some(s)
+            }).flatten();
+            if let Some(s) = synth {
+                out.push_str(",\"tree\":");
+                out.push_str(&s);
+            }
+        }
+        out.push_str("}\n");
+        out
     }
 }
 

@@ -329,7 +329,9 @@ struct AgentShell<PhonePage: View>: View {
                 HStack(spacing: 6) {
                     Button(action: toggle) { Image(systemName: "sidebar.left") }.help("Show the sidebar  ⌃⌘S")
                         .keyboardShortcut("s", modifiers: [.command, .control])
+                        .accessibilityIdentifier("sidebar.toggle.show")
                     Button(action: newChat) { Image(systemName: "square.and.pencil") }.help("New chat  ⌘N")
+                        .accessibilityIdentifier("topbar.new_chat")
                 }
                 .buttonStyle(RoundKey(dark: false, size: 30))
                 .padding(.leading, 88)
@@ -342,6 +344,7 @@ struct AgentShell<PhonePage: View>: View {
                     .buttonStyle(PanelKey(on: phonePanel))
                     .help(phonePanel ? "Hide the phone" : "Show the phone")
                     .accessibilityLabel("Phone")
+                    .accessibilityIdentifier("topbar.phone_panel_toggle")
                     .accessibilityAddTraits(phonePanel ? .isSelected : [])
             }
         }
@@ -478,6 +481,7 @@ struct AgentShell<PhonePage: View>: View {
                     HStack(spacing: 8) {
                         Circle().fill(online ? Violet.ink : Violet.inkFaint).frame(width: 7, height: 7)
                         Text(online ? "Connected" : "Offline").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                            .accessibilityIdentifier("violet_tab.physical.status")
                     }
                     .padding(.top, 8)
                     Text("Your physical Violet phone. Build and test in the emulator by default, then choose Send to Violet when you want an app on your phone.")
@@ -487,8 +491,10 @@ struct AgentShell<PhonePage: View>: View {
                     HStack(spacing: 6) {
                         if emulator.on {
                             Button("Turn the emulator off") { emulator.stop() }.buttonStyle(Pill(height: 34))
+                                .accessibilityIdentifier("violet_tab.emulator.toggle")
                         } else {
                             Button("Start the emulator") { emulator.start() }.buttonStyle(Pill(kind: .dark, height: 34))
+                                .accessibilityIdentifier("violet_tab.emulator.toggle")
                         }
                     }
                     .padding(.top, 18)
@@ -685,12 +691,14 @@ struct Sidebar: View {
                     .buttonStyle(RoundKey(dark: false, size: 28))
                     .help("Hide the sidebar  ⌃⌘S")
                     .keyboardShortcut("s", modifiers: [.command, .control])
+                    .accessibilityIdentifier("sidebar.toggle.hide")
             }
             .frame(height: 52)
             row(selected: place == .missions, action: { place = .missions }) {
                 Image(systemName: "flag").font(.system(size: 12.5)).frame(width: 16)
                 Text("Missions")
             }
+            .accessibilityIdentifier("sidebar.nav.missions")
             row(selected: place == .apps, action: { place = .apps }) {
                 Image(systemName: "square.grid.2x2").font(.system(size: 12.5)).frame(width: 16)
                 Text("Your apps")
@@ -699,6 +707,7 @@ struct Sidebar: View {
                     Text("\(builders.count)").font(Violet.text(12).monospacedDigit()).foregroundStyle(Violet.inkFaint)
                 }
             }
+            .accessibilityIdentifier("sidebar.nav.apps")
             // what is being made now, or needs you, stands under it; the rest is on its page
             ForEach(builders.filter { $0.build.status != .done && $0.build.status != .stopped }) { b in
                 row(selected: place == .builder(b.id), action: { place = .builder(b.id) }) {
@@ -733,6 +742,7 @@ struct Sidebar: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("New chat")
+                        .accessibilityIdentifier("sidebar.new_chat")
                         .help("New chat  ⌘N")
                         .keyboardShortcut("n", modifiers: .command)
                     }
@@ -796,10 +806,12 @@ struct Sidebar: View {
                 Image(systemName: "iphone").font(.system(size: 13)).frame(width: 16)
                 Text("Violet")
             }
+            .accessibilityIdentifier("sidebar.nav.violet_tab")
             row(selected: place == .settings, action: { place = .settings }) {
                 Image(systemName: "gearshape").font(.system(size: 13)).frame(width: 16)
                 Text("Settings")
             }
+            .accessibilityIdentifier("sidebar.nav.settings")
         }
         .padding(.horizontal, 10)
         // Violet and Settings close the sidebar: the same rows as the rest, the side's own margin under them
@@ -1232,6 +1244,7 @@ private struct SettingsPage: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(SidebarRow())
+                    .accessibilityIdentifier("settings.section.\(item.rawValue.lowercased())")
                     .accessibilityAddTraits(section == item ? .isSelected : [])
                 }
             }

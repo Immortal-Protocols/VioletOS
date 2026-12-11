@@ -3143,6 +3143,107 @@ extension Emulator {
         return try Self.encodeCapabilityJSONObject(stats)
     }
 
+    /// Read live VioletOS semantic UI tree (`violet.ui_tree.v1`) via VSHM `CMD_SHELL_SYS ui-tree`
+    /// and merge live `ShmTelemetry` + `EmulatorRAMInspector` dirty/compositor frame counters.
+    func uiTreeJSON() async throws -> Data {
+        var dict: [String: Any]
+        if ramInspector.shmRing.isGuestReady {
+            let res = ramInspector.shmRing.shellQuery("ui-tree", timeoutMs: 2500)
+            if res.ok,
+               let parsed = try? JSONSerialization.jsonObject(with: res.data) as? [String: Any] {
+                dict = parsed
+                dict["transport"] = "vshm"
+                dict["roundTripUs"] = res.roundTripUs
+            } else {
+                let telem = ramInspector.shmRing.readTelemetry()
+                dict = [
+                    "ok": true,
+                    "schema": "violet.ui_tree.v1",
+                    "transport": "vshm_telemetry_fallback",
+                    "active_app": (telem?.fgApp.isEmpty == false) ? telem!.fgApp : "home",
+                    "focused": telem?.focused ?? true,
+                    "locked": telem?.locked ?? false,
+                    "covers": telem?.covers ?? false,
+                    "asleep": telem?.asleep ?? false,
+                    "frame_seq": Int(telem?.presentCount ?? 0),
+                    "screen": [Emulator.width, Emulator.height],
+                ]
+            }
+        } else {
+            throw CapabilityError.unavailable("Emulator VSHM ring is not ready; start the emulator first.")
+        }
+
+        if let dirty = ramInspector.readDirtyState() {
+            dict["dirtySeq"] = Int(dirty.seq)
+        }
+        if let cmps = ramInspector.readCompositorTelemetry() {
+            dict["compositorFrames"] = Int(cmps.frames)
+        }
+        dict["ok"] = true
+        return try Self.encodeCapabilityJSONObject(dict)
+    }
+
+    private func resolveUIElementRect(from obj: [String: Any]) async throws -> (rect: [Int], element: [String: Any]?) {
+        if let rawRect = obj["rect"] as? [Int], rawRect.count == 4 {
+            return (rawRect, nil)
+        }
+        let wantId = (obj["element"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wantPkg = (obj["package"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wantLabel = (obj["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (wantId?.isEmpty == false) || (wantPkg?.isEmpty == false) || (wantLabel?.isEmpty == false) else {
+            throw CapabilityError.invalidArgument("Provide 'element', 'package', 'label', or 'rect'.")
+        }
+        let treeData = try await uiTreeJSON()
+        guard let root = try? JSONSerialization.jsonObject(with: treeData) as? [String: Any] else {
+            throw CapabilityError.internalError("Failed to decode live UI tree.")
+        }
+        if (root["locked"] as? Bool) == true || (root["asleep"] as? Bool) == true || (root["covers"] as? Bool) == true {
+            throw CapabilityError.conflict("VioletOS screen is locked, asleep, or covered by system UI.")
+        }
+        let elements = (root["tree"] as? [String: Any])?["elements"] as? [[String: Any]] ?? []
+        for el in elements {
+            let idMatch = wantId.map { (el["id"] as? String) == $0 } ?? false
+            let pkgMatch = wantPkg.map { (el["package"] as? String) == $0 } ?? false
+            let labelMatch = wantLabel.map { (el["label"] as? String) == $0 } ?? false
+            if idMatch || pkgMatch || labelMatch {
+                guard let rect = el["rect"] as? [Int], rect.count == 4 else {
+                    throw CapabilityError.internalError("Matched UI element lacks valid [x,y,w,h] rect.")
+                }
+                if (el["visible"] as? Bool) == false {
+                    throw CapabilityError.conflict("Matched UI element is currently off-screen (rect=\(rect)).")
+                }
+                return (rect, el)
+            }
+        }
+        throw CapabilityError.notFound("UI element not found in active_app='\(root["active_app"] ?? "")'.")
+    }
+
+    func uiRegionColorJSON(argumentsData: Data) async throws -> Data {
+        guard let obj = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any] else {
+            throw CapabilityError.invalidArgument("Expected JSON object.")
+        }
+        let resolved = try await resolveUIElementRect(from: obj)
+        let r = resolved.rect
+        guard let sample = ramInspector.sampleRegionColor(x: r[0], y: r[1], w: r[2], h: r[3]) else {
+            throw CapabilityError.conflict("Emulator framebuffer RAM is not attached or region is empty.")
+        }
+        var out: [String: Any] = [
+            "ok": true,
+            "rect": r,
+            "dominantHue": sample.dominantHue,
+            "medianHueDeg": sample.medianHueDeg,
+            "medianSaturation": sample.medianSaturation,
+            "medianValue": sample.medianValue,
+            "dominantFraction": sample.dominantFraction,
+            "medianHex": sample.medianHex,
+            "sampleCount": sample.sampleCount,
+        ]
+        if let el = resolved.element {
+            out["element"] = el
+        }
+        return try Self.encodeCapabilityJSONObject(out)
+    }
+
     func osStatusJSON() async throws -> Data {
         try Self.encodeCapabilityJSON(currentOSStatus())
     }
@@ -3412,6 +3513,22 @@ extension Emulator {
                 throw CapabilityError.unavailable("VSHM display touch ring is not ready.")
             }
             return .json(try Self.encodeCapabilityJSONObject(["ok": true, "seq": res.seq]))
+
+        case .uiTap:
+            guard let obj = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any] else {
+                throw CapabilityError.invalidArgument("Expected JSON object.")
+            }
+            let resolved = try await resolveUIElementRect(from: obj)
+            let r = resolved.rect
+            let cx = max(0, min(Emulator.width - 1, r[0] + r[2] / 2))
+            let cy = max(0, min(Emulator.height - 1, r[1] + r[3] / 2))
+            let holdMs = (obj["holdMs"] as? Int) ?? 60
+            try await tap(x: cx, y: cy, holdMs: holdMs)
+            var out: [String: Any] = ["ok": true, "x": cx, "y": cy, "rect": r]
+            if let el = resolved.element {
+                out["element"] = el
+            }
+            return .json(try Self.encodeCapabilityJSONObject(out))
 
         case .osInitfsPatch:
             let input = try Self.decodeCapabilityInput(PatchInitfsInput.self, from: argumentsData)
@@ -4191,14 +4308,17 @@ struct PhonePanel: View {
                         }
                     }
                     Text(line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                        .accessibilityIdentifier("phone_panel.status")
                 }
                 Spacer()
                 if emulator.on {
                     Button { emulator.stop() } label: { Image(systemName: "power") }
                         .buttonStyle(RoundKey(dark: false, size: 28)).help("Turn the emulator off")
+                        .accessibilityIdentifier("phone_panel.power_off")
                 }
                 Button(action: close) { Image(systemName: "sidebar.right") }
                     .buttonStyle(RoundKey(dark: false, size: 28)).help("Hide the phone  ⌘3")
+                    .accessibilityIdentifier("phone_panel.close")
             }
             .frame(height: 52)
 
@@ -4223,6 +4343,7 @@ struct PhonePanel: View {
                 HStack(spacing: 6) {
                     TextField("Type into phone…", text: $quickText)
                         .textFieldStyle(.plain)
+                        .accessibilityIdentifier("phone_panel.quick_text")
                         .font(Violet.text(12))
                         .padding(.horizontal, 9)
                         .frame(height: 26)
@@ -4250,6 +4371,7 @@ struct PhonePanel: View {
                     .buttonStyle(.plain)
                     .disabled(quickText.isEmpty)
                     .help("Inject text directly via VSHM")
+                    .accessibilityIdentifier("phone_panel.quick_text_send")
                 }
                 .padding(.bottom, 8)
             }
@@ -4273,6 +4395,7 @@ struct PhonePanel: View {
         .padding(.horizontal, 16)
         .frame(width: 340)
         .frame(maxHeight: .infinity)
+        .accessibilityIdentifier("phone_panel")
         .background(Violet.side)
         .overlay(alignment: .leading) { Rectangle().fill(Violet.line).frame(width: 1) }
         .animation(Violet.spring, value: building?.id)
@@ -4388,6 +4511,7 @@ struct EmulatorScreen: View {
                 }
                 .frame(width: w - 12, height: h - 12)
                 .clipShape(RoundedRectangle(cornerRadius: w * 0.11, style: .continuous))
+                .accessibilityIdentifier("emulator.screen")
             }
             .frame(width: w, height: h)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -4459,6 +4583,7 @@ struct EmulatorScreen: View {
                 Text("The phone, as an emulator on this Mac. Apps your agent builds come up here.")
                     .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
                 Button("Start the emulator") { emulator.start() }.buttonStyle(Pill(kind: .raised, height: 32))
+                    .accessibilityIdentifier("emulator.idle.start")
             }
         }
         .environment(\.colorScheme, .dark)

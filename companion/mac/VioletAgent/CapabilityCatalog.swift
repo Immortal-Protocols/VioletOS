@@ -44,6 +44,9 @@ enum CapabilityID: String, CaseIterable, Codable, Sendable {
     case dataPush = "data.push"
     case glassStatus = "glass.status"
     case capabilitiesList = "capabilities.list"
+    case uiTree = "ui.tree"
+    case uiTap = "ui.tap"
+    case uiRegionColor = "ui.region_color"
 }
 
 enum CapabilityLane: String, Codable, Sendable {
@@ -1485,6 +1488,56 @@ enum CapabilityCatalog {
             audiences: [.http, .macChat, .emulatorBuilder, .ui],
             summary: "Read live VSHM shared-memory ring status, telemetry, and latency stats.",
             inputSchema: .object(properties: [:]),
+            mutating: false
+        ),
+        CapabilitySpec(
+            id: .uiTree,
+            aiToolName: "emulator_ui_tree",
+            httpMethod: "GET",
+            httpPath: "/v1/ui/tree",
+            actionDiscriminator: nil,
+            lane: .readFast,
+            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            summary: "Read the live VioletOS semantic UI tree (violet.ui_tree.v1), active app, lock/compositor state, and element screen-space bounds.",
+            inputSchema: .object(properties: [:]),
+            mutating: false
+        ),
+        CapabilitySpec(
+            id: .uiTap,
+            aiToolName: "emulator_ui_tap",
+            httpMethod: "POST",
+            httpPath: "/v1/ui/tap",
+            actionDiscriminator: nil,
+            lane: .inputPower,
+            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            summary: "Tap a VioletOS UI element by semantic id, package, or label (resolves live bounds from ui-tree, zero hardcoded coordinates).",
+            inputSchema: .object(
+                properties: [
+                    "element": .string(description: "Semantic element ID (e.g. tile.music, home.agent_key)"),
+                    "package": .string(description: "App package name (e.g. music, settings)"),
+                    "label": .string(description: "Visible element label"),
+                    "holdMs": .integer(description: "Tap hold duration in milliseconds (default 60)", minimum: 10, maximum: 2000, defaultValue: 60),
+                ]
+            ),
+            mutating: true
+        ),
+        CapabilitySpec(
+            id: .uiRegionColor,
+            aiToolName: "emulator_ui_region_color",
+            httpMethod: "POST",
+            httpPath: "/v1/ui/region-color",
+            actionDiscriminator: nil,
+            lane: .readFast,
+            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            summary: "Sample inset interior pixels of a semantic UI element or device rect directly from guest.ram framebuffer and return dominant HSV hue/RGB.",
+            inputSchema: .object(
+                properties: [
+                    "element": .string(description: "Semantic element ID (e.g. tile.music)"),
+                    "package": .string(description: "App package name (e.g. music)"),
+                    "label": .string(description: "Visible element label"),
+                    "rect": .array(items: .integer(), description: "Explicit [x, y, w, h] in 720x1600 device pixels"),
+                ]
+            ),
             mutating: false
         ),
         CapabilitySpec(

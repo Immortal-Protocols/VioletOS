@@ -352,6 +352,115 @@ final class EmulatorRAMInspector {
         return out as Data
     }
 
+    struct RegionColorSample: Codable, Equatable {
+        let dominantHue: String
+        let medianHueDeg: Double
+        let medianSaturation: Double
+        let medianValue: Double
+        let dominantFraction: Double
+        let medianHex: String
+        let sampleCount: Int
+    }
+
+    /// Sample inset interior pixels of `[x, y, w, h]` directly from mapped `guest.ram` BGRA8888
+    /// framebuffer (zero PNG encode/decode, immune to Mac window resize/move/DPI).
+    func sampleRegionColor(x: Int, y: Int, w: Int, h: Int) -> RegionColorSample? {
+        let x0 = max(0, x + Int(Double(w) * 0.15))
+        let x1 = min(Self.width, x + Int(Double(w) * 0.85))
+        let y0 = max(0, y + Int(Double(h) * 0.18))
+        let y1 = min(Self.height, y + Int(Double(h) * 0.82))
+        guard x1 > x0, y1 > y0 else { return nil }
+
+        let stepX = max(1, (x1 - x0) / 24)
+        let stepY = max(1, (y1 - y0) / 24)
+        var buckets: [String: [(h: Double, s: Double, v: Double, r: UInt8, g: UInt8, b: UInt8)]] = [:]
+        var total = 0
+
+        lock.lock()
+        guard let fb = framebufferRegion else {
+            lock.unlock()
+            return nil
+        }
+        let words = fb.view.assumingMemoryBound(to: UInt32.self)
+        var py = y0
+        while py < y1 {
+            let rowBase = py * Self.width
+            var px = x0
+            while px < x1 {
+                let pxVal = UInt32(littleEndian: words[rowBase + px])
+                let r = UInt8((pxVal >> 16) & 0xFF)
+                let g = UInt8((pxVal >> 8) & 0xFF)
+                let b = UInt8(pxVal & 0xFF)
+                let (hh, ss, vv) = Self.rgbToHSV(r: r, g: g, b: b)
+                let bucket = Self.classifyHue(hDeg: hh, s: ss, v: vv)
+                buckets[bucket, default: []].append((hh, ss, vv, r, g, b))
+                total += 1
+                px += stepX
+            }
+            py += stepY
+        }
+        lock.unlock()
+
+        guard total > 0, let best = buckets.max(by: { $0.value.count < $1.value.count }) else {
+            return nil
+        }
+        let items = best.value
+        let mid = items.count / 2
+        let hs = items.map(\.h).sorted()
+        let ss = items.map(\.s).sorted()
+        let vs = items.map(\.v).sorted()
+        let rs = items.map(\.r).sorted()
+        let gs = items.map(\.g).sorted()
+        let bs = items.map(\.b).sorted()
+        let hex = String(format: "#%02X%02X%02X", rs[mid], gs[mid], bs[mid])
+        return RegionColorSample(
+            dominantHue: best.key,
+            medianHueDeg: (hs[mid] * 10.0).rounded() / 10.0,
+            medianSaturation: (ss[mid] * 1000.0).rounded() / 1000.0,
+            medianValue: (vs[mid] * 1000.0).rounded() / 1000.0,
+            dominantFraction: (Double(items.count) / Double(total) * 1000.0).rounded() / 1000.0,
+            medianHex: hex,
+            sampleCount: total
+        )
+    }
+
+    private static func rgbToHSV(r: UInt8, g: UInt8, b: UInt8) -> (Double, Double, Double) {
+        let rf = Double(r) / 255.0
+        let gf = Double(g) / 255.0
+        let bf = Double(b) / 255.0
+        let maxC = max(rf, max(gf, bf))
+        let minC = min(rf, min(gf, bf))
+        let delta = maxC - minC
+        let v = maxC
+        let s = maxC > 0 ? (delta / maxC) : 0.0
+        var h: Double = 0.0
+        if delta > 0 {
+            if maxC == rf {
+                h = 60.0 * (((gf - bf) / delta).truncatingRemainder(dividingBy: 6.0))
+            } else if maxC == gf {
+                h = 60.0 * (((bf - rf) / delta) + 2.0)
+            } else {
+                h = 60.0 * (((rf - gf) / delta) + 4.0)
+            }
+            if h < 0 { h += 360.0 }
+        }
+        return (h, s, v)
+    }
+
+    private static func classifyHue(hDeg: Double, s: Double, v: Double) -> String {
+        if v < 0.14 { return "black" }
+        if s < 0.14 { return v > 0.85 ? "white" : "neutral" }
+        let h = hDeg.truncatingRemainder(dividingBy: 360.0)
+        if h >= 345.0 || h < 15.0 { return "red" }
+        if h < 42.0 { return "orange" }
+        if h < 72.0 { return "yellow" }
+        if h < 165.0 { return "green" }
+        if h < 200.0 { return "cyan" }
+        if h < 255.0 { return "blue" }
+        if h < 305.0 { return "violet" }
+        return "pink"
+    }
+
     func readCompositorTelemetry() -> EmulatorCompositorTelemetry? {
         lock.lock()
         defer { lock.unlock() }

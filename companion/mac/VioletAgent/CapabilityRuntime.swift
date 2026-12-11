@@ -351,6 +351,8 @@ protocol CapabilityControlBackend: AnyObject, Sendable {
     func listApps() async throws -> CapabilityAppsSnapshot
     func glassStatus() async throws -> CapabilityGlassSnapshot
     func shmStatsJSON() async throws -> Data
+    func uiTreeJSON() async throws -> Data
+    func uiRegionColorJSON(argumentsData: Data) async throws -> Data
     func execute(
         capability: CapabilityID,
         argumentsData: Data,
@@ -361,6 +363,14 @@ protocol CapabilityControlBackend: AnyObject, Sendable {
 extension CapabilityControlBackend {
     func shmStatsJSON() async throws -> Data {
         Data("{\"ok\":true,\"ready\":false}".utf8)
+    }
+
+    func uiTreeJSON() async throws -> Data {
+        Data("{\"ok\":true,\"schema\":\"violet.ui_tree.v1\",\"active_app\":\"home\",\"locked\":false,\"covers\":false,\"asleep\":false,\"focused\":true,\"frame_seq\":0,\"screen\":[720,1600],\"tree\":{\"schema\":\"violet.ui_tree.v1\",\"app\":\"home\",\"screen\":[720,1600],\"elements\":[]}}".utf8)
+    }
+
+    func uiRegionColorJSON(argumentsData: Data) async throws -> Data {
+        throw CapabilityError.unavailable("Region color sampling is unavailable on this backend.")
     }
 }
 
@@ -700,6 +710,14 @@ final class CapabilityCoordinator: @unchecked Sendable {
 
         case .shmStats:
             let raw = try await backend.shmStatsJSON()
+            return .json(raw)
+
+        case .uiTree:
+            let raw = try await backend.uiTreeJSON()
+            return .json(raw)
+
+        case .uiRegionColor:
+            let raw = try await backend.uiRegionColorJSON(argumentsData: argumentsData)
             return .json(raw)
 
         default:

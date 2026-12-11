@@ -283,6 +283,7 @@ struct AgentScreen: View {
                         if speaking {
                             turn(anchor: ringAt == "presence", named: !Self.isAgentMessage(state.items.last)) {
                                 PresenceRow(live: state.live, streaming: state.streaming, thinkingAbove: ringPlace == .named)
+                                    .accessibilityIdentifier("chat.presence")
                             }
                             .transition(.asymmetric(insertion: .resolve, removal: .identity))
                         }
@@ -306,6 +307,7 @@ struct AgentScreen: View {
                     .frame(maxWidth: .infinity)
                 }
                 .scrollIndicators(.never)
+                .accessibilityIdentifier("chat.history")
                 // new words keep the end in view without a jump
                 .defaultScrollAnchor(.bottom, for: .sizeChanges)
                 .modifier(SoftEdges())
@@ -1306,8 +1308,11 @@ private struct ApprovalCard: View {
             HStack(spacing: 6) {
                 Spacer()
                 Button("Not now", action: deny).buttonStyle(Pill())
+                    .accessibilityIdentifier("chat.approval.deny")
                 Button("Always on this phone", action: always).buttonStyle(Pill())
+                    .accessibilityIdentifier("chat.approval.always")
                 Button("Allow", action: once).buttonStyle(Pill(kind: .dark)).keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("chat.approval.allow")
             }
             .padding(.top, 6)
         }
