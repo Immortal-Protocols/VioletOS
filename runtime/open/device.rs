@@ -3745,7 +3745,7 @@ impl Runtime {
         let _ = core::write!(
             &mut out,
             "\",\"focused\":{},\"locked\":{},\"covers\":{},\"asleep\":{},\"frame_seq\":{},\"screen\":[{},{}]",
-            focused, locked, covers, asleep, frame_seq, W, H
+            focused, locked, covers, asleep, frame_seq, WIDTH, HEIGHT
         );
         if let Some(raw_tree) = app_tree {
             out.push_str(",\"tree\":");
@@ -3768,7 +3768,7 @@ impl Runtime {
                     ) else { continue };
                     if !first { s.push(','); }
                     first = false;
-                    let visible = w > 0 && h > 0 && x + w > 0 && x < W as i32 && y + h > 0 && y < H as i32;
+                    let visible = w > 0 && h > 0 && x + w > 0 && x < WIDTH as i32 && y + h > 0 && y < HEIGHT as i32;
                     let _ = core::write!(
                         &mut s,
                         "{{\"id\":\"tile.{pkg}\",\"role\":\"app_tile\",\"package\":\"{pkg}\",\"label\":\"{pkg}\",\"rect\":[{x},{y},{w},{h}],\"visible\":{visible}}}"
