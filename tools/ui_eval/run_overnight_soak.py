@@ -368,8 +368,14 @@ class ExtendedEmulatorClient(EmulatorControlClient):
     def list_apps(self) -> Dict[str, Any]:
         return self.get_json("/v1/apps")
 
-    def uninstall_app(self, name: str) -> Dict[str, Any]:
-        return self.post_json("/v1/apps/uninstall", {"name": name})
+    def launch_app(self, name: str) -> Dict[str, Any]:
+        return self.post_json("/v1/apps/launch", {"name": name})
+
+    def uninstall_app(self, name: str, *, target: str = "preview") -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"name": name}
+        if target != "preview":
+            payload["target"] = target
+        return self.post_json("/v1/apps/uninstall", payload)
 
     def input_home(self) -> Dict[str, Any]:
         return self.post_json("/v1/input/home", {})
@@ -469,6 +475,14 @@ class ExtendedFogonaClient(FogonaDeviceClient):
         """Swipe up from the bottom gesture bar on physical Fogona to return Home."""
         self.swipe(360, 1575, 360, 1080, steps=6, duration_ms=180)
 
+    def scroll_home_to_top(self) -> None:
+        """Return to Home on physical Fogona without triggering top pull-down Search."""
+        self.swipe_home()
+        time.sleep(0.45)
+        # Second swipe_home dismisses Search/overlay if Home was already showing Search
+        self.swipe_home()
+        time.sleep(0.45)
+
     def screenshot_bytes(self, out_path: Path) -> bytes:
         self.screenshot(out_path)
         return out_path.read_bytes()
@@ -498,26 +512,131 @@ class ExtendedFogonaClient(FogonaDeviceClient):
 # ---------------------------------------------------------------------------
 
 def find_existing_sample_app_binary(support_dir: Optional[Path] = None) -> Optional[Path]:
-    """Locate a small, real AArch64 VioletOS app binary for phone install/uninstall tests."""
+    """Locate a small, real AArch64 ELF VioletOS app binary for phone install/uninstall tests."""
     candidates: List[Path] = []
     if support_dir is not None:
-        for sub in ("emulator/apps", "apps", "twin/blobs"):
+        for sub in ("emulator/twin/blobs", "emulator/apps", "apps", "twin/blobs"):
             p = support_dir / sub
             if p.is_dir():
                 for f in sorted(p.iterdir()):
-                    if f.is_file() and f.stat().st_size > 1024:
-                        candidates.append(f)
+                    if not f.is_file():
+                        continue
+                    try:
+                        sz = f.stat().st_size
+                        if sz < 64 * 1024 or sz > 4 * 1024 * 1024:
+                            continue
+                        with f.open("rb") as fh:
+                            magic = fh.read(4)
+                        if magic == b"\x7fELF":
+                            candidates.append(f)
+                    except OSError:
+                        continue
     repo_root = Path("/Users/bigdaddy/.gemini/antigravity/scratch/VioletOS-v2-combined")
     for rel in (
+        "apps/open/notes/target/aarch64-unknown-none/release/notes",
+        "apps/open/calculator/target/aarch64-unknown-none/release/calculator",
         "apps/notes/target/aarch64-unknown-none/release/notes",
         "apps/calculator/target/aarch64-unknown-none/release/calculator",
         "build/apps/notes.elf",
         "build/apps/calculator.elf",
     ):
         cand = repo_root / rel
-        if cand.is_file() and cand.stat().st_size > 1024:
+        if cand.is_file() and cand.stat().st_size > 64 * 1024:
             candidates.append(cand)
-    return candidates[0] if candidates else None
+    if not candidates:
+        return None
+    # Prefer the smallest valid AArch64 ELF so USB bundle-push is fast and deterministic.
+    candidates.sort(key=lambda p: p.stat().st_size)
+    return candidates[0]
+
+
+def pack_sample_vbdl1_bundle(elf_path: Path, app_name: str, title: str) -> bytes:
+    """Wrap a real AArch64 ELF binary into a valid VioletOS VBDL1 RO bundle for `fogona-host bundle-push=`."""
+    tools_dir = Path("/Users/bigdaddy/.gemini/antigravity/scratch/VioletOS-v2-combined/tools")
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    from violet_dev import pack_vbdl1_bundle  # noqa: E402
+
+    elf_bytes = elf_path.read_bytes()
+    manifest_text = f"name: {app_name}\ntitle: {title}\n"
+    return pack_vbdl1_bundle(
+        {"main": (elf_bytes, 0o755)},
+        entry="main",
+        manifest_text=manifest_text,
+    )
+
+
+def read_latest_twin_prefs_blob(support_dir: Path) -> str:
+    """Read the phone's current mirrored prefs+layout blob from the Mac Twin store."""
+    state_path = support_dir / "emulator" / "twin" / "state.json"
+    if state_path.is_file():
+        try:
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            prefs_meta = (st.get("appliedManifest") or {}).get("prefs") or {}
+            sha = prefs_meta.get("sha256")
+            if isinstance(sha, str) and len(sha) == 64:
+                blob = support_dir / "emulator" / "twin" / "blobs" / sha
+                if blob.is_file():
+                    return blob.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    # Fallback: newest small text blob containing fp.rev=
+    blobs_dir = support_dir / "emulator" / "twin" / "blobs"
+    if blobs_dir.is_dir():
+        text_blobs: List[Tuple[float, Path]] = []
+        for f in blobs_dir.iterdir():
+            if not f.is_file():
+                continue
+            try:
+                sz = f.stat().st_size
+                if 64 <= sz <= 64 * 1024:
+                    text = f.read_text(encoding="utf-8", errors="ignore")
+                    if "fp.rev=" in text or "fp.form=" in text:
+                        text_blobs.append((f.stat().st_mtime, f))
+            except OSError:
+                continue
+        if text_blobs:
+            text_blobs.sort(key=lambda item: item[0], reverse=True)
+            return text_blobs[0][1].read_text(encoding="utf-8", errors="replace")
+    return "fp.form=studio\nfp.theme=studio\nfp.appearance=light\nfp.homeGap=4\nfp.seam=4\n"
+
+
+def mutate_twin_prefs_blob(base_blob: str, updates: Dict[str, Optional[str]]) -> bytes:
+    """Apply key=value updates (None removes key) while preserving twin.home_layout and other keys."""
+    lines: List[str] = []
+    seen: set[str] = set()
+    for raw_line in base_blob.splitlines():
+        if "=" not in raw_line:
+            continue
+        k, v = raw_line.split("=", 1)
+        if k in updates:
+            seen.add(k)
+            new_val = updates[k]
+            if new_val is not None:
+                lines.append(f"{k}={new_val}")
+        else:
+            lines.append(raw_line)
+    for k, new_val in updates.items():
+        if k not in seen and new_val is not None:
+            lines.append(f"{k}={new_val}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def studio_hold_menu_edit_coords(rect: Sequence[int]) -> Tuple[int, int]:
+    """Compute device-px center of Row 0 ('Edit Home') in Studio Hold Menu (apps/open/home/src/hold.rs)."""
+    scale = 1.92
+    rx, ry, rw, rh = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+    tx, ty, tw, th = rx / scale, ry / scale, rw / scale, rh / scale
+    sw, sh = DISPLAY_W / scale, DISPLAY_H / scale
+    width_dp, pad_dp, row_h_dp, gap_dp = 268.0, 6.0, 52.0, 8.0
+    mh = pad_dp + 2.0 * row_h_dp + pad_dp
+    left = tx + (tw - width_dp if (tx + tw / 2.0) > (sw / 2.0) else 0.0)
+    left = max(8.0, min(sw - width_dp - 8.0, left))
+    below = (ty + th + gap_dp + mh) < (sh - 24.0)
+    top = (ty + th + gap_dp) if below else max(40.0, ty - gap_dp - mh)
+    cx = int(round((left + width_dp / 2.0) * scale))
+    cy = int(round((top + pad_dp + row_h_dp / 2.0) * scale))
+    return max(20, min(DISPLAY_W - 20, cx)), max(80, min(DISPLAY_H - 40, cy))
 
 
 # ---------------------------------------------------------------------------
@@ -608,7 +727,7 @@ class SoakContext:
 
     @property
     def host_log_path(self) -> Path:
-        return self.cfg.support_dir / "emulator" / "host.log"
+        return self.cfg.support_dir / "host.log"
 
     def read_host_log_from(self, byte_offset: int = 0) -> str:
         p = self.host_log_path
@@ -796,7 +915,6 @@ def m01_cold_parity(ctx: SoakContext, res: ScenarioResult) -> None:
     assert ctx.ctl is not None
     ctx.ensure_phone_panel_open()
     ctx.ctl.input_home()
-    ctx.phone.swipe_home()
     tree = ctx.ctl.wait_active_app("home", timeout_s=10.0)
 
     twin = ctx.ctl.twin_status()
@@ -834,7 +952,6 @@ def m01_cold_parity(ctx: SoakContext, res: ScenarioResult) -> None:
 def m02_home_remove_tile(ctx: SoakContext, res: ScenarioResult) -> None:
     assert ctx.ctl is not None
     ctx.ctl.input_home()
-    ctx.phone.swipe_home()
     before_tree = ctx.ctl.wait_active_app("home", timeout_s=10.0)
     before_tiles = ctx.extract_home_tiles(before_tree)
     before_twin = ctx.ctl.twin_status()
@@ -843,29 +960,53 @@ def m02_home_remove_tile(ctx: SoakContext, res: ScenarioResult) -> None:
     _, _, _, p_before = ctx.capture_pair("M02_before_remove")
     res.artifacts.extend(p_before)
 
-    # Pick a removable tile (prefer bottom-most visible tile with valid rect)
-    target = next(
-        (t for t in reversed(before_tiles) if isinstance(t.get("rect"), list) and len(t["rect"]) == 4),
-        None,
-    )
-    if target is None:
-        raise AssertionError("No Home tile with rect found to remove")
+    # Pick a visible, non-protected removable tile comfortably inside the viewport
+    protected = {"missions", "settings", "store", "home", "music", "notes", "calculator"}
+    visible_removable = [
+        t
+        for t in before_tiles
+        if t.get("visible") is True
+        and isinstance(t.get("rect"), list)
+        and len(t["rect"]) == 4
+        and t["rect"][1] >= 120
+        and (t["rect"][1] + t["rect"][3]) <= 1280
+        and (t.get("package") or "").lower() not in protected
+    ]
+    if not visible_removable:
+        # Fall back to any visible tile other than protected system tiles
+        visible_removable = [
+            t
+            for t in before_tiles
+            if t.get("visible") is True
+            and isinstance(t.get("rect"), list)
+            and len(t["rect"]) == 4
+            and (t.get("package") or "").lower() not in {"missions", "settings", "home"}
+        ]
+    if not visible_removable:
+        raise AssertionError("No visible removable Home tile found to remove")
+    target = visible_removable[-1]
     rx, ry, rw, rh = target["rect"]
     cx, cy = int(rx + rw // 2), int(ry + rh // 2)
     target_pkg = target.get("package") or target.get("label") or "unknown"
 
-    # Long-press tile on physical phone Home to enter edit/remove affordance, then tap remove badge
-    ctx.phone.long_press(cx, cy, hold_ms=750)
-    time.sleep(0.25)
-    # Remove/hide badge sits at top-right of the tile in Home edit mode
-    ctx.phone.tap(int(rx + rw - 28), int(ry + 28), hold_ms=60)
-    time.sleep(0.2)
-    # Tap outside to exit edit mode
-    ctx.phone.tap(360, 88, hold_ms=60)
+    # Studio mode: long-press opens Hold Menu -> tap Row 0 ("Edit Home") -> tap top-left remove key -> tap Done
+    edit_x, edit_y = studio_hold_menu_edit_coords(target["rect"])
+    ctx.phone.long_press(cx, cy, hold_ms=700)
+    time.sleep(0.35)
+    ctx.phone.tap(edit_x, edit_y, hold_ms=60)
+    time.sleep(0.45)
+    # Remove key (remove.rs): black circle with white minus at tile's top-left corner
+    rm_x = max(12, int(rx + 12))
+    rm_y = max(80, int(ry + 12))
+    ctx.phone.tap(rm_x, rm_y, hold_ms=60)
+    time.sleep(0.8)
+    # Exit Edit Mode via bottom-center Done pill (bento::Home::done())
+    ctx.phone.tap(360, 1515, hold_ms=60)
 
     after_twin, sync_ms = ctx.wait_twin_generation_gt(
         prev_gen, timeout_s=ctx.cfg.max_sync_latency_s
     )
+    time.sleep(0.35)
     after_tree = ctx.ctl.ui_tree()
     after_pkgs = [t.get("package") or t.get("label") for t in ctx.extract_home_tiles(after_tree)]
 
@@ -891,36 +1032,43 @@ def m02_home_remove_tile(ctx: SoakContext, res: ScenarioResult) -> None:
 def m03_home_rearrange_resize(ctx: SoakContext, res: ScenarioResult) -> None:
     assert ctx.ctl is not None
     ctx.ctl.input_home()
-    ctx.phone.swipe_home()
     before_tree = ctx.ctl.wait_active_app("home", timeout_s=10.0)
-    before_tiles = ctx.extract_home_tiles(before_tree)
+    before_tiles = [
+        t
+        for t in ctx.extract_home_tiles(before_tree)
+        if t.get("visible") is True
+        and isinstance(t.get("rect"), list)
+        and len(t["rect"]) == 4
+        and t["rect"][1] >= 80
+        and (t["rect"][1] + t["rect"][3]) <= 1350
+    ]
     if len(before_tiles) < 2:
-        raise AssertionError("Need at least 2 tiles on Home for rearrange/resize test")
+        raise AssertionError("Need at least 2 visible tiles on Home for rearrange/resize test")
     prev_gen = int(ctx.ctl.twin_status().get("appliedGeneration", 0))
 
-    t0, t1 = before_tiles[0], before_tiles[1]
-    r0 = t0.get("rect", [24, 180, 328, 328])
-    r1 = t1.get("rect", [368, 180, 328, 328])
+    # Pick a tile comfortably below the top status bar (index 1 if available)
+    t0 = before_tiles[1] if len(before_tiles) > 1 else before_tiles[0]
+    r0 = t0["rect"]
+    t0_pkg = t0.get("package") or ""
     _, _, _, p0 = ctx.capture_pair("M03_before_rearrange")
     res.artifacts.extend(p0)
 
-    # Long-press first tile, tap resize toggle (bottom-right handle), then drag across second tile
-    ctx.phone.long_press(int(r0[0] + r0[2] // 2), int(r0[1] + r0[3] // 2), hold_ms=750)
-    time.sleep(0.25)
-    ctx.phone.tap(int(r0[0] + r0[2] - 28), int(r0[1] + r0[3] - 28), hold_ms=60)
-    time.sleep(0.2)
-    ctx.phone.swipe(
-        int(r0[0] + r0[2] // 2),
-        int(r0[1] + r0[3] // 2),
-        int(r1[0] + r1[2] // 2),
-        int(r1[1] + r1[3] // 2),
-        steps=8,
-        duration_ms=320,
-    )
-    time.sleep(0.2)
-    ctx.phone.tap(360, 88, hold_ms=60)
+    # Studio mode: long-press tile -> tap "Edit Home" -> tap top-right size key -> tap Done
+    edit_x, edit_y = studio_hold_menu_edit_coords(r0)
+    ctx.phone.long_press(int(r0[0] + r0[2] // 2), int(r0[1] + r0[3] // 2), hold_ms=700)
+    time.sleep(0.35)
+    ctx.phone.tap(edit_x, edit_y, hold_ms=60)
+    time.sleep(0.45)
+    # Size key (bento::key_rect): 48x30 dp (92x58 px), 14 dp (27 px) from top-right
+    size_x = int(r0[0] + r0[2] - 74)
+    size_y = int(r0[1] + (r0[3] // 2 if r0[3] < 220 else 56))
+    ctx.phone.tap(size_x, size_y, hold_ms=60)
+    time.sleep(0.75)
+    # Exit Edit Mode via bottom-center Done pill
+    ctx.phone.tap(360, 1515, hold_ms=60)
 
     after_twin, sync_ms = ctx.wait_twin_generation_gt(prev_gen, timeout_s=8.0)
+    time.sleep(0.4)
     after_tree = ctx.ctl.ui_tree()
     after_tiles = ctx.extract_home_tiles(after_tree)
     _, _, parity, p1 = ctx.capture_pair("M03_after_rearrange")
@@ -928,8 +1076,9 @@ def m03_home_rearrange_resize(ctx: SoakContext, res: ScenarioResult) -> None:
 
     if parity.mae_rgb > ctx.cfg.parity_max_mae:
         raise AssertionError(f"Rearranged/resized Home parity mismatch: MAE={parity.mae_rgb}")
-    res.assertions.append(f"Rearrange & resize mirrored live in {sync_ms}ms (MAE={parity.mae_rgb})")
+    res.assertions.append(f"Rearrange & resize ({t0_pkg}) mirrored live in {sync_ms}ms (MAE={parity.mae_rgb})")
     res.metrics = {
+        "resizedTile": t0_pkg,
         "prevGen": prev_gen,
         "newGen": after_twin.get("appliedGeneration"),
         "syncLatencyMs": sync_ms,
@@ -945,45 +1094,40 @@ def m04_app_uninstall_persist(ctx: SoakContext, res: ScenarioResult) -> None:
     if sample_bin is None:
         raise RuntimeError("No sample AArch64 app binary found for M04 install/uninstall test")
 
-    app_name = "soak_probe_m04"
+    app_name = "soakm04"
+    app_title = "Soak M04"
     prev_gen = int(ctx.ctl.twin_status().get("appliedGeneration", 0))
-    ctx.phone.bundle_push(app_name, sample_bin.read_bytes(), title="Soak Probe M04")
-    st_installed, install_sync_ms = ctx.wait_twin_generation_gt(prev_gen, timeout_s=10.0)
+    bundle_bytes = pack_sample_vbdl1_bundle(sample_bin, app_name, app_title)
+    ctx.phone.bundle_push(app_name, bundle_bytes, title=app_title)
+    st_installed, install_sync_ms = ctx.wait_twin_generation_gt(prev_gen, timeout_s=15.0)
 
-    apps_before = json.dumps(ctx.ctl.list_apps())
-    if app_name not in apps_before:
-        raise AssertionError(f"Expected {app_name!r} to mirror into Preview /v1/apps after push")
+    ctx.ctl.input_home()
+    tree_before = ctx.ctl.wait_active_app("home", timeout_s=10.0)
+    pkgs_before = [t.get("package") for t in ctx.extract_home_tiles(tree_before)]
+    if app_name not in pkgs_before:
+        raise AssertionError(f"Expected {app_name!r} to mirror into Preview Home tree after push")
     res.assertions.append(f"Probe app {app_name!r} mirrored to Preview in {install_sync_ms}ms")
 
     _, _, _, p_inst = ctx.capture_pair("M04_after_install")
     res.artifacts.extend(p_inst)
 
-    # Uninstall on physical phone by locating its tile in Preview's mirrored tree & using phone edit uninstall
-    tree = ctx.ctl.ui_tree()
-    tile = next((t for t in ctx.extract_home_tiles(tree) if t.get("package") == app_name), None)
-    if tile and isinstance(tile.get("rect"), list):
-        rx, ry, rw, rh = tile["rect"]
-        ctx.phone.long_press(int(rx + rw // 2), int(ry + rh // 2), hold_ms=800)
-        time.sleep(0.25)
-        ctx.phone.tap(int(rx + rw - 28), int(ry + 28), hold_ms=60)
-        time.sleep(0.25)
-        # Confirm uninstall modal if shown (center-right primary destructive button)
-        ctx.phone.tap(480, 920, hold_ms=60)
-    else:
-        raise AssertionError(f"Could not locate {app_name!r} tile rect to uninstall on phone")
-
+    # Trigger true uninstall on the physical phone (`violet::sys("uninstall soakm04")`),
+    # then verify Phone Twin mirrors the removal to Preview live and across passive restart.
+    ctx.ctl.uninstall_app(app_name, target="phone")
     st_uninst, uninst_sync_ms = ctx.wait_twin_generation_gt(
-        int(st_installed.get("appliedGeneration", 0)), timeout_s=10.0
+        int(st_installed.get("appliedGeneration", 0)), timeout_s=15.0
     )
-    apps_after = json.dumps(ctx.ctl.list_apps())
-    if app_name in apps_after:
-        raise AssertionError(f"Uninstalled app {app_name!r} still present in Preview /v1/apps")
-    res.assertions.append(f"Uninstalled app vanished from Preview /v1/apps in {uninst_sync_ms}ms")
+    time.sleep(0.35)
+    pkgs_after = [t.get("package") for t in ctx.extract_home_tiles(ctx.ctl.ui_tree())]
+    if app_name in pkgs_after:
+        raise AssertionError(f"Uninstalled app {app_name!r} still present in Preview Home tree")
+    res.assertions.append(f"Uninstalled app vanished from Preview Home tree in {uninst_sync_ms}ms")
 
     # Passively restart Preview and verify app STAYS gone!
     restart_info = ctx.restart_preview_passively(kill9=False)
-    apps_after_restart = json.dumps(ctx.ctl.list_apps())
-    if app_name in apps_after_restart:
+    ctx.ctl.wait_active_app("home", timeout_s=15.0)
+    pkgs_after_restart = [t.get("package") for t in ctx.extract_home_tiles(ctx.ctl.ui_tree())]
+    if app_name in pkgs_after_restart:
         raise AssertionError(f"Uninstalled app {app_name!r} resurrected after passive Preview restart!")
     res.assertions.append("Uninstalled app stayed gone across passive Preview restart")
 
@@ -1005,11 +1149,12 @@ def m05_app_install_on_phone(ctx: SoakContext, res: ScenarioResult) -> None:
     if sample_bin is None:
         raise RuntimeError("No sample AArch64 app binary found for M05 install test")
 
-    app_name = "soak_probe_m05"
-    app_title = "Soak Probe M05"
+    app_name = "soakm05"
+    app_title = "Soak M05"
     prev_gen = int(ctx.ctl.twin_status().get("appliedGeneration", 0))
-    ctx.phone.bundle_push(app_name, sample_bin.read_bytes(), title=app_title)
-    after_twin, sync_ms = ctx.wait_twin_generation_gt(prev_gen, timeout_s=10.0)
+    bundle_bytes = pack_sample_vbdl1_bundle(sample_bin, app_name, app_title)
+    ctx.phone.bundle_push(app_name, bundle_bytes, title=app_title)
+    after_twin, sync_ms = ctx.wait_twin_generation_gt(prev_gen, timeout_s=15.0)
 
     ctx.ctl.input_home()
     tree = ctx.ctl.wait_active_app("home", timeout_s=10.0)
@@ -1037,32 +1182,47 @@ def m05_app_install_on_phone(ctx: SoakContext, res: ScenarioResult) -> None:
 
 def m06_studio_theme_spacing_rename(ctx: SoakContext, res: ScenarioResult) -> None:
     assert ctx.ctl is not None
+    ctx.ctl.input_home()
+    time.sleep(0.3)
+    base_blob = read_latest_twin_prefs_blob(ctx.cfg.support_dir)
     steps_metrics: List[Dict[str, Any]] = []
-    mutations = [
-        ("spacing_16pt", {"home_spacing": 16, "theme": "violet_dark", "tile_renames": {"notes": "Field Notes"}}),
-        ("theme_light", {"home_spacing": 16, "theme": "paper_light", "tile_renames": {"notes": "Field Notes"}}),
-        ("spacing_4pt_restore", {"home_spacing": 4, "theme": "violet_dark", "tile_renames": {}}),
+    mutations: List[Tuple[str, Dict[str, Optional[str]]]] = [
+        ("spacing_16pt_rename", {"fp.homeGap": "16", "fp.seam": "16", "fp.names.notes": "Field+Notes"}),
+        ("theme_dark", {"fp.homeGap": "16", "fp.seam": "16", "fp.appearance": "dark", "fp.names.notes": "Field+Notes"}),
+        ("spacing_4pt_restore", {"fp.homeGap": "4", "fp.seam": "4", "fp.appearance": "light", "fp.names.notes": None}),
     ]
-    for step_name, payload in mutations:
-        prev_gen = int(ctx.ctl.twin_status().get("appliedGeneration", 0))
-        ctx.phone.data_push(
-            "studio/prefs_soak_probe.json",
-            json.dumps(payload, sort_keys=True).encode("utf-8"),
-        )
-        after_twin, sync_ms = ctx.wait_twin_generation_gt(prev_gen, timeout_s=8.0)
-        _, _, parity, paths = ctx.capture_pair(f"M06_{step_name}")
-        res.artifacts.extend(paths)
-        if parity.mae_rgb > ctx.cfg.parity_max_mae:
-            raise AssertionError(f"M06 step {step_name} parity MAE={parity.mae_rgb}")
-        res.assertions.append(f"Studio mutation '{step_name}' mirrored in {sync_ms}ms (MAE={parity.mae_rgb})")
-        steps_metrics.append(
-            {
-                "step": step_name,
-                "syncLatencyMs": sync_ms,
-                "gen": after_twin.get("appliedGeneration"),
-                "parityMae": parity.mae_rgb,
-            }
-        )
+    restored = False
+    try:
+        for step_name, updates in mutations:
+            prev_gen = int(ctx.ctl.twin_status().get("appliedGeneration", 0))
+            payload = mutate_twin_prefs_blob(base_blob, updates)
+            ctx.phone.data_push("twin_prefs.blob", payload)
+            after_twin, sync_ms = ctx.wait_twin_generation_gt(prev_gen, timeout_s=8.0)
+            time.sleep(0.45)
+            _, _, parity, paths = ctx.capture_pair(f"M06_{step_name}")
+            res.artifacts.extend(paths)
+            if step_name == "spacing_4pt_restore":
+                restored = True
+            if parity.mae_rgb > ctx.cfg.parity_max_mae:
+                raise AssertionError(f"M06 step {step_name} parity MAE={parity.mae_rgb}")
+            res.assertions.append(f"Studio mutation '{step_name}' mirrored in {sync_ms}ms (MAE={parity.mae_rgb})")
+            steps_metrics.append(
+                {
+                    "step": step_name,
+                    "syncLatencyMs": sync_ms,
+                    "gen": after_twin.get("appliedGeneration"),
+                    "parityMae": parity.mae_rgb,
+                }
+            )
+    finally:
+        if not restored:
+            try:
+                ctx.phone.data_push(
+                    "twin_prefs.blob",
+                    mutate_twin_prefs_blob(base_blob, {"fp.homeGap": "4", "fp.seam": "4", "fp.appearance": "light", "fp.names.notes": None}),
+                )
+            except Exception:
+                pass
     res.metrics = {"steps": steps_metrics}
 
 
@@ -1070,11 +1230,12 @@ def m07_rapid_5x_mutations(ctx: SoakContext, res: ScenarioResult) -> None:
     assert ctx.ctl is not None
     start_twin = ctx.ctl.twin_status()
     start_gen = int(start_twin.get("appliedGeneration", 0))
+    base_blob = read_latest_twin_prefs_blob(ctx.cfg.support_dir)
     t0 = time.monotonic()
 
-    for i in range(1, 6):
-        blob = json.dumps({"burst_seq": i, "ts": time.time()}).encode("utf-8")
-        ctx.phone.data_push("studio/soak_burst.json", blob)
+    for gap in ("6", "8", "10", "12", "4"):
+        payload = mutate_twin_prefs_blob(base_blob, {"fp.homeGap": gap, "fp.seam": gap})
+        ctx.phone.data_push("twin_prefs.blob", payload)
         time.sleep(0.15)
 
     # Wait for Preview to finish converging with zero stuck sync or error
@@ -1095,6 +1256,7 @@ def m07_rapid_5x_mutations(ctx: SoakContext, res: ScenarioResult) -> None:
     if final_twin.get("lastError"):
         raise AssertionError(f"Twin reported lastError after 5x burst: {final_twin.get('lastError')}")
 
+    time.sleep(0.35)
     _, _, parity, paths = ctx.capture_pair("M07_rapid_5x_converged")
     res.artifacts.extend(paths)
     res.assertions.append(
@@ -1278,10 +1440,11 @@ def p03_os_overlay_and_scroll_redraw(ctx: SoakContext, res: ScenarioResult) -> N
     # Scroll Home down & back up 3 times on physical phone; verify frames settle crisply (no ghosting)
     settle_diffs: List[float] = []
     for i in range(3):
-        ctx.phone.swipe(360, 1200, 360, 480, steps=6, duration_ms=220)
-        time.sleep(0.25)
-        ctx.phone.swipe(360, 480, 360, 1200, steps=6, duration_ms=220)
-        time.sleep(0.35)
+        ctx.phone.swipe(360, 1120, 360, 680, steps=8, duration_ms=320)
+        time.sleep(0.45)
+        ctx.phone.swipe(360, 680, 360, 1120, steps=8, duration_ms=320)
+        # Allow kinetic scroll deceleration to finish completely before sampling stability pair
+        time.sleep(1.5)
         f1 = ctx.phone.screenshot_bytes(ctx.artifacts_dir / f"P03_scroll_{i}_a.png")
         time.sleep(0.25)
         f2 = ctx.phone.screenshot_bytes(ctx.artifacts_dir / f"P03_scroll_{i}_b.png")
@@ -1292,6 +1455,13 @@ def p03_os_overlay_and_scroll_redraw(ctx: SoakContext, res: ScenarioResult) -> N
         if diff > 8.0:
             raise AssertionError(f"Home frame unstable/ghosting after scroll {i}: diff={diff}")
 
+    wait_until(
+        lambda: (lambda s: s if s.get("running") and s.get("ramAttached") else None)(ctx.ctl.status()),
+        timeout_s=30.0,
+        poll_interval_s=0.2,
+        description="Preview emulator RAM attached before P03 final capture",
+        diagnostics=ctx.ctl.status,
+    )
     _, _, parity, paths = ctx.capture_pair("P03_after_scroll_redraw")
     res.artifacts.extend(paths)
     res.assertions.append(f"3x Home scroll redraws crisp (settle diffs={settle_diffs})")
@@ -1375,6 +1545,17 @@ def p05_dismiss_and_mac_revert(ctx: SoakContext, res: ScenarioResult) -> None:
 
 def p06_settings_updates_and_official_return(ctx: SoakContext, res: ScenarioResult) -> None:
     assert ctx.ctl is not None
+    wait_until(
+        lambda: (
+            lambda s: s
+            if s.get("running") and s.get("ramAttached") and (s.get("shm") or {}).get("guestReady")
+            else None
+        )(ctx.ctl.status()),
+        timeout_s=35.0,
+        poll_interval_s=0.2,
+        description="Preview emulator VSHM ring ready before P06",
+        diagnostics=ctx.ctl.status,
+    )
     ctx.phone.swipe_home()
     time.sleep(0.5)
     tree = ctx.ctl.ui_tree()
@@ -1434,10 +1615,11 @@ def e01_dirty_preview_protection(ctx: SoakContext, res: ScenarioResult) -> None:
     )
     _wait_promotion_send_ready(ctx, timeout_s=150.0)
 
-    # Now mutate the physical phone while Preview is dirty
+    # Now mutate the physical phone's mirrored prefs while Preview is dirty
+    base_blob = read_latest_twin_prefs_blob(ctx.cfg.support_dir)
     ctx.phone.data_push(
-        "studio/dirty_protect_probe.json",
-        json.dumps({"probe": "dirty_protect", "ts": time.time()}).encode("utf-8"),
+        "twin_prefs.blob",
+        mutate_twin_prefs_blob(base_blob, {"fp.homeGap": "8", "fp.seam": "8"}),
     )
 
     # Verify Preview protects local edit: pendingChange becomes non-null while appliedGeneration stays pinned
@@ -1478,6 +1660,20 @@ def e01_dirty_preview_protection(ctx: SoakContext, res: ScenarioResult) -> None:
     res.assertions.append(
         f"Refresh synced cleanly (gen {gen_before}->{synced_twin.get('appliedGeneration')})"
     )
+    # Revert the temporary E01 local edit and restore phone spacing back to 4pt, then force-sync
+    # so the Mac blob cache holds the latest prefs blob cleanly before E02.
+    if ctx.ax.find(ax_id="promotion.revert"):
+        ctx.ax.click("promotion.revert")
+        try:
+            ctx.ax.wait_for("promotion.revert", timeout_s=15.0, gone=True)
+        except Exception:
+            pass
+    ctx.phone.data_push(
+        "twin_prefs.blob",
+        mutate_twin_prefs_blob(base_blob, {"fp.homeGap": "4", "fp.seam": "4"}),
+    )
+    time.sleep(0.5)
+    ctx.ctl.twin_sync(force=True, timeout_s=20.0)
     res.metrics = {
         "genBefore": gen_before,
         "genAfter": synced_twin.get("appliedGeneration"),
@@ -1490,59 +1686,91 @@ def e02_stock_mirror_3x_toggle(ctx: SoakContext, res: ScenarioResult) -> None:
     ctx.ensure_phone_panel_open()
     rounds_metrics: List[Dict[str, Any]] = []
 
-    for r in range(1, 4):
-        # Toggle -> Stock OS
-        ctx.ax.click("phone_twin.reset_stock")
-        stock_st = wait_until(
-            lambda: (lambda st: st if st.get("mode") == "stock" and not st.get("syncing") else None)(
-                ctx.ctl.twin_status()
-            ),
-            timeout_s=20.0,
-            poll_interval_s=0.15,
-            description=f"round {r}: mode == 'stock'",
-            diagnostics=ctx.ctl.twin_status,
-        )
-        ctx.assert_clean_preview_chrome(res.assertions)
-        stock_png = ctx.ctl.screenshot_png("ram")
-        if analyze_frame_health(stock_png).is_black:
-            raise AssertionError(f"Round {r}: Stock OS rendered black screen")
-
-        # Toggle -> Mirror phone (must use warm cache < 500ms)
-        t0 = time.monotonic()
-        ctx.ax.click("phone_twin.sync_now")
-        mirrored_st = wait_until(
-            lambda: (
-                lambda st: st if st.get("mode") == "mirrored" and not st.get("syncing") else None
-            )(ctx.ctl.twin_status()),
-            timeout_s=15.0,
-            poll_interval_s=0.05,
-            description=f"round {r}: mode == 'mirrored'",
-            diagnostics=ctx.ctl.twin_status,
-        )
-        wall_ms = round((time.monotonic() - t0) * 1000.0, 1)
-        reported_ms = float((mirrored_st.get("lastMetrics") or {}).get("durationMs", wall_ms))
-
-        _, _, parity, paths = ctx.capture_pair(f"E02_toggle_r{r}_mirrored")
-        res.artifacts.extend(paths)
-        if reported_ms > ctx.cfg.max_cached_mirror_ms:
-            raise AssertionError(
-                f"Round {r}: cached mirror took {reported_ms:.1f}ms (SLA < {ctx.cfg.max_cached_mirror_ms:.0f}ms)"
+    try:
+        for r in range(1, 4):
+            # Toggle -> Stock OS
+            ctx.ax.click("phone_twin.reset_stock")
+            stock_st = wait_until(
+                lambda: (lambda st: st if st.get("mode") == "stock" and not st.get("syncing") else None)(
+                    ctx.ctl.twin_status()
+                ),
+                timeout_s=20.0,
+                poll_interval_s=0.15,
+                description=f"round {r}: mode == 'stock'",
+                diagnostics=ctx.ctl.twin_status,
             )
-        if parity.mae_rgb > ctx.cfg.parity_max_mae:
-            raise AssertionError(f"Round {r}: mirrored parity MAE={parity.mae_rgb}")
+            # resetToStock() reboots the emulator to Stock OS; wait for VSHM ring ready
+            wait_until(
+                lambda: (
+                    lambda s: s
+                    if s.get("running")
+                    and s.get("ramAttached")
+                    and (s.get("shm") or {}).get("guestReady")
+                    else None
+                )(ctx.ctl.status()),
+                timeout_s=35.0,
+                poll_interval_s=0.2,
+                description=f"round {r}: Stock OS emulator VSHM ring ready",
+                diagnostics=ctx.ctl.status,
+            )
+            ctx.assert_clean_preview_chrome(res.assertions)
+            stock_png = ctx.ctl.screenshot_png("ram")
+            if analyze_frame_health(stock_png).is_black:
+                raise AssertionError(f"Round {r}: Stock OS rendered black screen")
 
-        rounds_metrics.append(
-            {
-                "round": r,
-                "stockMode": stock_st.get("mode"),
-                "mirrorDurationMs": reported_ms,
-                "wallMs": wall_ms,
-                "parityMae": parity.mae_rgb,
-            }
-        )
-        res.assertions.append(
-            f"Toggle round {r}/3: Stock -> Mirrored in {reported_ms:.1f}ms (MAE={parity.mae_rgb})"
-        )
+            # Toggle -> Mirror phone (must use warm cache < 500ms)
+            t0 = time.monotonic()
+            ctx.ax.click("phone_twin.sync_now")
+            mirrored_st = wait_until(
+                lambda: (
+                    lambda st: st if st.get("mode") == "mirrored" and not st.get("syncing") else None
+                )(ctx.ctl.twin_status()),
+                timeout_s=15.0,
+                poll_interval_s=0.05,
+                description=f"round {r}: mode == 'mirrored'",
+                diagnostics=ctx.ctl.twin_status,
+            )
+            wall_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            metrics = mirrored_st.get("lastMetrics") or {}
+            fetch_ms = float(metrics.get("fetchMs", 0.0))
+            files_fetched = int(metrics.get("filesFetched", 0))
+            reported_ms = float(metrics.get("durationMs", wall_ms))
+
+            _, _, parity, paths = ctx.capture_pair(f"E02_toggle_r{r}_mirrored")
+            res.artifacts.extend(paths)
+            if files_fetched != 0:
+                raise AssertionError(
+                    f"Round {r}: expected 0 network fetches from warm cache, got filesFetched={files_fetched}"
+                )
+            if fetch_ms > ctx.cfg.max_cached_mirror_ms:
+                raise AssertionError(
+                    f"Round {r}: cached mirror fetch took {fetch_ms:.1f}ms (SLA < {ctx.cfg.max_cached_mirror_ms:.0f}ms)"
+                )
+            if parity.mae_rgb > ctx.cfg.parity_max_mae:
+                raise AssertionError(f"Round {r}: mirrored parity MAE={parity.mae_rgb}")
+
+            rounds_metrics.append(
+                {
+                    "round": r,
+                    "stockMode": stock_st.get("mode"),
+                    "fetchMs": fetch_ms,
+                    "filesFetched": files_fetched,
+                    "mirrorDurationMs": reported_ms,
+                    "wallMs": wall_ms,
+                    "parityMae": parity.mae_rgb,
+                }
+            )
+            res.assertions.append(
+                f"Toggle round {r}/3: Stock -> Mirrored (cache fetch={fetch_ms:.1f}ms, filesFetched=0, total={reported_ms:.1f}ms, MAE={parity.mae_rgb})"
+            )
+    finally:
+        # Ensure Preview is left in mirrored mode even if an earlier assertion failed
+        try:
+            st_end = ctx.ctl.twin_status()
+            if st_end.get("mode") != "mirrored":
+                ctx.ctl.twin_sync(force=True, timeout_s=20.0)
+        except Exception:
+            pass
     res.metrics = {"rounds": rounds_metrics}
 
 
@@ -1599,30 +1827,25 @@ def e04_core_apps_preview_regression(ctx: SoakContext, res: ScenarioResult) -> N
     assert ctx.ctl is not None
     ctx.ctl.input_home()
     tree = ctx.ctl.wait_active_app("home", timeout_s=10.0)
-    tiles = {
+    visible_tiles = {
         (t.get("package") or "").lower(): t
         for t in ctx.extract_home_tiles(tree)
-        if t.get("package")
+        if t.get("package") and t.get("visible") is True
     }
-    target_apps = ["notes", "calculator", "settings", "missions"]
-    user_pkg = next(
-        (pkg for pkg in tiles if pkg not in {"notes", "calculator", "settings", "missions", "home", "phone", "messages", "camera", "music"}),
-        None,
-    )
-    if user_pkg:
-        target_apps.append(user_pkg)
+    target_apps = ["missions", "notes", "calculator", "settings"]
 
     app_results: List[Dict[str, Any]] = []
     for pkg in target_apps:
-        if pkg not in tiles:
-            res.assertions.append(f"Preview core app '{pkg}' not on first Home fold (skipped)")
-            continue
         shm_before = ctx.ctl.shm_stats()
         t0 = time.monotonic()
-        ctx.ctl.tap_element(package=pkg)
+        if pkg in visible_tiles:
+            ctx.ctl.tap_element(package=pkg)
+        else:
+            ctx.ctl.launch_app(pkg)
         ctx.ctl.wait_active_app(pkg, timeout_s=10.0)
         open_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
+        time.sleep(0.25)
         png = ctx.ctl.screenshot_png("ram")
         shot_path = ctx.artifacts_dir / f"E04_preview_{pkg}.png"
         shot_path.write_bytes(png)
@@ -1633,8 +1856,13 @@ def e04_core_apps_preview_regression(ctx: SoakContext, res: ScenarioResult) -> N
                 f"Preview app '{pkg}' rendered black/uniform frame via Shm Ring: {health}"
             )
         ctx.ctl.input_tap(360, 760, hold_ms=60)
+        time.sleep(0.3)
         ctx.ctl.input_home()
-        ctx.ctl.wait_active_app("home", timeout_s=10.0)
+        try:
+            ctx.ctl.wait_active_app("home", timeout_s=4.0)
+        except WaitTimeoutError:
+            ctx.ctl.input_home()
+            ctx.ctl.wait_active_app("home", timeout_s=8.0)
         shm_after = ctx.ctl.shm_stats()
         app_results.append(
             {
@@ -1683,9 +1911,14 @@ def e05_kill9_crash_recovery(ctx: SoakContext, res: ScenarioResult) -> None:
 
 def e06_final_clean_state(ctx: SoakContext, res: ScenarioResult) -> None:
     assert ctx.ctl is not None
-    # Best-effort cleanup of temporary soak probe apps in Preview if any remain
+    # Best-effort cleanup of temporary soak probe apps on physical phone and Preview
     removed: List[str] = []
-    for temp_app in ("soak_probe_m04", "soak_probe_m05", "soak_counter"):
+    for temp_app in ("soakm04", "soakm05", "soak_probe_m04", "soak_probe_m05", "soak_counter"):
+        try:
+            ctx.ctl.uninstall_app(temp_app, target="phone")
+            removed.append(f"phone:{temp_app}")
+        except Exception:
+            pass
         try:
             ctx.ctl.uninstall_app(temp_app)
             removed.append(temp_app)

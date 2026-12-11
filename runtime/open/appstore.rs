@@ -832,6 +832,7 @@ impl Store {
             if let Some(file) = fs.writable(&path, true, true, time) {
                 *file = program.unwrap_or_else(|| core::mem::take(data));
                 file.truncate(program_len);
+                file.shrink_to_fit();
             }
         }
         self.titles(fs, None);

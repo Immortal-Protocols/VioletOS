@@ -2086,8 +2086,16 @@ impl Runtime {
                 } else {
                     file.truncate(offset);
                     let want = file.len() + data.len();
-                    let step = if want > file.capacity() { (want - file.len()).max(1 << 20) } else { 0 };
-                    if file.try_reserve_exact(step).is_err() {
+                    let needed = want - file.len();
+                    let step = if want > file.capacity() { needed.max(1 << 20) } else { 0 };
+                    let reserved = if step == 0 {
+                        true
+                    } else if file.try_reserve_exact(step).is_ok() {
+                        true
+                    } else {
+                        file.try_reserve_exact(needed).is_ok()
+                    };
+                    if !reserved {
                         log!("not enough memory to install {}", path);
                         false
                     } else {
@@ -2098,6 +2106,9 @@ impl Runtime {
             }
             None => false,
         };
+        if !ok {
+            let _ = self.fs.unlink(&staged, false);
+        }
         if ok && offset == 0 {
             log!("installing {}", path);
         }

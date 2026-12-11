@@ -50,12 +50,11 @@ pub const POOL_BITS: &[u32] = BOARD_POOL_BITS[BOARD];
 /// First slot handed out dynamically.
 pub const SLOT_DYNAMIC: u32 = 64;
 /// The runtime's heap: the first pool pages (the runtime, pushed apps and
-/// installed programs, and on AArch32 /data's files: 48 MiB there; 36 MiB
-/// on AArch64, where /data is the file bridge's). Never mapped into an app.
-pub const HEAP_PAGES: usize = if cfg!(fogona_board) {
+/// installed programs, and on AArch32 /data's files: 48 MiB there; 64 MiB
+/// on AArch64 so QEMU Preview matches Fogona's installed-app capacity when
+/// mirroring a phone with 15+ apps via Phone Twin). Never mapped into an app.
+pub const HEAP_PAGES: usize = if cfg!(target_arch = "aarch64") {
     64
-} else if cfg!(target_arch = "aarch64") {
-    36
 } else {
     48
 } * MIB_PAGES;

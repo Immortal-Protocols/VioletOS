@@ -3764,10 +3764,33 @@ extension Emulator {
 
         case .appsUninstall:
             let input = try Self.decodeCapabilityInput(AppNameInput.self, from: argumentsData)
-            let message = try await uninstallApp(name: input.name)
+            let obj = (try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any]) ?? [:]
+            let target = (obj["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "preview"
+            let message: String
+            if target == "phone" {
+                let phone = await MainActor.run { AppDelegate.shared.physicalTenant }
+                guard let phone else {
+                    throw CapabilityError.unavailable("No paired physical Violet phone available.")
+                }
+                let cleanName = try CapabilityPathValidator.validateAppName(input.name)
+                message = try await withCheckedThrowingContinuation { cont in
+                    Task { @MainActor in
+                        phone.uninstallPhoneApp(cleanName) { ok, msg in
+                            if ok {
+                                cont.resume(returning: msg)
+                            } else {
+                                cont.resume(throwing: EmulatorControlError.internalError(msg))
+                            }
+                        }
+                    }
+                }
+            } else {
+                message = try await uninstallApp(name: input.name)
+            }
             return .json(try Self.encodeCapabilityJSONObject([
                 "ok": true,
                 "name": input.name,
+                "target": target,
                 "message": message,
             ]))
 
