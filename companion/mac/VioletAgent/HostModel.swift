@@ -44,6 +44,9 @@ final class HostModel: ObservableObject {
     let appModel = AppModelService()
     let buildServices = HostBuildServices()
     var legacyWorkspaceOwner: String? { saved.legacyWorkspaceOwner }
+    private let logLock = NSLock()
+    private let emulatorContextLock = NSLock()
+    private var emulatorContextSnapshot: (workspace: URL?, phoneKey: String?) = (nil, nil)
 
     private var local: LocalCompanion?
     private var localPort: UInt16?
@@ -232,6 +235,72 @@ final class HostModel: ObservableObject {
         emulatorPhone.flatMap { tenants[$0.key] }
     }
 
+    /// Writable VioletOS repository checkout, whether started from a local repo or attached via `VIOLET_EMULATOR_ROOT` / `emulatorRoot`.
+    var effectiveLocalRepo: URL? {
+        hasLocalCheckout ? repo : Emulator.shared.root
+    }
+
+    /// Thread-safe snapshot of the active emulator workspace & phone key for `EmulatorControlServer`.
+    func refreshEmulatorContextSnapshot() {
+        let emuPhone = emulatorPhone
+        let emuTenant = emuPhone.flatMap { tenants[$0.key] }
+        emulatorContextLock.lock()
+        emulatorContextSnapshot = (workspace: emuTenant?.workspace, phoneKey: emuPhone?.key)
+        emulatorContextLock.unlock()
+    }
+
+    private func readEmulatorContextSnapshot() -> (workspace: URL?, phoneKey: String?) {
+        emulatorContextLock.lock()
+        defer { emulatorContextLock.unlock() }
+        return emulatorContextSnapshot
+    }
+
+    /// Starts the Unix domain socket `EmulatorControlServer` backed by `Emulator.shared.coordinator`.
+    @MainActor func startEmulatorControlServer() {
+        refreshEmulatorContextSnapshot()
+        let checkoutRepo = hasLocalCheckout ? repo : nil
+        EmulatorControlServer.shared.start(
+            coordinator: Emulator.shared.coordinator,
+            backend: Emulator.shared,
+            contextProvider: { [weak self] in
+                let ctx = self?.readEmulatorContextSnapshot() ?? (workspace: nil, phoneKey: nil)
+                return CapabilityExecutionContext(
+                    caller: .http,
+                    supportDirectory: Emulator.shared.supportDirectory,
+                    activeWorkspace: ctx.workspace,
+                    localRepo: checkoutRepo ?? Emulator.shared.root,
+                    activePhoneKey: ctx.phoneKey,
+                    isEmulatorTarget: true
+                )
+            }
+        )
+    }
+
+    @MainActor func ensureEmulatorPythonAndFont() async throws {
+        guard let tenant = emulatorTenant else {
+            throw CapabilityError.unavailable(
+                "Emulator is not paired yet; wait for the emulator to finish booting before installing Python apps."
+            )
+        }
+        try await tenant.ensureEmulatorPythonAndFont()
+    }
+
+    @MainActor func syncEmulatorInstalledApp(
+        name: String,
+        title: String,
+        workspace: URL?,
+        artifactURL: URL?,
+        bytes: Int
+    ) {
+        emulatorTenant?.syncEmulatorInstalledApp(
+            name: name,
+            title: title,
+            workspace: workspace,
+            artifactURL: artifactURL,
+            bytes: bytes
+        )
+    }
+
     /// True when this Mac can boot the bundled or local-checkout VioletOS emulator.
     var hasEmulatorCapability: Bool {
         BundledEmulatorSource.discover() != nil || Emulator.shared.root != nil
@@ -325,6 +394,7 @@ final class HostModel: ObservableObject {
             commandTarget = phone.key
         }
         attach(phone)
+        refreshEmulatorContextSnapshot()
         let after = shownPhone?.key
         onboarding.paired(key: phone.key, known: known, emulator: true,
                           shown: after == phone.key, swaps: after != before)
@@ -779,6 +849,7 @@ final class HostModel: ObservableObject {
             existing.phone = p
             configureCommands(for: existing)
             existing.connect(localPort: localPort)
+            refreshEmulatorContextSnapshot()
             return
         }
         do {
@@ -791,6 +862,7 @@ final class HostModel: ObservableObject {
             _ = ConversationLedger.of(tenant)
             configureCommands(for: tenant)
             tenant.connect(localPort: localPort)
+            refreshEmulatorContextSnapshot()
             refreshLocalModels()
         } catch {
             issue = "Couldn’t open the profile for \(p.displayName). \(error.localizedDescription)"
@@ -823,6 +895,7 @@ final class HostModel: ObservableObject {
         guard let tenant = tenants.removeValue(forKey: key) else { return }
         saved.forget(key)
         Store.save(saved)
+        refreshEmulatorContextSnapshot()
         // Give a locally requested encrypted unpair a chance to leave via HTTP polling.
         tenant.detach()
         configureAppModel(nil, for: key, label: "", login: nil)
@@ -965,12 +1038,14 @@ final class HostModel: ObservableObject {
     private func log(_ message: String) {
         let line = Data(("\(ISO8601DateFormatter().string(from: Date())) \(message)\n").utf8)
         let file = support.appendingPathComponent("host.log")
+        logLock.lock()
+        defer { logLock.unlock() }
         if let h = try? FileHandle(forWritingTo: file) {
             defer { try? h.close() }
             _ = try? h.seekToEnd()
             try? h.write(contentsOf: line)
         } else {
-            try? line.write(to: file)
+            try? line.write(to: file, options: .atomic)
         }
     }
 }

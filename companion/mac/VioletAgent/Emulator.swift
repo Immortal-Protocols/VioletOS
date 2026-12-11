@@ -7,7 +7,7 @@ import Combine
 import Foundation
 import SwiftUI
 
-enum EmulatorControlError: Error, LocalizedError {
+enum EmulatorControlError: Error, LocalizedError, CapabilityErrorConvertible {
     case invalidRequest(String)
     case notFound(String)
     case conflict(String)
@@ -34,6 +34,16 @@ enum EmulatorControlError: Error, LocalizedError {
             return msg
         }
     }
+
+    var asCapabilityError: CapabilityError {
+        switch self {
+        case .invalidRequest(let msg): return .invalidArgument(msg)
+        case .notFound(let msg): return .notFound(msg)
+        case .conflict(let msg): return .conflict(msg)
+        case .unavailable(let msg): return .unavailable(msg)
+        case .internalError(let msg): return .internalError(msg)
+        }
+    }
 }
 
 struct EmulatorBootMetrics: Codable, Equatable {
@@ -43,14 +53,16 @@ struct EmulatorBootMetrics: Codable, Equatable {
     var bootHealthyMs: Int?
 }
 
-final class Emulator: ObservableObject {
+final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sendable {
     enum State: Equatable { case off, missing, starting, running, failed(String) }
 
     static let shared = Emulator()
     static let width = 720, height = 1600
     static let ramSize: off_t = EmulatorRAMInspector.ramSize
 
-    @Published private(set) var state: State = .off
+    @Published private(set) var state: State = .off {
+        didSet { syncInputChannelAccepting() }
+    }
     @Published private(set) var frame: CGImage?
     @Published private(set) var osStatus: EmulatorOSStatus
     @Published private(set) var compositorTelemetry: EmulatorCompositorTelemetry?
@@ -72,6 +84,13 @@ final class Emulator: ObservableObject {
     let osStore: EmulatorOSStore
     let hvfStore: EmulatorHVFStore
     let ramInspector = EmulatorRAMInspector()
+    lazy var coordinator = CapabilityCoordinator(backend: self)
+
+    var socketPath: String? {
+        EmulatorControlServer.shared.socketPath ?? controlSocketURL.path
+    }
+    var imageWidth: Int { Self.width }
+    var imageHeight: Int { Self.height }
 
     var logsDirectory: URL { supportDirectory.appendingPathComponent("emulator/logs", isDirectory: true) }
     var serialLogURL: URL { logsDirectory.appendingPathComponent("serial.log") }
@@ -87,13 +106,20 @@ final class Emulator: ObservableObject {
         supportDirectory.appendingPathComponent("emulator/control.json")
     }
 
+    private struct InputChannelState {
+        var acceptingInput: Bool = false
+        var touchFD: Int32 = -1
+        var generation: UInt64 = 0
+    }
+
+    private let stateLock = NSLock()
+    private let inputLock = NSLock()
+    private var inputChannel = InputChannelState()
+
     private var process: Process?
-    private var processExitWaiters: [() -> Void] = []
     private var leashWriteHandle: FileHandle?
     private var folder: URL?
     private var ramPath: String?
-    private var touchFD: Int32 = -1
-    private let touchLock = NSLock()
     private var primaryTouchDown = false
     private var lastTouchX = 0
     private var lastTouchY = 0
@@ -109,7 +135,9 @@ final class Emulator: ObservableObject {
     private var lastFull = Date.distantPast
     private var lastSlowPoll = Date.distantPast
     private var lastHotswapPoll = Date.distantPast
-    private var stopping = false
+    private var stopping = false {
+        didSet { syncInputChannelAccepting() }
+    }
     private var intentionalRestart = false
     private var awaitingProvisioning = false
     private var bootHealthyRecorded = false
@@ -132,9 +160,15 @@ final class Emulator: ObservableObject {
     private var effectiveLaunchPolicy: EmulatorAccelPolicy = .auto
     private var fallbackAttemptedForSession = false
     private var pollFrameTimestampsNs: [UInt64] = []
+    private var isStoppingSnapshot = false
+    private var bootedOSDigest: String?
+    private var cachedEmulatorTenantSupportDir: URL?
+    private var cachedEmulatorWorkspace: URL?
+    private var cachedEmulatorPhoneKey: String?
+    private var cachedEmulatorOnline = false
+    private var cachedEmulatorPaired = false
+    private var cachedPhysicalPhonePaired = false
     private var lastWritten = Date.distantPast
-    private var lifecycleBusy = false
-    private var lifecycleWaiters: [CheckedContinuation<Void, Never>] = []
 
     private struct PendingHotSwapPatch {
         let generation: UInt64
@@ -185,12 +219,13 @@ final class Emulator: ObservableObject {
         } else {
             self.activeAccelerator = EmulatorHVFPreflight.isHostHypervisorSupported ? .hvf : .tcg
         }
+        _ = self.coordinator
 
         if !Self.isNonDaemonInvocation {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.refreshOSStatus()
-                EmulatorControlServer.shared.start(emulator: self)
+                self.startControlServerIfNeeded()
                 NotificationCenter.default.addObserver(
                     forName: NSApplication.willTerminateNotification,
                     object: nil,
@@ -296,24 +331,60 @@ final class Emulator: ObservableObject {
         return candidates.compactMap { $0 }.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    // MARK: - Lifecycle Serialization
+    // MARK: - Capability Backend & Thread-Safe Snapshots
 
-    @MainActor
-    private func enterLifecycleGate() async {
-        while lifecycleBusy {
-            await withCheckedContinuation { cont in
-                lifecycleWaiters.append(cont)
-            }
+    func acquireInstanceLock() throws -> Bool {
+        try processGuard.acquireInstanceLock()
+    }
+
+    func startControlServerIfNeeded() {
+        guard !Self.isNonDaemonInvocation else { return }
+        if Thread.isMainThread {
+            refreshCachedHostMetadata()
         }
-        lifecycleBusy = true
+        EmulatorControlServer.shared.start(
+            coordinator: coordinator,
+            backend: self,
+            contextProvider: { [weak self] in
+                self?.makeExecutionContext(caller: .http) ?? CapabilityExecutionContext(
+                    caller: .http,
+                    supportDirectory: AgentIsolation.effectiveSupportDirectory(),
+                    isEmulatorTarget: true
+                )
+            }
+        )
+    }
+
+    func makeExecutionContext(
+        caller: CapabilityAudience,
+        activeWorkspace: URL? = nil,
+        activePhoneKey: String? = nil
+    ) -> CapabilityExecutionContext {
+        let localRepo = AppDelegate.shared.effectiveLocalRepo
+            ?? (AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : root)
+        let snap = snapshotHostMetadata()
+        return CapabilityExecutionContext(
+            caller: caller,
+            supportDirectory: supportDirectory,
+            activeWorkspace: activeWorkspace ?? snap.workspace,
+            localRepo: localRepo,
+            activePhoneKey: activePhoneKey ?? snap.phoneKey,
+            isEmulatorTarget: true
+        )
     }
 
     @MainActor
-    private func leaveLifecycleGate() {
-        lifecycleBusy = false
-        if !lifecycleWaiters.isEmpty {
-            let next = lifecycleWaiters.removeFirst()
-            next.resume()
+    func runUICapability(_ capability: CapabilityID, inputData: Data = Data()) async throws -> CapabilityResponsePayload {
+        lastActionError = nil
+        do {
+            return try await coordinator.execute(
+                capability: capability,
+                argumentsData: inputData,
+                context: makeExecutionContext(caller: .ui)
+            )
+        } catch {
+            lastActionError = error.localizedDescription
+            throw error
         }
     }
 
@@ -344,37 +415,152 @@ final class Emulator: ObservableObject {
         }
     }
 
-    func start() {
-        let run: () -> Void = { [weak self] in
-            guard let self else { return }
-            if !Self.isNonDaemonInvocation {
-                EmulatorControlServer.shared.start(emulator: self)
-            }
-            if self.stopping || self.lifecycleBusy {
-                Task { @MainActor [weak self] in
-                    try? await self?.startAndReport()
-                }
-                return
-            }
-            guard !self.on else { return }
-            self.startNow()
+    private func refreshCachedHostMetadata() {
+        let host = AppDelegate.shared
+        let tenant = host.emulatorTenant
+        let phone = host.emulatorPhone
+        let phys = host.physicalPhone
+        stateLock.lock()
+        cachedEmulatorTenantSupportDir = tenant?.support
+        cachedEmulatorWorkspace = tenant?.workspace
+        cachedEmulatorPhoneKey = phone?.key
+        cachedEmulatorOnline = tenant?.online ?? false
+        cachedEmulatorPaired = tenant != nil
+        cachedPhysicalPhonePaired = phys != nil
+        stateLock.unlock()
+    }
+
+    private func snapshotHostMetadata() -> (
+        tenantSupportDir: URL?,
+        workspace: URL?,
+        phoneKey: String?,
+        online: Bool,
+        paired: Bool,
+        physicalPaired: Bool
+    ) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (
+            cachedEmulatorTenantSupportDir,
+            cachedEmulatorWorkspace,
+            cachedEmulatorPhoneKey,
+            cachedEmulatorOnline,
+            cachedEmulatorPaired,
+            cachedPhysicalPhonePaired
+        )
+    }
+
+    private func currentLaunchGeneration() -> Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return launchGeneration
+    }
+
+    @discardableResult
+    private func bumpLaunchGeneration() -> Int {
+        stateLock.lock()
+        launchGeneration += 1
+        let gen = launchGeneration
+        stateLock.unlock()
+        return gen
+    }
+
+    private func setStoppingSnapshot(_ value: Bool) {
+        stateLock.lock()
+        isStoppingSnapshot = value
+        stateLock.unlock()
+    }
+
+    private func currentIsStoppingSnapshot() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isStoppingSnapshot
+    }
+
+    private func isLaunchCancelled(expectedGen: Int) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return launchGeneration != expectedGen || isStoppingSnapshot
+    }
+
+    private func currentStopEpoch() -> UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stopEpoch
+    }
+
+    @discardableResult
+    private func bumpStopEpoch() -> UInt64 {
+        stateLock.lock()
+        stopEpoch &+= 1
+        let next = stopEpoch
+        stateLock.unlock()
+        return next
+    }
+
+    private func setBootedOSDigest(_ digest: String?) {
+        stateLock.lock()
+        bootedOSDigest = digest
+        stateLock.unlock()
+    }
+
+    private func currentBootedOSDigest() -> String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return bootedOSDigest
+    }
+
+    private func computeOSDigest(imageURL: URL, initfsURL: URL) -> String? {
+        guard let imgHash = coordinator.digestCache.sha256Hex(for: imageURL),
+              let initHash = coordinator.digestCache.sha256Hex(for: initfsURL) else {
+            return nil
         }
-        if Thread.isMainThread {
-            run()
-        } else {
-            DispatchQueue.main.async(execute: run)
+        return "\(imgHash):\(initHash)"
+    }
+
+    private func currentDiskOSDigest() -> String? {
+        guard let resolved = resolveSource() else { return nil }
+        return computeOSDigest(imageURL: resolved.imageBinary, initfsURL: resolved.initfs)
+    }
+
+    private func isBootedDigestMatchingDisk() -> Bool {
+        guard let booted = currentBootedOSDigest(),
+              let onDisk = currentDiskOSDigest() else {
+            return false
+        }
+        return booted == onDisk
+    }
+
+    // MARK: - Lifecycle Serialization (CapabilityCoordinator.lifecycleLane)
+
+    func start() {
+        let capturedEpoch = currentStopEpoch()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.coordinator.lifecycleLane.run {
+                try await self.startUnlocked(expectedStopEpoch: capturedEpoch)
+            }
+        }
+    }
+
+    func startAndReport(accelOverride: EmulatorAccelPolicy? = nil) async throws {
+        let capturedEpoch = currentStopEpoch()
+        try await coordinator.lifecycleLane.run {
+            try await self.startUnlocked(expectedStopEpoch: capturedEpoch, accelOverride: accelOverride)
         }
     }
 
     @MainActor
-    func startAndReport(accelOverride: EmulatorAccelPolicy? = nil) async throws {
-        await enterLifecycleGate()
-        defer { leaveLifecycleGate() }
-        if !Self.isNonDaemonInvocation {
-            EmulatorControlServer.shared.start(emulator: self)
+    private func startUnlocked(expectedStopEpoch: UInt64?, accelOverride: EmulatorAccelPolicy? = nil) async throws {
+        if let expectedStopEpoch, currentStopEpoch() != expectedStopEpoch {
+            return
         }
+        startControlServerIfNeeded()
         if stopping {
             await stopAndWaitUnlocked(deactivateHost: true)
+        }
+        if let expectedStopEpoch, currentStopEpoch() != expectedStopEpoch {
+            return
         }
         if on { return }
         startNow(accelOverride: accelOverride)
@@ -386,6 +572,7 @@ final class Emulator: ObservableObject {
         }
     }
 
+    @MainActor
     private func startNow(accelOverride: EmulatorAccelPolicy? = nil) {
         guard !on else { return }
         lastActionError = nil
@@ -405,40 +592,28 @@ final class Emulator: ObservableObject {
     }
 
     func stop() {
-        let run: () -> Void = { [weak self] in
+        _ = bumpStopEpoch()
+        setStoppingSnapshot(true)
+        Task { @MainActor [weak self] in
             guard let self else { return }
-            self.stopEpoch &+= 1
-            if !self.lifecycleBusy, let p = self.process {
-                self.stopping = true
-                self.intentionalRestart = false
-                self.closeTouchFD()
-                self.closeLeashPipe()
-                if self.activeQMPURL == nil && p.isRunning {
-                    p.terminate()
-                }
+            await self.coordinator.lifecycleLane.run {
+                await self.stopAndWaitUnlocked(deactivateHost: true)
             }
-            Task { @MainActor [weak self] in
-                await self?.stopAndWait(deactivateHost: true)
-            }
-        }
-        if Thread.isMainThread {
-            run()
-        } else {
-            DispatchQueue.main.async(execute: run)
         }
     }
 
-    @MainActor
     func stopAndWait(deactivateHost: Bool = true) async {
-        await enterLifecycleGate()
-        defer { leaveLifecycleGate() }
-        await stopAndWaitUnlocked(deactivateHost: deactivateHost)
+        _ = bumpStopEpoch()
+        setStoppingSnapshot(true)
+        await coordinator.lifecycleLane.run {
+            await self.stopAndWaitUnlocked(deactivateHost: deactivateHost)
+        }
     }
 
     @MainActor
     private func stopAndWaitUnlocked(deactivateHost: Bool) async {
         if deactivateHost {
-            stopEpoch &+= 1
+            _ = bumpStopEpoch()
         }
         pollVHSPStateAndHandleRollback()
         await drainInitfsSyncQueue(cancelPending: false)
@@ -446,55 +621,50 @@ final class Emulator: ObservableObject {
             teardown(deactivateHost: deactivateHost)
             state = .off
             stopping = false
+            setStoppingSnapshot(false)
             return
         }
         stopping = true
+        setStoppingSnapshot(true)
         intentionalRestart = !deactivateHost
         let activePID = p.processIdentifier
         let pidRec = activePIDRecord ?? processGuard.readPIDRecord()
         let qmpURL = activeQMPURL
         let hadSupervisorLeash = activeUsesSupervisor
 
-        closeTouchFD()
-        closeLeashPipe()
-
         if p.isRunning {
-            p.terminationHandler = nil
+            let exitSemaphore = DispatchSemaphore(value: 0)
+            p.terminationHandler = { _ in
+                exitSemaphore.signal()
+            }
+            closeTouchFD()
+            closeLeashPipe()
+            if !p.isRunning {
+                exitSemaphore.signal()
+            }
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                var completed = false
-                let finish: () -> Void = {
-                    guard !completed else { return }
-                    completed = true
-                    cont.resume()
-                }
-                processExitWaiters.append(finish)
                 DispatchQueue.global(qos: .userInitiated).async {
                     // Stage 1 (1.5s): QMP quit directly if unsupervised, or wait for supervisor's QMP quit via leash EOF.
                     if !hadSupervisorLeash, let qmpURL {
                         _ = EmulatorQMP.quit(socketURL: qmpURL, timeout: 1.5)
                     }
-                    let qmpDeadline = DispatchTime.now() + 1.5
-                    while p.isRunning && DispatchTime.now() < qmpDeadline {
-                        Thread.sleep(forTimeInterval: 0.025)
-                    }
+                    var exited = exitSemaphore.wait(timeout: .now() + 1.5) == .success
 
                     // Stage 2 (1.5s): SIGTERM
-                    if p.isRunning {
+                    if !exited && p.isRunning {
                         p.terminate()
-                        let termDeadline = DispatchTime.now() + 1.5
-                        while p.isRunning && DispatchTime.now() < termDeadline {
-                            Thread.sleep(forTimeInterval: 0.025)
-                        }
+                        exited = exitSemaphore.wait(timeout: .now() + 1.5) == .success
                     }
 
                     // Stage 3 (1.0s): SIGKILL + wait until dead
-                    if p.isRunning {
+                    if !exited && p.isRunning {
                         if activePID > 1 {
                             _ = Darwin.kill(activePID, SIGKILL)
                         }
                         if let pidRec, pidRec.qemuPid > 1 {
                             _ = Darwin.kill(pidRec.qemuPid, SIGKILL)
                         }
+                        _ = exitSemaphore.wait(timeout: .now() + 1.0)
                     }
                     if let pidRec, pidRec.qemuPid > 1 {
                         _ = EmulatorProcessGuard.waitUntilDead(
@@ -505,23 +675,29 @@ final class Emulator: ObservableObject {
                     } else if activePID > 1 {
                         _ = EmulatorProcessGuard.waitUntilDead(pid: activePID, timeout: 1.0)
                     }
-                    DispatchQueue.main.async {
-                        finish()
-                    }
+                    cont.resume()
                 }
             }
+        } else {
+            p.terminationHandler = nil
+            closeTouchFD()
+            closeLeashPipe()
         }
-        finishProcessExitWaiters()
         teardown(deactivateHost: deactivateHost)
         state = .off
         stopping = false
+        setStoppingSnapshot(false)
         intentionalRestart = false
     }
 
-    @MainActor
     func reboot(accelOverride: EmulatorAccelPolicy? = nil) async throws {
-        await enterLifecycleGate()
-        defer { leaveLifecycleGate() }
+        try await coordinator.lifecycleLane.run {
+            try await self.rebootUnlocked(accelOverride: accelOverride)
+        }
+    }
+
+    @MainActor
+    private func rebootUnlocked(accelOverride: EmulatorAccelPolicy? = nil) async throws {
         pollVHSPStateAndHandleRollback()
         await drainInitfsSyncQueue(cancelPending: false)
         let wasRunning = on || process != nil
@@ -537,10 +713,14 @@ final class Emulator: ObservableObject {
         }
     }
 
-    @MainActor
     func hardReset() async throws {
-        await enterLifecycleGate()
-        defer { leaveLifecycleGate() }
+        try await coordinator.lifecycleLane.run {
+            try await self.hardResetUnlocked()
+        }
+    }
+
+    @MainActor
+    private func hardResetUnlocked() async throws {
         guard on, let qmpURL = activeQMPURL else {
             throw EmulatorControlError.conflict("Emulator is not running with an active QMP socket.")
         }
@@ -574,17 +754,26 @@ final class Emulator: ObservableObject {
         runtimeLogStartOffset = Self.currentFileSize(runtimeLogURL)
         qemuLogStartOffset = Self.currentFileSize(qemuLogURL)
         launchHasProvisionedState = EmulatorProvisioner.loadState(in: supportDirectory.appendingPathComponent("emulator", isDirectory: true)) != nil
-        osStore.recordBootLaunch(layer: activeLayer)
+        // Red-Team #17: NEVER overwrite `bootedOSDigest` on hardReset (QMP system_reset replays cached RAM).
+        // Only track pendingVerify if the booted RAM image still matches the active OS on disk.
+        let matchesDisk = isBootedDigestMatchingDisk()
+        if matchesDisk {
+            osStore.recordBootLaunch(layer: activeLayer)
+        }
         let refreshedStatus = osStore.status(bundled: bundled, resolved: resolveSource())
-        launchBootPendingVerify = refreshedStatus.bootState.pendingVerify
+        launchBootPendingVerify = matchesDisk && refreshedStatus.bootState.pendingVerify
         state = .starting
         osStatus = refreshedStatus
     }
 
-    @MainActor
     func resetOS(rebootIfRunning: Bool = true) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
-        await enterLifecycleGate()
-        defer { leaveLifecycleGate() }
+        try await coordinator.lifecycleLane.run {
+            try await self.resetOSUnlocked(rebootIfRunning: rebootIfRunning)
+        }
+    }
+
+    @MainActor
+    private func resetOSUnlocked(rebootIfRunning: Bool = true) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
         await drainInitfsSyncQueue(cancelPending: true)
         hotswapRollbackNotice = nil
         lastHotSwap = nil
@@ -592,8 +781,12 @@ final class Emulator: ObservableObject {
         if wasRunning && rebootIfRunning {
             await stopAndWaitUnlocked(deactivateHost: false)
         }
-        try osStore.resetOS(bundled: bundled)
+        let bundledSource = bundled
+        try await Task.detached(priority: .userInitiated) { [osStore] in
+            try osStore.resetOS(bundled: bundledSource)
+        }.value
         hvfStore.clearTransientFailure()
+        coordinator.digestCache.invalidate()
         watchdogBannerDismissed = false
         lastActionError = nil
         refreshOSStatus()
@@ -608,11 +801,15 @@ final class Emulator: ObservableObject {
         return (osStore.status(bundled: bundled, resolved: resolveSource()), didReboot)
     }
 
-    @MainActor
     func factoryResetDisk(restartIfWasRunning: Bool = false) async throws -> Bool {
-        await enterLifecycleGate()
-        defer { leaveLifecycleGate() }
-        stopEpoch &+= 1
+        try await coordinator.lifecycleLane.run {
+            try await self.factoryResetDiskUnlocked(restartIfWasRunning: restartIfWasRunning)
+        }
+    }
+
+    @MainActor
+    private func factoryResetDiskUnlocked(restartIfWasRunning: Bool = false) async throws -> Bool {
+        _ = bumpStopEpoch()
         await drainInitfsSyncQueue(cancelPending: true)
         hotswapRollbackNotice = nil
         lastHotSwap = nil
@@ -631,6 +828,7 @@ final class Emulator: ObservableObject {
         }
         try EmulatorOSStore.factoryResetDisk(supportDirectory: supportDirectory)
         hvfStore.clear()
+        coordinator.digestCache.invalidate()
         lastActionError = nil
         refreshOSStatus()
         if restartIfWasRunning && wasRunning {
@@ -640,7 +838,6 @@ final class Emulator: ObservableObject {
         return false
     }
 
-    @MainActor
     func applyOS(
         initfsSource: URL?,
         imageSource: URL?,
@@ -649,20 +846,48 @@ final class Emulator: ObservableObject {
         description: String?,
         rebootIfRunning: Bool = true
     ) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
-        await enterLifecycleGate()
-        defer { leaveLifecycleGate() }
+        try await coordinator.lifecycleLane.run {
+            try await self.applyOSUnlocked(
+                initfsSource: initfsSource,
+                imageSource: imageSource,
+                planSource: planSource,
+                rollbackFloorSource: rollbackFloorSource,
+                description: description,
+                rebootIfRunning: rebootIfRunning
+            )
+        }
+    }
+
+    @MainActor
+    private func applyOSUnlocked(
+        initfsSource: URL?,
+        imageSource: URL?,
+        planSource: URL?,
+        rollbackFloorSource: URL?,
+        description: String?,
+        rebootIfRunning: Bool = true
+    ) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
         await drainInitfsSyncQueue(cancelPending: true)
         hotswapRollbackNotice = nil
         lastHotSwap = nil
-
-        let status = try osStore.applyOverride(
-            initfsSource: initfsSource,
-            imageSource: imageSource,
-            planSource: planSource,
-            rollbackFloorSource: rollbackFloorSource,
-            description: description,
-            bundled: bundled
-        )
+        let bundledSource = bundled
+        let envRoot = Self.envRootURL()
+        let chosenRoot = Self.chosenRootURL()
+        let localCheckout = AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : nil
+        let status = try await Task.detached(priority: .userInitiated) { [osStore] in
+            try osStore.applyOverride(
+                initfsSource: initfsSource,
+                imageSource: imageSource,
+                planSource: planSource,
+                rollbackFloorSource: rollbackFloorSource,
+                description: description,
+                bundled: bundledSource,
+                envRoot: envRoot,
+                chosenRoot: chosenRoot,
+                localCheckout: localCheckout
+            )
+        }.value
+        coordinator.digestCache.invalidate()
         watchdogBannerDismissed = false
         lastActionError = nil
         osStatus = status
@@ -677,26 +902,45 @@ final class Emulator: ObservableObject {
                 throw EmulatorControlError.internalError(why)
             }
         }
-        return (osStore.status(bundled: bundled, resolved: resolveSource()), didReboot)
+        let freshStatus = osStore.status(bundled: bundled, resolved: resolveSource())
+        osStatus = freshStatus
+        return (freshStatus, didReboot)
     }
 
-    @MainActor
     func patchInitfs(
         base: String = "active",
         operation: EmulatorCPIO.PatchOperation,
         rebootIfRunning: Bool = true
     ) async throws -> (status: EmulatorOSStatus, entryCount: Int, byteCount: Int, rebooted: Bool) {
-        await enterLifecycleGate()
-        defer { leaveLifecycleGate() }
+        try await coordinator.lifecycleLane.run {
+            try await self.patchInitfsUnlocked(base: base, operation: operation, rebootIfRunning: rebootIfRunning)
+        }
+    }
+
+    @MainActor
+    private func patchInitfsUnlocked(
+        base: String = "active",
+        operation: EmulatorCPIO.PatchOperation,
+        rebootIfRunning: Bool = true
+    ) async throws -> (status: EmulatorOSStatus, entryCount: Int, byteCount: Int, rebooted: Bool) {
         await drainInitfsSyncQueue(cancelPending: true)
         hotswapRollbackNotice = nil
         lastHotSwap = nil
-
         let bundledSource = bundled
+        let envRoot = Self.envRootURL()
+        let chosenRoot = Self.chosenRootURL()
+        let localCheckout = AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : nil
         let patchResult = try await Task.detached(priority: .userInitiated) { [osStore] in
-            try osStore.patchInitfs(base: base, operation: operation, bundled: bundledSource)
+            try osStore.patchInitfs(
+                base: base,
+                operation: operation,
+                bundled: bundledSource,
+                envRoot: envRoot,
+                chosenRoot: chosenRoot,
+                localCheckout: localCheckout
+            )
         }.value
-
+        coordinator.digestCache.invalidate()
         watchdogBannerDismissed = false
         lastActionError = nil
         osStatus = patchResult.status
@@ -816,7 +1060,7 @@ final class Emulator: ObservableObject {
             serialLogStartOffset = Self.currentFileSize(serialLogURL)
             runtimeLogStartOffset = Self.currentFileSize(runtimeLogURL)
             qemuLogStartOffset = Self.currentFileSize(qemuLogURL)
-            let initfsEntries = (try? EmulatorCPIO.summarize(at: resolved.initfs)) ?? []
+            let initfsEntries = (try? EmulatorCPIO.summarizeHeaderOnly(at: resolved.initfs)) ?? []
             launchHasHomeInInitfs = initfsEntries.contains { $0.path == "apps/home" || $0.path.hasPrefix("apps/home/") }
             launchHasAgentInInitfs = initfsEntries.contains { $0.path == "apps/agent" || $0.path.hasPrefix("apps/agent/") }
             launchHasProvisionedState = (EmulatorProvisioner.loadState(in: storage.directory) != nil)
@@ -826,6 +1070,7 @@ final class Emulator: ObservableObject {
             pollFrameTimestampsNs.removeAll()
             pollFPS = 0
             watchdogDispatchedForGen = -1
+            let launchedOSDigest = computeOSDigest(imageURL: resolved.imageBinary, initfsURL: resolved.initfs)
 
             let macPubHex = AppDelegate.shared.identity.publicKey.rawRepresentation.hex
             let existingState = EmulatorProvisioner.loadState(in: storage.directory)
@@ -873,7 +1118,7 @@ final class Emulator: ObservableObject {
                 guard Darwin.mkfifo(touchFIFO.path, 0o600) == 0 else {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
-                let fd = Darwin.open(touchFIFO.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+                let fd = Darwin.open(touchFIFO.path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
                 guard fd >= 0 else {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
@@ -928,13 +1173,15 @@ final class Emulator: ObservableObject {
                 "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             ]
 
-            launchGeneration += 1
-            let gen = launchGeneration
+            let gen = bumpLaunchGeneration()
             let logURLForExit = qemuLogURL
 
             p.terminationHandler = { [weak self] exitedProc in
                 DispatchQueue.main.async {
-                    guard let self, self.process === exitedProc else { return }
+                    guard let self,
+                          self.currentLaunchGeneration() == gen,
+                          !self.currentIsStoppingSnapshot(),
+                          self.process === exitedProc else { return }
                     self.handleProcessExited(
                         gen: gen,
                         exitCode: exitedProc.terminationStatus,
@@ -963,9 +1210,12 @@ final class Emulator: ObservableObject {
             awaitingProvisioning = needsProvisioning
             bootHealthyRecorded = false
             bootStartUptime = .now()
+            setBootedOSDigest(launchedOSDigest)
+            setStoppingSnapshot(false)
             stopping = false
             intentionalRestart = false
             state = .starting
+            refreshCachedHostMetadata()
 
             if !usingSupervisor {
                 let qPid = p.processIdentifier
@@ -996,10 +1246,12 @@ final class Emulator: ObservableObject {
             if needsProvisioning {
                 let desired = EmulatorProvisioner.makeState(existing: existingState, macPublicKeyHex: macPubHex)
                 let macName = Host.current().localizedName ?? "Mac"
+                let runtimeLogURLSnapshot = runtimeLogURL
+                let runtimeOffsetSnapshot = runtimeLogStartOffset
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     let isCancelled: () -> Bool = {
                         guard let self else { return true }
-                        return DispatchQueue.main.sync { self.launchGeneration != gen || self.stopping }
+                        return self.isLaunchCancelled(expectedGen: gen)
                     }
                     NSLog("Violet emulator: provisioning virtual Wi-Fi (%@) and local Mac pairing", desired.wifiSSID)
                     let wifiOK = EmulatorProvisioner.pushData(
@@ -1015,22 +1267,40 @@ final class Emulator: ObservableObject {
                         cancelled: isCancelled
                     )
                     if wifiOK && agentOK {
-                        // Allow runtime/open/data.rs async flush to commit /data/networks and /data/agent to disk.
-                        Thread.sleep(forTimeInterval: 1.5)
+                        // Poll runtimeLogURL / OLOG for "usb data-push saved /data/agent" up to 1.5s (min 150ms settle).
+                        let minSettleDeadline = Date().addingTimeInterval(0.15)
+                        let maxWaitDeadline = Date().addingTimeInterval(1.5)
+                        while Date() < maxWaitDeadline {
+                            if isCancelled() { break }
+                            if let self, self.ramInspector.isAttached {
+                                self.ramInspector.drainRuntimeLog(to: runtimeLogURLSnapshot, maxLogBytes: Self.maxLogFileBytes)
+                            }
+                            if Date() >= minSettleDeadline,
+                               Self.logContains(
+                                   at: runtimeLogURLSnapshot,
+                                   fromOffset: runtimeOffsetSnapshot,
+                                   substring: "usb data-push saved /data/agent"
+                               ) {
+                                break
+                            }
+                            Thread.sleep(forTimeInterval: 0.05)
+                        }
+                        guard !isCancelled() else { return }
                         try? EmulatorProvisioner.saveState(desired, in: storage.directory)
                         DispatchQueue.main.async {
-                            guard let self, self.launchGeneration == gen, !self.stopping else { return }
+                            guard let self, !self.isLaunchCancelled(expectedGen: gen), !self.stopping else { return }
                             NSLog("Violet emulator: provisioning saved; rebooting into paired session")
                             AppDelegate.shared.registerProvisionedEmulator(publicKeyHex: desired.emulatorPublicKeyHex)
+                            self.refreshCachedHostMetadata()
                             Task { @MainActor [weak self] in
-                                guard let self, self.launchGeneration == gen, !self.stopping else { return }
+                                guard let self, !self.isLaunchCancelled(expectedGen: gen), !self.stopping else { return }
                                 await self.performProvisioningReboot(gen: gen)
                             }
                         }
                     } else {
                         NSLog("Violet emulator: first-boot provisioning skipped or timed out (wifi=%d agent=%d)", wifiOK ? 1 : 0, agentOK ? 1 : 0)
                         DispatchQueue.main.async {
-                            guard let self, self.launchGeneration == gen else { return }
+                            guard let self, self.currentLaunchGeneration() == gen else { return }
                             self.awaitingProvisioning = false
                         }
                     }
@@ -1042,11 +1312,15 @@ final class Emulator: ObservableObject {
         }
     }
 
-    @MainActor
     private func performProvisioningReboot(gen: Int) async {
-        await enterLifecycleGate()
-        defer { leaveLifecycleGate() }
-        guard launchGeneration == gen, !stopping else { return }
+        await coordinator.lifecycleLane.run {
+            await self.performProvisioningRebootUnlocked(gen: gen)
+        }
+    }
+
+    @MainActor
+    private func performProvisioningRebootUnlocked(gen: Int) async {
+        guard !isLaunchCancelled(expectedGen: gen), !stopping else { return }
         let priorPolicy = effectiveLaunchPolicy
         await stopAndWaitUnlocked(deactivateHost: false)
         startNow(accelOverride: priorPolicy)
@@ -1086,7 +1360,7 @@ final class Emulator: ObservableObject {
             exec cat "$VIOLET_VIEWER_TOUCH"
             """.write(to: viewer, atomically: true, encoding: .utf8)
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: viewer.path)
-            let fd = Darwin.open(pipe.path, O_RDWR | O_CLOEXEC)
+            let fd = Darwin.open(pipe.path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
             guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
             AgentIsolation.setCloseOnExec(fd)
             setTouchFD(fd)
@@ -1112,12 +1386,15 @@ final class Emulator: ObservableObject {
             p.standardError = try Self.openLogHandleForAppend(qemuLogURL)
             p.standardOutput = FileHandle.nullDevice
 
-            launchGeneration += 1
-            let gen = launchGeneration
+            let gen = bumpLaunchGeneration()
             let logURLForExit = qemuLogURL
+            let launchedOSDigest = computeOSDigest(imageURL: resolved.imageBinary, initfsURL: resolved.initfs)
             p.terminationHandler = { [weak self] exitedProc in
                 DispatchQueue.main.async {
-                    guard let self, self.process === exitedProc else { return }
+                    guard let self,
+                          self.currentLaunchGeneration() == gen,
+                          !self.currentIsStoppingSnapshot(),
+                          self.process === exitedProc else { return }
                     self.handleProcessExited(
                         gen: gen,
                         exitCode: exitedProc.terminationStatus,
@@ -1153,14 +1430,17 @@ final class Emulator: ObservableObject {
             serialLogStartOffset = Self.currentFileSize(serialLogURL)
             runtimeLogStartOffset = Self.currentFileSize(runtimeLogURL)
             qemuLogStartOffset = Self.currentFileSize(qemuLogURL)
-            let initfsEntries = (try? EmulatorCPIO.summarize(at: resolved.initfs)) ?? []
+            let initfsEntries = (try? EmulatorCPIO.summarizeHeaderOnly(at: resolved.initfs)) ?? []
             launchHasHomeInInitfs = initfsEntries.contains { $0.path == "apps/home" || $0.path.hasPrefix("apps/home/") }
             launchHasAgentInInitfs = initfsEntries.contains { $0.path == "apps/agent" || $0.path.hasPrefix("apps/agent/") }
             launchHasProvisionedState = EmulatorProvisioner.loadState(in: supportDirectory.appendingPathComponent("emulator", isDirectory: true)) != nil
             homeStartedAtUptime = nil
+            setBootedOSDigest(launchedOSDigest)
+            setStoppingSnapshot(false)
             stopping = false
             intentionalRestart = false
             state = .starting
+            refreshCachedHostMetadata()
             osStore.recordBootLaunch(layer: resolved.layer)
             let bootStatus = osStore.status(bundled: bundled, resolved: resolved)
             launchBootPendingVerify = bootStatus.bootState.pendingVerify
@@ -1184,11 +1464,11 @@ final class Emulator: ObservableObject {
 
     @discardableResult
     func touchPixel(x: Int, y: Int, down: Bool) -> Bool {
-        guard on else { return false }
         let px = max(0, min(Self.width - 1, x))
         let py = max(0, min(Self.height - 1, y))
         if ramInspector.shmRing.isDisplayReady {
-            touchLock.lock()
+            inputLock.lock()
+            let accepting = inputChannel.acceptingInput
             let state: UInt8
             let tx: Int
             let ty: Int
@@ -1205,7 +1485,8 @@ final class Emulator: ObservableObject {
                 ty = (x == 0 && y == 0) ? lastTouchY : py
                 primaryTouchDown = false
             }
-            touchLock.unlock()
+            inputLock.unlock()
+            guard accepting else { return false }
             let contact = ShmTouchContact(x: tx, y: ty, slotId: 0, state: state)
             return ramInspector.shmRing.sendTouchFrame(contacts: [contact], resetAll: !down).ok
         }
@@ -1213,14 +1494,15 @@ final class Emulator: ObservableObject {
         if down {
             report = [9, UInt8(px >> 4), UInt8(py >> 4), UInt8(((px & 15) << 4) | (py & 15)), 1, 1]
         }
-        touchLock.lock()
-        defer { touchLock.unlock() }
-        guard touchFD >= 0 else { return false }
+        inputLock.lock()
+        defer { inputLock.unlock() }
+        guard inputChannel.acceptingInput, inputChannel.touchFD >= 0 else { return false }
+        let fd = inputChannel.touchFD
         return report.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return false }
             var off = 0
             while off < raw.count {
-                let n = Darwin.write(touchFD, base.advanced(by: off), raw.count - off)
+                let n = Darwin.write(fd, base.advanced(by: off), raw.count - off)
                 if n > 0 { off += n }
                 else if n < 0 && errno == EINTR { continue }
                 else { return false }
@@ -1267,18 +1549,34 @@ final class Emulator: ObservableObject {
         }
     }
 
+    private func currentInputSnapshot() -> (accepting: Bool, generation: UInt64) {
+        inputLock.lock()
+        defer { inputLock.unlock() }
+        return (inputChannel.acceptingInput && inputChannel.touchFD >= 0, inputChannel.generation)
+    }
+
+    private func isInputChannelActive(expectedGeneration: UInt64) -> Bool {
+        inputLock.lock()
+        defer { inputLock.unlock() }
+        return inputChannel.acceptingInput && inputChannel.touchFD >= 0 && inputChannel.generation == expectedGeneration
+    }
+
     func tap(x: Int, y: Int, holdMs: Int = 60) async throws {
-        guard on else { throw EmulatorControlError.conflict("Emulator is not running.") }
+        let snap = currentInputSnapshot()
+        guard snap.accepting else { throw EmulatorControlError.conflict("Emulator is not running.") }
         guard touchPixel(x: x, y: y, down: true) else {
             throw EmulatorControlError.unavailable("Touch channel is not ready.")
         }
         let ms = max(10, min(2000, holdMs))
         try? await Task.sleep(for: .milliseconds(ms))
-        _ = touchPixel(x: 0, y: 0, down: false)
+        if isInputChannelActive(expectedGeneration: snap.generation) {
+            _ = touchPixel(x: 0, y: 0, down: false)
+        }
     }
 
     func swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 350) async throws {
-        guard on else { throw EmulatorControlError.conflict("Emulator is not running.") }
+        let snap = currentInputSnapshot()
+        guard snap.accepting else { throw EmulatorControlError.conflict("Emulator is not running.") }
         let clampedMs = max(60, min(3000, durationMs))
         let steps = max(4, min(24, clampedMs / 25))
         guard touchPixel(x: x1, y: y1, down: true) else {
@@ -1287,17 +1585,23 @@ final class Emulator: ObservableObject {
         let stepNs = clampedMs / steps
         for i in 1...steps {
             try? await Task.sleep(for: .milliseconds(stepNs))
+            guard isInputChannelActive(expectedGeneration: snap.generation) else {
+                throw EmulatorControlError.conflict("Emulator stopped during swipe.")
+            }
             let t = Double(i) / Double(steps)
             let cx = Int((Double(x1) + Double(x2 - x1) * t).rounded())
             let cy = Int((Double(y1) + Double(y2 - y1) * t).rounded())
             _ = touchPixel(x: cx, y: cy, down: true)
         }
         try? await Task.sleep(for: .milliseconds(25))
-        _ = touchPixel(x: 0, y: 0, down: false)
+        if isInputChannelActive(expectedGeneration: snap.generation) {
+            _ = touchPixel(x: 0, y: 0, down: false)
+        }
     }
 
     func homeGesture() async throws {
-        guard on else { throw EmulatorControlError.conflict("Emulator is not running.") }
+        let snap = currentInputSnapshot()
+        guard snap.accepting else { throw EmulatorControlError.conflict("Emulator is not running.") }
         if ramInspector.shmRing.isGuestReady {
             let res = await Task.detached(priority: .userInteractive) { [ramInspector] in
                 ramInspector.shmRing.goHome()
@@ -1305,7 +1609,8 @@ final class Emulator: ObservableObject {
             if !res.ok {
                 throw EmulatorControlError.internalError(res.errorMessage ?? "Failed to go Home via VSHM.")
             }
-            shmTelemetry = ramInspector.shmRing.readTelemetry()
+            let telem = ramInspector.shmRing.readTelemetry()
+            await MainActor.run { self.shmTelemetry = telem }
             return
         }
         // Matches `targets/qemu/faceplate_viewer.py::swipe_home`.
@@ -1314,10 +1619,15 @@ final class Emulator: ObservableObject {
         }
         try? await Task.sleep(for: .milliseconds(100))
         for y in [1520, 1450, 1350, 1200, 1000, 840] {
+            guard isInputChannelActive(expectedGeneration: snap.generation) else {
+                throw EmulatorControlError.conflict("Emulator stopped during home gesture.")
+            }
             _ = touchPixel(x: 359, y: y, down: true)
             try? await Task.sleep(for: .milliseconds(35))
         }
-        _ = touchPixel(x: 0, y: 0, down: false)
+        if isInputChannelActive(expectedGeneration: snap.generation) {
+            _ = touchPixel(x: 0, y: 0, down: false)
+        }
     }
 
     // MARK: - Power, Screenshots, Logs, Apps & Data
@@ -1330,6 +1640,12 @@ final class Emulator: ObservableObject {
             return ok
         }
         let ok = ramInspector.pressPowerKey(holdMs: holdMs)
+        publishPowerState(ramInspector.readPowerState())
+        return ok
+    }
+
+    func pressPowerKeyAsync(holdMs: Int = 120) async -> Bool {
+        let ok = await ramInspector.pressPowerKeyAsync(holdMs: holdMs)
         publishPowerState(ramInspector.readPowerState())
         return ok
     }
@@ -1385,7 +1701,7 @@ final class Emulator: ObservableObject {
         }
     }
 
-    func readLogs(source: String, tail: Int = 200) throws -> (path: String, lines: [String], text: String) {
+    func readLogsSync(source: String, tail: Int = 200) throws -> (path: String, lines: [String], text: String) {
         let clampedTail = max(1, min(5000, tail))
         let url: URL
         switch source {
@@ -1401,9 +1717,16 @@ final class Emulator: ObservableObject {
         case "host":
             url = supportDirectory.appendingPathComponent("host.log")
         case "agent":
-            let tenantSupport: URL? = Thread.isMainThread
-                ? AppDelegate.shared.emulatorTenant?.support
-                : DispatchQueue.main.sync { AppDelegate.shared.emulatorTenant?.support }
+            let tenantSupport: URL?
+            if Thread.isMainThread {
+                let s = AppDelegate.shared.emulatorTenant?.support
+                stateLock.lock()
+                cachedEmulatorTenantSupportDir = s
+                stateLock.unlock()
+                tenantSupport = s
+            } else {
+                tenantSupport = snapshotHostMetadata().tenantSupportDir
+            }
             if let tenantSupport {
                 url = tenantSupport.appendingPathComponent("agent.log")
             } else {
@@ -1418,7 +1741,7 @@ final class Emulator: ObservableObject {
         return (url.path, lines, text)
     }
 
-    func listInitfs(base: String = "active") throws -> (path: String, entries: [CPIOEntrySummary]) {
+    private func listInitfsSync(base: String = "active") throws -> (path: String, entries: [CPIOEntrySummary]) {
         let initfsURL: URL
         if base == "stock" {
             guard let bundled else { throw EmulatorControlError.unavailable("Stock bundled initfs.cpio is not available.") }
@@ -1429,12 +1752,12 @@ final class Emulator: ObservableObject {
             }
             initfsURL = resolved.initfs
         }
-        let entries = try EmulatorCPIO.summarize(at: initfsURL)
+        let entries = try EmulatorCPIO.summarizeHeaderOnly(at: initfsURL)
         return (initfsURL.path, entries)
     }
 
     @MainActor
-    func listApps() -> (online: Bool, freeBytes: Int64?, pythonInstalled: Bool?, apps: [PhoneApp], initfsApps: [(name: String, title: String)]) {
+    func listAppsSync() -> (online: Bool, freeBytes: Int64?, pythonInstalled: Bool?, apps: [PhoneApp], initfsApps: [(name: String, title: String)]) {
         let initfsApps = Self.readInitfsHomeApps(initfsURL: resolveSource()?.initfs)
         let tenant = AppDelegate.shared.emulatorTenant
         if ramInspector.shmRing.isGuestReady {
@@ -1470,102 +1793,6 @@ final class Emulator: ObservableObject {
     }
 
     @MainActor
-    func installApp(
-        name: String,
-        title: String?,
-        bundleData: Data?,
-        binaryData: Data?,
-        manifestText: String?,
-        launch: Bool,
-        allowHotSwap: Bool = true
-    ) async throws -> (method: String, rebooted: Bool, launched: Bool) {
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty,
-              !cleanName.contains("/"),
-              !cleanName.contains(".."),
-              !cleanName.contains("\t") else {
-            throw EmulatorControlError.invalidRequest("Invalid app name '\(name)'.")
-        }
-
-        if let resolved = resolveSource(),
-           Self.isBuiltInInitfsApp(name: cleanName, initfsURL: resolved.initfs) {
-            guard let binaryData, bundleData == nil else {
-                throw EmulatorControlError.invalidRequest(
-                    "'\(cleanName)' is a built-in ROM app in initfs.cpio; provide a binaryPath or use /v1/os/initfs/patch."
-                )
-            }
-            if allowHotSwap && on && ramInspector.isVHSPAvailable() {
-                let res = try await hotSwapApp(
-                    name: cleanName,
-                    binaryData: binaryData,
-                    title: title,
-                    launch: launch,
-                    persist: true
-                )
-                guard res.ok && !res.rolledBack else {
-                    let msg = res.detail.isEmpty
-                        ? "Live hot-swap for '\(cleanName)' failed (\(res.statusLabel))."
-                        : res.detail
-                    throw EmulatorControlError.internalError(msg)
-                }
-                return (method: "hotswap", rebooted: false, launched: launch)
-            }
-            var setFiles: [(path: String, data: Data, mode: UInt32)] = [
-                (path: "apps/\(cleanName)", data: binaryData, mode: 0o100755),
-            ]
-            if let manifestText {
-                setFiles.append((path: "apps/.manifests/\(cleanName)", data: Data(manifestText.utf8), mode: 0o100644))
-            }
-            var titles: [String: String] = [:]
-            if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                titles[cleanName] = title
-            }
-            let op = EmulatorCPIO.PatchOperation(setFiles: setFiles, removePaths: [], homeTitles: titles)
-            let patched = try await patchInitfs(base: "active", operation: op, rebootIfRunning: true)
-            return (method: "initfs", rebooted: patched.rebooted, launched: false)
-        }
-
-        guard ramInspector.isAttached else {
-            throw EmulatorControlError.conflict("Emulator must be running with RAM attached to install user apps.")
-        }
-
-        let payload: Data
-        if let bundleData {
-            guard bundleData.starts(with: Data("VBDL1\0\0\0".utf8)) else {
-                throw EmulatorControlError.invalidRequest("Bundle file is not a valid VBDL1 archive.")
-            }
-            payload = bundleData
-        } else if let binaryData {
-            payload = try EmulatorVBDL1.packSingleApp(name: cleanName, binaryData: binaryData, manifestText: manifestText)
-        } else {
-            throw EmulatorControlError.invalidRequest("Provide either bundlePath or binaryPath/dataBase64.")
-        }
-
-        let ok: Bool
-        if ramInspector.shmRing.isGuestReady {
-            ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
-                ramInspector.shmRing.installArtifact(name: cleanName, title: title, data: payload, rawELF: false).ok
-            }.value
-        } else {
-            ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
-                ramInspector.pushBundle(name: cleanName, title: title, vbdlData: payload)
-            }.value
-        }
-        guard ok else {
-            throw EmulatorControlError.internalError("Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.")
-        }
-
-        AppDelegate.shared.emulatorTenant?.refreshPhoneApps()
-
-        var launched = false
-        if launch {
-            _ = try await launchApp(name: cleanName)
-            launched = true
-        }
-        return (method: "vbdl1", rebooted: false, launched: launched)
-    }
-
-    @MainActor
     func launchApp(name: String) async throws -> String? {
         if ramInspector.shmRing.isGuestReady {
             let res = await Task.detached(priority: .userInteractive) { [ramInspector] in
@@ -1583,9 +1810,9 @@ final class Emulator: ObservableObject {
             throw EmulatorControlError.unavailable("Emulator PhoneLink is not online yet.")
         }
         return try await withCheckedThrowingContinuation { cont in
-            tenant.openAppOnPhone(name) { ok, _, pkg, reason in
+            tenant.launchAppDirectly(name) { ok, reason in
                 if ok {
-                    cont.resume(returning: pkg)
+                    cont.resume(returning: name)
                 } else {
                     cont.resume(throwing: EmulatorControlError.internalError(reason ?? "Could not launch \(name)."))
                 }
@@ -1719,7 +1946,7 @@ final class Emulator: ObservableObject {
     private func dispatchWatchdogFailure(reason: String, serialTail: String, gen: Int) {
         guard watchdogDispatchedForGen != gen else { return }
         watchdogDispatchedForGen = gen
-        let expectedStop = stopEpoch
+        let expectedStop = currentStopEpoch()
         Task { @MainActor [weak self] in
             await self?.handleWatchdogFailure(
                 reason: reason,
@@ -1785,7 +2012,9 @@ final class Emulator: ObservableObject {
                now.timeIntervalSince(lastWritten) > 3 {
                 lastWritten = now
                 let rep = NSBitmapImageRep(cgImage: polled.image)
-                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+                if let pngData = rep.representation(using: .png, properties: [:]) {
+                    try? Self.writeDataAtomically(pngData, to: URL(fileURLWithPath: out), permissions: 0o644)
+                }
             }
         }
 
@@ -1797,6 +2026,7 @@ final class Emulator: ObservableObject {
         if now.timeIntervalSince(lastSlowPoll) >= 0.5 {
             lastSlowPoll = now
             decayIdlePollFPS()
+            refreshCachedHostMetadata()
             if ramInspector.isAttached {
                 ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
                 compositorTelemetry = ramInspector.readCompositorTelemetry()
@@ -1824,7 +2054,7 @@ final class Emulator: ObservableObject {
     }
 
     private func checkBootWatchdog() {
-        let gen = launchGeneration
+        let gen = currentLaunchGeneration()
         if let refusal = scanSerialForBootRefusal() {
             let tail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
             dispatchWatchdogFailure(reason: refusal, serialTail: tail, gen: gen)
@@ -1884,8 +2114,11 @@ final class Emulator: ObservableObject {
                     if activeAccelerator == .hvf, let fp = activeHVFFingerprint {
                         hvfStore.recordHealthy(fingerprint: fp)
                     }
-                    osStore.recordBootHealthy()
-                    refreshOSStatus()
+                    // Red-Team #17: only mark disk OS healthy if the running QEMU matches the active disk OS.
+                    if isBootedDigestMatchingDisk() {
+                        osStore.recordBootHealthy()
+                        refreshOSStatus()
+                    }
                     return
                 }
             } else {
@@ -1898,8 +2131,10 @@ final class Emulator: ObservableObject {
                     if activeAccelerator == .hvf, let fp = activeHVFFingerprint {
                         hvfStore.recordHealthy(fingerprint: fp)
                     }
-                    osStore.recordBootHealthy()
-                    refreshOSStatus()
+                    if isBootedDigestMatchingDisk() {
+                        osStore.recordBootHealthy()
+                        refreshOSStatus()
+                    }
                     return
                 }
             }
@@ -1957,16 +2192,33 @@ final class Emulator: ObservableObject {
         policy: EmulatorAccelPolicy,
         reason: String
     ) async {
-        guard launchGeneration == expectedGen,
-              stopEpoch == expectedStopEpoch,
+        guard !isLaunchCancelled(expectedGen: expectedGen),
+              currentStopEpoch() == expectedStopEpoch,
               !stopping,
               !intentionalRestart else {
             return
         }
-        await enterLifecycleGate()
-        defer { leaveLifecycleGate() }
-        guard launchGeneration == expectedGen,
-              stopEpoch == expectedStopEpoch,
+        await coordinator.lifecycleLane.run {
+            await self.performHVFFallbackToTCGUnlocked(
+                expectedGen: expectedGen,
+                expectedStopEpoch: expectedStopEpoch,
+                resolved: resolved,
+                policy: policy,
+                reason: reason
+            )
+        }
+    }
+
+    @MainActor
+    private func performHVFFallbackToTCGUnlocked(
+        expectedGen: Int,
+        expectedStopEpoch: UInt64,
+        resolved: ResolvedEmulatorSource,
+        policy: EmulatorAccelPolicy,
+        reason: String
+    ) async {
+        guard !isLaunchCancelled(expectedGen: expectedGen),
+              currentStopEpoch() == expectedStopEpoch,
               !stopping,
               !intentionalRestart else {
             return
@@ -1990,17 +2242,32 @@ final class Emulator: ObservableObject {
         gen: Int,
         expectedStopEpoch: UInt64
     ) async {
-        guard launchGeneration == gen,
-              stopEpoch == expectedStopEpoch,
+        guard !isLaunchCancelled(expectedGen: gen),
+              currentStopEpoch() == expectedStopEpoch,
               !stopping,
               !intentionalRestart,
               !bootHealthyRecorded else {
             return
         }
-        await enterLifecycleGate()
-        defer { leaveLifecycleGate() }
-        guard launchGeneration == gen,
-              stopEpoch == expectedStopEpoch,
+        await coordinator.lifecycleLane.run {
+            await self.handleWatchdogFailureUnlocked(
+                reason: reason,
+                serialTail: serialTail,
+                gen: gen,
+                expectedStopEpoch: expectedStopEpoch
+            )
+        }
+    }
+
+    @MainActor
+    private func handleWatchdogFailureUnlocked(
+        reason: String,
+        serialTail: String,
+        gen: Int,
+        expectedStopEpoch: UInt64
+    ) async {
+        guard !isLaunchCancelled(expectedGen: gen),
+              currentStopEpoch() == expectedStopEpoch,
               !stopping,
               !intentionalRestart,
               !bootHealthyRecorded else {
@@ -2015,8 +2282,8 @@ final class Emulator: ObservableObject {
             let pendingVerify = launchBootPendingVerify
             let policy = effectiveLaunchPolicy
             await stopAndWaitUnlocked(deactivateHost: false)
-            guard launchGeneration == gen,
-                  stopEpoch == expectedStopEpoch,
+            guard !isLaunchCancelled(expectedGen: gen),
+                  currentStopEpoch() == expectedStopEpoch,
                   !stopping,
                   !intentionalRestart else {
                 return
@@ -2045,11 +2312,16 @@ final class Emulator: ObservableObject {
             return
         }
 
+        let matchesDisk = isBootedDigestMatchingDisk()
         await stopAndWaitUnlocked(deactivateHost: true)
-        let reverted = osStore.recordBootFailure(reason: reason, serialTail: serialTail, maxAttempts: 2)
-        if reverted {
-            hvfStore.clearTransientFailure()
-            watchdogBannerDismissed = false
+        var reverted = false
+        if matchesDisk {
+            reverted = osStore.recordBootFailure(reason: reason, serialTail: serialTail, maxAttempts: 2)
+            if reverted {
+                hvfStore.clearTransientFailure()
+                coordinator.digestCache.invalidate()
+                watchdogBannerDismissed = false
+            }
         }
         refreshOSStatus()
         state = .failed(reverted ? "\(reason) (auto-reverted to previous/stock OS)" : reason)
@@ -2057,8 +2329,7 @@ final class Emulator: ObservableObject {
 
     @MainActor
     private func handleProcessExited(gen: Int, exitCode: Int32, fallbackLogURL: URL) {
-        finishProcessExitWaiters()
-        guard launchGeneration == gen else { return }
+        guard currentLaunchGeneration() == gen, !currentIsStoppingSnapshot() else { return }
 
         if ramInspector.isAttached {
             ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
@@ -2067,6 +2338,7 @@ final class Emulator: ObservableObject {
         let wasStopping = stopping
         let wasIntentional = intentionalRestart
         let wasHealthy = bootHealthyRecorded
+        let matchesDisk = isBootedDigestMatchingDisk()
         let refusal = scanSerialForBootRefusal()
         let serialTail = Self.readTrailingLines(from: serialLogURL, count: 40).joined(separator: "\n")
         let qemuText = readLogText(at: fallbackLogURL, fromOffset: qemuLogStartOffset)
@@ -2083,7 +2355,7 @@ final class Emulator: ObservableObject {
             && activeResolved != nil
 
         if canFallbackToTCG, let resolvedForRetry = activeResolved {
-            let expectedStop = stopEpoch
+            let expectedStop = currentStopEpoch()
             let fp = activeHVFFingerprint
             let pendingVerify = launchBootPendingVerify
             let policy = effectiveLaunchPolicy
@@ -2124,6 +2396,7 @@ final class Emulator: ObservableObject {
         if wasStopping || wasIntentional {
             state = .off
             stopping = false
+            setStoppingSnapshot(false)
             intentionalRestart = false
             return
         }
@@ -2138,16 +2411,18 @@ final class Emulator: ObservableObject {
         }
 
         var reverted = false
-        if !wasHealthy {
+        if !wasHealthy && matchesDisk {
             reverted = osStore.recordBootFailure(reason: reason, serialTail: serialTail, maxAttempts: 2)
             if reverted {
                 hvfStore.clearTransientFailure()
+                coordinator.digestCache.invalidate()
                 watchdogBannerDismissed = false
             }
         }
         refreshOSStatus()
         state = .failed(reverted ? "\(reason) (auto-reverted to previous/stock OS)" : reason)
         stopping = false
+        setStoppingSnapshot(false)
         intentionalRestart = false
     }
 
@@ -2167,33 +2442,41 @@ final class Emulator: ObservableObject {
 
     // MARK: - Helpers & Teardown
 
+    private func syncInputChannelAccepting() {
+        let shouldAccept = !stopping && (state == .starting || state == .running)
+        inputLock.lock()
+        inputChannel.acceptingInput = shouldAccept
+        inputLock.unlock()
+    }
+
     private func setTouchFD(_ fd: Int32) {
         ramInspector.shmRing.setDoorbellFD(fd)
-        touchLock.lock()
-        let old = touchFD
-        touchFD = fd
+        inputLock.lock()
+        let old = inputChannel.touchFD
+        inputChannel.touchFD = fd
+        inputChannel.generation &+= 1
         primaryTouchDown = false
-        touchLock.unlock()
+        inputLock.unlock()
         if old >= 0 {
             Darwin.close(old)
         }
     }
 
     private func closeTouchFD() {
-        setTouchFD(-1)
+        inputLock.lock()
+        inputChannel.acceptingInput = false
+        let old = inputChannel.touchFD
+        inputChannel.touchFD = -1
+        inputChannel.generation &+= 1
+        inputLock.unlock()
+        if old >= 0 {
+            Darwin.close(old)
+        }
     }
 
     private func closeLeashPipe() {
         try? leashWriteHandle?.close()
         leashWriteHandle = nil
-    }
-
-    private func finishProcessExitWaiters() {
-        let waiters = processExitWaiters
-        processExitWaiters.removeAll()
-        for waiter in waiters {
-            waiter()
-        }
     }
 
     private func teardown(deactivateHost: Bool = true) {
@@ -2218,6 +2501,7 @@ final class Emulator: ObservableObject {
         process = nil
         ramPath = nil
         awaitingProvisioning = false
+        setBootedOSDigest(nil)
         if activeQMPNeedsCleanup, let qmp = activeQMPURL {
             try? FileManager.default.removeItem(at: qmp)
             let parent = qmp.deletingLastPathComponent()
@@ -2301,10 +2585,8 @@ final class Emulator: ObservableObject {
     }
 
     private static func readInitfsHomeApps(initfsURL: URL?) -> [(name: String, title: String)] {
-        guard let initfsURL, let entries = try? EmulatorCPIO.readEntries(from: initfsURL) else {
-            return []
-        }
-        guard let home = entries.first(where: { $0.path == "apps/.home" }),
+        guard let initfsURL,
+              let home = try? EmulatorCPIO.readEntry(named: "apps/.home", in: initfsURL),
               let text = String(data: home.data, encoding: .utf8) else {
             return []
         }
@@ -2318,7 +2600,7 @@ final class Emulator: ObservableObject {
     }
 
     private static func isBuiltInInitfsApp(name: String, initfsURL: URL) -> Bool {
-        guard let entries = try? EmulatorCPIO.summarize(at: initfsURL) else { return false }
+        guard let entries = try? EmulatorCPIO.summarizeHeaderOnly(at: initfsURL) else { return false }
         return entries.contains { $0.path == "apps/\(name)" || $0.path.hasPrefix("apps/\(name)/") }
     }
 
@@ -2671,6 +2953,1171 @@ final class Emulator: ObservableObject {
                 cont.resume()
             }
         }
+    }
+
+    private static func writeDataAtomically(_ data: Data, to destination: URL, permissions: Int = 0o600) throws {
+        let fm = FileManager.default
+        let parent = destination.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let tmp = parent.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
+        guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: permissions]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        if Darwin.rename(tmp.path, destination.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    private static func logContains(at url: URL, fromOffset offset: UInt64, substring: String) -> Bool {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        guard fileSize > 0 else { return false }
+        let startOffset = fileSize > offset ? offset : 0
+        try? fh.seek(toOffset: startOffset)
+        let chunk = (try? fh.read(upToCount: 512 * 1024)) ?? Data()
+        return String(decoding: chunk, as: UTF8.self).contains(substring)
+    }
+}
+
+// MARK: - CapabilityControlBackend Conformance
+
+extension Emulator {
+    func statusSnapshot() async throws -> CapabilityStatusSnapshot {
+        let mainSnap = await MainActor.run { () -> (
+            state: String,
+            on: Bool,
+            running: Bool,
+            error: String?,
+            emuPaired: Bool,
+            emuOnline: Bool,
+            physPaired: Bool,
+            repoPath: String?,
+            accel: String,
+            accelPolicy: String,
+            accelFallbackReason: String?,
+            pollFPS: Double,
+            bootMetrics: EmulatorBootMetrics?,
+            vhspReady: Bool,
+            lastHotSwap: EmulatorHotSwapResult?,
+            hotswapNotice: String?
+        ) in
+            self.refreshCachedHostMetadata()
+            let host = AppDelegate.shared
+            let localRepo = host.effectiveLocalRepo ?? (host.hasLocalCheckout ? host.repo : self.root)
+            return (
+                self.stateName,
+                self.on,
+                self.state == .running,
+                self.failureMessage,
+                host.emulatorPhone != nil,
+                host.emulatorTenant?.online ?? false,
+                host.physicalPhone != nil,
+                localRepo?.path,
+                self.activeAccelerator.rawValue,
+                self.configuredAccelPolicy.rawValue,
+                self.accelFallbackReason,
+                self.pollFPS,
+                self.bootMetrics,
+                self.vhspReady,
+                self.lastHotSwap,
+                self.hotswapRollbackNotice
+            )
+        }
+        let os = currentOSStatus()
+        let osJSON = try Self.encodeCapabilityJSON(os)
+        let powerJSON = ramInspector.readPowerState().flatMap { try? Self.encodeCapabilityJSON($0) }
+        let cmps = ramInspector.readCompositorTelemetry()
+        let cmpsJSON = cmps.flatMap { try? Self.encodeCapabilityJSON($0) }
+        let cmpsMsJSON: Data? = cmps.flatMap {
+            try? Self.encodeCapabilityJSONObject([
+                "lastMs": $0.lastFrameMs,
+                "avgMs": $0.avgFrameMs,
+                "maxMs": $0.maxFrameMs,
+            ])
+        }
+        let bootMetricsJSON = mainSnap.bootMetrics.flatMap { try? Self.encodeCapabilityJSON($0) }
+        let shmJSON = try? Self.encodeCapabilityJSONObject(ramInspector.shmRing.statsSnapshot())
+        let vhspState = ramInspector.readHotSwapState()
+        var hsDict: [String: Any] = ["ready": mainSnap.vhspReady]
+        if let vhspState {
+            hsDict["reqSeq"] = vhspState.reqSeq
+            hsDict["ackSeq"] = vhspState.ackSeq
+            hsDict["rollbackSeq"] = vhspState.rollbackSeq
+            hsDict["status"] = vhspState.status
+            if !vhspState.appName.isEmpty { hsDict["appName"] = vhspState.appName }
+            if !vhspState.rollbackApp.isEmpty { hsDict["rollbackApp"] = vhspState.rollbackApp }
+        }
+        if let lastHS = mainSnap.lastHotSwap,
+           let lastObj = try? JSONSerialization.jsonObject(with: try Self.encodeCapabilityJSON(lastHS)) {
+            hsDict["last"] = lastObj
+        }
+        if let notice = mainSnap.hotswapNotice {
+            hsDict["rollbackNotice"] = notice
+        }
+        let hotswapJSON = try? Self.encodeCapabilityJSONObject(hsDict)
+        let pidJSON = processGuard.readPIDRecord().flatMap { try? Self.encodeCapabilityJSON($0) }
+        let glassSnap = VioletGlassDaemon.shared.statusSnapshot
+        return CapabilityStatusSnapshot(
+            pid: getpid(),
+            supportDir: supportDirectory.path,
+            socketPath: socketPath ?? controlSocketURL.path,
+            state: mainSnap.state,
+            on: mainSnap.on,
+            running: mainSnap.running,
+            ramAttached: ramInspector.isAttached,
+            emulatorPaired: mainSnap.emuPaired,
+            emulatorOnline: mainSnap.emuOnline,
+            physicalPhonePaired: mainSnap.physPaired,
+            error: mainSnap.error,
+            repoPath: mainSnap.repoPath,
+            osJSON: osJSON,
+            powerJSON: powerJSON,
+            compositorJSON: cmpsJSON,
+            pidRecordJSON: pidJSON,
+            glass: CapabilityGlassSnapshot(
+                running: glassSnap.running,
+                ready: glassSnap.ready,
+                port: Int(glassSnap.port),
+                baseURL: glassSnap.baseURL,
+                pid: glassSnap.pid.map(Int.init)
+            ),
+            accel: mainSnap.accel,
+            accelPolicy: mainSnap.accelPolicy,
+            accelFallbackReason: mainSnap.accelFallbackReason,
+            pollFPS: mainSnap.pollFPS,
+            bootMetricsJSON: bootMetricsJSON,
+            compositorMsJSON: cmpsMsJSON,
+            shmJSON: shmJSON,
+            vhspReady: mainSnap.vhspReady,
+            hotswapJSON: hotswapJSON
+        )
+    }
+
+    func shmStatsJSON() async throws -> Data {
+        var stats = ramInspector.shmRing.statsSnapshot()
+        stats["ok"] = true
+        return try Self.encodeCapabilityJSONObject(stats)
+    }
+
+    func osStatusJSON() async throws -> Data {
+        try Self.encodeCapabilityJSON(currentOSStatus())
+    }
+
+    func captureScreenshotPNG(source: String) async throws -> Data {
+        switch source {
+        case "ram":
+            guard let data = captureScreenshotPNG() else {
+                throw CapabilityError.conflict("Emulator framebuffer RAM is not attached.")
+            }
+            return data
+        case "phonelink":
+            return try await capturePhoneLinkScreenshotPNG()
+        default:
+            throw CapabilityError.invalidArgument("Unsupported screenshot source '\(source)'. Expected ram|phonelink.")
+        }
+    }
+
+    func readLogs(source: String, tail: Int) async throws -> CapabilityLogsSnapshot {
+        let res = try readLogsSync(source: source, tail: tail)
+        return CapabilityLogsSnapshot(
+            source: source,
+            path: res.path,
+            tail: max(1, min(5000, tail)),
+            lines: res.lines,
+            text: res.text
+        )
+    }
+
+    func listInitfs(base: String) async throws -> CapabilityInitfsSnapshot {
+        let res = try listInitfsSync(base: base)
+        let entries = res.entries.map {
+            CapabilityInitfsEntry(
+                path: $0.path,
+                size: $0.size,
+                mode: $0.mode,
+                isDirectory: $0.isDirectory,
+                isExecutable: $0.isExecutable
+            )
+        }
+        return CapabilityInitfsSnapshot(path: res.path, entries: entries)
+    }
+
+    func listApps() async throws -> CapabilityAppsSnapshot {
+        let snap = await MainActor.run { self.listAppsSync() }
+        let apps = snap.apps.map {
+            CapabilityAppEntry(
+                name: $0.name,
+                title: $0.title,
+                bytes: $0.bytes,
+                builtIn: $0.builtIn,
+                runningOnPhone: $0.runningOnPhone
+            )
+        }
+        let initfsApps = snap.initfsApps.map {
+            CapabilityInitfsAppEntry(name: $0.name, title: $0.title)
+        }
+        let initfsAppNames = listInitfsAppNames()
+        return CapabilityAppsSnapshot(
+            online: snap.online,
+            freeBytes: snap.freeBytes,
+            pythonInstalled: snap.pythonInstalled,
+            apps: apps,
+            initfsApps: initfsApps,
+            initfsAppNames: initfsAppNames
+        )
+    }
+
+    func glassStatus() async throws -> CapabilityGlassSnapshot {
+        let snap = VioletGlassDaemon.shared.statusSnapshot
+        return CapabilityGlassSnapshot(
+            running: snap.running,
+            ready: snap.ready,
+            port: Int(snap.port),
+            baseURL: snap.baseURL,
+            pid: snap.pid.map(Int.init)
+        )
+    }
+
+    func execute(
+        capability: CapabilityID,
+        argumentsData: Data,
+        context: CapabilityExecutionContext
+    ) async throws -> CapabilityResponsePayload {
+        switch capability {
+        case .start:
+            let input = try Self.decodeCapabilityInput(AccelLaunchInput.self, from: argumentsData)
+            let accelOverride: EmulatorAccelPolicy?
+            if let raw = input.accel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                guard let parsed = EmulatorAccelPolicy.parse(raw) else {
+                    throw CapabilityError.invalidArgument("Invalid accel '\(raw)'. Expected auto|hvf|tcg.")
+                }
+                accelOverride = parsed
+            } else {
+                accelOverride = nil
+            }
+            try await startUnlocked(expectedStopEpoch: nil, accelOverride: accelOverride)
+            return try await encodedStatusPayload()
+
+        case .stop:
+            await stopAndWaitUnlocked(deactivateHost: true)
+            return .json(try Self.encodeCapabilityJSONObject(["ok": true, "state": "off"]))
+
+        case .reboot:
+            let input = try Self.decodeCapabilityInput(AccelLaunchInput.self, from: argumentsData)
+            let accelOverride: EmulatorAccelPolicy?
+            if let raw = input.accel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                guard let parsed = EmulatorAccelPolicy.parse(raw) else {
+                    throw CapabilityError.invalidArgument("Invalid accel '\(raw)'. Expected auto|hvf|tcg.")
+                }
+                accelOverride = parsed
+            } else {
+                accelOverride = nil
+            }
+            try await rebootUnlocked(accelOverride: accelOverride)
+            return try await encodedStatusPayload()
+
+        case .accel:
+            let input = try Self.decodeCapabilityInput(AccelControlInput.self, from: argumentsData)
+            if input.retryHVF == true || input.action?.lowercased() == "retry" {
+                setAccelPolicy(.auto, clearFallbackCache: true)
+                let wasRunning = await MainActor.run { self.on || self.process != nil }
+                if wasRunning {
+                    try await rebootUnlocked(accelOverride: .auto)
+                } else {
+                    try await startUnlocked(expectedStopEpoch: nil, accelOverride: .auto)
+                }
+                return try await encodedStatusPayload()
+            }
+            if let rawPolicy = (input.policy ?? input.accel)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPolicy.isEmpty {
+                guard let parsed = EmulatorAccelPolicy.parse(rawPolicy) else {
+                    throw CapabilityError.invalidArgument("Invalid accel policy '\(rawPolicy)'. Expected auto|hvf|tcg.")
+                }
+                setAccelPolicy(parsed, clearFallbackCache: input.clearFallbackCache ?? true)
+                if input.reboot == true {
+                    let wasRunning = await MainActor.run { self.on || self.process != nil }
+                    if wasRunning {
+                        try await rebootUnlocked(accelOverride: parsed)
+                    }
+                }
+                return try await encodedStatusPayload()
+            }
+            if input.clearFallbackCache == true {
+                hvfStore.clear()
+                await MainActor.run { self.accelFallbackReason = nil }
+                return try await encodedStatusPayload()
+            }
+            throw CapabilityError.invalidArgument("Provide 'policy'/'accel' (auto|hvf|tcg), 'retryHVF': true, or 'clearFallbackCache': true.")
+
+        case .hardReset:
+            try await hardResetUnlocked()
+            return try await encodedStatusPayload()
+
+        case .powerKey:
+            let input = try Self.decodeCapabilityInput(PowerKeyInput.self, from: argumentsData)
+            guard ramInspector.isAttached else {
+                throw CapabilityError.conflict("Emulator RAM is not attached.")
+            }
+            let act = input.action.lowercased()
+            let ok: Bool
+            switch act {
+            case "sleep":
+                ok = ramInspector.shmRing.power(op: 1).ok
+            case "toggle":
+                ok = ramInspector.shmRing.power(op: 2).ok
+            case "off":
+                ok = ramInspector.shmRing.power(op: 3).ok
+            case "reboot":
+                ok = ramInspector.shmRing.power(op: 4).ok
+            default:
+                ok = await pressPowerKeyAsync(holdMs: input.holdMs)
+            }
+            guard ok else {
+                throw CapabilityError.conflict("Power register is unavailable.")
+            }
+            return .json(try powerActionResponse(action: act))
+
+        case .powerWake:
+            guard ramInspector.isAttached else {
+                throw CapabilityError.conflict("Emulator RAM is not attached.")
+            }
+            guard wake() else {
+                throw CapabilityError.conflict("Power register is unavailable.")
+            }
+            return .json(try powerActionResponse(action: "wake"))
+
+        case .powerBattery:
+            let input = try Self.decodeCapabilityInput(PowerBatteryInput.self, from: argumentsData)
+            guard ramInspector.isAttached else {
+                throw CapabilityError.conflict("Emulator RAM is not attached.")
+            }
+            guard setBattery(percent: input.percent) else {
+                throw CapabilityError.conflict("Power register is unavailable.")
+            }
+            return .json(try powerActionResponse(action: "battery"))
+
+        case .inputTouch:
+            let input = try Self.decodeCapabilityInput(TouchInput.self, from: argumentsData)
+            guard touchPixel(x: input.x, y: input.y, down: input.down) else {
+                throw CapabilityError.conflict("Emulator touch channel is not running.")
+            }
+            return .json(try Self.encodeCapabilityJSONObject(["ok": true]))
+
+        case .inputTap:
+            let input = try Self.decodeCapabilityInput(TapInput.self, from: argumentsData)
+            try await tap(x: input.x, y: input.y, holdMs: input.holdMs)
+            return .json(try Self.encodeCapabilityJSONObject(["ok": true]))
+
+        case .inputSwipe:
+            let input = try Self.decodeCapabilityInput(SwipeInput.self, from: argumentsData)
+            try await swipe(x1: input.x1, y1: input.y1, x2: input.x2, y2: input.y2, durationMs: input.durationMs)
+            return .json(try Self.encodeCapabilityJSONObject(["ok": true]))
+
+        case .inputHome:
+            try await homeGesture()
+            return .json(try Self.encodeCapabilityJSONObject(["ok": true]))
+
+        case .inputText:
+            let input = try Self.decodeCapabilityInput(InputTextInput.self, from: argumentsData)
+            let res = try await sendText(input.text)
+            guard res.ok else {
+                throw CapabilityError.internalError(res.errorMessage ?? "VSHM text injection failed.")
+            }
+            return .json(try Self.encodeCapabilityJSONObject([
+                "ok": true,
+                "count": res.arg0,
+                "roundTripUs": res.roundTripUs,
+            ]))
+
+        case .inputKey:
+            let input = try Self.decodeCapabilityInput(InputKeyInput.self, from: argumentsData)
+            let res = try await sendKey(code: UInt16(clamping: input.code), action: UInt32(clamping: input.action))
+            guard res.ok else {
+                throw CapabilityError.internalError(res.errorMessage ?? "VSHM key event failed.")
+            }
+            return .json(try Self.encodeCapabilityJSONObject([
+                "ok": true,
+                "roundTripUs": res.roundTripUs,
+            ]))
+
+        case .inputMultitouch:
+            guard let obj = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+                  let rawContacts = obj["contacts"] as? [[String: Any]], !rawContacts.isEmpty else {
+                throw CapabilityError.invalidArgument("Missing non-empty 'contacts' array.")
+            }
+            var contacts: [ShmTouchContact] = []
+            for item in rawContacts.prefix(6) {
+                guard let id = item["id"] as? Int,
+                      let x = item["x"] as? Int,
+                      let y = item["y"] as? Int else {
+                    throw CapabilityError.invalidArgument("Each contact requires integer 'id', 'x', 'y'.")
+                }
+                let phaseStr = (item["phase"] as? String)?.lowercased() ?? "down"
+                let state: UInt8
+                switch phaseStr {
+                case "down": state = 1
+                case "move": state = 2
+                case "up", "cancel": state = 3
+                default:
+                    if let s = item["state"] as? Int { state = UInt8(clamping: s) } else { state = 1 }
+                }
+                contacts.append(ShmTouchContact(x: x, y: y, slotId: UInt8(clamping: id), state: state))
+            }
+            let resetAll = (obj["resetAll"] as? Bool) ?? false
+            let res = sendMultiTouch(contacts: contacts, resetAll: resetAll)
+            guard res.ok else {
+                throw CapabilityError.unavailable("VSHM display touch ring is not ready.")
+            }
+            return .json(try Self.encodeCapabilityJSONObject(["ok": true, "seq": res.seq]))
+
+        case .osInitfsPatch:
+            let input = try Self.decodeCapabilityInput(PatchInitfsInput.self, from: argumentsData)
+            let pathCtx = context.pathValidatorContext
+            var setFiles: [(path: String, data: Data, mode: UInt32)] = []
+            for item in input.set {
+                let data: Data
+                if let sourcePath = item.sourcePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !sourcePath.isEmpty {
+                    data = try CapabilityPathValidator.readValidatedFile(
+                        at: sourcePath,
+                        maxBytes: EmulatorCPIO.maxArchiveBytes,
+                        context: pathCtx,
+                        label: item.path
+                    )
+                } else if let b64 = item.dataBase64 {
+                    guard let decoded = Data(base64Encoded: b64),
+                          decoded.count <= EmulatorCPIO.maxArchiveBytes else {
+                        throw CapabilityError.invalidArgument("Invalid or oversized base64 payload for \(item.path).")
+                    }
+                    data = decoded
+                } else {
+                    throw CapabilityError.invalidArgument("Provide 'sourcePath' or 'dataBase64' for \(item.path).")
+                }
+                let mode: UInt32
+                if let m = item.mode, m > 0 {
+                    mode = m
+                } else {
+                    let isExec = item.path.hasPrefix("apps/") && !item.path.hasPrefix("apps/.")
+                    mode = isExec ? 0o100755 : 0o100644
+                }
+                setFiles.append((path: item.path, data: data, mode: mode))
+            }
+            let op = EmulatorCPIO.PatchOperation(
+                setFiles: setFiles,
+                removePaths: input.remove,
+                homeTitles: input.titles
+            )
+            let res = try await patchInitfsUnlocked(base: input.base, operation: op, rebootIfRunning: input.reboot)
+            let statusObj = try JSONSerialization.jsonObject(with: try Self.encodeCapabilityJSON(res.status))
+            return .json(try Self.encodeCapabilityJSONObject([
+                "ok": true,
+                "entryCount": res.entryCount,
+                "byteCount": res.byteCount,
+                "rebooted": res.rebooted,
+                "status": statusObj,
+            ]))
+
+        case .osApply:
+            let input = try Self.decodeCapabilityInput(ApplyOSInput.self, from: argumentsData)
+            let pathCtx = context.pathValidatorContext
+            let initfsURL = try Self.optionalValidatedFile(
+                input.initfsPath,
+                maxBytes: EmulatorCPIO.maxArchiveBytes,
+                context: pathCtx,
+                label: "initfsPath"
+            )
+            let imageURL = try Self.optionalValidatedFile(
+                input.imagePath,
+                maxBytes: 256 * 1024 * 1024,
+                context: pathCtx,
+                label: "imagePath"
+            )
+            let planURL = try Self.optionalValidatedFile(
+                input.planPath,
+                maxBytes: 1024 * 1024,
+                context: pathCtx,
+                label: "planPath"
+            )
+            let floorURL = try Self.optionalValidatedFile(
+                input.rollbackFloorPath,
+                maxBytes: 64 * 1024,
+                context: pathCtx,
+                label: "rollbackFloorPath"
+            )
+            let res = try await applyOSUnlocked(
+                initfsSource: initfsURL,
+                imageSource: imageURL,
+                planSource: planURL,
+                rollbackFloorSource: floorURL,
+                description: input.description,
+                rebootIfRunning: input.reboot
+            )
+            let statusObj = try JSONSerialization.jsonObject(with: try Self.encodeCapabilityJSON(res.status))
+            return .json(try Self.encodeCapabilityJSONObject([
+                "ok": true,
+                "rebooted": res.rebooted,
+                "status": statusObj,
+            ]))
+
+        case .osReset:
+            let input = try Self.decodeCapabilityInput(OSResetInput.self, from: argumentsData)
+            let res = try await resetOSUnlocked(rebootIfRunning: input.reboot)
+            let statusObj = try JSONSerialization.jsonObject(with: try Self.encodeCapabilityJSON(res.status))
+            return .json(try Self.encodeCapabilityJSONObject([
+                "ok": true,
+                "rebooted": res.rebooted,
+                "status": statusObj,
+            ]))
+
+        case .diskReset:
+            let input = try Self.decodeCapabilityInput(DiskResetInput.self, from: argumentsData)
+            guard input.confirm else {
+                throw CapabilityError.invalidArgument("Factory disk reset requires {\"confirm\": true}.")
+            }
+            let restarted = try await factoryResetDiskUnlocked(restartIfWasRunning: input.reboot)
+            return .json(try Self.encodeCapabilityJSONObject(["ok": true, "rebooted": restarted]))
+
+        case .osBuildApp:
+            let input = try Self.decodeCapabilityInput(OSBuildAppInput.self, from: argumentsData)
+            return .json(try await executeOSBuildAppBuildPhase(input: input, context: context))
+
+        case .appsBuild:
+            let input = try Self.decodeCapabilityInput(AppBuildInput.self, from: argumentsData)
+            return .json(try await executeAppsBuild(input: input, context: context))
+
+        case .appsInstall:
+            let input = try Self.decodeCapabilityInput(AppInstallInput.self, from: argumentsData)
+            return .json(try await executeAppsInstall(input: input, context: context))
+
+        case .appsHotswap:
+            let input = try Self.decodeCapabilityInput(AppHotSwapInput.self, from: argumentsData)
+            let data: Data
+            if let binPath = input.binaryPath?.trimmingCharacters(in: .whitespacesAndNewlines), !binPath.isEmpty {
+                data = try CapabilityPathValidator.readValidatedFile(
+                    at: binPath,
+                    maxBytes: 24 * 1024 * 1024,
+                    context: context.pathValidatorContext,
+                    label: "binaryPath"
+                )
+            } else if let b64 = input.dataBase64, let decoded = Data(base64Encoded: b64) {
+                data = decoded
+            } else {
+                throw CapabilityError.invalidArgument("Provide 'binaryPath' or 'dataBase64' for hot-swap.")
+            }
+            let res = try await hotSwapApp(
+                name: input.name,
+                binaryData: data,
+                title: input.title,
+                launch: input.launch,
+                persist: input.persist
+            )
+            return .json(try Self.encodeCapabilityJSON(res))
+
+        case .appsRollback:
+            let input = try Self.decodeCapabilityInput(AppRollbackInput.self, from: argumentsData)
+            let res = try await rollbackHotSwap(
+                name: input.name,
+                toStock: input.toStock,
+                launch: input.launch,
+                persist: input.persist
+            )
+            return .json(try Self.encodeCapabilityJSON(res))
+
+        case .appsLaunch:
+            let input = try Self.decodeCapabilityInput(AppNameInput.self, from: argumentsData)
+            let pkg = try await launchApp(name: input.name)
+            var out: [String: Any] = ["ok": true, "name": input.name]
+            if let pkg { out["package"] = pkg }
+            return .json(try Self.encodeCapabilityJSONObject(out))
+
+        case .appsUninstall:
+            let input = try Self.decodeCapabilityInput(AppNameInput.self, from: argumentsData)
+            let message = try await uninstallApp(name: input.name)
+            return .json(try Self.encodeCapabilityJSONObject([
+                "ok": true,
+                "name": input.name,
+                "message": message,
+            ]))
+
+        case .dataPush:
+            let input = try Self.decodeCapabilityInput(DataPushInput.self, from: argumentsData)
+            let data: Data
+            if let sourcePath = input.sourcePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !sourcePath.isEmpty {
+                data = try CapabilityPathValidator.readValidatedFile(
+                    at: sourcePath,
+                    maxBytes: 16 * 1024 * 1024,
+                    context: context.pathValidatorContext,
+                    label: input.relPath
+                )
+            } else if let b64 = input.dataBase64,
+                      let decoded = Data(base64Encoded: b64),
+                      decoded.count <= 16 * 1024 * 1024 {
+                data = decoded
+            } else {
+                throw CapabilityError.invalidArgument("Provide 'sourcePath' or valid 'dataBase64' for \(input.relPath).")
+            }
+            let pushedPath = try pushData(relativePath: input.relPath, data: data)
+            return .json(try Self.encodeCapabilityJSONObject([
+                "ok": true,
+                "path": pushedPath,
+                "bytes": data.count,
+            ]))
+
+        case .status, .osStatus, .osInitfsList, .screenshot, .logs, .appsList, .glassStatus, .shmStats, .capabilitiesList:
+            throw CapabilityError.internalError("Fast-read capability '\(capability.rawValue)' routed to execute().")
+        }
+    }
+
+    // MARK: - Build & Install Capability Implementations
+
+    private func executeOSBuildAppBuildPhase(
+        input: OSBuildAppInput,
+        context: CapabilityExecutionContext
+    ) async throws -> Data {
+        let cleanName = try CapabilityPathValidator.validateAppName(input.name)
+        let arch = input.arch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard arch == "aarch64" || arch == "aarch32" else {
+            throw CapabilityError.invalidArgument("Unsupported arch '\(input.arch)'. Expected aarch64 or aarch32.")
+        }
+
+        let localRepo = context.localRepo
+            ?? AppDelegate.shared.effectiveLocalRepo
+            ?? (AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : root)
+        guard let localRepo else {
+            throw CapabilityError.unavailable("No local VioletOS checkout is available to build OS app '\(cleanName)'.")
+        }
+
+        let appDir = localRepo.appendingPathComponent("apps/open/\(cleanName)", isDirectory: true)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: appDir.path, isDirectory: &isDir), isDir.boolValue else {
+            throw CapabilityError.notFound("Built-in OS app '\(cleanName)' not found at \(appDir.path).")
+        }
+
+        let violetEmuScript = localRepo.appendingPathComponent("tools/violet_emu.py")
+        guard FileManager.default.fileExists(atPath: violetEmuScript.path) else {
+            throw CapabilityError.unavailable("tools/violet_emu.py not found in \(localRepo.path).")
+        }
+
+        // Preflight Command Line Tools cleanly without triggering any GUI prompt.
+        let clt = try? await Self.runSubprocess(
+            executableURL: URL(fileURLWithPath: "/usr/bin/xcode-select"),
+            arguments: ["-p"],
+            currentDirectoryURL: nil,
+            environment: ["PATH": "/usr/bin:/bin"]
+        )
+        guard let clt,
+              clt.exitCode == 0,
+              !clt.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CapabilityError.unavailable(
+                "Xcode Command Line Tools are not installed (xcode-select -p failed)."
+            )
+        }
+
+        let pythonPath = Self.python(in: localRepo) ?? "/usr/bin/python3"
+        var args = [violetEmuScript.path, "build-app", cleanName, "--arch", arch]
+        if input.offline {
+            args.append("--offline")
+        }
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+
+        let res = try await Self.runSubprocess(
+            executableURL: URL(fileURLWithPath: pythonPath),
+            arguments: args,
+            currentDirectoryURL: localRepo,
+            environment: env
+        )
+        let parsed = Self.parseLastJSONLine(from: res.stdout)
+        guard res.exitCode == 0,
+              let parsed,
+              (parsed["ok"] as? Bool) != false,
+              let builtPath = parsed["path"] as? String,
+              !builtPath.isEmpty else {
+            let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
+            throw CapabilityError.internalError(
+                "Building built-in OS app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
+            )
+        }
+
+        let builtData = try Data(contentsOf: URL(fileURLWithPath: builtPath), options: .mappedIfSafe)
+        if arch == "aarch64" {
+            try EmulatorCPIO.validateAArch64ELF(builtData)
+        }
+        return try Self.encodeCapabilityJSONObject(parsed)
+    }
+
+    private func executeAppsBuild(
+        input: AppBuildInput,
+        context: CapabilityExecutionContext
+    ) async throws -> Data {
+        let cleanName = try CapabilityPathValidator.validateAppName(input.name)
+        let rawWS = input.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidateWS: String? = (rawWS?.isEmpty == false)
+            ? rawWS
+            : (context.activeWorkspace?.path ?? snapshotHostMetadata().workspace?.path)
+        guard let candidateWS, !candidateWS.isEmpty else {
+            throw CapabilityError.unavailable("No managed emulator workspace is available.")
+        }
+
+        let validatedWS = try CapabilityPathValidator.validateWorkspacePath(
+            candidateWS,
+            context: context.pathValidatorContext
+        )
+
+        let localRepo = context.localRepo
+            ?? AppDelegate.shared.effectiveLocalRepo
+            ?? (AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : root)
+        guard let localRepo else {
+            throw CapabilityError.unavailable("No local VioletOS checkout or runtime is available for apps.build.")
+        }
+        let agentBuildScript = localRepo.appendingPathComponent("tools/agent_build.py")
+        guard FileManager.default.fileExists(atPath: agentBuildScript.path) else {
+            throw CapabilityError.unavailable("tools/agent_build.py not found in \(localRepo.path).")
+        }
+
+        let pythonPath = Self.python(in: localRepo) ?? "/usr/bin/python3"
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        env["VIOLET_AGENT_WORKSPACE"] = validatedWS.path
+
+        let res = try await Self.runSubprocess(
+            executableURL: URL(fileURLWithPath: pythonPath),
+            arguments: [agentBuildScript.path, "build", cleanName, validatedWS.path],
+            currentDirectoryURL: localRepo,
+            environment: env
+        )
+        let parsed = Self.parseLastJSONLine(from: res.stdout)
+        guard res.exitCode == 0,
+              let parsed,
+              (parsed["ok"] as? Bool) == true,
+              let builtPath = parsed["path"] as? String,
+              !builtPath.isEmpty else {
+            let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
+            throw CapabilityError.internalError(
+                "Building app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
+            )
+        }
+
+        let explicitTitle = input.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = (explicitTitle?.isEmpty == false ? explicitTitle! : nil)
+            ?? (parsed["title"] as? String)
+            ?? cleanName
+        let isPythonSource = FileManager.default.fileExists(
+            atPath: validatedWS.appendingPathComponent("python/\(cleanName)/main.py").path
+        )
+        let language = (parsed["language"] as? String)
+            ?? input.language
+            ?? (isPythonSource ? "python" : "rust")
+
+        let out: [String: Any] = [
+            "ok": true,
+            "name": (parsed["name"] as? String) ?? cleanName,
+            "title": resolvedTitle,
+            "path": builtPath,
+            "bytes": (parsed["bytes"] as? Int) ?? 0,
+            "seconds": parsed["seconds"] ?? 0,
+            "language": language,
+            "workspacePath": validatedWS.path,
+        ]
+        return try Self.encodeCapabilityJSONObject(out)
+    }
+
+    private func executeAppsInstall(
+        input: AppInstallInput,
+        context: CapabilityExecutionContext
+    ) async throws -> Data {
+        let cleanName = try CapabilityPathValidator.validateAppName(input.name)
+        let pathCtx = context.pathValidatorContext
+
+        var artifactURL: URL?
+        let bundleData: Data?
+        if let bPath = input.bundlePath?.trimmingCharacters(in: .whitespacesAndNewlines), !bPath.isEmpty {
+            let url = try CapabilityPathValidator.validateReadableFile(
+                at: bPath,
+                maxBytes: 128 * 1024 * 1024,
+                context: pathCtx,
+                label: "bundlePath"
+            )
+            bundleData = try CapabilityPathValidator.readValidatedFile(
+                at: url.path,
+                maxBytes: 128 * 1024 * 1024,
+                context: pathCtx,
+                label: "bundlePath"
+            )
+            artifactURL = url
+        } else {
+            bundleData = nil
+        }
+
+        let binaryData: Data?
+        if let binPath = input.binaryPath?.trimmingCharacters(in: .whitespacesAndNewlines), !binPath.isEmpty {
+            let url = try CapabilityPathValidator.validateReadableFile(
+                at: binPath,
+                maxBytes: EmulatorCPIO.maxArchiveBytes,
+                context: pathCtx,
+                label: "binaryPath"
+            )
+            binaryData = try CapabilityPathValidator.readValidatedFile(
+                at: url.path,
+                maxBytes: EmulatorCPIO.maxArchiveBytes,
+                context: pathCtx,
+                label: "binaryPath"
+            )
+            artifactURL = url
+        } else if let b64 = input.dataBase64, !b64.isEmpty {
+            guard let decoded = Data(base64Encoded: b64),
+                  decoded.count <= EmulatorCPIO.maxArchiveBytes else {
+                throw CapabilityError.invalidArgument("Invalid or oversized dataBase64 payload.")
+            }
+            binaryData = decoded
+        } else {
+            binaryData = nil
+        }
+
+        let manifestText: String?
+        if let mPath = input.manifestPath?.trimmingCharacters(in: .whitespacesAndNewlines), !mPath.isEmpty {
+            let mData = try CapabilityPathValidator.readValidatedFile(
+                at: mPath,
+                maxBytes: 1024 * 1024,
+                context: pathCtx,
+                label: "manifestPath"
+            )
+            guard let text = String(data: mData, encoding: .utf8) else {
+                throw CapabilityError.invalidArgument("manifestPath is not valid UTF-8.")
+            }
+            manifestText = text
+        } else {
+            manifestText = input.manifest
+        }
+
+        if let resolved = resolveSource(),
+           Self.isBuiltInInitfsApp(name: cleanName, initfsURL: resolved.initfs) {
+            guard let binaryData, bundleData == nil else {
+                throw CapabilityError.invalidArgument(
+                    "'\(cleanName)' is a built-in ROM app in initfs.cpio; provide binaryPath or use /v1/os/initfs/patch."
+                )
+            }
+            try EmulatorCPIO.validateAArch64ELF(binaryData)
+            if !input.reboot && on && ramInspector.isVHSPAvailable() {
+                let res = try await hotSwapApp(
+                    name: cleanName,
+                    binaryData: binaryData,
+                    title: input.title,
+                    launch: input.launch,
+                    persist: true
+                )
+                guard res.ok && !res.rolledBack else {
+                    let msg = res.detail.isEmpty
+                        ? "Live hot-swap for '\(cleanName)' failed (\(res.statusLabel))."
+                        : res.detail
+                    throw CapabilityError.internalError(msg)
+                }
+                return try Self.encodeCapabilityJSONObject([
+                    "ok": true,
+                    "name": cleanName,
+                    "method": "hotswap",
+                    "rebooted": false,
+                    "launched": input.launch,
+                ])
+            }
+            var setFiles: [(path: String, data: Data, mode: UInt32)] = [
+                (path: "apps/\(cleanName)", data: binaryData, mode: 0o100755),
+            ]
+            if let manifestText {
+                setFiles.append((path: "apps/.manifests/\(cleanName)", data: Data(manifestText.utf8), mode: 0o100644))
+            }
+            var titles: [String: String] = [:]
+            if let title = input.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                titles[cleanName] = title
+            }
+            let op = EmulatorCPIO.PatchOperation(setFiles: setFiles, removePaths: [], homeTitles: titles)
+            let patched = try await patchInitfsUnlocked(base: "active", operation: op, rebootIfRunning: true)
+            return try Self.encodeCapabilityJSONObject([
+                "ok": true,
+                "name": cleanName,
+                "method": "initfs",
+                "rebooted": patched.rebooted,
+                "launched": false,
+            ])
+        }
+
+        guard ramInspector.isAttached else {
+            throw CapabilityError.conflict("Emulator must be running with RAM attached to install user apps.")
+        }
+
+        let payload: Data
+        let isPythonApp: Bool
+        if let bundleData {
+            guard bundleData.starts(with: Data("VBDL1\0\0\0".utf8)) else {
+                throw CapabilityError.invalidArgument("Bundle file is not a valid VBDL1 archive.")
+            }
+            payload = bundleData
+            isPythonApp = false
+        } else if let binaryData {
+            try EmulatorCPIO.validateAArch64ELF(binaryData)
+            isPythonApp = binaryData.starts(with: Data("#!".utf8))
+            if isPythonApp {
+                try await AppDelegate.shared.ensureEmulatorPythonAndFont()
+            }
+            payload = try EmulatorVBDL1.packSingleApp(
+                name: cleanName,
+                binaryData: binaryData,
+                manifestText: manifestText
+            )
+        } else {
+            throw CapabilityError.invalidArgument("Provide either bundlePath or binaryPath/dataBase64.")
+        }
+
+        let cleanTitle = input.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok: Bool
+        if ramInspector.shmRing.isGuestReady {
+            ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
+                ramInspector.shmRing.installArtifact(name: cleanName, title: cleanTitle, data: payload, rawELF: false).ok
+            }.value
+        } else {
+            ok = await Task.detached(priority: .userInitiated) { [ramInspector] in
+                ramInspector.pushBundle(name: cleanName, title: cleanTitle, vbdlData: payload)
+            }.value
+        }
+        guard ok else {
+            throw CapabilityError.internalError("Shared-RAM VBDL1 bundle push for '\(cleanName)' failed or timed out.")
+        }
+
+        let resolvedTitle = (cleanTitle?.isEmpty == false ? cleanTitle! : cleanName)
+        let installedBytes = binaryData?.count ?? payload.count
+        await AppDelegate.shared.syncEmulatorInstalledApp(
+            name: cleanName,
+            title: resolvedTitle,
+            workspace: context.activeWorkspace,
+            artifactURL: artifactURL,
+            bytes: installedBytes
+        )
+
+        await MainActor.run {
+            AppDelegate.shared.emulatorTenant?.refreshPhoneApps()
+        }
+
+        var launched = false
+        if input.launch {
+            _ = try await launchApp(name: cleanName)
+            launched = true
+        }
+        return try Self.encodeCapabilityJSONObject([
+            "ok": true,
+            "name": cleanName,
+            "method": "vbdl1",
+            "rebooted": false,
+            "launched": launched,
+        ])
+    }
+
+    // MARK: - Backend Serialization & Process Helpers
+
+    private func encodedStatusPayload() async throws -> CapabilityResponsePayload {
+        let snap = try await statusSnapshot()
+        let osObj = try JSONSerialization.jsonObject(with: snap.osJSON)
+        var dict: [String: Any] = [
+            "ok": true,
+            "pid": Int(snap.pid),
+            "supportDir": snap.supportDir,
+            "socketPath": snap.socketPath,
+            "state": snap.state,
+            "on": snap.on,
+            "running": snap.running,
+            "ramAttached": snap.ramAttached,
+            "emulatorPaired": snap.emulatorPaired,
+            "emulatorOnline": snap.emulatorOnline,
+            "physicalPhonePaired": snap.physicalPhonePaired,
+            "os": osObj,
+            "glass": [
+                "running": snap.glass.running,
+                "ready": snap.glass.ready,
+                "port": snap.glass.port,
+                "baseURL": snap.glass.baseURL as Any,
+                "pid": snap.glass.pid as Any,
+            ],
+        ]
+        if let err = snap.error { dict["error"] = err }
+        if let repoPath = snap.repoPath {
+            dict["repoPath"] = repoPath
+            dict["canModifyOS"] = true
+        } else {
+            dict["canModifyOS"] = false
+        }
+        if let powerJSON = snap.powerJSON,
+           let powerObj = try? JSONSerialization.jsonObject(with: powerJSON) {
+            dict["power"] = powerObj
+        }
+        if let cmpsJSON = snap.compositorJSON,
+           let cmpsObj = try? JSONSerialization.jsonObject(with: cmpsJSON) {
+            dict["compositor"] = cmpsObj
+        }
+        if let pidJSON = snap.pidRecordJSON,
+           let pidObj = try? JSONSerialization.jsonObject(with: pidJSON) {
+            dict["pidRecord"] = pidObj
+        }
+        if let accel = snap.accel { dict["accel"] = accel }
+        if let accelPolicy = snap.accelPolicy { dict["accelPolicy"] = accelPolicy }
+        if let reason = snap.accelFallbackReason { dict["accelFallbackReason"] = reason }
+        if let pollFPS = snap.pollFPS { dict["pollFPS"] = pollFPS }
+        if let bmJSON = snap.bootMetricsJSON,
+           let bmObj = try? JSONSerialization.jsonObject(with: bmJSON) {
+            dict["bootMetrics"] = bmObj
+        }
+        if let cmpsMsJSON = snap.compositorMsJSON,
+           let cmpsMsObj = try? JSONSerialization.jsonObject(with: cmpsMsJSON) {
+            dict["compositorMs"] = cmpsMsObj
+        }
+        if let shmJSON = snap.shmJSON,
+           let shmObj = try? JSONSerialization.jsonObject(with: shmJSON) {
+            dict["shm"] = shmObj
+        }
+        if let vhspReady = snap.vhspReady { dict["vhspReady"] = vhspReady }
+        if let hotswapJSON = snap.hotswapJSON,
+           let hsObj = try? JSONSerialization.jsonObject(with: hotswapJSON) {
+            dict["hotswap"] = hsObj
+        }
+        return .json(try Self.encodeCapabilityJSONObject(dict))
+    }
+
+    private func powerActionResponse(action: String) throws -> Data {
+        var out: [String: Any] = ["ok": true, "action": action]
+        if let pw = ramInspector.readPowerState(),
+           let pwObj = try? JSONSerialization.jsonObject(with: try Self.encodeCapabilityJSON(pw)) {
+            out["power"] = pwObj
+        }
+        return try Self.encodeCapabilityJSONObject(out)
+    }
+
+    private static func optionalValidatedFile(
+        _ rawPath: String?,
+        maxBytes: Int,
+        context: CapabilityPathValidator.Context,
+        label: String
+    ) throws -> URL? {
+        guard let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return try CapabilityPathValidator.validateReadableFile(
+            at: trimmed,
+            maxBytes: maxBytes,
+            context: context,
+            label: label
+        )
+    }
+
+    private static func decodeCapabilityInput<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        let payload = data.isEmpty ? Data("{}".utf8) : data
+        do {
+            return try JSONDecoder().decode(T.self, from: payload)
+        } catch {
+            throw CapabilityError.invalidArgument("Invalid parameters: \(error.localizedDescription)")
+        }
+    }
+
+    private static func encodeCapabilityJSON<T: Encodable>(_ value: T) throws -> Data {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        return try enc.encode(value)
+    }
+
+    private static func encodeCapabilityJSONObject(_ dict: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
+    }
+
+    private static func runSubprocess(
+        executableURL: URL,
+        arguments: [String],
+        currentDirectoryURL: URL?,
+        environment: [String: String]
+    ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        let proc = Process()
+        proc.executableURL = executableURL
+        proc.arguments = arguments
+        proc.currentDirectoryURL = currentDirectoryURL
+        proc.environment = environment
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        AgentIsolation.setCloseOnExec(outPipe.fileHandleForReading.fileDescriptor)
+        AgentIsolation.setCloseOnExec(errPipe.fileHandleForReading.fileDescriptor)
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        proc.standardInput = FileHandle.nullDevice
+
+        final class SubprocessBox: @unchecked Sendable {
+            let lock = NSLock()
+            var outData = Data()
+            var errData = Data()
+        }
+        let box = SubprocessBox()
+        let group = DispatchGroup()
+
+        return try await withCheckedThrowingContinuation { cont in
+            group.enter()
+            group.enter()
+            group.enter()
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                box.lock.lock()
+                box.outData = data
+                box.lock.unlock()
+                group.leave()
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                box.lock.lock()
+                box.errData = data
+                box.lock.unlock()
+                group.leave()
+            }
+            proc.terminationHandler = { _ in
+                group.leave()
+            }
+
+            do {
+                try proc.run()
+            } catch {
+                try? outPipe.fileHandleForWriting.close()
+                try? errPipe.fileHandleForWriting.close()
+                proc.terminationHandler = nil
+                group.leave()
+                cont.resume(throwing: error)
+                return
+            }
+
+            group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                box.lock.lock()
+                let out = String(decoding: box.outData, as: UTF8.self)
+                let err = String(decoding: box.errData, as: UTF8.self)
+                box.lock.unlock()
+                cont.resume(returning: (proc.terminationStatus, out, err))
+            }
+        }
+    }
+
+    private static func parseLastJSONLine(from stdout: String) -> [String: Any]? {
+        for rawLine in stdout.split(whereSeparator: \.isNewline).reversed() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("{"),
+                  let data = trimmed.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+            return obj
+        }
+        return nil
+    }
+
+    private static func tailSummary(_ text: String, maxChars: Int = 500) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxChars else { return trimmed }
+        return String(trimmed.suffix(maxChars))
     }
 }
 

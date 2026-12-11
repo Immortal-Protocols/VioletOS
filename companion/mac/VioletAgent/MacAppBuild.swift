@@ -9,18 +9,63 @@ enum MacAppBuild {
     struct Result { let ok: Bool; let path: String?; let seconds: Double; let check: String; let error: String }
 
     /// a Python new enough for the build tools (the checkout's venv first, then uv's or Homebrew's)
-    static var python: String? { Emulator.python(in: AppDelegate.shared.repo) }
+    static var python: String? {
+        Emulator.python(in: AppDelegate.shared.effectiveLocalRepo ?? AppDelegate.shared.repo)
+    }
 
-    /// `./build NAME` in `folder`, off the main thread
-    static func run(_ name: String, in folder: URL) async -> Result {
-        await withCheckedContinuation { done in
+    /// Build `name` inside `folder`, off the main thread.
+    /// Prefers running `<localRepo>/tools/agent_build.py build <name> <folder>` directly via `Emulator.python(in:)`,
+    /// falling back to `/bin/sh <folder>/build <name>` only after `CapabilityPathValidator.validateWorkspacePath`.
+    static func run(
+        _ name: String,
+        in folder: URL,
+        phoneKey: String? = nil,
+        workspace: URL? = nil
+    ) async -> Result {
+        let cleanName: String
+        do {
+            cleanName = try CapabilityPathValidator.validateAppName(name)
+        } catch {
+            return Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription)
+        }
+
+        let (supportDir, effectiveRepo, fallbackRepo) = await MainActor.run {
+            (AppDelegate.shared.support, AppDelegate.shared.effectiveLocalRepo, AppDelegate.shared.repo)
+        }
+
+        let validatedFolder: URL
+        do {
+            let ctx = CapabilityPathValidator.Context(
+                supportDirectory: supportDir,
+                activeWorkspace: workspace,
+                activePhoneKey: phoneKey
+            )
+            validatedFolder = try CapabilityPathValidator.validateWorkspacePath(folder.path, context: ctx)
+        } catch {
+            return Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription)
+        }
+
+        let fm = FileManager.default
+        let buildRepo = [effectiveRepo, fallbackRepo]
+            .compactMap { $0 }
+            .first { fm.fileExists(atPath: $0.appendingPathComponent("tools/agent_build.py").path) }
+        let pythonPath = Emulator.python(in: buildRepo)
+
+        return await withCheckedContinuation { done in
             DispatchQueue.global(qos: .userInitiated).async {
                 let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/bin/sh")
-                p.arguments = [folder.appendingPathComponent("build").path, name]
-                p.currentDirectoryURL = folder
+                if let buildRepo, let pythonPath {
+                    let script = buildRepo.appendingPathComponent("tools/agent_build.py")
+                    p.executableURL = URL(fileURLWithPath: pythonPath)
+                    p.arguments = [script.path, "build", cleanName, validatedFolder.path]
+                } else {
+                    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+                    p.arguments = [validatedFolder.appendingPathComponent("build").path, cleanName]
+                }
+                p.currentDirectoryURL = validatedFolder
                 var env = ProcessInfo.processInfo.environment
-                if let python { env["VIOLET_HOST_PYTHON"] = python }
+                if let pythonPath { env["VIOLET_HOST_PYTHON"] = pythonPath }
+                env["PYTHONDONTWRITEBYTECODE"] = "1"
                 env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
                 p.environment = env
                 let out = Pipe()
@@ -32,10 +77,18 @@ enum MacAppBuild {
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
                 let text = String(decoding: data, as: UTF8.self)
-                let last = text.split(separator: "\n").last.map(String.init) ?? ""
-                if let json = try? JSONSerialization.jsonObject(with: Data(last.utf8)) as? [String: Any], json["ok"] as? Bool == true {
-                    done.resume(returning: Result(ok: true, path: json["path"] as? String, seconds: json["seconds"] as? Double ?? 0,
-                                                  check: json["check"] as? String ?? "", error: ""))
+                let last = text.split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .last(where: { !$0.isEmpty }) ?? ""
+                if let json = try? JSONSerialization.jsonObject(with: Data(last.utf8)) as? [String: Any],
+                   json["ok"] as? Bool == true {
+                    done.resume(returning: Result(
+                        ok: true,
+                        path: json["path"] as? String,
+                        seconds: json["seconds"] as? Double ?? 0,
+                        check: json["check"] as? String ?? "",
+                        error: ""
+                    ))
                 } else {
                     done.resume(returning: Result(ok: false, path: nil, seconds: 0, check: "", error: String(text.suffix(1500))))
                 }

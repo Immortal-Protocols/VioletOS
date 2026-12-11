@@ -73,8 +73,9 @@ def toolchain(target=TARGET):
     import shutil
     candidates = [os.environ.get("VIOLET_HOST_RUSTC"), shutil.which("rustc"),
                   str(ROOT / "build/spike1/rustup/toolchains/1.91.1-aarch64-apple-darwin/bin/rustc")]
-    # Any rustup toolchain under build/ with the target (Ladybird's, for one).
+    # Any rustup toolchain under build/ or ~/.rustup with the target.
     candidates += sorted(glob.glob(str(ROOT / "build/*/rustup/toolchains/*/bin/rustc")))
+    candidates += sorted(glob.glob(str(Path.home() / ".rustup/toolchains/*/bin/rustc")))
     for rustc in filter(None, candidates):
         if not Path(rustc).exists():
             continue

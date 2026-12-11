@@ -116,7 +116,8 @@ final class VoiceAgent: VoiceBackend {
         voice: String?,
         log: URL,
         login: CodexLogin?,
-        nanoPort: Int
+        nanoPort: Int,
+        isEmulator: Bool = false
     ) -> Bool {
         guard let env = VoiceAgent.environment(repo: repo, support: support) else {
             onFailed("Download voice models to run Violet on this Mac.")
@@ -138,6 +139,7 @@ final class VoiceAgent: VoiceBackend {
         ]
         if let voice { args += ["--voice", voice] }
         if login == nil { args.append("--local-only") }
+        if isEmulator { args.append("--emulator-tools") }
         args += ["--nano-port", String(nanoPort)]
         p.arguments = args
 
@@ -147,6 +149,11 @@ final class VoiceAgent: VoiceBackend {
             environment["VIOLET_CODEX_WRAPPER"] = repo.appendingPathComponent("companion/mac/voice/codex.sh").path
         } else {
             environment["VIOLET_LOCAL_ONLY"] = "1"
+        }
+        if isEmulator {
+            environment["VIOLET_EMULATOR_CAPABILITY"] = "1"
+        } else {
+            environment.removeValue(forKey: "VIOLET_EMULATOR_CAPABILITY")
         }
         environment["VIOLET_NANO_PORT"] = String(nanoPort)
         environment["VIOLET_GH_BIN"] = AgentSetupTool.githubCLI

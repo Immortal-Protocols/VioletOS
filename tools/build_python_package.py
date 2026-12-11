@@ -37,10 +37,26 @@ import build_initfs  # noqa: E402
 import build_python  # noqa: E402
 
 FONT = ROOT / "build/violet-font.bin"
-# Homebrew's python3.12, else the first python3.12 on PATH (as tools/build_python.py looks).
-HOST_PYTHON = os.environ.get("VIOLET_HOST_PYTHON") or next(
-    (p for p in ("/opt/homebrew/bin/python3.12", shutil.which("python3.12")) if p and Path(p).exists()),
-    "/opt/homebrew/bin/python3.12")
+# Homebrew's or uv's python3.12, else the first python3.12 on PATH (as tools/build_python.py looks).
+def _find_host_python():
+    uv_pythons = sorted(
+        str(p) for p in Path.home().glob(".local/share/uv/python/cpython-3.12*-macos-*/bin/python3.12")
+    )
+    for candidate in (
+        os.environ.get("VIOLET_HOST_PYTHON"),
+        os.environ.get("VIOLET_HOST_PYTHON312"),
+        "/opt/homebrew/bin/python3.12",
+        "/opt/homebrew/opt/python@3.12/bin/python3.12",
+        str(Path.home() / ".local/bin/python3.12"),
+        *uv_pythons,
+        shutil.which("python3.12"),
+    ):
+        if candidate and Path(candidate).exists():
+            return candidate
+    return "/opt/homebrew/bin/python3.12"
+
+
+HOST_PYTHON = _find_host_python()
 # Parts of the standard library that need what the phone lacks (a terminal,
 # Tk, a compiler, pip) or that only test CPython.
 # violet.py is shipped alongside its font atlas and should resolve there.

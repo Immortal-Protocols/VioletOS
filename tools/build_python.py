@@ -203,11 +203,22 @@ def has_https(binary):
 
 
 def host_python():
-    for candidate in (os.environ.get("VIOLET_HOST_PYTHON312"), "/opt/homebrew/opt/python@3.12/bin/python3.12",
-                      shutil.which("python3.12")):
+    uv_pythons = sorted(
+        str(p) for p in Path.home().glob(".local/share/uv/python/cpython-3.12*-macos-*/bin/python3.12")
+    )
+    candidates = [
+        os.environ.get("VIOLET_HOST_PYTHON312"),
+        os.environ.get("VIOLET_HOST_PYTHON"),
+        "/opt/homebrew/opt/python@3.12/bin/python3.12",
+        "/opt/homebrew/bin/python3.12",
+        str(Path.home() / ".local/bin/python3.12"),
+        *uv_pythons,
+        shutil.which("python3.12"),
+    ]
+    for candidate in candidates:
         if candidate and Path(candidate).exists():
             return candidate
-    sys.exit("Install Python 3.12 on the Mac (brew install python@3.12) to cross-build Python 3.12")
+    sys.exit("Install Python 3.12 on the Mac (brew install python@3.12 or uv python install 3.12) to cross-build Python 3.12")
 
 
 def build_zlib(t=None):

@@ -465,7 +465,7 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     /// the phone paired is the emulator on this Mac, not a phone in your hand
-    private var emulatorOnly: Bool { phone?.name.localizedCaseInsensitiveContains("emulator") == true }
+    private var emulatorOnly: Bool { host.shownPhone?.isEmulator == true }
 
     private func pairedPhysicalPhone(_ physical: PairedPhone, online: Bool) -> some View {
             HStack(alignment: .top, spacing: 48) {

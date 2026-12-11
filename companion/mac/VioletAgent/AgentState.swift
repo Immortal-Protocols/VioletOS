@@ -265,6 +265,7 @@ struct LiveConversation: View {
     @ObservedObject private var mac = MacChat.shared
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
     @ObservedObject private var host = AppDelegate.shared
+    @ObservedObject private var emulator = Emulator.shared
     let discreet: Bool
     @Binding var draft: String
     let pair: () -> Void
@@ -287,11 +288,17 @@ struct LiveConversation: View {
         // ChatGPT is the one talking here: it starts now, not with the first message, so the chat is ready to be told so
         .onAppear { if useMac { mac.start() } }
         .onChange(of: useMac) { _, now in if now { mac.start() } }
-        // apps written on this Mac before the phone was paired are built on it now, by its own builder
-        .task {
-            try? await Task.sleep(for: .seconds(4))
-            if let key = model.phone?.key { mac.handOff(installer, phoneKey: key) }
+        // apps written on this Mac before the phone was paired are built on it now, once the target phone is ready
+        .task(id: handoffReadinessKey) {
+            let ready = model.online || (Emulator.shared.ramInspector.isAttached && model.phoneHelloDone)
+            guard ready, let key = model.phone?.key else { return }
+            mac.handOff(installer, phoneKey: key)
         }
+    }
+
+    private var handoffReadinessKey: String {
+        let ready = model.online || (Emulator.shared.ramInspector.isAttached && model.phoneHelloDone)
+        return "\(model.phone?.key ?? ""):\(ready):\(emulator.state)"
     }
 
     private var sidebarPhone: SidebarPhone {
@@ -360,6 +367,13 @@ struct LiveConversation: View {
                                                   selected: $0.id == "codex") }
             s.modelOptions = ModelOptions(models: mac.pickerModels, pick: { mac.choose(model: $0) })
             s.thinking = mac.thinkingChoice
+        } else {
+            if s.streaming == nil, let macStreaming = mac.streaming {
+                s.streaming = macStreaming
+            }
+            if s.live == nil, let macThinking = mac.thinking {
+                s.live = LiveRun(detail: "Thinking", started: macThinking, steps: [])
+            }
         }
         s.chatGPT = model.codexSignIn == .signedIn ? true : (model.codexSignIn == .required ? false : nil)
         // when ChatGPT on this Mac is the one talking, its own sign-in is the one that counts
@@ -391,9 +405,15 @@ struct LiveConversation: View {
             if job.stage != .queued { card.code = SourcePeek.newest(in: model.workspace, since: job.created) }
             items.append(ConversationItem(id: "mission-\(job.id)", at: job.created, kind: .build(card)))
         }
-        // apps written on this Mac stand in the conversation either way; ChatGPT's words only when it is the one talking
+        // apps written on this Mac stand in the conversation either way; keep in-flight Mac streaming/proposals visible until terminal state
         let macItems = mac.items(forPhoneKey: model.phone?.key)
-        items += useMac ? macItems : macItems.filter { if case .build = $0.kind { return true } else { return false } }
+        let macInFlight = mac.streaming != nil || mac.thinking != nil
+        items += (useMac || macInFlight) ? macItems : macItems.filter {
+            switch $0.kind {
+            case .build, .proposal: return true
+            default: return false
+            }
+        }
         s.items = items.sorted { $0.at < $1.at }
         return s
     }
@@ -405,7 +425,9 @@ struct LiveConversation: View {
     private var localOnly: Bool { onboarding.record.path == .local }
 
     private var installer: MacChat.Installer {
-        { [model] name, title, folder, done in model.installMacApp(name: name, title: title, from: folder, done) }
+        { [model] name, title, folder, builtBinary, done in
+            model.installMacApp(name: name, title: title, from: folder, builtBinary: builtBinary, done)
+        }
     }
 
     private var actions: ConversationActions {
