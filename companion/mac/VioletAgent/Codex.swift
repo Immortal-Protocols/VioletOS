@@ -114,7 +114,11 @@ final class Codex {
         return binary() ?? bundledBinary()
     }
 
+    private static let launchQueue = DispatchQueue(label: "violet.codex.launch", qos: .userInitiated)
+    private var stopped = false
+
     func start(login: CodexLogin, accountOnly: Bool = false, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
+        stopped = false
         let p = Process()
         p.executableURL = URL(fileURLWithPath: login.binary)
         p.arguments = ["app-server"] + permissionArguments
@@ -146,32 +150,49 @@ final class Codex {
                 asked?.done(nil, "Codex stopped")
             }
         }
-        do { try p.run() } catch { return ready("Could not start Codex: \(error.localizedDescription)") }
-        process = p
-        stdin = inPipe.fileHandleForWriting
-        call("initialize", ["clientInfo": ["name": "violet-agent", "version": "1.0"], "capabilities": ["experimentalApi": true]]) { [weak self] _, err in
-            guard let self else { return }
-            if let err { return ready(err) }
-            self.write(["method": "initialized", "params": [String: Any]()])
-            self.call("account/read", ["refreshToken": true]) { r, err in
-                if let err {
-                    account(false)
-                    return ready("Could not check ChatGPT sign-in: \(err)")
+        Self.launchQueue.async { [weak self] in
+            do {
+                try p.run()
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self, !self.stopped else { return }
+                    ready("Could not start Codex: \(error.localizedDescription)")
                 }
-                let signedIn = (r?["account"] as? [String: Any])?["type"] as? String == "chatgpt"
-                self.accountEmail = signedIn ? (r?["account"] as? [String: Any])?["email"] as? String : nil
-                account(signedIn)
-                if accountOnly { return ready(nil) }
-                guard signedIn else { return ready("Builder is waiting for ChatGPT sign-in") }
-                self.call("model/list", [:]) { r, error in
-                    if self.isAppAnswerer, let error { return ready(error) }
-                    let models = ((r?["data"] as? [[String: Any]]) ?? []).filter { $0["hidden"] as? Bool != true }
-                    self.available = models
-                    let chosen = models.first { $0["id"] as? String == self.model } ?? models.first { $0["isDefault"] as? Bool == true }
-                    if let m = chosen?["id"] as? String { self.model = m }
-                    self.tier = self.tier(for: chosen)
-                    self.onModels(models)
-                    if self.isAppAnswerer { ready(nil) } else { self.newThread(ready) }
+                return
+            }
+            DispatchQueue.main.async {
+                guard let self, !self.stopped else {
+                    p.terminationHandler = nil
+                    if p.isRunning { p.terminate() }
+                    return
+                }
+                self.process = p
+                self.stdin = inPipe.fileHandleForWriting
+                self.call("initialize", ["clientInfo": ["name": "violet-agent", "version": "1.0"], "capabilities": ["experimentalApi": true]]) { [weak self] _, err in
+                    guard let self else { return }
+                    if let err { return ready(err) }
+                    self.write(["method": "initialized", "params": [String: Any]()])
+                    self.call("account/read", ["refreshToken": true]) { r, err in
+                        if let err {
+                            account(false)
+                            return ready("Could not check ChatGPT sign-in: \(err)")
+                        }
+                        let signedIn = (r?["account"] as? [String: Any])?["type"] as? String == "chatgpt"
+                        self.accountEmail = signedIn ? (r?["account"] as? [String: Any])?["email"] as? String : nil
+                        account(signedIn)
+                        if accountOnly { return ready(nil) }
+                        guard signedIn else { return ready("Builder is waiting for ChatGPT sign-in") }
+                        self.call("model/list", [:]) { r, error in
+                            if self.isAppAnswerer, let error { return ready(error) }
+                            let models = ((r?["data"] as? [[String: Any]]) ?? []).filter { $0["hidden"] as? Bool != true }
+                            self.available = models
+                            let chosen = models.first { $0["id"] as? String == self.model } ?? models.first { $0["isDefault"] as? Bool == true }
+                            if let m = chosen?["id"] as? String { self.model = m }
+                            self.tier = self.tier(for: chosen)
+                            self.onModels(models)
+                            if self.isAppAnswerer { ready(nil) } else { self.newThread(ready) }
+                        }
+                    }
                 }
             }
         }
@@ -387,6 +408,7 @@ final class Codex {
     }
 
     func stop() {
+        stopped = true
         if let process, process.isRunning { process.terminate() }
     }
 }

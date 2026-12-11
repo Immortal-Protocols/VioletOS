@@ -40,7 +40,7 @@ struct AgentScreen: View {
         GeometryReader { geo in
             ZStack {
                 if home {
-                    homeView(height: geo.size.height).transition(.opacity)
+                    homeView(width: geo.size.width, height: geo.size.height).transition(.opacity)
                 } else {
                     threadView.transition(.opacity)
                 }
@@ -86,8 +86,10 @@ struct AgentScreen: View {
 
     // MARK: home
 
-    private func homeView(height: CGFloat) -> some View {
-        VStack(spacing: 0) {
+    private func homeView(width: CGFloat, height: CGFloat) -> some View {
+        let contentWidth = max(0, min(width, Violet.column + 120) - 120)
+        let greetingSize: CGFloat = contentWidth >= 460 ? 42 : contentWidth >= 375 ? 34 : contentWidth >= 310 ? 28 : 23
+        return VStack(spacing: 0) {
             Spacer().frame(height: suggestedMissionKind == nil ? max(60, height * 0.15) : 62)
             if let kind = suggestedMissionKind {
                 missionSuggestions(kind)
@@ -99,20 +101,23 @@ struct AgentScreen: View {
                               level: voice.on && voice.phase == .listening ? voice.ears.level : (dictation.listening ? dictation.level : nil),
                               engine: presence)
                         .frame(width: 176, height: 176)
-                    // the greeting at the largest size that fits on one line
-                    ViewThatFits(in: .horizontal) {
-                        ForEach([42.0, 34, 28, 23], id: \.self) { size in
-                            Text("What should we build?").font(Violet.display(size)).tracking(-size * 0.01)
-                                .foregroundStyle(Violet.ink).fixedSize()
-                        }
-                    }
+                    // O(1) width breakpoint instead of ViewThatFits re-measuring 4 font sizes on every glide frame
+                    Text("What should we build?")
+                        .font(Violet.display(greetingSize))
+                        .tracking(-greetingSize * 0.01)
+                        .foregroundStyle(Violet.ink)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
                 .padding(.bottom, 26)
             }
             composer
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) { chatSuggestions }
-                VStack(spacing: 6) { chatSuggestions }
+            Group {
+                if contentWidth >= 470 {
+                    HStack(spacing: 6) { chatSuggestions }
+                } else {
+                    VStack(spacing: 6) { chatSuggestions }
+                }
             }
             .padding(.top, 16)
             if let feedback = sendFeedback {

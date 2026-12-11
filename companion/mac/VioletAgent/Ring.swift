@@ -99,6 +99,10 @@ final class RingEngine {
         // long tail fading behind it (the head's front edge is sharp, its tail long, as a thing in motion leaves it)
         let heads = (0..<3).map { k in t * 2.6 + Double(k) * tau / 3 }
         let every = size < 48 ? 2 : 1
+        // Resolve the dynamic colour once per frame and batch grain ellipses into 16 opacity buckets
+        // so RenderBox issues at most 16 fill ops instead of 306–522 individual colour-resolved ops.
+        let resolved = g.resolve(.color(colour))
+        var buckets = Array(repeating: Path(), count: 16)
         for (i, d) in grains.enumerated() {
             if d.extra && (joinMix < 0.01 || i % every != 0) { continue }
             let a = d.a + spin * d.v * 0.5, c = cos(a), s = sin(a)
@@ -140,9 +144,17 @@ final class RingEngine {
             let shimmer = 0.94 + 0.06 * sin(t * 0.9 * d.rate + d.ph * 3)
             let join = d.extra ? joinMix * 0.85 : 1
             let op = alpha * min(1, base * shimmer * (d.faint < 1 ? 0.7 : 1) * (1 - min(0.45, abs(d.o) * 1.2))) * join
-            let x = centre.x + cos(a) * r, y = centre.y + sin(a) * r
-            g.fill(Path(ellipseIn: CGRect(x: x - sz / 2, y: y - sz / 2, width: sz, height: sz)), with: .color(colour.opacity(op)))
+            guard op > 0.005 else { continue }
+            let bucket = max(0, min(15, Int(op * 15.999)))
+            let x = centre.x + c * r, y = centre.y + s * r
+            buckets[bucket].addEllipse(in: CGRect(x: x - sz / 2, y: y - sz / 2, width: sz, height: sz))
         }
+        let savedOpacity = g.opacity
+        for b in 0..<16 where !buckets[b].isEmpty {
+            g.opacity = savedOpacity * (Double(b + 1) / 16.0)
+            g.fill(buckets[b], with: resolved)
+        }
+        g.opacity = savedOpacity
     }
 }
 
@@ -160,8 +172,8 @@ struct AgentRing: View {
 
     var body: some View {
         let e = engine ?? own
-        // at rest the ring only breathes: 30 frames a second is smooth for that and halves what it costs
-        TimelineView(.animation(minimumInterval: mode == .idle ? 1.0 / 30 : nil, paused: still && mode == .idle)) { timeline in
+        // at rest the ring only breathes (30 fps); active modes cap at 60 fps instead of 120 Hz ProMotion burn
+        TimelineView(.animation(minimumInterval: mode == .idle ? 1.0 / 30 : 1.0 / 60, paused: still && mode == .idle)) { timeline in
             Canvas { g, size in
                 e.mode = mode
                 if let level { e.push(level) }

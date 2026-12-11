@@ -11,7 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         VioletGlassDaemon.shared.stop()
         AppUpdater.shared.stop()
-        Emulator.shared.stop()
+        Emulator.shared.stopForTermination()
         AppDelegate.shared.stop()
     }
 
@@ -34,8 +34,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AppUpdater.shared.start()
             VioletGlassDaemon.shared.start()
         }
-        // `--emulator`: the VioletOS emulator starts with the app
-        if CommandLine.arguments.contains("--emulator") { Emulator.shared.start() }
+        // Early async prewarm on normal launch (or explicit `--emulator`) so QEMU starts booting
+        // in parallel with window creation and the drawer glide, with zero main-thread blocking.
+        let normalLaunch = PreviewScreen.requested == nil
+            && Snapshot.directory == nil
+            && !AppDelegate.shared.onboarding.needed
+            && !AppDelegate.shared.onboarding.fixture.fresh
+        if CommandLine.arguments.contains("--emulator") || normalLaunch {
+            Emulator.shared.start()
+        }
         // `--write-app "Title|what it is"`: the Mac writes that app at once (to check the writer without the window)
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--write-app"), i + 1 < args.count {
