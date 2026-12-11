@@ -4422,50 +4422,6 @@ struct PhonePanel: View {
                 .padding(.bottom, 6)
             }
 
-            Spacer(minLength: 8)
-            screen.frame(maxWidth: .infinity)
-            Spacer(minLength: 8)
-
-            if emulator.state == .running {
-                HStack(spacing: 6) {
-                    TextField("Type into phone…", text: $quickText)
-                        .textFieldStyle(.plain)
-                        .accessibilityIdentifier("phone_panel.quick_text")
-                        .font(Violet.text(12))
-                        .padding(.horizontal, 9)
-                        .frame(height: 26)
-                        .background(Violet.pill.fill(Violet.fill))
-                        .onSubmit {
-                            let payload = quickText
-                            quickText = ""
-                            if !payload.isEmpty {
-                                emulator.sendTextAsync(payload + "\n")
-                            } else {
-                                emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x28)
-                            }
-                        }
-                    Button {
-                        let payload = quickText
-                        quickText = ""
-                        if !payload.isEmpty {
-                            emulator.sendTextAsync(payload)
-                        }
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 16))
-                            .foregroundStyle(quickText.isEmpty ? Violet.inkFaint : Violet.ink)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(quickText.isEmpty)
-                    .help("Inject text directly via VSHM")
-                    .accessibilityIdentifier("phone_panel.quick_text_send")
-                }
-                .padding(.bottom, 8)
-            }
-
-            EmulatorQuickControlsRow(emulator: emulator, openControls: { showingControls = true })
-                .padding(.bottom, 10)
-
             let activeDrafts = promotions.activePromotions
             if !activeDrafts.isEmpty {
                 let phoneName = host.physicalPhone?.displayName ?? "Violet"
@@ -4488,7 +4444,7 @@ struct PhonePanel: View {
                             }
                         }
                         .buttonStyle(.plain)
-                        .popover(isPresented: $showingPromotionPopover, arrowEdge: .top) {
+                        .popover(isPresented: $showingPromotionPopover, arrowEdge: .bottom) {
                             PromotionStagingPopover(
                                 promotions: promotions,
                                 host: host,
@@ -4533,9 +4489,54 @@ struct PhonePanel: View {
                             .lineLimit(2)
                     }
                 }
-                .padding(.bottom, 10)
+                .padding(.bottom, 8)
                 .transition(.opacity)
             }
+
+            screen
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .layoutPriority(-1)
+                .padding(.vertical, 4)
+
+            if emulator.state == .running {
+                HStack(spacing: 6) {
+                    TextField("Type into phone…", text: $quickText)
+                        .textFieldStyle(.plain)
+                        .accessibilityIdentifier("phone_panel.quick_text")
+                        .font(Violet.text(12))
+                        .padding(.horizontal, 9)
+                        .frame(height: 26)
+                        .background(Violet.pill.fill(Violet.fill))
+                        .onSubmit {
+                            let payload = quickText
+                            quickText = ""
+                            if !payload.isEmpty {
+                                emulator.sendTextAsync(payload + "\n")
+                            } else {
+                                emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x28)
+                            }
+                        }
+                    Button {
+                        let payload = quickText
+                        quickText = ""
+                        if !payload.isEmpty {
+                            emulator.sendTextAsync(payload)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(quickText.isEmpty ? Violet.inkFaint : Violet.ink)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(quickText.isEmpty)
+                    .help("Inject text directly via VSHM")
+                    .accessibilityIdentifier("phone_panel.quick_text_send")
+                }
+                .padding(.bottom, 8)
+            }
+
+            EmulatorQuickControlsRow(emulator: emulator, openControls: { showingControls = true })
+                .padding(.bottom, 10)
 
             if let b = building {
                 VStack(alignment: .leading, spacing: 6) {
