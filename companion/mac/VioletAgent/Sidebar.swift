@@ -407,6 +407,7 @@ struct AgentShell<PhonePage: View>: View {
                          guard let pkg = b.build.appName else { return }
                          host.sendAppToPhysicalViolet(name: pkg, title: b.build.title, fileURL: b.build.file) { _, _ in }
                      },
+                     studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
                      missions: { place = .missions })
         case .buyViolet:
             BuyVioletPage(openVioletTab: { tab = .phone })
@@ -424,6 +425,7 @@ struct AgentShell<PhonePage: View>: View {
                             canOpenOnPhone: b.canOpen,
                             phoneName: b.origin.displayLabel,
                             openOnPhone: b.build.appName != nil ? { openBuilderApp(b) } : nil,
+                            studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
                             canSendToViolet: b.origin.isEmulator && b.build.installed && b.build.appName != nil && host.physicalPhone != nil,
                             physicalVioletName: host.physicalPhone?.displayName,
                             physicalVioletOnline: host.physicalTenant?.online ?? false,

@@ -40,6 +40,7 @@ sys.path.insert(0, str(REPO / "image/packages"))
 sys.path.insert(0, str(REPO / "tools"))
 import board as boards  # noqa: E402
 import violet_build_cas as cas  # noqa: E402
+import violet_toolchain as tc  # noqa: E402
 
 
 def module(name, path):
@@ -64,14 +65,10 @@ def rust_flags(rustc, board, out=None):
 
 
 def find_rustc(target):
-    """A rustc with `target`'s standard library: RUSTC, rustc on PATH, then the toolchains under build/."""
-    import glob
-    import shutil
-    for rustc in filter(None, [os.environ.get("RUSTC"), shutil.which("rustc"),
-                               *sorted(glob.glob(str(REPO / "build/*/rustup/toolchains/*/bin/rustc")))]):
-        sysroot = subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
-        if sysroot and (Path(sysroot) / "lib/rustlib" / target).is_dir():
-            return rustc
+    """A rustc with `target`'s standard library via tools/violet_toolchain.py."""
+    rustc = tc.find_rustc(target, repo=REPO)
+    if rustc is not None:
+        return str(rustc)
     sys.exit(f"No rustc with the {target} target: rustup target add {target} (or python3 targets/qemu64/toolchain.py)")
 
 
@@ -106,7 +103,7 @@ def build(out):
             timer = image.layout.user_timer((Path(kernel) / "CMakeCache.txt").read_text(), headers)
         except ValueError as why:
             sys.exit(f"qemu-aarch64: {why}")
-        ld, objcopy = (cc.with_name(n) for n in ("ld.lld", "llvm-objcopy"))
+        ld, objcopy = (image._llvm_sibling(cc, n) for n in ("ld.lld", "llvm-objcopy"))
         rustc = find_rustc(boards.ARCHES[ARCH]["rust_target"])
         c_remap = cas.c_remap_flags(REPO, out)
         common = [cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin",
@@ -229,7 +226,7 @@ def build(out):
         check_boot_manifest(signed, signer.keys, "qemu", kernel_image, root_window, apps, require_apps=signer.release)
         return signed, ["loader-verified.a", "verify-crypto.o", bearssl_objs[1], "strings.o"]
 
-    entry = image.symbols(cc.with_name("llvm-nm"), out / "root.elf")["_start"]
+    entry = image.symbols(image._llvm_sibling(cc, "llvm-nm"), out / "root.elf")["_start"]
     kernel_bytes = image.boot_image(out, board, kernel, root.ljust(ROOT_BYTES, b"\0"), entry, image.c_flags(cc, board), run, verify)
     print("Verified boot: the entry stub checks the kernel and the root task" +
           (" and the /apps image." if bind_apps else "; the /apps image is NOT bound (developer image)."))

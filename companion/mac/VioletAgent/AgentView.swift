@@ -1110,6 +1110,7 @@ private struct BuildRow: View {
     @State private var codeOpen = false
     @State private var sendingToViolet = false
     @State private var sendToVioletNotice: String?
+    @State private var showingStudio = false
 
     var body: some View {
         steps.frame(maxWidth: 440, alignment: .leading)
@@ -1153,11 +1154,27 @@ private struct BuildRow: View {
                         }
                         Button("Share to the store", action: share).buttonStyle(Pill(kind: .raised, height: 40))
                         ShareWithFriend(build: build)
+                        if build.appName != nil {
+                            Button { showingStudio = true } label: {
+                                Label("Edit & Rebuild…", systemImage: "chevron.left.forwardslash.chevron.right")
+                            }
+                            .buttonStyle(Pill(kind: .raised, height: 40))
+                            .accessibilityLabel("Edit & Rebuild")
+                            .accessibilityIdentifier("chatBuildEditRebuildButton")
+                        }
                     } else {
                         Button(action: showPhone) { Label("Connect the emulator", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
                     }
                 case .failed, .stopped:
                     if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark, height: 40)) }
+                    if build.appName != nil {
+                        Button { showingStudio = true } label: {
+                            Label("Edit & Rebuild…", systemImage: "chevron.left.forwardslash.chevron.right")
+                        }
+                        .buttonStyle(Pill(kind: .raised, height: 40))
+                        .accessibilityLabel("Edit & Rebuild")
+                        .accessibilityIdentifier("chatBuildEditRebuildButton")
+                    }
                 case .running, .queued:
                     Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
                     if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(kind: .raised, height: 40)) }
@@ -1172,6 +1189,14 @@ private struct BuildRow: View {
         }
         // the card moves when a step comes or goes, never for each letter of code that arrives
         .animation(Violet.spring, value: motion)
+        .sheet(isPresented: $showingStudio) {
+            AppStudioSheet(
+                initialWorkspace: host.emulatorTenant?.studioWorkspaceURL,
+                initialAppName: build.appName,
+                startInNewAppMode: false,
+                close: { showingStudio = false }
+            )
+        }
     }
 
     private var running: Bool { build.status == .running || build.status == .queued }

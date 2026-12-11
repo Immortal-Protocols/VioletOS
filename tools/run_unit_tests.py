@@ -1625,7 +1625,10 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("test_delta64", ["kernel/sel4/aarch64/test_delta64.py"], 15),
         ("test_image", ["targets/qemu64/test_image.py"], 15),
         ("test_arch", ["image/packages/test_arch.py"], 15),
+        ("test_hermetic_toolchain", ["tools/test_hermetic_toolchain.py"], 10),
     ]
+    if (REPO / "companion/mac/scripts/test_bundle_toolchain.py").is_file():
+        python_scripts.append(("test_bundle_toolchain", ["companion/mac/scripts/test_bundle_toolchain.py"], 10))
     for name, argv, prio in python_scripts:
         dag.add(f"py:{name}", lambda av=argv: run_cmd([py, *av]), priority=prio)
     return dag
@@ -1664,6 +1667,8 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("AppUpdaterHost", [va / "UpdaterPolicy.swift", ts / "AppUpdaterHost.swift"], REPO / "build/tests/companion-store/app-updater", 12),
         ("ChatSendRouterHost", [va / "ChatSendRouter.swift", ts / "ChatSendRouterHost.swift"], REPO / "build/tests/companion-store/chat-send-router", 12),
     ]
+    if (va / "HermeticToolchain.swift").is_file() and (ts / "HermeticToolchainHost.swift").is_file():
+        swift_specs.append(("HermeticToolchainHost", [va / "HermeticToolchain.swift", ts / "HermeticToolchainHost.swift"], REPO / "build/tests/companion-hermetic/host", 8))
     for sname, srcs, out_bin, prio in swift_specs:
         add_swift_test(dag, cas, sname, srcs, out_bin, priority=prio)
 

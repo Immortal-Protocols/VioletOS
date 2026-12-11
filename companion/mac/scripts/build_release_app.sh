@@ -88,6 +88,7 @@ fi
 
 EMULATOR_CACHE="${VIOLET_EMULATOR_CACHE:-$REPO_ROOT/build/emulator-cache}"
 EMULATOR_IMAGE_DIR="${VIOLET_EMULATOR_IMAGE_DIR:-$REPO_ROOT/build/sel4/qemu-aarch64}"
+TOOLCHAIN_CACHE="${VIOLET_TOOLCHAIN_CACHE:-$REPO_ROOT/build/toolchain/staged}"
 
 ASM_ARGS=(
   --built-app "$BUILT_APP"
@@ -106,6 +107,11 @@ if [[ "${VIOLET_BUNDLE_EMULATOR:-1}" != "0" ]]; then
   ASM_ARGS+=(--emulator-cache "$EMULATOR_CACHE" --emulator-image-dir "$EMULATOR_IMAGE_DIR")
 else
   ASM_ARGS+=(--no-emulator)
+fi
+if [[ "${VIOLET_BUNDLE_TOOLCHAIN:-1}" != "0" ]]; then
+  ASM_ARGS+=(--toolchain-cache "$TOOLCHAIN_CACHE")
+else
+  ASM_ARGS+=(--no-toolchain)
 fi
 if [[ "$SKIP_CODESIGN" = "1" ]]; then
   ASM_ARGS+=(--skip-codesign)

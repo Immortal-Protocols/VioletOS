@@ -1,0 +1,167 @@
+{
+  "schema_version": 1,
+  "arch": "arm64",
+  "min_macos": "15.0",
+  "versions": {
+    "rust": {
+      "version": "1.91.1",
+      "commit_hash": "ed61e7d7e242494fb7057f2657300d9e77bb4fcb",
+      "host": "aarch64-apple-darwin",
+      "llvm_version": "21.1.2",
+      "rust_targets": [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-musl",
+        "aarch64-unknown-none"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "homepage": "https://www.rust-lang.org/"
+    },
+    "llvm": {
+      "version": "19.0.1",
+      "ndk_version": "28.2.13676358",
+      "ndk_revision": "r530567e",
+      "clang_resource_version": "19",
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "homepage": "https://llvm.org/"
+    },
+    "python": {
+      "version": "3.12",
+      "patch_version": "3.12.14",
+      "provider": "python-build-standalone / uv",
+      "requirements_file": "tools/requirements-sel4.txt",
+      "license": "PSF-2.0",
+      "homepage": "https://www.python.org/"
+    },
+    "musl": {
+      "version": "1.2.5",
+      "url": "https://musl.libc.org/releases/musl-1.2.5.tar.gz",
+      "sha256": "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4",
+      "target": "aarch64-unknown-linux-musl",
+      "clang_target": "aarch64-linux-musl",
+      "cflags": "--target=aarch64-linux-musl -march=armv8-a -mcpu=cortex-a53 -mno-outline-atomics",
+      "license": "MIT",
+      "homepage": "https://musl.libc.org/"
+    },
+    "cmake": {
+      "version": "3.22.1",
+      "share_subdir": "cmake-3.22",
+      "license": "BSD-3-Clause",
+      "homepage": "https://cmake.org/"
+    },
+    "ninja": {
+      "version": "1.10.2",
+      "license": "Apache-2.0",
+      "homepage": "https://ninja-build.org/"
+    },
+    "dtc": {
+      "version": "1.7.2",
+      "license": "GPL-2.0-or-later",
+      "homepage": "https://git.kernel.org/pub/scm/utils/dtc/dtc.git"
+    }
+  },
+  "source_hints": {
+    "ndk": [
+      "~/Library/Android/sdk/ndk/28.2.13676358"
+    ],
+    "rust": [
+      "~/Documents/Codex/2026-11-23/ok-x20/work/host-tools/rustup/toolchains/1.91.1-aarch64-apple-darwin",
+      "~/.rustup/toolchains/1.91.1-aarch64-apple-darwin"
+    ],
+    "python": [
+      "~/.local/share/uv/python/cpython-3.12.14-macos-aarch64-none",
+      "~/.local/share/uv/python/cpython-3.12-macos-aarch64-none"
+    ],
+    "cmake": [
+      "~/Library/Android/sdk/cmake/3.22.1"
+    ],
+    "dtc": [
+      "~/Documents/Codex/2026-11-23/ok-x20/work/host-tools/dtc-1.7.2/dtc",
+      "~/Documents/Codex/2026-11-23/ok-x20/work/host-tools/bin/dtc"
+    ],
+    "cargo_caches": [
+      "../VioletOS/build/cargo-home",
+      "~/Documents/Codex/2026-11-23/ok-x20/work/host-tools/cargo",
+      "~/.cargo"
+    ],
+    "musl_tarballs": [
+      "../VioletOS/build/downloads/musl-1.2.5.tar.gz"
+    ]
+  },
+  "cargo_lock_path": "apps/Cargo.lock",
+  "relro_seal_source": "tools/relro_seal.rs",
+  "sdk_tbd": {
+    "target": "arm64-apple-macos11.0.0",
+    "files": [
+      "libSystem.B.tbd",
+      "libiconv.2.tbd",
+      "libz.1.tbd",
+      "libobjc.A.tbd",
+      "libc++.1.tbd",
+      "libc++abi.tbd"
+    ],
+    "symlinks": {
+      "libSystem.tbd": "libSystem.B.tbd",
+      "libc.tbd": "libSystem.tbd",
+      "libm.tbd": "libSystem.tbd",
+      "libiconv.tbd": "libiconv.2.tbd",
+      "libz.tbd": "libz.1.tbd",
+      "libobjc.tbd": "libobjc.A.tbd",
+      "libc++.tbd": "libc++.1.tbd"
+    },
+    "subdirs": [
+      "system"
+    ]
+  },
+  "tools": {
+    "clang-19": "bin/clang-19",
+    "clang": "bin/clang",
+    "clang++": "bin/clang++",
+    "lld": "bin/lld",
+    "ld.lld": "bin/ld.lld",
+    "ld64.lld": "bin/ld64.lld",
+    "rust-lld": "bin/rust-lld",
+    "llvm-ar": "bin/llvm-ar",
+    "llvm-ranlib": "bin/llvm-ranlib",
+    "ar": "bin/ar",
+    "ranlib": "bin/ranlib",
+    "llvm-objcopy": "bin/llvm-objcopy",
+    "llvm-strip": "bin/llvm-strip",
+    "strip": "bin/strip",
+    "llvm-nm": "bin/llvm-nm",
+    "llvm-objdump": "bin/llvm-objdump",
+    "llvm-readobj": "bin/llvm-readobj",
+    "llvm-readelf": "bin/llvm-readelf",
+    "rustc": "bin/rustc",
+    "cargo": "bin/cargo",
+    "host-cc": "bin/host-cc",
+    "python3.12": "bin/python3.12",
+    "python3": "bin/python3",
+    "cmake": "bin/cmake",
+    "ninja": "bin/ninja",
+    "dtc": "bin/dtc"
+  },
+  "key_artifacts": [
+    "bin/clang-19",
+    "bin/lld",
+    "bin/llvm-ar",
+    "bin/llvm-objcopy",
+    "bin/llvm-nm",
+    "bin/llvm-objdump",
+    "bin/llvm-readobj",
+    "bin/rustc",
+    "bin/cargo",
+    "bin/host-cc",
+    "bin/python3.12",
+    "bin/cmake",
+    "bin/ninja",
+    "bin/dtc",
+    "lib/libc++.dylib",
+    "lib/libxml2.2.dylib",
+    "lib/clang/19/lib/linux/libclang_rt.builtins-aarch64-android.a",
+    "sysroot/aarch64-unknown-linux-musl/lib/libc.a",
+    "sysroot/aarch64-unknown-linux-musl/lib/rcrt1.o",
+    "sysroot/aarch64-unknown-linux-musl/relro-seal.o",
+    "sdk/macosx-tbd/usr/lib/libSystem.B.tbd",
+    "THIRD_PARTY_TOOLCHAIN_NOTICES.txt"
+  ]
+}

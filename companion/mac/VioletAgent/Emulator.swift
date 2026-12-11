@@ -321,14 +321,22 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         return nil
     }
 
-    /// a Python new enough for the build tools: the checkout's own venv first, then uv's, Homebrew's, or system Python
+    /// A Python new enough for the build tools: the hermetic toolchain first, then the checkout's venv, uv, Homebrew, or system Python.
     static func python(in root: URL?) -> String? {
+        if let hermetic = HermeticToolchain.shared.pythonExecutable { return hermetic }
         let home = NSHomeDirectory()
-        let candidates = [root.map { $0.appendingPathComponent("build/sel4/venv/bin/python3").path },
-                          home + "/.local/bin/python3.12", home + "/.local/bin/python3.13",
-                          "/opt/homebrew/bin/python3.12", "/opt/homebrew/bin/python3",
-                          "/usr/local/bin/python3", "/usr/bin/python3"]
+        let candidates: [String?] = [root.map { $0.appendingPathComponent("build/sel4/venv/bin/python3").path },
+                                     home + "/.local/bin/python3.12", home + "/.local/bin/python3.13",
+                                     "/opt/homebrew/bin/python3.12", "/opt/homebrew/bin/python3",
+                                     "/usr/local/bin/python3", "/usr/bin/python3"]
         return candidates.compactMap { $0 }.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// Writable VioletOS workspace for editing & rebuilding OS components: local checkout when present,
+    /// else `<support>/os-workspace` when bundled runtime sources exist.
+    var osWorkspaceURL: URL? {
+        let ws = HermeticToolchain.shared.osWorkspace
+        return ws.canModify ? ws.root : nil
     }
 
     // MARK: - Capability Backend & Thread-Safe Snapshots
@@ -960,6 +968,35 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         return (freshStatus, patchResult.entryCount, patchResult.byteCount, didReboot)
     }
 
+    /// Rebuilds one editable `apps/open/<name>` component using the hermetic toolchain, patches
+    /// `apps/<name>` inside `initfs.cpio`, and reboots the emulator cleanly when running.
+    @MainActor
+    func rebuildAndApplyOSComponent(name: String) async throws -> (build: HermeticBuildResult, entryCount: Int, byteCount: Int, rebooted: Bool) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard EmulatorOSWorkspace.isValidComponent(clean) else {
+            throw EmulatorControlError.invalidRequest("Invalid OS component name '\(name)'.")
+        }
+        let build = await Task.detached(priority: .userInitiated) {
+            HermeticToolchain.shared.osWorkspace.rebuild(component: clean)
+        }.value
+        guard build.ok, let path = build.path else {
+            let reason = build.tail.isEmpty ? "Build failed for \(clean)." : build.tail
+            throw EmulatorControlError.internalError(reason)
+        }
+        let elfData = try Data(contentsOf: URL(fileURLWithPath: path))
+        guard !elfData.isEmpty else {
+            throw EmulatorControlError.internalError("Built binary for \(clean) at \(path) is empty.")
+        }
+        if on && ramInspector.isVHSPAvailable(),
+           let res = try? await hotSwapApp(name: clean, binaryData: elfData, title: nil, launch: true, persist: true),
+           res.ok && !res.rolledBack {
+            return (build, 0, elfData.count, false)
+        }
+        let op = EmulatorCPIO.PatchOperation(setFiles: [(path: "apps/\(clean)", data: elfData, mode: 0o100755)])
+        let patched = try await patchInitfs(base: "active", operation: op, rebootIfRunning: true)
+        return (build, patched.entryCount, patched.byteCount, patched.rebooted)
+    }
+
     // MARK: - Launch Paths
 
     private func chooseAccelerator(
@@ -1376,8 +1413,13 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             p.currentDirectoryURL = root
             let policy = accelOverride ?? EmulatorAccelPolicy.resolvePolicy(defaults: AgentIsolation.defaults)
             configuredAccelPolicy = EmulatorAccelPolicy.resolvePolicy(defaults: AgentIsolation.defaults)
-            var env = ProcessInfo.processInfo.environment
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+            var env = HermeticToolchain.shared.buildEnvironment(base: ProcessInfo.processInfo.environment)
+            let parts = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
+            let extras = ["/opt/homebrew/bin", "/usr/local/bin"].filter { !parts.contains($0) }
+            if !extras.isEmpty {
+                env["PATH"] = ((env["VIOLET_TOOLCHAIN_DIR"] ?? "").isEmpty ? extras + parts : parts + extras).joined(separator: ":")
+            }
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["VIOLET_PHONE_BAND"] = "1"
             env["VIOLET_VIEWER_RAM"] = dir.appendingPathComponent("ram-path").path
             env["VIOLET_VIEWER_TOUCH"] = pipe.path
@@ -3584,9 +3626,9 @@ extension Emulator {
 
         let localRepo = context.localRepo
             ?? AppDelegate.shared.effectiveLocalRepo
-            ?? (AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : root)
+            ?? (AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : (root ?? osWorkspaceURL))
         guard let localRepo else {
-            throw CapabilityError.unavailable("No local VioletOS checkout is available to build OS app '\(cleanName)'.")
+            throw CapabilityError.unavailable("No local VioletOS checkout or OS workspace is available to build OS app '\(cleanName)'.")
         }
 
         let appDir = localRepo.appendingPathComponent("apps/open/\(cleanName)", isDirectory: true)
@@ -3600,19 +3642,21 @@ extension Emulator {
             throw CapabilityError.unavailable("tools/violet_emu.py not found in \(localRepo.path).")
         }
 
-        // Preflight Command Line Tools cleanly without triggering any GUI prompt.
-        let clt = try? await Self.runSubprocess(
-            executableURL: URL(fileURLWithPath: "/usr/bin/xcode-select"),
-            arguments: ["-p"],
-            currentDirectoryURL: nil,
-            environment: ["PATH": "/usr/bin:/bin"]
-        )
-        guard let clt,
-              clt.exitCode == 0,
-              !clt.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw CapabilityError.unavailable(
-                "Xcode Command Line Tools are not installed (xcode-select -p failed)."
+        // Preflight Command Line Tools only when no hermetic toolchain is active.
+        if HermeticToolchain.shared.toolchainDirectory == nil {
+            let clt = try? await Self.runSubprocess(
+                executableURL: URL(fileURLWithPath: "/usr/bin/xcode-select"),
+                arguments: ["-p"],
+                currentDirectoryURL: nil,
+                environment: ["PATH": "/usr/bin:/bin"]
             )
+            guard let clt,
+                  clt.exitCode == 0,
+                  !clt.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw CapabilityError.unavailable(
+                    "Xcode Command Line Tools are not installed (xcode-select -p failed) and no hermetic toolchain is available."
+                )
+            }
         }
 
         let pythonPath = Self.python(in: localRepo) ?? "/usr/bin/python3"
@@ -3896,6 +3940,7 @@ extension Emulator {
         )
 
         await MainActor.run {
+            AppDelegate.shared.emulatorTenant?.recordStudioInstalledApp(name: cleanName, title: resolvedTitle, bytes: installedBytes)
             AppDelegate.shared.emulatorTenant?.refreshPhoneApps()
         }
 

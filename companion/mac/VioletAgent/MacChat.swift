@@ -196,7 +196,13 @@ final class MacChat: ObservableObject {
         let login = CodexLogin(home: codexHome, binary: binary)
         try? login.prepare()
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
-        let localRepo: URL? = AppDelegate.shared.effectiveLocalRepo
+        let localRepo: URL? = AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL
+        if let localRepo, localRepo == Emulator.shared.osWorkspaceURL, !HermeticToolchain.shared.osWorkspace.isSeeded {
+            try? FileManager.default.createDirectory(at: localRepo, withIntermediateDirectories: true)
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = try? HermeticToolchain.shared.osWorkspace.ensureSeeded()
+            }
+        }
         let chatWorkspace = localRepo ?? workspace
         let chatSandbox = localRepo != nil ? "workspace-write" : "read-only"
         // the model and thinking level chosen in the picker (by default ChatGPT's newest, thinking it through on the

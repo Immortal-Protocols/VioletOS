@@ -25,8 +25,14 @@ import bundle_emulator  # noqa: E402
 import bundle_runtime  # noqa: E402
 import companion_accounts  # noqa: E402
 import shield_models  # noqa: E402
+import sign_and_notarize_macos as snm  # noqa: E402
 import sparkle_framework  # noqa: E402
 from mac_build_utils import clear_xattrs, clone_dir, sha256_file  # noqa: E402
+
+try:
+    import bundle_toolchain  # type: ignore[import-not-found]  # noqa: E402
+except ImportError:
+    bundle_toolchain = None  # type: ignore[assignment]
 
 
 def ensure_xcodeproj(mac_dir: Path, xcodegen_bin: Path | None) -> bool:
@@ -102,6 +108,8 @@ def assemble_app(
     emulator_cache: Path | None,
     emulator_image_dir: Path | None,
     bundle_emulator_flag: bool = True,
+    toolchain_cache: Path | None = None,
+    bundle_toolchain_flag: bool = True,
     fetch: bool = False,
     sign_identity: str = "-",
     skip_codesign: bool = False,
@@ -200,8 +208,28 @@ def assemble_app(
         sup_out = helpers_dir / "emulator-supervisor"
         subprocess.run(["bash", str(sup_build), str(sup_out)], check=True)
 
+    def _bundle_toolchain() -> None:
+        if not bundle_toolchain_flag:
+            return
+        if bundle_toolchain is None:
+            raise SystemExit(
+                "ERROR: companion/mac/scripts/bundle_toolchain.py is not available yet "
+                "(pass --no-toolchain or VIOLET_BUNDLE_TOOLCHAIN=0 to opt out)."
+            )
+        if (
+            toolchain_cache is None
+            or not toolchain_cache.exists()
+            or (toolchain_cache.is_dir() and not (toolchain_cache / "manifest.json").is_file())
+        ):
+            raise SystemExit(
+                f"ERROR: Missing bundled hermetic toolchain ({toolchain_cache}). "
+                "Run '/usr/bin/python3 companion/mac/scripts/bundle_toolchain.py stage' "
+                "or set VIOLET_TOOLCHAIN_CACHE (or pass VIOLET_BUNDLE_TOOLCHAIN=0 / --no-toolchain to opt out)."
+            )
+        bundle_toolchain.bundle_into_app(out_app, toolchain_cache)
+
     # Run independent bundle population steps concurrently using APFS clones
-    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         futs = [
             pool.submit(_stage_and_bundle_clis),
             pool.submit(_stage_and_bundle_shield),
@@ -210,6 +238,7 @@ def assemble_app(
             pool.submit(_bundle_emu),
             pool.submit(_bundle_violet_glass),
             pool.submit(_bundle_emulator_supervisor),
+            pool.submit(_bundle_toolchain),
         ]
         for fut in futs:
             fut.result()
@@ -238,54 +267,69 @@ def assemble_app(
     if not skip_codesign:
         if sign_identity == "-":
             # Staged Sparkle and Emulator binaries are already ad-hoc signed; sign remaining non-signed binaries + app.
-            from mac_build_utils import inspect_macho
+            from itertools import groupby
+
             main_exec = out_app / "Contents" / "MacOS" / info_after["CFBundleExecutable"]
-            for p in sorted(out_app.rglob("*")):
-                if p.is_symlink() or not p.is_file() or p == main_exec:
-                    continue
-                pos = p.as_posix()
-                if "Contents/Frameworks/Sparkle.framework/" in pos or "Contents/Helpers/emulator/" in pos:
-                    continue
-                if inspect_macho(p) is not None:
+            all_machos, all_bundles = snm.collect_sign_targets(out_app, exclude_files={main_exec})
+            adhoc_machos = [
+                p
+                for p in all_machos
+                if "Contents/Frameworks/Sparkle.framework/" not in p.as_posix()
+                and "Contents/Helpers/emulator/" not in p.as_posix()
+            ]
+            adhoc_bundles = [
+                b
+                for b in all_bundles
+                if "Contents/Frameworks/Sparkle.framework" not in b.as_posix()
+            ]
+            with tempfile.TemporaryDirectory(prefix="violet-adhoc-ent-") as ent_tmp:
+                ent_dir = Path(ent_tmp)
+                codex_ent = ent_dir / "codex-helper.entitlements"
+                codex_ent.write_text(snm.CODEX_ENTITLEMENTS_PLIST, encoding="utf-8")
+                rustc_ent = ent_dir / "rustc-helper.entitlements"
+                rustc_ent.write_text(snm.RUSTC_ENTITLEMENTS_PLIST, encoding="utf-8")
+
+                def _sign_adhoc_macho(p: Path) -> None:
                     cmd = ["codesign", "--force", "--sign", "-"]
+                    rel = p.relative_to(out_app).as_posix()
                     if p.name.startswith("codex"):
-                        with tempfile.NamedTemporaryFile("w", suffix=".plist", delete=False) as tf:
-                            tf.write(
-                                '<?xml version="1.0" encoding="UTF-8"?>\n'
-                                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-                                '<plist version="1.0"><dict>'
-                                '<key>com.apple.security.cs.allow-jit</key><true/>'
-                                '<key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>'
-                                '</dict></plist>\n'
-                            )
-                            ce = Path(tf.name)
-                        try:
-                            subprocess.run([*cmd, "--entitlements", str(ce), str(p)], check=True, capture_output=True)
-                        finally:
-                            ce.unlink(missing_ok=True)
-                    else:
-                        subprocess.run([*cmd, str(p)], check=True, capture_output=True)
-            for b in sorted(out_app.rglob("*"), key=lambda x: len(x.parts), reverse=True):
-                if not b.is_symlink() and b.is_dir() and b.name.endswith((".bundle", ".framework", ".app")):
-                    if "Contents/Frameworks/Sparkle.framework" in b.as_posix():
-                        continue
+                        cmd += ["--entitlements", str(codex_ent)]
+                    elif rel == "Contents/Helpers/toolchain/bin/rustc":
+                        cmd += ["--entitlements", str(rustc_ent)]
+                    subprocess.run([*cmd, str(p)], check=True, capture_output=True)
+
+                if adhoc_machos:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(adhoc_machos))) as pool:
+                        for _depth, group_iter in groupby(adhoc_machos, key=lambda p: len(p.parts)):
+                            list(pool.map(_sign_adhoc_macho, list(group_iter)))
+
+            for _depth, group_iter in groupby(adhoc_bundles, key=lambda p: len(p.parts)):
+                for b in group_iter:
                     subprocess.run(["codesign", "--force", "--sign", "-", str(b)], check=True, capture_output=True)
+
+            if (
+                bundle_toolchain_flag
+                and bundle_toolchain is not None
+                and hasattr(bundle_toolchain, "refresh_manifest")
+                and (out_app / "Contents" / "Resources" / "toolchain" / "manifest.json").is_file()
+            ):
+                bundle_toolchain.refresh_manifest(out_app)
+
             app_cmd = ["codesign", "--force", "--sign", "-"]
             if entitlements:
                 app_cmd += ["--entitlements", str(entitlements)]
             subprocess.run([*app_cmd, str(out_app)], check=True, capture_output=True)
         else:
-            import sign_and_notarize_macos as snm
             log_dir = out_app.parent / "sign-logs"
             runner = snm.Runner(log_dir)
-            with tempfile.NamedTemporaryFile("w", suffix=".plist", delete=False) as tf:
-                tf.write(snm.CODEX_ENTITLEMENTS_PLIST)
-                ce = Path(tf.name)
-            try:
+            with tempfile.TemporaryDirectory(prefix="violet-devid-ent-") as ent_tmp:
+                ent_dir = Path(ent_tmp)
+                ce = ent_dir / "codex-helper.entitlements"
+                ce.write_text(snm.CODEX_ENTITLEMENTS_PLIST, encoding="utf-8")
+                re_path = ent_dir / "rustc-helper.entitlements"
+                re_path.write_text(snm.RUSTC_ENTITLEMENTS_PLIST, encoding="utf-8")
                 ent = entitlements or (repo_root / "companion" / "mac" / "VioletAgent" / "VioletAgent.entitlements")
-                snm.sign_bundle_inside_out(runner, out_app, sign_identity, ent, ce)
-            finally:
-                ce.unlink(missing_ok=True)
+                snm.sign_bundle_inside_out(runner, out_app, sign_identity, ent, ce, rustc_entitlements=re_path)
 
     if not skip_codesign:
         cs_v = subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(out_app)], capture_output=True, text=True)
@@ -295,6 +339,13 @@ def assemble_app(
         rep = bundle_emulator.verify_bundled_emulator(out_app, skip_codesign=skip_codesign)
         if not rep["passed"]:
             raise SystemExit(f"Emulator verification failed: {rep['problems']}")
+    if bundle_toolchain_flag:
+        if bundle_toolchain is None:
+            raise SystemExit("bundle_toolchain module unavailable")
+        tc_rel = getattr(bundle_toolchain, "APP_TOOLCHAIN_REL", "Contents/Helpers/toolchain")
+        tc_rep = bundle_toolchain.verify_toolchain(out_app / tc_rel)
+        if not tc_rep.get("passed"):
+            raise SystemExit(f"Toolchain verification failed: {tc_rep.get('problems')}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -316,6 +367,8 @@ def main(argv: list[str] | None = None) -> int:
     p_asm.add_argument("--emulator-cache", type=Path, default=None)
     p_asm.add_argument("--emulator-image-dir", type=Path, default=None)
     p_asm.add_argument("--no-emulator", action="store_true")
+    p_asm.add_argument("--toolchain-cache", type=Path, default=None)
+    p_asm.add_argument("--no-toolchain", action="store_true")
     p_asm.add_argument("--fetch", action="store_true")
     p_asm.add_argument("--sign-identity", default="-")
     p_asm.add_argument("--skip-codesign", action="store_true")
@@ -341,6 +394,8 @@ def main(argv: list[str] | None = None) -> int:
             emulator_cache=args.emulator_cache,
             emulator_image_dir=args.emulator_image_dir,
             bundle_emulator_flag=not args.no_emulator,
+            toolchain_cache=args.toolchain_cache,
+            bundle_toolchain_flag=not args.no_toolchain,
             fetch=args.fetch,
             sign_identity=args.sign_identity,
             skip_codesign=args.skip_codesign,

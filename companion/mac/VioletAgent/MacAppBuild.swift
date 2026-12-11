@@ -8,9 +8,10 @@ import Foundation
 enum MacAppBuild {
     struct Result { let ok: Bool; let path: String?; let seconds: Double; let check: String; let error: String }
 
-    /// a Python new enough for the build tools (the checkout's venv first, then uv's or Homebrew's)
+    /// a Python new enough for the build tools (hermetic toolchain first, then checkout venv, uv, or Homebrew)
     static var python: String? {
-        Emulator.python(in: AppDelegate.shared.effectiveLocalRepo ?? AppDelegate.shared.repo)
+        HermeticToolchain.shared.pythonExecutable
+            ?? Emulator.python(in: AppDelegate.shared.effectiveLocalRepo ?? AppDelegate.shared.repo)
     }
 
     /// Build `name` inside `folder`, off the main thread.
@@ -53,20 +54,33 @@ enum MacAppBuild {
 
         return await withCheckedContinuation { done in
             DispatchQueue.global(qos: .userInitiated).async {
+                let fm = FileManager.default
                 let p = Process()
-                if let buildRepo, let pythonPath {
+                let resolvedPython = HermeticToolchain.shared.pythonExecutable ?? pythonPath
+                let buildScript = validatedFolder.appendingPathComponent("build")
+                let scriptText = (try? String(contentsOf: buildScript, encoding: .utf8)) ?? ""
+                if let buildRepo, let resolvedPython,
+                   !fm.fileExists(atPath: buildScript.path) || scriptText.contains("tools/agent_build.py") {
                     let script = buildRepo.appendingPathComponent("tools/agent_build.py")
-                    p.executableURL = URL(fileURLWithPath: pythonPath)
+                    p.executableURL = URL(fileURLWithPath: resolvedPython)
                     p.arguments = [script.path, "build", cleanName, validatedFolder.path]
                 } else {
                     p.executableURL = URL(fileURLWithPath: "/bin/sh")
-                    p.arguments = [validatedFolder.appendingPathComponent("build").path, cleanName]
+                    p.arguments = [buildScript.path, cleanName]
                 }
                 p.currentDirectoryURL = validatedFolder
-                var env = ProcessInfo.processInfo.environment
-                if let pythonPath { env["VIOLET_HOST_PYTHON"] = pythonPath }
+                var env = HermeticToolchain.shared.buildEnvironment(
+                    base: ProcessInfo.processInfo.environment,
+                    workspace: validatedFolder,
+                    support: supportDir
+                )
+                if let resolvedPython { env["VIOLET_HOST_PYTHON"] = resolvedPython }
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
-                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+                let parts = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
+                let extras = ["/opt/homebrew/bin", "/usr/local/bin"].filter { !parts.contains($0) }
+                if !extras.isEmpty {
+                    env["PATH"] = ((env["VIOLET_TOOLCHAIN_DIR"] ?? "").isEmpty ? extras + parts : parts + extras).joined(separator: ":")
+                }
                 p.environment = env
                 let out = Pipe()
                 p.standardOutput = out
