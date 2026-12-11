@@ -438,7 +438,7 @@ final class HostModel: ObservableObject {
 
     /// Promotes all currently active staged drafts to the paired physical Violet phone (or queues them if offline).
     func promoteAllActiveToPhysicalPhone(done: @escaping (Bool, String) -> Void) {
-        let active = promotionService.activePromotions
+        let active = promotionService.activePromotionsInSendOrder
         guard !active.isEmpty else {
             done(true, "Everything is already in sync.")
             return

@@ -429,6 +429,18 @@ fn unblur(c: &mut Canvas) {
     });
 }
 
+/// Restores sharp top-edge rows if a partial redraw rect `r` intersects the blurred top edge,
+/// so bounding-box unions (`dirty = dirty.union(r)`) can never bake blurred pixels into `EDGE.clean`.
+fn unblur_if_touched(c: &mut Canvas, r: Rect) {
+    let touched = EDGE.with(|e| {
+        let rows = e.borrow().rows as i32;
+        rows > 0 && r.y0 < rows && r.y1 > 0
+    });
+    if touched {
+        unblur(c);
+    }
+}
+
 /// A pull begun on what the screen shows now, sharp: the glass is taken off first, so blurred
 /// rows never become the pull's picture.
 fn begin_pull(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fonts) -> pull::Pull {
@@ -3556,16 +3568,19 @@ fn main() {
                 };
                 let area = if moved { home.picture_rect(i) } else { home.changed_picture(&s, i, before) };
                 if let Some(r) = area {
+                    unblur_if_touched(&mut c, r);
                     home.draw(&mut c, &fonts, &s, r);
                     dirty = dirty.union(r);
                 }
             }
             // (9 Dec) the build on Home's picture, drawn by a pen round and round, or growing
             if let Some(r) = home.changed_update(&s, before) {
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             }
             if let Some(r) = home.changed_build(&s, before) {
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             }
@@ -3579,18 +3594,22 @@ fn main() {
                 }
                 key_said = says;
                 let r = key::area();
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             } else if let Some(r) = home.key_moving(&s) {
                 // while it moves (its width, its words, its line, its pulse): every frame
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             } else if let Some(r) = home.changed_key(&s, before) {
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             }
             // (9 Dec) the first run's key while the phone joins a network: its ring turns
             if let Some(r) = home.changed_setup(&s, before) {
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             }
@@ -3727,6 +3746,7 @@ fn main() {
                         if let Some(r) = home.tile_rect(i) {
                             let r = r.intersect(screen_bounds);
                             if !r.is_empty() {
+                                unblur_if_touched(&mut c, r);
                                 land::draw_apart(&mut c, &mut apart, r, |cv, part| home.draw(cv, &fonts, &s, part));
                                 over_key(&mut c, &home, &s, r);
                                 dirty = dirty.union(r);
@@ -4718,5 +4738,45 @@ mod preview {
         let kept = super::filter_dismissed_offer(Some(newer), &mut dismissed);
         assert_eq!(kept.as_ref().map(|o| o.offer_id.as_str()), Some("off-2"));
         assert!(dismissed.is_none());
+    }
+
+    #[test]
+    fn disjoint_partial_redraw_in_top_edge_does_not_bake_blur_into_clean() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+        let s = state(0);
+        let mut home = super::bento::Home::new();
+        home.scroll = 120.0;
+        let mut c = violet::Canvas::new(violet::W, violet::H);
+        // Paint a high-contrast sharp pattern in the top edge so blur visibly changes pixels.
+        for y in 0..240 {
+            for x in 0..violet::W {
+                c.px[y * violet::W + x] = if (x / 8 + y / 8) % 2 == 0 { 0xFF10_1010 } else { 0xFFF0_F0F0 };
+            }
+        }
+        let sharp_snapshot = c.px[..240 * violet::W].to_vec();
+        let bounds = c.bounds();
+        super::glaze(&mut c, bounds, &home, &s);
+
+        // Simulate two disjoint partial redraws: one in the top-right blur band, one lower-left.
+        // Without `unblur_if_touched`, `dirty = r_top_right.union(r_bottom_left)` spans the
+        // untouched top-left blurred region and bakes blurred pixels into `EDGE.clean`.
+        let r_top_right = violet::Rect::new(500, 10, 650, 90);
+        let r_bottom_left = violet::Rect::new(20, 400, 200, 520);
+        super::unblur_if_touched(&mut c, r_top_right);
+        c.fill(r_top_right, 0xFF38_B2AC);
+        super::unblur_if_touched(&mut c, r_bottom_left);
+        c.fill(r_bottom_left, 0xFF38_B2AC);
+        let dirty = r_top_right.union(r_bottom_left);
+        super::glaze(&mut c, dirty, &home, &s);
+
+        // Unblur for scroll: untouched top-left pixels (x=20..400, y=10..90) must remain 100% sharp!
+        super::unblur(&mut c);
+        for y in 10..90 {
+            for x in 20..400 {
+                let idx = y * violet::W + x;
+                assert_eq!(c.px[idx], sharp_snapshot[idx], "top-edge pixel ({x},{y}) was corrupted by blur during disjoint partial redraw");
+            }
+        }
     }
 }

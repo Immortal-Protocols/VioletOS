@@ -320,6 +320,17 @@ final class PromotionService: ObservableObject {
             .sorted { $0.createdAt > $1.createdAt }
     }
 
+    /// Active promotions ordered oldest-first (`localSeq` ascending) so batch `Send`
+    /// delivers the newest staged draft last and it wins the phone's single-slot offer card.
+    var activePromotionsInSendOrder: [StagedPromotion] {
+        items
+            .filter { $0.state.isActive }
+            .sorted { lhs, rhs in
+                if lhs.localSeq != rhs.localSeq { return lhs.localSeq < rhs.localSeq }
+                return lhs.createdAt < rhs.createdAt
+            }
+    }
+
     /// Look up the latest promotion for a given `(kind, targetName)`.
     func latestPromotion(kind: PromotionKind, targetName: String) -> StagedPromotion? {
         let key = "\(kind.rawValue):\(targetName)"

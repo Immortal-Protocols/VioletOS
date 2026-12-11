@@ -270,6 +270,15 @@ private func runAll() throws {
         "Tampered appName must fail VOVL1\\0 signature verification"
     )
 
+    // 9. activePromotionsInSendOrder delivers oldest-first so newest wins the phone's single-slot offer card.
+    let orderDir = FileManager.default.temporaryDirectory.appendingPathComponent("promo-order-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: orderDir) }
+    let orderSvc = PromotionService(supportDirectory: orderDir)
+    let first = orderSvc.stage(kind: .osOverlay, targetName: "music", title: "Music", summary: "v1")
+    let second = orderSvc.stage(kind: .osOverlay, targetName: "home", title: "Home", summary: "v2")
+    let sendOrder = orderSvc.activePromotionsInSendOrder
+    try check(sendOrder.map(\.id) == [first.id, second.id], "Expected oldest-first send order so newest wins single-slot offer")
+
     print("PromotionServiceHost: ALL PASSED")
 }
 
