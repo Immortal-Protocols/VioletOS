@@ -98,6 +98,22 @@ final class HostModel: ObservableObject {
         workspaceTemplate = hasLocalCheckout
             ? repo.appendingPathComponent("build/agent-workspace-template", isDirectory: true)
             : support.appendingPathComponent("agent-workspace-template", isDirectory: true)
+        let tcSupport = support
+        let tcRepo = repo
+        let tcHasLocalCheckout = hasLocalCheckout
+        let tcWorkspaceTemplate = workspaceTemplate
+        let tcStockRuntime = bundledRuntime.flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+        HermeticToolchain.configureSharedContext {
+            HermeticToolchainContext(
+                environment: ProcessInfo.processInfo.environment,
+                bundleURL: Bundle.main.bundleURL,
+                support: tcSupport,
+                repo: tcRepo,
+                hasLocalCheckout: tcHasLocalCheckout,
+                stockRuntime: tcStockRuntime,
+                workspaceTemplate: tcWorkspaceTemplate
+            )
+        }
         let isolatedCompanion = !hasLocalCheckout
             || BundledEmulatorSource.discover() != nil
             || AgentIsolation.isIsolated

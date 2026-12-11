@@ -10,6 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/"tools"))
+import violet_toolchain as tc
 PORT = ROOT / "platform/sel4"
 BUILD = ROOT / "build/sel4"
 FACTORY = ROOT / "build/xt2163dl/S3RHS32.20-42-13-2-3-2/stock"
@@ -80,16 +81,29 @@ def main():
         fcntl.flock(lock,fcntl.LOCK_EX)
         build_target(target,out)
 
+def _kernel_python():
+    venv_py = ROOT / "build/sel4/venv/bin/python3"
+    if venv_py.exists():
+        return venv_py
+    for cand in (tc.toolchain_bin("python3", repo=ROOT), tc.toolchain_bin("python3.12", repo=ROOT),
+                 tc.find_python_310_plus(repo=ROOT)):
+        if cand and subprocess.run([str(cand), "-c", "import ply, jinja2, yaml"], capture_output=True).returncode == 0:
+            return cand
+    sys.exit("Run make setup once to install the kernel build's Python dependencies.")
+
+
 def build_target(target,out):
-    ndk=Path(os.environ.get("ANDROID_NDK_HOME",Path.home()/"Library/Android/sdk/ndk/28.2.13676358"))
-    bins=list(ndk.glob("toolchains/llvm/prebuilt/*/bin/clang"))
-    if not bins:
-        sys.exit("Set ANDROID_NDK_HOME to the Android NDK 28.2.13676358 directory.")
+    clang = tc.find_llvm_bin("clang", repo=ROOT)
+    objdump = tc.find_llvm_bin("llvm-objdump", repo=ROOT)
+    if not clang or not objdump:
+        sys.exit("Install the hermetic toolchain or set ANDROID_NDK_HOME to the Android NDK 28.2.13676358 directory.")
     env=os.environ.copy()
-    py=ROOT/"build/sel4/venv/bin/python3"
-    if not py.exists():
-        sys.exit("Run make setup once to install the kernel build's Python dependencies.")
-    env.update(PATH=os.pathsep.join([str(py.parent),str(bins[0].parent),env["PATH"]]),
+    py = _kernel_python()
+    cmake = tc.find_cmake(repo=ROOT, env=env)
+    ninja = tc.find_ninja(repo=ROOT, env=env)
+    dtc = tc.find_dtc(repo=ROOT, env=env)
+    tool_dirs = [str(p.parent) for p in (py, clang, cmake, ninja, dtc) if p is not None]
+    env.update(PATH=os.pathsep.join([*dict.fromkeys(tool_dirs), env.get("PATH", "")]),
                CMAKE_POLICY_VERSION_MINIMUM="3.5")
     def run(*args):
         subprocess.run(args,env=env,check=True)
@@ -134,11 +148,11 @@ def build_target(target,out):
     update(headers/"ellis"/constants,(headers/"imx8mm-evk"/constants).read_bytes())
     if target=="qemu":
         update(plat/"factory-base.dts",(board/"qemu.dts").read_bytes())
-        run("dtc","-q","-I","dts","-O","dtb","-o",out/"handoff.dtb",board/"qemu.dts")
+        run(dtc or "dtc","-q","-I","dts","-O","dtb","-o",out/"handoff.dtb",board/"qemu.dts")
     else:
         from phone_image import factory_dtb
         update(out/"base.dtb",factory_dtb(stock.read_bytes()))
-        factory_dts = subprocess.check_output(["dtc","-q","-I","dtb","-O","dts",out/"base.dtb"])
+        factory_dts = subprocess.check_output([dtc or "dtc","-q","-I","dtb","-O","dts",out/"base.dtb"])
         controller = b"\n\tinterrupt-controller@0c000000 {"
         if factory_dts.count(controller) != 1:
             sys.exit("Expected one Ellis GIC node in the factory device tree.")
@@ -151,7 +165,7 @@ def build_target(target,out):
     derived=None if target=="qemu" else delta.handset_base(hashlib.sha256(stock.read_bytes()).hexdigest(),(plat/"factory-base.dts").read_bytes())
     delta.enforce_tree(src,BUILD/"downloads"/(KERNEL[0]+".tar.gz"),derived)
     kernel=out/"kernel"
-    run("cmake","-GNinja","-S",src,"-B",kernel,"-DCMAKE_TOOLCHAIN_FILE="+str(src/"llvm.cmake"),
+    run(cmake or "cmake","-GNinja","-S",src,"-B",kernel,"-DCMAKE_TOOLCHAIN_FILE="+str(src/"llvm.cmake"),
         "-DTRIPLE=arm-none-eabi","-DPYTHON3="+str(py),"-DKernelPlatform=ellis",
         "-DVioletQemuBoard="+("ON" if target=="qemu" else "OFF"),"-DKernelSel4Arch=aarch32","-DKernelIsMCS="+("ON" if os.environ.get("VIOLET_MCS")=="1" else "OFF"),"-DKernelPrinting=OFF",
         "-DKernelDebugBuild=OFF","-DKernelVerificationBuild=OFF","-DKernelArmExportVCNTUser=ON",
@@ -174,9 +188,9 @@ def build_target(target,out):
     generated+=["include/interfaces/sel4_client.h","arch_include/arm/sel4/arch/invocation.h",
                 "sel4_arch_include/aarch32/sel4/sel4_arch/invocation.h",
                 "sel4_arch_include/aarch32/sel4/sel4_arch/types_gen.h"]
-    run("ninja","-C",kernel,"kernel.elf",*["libsel4/"+f for f in generated])
+    run(ninja or "ninja","-C",kernel,"kernel.elf",*["libsel4/"+f for f in generated])
     # Only the secure-monitor stubs delta.json lists may contain an SMC instruction.
-    delta.enforce_smc(subprocess.check_output([bins[0].with_name("llvm-objdump"),"-d",kernel/"kernel.elf"],text=True))
+    delta.enforce_smc(subprocess.check_output([objdump,"-d",kernel/"kernel.elf"],text=True))
     run(py,PORT/"loader/build.py",target,stock)
 
 if __name__=="__main__":

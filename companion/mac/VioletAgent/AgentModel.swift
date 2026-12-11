@@ -539,7 +539,15 @@ final class AgentModel: ObservableObject {
         if host.hasLocalCheckout, let key = phone?.key, key == host.legacyWorkspaceOwner {
             args.append(repo.appendingPathComponent("build/agent-workspace").path)
         }
-        return await AgentSetupTool.run("/usr/bin/python3", args, log: support.appendingPathComponent("workspace-clone.log"))
+        let python = HermeticToolchain.shared.pythonExecutable
+            ?? Emulator.python(in: repo)
+            ?? "/usr/bin/python3"
+        let env = HermeticToolchain.shared.buildEnvironment(
+            base: AgentSetupTool.withoutChariot(ProcessInfo.processInfo.environment),
+            workspace: workspace,
+            support: host.support
+        )
+        return await AgentSetupTool.run(python, args, log: support.appendingPathComponent("workspace-clone.log"), environment: env)
     }
 
     func recheckCodexInstallation() {
@@ -2835,8 +2843,17 @@ final class AgentModel: ObservableObject {
                     return
                 }
                 let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-                p.environment = ProcessInfo.processInfo.environment.merging(["VIOLET_ARCH": arch]) { _, new in new }
+                let py = HermeticToolchain.shared.pythonExecutable
+                    ?? Emulator.python(in: self.repo)
+                    ?? "/usr/bin/python3"
+                p.executableURL = URL(fileURLWithPath: py)
+                var env = HermeticToolchain.shared.buildEnvironment(
+                    base: ProcessInfo.processInfo.environment,
+                    workspace: self.workspace,
+                    support: self.host.support
+                )
+                env["VIOLET_ARCH"] = arch
+                p.environment = env
                 p.arguments = [self.repo.appendingPathComponent("tools/build_python_package.py").path, package.path]
                 p.standardOutput = FileHandle.nullDevice
                 do {
@@ -3009,6 +3026,17 @@ final class AgentModel: ObservableObject {
         phoneAppsFreeBytes = cached.freeBytes
         phoneAppsPythonInstalled = cached.pythonInstalled
         recognizePreviouslyBuiltApp(cached.apps, on: key)
+    }
+
+    @MainActor func recordStudioInstalledApp(name: String, title: String, bytes: Int) {
+        recordInstalledPhoneApp(name: name, title: title, bytes: bytes)
+    }
+
+    /// Preferred workspace for App Studio edits & builds on this phone.
+    var studioWorkspaceURL: URL {
+        UserAppWorkspaceHelper.isWorkspace(workspace)
+            ? workspace
+            : HermeticToolchain.shared.userAppStudio.studioWorkspace
     }
 
     private func recordInstalledPhoneApp(name: String, title: String, bytes: Int) {

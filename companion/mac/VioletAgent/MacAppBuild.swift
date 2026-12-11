@@ -8,20 +8,44 @@ import Foundation
 enum MacAppBuild {
     struct Result { let ok: Bool; let path: String?; let seconds: Double; let check: String; let error: String }
 
-    /// a Python new enough for the build tools (the checkout's venv first, then uv's or Homebrew's)
-    static var python: String? { Emulator.python(in: AppDelegate.shared.repo) }
+    /// a Python new enough for the build tools (hermetic toolchain first, then checkout venv, uv, or Homebrew)
+    static var python: String? {
+        HermeticToolchain.shared.pythonExecutable ?? Emulator.python(in: AppDelegate.shared.repo)
+    }
 
     /// `./build NAME` in `folder`, off the main thread
     static func run(_ name: String, in folder: URL) async -> Result {
         await withCheckedContinuation { done in
             DispatchQueue.global(qos: .userInitiated).async {
+                let fm = FileManager.default
                 let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/bin/sh")
-                p.arguments = [folder.appendingPathComponent("build").path, name]
+                let agentBuild = AppDelegate.shared.repo.appendingPathComponent("tools/agent_build.py")
+                let buildScript = folder.appendingPathComponent("build")
+                let scriptText = (try? String(contentsOf: buildScript, encoding: .utf8)) ?? ""
+                if let python,
+                   fm.fileExists(atPath: agentBuild.path),
+                   !fm.fileExists(atPath: buildScript.path) || scriptText.contains("tools/agent_build.py") {
+                    p.executableURL = URL(fileURLWithPath: python)
+                    p.arguments = [agentBuild.path, "build", name, folder.path]
+                } else {
+                    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+                    p.arguments = [buildScript.path, name]
+                }
                 p.currentDirectoryURL = folder
-                var env = ProcessInfo.processInfo.environment
+                var env = HermeticToolchain.shared.buildEnvironment(
+                    base: ProcessInfo.processInfo.environment,
+                    workspace: folder,
+                    support: AppDelegate.shared.support
+                )
                 if let python { env["VIOLET_HOST_PYTHON"] = python }
-                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+                let parts = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
+                if (env["VIOLET_TOOLCHAIN_DIR"] ?? "").isEmpty {
+                    let extras = ["/opt/homebrew/bin", "/usr/local/bin"].filter { !parts.contains($0) }
+                    env["PATH"] = (extras + parts).joined(separator: ":")
+                } else {
+                    let extras = ["/opt/homebrew/bin", "/usr/local/bin"].filter { !parts.contains($0) }
+                    env["PATH"] = (parts + extras).joined(separator: ":")
+                }
                 p.environment = env
                 let out = Pipe()
                 p.standardOutput = out

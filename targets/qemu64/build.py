@@ -22,6 +22,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "targets/board"))
 sys.path.insert(0, str(REPO / "tools"))
 import violet_build_cas as cas
+import violet_toolchain as tc
 # The open apps' image, where tools/run.py loads it (as on AArch32), and the
 # most a bound manifest may cover there.
 APPS_PA = 0x4a000000
@@ -31,13 +32,17 @@ import image as layout
 
 
 def find_rustc():
-    rustc = os.environ.get("RUSTC") or shutil.which("rustc")
-    local = REPO / "build/spike1/rustup/toolchains/1.91.1-aarch64-apple-darwin/bin/rustc"
-    if not rustc and local.exists():
-        rustc = local
+    rustc = tc.find_rustc("aarch64-unknown-none", repo=REPO)
     if not rustc:
         sys.exit("Install Rust and run rustup target add aarch64-unknown-none")
     return str(rustc)
+
+
+def _llvm_sibling(cc, name):
+    sib = Path(cc).with_name(name)
+    if sib.is_file():
+        return sib
+    return tc.find_llvm_bin(name, repo=REPO) or sib
 
 
 def symbols(nm, elf):
@@ -71,8 +76,12 @@ def kernel_tools(kernel):
         data = json.loads(tools_meta.read_text())
         incs = data.get("incs", [])
         if incs and all(Path(a[2:]).is_dir() for a in incs):
-            return Path(data["cc"]), incs
-    line = next(s for s in subprocess.check_output(["ninja", "-C", kernel, "-t", "commands", "sel4"], text=True).splitlines()
+            cc_p = Path(data["cc"])
+            if not cc_p.is_file():
+                cc_p = tc.find_llvm_bin("clang", repo=REPO) or cc_p
+            return cc_p, incs
+    ninja_bin = tc.find_ninja(repo=REPO) or "ninja"
+    line = next(s for s in subprocess.check_output([ninja_bin, "-C", kernel, "-t", "commands", "sel4"], text=True).splitlines()
                 if " -c " in s and s.endswith("/sel4_bootinfo.c"))
     args = shlex.split(line)
     incs = [a for a in args if a.startswith("-I") and ("libsel4" in a or "autoconf" in a or "gen_config" in a)]
@@ -106,7 +115,7 @@ def boot_image(out, board, kernel, root, root_entry, common, run, verify=None):
     regions = board["memory"]["regions"]
     address = lambda name, key="pa": boards.number(regions[name][key], name)
     cc = Path(common[0])
-    ld, objcopy = (cc.with_name(n) for n in ("ld.lld", "llvm-objcopy"))
+    ld, objcopy = (_llvm_sibling(cc, n) for n in ("ld.lld", "llvm-objcopy"))
     root_va = address("root", "va")
     if len(root) > address("root", "size"):
         sys.exit(f"the root task is {len(root):#x} bytes, over its {address('root', 'size'):#x}-byte region")
@@ -142,7 +151,7 @@ def boot_image(out, board, kernel, root, root_entry, common, run, verify=None):
         run([ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "verify.ld", "verify.o", "verify-manifest.o",
              "--start-group", *objects, "--end-group", "-o", "verify.elf"])
         run([objcopy, "-O", "binary", "verify.elf", "verify.bin"])
-        marks = symbols(cc.with_name("llvm-nm"), out / "verify.elf")
+        marks = symbols(_llvm_sibling(cc, "llvm-nm"), out / "verify.elf")
         # Its bss and stack are in the image, zeroed: nothing it reads is left from before.
         verifier = (out / "verify.bin").read_bytes().ljust(marks["verify_end"] - verifier_pa, b"\0")
         if verifier_pa + len(verifier) > loader_pa + address("loader", "size"):
@@ -203,7 +212,7 @@ def build(out):
 
     # The C compiler and libsel4 include paths the kernel build itself uses.
     cc, incs = kernel_tools(kernel)
-    ld, objcopy, nm = (cc.with_name(n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
+    ld, objcopy, nm = (_llvm_sibling(cc, n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
     common = c_flags(cc, board)
     rustc = find_rustc()
     rust = [rustc, "--edition=2021", "--target=" + arch["rust_target"], "-Cpanic=abort", "-Copt-level=s", "-Ccodegen-units=1",

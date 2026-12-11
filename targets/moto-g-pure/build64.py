@@ -64,6 +64,7 @@ sys.path.insert(0, str(REPO / "targets/board"))
 sys.path.insert(0, str(REPO / "image/packages"))
 sys.path.insert(0, str(REPO / "tools"))
 sys.path.insert(0, str(REPO / "targets/qemu64"))
+import violet_toolchain as tc
 
 
 def module(name, path):
@@ -97,7 +98,7 @@ def link_loader(out, work, kernel_elf, probe_stage=None, cores=None):
     # The cores to start: the kernel's (test_boot.py links QEMU's, which has fewer).
     if cores is not None:
         defines = [d for d in defines if not d.startswith("-DVIOLET_CORES=")] + [f"-DVIOLET_CORES={cores}"]
-    ld, objcopy, nm = (cc.with_name(n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
+    ld, objcopy, nm = (qemu64._llvm_sibling(cc, n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
     work.mkdir(parents=True, exist_ok=True)
 
     def run(command):
@@ -152,7 +153,17 @@ def link_loader(out, work, kernel_elf, probe_stage=None, cores=None):
         loader_defines.append(f"-DVIOLET_PROBE64_STAGE={probe_stage}")
     fdt = REPO / "build/sel4/dtc-1.7.2/libfdt"
     ndk = cc.parent.parent / "sysroot/usr/include"
-    headers = ["-I" + str(fdt), "-isystem", ndk / "aarch64-linux-android", "-isystem", ndk]
+    if not ndk.is_dir():
+        nb = tc.ndk_bin_dir()
+        if nb:
+            ndk = nb.parent / "sysroot/usr/include"
+    headers = ["-I" + str(fdt)]
+    if ndk.is_dir():
+        headers += ["-isystem", ndk / "aarch64-linux-android", "-isystem", ndk]
+    else:
+        musl_sys = tc.find_musl_sysroot("aarch64", repo=REPO)
+        if musl_sys:
+            headers += ["-isystem", musl_sys / "include"]
     objects = []
     for source in [REPO / "boot/loader/loader64.S", REPO / "boot/loader/loader.c",
                    REPO / "platform/sel4/loader/strings.c", work / "payload.S"] + \
@@ -197,7 +208,7 @@ def build(out, stock_path, probe_stage=None):
     kernel_build = module("violet_kernel64", REPO / "kernel/sel4/aarch64/build.py")
     kernel = kernel_build.build(out, "moto", Path(stock_path))
     cc, incs = qemu64.kernel_tools(kernel)
-    ld, objcopy, nm = (cc.with_name(n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
+    ld, objcopy, nm = (qemu64._llvm_sibling(cc, n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
     stack = module("qemu64_stack_build", REPO / "targets/qemu64/stack.py")
     rustc = stack.find_rustc(boards.ARCHES[ARCH]["rust_target"])
     common = [cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin",

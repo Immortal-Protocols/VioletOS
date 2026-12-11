@@ -26,98 +26,65 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
+import violet_toolchain as tc
 
-OK_X20_HOST_TOOLS = Path.home() / "Documents/Codex/2026-11-23/ok-x20/work/host-tools"
-DEFAULT_NDK = Path.home() / "Library/Android/sdk/ndk/28.2.13676358"
+OK_X20_HOST_TOOLS = tc.OK_X20_HOST_TOOLS
+DEFAULT_NDK = tc.ndk_root()
 DEFAULT_UV_PYTHON_GLOB = str(Path.home() / ".local/share/uv/python/cpython-3.1*/bin/python3*")
 
 
-def _checkout_roots() -> list[Path]:
+def _effective_root(args: argparse.Namespace | None = None) -> Path:
+    raw = getattr(args, "root", None) if args is not None else None
+    return Path(raw).expanduser().resolve() if raw else ROOT
+
+
+def _bind_module_root(mod, root: Path) -> None:
+    if getattr(mod, "ROOT", None) == root:
+        return
+    mod.ROOT = root
+    if hasattr(mod, "ARCHES"):
+        mod.ARCHES["aarch32"]["seal"] = root / "build/open-toolchain/relro-seal.o"
+        mod.ARCHES["aarch64"]["seal"] = root / "build/open-toolchain/aarch64/relro-seal.o"
+    if hasattr(mod, "DEFAULT"):
+        mod.DEFAULT = root / "build/agent-workspace"
+    if hasattr(mod, "TEMPLATE"):
+        mod.TEMPLATE = root / "tools/agent-workspace"
+    if hasattr(mod, "WORK"):
+        work = root / "build/open-toolchain"
+        mod.WORK = work
+        mod.SYSROOT = work / "sysroot"
+        mod.PYROOT = work / "python-root"
+        if hasattr(mod, "TARGETS") and "aarch32" in mod.TARGETS and "aarch64" in mod.TARGETS:
+            mod.TARGETS["aarch32"] = mod.Target("aarch32", mod.FLAGS, "arm-linux-musleabihf", "arm-android", work)
+            mod.TARGETS["aarch64"] = mod.Target("aarch64", mod.TARGETS["aarch64"].flags, "aarch64-linux-musl", "aarch64-android", work / "aarch64")
+
+
+def _checkout_roots(repo: Path = ROOT) -> list[Path]:
     """Return current checkout followed by main git worktree root, if distinct."""
-    roots = [ROOT]
-    proc = subprocess.run(
-        ["git", "rev-parse", "--git-common-dir"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-    )
-    common = proc.stdout.strip()
-    if proc.returncode == 0 and common:
-        main_root = (ROOT / common).resolve().parent
-        if main_root != ROOT and main_root.is_dir():
-            roots.append(main_root)
-    return roots
+    return tc.checkout_roots(repo)
 
 
-def _find_python_310_plus() -> Path | None:
-    candidates: list[str] = []
-    if sys.version_info >= (3, 10):
-        candidates.append(sys.executable)
-    for root in _checkout_roots():
-        candidates.append(str(root / "build/sel4/venv/bin/python3"))
-    for name in ("python3.13", "python3.12", "python3.11", "python3.10"):
-        found = shutil.which(name)
-        if found:
-            candidates.append(found)
-    candidates.extend(sorted(glob.glob(DEFAULT_UV_PYTHON_GLOB), reverse=True))
-    candidates.extend(sorted(glob.glob("/opt/homebrew/opt/python@3.*/bin/python3.*"), reverse=True))
-    for cand in candidates:
-        p = Path(cand)
-        if not p.is_file():
-            continue
-        chk = subprocess.run(
-            [str(p), "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"],
-            capture_output=True,
-        )
-        if chk.returncode == 0:
-            return p
+def _find_python_310_plus(repo: Path = ROOT) -> Path | None:
+    return tc.find_python_310_plus(repo=repo)
+
+
+def _find_rustc_for_target(target: str, repo: Path = ROOT) -> Path | None:
+    rustc = tc.find_rustc(target, repo=repo)
+    if rustc is None:
+        return None
+    if tc.find_cargo(rustc, repo=repo) is not None:
+        return rustc
     return None
 
 
-def _find_rustc_for_target(target: str) -> Path | None:
-    import build_initfs
-
-    candidates: list[Path] = []
-    for env_key in ("VIOLET_HOST_RUSTC", "RUSTC"):
-        val = os.environ.get(env_key)
-        if val:
-            candidates.append(Path(val))
-    which_rustc = shutil.which("rustc")
-    if which_rustc:
-        candidates.append(Path(which_rustc))
-    for root in _checkout_roots():
-        for p in sorted(glob.glob(str(root / "build/*/rustup/toolchains/*/bin/rustc"))):
-            candidates.append(Path(p))
-        p_ok = root / "build/host-tools/rustup/toolchains/1.91.1-aarch64-apple-darwin/bin/rustc"
-        candidates.append(p_ok)
-    candidates.append(OK_X20_HOST_TOOLS / "rustup/toolchains/1.91.1-aarch64-apple-darwin/bin/rustc")
-    candidates.append(Path.home() / ".rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc")
-
-    seen: set[Path] = set()
-    for rustc in candidates:
-        if rustc in seen or not rustc.is_file():
-            continue
-        seen.add(rustc)
-        sysroot_p = subprocess.run([str(rustc), "--print", "sysroot"], capture_output=True, text=True)
-        sysroot = sysroot_p.stdout.strip()
-        if sysroot and (Path(sysroot) / "lib/rustlib" / target).is_dir():
-            # Ensure matching cargo exists beside rustc or fallback.
-            if (rustc.parent / "cargo").is_file() or shutil.which("cargo"):
-                return rustc
-    return None
-
-
-def _configured_build_env(rust_target: str | None = None) -> dict[str, str]:
-    env = dict(os.environ)
+def _configured_build_env(rust_target: str | None = None, repo: Path = ROOT) -> dict[str, str]:
+    arch = "aarch32" if rust_target and "armv7" in rust_target else "aarch64"
+    env = tc.apply_build_env(os.environ, arch=arch, rust_target=rust_target, repo=repo)
     path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-
-    # Prepend Android SDK cmake/ninja, NDK llvm, dtc, and host-tools if present.
     extra_bins: list[Path] = []
     ndk = Path(env.get("ANDROID_NDK_HOME", DEFAULT_NDK))
     if ndk.is_dir():
         env.setdefault("ANDROID_NDK_HOME", str(ndk))
-        for p in sorted(ndk.glob("toolchains/llvm/prebuilt/*/bin")):
-            extra_bins.append(p)
     for p in sorted((Path.home() / "Library/Android/sdk/cmake").glob("*/bin"), reverse=True):
         extra_bins.append(p)
     local_bin = Path.home() / ".local/bin"
@@ -125,36 +92,10 @@ def _configured_build_env(rust_target: str | None = None) -> dict[str, str]:
         extra_bins.append(local_bin)
     if (OK_X20_HOST_TOOLS / "bin").is_dir():
         extra_bins.append(OK_X20_HOST_TOOLS / "bin")
-    for root in _checkout_roots():
-        dtc_dir = root / "build/sel4/dtc-1.7.2"
-        if (dtc_dir / "dtc").is_file():
-            extra_bins.append(dtc_dir)
-    if (OK_X20_HOST_TOOLS / "dtc-1.7.2").is_dir():
-        extra_bins.append(OK_X20_HOST_TOOLS / "dtc-1.7.2")
-
-    if rust_target:
-        rustc = _find_rustc_for_target(rust_target)
-        if rustc is not None:
-            env.setdefault("VIOLET_HOST_RUSTC", str(rustc))
-            env.setdefault("RUSTC", str(rustc))
-            extra_bins.insert(0, rustc.parent)
-
-    # Reuse sibling checkout cargo crate cache if local build/cargo-home is absent.
-    if "CARGO_HOME" not in env:
-        local_ch = ROOT / "build/cargo-home"
-        if local_ch.is_dir():
-            env["CARGO_HOME"] = str(local_ch)
-        else:
-            for root in _checkout_roots()[1:]:
-                sib_ch = root / "build/cargo-home"
-                if sib_ch.is_dir():
-                    env["CARGO_HOME"] = str(sib_ch)
-                    break
-
-    for bin_dir in reversed(extra_bins):
+    for bin_dir in extra_bins:
         s = str(bin_dir)
         if bin_dir.is_dir() and s not in path_parts:
-            path_parts.insert(0, s)
+            path_parts.append(s)
     env["PATH"] = os.pathsep.join(path_parts)
     return env
 
@@ -162,43 +103,51 @@ def _configured_build_env(rust_target: str | None = None) -> dict[str, str]:
 def _run_build_app_in_subproc_if_env_needed(args: argparse.Namespace) -> int:
     start = time.monotonic()
     arch = args.arch or "aarch64"
+    root = _effective_root(args)
+    if str(root / "tools") not in sys.path and (root / "tools").is_dir():
+        sys.path.insert(0, str(root / "tools"))
 
     if args.workspace:
         import agent_build
         import build_initfs
 
-        env = _configured_build_env(build_initfs.ARCHES[arch]["target"])
+        _bind_module_root(build_initfs, root)
+        _bind_module_root(agent_build, root)
+        env = _configured_build_env(build_initfs.ARCHES[arch]["target"], repo=root)
+        agent_script = (root / "tools/agent_build.py") if (root / "tools/agent_build.py").is_file() else (TOOLS_DIR / "agent_build.py")
         cmd = [
             sys.executable,
-            str(TOOLS_DIR / "agent_build.py"),
+            str(agent_script),
             "build",
             args.name,
             str(Path(args.workspace).resolve()),
         ]
         env["VIOLET_ARCH"] = arch
-        proc = subprocess.run(cmd, cwd=ROOT, env=env)
+        proc = subprocess.run(cmd, cwd=root, env=env)
         return proc.returncode
 
-    builtin_dir = ROOT / "apps/open" / args.name
+    builtin_dir = root / "apps/open" / args.name
     if not builtin_dir.is_dir():
         # Fallback: default agent workspace if requested app exists there.
         import agent_build
 
+        _bind_module_root(agent_build, root)
         ws_default = agent_build.DEFAULT
         if (ws_default / "apps" / args.name).is_dir() or (ws_default / "python" / args.name).is_dir():
             args.workspace = str(ws_default)
             return _run_build_app_in_subproc_if_env_needed(args)
-        raise SystemExit(f"App {args.name!r} not found under {ROOT / 'apps/open'} (and no --workspace provided)")
+        raise SystemExit(f"App {args.name!r} not found under {root / 'apps/open'} (and no --workspace provided)")
 
     import build_initfs
     import elf_check
 
+    _bind_module_root(build_initfs, root)
     arch = build_initfs.arch_of(arch)
     target = build_initfs.ARCHES[arch]["target"]
-    env_bootstrap = _configured_build_env(target)
+    env_bootstrap = _configured_build_env(target, repo=root)
     os.environ.update(env_bootstrap)
 
-    work = ROOT / "build" / ("sel4/qemu-aarch64/initfs-build" if arch == "aarch64" else "sel4/qemu/initfs-build")
+    work = root / "build" / ("sel4/qemu-aarch64/initfs-build" if arch == "aarch64" else "sel4/qemu/initfs-build")
     work.mkdir(parents=True, exist_ok=True)
     allow_fixed = elf_check.fixed_allowed()
 
@@ -222,7 +171,7 @@ def _run_build_app_in_subproc_if_env_needed(args: argparse.Namespace) -> int:
         ]
         if args.offline:
             cmd.append("--offline")
-        proc = subprocess.run(cmd, cwd=ROOT / "apps", env=cenv)
+        proc = subprocess.run(cmd, cwd=root / "apps", env=cenv)
         if proc.returncode != 0:
             seconds = round(time.monotonic() - start, 2)
             print(json.dumps({"ok": False, "name": args.name, "package": pkg, "arch": arch, "seconds": seconds}))
@@ -262,7 +211,7 @@ def _run_build_app_in_subproc_if_env_needed(args: argparse.Namespace) -> int:
         raise SystemExit(f"Unsupported app layout for single-binary build: {builtin_dir}")
 
     data = out_bin.read_bytes()
-    fixed_ok = {f"apps/{args.name}"} if elf_check.fixed_test_program(ROOT, builtin_dir) else set()
+    fixed_ok = {f"apps/{args.name}"} if elf_check.fixed_test_program(root, builtin_dir) else set()
     elf_check.check({f"apps/{args.name}": data}, fixed_ok=fixed_ok, allow_fixed=allow_fixed, arch=arch)
     seconds = round(time.monotonic() - start, 2)
     print(
@@ -283,13 +232,14 @@ def _run_build_app_in_subproc_if_env_needed(args: argparse.Namespace) -> int:
 
 def cmd_build_os(args: argparse.Namespace) -> int:
     start = time.monotonic()
-    py = _find_python_310_plus()
+    root = _effective_root(args)
+    py = _find_python_310_plus(repo=root)
     if py is None:
         raise SystemExit("Python >= 3.10 is required to build the QEMU OS image (tools/requirements-sel4.txt)")
 
-    env = _configured_build_env("aarch64-unknown-linux-musl")
+    env = _configured_build_env("aarch64-unknown-linux-musl", repo=root)
     # Also ensure bare-metal aarch64-unknown-none toolchain is resolvable if separate.
-    rustc_none = _find_rustc_for_target("aarch64-unknown-none")
+    rustc_none = _find_rustc_for_target("aarch64-unknown-none", repo=root)
     if rustc_none is not None:
         env["RUSTC"] = str(rustc_none)
         env["VIOLET_HOST_RUSTC"] = str(rustc_none)
@@ -298,13 +248,14 @@ def cmd_build_os(args: argparse.Namespace) -> int:
             env["PATH"] = f"{rustc_none.parent}{os.pathsep}{env['PATH']}"
 
     if args.initfs_only:
-        out_dir = Path(args.out).resolve()
+        out_dir = Path(args.out).resolve() if args.out else (root / "build/sel4/qemu-aarch64")
         out_dir.mkdir(parents=True, exist_ok=True)
         out_cpio = out_dir / "initfs.cpio"
-        cmd = [str(py), str(TOOLS_DIR / "build_initfs.py"), str(out_cpio), "--arch", "aarch64"]
+        initfs_py = (root / "tools/build_initfs.py") if (root / "tools/build_initfs.py").is_file() else (TOOLS_DIR / "build_initfs.py")
+        cmd = [str(py), str(initfs_py), str(out_cpio), "--arch", "aarch64"]
         if args.skip:
             env["VIOLET_OPEN_SKIP"] = args.skip
-        proc = subprocess.run(cmd, cwd=ROOT, env=env)
+        proc = subprocess.run(cmd, cwd=root, env=env)
         seconds = round(time.monotonic() - start, 2)
         if proc.returncode != 0:
             print(json.dumps({"ok": False, "initfs": str(out_cpio), "seconds": seconds}))
@@ -323,19 +274,19 @@ def cmd_build_os(args: argparse.Namespace) -> int:
         return 0
 
     if not args.skip_setup:
-        musl64 = ROOT / "build/open-toolchain/aarch64/sysroot/lib/libc.a"
-        venv_deps = ROOT / "build/sel4/venv/.deps"
+        musl64 = root / "build/open-toolchain/aarch64/sysroot/lib/libc.a"
+        venv_deps = root / "build/sel4/venv/.deps"
         if not venv_deps.is_file() or not musl64.is_file():
-            targets = ["setup"] + ([] if musl64.is_file() else [str(musl64.relative_to(ROOT))])
-            subprocess.run(["make", f"PYTHON={py}", *targets], cwd=ROOT, env=env, check=True)
+            targets = ["setup"] + ([] if musl64.is_file() else [str(musl64.relative_to(root))])
+            subprocess.run(["make", f"PYTHON={py}", *targets], cwd=root, env=env, check=True)
 
-    out_dir = Path(args.out).resolve()
-    venv_py = ROOT / "build/sel4/venv/bin/python3"
+    out_dir = Path(args.out).resolve() if args.out else (root / "build/sel4/qemu-aarch64")
+    venv_py = root / "build/sel4/venv/bin/python3"
     runner_py = venv_py if venv_py.is_file() else py
-    cmd = [str(runner_py), str(ROOT / "targets/qemu64/stack.py"), "--out", str(out_dir)]
+    cmd = [str(runner_py), str(root / "targets/qemu64/stack.py"), "--out", str(out_dir)]
     if args.skip:
         env["VIOLET_OPEN_SKIP"] = args.skip
-    proc = subprocess.run(cmd, cwd=ROOT, env=env)
+    proc = subprocess.run(cmd, cwd=root, env=env)
     seconds = round(time.monotonic() - start, 2)
     if proc.returncode != 0:
         print(json.dumps({"ok": False, "out": str(out_dir), "seconds": seconds}))
@@ -662,10 +613,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--arch", default="aarch64", choices=("aarch64", "aarch32"))
     p_app.add_argument("--workspace", help="Optional agent workspace directory (delegates to tools/agent_build.py)")
     p_app.add_argument("--cargo-target-dir", help="Override CARGO_TARGET_DIR for built-in app builds")
+    p_app.add_argument("--root", help="Optional writable VioletOS workspace/checkout root override")
     p_app.add_argument("--offline", action="store_true", help="Pass --offline to cargo build")
 
     p_os = sp.add_parser("build-os", help="Build full AArch64 QEMU OS (qemu64.bin, qemu64.json, initfs.cpio)")
-    p_os.add_argument("--out", default=str(ROOT / "build/sel4/qemu-aarch64"), help="Output directory")
+    p_os.add_argument("--out", default=None, help="Output directory (default <root>/build/sel4/qemu-aarch64)")
+    p_os.add_argument("--root", help="Optional writable VioletOS workspace/checkout root override")
     p_os.add_argument("--initfs-only", action="store_true", help="Only rebuild initfs.cpio")
     p_os.add_argument("--skip", default="", help="Comma-separated VIOLET_OPEN_SKIP list")
     p_os.add_argument("--skip-setup", action="store_true", help="Skip make setup / musl check")

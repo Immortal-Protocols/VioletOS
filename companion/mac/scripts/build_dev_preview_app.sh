@@ -6,6 +6,7 @@
 # Usage:
 #   companion/mac/scripts/build_dev_preview_app.sh \
 #     [--image-dir /path/to/build/sel4/qemu-aarch64] \
+#     [--toolchain-cache /path/to/build/toolchain/staged] [--no-toolchain] \
 #     [--out-dir /path/to/build/preview-mac] \
 #     [--sign-identity <sha1|->] [--skip-dmg] [--dmg-format ULFO|UDZO]
 set -euo pipefail
@@ -23,6 +24,8 @@ CLI_ARCHIVES="${VIOLET_CLI_ARCHIVES:-$REPO_ROOT/build/cli-archives}"
 SHIELD_STAGE="${VIOLET_SHIELD_STAGE:-$REPO_ROOT/build/shield}"
 EMULATOR_CACHE="${VIOLET_EMULATOR_CACHE:-$REPO_ROOT/build/emulator-cache}"
 EMULATOR_IMAGE_DIR="${VIOLET_EMULATOR_IMAGE_DIR:-$REPO_ROOT/build/sel4/qemu-aarch64}"
+BUNDLE_TOOLCHAIN="${VIOLET_BUNDLE_TOOLCHAIN:-1}"
+TOOLCHAIN_CACHE="${VIOLET_TOOLCHAIN_CACHE:-$REPO_ROOT/build/toolchain/staged}"
 SPARKLE_PUBLIC_ED_KEY="${VIOLET_SPARKLE_PUBLIC_ED_KEY:-V7WLxh8CtcT3P/8WCpCcBxxtrWmK/6rLcwagxslgPcg=}"
 SIGN_IDENTITY="${VIOLET_PREVIEW_SIGN_IDENTITY:-6E1739CEBD219E54CDA4421ABE2496ADBBA3A4FF}"
 SWIFT_COMP_MODE="${VIOLET_SWIFT_COMPILATION_MODE:-incremental}"
@@ -41,6 +44,8 @@ while [[ $# -gt 0 ]]; do
     --sign-identity) SIGN_IDENTITY="$2"; shift 2 ;;
     --skip-dmg) SKIP_DMG=1; shift ;;
     --dmg-format) DMG_FORMAT="$2"; shift 2 ;;
+    --toolchain-cache) TOOLCHAIN_CACHE="$2"; shift 2 ;;
+    --no-toolchain) BUNDLE_TOOLCHAIN=0; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -48,6 +53,11 @@ done
 if [[ ! -f "$EMULATOR_IMAGE_DIR/qemu64.json" ]]; then
   echo "ERROR: VioletOS emulator image not found at $EMULATOR_IMAGE_DIR/qemu64.json" >&2
   echo "Run 'make qemu-image' or pass --image-dir <path>" >&2
+  exit 1
+fi
+if [[ "$BUNDLE_TOOLCHAIN" != "0" && ! -e "$TOOLCHAIN_CACHE" ]]; then
+  echo "ERROR: Hermetic toolchain cache not found at $TOOLCHAIN_CACHE" >&2
+  echo "Run '/usr/bin/python3 $SCRIPT_DIR/bundle_toolchain.py stage' or set VIOLET_TOOLCHAIN_CACHE (or pass VIOLET_BUNDLE_TOOLCHAIN=0 / --no-toolchain)" >&2
   exit 1
 fi
 
@@ -104,6 +114,13 @@ if [[ ! -d "$BUILT_APP" ]]; then
   exit 1
 fi
 
+TOOLCHAIN_ARGS=()
+if [[ "$BUNDLE_TOOLCHAIN" != "0" ]]; then
+  TOOLCHAIN_ARGS=(--toolchain-cache "$TOOLCHAIN_CACHE")
+else
+  TOOLCHAIN_ARGS=(--no-toolchain)
+fi
+
 OUT_APP="$OUT_DIR/$PREVIEW_APP_NAME"
 echo "Assembling & signing $PREVIEW_APP_NAME ($SIGN_IDENTITY)..."
 /usr/bin/python3 "$SCRIPT_DIR/assemble_release_app.py" assemble \
@@ -116,6 +133,7 @@ echo "Assembling & signing $PREVIEW_APP_NAME ($SIGN_IDENTITY)..."
   --shield-stage "$SHIELD_STAGE" \
   --emulator-cache "$EMULATOR_CACHE" \
   --emulator-image-dir "$EMULATOR_IMAGE_DIR" \
+  "${TOOLCHAIN_ARGS[@]}" \
   --fetch \
   --sign-identity "$SIGN_IDENTITY" \
   --entitlements "$MAC_DIR/VioletAgent/VioletAgent.entitlements" \
@@ -180,6 +198,9 @@ qemu_libs = dir_bytes(app / "Contents/Helpers/emulator/lib")
 emu_image = dir_bytes(app / "Contents/Resources/Emulator/image")
 emu_lic = dir_bytes(app / "Contents/Resources/Emulator/LICENSES")
 emu_total = qemu_bin + qemu_libs + emu_image + emu_lic
+tc_helpers = dir_bytes(app / "Contents/Helpers/toolchain")
+tc_resources = dir_bytes(app / "Contents/Resources/toolchain")
+tc_total = tc_helpers + tc_resources
 
 print(f"Preview .app:            {app}")
 print(f"Total .app uncompressed: {fmt(total_app)}")
@@ -188,7 +209,10 @@ print(f"    qemu-system-aarch64: {fmt(qemu_bin)}")
 print(f"    emulator dylibs:     {fmt(qemu_libs)}")
 print(f"    VioletOS image:      {fmt(emu_image)}")
 print(f"    emulator LICENSES:   {fmt(emu_lic)}")
-print(f"  Non-emulator app:      {fmt(total_app - emu_total)}")
+print(f"  Toolchain total:       {fmt(tc_total)}")
+print(f"    toolchain Mach-Os:   {fmt(tc_helpers)}")
+print(f"    toolchain data:      {fmt(tc_resources)}")
+print(f"  Non-emu/tc app:        {fmt(total_app - emu_total - tc_total)}")
 if zip_p.is_file():
     print(f"Compressed .zip:         {fmt(zip_p.stat().st_size)}  ({zip_p.name})")
 if dmg_p.is_file():

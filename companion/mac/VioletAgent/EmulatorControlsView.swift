@@ -199,6 +199,13 @@ struct EmulatorControlsView: View {
     @State private var confirmFactoryReset = false
     @State private var copiedSocket = false
     @State private var autoRefreshLogs = true
+    @State private var toolchainStatusText = HermeticToolchain.shared.statusLine
+    @State private var osComponents: [String] = []
+    @State private var selectedComponent = "home"
+    @State private var osFiles: [String] = []
+    @State private var selectedFile = "src/main.rs"
+    @State private var componentSource = ""
+    @State private var loadedComponentSource = ""
     private let logTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     private var status: EmulatorOSStatus { emulator.osStatus }
@@ -234,6 +241,7 @@ struct EmulatorControlsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     osLayerCard
+                    osComponentStudioCard
                     logsCard
                     developerSocketCard
                 }
@@ -241,12 +249,16 @@ struct EmulatorControlsView: View {
             }
         }
         .padding(22)
-        .frame(width: 680, height: 660)
+        .frame(width: 680, height: 740)
         .background(Violet.ground)
         .onAppear {
             emulator.refreshOSStatus()
+            toolchainStatusText = HermeticToolchain.shared.statusLine
+            loadOSStudio()
             reloadLogs()
         }
+        .onChange(of: selectedComponent) { _, _ in loadFilesForSelectedComponent() }
+        .onChange(of: selectedFile) { _, _ in loadSelectedFileSource() }
         .onChange(of: selectedLog) { _, _ in reloadLogs() }
         .onReceive(logTimer) { _ in
             if autoRefreshLogs { reloadLogs() }
@@ -335,6 +347,24 @@ struct EmulatorControlsView: View {
                 if status.appsBound {
                     kvRow("Verified Boot", "/apps hash bound in VBM1")
                 }
+                HStack(alignment: .center, spacing: 8) {
+                    Text("Toolchain")
+                        .font(Violet.text(12))
+                        .foregroundStyle(Violet.inkSoft)
+                        .frame(width: 96, alignment: .leading)
+                    Text(toolchainStatusText)
+                        .font(Violet.text(12).monospacedDigit())
+                        .foregroundStyle(Violet.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .accessibilityIdentifier("toolchainStatusText")
+                    Spacer()
+                    Button("Verify") { verifyToolchain() }
+                        .buttonStyle(Pill(kind: .plain, height: 24))
+                        .disabled(busy)
+                        .accessibilityLabel("Verify Toolchain")
+                        .accessibilityIdentifier("verifyToolchainButton")
+                }
                 if status.stockUpdateAvailable {
                     Text("A newer Stock OS version is bundled in this app. Reset OS to Stock when ready to switch.")
                         .font(Violet.text(11.5))
@@ -373,6 +403,96 @@ struct EmulatorControlsView: View {
                     .disabled(busy)
             }
             .padding(.top, 2)
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
+    }
+
+    private var componentSourceDirty: Bool {
+        componentSource != loadedComponentSource
+    }
+
+    private var osComponentStudioCard: some View {
+        let canEdit = HermeticToolchain.shared.osWorkspace.canModify
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Caps("OS COMPONENT STUDIO")
+                if componentSourceDirty {
+                    Text("Edited")
+                        .font(Violet.text(11).weight(.medium))
+                        .foregroundStyle(Violet.live)
+                }
+                Spacer()
+                if !osComponents.isEmpty, !selectedComponent.isEmpty, !selectedFile.isEmpty {
+                    Text("\(selectedComponent)/\(selectedFile)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Violet.inkSoft)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            if !canEdit || osComponents.isEmpty {
+                Text("No editable VioletOS component sources are available here. Attach a VioletOS checkout or use a full Violet Agent bundle.")
+                    .font(Violet.text(12))
+                    .foregroundStyle(Violet.inkSoft)
+            } else {
+                HStack(spacing: 10) {
+                    Picker("Component", selection: $selectedComponent) {
+                        ForEach(osComponents, id: \.self) { comp in
+                            Text(comp).tag(comp)
+                        }
+                    }
+                    .frame(maxWidth: 220)
+                    .accessibilityLabel("OS Component")
+                    .accessibilityIdentifier("osStudioComponentPicker")
+
+                    Picker("File", selection: $selectedFile) {
+                        ForEach(osFiles, id: \.self) { file in
+                            Text(file).tag(file)
+                        }
+                    }
+                    .frame(maxWidth: 300)
+                    .accessibilityLabel("OS Component File")
+                    .accessibilityIdentifier("osStudioFilePicker")
+
+                    Spacer()
+                }
+
+                TextEditor(text: $componentSource)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(Violet.ink)
+                    .scrollContentBackground(.hidden)
+                    .padding(8)
+                    .frame(height: 200)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
+                    .accessibilityLabel("OS Component Source")
+                    .accessibilityIdentifier("osStudioSourceEditor")
+
+                HStack(spacing: 8) {
+                    Button("Rebuild & Apply") { rebuildAndApplyComponent() }
+                        .buttonStyle(Pill(kind: .dark, height: 28))
+                        .disabled(busy || selectedComponent.isEmpty || selectedFile.isEmpty)
+                        .accessibilityLabel("Rebuild & Apply")
+                        .accessibilityIdentifier("osStudioRebuildButton")
+
+                    Button("Save Source") { saveComponentSource() }
+                        .buttonStyle(Pill(kind: .raised, height: 28))
+                        .disabled(busy || !componentSourceDirty || selectedComponent.isEmpty || selectedFile.isEmpty)
+                        .accessibilityLabel("Save Source")
+                        .accessibilityIdentifier("osStudioSaveButton")
+
+                    Spacer()
+
+                    Button("Reset Source") { resetComponentSource() }
+                        .buttonStyle(Pill(kind: .plain, height: 28))
+                        .disabled(busy || selectedComponent.isEmpty)
+                        .accessibilityLabel("Reset Source")
+                        .accessibilityIdentifier("osStudioResetButton")
+                }
+            }
         }
         .padding(14)
         .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
@@ -518,6 +638,108 @@ struct EmulatorControlsView: View {
     private func reloadLogs() {
         if let res = try? emulator.readLogs(source: selectedLog.rawValue, tail: 300) {
             logText = res.text
+        }
+    }
+
+    private func verifyToolchain() {
+        toolchainStatusText = HermeticToolchain.shared.statusLine
+        let check = HermeticToolchain.shared.verify()
+        if check.ok, let root = check.root {
+            actionStatus = "Toolchain verified (\(root.path))."
+            actionIsError = false
+        } else {
+            actionStatus = "Toolchain check failed: missing \(check.missing.joined(separator: ", "))."
+            actionIsError = true
+        }
+    }
+
+    private func loadOSStudio() {
+        let components = HermeticToolchain.shared.osWorkspace.components()
+        osComponents = components
+        if !components.contains(selectedComponent) {
+            selectedComponent = components.contains("home") ? "home" : (components.first ?? "")
+        }
+        loadFilesForSelectedComponent()
+    }
+
+    private func loadFilesForSelectedComponent() {
+        guard !selectedComponent.isEmpty else {
+            osFiles = []
+            selectedFile = ""
+            componentSource = ""
+            loadedComponentSource = ""
+            return
+        }
+        let files = HermeticToolchain.shared.osWorkspace.sourceFiles(component: selectedComponent)
+        osFiles = files
+        if !files.contains(selectedFile) {
+            selectedFile = files.contains("src/main.rs") ? "src/main.rs" : (files.first ?? "")
+        }
+        loadSelectedFileSource()
+    }
+
+    private func loadSelectedFileSource() {
+        guard !selectedComponent.isEmpty, !selectedFile.isEmpty else {
+            componentSource = ""
+            loadedComponentSource = ""
+            return
+        }
+        do {
+            let text = try HermeticToolchain.shared.osWorkspace.read(component: selectedComponent, file: selectedFile)
+            loadedComponentSource = text
+            componentSource = text
+        } catch {
+            loadedComponentSource = ""
+            componentSource = ""
+            actionStatus = error.localizedDescription
+            actionIsError = true
+        }
+    }
+
+    private func saveComponentSource() {
+        guard !selectedComponent.isEmpty, !selectedFile.isEmpty else { return }
+        do {
+            try HermeticToolchain.shared.osWorkspace.write(
+                component: selectedComponent,
+                file: selectedFile,
+                contents: componentSource
+            )
+            loadedComponentSource = componentSource
+            actionStatus = "Saved \(selectedComponent)/\(selectedFile)."
+            actionIsError = false
+        } catch {
+            actionStatus = error.localizedDescription
+            actionIsError = true
+        }
+    }
+
+    private func rebuildAndApplyComponent() {
+        let comp = selectedComponent
+        let file = selectedFile
+        let source = componentSource
+        let dirty = componentSourceDirty
+        runAction {
+            if dirty, !file.isEmpty {
+                try HermeticToolchain.shared.osWorkspace.write(component: comp, file: file, contents: source)
+                loadedComponentSource = source
+            }
+            let res = try await emulator.rebuildAndApplyOSComponent(name: comp)
+            let secs = String(format: "%.1fs", res.build.seconds)
+            return res.rebooted
+                ? "Rebuilt and applied \(comp) in \(secs) — emulator rebooted."
+                : "Rebuilt and applied \(comp) in \(secs) to active OS override."
+        }
+    }
+
+    private func resetComponentSource() {
+        let comp = selectedComponent
+        guard !comp.isEmpty else { return }
+        runAction {
+            try await Task.detached(priority: .userInitiated) {
+                try HermeticToolchain.shared.osWorkspace.reset(component: comp)
+            }.value
+            loadFilesForSelectedComponent()
+            return "Reset \(comp) back to stock source."
         }
     }
 

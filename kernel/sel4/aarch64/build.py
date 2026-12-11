@@ -31,6 +31,7 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from plain_path import plain
 import violet_build_cas as cas
+import violet_toolchain as tc
 BOARD = ROOT / "platform/sel4/board"
 MANIFEST = HERE / "delta.json"
 SHARED = HERE.parent / "delta.json"
@@ -113,7 +114,8 @@ def handset_tree(stock):
     with __import__("tempfile").TemporaryDirectory() as scratch:
         dtb = Path(scratch) / "base.dtb"
         dtb.write_bytes(factory_dtb(Path(stock).read_bytes()))
-        dts = subprocess.check_output(["dtc", "-q", "-I", "dtb", "-O", "dts", dtb])
+        dtc_bin = tc.find_dtc(repo=ROOT) or "dtc"
+        dts = subprocess.check_output([dtc_bin, "-q", "-I", "dtb", "-O", "dts", dtb])
         controller = b"\n\tinterrupt-controller@0c000000 {"
         if dts.count(controller) == 1:
             dts = dts.replace(controller, b"\n\tgic: " + controller.lstrip())
@@ -244,10 +246,10 @@ def _kernel_cas_key(manifest, parent, target, stock, clang_bin, py):
         cas.sha256_file(archive),
         cas.sha256_file(dtc_archive),
         cas.tool_version(clang_bin, "--version"),
-        cas.tool_version("cmake", "--version"),
-        cas.tool_version("ninja", "--version"),
+        cas.tool_version(tc.find_cmake(repo=ROOT) or "cmake", "--version"),
+        cas.tool_version(tc.find_ninja(repo=ROOT) or "ninja", "--version"),
         cas.tool_version(py, "--version"),
-        cas.tool_version("dtc", "--version") if target == "moto" else "",
+        cas.tool_version(tc.find_dtc(repo=ROOT) or "dtc", "--version") if target == "moto" else "",
     ]
     for p in board_files:
         parts.append(f"{p.name}:{cas.sha256_file(p)}")
@@ -273,7 +275,8 @@ def _cas_meta_valid(cas_dir):
 
 def _save_kernel_cas(cas_dir, src_plain, kernel_plain, cc_bin):
     import shlex
-    cmds = subprocess.check_output(["ninja", "-C", kernel_plain, "-t", "commands", "sel4"], text=True).splitlines()
+    ninja_bin = tc.find_ninja(repo=ROOT) or "ninja"
+    cmds = subprocess.check_output([ninja_bin, "-C", kernel_plain, "-t", "commands", "sel4"], text=True).splitlines()
     line = next(s for s in cmds if " -c " in s and s.endswith("/sel4_bootinfo.c"))
     args = shlex.split(line)
     raw_incs = [a[2:] for a in args if a.startswith("-I") and ("libsel4" in a or "autoconf" in a or "gen_config" in a)]
@@ -319,17 +322,11 @@ def _save_kernel_cas(cas_dir, src_plain, kernel_plain, cc_bin):
 
 
 def _ensure_build_tools_on_path():
-    """Ensure cmake/ninja (Android SDK CMake fallback on macOS) are discoverable via PATH."""
-    import shutil
+    """Ensure cmake/ninja/dtc (hermetic toolchain or Android SDK CMake fallback) are discoverable via PATH."""
     extra = []
-    for tool in ("cmake", "ninja"):
-        if not shutil.which(tool):
-            found = next(
-                iter(sorted((Path.home() / "Library/Android/sdk/cmake").glob(f"*/bin/{tool}"), reverse=True)),
-                None,
-            )
-            if found:
-                extra.append(str(found.parent))
+    for tool in (tc.find_cmake(repo=ROOT), tc.find_ninja(repo=ROOT), tc.find_dtc(repo=ROOT)):
+        if tool:
+            extra.append(str(tool.parent))
     if extra:
         cur = os.environ.get("PATH", "")
         os.environ["PATH"] = os.pathsep.join([*dict.fromkeys(extra), *([cur] if cur else [])])
@@ -395,35 +392,37 @@ def build(out, target="qemu", stock=None):
         sys.exit("kernel/sel4/aarch64: target qemu, or moto with the factory boot image")
     _ensure_build_tools_on_path()
     parent = _module("violet_kernel_build", HERE.parent / "build.py")
-    ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
-    bins = list(ndk.glob("toolchains/llvm/prebuilt/*/bin/clang"))
-    if not bins:
-        sys.exit("Set ANDROID_NDK_HOME to the Android NDK 28.2.13676358 directory.")
-    py = ROOT / "build/sel4/venv/bin/python3"
-    if not py.exists():
-        sys.exit("Run make setup once to install the kernel build's Python dependencies.")
+    clang_bin = tc.find_llvm_bin("clang", repo=ROOT)
+    objdump_bin = tc.find_llvm_bin("llvm-objdump", repo=ROOT)
+    if not clang_bin or not objdump_bin:
+        sys.exit("Install the hermetic toolchain or set ANDROID_NDK_HOME to the Android NDK 28.2.13676358 directory.")
+    py = parent._kernel_python()
     manifest = load()
     errors = source_errors(manifest)
     if errors:
         sys.exit("Kernel delta check failed (kernel/sel4/aarch64/delta.json):\n  " + "\n  ".join(errors))
-    cas_key, archive = _kernel_cas_key(manifest, parent, target, stock, bins[0], py)
+    cas_key, archive = _kernel_cas_key(manifest, parent, target, stock, clang_bin, py)
     cas_entry = cas.cas_dir(ROOT, "kernel64", cas_key)
     out.mkdir(parents=True, exist_ok=True)
     meta = _cas_meta_valid(cas_entry)
     if meta is not None:
         with (out / "build.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            return _materialize_kernel_cas(cas_entry, meta, out, bins[0], cas_key)
+            return _materialize_kernel_cas(cas_entry, meta, out, clang_bin, cas_key)
 
     env = os.environ.copy()
-    env.update(PATH=os.pathsep.join([str(py.parent), str(bins[0].parent), env["PATH"]]),
+    cmake_bin = tc.find_cmake(repo=ROOT, env=env)
+    ninja_bin = tc.find_ninja(repo=ROOT, env=env)
+    dtc_bin = tc.find_dtc(repo=ROOT, env=env)
+    tool_dirs = [str(p.parent) for p in (py, clang_bin, cmake_bin, ninja_bin, dtc_bin) if p is not None]
+    env.update(PATH=os.pathsep.join([*dict.fromkeys(tool_dirs), env.get("PATH", "")]),
                CMAKE_POLICY_VERSION_MINIMUM="3.5")
     with cas.cas_lock(cas_entry.parent / f".{cas_key}.lock"):
         meta = _cas_meta_valid(cas_entry)
         if meta is not None:
             with (out / "build.lock").open("a+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                return _materialize_kernel_cas(cas_entry, meta, out, bins[0], cas_key)
+                return _materialize_kernel_cas(cas_entry, meta, out, clang_bin, cas_key)
         with (out / "build.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             src = out / "upstream"
@@ -437,7 +436,7 @@ def build(out, target="qemu", stock=None):
                 shutil.rmtree(out / "kernel")
             (out / "kernel").mkdir(exist_ok=True)
             subprocess.run([
-                "cmake", "-GNinja", "-S", src, "-B", kernel, "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
+                str(cmake_bin or "cmake"), "-GNinja", "-S", src, "-B", kernel, "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
                 "-DTRIPLE=aarch64-none-elf", "-DPYTHON3=" + str(py), "-DKernelPlatform=ellis",
                 "-DKernelSel4Arch=aarch64", "-DKernelIsMCS=OFF", "-DKernelPrinting=OFF",
                 "-DKernelDebugBuild=OFF", "-DKernelVerificationBuild=OFF",
@@ -451,14 +450,14 @@ def build(out, target="qemu", stock=None):
             generated += ["include/interfaces/sel4_client.h", "arch_include/arm/sel4/arch/invocation.h",
                           "sel4_arch_include/aarch64/sel4/sel4_arch/invocation.h",
                           "sel4_arch_include/aarch64/sel4/sel4_arch/types_gen.h"]
-            subprocess.run(["ninja", "-C", kernel, "kernel.elf", *["libsel4/" + f for f in generated]], env=env, check=True)
-            listing = subprocess.check_output([bins[0].with_name("llvm-objdump"), "-d", kernel / "kernel.elf"], text=True)
+            subprocess.run([str(ninja_bin or "ninja"), "-C", kernel, "kernel.elf", *["libsel4/" + f for f in generated]], env=env, check=True)
+            listing = subprocess.check_output([objdump_bin, "-d", kernel / "kernel.elf"], text=True)
             allowed = set(manifest["smc"]["functions"]) if target == "moto" else set()
             sites = set(map(str, delta.smc_sites(listing))) - allowed
             if sites:
                 sys.exit("Kernel delta check failed: SMC instruction in " + ", ".join(sorted(sites)))
-            meta = _save_kernel_cas(cas_entry, src, kernel, bins[0])
-            return _materialize_kernel_cas(cas_entry, meta, out, bins[0], cas_key)
+            meta = _save_kernel_cas(cas_entry, src, kernel, clang_bin)
+            return _materialize_kernel_cas(cas_entry, meta, out, clang_bin, cas_key)
 
 
 def main():
