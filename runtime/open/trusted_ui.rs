@@ -1055,9 +1055,9 @@ impl Runtime {
         {
             return Err("busy");
         }
-        let text = alloc::format!("Allow custom builds from {}?", mac_name);
-        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_PAIR).with_arg(ENROLL_PROMPT_PID);
-        m.put_text(text.as_bytes());
+        let title = if mac_name.len() > 24 { &mac_name[..24] } else { mac_name };
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_INSTALL_APPS).with_arg(ENROLL_PROMPT_PID);
+        m.put_text(title.as_bytes());
         if call(m).op == OK {
             st().enroll_prompt = Some((ENROLL_PROMPT_PID, pubkey, String::from(mac_name)));
             note("local mac enroll prompt");
