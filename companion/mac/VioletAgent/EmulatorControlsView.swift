@@ -199,6 +199,8 @@ struct EmulatorControlsView: View {
     @State private var confirmFactoryReset = false
     @State private var copiedSocket = false
     @State private var autoRefreshLogs = true
+    @State private var injectText = ""
+    @State private var installedAppNames: [String] = []
     private let logTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     private var status: EmulatorOSStatus { emulator.osStatus }
@@ -233,6 +235,7 @@ struct EmulatorControlsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    shmControlCard
                     osLayerCard
                     logsCard
                     developerSocketCard
@@ -246,6 +249,7 @@ struct EmulatorControlsView: View {
         .onAppear {
             emulator.refreshOSStatus()
             reloadLogs()
+            refreshShmApps()
         }
         .onChange(of: selectedLog) { _, _ in reloadLogs() }
         .onReceive(logTimer) { _ in
@@ -300,6 +304,138 @@ struct EmulatorControlsView: View {
                 .buttonStyle(Pill(kind: .dark, height: 30))
                 .keyboardShortcut(.cancelAction)
         }
+    }
+
+    private var shmControlCard: some View {
+        let shm = emulator.ramInspector.shmRing
+        let t = emulator.shmTelemetry
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Caps("UNIFIED SHARED-MEMORY RING (VSHM)")
+                Spacer()
+                Text(shm.isGuestReady ? "Ready · Epoch \(t?.bootEpoch ?? 1)" : (shm.isDisplayReady ? "Display ready" : "Inactive"))
+                    .font(Violet.text(11.5).monospacedDigit())
+                    .foregroundStyle(shm.isGuestReady ? Violet.live : Violet.inkSoft)
+            }
+
+            if let t {
+                HStack(spacing: 8) {
+                    shmBadge(t.locked ? "Locked" : "Unlocked", active: t.locked)
+                    shmBadge(t.asleep ? "Asleep" : "Awake", active: t.asleep)
+                    shmBadge(t.agentPaired ? "Paired" : "Unpaired", active: !t.agentPaired)
+                    shmBadge("Mode: \(t.modeName.isEmpty ? "boot" : t.modeName)", active: false)
+                    if !t.fgApp.isEmpty {
+                        shmBadge("App: \(t.fgApp)", active: true)
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField("Inject text into phone app (VSHM)…", text: $injectText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(Violet.text(12))
+                    .onSubmit { sendTextFromControls(newline: true) }
+
+                Button("Send") { sendTextFromControls(newline: false) }
+                    .buttonStyle(Pill(kind: .dark, height: 26))
+                    .disabled(busy || !shm.isGuestReady || injectText.isEmpty)
+
+                Button("⏎") { sendKeyFromControls(EmulatorShmRing.keyHidBase | 0x28, label: "Enter") }
+                    .buttonStyle(Pill(kind: .plain, height: 26))
+                    .disabled(busy || !shm.isGuestReady)
+
+                Button("⌫") { sendKeyFromControls(EmulatorShmRing.keyHidBase | 0x2a, label: "Backspace") }
+                    .buttonStyle(Pill(kind: .plain, height: 26))
+                    .disabled(busy || !shm.isGuestReady)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(["home", "calculator", "settings", "notes", "store"], id: \.self) { app in
+                    Button(app.capitalized) {
+                        runAction {
+                            let res = try await emulator.launchApp(name: app)
+                            return "Launched \(res ?? app) via VSHM"
+                        }
+                    }
+                    .buttonStyle(Pill(kind: .plain, height: 26))
+                    .disabled(busy || !shm.isGuestReady)
+                }
+
+                Spacer()
+
+                Button("Sleep/Lock") {
+                    runAction {
+                        _ = emulator.pressPowerKey(holdMs: 120)
+                        return "Toggled power/lock via VSHM"
+                    }
+                }
+                .buttonStyle(Pill(kind: .plain, height: 26))
+                .disabled(busy || !shm.isGuestReady)
+
+                Button("Wake") {
+                    runAction {
+                        _ = emulator.wake()
+                        return "Woke screen via VSHM"
+                    }
+                }
+                .buttonStyle(Pill(kind: .plain, height: 26))
+                .disabled(busy || !emulator.on)
+            }
+
+            if !installedAppNames.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("Apps:")
+                            .font(Violet.text(11))
+                            .foregroundStyle(Violet.inkSoft)
+                        ForEach(installedAppNames, id: \.self) { app in
+                            Button(app) {
+                                runAction {
+                                    let res = try await emulator.launchApp(name: app)
+                                    return "Launched \(res ?? app) via VSHM"
+                                }
+                            }
+                            .buttonStyle(Pill(kind: .plain, height: 22))
+                            .disabled(busy || !shm.isGuestReady)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
+    }
+
+    private func shmBadge(_ text: String, active: Bool) -> some View {
+        Text(text)
+            .font(Violet.text(11).monospacedDigit())
+            .foregroundStyle(active ? Violet.ink : Violet.inkSoft)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Violet.pill.fill(Violet.fill))
+    }
+
+    private func sendTextFromControls(newline: Bool) {
+        let payload = injectText + (newline ? "\n" : "")
+        guard !payload.isEmpty else { return }
+        injectText = ""
+        runAction {
+            let res = try await emulator.sendText(payload)
+            return String(format: "Injected %u input event(s) in %.2f ms", res.arg0, res.roundTripUs / 1000.0)
+        }
+    }
+
+    private func sendKeyFromControls(_ code: UInt16, label: String) {
+        runAction {
+            let res = try await emulator.sendKey(code: code, action: 2)
+            return String(format: "Sent %@ in %.2f ms", label, res.roundTripUs / 1000.0)
+        }
+    }
+
+    private func refreshShmApps() {
+        let inv = emulator.listApps()
+        installedAppNames = inv.apps.map(\.name).sorted()
     }
 
     private var osLayerCard: some View {

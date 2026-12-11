@@ -19,7 +19,15 @@ void touch_map(void) {
 }
 bool spi_clock_start(void) { return true; }
 
+#define DBL_MAGIC 0x44424c31u
+static bool dbl_saw_touch = false;
+static bool dbl_saw_shm = false;
+
 static void contact(uint8_t *data) {
+    if (test[15] == DBL_MAGIC) {
+        for (int i = 0; i < 6; i++) data[i] = 0;
+        return;
+    }
     static uint8_t current[6], pending[6];
     static unsigned count;
     while (!(uart[6]&16)) {
@@ -153,7 +161,46 @@ unsigned spi_read(unsigned offset) {
     return 0;
 }
 
-/* No interrupt line in the fixture: touch stays polled. */
-bool touch_irq_start(void) { return false; }
-bool touch_irq_take(void) { return false; }
-void touch_irq_stop(void) {}
+/* Interrupt line in the fixture (GIC INTID 33, PL011 UART0): enabled when the
+   host sets test[15] == "DBL1" (VSHM doorbell mode); legacy polled serial
+   tests leave test[15] == 0 so behavior stays unchanged. */
+bool touch_irq_dbl_mode(void) { return test[15] == DBL_MAGIC; }
+void touch_irq_take_signals(bool *touch_wake, bool *shm_wake) {
+    *touch_wake = dbl_saw_touch;
+    *shm_wake = dbl_saw_shm;
+    dbl_saw_touch = false;
+    dbl_saw_shm = false;
+}
+bool touch_irq_start(void) {
+    if (test[15] != DBL_MAGIC) return false;
+    while (!(uart[6] & 16u)) (void)uart[0];
+    uart[11] = (uart[11] & ~0xffu) | 0x70u; /* UARTLCR_H: 8N1 + FEN (16B FIFO) */
+    uart[12] = (uart[12] & 0xffffu) | 0x301u; /* UARTCR: UARTEN | TXE | RXE */
+    uart[13] = 0u;                          /* UARTIFLS: RXIFLSEL = 0 (2-byte trigger) */
+    uart[17] = 0x7ffu;                      /* UARTICR: clear pending */
+    uart[14] = (1u << 4) | (1u << 6);       /* UARTIMSC: RXIM | RTIM */
+    __asm__ volatile("dsb sy" ::: "memory");
+    dbl_saw_touch = false;
+    dbl_saw_shm = false;
+    return true;
+}
+bool touch_irq_take(void) {
+    if (test[15] != DBL_MAGIC) return false;
+    bool got = false;
+    for (unsigned i = 0; i < 64 && !(uart[6] & 16u); i++) {
+        uint8_t b = (uint8_t)(uart[0] & 0xffu);
+        got = true;
+        if (b == 0x5au) dbl_saw_touch = true;
+        else if (b == 0xa5u) dbl_saw_shm = true;
+    }
+    if ((uart[16] & ((1u << 4) | (1u << 6))) != 0u) got = true;
+    uart[17] = (1u << 4) | (1u << 6); /* Clear RXIC | RTIC before IRQ Ack */
+    __asm__ volatile("dsb sy" ::: "memory");
+    return got;
+}
+void touch_irq_stop(void) {
+    if (test[15] == DBL_MAGIC) {
+        uart[14] = 0u;
+        uart[17] = 0x7ffu;
+    }
+}

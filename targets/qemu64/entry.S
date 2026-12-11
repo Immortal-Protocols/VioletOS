@@ -52,6 +52,21 @@ _start:
     ldr     x9, =GICR_IGROUPR0
     mov     w10, #0xffffffff
     str     w10, [x9]
+    // And every SPI (INTID 32..32*(ITLinesNumber+1)-1) is non-secure Group 1
+    // (seL4 skips GICD_IGROUPRn on CONFIG_PLAT_ELLIS because handset TZ does
+    // it; QEMU resets SPIs to Group 0 unless the stub sets them here).
+    ldr     x9, =GICD_BASE
+    ldr     w10, [x9, #0x0004]      // GICD_TYPER
+    and     w10, w10, #0x1f         // ITLinesNumber (max GICD_IGROUPR index)
+    add     x9, x9, #0x0080         // GICD_IGROUPR0
+    mov     w11, #0xffffffff
+    mov     w12, #1
+2:  cmp     w12, w10
+    b.gt    3f
+    str     w11, [x9, x12, lsl #2]
+    add     w12, w12, #1
+    b       2b
+3:  dsb     sy
     boot_mmu
 #ifdef VERIFY_ENTRY
     // Verified boot (verify.c, the system image only): the kernel and the

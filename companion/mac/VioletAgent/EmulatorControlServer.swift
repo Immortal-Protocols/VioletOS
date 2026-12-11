@@ -367,6 +367,14 @@ final class EmulatorControlServer {
             case ("POST", "/v1/input/home"):
                 try awaitMain { try await emulator.homeGesture() }
                 return jsonDict(["ok": true])
+            case ("POST", "/v1/input/text"):
+                return try handleInputText(req: req, emulator: emulator)
+            case ("POST", "/v1/input/key"):
+                return try handleInputKey(req: req, emulator: emulator)
+            case ("POST", "/v1/input/multitouch"):
+                return try handleInputMultiTouch(req: req, emulator: emulator)
+            case ("GET", "/v1/shm/stats"):
+                return jsonDict(["ok": true, "shm": emulator.ramInspector.shmRing.statsSnapshot()])
             case ("GET", "/v1/logs"):
                 let source = req.query["source"] ?? "serial"
                 let tail = Int(req.query["tail"] ?? "200") ?? 200
@@ -487,6 +495,7 @@ final class EmulatorControlServer {
             "emulatorOnline": mainSnap.emuOnline,
             "physicalPhonePaired": mainSnap.physPaired,
             "os": try encodeToJSONObject(os),
+            "shm": emulator.ramInspector.shmRing.statsSnapshot(),
             "glass": [
                 "running": glass.running,
                 "ready": glass.ready,
@@ -517,6 +526,14 @@ final class EmulatorControlServer {
             ok = emulator.pressPowerKey(holdMs: holdMs)
         case "wake":
             ok = emulator.wake()
+        case "sleep":
+            ok = emulator.ramInspector.shmRing.power(op: 1).ok
+        case "toggle":
+            ok = emulator.ramInspector.shmRing.power(op: 2).ok
+        case "off":
+            ok = emulator.ramInspector.shmRing.power(op: 3).ok
+        case "reboot":
+            ok = emulator.ramInspector.shmRing.power(op: 4).ok
         case "battery":
             guard let pct = obj["percent"] as? Int else {
                 throw EmulatorControlError.invalidRequest("Missing integer 'percent' (0...100).")
@@ -600,6 +617,117 @@ final class EmulatorControlServer {
         let durationMs = (obj["durationMs"] as? Int) ?? 350
         try awaitMain { try await emulator.swipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: durationMs) }
         return jsonDict(["ok": true])
+    }
+
+    private func handleInputText(req: HTTPRequest, emulator: Emulator) throws -> HTTPResponse {
+        let obj = try requiredJSONDict(req.body)
+        guard let text = obj["text"] as? String else {
+            throw EmulatorControlError.invalidRequest("Expected {\"text\": String}.")
+        }
+        let res = try awaitMain { try await emulator.sendText(text) }
+        var out: [String: Any] = [
+            "ok": res.ok,
+            "status": Int(res.status),
+            "events": Int(res.arg0),
+            "roundTripUs": res.roundTripUs,
+        ]
+        if let err = res.errorMessage, !res.ok { out["error"] = err }
+        return HTTPResponse(
+            status: res.ok ? 200 : (res.status == -13 ? 423 : 400),
+            contentType: "application/json; charset=utf-8",
+            body: try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
+        )
+    }
+
+    private func handleInputKey(req: HTTPRequest, emulator: Emulator) throws -> HTTPResponse {
+        let obj = try requiredJSONDict(req.body)
+        let code: UInt16
+        if let rawCode = obj["code"] as? Int {
+            code = UInt16(clamping: max(0, rawCode))
+        } else if let name = (obj["key"] as? String)?.lowercased() {
+            switch name {
+            case "vol_up", "volume_up": code = EmulatorShmRing.keyVolUp
+            case "vol_down", "volume_down": code = EmulatorShmRing.keyVolDown
+            case "home": code = EmulatorShmRing.keyHome
+            case "power": code = EmulatorShmRing.keyPower
+            case "enter", "return": code = EmulatorShmRing.keyHidBase | 0x28
+            case "escape", "esc": code = EmulatorShmRing.keyHidBase | 0x29
+            case "backspace", "delete": code = EmulatorShmRing.keyHidBase | 0x2a
+            case "tab": code = EmulatorShmRing.keyHidBase | 0x2b
+            case "space": code = EmulatorShmRing.keyHidBase | 0x2c
+            case "right", "arrow_right": code = EmulatorShmRing.keyHidBase | 0x4f
+            case "left", "arrow_left": code = EmulatorShmRing.keyHidBase | 0x50
+            case "down", "arrow_down": code = EmulatorShmRing.keyHidBase | 0x51
+            case "up", "arrow_up": code = EmulatorShmRing.keyHidBase | 0x52
+            default:
+                throw EmulatorControlError.invalidRequest("Unknown key '\(name)'.")
+            }
+        } else {
+            throw EmulatorControlError.invalidRequest("Expected 'code' or 'key'.")
+        }
+        let actionStr = (obj["action"] as? String ?? "tap").lowercased()
+        let action: UInt32
+        switch actionStr {
+        case "up": action = 0
+        case "down": action = 1
+        case "tap": action = 2
+        default:
+            throw EmulatorControlError.invalidRequest("Unsupported key action '\(actionStr)' (expected down|up|tap).")
+        }
+        let res = try awaitMain { try await emulator.sendKey(code: code, action: action) }
+        var out: [String: Any] = [
+            "ok": res.ok,
+            "code": Int(code),
+            "action": actionStr,
+            "roundTripUs": res.roundTripUs,
+        ]
+        if let err = res.errorMessage, !res.ok { out["error"] = err }
+        return HTTPResponse(
+            status: res.ok ? 200 : (res.status == -13 ? 423 : 400),
+            contentType: "application/json; charset=utf-8",
+            body: try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
+        )
+    }
+
+    private func handleInputMultiTouch(req: HTTPRequest, emulator: Emulator) throws -> HTTPResponse {
+        let obj = try requiredJSONDict(req.body)
+        guard let rawContacts = obj["contacts"] as? [[String: Any]] else {
+            throw EmulatorControlError.invalidRequest("Expected {\"contacts\": [...]}.")
+        }
+        let contacts: [ShmTouchContact] = rawContacts.prefix(EmulatorShmRing.maxContacts).compactMap { c in
+            guard let x = c["x"] as? Int, let y = c["y"] as? Int else { return nil }
+            let slot = UInt8(clamping: max(0, min(15, (c["slot"] as? Int) ?? 0)))
+            let stateVal: UInt8
+            if let sInt = c["state"] as? Int {
+                stateVal = UInt8(clamping: max(1, min(3, sInt)))
+            } else if let sStr = (c["state"] as? String)?.lowercased() {
+                switch sStr {
+                case "down": stateVal = 1
+                case "move": stateVal = 2
+                case "up": stateVal = 3
+                default: stateVal = 2
+                }
+            } else if let dBool = c["down"] as? Bool {
+                stateVal = dBool ? 2 : 3
+            } else {
+                stateVal = 2
+            }
+            return ShmTouchContact(x: x, y: y, slotId: slot, state: stateVal)
+        }
+        let resetAll = (obj["resetAll"] as? Bool) ?? contacts.isEmpty
+        let sent = emulator.sendMultiTouch(contacts: contacts, resetAll: resetAll)
+        guard sent.ok else {
+            throw EmulatorControlError.conflict("VSHM Display touch channel is not ready.")
+        }
+        var out: [String: Any] = ["ok": true, "seq": sent.seq, "count": contacts.count]
+        if (obj["waitAck"] as? Bool) == true {
+            let timeoutMs = max(1, min(5000, (obj["timeoutMs"] as? Int) ?? 300))
+            let ack = emulator.ramInspector.shmRing.waitForDisplayTouchAck(seq: sent.seq, timeoutMs: timeoutMs)
+            out["acked"] = ack.acked
+            out["displayGuestNs"] = ack.displayGuestNs
+            out["roundTripUs"] = ack.roundTripUs
+        }
+        return jsonDict(out)
     }
 
     private func handlePatchInitfs(req: HTTPRequest, emulator: Emulator) throws -> HTTPResponse {

@@ -48,7 +48,9 @@ pub const TIMER_BADGE: u32 = 1 << 27;
 /// The badge Display signals with when Touch has put a report in the ring
 /// that may be this process's (handset).
 pub const TOUCH_BADGE: u32 = 1 << 26;
-pub const NOTIFY_BADGES: u32 = TIMER_BADGE | TOUCH_BADGE;
+/// The badge Touch signals on QEMU VSHM command/bulk doorbells (0xA5).
+pub const SHM_BADGE: u32 = 1 << 25;
+pub const NOTIFY_BADGES: u32 = TIMER_BADGE | TOUCH_BADGE | SHM_BADGE;
 /// Above the 100 every process runs at, while the timer works: the Open
 /// Runtime then sleeps between events and wakes ahead of polling services.
 pub const EVENT_PRIORITY: u32 = 150;

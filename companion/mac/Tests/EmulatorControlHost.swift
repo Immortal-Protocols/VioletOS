@@ -17,6 +17,7 @@ enum EmulatorControlHost {
         try testOSStoreLifecycle()
         try testProcessGuardAndSupervisorSIGKILL()
         try testRAMInspectorAgentIsolationAndVioletGlass()
+        try testEmulatorShmRing()
         print("EmulatorControlHost: all tests passed")
     }
 
@@ -995,5 +996,239 @@ enum EmulatorControlHost {
         try vgStdin.fileHandleForWriting.close()
         let exited = EmulatorProcessGuard.waitUntilDead(pid: vg.processIdentifier, timeout: 3.0)
         try check(exited, "VioletGlass failed to exit on stdin EOF")
+    }
+
+    // MARK: - 5. EmulatorShmRing (VSHM Multi-Touch, Doorbells, Command/Event, 32 KiB Logs, 256 KiB Bulk & Reset)
+
+    private static func testEmulatorShmRing() throws {
+        // Verify Apple Silicon 16 KiB page alignment invariant
+        try check(EmulatorShmRing.shmOffset % 16384 == 0, "shmOffset must be 16 KiB aligned")
+        try check(EmulatorShmRing.shmBytes % 16384 == 0, "shmBytes must be 16 KiB aligned")
+
+        let tmp = try makeTempDir(tag: "shmring")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let ramURL = tmp.appendingPathComponent("guest.ram")
+        let rfd = Darwin.open(ramURL.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        try check(rfd >= 0, "open sparse ramURL failed")
+        defer { Darwin.close(rfd) }
+        try check(Darwin.ftruncate(rfd, EmulatorRAMInspector.ramSize) == 0, "ftruncate failed")
+
+        let sess = EmulatorShmRing.prepareGuestRAMBeforeLaunch(ramURL: ramURL)
+        try check(sess != 0, "prepareGuestRAMBeforeLaunch returned 0 session")
+
+        // Map guest perspective on same RAM region + DBL1 page
+        var dblRead: UInt32 = 0
+        try check(withUnsafeMutableBytes(of: &dblRead) {
+            Darwin.pread(rfd, $0.baseAddress!, 4, EmulatorShmRing.dblFixtureOffset)
+        } == 4, "pread DBL1 failed")
+        try check(UInt32(littleEndian: dblRead) == EmulatorShmRing.dblMagic, "DBL1 magic mismatch")
+
+        let ringPtr = Darwin.mmap(nil, EmulatorShmRing.shmBytes, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, EmulatorShmRing.shmOffset)!
+        try check(ringPtr != MAP_FAILED, "guest mmap failed")
+        defer { Darwin.munmap(ringPtr, EmulatorShmRing.shmBytes) }
+
+        var fds: [Int32] = [0, 0]
+        try check(Darwin.pipe(&fds) == 0, "pipe failed")
+        defer { Darwin.close(fds[0]); Darwin.close(fds[1]) }
+
+        let shm = EmulatorShmRing()
+        try check(shm.attach(ramURL: ramURL), "shm.attach failed")
+        defer { shm.detach() }
+        shm.setDoorbellFD(fds[1])
+
+        // Simulate guest Display + OPEN_RT initialization
+        func gStore32(_ off: Int, _ val: UInt32) {
+            ringPtr.storeBytes(of: val.littleEndian, toByteOffset: off, as: UInt32.self)
+        }
+        func gStore64(_ off: Int, _ val: UInt64) {
+            ringPtr.storeBytes(of: val.littleEndian, toByteOffset: off, as: UInt64.self)
+        }
+        func gLoad16(_ off: Int) -> UInt16 {
+            UInt16(littleEndian: ringPtr.loadUnaligned(fromByteOffset: off, as: UInt16.self))
+        }
+        func gLoad32(_ off: Int) -> UInt32 {
+            UInt32(littleEndian: ringPtr.loadUnaligned(fromByteOffset: off, as: UInt32.self))
+        }
+        func gLoad64(_ off: Int) -> UInt64 {
+            UInt64(littleEndian: ringPtr.loadUnaligned(fromByteOffset: off, as: UInt64.self))
+        }
+
+        // Display ACK ready
+        gStore32(EmulatorShmRing.offG2HDisplayAck + 0x04, EmulatorShmRing.vshmVersion)
+        gStore32(EmulatorShmRing.offG2HDisplayAck + 0x08, sess)
+        OSMemoryBarrier()
+        gStore32(EmulatorShmRing.offG2HDisplayAck + 0x00, EmulatorShmRing.vshmMagic)
+
+        // OPEN_RT G2H header ready
+        gStore32(EmulatorShmRing.offG2HHdr + 0x04, EmulatorShmRing.vshmVersion)
+        gStore32(EmulatorShmRing.offG2HHdr + 0x08, sess)
+        gStore32(EmulatorShmRing.offG2HHdr + 0x0c, 2) // STATE_READY
+        gStore32(EmulatorShmRing.offG2HHdr + 0x14, 1) // epoch
+        OSMemoryBarrier()
+        gStore32(EmulatorShmRing.offG2HHdr + 0x00, EmulatorShmRing.vshmMagic)
+
+        try check(shm.isDisplayReady, "expected isDisplayReady")
+        try check(shm.isGuestReady, "expected isGuestReady")
+
+        // 1. Multi-touch SPSC ring wraparound (>64 frames) + Display doorbell 0x5A + ACK wait
+        for idx in 1...80 {
+            let contacts = [
+                ShmTouchContact(x: 200 + idx, y: 400, slotId: 0, state: idx == 80 ? 3 : (idx == 1 ? 1 : 2)),
+                ShmTouchContact(x: 500 - idx, y: 900, slotId: 1, state: idx == 80 ? 3 : (idx == 1 ? 1 : 2)),
+            ]
+            let (ok, seq) = shm.sendTouchFrame(contacts: contacts, resetAll: idx == 80)
+            try check(ok && seq == UInt32(idx), "sendTouchFrame \(idx) mismatch")
+            let slot = (idx - 1) & (EmulatorShmRing.touchRingCap - 1)
+            let fOff = EmulatorShmRing.offH2GTouchRing + slot * EmulatorShmRing.touchFrameBytes
+            try check(gLoad32(fOff) == seq, "touch slot seq mismatch")
+            try check(gLoad16(fOff + 4) == 2, "touch contact count mismatch")
+        }
+        // Drain pipe doorbells & confirm 0x5A
+        var bellBuf = [UInt8](repeating: 0, count: 256)
+        let nBell = Darwin.read(fds[0], &bellBuf, bellBuf.count)
+        try check(nBell >= 2 && bellBuf[0] == 0x5a, "expected 0x5a touch doorbell byte")
+
+        // Simulate Display acking frame 80
+        gStore32(EmulatorShmRing.offG2HDisplayAck + 0x0c, 80)
+        gStore32(EmulatorShmRing.offG2HDisplayAck + 0x10, 80)
+        gStore64(EmulatorShmRing.offG2HDisplayAck + 0x20, 123_456_789)
+        let ack = shm.waitForDisplayTouchAck(seq: 80, timeoutMs: 200)
+        try check(ack.acked && ack.displayGuestNs == 123_456_789, "Display touch ACK failed")
+
+        // 2. Simulated guest command responder handling Ping, Large Response (>220 B), and 320 KiB Bulk Install (>256 KiB ring wrap!)
+        let stopGuest = DispatchSemaphore(value: 0)
+        let guestDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async {
+            defer { guestDone.signal() }
+            var cmdTail: UInt32 = 0
+            var evHead: UInt32 = 0
+            var bulkTail: UInt64 = 0
+            var largeSeq: UInt32 = 0
+            var collectedBulk = Data()
+
+            while stopGuest.wait(timeout: .now()) == .timedOut {
+                OSMemoryBarrier()
+                let cmdHead = gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x10)
+                if cmdHead == cmdTail {
+                    usleep(50)
+                    continue
+                }
+                while cmdTail != cmdHead {
+                    let cSlot = Int(cmdTail & UInt32(EmulatorShmRing.cmdRingCap - 1))
+                    let cBase = EmulatorShmRing.offH2GCmdRing + cSlot * EmulatorShmRing.cmdBytes
+                    let reqId = gLoad32(cBase + 0x00)
+                    let op = gLoad16(cBase + 0x04)
+                    let arg0 = gLoad32(cBase + 0x08)
+                    let arg1 = gLoad32(cBase + 0x0c)
+                    let arg2 = gLoad64(cBase + 0x10)
+                    cmdTail = cmdTail &+ 1
+                    gStore32(EmulatorShmRing.offG2HHdr + 0x18, cmdTail)
+
+                    var evFlags: UInt16 = 0
+                    var evArg0: UInt32 = 0
+                    var evArg1: UInt32 = 0
+                    var body = Data("{\"ok\":true}".utf8)
+
+                    if op == EmulatorShmRing.cmdListApps {
+                        let bigJson = "{\"ok\":true,\"apps\":[" + (0..<25).map { "\"app\($0)\"" }.joined(separator: ",") + "]}"
+                        body = Data(bigJson.utf8)
+                        largeSeq &+= 1
+                        memcpy(ringPtr + EmulatorShmRing.offG2HLargeResp, [UInt8](body), body.count)
+                        gStore32(EmulatorShmRing.offG2HHdr + 0x34, largeSeq)
+                        evFlags = EmulatorShmRing.evFlagLargeResp
+                        evArg0 = UInt32(body.count)
+                        evArg1 = largeSeq
+                    } else if op == EmulatorShmRing.cmdInstallChunk {
+                        let len = Int(arg1)
+                        let mask = EmulatorShmRing.bulkRingBytes - 1
+                        let start = Int(arg2 & UInt64(mask))
+                        let first = min(EmulatorShmRing.bulkRingBytes - start, len)
+                        collectedBulk.append(Data(bytes: ringPtr + EmulatorShmRing.offH2GBulkRing + start, count: first))
+                        if first < len {
+                            collectedBulk.append(Data(bytes: ringPtr + EmulatorShmRing.offH2GBulkRing, count: len - first))
+                        }
+                        bulkTail = arg2 &+ UInt64(len)
+                        OSMemoryBarrier()
+                        gStore64(EmulatorShmRing.offG2HHdr + 0x20, bulkTail)
+                        evArg0 = arg0 + arg1
+                    } else if op == EmulatorShmRing.cmdInstallCommit {
+                        evArg0 = UInt32(collectedBulk.count)
+                    }
+
+                    let eSlot = Int(evHead & UInt32(EmulatorShmRing.eventRingCap - 1))
+                    let eBase = EmulatorShmRing.offG2HEventRing + eSlot * EmulatorShmRing.eventBytes
+                    memset(ringPtr + eBase, 0, EmulatorShmRing.eventBytes)
+                    ringPtr.storeBytes(of: (evHead &+ 1).littleEndian, toByteOffset: eBase + 0x00, as: UInt32.self)
+                    ringPtr.storeBytes(of: EmulatorShmRing.evCmdDone.littleEndian, toByteOffset: eBase + 0x04, as: UInt16.self)
+                    ringPtr.storeBytes(of: evFlags.littleEndian, toByteOffset: eBase + 0x06, as: UInt16.self)
+                    ringPtr.storeBytes(of: reqId.littleEndian, toByteOffset: eBase + 0x08, as: UInt32.self)
+                    ringPtr.storeBytes(of: Int32(0).littleEndian, toByteOffset: eBase + 0x0c, as: Int32.self)
+                    ringPtr.storeBytes(of: evArg0.littleEndian, toByteOffset: eBase + 0x10, as: UInt32.self)
+                    ringPtr.storeBytes(of: evArg1.littleEndian, toByteOffset: eBase + 0x14, as: UInt32.self)
+                    if evFlags == 0 {
+                        ringPtr.storeBytes(of: UInt16(body.count).littleEndian, toByteOffset: eBase + 0x20, as: UInt16.self)
+                        _ = body.withUnsafeBytes { raw in
+                            memcpy(ringPtr + eBase + 0x24, raw.baseAddress!, body.count)
+                        }
+                    }
+                    OSMemoryBarrier()
+                    evHead = evHead &+ 1
+                    gStore32(EmulatorShmRing.offG2HHdr + 0x1c, evHead)
+                }
+            }
+        }
+        defer {
+            stopGuest.signal()
+            guestDone.wait()
+        }
+
+        let pingRes = shm.ping()
+        try check(pingRes.ok, "shm.ping failed: \(pingRes.text)")
+
+        let listRes = shm.listApps()
+        try check(listRes.ok, "shm.listApps failed")
+        let appsArr = listRes.json?["apps"] as? [String]
+        try check(appsArr?.count == 25, "expected 25 apps from G2H_LARGE_RESP, got \(appsArr?.count ?? -1)")
+
+        // Bulk stream 320 KiB (exceeds 256 KiB H2G_BULK_RING capacity to force ring wraparound!)
+        let bigPayload = Data((0..<(320 * 1024)).map { UInt8($0 & 0xff) })
+        let instRes = shm.installArtifact(name: "benchapp", title: "Bench", data: bigPayload, rawELF: false)
+        try check(instRes.ok && instRes.arg0 == UInt32(bigPayload.count), "320 KiB wrapped bulk install failed")
+
+        // 3. 32 KiB log ring wraparound drain
+        let logURL = tmp.appendingPathComponent("runtime.log")
+        let logLine = Data(repeating: 0x41, count: 20_000) + Data("\nsecond\n".utf8)
+        // Write wrapped across 32 KiB boundary
+        let logStart = 28_000
+        let firstPart = EmulatorShmRing.logRingBytes - logStart
+        _ = logLine.withUnsafeBytes { raw in
+            memcpy(ringPtr + EmulatorShmRing.offG2HLogRing + logStart, raw.baseAddress!, firstPart)
+            memcpy(ringPtr + EmulatorShmRing.offG2HLogRing, raw.baseAddress!.advanced(by: firstPart), logLine.count - firstPart)
+        }
+        gStore64(EmulatorShmRing.offG2HHdr + 0x28, UInt64(logStart + logLine.count))
+        let drainedFirst = shm.drainLogs(to: logURL)
+        try check(drainedFirst == logStart + logLine.count || drainedFirst == EmulatorShmRing.logRingBytes, "expected log drain, got \(drainedFirst)")
+        // Second incremental log write cleanly wraps around 32 KiB
+        let extraMsg = Data("[open] VSHM log OK\n".utf8)
+        let headBefore = gLoad64(EmulatorShmRing.offG2HHdr + 0x28)
+        let sOff = Int(headBefore & UInt64(EmulatorShmRing.logRingBytes - 1))
+        _ = extraMsg.withUnsafeBytes { memcpy(ringPtr + EmulatorShmRing.offG2HLogRing + sOff, $0.baseAddress!, extraMsg.count) }
+        OSMemoryBarrier()
+        gStore64(EmulatorShmRing.offG2HHdr + 0x28, headBefore &+ UInt64(extraMsg.count))
+        try check(shm.drainLogs(to: logURL) == extraMsg.count, "incremental wrapped log drain mismatch")
+        let logDisk = try String(contentsOf: logURL, encoding: .utf8)
+        try check(logDisk.contains("[open] VSHM log OK"), "missing incremental log line")
+
+        // 4. Seqlock telemetry & session rotation on reset
+        gStore32(EmulatorShmRing.offG2HHdr + 0x80, 2)
+        gStore32(EmulatorShmRing.offG2HHdr + 0x84, EmulatorShmRing.tfLocked | EmulatorShmRing.tfPinSet)
+        let fgBytes = Data("calculator\0".utf8)
+        _ = fgBytes.withUnsafeBytes { memcpy(ringPtr + EmulatorShmRing.offG2HHdr + 0xa0, $0.baseAddress!, fgBytes.count) }
+        OSMemoryBarrier()
+        let telem = shm.readTelemetry()
+        try check(telem?.locked == true && telem?.pinSet == true && telem?.fgApp == "calculator", "seqlock telemetry mismatch")
+
+        shm.rotateSessionBeforeReset(ramURL: ramURL)
+        try check(!shm.isGuestReady && !shm.isDisplayReady, "reset must invalidate previous guest acks until reboot")
     }
 }

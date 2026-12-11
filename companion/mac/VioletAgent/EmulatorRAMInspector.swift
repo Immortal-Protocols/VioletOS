@@ -92,6 +92,8 @@ final class EmulatorRAMInspector {
         }
     }
 
+    let shmRing = EmulatorShmRing()
+
     private let lock = NSLock()
     private let pushLock = NSLock()
     private var attachedURL: URL?
@@ -141,10 +143,12 @@ final class EmulatorRAMInspector {
         ologRegion = ol
         lastOLOGHead = nil
         lock.unlock()
+        _ = shmRing.attach(ramURL: ramURL)
         return true
     }
 
     func detach() {
+        shmRing.detach()
         lock.lock()
         unmapLocked()
         attachedURL = nil
@@ -401,6 +405,7 @@ final class EmulatorRAMInspector {
     // MARK: - Open Runtime Log Ring (`0x4922_0000` "OLOG")
 
     func hasOLOGActivity() -> Bool {
+        if shmRing.isGuestReady { return true }
         lock.lock()
         defer { lock.unlock() }
         guard let ol = ologRegion else { return false }
@@ -413,6 +418,9 @@ final class EmulatorRAMInspector {
     /// handling ring wraparound and rotating the log file above `maxLogBytes`.
     @discardableResult
     func drainRuntimeLog(to logFileURL: URL, maxLogBytes: Int = defaultLogRotationBytes) -> Int {
+        if shmRing.isGuestReady {
+            return shmRing.drainLogs(to: logFileURL, maxLogBytes: maxLogBytes)
+        }
         let chunk: Data?
         lock.lock()
         chunk = drainOLOGChunkLocked()
