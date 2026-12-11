@@ -158,6 +158,12 @@ int main(int argc, char **argv) {
                 if (!send_report(e.button.x, e.button.y, 1)) goto fail;
                 held = 1;
             }
+            if (held && e.type == SDL_MOUSEMOTION) {
+                // The guest interprets successive pressed reports as one moving contact.
+                int x = SDL_clamp(e.motion.x, 0, WIDTH - 1);
+                int y = SDL_clamp(e.motion.y, 0, HEIGHT - 1);
+                if (!send_report(x, y, 1)) goto fail;
+            }
             if (held && ((e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT) ||
                 (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST))) {
                 if (!send_report(0, 0, 0)) goto fail;
