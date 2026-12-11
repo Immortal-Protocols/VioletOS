@@ -855,9 +855,86 @@ int main(void)
         ASSERT_ATTR(0xc7000000ull, FG_MMU_ATTR_WB_DATA); /* WLAN FW */
         ASSERT_ATTR(0xd0000000ull, FG_MMU_ATTR_WB_DATA); /* APPS_PA staging */
         ASSERT_UNMAPPED(0xd6000000ull);
+
+        /* Verify optional ipa_blob_dst gets WB mapping when want_ipa is set. */
+        hw_req.want_ipa = 1;
+        hw_req.ipa_blob_dst = (uint8_t *)(uintptr_t)0xc6890000ull;
+        hw_req.ipa_blob_cap = 0x10000u;
+        assert(fg_ufs_build_mmu_pt(pt, 0x40000000ull, 0x40275000ull, 1, &hw_req) == 0);
+        ASSERT_ATTR(0xc6890000ull, FG_MMU_ATTR_WB_DATA);
+        ASSERT_UNMAPPED(0xc68a0000ull);
         #undef WALK_PA
         #undef ASSERT_ATTR
         #undef ASSERT_UNMAPPED
+    }
+
+    /* Case L: UFS ipa_fws.{mdt,bNN} packing into "IPAF" blob (both absent and present). */
+    {
+        uint8_t ipa_blob[65536];
+        memset(ipa_blob, 0, sizeof(ipa_blob));
+        pas.fail_periph = -1;
+        pas.calls = 0;
+        req.want_ipa = 1;
+        req.ipa_blob_dst = ipa_blob;
+        req.ipa_blob_cap = sizeof(ipa_blob);
+        assert(fg_ufs_load_firmware(&io, &req, &res) == FG_UFS_FW_OK);
+        assert(res.ipa_blob_size == 0u); /* absent ipa_fws is non-fatal */
+
+        /* Now populate slot B with synthetic image/ipa_fws.{mdt,b02,b03}. */
+        uint8_t ipa_mdt[256];
+        memset(ipa_mdt, 0, sizeof(ipa_mdt));
+        ipa_mdt[0] = 0x7fu; ipa_mdt[1] = 'E'; ipa_mdt[2] = 'L'; ipa_mdt[3] = 'F';
+        ipa_mdt[4] = 1u; ipa_mdt[5] = 1u; ipa_mdt[6] = 1u;
+        put16(ipa_mdt + 16u, 2u);   /* ET_EXEC */
+        put16(ipa_mdt + 18u, 164u); /* EM_QDSP6 */
+        put32(ipa_mdt + 28u, 52u);  /* phoff */
+        put16(ipa_mdt + 42u, 32u);  /* phentsize */
+        put16(ipa_mdt + 44u, 4u);   /* phnum */
+        /* PH[0], PH[1]: PT_NULL; PH[2]: relocatable pa=0, fsz=64, msz=0x4000; PH[3]: pa=0x4000, fsz=32, msz=0x80 */
+        put32(ipa_mdt + 52u + 2u * 32u + 0u, 1u);
+        put32(ipa_mdt + 52u + 2u * 32u + 12u, 0x00000000u);
+        put32(ipa_mdt + 52u + 2u * 32u + 16u, 64u);
+        put32(ipa_mdt + 52u + 2u * 32u + 20u, 0x4000u);
+        put32(ipa_mdt + 52u + 3u * 32u + 0u, 1u);
+        put32(ipa_mdt + 52u + 3u * 32u + 12u, 0x00004000u);
+        put32(ipa_mdt + 52u + 3u * 32u + 16u, 32u);
+        put32(ipa_mdt + 52u + 3u * 32u + 20u, 0x80u);
+        uint8_t ipa_b02[64], ipa_b03[32];
+        for (unsigned i = 0; i < sizeof(ipa_b02); ++i) ipa_b02[i] = (uint8_t)(0x40u + i);
+        for (unsigned i = 0; i < sizeof(ipa_b03); ++i) ipa_b03[i] = (uint8_t)(0xa0u + i);
+
+        struct Ext4Builder eb;
+        ext4_init(&eb, ufs.luns[5] + MODEM_PART_FIRST * TEST_BLK, MODEM_PART_BLKS);
+        ext4_add_file(&eb, "wlanmdsp.mbn", w21, w21_len, 1);
+        ext4_add_file(&eb, "modem.mdt", m21.mdt, m21.mdt_len, 0);
+        ext4_add_file(&eb, "modem.b00", m21.b00, m21.b00_len, 0);
+        ext4_add_file(&eb, "modem.b01", m21.b01, m21.b01_len, 0);
+        ext4_add_file(&eb, "modem.b02", m21.seg2, m21.seg2_len, 1);
+        ext4_add_file(&eb, "modem.b03", m21.seg3, m21.seg3_len, 0);
+        ext4_add_file(&eb, "adsp.mdt", a21.mdt, a21.mdt_len, 0);
+        ext4_add_file(&eb, "adsp.b00", a21.b00, a21.b00_len, 0);
+        ext4_add_file(&eb, "adsp.b01", a21.b01, a21.b01_len, 0);
+        ext4_add_file(&eb, "adsp.b02", a21.seg2, a21.seg2_len, 0);
+        ext4_add_file(&eb, "adsp.b03", a21.seg3, a21.seg3_len, 0);
+        ext4_add_file(&eb, "ipa_fws.mdt", ipa_mdt, sizeof(ipa_mdt), 0);
+        ext4_add_file(&eb, "ipa_fws.b02", ipa_b02, sizeof(ipa_b02), 0);
+        ext4_add_file(&eb, "ipa_fws.b03", ipa_b03, sizeof(ipa_b03), 0);
+
+        pas.calls = 0;
+        assert(fg_ufs_load_firmware(&io, &req, &res) == FG_UFS_FW_OK);
+        assert(res.ipa_blob_size == 24u + 2u * 16u + sizeof(ipa_mdt) + sizeof(ipa_b02) + sizeof(ipa_b03));
+        const uint32_t *hdr = (const uint32_t *)ipa_blob;
+        assert(hdr[0] == FG_IPA_BLOB_MAGIC);
+        assert(hdr[1] == sizeof(ipa_mdt));
+        assert(hdr[2] == 2u);
+        assert(hdr[3] == FG_IPA_FW_BASE);
+        assert(hdr[4] == 0x5000u);
+        assert(hdr[5] == FG_IPA_PAS_ID);
+        assert(hdr[6] == FG_IPA_FW_BASE && hdr[7] == 0x4000u && hdr[9] == sizeof(ipa_b02));
+        assert(hdr[10] == FG_IPA_FW_BASE + 0x4000u && hdr[11] == 0x80u && hdr[13] == sizeof(ipa_b03));
+        assert(memcmp(ipa_blob + 24u + 32u, ipa_mdt, sizeof(ipa_mdt)) == 0);
+        assert(memcmp(ipa_blob + hdr[8], ipa_b02, sizeof(ipa_b02)) == 0);
+        assert(memcmp(ipa_blob + hdr[12], ipa_b03, sizeof(ipa_b03)) == 0);
     }
 
     free(man);

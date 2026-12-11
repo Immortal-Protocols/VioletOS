@@ -877,7 +877,9 @@ static u32 fogona_ipa_smmu_map(void) {
 
 #ifdef FOGONA_IPA_FIRMWARE
 extern const u8 ipa_fw_blob[], ipa_fw_blob_end[];
+#endif
 
+#if defined(FOGONA_IPA_FIRMWARE) || defined(FOGONA_UFS_FIRMWARE)
 static u64 ipa_smc_pas(u32 fn, u64 a1, u64 a2, u64 a3, u64 *r1) {
     u32 arginfo = fn == 0x42000201u ? 0x82u : (fn == 0x42000202u ? 3u : 1u);
     register u64 x0 __asm__("x0") = fn;
@@ -909,10 +911,9 @@ static u32 ipa_pack_pas_err(u32 stage, u64 rc, u64 r1) {
     return ((stage & 0xfu) << 4) | (((u32)(v & 0xffffffu)) << 8);
 }
 
-static u32 fogona_boot_ipa_fw(void) {
-    u64 total = (u64)(ipa_fw_blob_end - ipa_fw_blob);
-    if (total < 24u) { logx("ipa: missing blob ", total); return ipa_pack_pas_err(1u, total, 0u); }
-    const u32 *hdr = (const u32 *)ipa_fw_blob;
+static u32 fogona_boot_ipa_fw_blob(const u8 *blob, u64 total) {
+    if (!blob || total < 24u) { logx("ipa: missing blob ", total); return ipa_pack_pas_err(1u, total, 0u); }
+    const u32 *hdr = (const u32 *)blob;
     if (hdr[0] != 0x46415049u) { logx("ipa: bad magic ", hdr[0]); return ipa_pack_pas_err(1u, hdr[0], 0u); }
     u32 mdt_sz = hdr[1], nseg = hdr[2], fw_base = hdr[3], span = hdr[4], pas = hdr[5];
     u64 rec_off = 24ul, mdt_off = rec_off + (u64)nseg * 16ul;
@@ -924,7 +925,7 @@ static u32 fogona_boot_ipa_fw(void) {
     /* Stage signed MDT outside ipa_fw_region@55600000, authenticate metadata first,
      * call MEM_SETUP to open the PAS 15 window, then copy + flush segments and reset. */
     u8 *mdt_stage = (u8 *)(u64)FG_IPA_DMA_PA;
-    for (u32 i = 0u; i < mdt_sz; i++) mdt_stage[i] = ipa_fw_blob[mdt_off + i];
+    for (u32 i = 0u; i < mdt_sz; i++) mdt_stage[i] = blob[mdt_off + i];
     for (u64 a = FG_IPA_DMA_PA; a < FG_IPA_DMA_PA + ((mdt_sz + 63ul) & ~63ul); a += 64ul)
         __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
@@ -938,12 +939,12 @@ static u32 fogona_boot_ipa_fw(void) {
     if (rc || r1) return ipa_pack_pas_err(3u, rc, r1);
 
     for (u32 i = 0u; i < nseg; i++) {
-        const u32 *r = (const u32 *)(ipa_fw_blob + rec_off + (u64)i * 16ul);
+        const u32 *r = (const u32 *)(blob + rec_off + (u64)i * 16ul);
         u32 pa = r[0], msz = r[1], boff = r[2], fsz = r[3];
         if (pa < fw_base || (u64)(pa - fw_base) + msz > FG_IPA_FW_BYTES || (u64)boff + fsz > total)
             return ipa_pack_pas_err(4u, i, pa);
         u8 *dst = (u8 *)(u64)pa;
-        for (u32 j = 0u; j < fsz; j++) dst[j] = ipa_fw_blob[boff + j];
+        for (u32 j = 0u; j < fsz; j++) dst[j] = blob[boff + j];
         for (u32 j = fsz; j < msz; j++) dst[j] = 0u;
     }
     for (u64 a = fw_base; a < (u64)fw_base + span; a += 64ul)
@@ -1497,6 +1498,8 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     volatile struct FgWlanHandoff *wlan = (void *)(uintptr_t)FG_WLAN_HANDOFF;
     wlan->ready = wlan->stage = wlan->detail = 0;
     wlan->last_event[0] = 0;
+    fast_zero(FG_WLAN_HANDOFF + FG_FW_INFO_HANDOFF_OFFSET, sizeof(struct FgFwInfoHandoff));
+    fast_zero(FG_WLAN_HANDOFF + FG_CRASH_DIAG_HANDOFF_OFFSET, sizeof(struct FgCrashDiagHandoff));
 #ifdef FOGONA_DAILY_AUDIO
     *(volatile u32 *)(FG_WLAN_HANDOFF + 512) = 0;
     wlan->mic_frames = wlan->mic_error = wlan->mic_peak = wlan->audio_request = wlan->audio_serial = 0;
@@ -1547,6 +1550,10 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
                 .modem_cap = 0u,
                 .adsp_dst = (u8 *)0,
                 .adsp_cap = 0u,
+#ifndef FOGONA_IPA_FIRMWARE
+                .ipa_blob_dst = want_modem ? (u8 *)(uintptr_t)(FG_IPA_DMA_PA + 0x10000ul) : (u8 *)0,
+                .ipa_blob_cap = want_modem ? 0x10000u : 0u,
+#endif
                 .stage_buf = (u8 *)(uintptr_t)APPS_PA,
                 .stage_cap = 0x06000000u,
                 .pas_prepare = fogona_ufs_pas_cb,
@@ -1555,6 +1562,9 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
                 .want_modem = want_modem,
                 .want_adsp = want_adsp,
                 .want_wlanmdsp = want_wlan,
+#ifndef FOGONA_IPA_FIRMWARE
+                .want_ipa = want_modem,
+#endif
             };
             int rc = fg_ufs_hw_load_firmware(&ufs_req, &fogona_ufs_res);
             if (rc == FG_UFS_FW_OK) {
@@ -1563,6 +1573,22 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
                     wlan->blobs[FG_WLAN_DSP].size = fogona_ufs_res.wlanmdsp_size;
                     __asm__ volatile("dsb sy" ::: "memory");
                     fogona_modem_pas_finish(fogona_ufs_res.modem_segs, logx);
+                    volatile struct FgFwInfoHandoff *fwi =
+                        (volatile struct FgFwInfoHandoff *)(uintptr_t)(FG_WLAN_HANDOFF + FG_FW_INFO_HANDOFF_OFFSET);
+                    fwi->magic = FG_FW_INFO_HANDOFF_MAGIC;
+                    fwi->fw_source = fogona_ufs_res.used_fallback_slot ? FG_FW_SRC_UFS_FALLBACK : FG_FW_SRC_UFS;
+                    fwi->matched_entry = (int8_t)fogona_ufs_res.matched_entry;
+                    fwi->allow_any_signed = fogona_ufs_res.allow_any_signed;
+                    fwi->used_fallback_slot = (uint8_t)fogona_ufs_res.used_fallback_slot;
+                    fwi->loaded_lun = fogona_ufs_res.loaded_lun;
+                    fwi->modem_mdt_sha32 = fogona_ufs_res.modem_mdt_sha32;
+                    fwi->modem_sha32 = fogona_ufs_res.modem_sha32;
+                    fwi->wlanmdsp_sha32 = fogona_ufs_res.wlanmdsp_sha32;
+                    for (unsigned i = 0u; i < 16u && i + 1u < sizeof(fwi->label); ++i) {
+                        fwi->label[i] = fogona_ufs_res.matched_label[i];
+                        if (!fogona_ufs_res.matched_label[i]) break;
+                    }
+                    fwi->label[sizeof(fwi->label) - 1u] = 0;
                 }
 #endif
                 ufs_adsp_ready = want_adsp;
@@ -1576,7 +1602,7 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
         logx("modem: boot image overlaps FDT ", fdt);
     } else {
 #ifdef FOGONA_WLAN_LOADER
-        if (img0 == 0x40000000ul && fg_wlan_prepare((u8 *)fdt, logx))
+        if (img0 == 0x40000000ul && fg_wlan_prepare((u8 *)fdt, logx)) {
 #ifdef FOGONA_EMBED_LZ4
             boot_lz4_dsp(modem_blob, modem_blob_end, img0, img1, fogona_modem_boot);
 #elif defined(FOGONA_COMBINED_FIRMWARE)
@@ -1584,8 +1610,16 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 #else
             fogona_modem_boot(modem_blob, modem_blob_end - modem_blob, logx);
 #endif
-        else
+            volatile struct FgFwInfoHandoff *fwi =
+                (volatile struct FgFwInfoHandoff *)(uintptr_t)(FG_WLAN_HANDOFF + FG_FW_INFO_HANDOFF_OFFSET);
+            fwi->magic = FG_FW_INFO_HANDOFF_MAGIC;
+            fwi->fw_source = FG_FW_SRC_EMBED;
+            fwi->matched_entry = -1;
+            const char emb[] = "embedded";
+            for (unsigned i = 0u; i < sizeof(emb); ++i) fwi->label[i] = emb[i];
+        } else {
             log("wlan: loader preparation failed\n");
+        }
 #else
         fogona_modem_boot(modem_blob, modem_blob_end - modem_blob, logx);
 #endif
@@ -1651,7 +1685,14 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     u32 ipa_loader_diag = (smmu_ok != 0u) ? 1u : 0u;
     logx("ipa: SMMU SID 0x140..2 map ", smmu_ok);
 #ifdef FOGONA_IPA_FIRMWARE
-    ipa_loader_diag |= (1u << 1) | fogona_boot_ipa_fw();
+    ipa_loader_diag |= (1u << 1) | fogona_boot_ipa_fw_blob(
+        ipa_fw_blob, (u64)(ipa_fw_blob_end - ipa_fw_blob));
+#elif defined(FOGONA_UFS_FIRMWARE)
+    if (fogona_ufs_res.ipa_blob_size >= 24u) {
+        ipa_loader_diag |= (1u << 1) | fogona_boot_ipa_fw_blob(
+            (const u8 *)(uintptr_t)(FG_IPA_DMA_PA + 0x10000ul),
+            (u64)fogona_ufs_res.ipa_blob_size);
+    }
 #endif
     {
         volatile struct FgIpaHandoff *ih =
