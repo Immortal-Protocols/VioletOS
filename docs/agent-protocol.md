@@ -69,6 +69,7 @@ A plaintext is a kind byte and a body:
 | `0x30` | Mac → phone | app install data: offset (u32 LE), then bytes |
 | `0x33` | Mac → device | Locomo MP3 data: offset (u32 LE), then bytes |
 | `0x40` | phone → Mac | an image for an app's `llm` request: request id (u32 LE), image index (u8), offset (u32 LE), then up to 12 KB |
+| `0x41` | phone → Mac | Phone Twin `twin_fetch` binary chunk: request id (u32 LE), offset (u32 LE), then up to 12 KB |
 
 **Microphone.** The phone's uplink through a relay cannot carry 32 KB/s, and silence needs none: a noise gate sends µ-law around speech (320 ms before it, 600 ms after) and a count of silent samples every 200 ms otherwise, so the Mac's endpointing, which counts samples, still sees time pass.
 

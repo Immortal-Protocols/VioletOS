@@ -1510,6 +1510,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("policy_host", "runtime/open/tests/policy_host.rs", "build/tests/policy/host", [], [], None, 10),
         ("hotswap_host", "runtime/open/tests/hotswap_host.rs", "build/tests/hotswap/hotswap_host", [], [], None, 10),
         ("overlay_host", "runtime/open/tests/overlay_host.rs", "build/tests/overlay/overlay_host", [], [], None, 10),
+        ("twin_host", "runtime/open/tests/twin_host.rs", "build/tests/twin/twin_host", [], [], None, 10),
         ("sentinel_host", "system/sentinel/tests/sentinel_host.rs", "build/tests/sentinel/sentinel_host", ["-A", "dead_code"], [], None, 12),
     ]
     for name, src, outp, flags, rargs, d, prio in standalone_rust:

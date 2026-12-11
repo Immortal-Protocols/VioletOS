@@ -2637,6 +2637,7 @@ impl Runtime {
         }
     }
     pub(super) fn apps_changed(&mut self) {
+        self.bump_twin_generation();
         self.shell.dirty = true;
         for i in 0..self.apps.len() {
             if self.apps[i].is_some() {
@@ -3585,6 +3586,55 @@ impl Runtime {
                 }
                 self.overlay_command(i, words)
             }
+            // Phone Twin boundary snapshot & generation queries (twin.rs): built-in /apps/agent only.
+            Some("twin-state") => {
+                if !self.is_image_installer(i) {
+                    return String::from("error only the agent may read twin state\n");
+                }
+                let commit = super::twin::resolve_base_commit(
+                    self.fs.contents(super::twin::COMMIT_FILE),
+                    &self.overlay.base_os_digest,
+                );
+                let mut out = String::new();
+                super::twin::push_u64(&mut out, self.twin.generation());
+                out.push('\t');
+                out.push_str(&commit);
+                out.push('\n');
+                out
+            }
+            Some("twin-apps") => {
+                if !self.is_image_installer(i) {
+                    return String::from("error only the agent may list twin apps\n");
+                }
+                let mut paths: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+                for e in &self.store.entries {
+                    if e.package || e.bundle {
+                        continue;
+                    }
+                    let p = super::appstore::app_path(&e.name);
+                    if super::twin::is_mirrorable_app_path(&p) && self.fs.stat(&p).is_some() {
+                        paths.insert(p);
+                    }
+                }
+                for app_name in self.overlay.active.keys() {
+                    let p = super::appstore::app_path(app_name);
+                    if super::twin::is_mirrorable_app_path(&p) && self.fs.stat(&p).is_some() {
+                        paths.insert(p);
+                    }
+                }
+                let mut out = String::new();
+                for p in paths {
+                    out.push_str(&p);
+                    out.push('\n');
+                }
+                out
+            }
+            Some("twin-prefs") => {
+                if !self.is_image_installer(i) {
+                    return String::from("error only the agent may read twin prefs\n");
+                }
+                super::twin::filter_mirrorable_prefs(&self.settings_text())
+            }
             // App memory: the pool left, and what each running app holds (its pages,
             // its screen surface), in KiB. "@sys memory" over USB.
             Some("memory") => {
@@ -4078,8 +4128,10 @@ impl Runtime {
         if key == "time.24h" {
             super::trusted_ui::time_24h_set(matches!(value, "1" | "on" | "true"));
         }
+        let prev_raw = self.settings_text();
+        let prev_mirrored = super::twin::filter_mirrorable_prefs(&prev_raw);
         let mut text = String::new();
-        for l in self.settings_text().lines() {
+        for l in prev_raw.lines() {
             if l.split_once('=').is_some_and(|(k, _)| k != key) {
                 text.push_str(l);
                 text.push('\n');
@@ -4090,10 +4142,24 @@ impl Runtime {
         text.push_str(value);
         text.push('\n');
         if text.len() <= 4096 && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+            if super::twin::filter_mirrorable_prefs(&text) != prev_mirrored {
+                self.bump_twin_generation();
+            }
             String::from("ok\n")
         } else {
             String::from("error\n")
         }
+    }
+
+    pub fn twin_load(&mut self) {
+        let raw = self.fs.with(super::twin::TWIN_GEN_FILE, |d| String::from_utf8_lossy(d).into_owned());
+        self.twin.load(raw.as_deref());
+    }
+
+    pub(super) fn bump_twin_generation(&mut self) {
+        self.twin.bump();
+        let persisted = self.twin.format_persisted();
+        let _ = self.fs.replace(super::twin::TWIN_GEN_FILE, persisted.as_bytes(), 0);
     }
 
     #[inline(never)]

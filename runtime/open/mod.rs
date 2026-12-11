@@ -107,6 +107,7 @@ pub mod tz;
 pub mod update;
 pub mod hotswap;
 pub mod overlay;
+pub mod twin;
 pub mod lock;
 pub mod power;
 
@@ -411,6 +412,7 @@ pub struct Runtime {
     pub ephemeral_settings: alloc::collections::BTreeMap<String, String>,
     pub hotswap: hotswap::State,
     pub overlay: overlay::State,
+    pub twin: twin::TwinState,
     /// Last time `poll_runtime` kicked idle `/data` write-back (`last_flush_ns`)
     /// and polled `GET FOCUS` (`last_focus_ns`), plus the lock state sent.
     last_flush_ns: u64,
@@ -664,6 +666,7 @@ impl Runtime {
             ephemeral_settings: alloc::collections::BTreeMap::new(),
             hotswap: hotswap::State::new(),
             overlay: overlay::State::new(base_os_digest),
+            twin: twin::TwinState::new(),
             wifi: wifi::Wifi::default(),
             location: location::Location::default(),
             frames: frames::Frames::default(),
@@ -689,6 +692,7 @@ impl Runtime {
         self.store = appstore::Store::load(self.fs.local_mut(), &mut data::AppWindow);
         self.book = manifest::Book::load(&mut self.fs);
         self.overlay_load();
+        self.twin_load();
         // The Shield's mode is read from /data again (guard.rs).
         self.shield.loaded = false;
         if !listed {
@@ -3098,6 +3102,7 @@ pub fn run() -> ! {
     let rt = boot();
     if trusted_ui::opened() {
         rt.overlay_load();
+        rt.twin_load();
     }
     rt.hotswap_init_boot();
     contain::STATE.settle(rt as *mut Runtime as usize);
