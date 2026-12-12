@@ -605,16 +605,18 @@ final class ChatStore: ObservableObject {
         var sigToID: [String: UUID] = [:]
         var orderedIDs: [UUID] = []
 
+        func customTitle(_ record: ChatRecord) -> String? {
+            let first = record.lines.first(where: \.user) ?? record.lines.first
+            let defaultTitle = first.map { Self.title($0.text) } ?? ""
+            return !record.title.isEmpty && record.title != defaultTitle ? record.title : nil
+        }
+
         func isRicher(_ candidate: ChatRecord, than existing: ChatRecord) -> Bool {
             if (candidate.mission != nil) != (existing.mission != nil) {
                 return candidate.mission != nil
             }
-            let candFirst = candidate.lines.first(where: \.user) ?? candidate.lines.first
-            let candDefault = candFirst.map { Self.title($0.text) } ?? ""
-            let existFirst = existing.lines.first(where: \.user) ?? existing.lines.first
-            let existDefault = existFirst.map { Self.title($0.text) } ?? ""
-            let candCustomTitle = !candidate.title.isEmpty && candidate.title != candDefault
-            let existCustomTitle = !existing.title.isEmpty && existing.title != existDefault
+            let candCustomTitle = customTitle(candidate) != nil
+            let existCustomTitle = customTitle(existing) != nil
             if candCustomTitle != existCustomTitle {
                 return candCustomTitle
             }
@@ -624,26 +626,31 @@ final class ChatStore: ObservableObject {
             return candidate.lines.count > existing.lines.count
         }
 
+        // Different legacy copies may each carry useful metadata. Choosing the copy
+        // with a mission must not discard the title its owner gave the other copy.
+        func merged(_ existing: ChatRecord, _ candidate: ChatRecord) -> ChatRecord {
+            let candidateWins = isRicher(candidate, than: existing)
+            let preferred = candidateWins ? candidate : existing
+            let other = candidateWins ? existing : candidate
+            return ChatRecord(
+                id: existing.id,
+                title: customTitle(preferred) ?? customTitle(other) ?? preferred.title,
+                started: min(existing.started, candidate.started),
+                ended: max(existing.ended, candidate.ended),
+                lines: preferred.lines,
+                mission: preferred.mission ?? other.mission
+            )
+        }
+
         for record in records {
             let sig = contentSignature(record.lines)
             guard !sig.isEmpty else { continue }
             if let existing = byID[record.id] {
-                if isRicher(record, than: existing) {
-                    byID[record.id] = record
-                }
+                byID[record.id] = merged(existing, record)
                 continue
             }
             if let existingID = sigToID[sig], let existing = byID[existingID] {
-                if isRicher(record, than: existing) {
-                    byID[existingID] = ChatRecord(
-                        id: existingID,
-                        title: record.title,
-                        started: min(existing.started, record.started),
-                        ended: max(existing.ended, record.ended),
-                        lines: record.lines,
-                        mission: record.mission ?? existing.mission
-                    )
-                }
+                byID[existingID] = merged(existing, record)
                 continue
             }
             byID[record.id] = record

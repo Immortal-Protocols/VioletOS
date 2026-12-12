@@ -17,6 +17,7 @@ enum UnifiedChatHost {
 
     static func main() throws {
         try testLegacyMigrationAndDeduplication()
+        try testLegacyMigrationPreservesIndependentMetadata()
         try testEmptyFolderAndLegacyDistantPastMigration()
         try testMultiSourceLiveTurnMergingAndRelaunch()
         try testNewChatArchivingAndEmptyNoOp()
@@ -200,6 +201,31 @@ enum UnifiedChatHost {
         let reloaded = ChatStore(folder: support)
         try check(reloaded.chats.count == 5, "deleted migrated chat must NOT resurrect on reload")
         try check(!reloaded.chats.contains(where: { $0.id == idD }), "deleted chat ID must remain absent")
+    }
+
+    private static func testLegacyMigrationPreservesIndependentMetadata() throws {
+        for sameID in [false, true] {
+            for reversed in [false, true] {
+                let support = try makeTempDir(tag: "independent-metadata")
+                defer { try? FileManager.default.removeItem(at: support) }
+                let folder = support.appendingPathComponent("phones/synthetic")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let date = Date(timeIntervalSince1970: 1_790_000_000)
+                let lines = [SavedLine(user: true, text: "build timer"), SavedLine(user: false, text: "timer ready")]
+                let custom = ChatRecord(id: UUID(), title: "My renamed timer", started: date, ended: date, lines: lines)
+                let mission = ChatRecord(id: sameID ? custom.id : UUID(), title: ChatStore.title("build timer"),
+                    started: date, ended: date.addingTimeInterval(1), lines: lines, mission: "m-timer")
+                let legacy = LegacySavedBlob(chats: reversed ? [mission, custom] : [custom, mission], since: date, mission: nil)
+                try JSONEncoder().encode(legacy).write(to: folder.appendingPathComponent("chats.json"))
+                let migrated = ChatStore(folder: support)
+                try check(migrated.chats.count == 1, "duplicate copies must migrate into one chat")
+                try check(migrated.chats.first?.title == custom.title && migrated.chats.first?.mission == "m-timer",
+                          "migration must preserve independent custom title and mission for same/different IDs in either input order")
+                try check(migrated.chats.first?.lines == lines, "metadata merging must preserve messages")
+                let reloaded = ChatStore(folder: support)
+                try check(reloaded.chats == migrated.chats, "merged metadata must survive relaunch")
+            }
+        }
     }
 
     private static func testEmptyFolderAndLegacyDistantPastMigration() throws {
