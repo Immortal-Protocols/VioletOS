@@ -170,8 +170,35 @@ struct TwinDiskState: Codable, Equatable, Sendable {
 /// Describes unpromoted local edits in Preview so Phone Twin only blocks conflicting `/apps/*`
 /// mutations while never freezing `/data/home.layout`, `fp.names.*`, or unrelated apps.
 struct TwinPreviewDirtyScope: Equatable, Sendable {
-    /// Unpromoted user apps (`.app`) built in Preview. Any phone `/apps/*` delta also pushes
-    /// `/apps/.home`, which would hide a Preview-only app; prefs-only updates never conflict.
+    /// Keep Preview-only apps visible when applying the phone's Home catalog.
+    var protectedNames: Set<String> { dirtyUserApps.union(dirtyOSApps) }
+
+    /// Only the guest sees the merged catalog. Staged files are hard links to
+    /// verified phone blobs and must remain byte-for-byte identical.
+    static func homeCatalog(_ phone: Data, installedDrafts: [String: String]) throws -> Data {
+        guard !installedDrafts.isEmpty else { return phone }
+        guard let original = String(data: phone, encoding: .utf8) else {
+            throw PhoneTwinError.applyFailed("Unreadable Home catalog.")
+        }
+        var lines = original.split(separator: "\n").map(String.init)
+        for (name, title) in installedDrafts.sorted(by: { $0.key < $1.key }) {
+            guard !name.hasPrefix("."), PhoneTwinStore.validateAppPath("/apps/" + name) != nil else {
+                throw PhoneTwinError.applyFailed("Invalid draft path in Preview inventory.")
+            }
+            guard name.rangeOfCharacter(from: .controlCharacters) == nil else {
+                throw PhoneTwinError.applyFailed("Unexpected control character in Preview inventory.")
+            }
+            let clean = title.components(separatedBy: .controlCharacters).joined(separator: " ")
+            let row = name + "\t" + (clean.isEmpty ? name : clean)
+            if let i = lines.firstIndex(where: { $0.hasPrefix(name + "\t") || $0 == name }) {
+                lines[i] = row
+            } else {
+                lines.append(row)
+            }
+        }
+        return Data((lines.joined(separator: "\n") + "\n").utf8)
+    }
+
     var dirtyUserApps: Set<String> = []
     /// Unpromoted OS app overlays (`.osOverlay`) active in Preview. Only conflicts if the
     /// phone delta updates or removes `/apps/<targetName>` for that same target.
@@ -189,6 +216,7 @@ protocol PhoneTwinPreviewApplier: AnyObject, Sendable {
     func applyTwinDelta(
         addedOrUpdatedApps: [TwinAppApplyItem],
         removedAppNames: [String],
+        preservingDrafts: Set<String>,
         prefsFileURL: URL?,
         clearPrefs: Bool
     ) async throws
@@ -1143,25 +1171,21 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         return isPreviewDirty()
     }
 
-    private func dirtyBlockReason(for delta: TwinDelta) -> String? {
+    private func dirtyBlockReason(for delta: TwinDelta, scope: TwinPreviewDirtyScope?) -> String? {
         let hasAppDelta = !delta.addedOrUpdatedApps.isEmpty || !delta.removedAppNames.isEmpty
         guard hasAppDelta else {
             // `prefs.blob` updates (`/data/home.layout`, `fp.names.*`, look/Studio) never clobber apps/OS edits.
             return nil
         }
-        if let scope = previewDirtyScope?() {
+        if let scope {
             if scope.isEmpty { return nil }
             if scope.hasFullOSOverride {
                 return "Preview has an unpromoted full OS edit. Use Refresh to sync apps from phone."
             }
-            if !scope.dirtyUserApps.isEmpty {
-                let list = scope.dirtyUserApps.sorted().joined(separator: ", ")
-                return "Preview has unpromoted app build(s) (\(list)). Use Refresh to sync apps from phone."
-            }
-            let touchedNames = Set(delta.addedOrUpdatedApps.compactMap(\.safeAppName)).union(delta.removedAppNames)
-            let conflictingOS = scope.dirtyOSApps.intersection(touchedNames).sorted()
-            if !conflictingOS.isEmpty {
-                return "Preview has unpromoted OS edit(s) for \(conflictingOS.joined(separator: ", ")). Use Refresh to sync from phone."
+            let touched = Set(delta.addedOrUpdatedApps.compactMap(\.safeAppName)).union(delta.removedAppNames)
+            let conflicts = scope.protectedNames.intersection(touched).sorted()
+            if !conflicts.isEmpty {
+                return "Preview has unsent edits to \(conflicts.joined(separator: ", ")). Review changes before replacing them."
             }
             return nil
         }
@@ -1221,7 +1245,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         // 3. Check scoped dirty-Preview protection BEFORE fetching app blobs.
         //    If `/apps/*` is blocked, still sync `prefs.blob` (`twin.home_layout`, `fp.names.*`) safely,
         //    surface `pendingChange`, and keep `appliedGeneration` at the last fully synced generation.
-        if !force, let blockReason = dirtyBlockReason(for: delta) {
+        if !force, let blockReason = dirtyBlockReason(for: delta, scope: previewDirtyScope?()) {
             if delta.needsPrefsFetch || delta.clearPrefs {
                 do {
                     try await applyPrefsOnlyWhileAppsDeferred(
@@ -1326,14 +1350,27 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
         // 5. Stage & apply atomically to Preview (rollback staging if apply fails)
         let applyStart = ContinuousClock.now
-        let staging = try store.prepareStaging(manifest: manifest, delta: delta, forcePrefs: force, forceMeta: force)
+        // Layout may have arrived while the corresponding app was deferred.
+        // Reapply it after the missing binaries are in place.
+        let replayLayout = prefsOverrideSha != nil && !delta.addedOrUpdatedApps.isEmpty
+        let staging = try store.prepareStaging(manifest: manifest, delta: delta,
+                                               forcePrefs: force || replayLayout, forceMeta: force)
         let shouldClearPrefs = delta.clearPrefs || (force && manifest.prefsSha256 == nil)
         do {
             try ensureNotReset(startResetEpoch)
+            // A build may have finished while phone blobs were in flight.
+            let scope = previewDirtyScope?()
+            if !force, let reason = dirtyBlockReason(for: delta, scope: scope) {
+                setPendingChange(TwinPendingChange(generation: manifest.stateGeneration,
+                                                   baseCommit: manifest.baseCommit, detectedAt: Date()),
+                                 phoneKey: phoneKey)
+                throw PhoneTwinError.dirtyPreviewBlocked(reason)
+            }
             if let applier {
                 try await applier.applyTwinDelta(
                     addedOrUpdatedApps: staging.appItems,
                     removedAppNames: delta.removedAppNames,
+                    preservingDrafts: force ? [] : (scope?.dirtyUserApps ?? []),
                     prefsFileURL: staging.prefsURL,
                     clearPrefs: shouldClearPrefs
                 )
@@ -1420,6 +1457,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             try await applier.applyTwinDelta(
                 addedOrUpdatedApps: [],
                 removedAppNames: [],
+                preservingDrafts: [],
                 prefsFileURL: staging?.prefsURL,
                 clearPrefs: delta.clearPrefs
             )
@@ -1470,11 +1508,26 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         guard mode == .mirrored, let manifest, !inFlight, let applier else {
             return
         }
+        let scope = previewDirtyScope?()
         if let phoneKey,
            let diskState = await applier.readPersistedTwinDiskState(),
            diskState.phoneKey == phoneKey,
            diskState.generation == manifest.stateGeneration,
            diskState.baseCommit == manifest.baseCommit {
+            // The disk marker describes the phone only. Its catalog still needs
+            // the live Preview draft names, without replaying any binaries.
+            if let scope, !scope.hasFullOSOverride, !scope.dirtyUserApps.isEmpty,
+               let home = manifest.apps.first(where: { $0.safeAppName == ".home" }),
+               store.hasVerifiedBlob(sha256: home.sha256, expectedSize: home.size) {
+                let item = TwinAppApplyItem(name: ".home", path: home.path, fileURL: store.blobURL(for: home.sha256),
+                                            sha256: home.sha256, size: home.size)
+                do {
+                    try await applier.applyTwinDelta(addedOrUpdatedApps: [item], removedAppNames: [],
+                        preservingDrafts: scope.dirtyUserApps, prefsFileURL: nil, clearPrefs: false)
+                } catch {
+                    onLog?("Phone Twin: draft catalog restore failed: \(error.localizedDescription)")
+                }
+            }
             onLog?("Phone Twin: disk already at gen \(manifest.stateGeneration) (\(manifest.baseCommit.prefix(8))) — skipping redundant VSHM re-push.")
             return
         }
@@ -1498,24 +1551,17 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         }
         // Build a full delta from nil -> effectiveManifest so every cached mirrored app + prefs blob is applied.
         let fullDelta = PhoneTwinStore.computeDelta(previous: nil, next: effectiveManifest)
-        let scope = previewDirtyScope?()
-        let blockAllApps = scope.map { !$0.dirtyUserApps.isEmpty || $0.hasFullOSOverride } ?? false
-        let skipOSApps = scope?.dirtyOSApps ?? []
+        let protected = scope?.protectedNames ?? []
         do {
             let staging = try store.prepareStaging(manifest: effectiveManifest, delta: fullDelta)
             do {
-                let itemsToApply: [TwinAppApplyItem]
-                if blockAllApps {
-                    itemsToApply = []
-                } else if !skipOSApps.isEmpty {
-                    itemsToApply = staging.appItems.filter { !skipOSApps.contains($0.name) }
-                } else {
-                    itemsToApply = staging.appItems
-                }
+                let itemsToApply = scope?.hasFullOSOverride == true ? [] :
+                    staging.appItems.filter { !protected.contains($0.name) }
                 let skippedApps = itemsToApply.count != staging.appItems.count
                 try await applier.applyTwinDelta(
                     addedOrUpdatedApps: itemsToApply,
                     removedAppNames: [],
+                    preservingDrafts: scope?.dirtyUserApps ?? [],
                     prefsFileURL: staging.prefsURL,
                     clearPrefs: prefsClearedOverride
                 )
