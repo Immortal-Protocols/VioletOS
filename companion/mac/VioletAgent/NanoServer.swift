@@ -222,6 +222,7 @@ private final class NanoProcess {
         p.arguments = args
         var childEnv = env
         childEnv["HF_HUB_OFFLINE"] = "1"
+        childEnv["PYTHONDONTWRITEBYTECODE"] = "1"
         childEnv["TRANSFORMERS_OFFLINE"] = "1"
         childEnv["PYTHONUNBUFFERED"] = "1"
         p.environment = childEnv

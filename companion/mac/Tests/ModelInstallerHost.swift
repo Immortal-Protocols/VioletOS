@@ -66,7 +66,9 @@ enum ModelInstallerHost {
         testInstallAllScopeReconciliation()
         testFixtureModes()
         testErrorClassifierPlainLanguage()
-        print("ModelInstallerHost: all 10 scenarios passed")
+        try testSpeechPythonDiscovery()
+        try testSpeechExecutorPassesBundledPython()
+        print("ModelInstallerHost: all 12 scenarios passed")
     }
 
     private static func makeCoordinator(_ executor: ControlledExecutor) -> ModelInstallCoordinator {
@@ -432,7 +434,86 @@ enum ModelInstallerHost {
         assert(checksum.message.lowercased().contains("verification"))
 
         let pyMissing = ModelInstallErrorClassifier.classify(unit: .speechStack, payload: nil, exitCode: 127, logTail: "python3.12: command not found")
-        assert(pyMissing.message.contains("Python 3.12"))
+        assert(pyMissing.message == SpeechSetupPython.unavailableMessage)
         assert(!pyMissing.resumable)
+        let rawPythonError = ModelInstallErrorClassifier.classify(unit: .speechStack,
+            payload: InstallerProgressPayload(error: "Install Homebrew and Python 3.12", errorCode: "missing_tool"), exitCode: 127, logTail: nil)
+        assert(rawPythonError.message == SpeechSetupPython.unavailableMessage,
+               "A missing bundled interpreter must not expose developer prerequisite instructions")
     }
+    private static func testSpeechPythonDiscovery() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("speech-discovery-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let repo = root.appendingPathComponent("repo")
+        let support = root.appendingPathComponent("support")
+        let bundle = root.appendingPathComponent("Violet Agent.app")
+        let helper = bundle.appendingPathComponent("Contents/Helpers/toolchain/bin/python-speech")
+        let general = bundle.appendingPathComponent("Contents/Helpers/toolchain/bin/python3.12")
+        let hostBin = root.appendingPathComponent("host/bin")
+        let hostPython = hostBin.appendingPathComponent("python3.12")
+        func executable(_ path: URL) throws {
+            try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: path)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path.path)
+        }
+        try executable(hostPython)
+        try executable(general)
+        let env = ["PATH": hostBin.path]
+        assert(SpeechSetupPython.executable(repo: repo, support: support, bundleURL: bundle, environment: env) == nil,
+               "Packaged speech must reject both a host Python and the hardened general build Python")
+        try executable(helper)
+        assert(SpeechSetupPython.executable(repo: repo, support: support, bundleURL: bundle, environment: env) == helper.path,
+               "Speech must use the bundled speech helper, including app paths containing spaces")
+        assert(SpeechSetupPython.executable(repo: repo, support: support, bundleURL: bundle,
+            environment: env.merging(["VOICE_PYTHON": "/custom/voice", "ROSE_PYTHON": "/custom/rose"]) { _, b in b }) == "/custom/voice")
+        assert(SpeechSetupPython.executable(repo: repo, support: support, bundleURL: bundle,
+            environment: ["ROSE_PYTHON": "/custom/rose"]) == "/custom/rose")
+        let overrideRoot = root.appendingPathComponent("override")
+        let overridePython = overrideRoot.appendingPathComponent("bin/python3.12")
+        try executable(overridePython)
+        assert(SpeechSetupPython.executable(repo: repo, support: support, bundleURL: bundle,
+            environment: ["VIOLET_TOOLCHAIN_DIR": overrideRoot.path]) == overridePython.path)
+        try fm.removeItem(at: helper)
+        try fm.removeItem(at: general)
+        let installed = support.appendingPathComponent("toolchain/active/bin/python-speech")
+        try executable(installed)
+        assert(SpeechSetupPython.executable(repo: repo, support: support, bundleURL: bundle, environment: env) == installed.path)
+        try fm.removeItem(at: installed)
+        try fm.createDirectory(at: repo, withIntermediateDirectories: true)
+        try Data("gitdir: worktree".utf8).write(to: repo.appendingPathComponent(".git"))
+        assert(SpeechSetupPython.executable(repo: repo, support: support, bundleURL: bundle, environment: env) == hostPython.path,
+               "A development worktree may use its existing Python3.12 without installing Homebrew")
+    }
+
+    private static func testSpeechExecutorPassesBundledPython() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("speech-executor-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let repo = root.appendingPathComponent("repo")
+        let support = root.appendingPathComponent("support")
+        let bundle = root.appendingPathComponent("Violet Agent.app")
+        let helper = bundle.appendingPathComponent("Contents/Helpers/toolchain/bin/python-speech")
+        try fm.createDirectory(at: helper.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: helper)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+        let script = repo.appendingPathComponent("companion/mac/voice/setup.sh")
+        try fm.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/bash\nprintf '%s' \"$VOICE_PYTHON\" > \"$VOICE_ENV\"\n".utf8).write(to: script)
+        let output = root.appendingPathComponent("chosen-python")
+        let executor = LiveModelInstallExecutor(config: .init(repo: repo, support: support,
+            voiceEnvironmentTarget: output, inklingAssetsDirectory: root.appendingPathComponent("assets"),
+            environment: ["PATH": "/nonexistent"], pollIntervalSeconds: 0.01, bundleURL: bundle))
+        let finished = DispatchSemaphore(value: 0)
+        let token = executor.start(unit: .speechStack, onEvent: { _ in }, onFinish: { outcome in
+            assert(outcome == .completed, "Fake speech setup should finish without any host Python or brew")
+            finished.signal()
+        })
+        assert(finished.wait(timeout: .now() + 5) == .success, "Speech setup process timed out")
+        withExtendedLifetime(token) {}
+        let selected = try String(contentsOf: output, encoding: .utf8)
+        assert(selected == helper.path,
+               "The live executor must pass the bundled speech interpreter into setup.sh")
+    }
+
 }

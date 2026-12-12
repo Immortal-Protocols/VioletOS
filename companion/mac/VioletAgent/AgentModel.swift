@@ -697,10 +697,6 @@ final class AgentModel: ObservableObject {
         Task { @MainActor in
             let output = support.appendingPathComponent("model-setup.log")
             let env = ProcessInfo.processInfo.environment
-            var packages: [String] = []
-            if env["VOICE_PYTHON"] == nil && env["ROSE_PYTHON"] == nil && AgentSetupTool.executable("python3.12") == nil {
-                packages.append("python@3.12")
-            }
             defer {
                 downloadingVoiceModels = false
                 host.modelsFinished(self)
@@ -710,21 +706,17 @@ final class AgentModel: ObservableObject {
                 try? FileManager.default.removeItem(at: progress.deletingPathExtension().appendingPathExtension("tmp"))
                 refreshLocalModels(forceProbe: true)
             }
-            if !packages.isEmpty {
-                guard let brew = AgentSetupTool.executable("brew") else {
-                    modelSetupMessage = "Install " + packages.joined(separator: " and ") + " with Homebrew, then retry."
-                    return
-                }
-                guard await AgentSetupTool.run(brew, ["install"] + packages, log: output) else {
-                    modelSetupMessage = "Couldn’t install model prerequisites. See model-setup.log."
-                    return
-                }
+            guard let python = SpeechSetupPython.executable(repo: repo, support: host.support,
+                environment: env) else {
+                modelSetupMessage = SpeechSetupPython.unavailableMessage
+                return
             }
             guard await AgentSetupTool.run("/bin/bash", [script.path], log: output,
-                                           append: !packages.isEmpty,
+                                           append: false,
                                            environment: [
                                                "VIOLET_MODEL_PROGRESS_PATH": progress.path,
                                                "VOICE_ENV": host.voiceEnvironmentTarget.path,
+                                               "VOICE_PYTHON": python,
                                            ]) else {
                 modelSetupMessage = "Model setup failed. See model-setup.log."
                 return

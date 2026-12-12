@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -59,7 +60,6 @@ FORBIDDEN_PY_DIRS = frozenset({
     "tests",
     "idlelib",
     "tkinter",
-    "ensurepip",
     "__pycache__",
     "pip",
 })
@@ -478,6 +478,38 @@ def _scrub_python_tree(py_lib: Path) -> None:
                     fp.write_text(cleaned, encoding="utf-8")
 
 
+def python_bootstrap_artifacts(stdlib: Path) -> list[Path]:
+    """Files needed for offline `python -m venv` with its bundled pip wheel."""
+    required = [stdlib / "venv/__init__.py", stdlib / "venv/__main__.py",
+                stdlib / "venv/scripts/common/activate", stdlib / "ensurepip/__init__.py",
+                stdlib / "ensurepip/__main__.py"]
+    missing = [str(p) for p in required if not p.is_file()]
+    wheels = sorted((stdlib / "ensurepip/_bundled").glob("pip-*.whl"))
+    if missing or not wheels:
+        raise ValueError("Offline Python venv bootstrap is incomplete: " + ", ".join(missing or ["ensurepip/_bundled/pip-*.whl"]))
+    for wheel in wheels:
+        with zipfile.ZipFile(wheel) as archive:
+            for member in ("pip/__main__.py", "pip/_internal/__init__.py"):
+                if member not in archive.namelist():
+                    raise ValueError(f"Invalid bundled pip wheel {wheel.name}: missing {member}")
+            if archive.testzip() is not None:
+                raise ValueError(f"Corrupt bundled pip wheel: {wheel.name}")
+    return sorted(p for name in ("venv", "ensurepip") for p in (stdlib / name).rglob("*") if p.is_file())
+
+
+def stage_python_bootstrap(python_root: Path, stdlib_destination: Path) -> list[Path]:
+    """Copy only pure Python venv/ensurepip resources into an existing toolchain."""
+    source = python_root / "lib/python3.12"
+    python_bootstrap_artifacts(source)
+    stdlib_destination.mkdir(parents=True, exist_ok=True)
+    for name in ("venv", "ensurepip"):
+        target = stdlib_destination / name
+        remove_path(target)
+        shutil.copytree(source / name, target, symlinks=True)
+        _scrub_python_tree(target)
+    return python_bootstrap_artifacts(stdlib_destination)
+
+
 def _stage_python(python_root: Path, stage_dir: Path, repo_root: Path, lock: dict, *, skip_pip: bool = False) -> None:
     bin_dir = stage_dir / "bin"
     py_bin = bin_dir / "python3.12"
@@ -529,6 +561,8 @@ def _stage_python(python_root: Path, stage_dir: Path, repo_root: Path, lock: dic
             if p.name not in pre_bins:
                 remove_path(p)
         _scrub_python_tree(dst_stdlib)
+
+    python_bootstrap_artifacts(dst_stdlib)
 
     # Ensure read-only .app runs of bundled python3 never emit __pycache__/*.pyc
     site_pkgs = dst_stdlib / "site-packages"
@@ -828,6 +862,7 @@ def _write_manifest(stage_dir: Path, lock: dict) -> dict:
     vers = lock["versions"]
     sha_map: dict[str, str] = {}
     key_paths = list(lock["key_artifacts"])
+    key_paths.extend(p.relative_to(stage_dir).as_posix() for p in python_bootstrap_artifacts(stage_dir / "lib/python3.12"))
     for drv in sorted((stage_dir / "lib").glob("librustc_driver-*.dylib")):
         key_paths.append(drv.relative_to(stage_dir).as_posix())
     for rel in sorted(set(key_paths)):
@@ -1108,6 +1143,10 @@ def refresh_manifest(app_bundle: Path) -> Path:
         raise FileNotFoundError(f"Toolchain manifest missing: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     sha_map = manifest.get("sha256") or {}
+    if (tc_root / "bin/python-speech").is_file():
+        sha_map["bin/python-speech"] = sha256_file(tc_root / "bin/python-speech")
+    for p in python_bootstrap_artifacts(tc_root / "lib/python3.12"):
+        sha_map[p.relative_to(tc_root).as_posix()] = sha256_file(p)
     for rel in sorted(sha_map):
         target = tc_root / rel
         if target.is_file():
@@ -1208,6 +1247,12 @@ def bundle_into_app(app: Path, source: Path) -> dict:
         else:
             clone_file(src, resources_tc / rel, mode=mode)
             copied_data += 1
+
+    # Only the Speech interpreter loads native wheels installed outside the signed app.
+    # Give it a separate signature, keeping the build interpreter unchanged.
+    if Path("bin/python3.12") in macho_files:
+        clone_file(helpers_tc / "bin/python3.12", helpers_tc / "bin/python-speech", mode=0o755)
+        copied_machos += 1
 
     # Pass 3: recreate original symlinks in Resources, and Mach-O symlinks in un-dotted Helpers dirs.
     for rel, link_target in symlink_entries:
@@ -1435,6 +1480,15 @@ def _check_smoke_compile(tc_root: Path) -> list[str]:
         )
         if r.returncode != 0 or "py-ok" not in r.stdout:
             problems.append(f"Python requirements smoke failed: {r.stderr.strip()}")
+        offline_env = dict(clean_env, PIP_NO_INDEX="1", PIP_CONFIG_FILE=os.devnull)
+        venv = work / "python-venv"
+        try:
+            subprocess.run([str(py), "-m", "venv", str(venv)], env=offline_env,
+                           check=True, capture_output=True, text=True, timeout=45)
+            subprocess.run([str(venv / "bin/python"), "-m", "pip", "--version"],
+                           env=offline_env, check=True, capture_output=True, text=True, timeout=20)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+            problems.append(f"Offline Python venv/pip smoke failed: {exc}")
 
         for tool, args in (("cmake", ["--version"]), ("ninja", ["--version"]), ("dtc", ["--version"])):
             rr = subprocess.run([str(tc_root / "bin" / tool), *args], env=clean_env, capture_output=True, text=True)
@@ -1486,6 +1540,17 @@ def verify_toolchain(
             problems.append(f"Missing tool {name} at {rel}")
         elif not os.access(tp, os.X_OK):
             problems.append(f"Tool not executable: {rel}")
+
+    if is_app and (not os.access(tc_root / "bin/python-speech", os.X_OK)
+                   or "bin/python-speech" not in (manifest.get("sha256") or {})):
+        problems.append("Missing signed Speech interpreter or manifest entry: bin/python-speech")
+    try:
+        bootstrap_files = python_bootstrap_artifacts(tc_root / "lib/python3.12")
+        for bootstrap_file in bootstrap_files:
+            if bootstrap_file.relative_to(tc_root).as_posix() not in (manifest.get("sha256") or {}):
+                problems.append(f"Python bootstrap resource missing from manifest: {bootstrap_file.name}")
+    except (ValueError, OSError, zipfile.BadZipFile) as exc:
+        problems.append(str(exc))
 
     req_paths = [
         "THIRD_PARTY_TOOLCHAIN_NOTICES.txt",
@@ -1541,7 +1606,7 @@ def verify_toolchain(
             if p.is_dir():
                 if is_app and scan_root == tc_root and "." in p.name:
                     problems.append(f"Dotted directory inside Helpers/toolchain breaks codesign: {rel}")
-                if p.name.lower() in ("test", "tests", "__pycache__", "idlelib", "tkinter", "ensurepip"):
+                if p.name.lower() in ("test", "tests", "__pycache__", "idlelib", "tkinter"):
                     problems.append(f"Forbidden directory inside toolchain: {rel}")
                 continue
             if not p.is_file():

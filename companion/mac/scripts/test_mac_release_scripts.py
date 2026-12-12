@@ -623,6 +623,8 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             clang19 = tc_helpers / "bin" / "clang-19"
             py_so = tc_helpers / "lib" / "python3_12" / "lib-dynload" / "mod.cpython-312-darwin.so"
             _make_thin_arm64_binary(rustc)
+            _make_thin_arm64_binary(tc_helpers / "bin/python-speech")
+            _make_thin_arm64_binary(tc_helpers / "bin/python3.12")
             _make_thin_arm64_binary(cargo)
             _make_thin_arm64_binary(clang19)
             _make_thin_arm64_binary(py_so)
@@ -673,6 +675,9 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             self.assertIn(str(rustc_ent), rustc_cmds[0])
             self.assertIn("Contents/Helpers/toolchain/bin/rustc", res["nested_machos_signed"])
 
+            commands = {Path(c[-1]).name: c for n, c in recorded if n == "sign-machos"}
+            self.assertIn(str(rustc_ent), commands["python-speech"])
+            self.assertNotIn("--entitlements", commands["python3.12"])
             # Verify smoke_test_helpers runs rustc, cargo, and symlinked clang
             recorded.clear()
             smoke = snm.smoke_test_helpers(FakeRunner(), app)

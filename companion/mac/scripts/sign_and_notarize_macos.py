@@ -324,7 +324,7 @@ def sign_bundle_inside_out(
     temp_ent_dir: tempfile.TemporaryDirectory | None = None
     active_rustc_ent = rustc_entitlements
     if active_rustc_ent is None and any(
-        p.relative_to(app).as_posix() == "Contents/Helpers/toolchain/bin/rustc" for p in leaf_machos
+        p.relative_to(app).as_posix() in ("Contents/Helpers/toolchain/bin/rustc", "Contents/Helpers/toolchain/bin/python-speech") for p in leaf_machos
     ):
         temp_ent_dir = tempfile.TemporaryDirectory(prefix="violet-rustc-ent-")
         active_rustc_ent = Path(temp_ent_dir.name) / "rustc-helper.entitlements"
@@ -345,7 +345,7 @@ def sign_bundle_inside_out(
             cmd += ["--entitlements", str(codex_entitlements)]
         elif p.name == "qemu-system-aarch64":
             cmd += ["--entitlements", str(QEMU_ENTITLEMENTS_PATH)]
-        elif rel == "Contents/Helpers/toolchain/bin/rustc":
+        elif rel in ("Contents/Helpers/toolchain/bin/rustc", "Contents/Helpers/toolchain/bin/python-speech"):
             assert active_rustc_ent is not None
             cmd += ["--entitlements", str(active_rustc_ent)]
         cmd.append(str(p))

@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -123,6 +124,16 @@ def _make_synthetic_staged_toolchain(tc: Path, lock: dict) -> Path:
     (tc / "lib" / "python3.12" / "os.py").write_text("# stdlib\n", encoding="utf-8")
     (tc / "lib" / "python3.12" / "ntpath.py").write_text("# C:/Users/Barney\n", encoding="utf-8")
     (tc / "lib" / "python3.12" / "site-packages" / "sitecustomize.py").write_text(bt.SITECUSTOMIZE_PY, encoding="utf-8")
+
+    for rel in ("venv/__init__.py", "venv/__main__.py", "venv/scripts/common/activate", "ensurepip/__init__.py", "ensurepip/__main__.py"):
+        target = tc / "lib/python3.12" / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# bootstrap\n")
+    wheel = tc / "lib/python3.12/ensurepip/_bundled/pip-test-py3-none-any.whl"
+    wheel.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("pip/__main__.py", "# pip\n")
+        archive.writestr("pip/_internal/__init__.py", "# pip\n")
 
     # Clang headers, builtins, cmake, musl sysroot, sdk, cargo-home, notices
     (tc / "lib" / "clang" / "19" / "include" / "stddef.h").write_text("#pragma once\n", encoding="utf-8")
@@ -251,7 +262,6 @@ class BundleToolchainTests(unittest.TestCase):
                 py_lib / "tests",
                 py_lib / "idlelib",
                 py_lib / "tkinter",
-                py_lib / "ensurepip",
                 py_lib / "__pycache__",
                 py_lib / "tcl9.0",
                 py_lib / "tk9.0",
@@ -264,11 +274,45 @@ class BundleToolchainTests(unittest.TestCase):
             ):
                 self.assertFalse(gone.exists(), f"Should have removed {gone}")
 
+            self.assertTrue((py_lib / "ensurepip/__init__.py").is_file())
             sysconf = (py_lib / "_sysconfigdata__darwin_darwin.py").read_text()
             self.assertNotIn("/Users/alice", sysconf)
             meta = (py_lib / "site-packages" / "pkg-1.0.dist-info" / "METADATA").read_text()
             self.assertNotIn("/Users/trentm", meta)
             self.assertIn("/Users/Barney", (py_lib / "ntpath.py").read_text())
+
+    def test_staged_python_creates_offline_venv_with_pip(self) -> None:
+        lock = bt.load_lockfile()
+        source = bt._resolve_hint(lock["source_hints"]["python"], repo_root=REPO_ROOT, is_dir=True)
+        if source is None:
+            self.skipTest("standalone Python 3.12 staging input unavailable")
+        with tempfile.TemporaryDirectory(prefix="violet-offline-venv-") as td:
+            root = Path(td)
+            stage = root / "toolchain"
+            (stage / "bin").mkdir(parents=True)
+            bt._stage_python(source, stage, REPO_ROOT, lock, skip_pip=True)
+            env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "PYTHONDONTWRITEBYTECODE": "1",
+                   "PYTHONNOUSERSITE": "1", "PIP_NO_INDEX": "1", "PIP_CONFIG_FILE": "/dev/null"}
+            venv = root / "venv"
+            subprocess.run([str(stage / "bin/python3.12"), "-m", "venv", str(venv)],
+                           env=env, check=True, capture_output=True, text=True, timeout=45)
+            result = subprocess.run([str(venv / "bin/python"), "-m", "pip", "--version"],
+                                    env=env, check=True, capture_output=True, text=True, timeout=20)
+            self.assertIn(str(venv), result.stdout)
+            self.assertIn("python 3.12", result.stdout)
+
+    def test_offline_bootstrap_validation_rejects_missing_or_corrupt_wheel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_synthetic_staged_toolchain(Path(td) / "staged", bt.load_lockfile())
+            stdlib = root / "lib/python3.12"
+            wheels = list((stdlib / "ensurepip/_bundled").glob("*.whl"))
+            self.assertTrue(bt.python_bootstrap_artifacts(stdlib))
+            wheels[0].write_bytes(b"invalid wheel")
+            with self.assertRaises(zipfile.BadZipFile):
+                bt.python_bootstrap_artifacts(stdlib)
+            wheels[0].unlink()
+            with self.assertRaises(ValueError):
+                bt.python_bootstrap_artifacts(stdlib)
 
     def test_pack_extract_roundtrip_and_safety(self) -> None:
         lock = bt.load_lockfile()
@@ -313,6 +357,8 @@ class BundleToolchainTests(unittest.TestCase):
 
             helpers_tc = app / bt.APP_TOOLCHAIN_REL
             res_tc = app / bt.APP_TOOLCHAIN_DATA_REL
+            self.assertTrue((helpers_tc / "bin/python-speech").is_file())
+            self.assertFalse((helpers_tc / "bin/python-speech").samefile(helpers_tc / "bin/python3.12"))
             # Dotted python3.12 dir must be symlink in Helpers, real in Resources, Mach-O under python3_12 in Helpers
             self.assertTrue((helpers_tc / "lib" / "python3.12").is_symlink())
             self.assertTrue((helpers_tc / "lib" / "python3_12" / "site-packages" / "lxml" / "etree.cpython-312-darwin.so").is_file())
@@ -326,7 +372,7 @@ class BundleToolchainTests(unittest.TestCase):
             machos, _ = snm.collect_sign_targets(app, exclude_files={app / "Contents" / "MacOS" / "VioletAgent"})
             for p in machos:
                 cmd = ["codesign", "--force", "--sign", "-"]
-                if p.relative_to(app).as_posix() == "Contents/Helpers/toolchain/bin/rustc":
+                if p.relative_to(app).as_posix() in ("Contents/Helpers/toolchain/bin/rustc", "Contents/Helpers/toolchain/bin/python-speech"):
                     cmd += ["--entitlements", str(rustc_ent)]
                 subprocess.run([*cmd, str(p)], check=True, capture_output=True)
             bt.refresh_manifest(app)

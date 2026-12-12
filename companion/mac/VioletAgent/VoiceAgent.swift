@@ -33,6 +33,7 @@ private final class SpeechDaemon {
         child.currentDirectoryURL = repo.appendingPathComponent("companion/mac/voice")
         var environment = ProcessInfo.processInfo.environment
         environment["HF_HUB_OFFLINE"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
         child.environment = environment
         child.standardInput = parentPipe
         child.standardOutput = FileHandle.nullDevice
@@ -159,6 +160,7 @@ final class VoiceAgent: VoiceBackend {
         environment["VIOLET_GH_BIN"] = AgentSetupTool.githubCLI
         environment["PYTHONUNBUFFERED"] = "1"
         environment["HF_HUB_OFFLINE"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["VIOLET_WORKSPACE"] = workspace.path
         p.environment = environment
 
