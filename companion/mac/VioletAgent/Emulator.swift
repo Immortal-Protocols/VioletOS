@@ -5870,6 +5870,7 @@ extension Emulator: PhoneTwinPreviewApplier {
     func applyTwinDelta(
         addedOrUpdatedApps: [TwinAppApplyItem],
         removedAppNames: [String],
+        preservingDrafts: Set<String>,
         prefsFileURL: URL?,
         clearPrefs: Bool
     ) async throws {
@@ -5887,12 +5888,32 @@ extension Emulator: PhoneTwinPreviewApplier {
         guard shmReady else {
             throw PhoneTwinError.applyFailed("Preview emulator VSHM is not ready yet.")
         }
+        // The installed catalog may already have lost a draft title after a manual replace.
+        // The promotion owns its display name. The guest inventory confirms it still exists.
+        let draftTitles = await MainActor.run {
+            AppDelegate.shared.promotionService.activePromotions
+                .filter { $0.kind == .app && preservingDrafts.contains($0.targetName) }
+                .reduce(into: [String: String]()) { $0[$1.targetName] = $1.title }
+        }
         let allPersisted: Bool = try await Task.detached(priority: .userInitiated) { [ramInspector] in
             let metadataNames: Set<String> = [".home", ".manifests"]
             let regularRemovals = removedAppNames.filter { !metadataNames.contains($0) }
             let metadataRemovals = removedAppNames.filter { metadataNames.contains($0) }
             let regularApps = addedOrUpdatedApps.filter { !metadataNames.contains($0.name) }
             let metadataFiles = addedOrUpdatedApps.filter { metadataNames.contains($0.name) }
+            // Capture titles before installing phone apps, which also updates Home.
+            var drafts: [String: String] = [:]
+            if !preservingDrafts.isEmpty && metadataFiles.contains(where: { $0.name == ".home" }) {
+                let inventory = ramInspector.shmRing.listApps()
+                guard inventory.ok, let rows = inventory.json?["apps"] as? [[String: Any]] else {
+                    throw PhoneTwinError.applyFailed("Could not check installed Preview drafts.")
+                }
+                for row in rows {
+                    if let name = row["name"] as? String, preservingDrafts.contains(name) {
+                        drafts[name] = draftTitles[name] ?? (row["title"] as? String) ?? name
+                    }
+                }
+            }
             var persistedAll = true
 
             for name in regularRemovals {
@@ -5916,7 +5937,8 @@ extension Emulator: PhoneTwinPreviewApplier {
             // Apply `/apps/.home` and `/apps/.manifests` AFTER installing app binaries so exact
             // tile order and display-name casing from the phone are preserved verbatim.
             for item in metadataFiles {
-                let data = try Data(contentsOf: item.fileURL)
+                let raw = try Data(contentsOf: item.fileURL)
+                let data = item.name == ".home" ? try TwinPreviewDirtyScope.homeCatalog(raw, installedDrafts: drafts) : raw
                 let res = ramInspector.shmRing.installArtifact(name: item.name, title: item.name, data: data, rawELF: true)
                 if !res.ok {
                     throw PhoneTwinError.applyFailed(res.errorMessage ?? "Failed to apply mirrored '\(item.path)' into Preview.")
