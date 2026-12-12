@@ -9,20 +9,16 @@ struct BuilderView: View {
     var openOnPhone: (() -> Void)? = nil
     var studioWorkspace: URL? = nil
     var canSendToViolet: Bool = false
-    var physicalVioletName: String? = nil
-    var physicalVioletOnline: Bool = false
-    var sendToViolet: ((@escaping (Bool, String) -> Void) -> Void)? = nil
     let stop: () -> Void
     let retry: () -> Void
     let share: () -> Void
 
-    @State private var sendingToViolet = false
     @State private var sendNotice: String?
     @State private var showingStudio = false
 
     private var build: BuildCardState { builder.build }
     private var running: Bool { build.status == .running || build.status == .queued }
-    private var originLabel: String { builder.origin.displayLabel }
+    private var originLabel: String { builder.origin.isEmulator ? "Preview" : builder.origin.displayLabel }
     @Environment(\.showPhone) private var showPhone
 
     var body: some View {
@@ -51,10 +47,10 @@ struct BuilderView: View {
                     if running {
                         StepPill(text: build.detail.isEmpty ? "Working" : build.detail, done: false).transition(.resolve)
                     }
-                    if build.status == .done {
+                    if build.status == .done && build.installed {
                         StepPill(text: builder.isOfflineCached
                                  ? "Installed on \(originLabel) (currently offline)"
-                                 : "On \(originLabel), with its own tile on Home",
+                                 : (builder.origin.isEmulator ? "Installed in Preview" : "Installed on \(originLabel)"),
                                  done: true)
                     }
                 }
@@ -68,42 +64,30 @@ struct BuilderView: View {
                     case .done:
                         if build.installed, let openOnPhone {
                             Button(action: openOnPhone) {
-                                Label(canOpenOnPhone ? "Open on \(originLabel)" : "\(originLabel) is offline", systemImage: "iphone")
+                                Label(canOpenOnPhone ? (builder.origin.isEmulator ? "Open in Preview" : "Open on phone") : "\(originLabel) is offline", systemImage: builder.origin.isEmulator ? "play.rectangle" : "iphone")
                             }
                             .buttonStyle(Pill(kind: .dark, height: 40))
                             .disabled(!canOpenOnPhone)
                             .accessibilityIdentifier("builder.open_on_phone")
+                            .help("Open on \(originLabel)")
                         } else {
-                            Button(action: showPhone) { Label("Test it", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                            Button(action: showPhone) { Label("Show Preview", systemImage: "play.rectangle") }.buttonStyle(Pill(kind: .dark, height: 40))
                         }
-                        if canSendToViolet, let sendToViolet {
-                            let targetName = physicalVioletName ?? "Violet"
-                            Button {
-                                sendingToViolet = true
-                                sendNotice = nil
-                                sendToViolet { ok, msg in
-                                    sendingToViolet = false
-                                    sendNotice = ok ? "Sent to \(targetName)." : msg
-                                }
-                            } label: {
-                                Label(sendingToViolet ? "Sending…" : (physicalVioletOnline ? "Send to Violet" : "\(targetName) is offline"),
-                                      systemImage: "arrow.up.forward.app")
+                        if canSendToViolet, builder.origin.isEmulator, let appName = build.appName {
+                            PromoteToPhoneButton(appName: appName, title: build.title, fileURL: build.file,
+                                accessibilityID: "builder.send_to_violet", onNotice: { sendNotice = $0 })
+                        }
+                        Menu {
+                            if build.appName != nil {
+                                Button("Edit & Rebuild…") { showingStudio = true }
+                                    .accessibilityIdentifier("builderEditRebuildButton")
                             }
-                            .buttonStyle(Pill(kind: .raised, height: 40))
-                            .disabled(!physicalVioletOnline || sendingToViolet)
-                            .accessibilityIdentifier("builder.send_to_violet")
-                            .help(physicalVioletOnline ? "Install \(build.title) on \(targetName)" : "Connect \(targetName) to send this app to it")
-                        }
-                        Button(action: share) { Label("Share to the store", systemImage: "bag") }.buttonStyle(Pill(kind: .raised, height: 40))
-                        ShareWithFriend(build: build)
-                        if build.appName != nil {
-                            Button { showingStudio = true } label: {
-                                Label("Edit & Rebuild…", systemImage: "chevron.left.forwardslash.chevron.right")
-                            }
-                            .buttonStyle(Pill(kind: .raised, height: 40))
-                            .accessibilityLabel("Edit & Rebuild")
-                            .accessibilityIdentifier("builderEditRebuildButton")
-                        }
+                            Button("Share to the Store", action: share)
+                            ShareWithFriend(build: build)
+                        } label: { Label("More", systemImage: "ellipsis") }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .accessibilityIdentifier("builder.more")
                     case .failed, .stopped:
                         if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark, height: 40)) }
                         if build.appName != nil {
@@ -115,7 +99,7 @@ struct BuilderView: View {
                             .accessibilityIdentifier("builderEditRebuildButton")
                         }
                     case .running, .queued:
-                        Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                        Button(action: showPhone) { Label("Show Preview", systemImage: "play.rectangle") }.buttonStyle(Pill(kind: .dark, height: 40))
                         if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(height: 40)).accessibilityIdentifier("builder.stop") }
                     }
                 }
@@ -164,14 +148,15 @@ struct AppsPage: View {
     var canOpenOnPhone: Bool = true
     var phoneName: String = "your phone"
     var physicalVioletName: String? = nil
-    var physicalVioletOnline: Bool = false
     let open: (String) -> Void
     var openApp: ((String) -> Void)? = nil
     var openBuilderApp: ((BuilderSummary) -> Void)? = nil
-    var sendBuilderToViolet: ((BuilderSummary) -> Void)? = nil
     var studioWorkspace: URL? = nil
     let missions: () -> Void
     @Environment(\.showPhone) private var showPhone
+    @State private var reviewedSend: ReviewedAppSend?
+    @State private var showingSendReview = false
+    @State private var sendNotice: String?
     @State private var showingStudio = false
     @State private var studioAppName: String?
     @State private var studioNewAppMode = false
@@ -180,7 +165,7 @@ struct AppsPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Your apps").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                Text("Every app on your phone: the ones your agent made, and the ones Violet comes with. Open one your agent made to follow it, test it or share it to the store; any of them opens on the phone.")
+                Text("Open an app in Preview or on your phone. Choose an app you made to edit or share it.")
                     .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8).padding(.bottom, 16)
@@ -208,6 +193,10 @@ struct AppsPage: View {
                     .accessibilityIdentifier("appsPageAppStudioButton")
                 }
                 .padding(.bottom, 22)
+                if let sendNotice, !sendNotice.isEmpty {
+                    Text(sendNotice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                        .fixedSize(horizontal: false, vertical: true).padding(.bottom, 12)
+                }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text("Made by your agent").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
                     if isOfflineCached && !builders.isEmpty {
@@ -249,9 +238,11 @@ struct AppsPage: View {
                                             Button("Open on \(phoneName)") { openApp(pkg) }
                                                 .disabled(!canOpenOnPhone)
                                         }
-                                        if b.origin.isEmulator, let sendBuilderToViolet, physicalVioletName != nil {
-                                            Button("Send to Violet") { sendBuilderToViolet(b) }
-                                                .disabled(!physicalVioletOnline)
+                                        if b.origin.isEmulator, physicalVioletName != nil {
+                                            Button("Send to phone…") {
+                                                reviewedSend = ReviewedAppSend(appName: pkg, title: b.build.title, fileURL: b.build.file)
+                                                showingSendReview = reviewedSend != nil
+                                            }
                                         }
                                         Button("Edit & Rebuild…") {
                                             studioAppName = pkg
@@ -290,6 +281,14 @@ struct AppsPage: View {
         }
         .scrollIndicators(.never)
         .background(Violet.ground)
+        .confirmationDialog(reviewedSend?.titleText ?? "Send to phone?", isPresented: $showingSendReview, titleVisibility: .visible) {
+            Button(reviewedSend?.actionTitle ?? "Send") {
+                reviewedSend?.send { _, message in sendNotice = message }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(reviewedSend?.detail ?? "Review the app and destination before sending.")
+        }
         .sheet(isPresented: $showingStudio) {
             AppStudioSheet(
                 initialWorkspace: studioWorkspace,

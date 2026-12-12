@@ -195,7 +195,7 @@ class MacAXClient:
             raise MacAXError(res.get("message", str(res)))
         return res["elements"]
 
-    def click(self, ax_id: str, *, role: Optional[str] = None, title: Optional[str] = None) -> Dict[str, Any]:
+    def click(self, ax_id: Optional[str] = None, *, role: Optional[str] = None, title: Optional[str] = None) -> Dict[str, Any]:
         res = self._request({"cmd": "click", "id": ax_id, "role": role, "title": title})
         if not res.get("ok"):
             raise MacAXError(f"click({ax_id}) failed: {res}")
@@ -236,6 +236,27 @@ class MacAXClient:
 # ---------------------------------------------------------------------------
 # Pure-Python Stdlib PNG Decoder & Semantic Region Color Assertions
 # ---------------------------------------------------------------------------
+
+def press_confirmation(ax: MacAXClient, title: str, *, timeout_s: float = 6.0) -> None:
+    """Press the named confirmation button through AX without a pointer fallback."""
+    wait_until(
+        lambda: ax.find(role="AXButton", title=title),
+        timeout_s=timeout_s,
+        description=f"confirmation button {title!r}",
+    )
+    ax.click(role="AXButton", title=title)
+
+
+def press_phone_panel_menu_item(
+    ax: MacAXClient, item_id: str, *, confirmation: Optional[str] = None
+) -> None:
+    """Open Preview's More menu, then activate an explicit action and its confirmation."""
+    ax.click("phone_panel.more")
+    ax.wait_for(item_id, timeout_s=6.0)
+    ax.click(item_id)
+    if confirmation is not None:
+        press_confirmation(ax, confirmation)
+
 
 def _paeth(a: int, b: int, c: int) -> int:
     p = a + b - c

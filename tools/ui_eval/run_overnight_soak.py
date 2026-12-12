@@ -42,7 +42,9 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from ui_eval_harness import (  # noqa: E402
+from ui_eval_harness import (
+    press_confirmation,
+    press_phone_panel_menu_item,  # noqa: E402
     EmulatorControlClient,
     FogonaDeviceClient,
     MacAXClient,
@@ -679,6 +681,7 @@ class SoakContext:
 
     def __init__(self, cfg: SoakConfig) -> None:
         self.cfg = cfg
+        self.test_promotions = set()
         self.artifacts_dir = cfg.out_dir / "artifacts"
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
         self.ctl: Optional[ExtendedEmulatorClient] = None
@@ -824,12 +827,14 @@ class SoakContext:
         assertions.append("No 'Connect to Wi-Fi' banner in Preview UI tree")
 
         header_texts: List[str] = []
-        for ax_id in ("phone_twin.mode_badge", "phone_twin.status_row", "phone_panel.status"):
+        for ax_id in ("phone_panel.status",):
             for el in self.ax.find(ax_id=ax_id):
                 for key in ("title", "value", "description"):
                     val = el.get(key)
                     if isinstance(val, str) and val.strip():
                         header_texts.append(val.strip())
+        if not header_texts:
+            raise AssertionError("Preview status phone_panel.status is missing or empty")
         joined = " | ".join(header_texts)
         if re.search(r"\bgen\s*\d+\b", joined, re.IGNORECASE):
             raise AssertionError(f"Preview header leaks raw generation jargon: {joined!r}")
@@ -1316,10 +1321,68 @@ def m08_passive_restart_zero_repush(ctx: SoakContext, res: ScenarioResult) -> No
 # Group 2 — Mac Preview -> Phone Promotion & OS Edits (6 Scenarios: P01..P06)
 # ---------------------------------------------------------------------------
 
-def _wait_promotion_send_ready(ctx: SoakContext, *, timeout_s: float = 120.0) -> None:
+def _promotion_items(ctx: SoakContext) -> List[Dict[str, Any]]:
+    path = ctx.cfg.support_dir / "staged-promotions.json"
+    try:
+        return json.loads(path.read_text()).get("items", [])
+    except FileNotFoundError:
+        return []
+
+
+def _wait_promotion_send_ready(ctx: SoakContext, before: set, kind: str, *, timeout_s: float = 120.0) -> Dict[str, Any]:
     assert ctx.ax is not None
     ctx.ensure_phone_panel_open()
-    ctx.ax.wait_for("promotion.send", timeout_s=timeout_s)
+
+    def new_candidate():
+        matches = [item for item in _promotion_items(ctx)
+                   if item["id"] not in before and item["kind"] == kind
+                   and item["state"] == "staged"
+                   and (kind != "app" or item.get("targetName") == "soak_counter")]
+        if len(matches) > 1:
+            raise AssertionError("Ambiguous test build. No changes sent.")
+        return matches[0] if matches else None
+
+    candidate = wait_until(new_candidate, timeout_s=timeout_s,
+                           description="a new staged test build for individual review")
+    ctx.test_promotions.add(candidate["id"])
+    if not ctx.ax.find(ax_id="promotion.review_panel"):
+        ctx.ax.wait_for("promotion.review", timeout_s=timeout_s)
+        ctx.ax.click("promotion.review")
+    ctx.ax.wait_for("promotion.review_panel", timeout_s=6.0)
+    ctx.ax.wait_for("promotion.send." + candidate["id"], timeout_s=6.0)
+    return candidate
+
+
+def _send_reviewed_promotion(ctx: SoakContext, candidate: Dict[str, Any]) -> None:
+    if candidate["id"] not in ctx.test_promotions or candidate not in _promotion_items(ctx):
+        raise AssertionError("Reviewed build changed. No changes sent.")
+    assert ctx.ax is not None
+    ctx.ax.click("promotion.send." + candidate["id"])
+
+
+def _remove_active_promotions(ctx: SoakContext) -> List[str]:
+    """Remove each candidate explicitly and verify its queue state changed."""
+    assert ctx.ax is not None
+    removed = []
+    active = {"staged", "queued", "offered", "failed"}
+    for candidate in _promotion_items(ctx):
+        if candidate["id"] not in ctx.test_promotions or candidate.get("state") not in active:
+            continue
+        if not ctx.ax.find(ax_id="promotion.review_panel"):
+            ctx.ax.click("promotion.review")
+        item_id = candidate["id"]
+        ctx.ax.wait_for("promotion.remove." + item_id, timeout_s=6.0)
+        ctx.ax.click("promotion.remove." + item_id)
+        label = "Remove from List" if candidate["kind"] == "app" else "Restore Preview"
+        press_confirmation(ctx.ax, label)
+        wait_until(
+            lambda: all(item.get("state") not in active for item in _promotion_items(ctx) if item["id"] == item_id),
+            timeout_s=30.0,
+            description=f"candidate {item_id} removed after {label}",
+            diagnostics=lambda: {"promotions": _promotion_items(ctx)},
+        )
+        removed.append(item_id)
+    return removed
 
 
 def _assert_no_redundant_build_it_card(ctx: SoakContext, assertions: List[str]) -> None:
@@ -1334,21 +1397,22 @@ def _assert_no_redundant_build_it_card(ctx: SoakContext, assertions: List[str]) 
 def p01_build_and_send_rust_app(ctx: SoakContext, res: ScenarioResult) -> None:
     assert ctx.ctl is not None and ctx.ax is not None
     t0 = time.monotonic()
+    before_ids = {item["id"] for item in _promotion_items(ctx)}
     ctx.ctl.mac_send_chat(
         "Build a tiny VioletOS Rust Faceplate app named soak_counter with title 'Soak Counter' "
         "that shows a bold counter and a large '+1' tap button.",
         new_chat=True,
     )
-    _wait_promotion_send_ready(ctx, timeout_s=180.0)
+    reviewed = _wait_promotion_send_ready(ctx, before_ids, "app", timeout_s=180.0)
     _assert_no_redundant_build_it_card(ctx, res.assertions)
     build_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
     _, _, _, p_pre = ctx.capture_pair("P01_built_in_preview", include_mac_window=True)
     res.artifacts.extend(p_pre)
 
-    # Background AXPress on promotion.send (zero mouse hijack)
-    ctx.ax.click("promotion.send")
-    res.assertions.append("Triggered AXPress promotion.send")
+    # Review and send the specific staged candidate through AX.
+    _send_reviewed_promotion(ctx, reviewed)
+    res.assertions.append("Reviewed and sent the individual candidate through AX")
 
     # Wait for FROM YOUR MAC offer card to appear on physical phone Home and tap it
     ctx.phone.swipe_home()
@@ -1387,14 +1451,15 @@ def p01_build_and_send_rust_app(ctx: SoakContext, res: ScenarioResult) -> None:
 def p02_update_existing_app_v2(ctx: SoakContext, res: ScenarioResult) -> None:
     assert ctx.ctl is not None and ctx.ax is not None
     t0 = time.monotonic()
+    before_ids = {item["id"] for item in _promotion_items(ctx)}
     ctx.ctl.mac_send_chat(
         "Update soak_counter to v2: display 'Soak Counter v2' in the header and increment by +5 on each tap.",
         new_chat=False,
     )
-    _wait_promotion_send_ready(ctx, timeout_s=180.0)
+    reviewed = _wait_promotion_send_ready(ctx, before_ids, "app", timeout_s=180.0)
     v2_build_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
-    ctx.ax.click("promotion.send")
+    _send_reviewed_promotion(ctx, reviewed)
     ctx.phone.swipe_home()
     time.sleep(1.5)
     ctx.phone.tap(360, 210, hold_ms=80)
@@ -1420,18 +1485,19 @@ def p02_update_existing_app_v2(ctx: SoakContext, res: ScenarioResult) -> None:
 def p03_os_overlay_and_scroll_redraw(ctx: SoakContext, res: ScenarioResult) -> None:
     assert ctx.ctl is not None and ctx.ax is not None
     t0 = time.monotonic()
+    before_ids = {item["id"] for item in _promotion_items(ctx)}
     ctx.ctl.mac_send_chat(
         "Make a subtle Home OS visual edit: tint the Home header accent to warm amber while keeping all tiles crisp.",
         new_chat=True,
     )
-    _wait_promotion_send_ready(ctx, timeout_s=180.0)
+    reviewed = _wait_promotion_send_ready(ctx, before_ids, "os_overlay", timeout_s=180.0)
     edit_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
     st = ctx.ctl.status()
     last_hs = st.get("lastHotSwap") or {}
     res.assertions.append(f"Home OS hot-swap staged in Preview (editMs={edit_ms}, lastHotSwap={last_hs})")
 
-    ctx.ax.click("promotion.send")
+    _send_reviewed_promotion(ctx, reviewed)
     ctx.phone.swipe_home()
     time.sleep(1.5)
     ctx.phone.tap(360, 210, hold_ms=80)
@@ -1476,23 +1542,25 @@ def p03_os_overlay_and_scroll_redraw(ctx: SoakContext, res: ScenarioResult) -> N
 def p04_rapid_os_supersede(ctx: SoakContext, res: ScenarioResult) -> None:
     assert ctx.ctl is not None and ctx.ax is not None
     # Send offer #1 (do NOT accept on phone)
+    before_ids = {item["id"] for item in _promotion_items(ctx)}
     ctx.ctl.mac_send_chat(
         "Stage Home OS edit #1: tint the Home header accent to soft teal.",
         new_chat=False,
     )
-    _wait_promotion_send_ready(ctx, timeout_s=180.0)
-    ctx.ax.click("promotion.send")
+    reviewed = _wait_promotion_send_ready(ctx, before_ids, "os_overlay", timeout_s=180.0)
+    _send_reviewed_promotion(ctx, reviewed)
     time.sleep(1.2)
     f_offer1 = ctx.phone.screenshot_bytes(ctx.artifacts_dir / "P04_offer1.png")
     res.artifacts.append(str(ctx.artifacts_dir / "P04_offer1.png"))
 
     # Stage & send offer #2 while offer #1 is unaccepted
+    before_ids = {item["id"] for item in _promotion_items(ctx)}
     ctx.ctl.mac_send_chat(
         "Stage Home OS edit #2: tint the Home header accent to crisp indigo.",
         new_chat=False,
     )
-    _wait_promotion_send_ready(ctx, timeout_s=180.0)
-    ctx.ax.click("promotion.send")
+    reviewed = _wait_promotion_send_ready(ctx, before_ids, "os_overlay", timeout_s=180.0)
+    _send_reviewed_promotion(ctx, reviewed)
     time.sleep(1.5)
     f_offer2 = ctx.phone.screenshot_bytes(ctx.artifacts_dir / "P04_offer2.png")
     res.artifacts.append(str(ctx.artifacts_dir / "P04_offer2.png"))
@@ -1519,12 +1587,8 @@ def p05_dismiss_and_mac_revert(ctx: SoakContext, res: ScenarioResult) -> None:
 
     # Click Revert in Mac Preview via background AXPress
     ctx.ensure_phone_panel_open()
-    if ctx.ax.find(ax_id="promotion.revert"):
-        ctx.ax.click("promotion.revert")
-        ctx.ax.wait_for("promotion.revert", timeout_s=15.0, gone=True)
-        res.assertions.append("Clicked AXPress promotion.revert and verified revert completed")
-    else:
-        res.assertions.append("promotion.revert already cleared")
+    removed = _remove_active_promotions(ctx)
+    res.assertions.append(f"Removed {len(removed)} candidates through individual review confirmations")
 
     apps_after = ctx.ctl.list_apps()
     if len(apps_after.get("apps", [])) < len(apps_before.get("apps", [])):
@@ -1609,11 +1673,13 @@ def e01_dirty_preview_protection(ctx: SoakContext, res: ScenarioResult) -> None:
     gen_before = int(before_twin.get("appliedGeneration", 0))
 
     # Stage a local unsent edit in Preview via Mac chat (or local overlay)
+    before_ids = {item["id"] for item in _promotion_items(ctx)}
     ctx.ctl.mac_send_chat(
         "Draft a small local visual tweak in Preview only (do not send to phone): slightly brighten the Home subtitle.",
         new_chat=True,
     )
-    _wait_promotion_send_ready(ctx, timeout_s=150.0)
+    _wait_promotion_send_ready(ctx, before_ids, "os_overlay", timeout_s=150.0)
+    ctx.ax.click("promotion.review.close")
 
     # Now mutate the physical phone's mirrored prefs while Preview is dirty
     base_blob = read_latest_twin_prefs_blob(ctx.cfg.support_dir)
@@ -1644,6 +1710,7 @@ def e01_dirty_preview_protection(ctx: SoakContext, res: ScenarioResult) -> None:
 
     # Click Refresh via background AXPress and verify clean sync
     ctx.ax.click("phone_twin.refresh")
+    press_confirmation(ctx.ax, "Replace in Preview")
     synced_twin = wait_until(
         lambda: (
             lambda st: st
@@ -1662,12 +1729,7 @@ def e01_dirty_preview_protection(ctx: SoakContext, res: ScenarioResult) -> None:
     )
     # Revert the temporary E01 local edit and restore phone spacing back to 4pt, then force-sync
     # so the Mac blob cache holds the latest prefs blob cleanly before E02.
-    if ctx.ax.find(ax_id="promotion.revert"):
-        ctx.ax.click("promotion.revert")
-        try:
-            ctx.ax.wait_for("promotion.revert", timeout_s=15.0, gone=True)
-        except Exception:
-            pass
+    _remove_active_promotions(ctx)
     ctx.phone.data_push(
         "twin_prefs.blob",
         mutate_twin_prefs_blob(base_blob, {"fp.homeGap": "4", "fp.seam": "4"}),
@@ -1689,7 +1751,7 @@ def e02_stock_mirror_3x_toggle(ctx: SoakContext, res: ScenarioResult) -> None:
     try:
         for r in range(1, 4):
             # Toggle -> Stock OS
-            ctx.ax.click("phone_twin.reset_stock")
+            press_phone_panel_menu_item(ctx.ax, "phone_twin.reset_stock", confirmation="Reset Preview")
             stock_st = wait_until(
                 lambda: (lambda st: st if st.get("mode") == "stock" and not st.get("syncing") else None)(
                     ctx.ctl.twin_status()
@@ -1720,7 +1782,7 @@ def e02_stock_mirror_3x_toggle(ctx: SoakContext, res: ScenarioResult) -> None:
 
             # Toggle -> Mirror phone (must use warm cache < 500ms)
             t0 = time.monotonic()
-            ctx.ax.click("phone_twin.sync_now")
+            press_phone_panel_menu_item(ctx.ax, "phone_twin.sync_now")
             mirrored_st = wait_until(
                 lambda: (
                     lambda st: st if st.get("mode") == "mirrored" and not st.get("syncing") else None

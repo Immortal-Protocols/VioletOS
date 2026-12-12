@@ -12,6 +12,7 @@ Safe & read-only with respect to all running apps and devices:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import socket
@@ -27,6 +28,8 @@ from ui_eval_harness import (
     assert_tile_color,
     encode_png_rgb,
     wait_until,
+    press_confirmation,
+    press_phone_panel_menu_item,
 )
 
 
@@ -189,6 +192,85 @@ def test_mock_uds_control_client() -> None:
     print("[PASS] Mock UDS EmulatorControlClient auth + /v1/ui/{tree,tap,region-color}")
 
 
+def test_panel_actions_without_live_ui() -> None:
+    """Exercise menu/confirmation and individual review routing with an in-memory AX fake."""
+    from types import SimpleNamespace
+    from run_overnight_soak import _wait_promotion_send_ready, _send_reviewed_promotion, _remove_active_promotions
+
+    class FakeAX:
+        def __init__(self, store=None):
+            self.calls = []
+            self.review_open = False
+            self.store = store
+            self.removing = None
+
+        def find(self, *, ax_id=None, role=None, title=None):
+            self.calls.append(("find", ax_id, role, title))
+            if ax_id == "promotion.review_panel" and not self.review_open:
+                return []
+            return [{"identifier": ax_id or "", "title": title or ""}]
+
+        def wait_for(self, ax_id, **kwargs):
+            self.calls.append(("wait", ax_id))
+            return {"identifier": ax_id}
+
+        def click(self, ax_id=None, *, role=None, title=None):
+            self.calls.append(("click", ax_id, role, title))
+            if ax_id == "promotion.review":
+                self.review_open = True
+            if ax_id and ax_id.startswith("promotion.remove."):
+                self.removing = ax_id[len("promotion.remove."): ]
+            if title in ("Remove from List", "Restore Preview") and self.store:
+                data = json.loads(self.store.read_text())
+                for item in data["items"]:
+                    if item["id"] == self.removing:
+                        item["state"] = "dismissed"
+                self.store.write_text(json.dumps(data))
+            return {"ok": True}
+
+    ax = FakeAX()
+    press_phone_panel_menu_item(ax, "phone_twin.reset_stock", confirmation="Reset Preview")
+    clicks = [call for call in ax.calls if call[0] == "click"]
+    assert clicks == [
+        ("click", "phone_panel.more", None, None),
+        ("click", "phone_twin.reset_stock", None, None),
+        ("click", None, "AXButton", "Reset Preview"),
+    ]
+    ax.calls.clear()
+    press_phone_panel_menu_item(ax, "phone_twin.sync_now")
+    assert [call[1] for call in ax.calls if call[0] == "click"] == ["phone_panel.more", "phone_twin.sync_now"]
+    press_confirmation(ax, "Replace in Preview")
+    assert ax.calls[-1] == ("click", None, "AXButton", "Replace in Preview")
+
+    with tempfile.TemporaryDirectory(prefix="violet-panel-fixture-") as tmp:
+        support = Path(tmp)
+        store = support / "staged-promotions.json"
+        store.write_text(json.dumps({"version": 1, "nextLocalSeq": 4, "items": [
+            {"id": "old", "kind": "os_overlay", "state": "staged", "localSeq": 1},
+            {"id": "app", "kind": "app", "state": "staged", "localSeq": 2},
+            {"id": "home", "kind": "os_overlay", "state": "staged", "localSeq": 3},
+        ]}))
+        ax = FakeAX(store)
+        ctx = SimpleNamespace(ax=ax, cfg=SimpleNamespace(support_dir=support), ensure_phone_panel_open=lambda: None)
+        ctx.test_promotions = {"app"}
+        reviewed = _wait_promotion_send_ready(ctx, {"old", "app"}, "os_overlay", timeout_s=.1)
+        assert reviewed["id"] == "home"
+        _send_reviewed_promotion(ctx, reviewed)
+        assert ("click", "promotion.send.home", None, None) in ax.calls
+        assert _remove_active_promotions(ctx) == ["app", "home"]
+        assert ("click", None, "AXButton", "Remove from List") in ax.calls
+        assert ("click", None, "AXButton", "Restore Preview") in ax.calls
+        assert not any(call[1] == "promotion.send" for call in ax.calls)
+        assert not any(call[1] == "promotion.remove.old" for call in ax.calls)
+        try:
+            _send_reviewed_promotion(ctx, reviewed)
+        except AssertionError as exc:
+            assert "Reviewed build changed" in str(exc)
+        else:
+            raise AssertionError("A stale build could be sent")
+    print("[PASS] Preview menus, replacement confirmation and individual promotion review (isolated AX fake)")
+
+
 def test_ax_driver_compile_and_daemon() -> None:
     with MacAXClient(app_name="Finder") as ax:
         t0 = time.monotonic()
@@ -208,8 +290,13 @@ def test_ax_driver_compile_and_daemon() -> None:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--no-live-ax", action="store_true", help="Run isolated tests without querying any running application")
+    args = parser.parse_args()
     test_color_and_layout_perturbation()
     test_wait_until()
     test_mock_uds_control_client()
-    test_ax_driver_compile_and_daemon()
+    test_panel_actions_without_live_ui()
+    if not args.no_live_ax:
+        test_ax_driver_compile_and_daemon()
     print("ALL UI EVAL HARNESS TESTS PASSED")

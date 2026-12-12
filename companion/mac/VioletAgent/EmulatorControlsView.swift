@@ -186,104 +186,117 @@ struct EmulatorFallbackBanner: View {
 
 struct EmulatorQuickControlsRow: View {
     @ObservedObject var emulator: Emulator
-    let openControls: () -> Void
-    @State private var copiedToast = false
+    @Binding var typing: Bool
+    @Binding var problem: String?
+    @State private var text = ""
+    @State private var copied = false
+    @State private var inserting = false
+    @State private var screenshotOptions = false
+    @FocusState private var focused: Bool
 
     var body: some View {
+        VStack(spacing: 8) {
+            if typing {
+                HStack(spacing: 6) {
+                    TextField("Type in Preview", text: $text)
+                        .textFieldStyle(.plain).font(Violet.text(13))
+                        .focused($focused)
+                        // Wait for the field to join the window before transferring focus from chat.
+                        .task { await Task.yield(); if typing && !Task.isCancelled { focused = true } }
+                        .disabled(inserting)
+                        .onSubmit { insert() }
+                        .onExitCommand { typing = false }
+                        .accessibilityIdentifier("phone_panel.quick_text")
+                    Button(action: insert) {
+                        Text(text.isEmpty ? "Enter" : "Insert").font(Violet.text(12).weight(.medium)).frame(height: 26)
+                    }
+                    .buttonStyle(.plain)
+                    .help(text.isEmpty ? "Press Return in Preview" : "Insert text in Preview")
+                    .accessibilityIdentifier("phone_panel.quick_text_send")
+                    .disabled(inserting)
+                    Button { typing = false } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).help("Close text entry")
+                    .disabled(inserting)
+                }
+                .foregroundStyle(Violet.ink)
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Violet.fill))
+            }
+            HStack(spacing: 2) {
+                Button {
+                    Task {
+                        do { _ = try await emulator.runUICapability(.inputHome); typing = false }
+                        catch { problem = "Couldn’t open Home. Try restarting Preview." }
+                    }
+                } label: { tool("Home", "house") }
+                .help("Go to Home in Preview")
+                .accessibilityIdentifier("emulator.quick.home")
+                Button { screenshotOptions = true } label: {
+                    tool(copied ? "Copied" : "Screenshot", copied ? "checkmark" : "camera")
+                }
+                .popover(isPresented: $screenshotOptions) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button { screenshotOptions = false; copyScreenshot() } label: {
+                            Label("Copy Screenshot", systemImage: "doc.on.doc")
+                        }
+                        Button { screenshotOptions = false; saveScreenshot() } label: {
+                            Label("Save Screenshot…", systemImage: "arrow.down.to.line")
+                        }
+                    }
+                    .buttonStyle(Pill(height: 30)).padding(10)
+                }
+                .accessibilityIdentifier("phone_panel.screenshot")
+                .help("Copy or save a screenshot of Preview")
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func tool(_ title: String, _ icon: String) -> some View {
         HStack(spacing: 6) {
-            Button {
-                let cap: CapabilityID = emulator.on ? .stop : .start
-                Task { _ = try? await emulator.runUICapability(cap) }
-            } label: {
-                Image(systemName: emulator.on ? "stop.fill" : "play.fill")
-            }
-            .buttonStyle(RoundKey(dark: false, size: 28))
-            .help(emulator.on ? "Stop emulator" : "Start emulator")
-            .accessibilityIdentifier("emulator.quick.start_stop")
+            Image(systemName: icon).font(.system(size: 16, weight: .medium)).frame(height: 19)
+            Text(title).font(Violet.text(12).weight(.medium)).lineLimit(1)
+        }
+        .foregroundStyle(Violet.inkSoft)
+        .frame(maxWidth: .infinity, minHeight: 34)
+        .contentShape(Rectangle())
+    }
 
-            Button {
-                Task { _ = try? await emulator.runUICapability(.reboot) }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .buttonStyle(RoundKey(dark: false, size: 28))
-            .disabled(!emulator.on)
-            .help("Reboot emulator")
-            .accessibilityIdentifier("emulator.quick.reboot")
-
-            Button {
-                Task { _ = try? await emulator.runUICapability(.inputHome) }
-            } label: {
-                Image(systemName: "house")
-            }
-            .buttonStyle(RoundKey(dark: false, size: 28))
-            .disabled(!emulator.on)
-            .help("Home gesture")
-            .accessibilityIdentifier("emulator.quick.home")
-
-            Button {
-                Task {
-                    let data = (try? JSONEncoder().encode(PowerKeyInput(holdMs: 120))) ?? Data()
-                    _ = try? await emulator.runUICapability(.powerKey, inputData: data)
-                }
-            } label: {
-                Image(systemName: "lock.iphone")
-            }
-            .buttonStyle(RoundKey(dark: false, size: 28))
-            .disabled(!emulator.on)
-            .help("Press power key")
-            .accessibilityIdentifier("emulator.quick.power")
-
-            Menu {
-                Button("Copy Screenshot PNG") { copyScreenshot() }
-                Button("Save Screenshot PNG…") { saveScreenshot() }
-            } label: {
-                Image(systemName: copiedToast ? "checkmark" : "camera")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Violet.inkSoft)
-                    .frame(width: 28, height: 28)
-                    .background(Violet.round.fill(Violet.fill))
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .disabled(emulator.frame == nil)
-            .help("Copy or save screenshot")
-
-            Spacer(minLength: 4)
-
-            Button(action: openControls) {
-                HStack(spacing: 5) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 11.5, weight: .medium))
-                    Text("Controls…")
-                }
-            }
-            .buttonStyle(Pill(kind: .plain, height: 28))
-            .help("Open OS layer, logs & developer controls")
-            .accessibilityIdentifier("emulator.quick.controls")
+    private func insert() {
+        guard !inserting else { return }
+        let draft = text
+        inserting = true
+        Task { @MainActor in
+            defer { inserting = false; focused = true }
+            do {
+                let result = try await (draft.isEmpty
+                    ? emulator.sendKey(code: EmulatorShmRing.keyHidBase | 0x28)
+                    : emulator.sendText(draft))
+                if result.ok {
+                    if draft == text { text = "" }
+                } else { problem = "Preview couldn’t accept the input. Check the selected field." }
+            } catch { problem = "Preview isn’t ready for typing yet. Try again in a moment." }
         }
     }
 
     private func copyScreenshot() {
-        guard let png = emulator.captureScreenshotPNG() else { return }
+        guard let png = emulator.captureScreenshotPNG() else { problem = "No screen available yet."; return }
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setData(png, forType: .png)
-        copiedToast = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            copiedToast = false
-        }
+        guard pb.setData(png, forType: .png) else { problem = "Couldn’t copy the screenshot."; return }
+        copied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
     }
 
     private func saveScreenshot() {
-        guard let png = emulator.captureScreenshotPNG() else { return }
+        guard let png = emulator.captureScreenshotPNG() else { problem = "No screen available yet."; return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "violet-emulator.png"
+        panel.nameFieldStringValue = "Violet Preview.png"
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let dest = panel.url else { return }
-        try? png.write(to: dest)
+        do { try png.write(to: dest, options: .atomic) }
+        catch { problem = error.localizedDescription }
     }
 }
 
@@ -399,7 +412,7 @@ struct EmulatorControlsView: View {
             }
         }
         .padding(22)
-        .frame(width: 680, height: 740)
+        .frame(width: 680, height: min(690, (NSScreen.main?.visibleFrame.height ?? 820) - 130))
         .background(Violet.ground)
         .onAppear {
             emulator.refreshOSStatus()
@@ -442,7 +455,7 @@ struct EmulatorControlsView: View {
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text("Emulator Controls")
+                    Text("Developer Tools")
                         .font(Violet.display(22))
                         .foregroundStyle(Violet.ink)
                     EmulatorLayerBadge(status: status)

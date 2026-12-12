@@ -1963,18 +1963,24 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         }.value
     }
 
-    func sendTextAsync(_ text: String) {
+    // Text, corrections and Return must reach the guest in the same order as the Mac events.
+    private let keyboardQueue = DispatchQueue(label: "violet.preview.keyboard", qos: .userInitiated)
+
+    private func enqueueKeyboardInput(_ send: @escaping @Sendable (EmulatorShmRing) -> Void) {
         guard on, ramInspector.shmRing.isGuestReady else { return }
-        Task.detached(priority: .userInteractive) { [ramInspector] in
-            _ = ramInspector.shmRing.pushText(text)
+        let epoch = currentStopEpoch()
+        keyboardQueue.async { [weak self] in
+            guard let self, self.currentStopEpoch() == epoch, self.ramInspector.shmRing.isGuestReady else { return }
+            send(self.ramInspector.shmRing)
         }
     }
 
+    func sendTextAsync(_ text: String) {
+        enqueueKeyboardInput { _ = $0.pushText(text) }
+    }
+
     func sendKeyAsync(_ code: UInt16, action: UInt32 = 2) {
-        guard on, ramInspector.shmRing.isGuestReady else { return }
-        Task.detached(priority: .userInteractive) { [ramInspector] in
-            _ = ramInspector.shmRing.sendKey(code: code, action: action)
-        }
+        enqueueKeyboardInput { _ = $0.sendKey(code: code, action: action) }
     }
 
     private func currentInputSnapshot() -> (accepting: Bool, generation: UInt64) {
@@ -5007,451 +5013,469 @@ extension Emulator {
     }
 }
 
-/// The panel on the right: the phone, live, with Studio status badges, quick controls, and inspector sheet.
+/// Preview is a local workspace. Phone changes and sending are separate, explicit actions.
 struct PhonePanel: View {
     @ObservedObject var emulator: Emulator
-    /// what is being built now, if anything
     let building: BuilderSummary?
     let close: () -> Void
+    let pair: () -> Void
     @ObservedObject private var host = AppDelegate.shared
-    @ObservedObject private var promotions = AppDelegate.shared.promotionService
     @ObservedObject private var phoneTwin = AppDelegate.shared.phoneTwinSync
     @State private var showingControls = false
-    @State private var showingPromotionPopover = false
-    @State private var promotingAll = false
-    @State private var twinActionBusy = false
-    @State private var promotionNotice: String?
-    @State private var quickText = ""
+    @State private var typing = false
+    @State private var busy = false
+    @State private var problem: String?
+    @State private var confirmation: Change?
+    @State private var helpOpen = false
+
+    private enum Change: Identifiable {
+        case reset, replace(String, UInt64)
+        var id: String { String(describing: self) }
+    }
+
+    private var sourceKey: String? {
+        guard let phone = host.physicalPhone,
+              phoneTwin.status.phoneKey == nil || phoneTwin.status.phoneKey == phone.key else { return nil }
+        return phone.key
+    }
+
+    private var sourceName: String {
+        sourceKey == nil ? "your phone" : (host.physicalPhone?.displayName ?? "your phone")
+    }
+
+    private var working: Bool { busy || phoneTwin.status.syncing }
+
+    private var subtitle: String {
+        switch emulator.state {
+        case .off: return "Off"
+        case .missing: return "Setup needed"
+        case .starting: return "Starting…"
+        case .failed: return "Couldn’t start"
+        case .running:
+            if working { return "Updating Preview…" }
+            if phoneTwin.status.pendingChange != nil { return "Changes on your phone" }
+            if phoneTwin.status.lastError != nil { return "Sync paused" }
+            if emulator.displayStatus.asleep { return "Screen asleep" }
+            if emulator.displayStatus.locked { return "Screen locked" }
+            if phoneTwin.status.mode == .mirrored { return "From \(sourceName)" }
+            return "On this Mac"
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(spacing: 0) {
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text("Violet").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
-                        if phoneTwin.status.mode == .mirrored {
-                            EmulatorTwinBadge(generation: phoneTwin.status.appliedGeneration)
-                            if emulator.osStatus.layer != .stock {
-                                EmulatorLayerBadge(status: emulator.osStatus)
-                            }
-                        } else {
-                            EmulatorLayerBadge(status: emulator.osStatus)
-                        }
-                        if emulator.on || emulator.state == .running {
-                            EmulatorAccelBadge(
-                                accel: emulator.activeAccelerator,
-                                degraded: emulator.accelFallbackReason != nil,
-                                reason: emulator.accelFallbackReason
-                            )
-                        }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Preview").font(Violet.text(15).weight(.semibold)).foregroundStyle(Violet.ink)
+                    Text(subtitle).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                        .lineLimit(2).help(subtitle)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Preview")
+                .accessibilityValue(subtitle)
+                .accessibilityIdentifier("phone_panel.status")
+                Spacer(minLength: 2)
+                if working {
+                    ProgressView().controlSize(.small)
+                } else if emulator.state == .running {
+                    if let pending = phoneTwin.status.pendingChange, let key = sourceKey {
+                        Button("Review") { confirmation = .replace(key, pending.generation) }
+                            .buttonStyle(Pill(kind: .plain, height: 28))
+                            .accessibilityIdentifier("phone_twin.refresh")
+                    } else if phoneTwin.status.lastError != nil {
+                        Button("Details") { showSyncIssue() }
+                            .buttonStyle(Pill(kind: .plain, height: 28))
+                    } else if emulator.displayStatus.asleep {
+                        Button("Wake") { powerKey() }.buttonStyle(Pill(kind: .plain, height: 28))
                     }
-                    Text(line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
-                        .accessibilityIdentifier("phone_panel.status")
                 }
-                Spacer()
-                if emulator.on {
-                    Button { emulator.stop() } label: { Image(systemName: "power") }
-                        .buttonStyle(RoundKey(dark: false, size: 28)).help("Turn the emulator off")
-                        .accessibilityIdentifier("phone_panel.power_off")
-                }
+                options
                 Button(action: close) { Image(systemName: "sidebar.right") }
-                    .buttonStyle(RoundKey(dark: false, size: 28)).help("Hide the phone  ⌘3")
+                    .buttonStyle(RoundKey(dark: false, size: 28))
+                    .accessibilityLabel("Hide Preview").help("Hide Preview  ⌘3")
                     .accessibilityIdentifier("phone_panel.close")
             }
-            .frame(height: 52)
+            .frame(minHeight: 56)
 
             if let fallback = emulator.osStatus.bootState.lastFallbackReason, !emulator.watchdogBannerDismissed {
-                EmulatorFallbackBanner(reason: fallback) {
-                    emulator.watchdogBannerDismissed = true
-                }
-                .padding(.bottom, 6)
+                EmulatorFallbackBanner(reason: fallback) { emulator.watchdogBannerDismissed = true }
+                    .padding(.bottom, 6)
             }
-            if let rollbackNotice = emulator.hotswapRollbackNotice {
-                EmulatorFallbackBanner(reason: rollbackNotice) {
-                    emulator.clearHotSwapNotice()
-                }
-                .padding(.bottom, 6)
+            if let rollback = emulator.hotswapRollbackNotice {
+                EmulatorFallbackBanner(reason: rollback) { emulator.clearHotSwapNotice() }
+                    .padding(.bottom, 6)
             }
-
-            if let pending = phoneTwin.status.pendingChange {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Violet.live)
-                        .frame(width: 6, height: 6)
-                    Text("Phone changed")
-                        .font(Violet.text(12).weight(.medium))
-                        .foregroundStyle(Violet.ink)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Button(twinActionBusy || phoneTwin.status.syncing ? "Refreshing…" : "Refresh") {
-                        guard let key = phoneTwin.status.phoneKey ?? host.physicalPhone?.key else { return }
-                        twinActionBusy = true
-                        Task { @MainActor in
-                            defer { twinActionBusy = false }
-                            _ = try? await phoneTwin.syncNow(phoneKey: key, force: true)
-                        }
-                    }
-                    .buttonStyle(Pill(kind: .dark, height: 24))
-                    .disabled(twinActionBusy || phoneTwin.status.syncing)
-                    .help("Sync Preview to phone generation \(pending.generation)")
-                    .accessibilityIdentifier("phone_twin.refresh")
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Violet.line, lineWidth: 1))
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("phone_twin.banner")
-                .padding(.bottom, 6)
-                .transition(.opacity)
-            }
-
-            if phoneTwin.status.mode == .mirrored {
-                let phoneName = host.physicalPhone?.displayName ?? "Violet"
-                HStack(spacing: 6) {
-                    Text("Mirrored · \(phoneName)")
-                        .font(Violet.text(11))
-                        .foregroundStyle(Violet.inkSoft)
-                        .lineLimit(1)
-                        .help("Preview is mirroring \(phoneName) (generation \(phoneTwin.status.appliedGeneration)).")
-                    Spacer(minLength: 4)
-                    Button(twinActionBusy ? "Resetting…" : "Stock OS") {
-                        twinActionBusy = true
-                        Task { @MainActor in
-                            defer { twinActionBusy = false }
-                            _ = try? await phoneTwin.resetToStock()
-                        }
-                    }
-                    .buttonStyle(Pill(kind: .plain, height: 22))
-                    .disabled(twinActionBusy || phoneTwin.status.syncing)
-                    .help("Clear mirrored phone state and return Preview to stock VioletOS")
-                    .accessibilityIdentifier("phone_twin.reset_stock")
-                }
-                .padding(.bottom, 6)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("phone_twin.status_row")
-            } else if let mirrorPhoneKey = phoneTwin.status.phoneKey ?? host.physicalPhone?.key {
-                HStack(spacing: 6) {
-                    Text("Stock OS")
-                        .font(Violet.text(11))
-                        .foregroundStyle(Violet.inkSoft)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Button(twinActionBusy || phoneTwin.status.syncing ? "Mirroring…" : "Mirror phone") {
-                        twinActionBusy = true
-                        Task { @MainActor in
-                            defer { twinActionBusy = false }
-                            _ = try? await phoneTwin.syncNow(phoneKey: mirrorPhoneKey, force: true)
-                        }
-                    }
-                    .buttonStyle(Pill(kind: .dark, height: 22))
-                    .disabled(twinActionBusy || phoneTwin.status.syncing)
-                    .help("Mirror your physical Violet phone's apps and appearance into Preview")
-                    .accessibilityIdentifier("phone_twin.sync_now")
-                }
-                .padding(.bottom, 6)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("phone_twin.status_row")
-            }
-
-            let activeDrafts = promotions.activePromotions
-            if !activeDrafts.isEmpty {
-                let phoneName = host.physicalPhone?.displayName ?? "Violet"
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Button {
-                            showingPromotionPopover.toggle()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(Violet.live)
-                                    .frame(width: 6, height: 6)
-                                Text("\(activeDrafts.count) ready for \(phoneName)")
-                                    .font(Violet.text(12).weight(.medium))
-                                    .foregroundStyle(Violet.ink)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(Violet.inkSoft)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .popover(isPresented: $showingPromotionPopover, arrowEdge: .bottom) {
-                            PromotionStagingPopover(
-                                promotions: promotions,
-                                host: host,
-                                close: { showingPromotionPopover = false }
-                            )
-                        }
-
-                        Spacer(minLength: 4)
-
-                        Button(promotingAll ? "Sending…" : "Send") {
-                            promotingAll = true
-                            promotionNotice = nil
-                            host.promoteAllActiveToPhysicalPhone { _, msg in
-                                promotingAll = false
-                                promotionNotice = msg
-                            }
-                        }
-                        .buttonStyle(Pill(kind: .dark, height: 24))
-                        .disabled(promotingAll || host.physicalPhone == nil)
-                        .help(host.physicalPhone == nil ? "Pair a Violet phone first" : "Send staged Preview changes to \(phoneName)")
-                        .accessibilityIdentifier("promotion.send")
-
-                        Button("Revert") {
-                            promotionNotice = nil
-                            promotions.revertAllActive()
-                        }
-                        .buttonStyle(Pill(kind: .raised, height: 24))
-                        .disabled(promotingAll)
-                        .help("Revert staged Preview changes")
-                        .accessibilityIdentifier("promotion.revert")
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Violet.line, lineWidth: 1))
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("promotion.bar")
-
-                    if let promotionNotice, !promotionNotice.isEmpty {
-                        Text(promotionNotice)
-                            .font(Violet.text(11))
-                            .foregroundStyle(Violet.inkSoft)
-                            .lineLimit(2)
-                    }
-                }
-                .padding(.bottom, 8)
-                .transition(.opacity)
-            }
-
-            screen
+            EmulatorScreen(emulator: emulator)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .layoutPriority(-1)
                 .padding(.vertical, 4)
-
             if emulator.state == .running {
-                HStack(spacing: 6) {
-                    TextField("Type into phone…", text: $quickText)
-                        .textFieldStyle(.plain)
-                        .accessibilityIdentifier("phone_panel.quick_text")
-                        .font(Violet.text(12))
-                        .padding(.horizontal, 9)
-                        .frame(height: 26)
-                        .background(Violet.pill.fill(Violet.fill))
-                        .onSubmit {
-                            let payload = quickText
-                            quickText = ""
-                            if !payload.isEmpty {
-                                emulator.sendTextAsync(payload + "\n")
-                            } else {
-                                emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x28)
-                            }
-                        }
-                    Button {
-                        let payload = quickText
-                        quickText = ""
-                        if !payload.isEmpty {
-                            emulator.sendTextAsync(payload)
-                        }
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 16))
-                            .foregroundStyle(quickText.isEmpty ? Violet.inkFaint : Violet.ink)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(quickText.isEmpty)
-                    .help("Inject text directly via VSHM")
-                    .accessibilityIdentifier("phone_panel.quick_text_send")
-                }
-                .padding(.bottom, 8)
+                EmulatorQuickControlsRow(emulator: emulator, typing: $typing, problem: $problem)
+                    .padding(.vertical, 8)
             }
-
-            EmulatorQuickControlsRow(emulator: emulator, openControls: { showingControls = true })
-                .padding(.bottom, 10)
-
             if let b = building {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Building \(b.build.title)").font(Violet.text(13)).foregroundStyle(Violet.ink)
-                        Spacer()
-                        Text(b.stage).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
-                    }
+                    Text("Building \(b.build.title)").font(Violet.text(13)).foregroundStyle(Violet.ink)
+                        .lineLimit(2).help(b.stage)
                     BuildProgress(position: b.build.position)
                 }
-                .padding(.bottom, 16)
-                .transition(.opacity)
+                .padding(.vertical, 8)
             }
+            PreviewChanges(pair: pair)
         }
         .padding(.horizontal, 16)
+        .padding(.bottom, 10)
         .frame(width: 340)
         .frame(maxHeight: .infinity)
         .background(Violet.side)
         .overlay(alignment: .leading) { Rectangle().fill(Violet.line).frame(width: 1) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("phone_panel")
-        .animation(Violet.spring, value: building?.id)
+        .onChange(of: emulator.state) { _, state in if state != .running { typing = false } }
         .sheet(isPresented: $showingControls) {
             EmulatorControlsView(emulator: emulator, close: { showingControls = false })
         }
-    }
-
-    private var line: String {
-        switch emulator.state {
-        case .off: return "The emulator is off"
-        case .missing: return "No emulator built yet"
-        case .starting: return "VioletOS is starting…"
-        case .running:
-            let ds = emulator.displayStatus
-            if ds.vshmReady {
-                var parts = ["VioletOS · VSHM"]
-                if ds.locked { parts.append("locked") }
-                else if ds.asleep { parts.append("asleep") }
-                else if !ds.fgApp.isEmpty { parts.append(ds.fgApp) }
-                return parts.joined(separator: " · ")
+        .alert(item: $confirmation) { change in
+            switch change {
+            case .reset:
+                return Alert(title: Text("Reset Preview?"),
+                    message: Text("This removes the apps and settings copied from your phone and restores the original system on this Mac. You may lose local edits. Your phone stays unchanged."),
+                    primaryButton: .destructive(Text("Reset Preview")) {
+                        perform { _ = try await phoneTwin.resetToStock() }
+                    }, secondaryButton: .cancel())
+            case let .replace(key, generation):
+                return Alert(title: Text("Use changes from \(sourceName)?"),
+                    message: Text("Apps and settings from your phone may replace edits in Preview. Cancel to review your work first. Your phone stays unchanged."),
+                    primaryButton: .destructive(Text("Replace in Preview")) {
+                        guard sourceKey == key, phoneTwin.status.pendingChange?.generation == generation else {
+                            problem = "Your phone changed again. Review the latest changes first."
+                            return
+                        }
+                        sync(key, replace: true)
+                    }, secondaryButton: .cancel())
             }
-            return "VioletOS emulator · live"
-        case .failed: return "The emulator stopped"
+        }
+        .alert("Preview", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+            Button("OK") { problem = nil }
+        } message: { Text(problem ?? "") }
+        .alert("Using Preview", isPresented: $helpOpen) {
+            Button("Got it") {}
+        } message: {
+            Text("Click to tap, drag to swipe, or click a text field and type. Hold Option while dragging to pinch.\n\nTry changes here on your Mac. When an app is ready, review it below the screen and choose what to send to your phone.")
         }
     }
 
-    private var screen: some View { EmulatorScreen(emulator: emulator).frame(maxHeight: 610) }
+    private var options: some View {
+        Menu {
+            Button("How to use Preview") { helpOpen = true }
+            if let key = sourceKey {
+                Button("Sync from Phone") { sync(key) }
+                    .disabled(working || emulator.state != .running)
+                    .accessibilityIdentifier("phone_twin.sync_now")
+            }
+            Divider()
+            if emulator.state == .running {
+                Button(typing ? "Hide Text Entry" : "Enter Text…") { typing.toggle() }
+                    .accessibilityIdentifier("phone_panel.keyboard")
+                Button(emulator.displayStatus.asleep ? "Wake Screen" : "Lock Screen") { powerKey() }
+                    .accessibilityIdentifier("emulator.quick.power")
+                Button("Restart Preview") { perform { _ = try await emulator.runUICapability(.reboot) } }
+                    .disabled(working)
+                    .accessibilityIdentifier("emulator.quick.reboot")
+            }
+            Button(emulator.on ? "Turn Off Preview" : "Start Preview") {
+                let action: CapabilityID = emulator.on ? .stop : .start
+                perform { _ = try await emulator.runUICapability(action) }
+            }
+            .disabled(working)
+            .accessibilityIdentifier("emulator.quick.start_stop")
+            Divider()
+            Button("Developer Tools…") { showingControls = true }
+                .accessibilityIdentifier("emulator.quick.controls")
+            if phoneTwin.status.mode == .mirrored {
+                Button("Reset Preview…", role: .destructive) { confirmation = .reset }
+                    .disabled(working || emulator.state != .running)
+                    .accessibilityIdentifier("phone_twin.reset_stock")
+            }
+        } label: {
+            Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Violet.ink).frame(width: 28, height: 28)
+                .background(Circle().fill(Violet.fill))
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("Preview options").help("Preview options")
+        .accessibilityIdentifier("phone_panel.more")
+    }
+
+    private func powerKey() {
+        perform {
+            let data = try JSONEncoder().encode(PowerKeyInput(holdMs: 120))
+            _ = try await emulator.runUICapability(.powerKey, inputData: data)
+        }
+    }
+
+    private func showSyncIssue() {
+        problem = "Preview couldn’t sync. Check that your phone is connected, then choose Sync from Phone in Preview options."
+    }
+
+    private func sync(_ key: String, replace: Bool = false) {
+        perform {
+            do { _ = try await phoneTwin.syncNow(phoneKey: key, force: replace) }
+            catch { if replace || phoneTwin.status.pendingChange == nil { showSyncIssue() } }
+        }
+    }
+
+    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            do { try await work() }
+            catch { problem = error.localizedDescription }
+        }
+    }
+}
+
+private struct PreviewActionStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(Violet.text(13).weight(.semibold))
+            .padding(.horizontal, 15)
+            .foregroundStyle(Violet.onKey)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Violet.key))
+            .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.4)
+    }
+}
+
+struct PreviewChanges: View {
+    let pair: () -> Void
+    @ObservedObject private var host = AppDelegate.shared
+    @ObservedObject private var promotions = AppDelegate.shared.promotionService
+    @State private var showingReview = false
+    @State private var notice: String?
+
+    var body: some View {
+        let items = promotions.activePromotions
+        let ready = items.contains { $0.state == .staged || $0.state == .failed }
+        let label = ready ? "Review & Send" : "View Progress"
+        VStack(spacing: 6) {
+            if !items.isEmpty || showingReview {
+                Button {
+                    notice = nil
+                    showingReview = true
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: ready ? "paperplane" : "clock")
+                        Text(label)
+                        Text("\(items.count)").font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 6).frame(minWidth: 19, minHeight: 19)
+                            .background(Capsule().fill(Violet.onKey.opacity(0.13)))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PreviewActionStyle())
+                .accessibilityLabel(label)
+                .accessibilityValue(items.count == 1 ? "1 change" : "\(items.count) changes")
+                .accessibilityIdentifier("promotion.review")
+                .help("Choose what to send to your phone")
+                .popover(isPresented: $showingReview, arrowEdge: .leading) {
+                    PromotionStagingPopover(promotions: promotions, host: host,
+                        close: { showingReview = false }, pair: {
+                            showingReview = false
+                            pair()
+                        }, onNotice: { notice = $0 })
+                }
+            }
+            if let notice, !showingReview {
+                HStack {
+                    Text(notice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                        .lineLimit(3).help(notice)
+                    Spacer(minLength: 0)
+                    Button { self.notice = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).help("Dismiss message")
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("promotion.bar")
+    }
 }
 
 private struct PromotionStagingPopover: View {
     @ObservedObject var promotions: PromotionService
     @ObservedObject var host: HostModel
     let close: () -> Void
-    @State private var expandedDiffID: String?
+    let pair: () -> Void
+    let onNotice: (String) -> Void
     @State private var busyID: String?
+    @State private var expandedDiffID: String?
+    @State private var removing: StagedPromotion?
     @State private var notice: String?
 
-    var body: some View {
-        let items = promotions.activePromotions
-        let phoneName = host.physicalPhone?.displayName ?? "Violet"
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Ready for \(phoneName)")
-                    .font(Violet.text(13).weight(.semibold))
-                    .foregroundStyle(Violet.ink)
-                Spacer()
-                Text("\(items.count)")
-                    .font(Violet.text(11).weight(.medium))
-                    .foregroundStyle(Violet.inkSoft)
-            }
+    private var online: Bool { host.physicalTenant?.online ?? false }
 
-            if items.isEmpty {
-                Text("Preview and \(phoneName) are in sync.")
-                    .font(Violet.text(12))
-                    .foregroundStyle(Violet.inkSoft)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(items) { item in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                    Text(item.title)
-                                        .font(Violet.text(12.5).weight(.medium))
-                                        .foregroundStyle(Violet.ink)
-                                    Text(kindLabel(item.kind))
-                                        .font(Violet.text(10.5))
-                                        .foregroundStyle(Violet.inkSoft)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Capsule().fill(Violet.fill))
-                                    Text("r\(item.revision)")
-                                        .font(Violet.text(10.5))
-                                        .foregroundStyle(Violet.inkFaint)
-                                    Spacer()
-                                    if item.state == .queued {
-                                        Text("Queued")
-                                            .font(Violet.text(10.5).weight(.medium))
-                                            .foregroundStyle(Violet.live)
-                                    } else if item.state == .promoting {
-                                        Text("Sending…")
-                                            .font(Violet.text(10.5).weight(.medium))
-                                            .foregroundStyle(Violet.live)
-                                    } else if item.state == .failed {
-                                        Text("Failed")
-                                            .font(Violet.text(10.5).weight(.medium))
-                                            .foregroundStyle(Color.red)
-                                    }
-                                }
-
-                                if !item.summary.isEmpty {
-                                    Text(item.summary)
-                                        .font(Violet.text(11.5))
-                                        .foregroundStyle(Violet.inkSoft)
-                                        .lineLimit(2)
-                                }
-
-                                if let err = item.lastError, !err.isEmpty {
-                                    Text(err)
-                                        .font(Violet.text(11))
-                                        .foregroundStyle(Color.red)
-                                        .lineLimit(2)
-                                }
-
-                                if expandedDiffID == item.id, let diff = item.diffSummary, !diff.isEmpty {
-                                    Text(diff)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(Violet.inkSoft)
-                                        .padding(6)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .background(RoundedRectangle(cornerRadius: 6).fill(Violet.fill))
-                                }
-
-                                HStack(spacing: 6) {
-                                    if let diff = item.diffSummary, !diff.isEmpty {
-                                        Button(expandedDiffID == item.id ? "Hide diff" : "Diff") {
-                                            expandedDiffID = (expandedDiffID == item.id) ? nil : item.id
-                                        }
-                                        .buttonStyle(Pill(kind: .raised, height: 24))
-                                    }
-                                    Spacer()
-                                    Button("Revert") {
-                                        promotions.revert(id: item.id)
-                                    }
-                                    .buttonStyle(Pill(kind: .raised, height: 24))
-                                    .disabled(busyID == item.id)
-
-                                    Button(busyID == item.id ? "Sending…" : "Send") {
-                                        busyID = item.id
-                                        notice = nil
-                                        host.promoteDraftToPhysicalPhone(id: item.id) { _, msg in
-                                            busyID = nil
-                                            notice = msg
-                                        }
-                                    }
-                                    .buttonStyle(Pill(kind: .dark, height: 24))
-                                    .disabled(busyID == item.id || host.physicalPhone == nil)
-                                }
-                            }
-                            .padding(8)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Violet.side))
-                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Violet.line, lineWidth: 1))
-                        }
-                    }
-                }
-                .frame(maxHeight: 260)
-            }
-
-            if let notice, !notice.isEmpty {
-                Text(notice)
-                    .font(Violet.text(11))
-                    .foregroundStyle(Violet.inkSoft)
-            }
-        }
-        .padding(12)
-        .frame(width: 300)
+    private func destination(_ item: StagedPromotion) -> String {
+        guard let key = item.targetPhoneKey else { return host.physicalPhone?.displayName ?? "your phone" }
+        return host.saved.phones.first { $0.key == key }?.displayName ?? "its paired phone"
     }
 
-    private func kindLabel(_ kind: PromotionKind) -> String {
-        switch kind {
-        case .app: return "App"
-        case .osOverlay: return "OS Overlay"
-        case .osFull: return "Custom OS"
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Send to phone").font(Violet.text(19).weight(.semibold))
+                    if let phone = host.physicalPhone {
+                        HStack(spacing: 6) {
+                            Image(systemName: "iphone")
+                            Text(phone.displayName).fixedSize(horizontal: false, vertical: true)
+                            Text(online ? "Connected" : "Offline").foregroundStyle(.secondary).fixedSize()
+                        }.font(Violet.text(12))
+                    } else {
+                        Text("Pair your Violet to send apps and updates.")
+                            .font(Violet.text(13)).foregroundStyle(.secondary)
+                        Button("Pair a Phone…", action: pair).buttonStyle(Pill(height: 30))
+                            .accessibilityIdentifier("promotion.pair")
+                    }
+                }
+                Spacer(minLength: 0)
+                Button(action: close) { Image(systemName: "xmark") }
+                    .buttonStyle(RoundKey(dark: false, size: 26)).help("Close review")
+                    .accessibilityIdentifier("promotion.review.close")
+            }
+            if promotions.activePromotions.isEmpty {
+                if notice == nil { Text("No pending changes.").foregroundStyle(.secondary) }
+            } else {
+                ViewThatFits(in: .vertical) {
+                    candidates.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { candidates }
+                }
+                .frame(maxHeight: 310, alignment: .top).fixedSize(horizontal: false, vertical: true)
+            }
+            if let notice {
+                Text(notice).font(Violet.text(12)).foregroundStyle(.secondary)
+                    .lineLimit(4).help(notice).accessibilityIdentifier("promotion.review.notice")
+            } else if host.physicalPhone != nil {
+                Text(online ? "Send one change at a time. Finish installing on your phone."
+                            : "Queued changes send automatically when your phone reconnects.")
+                    .font(Violet.text(12)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(20).frame(width: 368, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("promotion.review_panel")
+        .alert(item: $removing) { item in
+            let app = item.kind == .app
+            return Alert(title: Text(app ? "Remove \(item.title) from the list?" : "Restore Preview?"),
+                message: Text(app
+                    ? "The app stays in Preview. Removing it here won’t delete anything on your phone."
+                    : "This removes the pending change and requests the original version in Preview. Your phone stays unchanged."),
+                primaryButton: .destructive(Text(app ? "Remove from List" : "Restore Preview")) {
+                    guard promotions.promotion(id: item.id) == item else {
+                        notice = "This change was updated. Review it again."
+                        return
+                    }
+                    promotions.revert(id: item.id)
+                    report(app ? "Removed \(item.title) from the list. Preview is unchanged." : "Restore requested. Check Preview before continuing.")
+                }, secondaryButton: .cancel())
+        }
+    }
+
+    private var candidates: some View {
+        VStack(spacing: 0) {
+            ForEach(promotions.activePromotions) { item in
+                Divider()
+                candidate(item).padding(.vertical, 12)
+            }
+            Divider()
+        }
+    }
+
+    private func report(_ text: String) {
+        notice = text
+        onNotice(text)
+    }
+
+    private func candidate(_ item: StagedPromotion) -> some View {
+        let bound = item.targetPhoneKey == nil || item.targetPhoneKey == host.physicalPhone?.key
+        let ready = item.state == .staged || item.state == .failed
+        let active = item.state == .promoting || busyID == item.id
+        let pending = promotions.activePromotions.contains { $0.state == .offered || $0.state == .promoting || $0.state == .queued }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: item.kind == .app ? "app.dashed" : "gearshape")
+                    .font(.system(size: 18)).frame(width: 36, height: 36)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Violet.fill))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title).font(Violet.text(14).weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(bound ? status(item) : "For \(destination(item))")
+                        .font(Violet.text(12)).foregroundStyle(item.state == .failed ? Violet.problemInk : Violet.inkSoft)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                if active {
+                    ProgressView().controlSize(.small)
+                } else if ready && bound, let phone = host.physicalPhone {
+                    Button {
+                        guard phone.key == host.physicalPhone?.key, promotions.promotion(id: item.id) == item else {
+                            notice = "The phone or app changed. Review it again."
+                            return
+                        }
+                        busyID = item.id
+                        notice = nil
+                        host.promoteDraftToPhysicalPhone(id: item.id) { _, message in
+                            busyID = nil
+                            report(message)
+                        }
+                    } label: {
+                        Text(online ? (item.state == .failed ? "Retry" : "Send") : "Queue")
+                            .fixedSize().frame(height: 30)
+                    }
+                    .buttonStyle(PreviewActionStyle())
+                    .disabled(busyID != nil || pending)
+                    .accessibilityIdentifier("promotion.send.\(item.id)")
+                }
+                if !active && item.state != .offered {
+                    Button { removing = item } label: {
+                        Image(systemName: "minus.circle").font(.system(size: 15)).frame(width: 24, height: 28)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help(item.kind == .app ? "Remove from List" : "Restore Preview")
+                    .accessibilityLabel(item.kind == .app ? "Remove from List" : "Restore Preview")
+                    .disabled(busyID != nil)
+                    .accessibilityIdentifier("promotion.remove.\(item.id)")
+                }
+            }
+            if let error = item.lastError, !error.isEmpty {
+                Text(error).font(Violet.text(12)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let diff = item.diffSummary, !diff.isEmpty {
+                Button(expandedDiffID == item.id ? "Hide Changes" : "View Changes") {
+                    expandedDiffID = expandedDiffID == item.id ? nil : item.id
+                }.buttonStyle(.link)
+                if expandedDiffID == item.id {
+                    Text(diff).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("promotion.item.\(item.id)")
+    }
+
+    private func status(_ item: StagedPromotion) -> String {
+        switch item.state {
+        case .staged: return item.kind == .app ? "App" : "System update"
+        case .queued: return "Waiting for \(destination(item)) to connect"
+        case .offered: return "Continue on \(destination(item))"
+        case .promoting: return "Sending to \(destination(item))…"
+        case .failed: return "Couldn’t send to \(destination(item))"
+        case .promoted: return "Installed on \(destination(item))"
+        case .dismissed: return "Removed from list"
+        case .superseded: return "Replaced by a newer change"
         }
     }
 }
@@ -5674,7 +5698,7 @@ struct EmulatorScreen: View {
 
     var body: some View {
         GeometryReader { g in
-            let h = min(g.size.height, g.size.width / 0.45 + 12)
+            let h = max(13, min(g.size.height, (g.size.width - 12) / 0.45 + 12))
             let w = (h - 12) * 0.45 + 12
             ZStack {
                 RoundedRectangle(cornerRadius: w * 0.13, style: .continuous).fill(Color(white: 0.06))
@@ -5755,6 +5779,14 @@ struct EmulatorScreen: View {
             .focused($screenFocused)
             .onKeyPress { press in
                 guard emulator.state == .running, emulator.ramInspector.shmRing.isGuestReady else { return .ignored }
+                guard press.modifiers.isDisjoint(with: [.command, .control]) else { return .ignored }
+                // Some Mac keyboards report forward Delete as a private function-key scalar.
+                // Violet's text fields expose one delete operation (Backspace).
+                if [0x08, 0x7F, 0xF728].contains(press.key.character.unicodeScalars.first?.value ?? 0) ||
+                    [0x08, 0x7F, 0xF728].contains(press.characters.unicodeScalars.first?.value ?? 0) {
+                    emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x2a)
+                    return .handled
+                }
                 switch press.key {
                 case .return:
                     emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x28)
@@ -5781,9 +5813,9 @@ struct EmulatorScreen: View {
                     emulator.sendKeyAsync(EmulatorShmRing.keyHidBase | 0x52)
                     return .handled
                 default:
-                    if !press.characters.isEmpty,
-                       !press.modifiers.contains(.command),
-                       !press.modifiers.contains(.control) {
+                    if !press.characters.isEmpty, !press.characters.unicodeScalars.contains(where: {
+                        CharacterSet.controlCharacters.contains($0) || (0xF700...0xF8FF).contains($0.value)
+                    }) {
                         emulator.sendTextAsync(press.characters)
                         return .handled
                     }
@@ -5813,11 +5845,11 @@ struct EmulatorScreen: View {
                 }
             case .failed(let why):
                 Text(why).font(Violet.text(12)).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center).lineLimit(5)
-                Button("Start it again") { emulator.start() }.buttonStyle(Pill(kind: .raised, height: 32))
+                Button("Try Again") { emulator.start() }.buttonStyle(Pill(kind: .raised, height: 32))
             default:
-                Text("The phone, as an emulator on this Mac. Apps your agent builds come up here.")
+                Text("Try apps here before sending them to your phone.")
                     .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
-                Button("Start the emulator") { emulator.start() }.buttonStyle(Pill(kind: .raised, height: 32))
+                Button("Start Preview") { emulator.start() }.buttonStyle(Pill(kind: .raised, height: 32))
                     .accessibilityIdentifier("emulator.idle.start")
             }
         }
