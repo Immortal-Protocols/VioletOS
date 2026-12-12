@@ -472,6 +472,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "bt_fault_probe"] if name in ("open", "bluetooth") and target == "qemu" and arch == "aarch64"
               and env_snapshot.get("VIOLET_RELEASE") != "1" else []),
             *(["--cfg", "bt_service"] if name == "display" and arch == "aarch64" else []),
+            # The Mac emulator's frame doorbell (docs/design/doorbell-frame-signaling.md):
+            # QEMU virt's second PL011, armed at boot by the host's parameter word.
+            *(["--cfg", "frame_doorbell"] if target == "qemu" and arch == "aarch64" and name == "display" else []),
             *(["--cfg", "files_fault_probe"] if name in ("open", "files") and target == "qemu" and arch == "aarch64"
               and env_snapshot.get("VIOLET_RELEASE") != "1" else []),
             *(["--cfg", "boot_trace", "--cfg", "package_catalog"] if target == "moto" and name == "storage" else []),
@@ -693,7 +696,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         return
     from package_format import HANDSET_LIMIT, catalog_limit, pack
 
-    factory_limit = 0x1b0000 if target == "fogona" else catalog_limit(target, arch)
+    factory_limit = 0x1d0000 if target == "fogona" else catalog_limit(target, arch)
     (out / "catalog.bin").write_bytes(
         pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit, arch=arch)
     )
