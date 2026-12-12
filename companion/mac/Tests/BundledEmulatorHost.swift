@@ -14,6 +14,7 @@ enum BundledEmulatorHost {
         try testNetRelayMemoryBridge()
         try testEmulatorProvisionerAndDataPush()
         try testChatTargetingPreservesPhysicalPhone()
+        try testHVFCommandPreflightStoreAndBoardSpec()
         try testDiscoverCachingAndExplicitOverride()
         try testLocalEmulatorRegistrationIdempotency()
         print("BundledEmulatorHost: all tests passed")
@@ -90,12 +91,28 @@ enum BundledEmulatorHost {
         precondition(args.contains("virt,gic-version=3"))
         precondition(args.contains("cortex-a53"))
         precondition(args.contains("tcg"))
+
+        let hvfArgs = BundledEmulatorCommand.arguments(source: source, storage: storage, ramURL: ramURL, qmpSocketURL: qmpURL, accelerator: .hvf)
+        if let cpuIdx = hvfArgs.firstIndex(of: "-cpu") {
+            precondition(hvfArgs[cpuIdx + 1] == "host", "HVF mode must pass -cpu host")
+        } else {
+            preconditionFailure("Missing -cpu flag in HVF arguments")
+        }
+        if let accelIdx = hvfArgs.firstIndex(of: "-accel") {
+            precondition(hvfArgs[accelIdx + 1] == "hvf", "HVF mode must pass -accel hvf")
+        } else {
+            preconditionFailure("Missing -accel flag in HVF arguments")
+        }
+        precondition(!hvfArgs.contains("tcg"), "HVF args must not contain tcg")
+        precondition(!hvfArgs.contains("cortex-a53"), "HVF args must use host CPU instead of cortex-a53")
         precondition(args.contains { $0.contains("id=violetdisk") && $0.contains(storage.diskURL.path) })
         precondition(args.contains { $0.contains("id=packages") && $0.contains(storage.packagesURL.path) })
         precondition(args.contains { $0.contains("addr=0x49003000") && $0.contains(storage.rootKeyURL.path) })
         precondition(args.contains { $0.contains("addr=0x48000000") && $0.contains("qemu64.bin") })
         precondition(args.contains { $0.contains("addr=0x4a000000") && $0.contains("initfs.cpio") })
-        precondition(args.contains { $0.contains("addr=0x49004004,data=7") })
+        precondition(args.contains { $0.contains("addr=0x47870000,data=1279672918") })
+        precondition(args.contains { $0.contains("addr=0x47870004,data=7") })
+        precondition(args.contains { $0.contains("addr=0x47870008,data=4294967288") })
 
         // Path traversal outside Helpers/emulator must be rejected.
         makeWritableRecursively(contents)
@@ -619,5 +636,123 @@ enum BundledEmulatorHost {
         }
         guard let payload = readExact(len) else { return nil }
         return (opcode, payload)
+    }
+
+    // MARK: 7. HVF policy, preflight, fallback state store, and checkout board spec
+
+    private static func testHVFCommandPreflightStoreAndBoardSpec() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("violet-hvf-test-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        // 1. Policy precedence: VIOLET_EMULATOR_ACCEL env > UserDefaults > .auto
+        let suiteName = "violet-hvf-policy-test-\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+        precondition(EmulatorAccelPolicy.resolvePolicy(environment: [:], defaults: defs) == .auto)
+        defs.set("tcg", forKey: EmulatorAccelPolicy.defaultsKey)
+        precondition(EmulatorAccelPolicy.resolvePolicy(environment: [:], defaults: defs) == .tcg)
+        precondition(EmulatorAccelPolicy.resolvePolicy(environment: ["VIOLET_EMULATOR_ACCEL": "hvf"], defaults: defs) == .hvf)
+        precondition(EmulatorAccelPolicy.resolvePolicy(environment: ["VIOLET_EMULATOR_ACCEL": "invalid"], defaults: defs) == .tcg)
+
+        // 2. Machine string filtering keeps gic-version=3 and strips incompatible or conflicting HVF options
+        precondition(BundledEmulatorCommand.effectiveMachine("virt,gic-version=3,accel=tcg,virtualization=on,its=on,mte=on,secure=on", accelerator: .hvf) == "virt,gic-version=3")
+        precondition(BundledEmulatorCommand.effectiveMachine("virt,gic-version=2", accelerator: .hvf) == "virt,gic-version=3")
+        precondition(BundledEmulatorCommand.effectiveMachine("virt,gic-version=3,accel=tcg", accelerator: .tcg) == "virt,gic-version=3,accel=tcg")
+
+        // 3. Preflight rejects shell script lacking com.apple.security.hypervisor entitlement
+        let fakeQemu = tmp.appendingPathComponent("fake-qemu")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeQemu)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeQemu.path)
+        let pre = EmulatorHVFPreflight.check(qemuBinary: fakeQemu)
+        precondition(!pre.supported && pre.reason != nil, "Non-MachO/non-entitled binary must fail HVF preflight")
+
+        // 4. EmulatorHVFStore persistence, failure thresholds, fingerprint invalidation, and symlink safety
+        let support = tmp.appendingPathComponent("support", isDirectory: true)
+        let store = EmulatorHVFStore(supportDirectory: support)
+        let fp1 = EmulatorHVFStore.Fingerprint(
+            qemuBinarySha256: "q1",
+            imageSha256: "img1",
+            initfsSha256: "init1",
+            macOSBuild: "25G72",
+            cores: 4
+        )
+        let fp2 = EmulatorHVFStore.Fingerprint(
+            qemuBinarySha256: "q1",
+            imageSha256: "img1",
+            initfsSha256: "init2",
+            macOSBuild: "25G72",
+            cores: 4
+        )
+
+        // Watchdog timeout during unverified os/override never blacklists HVF
+        store.recordFailure(fingerprint: fp1, kind: .watchdogTimeout, reason: "override timeout 1", isOverridePendingVerify: true)
+        store.recordFailure(fingerprint: fp1, kind: .watchdogTimeout, reason: "override timeout 2", isOverridePendingVerify: true)
+        precondition(!store.shouldSkipHVF(for: fp1).skip, "Unverified override failure must not blacklist HVF")
+
+        // Normal watchdog timeout requires 2 consecutive failures to blacklist
+        store.clear()
+        store.recordFailure(fingerprint: fp1, kind: .watchdogTimeout, reason: "timeout 1", isOverridePendingVerify: false)
+        precondition(!store.shouldSkipHVF(for: fp1).skip, "Single timeout should not blacklist HVF yet")
+        store.recordFailure(fingerprint: fp1, kind: .watchdogTimeout, reason: "timeout 2", isOverridePendingVerify: false)
+        precondition(store.shouldSkipHVF(for: fp1).skip, "Two consecutive timeouts should blacklist HVF for fp1")
+
+        // Fingerprint change (e.g. new initfs) clears skip decision
+        precondition(!store.shouldSkipHVF(for: fp2).skip, "Different fingerprint fp2 must retry HVF")
+
+        // Hypervisor exit blacklists immediately when healthy was not yet confirmed
+        store.clear()
+        store.recordFailure(fingerprint: fp1, kind: .hypervisorExit, reason: "HV_ERROR", isOverridePendingVerify: false)
+        precondition(store.shouldSkipHVF(for: fp1).skip, "Immediate hypervisorExit should blacklist HVF")
+        store.recordHealthy(fingerprint: fp1)
+        precondition(!store.shouldSkipHVF(for: fp1).skip, "recordHealthy should re-enable HVF")
+
+        // Symlink resistance at hvf-state.json
+        store.clear()
+        let externalVictim = tmp.appendingPathComponent("external-secret.txt")
+        try Data("DO-NOT-OVERWRITE".utf8).write(to: externalVictim)
+        try fm.createDirectory(at: store.emulatorDirectory, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: store.stateURL, withDestinationURL: externalVictim)
+        precondition(store.loadState() == nil, "Symlink at hvf-state.json must be rejected on read")
+        store.recordFailure(fingerprint: fp1, kind: .hypervisorExit, reason: "symlink test", isOverridePendingVerify: false)
+        let victimText = try String(contentsOf: externalVictim, encoding: .utf8)
+        precondition(victimText == "DO-NOT-OVERWRITE",
+                     "saveState must replace symlink atomically without overwriting symlink target")
+        precondition(store.loadState()?.disabledForFingerprint == true)
+
+        // 5. EmulatorOSStore checkout resolver reads targets/board/qemu64.json
+        let checkout = tmp.appendingPathComponent("checkout", isDirectory: true)
+        try fm.createDirectory(at: checkout.appendingPathComponent("tools"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: checkout.appendingPathComponent("targets/board"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: checkout.appendingPathComponent("build/sel4/qemu-aarch64"), withIntermediateDirectories: true)
+        try Data("pass\n".utf8).write(to: checkout.appendingPathComponent("tools/run.py"))
+        try Data("kernel\n".utf8).write(to: checkout.appendingPathComponent("build/sel4/qemu-aarch64/qemu64.bin"))
+        try Data("initfs\n".utf8).write(to: checkout.appendingPathComponent("build/sel4/qemu-aarch64/initfs.cpio"))
+        try Data("""
+        {
+          "board": "qemu64",
+          "image": "qemu64.bin",
+          "load": 1207959552,
+          "entry": 1207959552
+        }
+        """.utf8).write(to: checkout.appendingPathComponent("build/sel4/qemu-aarch64/qemu64.json"))
+        try Data("""
+        {
+          "arch": "aarch64",
+          "cores": 6,
+          "cpu": "cortex-a53",
+          "emulator": {
+            "binary": "qemu-system-aarch64",
+            "machine": "virt,gic-version=3"
+          }
+        }
+        """.utf8).write(to: checkout.appendingPathComponent("targets/board/qemu64.json"))
+
+        let osStore = EmulatorOSStore(supportDirectory: support)
+        let resolvedCheckout = osStore.resolve(bundled: nil, envRoot: nil, chosenRoot: checkout, localCheckout: nil)
+        precondition(resolvedCheckout != nil, "Expected checkout resolver to load synthetic checkout")
+        precondition(resolvedCheckout?.manifest.cores == 6, "Expected cores=6 from targets/board/qemu64.json")
+        precondition(resolvedCheckout?.manifest.machine == "virt,gic-version=3")
     }
 }

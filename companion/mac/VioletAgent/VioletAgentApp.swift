@@ -9,6 +9,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static let shared = HostModel()
     func applicationWillTerminate(_ notification: Notification) {
+        EmulatorControlServer.shared.stop()
         VioletGlassDaemon.shared.stop()
         AppUpdater.shared.stop()
         Emulator.shared.stopForTermination()
@@ -31,8 +32,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         AppDelegate.shared.start()
         if PreviewScreen.requested == nil && Snapshot.directory == nil {
-            AppUpdater.shared.start()
+            if !AgentIsolation.isIsolated {
+                AppUpdater.shared.start()
+            }
             VioletGlassDaemon.shared.start()
+            AppDelegate.shared.startEmulatorControlServer()
         }
         // Early async prewarm on normal launch (or explicit `--emulator`) so QEMU starts booting
         // in parallel with window creation and the drawer glide, with zero main-thread blocking.
@@ -70,10 +74,14 @@ struct VioletAgentApp: App {
                 AgentWindow(host: AppDelegate.shared)
             }
         }
+        .defaultAppStorage(AgentIsolation.defaults)
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 980, height: 760)
         .windowResizability(.contentMinSize)
-        Settings { HostPrivacySettings() }
+        Settings {
+            HostPrivacySettings()
+                .defaultAppStorage(AgentIsolation.defaults)
+        }
     }
 }
 

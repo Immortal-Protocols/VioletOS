@@ -261,7 +261,18 @@ enum YourAppsCatalog {
     /// Locate a locally built shareable artifact for `packageName` in the phone's workspace, if present.
     static func localShareFile(for packageName: String, in workspace: URL?) -> URL? {
         guard let workspace, !packageName.isEmpty, !packageName.contains("/"), !packageName.contains("..") else { return nil }
-        let file = workspace.appendingPathComponent("target/python/\(packageName)")
-        return FileManager.default.fileExists(atPath: file.path) ? file : nil
+        let candidates = [
+            "target/python/\(packageName)",
+            "target/agent-out/\(packageName)",
+            "target/aarch64-unknown-linux-musl/agent/\(packageName)",
+            "target/armv7-unknown-linux-musleabihf/agent/\(packageName)",
+        ]
+        for rel in candidates {
+            let file = workspace.appendingPathComponent(rel)
+            if FileManager.default.fileExists(atPath: file.path) {
+                return file
+            }
+        }
+        return nil
     }
 }

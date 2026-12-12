@@ -176,6 +176,7 @@ private func constantTimeEquals(_ a: String, _ b: String) -> Bool {
 final class GlassServer {
     let bindAddress: String
     let port: UInt16
+    private(set) var boundPort: UInt16
     let authToken: String?
     let ssrfGuard: SSRFGuard
     let sessionManager: GlassSessionManager
@@ -196,6 +197,7 @@ final class GlassServer {
     ) {
         self.bindAddress = bindAddress
         self.port = port
+        self.boundPort = port
         self.authToken = authToken
         self.ssrfGuard = ssrfGuard
         self.sessionManager = sessionManager
@@ -239,6 +241,20 @@ final class GlassServer {
             Darwin.close(fd)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [NSLocalizedDescriptionKey: "listen() failed"])
         }
+
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gsRes = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &boundLen)
+            }
+        }
+        guard gsRes == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [NSLocalizedDescriptionKey: "getsockname() failed"])
+        }
+        self.boundPort = UInt16(bigEndian: bound.sin_port)
 
         self.listenFd = fd
         self.running = true

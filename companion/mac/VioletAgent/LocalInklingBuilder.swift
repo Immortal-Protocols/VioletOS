@@ -38,6 +38,7 @@ final class LocalInklingBuilder {
     func start(_ onReady: @escaping (String?) -> Void) {
         let processEnv = ProcessInfo.processInfo.environment
         let pyCandidates = [
+            HermeticToolchain.shared.pythonExecutable,
             processEnv["VIOLET_HOST_PYTHON"],
             "/opt/homebrew/bin/python3.12",
             "/opt/homebrew/bin/python3",
@@ -71,11 +72,18 @@ final class LocalInklingBuilder {
                        "-D", "CHARIOT=" + FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot").path,
                        "-p", sandbox, py, server.path, "--workspace", workspace.path, "--port", String(port)]
         p.currentDirectoryURL = workspace
-        var env = AgentSetupTool.withoutChariot(ProcessInfo.processInfo.environment)
+        var env = AgentSetupTool.withoutChariot(
+            HermeticToolchain.shared.buildEnvironment(
+                base: ProcessInfo.processInfo.environment,
+                workspace: self.workspace,
+                support: AppDelegate.shared.support
+            )
+        )
         env["VIOLET_ARCH"] = architecture
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["TMPDIR"] = workspace.appendingPathComponent("target/tmp").path
+        env["VIOLET_CAS_DIR"] = workspace.appendingPathComponent("target/cas").path
         p.environment = env
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe

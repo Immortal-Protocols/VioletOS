@@ -55,6 +55,7 @@ struct Composer: View {
                           axis: .vertical)
                     .textFieldStyle(.plain)
                     .accessibilityLabel("Message")
+                    .accessibilityIdentifier("composer.input")
                     .font(Violet.text(15.5))
                     .italic(dictation.listening)
                     .foregroundStyle(dictation.listening ? Violet.inkSoft : Violet.ink)
@@ -128,9 +129,11 @@ struct Composer: View {
             .fixedSize()
             .disabled(!state.canCompose || voice.on)
             .help("Add photos and files")
+            .accessibilityIdentifier("composer.attach")
             Spacer(minLength: 8)
             ModelPill(models: state.models, choices: state.modelOptions, inChat: !state.items.isEmpty, pick: pickModel, add: addModel)
-            if let thinking = state.thinking { ThinkingKey(thinking: thinking).transition(.opacity) }
+                .accessibilityIdentifier("composer.model_pill")
+            if let thinking = state.thinking { ThinkingKey(thinking: thinking).transition(.opacity).accessibilityIdentifier("composer.thinking_pill") }
             Button(action: toggleDictation) {
                 // dictating, the microphone becomes three bars that move with your voice
                 if dictation.listening {
@@ -143,6 +146,7 @@ struct Composer: View {
             .disabled(!state.canCompose)
             .help(dictation.listening ? "Stop dictating" : "Dictate")
             .accessibilityLabel(dictation.listening ? "Stop dictating" : "Dictate")
+            .accessibilityIdentifier("composer.dictate")
             // voice chat while the composer is empty; send as soon as there is something to send
             Button {
                 if empty { voice.start() } else { send() }
@@ -154,6 +158,8 @@ struct Composer: View {
             .disabled(empty && (!state.canCompose || dictation.listening))
             .help(empty ? "Voice chat" : "Send (Return) · queue it for after (⌘Return)")
             .accessibilityLabel(empty ? "Voice chat" : "Send")
+            .accessibilityIdentifier("composer.send")
+            .accessibilityValue(empty ? "voice" : "send")
             .animation(Violet.spring, value: empty)
         }
     }

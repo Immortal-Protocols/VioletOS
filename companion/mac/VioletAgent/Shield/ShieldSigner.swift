@@ -32,6 +32,9 @@ final class ShieldSigner {
         } else if let provisioned = Self.provisionedKey() {
             key = .software(provisioned)
             keyDescription = "software P-256 (Simulator dev key) " + Self.fingerprint(provisioned.publicKey.x963Representation)
+        } else if let isolated = Self.isolatedFileKey() {
+            key = .software(isolated)
+            keyDescription = "software P-256 (isolated support dir) " + Self.fingerprint(isolated.publicKey.x963Representation)
         } else if SecureEnclave.isAvailable, let k = Self.enclaveKey() {
             key = .enclave(k)
             keyDescription = "Secure Enclave P-256 " + Self.fingerprint(k.publicKey.x963Representation)
@@ -46,20 +49,45 @@ final class ShieldSigner {
     }
 
     private static func provisionedKey() -> P256.Signing.PrivateKey? {
-        let d = UserDefaults.standard
-        guard let raw = d.volatileDomain(forName: UserDefaults.argumentDomain)["shieldDevKey"] as? String ?? d.string(forKey: "shieldDevKey") else { return nil }
+        let d = AgentIsolation.defaults
+        guard let raw = d.volatileDomain(forName: UserDefaults.argumentDomain)["shieldDevKey"] as? String
+                ?? d.string(forKey: "shieldDevKey") else { return nil }
         d.set(raw, forKey: "shieldDevKey")
         if raw.contains("BEGIN") { return try? P256.Signing.PrivateKey(pemRepresentation: raw) }
         guard let der = Data(base64Encoded: raw) else { return nil }
         return (try? P256.Signing.PrivateKey(derRepresentation: der)) ?? (try? P256.Signing.PrivateKey(rawRepresentation: der))
     }
 
+    private static func isolatedFileKey() -> P256.Signing.PrivateKey? {
+        guard let supportDir = AgentIsolation.requestedSupportDirectory else { return nil }
+        let fm = FileManager.default
+        let keyURL = supportDir.appendingPathComponent("shield-signing.pem")
+        if let pem = try? String(contentsOf: keyURL, encoding: .utf8),
+           let existing = try? P256.Signing.PrivateKey(pemRepresentation: pem) {
+            return existing
+        }
+        let fresh = P256.Signing.PrivateKey()
+        try? fm.createDirectory(at: supportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = fm.createFile(
+            atPath: keyURL.path,
+            contents: Data(fresh.pemRepresentation.utf8),
+            attributes: [.posixPermissions: 0o600]
+        )
+        return fresh
+    }
+
     /// The Secure Enclave key, created on first use and kept in the keychain as an opaque blob.
     private static func enclaveKey() -> SecureEnclave.P256.Signing.PrivateKey? {
         let baseTag = "com.immortal.violet.shield.p256"
-        let profile = (Bundle.main.object(forInfoDictionaryKey: "VioletAgentProfile") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let tag = profile == "Dev" ? "\(baseTag).dev" : baseTag
+        let profile = AgentIsolation.profile
+        let tag: String
+        if profile == "Dev" {
+            tag = "\(baseTag).dev"
+        } else if let scope = AgentIsolation.scopeTag() {
+            tag = "\(baseTag).\(scope)"
+        } else {
+            tag = baseTag
+        }
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: tag, kSecReturnData as String: true]
         var item: CFTypeRef?
         if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data,

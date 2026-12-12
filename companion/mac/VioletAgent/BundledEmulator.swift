@@ -3,7 +3,410 @@
 // Foundation + CryptoKit + CommonCrypto only so Tests/BundledEmulatorHost.swift runs it directly.
 import CommonCrypto
 import CryptoKit
+import Darwin
 import Foundation
+import Security
+
+enum EmulatorAccelerator: String, Codable, Equatable, CaseIterable {
+    case hvf
+    case tcg
+
+    var displayName: String {
+        switch self {
+        case .hvf: return "HVF"
+        case .tcg: return "TCG"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .hvf: return "HVF (Apple Hypervisor)"
+        case .tcg: return "TCG (Software Emulation)"
+        }
+    }
+}
+
+enum EmulatorAccelPolicy: String, Codable, Equatable, CaseIterable {
+    case auto
+    case hvf
+    case tcg
+
+    static let defaultsKey = "emulatorAccelerator"
+    static let envKey = "VIOLET_EMULATOR_ACCEL"
+
+    var displayName: String {
+        switch self {
+        case .auto: return "Auto (HVF)"
+        case .hvf: return "Force HVF"
+        case .tcg: return "Force TCG"
+        }
+    }
+
+    static func parse(_ raw: String?) -> EmulatorAccelPolicy? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return EmulatorAccelPolicy(rawValue: trimmed)
+    }
+
+    static func resolvePolicy(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults? = nil
+    ) -> EmulatorAccelPolicy {
+        if let envPolicy = parse(environment[envKey]) {
+            return envPolicy
+        }
+        if let defPolicy = parse(defaults?.string(forKey: defaultsKey)) {
+            return defPolicy
+        }
+        return .auto
+    }
+}
+
+enum EmulatorHVFPreflight {
+    struct Result: Equatable {
+        let supported: Bool
+        let reason: String?
+    }
+
+    static var isHostHypervisorSupported: Bool {
+        #if arch(arm64)
+        var val: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.hv_support", &val, &size, nil, 0) == 0 else {
+            return false
+        }
+        return val == 1
+        #else
+        return false
+        #endif
+    }
+
+    static func hasHypervisorEntitlement(binaryURL: URL) -> Result {
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(binaryURL as CFURL, SecCSFlags(), &staticCode)
+        guard createStatus == errSecSuccess, let code = staticCode else {
+            return Result(
+                supported: false,
+                reason: "Unable to inspect QEMU code signature (OSStatus \(createStatus))."
+            )
+        }
+
+        // Strict offline validation only (never trigger network OCSP/Gatekeeper checks).
+        let localFlags = SecCSFlags(rawValue: kSecCSBasicValidateOnly)
+        let validStatus = SecStaticCodeCheckValidity(code, localFlags, nil)
+        guard validStatus == errSecSuccess else {
+            return Result(
+                supported: false,
+                reason: "QEMU binary code signature check failed (OSStatus \(validStatus))."
+            )
+        }
+
+        var infoCF: CFDictionary?
+        let infoStatus = SecCodeCopySigningInformation(
+            code,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &infoCF
+        )
+        guard infoStatus == errSecSuccess,
+              let info = infoCF as? [String: Any] else {
+            return Result(
+                supported: false,
+                reason: "Unable to read QEMU signing information (OSStatus \(infoStatus))."
+            )
+        }
+
+        let ents = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any]
+        guard (ents?["com.apple.security.hypervisor"] as? Bool) == true else {
+            return Result(
+                supported: false,
+                reason: "QEMU binary lacks com.apple.security.hypervisor entitlement."
+            )
+        }
+        return Result(supported: true, reason: nil)
+    }
+
+    static func check(qemuBinary: URL) -> Result {
+        #if !arch(arm64)
+        return Result(supported: false, reason: "Apple Hypervisor (HVF) requires Apple Silicon (arm64).")
+        #else
+        guard isHostHypervisorSupported else {
+            return Result(supported: false, reason: "Apple Hypervisor (kern.hv_support) is unavailable on this Mac.")
+        }
+        return hasHypervisorEntitlement(binaryURL: qemuBinary)
+        #endif
+    }
+}
+
+final class EmulatorHVFStore {
+    struct Fingerprint: Codable, Equatable {
+        let qemuBinarySha256: String
+        let imageSha256: String
+        let initfsSha256: String
+        let macOSBuild: String
+        let cores: Int
+    }
+
+    enum FailureKind: String, Codable, Equatable {
+        case hypervisorExit = "hypervisor_exit"
+        case bootRefusal = "boot_refusal"
+        case watchdogTimeout = "watchdog_timeout"
+        case bootFailure = "boot_failure"
+    }
+
+    struct State: Codable, Equatable {
+        var schemaVersion: Int = 1
+        var fingerprint: Fingerprint
+        var healthyConfirmed: Bool = false
+        var consecutiveFailures: Int = 0
+        var disabledForFingerprint: Bool = false
+        var lastFailureKind: FailureKind? = nil
+        var lastFailureReason: String? = nil
+        var lastFailureAt: Date? = nil
+        var lastHealthyAt: Date? = nil
+    }
+
+    let supportDirectory: URL
+    var emulatorDirectory: URL { supportDirectory.appendingPathComponent("emulator", isDirectory: true) }
+    var stateURL: URL { emulatorDirectory.appendingPathComponent("hvf-state.json") }
+
+    private let lock = NSLock()
+    private static var digestMemo: [String: (size: UInt64, mtimeNs: Int64, sha256: String)] = [:]
+    private static let digestMemoLock = NSLock()
+    private static let decoder: JSONDecoder = {
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        return dec
+    }()
+    private static let encoder: JSONEncoder = {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        return enc
+    }()
+
+    init(supportDirectory: URL) {
+        self.supportDirectory = supportDirectory.standardizedFileURL
+    }
+
+    static func currentMacOSBuild() -> String {
+        var size = 0
+        if sysctlbyname("kern.osversion", nil, &size, nil, 0) == 0, size > 1 {
+            var buf = [CChar](repeating: 0, count: size)
+            if sysctlbyname("kern.osversion", &buf, &size, nil, 0) == 0 {
+                let s = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { return s }
+            }
+        }
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+    }
+
+    static func sha256Memoized(at url: URL) -> String {
+        let path = url.standardizedFileURL.path
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return ""
+        }
+        let size = UInt64(max(0, st.st_size))
+        let mtimeNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
+
+        digestMemoLock.lock()
+        if let cached = digestMemo[path], cached.size == size, cached.mtimeNs == mtimeNs {
+            digestMemoLock.unlock()
+            return cached.sha256
+        }
+        digestMemoLock.unlock()
+
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return "" }
+        let hex = Data(SHA256.hash(data: data)).map { String(format: "%02x", $0) }.joined()
+        digestMemoLock.lock()
+        digestMemo[path] = (size: size, mtimeNs: mtimeNs, sha256: hex)
+        digestMemoLock.unlock()
+        return hex
+    }
+
+    static func makeFingerprint(
+        qemuBinary: URL,
+        imageBinary: URL,
+        initfs: URL,
+        cores: Int,
+        manifestDigests: [String: String]? = nil,
+        usesStockImageDigests: Bool = false
+    ) -> Fingerprint {
+        let qemuSha = sha256Memoized(at: qemuBinary)
+        let imgSha = (usesStockImageDigests ? manifestDigests?["image"] : nil) ?? sha256Memoized(at: imageBinary)
+        let initSha = (usesStockImageDigests ? manifestDigests?["initfs"] : nil) ?? sha256Memoized(at: initfs)
+        return Fingerprint(
+            qemuBinarySha256: qemuSha,
+            imageSha256: imgSha,
+            initfsSha256: initSha,
+            macOSBuild: currentMacOSBuild(),
+            cores: max(1, cores)
+        )
+    }
+
+    func loadState() -> State? {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadStateLocked()
+    }
+
+    func shouldSkipHVF(for fingerprint: Fingerprint) -> (skip: Bool, reason: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let st = loadStateLocked(),
+              st.schemaVersion == 1,
+              st.fingerprint == fingerprint else {
+            return (false, nil)
+        }
+        if st.disabledForFingerprint && !st.healthyConfirmed {
+            let reason = st.lastFailureReason ?? "Previous HVF boot failed for this configuration."
+            return (true, reason)
+        }
+        return (false, nil)
+    }
+
+    func recordHealthy(fingerprint: Fingerprint) {
+        lock.lock()
+        defer { lock.unlock() }
+        let next = State(
+            schemaVersion: 1,
+            fingerprint: fingerprint,
+            healthyConfirmed: true,
+            consecutiveFailures: 0,
+            disabledForFingerprint: false,
+            lastFailureKind: nil,
+            lastFailureReason: nil,
+            lastFailureAt: nil,
+            lastHealthyAt: Date()
+        )
+        try? saveStateLocked(next)
+    }
+
+    func recordFailure(
+        fingerprint: Fingerprint,
+        kind: FailureKind,
+        reason: String,
+        isOverridePendingVerify: Bool
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        let existing = loadStateLocked()
+        var st: State
+        if let existing, existing.schemaVersion == 1, existing.fingerprint == fingerprint {
+            st = existing
+        } else {
+            st = State(schemaVersion: 1, fingerprint: fingerprint)
+        }
+        st.consecutiveFailures += 1
+        st.lastFailureKind = kind
+        st.lastFailureReason = reason
+        st.lastFailureAt = Date()
+
+        // Never permanently blacklist HVF for an unverified os/override failure (except hard hypervisor exit),
+        // and require 2 consecutive failures for transient timeouts/runtime failures unless previously unconfirmed exit.
+        if kind == .hypervisorExit {
+            if !st.healthyConfirmed || st.consecutiveFailures >= 2 {
+                st.disabledForFingerprint = true
+            }
+        } else if !isOverridePendingVerify && !st.healthyConfirmed && st.consecutiveFailures >= 2 {
+            st.disabledForFingerprint = true
+        }
+        try? saveStateLocked(st)
+    }
+
+    func clearTransientFailure() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var st = loadStateLocked() else { return }
+        if !st.healthyConfirmed && st.lastFailureKind != .hypervisorExit {
+            st.consecutiveFailures = 0
+            st.disabledForFingerprint = false
+            st.lastFailureKind = nil
+            st.lastFailureReason = nil
+            try? saveStateLocked(st)
+        }
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = Darwin.unlink(stateURL.path)
+    }
+
+    private func loadStateLocked() -> State? {
+        var st = stat()
+        guard lstat(stateURL.path, &st) == 0 else { return nil }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            // Reject symlinks or non-regular files at stateURL.
+            return nil
+        }
+        let fd = Darwin.open(stateURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var fSt = stat()
+        guard fstat(fd, &fSt) == 0,
+              (fSt.st_mode & S_IFMT) == S_IFREG,
+              fSt.st_size > 0,
+              fSt.st_size <= 256 * 1024 else {
+            return nil
+        }
+        var data = Data(count: Int(fSt.st_size))
+        let n = data.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            var total = 0
+            while total < raw.count {
+                let got = Darwin.read(fd, base.advanced(by: total), raw.count - total)
+                if got > 0 { total += got }
+                else if got < 0 && errno == EINTR { continue }
+                else { break }
+            }
+            return total
+        }
+        guard n == data.count else { return nil }
+        return try? Self.decoder.decode(State.self, from: data)
+    }
+
+    private func saveStateLocked(_ state: State) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: emulatorDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var dirSt = stat()
+        guard lstat(emulatorDirectory.path, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let data = try Self.encoder.encode(state)
+        let tmp = emulatorDirectory.appendingPathComponent(".hvf-state.\(UUID().uuidString).tmp")
+        let fd = Darwin.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var writtenOK = false
+        defer {
+            Darwin.close(fd)
+            if !writtenOK {
+                _ = Darwin.unlink(tmp.path)
+            }
+        }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var off = 0
+            while off < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: off), raw.count - off)
+                if n > 0 { off += n }
+                else if n < 0 && errno == EINTR { continue }
+                else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+        }
+        if Darwin.rename(tmp.path, stateURL.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        writtenOK = true
+    }
+}
 
 struct BundledEmulatorManifest: Codable, Equatable {
     var schemaVersion: Int
@@ -15,6 +418,7 @@ struct BundledEmulatorManifest: Codable, Equatable {
     var initfs: String
     var machine: String
     var cpu: String
+    var accel: String?
     var cores: Int
     var memory: String
     var version: String?
@@ -22,11 +426,51 @@ struct BundledEmulatorManifest: Codable, Equatable {
 }
 
 struct EmulatorImagePlan: Codable, Equatable {
+    struct Verified: Codable, Equatable {
+        var version: Int?
+        var kernel: [UInt64]?
+        var root: [UInt64]?
+        var apps: [UInt64]?
+
+        init(
+            version: Int? = nil,
+            kernel: [UInt64]? = nil,
+            root: [UInt64]? = nil,
+            apps: [UInt64]? = nil
+        ) {
+            self.version = version
+            self.kernel = kernel
+            self.root = root
+            self.apps = apps
+        }
+    }
+
     var board: String?
     var image: String
     var load: UInt64
     var entry: UInt64
     var cores: Int?
+    var verified: Verified?
+
+    init(
+        board: String? = nil,
+        image: String,
+        load: UInt64,
+        entry: UInt64,
+        cores: Int? = nil,
+        verified: Verified? = nil
+    ) {
+        self.board = board
+        self.image = image
+        self.load = load
+        self.entry = entry
+        self.cores = cores
+        self.verified = verified
+    }
+
+    var verifiedAppsBound: Bool {
+        verified?.apps != nil
+    }
 }
 
 struct BundledEmulatorSource: Equatable {
@@ -38,6 +482,27 @@ struct BundledEmulatorSource: Equatable {
     let imageBinary: URL
     let initfs: URL
     let rollbackFloor: Int?
+
+    var supervisorBinary: URL? {
+        Self.locateSupervisor(relativeToQemuBinary: qemuBinary)
+    }
+
+    static func locateSupervisor(
+        relativeToQemuBinary qemuBinary: URL? = nil,
+        bundleURL: URL = Bundle.main.bundleURL
+    ) -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let qemuBinary {
+            candidates.append(
+                qemuBinary.deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("emulator-supervisor")
+            )
+        }
+        candidates.append(bundleURL.appendingPathComponent("Contents/Helpers/emulator-supervisor"))
+        return candidates.first { fm.isExecutableFile(atPath: $0.path) }
+    }
 
     private static let cachedDefault: BundledEmulatorSource? = discoverUncached(
         bundleResourceURL: Bundle.main.resourceURL,
@@ -173,7 +638,7 @@ struct BundledEmulatorSource: Equatable {
         )
     }
 
-    private static func isInside(_ url: URL, directory: URL) -> Bool {
+    static func isInside(_ url: URL, directory: URL) -> Bool {
         let dirPath = directory.path.hasSuffix("/") ? directory.path : directory.path + "/"
         return url.path == directory.path || url.path.hasPrefix(dirPath)
     }
@@ -328,22 +793,81 @@ enum BundledEmulatorCommand {
         storage: EmulatorStorage.Prepared,
         ramURL: URL,
         qmpSocketURL: URL,
-        networks: [VirtualNetwork] = defaultNetworks
+        networks: [VirtualNetwork] = defaultNetworks,
+        accelerator: EmulatorAccelerator = .tcg
+    ) -> [String] {
+        arguments(
+            resolved: ResolvedEmulatorSource(stock: source),
+            storage: storage,
+            ramURL: ramURL,
+            qmpSocketURL: qmpSocketURL,
+            networks: networks,
+            accelerator: accelerator
+        )
+    }
+
+    static func effectiveMachine(_ raw: String, accelerator: EmulatorAccelerator) -> String {
+        guard accelerator == .hvf else { return raw }
+        let parts = raw.split(separator: ",").map(String.init)
+        var filtered: [String] = []
+        var sawGic = false
+        for part in parts {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            if trimmed.hasPrefix("virtualization=") || trimmed.hasPrefix("its=")
+                || trimmed.hasPrefix("mte=") || trimmed.hasPrefix("secure=")
+                || trimmed.hasPrefix("accel=") {
+                continue
+            }
+            if trimmed.hasPrefix("gic-version=") {
+                sawGic = true
+                filtered.append(trimmed == "gic-version=2" ? "gic-version=3" : trimmed)
+                continue
+            }
+            filtered.append(trimmed)
+        }
+        if filtered.isEmpty {
+            filtered.append("virt")
+        }
+        if !sawGic {
+            filtered.append("gic-version=3")
+        }
+        return filtered.joined(separator: ",")
+    }
+
+    static func effectiveCPU(_ raw: String, accelerator: EmulatorAccelerator) -> String {
+        switch accelerator {
+        case .hvf:
+            return "host"
+        case .tcg:
+            return raw == "host" ? "cortex-a53" : raw
+        }
+    }
+
+    static func arguments(
+        resolved: ResolvedEmulatorSource,
+        storage: EmulatorStorage.Prepared,
+        ramURL: URL,
+        qmpSocketURL: URL,
+        networks: [VirtualNetwork] = defaultNetworks,
+        accelerator: EmulatorAccelerator = .tcg
     ) -> [String] {
         func esc(_ url: URL) -> String {
             url.path.replacingOccurrences(of: ",", with: ",,")
         }
 
-        let cores = max(1, source.plan.cores ?? source.manifest.cores)
+        let cores = max(1, resolved.plan.cores ?? resolved.manifest.cores)
+        let machine = effectiveMachine(resolved.manifest.machine, accelerator: accelerator)
+        let cpu = effectiveCPU(resolved.manifest.cpu, accelerator: accelerator)
         var args: [String] = []
-        if let shareDir = source.qemuShareDir {
+        if let shareDir = resolved.qemuShareDir {
             args += ["-L", shareDir.path]
         }
         args += [
-            "-machine", source.manifest.machine,
-            "-cpu", source.manifest.cpu,
-            "-accel", "tcg",
-            "-m", source.manifest.memory,
+            "-machine", machine,
+            "-cpu", cpu,
+            "-accel", accelerator.rawValue,
+            "-m", resolved.manifest.memory,
             "-smp", String(cores),
             "-display", "none",
             "-monitor", "none",
@@ -358,19 +882,22 @@ enum BundledEmulatorCommand {
             "-drive", "if=none,id=packages,format=raw,file=\(esc(storage.packagesURL))",
             "-device", "virtio-blk-device,drive=packages,bus=virtio-mmio-bus.24",
             "-device", String(format: "loader,file=%@,addr=0x%llx,force-raw=on", esc(storage.rootKeyURL), EmulatorStorage.rootKeyAddress),
-            "-device", String(format: "loader,file=%@,addr=0x%llx,force-raw=on", esc(source.imageBinary), source.plan.load),
-            "-device", String(format: "loader,addr=0x%llx,cpu-num=0", source.plan.entry),
+            "-device", String(format: "loader,file=%@,addr=0x%llx,force-raw=on", esc(resolved.imageBinary), resolved.plan.load),
+            "-device", String(format: "loader,addr=0x%llx,cpu-num=0", resolved.plan.entry),
         ]
 
-        if let floor = source.rollbackFloor {
-            // Verified boot rollback floor (tools/boot_manifest.py: 0x4900_4000 magic + floor)
-            let floorMagic: UInt32 = 0x464C_5231 // "FLR1"
-            args += ["-device", "loader,addr=0x49004000,data=\(floorMagic),data-len=4"]
-            args += ["-device", "loader,addr=0x49004004,data=\(UInt32(clamping: floor)),data-len=4"]
+        if let floor = resolved.rollbackFloor {
+            // Verified boot rollback floor (tools/boot_manifest.py: FLOOR_ADDRESS 0x47870000, FLOOR_MAGIC "VBFL")
+            let floorMagic: UInt32 = 0x4C46_4256 // "VBFL"
+            let clamped = UInt32(clamping: floor)
+            let inverse = clamped ^ 0xFFFF_FFFF
+            args += ["-device", "loader,addr=0x47870000,data=\(floorMagic),data-len=4"]
+            args += ["-device", "loader,addr=0x47870004,data=\(clamped),data-len=4"]
+            args += ["-device", "loader,addr=0x47870008,data=\(inverse),data-len=4"]
         }
 
         args += [
-            "-device", "loader,file=\(esc(source.initfs)),addr=0x4a000000,force-raw=on",
+            "-device", "loader,file=\(esc(resolved.initfs)),addr=0x4a000000,force-raw=on",
         ]
 
         // Discoverable virtual Wi-Fi networks (matching tools/run.py)
@@ -404,12 +931,18 @@ enum BundledEmulatorCommand {
         }
 
         // Boot registers: Wi-Fi on, battery 85%, watchdog off, scenario 0
-        for (addr, value) in [("0x49001000", 1), ("0x49002000", 85), ("0x49000000", 0), ("0x49000010", 0)] {
+        for (addr, value) in [
+            ("0x49001000", 1),
+            ("0x49002000", 85),
+            ("0x49000000", 0),
+            ("0x49000010", 0),
+            ("0x4900003c", Int(EmulatorShmRing.dblMagic)),
+        ] {
             args += ["-device", "loader,addr=\(addr),data=\(value),data-len=4"]
         }
 
         args += [
-            "-object", "memory-backend-file,id=ram,size=\(source.manifest.memory),mem-path=\(esc(ramURL)),share=on",
+            "-object", "memory-backend-file,id=ram,size=\(resolved.manifest.memory),mem-path=\(esc(ramURL)),share=on",
             "-machine", "memory-backend=ram",
             "-serial", "stdio",
             "-qmp", "unix:\(esc(qmpSocketURL)),server=on,wait=off",
@@ -464,6 +997,7 @@ enum BundledEmulatorCommand {
 /// (`/data/agent` -> `http://agent-relay.violet`) on the emulator disk only, with zero guest rebuild
 /// and without touching any physical phone pairing.
 enum EmulatorProvisioner {
+    static let pushLock = NSLock()
     static let windowOffset: off_t = 0x4910_0000 - 0x4000_0000
     static let windowSize = 0x11000
     static let blockSize = 65536
@@ -497,10 +1031,20 @@ enum EmulatorProvisioner {
 
     static func saveState(_ state: State, in emulatorDirectory: URL) throws {
         let data = try JSONEncoder().encode(state)
-        let url = stateURL(in: emulatorDirectory)
         let fm = FileManager.default
-        guard fm.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+        try fm.createDirectory(
+            at: emulatorDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let url = stateURL(in: emulatorDirectory)
+        let tmp = emulatorDirectory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
+        guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
             throw CocoaError(.fileWriteUnknown)
+        }
+        if Darwin.rename(tmp.path, url.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 
@@ -551,7 +1095,7 @@ enum EmulatorProvisioner {
         return Data(text.utf8)
     }
 
-    /// Push `data` to `/data/<rel>` (where `name` is `"data/<rel>"`) through the guest's
+    /// Push `data` to `/data/<rel>` or `"bundle/<app>[\\t<title>]"` through the guest's
     /// shared-RAM install window (`0x49100000`), followed by an EOF commit block.
     static func pushData(
         ramURL: URL,
@@ -562,6 +1106,9 @@ enum EmulatorProvisioner {
         blockTimeoutSeconds: TimeInterval = 10,
         cancelled: () -> Bool = { false }
     ) -> Bool {
+        pushLock.lock()
+        defer { pushLock.unlock() }
+
         let encodedName = Array(name.utf8)
         guard !encodedName.isEmpty, encodedName.count < 192 else { return false }
 
@@ -586,6 +1133,26 @@ enum EmulatorProvisioner {
         var fileOffset = 0
         for (idx, block) in blocks.enumerated() {
             if cancelled() { return false }
+
+            // Red-Team #3: wait for ctrl[0] == ctrl[1] idle mailbox handshake before touching +0x1000.
+            let idleDeadline = Date().addingTimeInterval(idx == 0 ? firstTimeoutSeconds : blockTimeoutSeconds)
+            var mailboxIdle = false
+            while true {
+                if cancelled() { return false }
+                OSMemoryBarrier()
+                let reqSeq = UInt32(littleEndian: ctrl[0])
+                let ackSeq = UInt32(littleEndian: ctrl[1])
+                if reqSeq == ackSeq {
+                    mailboxIdle = true
+                    break
+                }
+                if Date() >= idleDeadline {
+                    break
+                }
+                usleep(2000)
+            }
+            if !mailboxIdle { return false }
+
             if !block.isEmpty {
                 block.withUnsafeBytes { raw in
                     if let base = raw.baseAddress {

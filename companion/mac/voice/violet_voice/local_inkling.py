@@ -38,10 +38,15 @@ _APP_RETRY_RE = re.compile(
 )
 
 
-def needs_tools(text: str, history: list[dict] | None = None) -> bool:
+_EMULATOR_INTENT_RE = re.compile(r"\b(emulator|qemu|reboot|logs?|initfs)\b", re.IGNORECASE)
+
+
+def needs_tools(text: str, history: list[dict] | None = None, emulator_tools: bool = False) -> bool:
     """Fast intent check: pure conversation skips tool schemas so nano_server force-prefills
     `<|message_model|><|content_text|>` (zero thinking tokens, ~300-480ms warm turns)."""
     if _TOOL_INTENT_RE.search(text or ""):
+        return True
+    if emulator_tools and _EMULATOR_INTENT_RE.search(text or ""):
         return True
     # Short confirmations ("yes", "go ahead", "do it") right after assistant asked to confirm a tool action
     if history and len(history) >= 1 and history[-1].get("role") == "assistant":
@@ -197,6 +202,22 @@ VIOLET_LOCAL_TOOLS = [
     }},
 ]
 
+EMULATOR_CAPABILITY_LOCAL_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "emulator_capability",
+        "description": "Execute a typed VioletOS emulator capability when paired to the local emulator.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "capability": {"type": "string"},
+                "params": {"type": "object"},
+            },
+            "required": ["capability"],
+        },
+    },
+}
+
 
 def _models_healthy(port: int, model: str, timeout: float = 2.0) -> bool:
     url = f"http://127.0.0.1:{port}/v1/models"
@@ -311,6 +332,7 @@ class LocalInklingChat:
         history: list[dict] | None = None,
         model: str = DEFAULT_MODEL,
         local_only: bool = False,
+        emulator_tools: bool = False,
         tool_executor: Callable[[str, dict], dict] | None = None,
         log: Callable[[str], None] = print,
     ):
@@ -318,6 +340,7 @@ class LocalInklingChat:
         self.port = port
         self.model = model
         self.local_only = local_only
+        self.emulator_tools = bool(emulator_tools)
         self.tool_executor = tool_executor
         self.log = log
         self.ready = threading.Event()
@@ -407,8 +430,14 @@ class LocalInklingChat:
                 sys_prompt += ("\nThe owner explicitly asked to retry an app build. Call build_app with the full app "
                                "requirements from this conversation. If you don’t know the requirements, ask for them.")
             messages = [{"role": "system", "content": sys_prompt}, *self.history, {"role": "user", "content": text.strip()}]
-            use_tools = (self.local_only or self.tool_executor is not None) and needs_tools(text, self.history)
-            tools = VIOLET_LOCAL_TOOLS if use_tools else None
+            use_tools = (self.local_only or self.tool_executor is not None) and needs_tools(
+                text, self.history, emulator_tools=self.emulator_tools
+            )
+            tools = (
+                VIOLET_LOCAL_TOOLS + ([EMULATOR_CAPABILITY_LOCAL_TOOL] if self.emulator_tools else [])
+                if use_tools
+                else None
+            )
 
             for _step in range(4):
                 if cancelled():

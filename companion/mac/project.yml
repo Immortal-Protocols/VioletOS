@@ -30,6 +30,12 @@ targets:
           if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
           /usr/bin/python3 "$SRCROOT/scripts/sparkle_framework.py" stage "$SRCROOT/../../build/sparkle" --fetch
     postBuildScripts:
+      - name: Bundle emulator supervisor
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
+          CODE_SIGNING_ALLOWED="${CODE_SIGNING_ALLOWED:-YES}" bash "$SRCROOT/EmulatorSupervisor/build.sh" \
+            "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/emulator-supervisor"
       - name: Bundle pinned GitHub and Codex CLIs
         basedOnDependencyAnalysis: false
         script: |

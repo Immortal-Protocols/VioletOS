@@ -44,6 +44,9 @@ final class HostModel: ObservableObject {
     let appModel = AppModelService()
     let buildServices = HostBuildServices()
     var legacyWorkspaceOwner: String? { saved.legacyWorkspaceOwner }
+    private let logLock = NSLock()
+    private let emulatorContextLock = NSLock()
+    private var emulatorContextSnapshot: (workspace: URL?, phoneKey: String?) = (nil, nil)
 
     private var local: LocalCompanion?
     private var localPort: UInt16?
@@ -65,10 +68,11 @@ final class HostModel: ObservableObject {
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let env = ProcessInfo.processInfo.environment
+        let explicitSupport = AgentIsolation.requestedSupportDirectory
         let profile = Store.profile
-        support = base.appendingPathComponent(profile.isEmpty ? "Violet Agent" : "Violet Agent \(profile)")
+        support = explicitSupport ?? base.appendingPathComponent(profile.isEmpty ? "Violet Agent" : "Violet Agent \(profile)")
         codexHome = env["VIOLET_AGENT_CODEX_HOME"].map { URL(fileURLWithPath: $0) }
-            ?? (!profile.isEmpty ? support : base.appendingPathComponent("Violet Agent"))
+            ?? (AgentIsolation.isIsolated ? support : base.appendingPathComponent("Violet Agent"))
                 .appendingPathComponent("Codex")
         let envRepo = (env["VIOLET_REPO"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let infoRepo = (Bundle.main.object(forInfoDictionaryKey: "VioletRepoPath") as? String ?? "")
@@ -97,13 +101,29 @@ final class HostModel: ObservableObject {
         workspaceTemplate = hasLocalCheckout
             ? repo.appendingPathComponent("build/agent-workspace-template", isDirectory: true)
             : support.appendingPathComponent("agent-workspace-template", isDirectory: true)
+        let tcSupport = support
+        let tcRepo = repo
+        let tcHasLocalCheckout = hasLocalCheckout
+        let tcWorkspaceTemplate = workspaceTemplate
+        let tcStockRuntime = bundledRuntime.flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+        HermeticToolchain.configureSharedContext {
+            HermeticToolchainContext(
+                environment: ProcessInfo.processInfo.environment,
+                bundleURL: Bundle.main.bundleURL,
+                support: tcSupport,
+                repo: tcRepo,
+                hasLocalCheckout: tcHasLocalCheckout,
+                stockRuntime: tcStockRuntime,
+                workspaceTemplate: tcWorkspaceTemplate
+            )
+        }
         let isolatedCompanion = !hasLocalCheckout
             || BundledEmulatorSource.discover() != nil
-            || (!profile.isEmpty && profile != "Dev")
+            || AgentIsolation.isIsolated
         localCompanionDirectory = isolatedCompanion
             ? support.appendingPathComponent("local-companion", isDirectory: true)
             : repo.appendingPathComponent("build/local-companion", isDirectory: true)
-        voiceEnvironmentTarget = hasLocalCheckout
+        voiceEnvironmentTarget = (hasLocalCheckout && !AgentIsolation.isIsolated)
             ? repo.appendingPathComponent("build/voice-env", isDirectory: true)
             : support.appendingPathComponent("voice-env", isDirectory: true)
         let stored = Store.initial
@@ -231,6 +251,72 @@ final class HostModel: ObservableObject {
         emulatorPhone.flatMap { tenants[$0.key] }
     }
 
+    /// Writable VioletOS repository checkout, whether started from a local repo or attached via `VIOLET_EMULATOR_ROOT` / `emulatorRoot`.
+    var effectiveLocalRepo: URL? {
+        hasLocalCheckout ? repo : Emulator.shared.root
+    }
+
+    /// Thread-safe snapshot of the active emulator workspace & phone key for `EmulatorControlServer`.
+    func refreshEmulatorContextSnapshot() {
+        let emuPhone = emulatorPhone
+        let emuTenant = emuPhone.flatMap { tenants[$0.key] }
+        emulatorContextLock.lock()
+        emulatorContextSnapshot = (workspace: emuTenant?.workspace, phoneKey: emuPhone?.key)
+        emulatorContextLock.unlock()
+    }
+
+    private func readEmulatorContextSnapshot() -> (workspace: URL?, phoneKey: String?) {
+        emulatorContextLock.lock()
+        defer { emulatorContextLock.unlock() }
+        return emulatorContextSnapshot
+    }
+
+    /// Starts the Unix domain socket `EmulatorControlServer` backed by `Emulator.shared.coordinator`.
+    @MainActor func startEmulatorControlServer() {
+        refreshEmulatorContextSnapshot()
+        let checkoutRepo = hasLocalCheckout ? repo : nil
+        EmulatorControlServer.shared.start(
+            coordinator: Emulator.shared.coordinator,
+            backend: Emulator.shared,
+            contextProvider: { [weak self] in
+                let ctx = self?.readEmulatorContextSnapshot() ?? (workspace: nil, phoneKey: nil)
+                return CapabilityExecutionContext(
+                    caller: .http,
+                    supportDirectory: Emulator.shared.supportDirectory,
+                    activeWorkspace: ctx.workspace,
+                    localRepo: checkoutRepo ?? Emulator.shared.root,
+                    activePhoneKey: ctx.phoneKey,
+                    isEmulatorTarget: true
+                )
+            }
+        )
+    }
+
+    @MainActor func ensureEmulatorPythonAndFont() async throws {
+        guard let tenant = emulatorTenant else {
+            throw CapabilityError.unavailable(
+                "Emulator is not paired yet; wait for the emulator to finish booting before installing Python apps."
+            )
+        }
+        try await tenant.ensureEmulatorPythonAndFont()
+    }
+
+    @MainActor func syncEmulatorInstalledApp(
+        name: String,
+        title: String,
+        workspace: URL?,
+        artifactURL: URL?,
+        bytes: Int
+    ) {
+        emulatorTenant?.syncEmulatorInstalledApp(
+            name: name,
+            title: title,
+            workspace: workspace,
+            artifactURL: artifactURL,
+            bytes: bytes
+        )
+    }
+
     /// True when this Mac can boot the bundled or local-checkout VioletOS emulator.
     var hasEmulatorCapability: Bool {
         BundledEmulatorSource.discover() != nil || Emulator.shared.root != nil
@@ -252,7 +338,13 @@ final class HostModel: ObservableObject {
     func openApp(on target: AppOpenTarget) {
         switch target {
         case .emulator(let pkg):
-            emulatorTenant?.openAppOnPhone(pkg) { _, _, _, _ in }
+            if Emulator.shared.ramInspector.shmRing.isGuestReady {
+                Task { @MainActor in
+                    _ = try? await Emulator.shared.launchApp(name: pkg)
+                }
+            } else {
+                emulatorTenant?.openAppOnPhone(pkg) { _, _, _, _ in }
+            }
         case .physical(let deviceID, let pkg):
             tenants[deviceID]?.openAppOnPhone(pkg) { _, _, _, _ in }
         }
@@ -324,7 +416,11 @@ final class HostModel: ObservableObject {
             tenants[staleKey]?.close()
             tenants.removeValue(forKey: staleKey)
         }
+        if AgentIsolation.isIsolated, commandTarget == nil {
+            commandTarget = phone.key
+        }
         attach(phone)
+        refreshEmulatorContextSnapshot()
         let after = shownPhone?.key
         onboarding.paired(key: phone.key, known: known, emulator: true,
                           shown: after == phone.key, swaps: after != before)
@@ -788,6 +884,7 @@ final class HostModel: ObservableObject {
             existing.phone = p
             configureCommands(for: existing)
             existing.connect(localPort: localPort)
+            refreshEmulatorContextSnapshot()
             return
         }
         do {
@@ -800,6 +897,7 @@ final class HostModel: ObservableObject {
             _ = ConversationLedger.of(tenant)
             configureCommands(for: tenant)
             tenant.connect(localPort: localPort)
+            refreshEmulatorContextSnapshot()
             if refreshModels {
                 refreshLocalModels()
             }
@@ -834,6 +932,7 @@ final class HostModel: ObservableObject {
         guard let tenant = tenants.removeValue(forKey: key) else { return }
         saved.forget(key)
         Store.save(saved)
+        refreshEmulatorContextSnapshot()
         // Give a locally requested encrypted unpair a chance to leave via HTTP polling.
         tenant.detach()
         configureAppModel(nil, for: key, label: "", login: nil)
@@ -976,12 +1075,14 @@ final class HostModel: ObservableObject {
     private func log(_ message: String) {
         let line = Data(("\(ISO8601DateFormatter().string(from: Date())) \(message)\n").utf8)
         let file = support.appendingPathComponent("host.log")
+        logLock.lock()
+        defer { logLock.unlock() }
         if let h = try? FileHandle(forWritingTo: file) {
             defer { try? h.close() }
             _ = try? h.seekToEnd()
             try? h.write(contentsOf: line)
         } else {
-            try? line.write(to: file)
+            try? line.write(to: file, options: .atomic)
         }
     }
 }

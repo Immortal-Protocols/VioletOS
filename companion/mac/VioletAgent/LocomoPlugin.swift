@@ -11,10 +11,13 @@ enum LocomoPlugin {
     static let maxBytes = 4 * 1024 * 1024
     private static let bundleID = "com.locomomusic.mac"
     static var encoder: String? {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let localSupport = AgentIsolation.requestedSupportDirectory?
+            .appendingPathComponent("ffmpeg").path
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Violet Agent/ffmpeg").path
-        return [support, "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
-            .first(where: FileManager.default.isExecutableFile(atPath:))
+        let candidates = localSupport.map { [$0, "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] }
+            ?? [appSupport, "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        return candidates.first(where: FileManager.default.isExecutableFile(atPath:))
     }
 
     struct Song {
@@ -539,7 +542,8 @@ final class LocomoServer {
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
-            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: 19470)!)
+            let desiredPort: NWEndpoint.Port = AgentIsolation.isIsolated ? .any : NWEndpoint.Port(rawValue: 19470)!
+            let l = try NWListener(using: params, on: desiredPort)
             l.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
                 if case .ready = state, let p = l.port?.rawValue {
@@ -554,7 +558,7 @@ final class LocomoServer {
             }
             l.start(queue: queue)
             listener = l
-            port = 19470
+            port = AgentIsolation.isIsolated ? 0 : 19470
         } catch {
             log("locomo-http: could not start: \(error)")
         }
