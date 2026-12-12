@@ -564,7 +564,10 @@ struct PhoneTwinSyncHost {
             let epsilonV1 = deterministicBytes(seed: 5, count: 16_000)
             phone.apps["/apps/epsilon"] = epsilonV1
             engine.handleStateChanged(phoneKey: phone.phoneKey, generation: 4, baseCommit: "94e87cde")
-            try await Task.sleep(nanoseconds: 120_000_000)
+            // Auto-sync runs on a detached utility task. Wait for its observable result under load.
+            try await expectEventually("Dirty Preview must report the pending generation") {
+                engine.statusSnapshot().pendingChange?.generation == 4
+            }
 
             let dirtySnap = engine.statusSnapshot()
             try expect(dirtySnap.appliedGeneration == 3, "Dirty Preview MUST NOT auto-clobber (stayed at gen 3)")
