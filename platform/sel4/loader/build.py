@@ -4,6 +4,8 @@ import sys, subprocess, struct, shlex, hashlib, os, shutil
 
 here = Path(__file__).resolve().parent
 repo = here.parents[2]
+sys.path.insert(0, str(repo / "tools"))
+import violet_toolchain as tc
 build = repo / "build/sel4"
 variant, stock_path = sys.argv[1:]
 platform_include = here.parent / "include"
@@ -17,11 +19,14 @@ if probe:
     out=out/"isolation-test"
     out.mkdir(exist_ok=True)
     shutil.copyfile(out.parent/"handoff.dtb",out/"handoff.dtb")
-line = next(s for s in subprocess.check_output(["ninja","-C",abi,"-t","commands","sel4"],text=True).splitlines() if " -c " in s and s.endswith("/sel4_bootinfo.c"))
+ninja_bin = tc.find_ninja(repo=repo) or "ninja"
+line = next(s for s in subprocess.check_output([ninja_bin,"-C",abi,"-t","commands","sel4"],text=True).splitlines() if " -c " in s and s.endswith("/sel4_bootinfo.c"))
 args = shlex.split(line)
 cc = Path(args[0])
-ld = cc.with_name("ld.lld")
-objcopy = cc.with_name("llvm-objcopy")
+if not cc.is_file():
+    cc = tc.find_llvm_bin("clang", repo=repo) or cc
+ld = cc.with_name("ld.lld") if cc.with_name("ld.lld").is_file() else tc.find_llvm_bin("ld.lld", repo=repo)
+objcopy = cc.with_name("llvm-objcopy") if cc.with_name("llvm-objcopy").is_file() else tc.find_llvm_bin("llvm-objcopy", repo=repo)
 common = [cc,"--target=arm-none-eabi","-mcpu=cortex-a53","-marm","-mfloat-abi=soft","-Oz","-ffreestanding","-fno-builtin","-fno-stack-protector","-fno-unwind-tables","-fno-pic","-mno-unaligned-access","-ffunction-sections","-fdata-sections"]
 incs = [a for a in args if a.startswith("-I") and ("libsel4" in a or "autoconf" in a or "gen_config" in a)]
 # Cores the kernel boots (kernel/sel4/build.py); the loader starts the others.
@@ -39,12 +44,10 @@ sources = [here/"root.S", here/"strings.c"]
 for source in sources:
     obj = source.name+".o"
     run(common + incs + defines + ["-I",out,"-I",platform_include,"-std=gnu11","-c",source,"-o",obj])
-rustc = os.environ.get("RUSTC") or shutil.which("rustc")
+rustc = tc.find_rustc("armv7a-none-eabi", repo=repo)
 if not rustc:
-    local = repo/"build/spike1/rustup/toolchains/1.91.1-aarch64-apple-darwin/bin/rustc"
-    if not local.exists():
-        sys.exit("Install Rust and run rustup target add armv7a-none-eabi")
-    rustc = local
+    sys.exit("Install Rust and run rustup target add armv7a-none-eabi")
+rustc = str(rustc)
 os.environ["VIOLET_FIRMWARE_RS"] = str(out/"firmware.rs")
 sys.path.insert(0,str(repo/"image/packages"))
 os.environ["VIOLET_CATALOG_VOLUME_RS"] = str(repo/"system/package-manager/catalog_volume.rs")
@@ -165,7 +168,17 @@ if variant == "qemu":
     print("Verified boot: the loader checks the kernel and the root task" + (" and the /apps image." if bind_apps else "; the /apps image is NOT bound (developer image)."))
 fdt = build/"dtc-1.7.2/libfdt"
 ndk = cc.parent.parent/"sysroot/usr/include"
-headers = ["-I"+str(fdt),"-isystem",ndk/"arm-linux-androideabi","-isystem",ndk]
+if not ndk.is_dir():
+    nb = tc.ndk_bin_dir()
+    if nb:
+        ndk = nb.parent / "sysroot/usr/include"
+headers = ["-I"+str(fdt)]
+if ndk.is_dir():
+    headers += ["-isystem",ndk/"arm-linux-androideabi","-isystem",ndk]
+else:
+    musl_sys = tc.find_musl_sysroot("aarch32", repo=repo)
+    if musl_sys:
+        headers += ["-isystem", musl_sys / "include"]
 objects = []
 for source in [repo/"boot/loader/loader.S", repo/"boot/loader/loader.c", here/"strings.c", out/"payload.S"]+[fdt/(n+".c") for n in ("fdt","fdt_ro","fdt_check","fdt_addresses")]:
     obj = source.name+".o"

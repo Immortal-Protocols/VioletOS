@@ -26,6 +26,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from plain_path import plain
 import violet_build_cas as cas
+import violet_toolchain as tc
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "build/open-toolchain"
@@ -76,13 +77,56 @@ def target(arch=None):
 
 
 def builtins_for(t, b=None):
+    clang_bin = (Path(b) / "clang") if b else None
+    found = tc.find_builtins(t.arch, clang_bin=clang_bin, repo=ROOT)
+    if found is not None:
+        return found
     b = b or ndk_bin()
     return next(b.parent.glob(f"lib/clang/*/lib/linux/{t.builtins}"))
 
 
 def ndk_bin():
-    ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
-    return next(ndk.glob("toolchains/llvm/prebuilt/*/bin"))
+    d = tc.llvm_bin_dir(repo=ROOT)
+    if d is not None:
+        return d
+    ndk = tc.ndk_root()
+    bins = sorted(ndk.glob("toolchains/llvm/prebuilt/*/bin"))
+    if bins:
+        return bins[0]
+    raise SystemExit("Install the hermetic toolchain or Android NDK (clang/llvm-ar not found)")
+
+
+def _llvm_tool(name):
+    found = tc.find_llvm_bin(name, repo=ROOT)
+    if found is not None:
+        return found
+    return ndk_bin() / name
+
+
+def _verified_hermetic_musl_sysroot(t):
+    """Verify a prebuilt hermetic musl sysroot against MUSL version, source sha256, cflags and libc.a sha256."""
+    sysroot = tc.find_musl_sysroot(t.arch, repo=ROOT)
+    if sysroot is None:
+        return None
+    manifest = tc.musl_sysroot_manifest(sysroot)
+    ver = manifest.get("musl_version") or manifest.get("muslVersion") or ""
+    if ver not in (MUSL[0], MUSL[0].split("-", 1)[-1]):
+        return None
+    src_sha = manifest.get("source_sha256") or manifest.get("sourceSha256")
+    if src_sha and src_sha != MUSL[2]:
+        return None
+    cflags = manifest.get("cflags")
+    if cflags and cflags.strip() != t.flags.strip():
+        return None
+    required = ("include", "lib/libc.a", "lib/crt1.o", "lib/rcrt1.o", "lib/Scrt1.o", "lib/crti.o", "lib/crtn.o")
+    if not all((sysroot / rel).exists() for rel in required):
+        return None
+    expected_libc = manifest.get("libc_sha256") or manifest.get("libcSha256")
+    if not expected_libc and isinstance(manifest.get("sha256"), dict):
+        expected_libc = manifest["sha256"].get("lib/libc.a")
+    if not expected_libc or cas.sha256_file(sysroot / "lib/libc.a") != expected_libc:
+        return None
+    return sysroot, expected_libc
 
 
 def fetch(package, work=WORK):
@@ -104,14 +148,38 @@ def fetch(package, work=WORK):
 
 def build_musl(t=None):
     t_orig = t or target()
+    prebuilt = _verified_hermetic_musl_sysroot(t_orig)
+    if prebuilt is not None:
+        sysroot_src, libc_sha = prebuilt
+        hermetic_key = hashlib.sha256("\0".join([
+            "hermetic-musl-v1", t_orig.arch, t_orig.triple, t_orig.flags, MUSL[2], libc_sha,
+        ]).encode()).hexdigest()[:16]
+        stamp = t_orig.sysroot / ".violet-musl-key"
+        libc_dst = t_orig.sysroot / "lib/libc.a"
+        if stamp.is_file() and stamp.read_text() == hermetic_key and libc_dst.is_file() and cas.sha256_file(libc_dst) == libc_sha:
+            print("musl sysroot (hermetic cached):", t_orig.sysroot)
+            return
+        t_orig.work.mkdir(parents=True, exist_ok=True)
+        with cas.cas_lock(t_orig.work / ".musl-clone.lock"):
+            if stamp.is_file() and stamp.read_text() == hermetic_key and libc_dst.is_file() and cas.sha256_file(libc_dst) == libc_sha:
+                print("musl sysroot (hermetic cached):", t_orig.sysroot)
+                return
+            cas.apfs_clone_tree(sysroot_src.resolve(), t_orig.sysroot)
+            if sys.platform == "darwin":
+                subprocess.run(["/bin/chmod", "-R", "u+w", str(t_orig.sysroot)], check=False)
+            stamp.write_text(hermetic_key)
+        print("musl sysroot (hermetic):", t_orig.sysroot)
+        return
     t = t_orig.plain()
-    b = plain(ndk_bin())
+    clang = plain(_llvm_tool("clang"))
+    ar = plain(_llvm_tool("llvm-ar"))
+    ranlib = plain(_llvm_tool("llvm-ranlib"))
     archive = ROOT / "build/downloads" / Path(MUSL[1]).name
     if not archive.exists():
         fetch(MUSL, t.work)
     key = hashlib.sha256("\0".join([
         "musl-v1", t.arch, t.triple, t.flags, cas.sha256_file(archive),
-        cas.tool_version(b / "clang", "--version"), cas.sha256_file(__file__),
+        cas.tool_version(clang, "--version"), cas.sha256_file(__file__),
     ]).encode()).hexdigest()[:16]
     cas_sysroot = cas.cas_dir(ROOT, "musl", key, "sysroot")
     cas_sha = cas.cas_dir(ROOT, "musl", key) / "manifest.json"
@@ -131,16 +199,20 @@ def build_musl(t=None):
             print("musl sysroot (cached):", t_orig.sysroot)
             return
         source = fetch(MUSL, t.work)
-        env = dict(os.environ, CC=f"{b / 'clang'} {t.flags}", AR=str(b / "llvm-ar"), RANLIB=str(b / "llvm-ranlib"))
+        env = dict(os.environ, CC=f"{clang} {t.flags}", AR=str(ar), RANLIB=str(ranlib))
         subprocess.run(["./configure", "--prefix=/", f"--target={t.triple}", "--disable-shared"],
                        cwd=source, env=env, check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["make", f"-j{os.cpu_count()}", f"AR={env['AR']}", f"RANLIB={env['RANLIB']}"],
                        cwd=source, check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["make", f"DESTDIR={t.sysroot}", "install"], cwd=source, check=True, stdout=subprocess.DEVNULL)
-        cas.apfs_clone_tree(t_orig.sysroot, cas_sysroot)
+        if cas.cas_writable(cas_sysroot.parent):
+            try:
+                cas.apfs_clone_tree(t_orig.sysroot, cas_sysroot)
+                import json
+                cas_sha.write_text(json.dumps({"libc": cas.sha256_file(cas_sysroot / "lib/libc.a")}))
+            except OSError:
+                pass
         (t_orig.sysroot / ".violet-musl-key").write_text(key)
-        import json
-        cas_sha.write_text(json.dumps({"libc": cas.sha256_file(cas_sysroot / "lib/libc.a")}))
         print("musl sysroot:", t_orig.sysroot)
 
 
@@ -152,9 +224,9 @@ def compiler_wrapper(t=None):
     VIOLET_OPEN_PIE=0 links at a fixed address instead, as tools/build_initfs.py
     does (a development build only)."""
     t = (t or target()).plain()
-    b = ndk_bin()
-    builtins = plain(builtins_for(t, b))
-    b = plain(b)
+    clang = _llvm_tool("clang")
+    builtins = plain(builtins_for(t, clang.parent))
+    clang = plain(clang)
     wrapper = t.wrapper
     wrapper.parent.mkdir(parents=True, exist_ok=True)
     lib = t.sysroot / "lib"
@@ -168,7 +240,7 @@ def compiler_wrapper(t=None):
     what = "ARMv7" if t.arch == "aarch32" else "AArch64"
     text = f"""#!/bin/sh
 # Compile for {what} Linux (musl); link statically with musl's start files.
-cc="{b / 'clang'} {t.flags} {compile_flags} --sysroot={t.sysroot} -isystem {t.sysroot / 'include'}"
+cc="{clang} {t.flags} {compile_flags} --sysroot={t.sysroot} -isystem {t.sysroot / 'include'}"
 for a in "$@"; do
   case "$a" in -c|-E|-S|-M|-MM) exec $cc "$@";; esac
 done
@@ -203,19 +275,20 @@ def has_https(binary):
 
 
 def host_python():
-    for candidate in (os.environ.get("VIOLET_HOST_PYTHON312"), "/opt/homebrew/opt/python@3.12/bin/python3.12",
-                      shutil.which("python3.12")):
-        if candidate and Path(candidate).exists():
-            return candidate
-    sys.exit("Install Python 3.12 on the Mac (brew install python@3.12) to cross-build Python 3.12")
+    found = tc.find_python312(repo=ROOT)
+    if found is not None:
+        return str(found)
+    sys.exit("Install Python 3.12 on the Mac (brew install python@3.12 or uv python install 3.12) to cross-build Python 3.12")
 
 
 def build_zlib(t=None):
     t = (t or target()).plain()
     source = fetch(ZLIB, t.work)
-    b = plain(ndk_bin())
-    env = dict(os.environ, CC=f"{b / 'clang'} {t.flags} --sysroot={t.sysroot} -isystem {t.sysroot / 'include'}",
-               AR=str(b / "llvm-ar"), RANLIB=str(b / "llvm-ranlib"), CHOST=t.triple)
+    clang = plain(_llvm_tool("clang"))
+    ar = plain(_llvm_tool("llvm-ar"))
+    ranlib = plain(_llvm_tool("llvm-ranlib"))
+    env = dict(os.environ, CC=f"{clang} {t.flags} --sysroot={t.sysroot} -isystem {t.sysroot / 'include'}",
+               AR=str(ar), RANLIB=str(ranlib), CHOST=t.triple)
     subprocess.run(["./configure", "--prefix=/", "--static"], cwd=source, env=env, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["make", f"-j{os.cpu_count()}", "libz.a"], cwd=source, env=env, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["make", f"DESTDIR={t.sysroot}", "install"], cwd=source, env=env, check=True, stdout=subprocess.DEVNULL)
@@ -253,7 +326,10 @@ def build_python(t=None):
         build_zlib(t)
     source = fetch(PYTHON, t.work)
     cc = compiler_wrapper(t)
-    b = plain(ndk_bin())
+    ar = plain(_llvm_tool("llvm-ar"))
+    ranlib = plain(_llvm_tool("llvm-ranlib"))
+    readelf = plain(_llvm_tool("llvm-readelf"))
+    strip = plain(_llvm_tool("llvm-strip"))
     build = t.python_build
     build.mkdir(exist_ok=True)
     https_lib = install_https_module(t, source, build)
@@ -278,8 +354,8 @@ def build_python(t=None):
         makefile.unlink(missing_ok=True)
     site.write_text(answers)
     # pkg-config sees only the target's libraries, never the Mac's.
-    env = dict(os.environ, CC=str(cc), AR=str(b / "llvm-ar"), RANLIB=str(b / "llvm-ranlib"),
-               READELF=str(b / "llvm-readelf"), CONFIG_SITE=str(site),
+    env = dict(os.environ, CC=str(cc), AR=str(ar), RANLIB=str(ranlib),
+               READELF=str(readelf), CONFIG_SITE=str(site),
                PKG_CONFIG_LIBDIR=str(SYSROOT / "lib/pkgconfig"), PKG_CONFIG_PATH="",
                PKG_CONFIG_SYSROOT_DIR=str(SYSROOT),
                # configure's abs_builddir is `pwd`: the shell keeps a PWD that names
@@ -321,7 +397,7 @@ def build_python(t=None):
         if link.name != "python3.12":
             link.unlink()
     (PYROOT / "bin/python3.12").rename(python)
-    subprocess.run([b / "llvm-strip", python], check=True)
+    subprocess.run([strip, python], check=True)
     # What the image build will check again: a PIE the loader takes, whose
     # start code can relocate it (fail here, minutes earlier).
     sys.path.insert(0, str(ROOT / "tools"))

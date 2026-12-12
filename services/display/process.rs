@@ -29,6 +29,7 @@ mod intf_beam;
 #[cfg(fogona_cached_scanout)]
 #[path = "../../targets/moto-g-play-2024/scanout_cache.rs"]
 mod scanout_cache;
+mod shm_touch;
 use display::{Hardware, CLASSIC_W, FLIP_LATE_MS, PIXELS, TAIL_WORDS};
 use scene::{Damage, Rect, SCREEN, W};
 
@@ -221,6 +222,7 @@ const MT_DATA: usize = 264;
 const MT_WORDS: usize = 14;
 
 struct Board {
+    shm: shm_touch::ShmTouch,
     /// Reports of the ring read so far (None: not looked at yet).
     read: Option<u32>,
     /// Multi-touch snapshots of the ring read so far (Fogona).
@@ -1765,9 +1767,13 @@ impl server::Board for Board {
         })
     }
     fn ring_live(&mut self) -> bool {
-        ring(1) == RING_LIVE
+        self.shm.is_live() || ring(1) == RING_LIVE
     }
     fn ring_next_meta_ns(&mut self) -> Option<(i32, i32, bool, u8, u64)> {
+        let now = self.now_ns();
+        if let Some(v) = self.shm.next_primary(now) {
+            return Some(v);
+        }
         if !self.ring_live() {
             return None;
         }
@@ -1802,6 +1808,10 @@ impl server::Board for Board {
         self.ring_next_meta().map(|(x, y, d, _)| (x, y, d))
     }
     fn ring_mt_next(&mut self) -> Option<server::TouchSample> {
+        let now = self.now_ns();
+        if let Some(s) = self.shm.next_mt(now) {
+            return Some(s);
+        }
         if !self.ring_live() || ring(MT_HDR) != MT_MAGIC {
             return None;
         }
@@ -1905,8 +1915,11 @@ pub fn run() -> ! {
         fg_boot_layer0: (1 << 24) | (2 << 0),
         lit: 0,
         lit_dsi: 0,
+        shm: shm_touch::ShmTouch::new(),
     };
     board.probe();
+    let boot_now = board.now_ns();
+    board.shm.publish(&d, boot_now);
     // The beam's registers and its burst (4 ms), once, before anything is
     // drawn; then checked on the loop's passes (`beam_check`).
     board.beam_check();
@@ -1958,6 +1971,7 @@ pub fn run() -> ! {
             }
             let now = board.now_ns();
             board.publish(&d, now);
+            board.shm.publish(&d, now);
             board.beam_check();
             continue;
         }
@@ -1965,6 +1979,7 @@ pub fn run() -> ! {
         // After the answer: the caller does not wait for the status page.
         let now = board.now_ns();
         board.publish(&d, now);
+        board.shm.publish(&d, now);
         board.beam_check();
     }
 }

@@ -29,3 +29,17 @@ opt-level = 1
 lto = false
 codegen-units = 16
 strip = false
+
+[profile.emu-fast]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+incremental = true
+strip = false
+
+[profile.emu-fast.package.violet]
+opt-level = 2
+
+[profile.emu-fast.package.jpeg-decoder]
+opt-level = 2

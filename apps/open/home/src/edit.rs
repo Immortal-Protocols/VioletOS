@@ -125,12 +125,59 @@ impl Layout {
     }
     /// The names given to `ids`, read from the shared settings.
     pub fn read_names<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
+        self.read_names_with(ids, &mut violet::sys);
+    }
+
+    pub(crate) fn read_names_with<'a>(&mut self, ids: impl Iterator<Item = &'a str>, sys_fn: &mut impl FnMut(&str) -> String) {
         self.names.clear();
-        for id in ids {
-            let v = violet::sys(&format!("get fp.names.{id}"));
-            let v = v.trim();
-            if !v.is_empty() && v != "-" && !v.starts_with("error") {
-                self.names.insert(id.to_string(), decode(v));
+        let wanted: Vec<&'a str> = ids.collect();
+        if wanted.is_empty() {
+            self.publish_names();
+            return;
+        }
+        let bulk = sys_fn("get-prefix fp.names.");
+        if bulk == "empty" || bulk.is_empty() {
+            self.publish_names();
+            return;
+        }
+        let parsed = if !bulk.starts_with("error") && bulk.len() < 3900 {
+            let wanted_set: HashSet<&str> = wanted.iter().copied().collect();
+            let mut ok = true;
+            let mut pairs = Vec::new();
+            for line in bulk.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Some((k, v)) = line.split_once('=') else {
+                    ok = false;
+                    break;
+                };
+                if let Some(id) = k.strip_prefix("fp.names.") {
+                    let v = v.trim();
+                    if wanted_set.contains(id) && !v.is_empty() && v != "-" {
+                        pairs.push((id.to_string(), decode(v)));
+                    }
+                }
+            }
+            if ok {
+                for (id, name) in pairs {
+                    self.names.insert(id, name);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !parsed {
+            for id in wanted {
+                let v = sys_fn(&format!("get fp.names.{id}"));
+                let v = v.trim();
+                if !v.is_empty() && v != "-" && !v.starts_with("error") {
+                    self.names.insert(id.to_string(), decode(v));
+                }
             }
         }
         self.publish_names();
@@ -514,5 +561,42 @@ mod tests {
         let parsed = crate::ui::apps("violet-repos\tApp Store\nstore\tStore\nsettings\tSettings\n");
         let parsed_names: Vec<&str> = parsed.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(parsed_names, ["store", "settings"]);
+    }
+
+    #[test]
+    fn read_names_uses_get_prefix_with_exact_fallback_and_filter_parity() {
+        let _look = violet::faceplate::look::hold_worn();
+        let ids = ["home", "notes", "music", "store"];
+        let mut calls = Vec::new();
+        let mut bulk_layout = Layout::default();
+        bulk_layout.read_names_with(ids.iter().copied(), &mut |cmd| {
+            calls.push(cmd.to_string());
+            if cmd == "get-prefix fp.names." {
+                "fp.names.home=Start+Page\nfp.names.notes=A%2BB%25C\nfp.names.music=-\nfp.names.orphan=Ignored\n".into()
+            } else {
+                "error unexpected".into()
+            }
+        });
+        assert_eq!(calls, vec!["get-prefix fp.names."]);
+        assert_eq!(bulk_layout.names.get("home").map(String::as_str), Some("Start Page"));
+        assert_eq!(bulk_layout.names.get("notes").map(String::as_str), Some("A+B%C"));
+        assert!(!bulk_layout.names.contains_key("music"));
+        assert!(!bulk_layout.names.contains_key("orphan"));
+
+        // Older runtime without `get-prefix` falls back cleanly to per-key `get`.
+        let mut fb_calls = Vec::new();
+        let mut fb_layout = Layout::default();
+        fb_layout.read_names_with(ids.iter().copied(), &mut |cmd| {
+            fb_calls.push(cmd.to_string());
+            match cmd {
+                "get-prefix fp.names." => "error unknown command".into(),
+                "get fp.names.home" => "Start+Page".into(),
+                "get fp.names.notes" => "A%2BB%25C".into(),
+                "get fp.names.music" => "-".into(),
+                _ => "error missing".into(),
+            }
+        });
+        assert_eq!(fb_layout.names, bulk_layout.names);
+        assert_eq!(fb_calls.len(), 5);
     }
 }

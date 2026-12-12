@@ -70,6 +70,17 @@ pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, co
                 _ => json!({"status": "unavailable", "errorCode": r.trim()}),
             }
         }
+        // Semantic UI Tree (`violet.ui_tree.v1`) parity across Physical Device & Emulator.
+        "ui_tree" => {
+            let r = violet::sys("ui-tree");
+            let trimmed = r.trim();
+            if trimmed.starts_with('{') {
+                serde_json::from_str(trimmed)
+                    .unwrap_or_else(|_| json!({"status": "unavailable", "errorCode": "invalid_ui_tree"}))
+            } else {
+                json!({"status": "unavailable", "errorCode": trimmed})
+            }
+        }
         _ => json!({"status": "unsupported", "reason": format!("{action} is not available on VioletOS")}),
     }
 }

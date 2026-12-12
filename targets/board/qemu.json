@@ -310,6 +310,126 @@
       "rights": "rw"
     },
     {
+      "owner": "display",
+      "pa": "0x49120000",
+      "va": "0x09808000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "display",
+      "pa": "0x49121000",
+      "va": "0x09809000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "display",
+      "pa": "0x49122000",
+      "va": "0x0980a000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49124000",
+      "va": "0x09524000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49128000",
+      "va": "0x09528000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49129000",
+      "va": "0x09529000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x4912a000",
+      "va": "0x0952a000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x4912b000",
+      "va": "0x0952b000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x4912c000",
+      "va": "0x0952c000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49130000",
+      "va": "0x09530000",
+      "bits": 16,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49140000",
+      "va": "0x09540000",
+      "bits": 16,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49150000",
+      "va": "0x09550000",
+      "bits": 16,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49160000",
+      "va": "0x09560000",
+      "bits": 16,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49170000",
+      "va": "0x09570000",
+      "bits": 16,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "open_rt",
+      "pa": "0x49180000",
+      "va": "0x09580000",
+      "bits": 16,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
       "owner": "storage",
       "pa": "0x49200000",
       "va": "0x0b000000",

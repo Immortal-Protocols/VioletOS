@@ -842,7 +842,7 @@ fn main() {
         }
     };
     let read_update_for_status = read_update_banner.clone();
-    let status = move |s: &mut ui::State| {
+    let status_with_nonvisual = move |s: &mut ui::State, include_nonvisual: bool| {
         s.apps = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
         let st = violet::fields(&violet::sys("status"));
         s.listening = st.get("listening").is_some_and(|v| v == "1");
@@ -850,7 +850,7 @@ fn main() {
         if let Some(b) = st_batt {
             s.battery = b;
         }
-        if !s.agent.active() {
+        if !s.agent.active() && (include_nonvisual || cfg!(target_os = "macos") || st_batt.is_none()) {
             let pw = violet::fields(&violet::sys("power"));
             if let Some(b) = pw.get("battery").and_then(|v| v.parse::<i32>().ok()).filter(|b| (0..=100).contains(b)) {
                 s.battery = b;
@@ -858,8 +858,10 @@ fn main() {
             s.charging = pw.get("charge").is_some_and(|v| v == "charging" || v == "full");
         }
         s.running = violet::sys("running").split_whitespace().map(String::from).collect();
-        s.notice = latest_notice(&violet::sys("notifications"));
-        s.can_lock = violet::fields(&violet::sys("passcode")).get("set").is_some_and(|v| v == "1");
+        if include_nonvisual {
+            s.notice = latest_notice(&violet::sys("notifications"));
+            s.can_lock = violet::fields(&violet::sys("passcode")).get("set").is_some_and(|v| v == "1");
+        }
         let sh = violet::fields(&violet::sys("shield"));
         s.shield = ui::Shield {
             known: sh.contains_key("linked"),
@@ -903,7 +905,7 @@ fn main() {
         stage.keep_screen(apart);
         show(c, screen, all, home, s);
     };
-    status(&mut s);
+    status_with_nonvisual(&mut s, false);
     update_card::show(s.update.as_ref());
     build::show(s.build.as_ref());
     let mut installed=s.apps.clone();
@@ -918,7 +920,7 @@ fn main() {
     let (updates, snapshots) = mpsc::channel();
     std::thread::spawn(move || {
         while let Ok((full, mut state)) = pending.recv() {
-            if full { status(&mut state) } else { poll_agent(&mut state, false) }
+            if full { status_with_nonvisual(&mut state, true) } else { poll_agent(&mut state, false) }
             if updates.send((full, state)).is_err() { break; }
         }
     });
@@ -958,6 +960,9 @@ fn main() {
     }
     land::publish(&home, &s);
     println!("home: ready");
+    if requests.send((true, s.clone())).is_ok() {
+        polling = true;
+    }
     let mut online = false;
     let mut last_fetch = Instant::now();
     let mut last_status = Instant::now();
@@ -4394,6 +4399,36 @@ mod preview {
         assert_eq!(cells[1], super::bento::Cell { column: 0, row: 2, width: 2, height: 2 });
         assert_eq!(cells[2], super::bento::Cell { column: 2, row: 2, width: 2, height: 2 });
         assert_eq!(cells[3], super::bento::Cell { column: 2, row: 4, width: 2, height: 2 });
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+    }
+
+    #[test]
+    fn frame_zero_pixels_are_identical_when_nonvisual_status_fields_are_deferred() {
+        use violet::{Canvas, Fonts, W, H};
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
+        let fonts = Fonts::faceplate();
+        let full = state(0);
+        let mut deferred = full.clone();
+        deferred.notice = Some("deferred notice".into());
+        deferred.can_lock = true;
+        deferred.charging = true;
+        deferred.shield = ui::Shield { known: true, on: true, linked: true, warnings: 3 };
+        let mut full_with_diffs = full.clone();
+        full_with_diffs.notice = None;
+        full_with_diffs.can_lock = false;
+        full_with_diffs.charging = false;
+        full_with_diffs.shield = ui::Shield::default();
+
+        let mut home = super::bento::Home::new();
+        home.arrange(&deferred.apps);
+        let all = violet::Rect::new(0, 0, W as i32, H as i32);
+
+        let mut c1 = Canvas::new(W, H);
+        home.draw(&mut c1, &fonts, &full_with_diffs, all);
+        let mut c2 = Canvas::new(W, H);
+        home.draw(&mut c2, &fonts, &deferred, all);
+        assert!(c1.px[..] == c2.px[..], "deferring non-visual status fields must produce identical frame-0 pixels");
         violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
     }
 }
