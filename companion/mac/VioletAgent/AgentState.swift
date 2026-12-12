@@ -475,7 +475,7 @@ struct LiveConversation: View {
                 s.composeHint = why
             } else if mac.status == .signIn || model.codexSignIn == .required {
                 s.canCompose = false
-                s.composeHint = "Sign in to ChatGPT to send messages here."
+                s.composeHint = mac.signInPhase == .idle ? "Sign in to ChatGPT to send messages here." : (mac.notice ?? "")
             } else if mac.status == .ready {
                 s.canCompose = true
             } else {
@@ -573,7 +573,7 @@ struct LiveConversation: View {
             a.signOut = { mac.signOut() }
             a.accountName = mac.account
             if mac.status == .signIn {
-                a.fix = ("Sign in to ChatGPT", { mac.signIn() })
+                a.fix = ChatGPTBrowser.fix(for: mac)
             }
         }
         a.stopBuild = { id in if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) } else { model.stopBuilder() } }
@@ -831,8 +831,13 @@ struct AddModelSheet: View {
                 .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
             HostLocalModelsView(host: AppDelegate.shared)
                 .frame(minHeight: 260)
+            if model.codexSignIn != .signedIn, let message = model.codexConnectionMessage {
+                Text(message).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+            }
             HStack(spacing: 8) {
-                if model.codexSignIn != .signedIn {
+                if model.codexSignIn == .inBrowser {
+                    Button("Cancel sign-in", action: model.cancelCodexSignIn).buttonStyle(Pill())
+                } else if model.codexSignIn != .signedIn {
                     Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
                 }
                 Spacer()

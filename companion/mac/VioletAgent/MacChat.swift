@@ -29,7 +29,9 @@ final class MacChat: ObservableObject {
     /// The sign-in opened from here: open in the browser, or ended without signing in.
     enum SignInPhase: Equatable { case idle, waiting, failed }
     @Published private(set) var signInPhase: SignInPhase = .idle
-    /// ChatGPT made up for previews and tests: nothing is started and no Terminal opens
+    /// why the last sign-in ended without signing in, in a plain sentence
+    @Published private(set) var signInProblem: String?
+    /// ChatGPT made up for previews and tests: nothing is started and no browser opens
     private let fixture = ChatGPTFixture.from(ProcessInfo.processInfo.environment)
     @Published var queued: [QueuedMessage] = []
     /// the line whose stream just ended, so it takes the streamed words' place without a transition
@@ -98,10 +100,9 @@ final class MacChat: ObservableObject {
     private var partial: [String: String] = [:]
     private var turnTools: Set<String> = []
     private var turnLineIDs: [String] = []
-    private var signingIn: CodexLogin.TerminalCommand?
+    private var signingIn: ChatGPTSignIn?
     /// someone else shows the answer (the preview): the words so far, then the whole answer
     private var listener: ((_ partial: String?, _ final: String?) -> Void)?
-    private var poll: Timer?
 
     static let instructions = """
     You are Violet, the agent of the Violet phone (VioletOS, an open phone system on seL4). You are talking in the \
@@ -411,7 +412,8 @@ final class MacChat: ObservableObject {
         codex?.interrupt()
         codex?.stop()
         codex = nil
-        status = .off
+        // a new chat does not sign anyone in: signed out stays signed out, with its Sign in button
+        if status != .signIn { status = .off }
         lines = []
         earlier = nil
         streaming = nil
@@ -461,10 +463,12 @@ final class MacChat: ObservableObject {
         status = .signIn
     }
 
-    /// `codex login` in Terminal, with the app's Codex home; when it ends well, ChatGPT starts.
+    /// ChatGPT sign-in in the browser (the Codex app server's own login, with the app's Codex home; no Terminal);
+    /// when it ends well, ChatGPT starts. A Mac already signed in starts at once and no browser opens.
     func signIn() {
         // asked again while one is open (its browser tab was lost): that one ends and a new one starts
         if signInPhase == .waiting { cancelSignIn() }
+        signInProblem = nil
         if let fixture {
             signInPhase = .waiting
             guard [.succeeds, .cancels, .fails].contains(fixture) else { return }
@@ -477,51 +481,48 @@ final class MacChat: ObservableObject {
                     self.status = .ready
                 } else {
                     self.signInPhase = fixture == .fails ? .failed : .idle
+                    if fixture == .fails { self.signInProblem = ChatGPTSignIn.Failure.didNotFinish }
                 }
             }
             return
         }
-        guard let binary = Codex.cloudBinary() else { signInPhase = .failed; return }
-        let login = CodexLogin(home: codexHome, binary: binary)
-        try? login.prepare()
-        guard let command = try? login.terminalCommand() else { signInPhase = .failed; return }
-        signingIn = command
+        guard let binary = Codex.cloudBinary() else {
+            signInProblem = "Codex isn’t on this Mac, so ChatGPT can’t sign in here."
+            signInPhase = .failed
+            return
+        }
+        let attempt = ChatGPTSignIn(login: CodexLogin(home: codexHome, binary: binary), openBrowser: ChatGPTBrowser.open)
+        signingIn = attempt
         signInPhase = .waiting
-        NSWorkspace.shared.open(command.script)
-        poll?.invalidate()
-        // a sign-in nobody finishes (the Terminal window closed, the browser tab left) does not wait for ever
-        let deadline = Date().addingTimeInterval(15 * 60)
-        poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
-            guard let self, let command = self.signingIn else { t.invalidate(); return }
-            guard let status = command.exitStatus else {
-                if Date() > deadline { self.cancelSignIn(); self.signInPhase = .failed }
-                return
-            }
-            t.invalidate()
-            command.cleanUp()
+        attempt.start { [weak self, weak attempt] outcome in
+            guard let self, let attempt, self.signingIn === attempt else { return }
             self.signingIn = nil
-            if status == 0 {
+            switch outcome {
+            case .signedIn(let already):
                 self.signInPhase = .idle
-                self.status = .off
                 AppDelegate.shared.onboarding.connectedChatGPT()
-                self.start()
-            } else {
-                // 130: the user stopped it (here or in Terminal), which is not a failure to report
-                self.signInPhase = status == 130 ? .idle : .failed
+                // the browser kept the focus: Violet comes forward with ChatGPT connected
+                if !already { ChatGPTBrowser.comeBack() }
+                if self.status != .ready && self.status != .starting {
+                    self.codex?.stop()
+                    self.codex = nil
+                    self.status = .off
+                    self.start()
+                }
+            case .canceled:
+                self.signInPhase = .idle
+            case .failed(let why):
+                self.signInProblem = why
+                self.signInPhase = .failed
             }
         }
     }
 
-    /// Stops a sign-in that is open (its Terminal script ends when it sees the cancel file).
+    /// Stops a sign-in that is open; the page in the browser then has nothing to come back to.
     func cancelSignIn() {
-        poll?.invalidate()
-        poll = nil
-        if let command = signingIn {
-            try? command.cancel()
-            // the script reads the cancel file within a second or two; then its folder goes
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { command.cleanUp() }
-        }
+        let attempt = signingIn
         signingIn = nil
+        attempt?.cancel()
         signInPhase = .idle
     }
 
@@ -966,6 +967,8 @@ final class MacChat: ObservableObject {
 
     /// what to say under the composer, if anything
     var notice: String? {
+        if signInPhase == .waiting { return ChatGPTSignIn.handoff }
+        if signInPhase == .failed, status != .ready { return signInProblem ?? ChatGPTSignIn.Failure.didNotFinish }
         switch status {
         case .signIn: return "Sign in to ChatGPT to talk to Violet on this Mac."
         case .failed(let why): return why
@@ -1085,7 +1088,7 @@ struct MacConversation: View {
             s.composeHint = ""
         } else if chat.status == .signIn {
             s.canCompose = false
-            s.composeHint = "Sign in to ChatGPT to talk here."
+            s.composeHint = chat.signInPhase == .idle ? "Sign in to ChatGPT to talk here." : (chat.notice ?? "")
         } else {
             s.canCompose = false
             s.composeHint = "Connecting to ChatGPT…"
@@ -1172,8 +1175,53 @@ struct MacConversation: View {
         a.accountName = chat.account
         a.retryBuild = { id in if let b = chat.builds.first(where: { $0.id == id }) { chat.build(title: b.title, brief: b.brief) } }
         a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
-        if chat.status == .signIn { a.fix = ("Sign in to ChatGPT", { chat.signIn() }) }
+        if chat.status == .signIn { a.fix = ChatGPTBrowser.fix(for: chat) }
         if let localWait { a.fix = localWait.fix }
         return a
+    }
+}
+
+/// Where a ChatGPT sign-in goes: the default browser, opened once per sign-in.
+enum ChatGPTBrowser {
+    /// Opens the sign-in page in the default browser. A test profile (`VIOLET_AGENT_PROFILE` set) can name a file
+    /// in `VIOLET_SIGNIN_BROWSER_LOG` instead: each sign-in then adds one line there with the page's scheme, host,
+    /// port and path (never its query, which carries the OAuth state) and no browser opens.
+    static func open(_ url: URL) -> Bool {
+        if let path = testLog {
+            var page = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            page?.query = nil
+            page?.fragment = nil
+            guard let line = page?.string.map({ $0 + "\n" }) else { return false }
+            let file = URL(fileURLWithPath: path)
+            if let h = try? FileHandle(forWritingTo: file) {
+                defer { try? h.close() }
+                _ = try? h.seekToEnd()
+                try? h.write(contentsOf: Data(line.utf8))
+                return true
+            }
+            return (try? Data(line.utf8).write(to: file)) != nil
+        }
+        return NSWorkspace.shared.open(url)
+    }
+
+    /// the file a test profile logs sign-in pages to instead of opening them
+    private static var testLog: String? {
+        guard !Store.profile.isEmpty, let path = ProcessInfo.processInfo.environment["VIOLET_SIGNIN_BROWSER_LOG"],
+              !path.isEmpty else { return nil }
+        return path
+    }
+
+    /// Signed in: the browser has the focus, so Violet comes forward (not when no browser opened: a test's log).
+    static func comeBack() {
+        if testLog == nil { NSApp.activate(ignoringOtherApps: true) }
+    }
+
+    /// The button under the conversation for a Mac that is not signed in: sign in, cancel the open one, or try again.
+    static func fix(for chat: MacChat) -> (label: String, run: () -> Void) {
+        switch chat.signInPhase {
+        case .waiting: return ("Cancel sign-in", { chat.cancelSignIn() })
+        case .failed: return ("Try again", { chat.signIn() })
+        case .idle: return ("Sign in to ChatGPT", { chat.signIn() })
+        }
     }
 }

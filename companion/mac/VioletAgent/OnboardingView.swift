@@ -182,7 +182,9 @@ struct OnboardingView: View {
                 ForEach(ModelPath.allCases, id: \.self) { tile($0, screen) }
             }
             .padding(.top, 28)
-            message(screen.message)
+            // a sign-in that ended for a reason this Mac can name says so (another sign-in open, no browser)
+            message(screen.chatGPT == .didNotFinish
+                    ? chat.signInProblem.map { .init(text: $0, problem: true) } ?? screen.message : screen.message)
                 .padding(.top, 14)
             HStack(spacing: 8) {
                 if screen.offersLater {
@@ -223,9 +225,9 @@ struct OnboardingView: View {
         .onChange(of: chatGPT) { _, now in
             guard connecting else { return }
             if now.signedIn {
-                // the browser hands back to Terminal, not to Violet: come forward, and into the app
+                // the browser keeps the focus when it is done: come forward, and into the app
                 connecting = false
-                NSApp.activate(ignoringOtherApps: true)
+                ChatGPTBrowser.comeBack()
                 onboarding.complete(self.screen.pick)
             } else if now == .didNotFinish || now == .signedOut {
                 connecting = false
