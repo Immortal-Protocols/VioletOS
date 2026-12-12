@@ -56,7 +56,7 @@ final class Publisher {
     var connectionID: UUID? { connection?.generation }
 
     init(edge: URL = URL(string: "https://publish.apps.chariots.sh")!, appsDomain: String = "apps.chariots.sh",
-         defaults: UserDefaults = .standard, session: URLSession? = nil) {
+         defaults: UserDefaults = AgentIsolation.defaults, session: URLSession? = nil) {
         self.edge = edge
         self.appsDomain = appsDomain
         self.defaults = defaults

@@ -248,6 +248,7 @@ final class MacAppRunner: ObservableObject {
     private func findCargo() -> URL? {
         let env = ProcessInfo.processInfo.environment
         let candidates = [
+            HermeticToolchain.shared.cargoExecutable,
             env["CARGO"],
             repo.appendingPathComponent("build/host-tools/cargo/bin/cargo").path,
             NSHomeDirectory() + "/.cargo/bin/cargo",
@@ -262,6 +263,7 @@ final class MacAppRunner: ObservableObject {
     private func findPython() -> URL? {
         let env = ProcessInfo.processInfo.environment
         let candidates = [
+            HermeticToolchain.shared.pythonExecutable,
             env["VIOLET_HOST_PYTHON"],
             "/opt/homebrew/bin/python3.12",
             "/opt/homebrew/bin/python3",
@@ -382,15 +384,30 @@ final class MacAppRunner: ObservableObject {
                 "--manifest-path", manifest.path,
                 "--target-dir", targetDir.path,
             ]
-            var env = ProcessInfo.processInfo.environment
-            let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-            env["PATH"] = "\(cargoBin.path):/opt/homebrew/bin:/usr/local/bin:\(existingPath)"
+            var env = HermeticToolchain.shared.buildEnvironment(
+                base: ProcessInfo.processInfo.environment,
+                workspace: workspace,
+                support: AppDelegate.shared.support
+            )
+            let existingParts = (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(separator: ":").map(String.init)
+            var pathParts = [cargoBin.path] + existingParts.filter { $0 != cargoBin.path }
+            for extra in ["/opt/homebrew/bin", "/usr/local/bin"] where !pathParts.contains(extra) {
+                pathParts.append(extra)
+            }
+            env["PATH"] = pathParts.joined(separator: ":")
             if fm.isExecutableFile(atPath: rustc.path) {
                 env["RUSTC"] = rustc.path
             }
             let wsCargoHome = workspace.appendingPathComponent(".cargo-home")
             if fm.fileExists(atPath: wsCargoHome.path) {
                 env["CARGO_HOME"] = wsCargoHome.path
+            }
+            // Mac previews compile mac_shim.c against AudioToolbox & CoreFoundation; use Apple's clang/ld when available.
+            if HermeticToolchain.shared.hostSDKAvailable {
+                if (env["CC"] ?? "").isEmpty, fm.isExecutableFile(atPath: "/usr/bin/clang") {
+                    env["CC"] = "/usr/bin/clang"
+                }
+                env.removeValue(forKey: "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER")
             }
             env["VIOLET_MAC_HOST"] = "1"
             if let backendURL {

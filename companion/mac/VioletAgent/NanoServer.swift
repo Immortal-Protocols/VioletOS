@@ -14,12 +14,21 @@ final class NanoServer {
     var starting: Bool { host?.starting == true }
     private var host: NanoProcess?
 
-    init(port: Int = Int(ProcessInfo.processInfo.environment["VIOLET_NANO_PORT"] ?? "8080") ?? 8080) {
+    static var defaultPort: Int {
+        if let raw = ProcessInfo.processInfo.environment["VIOLET_NANO_PORT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Int(raw), parsed > 0 {
+            return parsed
+        }
+        return AgentIsolation.isIsolated ? AgentIsolation.isolatedNanoPort : 8080
+    }
+
+    init(port: Int = NanoServer.defaultPort) {
         self.port = port
     }
 
     static func liveSnapshot(
-        port: Int = Int(ProcessInfo.processInfo.environment["VIOLET_NANO_PORT"] ?? "8080") ?? 8080,
+        port: Int = NanoServer.defaultPort,
         probe: InklingAssetProbe.Inspection
     ) -> InklingRuntimeSnapshot {
         if let host = hosts[port] {
@@ -43,7 +52,7 @@ final class NanoServer {
     }
 
     static func liveProcessID(
-        port: Int = Int(ProcessInfo.processInfo.environment["VIOLET_NANO_PORT"] ?? "8080") ?? 8080
+        port: Int = NanoServer.defaultPort
     ) -> pid_t? {
         hosts[port]?.processIdentifier
     }
@@ -171,8 +180,7 @@ private final class NanoProcess {
     private func launch(repo: URL, support: URL? = nil) {
         let env = ProcessInfo.processInfo.environment
         let fm = FileManager.default
-        let assets = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Violet Agent/Inkling", isDirectory: true)
+        let assets = InklingAssetProbe.assetsDirectory()
         let runtime = assets.appendingPathComponent(InklingAssetProbe.runtimeDirectoryName, isDirectory: true)
         let adapter = env["VIOLET_NANO_ADAPTER"] ?? runtime.appendingPathComponent("tools/inkling_adapter.py").path
         let binary = env["VIOLET_NANO_BINARY"] ?? runtime.appendingPathComponent("nano").path

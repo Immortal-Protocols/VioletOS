@@ -32,7 +32,7 @@ final class ShieldModel: @unchecked Sendable {
         let cfg = MLModelConfiguration()
         #if targetEnvironment(simulator)
         // The Simulator has no Neural Engine. `-shieldComputeUnits gpu` tries the Mac's GPU.
-        let gpu = UserDefaults.standard.string(forKey: "shieldComputeUnits") == "gpu"
+        let gpu = AgentIsolation.defaults.string(forKey: "shieldComputeUnits") == "gpu"
         cfg.computeUnits = gpu ? .cpuAndGPU : .cpuOnly
         let units = gpu ? "CPU+GPU (Simulator)" : "CPU (Simulator)"
         #else

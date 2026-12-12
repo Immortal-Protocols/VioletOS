@@ -12,9 +12,16 @@ final class HostBuildServices: ObservableObject {
     @MainActor func warm(repo: URL, template: URL, log: URL) async -> Bool {
         if let warming { return await warming.value }
         templateState = "Preparing…"
+        let python = HermeticToolchain.shared.pythonExecutable
+            ?? Emulator.python(in: repo)
+            ?? "/usr/bin/python3"
+        let env = HermeticToolchain.shared.buildEnvironment(
+            base: AgentSetupTool.withoutChariot(ProcessInfo.processInfo.environment),
+            workspace: template
+        )
         let task = Task {
-            await AgentSetupTool.run("/usr/bin/python3", [repo.appendingPathComponent("tools/agent_build.py").path,
-                "warm", template.path], log: log)
+            await AgentSetupTool.run(python, [repo.appendingPathComponent("tools/agent_build.py").path,
+                "warm", template.path], log: log, environment: env)
         }
         warming = task
         let ok = await task.value

@@ -131,6 +131,7 @@ class VoiceServer:
         bridge: Bridge,
         model_socket: str | None = None,
         on_model_disconnect=None,
+        emulator_tools: bool = False,
     ):
         from violet_voice.bus import Bus
         from violet_voice.phone import VioletPhone
@@ -142,13 +143,16 @@ class VoiceServer:
         self.local_only = local_only
         self.nano_port = nano_port
         self.phone_control = phone_control
+        self.emulator_tools = bool(emulator_tools)
         self.bridge = bridge
         self.bus = Bus()
         self.identity = VoiceIdentity(IdentityStore(profile))
         self.voice = self.identity.startup_voice(voice)
         self.transcripts = Transcripts(profile / "transcripts")
         self.transport = PhoneTransport()
-        self.phone = VioletPhone(lambda name, args: bridge.call(name, args, timeout=25))
+        self.phone = VioletPhone(
+            lambda name, args: bridge.call(name, args, timeout=120 if name == "emulator_capability" else 25)
+        )
         self.phone.listeners.append(self._on_phone)
 
         self.runtime = None
@@ -235,6 +239,7 @@ class VoiceServer:
             )
             conductor.bridge = self.bridge
             conductor.phone_control = self.phone_control
+            conductor.emulator_tools = self.emulator_tools
             conductor.set_speak_mac_replies(self.speak_mac_replies)
 
             def exec_tool(name, args):
@@ -258,6 +263,7 @@ class VoiceServer:
                 port=self.nano_port,
                 history=recent_conversation(self.transcripts.directory),
                 local_only=self.local_only,
+                emulator_tools=self.emulator_tools,
                 tool_executor=exec_tool if self.local_only else None,
                 log=lambda line: print(line, flush=True),
             )
@@ -357,6 +363,7 @@ def main() -> int:
     ap.add_argument("--name", help="Assistant name for a new profile")
     ap.add_argument("--voice", help="Voice name for a new profile")
     ap.add_argument("--no-phone-control", action="store_true", help="Withhold phone_task and look_at_screen")
+    ap.add_argument("--emulator-tools", action="store_true", help="Expose emulator_capability tool when paired to the local emulator")
     ap.add_argument("--local-only", action="store_true", help="Use local Inkling 2 Mini for every turn (no Codex CLI)")
     ap.add_argument(
         "--nano-port",
@@ -367,6 +374,7 @@ def main() -> int:
     a = ap.parse_args()
 
     local_only = a.local_only or os.environ.get("VIOLET_LOCAL_ONLY", "0") == "1"
+    emulator_tools = bool(a.emulator_tools or os.environ.get("VIOLET_EMULATOR_CAPABILITY") == "1")
     nano_port = a.nano_port or int(os.environ.get("VIOLET_NANO_PORT", "0"))
     profile = a.profile.expanduser()
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -391,6 +399,7 @@ def main() -> int:
         bridge=bridge,
         model_socket=a.model_socket,
         on_model_disconnect=stop_event.set,
+        emulator_tools=emulator_tools,
     )
     server.bus.subscribe(lambda msg: msg.get("kind") in QUIET or frames.event(ev="bus", msg=msg))
 

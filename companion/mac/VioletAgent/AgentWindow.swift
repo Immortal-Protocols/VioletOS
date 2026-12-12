@@ -123,8 +123,10 @@ struct PhoneDetails: View {
             HStack(spacing: 6) {
                 if model.codexSignIn != .signedIn {
                     Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
+                        .accessibilityIdentifier("phone_details.signin_chatgpt")
                 }
                 Button("Pair another phone", action: pair).buttonStyle(Pill())
+                    .accessibilityIdentifier("phone_details.pair_another")
             }
             .padding(.top, 4)
         }
@@ -253,6 +255,7 @@ private struct PairingCode: View {
                 if let code, let png = qrPNG(code), let image = NSImage(data: png) {
                     Image(nsImage: image).interpolation(.none).resizable().padding(22)
                         .accessibilityLabel(testing ? "Test QR code" : "Pairing QR code")
+                        .accessibilityIdentifier("pairing.qr_code")
                         .opacity(relayDown ? 0.12 : 1)
                     if testing {
                         Text("Test").font(Violet.text(11).weight(.medium)).foregroundStyle(Color.white)
@@ -270,6 +273,7 @@ private struct PairingCode: View {
 
             if relayDown {
                 Button("Retry connection") { host.cancelCode(); shownAt = Date(); host.showCode() }
+                    .accessibilityIdentifier("pairing.retry")
                     .buttonStyle(Pill(kind: .dark))
             }
         }
