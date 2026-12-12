@@ -817,6 +817,16 @@ def refused_by_class(elves, arch, inspect):
 HANDSET_SKIP = {"gonet", "pyhello", "pynet", "pypaint", "pytone"}
 
 
+def refresh_python_api(files):
+    """The cached interpreter can predate the SDK used by the Mac app builder."""
+    if "bin/python3" not in files:
+        return
+    files["lib/python3.12/violet.py"] = ((ROOT / "apps/lib/python/violet.py").read_bytes(), 0o100644)
+    for name in list(files):
+        if name.startswith("lib/python3.12/__pycache__/violet.") and name.endswith(".pyc"):
+            del files[name]
+
+
 def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False):
     """compress=True writes "VGZ1", the gzip length, then the gzip of the
     archive (the handset carries it compressed in its boot image's ramdisk).
@@ -1029,6 +1039,8 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             if path.is_file():
                 rel = str(path.relative_to(extra))
                 files[rel] = (path.read_bytes(), 0o100755 if os.access(path, os.X_OK) else 0o100644)
+        if Path(extra) == build_python.TARGETS[arch].pyroot:
+            refresh_python_api(files)
         if "bin/python3" in files and "lib/python3.12/violet.py" in files and "lib/python3.12/violet_font.bin" not in files:
             from build_python_package import font
             files["lib/python3.12/violet_font.bin"] = (font(), 0o100644)

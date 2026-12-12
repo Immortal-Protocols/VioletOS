@@ -83,7 +83,7 @@ struct BuilderSummary: Identifiable, Equatable {
         switch build.status {
         case .queued: return "Waiting"
         case .running: return build.detail.isEmpty ? "Building" : build.detail
-        case .done: return isOfflineCached ? "On your phone · offline" : "On your phone"
+        case .done: return build.installed ? "Installed" : "Built"
         case .failed: return "Needs you"
         case .stopped: return "Stopped"
         }
@@ -94,7 +94,7 @@ struct BuilderSummary: Identifiable, Equatable {
         switch build.status {
         case .queued: return "Waiting to start"
         case .running: return "Making it now"
-        case .done: return isOfflineCached ? "Saved · phone offline" : "Done · on your phone"
+        case .done: return build.installed ? "Installed" : "Built"
         case .failed: return "Stopped on an error"
         case .stopped: return "Stopped"
         }
