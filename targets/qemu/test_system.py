@@ -277,10 +277,20 @@ until("Settings starts", lambda: "settings: ready" in everything(), 60)
 time.sleep(1)
 settings_open("Updates")
 until("Updates opens", lambda: "settings: updates, system=Some(%s)" % os.environ["OTA_SYSTEM"] in everything(), 30)
+# The ready line precedes the slide into Updates. Wait for it to settle.
+time.sleep(.7)
 def install(name, expect, timeout):
     before = everything().count("settings: update ")
     open(SERVE, "w").write(name)
-    tap(360, 1400)  # Download and install: in Studio the black card at the foot of Updates
+    # Classic places the dark download key below a variable-height status
+    # message. Find its two margins again after each rejected update.
+    time.sleep(.4)
+    with mmap.mmap(ram.fileno(), 720 * 1600 * 4, offset=0x79450000 - 0x40000000, prot=mmap.PROT_READ) as screen:
+        rows = [y for y in range(600, 1560)
+                if all(screen[(720*y + x)*4] < 96 for x in (44, 676))]
+    if len(rows) < 60:
+        fail("Download and install key missing on Updates")
+    tap(360, rows[len(rows)//2])
     until(f"{name}: {expect}", lambda: everything().count("settings: update ") > before and expect in everything()[-4000:], timeout)
     print(f"update: {name}: {expect}", file=sys.stderr)
 # The supervisor's own check (verify.rs ota_verify, called by supervisor.c
@@ -293,13 +303,12 @@ time.sleep(2)
 
 # ---- 5. A passcode, for the next boot (was targets/qemu/test_trusted_ui.py) ----
 n = everything().count("settings: Menu")
-tap(108, 110)  # Back (apps/lib/violet HOME_BOX) to the Settings menu
+tap(56, 120)  # Back (apps/lib/violet HOME_BOX) to the Settings menu
 until("the Settings menu", lambda: everything().count("settings: Menu") > n, 10)
 time.sleep(0.5)
 settings_open("Passcode")
-until("the Passcode page", lambda: "settings: Passcode" in everything(), 10)
-time.sleep(0.5)
-tap(360, 1060)  # Set passcode (settings pages.rs PASS_SET)
+time.sleep(0.65)  # Passcode is a Faceplate subpage within Menu.
+tap(360, 540)  # Set passcode (same Faceplate row as AArch64)
 until("the runtime's passcode pad", lambda: "trusted ui: passcode pad" in everything(), 10)
 time.sleep(0.6)
 enter("1357")

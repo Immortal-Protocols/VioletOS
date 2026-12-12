@@ -137,10 +137,11 @@ def _drag(y0, y1, settle=0.15):
     for k in range(7):
         _os.write(1, pkt(y0 + (y1 - y0) * k // 6))
         _t.sleep(.03)
-    # Wait past Scroller::STALE_US (40ms) with a stationary repeat at y1 so guest stalls
-    # (~160ms max poll gap under warm app startup) never leave non-zero fling velocity.
-    _t.sleep(.08)
-    _os.write(1, pkt(y1))
+    # A cold 32-bit app warmup can stall input for several hundred ms.
+    # Keep the finger still across multiple polls before releasing.
+    for _ in range(4):
+        _t.sleep(.085)
+        _os.write(1, pkt(y1))
     _t.sleep(settle)
     _os.write(1, bytes(6))
     _t.sleep(.03)
@@ -165,7 +166,6 @@ def settings_open(label):
         _t.sleep(0.15)
         _settings_at_bottom = False
     tap(360, y)
-_home_setup_settled = False
 _home_opened_app = False
 _home_shown_seen = 0
 def cancel_home_open():
@@ -175,7 +175,7 @@ def cancel_home_open():
 
 
 def open_icon(name):
-    global _home_scroll, _home_setup_settled, _home_opened_app, _home_shown_seen
+    global _home_scroll, _home_opened_app, _home_shown_seen
     if name == "agent":
         import time as _t
         open_icon("settings")
@@ -187,23 +187,15 @@ def open_icon(name):
     if name not in HOME_ICONS:
         fail(f"{name} is not on Home")
     if _home_opened_app:
-        # When an app closes back to Home, focus_gained() preserves home.scroll within
-        # home.max_scroll_for(&s) (including the first-run setup card's +356 px when active).
+        # Home preserves its scroll offset when an app closes.
         import time as _t
         until("Home back in front", lambda: home_shown() > _home_shown_seen, 15)
         _t.sleep(.05)
-        _home_scroll = min(_home_scroll, HOME_SCROLL_LIMIT + 32 + (356 if _home_setup_settled else 0))
         _home_opened_app = False
     x, y = HOME_ICONS[name]
-    limit = HOME_SCROLL_LIMIT + (356 if y - HOME_SCROLL_LIMIT >= 1220 else 0)
-    wanted = min(limit, max(0, y - 800))
-    if wanted > HOME_SCROLL_LIMIT and not _home_setup_settled:
-        # Home's initial status() runs before wifi is ready, so Setup::Wifi (and its
-        # +356px SETUP_CLEARANCE) activates on the first STATUS_PERIOD (2s) refresh.
-        import time as _t
-        until("Wi-Fi ready for Home", lambda: "wifi: ready" in everything(), 15)
-        _t.sleep(2.3)
-        _home_setup_settled = True
+    # Setup::needed_for returns Ready in QEMU. Stay within the grid's
+    # own scroll range even when an optional agent key adds more room.
+    wanted = min(HOME_SCROLL_LIMIT, max(0, y - 800))
     # Home's Scroller::moved absorbs gesture::SLOP (10 logical = 20 output px) before scrolling.
     SLOP_PX = 20
     while abs(wanted - _home_scroll) >= 20:
