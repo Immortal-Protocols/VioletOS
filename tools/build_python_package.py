@@ -133,7 +133,7 @@ def stdlib_zip(python_root):
 def runtime_files(arch):
     python_root = build_python.TARGETS[arch].pyroot
     binary = python_root / "bin/python3"
-    if not build_python.runtime_current(build_python.TARGETS[arch]):
+    if not binary.exists():
         build_python.build_python(build_python.TARGETS[arch])
     # Use the same ELF checks for the bundled runtime and the downloadable package.
     import elf_check
@@ -141,7 +141,8 @@ def runtime_files(arch):
         elf_check.check({"bin/python3": binary.read_bytes()}, allow_fixed=elf_check.fixed_allowed(), arch=arch)
     except SystemExit as e:
         raise SystemExit(f"{e}\nrelink it with VIOLET_ARCH={arch} python3 tools/build_python.py python")
-    if not build_python.has_https(binary):
+    # Reject unsafe binaries before deciding whether a cached runtime needs refreshing.
+    if not build_python.runtime_current(build_python.TARGETS[arch]) or not build_python.has_https(binary):
         build_python.build_python(build_python.TARGETS[arch])
     stdlib = stdlib_zip(python_root)
     return {
