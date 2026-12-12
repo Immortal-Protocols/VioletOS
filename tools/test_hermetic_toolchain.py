@@ -358,8 +358,10 @@ class AgentBuildAndEmuTests(unittest.TestCase):
             (repo / "tools/agent-example/stopwatch/src/main.rs").write_text("fn main() {}\n")
 
             work = base / "Application Support/Violet Agent/studio-workspace"
-            with patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "VIOLET_CAS_DIR": str(base / "cas")}, clear=True), \
-                    patch.object(tc.sys, "platform", "darwin"), \
+            # Request the bundled linker without making Linux use the macOS copy utility.
+            env = {"PATH": "/usr/bin:/bin", "VIOLET_CAS_DIR": str(base / "cas"),
+                   "VIOLET_HERMETIC_HOST_CC": "1"}
+            with patch.dict(os.environ, env, clear=True), \
                     patch.object(agent_build, "ROOT", repo), \
                     patch.object(agent_build, "TEMPLATE", repo / "tools/agent-workspace"), \
                     patch.object(build_initfs, "ROOT", repo), \
