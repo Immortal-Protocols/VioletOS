@@ -770,9 +770,10 @@ struct LiveConversation: View {
         case "failed": status = .failed
         default: status = .queued
         }
+        let installedApp = InstalledAppReceipt(task: task)
         let ms = task["ms"] as? Double ?? (task["ms"] as? Int).map(Double.init)
         return BuildCardState(
-            title: goal.prefix(1).uppercased() + goal.dropFirst(),
+            title: installedApp?.title ?? (goal.prefix(1).uppercased() + goal.dropFirst()),
             status: status,
             position: status == .done ? 4 : stage(detail + " " + steps.joined(separator: " ")),
             detail: status == .running ? detail : (result.isEmpty ? detail : result),
@@ -780,7 +781,10 @@ struct LiveConversation: View {
             seconds: ms.map { $0 / 1000 },
             started: (task["started"] as? Double).map { Date(timeIntervalSince1970: $0) },
             canStop: false,
-            retryLabel: status == .failed || status == .stopped ? "try again" : nil)
+            retryLabel: status == .failed || status == .stopped ? "try again" : nil,
+            installed: installedApp != nil,
+            appName: installedApp?.name,
+            file: installedApp?.artifactURL)
     }
 
     /// A build handed over by the phone's Missions app.

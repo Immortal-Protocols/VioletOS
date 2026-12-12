@@ -214,6 +214,8 @@ final class AgentModel: ObservableObject {
     private var builderArch: String?
     private var idleBuilder: DispatchWorkItem?
     private var localCompletion: (ok: Bool, summary: String)?
+    private var installedTaskApps: [Int: InstalledAppReceipt] = [:]
+    private var buildReceiptGeneration = UUID()
     private var localInstallPending = false
     /// The build in flight: its task id, when it started, whether it was cancelled.
     private struct Build {
@@ -925,6 +927,8 @@ final class AgentModel: ObservableObject {
     @Published private(set) var voiceStarting = false
 
     private func wireBackend(_ target: any VoiceBackend, label: String) {
+        buildReceiptGeneration = UUID()
+        installedTaskApps.removeAll()
         target.onBus = { [weak self, weak target] m in
             guard let self, let target, self.started, self.phone != nil, self.agent === target else { return }
             self.bus(m)
@@ -1032,6 +1036,8 @@ final class AgentModel: ObservableObject {
 
     /// Clears transient active-chat state when starting or deleting the unified current chat.
     func clearActiveChatState() {
+        buildReceiptGeneration = UUID()
+        installedTaskApps.removeAll()
         let wasActive = textTurnStatus != .idle
             || !replyText.isEmpty
             || !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1152,7 +1158,7 @@ final class AgentModel: ObservableObject {
                 if tasks[id]?["status"] as? String != status {
                     log("task \(id) (\(t["kind"] ?? "")): \(status) \((t["result"] as? String ?? "").prefix(160))")
                 }
-                tasks[id] = t
+                tasks[id] = installedTaskApps[id]?.applying(to: t) ?? t
             }
         case "assistant_name":
             let n = m["name"] as? String ?? agentName
@@ -1655,17 +1661,26 @@ final class AgentModel: ObservableObject {
             self.agent.buildProgress(task, detail)
         }
         worker.onInstall = { [weak self, weak worker] name, title, path in
-            guard let self, let worker, self.localBuilder === worker, let id = self.building?.id else { return }
+            guard let self, let worker, self.localBuilder === worker, let build = self.building else { return }
+            let id = build.id
             if let mission = self.building?.mission {
                 self.stageMissionArtifact(mission, ["name": name, "title": title, "path": path]) { _, _ in }
                 return
             }
             self.localInstallPending = true
+            let receiptGeneration = self.buildReceiptGeneration
+            let taskID = build.task
+            let taskSnapshot = self.tasks[taskID] ?? [:]
             self.install(["name": name, "title": title, "path": path], fromBuilder: true) { ok, text in
                 guard self.building?.id == id else { return }
                 self.building?.install = (ok, text, title)
                 self.localInstallPending = false
-                if ok { self.refreshAppBackends() }
+                if ok, receiptGeneration == self.buildReceiptGeneration {
+                    let receipt = InstalledAppReceipt(name: name, title: title, artifactPath: path, task: taskSnapshot)
+                    self.installedTaskApps[taskID] = receipt
+                    if let task = self.tasks[taskID] { self.tasks[taskID] = receipt.applying(to: task) }
+                    self.refreshAppBackends()
+                }
                 self.finishLocalBuild()
             }
         }

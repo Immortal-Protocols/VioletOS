@@ -194,6 +194,30 @@ enum YourAppsCatalogHost {
         let syncingEmptySnap = YourAppsCatalog.reconcile(builds: [], inventory: .syncing(deviceID: phoneA, cached: []))
         precondition(syncingEmptySnap.entries.isEmpty && syncingEmptySnap.emptyState == .syncing)
 
+        let receipt = InstalledAppReceipt(name: "dotcount", title: "Dot Count", artifactPath: "/tmp/synthetic-dotcount")
+        let finishedTask: [String: Any] = ["id": 42, "goal": "Make a tiny counter", "status": "done"]
+        let linked = InstalledAppReceipt(task: receipt.applying(to: finishedTask))
+        precondition(linked == receipt, "A later voice-bus task update must retain its confirmed install identity")
+        let bound = InstalledAppReceipt(name: "dotcount", title: "Dot Count", artifactPath: "/tmp/missing-synthetic-artifact",
+            task: ["goal": "Original task", "started": 123.0])
+        precondition(InstalledAppReceipt(task: bound.applying(to: ["goal": "New task", "started": 123.0])) == nil,
+                     "Reused task IDs must not inherit another task's installed app")
+        precondition(InstalledAppReceipt(task: bound.applying(to: ["goal": "Original task", "started": 456.0])) == nil)
+        precondition(bound.artifactURL == nil, "A missing artifact is never advertised as a shareable file")
+        let receiptFile = FileManager.default.temporaryDirectory.appendingPathComponent("receipt-artifact-\(UUID().uuidString)")
+        try Data("synthetic artifact".utf8).write(to: receiptFile)
+        defer { try? FileManager.default.removeItem(at: receiptFile) }
+        precondition(InstalledAppReceipt(name: "dotcount", title: "Dot Count", artifactPath: receiptFile.path).artifactURL == receiptFile)
+
+
+        precondition(InstalledAppReceipt(task: finishedTask) == nil, "A completion message never guesses a package name")
+        let localBuild = YourAppsCatalog.BuildInput(id: "task-42", title: linked!.title, appName: linked!.name, status: .done,
+            installed: true, deviceID: phoneA)
+        let localInventory = PhoneAppInventory.synced(deviceID: phoneA,
+            apps: [PhoneApp(name: "dotcount", title: "Dot Count", bytes: 1234, builtIn: false, runningOnPhone: false)])
+        let linkedSnapshot = YourAppsCatalog.reconcile(builds: [localBuild], inventory: localInventory)
+        precondition(linkedSnapshot.entries.count == 1 && linkedSnapshot.entries[0].appName == "dotcount",
+                     "Installed local task and app inventory must produce one entry")
         print("Your apps catalog reconciliation, persistence, device isolation and open-app tests passed")
     }
 }

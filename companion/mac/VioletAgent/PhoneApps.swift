@@ -10,6 +10,48 @@ struct PhoneApp: Identifiable, Codable, Equatable, Hashable {
     var runningOnPhone: Bool
 }
 
+/// Exact artifact identity reported after an installation succeeds, retained on its build task.
+struct InstalledAppReceipt: Equatable {
+    let name: String
+    let title: String
+    let artifactPath: String
+    private let taskGoal: String?
+    private let taskStarted: Double?
+
+    var artifactURL: URL? {
+        let url = URL(fileURLWithPath: artifactPath)
+        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        return url
+    }
+
+    func applying(to task: [String: Any]) -> [String: Any] {
+        if let taskGoal, task["goal"] as? String != taskGoal { return task }
+        if let taskStarted, task["started"] as? Double != taskStarted { return task }
+        var result = task
+        result["installed_app_name"] = name
+        result["installed_app_title"] = title
+        result["installed_artifact_path"] = artifactPath
+        result["app_install_confirmed"] = true
+        return result
+    }
+
+    init(name: String, title: String, artifactPath: String, task: [String: Any] = [:]) {
+        self.taskGoal = task["goal"] as? String
+        self.taskStarted = task["started"] as? Double
+        self.name = name
+        self.title = title
+        self.artifactPath = artifactPath
+    }
+
+    init?(task: [String: Any]) {
+        guard task["app_install_confirmed"] as? Bool == true,
+              let name = task["installed_app_name"] as? String, !name.isEmpty,
+              let title = task["installed_app_title"] as? String,
+              let path = task["installed_artifact_path"] as? String else { return nil }
+        self.init(name: name, title: title, artifactPath: path)
+    }
+}
+
 /// Editorial shelves matching `apps/open/home/src/ui.rs`.
 enum AppShelfCategory: Int, CaseIterable, Identifiable {
     case listenWatchLearn = 0
