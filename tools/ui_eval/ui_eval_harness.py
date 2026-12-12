@@ -604,9 +604,27 @@ class FogonaDeviceClient:
         }
 
     def screenshot(self, out_path: Path) -> Path:
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         proc = self.run_cmd("screenshot", str(out_path))
         if proc.returncode != 0 or not out_path.exists():
             raise RuntimeError(f"fogona-host screenshot failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        # fogona-host writes raw P6 PPM regardless of filename extension; convert to real PNG when requested.
+        if out_path.suffix.lower() == ".png" and out_path.read_bytes()[:2] == b"P6":
+            ppm_tmp = out_path.with_suffix(".ppm")
+            out_path.replace(ppm_tmp)
+            try:
+                conv = subprocess.run(
+                    ["sips", "-s", "format", "png", str(ppm_tmp), "--out", str(out_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    check=False,
+                )
+                if conv.returncode != 0 or not out_path.exists():
+                    raise RuntimeError(f"sips PPM->PNG failed: {conv.stderr.strip() or conv.stdout.strip()}")
+            finally:
+                ppm_tmp.unlink(missing_ok=True)
         return out_path
 
 
