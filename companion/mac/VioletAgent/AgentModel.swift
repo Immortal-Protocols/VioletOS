@@ -2304,11 +2304,12 @@ final class AgentModel: ObservableObject {
         let title = b.install?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let appLabel = (title?.isEmpty == false ? title! : "the app")
 
+        let destination = phone?.isEmulator == true ? "in Preview" : "on your phone"
         var logOutcomes: [String] = []
         if b.cancelled { logOutcomes.append("Stopped the build.") }
         if let backend = b.backend { logOutcomes.append(backend.text) }
         if let install = b.install { logOutcomes.append(install.text) }
-        else if expectsInstall { logOutcomes.append("The phone installation was not confirmed.") }
+        else if expectsInstall { logOutcomes.append("Installation was not confirmed.") }
         if !reply.isEmpty { logOutcomes.append(reply) }
         let logSummary = logOutcomes.joined(separator: " ")
 
@@ -2316,16 +2317,16 @@ final class AgentModel: ObservableObject {
         if b.cancelled {
             spoken = "Stopped the build."
         } else if installed && b.backend?.ok == true {
-            spoken = "Deployed the backend and installed \(appLabel) on your phone. The link is in the companion app."
+            spoken = "Deployed the backend and installed \(appLabel) \(destination). The link is in the companion app."
         } else if installed && b.backend == nil {
-            spoken = "Installed \(appLabel) on your phone."
+            spoken = "Installed \(appLabel) \(destination)."
         } else if b.backend?.ok == true {
-            let err = b.install.map { Self.stripURLs($0.text) } ?? "the phone install was not confirmed."
-            spoken = "Deployed the backend, but installing \(appLabel) on your phone failed. \(err)"
+            let err = b.install.map { Self.stripURLs($0.text) } ?? "installation was not confirmed."
+            spoken = "Deployed the backend, but installing \(appLabel) \(destination) failed. \(err)"
         } else if let backend = b.backend, !backend.ok {
             let err = Self.stripURLs(backend.text)
             spoken = installed
-                ? "Installed \(appLabel) on your phone, but updating the backend failed: \(err)"
+                ? "Installed \(appLabel) \(destination), but updating the backend failed: \(err)"
                 : "Deploying the backend failed: \(err)"
         } else if let install = b.install, !install.ok {
             spoken = Self.stripURLs(install.text)
@@ -2334,7 +2335,7 @@ final class AgentModel: ObservableObject {
         } else if !ok {
             spoken = "The builder stopped before finishing."
         } else if expectsInstall {
-            spoken = "The phone installation was not confirmed."
+            spoken = "Installation was not confirmed."
         } else {
             spoken = "Build finished."
         }

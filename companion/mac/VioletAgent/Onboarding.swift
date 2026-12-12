@@ -249,7 +249,7 @@ struct OnboardingScreen: Equatable {
         switch path {
         case .local:
             return localInstalled ? "Runs on this Mac. Private, no account. Already installed."
-                                  : "Runs on this Mac. Private, no account. An \(LocalSupport.downloadSize) download."
+                                  : "Runs on this Mac. Private, no account. A \(LocalSupport.downloadSize) download."
         case .chatGPT:
             if case .signedIn(let name) = chatGPT { return name.map { "Connected as \($0)." } ?? "Connected." }
             return "Uses your ChatGPT plan. Ready as soon as you sign in."
