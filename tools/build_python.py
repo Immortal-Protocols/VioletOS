@@ -17,7 +17,9 @@ Downloads are pinned by SHA-256, as for the rest of the build. The Python build
 needs a host Python of the same version (3.12) to run its build steps.
 """
 from pathlib import Path
+import ast
 import hashlib
+import pprint
 import os
 import shutil
 import subprocess
@@ -237,6 +239,9 @@ def compiler_wrapper(t=None):
         compile_flags, link_flags, start = "-fPIE", f"-static-pie -Wl,-z,text -Wl,-z,relro {plain(build_initfs.relro_seal(arch=t.arch))}", "rcrt1.o"
     else:
         compile_flags, link_flags, start = "", "-static", "crt1.o"
+    # CPython uses __FILE__ in diagnostics even in a stripped release.
+    import violet_build_cas as cas
+    compile_flags = " ".join([compile_flags, *cas.c_remap_flags(plain(ROOT), t.work)])
     what = "ARMv7" if t.arch == "aarch32" else "AArch64"
     text = f"""#!/bin/sh
 # Compile for {what} Linux (musl); link statically with musl's start files.
@@ -314,7 +319,52 @@ def install_https_module(t, source, build):
     definition = f"*static*\n_violet_https {binding.name} {plain(library)} {plain(unwind)}\n"
     if not setup.exists() or setup.read_text() != definition:
         setup.write_text(definition)
-    return library
+    return library, unwind
+
+
+def runtime_stamp(t):
+    """Bind the recipe to the two installed artifacts that can retain build paths."""
+    configs = list((t.pyroot / "lib/python3.12").glob("_sysconfigdata_*.py"))
+    if not configs:
+        return None
+    digest = hashlib.sha256(Path(__file__).read_bytes())
+    for file in (t.pyroot / "bin/python3", *sorted(configs)):
+        if not file.is_file():
+            return None
+        digest.update(hashlib.sha256(file.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def runtime_current(t):
+    stamp = t.python_build / ".installed-runtime"
+    return stamp.is_file() and stamp.read_text() == runtime_stamp(t)
+
+
+def portable_sysconfig(lib, prefixes):
+    """Keep target ABI and library settings, without the host's build directories."""
+    configs = list(lib.glob("_sysconfigdata_*.py"))
+    if not configs:
+        raise SystemExit("Missing target Python sysconfig data")
+    prefixes = sorted(prefixes, key=lambda item: len(item[0]), reverse=True)
+    for config in configs:
+        module = ast.parse(config.read_text())
+        if (len(module.body) != 1 or not isinstance(module.body[0], ast.Assign)
+                or not isinstance(module.body[0].targets[0], ast.Name)
+                or module.body[0].targets[0].id != "build_time_vars"):
+            raise SystemExit("Unexpected target Python sysconfig format")
+        settings = ast.literal_eval(module.body[0].value)
+        for key, value in settings.items():
+            if isinstance(value, str):
+                for src, dst in prefixes:
+                    value = value.replace(src, dst)
+                settings[key] = value
+        config.write_text("build_time_vars = " + pprint.pformat(settings) + "\n")
+
+
+def ensure_python():
+    t = target()
+    if not runtime_current(t):
+        build_python(t)
 
 
 def build_python(t=None):
@@ -331,8 +381,12 @@ def build_python(t=None):
     readelf = plain(_llvm_tool("llvm-readelf"))
     strip = plain(_llvm_tool("llvm-strip"))
     build = t.python_build
+    if build.exists() and not runtime_current(t):
+        shutil.rmtree(build)
+    stamp = build / ".installed-runtime"
+    stamp.unlink(missing_ok=True)
     build.mkdir(exist_ok=True)
-    https_lib = install_https_module(t, source, build)
+    https_lib, unwind = install_https_module(t, source, build)
     site = build / "config.site"
     # Answers configure cannot find out by running target programs.
     # Modules a phone app does not need, left out so Python fits the handset's app
@@ -372,12 +426,21 @@ def build_python(t=None):
         if stale(build / name, not fixed_allowed()) or (
                 (build / name).is_file() and (build / name).stat().st_mtime < https_lib.stat().st_mtime):
             (build / name).unlink()
-    subprocess.run(["make", f"-j{os.cpu_count()}", "python"], cwd=build, env=env, check=True)
+    # On case-insensitive disks "python" is a directory. Build the actual
+    # executable in parallel before the serial install step.
+    # getpath.c embeds VPATH verbatim to find an uninstalled source tree.
+    make = ["make", f"VPATH={os.path.relpath(source, build)}"]
+    subprocess.run([*make, f"-j{os.cpu_count()}", "all"], cwd=build, env=env, check=True)
     if PYROOT.exists():
         shutil.rmtree(PYROOT)
-    subprocess.run(["make", f"DESTDIR={PYROOT}", "libinstall", "bininstall"], cwd=build, env=env, check=True,
+    subprocess.run([*make, f"DESTDIR={PYROOT}", "libinstall", "bininstall"], cwd=build, env=env, check=True,
                    stdout=subprocess.DEVNULL)
     lib = PYROOT / "lib/python3.12"
+    prefixes = [(str(t.work), "/violet-out"), (str(plain(host_python())), "python3.12"),
+                (str(ROOT), "/violet"), (str(plain(https_lib)), "libviolet.a"),
+                (str(plain(unwind)), "libunwind.a")]
+    prefixes.extend((str(tool), tool.name) for tool in (ar, ranlib, readelf, strip, cc))
+    portable_sysconfig(lib, prefixes)
     shutil.copyfile(ROOT / "apps/lib/python/violet.py", lib / "violet.py")
     (lib / "violet-https-v1").write_text("1\n")
     # Tests, IDLE and the Tk and Windows support are not needed on the phone.
@@ -405,10 +468,17 @@ def build_python(t=None):
     elf_check.check({"bin/python3": python.read_bytes()}, allow_fixed=elf_check.fixed_allowed())
     if not has_https(python):
         sys.exit("The linked Python is missing its built-in _violet_https module")
+    # Use actual build roots. CPython docstrings include example home directories.
+    roots = {ROOT, t.work, t.work.resolve(), Path.home()}
+    for file in (python, *lib.glob("_sysconfigdata_*.py")):
+        contents = file.read_bytes()
+        if any(os.fsencode(root) + b"/" in contents for root in roots if root != Path("/")):
+            raise SystemExit(f"Host path in guest Python: {file.name}")
+    stamp.write_text(runtime_stamp(t))
     size = sum(p.stat().st_size for p in PYROOT.rglob("*") if p.is_file())
     print(f"Python tree: {PYROOT} ({size >> 20} MiB)")
 
 
 if __name__ == "__main__":
     step = sys.argv[1] if len(sys.argv) > 1 else "python"
-    {"musl": build_musl, "zlib": build_zlib, "python": build_python}[step]()
+    {"musl": build_musl, "zlib": build_zlib, "python": build_python, "ensure": ensure_python}[step]()

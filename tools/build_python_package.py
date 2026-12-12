@@ -133,7 +133,7 @@ def stdlib_zip(python_root):
 def runtime_files(arch):
     python_root = build_python.TARGETS[arch].pyroot
     binary = python_root / "bin/python3"
-    if not binary.exists():
+    if not build_python.runtime_current(build_python.TARGETS[arch]):
         build_python.build_python(build_python.TARGETS[arch])
     # Use the same ELF checks for the bundled runtime and the downloadable package.
     import elf_check

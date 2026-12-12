@@ -1026,7 +1026,10 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     # VIOLET_OPEN_NO_PYTHON=1 leaves Python out, as on the handset (make test-agent installs it as a package).
     python = python and os.environ.get("VIOLET_OPEN_NO_PYTHON") != "1"
     if not bundle_python and not extra and python and (build_python.TARGETS[arch].pyroot / "bin/python3").exists():
-        extra = str(build_python.TARGETS[arch].pyroot)
+        target = build_python.TARGETS[arch]
+        if not build_python.runtime_current(target):
+            build_python.build_python(target)
+        extra = str(target.pyroot)
         # A python3 linked before the current rules (fixed address, or RELRO not sealed) is relinked, not shipped.
         stale = elf_check.inspect((Path(extra) / "bin/python3").read_bytes())
         if stale is not None and not allow_fixed and (elf_check.problems(stale) or not stale["pie"]):
@@ -1048,7 +1051,8 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         from build_python_package import runtime_files
         target = build_python.TARGETS[arch]
         binary = target.pyroot / "bin/python3"
-        if not build_python.has_https(binary) or build_python.stale(binary, not allow_fixed):
+        if (not build_python.runtime_current(target) or not build_python.has_https(binary)
+                or build_python.stale(binary, not allow_fixed)):
             build_python.build_python(target)
         files.update(runtime_files(arch))
     # musl's dynamic loader, for dynamically linked programs (make test-abi).
