@@ -1193,9 +1193,12 @@ enum EmulatorControlHost {
                 }
             }
         }
+        var guestRunning = true
         defer {
-            stopGuest.signal()
-            guestDone.wait()
+            if guestRunning {
+                stopGuest.signal()
+                guestDone.wait()
+            }
         }
 
         let pingRes = shm.ping()
@@ -1244,6 +1247,12 @@ enum EmulatorControlHost {
         let telem = shm.readTelemetry()
         try check(telem?.locked == true && telem?.pinSet == true && telem?.fgApp == "calculator", "seqlock telemetry mismatch")
 
+        // This mock owns counters for a single boot. Join it before clearing RAM:
+        // unlike Open Runtime it has no session-change handler, so its old cmdTail
+        // would otherwise consume stale commands after cmdHead resets to zero.
+        stopGuest.signal()
+        guestDone.wait()
+        guestRunning = false
         shm.rotateSessionBeforeReset(ramURL: ramURL)
         try check(!shm.isGuestReady && !shm.isDisplayReady, "reset must invalidate previous guest acks until reboot")
     }

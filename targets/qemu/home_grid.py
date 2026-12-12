@@ -100,60 +100,9 @@ def fresh_phone_apps(cpio, studio=False):
     return apps(cpio, studio=studio)
 
 
-def _phone_size(i, n):
-    """bento.rs `phone_size`: up to 5 full tiles spread down the page, 70% halves, rest quarters."""
-    full = min(n, 5)
-    at_full = lambda k: k * n // max(full, 1)
-    if any(at_full(k) == i for k in range(full)):
-        return 4, 2
-    rest = n - full
-    half = min(int(round(rest * 0.7)), rest)
-    if half % 2 == 1 and half < rest:
-        half += 1
-    before = i - sum(1 for k in range(full) if at_full(k) < i)
-    return (2, 2) if before < half else (2, 1)
-
-
 def cells(names):
-    """First-fit placement and the four hole-closing passes from Home."""
-    occupied = {}
-    tiles = []
-
-    def area(x, y, w, h):
-        return [(c, r) for r in range(y, y + h) for c in range(x, x + w)]
-
-    def place(i):
-        occupied.update((cell, i) for cell in area(*tiles[i]))
-
-    count = len(names)
-    for i in range(count):
-        width, height = _phone_size(i, count)
-        row, column = 0, 0
-        while any(cell in occupied for cell in area(column, row, width, height)):
-            column += 2
-            if column + width > 4:
-                column, row = 0, row + 1
-        tiles.append([column, row, width, height])
-        place(i)
-    rows = max((row + height for _, row, _, height in tiles), default=0)
-    for _ in range(4):
-        for y in range(rows):
-            for x in (0, 2):
-                if (x, y) in occupied:
-                    continue
-                above = occupied.get((x, y - 1))
-                if above is not None and tiles[above][2:] == [2, 1]:
-                    tiles[above][3] = 2
-                    place(above)
-                    continue
-                other = occupied.get((2-x, y))
-                if other is None:
-                    continue
-                _, r, width, height = tiles[other]
-                if width == 2 and all(cell not in occupied for cell in area(x, r, width, height)):
-                    tiles[other] = [0, r, 4, height]
-                    place(other)
-    return tiles
+    """Home's Half tiles, two per row, including an unexpanded final odd tile."""
+    return [[(i % 2) * 2, (i // 2) * 2, 2, 2] for i in range(len(names))]
 
 
 def icon(index, names):
@@ -163,7 +112,7 @@ def icon(index, names):
 
 def max_scroll(names):
     rows = max((row + height for _, row, _, height in cells(names)), default=0)
-    return max(0, TOP + rows * STEP - SEAM + 24 - 1600)
+    return max(0, TOP + rows * STEP - SEAM + 56 - 1600)
 
 
 # Helpers for the scripted viewers (tools/run.py runs them): put after the

@@ -36,6 +36,8 @@ final class DoorbellSocketListener {
     let socketURL: URL
     private let lock = NSLock()
     private var listenFD: Int32
+    private let socketDevice: dev_t
+    private let socketInode: ino_t
 
     init(socketURL: URL) throws {
         self.socketURL = socketURL
@@ -90,6 +92,14 @@ final class DoorbellSocketListener {
             throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
         }
 
+        var fileInfo = stat()
+        guard Darwin.lstat(socketURL.path, &fileInfo) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        self.socketDevice = fileInfo.st_dev
+        self.socketInode = fileInfo.st_ino
         self.listenFD = fd
     }
 
@@ -112,8 +122,16 @@ final class DoorbellSocketListener {
         lock.unlock()
         if fd >= 0 {
             Darwin.close(fd)
-            Darwin.unlink(socketURL.path)
+            unlinkIfOwned()
         }
+    }
+
+    /// A replacement listener may already have bound the same pathname.
+    func unlinkIfOwned() {
+        var fileInfo = stat()
+        guard Darwin.lstat(socketURL.path, &fileInfo) == 0,
+              fileInfo.st_dev == socketDevice, fileInfo.st_ino == socketInode else { return }
+        Darwin.unlink(socketURL.path)
     }
 
     deinit {
@@ -134,7 +152,7 @@ final class FrameDoorbellSession {
     private var peerSource: DispatchSourceRead?
     private var peerSuspended = false
     private var expectedPeerPID: pid_t?
-    private var socketPath: String?
+    private var socketListener: DoorbellSocketListener?
 
     var onConnected: (() -> Void)?
     var onDisconnected: (() -> Void)?
@@ -151,8 +169,7 @@ final class FrameDoorbellSession {
         guard let listenFD = listener.handOff() else { return }
         // M5: record pid before resuming the accept source so early connects never race.
         self.expectedPeerPID = expectedPeerPID
-        let path = listener.socketURL.path
-        self.socketPath = path
+        self.socketListener = listener
 
         let src = DispatchSource.makeReadSource(fileDescriptor: listenFD, queue: queue)
         src.setEventHandler { [weak self] in
@@ -160,7 +177,6 @@ final class FrameDoorbellSession {
         }
         src.setCancelHandler {
             Darwin.close(listenFD)
-            Darwin.unlink(path)
         }
         self.listenSource = src
         src.resume()
@@ -187,8 +203,9 @@ final class FrameDoorbellSession {
             listenSource = nil
             listen.cancel()
         }
+        socketListener?.unlinkIfOwned()
+        socketListener = nil
         expectedPeerPID = nil
-        socketPath = nil
     }
 
     private func handleAccept(listenFD: Int32) {
