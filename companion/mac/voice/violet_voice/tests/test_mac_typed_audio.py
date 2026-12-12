@@ -9,7 +9,7 @@ import time
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 try:
@@ -148,6 +148,13 @@ def _wait_for(predicate, timeout: float = 3.0) -> bool:
 
 
 class ActiveConversationContextTests(unittest.TestCase):
+    def setUp(self):
+        # Context startup and handoff exercise the real server and conductor edge,
+        # without initializing an audio buffer or opening a phone transport.
+        transport = patch("violet_voice.transport.PhoneTransport", autospec=True)
+        transport.start()
+        self.addCleanup(transport.stop)
+
     def test_voice_startup_uses_latest_explicit_context_before_starting(self):
         from violet_voice.host import VoiceServer
         with tempfile.TemporaryDirectory() as tmp:

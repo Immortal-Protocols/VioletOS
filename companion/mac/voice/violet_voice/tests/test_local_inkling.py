@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,6 +13,13 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+# These routing tests use ListenEvent, without loading or processing audio.
+# Keep the event type usable on the dependency-free host test runner.
+try:
+    import numpy  # noqa: F401
+except ModuleNotFoundError:
+    sys.modules["numpy"] = types.SimpleNamespace(ndarray=object)
+
 from violet_voice.codex_conductor import CodexConductor, Session
 from violet_voice.conductor import VioletConductor
 from violet_voice.local_inkling import (

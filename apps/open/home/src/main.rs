@@ -5062,10 +5062,12 @@ mod preview {
     fn deferred_layout_reload_flushes_when_normal_drag_ends_and_rearranges_tiles() {
         let _look = violet::faceplate::look::hold_worn();
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
+        // Notes is visible in Studio on both the phone (including Linux host tests)
+        // and the Mac. Internal image apps such as Ladybird are filtered on phones.
         let installed = vec![
             ui::App { name: "missions".into(), title: "Missions".into() },
             ui::App { name: "store".into(), title: "Store".into() },
-            ui::App { name: "ladybird".into(), title: "Browser".into() },
+            ui::App { name: "notes".into(), title: "Notes".into() },
         ];
         let mut s = state(0);
         s.apps = installed.clone();
@@ -5084,7 +5086,7 @@ mod preview {
         assert!(!super::should_defer_layout_reload(false, false));
 
         let mut synced = crate::edit::Layout::default();
-        synced.sizes.insert("ladybird".into(), super::bento::TileSize::Full);
+        synced.sizes.insert("notes".into(), super::bento::TileSize::Full);
         let changed = super::apply_reloaded_layout(
             &mut home,
             &mut s,
@@ -5097,13 +5099,13 @@ mod preview {
             synced,
             true,
             &mut |layout, _| {
-                layout.names.insert("ladybird".into(), "Fast Web".into());
+                layout.names.insert("notes".into(), "My Notes".into());
                 layout.publish_names();
             },
         );
         assert!(changed);
-        assert_eq!(home.layout.sizes.get("ladybird"), Some(&super::bento::TileSize::Half));
+        assert_eq!(home.layout.sizes.get("notes"), Some(&super::bento::TileSize::Half));
         assert_eq!(home.tile_rect(2).map(|r| r.width()), home.tile_rect(0).map(|r| r.width()));
-        assert_eq!(crate::edit::renamed("ladybird").as_deref(), Some("Fast Web"));
+        assert_eq!(crate::edit::renamed("notes").as_deref(), Some("My Notes"));
     }
 }

@@ -64,6 +64,18 @@ def _make_minimal_app(root: Path) -> Path:
     return app
 
 
+def _make_python_bootstrap(stdlib: Path) -> None:
+    for rel in ("venv/__init__.py", "venv/__main__.py", "venv/scripts/common/activate", "ensurepip/__init__.py", "ensurepip/__main__.py"):
+        target = stdlib / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# bootstrap\n")
+    wheel = stdlib / "ensurepip/_bundled/pip-test-py3-none-any.whl"
+    wheel.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("pip/__main__.py", "# pip\n")
+        archive.writestr("pip/_internal/__init__.py", "# pip\n")
+
+
 def _make_synthetic_staged_toolchain(tc: Path, lock: dict) -> Path:
     """Create a fast synthetic staged toolchain tree with real arm64 Mach-Os."""
     (tc / "bin").mkdir(parents=True)
@@ -125,15 +137,7 @@ def _make_synthetic_staged_toolchain(tc: Path, lock: dict) -> Path:
     (tc / "lib" / "python3.12" / "ntpath.py").write_text("# C:/Users/Barney\n", encoding="utf-8")
     (tc / "lib" / "python3.12" / "site-packages" / "sitecustomize.py").write_text(bt.SITECUSTOMIZE_PY, encoding="utf-8")
 
-    for rel in ("venv/__init__.py", "venv/__main__.py", "venv/scripts/common/activate", "ensurepip/__init__.py", "ensurepip/__main__.py"):
-        target = tc / "lib/python3.12" / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("# bootstrap\n")
-    wheel = tc / "lib/python3.12/ensurepip/_bundled/pip-test-py3-none-any.whl"
-    wheel.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(wheel, "w") as archive:
-        archive.writestr("pip/__main__.py", "# pip\n")
-        archive.writestr("pip/_internal/__init__.py", "# pip\n")
+    _make_python_bootstrap(tc / "lib/python3.12")
 
     # Clang headers, builtins, cmake, musl sysroot, sdk, cargo-home, notices
     (tc / "lib" / "clang" / "19" / "include" / "stddef.h").write_text("#pragma once\n", encoding="utf-8")
@@ -191,6 +195,7 @@ class BundleToolchainTests(unittest.TestCase):
         self.assertEqual(bt._crate_cache_relpath("pin").as_posix(), "3/p/pin")
         self.assertEqual(bt._crate_cache_relpath("ring").as_posix(), "ri/ng/ring")
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS toolchain and binaries")
     def test_macho_thinning_and_relocation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -281,6 +286,7 @@ class BundleToolchainTests(unittest.TestCase):
             self.assertNotIn("/Users/trentm", meta)
             self.assertIn("/Users/Barney", (py_lib / "ntpath.py").read_text())
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS toolchain and binaries")
     def test_staged_python_creates_offline_venv_with_pip(self) -> None:
         lock = bt.load_lockfile()
         source = bt._resolve_hint(lock["source_hints"]["python"], repo_root=REPO_ROOT, is_dir=True)
@@ -303,8 +309,8 @@ class BundleToolchainTests(unittest.TestCase):
 
     def test_offline_bootstrap_validation_rejects_missing_or_corrupt_wheel(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = _make_synthetic_staged_toolchain(Path(td) / "staged", bt.load_lockfile())
-            stdlib = root / "lib/python3.12"
+            stdlib = Path(td) / "lib/python3.12"
+            _make_python_bootstrap(stdlib)
             wheels = list((stdlib / "ensurepip/_bundled").glob("*.whl"))
             self.assertTrue(bt.python_bootstrap_artifacts(stdlib))
             wheels[0].write_bytes(b"invalid wheel")
@@ -314,6 +320,7 @@ class BundleToolchainTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bt.python_bootstrap_artifacts(stdlib)
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS toolchain and binaries")
     def test_pack_extract_roundtrip_and_safety(self) -> None:
         lock = bt.load_lockfile()
         with tempfile.TemporaryDirectory() as td:
@@ -335,7 +342,9 @@ class BundleToolchainTests(unittest.TestCase):
             self.assertTrue((extracted / "bin" / "clang").is_symlink())
             self.assertEqual(os.readlink(extracted / "bin" / "clang"), "clang-19")
 
-            # Unsafe traversal member rejected
+    def test_extract_rejects_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
             bad_arc = root / "traversal.tar.xz"
             with tarfile.open(bad_arc, "w:xz") as tf:
                 ti = tarfile.TarInfo("../escape.txt")
@@ -344,6 +353,7 @@ class BundleToolchainTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 bt.extract_toolchain(bad_arc, root / "escaped")
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS toolchain and binaries")
     def test_split_bundle_codesign_verify_and_scan_bundle(self) -> None:
         lock = bt.load_lockfile()
         with tempfile.TemporaryDirectory() as td:
