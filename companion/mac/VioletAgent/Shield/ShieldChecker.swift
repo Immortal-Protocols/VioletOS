@@ -61,9 +61,18 @@ struct ShieldSnapshot {
     var lastLatencyMs: Double = 0
 }
 
+struct ShieldModelHealth: Equatable {
+    var modelState = "off"
+    var computeUnits = ""
+    var linkUp = false
+}
+
 final class ShieldUI: ObservableObject {
     // All publications are delivered on the main queue.
     @Published fileprivate(set) var snap = ShieldSnapshot()
+    /// Coarse health subset (`modelState`, `computeUnits`, `linkUp`) that changes only on
+    /// model load or link connect/disconnect — safe for `HostModel`/`AgentModel` to observe.
+    @Published fileprivate(set) var modelHealth = ShieldModelHealth()
 }
 
 /// Mutable device state and the signer use a common serial queue. Model
@@ -211,7 +220,14 @@ final class Shield {
         snap.link = "off (turn it on in the phone's Settings › Phone Link)"
         snap.linkUp = false
         let s = snap
-        DispatchQueue.main.async { self.ui.snap = s }
+        let health = ShieldModelHealth(modelState: s.modelState, computeUnits: s.computeUnits, linkUp: s.linkUp)
+        lastPublishedHealth = health
+        DispatchQueue.main.async {
+            self.ui.snap = s
+            if self.ui.modelHealth != health {
+                self.ui.modelHealth = health
+            }
+        }
     }
 
     private func halt() {
@@ -680,17 +696,35 @@ final class Shield {
     // MARK: - Status
 
     private var lastPublish = Date.distantPast
+    private var lastUIPublish = Date.distantPast
+    private var lastPublishedHealth = ShieldModelHealth()
     private var statusDirty = false
+    private var uiDirty = false
     private var lastObserver = ""
+    private let isoFormatter = ISO8601DateFormatter()
 
     private var observer: String {
         if agentSession == nil { return snap.linkUp ? "Mac" : "" }
         return Date().timeIntervalSince(proxyReceived) < 5 ? proxySnapshot?.source ?? "" : ""
     }
 
-    private func publish() {
+    private func publish(immediate: Bool = false) {
         let s = snap
-        DispatchQueue.main.async { self.ui.snap = s }
+        let health = ShieldModelHealth(modelState: s.modelState, computeUnits: s.computeUnits, linkUp: s.linkUp)
+        let now = Date()
+        if immediate || health != lastPublishedHealth || now.timeIntervalSince(lastUIPublish) >= 0.5 {
+            lastUIPublish = now
+            lastPublishedHealth = health
+            uiDirty = false
+            DispatchQueue.main.async {
+                self.ui.snap = s
+                if self.ui.modelHealth != health {
+                    self.ui.modelHealth = health
+                }
+            }
+        } else {
+            uiDirty = true
+        }
         statusDirty = true
         flushStatus()
     }
@@ -698,11 +732,25 @@ final class Shield {
     /// Coalesce bursts of frames and persist observer expiry without repeatedly
     /// refreshing an unchanged phone row or rewriting an idle device's status.
     private func flushStatus() {
+        let now = Date()
+        if uiDirty, now.timeIntervalSince(lastUIPublish) >= 0.5 {
+            let s = snap
+            let health = ShieldModelHealth(modelState: s.modelState, computeUnits: s.computeUnits, linkUp: s.linkUp)
+            lastUIPublish = now
+            lastPublishedHealth = health
+            uiDirty = false
+            DispatchQueue.main.async {
+                self.ui.snap = s
+                if self.ui.modelHealth != health {
+                    self.ui.modelHealth = health
+                }
+            }
+        }
         guard enabled, (statusDirty || observer != lastObserver),
-              Date().timeIntervalSince(lastPublish) > 0.5 else { return }
+              now.timeIntervalSince(lastPublish) > 0.5 else { return }
         statusDirty = false
         lastObserver = observer
-        lastPublish = Date()
+        lastPublish = now
         writeStatus(snap)
     }
 
@@ -747,7 +795,7 @@ final class Shield {
     }
 
     private func decisionFields(_ d: ShieldDecision) -> [String: Any] {
-        ["id": d.id.uuidString, "time": ISO8601DateFormatter().string(from: d.time), "pid": d.pid, "app": d.app,
+        ["id": d.id.uuidString, "time": isoFormatter.string(from: d.time), "pid": d.pid, "app": d.app,
          "tier": d.tier, "verdict": d.verdict, "p_malicious": d.pMalicious, "action": d.action, "tags": d.tags.map(\.0),
          "novelty": d.novelty, "tokens": d.tokens, "latency_ms": Int(d.latencyMs), "hosts": d.hosts,
          "contained": false, "warned": d.warned, "note": d.note, "window": d.window]

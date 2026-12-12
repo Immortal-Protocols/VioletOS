@@ -55,6 +55,58 @@ struct EmulatorBootMetrics: Codable, Equatable {
     var bootHealthyMs: Int?
 }
 
+/// Coarse, equatable display summary shown in `PhonePanel.line`.
+/// Mutating high-frequency telemetry counters never triggers SwiftUI invalidation unless
+/// one of these user-visible states actually changes.
+struct EmulatorDisplayStatus: Equatable {
+    var vshmReady = false
+    var locked = false
+    var asleep = false
+    var fgApp = ""
+}
+
+/// High-frequency emulator telemetry observed exclusively by the modal `EmulatorControlsView`
+/// inspector sheet so `Emulator.shared` never broadcasts 10–16 Hz `@Published` invalidations
+/// to the main chat shell or phone panel at idle.
+final class EmulatorDiagnostics: ObservableObject {
+    @Published var compositorTelemetry: EmulatorCompositorTelemetry?
+    @Published var powerState: EmulatorPowerState?
+    @Published var shmTelemetry: ShmTelemetry?
+    @Published var vhspReady = false
+
+    private var observerCount = 0
+    private var refreshTimer: Timer?
+    private var refreshHandler: (() -> Void)?
+
+    var isObserving: Bool { observerCount > 0 }
+
+    func beginObserving(refresh: @escaping () -> Void) {
+        observerCount += 1
+        refreshHandler = refresh
+        refresh()
+        guard refreshTimer == nil else { return }
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.refreshHandler?()
+        }
+    }
+
+    func endObserving() {
+        observerCount = max(0, observerCount - 1)
+        if observerCount == 0 {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
+            refreshHandler = nil
+        }
+    }
+
+    func reset() {
+        compositorTelemetry = nil
+        powerState = nil
+        shmTelemetry = nil
+        if vhspReady { vhspReady = false }
+    }
+}
+
 final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sendable {
     enum State: Equatable { case off, missing, starting, running, failed(String) }
 
@@ -85,10 +137,21 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     private var snapshotCaptureInFlight = false
     private var snapshotCapturedForGen = -1
     private var snapshotRestoredThisBoot = false
+    let diagnostics = EmulatorDiagnostics()
+    @Published private(set) var displayStatus = EmulatorDisplayStatus()
     @Published private(set) var osStatus: EmulatorOSStatus
-    @Published private(set) var compositorTelemetry: EmulatorCompositorTelemetry?
-    @Published private(set) var powerState: EmulatorPowerState?
-    @Published private(set) var shmTelemetry: ShmTelemetry?
+    var compositorTelemetry: EmulatorCompositorTelemetry? {
+        get { diagnostics.compositorTelemetry }
+        set { diagnostics.compositorTelemetry = newValue }
+    }
+    var powerState: EmulatorPowerState? {
+        get { diagnostics.powerState }
+        set { diagnostics.powerState = newValue }
+    }
+    var shmTelemetry: ShmTelemetry? {
+        get { diagnostics.shmTelemetry }
+        set { diagnostics.shmTelemetry = newValue }
+    }
     @Published private(set) var lastActionError: String?
     @Published private(set) var activeAccelerator: EmulatorAccelerator = .tcg
     @Published private(set) var configuredAccelPolicy: EmulatorAccelPolicy = .auto
@@ -98,8 +161,19 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     @Published private(set) var bootMetrics: EmulatorBootMetrics?
     @Published private(set) var lastHotSwap: EmulatorHotSwapResult?
     @Published private(set) var hotswapRollbackNotice: String?
-    @Published private(set) var vhspReady = false
+    var vhspReady: Bool {
+        get { diagnostics.vhspReady }
+        set {
+            if diagnostics.vhspReady != newValue {
+                diagnostics.vhspReady = newValue
+            }
+        }
+    }
     @Published var watchdogBannerDismissed = false
+    private var timerInterval: TimeInterval = 0
+    private var cachedRootComputed = false
+    private var cachedRootURL: URL?
+    private var rootDefaultsObserver: NSObjectProtocol?
 
     let supportDirectory: URL
     let processGuard: EmulatorProcessGuard
@@ -293,11 +367,80 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     /// A VioletOS checkout with the emulator built (`build/sel4/qemu-aarch64`): `VIOLET_EMULATOR_ROOT`,
     /// the one chosen by the user, or the local checkout if this app is running from one.
     var root: URL? {
+        if cachedRootComputed {
+            return cachedRootURL
+        }
+        if rootDefaultsObserver == nil {
+            rootDefaultsObserver = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification,
+                object: AgentIsolation.defaults,
+                queue: .main
+            ) { [weak self] _ in
+                self?.cachedRootComputed = false
+            }
+        }
         let fm = FileManager.default
         let localCheckout = AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : nil
-        return [Self.envRootURL(), Self.chosenRootURL(), localCheckout].compactMap { $0 }.first {
+        let resolved = [Self.envRootURL(), Self.chosenRootURL(), localCheckout].compactMap { $0 }.first {
             fm.fileExists(atPath: $0.appendingPathComponent("tools/run.py").path)
                 && fm.fileExists(atPath: $0.appendingPathComponent("build/sel4/qemu-aarch64/qemu64.json").path)
+        }
+        cachedRootURL = resolved
+        cachedRootComputed = true
+        return resolved
+    }
+
+    func beginObservingDiagnostics() {
+        diagnostics.beginObserving { [weak self] in
+            self?.refreshDiagnosticsNow()
+        }
+    }
+
+    func endObservingDiagnostics() {
+        diagnostics.endObserving()
+    }
+
+    private func refreshDiagnosticsNow() {
+        guard ramInspector.isAttached else {
+            diagnostics.reset()
+            return
+        }
+        diagnostics.compositorTelemetry = ramInspector.readCompositorTelemetry()
+        diagnostics.powerState = ramInspector.readPowerState()
+        let shm = ramInspector.shmRing.readTelemetry()
+        diagnostics.shmTelemetry = shm
+        updateDisplayStatus(from: shm)
+        pollVHSPStateAndHandleRollback()
+    }
+
+    private func updateDisplayStatus(from telemetry: ShmTelemetry?) {
+        let next: EmulatorDisplayStatus
+        if let telemetry {
+            next = EmulatorDisplayStatus(
+                vshmReady: true,
+                locked: telemetry.locked,
+                asleep: telemetry.asleep,
+                fgApp: telemetry.fgApp
+            )
+        } else {
+            next = EmulatorDisplayStatus(
+                vshmReady: ramInspector.shmRing.isDisplayReady,
+                locked: false,
+                asleep: false,
+                fgApp: ""
+            )
+        }
+        if displayStatus != next {
+            displayStatus = next
+        }
+    }
+
+    private func scheduleTimer(interval: TimeInterval) {
+        if timer != nil, abs(timerInterval - interval) < 0.001 { return }
+        timer?.invalidate()
+        timerInterval = interval
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.tick()
         }
     }
 
@@ -357,10 +500,24 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     }
 
     /// Writable VioletOS workspace for editing & rebuilding OS components: local checkout when present,
-    /// else `<support>/os-workspace` when bundled runtime sources exist.
+    /// else `<support>/os-workspace` when bundled runtime sources or an existing `os-workspace` exist.
     var osWorkspaceURL: URL? {
         let ws = HermeticToolchain.shared.osWorkspace
-        return ws.canModify ? ws.root : nil
+        if ws.canModify { return ws.root }
+        let appsOpen = ws.root.appendingPathComponent("apps/open", isDirectory: true)
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: appsOpen.path, isDirectory: &isDir), isDir.boolValue {
+            return ws.root
+        }
+        return nil
+    }
+
+    /// Best writable VioletOS repository or `<support>/os-workspace` path for capability execution.
+    var resolvedOSWorkspaceURL: URL? {
+        AppDelegate.shared.effectiveLocalRepo
+            ?? (AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : nil)
+            ?? osWorkspaceURL
+            ?? root
     }
 
     // MARK: - Capability Backend & Thread-Safe Snapshots
@@ -392,8 +549,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         activeWorkspace: URL? = nil,
         activePhoneKey: String? = nil
     ) -> CapabilityExecutionContext {
-        let localRepo = AppDelegate.shared.effectiveLocalRepo
-            ?? (AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : root)
+        let localRepo = resolvedOSWorkspaceURL
         let snap = snapshotHostMetadata()
         return CapabilityExecutionContext(
             caller: caller,
@@ -890,13 +1046,18 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             await stopAndWaitUnlocked(deactivateHost: false)
         }
         let bundledSource = bundled
+        let osWorkspace = HermeticToolchain.shared.osWorkspace
         try await Task.detached(priority: .userInitiated) { [osStore] in
             try osStore.resetOS(bundled: bundledSource)
+            if !osWorkspace.isCheckout, osWorkspace.stockRoot != nil {
+                try osWorkspace.resetToStock()
+            }
         }.value
         hvfStore.clearTransientFailure()
         coordinator.digestCache.invalidate()
         watchdogBannerDismissed = false
         lastActionError = nil
+        AppDelegate.shared.promotionService.dismissOSEditsOnStockReset()
         refreshOSStatus()
         var didReboot = false
         if wasRunning && rebootIfRunning {
@@ -938,6 +1099,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         hvfStore.clear()
         coordinator.digestCache.invalidate()
         lastActionError = nil
+        AppDelegate.shared.promotionService.dismissAllOnFactoryReset()
         refreshOSStatus()
         if restartIfWasRunning && wasRunning {
             startNow()
@@ -1179,12 +1341,18 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         let sessionUUID = UUID().uuidString
         let dir = fm.temporaryDirectory.appendingPathComponent("violet-emulator-\(sessionUUID.prefix(8))")
         do {
-            let storage = try EmulatorStorage(supportDirectory: supportDirectory).prepare()
-
-            let reap = processGuard.reapOrphanIfNeeded(expectedDiskURL: storage.diskURL)
+            let expectedDiskURL = supportDirectory
+                .appendingPathComponent("emulator", isDirectory: true)
+                .appendingPathComponent("emulator.disk")
+            let reap = processGuard.reapOrphanIfNeeded(expectedDiskURL: expectedDiskURL)
             if reap == .skippedOwnedByLiveInstance {
                 state = .failed("Another Violet Agent instance is using this emulator disk.")
                 return
+            }
+
+            let storage = try EmulatorStorage(supportDirectory: supportDirectory).prepare()
+            if storage.upgradedLegacyDisk {
+                NSLog("Violet emulator: upgraded legacy emulator.disk to 1 GiB sparse disk and reset provisioning state.")
             }
 
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -1412,8 +1580,18 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 doorbellQueue.async { [weak self] in
                     guard let self else { return }
                     self.doorbellSession.onDoorbell = { [weak self] in
-                        DispatchQueue.main.async {
-                            self?.tick()
+                        guard let self else { return }
+                        self.framebufferPipeline.noteDoorbellWake(fromDoorbell: true)
+                        if self.isLegacyRenderer {
+                            DispatchQueue.main.async {
+                                self.tick()
+                            }
+                        } else {
+                            DispatchQueue.main.async {
+                                if self.state == .starting {
+                                    self.tick()
+                                }
+                            }
                         }
                     }
                     self.doorbellSession.start(listener: bellListener, expectedPeerPID: expectedPID)
@@ -1483,7 +1661,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             launchBootPendingVerify = bootStatus.bootState.pendingVerify
             osStatus = bootStatus
             AppDelegate.shared.setEmulatorActive(true)
-            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.tick() }
+            scheduleTimer(interval: 1.0 / 60)
 
             if needsProvisioning {
                 let desired = EmulatorProvisioner.makeState(existing: existingState, macPublicKeyHex: macPubHex)
@@ -1693,7 +1871,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             launchBootPendingVerify = bootStatus.bootState.pendingVerify
             osStatus = bootStatus
             AppDelegate.shared.setEmulatorActive(true)
-            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.tick() }
+            scheduleTimer(interval: 1.0 / 60)
         } catch {
             teardown()
             state = .failed("The emulator couldn’t start: \(error.localizedDescription)")
@@ -1711,6 +1889,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
 
     @discardableResult
     func touchPixel(x: Int, y: Int, down: Bool) -> Bool {
+        framebufferPipeline.noteDoorbellWake(fromDoorbell: false)
         let px = max(0, min(Self.width - 1, x))
         let py = max(0, min(Self.height - 1, y))
         if ramInspector.shmRing.isDisplayReady {
@@ -1761,6 +1940,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     @discardableResult
     func sendMultiTouch(contacts: [ShmTouchContact], resetAll: Bool = false) -> (ok: Bool, seq: UInt32) {
         guard on, ramInspector.shmRing.isDisplayReady else { return (false, 0) }
+        framebufferPipeline.noteDoorbellWake(fromDoorbell: false)
         return ramInspector.shmRing.sendTouchFrame(contacts: contacts, resetAll: resetAll)
     }
 
@@ -1768,6 +1948,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         guard on, ramInspector.shmRing.isGuestReady else {
             throw EmulatorControlError.unavailable("Emulator VSHM command ring is not ready.")
         }
+        framebufferPipeline.noteDoorbellWake(fromDoorbell: false)
         return await Task.detached(priority: .userInteractive) { [ramInspector] in
             ramInspector.shmRing.pushText(text)
         }.value
@@ -1880,9 +2061,12 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     // MARK: - Power, Screenshots, Logs, Apps & Data
 
     func pressPowerKey(holdMs: Int = 120) -> Bool {
+        framebufferPipeline.noteDoorbellWake(fromDoorbell: false)
         if holdMs < 400, ramInspector.shmRing.isGuestReady {
             let ok = ramInspector.shmRing.power(op: 2).ok
-            shmTelemetry = ramInspector.shmRing.readTelemetry()
+            let shm = ramInspector.shmRing.readTelemetry()
+            shmTelemetry = shm
+            updateDisplayStatus(from: shm)
             publishPowerState(ramInspector.readPowerState())
             return ok
         }
@@ -1892,16 +2076,20 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     }
 
     func pressPowerKeyAsync(holdMs: Int = 120) async -> Bool {
+        framebufferPipeline.noteDoorbellWake(fromDoorbell: false)
         let ok = await ramInspector.pressPowerKeyAsync(holdMs: holdMs)
         publishPowerState(ramInspector.readPowerState())
         return ok
     }
 
     func wake() -> Bool {
+        framebufferPipeline.noteDoorbellWake(fromDoorbell: false)
         var ok = false
         if ramInspector.shmRing.isGuestReady {
             ok = ramInspector.shmRing.power(op: 0).ok
-            shmTelemetry = ramInspector.shmRing.readTelemetry()
+            let shm = ramInspector.shmRing.readTelemetry()
+            shmTelemetry = shm
+            updateDisplayStatus(from: shm)
         }
         ok = ramInspector.wake() || ok
         publishPowerState(ramInspector.readPowerState())
@@ -2021,7 +2209,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 return (
                     online: true,
                     freeBytes: tenant?.phoneAppsFreeBytes,
-                    pythonInstalled: parsed.contains(where: { $0.name == "python" }),
+                    pythonInstalled: (json["pythonReady"] as? Bool) ?? parsed.contains(where: { $0.name == "python" }),
                     apps: parsed,
                     initfsApps: initfsApps
                 )
@@ -2241,41 +2429,45 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         }
 
         let now = Date()
-        let force = now.timeIntervalSince(lastFull) > 0.5
-        if let polled = ramInspector.pollFramebufferIfChanged(
-            lastSeq: lastSeq,
-            force: force,
-            requireVisibleContent: state == .starting
-        ) {
-            let hadFrame = (frame != nil)
-            lastSeq = polled.seq
-            lastFull = now
-            frame = polled.image
-            pushFrameToSurfaces(polled.image)
-            if !hadFrame {
-                objectWillChange.send()
-            }
-            if polled.seqChanged {
-                recordPresentedFrameTimestamp()
-            }
-            if state == .starting {
-                state = .running
-                let firstAt = firstFrameAtUptime ?? .now()
-                firstFrameAtUptime = firstAt
-                bootMetrics?.firstFrameMs = Self.elapsedMs(from: bootStartUptime, to: firstAt)
-                NSLog("Violet emulator: first frame (%@, %d ms)", activeAccelerator.rawValue, bootMetrics?.firstFrameMs ?? -1)
-            }
-            if let out = Self.frameDumpEnvPath,
-               now.timeIntervalSince(lastWritten) > 3 {
-                lastWritten = now
-                let rep = NSBitmapImageRep(cgImage: polled.image)
-                if let pngData = rep.representation(using: .png, properties: [:]) {
-                    try? Self.writeDataAtomically(pngData, to: URL(fileURLWithPath: out), permissions: 0o644)
+        let needsLegacyPoll = isLegacyRenderer || state == .starting || frame == nil
+        if needsLegacyPoll {
+            let force = now.timeIntervalSince(lastFull) > 0.5
+            if let polled = ramInspector.pollFramebufferIfChanged(
+                lastSeq: lastSeq,
+                force: force,
+                requireVisibleContent: state == .starting
+            ) {
+                let hadFrame = (frame != nil)
+                lastSeq = polled.seq
+                lastFull = now
+                frame = polled.image
+                pushFrameToSurfaces(polled.image)
+                if !hadFrame {
+                    objectWillChange.send()
+                }
+                if polled.seqChanged {
+                    recordPresentedFrameTimestamp()
+                }
+                if state == .starting {
+                    state = .running
+                    let firstAt = firstFrameAtUptime ?? .now()
+                    firstFrameAtUptime = firstAt
+                    bootMetrics?.firstFrameMs = Self.elapsedMs(from: bootStartUptime, to: firstAt)
+                    NSLog("Violet emulator: first frame (%@, %d ms)", activeAccelerator.rawValue, bootMetrics?.firstFrameMs ?? -1)
+                }
+                if let out = Self.frameDumpEnvPath,
+                   now.timeIntervalSince(lastWritten) > 3 {
+                    lastWritten = now
+                    let rep = NSBitmapImageRep(cgImage: polled.image)
+                    if let pngData = rep.representation(using: .png, properties: [:]) {
+                        try? Self.writeDataAtomically(pngData, to: URL(fileURLWithPath: out), permissions: 0o644)
+                    }
                 }
             }
         }
 
-        if ramInspector.isAttached && now.timeIntervalSince(lastHotswapPoll) >= 0.1 {
+        if ramInspector.isAttached, (diagnostics.isObserving || lastHotSwap != nil),
+           now.timeIntervalSince(lastHotswapPoll) >= 0.25 {
             lastHotswapPoll = now
             pollVHSPStateAndHandleRollback()
         }
@@ -2286,19 +2478,32 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             refreshCachedHostMetadata()
             if ramInspector.isAttached {
                 ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
-                compositorTelemetry = ramInspector.readCompositorTelemetry()
-                powerState = ramInspector.readPowerState()
-                shmTelemetry = ramInspector.shmRing.readTelemetry()
+                let shm = ramInspector.shmRing.readTelemetry()
+                updateDisplayStatus(from: shm)
+                if diagnostics.isObserving {
+                    diagnostics.compositorTelemetry = ramInspector.readCompositorTelemetry()
+                    diagnostics.powerState = ramInspector.readPowerState()
+                    diagnostics.shmTelemetry = shm
+                } else if !bootHealthyRecorded {
+                    diagnostics.compositorTelemetry = ramInspector.readCompositorTelemetry()
+                }
                 let bootGen = currentLaunchGeneration()
-                if state == .running, ramInspector.shmRing.isGuestReady, twinAppliedLaunchGeneration != bootGen {
+                if !awaitingProvisioning, state == .running, ramInspector.shmRing.isGuestReady, twinAppliedLaunchGeneration != bootGen {
                     twinAppliedLaunchGeneration = bootGen
                     Task.detached(priority: .utility) {
                         await AppDelegate.shared.phoneTwinSync.reapplyCachedMirrorIfNeeded()
                     }
                 }
             }
-            checkBootWatchdog()
+            if !bootHealthyRecorded {
+                checkBootWatchdog()
+            }
             maybeCaptureSnapshotAfterHealthyBoot()
+
+            // Once Metal is running and boot is healthy, step down from 60 Hz to a 1 Hz housekeeping tick.
+            if !isLegacyRenderer && state == .running && !awaitingProvisioning && bootHealthyRecorded {
+                scheduleTimer(interval: 1.0)
+            }
         }
     }
 
@@ -2840,6 +3045,8 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     private func teardown(deactivateHost: Bool = true) {
         timer?.invalidate()
         timer = nil
+        timerInterval = 0
+        displayStatus = EmulatorDisplayStatus()
         doorbellQueue.async { [weak self] in
             self?.doorbellSession.stop()
         }
@@ -3087,16 +3294,34 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
 
         let liveVHSP = on && ramInspector.isAttached && ramInspector.isVHSPAvailable()
         if !liveVHSP {
-            guard osStatus.layer == .override else {
+            let osWorkspace = HermeticToolchain.shared.osWorkspace
+            let hasOverride = (osStatus.layer == .override)
+            let hasDirtyManagedWorkspace = toStock && osWorkspace.hasDirtyComponentInManagedWorkspace(targetName)
+            guard hasOverride || hasDirtyManagedWorkspace else {
                 throw EmulatorControlError.conflict("Emulator is not running with VHSP ready and no OS override exists.")
             }
             markLatestHotSwapRolledBack(appName: targetName)
             await drainInitfsSyncQueue(cancelPending: false)
             let bundledSource = bundled
-            let status = try await Task.detached(priority: .userInitiated) { [osStore] in
-                try osStore.revertHotSwappedApp(name: targetName, toStock: toStock, bundled: bundledSource)
+            let (status, didResetWorkspace) = try await Task.detached(priority: .userInitiated) { [osStore] in
+                let st = hasOverride
+                    ? try osStore.revertHotSwappedApp(name: targetName, toStock: toStock, bundled: bundledSource)
+                    : osStore.status(bundled: bundledSource, resolved: nil)
+                let resetWS = toStock ? (try osWorkspace.resetComponentToStockIfManaged(targetName)) : false
+                return (st, resetWS)
             }.value
             osStatus = status
+            if toStock {
+                AppDelegate.shared.promotionService.dismissOSEditIfActive(targetName: targetName)
+            }
+            let detail: String
+            if hasOverride && didResetWorkspace {
+                detail = "Reverted '\(targetName)' in initfs override and os-workspace while emulator was stopped."
+            } else if hasOverride {
+                detail = "Reverted '\(targetName)' in initfs override while emulator was stopped."
+            } else {
+                detail = "Reverted '\(targetName)' sources in os-workspace to stock."
+            }
             let offlineResult = EmulatorHotSwapResult(
                 appName: targetName,
                 ok: true,
@@ -3110,7 +3335,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 guestFirstFrameMs: 0,
                 frameAdvanced: false,
                 persisted: true,
-                detail: "Reverted '\(targetName)' in initfs override while emulator was stopped.",
+                detail: detail,
                 timestamp: Date()
             )
             lastHotSwap = offlineResult
@@ -3144,6 +3369,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         let bundledSource = bundled
         enqueueInitfsRevert(appName: targetName, toStock: toStock, bundled: bundledSource)
         await drainInitfsSyncQueue(cancelPending: false)
+        if toStock {
+            AppDelegate.shared.promotionService.dismissOSEditIfActive(targetName: targetName)
+        }
         result.persisted = true
         lastHotSwap = result
         hotswapRollbackNotice = result.detail.isEmpty
@@ -3243,7 +3471,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
 
     private func enqueueInitfsRevert(appName: String, toStock: Bool, bundled: BundledEmulatorSource?) {
         let store = self.osStore
+        let osWorkspace = HermeticToolchain.shared.osWorkspace
         initfsSyncQueue.addOperation { [weak self] in
+            var firstError: Error?
             do {
                 let status = try store.revertHotSwappedApp(
                     name: appName,
@@ -3254,8 +3484,20 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                     self?.osStatus = status
                 }
             } catch {
+                firstError = error
+            }
+            if toStock {
+                do {
+                    _ = try osWorkspace.resetComponentToStockIfManaged(appName)
+                } catch {
+                    if firstError == nil {
+                        firstError = error
+                    }
+                }
+            }
+            if let firstError {
                 DispatchQueue.main.async { [weak self] in
-                    self?.lastActionError = error.localizedDescription
+                    self?.lastActionError = firstError.localizedDescription
                 }
             }
         }
@@ -3376,7 +3618,7 @@ extension Emulator {
         ) in
             self.refreshCachedHostMetadata()
             let host = AppDelegate.shared
-            let localRepo = host.effectiveLocalRepo ?? (host.hasLocalCheckout ? host.repo : self.root)
+            let localRepo = host.effectiveLocalRepo ?? self.osWorkspaceURL ?? (host.hasLocalCheckout ? host.repo : self.root)
             return (
                 self.stateName,
                 self.on,
@@ -4065,14 +4307,6 @@ extension Emulator {
                 name: input.name,
                 toStock: input.toStock
             )
-            if input.toStock {
-                await MainActor.run {
-                    if let active = AppDelegate.shared.promotionService.latestPromotion(kind: .osOverlay, targetName: input.name),
-                       active.state.isActive {
-                        AppDelegate.shared.promotionService.revert(id: active.id)
-                    }
-                }
-            }
             return .json(try Self.encodeCapabilityJSON(res))
 
         case .appsLaunch:
@@ -4162,6 +4396,10 @@ extension Emulator {
         guard let localRepo else {
             throw CapabilityError.unavailable("No local VioletOS checkout or OS workspace is available to build OS app '\(cleanName)'.")
         }
+        if let wsURL = osWorkspaceURL,
+           localRepo.standardizedFileURL == wsURL.standardizedFileURL {
+            try? HermeticToolchain.shared.osWorkspace.ensureSeeded()
+        }
 
         let appDir = localRepo.appendingPathComponent("apps/open/\(cleanName)", isDirectory: true)
         var isDir: ObjCBool = false
@@ -4248,16 +4486,20 @@ extension Emulator {
             context: context.pathValidatorContext
         )
 
-        let localRepo = context.localRepo
-            ?? AppDelegate.shared.effectiveLocalRepo
-            ?? (AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : root)
-        guard let localRepo else {
-            throw CapabilityError.unavailable("No local VioletOS checkout or runtime is available for apps.build.")
+        let repoCandidates: [URL?] = [
+            context.localRepo,
+            AppDelegate.shared.effectiveLocalRepo,
+            AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : nil,
+            root,
+            osWorkspaceURL,
+            AppDelegate.shared.repo,
+        ]
+        guard let localRepo = repoCandidates.compactMap({ $0 }).first(where: {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("tools/agent_build.py").path)
+        }) else {
+            throw CapabilityError.unavailable("No local VioletOS checkout or runtime with tools/agent_build.py is available for apps.build.")
         }
         let agentBuildScript = localRepo.appendingPathComponent("tools/agent_build.py")
-        guard FileManager.default.fileExists(atPath: agentBuildScript.path) else {
-            throw CapabilityError.unavailable("tools/agent_build.py not found in \(localRepo.path).")
-        }
 
         var baseEnv = ProcessInfo.processInfo.environment
         baseEnv["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (baseEnv["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -5061,14 +5303,15 @@ struct PhonePanel: View {
         case .missing: return "No emulator built yet"
         case .starting: return "VioletOS is starting…"
         case .running:
-            if let t = emulator.shmTelemetry {
+            let ds = emulator.displayStatus
+            if ds.vshmReady {
                 var parts = ["VioletOS · VSHM"]
-                if t.locked { parts.append("locked") }
-                else if t.asleep { parts.append("asleep") }
-                else if !t.fgApp.isEmpty { parts.append(t.fgApp) }
+                if ds.locked { parts.append("locked") }
+                else if ds.asleep { parts.append("asleep") }
+                else if !ds.fgApp.isEmpty { parts.append(ds.fgApp) }
                 return parts.joined(separator: " · ")
             }
-            return emulator.ramInspector.shmRing.isDisplayReady ? "VioletOS · VSHM" : "VioletOS emulator · live"
+            return "VioletOS emulator · live"
         case .failed: return "The emulator stopped"
         }
     }
@@ -5703,7 +5946,6 @@ extension Emulator: PhoneTwinPreviewApplier {
                 _ = ramInspector.shmRing.uninstallApp(name: ".manifests")
                 _ = ramInspector.shmRing.pushData(relativePath: "twin_disk_state.json", data: Data())
                 _ = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
-                _ = ramInspector.shmRing.pushData(relativePath: "home.layout", data: Data())
             }.value
         }
         let running = await MainActor.run { self.on }

@@ -93,7 +93,9 @@ struct ExistingSignals: Equatable {
         let phones = (try? fm.contentsOfDirectory(atPath: support.appendingPathComponent("phones").path)) ?? []
         return ExistingSignals(
             savedPhones: savedPhones,
-            macChat: holdsSomething("mac-chat/current-chat.json") || holdsSomething("mac-chat/chats.json"),
+            macChat: holdsSomething("chats.json")
+                || holdsSomething("mac-chat/current-chat.json")
+                || holdsSomething("mac-chat/chats.json"),
             phoneFolders: phones.contains { $0 != "emulator-socks" && !$0.hasPrefix(".") },
             chatGPTSignedIn: fm.fileExists(atPath: codexHome.appendingPathComponent("auth.json").path))
     }

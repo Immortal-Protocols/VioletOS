@@ -660,6 +660,21 @@ struct EmulatorStorage {
         let diskURL: URL
         let packagesURL: URL
         let rootKeyURL: URL
+        let upgradedLegacyDisk: Bool
+
+        init(
+            directory: URL,
+            diskURL: URL,
+            packagesURL: URL,
+            rootKeyURL: URL,
+            upgradedLegacyDisk: Bool = false
+        ) {
+            self.directory = directory
+            self.diskURL = diskURL
+            self.packagesURL = packagesURL
+            self.rootKeyURL = rootKeyURL
+            self.upgradedLegacyDisk = upgradedLegacyDisk
+        }
     }
 
     let supportDirectory: URL
@@ -669,7 +684,12 @@ struct EmulatorStorage {
     }
 
     /// Materialize or validate the writable disk, packages volume, and VRK1 root key blob.
+    /// Legacy `< diskBytes` disks (e.g. 16 MiB) are atomically replaced with a fresh sparse
+    /// disk instead of grown in place so `services/storage/extent.rs` never sees `DATA PLACE GONE`.
     func prepare(diskBytes: UInt64 = Self.defaultDiskBytes) throws -> Prepared {
+        guard diskBytes > 0, off_t(exactly: diskBytes) != nil else {
+            throw POSIXError(.EINVAL)
+        }
         let fm = FileManager.default
         let dir = emulatorDirectory
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -678,46 +698,88 @@ struct EmulatorStorage {
         let packagesURL = dir.appendingPathComponent("emulator.disk.packages")
         let rootKeyURL = dir.appendingPathComponent("emulator.disk.rootkey")
 
-        try Self.ensureSparseFile(at: diskURL, minimumBytes: diskBytes, existingMinBytes: min(diskBytes, Self.legacyMinDiskBytes))
-        try Self.ensureSparseFile(at: packagesURL, minimumBytes: Self.packagesDiskBytes, existingMinBytes: Self.packagesDiskBytes)
+        let upgradedLegacyDisk = (try Self.ensureSparseFile(at: diskURL, minimumBytes: diskBytes) == .replaced)
+        if upgradedLegacyDisk {
+            // Recreate disk-coupled companion state so first boot re-provisions /data cleanly
+            // and never restores stale snapshots built against the old disk layout.
+            try Self.createSparseFileAtomically(at: packagesURL, bytes: Self.packagesDiskBytes)
+            try? fm.removeItem(at: EmulatorProvisioner.stateURL(in: dir))
+            Self.purgeSnapshotsDirectory(in: dir)
+        } else {
+            _ = try Self.ensureSparseFile(at: packagesURL, minimumBytes: Self.packagesDiskBytes)
+        }
         try Self.ensureRootKey(at: rootKeyURL)
 
         return Prepared(
             directory: dir,
             diskURL: diskURL,
             packagesURL: packagesURL,
-            rootKeyURL: rootKeyURL
+            rootKeyURL: rootKeyURL,
+            upgradedLegacyDisk: upgradedLegacyDisk
         )
     }
 
-    private static func ensureSparseFile(at url: URL, minimumBytes: UInt64, existingMinBytes: UInt64) throws {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path) {
-            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-            if fd >= 0 {
-                defer { close(fd) }
-                guard ftruncate(fd, off_t(minimumBytes)) == 0 else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-                return
-            }
-            if errno != EEXIST {
+    private enum SparseFileResult {
+        case preserved
+        case created
+        case replaced
+    }
+
+    /// Ensures `url` is a regular file of at least `minimumBytes`.
+    /// Never grows an existing `< minimumBytes` disk in place (e.g. a 16 MiB disk -> 1 GiB would make
+    /// `services/storage/extent.rs` see `LARGE_FIRST` instead of `QEMU_FIRST` -> `DATA PLACE GONE`);
+    /// replaces it atomically with a fresh sparse file instead.
+    private static func ensureSparseFile(at url: URL, minimumBytes: UInt64) throws -> SparseFileResult {
+        var st = Darwin.stat()
+        if lstat(url.path, &st) != 0 {
+            guard errno == ENOENT else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
+            try createSparseFileAtomically(at: url, bytes: minimumBytes)
+            return .created
         }
-        let attrs = try fm.attributesOfItem(atPath: url.path)
-        let current = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        // Never grow an already-formatted 16 MiB disk to 1 GiB in place (extent.rs would see
-        // LARGE_FIRST instead of QEMU_FIRST -> DATA PLACE GONE).
-        if current < existingMinBytes {
-            let fd = open(url.path, O_RDWR)
-            guard fd >= 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            defer { close(fd) }
-            guard ftruncate(fd, off_t(existingMinBytes)) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
+        let isRegular = (st.st_mode & S_IFMT) == S_IFREG
+        let current = UInt64(max(0, st.st_size))
+        if !isRegular || current < minimumBytes {
+            try createSparseFileAtomically(at: url, bytes: minimumBytes)
+            return .replaced
+        }
+        return .preserved
+    }
+
+    private static func createSparseFileAtomically(at url: URL, bytes: UInt64) throws {
+        guard let offLen = off_t(exactly: bytes), bytes > 0 else {
+            throw POSIXError(.EINVAL)
+        }
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var truncErr: Int32 = 0
+        if ftruncate(fd, offLen) != 0 {
+            truncErr = errno
+        }
+        close(fd)
+        if truncErr != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: truncErr) ?? .EIO)
+        }
+        if Darwin.rename(tmp.path, url.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    private static func purgeSnapshotsDirectory(in emulatorDirectory: URL) {
+        let fm = FileManager.default
+        let snaps = emulatorDirectory.appendingPathComponent("snapshots", isDirectory: true)
+        guard let items = try? fm.contentsOfDirectory(at: snaps, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for item in items {
+            try? fm.removeItem(at: item)
         }
     }
 

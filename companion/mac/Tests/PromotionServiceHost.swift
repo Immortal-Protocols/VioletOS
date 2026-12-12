@@ -279,6 +279,127 @@ private func runAll() throws {
     let sendOrder = orderSvc.activePromotionsInSendOrder
     try check(sendOrder.map(\.id) == [first.id, second.id], "Expected oldest-first send order so newest wins single-slot offer")
 
+    // 10. load() hygiene: recover stuck .promoting across app restart + dedup legacy multiple-active slots.
+    let hygieneDir = tmp.appendingPathComponent("hygiene", isDirectory: true)
+    try fm.createDirectory(at: hygieneDir, withIntermediateDirectories: true)
+    let stuckPromoting = StagedPromotion(
+        id: "stuck-1",
+        kind: .osOverlay,
+        targetName: "home",
+        title: "Home",
+        summary: "Stuck promoting",
+        revision: 2,
+        screenshotPath: nil,
+        state: .promoting,
+        createdAt: Date(),
+        supersedesId: "dup-old",
+        artifactPath: nil,
+        workspacePath: nil,
+        diffSummary: nil,
+        localSeq: 2,
+        targetPhoneKey: "phone-abc",
+        lastError: nil
+    )
+    let legacyDupOld = StagedPromotion(
+        id: "dup-old",
+        kind: .osOverlay,
+        targetName: "home",
+        title: "Home",
+        summary: "Older active duplicate",
+        revision: 1,
+        screenshotPath: nil,
+        state: .staged,
+        createdAt: Date().addingTimeInterval(-60),
+        supersedesId: nil,
+        artifactPath: nil,
+        workspacePath: nil,
+        diffSummary: nil,
+        localSeq: 1,
+        targetPhoneKey: nil,
+        lastError: nil
+    )
+    let enc = JSONEncoder()
+    enc.dateEncodingStrategy = .iso8601
+    let rawSnap = PromotionStoreSnapshot(version: 1, nextLocalSeq: 3, items: [legacyDupOld, stuckPromoting])
+    try enc.encode(rawSnap).write(to: hygieneDir.appendingPathComponent("staged-promotions.json"))
+    let hygieneSvc = PromotionService(supportDirectory: hygieneDir)
+    try check(hygieneSvc.promotion(id: "stuck-1")?.state == .staged, "Stuck .promoting must recover to .staged on load()")
+    try check(hygieneSvc.promotion(id: "dup-old")?.state == .superseded, "Duplicate older active slot must be marked .superseded on load()")
+    try check(hygieneSvc.activePromotions.count == 1, "Only 1 active item must remain for slot after load()")
+
+    // 11. Quiet dismissal helpers (Stock OS / Factory Reset / Single-component rollback) never fire onRevertOSEdit.
+    var quietRevertCalls = 0
+    hygieneSvc.onRevertOSEdit = { _ in quietRevertCalls += 1 }
+    _ = hygieneSvc.stage(kind: .osOverlay, targetName: "music", title: "Music", summary: "Yellow")
+    _ = hygieneSvc.stage(kind: .osFull, targetName: "os", title: "Custom OS", summary: "Full image")
+    let keepApp = hygieneSvc.stage(kind: .app, targetName: "pomodoro", title: "Pomodoro", summary: "Timer")
+
+    try check(hygieneSvc.dismissOSEditIfActive(targetName: "music"), "dismissOSEditIfActive must dismiss active music overlay")
+    try check(hygieneSvc.promotion(id: "music")?.state != .dismissed || quietRevertCalls == 0, "Quiet dismiss must not invoke onRevertOSEdit")
+    try check(quietRevertCalls == 0, "dismissOSEditIfActive must not fire onRevertOSEdit")
+    try check(hygieneSvc.activePromotions.count == 3, "Expected home + os + pomodoro remaining active")
+
+    let osDismissed = hygieneSvc.dismissOSEditsOnStockReset()
+    try check(osDismissed == 2, "dismissOSEditsOnStockReset must dismiss home + os (got \(osDismissed))")
+    try check(quietRevertCalls == 0, "dismissOSEditsOnStockReset must not fire onRevertOSEdit")
+    try check(hygieneSvc.activePromotions.map(\.id) == [keepApp.id], "App draft must survive OS stock reset")
+
+    _ = hygieneSvc.stage(kind: .osOverlay, targetName: "settings", title: "Settings", summary: "Edit")
+    let allDismissed = hygieneSvc.dismissAllOnFactoryReset()
+    try check(allDismissed == 2, "dismissAllOnFactoryReset must dismiss all active drafts")
+    try check(hygieneSvc.activePromotions.isEmpty, "Factory reset dismissal must leave zero active promotions")
+    try check(quietRevertCalls == 0, "dismissAllOnFactoryReset must not fire onRevertOSEdit")
+
+    // 12. reconcileStalePromotions & previewDirtyTargets filter ghost OS drafts and orphaned app drafts.
+    let existingWS = hygieneDir.appendingPathComponent("ws-live", isDirectory: true)
+    try fm.createDirectory(at: existingWS, withIntermediateDirectories: true)
+    let existingArtifact = hygieneDir.appendingPathComponent("live.vbdl")
+    try Data("VBDL1".utf8).write(to: existingArtifact)
+
+    let ghostOS = hygieneSvc.stage(kind: .osOverlay, targetName: "home", title: "Home", summary: "Old OS edit")
+    let ghostFull = hygieneSvc.stage(kind: .osFull, targetName: "os", title: "OS", summary: "Old full edit")
+    let orphanApp = hygieneSvc.stage(
+        kind: .app,
+        targetName: "deleted_app",
+        title: "Deleted",
+        summary: "Missing files",
+        artifactPath: hygieneDir.appendingPathComponent("missing.vbdl").path,
+        workspacePath: hygieneDir.appendingPathComponent("missing-ws").path
+    )
+    let wsFallbackApp = hygieneSvc.stage(
+        kind: .app,
+        targetName: "ws_app",
+        title: "WS App",
+        summary: "Rebuildable from workspace",
+        artifactPath: hygieneDir.appendingPathComponent("missing2.vbdl").path,
+        workspacePath: existingWS.path
+    )
+    let liveApp = hygieneSvc.stage(
+        kind: .app,
+        targetName: "live_app",
+        title: "Live App",
+        summary: "Present on disk",
+        artifactPath: existingArtifact.path
+    )
+
+    let stockTargets = hygieneSvc.previewDirtyTargets(osOverrideActive: false, isCheckout: false)
+    try check(stockTargets.osApps.isEmpty && !stockTargets.hasFullOS, "Stock OS must ignore ghost OS drafts in previewDirtyTargets")
+    try check(stockTargets.userApps == Set(["ws_app", "live_app"]), "Orphan app must be excluded from dirty user apps (got \(stockTargets.userApps))")
+
+    let overrideTargets = hygieneSvc.previewDirtyTargets(osOverrideActive: true, isCheckout: false)
+    try check(overrideTargets.osApps == Set(["home"]) && overrideTargets.hasFullOS, "Active override must report OS targets")
+
+    let hotswapTargets = hygieneSvc.previewDirtyTargets(osOverrideActive: false, isCheckout: false, liveHotSwappedOSApps: ["home"])
+    try check(hotswapTargets.osApps == Set(["home"]), "Live unpersisted hot-swap must retain its OS target")
+
+    let pruned = hygieneSvc.reconcileStalePromotions(osOverrideActive: false, isCheckout: false)
+    try check(pruned == 3, "Expected ghostOS + ghostFull + orphanApp reconciled (got \(pruned))")
+    try check(hygieneSvc.promotion(id: ghostOS.id)?.state == .dismissed, "ghostOS must be dismissed")
+    try check(hygieneSvc.promotion(id: ghostFull.id)?.state == .dismissed, "ghostFull must be dismissed")
+    try check(hygieneSvc.promotion(id: orphanApp.id)?.state == .dismissed, "orphanApp must be dismissed")
+    try check(hygieneSvc.promotion(id: wsFallbackApp.id)?.state == .staged, "wsFallbackApp must remain staged")
+    try check(hygieneSvc.promotion(id: liveApp.id)?.state == .staged, "liveApp must remain staged")
+
     print("PromotionServiceHost: ALL PASSED")
 }
 

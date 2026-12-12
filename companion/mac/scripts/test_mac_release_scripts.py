@@ -908,6 +908,58 @@ class BundleRuntimeTests(unittest.TestCase):
                 br.bundle_runtime(repo, res)
             self.assertIn("/Users/alice", str(ctx.exception))
 
+    def test_bundle_runtime_writes_deterministic_manifest_and_tracks_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            res = tmp / "Resources"
+            self._make_fake_repo(repo, include_violet_toolchain=True)
+            glide = repo / "apps" / "open" / "home" / "src" / "glide.rs"
+            glide.parent.mkdir(parents=True, exist_ok=True)
+            glide.write_text("pub fn v1() {}\n", encoding="utf-8")
+            obsolete = repo / "apps" / "open" / "home" / "src" / "obsolete.rs"
+            obsolete.write_text("pub fn old() {}\n", encoding="utf-8")
+
+            rep1 = br.bundle_runtime(repo, res)
+            rt = res / "violet-runtime"
+            manifest_path = rt / br.RUNTIME_MANIFEST_NAME
+            self.assertTrue(manifest_path.is_file())
+            self.assertEqual(manifest_path.stat().st_mode & 0o777, 0o644)
+            manifest1 = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest1["schema_version"], 1)
+            self.assertEqual(manifest1["runtime_sha256"], rep1["runtime_sha256"])
+            self.assertNotIn(br.RUNTIME_MANIFEST_NAME, manifest1["files"])
+            self.assertIn("apps/open/home/src/glide.rs", manifest1["files"])
+            self.assertIn("apps/open/home/src/obsolete.rs", manifest1["files"])
+
+            # Every recorded digest matches actual file SHA-256 and recomputes canonical runtime_sha256
+            expected_digest = hashlib.sha256()
+            for rel in sorted(manifest1["files"]):
+                file_path = rt / rel
+                self.assertTrue(file_path.is_file(), f"Missing manifest file {rel}")
+                actual_sha = mbu.sha256_file(file_path)
+                self.assertEqual(manifest1["files"][rel], actual_sha)
+                expected_digest.update(f"F:{rel}:{actual_sha}\n".encode("utf-8"))
+            self.assertEqual(manifest1["runtime_sha256"], expected_digest.hexdigest())
+
+            # Updating, adding, and deleting files in home/src updates manifest deterministically
+            glide.write_text("pub fn top_chrome_rects() {}\n", encoding="utf-8")
+            obsolete.unlink()
+            (repo / "apps" / "open" / "home" / "src" / "fresh.rs").write_text("pub fn fresh() {}\n", encoding="utf-8")
+
+            rep2 = br.bundle_runtime(repo, res)
+            manifest2 = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertNotEqual(manifest2["runtime_sha256"], manifest1["runtime_sha256"])
+            self.assertEqual(manifest2["runtime_sha256"], rep2["runtime_sha256"])
+            self.assertNotIn("apps/open/home/src/obsolete.rs", manifest2["files"])
+            self.assertIn("apps/open/home/src/fresh.rs", manifest2["files"])
+            self.assertNotEqual(manifest2["files"]["apps/open/home/src/glide.rs"], manifest1["files"]["apps/open/home/src/glide.rs"])
+
+            # Bundle scanner must permit .violet-runtime-manifest.json
+            self.assertNotIn(br.RUNTIME_MANIFEST_NAME, smb.FORBIDDEN_FILENAMES)
+            self.assertFalse(br.RUNTIME_MANIFEST_NAME.lower().endswith(smb.FORBIDDEN_SUFFIXES))
+            self.assertIsNone(smb.FORBIDDEN_TEST_RE.search(f"Contents/Resources/violet-runtime/{br.RUNTIME_MANIFEST_NAME}"))
+
     def test_bundle_runtime_against_live_repo_stays_clean_and_small(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             res = Path(td) / "Resources"
@@ -915,6 +967,11 @@ class BundleRuntimeTests(unittest.TestCase):
             self.assertTrue(rep["passed"], rep["problems"])
             self.assertLess(rep["total_bytes"], 40 << 20)
             rt = res / "violet-runtime"
+            manifest = json.loads((rt / br.RUNTIME_MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(manifest["runtime_sha256"], rep["runtime_sha256"])
+            self.assertIn("apps/open/home/src/main.rs", manifest["files"])
+            self.assertIn("apps/open/home/src/glide.rs", manifest["files"])
             self.assertTrue((rt / "apps" / "Cargo.toml").is_file())
             self.assertTrue((rt / "apps" / "open" / "home" / "src" / "main.rs").is_file())
             self.assertTrue((rt / "apps" / "lib" / "violet" / "Cargo.toml").is_file())

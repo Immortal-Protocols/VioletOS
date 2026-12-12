@@ -14,13 +14,17 @@ if any copied file leaks a local `/Users/<name>` developer path or is suspicious
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import sys
 from pathlib import Path
 
-from mac_build_utils import clear_xattrs, clone_file, clone_tree_filtered, scan_user_paths
+from mac_build_utils import clear_xattrs, clone_file, clone_tree_filtered, scan_user_paths, sha256_file
 from scan_macos_bundle import USER_PATH_RE
+
+RUNTIME_MANIFEST_NAME = ".violet-runtime-manifest.json"
 
 SKIP_DIRS = frozenset({
     "__pycache__",
@@ -135,6 +139,40 @@ def _copy_tree(src: Path, dst: Path, skip_dirs: frozenset = SKIP_DIRS) -> None:
     clone_tree_filtered(src, dst, skip_dirs=skip_dirs, skip_file_pred=_should_skip_file)
 
 
+def compute_runtime_manifest(runtime_dir: Path) -> dict:
+    """Compute sorted per-file SHA-256 digests and an aggregate digest for `runtime_dir`."""
+    files: dict[str, str] = {}
+    for root, dirs, names in os.walk(runtime_dir):
+        dirs.sort()
+        for name in sorted(names):
+            p = Path(root) / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            rel = p.relative_to(runtime_dir).as_posix()
+            if rel == RUNTIME_MANIFEST_NAME:
+                continue
+            files[rel] = sha256_file(p)
+    digest = hashlib.sha256()
+    for rel in sorted(files):
+        digest.update(f"F:{rel}:{files[rel]}\n".encode("utf-8"))
+    return {
+        "schema_version": 1,
+        "runtime_sha256": digest.hexdigest(),
+        "files": files,
+    }
+
+
+def write_runtime_manifest(runtime_dir: Path) -> dict:
+    """Write `.violet-runtime-manifest.json` atomically at the root of `violet-runtime`."""
+    manifest = compute_runtime_manifest(runtime_dir)
+    manifest_path = runtime_dir / RUNTIME_MANIFEST_NAME
+    tmp_path = runtime_dir / f".{RUNTIME_MANIFEST_NAME}.tmp.{os.getpid()}"
+    tmp_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp_path.chmod(0o644)
+    os.replace(tmp_path, manifest_path)
+    return manifest
+
+
 def audit_runtime(runtime_dir: Path) -> dict:
     """Fail-closed audit of the copied runtime: no /Users/<name> leaks, no oversized files."""
     leaks: list[str] = []
@@ -208,11 +246,15 @@ def bundle_runtime(repo_root: Path, resources_dir: Path) -> dict:
     notices = repo_root / "companion/mac/THIRD_PARTY_NOTICES.txt"
     if notices.is_file():
         _copy_file(notices, resources_dir / "THIRD_PARTY_NOTICES.txt")
+
+    # 6. Deterministic source manifest (used by Violet Agent to sync stale `<support>/os-workspace`)
+    manifest = write_runtime_manifest(runtime_dir)
     clear_xattrs(runtime_dir)
 
     report = audit_runtime(runtime_dir)
     if not report["passed"]:
         raise SystemExit("bundle_runtime audit failed:\n  - " + "\n  - ".join(report["problems"]))
+    report["runtime_sha256"] = manifest["runtime_sha256"]
     return report
 
 

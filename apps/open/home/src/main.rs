@@ -2652,22 +2652,18 @@ fn main() {
                         violet::haptic("tick");
                         if let Some(offer) = s.mac_offer.clone() {
                             if !offer.is_installing() {
-                                match offer.kind {
-                                    mac_offer::OfferKind::App => {
-                                        println!("home: mac_offer app accepted -> offer_accept");
-                                        send_agent_cmd(&mut cmd_seq, "offer_accept");
-                                        let mut next = offer;
-                                        next.state = mac_offer::OfferState::Installing(0);
-                                        if take_mac_offer(&mut home, &mut s, Some(next)) {
-                                            drop_still(&mut flat, &mut stage);
-                                            drop_landing(&mut landing, &mut stage);
-                                            land::publish(&home, &s);
-                                        }
-                                    }
-                                    mac_offer::OfferKind::Os => {
-                                        println!("home: mac_offer os -> opening confirmation sheet");
-                                        s.offer_sheet = Some(mac_offer::ConfirmSheet::new(offer));
-                                    }
+                                println!("home: mac_offer {:?} accepted inline -> offer_accept", offer.kind);
+                                send_agent_cmd(&mut cmd_seq, "offer_accept");
+                                let mut next = offer;
+                                if next.is_building() {
+                                    next.summary = "Installing when ready\u{2026}".into();
+                                } else {
+                                    next.state = mac_offer::OfferState::Installing(0);
+                                }
+                                if take_mac_offer(&mut home, &mut s, Some(next)) {
+                                    drop_still(&mut flat, &mut stage);
+                                    drop_landing(&mut landing, &mut stage);
+                                    land::publish(&home, &s);
                                 }
                                 s.pressed = None;
                                 draw(&mut c, &mut s, &home, &glance, &mut screen);

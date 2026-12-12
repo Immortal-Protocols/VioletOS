@@ -303,7 +303,14 @@ struct EmulatorControlsView: View {
     }
 
     @ObservedObject var emulator: Emulator
+    @ObservedObject var diagnostics: EmulatorDiagnostics
     let close: () -> Void
+
+    init(emulator: Emulator, close: @escaping () -> Void) {
+        self.emulator = emulator
+        self.diagnostics = emulator.diagnostics
+        self.close = close
+    }
 
     @State private var selectedLog: LogTab = .serial
     @State private var logText = ""
@@ -329,6 +336,8 @@ struct EmulatorControlsView: View {
     @State private var selectedFile = "src/main.rs"
     @State private var componentSource = ""
     @State private var loadedComponentSource = ""
+    @State private var workspaceHasDirtySources = false
+    @State private var hotswapTargetHasDirtySource = false
     private let logTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
     private let watchTimer = Timer.publish(every: 0.35, on: .main, in: .common).autoconnect()
 
@@ -397,9 +406,15 @@ struct EmulatorControlsView: View {
             reloadHotSwapApps()
             toolchainStatusText = HermeticToolchain.shared.statusLine
             loadOSStudio()
+            refreshWorkspaceDirtyState()
             reloadLogs()
             refreshShmApps()
+            emulator.beginObservingDiagnostics()
         }
+        .onDisappear {
+            emulator.endObservingDiagnostics()
+        }
+        .onChange(of: hotswapTargetApp) { _, _ in refreshWorkspaceDirtyState() }
         .onChange(of: selectedComponent) { _, _ in loadFilesForSelectedComponent() }
         .onChange(of: selectedFile) { _, _ in loadSelectedFileSource() }
         .onChange(of: selectedLog) { _, _ in reloadLogs() }
@@ -444,12 +459,12 @@ struct EmulatorControlsView: View {
                     Text("State: \(emulator.stateName)")
                         .font(Violet.text(12))
                         .foregroundStyle(Violet.inkSoft)
-                    if let pw = emulator.powerState {
+                    if let pw = diagnostics.powerState {
                         Text("· Battery \(pw.batteryPercent)%")
                             .font(Violet.text(12).monospacedDigit())
                             .foregroundStyle(Violet.inkSoft)
                     }
-                    if let cmps = emulator.compositorTelemetry, cmps.frames > 0 {
+                    if let cmps = diagnostics.compositorTelemetry, cmps.frames > 0 {
                         let fpsSuffix = emulator.pollFPS >= 1 ? " · \(Int(emulator.pollFPS.rounded())) fps" : ""
                         Text(String(format: "· %u frames (avg %.1f ms, max %.1f ms)%@", cmps.frames, cmps.avgFrameMs, cmps.maxFrameMs, fpsSuffix))
                             .font(Violet.text(12).monospacedDigit())
@@ -474,7 +489,7 @@ struct EmulatorControlsView: View {
 
     private var shmControlCard: some View {
         let shm = emulator.ramInspector.shmRing
-        let t = emulator.shmTelemetry
+        let t = diagnostics.shmTelemetry
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Caps("UNIFIED SHARED-MEMORY RING (VSHM)")
@@ -582,9 +597,9 @@ struct EmulatorControlsView: View {
             HStack {
                 Caps("LIVE RAM HOT-SWAP (VHSP)")
                 Spacer()
-                Text(emulator.vhspReady ? "VHSP Ready" : (emulator.on ? "Waiting for Guest VHSP" : "Emulator Off"))
+                Text(diagnostics.vhspReady ? "VHSP Ready" : (emulator.on ? "Waiting for Guest VHSP" : "Emulator Off"))
                     .font(Violet.text(11.5))
-                    .foregroundStyle(emulator.vhspReady ? Violet.live : Violet.inkSoft)
+                    .foregroundStyle(diagnostics.vhspReady ? Violet.live : Violet.inkSoft)
             }
 
             HStack(spacing: 10) {
@@ -643,7 +658,7 @@ struct EmulatorControlsView: View {
                     pickHotSwapELF(triggerSwapImmediately: true)
                 }
                 .buttonStyle(Pill(kind: .raised, height: 28))
-                .disabled(busy || hotswapInFlight || !emulator.vhspReady)
+                .disabled(busy || hotswapInFlight || !diagnostics.vhspReady)
                 .accessibilityIdentifier("emulator.controls.hotswap.apply")
 
                 Button(hotswapWatchedURL == nil ? "Watch ELF…" : "Change Watched ELF…") {
@@ -658,11 +673,13 @@ struct EmulatorControlsView: View {
                     runAction {
                         let res = try await emulator.rollbackHotSwap(name: target, toStock: true)
                         reloadHotSwapApps()
+                        loadOSStudio()
                         return "Reverted '\(res.appName)' to stock (\(res.detail.isEmpty ? res.statusLabel : res.detail))."
                     }
                 }
                 .buttonStyle(Pill(kind: .plain, height: 28))
-                .disabled(busy || hotswapInFlight || (!emulator.vhspReady && status.layer != .override))
+                .disabled(busy || hotswapInFlight || (!diagnostics.vhspReady && status.layer != .override && !hotswapTargetHasDirtySource))
+
                 .accessibilityIdentifier("emulator.controls.hotswap.rollback")
 
                 Spacer()
@@ -804,11 +821,12 @@ struct EmulatorControlsView: View {
                         let data = try JSONEncoder().encode(OSResetInput(reboot: true))
                         let payload = try await emulator.runUICapability(.osReset, inputData: data)
                         let rebooted = Self.boolField("rebooted", in: payload) ?? false
+                        loadOSStudio()
                         return rebooted ? "Reset OS to Stock and rebooted emulator." : "Reset OS to Stock (kept /data and user apps)."
                     }
                 }
                 .buttonStyle(Pill(kind: .plain, height: 28))
-                .disabled(busy || (!status.overrideActive && status.layer == .stock))
+                .disabled(busy || (!status.overrideActive && status.layer == .stock && !workspaceHasDirtySources))
                 .accessibilityIdentifier("emulator.controls.reset_stock")
 
                 Button("Hard Reset") {
@@ -1252,6 +1270,7 @@ struct EmulatorControlsView: View {
                 contents: componentSource
             )
             loadedComponentSource = componentSource
+            refreshWorkspaceDirtyState()
             actionStatus = "Saved \(selectedComponent)/\(selectedFile)."
             actionIsError = false
         } catch {
@@ -1355,6 +1374,19 @@ struct EmulatorControlsView: View {
         return dict[key] as? Bool
     }
 
+    private func refreshWorkspaceDirtyState() {
+        let target = hotswapTargetApp
+        Task.detached(priority: .utility) {
+            let ws = HermeticToolchain.shared.osWorkspace
+            let anyDirty = ws.hasDirtyManagedSources()
+            let targetDirty = ws.hasDirtyComponentInManagedWorkspace(target)
+            await MainActor.run {
+                workspaceHasDirtySources = anyDirty
+                hotswapTargetHasDirtySource = targetDirty
+            }
+        }
+    }
+
     private func runAction(_ work: @escaping () async throws -> String) {
         busy = true
         actionStatus = nil
@@ -1363,6 +1395,7 @@ struct EmulatorControlsView: View {
             defer {
                 busy = false
                 reloadLogs()
+                refreshWorkspaceDirtyState()
             }
             do {
                 let message = try await work()

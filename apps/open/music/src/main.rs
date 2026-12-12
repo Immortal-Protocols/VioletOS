@@ -580,14 +580,9 @@ fn main() {
                         sync_msg.clear();
                         sync_msg_until = None;
                     }
-                    // Automatically sync Favorites over fast LAN on first connect!
-                    if !auto_synced_favs && link == LinkMode::Lan {
-                        let fav_ids = tapes::uncached_favorite_ids(&tracks, &local_ids);
-                        if !fav_ids.is_empty() {
-                            auto_synced_favs = true;
-                            let _ = sync_tx.send(SyncCmd::SyncFavorites(fav_ids));
-                        }
-                    }
+                    // Locomo auto-sync on LAN connect is disabled out of the gate until bounded
+                    // cache quotas & streaming-first playback are implemented.
+                    let _ = (&mut auto_synced_favs, link);
                     dirty = true;
                 }
                 SyncEvent::TrackCached { id, play_now } => {

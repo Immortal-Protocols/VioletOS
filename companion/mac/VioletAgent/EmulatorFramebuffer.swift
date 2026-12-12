@@ -695,6 +695,8 @@ final class EmulatorFramebufferPipeline {
     private var tailValidation = TailValidationState()
     private var gpuErrorState = GpuErrorState()
     private var layers: [ObjectIdentifier: LayerEntry] = [:]
+    private var doorbellSeenThisGeneration = false
+    private var lastRenderActivityAt: Date = Date()
 
     var onDemoteToLegacy: ((Int) -> Void)?
 
@@ -825,8 +827,13 @@ final class EmulatorFramebufferPipeline {
         dirtyConsumer.reset()
         tailValidation.resetForNewGeneration()
         gpuErrorState.resetForNewGeneration()
+        doorbellSeenThisGeneration = false
+        lastRenderActivityAt = Date()
         for entry in layers.values {
             entry.needsRedraw = true
+            if entry.isVisible {
+                entry.displayLink?.isPaused = false
+            }
         }
         lock.unlock()
 
@@ -938,12 +945,32 @@ final class EmulatorFramebufferPipeline {
         entry?.displayLink?.invalidate()
     }
 
+    /// Wakes paused `CADisplayLink`s immediately on a BEL1 guest doorbell or host input event.
+    func noteDoorbellWake(fromDoorbell: Bool = true) {
+        lock.lock()
+        if fromDoorbell {
+            doorbellSeenThisGeneration = true
+        }
+        lastRenderActivityAt = Date()
+        let linksToResume: [CADisplayLink] = layers.values.compactMap { entry in
+            guard entry.isVisible, let link = entry.displayLink, link.isPaused else { return nil }
+            return link
+        }
+        lock.unlock()
+        for link in linksToResume {
+            link.isPaused = false
+        }
+    }
+
     func updateVisibility(layer: CALayer, isVisible: Bool, displayLink: CADisplayLink?) {
         let id = ObjectIdentifier(layer)
         lock.lock()
         if let entry = layers[id] {
             entry.isVisible = isVisible
-            if isVisible { entry.needsRedraw = true }
+            if isVisible {
+                entry.needsRedraw = true
+                lastRenderActivityAt = Date()
+            }
         }
         lock.unlock()
         displayLink?.isPaused = !isVisible
@@ -1202,12 +1229,10 @@ final class EmulatorFramebufferPipeline {
 
         guard let res = currentResources else { return nil }
 
-        let currentInode = FrameSource.statInode(ramPath: ramPath)
         let matchesExisting = existingSource.map {
             !forceSourceRebuild
                 && $0.key.generation == generation
                 && $0.key.ramPath == ramPath
-                && (currentInode == nil || $0.key.inode == currentInode)
                 && $0.key.deviceRegistryID == res.device.registryID
                 && ($0.tier == requestedTier || (requestedTier == .metalZeroCopy && $0.tier == .metalStaged))
         } ?? false
@@ -1292,12 +1317,25 @@ final class EmulatorFramebufferPipeline {
             maybeDumpFrameForEnv(source: source, now: now)
         }
 
-        if uploadedPlan != nil {
+        if uploadedPlan != nil || needFull {
             lock.lock()
-            for entry in layers.values {
-                entry.needsRedraw = true
+            lastRenderActivityAt = now
+            if uploadedPlan != nil {
+                for entry in layers.values {
+                    entry.needsRedraw = true
+                }
             }
             lock.unlock()
+        } else {
+            lock.lock()
+            let canPauseIdle = doorbellSeenThisGeneration
+                && now.timeIntervalSince(lastRenderActivityAt) >= 0.4
+                && !(layers[layerID]?.needsRedraw ?? false)
+            let idleLink = canPauseIdle ? layers[layerID]?.displayLink : nil
+            lock.unlock()
+            if let idleLink, !idleLink.isPaused {
+                idleLink.isPaused = true
+            }
         }
 
         // Check whether the firing layer needs to draw and passes the HIGH-A gate.

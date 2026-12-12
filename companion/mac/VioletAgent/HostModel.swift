@@ -24,10 +24,13 @@ final class HostModel: ObservableObject {
     private(set) var emulatorActive = false
     var localModelsSummary: LocalModelsSummary { LocalModelsSummary(entries: localModels) }
     private var emulatorShieldCancellable: AnyCancellable?
+    private var locomoStateObserver: NSObjectProtocol?
+    private var appActiveObserver: NSObjectProtocol?
     private let activeFixtureMode = ModelInstallFixtureMode.fromEnvironment()
     private var modelInstaller: ModelInstallCoordinator!
     private var resourceMonitor: ModelResourceMonitor!
     private var modelsViewVisibleCount = 0
+    var isModelsViewVisible: Bool { modelsViewVisibleCount > 0 }
     /// first-run setup: what was chosen, and what follows from it
     private var setup: Onboarding!
     var onboarding: Onboarding { setup }
@@ -50,6 +53,10 @@ final class HostModel: ObservableObject {
     private let logLock = NSLock()
     private let emulatorContextLock = NSLock()
     private var emulatorContextSnapshot: (workspace: URL?, phoneKey: String?) = (nil, nil)
+    private let previewDirtyLock = NSLock()
+    private var cachedOSOverrideActive = false
+    private var cachedLiveHotSwappedOSApps: Set<String> = []
+    private var previewDirtyCancellables: Set<AnyCancellable> = []
 
     private var local: LocalCompanion?
     private var localPort: UInt16?
@@ -155,8 +162,26 @@ final class HostModel: ObservableObject {
             self.tenants.values.forEach { $0.refreshLocalModels() }
             self.refreshLocalModels()
         }
-        emulatorShieldCancellable = Shield.shared.ui.$snap.dropFirst().sink { [weak self] _ in
+        emulatorShieldCancellable = Shield.shared.ui.$modelHealth.dropFirst().sink { [weak self] _ in
             self?.refreshLocalModels()
+        }
+        locomoStateObserver = NotificationCenter.default.addObserver(
+            forName: LocomoPlugin.runningStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.tenants.values.forEach { $0.refreshLocalModels(notifyHost: false) }
+            self.refreshLocalModels()
+        }
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.tenants.values.forEach { $0.refreshLocalModels(notifyHost: false) }
+            self.refreshLocalModels()
         }
         let executor: any ModelInstallExecutor
         if let fixture = activeFixtureMode {
@@ -243,9 +268,96 @@ final class HostModel: ObservableObject {
         }
         phoneTwinSync.transport = self
         phoneTwinSync.applier = Emulator.shared
+
+        let initialEmu = Emulator.shared
+        let initialOSOverride = initialEmu.osStatus.layer != .stock
+        let initialLiveHotSwap: Set<String> = {
+            if let last = initialEmu.lastHotSwap, last.ok, !last.rolledBack {
+                return [last.appName]
+            }
+            return []
+        }()
+        previewDirtyLock.withLock {
+            cachedOSOverrideActive = initialOSOverride
+            cachedLiveHotSwappedOSApps = initialLiveHotSwap
+        }
+        promotionService.reconcileStalePromotions(
+            osOverrideActive: initialOSOverride,
+            isCheckout: hasLocalCheckout,
+            liveHotSwappedOSApps: initialLiveHotSwap
+        )
+        initialEmu.$osStatus
+            .sink { [weak self] status in
+                guard let self else { return }
+                self.previewDirtyLock.withLock {
+                    self.cachedOSOverrideActive = (status.layer != .stock)
+                }
+            }
+            .store(in: &previewDirtyCancellables)
+        initialEmu.$lastHotSwap
+            .sink { [weak self] hotSwap in
+                guard let self else { return }
+                self.previewDirtyLock.withLock {
+                    guard let hotSwap else {
+                        self.cachedLiveHotSwappedOSApps.removeAll()
+                        return
+                    }
+                    if hotSwap.rolledBack {
+                        self.cachedLiveHotSwappedOSApps.remove(hotSwap.appName)
+                    } else if hotSwap.ok {
+                        self.cachedLiveHotSwappedOSApps.insert(hotSwap.appName)
+                    }
+                }
+            }
+            .store(in: &previewDirtyCancellables)
+        var previousActiveIDs = Set(promotionService.activePromotions.map(\.id))
+        promotionService.$items
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                let nextActiveIDs = Set(self.promotionService.activePromotions.map(\.id))
+                let removedAny = !previousActiveIDs.subtracting(nextActiveIDs).isEmpty
+                previousActiveIDs = nextActiveIDs
+                if removedAny {
+                    self.phoneTwinSync.retryPendingSyncIfClean()
+                }
+            }
+            .store(in: &previewDirtyCancellables)
+
+        phoneTwinSync.previewDirtyScope = { [weak self] in
+            guard let self else { return TwinPreviewDirtyScope() }
+            let (osOverrideActive, liveHotSwapped) = self.previewDirtyLock.withLock {
+                (self.cachedOSOverrideActive, self.cachedLiveHotSwappedOSApps)
+            }
+            let targets = self.promotionService.previewDirtyTargets(
+                osOverrideActive: osOverrideActive,
+                isCheckout: self.hasLocalCheckout,
+                liveHotSwappedOSApps: liveHotSwapped
+            )
+            return TwinPreviewDirtyScope(
+                dirtyUserApps: targets.userApps,
+                dirtyOSApps: targets.osApps,
+                hasFullOSOverride: targets.hasFullOS
+            )
+        }
         phoneTwinSync.isPreviewDirty = { [weak self] in
             guard let self else { return false }
-            return !self.promotionService.activePromotions.isEmpty
+            return !(self.phoneTwinSync.previewDirtyScope?().isEmpty ?? self.promotionService.activePromotions.isEmpty)
+        }
+        phoneTwinSync.onResetToStock = { [weak self] mirroredNames in
+            guard let self else { return }
+            let dismissBlock = {
+                self.promotionService.dismissOSEditsOnStockReset()
+                if !mirroredNames.isEmpty {
+                    self.promotionService.dismissAppEdits(named: Set(mirroredNames))
+                }
+            }
+            if Thread.isMainThread {
+                dismissBlock()
+            } else {
+                DispatchQueue.main.async(execute: dismissBlock)
+            }
         }
         phoneTwinSync.onLog = { [weak self] msg in
             self?.log(msg)
@@ -269,7 +381,7 @@ final class HostModel: ObservableObject {
                     caller: .ui,
                     supportDirectory: Emulator.shared.supportDirectory,
                     activeWorkspace: AppDelegate.shared.emulatorTenant?.workspace,
-                    localRepo: AppDelegate.shared.effectiveLocalRepo,
+                    localRepo: AppDelegate.shared.writableOSRepo,
                     activePhoneKey: AppDelegate.shared.emulatorPhone?.key,
                     isEmulatorTarget: true
                 )
@@ -315,6 +427,29 @@ final class HostModel: ObservableObject {
         hasLocalCheckout ? repo : Emulator.shared.root
     }
 
+    /// Writable VioletOS source root for OS edits: local checkout first, else `<support>/os-workspace`.
+    var writableOSRepo: URL? {
+        effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL
+    }
+
+    static let unifiedChatResetNotification = Notification.Name("violet.unifiedChat.reset")
+
+    /// Resets transient chat state and queued messages across MacChat and all paired device models.
+    @MainActor func resetActiveConversationsForNewChat() {
+        MacChat.shared.newChat()
+        for tenant in tenants.values {
+            tenant.clearActiveChatState()
+            ConversationLedger.of(tenant).queued.removeAll()
+        }
+        NotificationCenter.default.post(name: Self.unifiedChatResetNotification, object: self)
+    }
+
+    /// Archives the active unified conversation (if non-empty) and resets every connected provider cleanly.
+    @MainActor func archiveAndStartNewChat() {
+        ChatStore.forSupport(support).newChatFromLive()
+        resetActiveConversationsForNewChat()
+    }
+
     /// Thread-safe snapshot of the active emulator workspace & phone key for `EmulatorControlServer`.
     func refreshEmulatorContextSnapshot() {
         let emuPhone = emulatorPhone
@@ -343,7 +478,7 @@ final class HostModel: ObservableObject {
                     caller: .http,
                     supportDirectory: Emulator.shared.supportDirectory,
                     activeWorkspace: ctx.workspace,
-                    localRepo: checkoutRepo ?? Emulator.shared.root,
+                    localRepo: checkoutRepo ?? Emulator.shared.root ?? Emulator.shared.osWorkspaceURL,
                     activePhoneKey: ctx.phoneKey,
                     isEmulatorTarget: true
                 )
@@ -352,6 +487,9 @@ final class HostModel: ObservableObject {
     }
 
     @MainActor func ensureEmulatorPythonAndFont() async throws {
+        // Ask the running guest first. A bundled Python runtime needs no PhoneLink transfer.
+        let ring = Emulator.shared.ramInspector.shmRing
+        if ring.isGuestReady, ring.listApps().json?["pythonReady"] as? Bool == true { return }
         guard let tenant = emulatorTenant else {
             throw CapabilityError.unavailable(
                 "Emulator is not paired yet; wait for the emulator to finish booting before installing Python apps."
@@ -425,15 +563,29 @@ final class HostModel: ObservableObject {
 
         if shouldOfferFirst {
             do {
+                let startsBuilding = promo.kind == .osOverlay
                 let offered = try promotionService.offerToPhone(
                     id: id,
                     phoneKey: physical.key,
                     macName: macName,
                     baseVersion: baseVersion,
-                    isPhoneOnline: true
+                    isPhoneOnline: true,
+                    initialState: startsBuilding ? "building" : "ready",
+                    initialPct: startsBuilding ? 10 : 0
                 )
                 if offered.state == .offered {
-                    done(true, "Sent offer for \(offered.title) to \(physical.displayName). Tap Install on your phone.")
+                    if startsBuilding {
+                        let arch = tenant.phoneArch ?? physical.architecture ?? "aarch64"
+                        simulatorBuildCoordinator.prebuildOSOverlay(
+                            promotion: offered,
+                            phoneKey: physical.key,
+                            targetArch: arch,
+                            host: self
+                        )
+                        done(true, "Building \(offered.title) for \(physical.displayName)…")
+                    } else {
+                        done(true, "Sent offer for \(offered.title) to \(physical.displayName). Tap Install on your phone.")
+                    }
                 } else {
                     done(true, "Queued for \(physical.displayName) — will send when it connects.")
                 }
@@ -484,7 +636,7 @@ final class HostModel: ObservableObject {
 
     /// True when this Mac can boot the bundled or local-checkout VioletOS emulator.
     var hasEmulatorCapability: Bool {
-        BundledEmulatorSource.discover() != nil || Emulator.shared.root != nil
+        BundledEmulatorSource.discover() != nil || Emulator.shared.root != nil || Emulator.shared.on
     }
 
     /// Violet tab state: always represents the physical Violet (offline status if paired,
@@ -828,6 +980,10 @@ final class HostModel: ObservableObject {
         }
         guard activeFixtureMode == nil else { return }
         resourceMonitor.setVisible(modelsViewVisibleCount > 0)
+        if visible {
+            tenants.values.forEach { $0.refreshLocalModels(notifyHost: false) }
+            refreshLocalModels(forceProbe: true)
+        }
     }
 
     func refreshModelResources(forceDiskRescan: Bool = false) {
@@ -997,6 +1153,9 @@ final class HostModel: ObservableObject {
         Task { @MainActor in
             _ = await buildServices.warm(repo: repo, template: workspaceTemplate, log: support.appendingPathComponent("workspace-setup.log"))
         }
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = try? HermeticToolchain.shared.osWorkspace.syncIfSeeded()
+        }
         for p in saved.phones { attach(p, refreshModels: false) }
         let key: URL? = ProcessInfo.processInfo.environment["VIOLET_SHIELD_KEY"].map { URL(fileURLWithPath: $0) }
             ?? (hasLocalCheckout ? repo.appendingPathComponent("build/shield/companion-signing.pem") : nil)
@@ -1012,8 +1171,14 @@ final class HostModel: ObservableObject {
         if let invitation = commandInvitation { pair(invitation) }
         if args.contains("--show-code") { showCode() }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            self?.tenants.values.forEach { $0.tick() }
-            self?.refreshLocalModels()
+            guard let self else { return }
+            var anyChanged = false
+            for tenant in self.tenants.values {
+                if tenant.tick() { anyChanged = true }
+            }
+            if anyChanged || self.modelsViewVisibleCount > 0 {
+                self.refreshLocalModels()
+            }
         }
         refreshLocalModels()
         // local models chosen at setup and not all here (the app quit mid-download): carry on, unless the user stopped it
@@ -1302,9 +1467,11 @@ final class HostModel: ObservableObject {
                 "phoneKey": shown?.key ?? ""
             ]
         case .send(let cleanText):
+            if newChat {
+                archiveAndStartNewChat()
+            }
             if useMac {
                 let mac = MacChat.shared
-                if newChat { mac.newChat() }
                 mac.send(cleanText)
             } else if let model {
                 let ledger = ConversationLedger.of(model)

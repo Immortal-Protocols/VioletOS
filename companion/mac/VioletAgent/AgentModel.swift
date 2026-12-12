@@ -46,6 +46,8 @@ final class AgentModel: ObservableObject {
     private var shieldSnapCancellable: AnyCancellable?
     private var cachedInklingProbe: (at: Date, value: InklingAssetProbe.Inspection)?
     private var modelProgressPath: URL?
+    private var lastWrittenStatusData: Data?
+    private let statusWriteQueue = DispatchQueue(label: "com.immortal.violet.agent.status-write", qos: .utility)
     @Published private(set) var inklingStartupError: String?
     var canCompose: Bool { voiceReady && (backendKind == .bro || voiceModelsDownloaded) }
     @Published private(set) var workspacePreparing = true
@@ -92,6 +94,7 @@ final class AgentModel: ObservableObject {
     @Published var backendKind: AgentBackendKind = .local
 
     @Published var locomoStatus = "Downloads Locomo Music and prepares its local models."
+    private static let locomoFeatureEnabled = ProcessInfo.processInfo.arguments.contains("--enable-locomo")
     @Published private(set) var locomoApp: URL?
     @Published private(set) var locomoInstalling = false
     private var locomoJob: (id: UUID, phone: String, status: String, song: LocomoPlugin.Song?)?
@@ -299,6 +302,7 @@ final class AgentModel: ObservableObject {
     private let logLock = NSLock()
     private let timingsLock = NSLock()
     private var fontWaiters: [String: [(Bool, String) -> Void]] = [:]
+    private var suppressInterruptedAssistantTurn = false
 
     init(host: HostModel, phone: PairedPhone, directory: URL) {
         self.host = host
@@ -328,7 +332,7 @@ final class AgentModel: ObservableObject {
         loadCachedPhoneApps()
         refreshAppBackends()
         handsetDictation.onStateChange = { [weak self] in self?.refreshLocalModels() }
-        shieldSnapCancellable = shield.ui.$snap.dropFirst().sink { [weak self] _ in
+        shieldSnapCancellable = shield.ui.$modelHealth.dropFirst().sink { [weak self] _ in
             self?.refreshLocalModels()
         }
         refreshLocalModels(forceProbe: true)
@@ -509,12 +513,14 @@ final class AgentModel: ObservableObject {
         started = true
         idleSince = nil
         let args = CommandLine.arguments
-        if let i = args.firstIndex(of: "--locomo-app"), i + 1 < args.count {
-            enableLocomo(URL(fileURLWithPath: args[i + 1]))
-        } else if FileManager.default.fileExists(atPath: locomoRegistration.path),
-                  let app = [LocomoSetup.installedApp, URL(fileURLWithPath: "/Applications/Locomo Music.app")]
-                      .first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
-            enableLocomo(app)
+        if Self.locomoFeatureEnabled && phone?.relay != PhoneLink.emulatorRelay {
+            if let i = args.firstIndex(of: "--locomo-app"), i + 1 < args.count {
+                enableLocomo(URL(fileURLWithPath: args[i + 1]))
+            } else if FileManager.default.fileExists(atPath: locomoRegistration.path),
+                      let app = [LocomoSetup.installedApp, URL(fileURLWithPath: "/Applications/Locomo Music.app")]
+                          .first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+                enableLocomo(app)
+            }
         }
         speechState = speechEnabled ? (backendKind == .bro ? "Connecting to Bro (pixel-voice)…" : "Starting Violet…") : "No agent (--no-speech)"
         if speechEnabled && backendKind == .bro {
@@ -975,9 +981,10 @@ final class AgentModel: ObservableObject {
         wireBackend(voice, label: "Violet")
         speechState = login == nil ? "Starting Violet (Local Inkling)…" : "Starting Violet (Inkling + Codex)…"
         voiceStarting = true
+        let emulatorTools = host.hasEmulatorCapability || phone?.isEmulator == true || Emulator.shared.osWorkspaceURL != nil
         if voice.start(repo: repo, support: host.support, workspace: workspace, profile: voiceProfile, name: agentName, voice: phone?.voice,
                        log: support.appendingPathComponent("voice.log"), login: login, nanoPort: nanoPort,
-                       isEmulator: phone?.isEmulator == true) {
+                       emulatorTools: emulatorTools) {
             voice.phone(online: online)
             voice.setSpeakMacReplies(phoneSpeakMacReplies)
         }
@@ -995,6 +1002,25 @@ final class AgentModel: ObservableObject {
         let n = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
         guard !n.isEmpty else { return }
         agent.rename(n)
+    }
+
+    /// Clears transient active-chat state when starting or deleting the unified current chat.
+    func clearActiveChatState() {
+        let wasActive = textTurnStatus != .idle
+            || !replyText.isEmpty
+            || !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        heard = ""
+        replyText = [:]
+        pendingBuildLink = nil
+        textTurnStatus = .idle
+        if wasActive {
+            suppressInterruptedAssistantTurn = true
+            agent.interrupt()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.suppressInterruptedAssistantTurn = false
+            }
+        }
+        writeStatus()
     }
 
     /// An event on the active backend's bus.
@@ -1048,7 +1074,8 @@ final class AgentModel: ObservableObject {
             case "connecting": textTurnStatus = .connecting
             case "sending": textTurnStatus = .sending
             case "working": textTurnStatus = .working(m["detail"] as? String ?? "")
-            case "interrupted": textTurnStatus = .interrupted
+            case "interrupted":
+                textTurnStatus = suppressInterruptedAssistantTurn ? .idle : .interrupted
             default: textTurnStatus = .idle
             }
         case "assistant_audio_start":
@@ -1061,6 +1088,7 @@ final class AgentModel: ObservableObject {
         case "partial":
             heard = m["text"] as? String ?? ""
         case "user_turn":
+            suppressInterruptedAssistantTurn = false
             let t = m["text"] as? String ?? ""
             heard = ""
             lines.append(Line(user: true, text: t))
@@ -1079,6 +1107,11 @@ final class AgentModel: ObservableObject {
             let heardText = (m["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let full = (replyText.removeValue(forKey: "\(m["id"] ?? "")") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let interrupted = m["interrupted"] as? Bool ?? false
+            if interrupted && suppressInterruptedAssistantTurn {
+                suppressInterruptedAssistantTurn = false
+                break
+            }
+            suppressInterruptedAssistantTurn = false
             let t = Self.shownReply(heard: heardText, full: full)
             if !t.isEmpty {
                 let link = pendingBuildLink
@@ -1318,27 +1351,28 @@ final class AgentModel: ObservableObject {
     }
 
     private func launchBuilder(login: CodexLogin, architecture: String, ready: @escaping (String?) -> Void) {
-        let isEmulator = phone?.isEmulator == true
-        let canModifyOS = isEmulator && (host.effectiveLocalRepo != nil || Emulator.shared.osWorkspaceURL != nil)
-        let builderAudience = CapabilityCatalog.builderAudience(canModifyOS: canModifyOS)
-        let tools = isEmulator
-            ? (Self.builderTools + CapabilityCatalog.codexTools(for: builderAudience))
+        let config = UnifiedBuilderPolicy.configuration(
+            hasEmulatorCapability: host.hasEmulatorCapability || Emulator.shared.on,
+            isEmulatorTarget: phone?.isEmulator == true,
+            effectiveLocalRepo: host.effectiveLocalRepo?.path,
+            osWorkspaceURL: Emulator.shared.osWorkspaceURL?.path,
+            hasPairedPhysicalPhone: host.physicalPhone != nil,
+            baseInstructions: Self.builderInstructions
+        )
+        let tools = config.attachEmulatorTools
+            ? (Self.builderTools + CapabilityCatalog.codexTools(for: config.audience))
             : Self.builderTools
-        let instructions: String
-        if isEmulator && canModifyOS {
-            instructions = Self.builderInstructions + " When building for the local VioletOS Preview simulator, you have unified user-app AND OS-edit capabilities: use `emulator_os_build_app` (emu-fast), `emulator_apps_hotswap`, `emulator_apps_rollback`, `emulator_os_reset` for built-in OS edits (e.g. home tiles, music, settings), and `emulator_apps_launch`, `emulator_screenshot` (saves PNGs under screenshots/ inside this workspace), `emulator_ui_tree`, `emulator_ui_region_color`, `emulator_input_tap`, `emulator_input_swipe`, `emulator_input_home`, `emulator_logs`, `emulator_status`, and `emulator_apps_list` to verify visually."
-        } else if isEmulator {
-            instructions = Self.builderInstructions + " When building for the local VioletOS emulator, you may use `emulator_apps_launch`, `emulator_screenshot` (saves PNGs under screenshots/ inside this workspace), `emulator_input_tap`, `emulator_input_swipe`, `emulator_input_home`, `emulator_logs`, `emulator_status`, and `emulator_apps_list` to verify the built app visually after `install_app`."
-        } else {
-            instructions = Self.builderInstructions
-        }
-        let builder = Codex("builder", workspace: workspace, instructions: instructions, tools: tools)
+        let builder = Codex("builder", workspace: workspace, instructions: config.instructions, tools: tools)
         builder.architecture = architecture
         var denied = [support.deletingLastPathComponent(), codexHome]
         if host.hasLocalCheckout {
             denied.append(repo.appendingPathComponent("build/agent-workspace"))
         }
         builder.deniedDirectories = denied
+        let osRootURL: URL? = config.canModifyOS ? (host.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL) : nil
+        if let osRootURL {
+            builder.additionalWriteRoots = [osRootURL]
+        }
         builder.onStop = { [weak self, weak builder] in
             guard let self, let builder, self.builder === builder else { return }
             self.builder = nil
@@ -1410,7 +1444,7 @@ final class AgentModel: ObservableObject {
                 return
             }
             if let spec = CapabilityCatalog.spec(forToolName: tool) {
-                guard isEmulator, spec.audiences.contains(builderAudience) else {
+                guard config.attachEmulatorTools, spec.audiences.contains(config.audience) else {
                     return done(CapabilityError.forbidden("Tool '\(tool)' is not available for this builder target.").aiToolPayload())
                 }
                 var normalizedArgs = args
@@ -1424,10 +1458,10 @@ final class AgentModel: ObservableObject {
                     normalizedArgs["format"] = "json"
                 }
                 let context = CapabilityExecutionContext(
-                    caller: builderAudience,
+                    caller: config.audience,
                     supportDirectory: Emulator.shared.supportDirectory,
                     activeWorkspace: self.workspace,
-                    localRepo: self.host.effectiveLocalRepo,
+                    localRepo: osRootURL ?? self.host.writableOSRepo,
                     activePhoneKey: self.phone?.key,
                     isEmulatorTarget: true
                 )
@@ -1449,7 +1483,21 @@ final class AgentModel: ObservableObject {
             guard let self, let builder, self.builder === builder else { return }
             self.buildEnded(ok)
         }
-        builder.start(login: login, account: { _ in }, ready: ready)
+        if let osRootURL,
+           osRootURL.standardizedFileURL == Emulator.shared.osWorkspaceURL?.standardizedFileURL {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak builder] in
+                _ = try? HermeticToolchain.shared.osWorkspace.ensureSeeded()
+                if !FileManager.default.fileExists(atPath: osRootURL.path) {
+                    try? FileManager.default.createDirectory(at: osRootURL, withIntermediateDirectories: true)
+                }
+                DispatchQueue.main.async {
+                    guard let self, let builder, self.builder === builder else { return }
+                    builder.start(login: login, account: { _ in }, ready: ready)
+                }
+            }
+        } else {
+            builder.start(login: login, account: { _ in }, ready: ready)
+        }
     }
 
     /// The model phone apps ask (AppModel.swift): the builder's, as it becomes ready.
@@ -2289,13 +2337,15 @@ final class AgentModel: ObservableObject {
         host.update(p)
     }
 
-    func tick() {
-        let changedBro = reconcileBroAvailability()
+    @discardableResult
+    func tick() -> Bool {
+        let changedBro = (backendKind == .bro) ? reconcileBroAvailability() : false
         if !started {
-            if changedBro || BroAgent.hasPairToken() != localModels.contains(where: { $0.id == "bro-voice" }) {
-                refreshLocalModels()
+            if changedBro {
+                refreshLocalModels(notifyHost: false)
+                return true
             }
-            return
+            return false
         }
         // Keep a disconnected phone's worker briefly for reconnects and background results.
         if !online, phone?.isPrimary != true, let idleSince, Date().timeIntervalSince(idleSince) > 600,
@@ -2307,12 +2357,28 @@ final class AgentModel: ObservableObject {
             voiceReady = false
             voiceStarting = false
             if let key = phone?.key { host.configureAppModel(nil, for: key, label: "", login: nil) }
-            return
+            writeStatus()
+            return true
         }
-        checkTerminalLogin()
-        refreshModelProgress()
-        refreshLocalModels()
+        if terminalLogin != nil {
+            checkTerminalLogin()
+        }
+        if downloadingVoiceModels || voiceStarting || modelProgressPath != nil {
+            refreshModelProgress()
+        }
+        let needsModelRefresh = changedBro
+            || downloadingVoiceModels
+            || voiceStarting
+            || building != nil
+            || host.isModelsViewVisible
+        var modelsChanged = false
+        if needsModelRefresh {
+            let before = localModels
+            refreshLocalModels(notifyHost: false)
+            modelsChanged = (localModels != before)
+        }
         writeStatus()
+        return changedBro || modelsChanged
     }
 
     func sendModel(_ message: [String: Any]) { link.send(message) }
@@ -2396,10 +2462,11 @@ final class AgentModel: ObservableObject {
             }
             agent.phone(online: up)
             if up {
+                let locomoActive = Self.locomoFeatureEnabled && self.phone?.relay != PhoneLink.emulatorRelay && locomoApp != nil
                 var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
-                                            "agent_name": agentName, "shield": true, "locomo": locomoApp != nil,
+                                            "agent_name": agentName, "shield": true, "locomo": locomoActive,
                                             "llm": appModelAvailable]
-                if locomoApp != nil {
+                if locomoActive {
                     hello["locomo_lan"] = LocomoServer.shared.urls
                     hello["locomo_token"] = locomoToken
                 }
@@ -2518,6 +2585,10 @@ final class AgentModel: ObservableObject {
     }
 
     private func enableLocomo(_ url: URL) {
+        guard Self.locomoFeatureEnabled && phone?.relay != PhoneLink.emulatorRelay else {
+            locomoApp = nil
+            return
+        }
         do {
             try LocomoPlugin.verify(url)
             locomoApp = url
@@ -2758,7 +2829,7 @@ final class AgentModel: ObservableObject {
             let arch = phoneArch ?? phone?.architecture ?? "aarch64"
             host.promotionService.handlePhoneMessage(o, fromPhoneKey: phone?.key, targetArch: arch)
         case "phone_state_changed":
-            if let p = phone, p.relay != PhoneLink.emulatorRelay,
+            if let p = phone, p.relay != PhoneLink.emulatorRelay, host.physicalPhone?.key == p.key,
                let gen = PhoneTwinSyncEngine.parseUInt64(o["generation"]) {
                 let commit = (o["base_commit"] as? String) ?? ""
                 host.phoneTwinSync.handleStateChanged(phoneKey: p.key, generation: gen, baseCommit: commit)
@@ -2851,7 +2922,7 @@ final class AgentModel: ObservableObject {
                 phoneHelloDone = true
                 runQueuedMission()
                 missionBuilds.suffix(12).forEach(sendMissionStatus)
-                if let p = phone, p.relay != PhoneLink.emulatorRelay,
+                if let p = phone, p.relay != PhoneLink.emulatorRelay, host.physicalPhone?.key == p.key,
                    let twinSupported = o["twin"] as? Bool, twinSupported,
                    let gen = PhoneTwinSyncEngine.parseUInt64(o["state_generation"]) {
                     let baseCommit = (o["base_commit"] as? String) ?? ""
@@ -3001,8 +3072,12 @@ final class AgentModel: ObservableObject {
             return answer(["ok": true, "namespace": phone.key == host.legacyWorkspaceOwner ? "" : String(phone.key.prefix(12))])
         }
         if name == "emulator_capability" {
-            guard phone?.isEmulator == true else {
-                return answer(CapabilityError.forbidden("Emulator capabilities are only available when paired with the local emulator.").httpJSON)
+            guard UnifiedBuilderPolicy.shouldAllowEmulatorCapabilityCall(
+                hasEmulatorCapability: host.hasEmulatorCapability || Emulator.shared.on,
+                isEmulatorTarget: phone?.isEmulator == true,
+                osWorkspaceAvailable: Emulator.shared.osWorkspaceURL != nil
+            ) else {
+                return answer(CapabilityError.forbidden("Emulator capabilities are not available on this Mac.").httpJSON)
             }
             let rawCap = (args["capability"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard let capID = CapabilityID(rawValue: rawCap) ?? CapabilityCatalog.spec(forToolName: rawCap)?.id else {
@@ -3023,9 +3098,9 @@ final class AgentModel: ObservableObject {
             let context = CapabilityExecutionContext(
                 caller: .macChat,
                 supportDirectory: Emulator.shared.supportDirectory,
-                activeWorkspace: workspace,
-                localRepo: host.effectiveLocalRepo,
-                activePhoneKey: phone?.key,
+                activeWorkspace: host.emulatorTenant?.workspace ?? workspace,
+                localRepo: host.writableOSRepo,
+                activePhoneKey: host.emulatorPhone?.key ?? phone?.key,
                 isEmulatorTarget: true
             )
             Task { @MainActor in
@@ -3582,8 +3657,14 @@ final class AgentModel: ObservableObject {
             "local_models_loaded": summary.loadedModels.map(\.name),
             "last_timing": lastTiming ?? "", "lines": lines.suffix(8).map { ($0.user ? "user: " : "agent: ") + $0.text },
         ]
-        if let d = try? JSONSerialization.data(withJSONObject: s, options: .prettyPrinted) {
-            try? d.write(to: support.appendingPathComponent("status.json"), options: .atomic)
+        guard let d = try? JSONSerialization.data(withJSONObject: s, options: [.prettyPrinted, .sortedKeys]),
+              d != lastWrittenStatusData else {
+            return
+        }
+        lastWrittenStatusData = d
+        let dest = support.appendingPathComponent("status.json")
+        statusWriteQueue.async {
+            try? d.write(to: dest, options: .atomic)
         }
     }
 
