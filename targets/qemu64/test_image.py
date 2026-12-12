@@ -144,6 +144,17 @@ class AppBuild(unittest.TestCase):
         import build_python
         cls.initfs, cls.python = build_initfs, build_python
 
+    def test_cached_python_uses_builder_api(self):
+        api = "lib/python3.12/violet.py"
+        cache = "lib/python3.12/__pycache__/violet.cpython-312.pyc"
+        files = {"bin/python3": (b"interpreter", 0o100755), api: (b"old", 0o100644), cache: (b"old", 0o100644)}
+        self.initfs.refresh_python_api(files)
+        self.assertEqual(files[api][0], (self.initfs.ROOT / "apps/lib/python/violet.py").read_bytes())
+        self.assertNotIn(cache, files)
+        empty = {}
+        self.initfs.refresh_python_api(empty)
+        self.assertFalse(empty)
+
     def test_aarch32_keeps_the_original_choices(self):
         a = self.initfs.ARCHES["aarch32"]
         self.assertEqual(a["target"], "armv7-unknown-linux-musleabihf")

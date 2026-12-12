@@ -321,7 +321,7 @@ private struct AppCard: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(build.title).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
                 HStack(spacing: 4) {
-                    Text(builder.origin.displayLabel)
+                    Text(builder.origin.isEmulator ? "Preview" : builder.origin.displayLabel)
                         .font(Violet.text(11.5).weight(.medium))
                         .foregroundStyle(Violet.inkSoft)
                     Text("·")
