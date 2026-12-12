@@ -643,6 +643,21 @@ impl Store {
         self.commit_program(fs, m, name, title, time, &mut data, None)
     }
 
+    /// Persist a raw program (ELF or `#!` script) directly from a staged byte buffer
+    /// into the app store on `userdata` and mount it at `/apps/<name>`.
+    pub fn install_bytes(
+        &mut self,
+        fs: &mut Fs,
+        m: &mut dyn Medium,
+        name: &str,
+        title: &str,
+        time: u32,
+        data: &mut Vec<u8>,
+    ) -> Result<(usize, bool), &'static str> {
+        self.check_target(fs, name)?;
+        self.commit_program(fs, m, name, title, time, data, None)
+    }
+
     #[inline(never)]
     fn check_slot(&self, fs: &Fs, name: &str) -> Result<(), &'static str> {
         if self.sectors == 0 {
@@ -817,6 +832,7 @@ impl Store {
             if let Some(file) = fs.writable(&path, true, true, time) {
                 *file = program.unwrap_or_else(|| core::mem::take(data));
                 file.truncate(program_len);
+                file.shrink_to_fit();
             }
         }
         self.titles(fs, None);

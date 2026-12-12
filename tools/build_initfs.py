@@ -989,6 +989,17 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     files["etc/hosts"] = (b"127.0.0.1 localhost\n", 0o100644)
     files["etc/nsswitch.conf"] = (b"hosts: files dns\n", 0o100644)
     files["etc/ssl/certs/ca-certificates.crt"] = (certs_fut.result(), 0o100644)
+    # Bake OS git commit SHA for Phone Twin base_commit identification (zero Rust rebuild cost).
+    base_commit = os.environ.get("VIOLET_BASE_COMMIT", "").strip()
+    if not base_commit:
+        try:
+            r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                base_commit = r.stdout.strip()
+        except Exception:
+            base_commit = ""
+    if base_commit:
+        files["etc/violet-commit"] = (f"{base_commit}\n".encode(), 0o100444)
     # Optional "What's new" release notes for Home (never fails a build if absent).
     wn_override = os.environ.get("VIOLET_WHATS_NEW_FILE", "").strip()
     sys_ver = os.environ.get("VIOLET_SYSTEM_VERSION", "").strip()

@@ -159,6 +159,8 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     private var homeStartedAtUptime: DispatchTime?
     private var bootHealthyAtUptime: DispatchTime?
     private var launchGeneration = 0
+    private var twinAppliedLaunchGeneration = -1
+    private var lastTwinApplyAllPersisted = false
     private var stopEpoch: UInt64 = 0
     private var watchdogDispatchedForGen = -1
     private var activeResolved: ResolvedEmulatorSource?
@@ -2132,6 +2134,13 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 compositorTelemetry = ramInspector.readCompositorTelemetry()
                 powerState = ramInspector.readPowerState()
                 shmTelemetry = ramInspector.shmRing.readTelemetry()
+                let bootGen = currentLaunchGeneration()
+                if state == .running, ramInspector.shmRing.isGuestReady, twinAppliedLaunchGeneration != bootGen {
+                    twinAppliedLaunchGeneration = bootGen
+                    Task.detached(priority: .utility) {
+                        await AppDelegate.shared.phoneTwinSync.reapplyCachedMirrorIfNeeded()
+                    }
+                }
             }
             checkBootWatchdog()
         }
@@ -3303,6 +3312,24 @@ extension Emulator {
         return try Self.encodeCapabilityJSONObject(out)
     }
 
+    func captureMacWindowScreenshotPNG() async throws -> Data {
+        let png: Data? = await MainActor.run {
+            AppDelegate.shared.captureMainWindowPNG()
+        }
+        guard let png, !png.isEmpty else {
+            throw CapabilityError.unavailable("No visible Violet Agent window available to capture.")
+        }
+        return png
+    }
+
+    func twinStatusJSON() async throws -> Data {
+        let snap = AppDelegate.shared.phoneTwinSync.statusSnapshot()
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        return try enc.encode(snap)
+    }
+
     func osStatusJSON() async throws -> Data {
         try Self.encodeCapabilityJSON(currentOSStatus())
     }
@@ -3589,6 +3616,36 @@ extension Emulator {
             }
             return .json(try Self.encodeCapabilityJSONObject(out))
 
+        case .uiMacSendChat:
+            guard let obj = try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any],
+                  let text = obj["text"] as? String else {
+                throw CapabilityError.invalidArgument("Expected JSON object with 'text' string.")
+            }
+            let newChat = (obj["newChat"] as? Bool) ?? false
+            let result: [String: Any] = await MainActor.run {
+                AppDelegate.shared.sendMacChat(text: text, newChat: newChat)
+            }
+            return .json(try Self.encodeCapabilityJSONObject(result))
+
+        case .twinSync:
+            let obj = (try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any]) ?? [:]
+            let force = (obj["force"] as? Bool) ?? false
+            guard let phoneKey = await MainActor.run(body: { AppDelegate.shared.physicalPhone?.key }) else {
+                throw CapabilityError.unavailable("No paired physical Violet phone available for Phone Twin sync.")
+            }
+            let status = try await AppDelegate.shared.phoneTwinSync.syncNow(phoneKey: phoneKey, force: force)
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.sortedKeys]
+            enc.dateEncodingStrategy = .iso8601
+            return .json(try enc.encode(status))
+
+        case .twinResetStock:
+            let status = try await AppDelegate.shared.phoneTwinSync.resetToStock()
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.sortedKeys]
+            enc.dateEncodingStrategy = .iso8601
+            return .json(try enc.encode(status))
+
         case .osInitfsPatch:
             let input = try Self.decodeCapabilityInput(PatchInitfsInput.self, from: argumentsData)
             let pathCtx = context.pathValidatorContext
@@ -3766,10 +3823,33 @@ extension Emulator {
 
         case .appsUninstall:
             let input = try Self.decodeCapabilityInput(AppNameInput.self, from: argumentsData)
-            let message = try await uninstallApp(name: input.name)
+            let obj = (try? JSONSerialization.jsonObject(with: argumentsData) as? [String: Any]) ?? [:]
+            let target = (obj["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "preview"
+            let message: String
+            if target == "phone" {
+                let phone = await MainActor.run { AppDelegate.shared.physicalTenant }
+                guard let phone else {
+                    throw CapabilityError.unavailable("No paired physical Violet phone available.")
+                }
+                let cleanName = try CapabilityPathValidator.validateAppName(input.name)
+                message = try await withCheckedThrowingContinuation { cont in
+                    Task { @MainActor in
+                        phone.uninstallPhoneApp(cleanName) { ok, msg in
+                            if ok {
+                                cont.resume(returning: msg)
+                            } else {
+                                cont.resume(throwing: EmulatorControlError.internalError(msg))
+                            }
+                        }
+                    }
+                }
+            } else {
+                message = try await uninstallApp(name: input.name)
+            }
             return .json(try Self.encodeCapabilityJSONObject([
                 "ok": true,
                 "name": input.name,
+                "target": target,
                 "message": message,
             ]))
 
@@ -3798,7 +3878,7 @@ extension Emulator {
                 "bytes": data.count,
             ]))
 
-        case .status, .osStatus, .osInitfsList, .screenshot, .logs, .appsList, .glassStatus, .shmStats, .capabilitiesList, .uiTree, .uiRegionColor:
+        case .status, .osStatus, .osInitfsList, .screenshot, .logs, .appsList, .glassStatus, .shmStats, .capabilitiesList, .uiTree, .uiRegionColor, .uiMacWindowScreenshot, .twinStatus:
             throw CapabilityError.internalError("Fast-read capability '\(capability.rawValue)' routed to execute().")
         }
     }
@@ -4432,9 +4512,11 @@ struct PhonePanel: View {
     let close: () -> Void
     @ObservedObject private var host = AppDelegate.shared
     @ObservedObject private var promotions = AppDelegate.shared.promotionService
+    @ObservedObject private var phoneTwin = AppDelegate.shared.phoneTwinSync
     @State private var showingControls = false
     @State private var showingPromotionPopover = false
     @State private var promotingAll = false
+    @State private var twinActionBusy = false
     @State private var promotionNotice: String?
     @State private var quickText = ""
 
@@ -4444,7 +4526,14 @@ struct PhonePanel: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text("Violet").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
-                        EmulatorLayerBadge(status: emulator.osStatus)
+                        if phoneTwin.status.mode == .mirrored {
+                            EmulatorTwinBadge(generation: phoneTwin.status.appliedGeneration)
+                            if emulator.osStatus.layer != .stock {
+                                EmulatorLayerBadge(status: emulator.osStatus)
+                            }
+                        } else {
+                            EmulatorLayerBadge(status: emulator.osStatus)
+                        }
                         if emulator.on || emulator.state == .running {
                             EmulatorAccelBadge(
                                 accel: emulator.activeAccelerator,
@@ -4479,6 +4568,87 @@ struct PhonePanel: View {
                     emulator.clearHotSwapNotice()
                 }
                 .padding(.bottom, 6)
+            }
+
+            if let pending = phoneTwin.status.pendingChange {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Violet.live)
+                        .frame(width: 6, height: 6)
+                    Text("Phone changed")
+                        .font(Violet.text(12).weight(.medium))
+                        .foregroundStyle(Violet.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button(twinActionBusy || phoneTwin.status.syncing ? "Refreshing…" : "Refresh") {
+                        guard let key = phoneTwin.status.phoneKey ?? host.physicalPhone?.key else { return }
+                        twinActionBusy = true
+                        Task { @MainActor in
+                            defer { twinActionBusy = false }
+                            _ = try? await phoneTwin.syncNow(phoneKey: key, force: true)
+                        }
+                    }
+                    .buttonStyle(Pill(kind: .dark, height: 24))
+                    .disabled(twinActionBusy || phoneTwin.status.syncing)
+                    .help("Sync Preview to phone generation \(pending.generation)")
+                    .accessibilityIdentifier("phone_twin.refresh")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Violet.line, lineWidth: 1))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("phone_twin.banner")
+                .padding(.bottom, 6)
+                .transition(.opacity)
+            }
+
+            if phoneTwin.status.mode == .mirrored {
+                let phoneName = host.physicalPhone?.displayName ?? "Violet"
+                HStack(spacing: 6) {
+                    Text("Mirrored · \(phoneName)")
+                        .font(Violet.text(11))
+                        .foregroundStyle(Violet.inkSoft)
+                        .lineLimit(1)
+                        .help("Preview is mirroring \(phoneName) (generation \(phoneTwin.status.appliedGeneration)).")
+                    Spacer(minLength: 4)
+                    Button(twinActionBusy ? "Resetting…" : "Stock OS") {
+                        twinActionBusy = true
+                        Task { @MainActor in
+                            defer { twinActionBusy = false }
+                            _ = try? await phoneTwin.resetToStock()
+                        }
+                    }
+                    .buttonStyle(Pill(kind: .plain, height: 22))
+                    .disabled(twinActionBusy || phoneTwin.status.syncing)
+                    .help("Clear mirrored phone state and return Preview to stock VioletOS")
+                    .accessibilityIdentifier("phone_twin.reset_stock")
+                }
+                .padding(.bottom, 6)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("phone_twin.status_row")
+            } else if let mirrorPhoneKey = phoneTwin.status.phoneKey ?? host.physicalPhone?.key {
+                HStack(spacing: 6) {
+                    Text("Stock OS")
+                        .font(Violet.text(11))
+                        .foregroundStyle(Violet.inkSoft)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button(twinActionBusy || phoneTwin.status.syncing ? "Mirroring…" : "Mirror phone") {
+                        twinActionBusy = true
+                        Task { @MainActor in
+                            defer { twinActionBusy = false }
+                            _ = try? await phoneTwin.syncNow(phoneKey: mirrorPhoneKey, force: true)
+                        }
+                    }
+                    .buttonStyle(Pill(kind: .dark, height: 22))
+                    .disabled(twinActionBusy || phoneTwin.status.syncing)
+                    .help("Mirror your physical Violet phone's apps and appearance into Preview")
+                    .accessibilityIdentifier("phone_twin.sync_now")
+                }
+                .padding(.bottom, 6)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("phone_twin.status_row")
             }
 
             let activeDrafts = promotions.activePromotions
@@ -4539,6 +4709,7 @@ struct PhonePanel: View {
                     .padding(.vertical, 7)
                     .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Violet.line, lineWidth: 1))
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("promotion.bar")
 
                     if let promotionNotice, !promotionNotice.isEmpty {
@@ -4613,9 +4784,10 @@ struct PhonePanel: View {
         .padding(.horizontal, 16)
         .frame(width: 340)
         .frame(maxHeight: .infinity)
-        .accessibilityIdentifier("phone_panel")
         .background(Violet.side)
         .overlay(alignment: .leading) { Rectangle().fill(Violet.line).frame(width: 1) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("phone_panel")
         .animation(Violet.spring, value: building?.id)
         .sheet(isPresented: $showingControls) {
             EmulatorControlsView(emulator: emulator, close: { showingControls = false })
@@ -5000,5 +5172,125 @@ extension EnvironmentValues {
     var showPhone: () -> Void {
         get { self[ShowPhoneKey.self] }
         set { self[ShowPhoneKey.self] = newValue }
+    }
+}
+
+extension Emulator: PhoneTwinPreviewApplier {
+    func applyTwinDelta(
+        addedOrUpdatedApps: [TwinAppApplyItem],
+        removedAppNames: [String],
+        prefsFileURL: URL?,
+        clearPrefs: Bool
+    ) async throws {
+        var shmReady = ramInspector.isAttached && ramInspector.shmRing.isGuestReady
+        if !shmReady {
+            // Wait briefly for QEMU to finish booting VSHM rather than silently dropping the delta.
+            for _ in 0..<48 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if ramInspector.isAttached && ramInspector.shmRing.isGuestReady {
+                    shmReady = true
+                    break
+                }
+            }
+        }
+        guard shmReady else {
+            throw PhoneTwinError.applyFailed("Preview emulator VSHM is not ready yet.")
+        }
+        let allPersisted: Bool = try await Task.detached(priority: .userInitiated) { [ramInspector] in
+            let metadataNames: Set<String> = [".home", ".manifests"]
+            let regularRemovals = removedAppNames.filter { !metadataNames.contains($0) }
+            let metadataRemovals = removedAppNames.filter { metadataNames.contains($0) }
+            let regularApps = addedOrUpdatedApps.filter { !metadataNames.contains($0.name) }
+            let metadataFiles = addedOrUpdatedApps.filter { metadataNames.contains($0.name) }
+            var persistedAll = true
+
+            for name in regularRemovals {
+                _ = ramInspector.shmRing.uninstallApp(name: name)
+            }
+            for item in regularApps {
+                let data = try Data(contentsOf: item.fileURL)
+                // Phone Twin mirrors unpacked /apps/<name> entries (raw ELFs or #! scripts).
+                // Only route through the VBDL1 bundle installer if the payload actually starts with "VBDL1".
+                let isVBundle = data.count >= 5
+                    && data[0] == 0x56 && data[1] == 0x42 && data[2] == 0x44
+                    && data[3] == 0x4C && data[4] == 0x31
+                let res = ramInspector.shmRing.installArtifact(name: item.name, title: item.name, data: data, rawELF: !isVBundle)
+                if !res.ok {
+                    throw PhoneTwinError.applyFailed(res.errorMessage ?? "Failed to install mirrored app '\(item.name)' into Preview.")
+                }
+                if (res.json?["persisted"] as? Bool) != true {
+                    persistedAll = false
+                }
+            }
+            // Apply `/apps/.home` and `/apps/.manifests` AFTER installing app binaries so exact
+            // tile order and display-name casing from the phone are preserved verbatim.
+            for item in metadataFiles {
+                let data = try Data(contentsOf: item.fileURL)
+                let res = ramInspector.shmRing.installArtifact(name: item.name, title: item.name, data: data, rawELF: true)
+                if !res.ok {
+                    throw PhoneTwinError.applyFailed(res.errorMessage ?? "Failed to apply mirrored '\(item.path)' into Preview.")
+                }
+                if (res.json?["persisted"] as? Bool) != true {
+                    persistedAll = false
+                }
+            }
+            for name in metadataRemovals {
+                _ = ramInspector.shmRing.uninstallApp(name: name)
+            }
+            if let prefsFileURL {
+                let prefsData = try Data(contentsOf: prefsFileURL)
+                let res = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: prefsData)
+                if !res.ok {
+                    throw PhoneTwinError.applyFailed(res.errorMessage ?? "Failed to push mirrored prefs blob into Preview.")
+                }
+            } else if clearPrefs {
+                _ = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
+            }
+            return persistedAll
+        }.value
+        await MainActor.run {
+            self.lastTwinApplyAllPersisted = allPersisted
+            self.twinAppliedLaunchGeneration = self.currentLaunchGeneration()
+        }
+    }
+
+    func readPersistedTwinDiskState() async -> TwinDiskState? {
+        guard ramInspector.isAttached && ramInspector.shmRing.isGuestReady else { return nil }
+        return await Task.detached(priority: .userInitiated) { [ramInspector] in
+            let res = ramInspector.shmRing.readData(relativePath: "twin_disk_state.json", maxLen: 4096)
+            guard res.ok, !res.data.isEmpty else { return nil }
+            return try? JSONDecoder().decode(TwinDiskState.self, from: res.data)
+        }.value
+    }
+
+    func writePersistedTwinDiskState(_ state: TwinDiskState?) async {
+        let shouldPersist = await MainActor.run { self.lastTwinApplyAllPersisted }
+        guard ramInspector.isAttached && ramInspector.shmRing.isGuestReady else { return }
+        await Task.detached(priority: .userInitiated) { [ramInspector] in
+            if let state, shouldPersist, let data = try? JSONEncoder().encode(state) {
+                _ = ramInspector.shmRing.pushData(relativePath: "twin_disk_state.json", data: data)
+            } else {
+                _ = ramInspector.shmRing.pushData(relativePath: "twin_disk_state.json", data: Data())
+            }
+        }.value
+    }
+
+    func resetPreviewToStock(mirroredAppNames: [String]) async throws {
+        let shmReady = ramInspector.isAttached && ramInspector.shmRing.isGuestReady
+        if shmReady {
+            await Task.detached(priority: .userInitiated) { [ramInspector] in
+                let metadataNames: Set<String> = [".home", ".manifests"]
+                for name in mirroredAppNames where !metadataNames.contains(name) {
+                    _ = ramInspector.shmRing.uninstallApp(name: name)
+                }
+                _ = ramInspector.shmRing.uninstallApp(name: ".home")
+                _ = ramInspector.shmRing.uninstallApp(name: ".manifests")
+                _ = ramInspector.shmRing.pushData(relativePath: "twin_disk_state.json", data: Data())
+                _ = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
+                _ = ramInspector.shmRing.pushData(relativePath: "home.layout", data: Data())
+            }.value
+        }
+        let running = await MainActor.run { self.on }
+        _ = try await resetOS(rebootIfRunning: running)
     }
 }
