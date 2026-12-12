@@ -128,9 +128,9 @@ enum BroGatingHost {
     }
 
     private static func testBackendKindGating() throws {
-        assertEqual(AgentBackendKind.availableCases(hasBroPairToken: false), [.local],
+        assertEqual(AgentBackendKind.availableCases(hasBroPairToken: false), [.local, .codex],
                     "availableCases without token must exclude .bro")
-        assertEqual(AgentBackendKind.availableCases(hasBroPairToken: true), [.local, .bro],
+        assertEqual(AgentBackendKind.availableCases(hasBroPairToken: true), [.local, .codex, .bro],
                     "availableCases with token must include .local and .bro")
 
         assertEqual(AgentBackendKind.resolved(.local, hasBroPairToken: false), .local,
@@ -157,51 +157,29 @@ enum BroGatingHost {
     }
 
     private static func testLiveModelChoicesAndPickAction() throws {
-        // Without token: Bro is omitted; stale .bro falls back cleanly to local or codex selection.
-        let noTokenLocal = AgentModelChoices.liveChoices(backendKind: .local, signedIn: false, hasBroPairToken: false)
-        assertEqual(noTokenLocal.map(\.id), ["local", "codex"], "Bro hidden when token missing")
-        assertEqual(noTokenLocal.filter(\.selected).map(\.id), ["local"], "local selected when signed out")
-
-        let noTokenCodex = AgentModelChoices.liveChoices(backendKind: .local, signedIn: true, hasBroPairToken: false)
-        assertEqual(noTokenCodex.map(\.id), ["local", "codex"], "Bro hidden when signed in without token")
-        assertEqual(noTokenCodex.filter(\.selected).map(\.id), ["codex"], "codex selected when signed in")
-
-        let noTokenStaleBroSignedOut = AgentModelChoices.liveChoices(backendKind: .bro, signedIn: false, hasBroPairToken: false)
-        assertEqual(noTokenStaleBroSignedOut.map(\.id), ["local", "codex"], "Bro hidden even for stale .bro")
-        assertEqual(noTokenStaleBroSignedOut.filter(\.selected).map(\.id), ["local"],
-                    "stale .bro signed out falls back to local selection")
-
-        let noTokenStaleBroSignedIn = AgentModelChoices.liveChoices(backendKind: .bro, signedIn: true, hasBroPairToken: false)
-        assertEqual(noTokenStaleBroSignedIn.map(\.id), ["local", "codex"], "Bro hidden for stale .bro signed in")
-        assertEqual(noTokenStaleBroSignedIn.filter(\.selected).map(\.id), ["codex"],
-                    "stale .bro signed in falls back to codex selection")
-
-        assertEqual(AgentModelChoices.pickActionBackend(for: "bro", hasBroPairToken: false), .local,
-                    "picking bro without token must resolve to .local")
-        assertEqual(AgentModelChoices.pickActionBackend(for: "local", hasBroPairToken: false), .local,
-                    "picking local without token resolves to .local")
-        assertEqual(AgentModelChoices.pickActionBackend(for: "codex", hasBroPairToken: false), .local,
-                    "picking codex without token resolves to .local")
-
-        // With token: Bro is shown and selectable.
-        let withTokenLocal = AgentModelChoices.liveChoices(backendKind: .local, signedIn: false, hasBroPairToken: true)
-        assertEqual(withTokenLocal.map(\.id), ["local", "codex", "bro"], "Bro shown when token exists")
-        assertEqual(withTokenLocal.filter(\.selected).map(\.id), ["local"], "local selected with token")
-
-        let withTokenCodex = AgentModelChoices.liveChoices(backendKind: .local, signedIn: true, hasBroPairToken: true)
-        assertEqual(withTokenCodex.map(\.id), ["local", "codex", "bro"], "Bro shown with codex")
-        assertEqual(withTokenCodex.filter(\.selected).map(\.id), ["codex"], "codex selected with token")
-
-        let withTokenBro = AgentModelChoices.liveChoices(backendKind: .bro, signedIn: true, hasBroPairToken: true)
-        assertEqual(withTokenBro.map(\.id), ["local", "codex", "bro"], "Bro shown when active")
-        assertEqual(withTokenBro.filter(\.selected).map(\.id), ["bro"], "bro selected when active")
-
-        assertEqual(AgentModelChoices.pickActionBackend(for: "bro", hasBroPairToken: true), .bro,
-                    "picking bro with token resolves to .bro")
-        assertEqual(AgentModelChoices.pickActionBackend(for: "local", hasBroPairToken: true), .local,
-                    "picking local with token resolves to .local")
-        assertEqual(AgentModelChoices.pickActionBackend(for: "codex", hasBroPairToken: true), .local,
-                    "picking codex with token resolves to .local")
+        // Signing in makes ChatGPT available without changing the owner's selection.
+        // The same explicit selection survives signed-out, signed-in and token changes.
+        for signedIn in [false, true] {
+            for token in [false, true] {
+                let expectedIDs = token ? ["local", "codex", "bro"] : ["local", "codex"]
+                for backend in [AgentBackendKind.local, .codex, .bro] {
+                    let choices = AgentModelChoices.liveChoices(backendKind: backend, signedIn: signedIn,
+                                                               hasBroPairToken: token)
+                    assertEqual(choices.map(\.id), expectedIDs, "Only Bro requires a pair token")
+                    let expected = backend == .bro && !token ? "local" : backend.rawValue
+                    assertEqual(choices.filter(\.selected).map(\.id), [expected],
+                                "Selection must depend on intent, never account sign-in")
+                }
+                assertEqual(AgentModelChoices.pickActionBackend(for: "codex", hasBroPairToken: token), .codex,
+                            "Explicit ChatGPT selection must persist as its own backend")
+                assertEqual(AgentModelChoices.pickActionBackend(for: "local", hasBroPairToken: token), .local,
+                            "Explicit Violet must remain local")
+                assertEqual(AgentModelChoices.pickActionBackend(for: "bro", hasBroPairToken: token),
+                            token ? .bro : .local, "Bro availability follows its token")
+                assertEqual(AgentBackendKind.resolved(fromStored: "codex", hasBroPairToken: token), .codex,
+                            "Restart must restore ChatGPT independently of Bro availability")
+            }
+        }
 
         // Verify default-parameter behavior with process environment.
         let fm = FileManager.default
@@ -219,7 +197,7 @@ enum BroGatingHost {
         }
 
         setenv("BRO_PAIR_TOKEN_PATH", "", 1)
-        assertEqual(AgentBackendKind.availableCases(), [.local], "default availableCases hides Bro when env empty")
+        assertEqual(AgentBackendKind.availableCases(), [.local, .codex], "default availableCases hides Bro when env empty")
         assertEqual(AgentModelChoices.liveChoices(backendKind: .bro, signedIn: false).map(\.id), ["local", "codex"],
                     "default liveChoices hides Bro when env empty")
         assertEqual(AgentModelChoices.pickActionBackend(for: "bro"), .local,
@@ -228,7 +206,7 @@ enum BroGatingHost {
         let tokenFile = root.appendingPathComponent("pair-token")
         try Data("token-xyz\n".utf8).write(to: tokenFile)
         setenv("BRO_PAIR_TOKEN_PATH", tokenFile.path, 1)
-        assertEqual(AgentBackendKind.availableCases(), [.local, .bro], "default availableCases shows Bro when token valid")
+        assertEqual(AgentBackendKind.availableCases(), [.local, .codex, .bro], "default availableCases shows Bro when token valid")
         assertEqual(AgentModelChoices.liveChoices(backendKind: .bro, signedIn: false).map(\.id), ["local", "codex", "bro"],
                     "default liveChoices shows Bro when token valid")
         assertEqual(AgentModelChoices.pickActionBackend(for: "bro"), .bro,

@@ -20,6 +20,40 @@ struct Line: Identifiable {
 }
 
 final class AgentModel: ObservableObject {
+    /// Cloud typing remains available without local speech downloads. Each device
+    /// owns a separate thread, workspace and transcript rather than the Mac singleton.
+    lazy var typedChat: MacChat = {
+        let chat = MacChat(codexHome: codexHome, workspace: support.appendingPathComponent("typed-chat"))
+        chat.onConversationChanged = { [weak self] lines in self?.syncTypedChat(lines) }
+        return chat
+    }()
+
+    private func syncTypedChat(_ lines: [MacChat.Line]) {
+        let source = ConversationLedger.sourceKey(for: self)
+        let mapped = lines.map { UnifiedChatSourceLine(id: $0.id, user: $0.user, text: $0.text, at: $0.at, sourceKey: source) }
+        ChatStore.of(self).syncSource(key: source + ":typed", lines: mapped)
+    }
+
+    var activeConversationContext: [SavedLine] {
+        DeviceCoexistence.conversationContext(sourceKey: ConversationLedger.sourceKey(for: self),
+                                             lines: ChatStore.of(self).unifiedLiveLines)
+    }
+
+    func prepareTypedChat() {
+        syncTypedChat(typedChat.lines)
+        typedChat.setConversationContext(activeConversationContext)
+    }
+
+    /// Use the private cloud thread only when speech is unavailable. Startup of
+    /// an installed voice worker keeps its existing per-device route.
+    var usesTypedChat: Bool { backendKind == .codex && (!speechEnabled || !voiceModelsDownloaded || typedChat.busy) }
+
+    func activateVoiceConversation() {
+        guard backendKind == .codex else { return }
+        typedChat.pause()
+        (agent as? VoiceAgent)?.setConversation(activeConversationContext.map { ["user": $0.user, "text": $0.text] })
+    }
+
     private let handsetDictation = HandsetDictation()
     enum CodexSignIn { case checking, required, inBrowser, signedIn }
 
@@ -56,9 +90,8 @@ final class AgentModel: ObservableObject {
     var workspaceFailed: Bool { !workspaceReady && !workspacePreparing }
     var workspaceCanRetry: Bool { workspaceFailed }
     var voiceCanStart: Bool {
-        speechEnabled && backendKind == .local && !voiceReady && !voiceStarting
-            && LocalModelStartup.canStart(snapshot: modelInstallSnapshot, speechInstalled: voiceModelsDownloaded,
-                                          inklingInstalled: inklingAssetsInstalled)
+        speechEnabled && backendKind != .bro && !voiceReady && !voiceStarting
+            && voiceModelsDownloaded && (backendKind == .codex || inklingAssetsInstalled)
     }
     var localSetupHint: String? {
         backendKind == .local ? LocalModelStartup.waitHint(modelInstallSnapshot) : nil
@@ -717,13 +750,13 @@ final class AgentModel: ObservableObject {
         // Installer completion runs before its final snapshot is published. Resume on
         // the next main turn so readiness sees both verified units and the updated queue.
         Task { @MainActor [weak self] in
-            guard let self, self.started, self.phone != nil, self.backendKind == .local else { return }
+            guard let self, self.started, self.phone != nil, self.backendKind != .bro else { return }
             self.startVoiceModels()
         }
     }
 
     func runModelDownload() {
-        guard modelSetupEnabled, backendKind == .local, !downloadingVoiceModels else { return }
+        guard modelSetupEnabled, backendKind != .bro, !downloadingVoiceModels else { return }
         downloadingVoiceModels = true
         modelSetupMessage = nil
         modelDownloadProgress = ModelDownloadProgress(title: "Preparing voice model setup", step: 1, stages: 3)
@@ -772,9 +805,10 @@ final class AgentModel: ObservableObject {
 
     func startVoiceModels() {
         guard voiceCanStart, !downloadingVoiceModels else { return }
-        if !forceLocalInkling, let activeLogin {
-            startHybridInklingAndCodex(login: activeLogin)
-        } else {
+        if backendKind == .codex {
+            if let activeLogin { startChatGPTVoice(login: activeLogin) }
+            else { speechState = "Sign in to ChatGPT on your Mac." }
+        } else if backendKind == .local {
             startLocalInklingStack()
         }
     }
@@ -802,13 +836,14 @@ final class AgentModel: ObservableObject {
     }
 
     func retryInkling() {
-        guard backendKind == .local, speechEnabled else { return }
+        guard backendKind != .bro, speechEnabled else { return }
         modelActionMessage = nil
         inklingStartupError = nil
         refreshLocalModels(forceProbe: true)
-        if !forceLocalInkling, let activeLogin {
-            startHybridInklingAndCodex(login: activeLogin)
-        } else {
+        if backendKind == .codex {
+            if let activeLogin { startChatGPTVoice(login: activeLogin) }
+            else { speechState = "Sign in to ChatGPT on your Mac." }
+        } else if backendKind == .local {
             startLocalInklingStack()
         }
     }
@@ -905,6 +940,11 @@ final class AgentModel: ObservableObject {
     }
 
     func setBackend(_ kind: AgentBackendKind) {
+        host.setConversationBackend(kind, source: self)
+    }
+
+    /// Apply a choice that HostModel has already saved for this device.
+    func applySavedBackend(_ kind: AgentBackendKind) {
         let target = AgentBackendKind.resolved(kind, hasBroPairToken: BroAgent.hasPairToken())
         if kind == .bro && target != .bro {
             log("Rejecting voice backend switch to bro: pixel-voice pair token is unavailable")
@@ -912,16 +952,19 @@ final class AgentModel: ObservableObject {
         guard target != backendKind else { return }
         log("Switching voice backend from \(backendKind.rawValue) to \(target.rawValue)")
         resetVoiceBackend(to: target)
-        updateProfile { $0.backend = target.rawValue }
         switch target {
         case .bro:
-            if speechEnabled { startBro() }
+            if started && speechEnabled { startBro() }
         case .local:
             if started && speechEnabled {
                 if voiceModelsDownloaded { startVoiceModels() }
                 else { downloadVoiceModels() }
             }
+        case .codex:
+            if started && speechEnabled && voiceModelsDownloaded { startVoiceModels() }
         }
+        if target == .codex { prepareTypedChat() }
+        else { typedChat.pause() }
         refreshLocalModels()
     }
 
@@ -1003,19 +1046,20 @@ final class AgentModel: ObservableObject {
     }
 
     private func startVoice(login: CodexLogin?, nanoPort: Int) {
-        guard phone != nil, started, speechEnabled, backendKind == .local, voiceModelsDownloaded, !downloadingVoiceModels else { return }
+        guard phone != nil, started, speechEnabled, backendKind != .bro, voiceModelsDownloaded, !downloadingVoiceModels else { return }
         agent.terminate()
         modelStartupDetail = "Loading voice models on this Mac…"
         voiceReady = false
         let voice = VoiceAgent()
         agent = voice
         wireBackend(voice, label: "Violet")
-        speechState = login == nil ? "Starting Violet (Local Inkling)…" : "Starting Violet (Inkling + Codex)…"
+        speechState = backendKind == .codex ? "Starting ChatGPT…" : "Starting Violet (Local Inkling)…"
         voiceStarting = true
         let emulatorTools = host.hasEmulatorCapability || phone?.isEmulator == true || Emulator.shared.osWorkspaceURL != nil
         if voice.start(repo: repo, support: host.support, workspace: workspace, profile: voiceProfile, name: agentName, voice: phone?.voice,
-                       log: support.appendingPathComponent("voice.log"), login: login, nanoPort: nanoPort,
+                       log: support.appendingPathComponent("voice.log"), login: login, assistant: backendKind, nanoPort: nanoPort,
                        emulatorTools: emulatorTools) {
+            voice.setConversation(activeConversationContext.map { ["user": $0.user, "text": $0.text] })
             voice.phone(online: online)
             voice.setSpeakMacReplies(phoneSpeakMacReplies)
         }
@@ -1046,6 +1090,12 @@ final class AgentModel: ObservableObject {
         replyText = [:]
         pendingBuildLink = nil
         textTurnStatus = .idle
+        typedChat.newChat()
+        if let voice = agent as? VoiceAgent { voice.setConversation([]) }
+        else if backendKind == .bro {
+            resetVoiceBackend(to: .bro)
+            if started && speechEnabled { startBro() }
+        }
         if wasActive {
             suppressInterruptedAssistantTurn = true
             agent.interrupt()
@@ -1079,7 +1129,7 @@ final class AgentModel: ObservableObject {
             voiceStarting = false
             voiceReady = true
             lastPhoneVoiceNotice = nil
-            if backendKind == .local { voiceModelsDownloaded = true }
+            if backendKind != .bro { voiceModelsDownloaded = true }
             agent.setSpeakMacReplies(phoneSpeakMacReplies)
             (agent as? VoiceAgent)?.instructionSettings()
             if backendKind == .bro {
@@ -1360,7 +1410,8 @@ final class AgentModel: ObservableObject {
                 self.setAppBackend(.codex(home: login.home.path, provider: nil), label: "ChatGPT")
                 self.dismissCodexBuildOffer()
                 if self.codexConnectionMessage != nil { self.reportCodexConnection("ChatGPT connected.") }
-                if self.speechEnabled && self.backendKind == .local { self.startHybridInklingAndCodex(login: login) }
+                if self.speechEnabled && self.backendKind == .codex { self.startChatGPTVoice(login: login) }
+                else if self.speechEnabled && self.backendKind == .local { self.startLocalInklingStack() }
             } else {
                 self.activeLogin = nil
                 self.appCodex = nil
@@ -1533,12 +1584,10 @@ final class AgentModel: ObservableObject {
         refreshLocalModels()
     }
 
-    /// Mode B: Local Inkling (fast local chat when available) + Codex CLI (tools, builds, journal).
-    private func startHybridInklingAndCodex(login: CodexLogin) {
-        startInklingServer { [weak self] server, ready in
-            guard let self, self.backendKind == .local, self.activeLogin != nil, ready else { return }
-            self.startVoice(login: login, nanoPort: server.port)
-        }
+    /// ChatGPT owns every turn when selected. Local speech models provide audio only.
+    private func startChatGPTVoice(login: CodexLogin) {
+        guard backendKind == .codex, activeLogin != nil, !forceLocalInkling else { return }
+        startVoice(login: login, nanoPort: nanoServer?.port ?? 8080)
     }
 
     private func startInklingServer(onReady: @escaping (NanoServer, Bool) -> Void) {
@@ -1617,22 +1666,34 @@ final class AgentModel: ObservableObject {
         return true
     }
 
-    /// Mode A (default): 100%-local Inkling 2 Mini for voice conversation, tools, and app builds.
+    /// Violet always uses local speech and Inkling first. A connected account enables delegation.
     private func startLocalInklingStack() {
+        guard backendKind == .local else {
+            if backendKind == .codex {
+                agent.terminate()
+                voiceReady = false
+                voiceStarting = false
+                speechState = "Sign in to ChatGPT on your Mac."
+            }
+            return
+        }
         if codexSignIn != .signedIn {
             codexState = "Starting Local Inkling 2 Mini server…"
         }
         startInklingServer { [weak self] server, ready in
-            guard let self, self.activeLogin == nil || self.forceLocalInkling else { return }
+            guard let self, self.backendKind == .local else { return }
             guard ready else {
                 self.codexState = "Local Inkling server unavailable on port \(server.port)"
                 self.setAppBackend(nil, label: "")
                 self.runQueuedMission()
                 return
             }
-            self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
-            self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
-            self.startVoice(login: nil, nanoPort: server.port)
+            let login = self.forceLocalInkling ? nil : self.activeLogin
+            if login == nil {
+                self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
+                self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
+            }
+            self.startVoice(login: login, nanoPort: server.port)
             self.runQueuedMission()
         }
     }
@@ -2772,7 +2833,8 @@ final class AgentModel: ObservableObject {
     private var phoneVoiceUnavailable: String? {
         guard !voiceReady else { return nil }
         if inklingStartupError != nil { return "Inkling 2 Mini is unavailable. Check Violet on your Mac." }
-        if backendKind == .local && !voiceModelsDownloaded {
+        if backendKind == .codex && codexSignIn != .signedIn { return "Sign in to ChatGPT on your Mac." }
+        if backendKind != .bro && !voiceModelsDownloaded {
             if downloadingVoiceModels { return "Downloading voice models on your Mac…" }
             if modelSetupMessage != nil { return "Model download failed. Check Violet on your Mac." }
             return "Voice models need setup. Open Violet on your Mac."

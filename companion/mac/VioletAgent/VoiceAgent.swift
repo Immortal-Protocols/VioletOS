@@ -117,6 +117,7 @@ final class VoiceAgent: VoiceBackend {
         voice: String?,
         log: URL,
         login: CodexLogin?,
+        assistant: AgentBackendKind,
         nanoPort: Int,
         emulatorTools: Bool = false
     ) -> Bool {
@@ -137,6 +138,8 @@ final class VoiceAgent: VoiceBackend {
             "--profile", profile.path,
             "--model-socket", socket.path,
             "--name", name,
+            "--assistant", assistant == .codex ? "codex" : (login == nil ? "local" : "hybrid"),
+            "--conversation-context-required",
         ]
         if let voice { args += ["--voice", voice] }
         if login == nil { args.append("--local-only") }
@@ -146,6 +149,7 @@ final class VoiceAgent: VoiceBackend {
 
         var environment = login?.environment ?? ProcessInfo.processInfo.environment
         if let login {
+            environment.removeValue(forKey: "VIOLET_LOCAL_ONLY")
             environment["VIOLET_CODEX_BIN"] = login.binary
             environment["VIOLET_CODEX_WRAPPER"] = repo.appendingPathComponent("companion/mac/voice/codex.sh").path
         } else {
@@ -239,6 +243,10 @@ final class VoiceAgent: VoiceBackend {
     func setSpeakMacReplies(_ enabled: Bool) { command(["cmd": "speak_mac_replies", "on": enabled]) }
     func client(_ msg: [String: Any]) { command(["cmd": "client", "msg": msg]) }
     func text(_ t: String, origin: TurnOrigin) { command(["cmd": "text", "text": t, "origin": origin.rawValue]) }
+    /// Replaces provider context with the current device's active chat only.
+    func setConversation(_ lines: [[String: Any]]) {
+        command(["cmd": "conversation", "lines": lines])
+    }
     func interrupt() { command(["cmd": "interrupt"]) }
     func instructionSettings() { command(["cmd": "instructions"]) }
     func rename(_ name: String) { command(["cmd": "rename", "name": name]) }

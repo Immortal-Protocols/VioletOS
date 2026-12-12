@@ -304,7 +304,7 @@ struct ModelMenu: View {
     /// where a provider answers from, shown next to its name
     private static func place(of provider: String) -> String {
         switch provider {
-        case "local": return "local"
+        case "local": return ""
         case "codex", "chatgpt", "bro": return "cloud"
         default: return ""
         }
@@ -320,9 +320,11 @@ struct ModelMenu: View {
                         if m.selected, hasModels {
                             withAnimation(Violet.spring) { folded.toggle() }
                         } else if m.selected {
+                            // A paired handset may still have its previous assistant.
+                            // Reapply the selection without leaving the current chat.
+                            if m.id == "bro" || m.id == "local" { pick(m.id) }
                             close()
                         } else if inChat {
-                            // another provider keeps its own conversation: say so before leaving this one
                             withAnimation(Violet.spring) { confirming = confirming == m.id ? nil : m.id }
                         } else {
                             pick(m.id)
@@ -334,7 +336,8 @@ struct ModelMenu: View {
                     .buttonStyle(MenuRow())
                     if confirming == m.id {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Switching to \(m.name) starts a new chat. This one stays in Chats, to go back to.")
+                            let involvesBro = m.id == "bro" || models.contains { $0.id == "bro" && $0.selected }
+                            Text(involvesBro ? "Bro has separate conversation history." : "Switch to \(m.name) for this conversation?")
                                 .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
                                 .fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 8) {

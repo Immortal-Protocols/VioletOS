@@ -256,6 +256,17 @@ final class HostModel: ObservableObject {
             return MacFacts.live(installed: installed, volume: FileManager.default.homeDirectoryForCurrentUser)
         })
         onboarding.startLocalInstall = { [weak self] in self?.installAllLocalVoice() }
+        onboarding.selectConversationAssistant = { [weak self] path in
+            guard let self, let path else { return }
+            // Completing setup is an explicit choice. Loading an older onboarding
+            // record never invokes this callback or changes existing profiles.
+            let selected: AgentBackendKind = path == .chatGPT ? .codex : .local
+            self.saved.preferredConversationBackend = selected.rawValue
+            Store.save(self.saved)
+            if let key = self.shownPhone?.key, let tenant = self.tenants[key] {
+                self.setConversationBackend(selected, source: tenant)
+            }
+        }
 
         promotionService.sendPhoneJSON = { [weak self] phoneKey, payload in
             guard let self, let tenant = self.tenants[phoneKey], tenant.online else { return false }
@@ -1238,6 +1249,23 @@ final class HostModel: ObservableObject {
         tenant.configureCommandLine(args)
     }
 
+    /// Apply the unified picker to an explicit, stable set of saved device identities.
+    /// Persist before restarting sessions so offline devices and future tenants
+    /// receive the same selection, including a repeated pick that repairs drift.
+    func setConversationBackend(_ kind: AgentBackendKind, source: AgentModel) {
+        guard let key = source.phone?.key, tenants[key] === source else { return }
+        let target = AgentBackendKind.resolved(kind, hasBroPairToken: BroAgent.hasPairToken())
+        let keys = saved.selectConversationBackend(target.rawValue, sourceKey: key)
+        guard !keys.isEmpty else { return }
+        Store.save(saved)
+        for key in keys {
+            guard let phone = saved.phones.first(where: { $0.key == key }),
+                  let tenant = tenants[key] else { continue }
+            tenant.phone = phone
+            tenant.applySavedBackend(target)
+        }
+    }
+
     func update(_ phone: PairedPhone) {
         guard let i = saved.phones.firstIndex(where: { $0.key == phone.key }) else { return }
         var normalized = phone
@@ -1291,7 +1319,7 @@ final class HostModel: ObservableObject {
     }
 
     func requestModels(for tenant: AgentModel) {
-        guard tenant.modelSetupEnabled, tenant.backendKind == .local else { return }
+        guard tenant.modelSetupEnabled, tenant.backendKind != .bro else { return }
         // ChatGPT alone was chosen at setup: pairing a phone downloads nothing
         if setup?.record.path == .chatGPT { return }
         modelInstaller.install(modelID: "voice-vad")

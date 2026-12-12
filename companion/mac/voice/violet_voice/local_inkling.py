@@ -382,6 +382,13 @@ class LocalInklingChat:
         with self._lock:
             self.history.clear()
 
+    def replace_history(self, lines: list[dict]) -> None:
+        with self._lock:
+            self.history = [
+                {"role": "user" if row["user"] else "assistant", "content": row["text"]}
+                for row in lines[-2 * MAX_HISTORY_TURNS:]
+            ]
+
     def _trim(self) -> None:
         if len(self.history) > MAX_HISTORY_TURNS * 2:
             self.history = self.history[-MAX_HISTORY_TURNS * 2:]

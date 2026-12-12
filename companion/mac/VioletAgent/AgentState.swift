@@ -350,6 +350,7 @@ final class UnifiedConversationObserver: ObservableObject {
                 tenant.$online.sink { [weak self] _ in self?.objectWillChange.send() },
                 tenant.$phoneApps.sink { [weak self] _ in self?.objectWillChange.send() },
                 tenant.$phoneAppsSyncing.sink { [weak self] _ in self?.objectWillChange.send() },
+                tenant.typedChat.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() },
                 tenant.$backendKind.sink { [weak self] _ in self?.objectWillChange.send() },
                 tenant.$agentName.sink { [weak self] _ in self?.objectWillChange.send() },
                 ledger.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() },
@@ -366,7 +367,7 @@ struct LiveConversation: View {
     @ObservedObject var chats: ChatStore
     @ObservedObject private var observer: UnifiedConversationObserver
     /// ChatGPT on this Mac, which talks when the phone's own agent is not running here
-    @ObservedObject private var mac = MacChat.shared
+    @ObservedObject private var mac: MacChat
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
     @ObservedObject private var host = AppDelegate.shared
 
@@ -377,6 +378,7 @@ struct LiveConversation: View {
 
     init(model: AgentModel, discreet: Bool, draft: Binding<String>, pair: @escaping () -> Void) {
         self.model = model
+        self.mac = model.typedChat
         self.ledger = ConversationLedger.of(model)
         self.chats = ChatStore.of(model)
         self.observer = UnifiedConversationObserver.of(model.host)
@@ -391,8 +393,11 @@ struct LiveConversation: View {
         }
         .sheet(isPresented: $addingModel) { AddModelSheet(model: model, close: { addingModel = false }) }
         // ChatGPT is the one talking here: it starts now, not with the first message, so the chat is ready to be told so
-        .onAppear { if useMac { mac.start() } }
-        .onChange(of: useMac) { _, now in if now { mac.start() } }
+        .onAppear { if useMac { model.prepareTypedChat(); mac.start() } }
+         .onChange(of: useMac) { _, now in
+            if now { model.prepareTypedChat(); mac.start() }
+            else { model.activateVoiceConversation() }
+        }
         .onChange(of: mac.status) { _, now in if useMac && now == .off { mac.start() } }
         // apps written on this Mac before the phone was paired are built on it now, once the target phone is ready
         .task(id: handoffReadinessKey) {
@@ -443,15 +448,19 @@ struct LiveConversation: View {
                 || tenant.streamingReply != nil
                 || ConversationLedger.of(tenant).live != nil
         } ?? model
-        s.agentName = AgentBackendKind.resolved(activeSpeakerTenant.backendKind, hasBroPairToken: BroAgent.hasPairToken()) == .bro
-            ? "Bro"
-            : activeSpeakerTenant.agentName
+        switch AgentBackendKind.resolved(activeSpeakerTenant.backendKind, hasBroPairToken: BroAgent.hasPairToken()) {
+        case .bro: s.agentName = "Bro"
+        case .codex: s.agentName = "ChatGPT"
+        case .local: s.agentName = activeSpeakerTenant.agentName
+        }
         s.phoneName = model.phone?.displayName ?? "your phone"
         s.online = model.online || tenants.contains(where: \.online)
         s.discreet = discreet
         s.canCompose = model.canCompose
         s.chatReady = model.canCompose || (useMac && mac.status == .ready)
-        s.composeHint = model.speechEnabled ? "Available when the models are running" : "The agent is off on this Mac"
+        s.composeHint = model.backendKind == .codex && model.codexSignIn != .signedIn
+            ? "Sign in to ChatGPT to send messages here."
+            : (model.speechEnabled ? "Available when the models are running" : "The agent is off on this Mac")
         // local models alone were chosen at setup: while they arrive, say so (nothing asks for ChatGPT)
         if localOnly, !model.canCompose {
             s.composeHint = model.localSetupHint ?? (host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady
@@ -525,7 +534,7 @@ struct LiveConversation: View {
     }
 
     /// the phone's own agent is not running on this Mac (no voice server or local models): ChatGPT talks instead
-    private var useMac: Bool { !model.canCompose && MacChat.available && !localOnly }
+    private var useMac: Bool { model.usesTypedChat }
 
     /// local models alone were chosen at setup: ChatGPT does not stand in for them
     private var localOnly: Bool { onboarding.record.path == .local }
@@ -579,11 +588,10 @@ struct LiveConversation: View {
         a.stopBuild = { id in if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) } else { model.stopBuilder() } }
         a.addModel = { addingModel = true }
         a.pickModel = { id in
-            if useMac && id == "codex" { return }
             switch id {
             case "bro": model.setBackend(AgentModelChoices.pickActionBackend(for: "bro"))
             case "codex":
-                model.setBackend(.local)
+                model.setBackend(.codex)
                 if model.codexSignIn != .signedIn { model.signInToCodex() }
             default: model.setBackend(.local)
             }

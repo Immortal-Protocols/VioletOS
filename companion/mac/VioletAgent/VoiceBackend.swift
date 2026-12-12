@@ -117,12 +117,14 @@ struct ModelChoice: Identifiable, Equatable {
 
 enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
     case local
+    case codex
     case bro
 
     var id: String { rawValue }
     var label: String {
         switch self {
         case .local: return "Violet (Local Inkling)"
+        case .codex: return "ChatGPT"
         case .bro: return "Bro (Pixel Voice)"
         }
     }
@@ -130,6 +132,7 @@ enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
     static func parse(_ raw: String?) -> AgentBackendKind? {
         switch raw {
         case "local", "rose": return .local
+        case "codex": return .codex
         case "bro": return .bro
         default: return nil
         }
@@ -137,7 +140,7 @@ enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
 
     /// Returns the backends exposed in UI pickers given Bro pair-token availability.
     static func availableCases(hasBroPairToken: Bool = BroAgent.hasPairToken()) -> [AgentBackendKind] {
-        hasBroPairToken ? [.local, .bro] : [.local]
+        hasBroPairToken ? [.local, .codex, .bro] : [.local, .codex]
     }
 
     /// Resolves a requested backend, falling back to `.local` when `.bro` has no pair token.
@@ -164,14 +167,14 @@ enum AgentModelChoices {
             ModelChoice(
                 id: "local",
                 name: "Violet",
-                line: "On this Mac. Private, no account.",
-                selected: effective == .local && !signedIn
+                line: signedIn ? "Starts on this Mac. Uses ChatGPT when needed." : "On this Mac. Private, no account.",
+                selected: effective == .local
             ),
             ModelChoice(
                 id: "codex",
                 name: "ChatGPT",
-                line: "Harder turns and builds on your plan.",
-                selected: effective == .local && signedIn
+                line: signedIn ? "ChatGPT answers every message. Violet provides the voice." : "Sign in to use ChatGPT.",
+                selected: effective == .codex
             ),
         ]
         if hasBroPairToken {
@@ -192,7 +195,7 @@ enum AgentModelChoices {
         for choiceID: String,
         hasBroPairToken: Bool = BroAgent.hasPairToken()
     ) -> AgentBackendKind {
-        (choiceID == "bro" && hasBroPairToken) ? .bro : .local
+        AgentBackendKind.resolved(AgentBackendKind.parse(choiceID) ?? .local, hasBroPairToken: hasBroPairToken)
     }
 }
 

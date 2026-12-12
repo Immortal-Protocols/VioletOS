@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -206,6 +207,152 @@ class TestLocalChatAvailability(unittest.TestCase):
             conductor.bus.emit.assert_called_with("inkling_unavailable")
             self.assertFalse(chat.ready.is_set())
             cloud_submit.assert_not_called()
+
+
+class TestExplicitAssistantRouting(unittest.TestCase):
+    def make_conductor(self, assistant):
+        conductor = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
+                                   transcripts=Mock(), client_factory=Mock())
+        conductor.assistant = assistant
+        conductor.local = Mock()
+        conductor._background = lambda fn, *args: fn(*args)
+        return conductor
+
+    def test_chatgpt_first_and_followup_turns_bypass_local_for_typed_and_voice(self):
+        from violet_voice.listener import ListenEvent
+        for voice in (False, True):
+            with self.subTest(voice=voice):
+                conductor = self.make_conductor("codex")
+                with patch.object(CodexConductor, "_submit") as cloud:
+                    for text in ("Remember my favorite color is lavender", "What color did I say?"):
+                        if voice:
+                            conductor.on_listen(ListenEvent("turn_end", text=text))
+                        else:
+                            conductor.inject_text_turn(text, origin="mac_text")
+                    self.assertEqual([call.args[1] for call in cloud.call_args_list],
+                                     ["Remember my favorite color is lavender", "What color did I say?"])
+                    self.assertTrue(all(call.args[0].reply_origin == ("phone" if voice else "mac_text")
+                                        for call in cloud.call_args_list))
+                conductor.local.turn.assert_not_called()
+
+    def test_explicit_violet_does_not_send_a_local_route_request_to_cloud(self):
+        conductor = self.make_conductor("local")
+        conductor.local.turn.return_value = None
+        with patch.object(CodexConductor, "_submit") as cloud:
+            conductor.inject_text_turn("Please build a timer", origin="mac_text")
+            cloud.assert_not_called()
+        conductor.local.turn.assert_called_once()
+        conductor.bus.emit.assert_any_call("error", message="The local model couldn't finish that turn.")
+
+    def test_connected_violet_uses_inkling_and_delegates_only_on_request(self):
+        conductor = self.make_conductor("hybrid")
+        conductor.local.turn.side_effect = ["Hello.", None]
+        with patch.object(CodexConductor, "_submit") as cloud:
+            conductor.inject_text_turn("Hi", origin="mac_text")
+            cloud.assert_not_called()
+            conductor.inject_text_turn("Build a timer", origin="phone")
+            cloud.assert_called_once()
+            self.assertEqual(cloud.call_args.args[1], "Build a timer")
+        self.assertEqual(conductor.local.turn.call_count, 2)
+
+    def test_cloud_failure_stays_with_selected_assistant(self):
+        conductor = self.make_conductor("codex")
+        with patch.object(CodexConductor, "_submit", side_effect=ConnectionError("cloud unavailable")) as cloud:
+            conductor.inject_text_turn("Hello", origin="mac_text")
+            cloud.assert_called_once()
+        conductor.local.turn.assert_not_called()
+        self.assertTrue(any(call.args == ("error",) for call in conductor.bus.emit.call_args_list))
+
+
+class TestExplicitConversationContext(unittest.TestCase):
+    def make_conductor(self):
+        from violet_voice.transcripts import Transcripts
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Transcripts(Path(tmp.name))
+        self.addCleanup(store.close)
+        client = Mock()
+        client.request.return_value = {"threadId": "fresh-thread", "model": "gpt-6.1-terra"}
+        conductor = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
+                                   transcripts=store, client_factory=lambda callback: client)
+        conductor.local = LocalInklingChat(lambda: "test local policy")
+        conductor.instruction_settings = Mock(return_value={"effective": "Test policy", "local": "Local policy"})
+        return conductor, client
+
+    def test_same_chat_switch_seeds_both_assistants_with_only_supplied_context(self):
+        conductor, client = self.make_conductor()
+        conductor.local.record("old unrelated chat", "old unrelated reply")
+        lines = [{"user": True, "text": "My favorite color is lavender"},
+                 {"user": False, "text": "I will remember lavender"}]
+        conductor.set_conversation_context(lines, reset=True)
+        policy = client.request.call_args_list[-1].kwargs["instructions"]
+        self.assertIn("My favorite color is lavender", policy)
+        self.assertIn("I will remember lavender", policy)
+        self.assertNotIn("old unrelated chat", policy)
+        self.assertEqual(conductor.local.history,
+                         [{"role": "user", "content": lines[0]["text"]},
+                          {"role": "assistant", "content": lines[1]["text"]}])
+        # The producer can reuse its mutable array after the handoff.
+        lines[0]["text"] = "mutated outside this conversation"
+        self.assertIn("My favorite color is lavender", conductor._policy())
+        self.assertNotIn("mutated outside", conductor._policy())
+
+    def test_new_chat_clears_local_and_cloud_context(self):
+        conductor, client = self.make_conductor()
+        conductor.set_conversation_context([{"user": True, "text": "old chat only"}])
+        old_conversation = conductor.conversation
+        conductor.reset()
+        self.assertNotEqual(conductor.conversation, old_conversation)
+        self.assertEqual(conductor.local.history, [])
+        self.assertNotIn("old chat only", client.request.call_args_list[-1].kwargs["instructions"])
+        self.assertNotIn("old chat only", conductor._policy())
+
+    def test_late_reply_from_previous_chat_cannot_poison_new_context(self):
+        conductor, _ = self.make_conductor()
+        old_conversation = conductor.conversation
+        conductor._codex_turns[7] = "old user question"
+        conductor.set_conversation_context([{"user": True, "text": "current chat only"}], reset=True)
+        conductor._finish_silent_turn(7, old_conversation, None, None, "old late reply")
+        self.assertEqual(conductor.local.history, [{"role": "user", "content": "current chat only"}])
+        self.assertNotIn("old late reply", conductor._policy())
+
+    def test_queued_text_from_previous_chat_is_dropped_after_reset(self):
+        conductor, _ = self.make_conductor()
+        queued = []
+        conductor._background = lambda fn, *args: queued.append((fn, args))
+        conductor.inject_text_turn("old queued text", origin="mac_text")
+        conductor.reset()
+        with patch.object(conductor, "_submit") as submit:
+            fn, args = queued.pop(0)
+            fn(*args)
+            submit.assert_not_called()
+            conductor.inject_text_turn("new chat text", origin="mac_text")
+            fn, args = queued.pop(0)
+            fn(*args)
+            self.assertEqual(submit.call_args.args[1], "new chat text")
+
+    def test_speech_started_in_old_chat_cannot_be_committed_in_new_chat(self):
+        from violet_voice.listener import ListenEvent
+        conductor, _ = self.make_conductor()
+        conductor.on_listen(ListenEvent("speech_start"))
+        conductor.reset()
+        with patch.object(conductor, "inject_text_turn") as inject:
+            conductor.on_listen(ListenEvent("turn_end", text="old speech transcript"))
+            inject.assert_not_called()
+            conductor.on_listen(ListenEvent("speech_start"))
+            conductor.on_listen(ListenEvent("turn_end", text="new speech transcript"))
+            inject.assert_called_once_with("new speech transcript", origin="phone")
+
+    def test_two_phone_workers_keep_context_separate(self):
+        first, _ = self.make_conductor()
+        second, _ = self.make_conductor()
+        first.set_conversation_context([{"user": True, "text": "phone A only"}])
+        second.set_conversation_context([{"user": True, "text": "phone B only"}])
+        self.assertNotIn("phone B only", first._policy())
+        self.assertNotIn("phone A only", second._policy())
+        first.set_conversation_context([], reset=True)
+        self.assertEqual(first.local.history, [])
+        self.assertEqual(second.local.history, [{"role": "user", "content": "phone B only"}])
 
 
 class TestBuildTaskIsolation(unittest.TestCase):
