@@ -55,7 +55,18 @@ final class AgentModel: ObservableObject {
     @Published private(set) var voiceReady = false
     var workspaceFailed: Bool { !workspaceReady && !workspacePreparing }
     var workspaceCanRetry: Bool { workspaceFailed }
-    var voiceCanStart: Bool { speechEnabled && backendKind == .local && voiceModelsDownloaded && !voiceReady && !voiceStarting }
+    var voiceCanStart: Bool {
+        speechEnabled && backendKind == .local && !voiceReady && !voiceStarting
+            && LocalModelStartup.canStart(snapshot: modelInstallSnapshot, speechInstalled: voiceModelsDownloaded,
+                                          inklingInstalled: inklingAssetsInstalled)
+    }
+    var localSetupHint: String? {
+        backendKind == .local ? LocalModelStartup.waitHint(modelInstallSnapshot) : nil
+    }
+    private var inklingAssetsInstalled: Bool {
+        let probe = cachedInklingProbe?.value ?? InklingAssetProbe.inspect()
+        return probe.checkpointInstalled && probe.runtimeInstalled
+    }
 
     @Published var relayUp = false
     @Published var online = false
@@ -649,6 +660,12 @@ final class AgentModel: ObservableObject {
 
     func syncHostInstallSnapshot(_ snapshot: ModelInstallSnapshot) {
         modelInstallSnapshot = snapshot
+        if let hint = localSetupHint, !voiceReady {
+            inklingStartupError = nil
+            if nanoServer?.starting != true { voiceStarting = false }
+            speechState = hint
+            modelStartupDetail = hint
+        }
         let speechActive = snapshot.activeUnit == .speechStack || snapshot.queuedUnits.contains(.speechStack)
         downloadingVoiceModels = speechActive
         let speechState = snapshot.state(for: "voice-vad")
@@ -679,10 +696,27 @@ final class AgentModel: ObservableObject {
         refreshLocalModels(forceProbe: true)
     }
 
-    func modelsInstalled() {
-        voiceModelsDownloaded = true
+    func modelsInstalled() { localModelInstalled(.speechStack) }
+
+    func localModelInstalled(_ unit: ModelInstallUnit) {
+        if unit == .speechStack {
+            voiceModelsDownloaded = true
+            modelSetupMessage = nil
+        }
+        inklingStartupError = nil
+        cachedInklingProbe = nil
+        if backendKind == .local && !voiceReady {
+            modelActionMessage = nil
+            speechState = localSetupHint ?? "Preparing local chat…"
+            modelStartupDetail = speechState
+        }
         refreshLocalModels(forceProbe: true)
-        if started, phone != nil { startVoiceModels() }
+        // Installer completion runs before its final snapshot is published. Resume on
+        // the next main turn so readiness sees both verified units and the updated queue.
+        Task { @MainActor [weak self] in
+            guard let self, self.started, self.phone != nil, self.backendKind == .local else { return }
+            self.startVoiceModels()
+        }
     }
 
     func runModelDownload() {
@@ -1513,6 +1547,7 @@ final class AgentModel: ObservableObject {
     }
 
     private func startInklingServer(onReady: @escaping (NanoServer, Bool) -> Void) {
+        if speechEnabled && backendKind == .local && waitForLocalSetupIfNeeded() { return }
         if speechEnabled && backendKind == .local {
             agent.terminate()
             agent = VoiceAgent()
@@ -1551,6 +1586,10 @@ final class AgentModel: ObservableObject {
 
     private func inklingUnavailable() {
         guard speechEnabled, backendKind == .local else { return }
+        if localSetupHint != nil {
+            _ = waitForLocalSetupIfNeeded()
+            return
+        }
         let message = "Inkling 2 Mini is unavailable. Start the local model server, then retry."
         agent.terminate()
         agent = VoiceAgent()
@@ -1564,6 +1603,23 @@ final class AgentModel: ObservableObject {
         log(message)
         sendPhoneVoiceNotice("Inkling 2 Mini is unavailable. Check Violet on your Mac.")
         refreshLocalModels()
+    }
+
+    /// Missing downloads are setup progress, never a failed server start.
+    private func waitForLocalSetupIfNeeded() -> Bool {
+        guard !voiceReady else { return false }
+        guard !LocalModelStartup.canStart(snapshot: modelInstallSnapshot,
+            speechInstalled: voiceModelsDownloaded, inklingInstalled: inklingAssetsInstalled) else { return false }
+        let message = localSetupHint ?? (voiceModelsDownloaded
+            ? "Install Inkling 2 Mini in Settings → Models to start local chat."
+            : "Install the local voice models in Settings → Models to start local chat.")
+        inklingStartupError = nil
+        voiceStarting = false
+        modelStartupDetail = message
+        speechState = message
+        if codexSignIn != .signedIn { codexState = message }
+        refreshLocalModels()
+        return true
     }
 
     /// Mode A (default): 100%-local Inkling 2 Mini for voice conversation, tools, and app builds.
