@@ -42,6 +42,27 @@ struct EmulatorLayerBadge: View {
     }
 }
 
+struct EmulatorTwinBadge: View {
+    let generation: UInt64
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(Violet.live)
+                .frame(width: 5, height: 5)
+            Text("Mirrored")
+                .font(Violet.text(10.5).weight(.medium))
+                .foregroundStyle(Violet.onChosenTile)
+        }
+        .padding(.horizontal, 7)
+        .frame(height: 18)
+        .background(Violet.pill.fill(Violet.chosenTile))
+        .help("Preview is mirroring your physical Violet phone (generation \(generation)).")
+        .accessibilityLabel("Mirrored, generation \(generation)")
+        .accessibilityIdentifier("phone_twin.mode_badge")
+    }
+}
+
 struct EmulatorAccelBadge: View {
     let accel: EmulatorAccelerator
     let degraded: Bool

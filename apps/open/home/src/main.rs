@@ -986,7 +986,8 @@ fn main() {
         };
         s.wifi_name = String::from_utf8_lossy(&w.ssid).trim().to_string();
         s.wifi_joining = w.busy.as_deref() == Some("joining");
-        s.setup = ui::Setup::needed(&w, st.get("paired").map(|v| v == "1"));
+        let emulator = st.get("emulator").is_some_and(|v| v == "1");
+        s.setup = ui::Setup::needed_for(&w, st.get("paired").map(|v| v == "1"), emulator);
         // (9 Dec) the build on Home, as the agent tells it (build.rs)
         s.build = violet::faceplate::building::read();
         s.update = read_update_for_status();
@@ -1484,6 +1485,11 @@ fn main() {
             // gives way under it and comes back (land.rs)
             // (taken back: the app was caught again before it arrived)
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
+                let look_changed = violet::faceplate::refresh();
+                home.index = violet::faceplate::look().is("home", "index");
+                if !home.editing && drag.is_none() {
+                    home.layout = edit::Layout::load();
+                }
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 let prev = s.apps.clone();
                 let prev_mac_offer = s.mac_offer.clone();
@@ -1498,7 +1504,8 @@ fn main() {
                     grid.set(0.0);
                 }
                 s.apps = home.layout.visible(&installed, visit);
-                if prev != s.apps || moved || prev_mac_offer != s.mac_offer {
+                home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
+                if prev != s.apps || moved || prev_mac_offer != s.mac_offer || look_changed {
                     art.prepare(&fonts, &s.apps);
                     home.arrange(&s.apps);
                     drop_landing(&mut landing, &mut stage);
@@ -4314,6 +4321,14 @@ mod preview {
         assert_eq!(Setup::needed(&no_radio, Some(true)), Setup::Ready);
         assert_eq!(Setup::needed(&unavailable, Some(false)), Setup::Pair);
         assert_eq!(Setup::needed(&hosting, Some(true)), Setup::Ready);
+
+        // QEMU/emulator mode suppresses physical-handset Wi-Fi and pairing onboarding cards
+        // while leaving real handset onboarding (`emulator == false`) intact.
+        assert_eq!(Setup::needed_for(&off, Some(false), true), Setup::Ready);
+        assert_eq!(Setup::needed_for(&joining, None, true), Setup::Ready);
+        assert_eq!(Setup::needed_for(&up, Some(false), true), Setup::Ready);
+        assert_eq!(Setup::needed_for(&off, Some(false), false), Setup::Wifi);
+        assert_eq!(Setup::needed_for(&up, Some(false), false), Setup::Pair);
 
         let _look = violet::faceplate::look::hold_worn();
         let mut s = state(0);

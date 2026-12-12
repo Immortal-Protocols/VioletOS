@@ -71,6 +71,16 @@ impl Fs {
     pub fn read_at_as(&self, _: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
         self.read_at(path, offset, len)
     }
+    #[inline]
+    pub fn mark_twin_dirty(&mut self) {}
+    #[inline]
+    pub fn take_twin_dirty(&mut self) -> bool {
+        false
+    }
+    #[inline]
+    pub fn take_settings_dirty(&mut self) -> bool {
+        false
+    }
 }
 #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
 impl super::Runtime {
@@ -116,10 +126,32 @@ mod bridged {
 
     pub struct Files {
         local: Fs,
+        twin_dirty: bool,
+        settings_dirty: bool,
     }
     impl Files {
         pub fn new(image: &'static [u8]) -> Files {
-            Files { local: Fs::new(image) }
+            Files { local: Fs::new(image), twin_dirty: false, settings_dirty: false }
+        }
+        #[inline]
+        fn note_mutation(&mut self, path: &str) {
+            match super::super::twin::classify_twin_path(path) {
+                super::super::twin::TwinPathKind::Tracked => self.twin_dirty = true,
+                super::super::twin::TwinPathKind::Settings => self.settings_dirty = true,
+                super::super::twin::TwinPathKind::Ignored => {}
+            }
+        }
+        #[inline]
+        pub fn mark_twin_dirty(&mut self) {
+            self.twin_dirty = true;
+        }
+        #[inline]
+        pub fn take_twin_dirty(&mut self) -> bool {
+            core::mem::replace(&mut self.twin_dirty, false)
+        }
+        #[inline]
+        pub fn take_settings_dirty(&mut self) -> bool {
+            core::mem::replace(&mut self.settings_dirty, false)
         }
         /// The files here: the image and the layer over it (appstore.rs's
         /// /apps, the USB push, /tmp).
@@ -145,7 +177,18 @@ mod bridged {
         }
         /// A file here to write in place; None for /data (`write_as`, `replace`).
         pub fn writable(&mut self, path: &str, create: bool, truncate: bool, now: u32) -> Option<&mut Vec<u8>> {
-            if bridged(path) { None } else { self.local.writable(path, create, truncate, now) }
+            if bridged(path) {
+                return None;
+            }
+            let out = self.local.writable(path, create, truncate, now);
+            if out.is_some() {
+                match super::super::twin::classify_twin_path(path) {
+                    super::super::twin::TwinPathKind::Tracked => self.twin_dirty = true,
+                    super::super::twin::TwinPathKind::Settings => self.settings_dirty = true,
+                    super::super::twin::TwinPathKind::Ignored => {}
+                }
+            }
+            out
         }
         /// Written since boot rather than shipped in the image (every /data file).
         pub fn from_layer(&self, path: &str) -> bool {
@@ -177,10 +220,15 @@ mod bridged {
             self.local.with(path, f)
         }
         pub fn replace(&mut self, path: &str, bytes: &[u8], now: u32) -> bool {
-            if !bridged(path) {
-                return self.local.replace(path, bytes, now);
+            let ok = if !bridged(path) {
+                self.local.replace(path, bytes, now)
+            } else {
+                data::create(&Who::RUNTIME, path, true, true, now) && data::write_at(&Who::RUNTIME, path, 0, false, bytes, now).is_ok()
+            };
+            if ok {
+                self.note_mutation(path);
             }
-            data::create(&Who::RUNTIME, path, true, true, now) && data::write_at(&Who::RUNTIME, path, 0, false, bytes, now).is_ok()
+            ok
         }
         pub fn mkdir(&mut self, path: &str) -> Result<(), i32> {
             self.mkdir_as(&Who::RUNTIME, path)
@@ -212,13 +260,17 @@ mod bridged {
             if bridged(path) { data::mkdir(who, path) } else { self.local.mkdir(path) }
         }
         pub fn unlink_as(&mut self, who: &Who, path: &str, dir: bool) -> Result<(), i32> {
-            if bridged(path) { data::unlink(who, path, dir) } else { self.local.unlink(path, dir) }
+            let res = if bridged(path) { data::unlink(who, path, dir) } else { self.local.unlink(path, dir) };
+            if res.is_ok() {
+                self.note_mutation(path);
+            }
+            res
         }
         /// A rename within /data, or within the rest, moves the file; one
         /// across (/tmp to /data, /data to /tmp) copies it, then removes the
         /// old name, as a move between file systems does.
         pub fn rename_as(&mut self, who: &Who, from: &str, to: &str) -> Result<(), i32> {
-            match (bridged(from), bridged(to)) {
+            let res = match (bridged(from), bridged(to)) {
                 (true, true) => data::rename(who, from, to),
                 (false, false) => self.local.rename(from, to),
                 (true, false) => {
@@ -244,16 +296,33 @@ mod bridged {
                     data::write_at(who, to, 0, false, &bytes, st.mtime)?;
                     self.local.unlink(from, false)
                 }
+            };
+            if res.is_ok() {
+                self.note_mutation(from);
+                self.note_mutation(to);
             }
+            res
         }
         pub fn create_as(&mut self, who: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
-            if bridged(path) { data::create(who, path, create, truncate, now) } else { self.local.create(path, create, truncate, now) }
+            let ok = if bridged(path) { data::create(who, path, create, truncate, now) } else { self.local.create(path, create, truncate, now) };
+            if ok && truncate {
+                self.note_mutation(path);
+            }
+            ok
         }
         pub fn write_as(&mut self, who: &Who, path: &str, at: u64, append: bool, bytes: &[u8], now: u32) -> Result<u64, i32> {
-            if bridged(path) { data::write_at(who, path, at, append, bytes, now) } else { self.local.write_at(path, at, append, bytes, now) }
+            let res = if bridged(path) { data::write_at(who, path, at, append, bytes, now) } else { self.local.write_at(path, at, append, bytes, now) };
+            if res.is_ok() {
+                self.note_mutation(path);
+            }
+            res
         }
         pub fn resize_as(&mut self, who: &Who, path: &str, len: u64, now: u32) -> Result<(), i32> {
-            if bridged(path) { data::resize(who, path, len, now) } else { self.local.resize(path, len, now) }
+            let res = if bridged(path) { data::resize(who, path, len, now) } else { self.local.resize(path, len, now) };
+            if res.is_ok() {
+                self.note_mutation(path);
+            }
+            res
         }
         pub fn read_at_as(&self, who: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
             if bridged(path) {

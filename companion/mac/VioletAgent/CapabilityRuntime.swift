@@ -353,6 +353,8 @@ protocol CapabilityControlBackend: AnyObject, Sendable {
     func shmStatsJSON() async throws -> Data
     func uiTreeJSON() async throws -> Data
     func uiRegionColorJSON(argumentsData: Data) async throws -> Data
+    func captureMacWindowScreenshotPNG() async throws -> Data
+    func twinStatusJSON() async throws -> Data
     func execute(
         capability: CapabilityID,
         argumentsData: Data,
@@ -371,6 +373,14 @@ extension CapabilityControlBackend {
 
     func uiRegionColorJSON(argumentsData: Data) async throws -> Data {
         throw CapabilityError.unavailable("Region color sampling is unavailable on this backend.")
+    }
+
+    func captureMacWindowScreenshotPNG() async throws -> Data {
+        throw CapabilityError.unavailable("Mac window screenshot capture is unavailable on this backend.")
+    }
+
+    func twinStatusJSON() async throws -> Data {
+        Data("{\"ok\":true,\"mode\":\"stock\",\"appliedGeneration\":0}".utf8)
     }
 }
 
@@ -718,6 +728,20 @@ final class CapabilityCoordinator: @unchecked Sendable {
 
         case .uiRegionColor:
             let raw = try await backend.uiRegionColorJSON(argumentsData: argumentsData)
+            return .json(raw)
+
+        case .uiMacWindowScreenshot:
+            let png = try await backend.captureMacWindowScreenshotPNG()
+            let (w, h): (Int, Int) = {
+                guard png.count >= 24 else { return (0, 0) }
+                let width = Int(png[16]) << 24 | Int(png[17]) << 16 | Int(png[18]) << 8 | Int(png[19])
+                let height = Int(png[20]) << 24 | Int(png[21]) << 16 | Int(png[22]) << 8 | Int(png[23])
+                return (width, height)
+            }()
+            return .png(png, width: w, height: h, source: "mac_window")
+
+        case .twinStatus:
+            let raw = try await backend.twinStatusJSON()
             return .json(raw)
 
         default:

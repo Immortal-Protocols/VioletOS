@@ -647,7 +647,10 @@ struct BundledEmulatorSource: Equatable {
 /// Manages writable per-profile emulator disk images and device root key in Application Support,
 /// keeping the shipped app bundle strictly read-only.
 struct EmulatorStorage {
-    static let defaultDiskBytes: UInt64 = 16 * 1024 * 1024
+    /// 1 GiB sparse disk (0 extra APFS blocks until written) so `services/storage/extent.rs`
+    /// allocates the 512 MiB app store + 128 MiB `/data` layout for mirrored Phone Twin apps.
+    static let defaultDiskBytes: UInt64 = 1024 * 1024 * 1024
+    static let legacyMinDiskBytes: UInt64 = 16 * 1024 * 1024
     static let packagesDiskBytes: UInt64 = 4 * 1024 * 1024
     static let rootKeyAddress: UInt64 = 0x4900_3000
     static let rootKeyBlobLength = 64
@@ -675,8 +678,8 @@ struct EmulatorStorage {
         let packagesURL = dir.appendingPathComponent("emulator.disk.packages")
         let rootKeyURL = dir.appendingPathComponent("emulator.disk.rootkey")
 
-        try Self.ensureSparseFile(at: diskURL, minimumBytes: diskBytes)
-        try Self.ensureSparseFile(at: packagesURL, minimumBytes: Self.packagesDiskBytes)
+        try Self.ensureSparseFile(at: diskURL, minimumBytes: diskBytes, existingMinBytes: min(diskBytes, Self.legacyMinDiskBytes))
+        try Self.ensureSparseFile(at: packagesURL, minimumBytes: Self.packagesDiskBytes, existingMinBytes: Self.packagesDiskBytes)
         try Self.ensureRootKey(at: rootKeyURL)
 
         return Prepared(
@@ -687,7 +690,7 @@ struct EmulatorStorage {
         )
     }
 
-    private static func ensureSparseFile(at url: URL, minimumBytes: UInt64) throws {
+    private static func ensureSparseFile(at url: URL, minimumBytes: UInt64, existingMinBytes: UInt64) throws {
         let fm = FileManager.default
         if !fm.fileExists(atPath: url.path) {
             let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
@@ -704,13 +707,15 @@ struct EmulatorStorage {
         }
         let attrs = try fm.attributesOfItem(atPath: url.path)
         let current = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        if current < minimumBytes {
+        // Never grow an already-formatted 16 MiB disk to 1 GiB in place (extent.rs would see
+        // LARGE_FIRST instead of QEMU_FIRST -> DATA PLACE GONE).
+        if current < existingMinBytes {
             let fd = open(url.path, O_RDWR)
             guard fd >= 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             defer { close(fd) }
-            guard ftruncate(fd, off_t(minimumBytes)) == 0 else {
+            guard ftruncate(fd, off_t(existingMinBytes)) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
         }

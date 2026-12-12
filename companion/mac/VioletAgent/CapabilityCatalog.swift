@@ -47,6 +47,11 @@ enum CapabilityID: String, CaseIterable, Codable, Sendable {
     case uiTree = "ui.tree"
     case uiTap = "ui.tap"
     case uiRegionColor = "ui.region_color"
+    case uiMacSendChat = "ui.mac.send_chat"
+    case uiMacWindowScreenshot = "ui.mac.window_screenshot"
+    case twinStatus = "twin.status"
+    case twinSync = "twin.sync"
+    case twinResetStock = "twin.reset_stock"
 }
 
 enum CapabilityLane: String, Codable, Sendable {
@@ -1540,6 +1545,76 @@ enum CapabilityCatalog {
                 ]
             ),
             mutating: false
+        ),
+        CapabilitySpec(
+            id: .uiMacSendChat,
+            aiToolName: "mac_ui_send_chat",
+            httpMethod: "POST",
+            httpPath: "/v1/ui/mac/send-chat",
+            actionDiscriminator: nil,
+            lane: .inputPower,
+            audiences: [.http, .ui],
+            summary: "Send a chat message through Violet Agent's active composer in the background without hijacking mouse, keyboard, or focus.",
+            inputSchema: .object(
+                properties: [
+                    "text": .string(description: "Chat message text to send"),
+                    "newChat": .boolean(description: "Start a fresh Mac chat before sending (default false)", defaultValue: false),
+                ],
+                required: ["text"]
+            ),
+            mutating: true
+        ),
+        CapabilitySpec(
+            id: .uiMacWindowScreenshot,
+            aiToolName: "mac_ui_window_screenshot",
+            httpMethod: "GET",
+            httpPath: "/v1/ui/mac/window-screenshot",
+            actionDiscriminator: nil,
+            lane: .readFast,
+            audiences: [.http, .ui],
+            summary: "Capture Violet Agent's main macOS window PNG via CGWindowListCreateImage in the background without stealing focus.",
+            inputSchema: .object(properties: [:]),
+            mutating: false
+        ),
+        CapabilitySpec(
+            id: .twinStatus,
+            aiToolName: "twin_status",
+            httpMethod: "GET",
+            httpPath: "/v1/twin/status",
+            actionDiscriminator: nil,
+            lane: .readFast,
+            audiences: [.http, .ui],
+            summary: "Read Phone Twin mirroring status, applied generation, pending remote changes, cache stats, and sync metrics.",
+            inputSchema: .object(properties: [:]),
+            mutating: false
+        ),
+        CapabilitySpec(
+            id: .twinSync,
+            aiToolName: "twin_sync",
+            httpMethod: "POST",
+            httpPath: "/v1/twin/sync",
+            actionDiscriminator: nil,
+            lane: .ramTransfer,
+            audiences: [.http, .ui],
+            summary: "Trigger an incremental Phone Twin delta sync from the paired physical Violet phone into Preview.",
+            inputSchema: .object(
+                properties: [
+                    "force": .boolean(description: "Allow syncing even when Preview has unpromoted edits (default false)", defaultValue: false),
+                ]
+            ),
+            mutating: true
+        ),
+        CapabilitySpec(
+            id: .twinResetStock,
+            aiToolName: "twin_reset_stock",
+            httpMethod: "POST",
+            httpPath: "/v1/twin/reset-stock",
+            actionDiscriminator: nil,
+            lane: .lifecycle,
+            audiences: [.http, .ui],
+            summary: "Reset Preview back to stock VioletOS, clearing any Phone Twin mirrored overlay.",
+            inputSchema: .object(properties: [:]),
+            mutating: true
         ),
         CapabilitySpec(
             id: .appsHotswap,

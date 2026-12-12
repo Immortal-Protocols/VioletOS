@@ -45,6 +45,7 @@ final class HostModel: ObservableObject {
     let buildServices = HostBuildServices()
     let promotionService: PromotionService
     let simulatorBuildCoordinator: SimulatorBuildCoordinator
+    let phoneTwinSync: PhoneTwinSyncEngine
     var legacyWorkspaceOwner: String? { saved.legacyWorkspaceOwner }
     private let logLock = NSLock()
     private let emulatorContextLock = NSLock()
@@ -132,6 +133,7 @@ final class HostModel: ObservableObject {
         let initial = stored ?? Saved(seed: "", phones: [])
         promotionService = PromotionService(supportDirectory: support)
         simulatorBuildCoordinator = SimulatorBuildCoordinator(promotionService: promotionService)
+        phoneTwinSync = PhoneTwinSyncEngine(supportDirectory: support)
         pairingKeysAvailable = stored != nil
         identity = Store.identity(initial)
         saved = initial
@@ -238,6 +240,15 @@ final class HostModel: ObservableObject {
             guard let self, let tenant = self.tenants[phoneKey], tenant.online else { return false }
             tenant.sendPhoneJSON(payload)
             return true
+        }
+        phoneTwinSync.transport = self
+        phoneTwinSync.applier = Emulator.shared
+        phoneTwinSync.isPreviewDirty = { [weak self] in
+            guard let self else { return false }
+            return !self.promotionService.activePromotions.isEmpty
+        }
+        phoneTwinSync.onLog = { [weak self] msg in
+            self?.log(msg)
         }
         promotionService.onExecuteAcceptedOffer = { [weak self] promotion, phoneKey, targetArch, done in
             guard let self else {
@@ -1238,5 +1249,146 @@ final class HostModel: ObservableObject {
         } else {
             try? line.write(to: file, options: .atomic)
         }
+    }
+
+    // MARK: - Zero-Mouse-Hijack Mac Eval Hooks
+
+    /// Dispatches a chat message through the active conversation composer path without touching
+    /// the user's mouse, keyboard, or window focus.
+    @MainActor func sendMacChat(text: String, newChat: Bool = false) -> [String: Any] {
+        let localOnly = onboarding.record.path == .local
+        let shown = shownPhone
+        let model = shown.flatMap { tenants[$0.key] }
+        let useMac: Bool
+        let canCompose: Bool
+        let composeHint: String
+
+        if let model {
+            useMac = !model.canCompose && MacChat.available && !localOnly
+            if useMac {
+                let mac = MacChat.shared
+                if mac.status == .off { mac.start() }
+                let readiness = Self.macChatReadiness(mac.status, codexSignInRequired: model.codexSignIn == .required)
+                canCompose = readiness.canCompose
+                composeHint = readiness.hint
+            } else {
+                canCompose = model.canCompose
+                composeHint = model.speechEnabled ? "Available when the models are running" : "The agent is off on this Mac"
+            }
+        } else {
+            useMac = true
+            let mac = MacChat.shared
+            if mac.status == .off { mac.start() }
+            let readiness = Self.macChatReadiness(mac.status, codexSignInRequired: false)
+            canCompose = readiness.canCompose
+            composeHint = readiness.hint
+        }
+
+        switch ChatSendRouter.decide(
+            draft: text,
+            filePaths: [],
+            canCompose: canCompose,
+            composeHint: composeHint
+        ) {
+        case .ignoreEmpty:
+            return ["ok": false, "sent": false, "error": "Chat message text is empty."]
+        case .blocked(let reason, _):
+            return [
+                "ok": false,
+                "sent": false,
+                "blocked": true,
+                "reason": reason,
+                "provider": useMac ? "mac_chat" : "phone_agent",
+                "phoneKey": shown?.key ?? ""
+            ]
+        case .send(let cleanText):
+            if useMac {
+                let mac = MacChat.shared
+                if newChat { mac.newChat() }
+                mac.send(cleanText)
+            } else if let model {
+                let ledger = ConversationLedger.of(model)
+                ledger.send(cleanText)
+            }
+            return [
+                "ok": true,
+                "sent": true,
+                "provider": useMac ? "mac_chat" : "phone_agent",
+                "phoneKey": shown?.key ?? "",
+                "text": cleanText
+            ]
+        }
+    }
+
+    private static func macChatReadiness(_ status: MacChat.Status, codexSignInRequired: Bool) -> (canCompose: Bool, hint: String) {
+        let mapped: ChatSendRouter.MacProviderStatus
+        switch status {
+        case .off: mapped = .off
+        case .starting: mapped = .starting
+        case .signIn: mapped = .signIn
+        case .ready: mapped = codexSignInRequired ? .signIn : .ready
+        case .failed(let why): mapped = .failed(why)
+        }
+        return ChatSendRouter.macReadiness(for: mapped)
+    }
+
+    /// Captures the Violet Agent main window to PNG using `CGWindowListCreateImage` without
+    /// activating the app or hijacking mouse/keyboard focus. Falls back to view bitmap rendering
+    /// if the window server image is unavailable (e.g. offscreen or headless test).
+    @MainActor func captureMainWindowPNG() -> Data? {
+        let candidates = NSApp.windows.filter { w in
+            w.isVisible && w.frame.width >= 200 && w.frame.height >= 200 && w.level == .normal
+        }
+        guard let window = NSApp.mainWindow ?? candidates.first ?? NSApp.windows.first else {
+            return nil
+        }
+        let windowID = CGWindowID(window.windowNumber)
+        if windowID != kCGNullWindowID,
+           let cgImage = Self.captureWindowImageViaCGWindowList(windowID: windowID) {
+            let rep = NSBitmapImageRep(cgImage: cgImage)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                return png
+            }
+        }
+        guard let frameView = window.contentView else { return nil }
+        let bounds = frameView.bounds
+        guard bounds.width > 0, bounds.height > 0,
+              let rep = frameView.bitmapImageRepForCachingDisplay(in: bounds) else {
+            return nil
+        }
+        frameView.cacheDisplay(in: bounds, to: rep)
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    private static func captureWindowImageViaCGWindowList(windowID: CGWindowID) -> CGImage? {
+        typealias CGWindowListCreateImageFn = @convention(c) (
+            CGRect,
+            CGWindowListOption,
+            CGWindowID,
+            CGWindowImageOption
+        ) -> Unmanaged<CGImage>?
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else {
+            return nil
+        }
+        let fn = unsafeBitCast(sym, to: CGWindowListCreateImageFn.self)
+        return fn(.null, .optionIncludingWindow, windowID, [.boundsIgnoreFraming, .bestResolution])?.takeRetainedValue()
+    }
+}
+
+extension HostModel: PhoneTwinTransport {
+    func sendTwinJSON(phoneKey: String, payload: [String: Any]) -> Bool {
+        let sendBlock: () -> Bool = {
+            guard let tenant = self.tenants[phoneKey],
+                  tenant.phone?.relay != PhoneLink.emulatorRelay,
+                  tenant.online else {
+                return false
+            }
+            tenant.sendPhoneJSON(payload)
+            return true
+        }
+        if Thread.isMainThread {
+            return sendBlock()
+        }
+        return DispatchQueue.main.sync(execute: sendBlock)
     }
 }

@@ -128,6 +128,16 @@ impl Setup {
     /// usable Wi-Fi radio or the phone is already online via Phone Internet; once
     /// online, ask to pair until the runtime reports `paired=1`.
     pub fn needed(w: &violet::wifi::State, paired: Option<bool>) -> Self {
+        Self::needed_for(w, paired, false)
+    }
+
+    /// Same as `needed`, except in QEMU/emulator mode (`emulator=1` from `@sys status`),
+    /// where `virtio-net` provides connectivity and Preview runs inside the Mac app, so
+    /// physical-handset Wi-Fi and Mac-pairing onboarding cards are suppressed.
+    pub fn needed_for(w: &violet::wifi::State, paired: Option<bool>, emulator: bool) -> Self {
+        if emulator {
+            return Self::Ready;
+        }
         let can_wifi = !w.link.is_empty() && w.link != "unavailable";
         if can_wifi && w.connected == 0 && !w.hosting {
             return Self::Wifi;
