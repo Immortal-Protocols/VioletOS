@@ -355,3 +355,34 @@ fn mirrored_layout_revision_tracks_replace_keep_and_reset() {
     assert!(!cleared.merged_settings.contains("twin.layout_rev="));
     assert!(!twin::filter_mirrorable_prefs(&plan.merged_settings).contains("twin.layout_rev="));
 }
+
+#[test]
+fn prefs_apply_propagates_write_and_durable_sync_failures() {
+    let plan = twin::plan_twin_prefs_apply("fp.rev=7\n", b"twin.home_layout={\"order\":[\"notes\"]}\n");
+    for fail_at in 0..3 {
+        let mut calls = 0;
+        assert!(!twin::apply_prefs_plan(&plan, |_| {
+            let ok = calls != fail_at;
+            calls += 1;
+            ok
+        }));
+        assert_eq!(calls, fail_at + 1, "stop at the first error");
+    }
+    let mut paths = Vec::new();
+    assert!(twin::apply_prefs_plan(&plan, |op| {
+        paths.push(match op {
+            twin::PrefsWrite::Replace(path, _) => path.to_string(),
+            twin::PrefsWrite::Unlink(path) => path.to_string(),
+            twin::PrefsWrite::Sync => "sync".into(),
+        });
+        true
+    }));
+    assert_eq!(paths, ["/data/home.layout", "/data/.settings", "sync"]);
+    let reset = twin::plan_twin_prefs_apply("fp.rev=8\n", b"");
+    let mut writes = 0;
+    assert!(!twin::apply_prefs_plan(&reset, |op| {
+        writes += 1;
+        !matches!(op, twin::PrefsWrite::Unlink(_))
+    }));
+    assert_eq!(writes, 1, "failed layout reset must not replace settings");
+}

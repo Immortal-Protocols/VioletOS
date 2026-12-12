@@ -1948,7 +1948,7 @@ impl Runtime {
         // Apply them into `/data/.settings` (preserving local/excluded keys, bumping `fp.rev`,
         // and notifying Home) so Preview visually mirrors the phone's theme, Studio mode, and prefs.
         if rel == "twin_prefs.blob" && offset == 0 && !append {
-            self.apply_twin_prefs_blob(data, now);
+            return self.apply_twin_prefs_blob(data, now);
         } else if rel == "home.layout" && offset == 0 && !append {
             let _ = data::sync(&mut self.fs);
             self.apps_changed();
@@ -1958,22 +1958,22 @@ impl Runtime {
         true
     }
 
-    fn replace_data_file_with_retry(&mut self, path: &str, bytes: &[u8], now: u32) -> bool {
-        if self.fs.replace(path, bytes, now) {
-            return true;
-        }
-        log!("twin prefs: fs.replace failed for {}, retrying after parent/unlink", path);
+    fn replace_twin_data_file(&mut self, path: &str, bytes: &[u8], now: u32) -> bool {
+        // Fs::replace truncates before allocating. Stage separately so allocation,
+        // file bridge, or rename failures cannot empty the existing settings/layout.
+        let pending = alloc::format!("{}.twin-pending", path);
         let _ = self.fs.mkdir("/data");
-        if self.fs.is_dir(path) {
-            let _ = self.fs.unlink(path, true);
-        } else {
-            let _ = self.fs.unlink(path, false);
+        if !self.fs.replace(&pending, bytes, now) {
+            let _ = self.fs.unlink(&pending, false);
+            log!("twin prefs: staging failed for {}", path);
+            return false;
         }
-        if self.fs.replace(path, bytes, now) {
-            return true;
+        if self.fs.is_dir(path) || self.fs.rename(&pending, path).is_err() {
+            let _ = self.fs.unlink(&pending, false);
+            log!("twin prefs: publish failed for {}", path);
+            return false;
         }
-        log!("twin prefs: retry fs.replace still failed for {} ({} bytes)", path, bytes.len());
-        false
+        true
     }
 
     fn unlink_data_file(&mut self, path: &str) -> Result<bool, i32> {
@@ -1993,7 +1993,7 @@ impl Runtime {
 
     /// Apply a Phone Twin preferences blob (`key=value\n`, or empty to clear mirrored prefs)
     /// into `/data/.settings`, preserving excluded/local keys and bumping `fp.rev` so Home refreshes.
-    fn apply_twin_prefs_blob(&mut self, data: &[u8], now: u32) {
+    fn apply_twin_prefs_blob(&mut self, data: &[u8], now: u32) -> bool {
         let plan = twin::plan_twin_prefs_apply(&self.settings_text(), data);
         if plan.invalid_home_layout {
             log!("twin prefs: ignoring invalid/truncated twin.home_layout");
@@ -2001,40 +2001,25 @@ impl Runtime {
         if plan.truncated_settings {
             log!("twin prefs: /data/.settings truncated at {} byte cap", twin::MAX_PREFS_BYTES);
         }
-        let layout_touched = match &plan.home_layout {
-            twin::HomeLayoutAction::Replace(layout_json) => {
-                self.replace_data_file_with_retry("/data/home.layout", layout_json.as_bytes(), now)
-            }
-            twin::HomeLayoutAction::Unlink => matches!(self.unlink_data_file("/data/home.layout"), Ok(true)),
-            twin::HomeLayoutAction::Keep => false,
-        };
-        let settings_ok = self.replace_data_file_with_retry(
-            manifest::SETTINGS,
-            plan.merged_settings.as_bytes(),
-            now,
-        );
-        if settings_ok {
-            for line in plan.merged_settings.lines() {
-                if let Some((k, v)) = line.split_once('=') {
-                    Self::sync_trusted_ui_setting(k, v);
-                }
+        let applied = twin::apply_prefs_plan(&plan, |operation| match operation {
+            twin::PrefsWrite::Replace(path, bytes) => self.replace_twin_data_file(path, bytes, now),
+            twin::PrefsWrite::Unlink(path) => self.unlink_data_file(path).is_ok(),
+            twin::PrefsWrite::Sync => data::sync(&mut self.fs),
+        });
+        if !applied {
+            log!("twin prefs: apply or durable sync failed; snapshot must be retried");
+            return false;
+        }
+        for line in plan.merged_settings.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                Self::sync_trusted_ui_setting(k, v);
             }
         }
-        if settings_ok || layout_touched {
-            trusted_ui::drop_top_set();
-            if !data::sync(&mut self.fs) {
-                log!("twin prefs: data::sync failed after prefs update");
-            }
-            self.apps_changed();
-            log!(
-                "twin prefs applied to {} (fp.rev={}, {} bytes, settings_ok={}, layout_touched={})",
-                manifest::SETTINGS,
-                plan.bumped_rev,
-                plan.merged_settings.len(),
-                settings_ok,
-                layout_touched,
-            );
-        }
+        trusted_ui::drop_top_set();
+        self.apps_changed();
+        log!("twin prefs applied to {} (fp.rev={}, {} bytes)",
+            manifest::SETTINGS, plan.bumped_rev, plan.merged_settings.len());
+        true
     }
 
     /// Ensure `/apps/.home` contains `<name>\t<title>` for a RAM-installed raw app so Home displays it.
