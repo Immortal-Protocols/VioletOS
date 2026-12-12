@@ -44,7 +44,13 @@ def event(**e) -> None:
 
 def frames():
     """(kind, bytes) from stdin until it closes."""
-    inp = sys.stdin.buffer
+    # The reader can be blocked while the main thread exits on SIGTERM.
+    # Give it its own buffer so interpreter shutdown never waits for stdin's lock.
+    with open(sys.stdin.fileno(), "rb", closefd=False) as inp:
+        yield from _read_frames(inp)
+
+
+def _read_frames(inp):
     while True:
         head = inp.read(5)
         if len(head) < 5:

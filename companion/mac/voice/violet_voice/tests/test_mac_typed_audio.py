@@ -1,6 +1,7 @@
 """Tests for Mac-origin typed message audio suppression, opt-in speech, text sync, and mixed turns."""
 from __future__ import annotations
 
+import subprocess
 import sys
 import threading
 import tempfile
@@ -19,6 +20,33 @@ from violet_voice.bus import Bus
 from violet_voice.conductor import LocalInklingConductor, VioletConductor
 from violet_voice.listener import ListenEvent
 from violet_voice.transcripts import Transcripts
+
+
+class VoiceShutdownTests(unittest.TestCase):
+    def test_shutdown_with_parent_pipe_open(self):
+        # Keep stdin open while the worker waits for the next frame, as during Mac quit.
+        code = """
+import threading, time
+from violet_voice.frames import frames
+seen = threading.Event()
+def reader():
+    for frame in frames():
+        if frame == (1, b'hi'):
+            seen.set()
+threading.Thread(target=reader, daemon=True).start()
+assert seen.wait(3)
+time.sleep(0.05)
+"""
+        with subprocess.Popen([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2],
+                              stdin=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                proc.stdin.write(bytes([1, 0, 0, 0, 2]) + b"hi")
+                proc.stdin.flush()
+                rc = proc.wait(timeout=6)
+                self.assertEqual(rc, 0, proc.stderr.read().decode(errors="replace"))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
 
 class _FakeUtterance:
