@@ -140,8 +140,10 @@ struct MacFacts: Equatable {
         #else
         let silicon = false
         #endif
-        let free = (try? volume.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage
+        // Important-usage capacity includes purgeable data that the Python installers
+        // cannot allocate yet. File-system free space matches shutil.disk_usage().free.
+        let attributes = try? FileManager.default.attributesOfFileSystem(forPath: volume.path)
+        let free = (attributes?[.systemFreeSize] as? NSNumber)?.int64Value
         return MacFacts(appleSilicon: silicon, memoryBytes: ProcessInfo.processInfo.physicalMemory,
                         freeBytes: free, localInstalled: installed)
     }
@@ -170,9 +172,9 @@ enum LocalSupport: Equatable {
     /// Inkling 2 Mini alone takes about 21 GB of memory while it runs; with the voice models and the system beside
     /// it, 32 GB is the least that works.
     static let memoryGB = 32
-    /// the 18.5 GB download and the room the installer keeps free
-    static let spaceGB = 20
-    static let downloadSize = "18.5 GB"
+    /// About 21.3 decimal GB of model downloads, plus runtime and installer reserve.
+    static let spaceGB = 24
+    static let downloadSize = ModelInstallCatalog.downloadSize
 
     static func check(_ mac: MacFacts) -> LocalSupport {
         if !mac.appleSilicon { return .needsAppleSilicon }
@@ -298,7 +300,7 @@ struct OnboardingScreen: Equatable {
         return chatGPT == .didNotFinish || !support.canInstall
     }
 
-    /// What "set up later" keeps: the choice, without starting an 18.5 GB download nobody pressed Continue for.
+    /// What "set up later" keeps: the choice, without starting a local model download nobody pressed Continue for.
     var laterPath: ModelPath? { pick == .both ? .chatGPT : pick }
 
     /// the one button waits until it is known whether ChatGPT is already signed in (a moment at launch)
@@ -321,8 +323,11 @@ enum LocalModelsBadge: Equatable {
     case starting
     case ready
 
-    /// Sizes the bar is weighted by, in GB: the voice models, then Inkling 2 Mini.
-    static let weights: [ModelInstallUnit: Double] = [.speechStack: 1.4, .inkling: 17.1]
+    /// Download sizes used to weight overall progress.
+    static let weights: [ModelInstallUnit: Double] = [
+        .speechStack: Double(ModelInstallCatalog.estimatedSpeechBytes),
+        .inkling: Double(ModelInstallCatalog.estimatedInklingBytes),
+    ]
 
     private static func installed(_ unit: ModelInstallUnit, in snapshot: ModelInstallSnapshot) -> Bool {
         unit.modelIDs.allSatisfy { snapshot.byModelID[$0]?.phase.isTerminalReady == true }
@@ -426,7 +431,7 @@ enum LocalModelsBadge: Equatable {
 enum LocalWait {
     static let downloading = "Local models are still downloading."
     static let needsPhone = "Local chat runs through your Violet. Pair it, or start the emulator."
-    static let starting = "Local chat is starting."
+    static let starting = "Local chat is starting. You can type now and send when it’s ready."
     static let seeProgress = "See progress"
     static let paused = "The local models download is paused."
     static let stopped = "The local models download stopped."
