@@ -5,9 +5,12 @@ Usage:
     python3 bundle_runtime.py <repo_root> <app_resources_dir>
 
 Populates `<app_resources_dir>/violet-runtime/` with the minimal read-only scripts,
-guides, workspace template inputs, Python library, and font atlas needed when Violet
-Agent runs on a Mac with no local VioletOS checkout. Never copies `.git`, tests,
-private keys (`companion-signing.pem`), or developer build outputs.
+guides, workspace template inputs, Python library, font atlas, and the Rust app
+workspace sources (apps/Cargo.*, apps/lib/{violet,atlas}, apps/open) needed when Violet
+Agent runs on a Mac with no local VioletOS checkout and builds apps with the bundled
+hermetic toolchain. Never copies `.git`, tests, private keys (`companion-signing.pem`),
+developer build outputs (target/, build/, node_modules/), or bytecode caches, and fails
+if any copied file leaks a local `/Users/<name>` developer path or is suspiciously large.
 """
 from __future__ import annotations
 
@@ -16,30 +19,107 @@ import shutil
 import sys
 from pathlib import Path
 
-from mac_build_utils import clear_xattrs, clone_file, clone_tree_filtered
+from mac_build_utils import clear_xattrs, clone_file, clone_tree_filtered, scan_user_paths
+from scan_macos_bundle import USER_PATH_RE
 
 SKIP_DIRS = frozenset({
     "__pycache__",
     ".git",
     "node_modules",
+    "test",
     "tests",
     "target",
     ".pytest_cache",
+})
+# Source trees copied from apps/ and tools/agent-example also drop developer build
+# outputs and per-crate test dirs (e.g. apps/open/ladybird/build/).
+SOURCE_SKIP_DIRS = SKIP_DIRS | frozenset({
+    "build",
+    "dist",
+    ".cargo",
+    ".venv",
+    "venv",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".idea",
+    ".vscode",
 })
 SKIP_FILES = frozenset({
     ".DS_Store",
     "bro-chat.patch",
 })
 
+# Companion helper scripts (explicit allowlist: no tests, no build/signing scripts)
+COMPANION_SCRIPTS = (
+    "__init__.py",
+    "companion_accounts.py",
+    "publishing_account.py",
+    "github_source.py",
+    "share.py",
+)
+
+# Minimal build & relay & USB tools + hermetic-toolchain build helpers (all required)
+REQUIRED_FILES = (
+    "tools/agent_build.py",
+    "tools/build_initfs.py",
+    "tools/violet_build_cas.py",
+    "tools/plain_path.py",
+    "tools/font_trim.py",
+    "tools/relro_seal.rs",
+    "tools/no-unwind.ld",
+    "tools/violet_emu.py",
+    "tools/vbundle.py",
+    "tools/elf_check.py",
+    "tools/locomo_usb_sync.py",
+    "tools/chariot-relay/relay.py",
+    "tools/chariot-host/build_server.py",
+    "tools/chariot-host/deploy.py",
+    "tools/chariot-host/host.py",
+    "tools/build_python.py",
+    "tools/build_python_package.py",
+    "image/packages/violet_arch.py",
+    "targets/board/board.py",
+    "targets/moto-g-pure/credential.rs",
+    "docs/missions.json",
+    "docs/leaderboard.json",
+    "apps/lib/python/violet.py",
+    "apps/Cargo.toml",
+    "apps/Cargo.lock",
+)
+
+# Copied only when present in the checkout.
+OPTIONAL_FILES = (
+    "tools/violet_toolchain.py",
+)
+
+# (source tree, skip-dir set) — every tree is required.
+REQUIRED_TREES = (
+    ("companion/mac/voice", SKIP_DIRS),
+    ("companion/mac/violet_builder", SKIP_DIRS),
+    ("tools/agent-workspace", SKIP_DIRS),
+    ("tools/agent-example", SOURCE_SKIP_DIRS),
+    ("apps/lib/violet", SOURCE_SKIP_DIRS),
+    ("apps/lib/atlas", SOURCE_SKIP_DIRS),
+    ("apps/open", SOURCE_SKIP_DIRS),
+    ("apps/shield-demo", SOURCE_SKIP_DIRS),
+    ("targets/qemu/open-test-apps/sounds", SOURCE_SKIP_DIRS),
+)
+
+# Guard rails against accidentally bundling build outputs (largest legit source file
+# today is ~1.2 MiB apps/lib/atlas/maps/berlin.vmap; whole runtime is ~15 MiB).
+MAX_FILE_BYTES = 8 << 20
+MAX_RUNTIME_BYTES = 96 << 20
+
 
 def _should_skip_file(name: str) -> bool:
     if name in SKIP_FILES:
         return True
-    if name.startswith("test_") and name.endswith(".py"):
+    low = name.lower()
+    if low.startswith("test_") and low.endswith(".py"):
         return True
-    if name.endswith(".pyc") or name.endswith(".pyo"):
+    if low.endswith("_test.py"):
         return True
-    if name.endswith(".pem") or name.endswith(".key"):
+    if low.endswith((".pyc", ".pyo", ".pem", ".key")):
         return True
     return False
 
@@ -49,11 +129,43 @@ def _copy_file(src: Path, dst: Path) -> None:
     clone_file(src, dst, mode=mode)
 
 
-def _copy_tree(src: Path, dst: Path) -> None:
-    clone_tree_filtered(src, dst, skip_dirs=SKIP_DIRS, skip_file_pred=_should_skip_file)
+def _copy_tree(src: Path, dst: Path, skip_dirs: frozenset = SKIP_DIRS) -> None:
+    if not src.is_dir():
+        raise FileNotFoundError(f"Required runtime tree missing: {src}")
+    clone_tree_filtered(src, dst, skip_dirs=skip_dirs, skip_file_pred=_should_skip_file)
 
 
-def bundle_runtime(repo_root: Path, resources_dir: Path) -> None:
+def audit_runtime(runtime_dir: Path) -> dict:
+    """Fail-closed audit of the copied runtime: no /Users/<name> leaks, no oversized files."""
+    leaks: list[str] = []
+    oversized: list[str] = []
+    total = 0
+    files = 0
+    for root, dirs, names in os.walk(runtime_dir):
+        dirs.sort()
+        for name in sorted(names):
+            p = Path(root) / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            rel = p.relative_to(runtime_dir).as_posix()
+            size = p.stat().st_size
+            total += size
+            files += 1
+            if size > MAX_FILE_BYTES:
+                oversized.append(f"{rel} ({size} bytes)")
+            for uname in scan_user_paths(p, USER_PATH_RE):
+                leaks.append(f"/Users/{uname} in {rel}")
+    problems: list[str] = []
+    if leaks:
+        problems.append("developer /Users/<name> paths leaked into violet-runtime: " + "; ".join(leaks[:20]))
+    if oversized:
+        problems.append(f"files larger than {MAX_FILE_BYTES} bytes in violet-runtime: " + "; ".join(oversized[:20]))
+    if total > MAX_RUNTIME_BYTES:
+        problems.append(f"violet-runtime is {total} bytes (> {MAX_RUNTIME_BYTES}); a build output was probably bundled")
+    return {"passed": not problems, "problems": problems, "total_bytes": total, "file_count": files}
+
+
+def bundle_runtime(repo_root: Path, resources_dir: Path) -> dict:
     repo_root = repo_root.resolve()
     resources_dir = resources_dir.resolve()
     resources_dir.mkdir(parents=True, exist_ok=True)
@@ -64,63 +176,52 @@ def bundle_runtime(repo_root: Path, resources_dir: Path) -> None:
     runtime_dir.mkdir(parents=True, exist_ok=True)
     runtime_dir.chmod(0o755)
 
-    # 1. Companion helper scripts (explicit allowlist: no tests, no build/signing scripts)
-    for script_name in (
-        "__init__.py",
-        "companion_accounts.py",
-        "publishing_account.py",
-        "github_source.py",
-        "share.py",
-    ):
+    # 1. Companion helper scripts
+    for script_name in COMPANION_SCRIPTS:
         src = repo_root / "companion/mac/scripts" / script_name
         if not src.is_file():
             raise FileNotFoundError(f"Required companion script missing: {src}")
         _copy_file(src, runtime_dir / "companion/mac/scripts" / script_name)
 
-    # 2. Voice server scripts & codex-bridge (used when user installs optional local voice env)
-    _copy_tree(repo_root / "companion/mac/voice", runtime_dir / "companion/mac/voice")
+    # 2. Source trees: voice server & codex-bridge, Inkling builder harness, agent workspace
+    #    template, agent example, and the Rust app workspace crates.
+    for rel, skip_dirs in REQUIRED_TREES:
+        _copy_tree(repo_root / rel, runtime_dir / rel, skip_dirs)
 
-    # 3. Local Inkling builder harness
-    _copy_tree(repo_root / "companion/mac/violet_builder", runtime_dir / "companion/mac/violet_builder")
-
-    # 4. Minimal build & relay & USB tools
-    single_files = [
-        "tools/agent_build.py",
-        "tools/build_initfs.py",
-        "tools/elf_check.py",
-        "tools/locomo_usb_sync.py",
-        "tools/chariot-relay/relay.py",
-        "tools/chariot-host/build_server.py",
-        "tools/chariot-host/deploy.py",
-        "tools/chariot-host/host.py",
-        "apps/lib/python/violet.py",
-    ]
-    for rel in single_files:
+    # 3. Single-file tools/sources
+    for rel in REQUIRED_FILES:
         src = repo_root / rel
         if not src.is_file():
             raise FileNotFoundError(f"Required runtime asset missing: {src}")
         _copy_file(src, runtime_dir / rel)
+    for rel in OPTIONAL_FILES:
+        src = repo_root / rel
+        if src.is_file():
+            _copy_file(src, runtime_dir / rel)
 
-    # 5. Agent workspace template sources (AGENTS.md, DESIGN.md, skills, pyexample, servers, build scripts)
-    _copy_tree(repo_root / "tools/agent-workspace", runtime_dir / "tools/agent-workspace")
-
-    # 6. Pre-rendered glyph atlas for Python apps (2.1 MB)
+    # 4. Pre-rendered glyph atlas for Python apps (2.1 MB)
     font_atlas = repo_root / "build/violet-font.bin"
     if font_atlas.is_file():
         _copy_file(font_atlas, runtime_dir / "build/violet-font.bin")
 
-    # 7. Third-party notices
+    # 5. Third-party notices
     notices = repo_root / "companion/mac/THIRD_PARTY_NOTICES.txt"
     if notices.is_file():
         _copy_file(notices, resources_dir / "THIRD_PARTY_NOTICES.txt")
     clear_xattrs(runtime_dir)
+
+    report = audit_runtime(runtime_dir)
+    if not report["passed"]:
+        raise SystemExit("bundle_runtime audit failed:\n  - " + "\n  - ".join(report["problems"]))
+    return report
 
 
 def main(argv: list[str]) -> int:
     if len(argv) != 3:
         sys.stderr.write("usage: bundle_runtime.py <repo_root> <app_resources_dir>\n")
         return 2
-    bundle_runtime(Path(argv[1]), Path(argv[2]))
+    rep = bundle_runtime(Path(argv[1]), Path(argv[2]))
+    print(f"violet-runtime: {rep['file_count']} files, {rep['total_bytes'] / (1024 * 1024):.2f} MiB")
     return 0
 
 

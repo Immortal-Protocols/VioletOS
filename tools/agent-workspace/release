@@ -1,4 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-exec /usr/bin/python3 "@ROOT@/tools/chariot-host/deploy.py" release "$@"
+py="${VIOLET_HOST_PYTHON:-}"
+[ -x "$py" ] || py="@PYTHON@"
+[ -x "$py" ] || py=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
+export PYTHONDONTWRITEBYTECODE=1
+exec "$py" "@ROOT@/tools/chariot-host/deploy.py" release "$@"

@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import build_initfs
 import build_python
+import violet_toolchain as tc
 
 
 def prepare(workspace, arch):
@@ -28,13 +29,16 @@ def prepare(workspace, arch):
 def build(source, workspace, arch):
     target = arch + "-unknown-linux-musl"
     rustc, lld = build_initfs.toolchain(target)
-    ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
-    compilers = sorted(ndk.glob("toolchains/llvm/prebuilt/*/bin/clang"))
-    if not compilers:
-        sys.exit("Install the Android NDK for its LLVM cross-compiler and archiver")
-    clang = compilers[0]
+    clang = tc.find_llvm_bin("clang", repo=ROOT)
+    ar = tc.find_llvm_bin("llvm-ar", repo=ROOT)
+    if clang is None or ar is None:
+        sys.exit("Install the hermetic toolchain or Android NDK for its LLVM cross-compiler and archiver")
+    cargo = tc.find_cargo(rustc, repo=ROOT) or (rustc.parent / "cargo")
     prepared = workspace / "server-sysroot" / arch
+    hermetic_sysroot = tc.find_musl_sysroot(arch, repo=ROOT)
     sysroot = os.environ.get("VIOLET_SERVER_SYSROOT") or (str(prepared) if prepared.is_dir() else None)
+    if not sysroot and hermetic_sysroot is not None:
+        sysroot = str(hermetic_sysroot)
     if not sysroot and arch == "aarch64":
         sysroot = str(ROOT / "build/open-toolchain/aarch64/sysroot")
     if not sysroot or not (Path(sysroot) / "include/stdio.h").exists():
@@ -42,13 +46,27 @@ def build(source, workspace, arch):
     key = target.replace("-", "_")
     key_dir = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
     artifacts = workspace / "target/server" / key_dir
-    env = {**os.environ, "RUSTC": str(rustc), "CARGO_HOME": str(workspace / ".cargo-home"),
-           "CARGO_TARGET_DIR": str(artifacts),
-           f"CC_{key}": str(clang), f"AR_{key}": str(clang.parent / "llvm-ar"),
-           f"CFLAGS_{key}": f"--target={target} --sysroot={sysroot}",
-           f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
-           f"CARGO_TARGET_{key.upper()}_RUSTFLAGS": "-C linker-flavor=ld.lld -C target-feature=+crt-static"}
-    result = subprocess.run([rustc.parent / "cargo", "build", "--locked", "--offline", "--release",
+    cargo_home = workspace / ".cargo-home"
+    env = tc.apply_build_env(
+        os.environ,
+        arch="aarch64" if arch == "aarch64" else arch,
+        rust_target=target,
+        repo=ROOT,
+        cargo_home=cargo_home if cargo_home.is_dir() else None,
+    )
+    if not env.get("CARGO_HOME"):
+        env["CARGO_HOME"] = str(cargo_home)
+    env.update({
+        "RUSTC": str(rustc),
+        "VIOLET_HOST_RUSTC": str(rustc),
+        "CARGO_TARGET_DIR": str(artifacts),
+        f"CC_{key}": str(clang),
+        f"AR_{key}": str(ar),
+        f"CFLAGS_{key}": f"--target={target} --sysroot={sysroot}",
+        f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
+        f"CARGO_TARGET_{key.upper()}_RUSTFLAGS": "-C linker-flavor=ld.lld -C target-feature=+crt-static",
+    })
+    result = subprocess.run([cargo, "build", "--locked", "--offline", "--release",
                              "--bins", "--message-format=json-render-diagnostics", "--target", target,
                              "--manifest-path", source / "Cargo.toml"], env=env, stdout=subprocess.PIPE,
                             text=True, check=True)
