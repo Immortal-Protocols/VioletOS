@@ -40,6 +40,27 @@ pub struct TwinPrefsPlan {
     pub truncated_settings: bool,
 }
 
+/// Storage operations used to apply a preferences plan. Replacement must preserve
+/// the existing destination when staging or publishing the new file fails.
+pub enum PrefsWrite<'a> {
+    Replace(&'a str, &'a [u8]),
+    Unlink(&'a str),
+    Sync,
+}
+
+/// Report success only after every required file operation and durable sync succeeds.
+/// Keep the first failed operation visible to the caller so it can retry the snapshot.
+pub fn apply_prefs_plan(plan: &TwinPrefsPlan, mut write: impl FnMut(PrefsWrite<'_>) -> bool) -> bool {
+    let layout_ok = match &plan.home_layout {
+        HomeLayoutAction::Replace(bytes) => write(PrefsWrite::Replace("/data/home.layout", bytes.as_bytes())),
+        HomeLayoutAction::Unlink => write(PrefsWrite::Unlink("/data/home.layout")),
+        HomeLayoutAction::Keep => true,
+    };
+    layout_ok
+        && write(PrefsWrite::Replace("/data/.settings", plan.merged_settings.as_bytes()))
+        && write(PrefsWrite::Sync)
+}
+
 /// Monotonic generation counter for Phone Twin storage boundaries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TwinState {

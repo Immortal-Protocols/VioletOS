@@ -5896,14 +5896,13 @@ extension Emulator: PhoneTwinPreviewApplier {
             for name in metadataRemovals {
                 _ = ramInspector.shmRing.uninstallApp(name: name)
             }
-            if let prefsFileURL {
-                let prefsData = try Data(contentsOf: prefsFileURL)
+            if prefsFileURL != nil || clearPrefs {
+                let prefsData = try prefsFileURL.map { try Data(contentsOf: $0) } ?? Data()
                 let res = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: prefsData)
                 if !res.ok {
                     throw PhoneTwinError.applyFailed(res.errorMessage ?? "Failed to push mirrored prefs blob into Preview.")
                 }
-            } else if clearPrefs {
-                _ = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
+
             }
             return persistedAll
         }.value
@@ -5937,7 +5936,7 @@ extension Emulator: PhoneTwinPreviewApplier {
     func resetPreviewToStock(mirroredAppNames: [String]) async throws {
         let shmReady = ramInspector.isAttached && ramInspector.shmRing.isGuestReady
         if shmReady {
-            await Task.detached(priority: .userInitiated) { [ramInspector] in
+            try await Task.detached(priority: .userInitiated) { [ramInspector] in
                 let metadataNames: Set<String> = [".home", ".manifests"]
                 for name in mirroredAppNames where !metadataNames.contains(name) {
                     _ = ramInspector.shmRing.uninstallApp(name: name)
@@ -5945,7 +5944,10 @@ extension Emulator: PhoneTwinPreviewApplier {
                 _ = ramInspector.shmRing.uninstallApp(name: ".home")
                 _ = ramInspector.shmRing.uninstallApp(name: ".manifests")
                 _ = ramInspector.shmRing.pushData(relativePath: "twin_disk_state.json", data: Data())
-                _ = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
+                let cleared = ramInspector.shmRing.pushData(relativePath: "twin_prefs.blob", data: Data())
+                guard cleared.ok else {
+                    throw PhoneTwinError.applyFailed(cleared.errorMessage ?? "Could not clear mirrored preferences.")
+                }
             }.value
         }
         let running = await MainActor.run { self.on }
