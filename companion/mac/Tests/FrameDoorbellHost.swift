@@ -44,6 +44,7 @@ struct FrameDoorbellHost {
         try testUInt32MaxWrapAndFallback()
         try testCoalescedMainPresenter()
         try testPeerPIDCheckAndReconnect()
+        try testReplacementListenerSurvivesOldCancellation()
         try testFDLeakStress100Cycles()
         try testDekkerConcurrentStress()
         print("FrameDoorbellHost: all tests passed")
@@ -334,6 +335,31 @@ struct FrameDoorbellHost {
     }
 
     // MARK: 7. M4 100x start/cancel/stop fd leak stress + FD_CLOEXEC check
+
+    private static func testReplacementListenerSurvivesOldCancellation() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("violet-bell-replace-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("bell.sock")
+        let q = DispatchQueue(label: "test.replacement")
+        let first = try DoorbellSocketListener(socketURL: path)
+        let oldSession = FrameDoorbellSession(queue: q)
+        let replacement = FrameDoorbellSession(queue: q)
+        let connected = DispatchSemaphore(value: 0)
+        replacement.onConnected = { connected.signal() }
+        try q.sync {
+            oldSession.start(listener: first, expectedPeerPID: getpid())
+            // Bind the replacement before stopping the old session, as a restart can do.
+            let second = try DoorbellSocketListener(socketURL: path)
+            oldSession.stop()
+            replacement.start(listener: second, expectedPeerPID: getpid())
+            // The old cancel handler cannot execute until this queue block returns.
+        }
+        q.sync {} // Drain the old handler before connecting to the replacement.
+        let client = connectUnix(path.path)
+        defer { Darwin.close(client); q.sync { replacement.stop() } }
+        precondition(connected.wait(timeout: .now() + 2) == .success, "replacement listener disappeared after cancellation")
+    }
 
     private static func testFDLeakStress100Cycles() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("violet-bell-m4-\(UUID().uuidString.prefix(8))")
