@@ -1148,7 +1148,9 @@ final class EmulatorShmRing {
             } else {
                 readerWakeCond.lock()
                 if !shouldStopNow() {
-                    _ = readerWakeCond.wait(until: Date(timeIntervalSinceNow: 0.008))
+                    // Host RPCs signal `readerWakeCond` immediately via `wakeReader()`;
+                    // when no requests are in flight, a 50 ms poll (20 Hz) keeps idle CPU near zero.
+                    _ = readerWakeCond.wait(until: Date(timeIntervalSinceNow: 0.050))
                 }
                 readerWakeCond.unlock()
             }

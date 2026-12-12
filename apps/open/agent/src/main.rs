@@ -1462,6 +1462,17 @@ impl Agent {
             return;
         }
         match state {
+            "building" | "compiling" => {
+                cur.state = "building".into();
+                if let Some(p) = v["pct"].as_u64() {
+                    cur.pct = (p.min(100)) as u8;
+                }
+                if let Some(msg) = v["message"].as_str().filter(|s| !s.trim().is_empty()) {
+                    cur.summary = msg.trim().to_string();
+                }
+                cur.persist();
+                self.offer_pub = Some(cur.compact_setting());
+            }
             "installing" | "downloading" | "verifying" => {
                 cur.state = "installing".into();
                 if let Some(p) = v["pct"].as_u64() {
@@ -1517,18 +1528,25 @@ impl Agent {
         self.offer_pub = Some("-".into());
     }
 
-    /// Home → Agent `offer_accept`: transition in-place to installing and notify Mac.
+    /// Home → Agent `offer_accept`: transition in-place to installing (or stay building with queued install) and notify Mac.
     pub(crate) fn accept_staged_offer(&mut self) {
         let Some(offer) = self.staged_offer.as_mut() else {
             return;
         };
-        offer.state = "installing".into();
-        offer.pct = 0;
+        let still_building = offer.state == "building";
+        if still_building {
+            offer.summary = "Installing when ready…".into();
+        } else {
+            offer.state = "installing".into();
+            offer.pct = 0;
+        }
         offer.persist();
         let compact = offer.compact_setting();
         let offer_id = offer.offer_id.clone();
         let kind = offer.raw_kind.clone();
         let target_name = offer.target_name.clone();
+        let status_state = offer.state.clone();
+        let status_pct = offer.pct;
         self.offer_pub = Some(compact);
         println!("agent: accept_offer {offer_id} ({kind})");
         self.send_json(json!({
@@ -1540,8 +1558,8 @@ impl Agent {
         self.send_json(json!({
             "t": "offer_status",
             "offer_id": offer_id,
-            "state": "installing",
-            "pct": 0
+            "state": status_state,
+            "pct": status_pct
         }));
     }
 
@@ -3674,6 +3692,7 @@ impl StagedOffer {
             .unwrap_or(default_mac)
             .to_string();
         let state = match v["state"].as_str().unwrap_or("ready") {
+            "building" => "building".to_string(),
             "installing" => "installing".to_string(),
             "failed" => "failed".to_string(),
             _ => "ready".to_string(),

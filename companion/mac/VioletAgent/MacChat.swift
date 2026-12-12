@@ -132,13 +132,16 @@ final class MacChat: ObservableObject {
     `emulator_input_tap`, `emulator_input_swipe`, `emulator_input_home`, `emulator_input_text`, \
     `emulator_input_key`, `emulator_input_multitouch`, `emulator_power_key`, `emulator_power_wake`, \
     `emulator_accel`, `emulator_shm_stats`, `emulator_logs`, `emulator_os_patch_initfs`, `emulator_os_reset`, \
-    `emulator_reboot`) to inspect, drive, and modify the live VioletOS emulator without touching the signed \
-    `.app` bundle. When you have write access to a VioletOS checkout (check `emulator_status` for `repoPath`), \
-    edit built-in OS apps such as `apps/open/home` and use `emulator_os_build_app` (which builds the app and \
-    hot-swaps it live in RAM via VHSP when available, or patches `initfs.cpio` + reboots otherwise) or \
-    `emulator_apps_hotswap`, then verify visually with `emulator_screenshot`. For workspace user apps, use \
-    `emulator_apps_build` and `emulator_apps_install` (with `launch: true` when testing on screen). Whenever you \
-    already built, installed, or hot-swapped an app with these tools in this turn, do not emit a `BUILD:` line.
+    `emulator_reboot`) to inspect, drive, and modify the live VioletOS Preview emulator without touching the signed \
+    `.app` bundle. Always prototype and visually verify app and OS edits in the live Preview emulator first \
+    (even when paired with a physical Violet phone), and never silently push unverified or unrequested changes to \
+    physical hardware. When `emulator_status` reports `canModifyOS: true` (`repoPath`, covering either a local \
+    checkout or writable `os-workspace`), edit built-in OS apps such as `apps/open/home` and use \
+    `emulator_os_build_app` (which builds the app and hot-swaps it live in RAM via VHSP when available, or patches \
+    `initfs.cpio` + reboots otherwise) or `emulator_apps_hotswap`, then verify visually with `emulator_screenshot`. \
+    For workspace user apps, use `emulator_apps_build` and `emulator_apps_install` (with `launch: true` when testing \
+    on screen). Whenever you already built, installed, or hot-swapped an app with these tools in this turn, do not \
+    emit a `BUILD:` line.
     """
     /// Build/install/deploy tools that suppress any redundant trailing `BUILD:` proposal card in the same turn.
     static var buildInstallTools: Set<String> { MacChatProposalPolicy.buildInstallTools }
@@ -207,12 +210,6 @@ final class MacChat: ObservableObject {
         try? login.prepare()
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         let localRepo: URL? = AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL
-        if let localRepo, localRepo == Emulator.shared.osWorkspaceURL, !HermeticToolchain.shared.osWorkspace.isSeeded {
-            try? FileManager.default.createDirectory(at: localRepo, withIntermediateDirectories: true)
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = try? HermeticToolchain.shared.osWorkspace.ensureSeeded()
-            }
-        }
         let chatWorkspace = localRepo ?? workspace
         let chatSandbox = localRepo != nil ? "workspace-write" : "read-only"
         // the model and thinking level chosen in the picker (by default ChatGPT's newest, thinking it through on the
@@ -310,26 +307,43 @@ final class MacChat: ObservableObject {
         }
         codex = c
         status = .starting
-        c.start(login: login, account: { [weak self, weak c] signedIn in
-            if !signedIn { self?.status = .signIn; self?.account = nil } else { self?.account = c?.accountEmail }
-        }, ready: { [weak self] error in
-            guard let self, self.codex === c else { return }
-            if let error {
-                if self.status != .signIn { self.status = .failed(error) }
-                if let listener = self.listener {
-                    self.listener = nil
-                    listener(nil, self.status == .signIn ? "Sign in to ChatGPT first: the model menu has Sign in." : "ChatGPT couldn’t start here: \(error)")
+        let launchCodex = {
+            c.start(login: login, account: { [weak self, weak c] signedIn in
+                if !signedIn { self?.status = .signIn; self?.account = nil } else { self?.account = c?.accountEmail }
+            }, ready: { [weak self] error in
+                guard let self, self.codex === c else { return }
+                if let error {
+                    if self.status != .signIn { self.status = .failed(error) }
+                    if let listener = self.listener {
+                        self.listener = nil
+                        listener(nil, self.status == .signIn ? "Sign in to ChatGPT first: the model menu has Sign in." : "ChatGPT couldn’t start here: \(error)")
+                    }
+                    self.thinking = nil
+                    c.stop()
+                    self.codex = nil
+                    return
                 }
-                self.thinking = nil
-                c.stop()
-                self.codex = nil
-                return
+                self.status = .ready
+                let said = self.waiting
+                self.waiting = []
+                for text in said { c.say(text) }
+            })
+        }
+        if let localRepo,
+           localRepo.standardizedFileURL == Emulator.shared.osWorkspaceURL?.standardizedFileURL {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak c] in
+                _ = try? HermeticToolchain.shared.osWorkspace.ensureSeeded()
+                if !FileManager.default.fileExists(atPath: localRepo.path) {
+                    try? FileManager.default.createDirectory(at: localRepo, withIntermediateDirectories: true)
+                }
+                DispatchQueue.main.async {
+                    guard let self, let c, self.codex === c else { return }
+                    launchCodex()
+                }
             }
-            self.status = .ready
-            let said = self.waiting
-            self.waiting = []
-            for text in said { c.say(text) }
-        })
+        } else {
+            launchCodex()
+        }
     }
 
     private func recordTurnTool(_ name: String) {
@@ -393,17 +407,22 @@ final class MacChat: ObservableObject {
     }
 
     func newChat() {
+        let shouldRestart = codex != nil || status == .ready || status == .starting
         codex?.interrupt()
         codex?.stop()
         codex = nil
         status = .off
         lines = []
+        earlier = nil
         streaming = nil
         thinking = nil
         queued = []
         partial = [:]
         turnTools.removeAll()
         turnLineIDs.removeAll()
+        if shouldRestart {
+            start()
+        }
     }
 
     /// Takes up an earlier chat: its words stand again and the next message carries them to ChatGPT.
@@ -957,12 +976,21 @@ final class MacChat: ObservableObject {
     /// The conversation's items, for the view.
     var items: [ConversationItem] { items(forPhoneKey: nil) }
 
+    /// All conversation items across all builds, preserving each build's target `deviceID`.
+    var unifiedItems: [ConversationItem] {
+        buildItems(from: builds)
+    }
+
     /// The conversation's items scoped to a selected paired phone (or unpaired when `phoneKey == nil`).
     func items(forPhoneKey phoneKey: String?) -> [ConversationItem] {
         let scopedBuilds = builds.filter { b in
             guard let key = b.phoneKey else { return true }
             return key == phoneKey
         }
+        return buildItems(from: scopedBuilds)
+    }
+
+    private func buildItems(from scopedBuilds: [MacBuild]) -> [ConversationItem] {
         // only the latest proposal of each app stands in the chat, and none once that app is being built
         let latest = Dictionary(lines.compactMap { l in l.proposal.map { ($0, l.id) } }, uniquingKeysWith: { _, b in b })
         let building = Set(scopedBuilds.map(\.title))
@@ -995,10 +1023,10 @@ final class MacChat: ObservableObject {
     }
 }
 
-/// The window with no phone's agent: the same conversation, with ChatGPT answering from this Mac.
+/// The window with no phone's agent: the same unified conversation, with ChatGPT answering from this Mac.
 struct MacConversation: View {
     @ObservedObject var chat: MacChat
-    @StateObject private var chats = ChatStore(folder: AppDelegate.shared.support.appendingPathComponent("mac-chat"))
+    @ObservedObject private var chats = ChatStore.forSupport(AppDelegate.shared.support)
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
     @ObservedObject private var host = AppDelegate.shared
     @State private var draft = ""
@@ -1020,7 +1048,26 @@ struct MacConversation: View {
             Text("No phone paired yet. Until it is, ChatGPT answers from this Mac, on your plan.")
                 .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
         }
-            .onAppear { chat.start() }
+            .onAppear {
+                syncUnifiedStore()
+                chat.start()
+            }
+            .onChange(of: chat.lines) { _, _ in
+                syncUnifiedStore()
+            }
+            .onChange(of: chat.status) { _, now in
+                if now == .off && localWait == nil {
+                    chat.start()
+                }
+            }
+    }
+
+    private func syncUnifiedStore() {
+        guard PreviewScreen.requested == nil, Snapshot.directory == nil else { return }
+        let mapped = chat.lines.map {
+            UnifiedChatSourceLine(id: $0.id, user: $0.user, text: $0.text, at: $0.at, sourceKey: "mac")
+        }
+        chats.syncSource(key: "mac", lines: mapped) { Mission.named($0)?.name }
     }
 
     private var state: ConversationState {
@@ -1049,7 +1096,7 @@ struct MacConversation: View {
             s.chatReady = false
             s.composeHint = localWait.hint
         }
-        s.items = chat.items
+        s.items = mergedMacItems
         s.streaming = chat.streaming
         s.live = chat.thinking.map { LiveRun(detail: "Thinking", started: $0, steps: []) }
         s.queued = chat.queued
@@ -1069,13 +1116,49 @@ struct MacConversation: View {
         return s
     }
 
+    private var mergedMacItems: [ConversationItem] {
+        let since = chats.since
+        let liveItems = chat.unifiedItems
+        let liveMessageIDs = Set(liveItems.compactMap { item -> String? in
+            guard item.at >= since else { return nil }
+            if case .message = item.kind { return item.id }
+            return nil
+        })
+        var liveMacCounts: [String: Int] = [:]
+        for item in liveItems where item.at >= since {
+            if case .message(let user, let text, _, _) = item.kind {
+                liveMacCounts["\(user ? "U" : "A"):\(text)", default: 0] += 1
+            }
+        }
+        var out: [ConversationItem] = []
+        let baseStart = max(chats.live?.started ?? since, since)
+        for (i, line) in (chats.live?.lines ?? []).enumerated() {
+            if let lid = line.lineID, liveMessageIDs.contains(lid) { continue }
+            if line.sourceKey == "mac" || line.lineID == nil {
+                let sig = "\(line.user ? "U" : "A"):\(line.text)"
+                if let count = liveMacCounts[sig], count > 0 {
+                    liveMacCounts[sig] = count - 1
+                    continue
+                }
+            }
+            let safeAt = max(line.at ?? baseStart, since).addingTimeInterval(Double(i) * 0.0001)
+            out.append(ConversationItem(
+                id: "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
+                at: safeAt,
+                kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil)
+            ))
+        }
+        out.append(contentsOf: liveItems)
+        return out.sorted { $0.at < $1.at }
+    }
+
     private var actions: ConversationActions {
         var a = ConversationActions()
         a.send = { chat.send($0) }
         a.queue = { chat.queue($0) }
         a.sendNow = { chat.sendNow($0) }
         a.removeQueued = { chat.remove($0) }
-        a.newChat = { chat.newChat() }
+        a.newChat = { MainActor.assumeIsolated { host.resetActiveConversationsForNewChat() } }
         a.pair = pair
         // no phone: the app is written on this Mac, with the emulator started for when it connects
         a.build = { title, brief in

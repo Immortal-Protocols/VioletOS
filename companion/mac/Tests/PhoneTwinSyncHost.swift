@@ -36,6 +36,7 @@ private final class SimulatedPhone: PhoneTwinTransport, @unchecked Sendable {
     var fetchCount = 0
     var fetchedPaths: [String] = []
     var chunkSize = 12288
+    var manifestDelayMs = 0
 
     func sendTwinJSON(phoneKey: String, payload: [String: Any]) -> Bool {
         guard phoneKey == self.phoneKey, let t = payload["t"] as? String else { return false }
@@ -44,9 +45,17 @@ private final class SimulatedPhone: PhoneTwinTransport, @unchecked Sendable {
         switch t {
         case "twin_manifest":
             let resp = buildManifestJSON(reqID: reqID)
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
-                self.engine?.handleManifestResponse(phoneKey: self.phoneKey, json: resp)
+            let delayMs = lock.withLock { manifestDelayMs }
+            if delayMs > 0 {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                    guard let self else { return }
+                    self.engine?.handleManifestResponse(phoneKey: self.phoneKey, json: resp)
+                }
+            } else {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    self.engine?.handleManifestResponse(phoneKey: self.phoneKey, json: resp)
+                }
             }
             return true
 
@@ -459,6 +468,17 @@ private func deterministicBytes(seed: UInt8, count: Int) -> Data {
     return out
 }
 
+private func expectEventually(timeoutMs: Int = 2000, _ msg: String, file: StaticString = #file, line: UInt = #line, _ cond: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+    while ContinuousClock.now < deadline {
+        if cond() { return }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    if !cond() {
+        throw TestFailure("FAIL [\(file):\(line)]: \(msg)")
+    }
+}
+
 // MARK: - Test Runner
 
 @main
@@ -702,6 +722,7 @@ struct PhoneTwinSyncHost {
                     backing: .buffered,
                     defer: false
                 )
+                window.isReleasedWhenClosed = false
                 window.contentView = hosting
                 window.orderBack(nil)
                 hosting.display()
@@ -745,6 +766,210 @@ struct PhoneTwinSyncHost {
             print(String(format: "BENCH cold_2MB_5apps=%.2fms (fetched=%d, bytes=%llu)", coldMs, coldStatus.lastMetrics?.filesFetched ?? 0, coldStatus.lastMetrics?.bytesFetched ?? 0))
             print(String(format: "BENCH delta_1of5_400KB=%.2fms (fetched=%d, deduped=%d, savedBytes=%llu)", deltaMs, deltaStatus.lastMetrics?.filesFetched ?? 0, deltaStatus.lastMetrics?.filesDeduplicated ?? 0, deltaStatus.lastMetrics?.bytesSavedByDedup ?? 0))
             print(String(format: "BENCH cache_hit_100pct=%.2fms (fetched=%d, deduped=%d)", cacheMs, cacheStatus.lastMetrics?.filesFetched ?? 0, cacheStatus.lastMetrics?.filesDeduplicated ?? 0))
+
+            // 14. Scoped Dirty Protection: Unrelated OS edit never freezes home.layout / fp.names.* / user apps,
+            //     and conflicting OS overlay still lets prefs.blob sync while protecting the edited OS binary.
+            let scopedSupport = tmpRoot.appendingPathComponent("scoped-support", isDirectory: true)
+            let scopedPhone = SimulatedPhone()
+            let scopedApplier = MockPreviewApplier()
+            let scopedPromos = PromotionService(supportDirectory: scopedSupport)
+            let scopedEngine = PhoneTwinSyncEngine(supportDirectory: scopedSupport)
+            scopedEngine.transport = scopedPhone
+            scopedEngine.applier = scopedApplier
+            scopedPhone.engine = scopedEngine
+
+            var osOverrideActive = true
+            var scopedReverts = 0
+            scopedPromos.onRevertOSEdit = { _ in scopedReverts += 1 }
+            scopedEngine.previewDirtyScope = {
+                let t = scopedPromos.previewDirtyTargets(
+                    osOverrideActive: osOverrideActive,
+                    isCheckout: false
+                )
+                return TwinPreviewDirtyScope(
+                    dirtyUserApps: t.userApps,
+                    dirtyOSApps: t.osApps,
+                    hasFullOSOverride: t.hasFullOS
+                )
+            }
+            scopedEngine.onResetToStock = { mirroredNames in
+                scopedPromos.dismissOSEditsOnStockReset()
+                if !mirroredNames.isEmpty {
+                    scopedPromos.dismissAppEdits(named: Set(mirroredNames))
+                }
+            }
+
+            let homeMetaV1 = Data("home\tHome\nweather\tWeather\n".utf8)
+            let manifestsV1 = Data("@home\ncaps: display\n".utf8)
+            let prefsLayoutV1 = Data("fp.names.notes=Notes\ntwin.home_layout={\"order\":[\"home\",\"notes\"]}\n".utf8)
+            scopedPhone.generation = 1
+            scopedPhone.apps = [
+                "/apps/.home": homeMetaV1,
+                "/apps/.manifests": manifestsV1
+            ]
+            scopedPhone.prefs = prefsLayoutV1
+            _ = try await scopedEngine.syncNow(phoneKey: scopedPhone.phoneKey, force: false)
+
+            // Stage an unrelated OS edit (`music`) while Preview has an OS override.
+            let musicOS = scopedPromos.stage(kind: .osOverlay, targetName: "music", title: "Music", summary: "Yellow theme")
+
+            // Gen 2: ONLY prefs.blob changes (tile reorder + rename) -> MUST auto-sync immediately!
+            let prefsLayoutV2 = Data("fp.names.notes=Scratchpad\ntwin.home_layout={\"order\":[\"notes\",\"home\"],\"sizes\":{\"notes\":\"wide\"}}\n".utf8)
+            scopedPhone.generation = 2
+            scopedPhone.prefs = prefsLayoutV2
+            scopedEngine.handleStateChanged(phoneKey: scopedPhone.phoneKey, generation: 2, baseCommit: scopedPhone.baseCommit)
+            try await expectEventually("Unrelated OS edit must NOT freeze prefs.blob/home.layout sync") {
+                scopedEngine.statusSnapshot().appliedGeneration == 2
+            }
+            try expect(scopedApplier.prefsBlob == prefsLayoutV2, "Preview must receive updated twin.home_layout + fp.names.*")
+            try expect(scopedEngine.statusSnapshot().pendingChange == nil, "Non-conflicting prefs sync must not show pending banner")
+
+            // Gen 3: Phone installs unrelated user app `/apps/weather` + `.home` + prefs -> MUST auto-sync!
+            let weatherBin = deterministicBytes(seed: 19, count: 12_000)
+            let prefsLayoutV3 = Data("fp.names.notes=Pads\ntwin.home_layout={\"order\":[\"weather\",\"notes\",\"home\"]}\n".utf8)
+            scopedPhone.generation = 3
+            scopedPhone.apps["/apps/weather"] = weatherBin
+            scopedPhone.prefs = prefsLayoutV3
+            scopedEngine.handleStateChanged(phoneKey: scopedPhone.phoneKey, generation: 3, baseCommit: scopedPhone.baseCommit)
+            try await expectEventually("Unrelated OS edit must NOT block non-conflicting user apps") {
+                scopedEngine.statusSnapshot().appliedGeneration == 3
+            }
+            try expect(scopedApplier.installedApps["weather"] == weatherBin, "weather must be installed")
+            try expect(scopedApplier.prefsBlob == prefsLayoutV3, "prefsLayoutV3 must be applied")
+
+            // Gen 4: Phone updates `/apps/music` (conflicts with `.osOverlay("music")`) AND updates prefs.blob ->
+            // `/apps/music` MUST be deferred to banner, while `prefs.blob` STILL syncs live!
+            let phoneMusicBin = deterministicBytes(seed: 29, count: 14_000)
+            let prefsLayoutV4 = Data("fp.names.notes=Journal\ntwin.home_layout={\"order\":[\"home\",\"weather\",\"notes\"]}\n".utf8)
+            scopedPhone.generation = 4
+            scopedPhone.apps["/apps/music"] = phoneMusicBin
+            scopedPhone.prefs = prefsLayoutV4
+            scopedEngine.handleStateChanged(phoneKey: scopedPhone.phoneKey, generation: 4, baseCommit: scopedPhone.baseCommit)
+            try await expectEventually("Conflicting /apps/music must surface pending banner for gen 4") {
+                scopedEngine.statusSnapshot().pendingChange?.generation == 4
+            }
+            try expect(scopedEngine.statusSnapshot().appliedGeneration == 3, "Conflicting gen 4 must keep appliedGeneration at 3")
+            try expect(scopedEngine.statusSnapshot().lastError == nil, "Auto-sync dirty deferral must not set scary lastError")
+            try expect(scopedApplier.installedApps["music"] == nil, "Conflicting /apps/music must NOT overwrite Preview OS edit")
+            try expect(scopedApplier.prefsBlob == prefsLayoutV4, "prefs.blob (home.layout + fp.names.*) MUST still apply even when /apps/music is deferred")
+            try expect(scopedApplier.diskState?.generation == 3, "diskState generation must remain at 3 while gen 4 apps are deferred")
+
+            // Dismissing the conflicting OS edit + retryPendingSyncIfClean converges to gen 4 automatically.
+            scopedPromos.dismissOSEditIfActive(targetName: musicOS.targetName)
+            scopedEngine.retryPendingSyncIfClean()
+            try await expectEventually("retryPendingSyncIfClean must apply deferred gen 4 once clean") {
+                scopedEngine.statusSnapshot().appliedGeneration == 4
+            }
+            try expect(scopedApplier.installedApps["music"] == phoneMusicBin, "music must sync once draft is dismissed")
+            try expect(scopedEngine.statusSnapshot().pendingChange == nil, "pendingChange must clear after convergence")
+
+            // 15. Active user .app draft allows prefs-only & partial prefs sync, protects /apps/.home, and restores partial prefs on reboot.
+            let localDraftApp = scopedPromos.stage(kind: .app, targetName: "local_draft", title: "Local Draft", summary: "Preview app")
+
+            // Gen 5: Prefs-only change -> auto-syncs immediately even with active .app draft!
+            let prefsLayoutV5 = Data("fp.names.notes=Diary\ntwin.home_layout={\"order\":[\"notes\",\"weather\",\"home\"]}\n".utf8)
+            scopedPhone.generation = 5
+            scopedPhone.prefs = prefsLayoutV5
+            let s5Direct = try await scopedEngine.syncNow(phoneKey: scopedPhone.phoneKey, force: false)
+            try expect(s5Direct.appliedGeneration == 5, "syncNow(force: false) must allow prefs-only sync even with active .app draft")
+            try expect(scopedApplier.prefsBlob == prefsLayoutV5, "prefsLayoutV5 must apply with active .app draft")
+
+            // Gen 6: App + Prefs change -> `/apps/theta` deferred (protects Preview `/apps/.home`), while `prefsLayoutV6` still applies!
+            let thetaBin = deterministicBytes(seed: 33, count: 10_000)
+            let prefsLayoutV6 = Data("fp.names.notes=Memo\ntwin.home_layout={\"order\":[\"home\",\"notes\"]}\n".utf8)
+            scopedPhone.generation = 6
+            scopedPhone.apps["/apps/theta"] = thetaBin
+            scopedPhone.prefs = prefsLayoutV6
+            var blockedTheta = false
+            do {
+                _ = try await scopedEngine.syncNow(phoneKey: scopedPhone.phoneKey, force: false)
+            } catch PhoneTwinError.dirtyPreviewBlocked {
+                blockedTheta = true
+            }
+            try expect(blockedTheta, "syncNow(force: false) with app delta must throw dirtyPreviewBlocked when .app draft active")
+            try expect(scopedEngine.statusSnapshot().pendingChange?.generation == 6, "App delta with active .app draft must surface pending gen 6")
+            try expect(scopedEngine.statusSnapshot().appliedGeneration == 5, "appliedGeneration must stay at 5 while /apps/theta is deferred")
+            try expect(scopedApplier.installedApps["theta"] == nil, "theta must NOT install while .app draft is active")
+            try expect(scopedApplier.prefsBlob == prefsLayoutV6, "prefsLayoutV6 MUST still apply while /apps/theta is deferred")
+
+            // Reboot while .app draft active and partial prefs override present -> reapplyCachedMirrorIfNeeded restores prefsLayoutV6 without clobbering /apps/.home
+            scopedApplier.diskState = nil
+            scopedApplier.prefsBlob = nil
+            await scopedEngine.reapplyCachedMirrorIfNeeded()
+            try expect(scopedApplier.prefsBlob == prefsLayoutV6, "Reboot reapply must restore partial prefs override")
+
+            // Clean up local_draft -> retryPendingSyncIfClean completes gen 6
+            scopedPromos.dismissAppEdits(named: [localDraftApp.targetName])
+            scopedEngine.retryPendingSyncIfClean()
+            try await expectEventually("Clearing .app draft must let gen 6 complete") {
+                scopedEngine.statusSnapshot().appliedGeneration == 6
+            }
+            try expect(scopedApplier.installedApps["theta"] == thetaBin, "theta installed after .app draft cleared")
+
+            // 16. Ghost OS drafts when Preview is on Stock OS (osOverrideActive = false) do NOT block even /apps/home
+            osOverrideActive = false
+            _ = scopedPromos.stage(kind: .osOverlay, targetName: "home", title: "Home", summary: "Ghost OS edit")
+            _ = scopedPromos.stage(kind: .osFull, targetName: "os", title: "OS", summary: "Ghost full edit")
+            let phoneHomeBin = deterministicBytes(seed: 44, count: 9_000)
+            scopedPhone.generation = 7
+            scopedPhone.apps["/apps/home"] = phoneHomeBin
+            scopedEngine.handleStateChanged(phoneKey: scopedPhone.phoneKey, generation: 7, baseCommit: scopedPhone.baseCommit)
+            try await expectEventually("Ghost OS drafts on Stock OS must not block sync") {
+                scopedEngine.statusSnapshot().appliedGeneration == 7
+            }
+            try expect(scopedApplier.installedApps["home"] == phoneHomeBin, "phoneHomeBin installed when no real OS override exists")
+
+            // 17. force: true (Refresh) heals .home, .manifests, prefs, and clearPrefs even when manifest hashes are unchanged.
+            scopedApplier.installedApps.removeValue(forKey: ".home")
+            scopedApplier.installedApps.removeValue(forKey: ".manifests")
+            scopedApplier.prefsBlob = nil
+            _ = try await scopedEngine.syncNow(phoneKey: scopedPhone.phoneKey, force: true)
+            try expect(scopedApplier.installedApps[".home"] == homeMetaV1, "force: true must heal /apps/.home even when hashes unchanged")
+            try expect(scopedApplier.installedApps[".manifests"] == manifestsV1, "force: true must heal /apps/.manifests even when hashes unchanged")
+            try expect(scopedApplier.prefsBlob == prefsLayoutV6, "force: true must heal prefs.blob even when hashes unchanged")
+
+            scopedPhone.generation = 8
+            scopedPhone.prefs = nil
+            _ = try await scopedEngine.syncNow(phoneKey: scopedPhone.phoneKey, force: true)
+            try expect(scopedApplier.prefsBlob == nil, "clearPrefs must clear Preview prefs when phone prefs_sha256 is nil")
+
+            // 18. resetToStock invokes onResetToStock quietly (dismissing OS drafts without onRevertOSEdit) + fences concurrent syncNow + preserves legacy state.json decoding.
+            osOverrideActive = true
+            _ = scopedPromos.stage(kind: .osOverlay, targetName: "settings", title: "Settings", summary: "Staged OS")
+            let unmirroredApp = scopedPromos.stage(kind: .app, targetName: "local_only", title: "Local Only", summary: "Keep app draft")
+            let revertsBeforeReset = scopedReverts
+            _ = try await scopedEngine.resetToStock()
+            try expect(scopedReverts == revertsBeforeReset, "resetToStock must dismiss OS edits quietly without invoking onRevertOSEdit")
+            try expect(scopedPromos.activePromotions.map(\.id) == [unmirroredApp.id], "resetToStock must dismiss OS edits while preserving unmirrored local .app drafts")
+
+            // Concurrent in-flight syncNow preempted by resetToStock must never flip mode back to .mirrored.
+            scopedPromos.dismissAllOnFactoryReset()
+            scopedPhone.generation = 9
+            scopedPhone.manifestDelayMs = 120
+            let inflightTask = Task { try? await scopedEngine.syncNow(phoneKey: scopedPhone.phoneKey, force: true) }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            let afterConcurrentReset = try await scopedEngine.resetToStock()
+            _ = await inflightTask.value
+            scopedPhone.manifestDelayMs = 0
+            try expect(afterConcurrentReset.mode == .stock && scopedEngine.statusSnapshot().mode == .stock, "Preempted syncNow must never revert stock reset back to .mirrored")
+
+            // Legacy v1 state.json (missing appliedPrefsSha256Override / appliedPrefsClearedOverride keys) must decode cleanly.
+            let legacyStateJSON = """
+            {
+              "appliedBaseCommit": "deadbeef",
+              "appliedGeneration": 12,
+              "mode": "mirrored",
+              "phoneKey": "phone-legacy",
+              "schemaVersion": 1
+            }
+            """
+            let legacyStore = PhoneTwinStore(supportDirectory: tmpRoot.appendingPathComponent("legacy-state", isDirectory: true))
+            try FileManager.default.createDirectory(at: legacyStore.twinDirectory, withIntermediateDirectories: true)
+            try Data(legacyStateJSON.utf8).write(to: legacyStore.stateURL)
+            let decodedLegacy = legacyStore.loadState()
+            try expect(decodedLegacy.mode == .mirrored && decodedLegacy.appliedGeneration == 12, "Legacy state.json without new keys must decode cleanly")
+            try expect(decodedLegacy.appliedPrefsSha256Override == nil && decodedLegacy.appliedPrefsClearedOverride == false, "Legacy state defaults new override fields cleanly")
+
             print("PhoneTwinSyncHost: ALL PASSED")
         } catch {
             fputs("PhoneTwinSyncHost FAILED: \(error)\n", stderr)

@@ -1029,6 +1029,9 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             if path.is_file():
                 rel = str(path.relative_to(extra))
                 files[rel] = (path.read_bytes(), 0o100755 if os.access(path, os.X_OK) else 0o100644)
+        if "bin/python3" in files and "lib/python3.12/violet.py" in files and "lib/python3.12/violet_font.bin" not in files:
+            from build_python_package import font
+            files["lib/python3.12/violet_font.bin"] = (font(), 0o100644)
     if bundle_python and python:
         from build_python_package import runtime_files
         target = build_python.TARGETS[arch]

@@ -29,6 +29,57 @@ enum RingPlace: String, CaseIterable, Identifiable {
     var short: String { self == .beside ? "Beside" : self == .above ? "Above" : "With name" }
 }
 
+/// Memoizes `AgentShell.coexistingApps` by exact input value equality so multiple reads inside
+/// `AgentShell.body` and unrelated SwiftUI invalidations never re-run `YourAppsCatalog.reconcile`
+/// or `FileManager.fileExists` (`localShareFile`) when build/inventory inputs have not changed.
+private final class CoexistingAppsMemo {
+    struct BuildDigest: Equatable {
+        let id: String
+        let at: Date
+        let card: BuildCardState
+    }
+
+    struct Key: Equatable {
+        let isCoexisting: Bool
+        let shownKey: String?
+        let emuKey: String?
+        let physKey: String?
+        let physName: String?
+        let emuInventory: PhoneAppInventory
+        let physInventory: PhoneAppInventory
+        let singleInventory: PhoneAppInventory
+        let emuWorkspace: URL?
+        let physWorkspace: URL?
+        let singleWorkspace: URL?
+        let builds: [BuildDigest]
+    }
+
+    typealias Value = (builders: [BuilderSummary], emptyState: YourAppsCatalog.EmptyState, isOfflineCached: Bool, canOpenOnPhone: Bool)
+
+    private var lastKey: Key?
+    private var lastValue: Value?
+
+    func resolve(key: Key, compute: () -> Value) -> Value {
+        if let lastKey, let lastValue, lastKey == key {
+            return lastValue
+        }
+        let next = compute()
+        lastKey = key
+        lastValue = next
+        return next
+    }
+
+    static func digest(_ items: [ConversationItem]) -> [BuildDigest] {
+        var out: [BuildDigest] = []
+        for item in items {
+            if case .build(let card) = item.kind {
+                out.append(BuildDigest(id: item.id, at: item.at, card: card))
+            }
+        }
+        return out
+    }
+}
+
 struct AgentShell<PhonePage: View>: View {
     let state: ConversationState
     let actions: ConversationActions
@@ -52,6 +103,7 @@ struct AgentShell<PhonePage: View>: View {
     @AppStorage("texture") private var texture: Texture = .none
     @State private var phonePanel = false
     @State private var composerFocusRequest = 0
+    @State private var coexistingMemo = CoexistingAppsMemo()
     /// the phone beside the conversation; the Violet phone tab already shows the phone itself, so not there
     private var panelShown: Bool { phonePanel && tab == .agent && place != .settings && place != .buyViolet }
     @ObservedObject private var host = AppDelegate.shared
@@ -87,62 +139,95 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     private var coexistingApps: (builders: [BuilderSummary], emptyState: YourAppsCatalog.EmptyState, isOfflineCached: Bool, canOpenOnPhone: Bool) {
-        if PreviewScreen.requested == nil && (!host.saved.phones.isEmpty) {
-            let emuTenant = host.emulatorTenant
-            let physPhone = host.physicalPhone
-            let physTenant = host.physicalTenant
-            let shownKey = host.shownPhone?.key
-            let emuItems = (emuTenant != nil && shownKey == emuTenant?.phone?.key) ? state.items : []
-            let physItems = (physTenant != nil && shownKey == physTenant?.phone?.key) ? state.items : []
-            let result = BuilderSummary.reconciledCoexisting(
-                emulatorItems: emuItems,
-                emulatorInventory: emuTenant?.phoneAppsInventory ?? .unpaired,
-                emulatorWorkspace: emuTenant?.workspace,
-                physicalPhone: physPhone,
-                physicalItems: physItems,
-                physicalInventory: physTenant?.phoneAppsInventory ?? .unpaired,
-                physicalWorkspace: physTenant?.workspace
-            )
-            let anyOffline = result.snapshot.emulatorOfflineCached || result.snapshot.physicalOfflineCached
-            let anyCanOpen = (emuTenant?.phoneAppsInventory.canOpenOnPhone ?? false) || (physTenant?.phoneAppsInventory.canOpenOnPhone ?? false)
-            return (result.builders, result.snapshot.emptyState, anyOffline, anyCanOpen)
+        let isCoexisting = PreviewScreen.requested == nil && !host.saved.phones.isEmpty
+        let emuTenant = isCoexisting ? host.emulatorTenant : nil
+        let physPhone = isCoexisting ? host.physicalPhone : nil
+        let physTenant = isCoexisting ? host.physicalTenant : nil
+        let shownKey = isCoexisting ? host.shownPhone?.key : nil
+        let emuInv = emuTenant?.phoneAppsInventory ?? .unpaired
+        let physInv = physTenant?.phoneAppsInventory ?? .unpaired
+        let key = CoexistingAppsMemo.Key(
+            isCoexisting: isCoexisting,
+            shownKey: shownKey,
+            emuKey: emuTenant?.phone?.key,
+            physKey: physPhone?.key,
+            physName: physPhone?.displayName,
+            emuInventory: emuInv,
+            physInventory: physInv,
+            singleInventory: isCoexisting ? .unpaired : state.phoneApps,
+            emuWorkspace: emuTenant?.workspace,
+            physWorkspace: physTenant?.workspace,
+            singleWorkspace: isCoexisting ? nil : state.appsWorkspace,
+            builds: CoexistingAppsMemo.digest(state.items)
+        )
+        return coexistingMemo.resolve(key: key) {
+            if isCoexisting {
+                let emuItems = emuTenant == nil ? [] : state.items.filter {
+                    guard case .build(let card) = $0.kind else { return false }
+                    return card.deviceID == nil || card.deviceID == emuTenant?.phone?.key
+                }
+                let physItems = physTenant == nil ? [] : state.items.filter {
+                    guard case .build(let card) = $0.kind, let key = physPhone?.key else { return false }
+                    return card.deviceID == key
+                }
+                let result = BuilderSummary.reconciledCoexisting(
+                    emulatorItems: emuItems,
+                    emulatorInventory: emuInv,
+                    emulatorWorkspace: emuTenant?.workspace,
+                    physicalPhone: physPhone,
+                    physicalItems: physItems,
+                    physicalInventory: physInv,
+                    physicalWorkspace: physTenant?.workspace
+                )
+                let anyOffline = result.snapshot.emulatorOfflineCached || result.snapshot.physicalOfflineCached
+                let anyCanOpen = emuInv.canOpenOnPhone || physInv.canOpenOnPhone
+                return (result.builders, result.snapshot.emptyState, anyOffline, anyCanOpen)
+            }
+            let single = BuilderSummary.reconciled(from: state.items, inventory: state.phoneApps, workspace: state.appsWorkspace)
+            return (single.builders, single.snapshot.emptyState, single.snapshot.isOfflineCached, single.snapshot.canOpenOnPhone)
+
         }
-        let single = BuilderSummary.reconciled(from: state.items, inventory: state.phoneApps, workspace: state.appsWorkspace)
-        return (single.builders, single.snapshot.emptyState, single.snapshot.isOfflineCached, single.snapshot.canOpenOnPhone)
     }
 
     private var builders: [BuilderSummary] { coexistingApps.builders }
 
-    @State private var deviceDrafts: [String: String] = [:]
-
-    private var chatGroups: [SidebarChatStoreGroup] {
-        guard PreviewScreen.requested == nil, !host.saved.phones.isEmpty else { return [] }
-        let shownKey = host.shownPhone?.key
-        var groups: [SidebarChatStoreGroup] = []
-        if let emu = host.emulatorTenant {
-            groups.append(SidebarChatStoreGroup(
-                key: DeviceOrigin.emulator.storageKey,
-                label: DeviceOrigin.emulator.displayLabel,
-                store: ChatStore.of(emu),
-                model: emu,
-                isDefaultTarget: shownKey == emu.phone?.key
-            ))
+    private var currentFirstUserText: String? {
+        for item in current.items {
+            if case .message(let user, let text, _, _) = item.kind, user { return text }
         }
-        if let phys = host.physicalPhone, let physTenant = host.physicalTenant {
-            let origin = DeviceOrigin.physical(deviceID: phys.key, name: phys.displayName)
-            groups.append(SidebarChatStoreGroup(
-                key: origin.storageKey,
-                label: origin.displayLabel,
-                store: ChatStore.of(physTenant),
-                model: physTenant,
-                isDefaultTarget: shownKey == phys.key
-            ))
-        }
-        return groups
+        return nil
     }
 
-    private func chatStore(forKey key: String) -> ChatStore? {
-        chatGroups.first(where: { $0.key == key })?.store
+    private var currentFirstAnyText: String? {
+        for item in current.items {
+            if case .message(_, let text, _, _) = item.kind { return text }
+        }
+        return nil
+    }
+
+    private var hasCurrentChat: Bool {
+        !current.items.isEmpty
+            || current.streaming != nil
+            || current.live != nil
+            || !current.heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var currentChatTitle: String {
+        DeviceCoexistence.unifiedChatRowTitle(
+            currentTitleOverride: chats.currentTitleOverride,
+            missionName: current.mission?.name,
+            firstUserText: currentFirstUserText,
+            firstAnyText: currentFirstAnyText,
+            heard: current.heard
+        )
+    }
+
+    private var currentChatSubtitle: String {
+        DeviceCoexistence.unifiedChatRowSubtitle(
+            heard: current.heard,
+            isReplying: current.streaming != nil || current.live != nil,
+            hasMission: current.mission != nil
+        )
     }
 
     private func openPairedApp(_ appName: String) {
@@ -179,25 +264,6 @@ struct AgentShell<PhonePage: View>: View {
         .environment(\.showPhone, showPhone)
         // when your agent starts building, the phone opens on the right to watch it arrive
         .onChange(of: runningBuild?.id) { _, id in if id != nil { showPhone() } }
-        .background {
-            if let phys = host.physicalPhone, let physTenant = host.physicalTenant,
-               host.shownPhone?.key != phys.key {
-                let origin = DeviceOrigin.physical(deviceID: phys.key, name: phys.displayName)
-                PhysicalPhoneLiveWatcher(model: physTenant) {
-                    if DeviceCoexistence.shouldAutoFocusIncomingPhysicalChat(
-                        currentPlaceIsDefault: tab == .agent && place == .current,
-                        defaultChatIsEmpty: current.items.isEmpty && state.live == nil && state.streaming == nil,
-                        defaultDraftIsEmpty: draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                        hasRunningDefaultBuild: runningBuild != nil
-                    ) {
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            place = .liveDevice(storeKey: origin.storageKey)
-                            tab = .agent
-                        }
-                    }
-                }
-            }
-        }
         .onAppear {
             let carried = router.carry
             router.carry = false
@@ -207,7 +273,7 @@ struct AgentShell<PhonePage: View>: View {
                 if let last = router.last {
                     tab = last.tab
                     switch last.place {
-                    case .chat, .savedChat, .liveDevice, .builder, .buyViolet: place = .current   // the other conversation's own chats and builds
+                    case .chat, .builder, .buyViolet: place = .current   // the other conversation's own chats and builds
                     default: place = last.place
                     }
                 } else {
@@ -253,19 +319,15 @@ struct AgentShell<PhonePage: View>: View {
 
     @ViewBuilder private var shell: some View {
             if sidebar {
-                Sidebar(chats: chats.chats, chatGroups: chatGroups, hasCurrent: !current.items.isEmpty,
-                        currentTitle: current.mission?.name ?? ChatStore.title(of: current.items) ?? "This chat",
+                Sidebar(chats: chats.chats, hasCurrent: hasCurrentChat,
+                        currentTitle: currentChatTitle,
+                        currentSubtitle: currentChatSubtitle,
                         currentMission: current.mission, builders: builders, place: $place,
                         newChat: newChat, hide: toggle,
                         rename: { chats.rename($0, to: $1) },
                         delete: { id in withAnimation(Violet.spring) { chats.delete(id); if place == .chat(id) { place = .current } } },
-                        renameInGroup: { key, id, title in chatStore(forKey: key)?.rename(id, to: title) },
-                        deleteInGroup: { key, id in
-                            withAnimation(Violet.spring) {
-                                chatStore(forKey: key)?.delete(id)
-                                if place == .savedChat(storeKey: key, id: id) { place = .current }
-                            }
-                        },
+                        renameCurrent: { chats.renameCurrent(to: $0) },
+                        deleteCurrent: deleteCurrent,
                         tab: $tab, updater: updater, showBuyViolet: showBuyViolet, openModels: { go(.models) })
                     .id(stamp)
                     .transition(.move(edge: .leading))
@@ -367,29 +429,6 @@ struct AgentShell<PhonePage: View>: View {
                 } else {
                     AgentScreen(state: record.state, actions: ConversationActions(), draft: .constant(""), newChat: newChat)
                 }
-            }
-        case .savedChat(let storeKey, let id):
-            if let store = chatStore(forKey: storeKey), let record = store.chats.first(where: { $0.id == id }) {
-                if store === chats, actions.resume != nil {
-                    AgentScreen(state: writable(record), actions: takingUp(record), draft: $draft, newChat: newChat)
-                } else {
-                    AgentScreen(state: record.state, actions: ConversationActions(), draft: .constant(""), newChat: newChat)
-                }
-            }
-        case .liveDevice(let storeKey):
-            if let group = chatGroups.first(where: { $0.key == storeKey }),
-               let devModel = group.model {
-                DeviceLiveChatView(
-                    model: devModel,
-                    discreet: devModel.phone?.discreet ?? false,
-                    draft: Binding(
-                        get: { deviceDrafts[storeKey, default: ""] },
-                        set: { deviceDrafts[storeKey] = $0 }
-                    ),
-                    pair: pair,
-                    newChat: newChat,
-                    takeOn: takeOn
-                )
             }
         case .missions:
             MissionsPage(takeOn: takeOn)
@@ -579,8 +618,8 @@ struct AgentShell<PhonePage: View>: View {
         case .create(let open):
             onboarding.clearPendingChat()
             // something already waits in an empty chat (a mission taken on, words being typed): that is the new chat
-            if current.items.isEmpty, !draft.isEmpty || chats.mission != nil { return }
-            if !current.items.isEmpty { chats.newChat(from: current.items) }
+            if current.items.isEmpty && chats.live == nil, !draft.isEmpty || chats.mission != nil { return }
+            if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items) }
             actions.newChat()
             draft = ""
             if open { withAnimation(.easeOut(duration: 0.18)) { place = .current; tab = .agent } }
@@ -590,8 +629,8 @@ struct AgentShell<PhonePage: View>: View {
     /// A mission taken on: a chat of its own starts with it, and the agent is told what it is.
     private func takeOn(_ m: Mission) {
         withAnimation(.easeOut(duration: 0.18)) {
-            if !current.items.isEmpty { chats.newChat(from: current.items); actions.newChat() }
-            chats.takeOn(m.id)
+            if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items); actions.newChat() }
+            chats.takeOn(m.id, missionTitle: m.name)
             draft = ""
             place = .current
             tab = .agent
@@ -618,8 +657,10 @@ struct AgentShell<PhonePage: View>: View {
     private func takingUp(_ record: ChatRecord) -> ConversationActions {
         var a = actions
         let resume = { [actions] in
-            if !current.items.isEmpty { chats.newChat(from: current.items); actions.newChat() }
-            if let r = chats.reopen(record.id) { actions.resume?(r.lines) }
+            if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items); actions.newChat() }
+            if let r = chats.reopen(record.id, missionTitle: record.mission.flatMap(Mission.named)?.name) {
+                actions.resume?(r.lines)
+            }
             place = .current
         }
         a.send = { text in resume(); actions.send(text) }
@@ -629,7 +670,7 @@ struct AgentShell<PhonePage: View>: View {
 
     private func newChat() {
         withAnimation(.easeOut(duration: 0.18)) {
-            if !current.items.isEmpty { chats.newChat(from: current.items) }
+            if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items) }
             actions.newChat()
             draft = ""
             place = .current
@@ -638,22 +679,29 @@ struct AgentShell<PhonePage: View>: View {
         }
         showPhone()
     }
-}
 
-struct SidebarChatStoreGroup: Identifiable {
-    let key: String
-    let label: String
-    let store: ChatStore
-    var model: AgentModel? = nil
-    var isDefaultTarget: Bool = false
-    var id: String { key }
+    private func deleteCurrent() {
+        withAnimation(Violet.spring) {
+            chats.deleteCurrent()
+            actions.newChat()
+            draft = ""
+            place = .current
+            tab = .agent
+            composerFocusRequest += 1
+        }
+    }
 }
 
 struct Sidebar: View {
+    private enum RenameTarget {
+        case current
+        case saved(ChatRecord)
+    }
+
     let chats: [ChatRecord]
-    var chatGroups: [SidebarChatStoreGroup] = []
     let hasCurrent: Bool
     let currentTitle: String
+    var currentSubtitle: String = "Now"
     var currentMission: Mission? = nil
     let builders: [BuilderSummary]
     @Binding var place: AgentPlace
@@ -661,13 +709,13 @@ struct Sidebar: View {
     let hide: () -> Void
     let rename: (UUID, String) -> Void
     let delete: (UUID) -> Void
-    var renameInGroup: (String, UUID, String) -> Void = { _, _, _ in }
-    var deleteInGroup: (String, UUID) -> Void = { _, _ in }
+    var renameCurrent: (String) -> Void = { _ in }
+    var deleteCurrent: () -> Void = {}
     @Binding var tab: ShellTab
     @ObservedObject var updater: AppUpdater = .shared
     var showBuyViolet: Bool = false
     var openModels: () -> Void = {}
-    @State private var renaming: (storeKey: String?, chat: ChatRecord)?
+    @State private var renaming: RenameTarget?
     @State private var newTitle = ""
 
     var body: some View {
@@ -740,40 +788,29 @@ struct Sidebar: View {
                         row(selected: place == .current, action: { place = .current }) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(currentTitle).lineLimit(1)
-                                Text(currentMission == nil ? "Now" : "Mission · now").font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
+                                Text(currentSubtitle).font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
                             }
                             Spacer(minLength: 0)
                             if currentMission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
                         }
-                    }
-                    if !chatGroups.isEmpty {
-                        ForEach(chatGroups) { group in
-                            SidebarChatGroupSection(
-                                group: group,
-                                place: $place,
-                                tab: $tab,
-                                onRename: { chat in
-                                    newTitle = chat.title
-                                    renaming = (group.key, chat)
-                                },
-                                onDelete: { id in deleteInGroup(group.key, id) }
-                            )
+                        .contextMenu {
+                            Button("Rename…") { newTitle = currentTitle; renaming = .current }
+                            Button("Delete chat", role: .destructive) { deleteCurrent() }
                         }
-                    } else {
-                        ForEach(chats) { chat in
-                            row(selected: place == .chat(chat.id), action: { place = .chat(chat.id) }) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(chat.title).lineLimit(1)
-                                    Text((chat.mission != nil ? "Mission · " : "") + chat.ended.formatted(.relative(presentation: .named)))
-                                        .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
-                                }
-                                Spacer(minLength: 0)
-                                if chat.mission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
+                    }
+                    ForEach(chats) { chat in
+                        row(selected: place == .chat(chat.id), action: { place = .chat(chat.id) }) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(chat.title).lineLimit(1)
+                                Text((chat.mission != nil ? "Mission · " : "") + chat.ended.formatted(.relative(presentation: .named)))
+                                    .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
                             }
-                            .contextMenu {
-                                Button("Rename…") { newTitle = chat.title; renaming = (nil, chat) }
-                                Button("Delete chat", role: .destructive) { delete(chat.id) }
-                            }
+                            Spacer(minLength: 0)
+                            if chat.mission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
+                        }
+                        .contextMenu {
+                            Button("Rename…") { newTitle = chat.title; renaming = .saved(chat) }
+                            Button("Delete chat", role: .destructive) { delete(chat.id) }
                         }
                     }
                 }
@@ -811,12 +848,13 @@ struct Sidebar: View {
         .alert("Rename chat", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $newTitle)
             Button("Rename") {
-                if let target = renaming {
-                    if let key = target.storeKey {
-                        renameInGroup(key, target.chat.id, newTitle)
-                    } else {
-                        rename(target.chat.id, newTitle)
-                    }
+                switch renaming {
+                case .current:
+                    renameCurrent(newTitle)
+                case .saved(let chat):
+                    rename(chat.id, newTitle)
+                case nil:
+                    break
                 }
                 renaming = nil
             }
@@ -847,248 +885,6 @@ struct Sidebar: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(SidebarRow())
-    }
-}
-
-/// One labeled group of saved chats (Emulator or physical Violet), observing its own ChatStore directly
-/// so renames and deletes act only on the owning store and both groups stay visible regardless of online/running state.
-/// For non-default devices (such as a paired physical Violet while the emulator is the default Mac target),
-/// also observes the device's live AgentModel + ConversationLedger and shows a live conversation row at the top.
-private struct SidebarChatGroupSection: View {
-    let group: SidebarChatStoreGroup
-    @ObservedObject var store: ChatStore
-    @Binding var place: AgentPlace
-    @Binding var tab: ShellTab
-    let onRename: (ChatRecord) -> Void
-    let onDelete: (UUID) -> Void
-
-    init(group: SidebarChatStoreGroup, place: Binding<AgentPlace>, tab: Binding<ShellTab>,
-         onRename: @escaping (ChatRecord) -> Void, onDelete: @escaping (UUID) -> Void) {
-        self.group = group
-        self._store = ObservedObject(wrappedValue: group.store)
-        self._place = place
-        self._tab = tab
-        self.onRename = onRename
-        self.onDelete = onDelete
-    }
-
-    var body: some View {
-        if let model = group.model, !group.isDefaultTarget {
-            SidebarNonDefaultDeviceGroup(
-                group: group,
-                store: store,
-                model: model,
-                ledger: ConversationLedger.of(model),
-                place: $place,
-                tab: $tab,
-                onRename: onRename,
-                onDelete: onDelete
-            )
-        } else if !store.chats.isEmpty {
-            header
-            savedRows
-        }
-    }
-
-    private var header: some View {
-        Text(group.label)
-            .font(Violet.text(11).weight(.medium))
-            .foregroundStyle(Violet.inkFaint)
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 2)
-    }
-
-    @ViewBuilder private var savedRows: some View {
-        ForEach(store.chats) { chat in
-            let target = AgentPlace.savedChat(storeKey: group.key, id: chat.id)
-            Button {
-                place = target
-                tab = .agent
-            } label: {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(chat.title).lineLimit(1)
-                        Text((chat.mission != nil ? "Mission · " : "") + chat.ended.formatted(.relative(presentation: .named)))
-                            .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
-                    }
-                    Spacer(minLength: 0)
-                    if chat.mission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
-                }
-                .geometryGroup()
-                .font(Violet.text(13.5))
-                .foregroundStyle(Violet.ink)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background {
-                    if place == target && tab == .agent {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Violet.fillSelected)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(SidebarRow())
-            .contextMenu {
-                Button("Rename…") { onRename(chat) }
-                Button("Delete chat", role: .destructive) { onDelete(chat.id) }
-            }
-        }
-    }
-}
-
-/// Observes a non-default paired device's live AgentModel + ConversationLedger + ChatStore so phone-originated
-/// turns appear immediately at the top of that device's sidebar chat group and remain visible after relaunch.
-private struct SidebarNonDefaultDeviceGroup: View {
-    let group: SidebarChatStoreGroup
-    @ObservedObject var store: ChatStore
-    @ObservedObject var model: AgentModel
-    @ObservedObject var ledger: ConversationLedger
-    @Binding var place: AgentPlace
-    @Binding var tab: ShellTab
-    let onRename: (ChatRecord) -> Void
-    let onDelete: (UUID) -> Void
-
-    private var liveLines: [Line] {
-        model.lines.filter { $0.at >= store.since }
-    }
-
-    private var isActivelyRunning: Bool {
-        !model.heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || model.streamingReply != nil
-            || ledger.live != nil
-    }
-
-    private var hasLiveRow: Bool {
-        DeviceCoexistence.hasLiveDeviceConversation(
-            liveLineCount: liveLines.count,
-            heard: model.heard,
-            streaming: model.streamingReply,
-            isWorking: ledger.live != nil,
-            hasPersistedLive: store.live != nil
-        )
-    }
-
-    private var liveTitle: String {
-        let firstUser = liveLines.first(where: \.user)?.text ?? store.live?.lines.first(where: \.user)?.text
-        let firstAny = liveLines.first?.text ?? store.live?.lines.first?.text
-        return DeviceCoexistence.liveDeviceConversationTitle(
-            firstUserText: firstUser,
-            firstAnyText: firstAny,
-            heard: model.heard,
-            fallbackDeviceName: group.label
-        )
-    }
-
-    private var liveSubtitle: String {
-        if !model.heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Listening…" }
-        if model.streamingReply != nil || ledger.live != nil { return "Live · replying" }
-        if model.online { return "Live · now" }
-        if let ended = store.live?.ended { return ended.formatted(.relative(presentation: .named)) }
-        return "Now"
-    }
-
-    var body: some View {
-        if hasLiveRow || !store.chats.isEmpty {
-            Text(group.label)
-                .font(Violet.text(11).weight(.medium))
-                .foregroundStyle(Violet.inkFaint)
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .padding(.bottom, 2)
-            if hasLiveRow {
-                let target = AgentPlace.liveDevice(storeKey: group.key)
-                Button {
-                    place = target
-                    tab = .agent
-                } label: {
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(liveTitle).lineLimit(1)
-                            Text(liveSubtitle).font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
-                        }
-                        Spacer(minLength: 0)
-                        if isActivelyRunning || model.online {
-                            Circle()
-                                .fill(isActivelyRunning ? Color.accentColor : Color.green.opacity(0.85))
-                                .frame(width: 6, height: 6)
-                        }
-                    }
-                    .geometryGroup()
-                    .font(Violet.text(13.5))
-                    .foregroundStyle(Violet.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background {
-                        if place == target && tab == .agent {
-                            RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Violet.fillSelected)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(SidebarRow())
-            }
-            ForEach(store.chats) { chat in
-                let target = AgentPlace.savedChat(storeKey: group.key, id: chat.id)
-                Button {
-                    place = target
-                    tab = .agent
-                } label: {
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(chat.title).lineLimit(1)
-                            Text((chat.mission != nil ? "Mission · " : "") + chat.ended.formatted(.relative(presentation: .named)))
-                                .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
-                        }
-                        Spacer(minLength: 0)
-                        if chat.mission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
-                    }
-                    .geometryGroup()
-                    .font(Violet.text(13.5))
-                    .foregroundStyle(Violet.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background {
-                        if place == target && tab == .agent {
-                            RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Violet.fillSelected)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(SidebarRow())
-                .contextMenu {
-                    Button("Rename…") { onRename(chat) }
-                    Button("Delete chat", role: .destructive) { onDelete(chat.id) }
-                }
-            }
-        }
-    }
-}
-
-/// Watches a paired physical Violet phone for incoming live turns so an idle empty emulator view can
-/// switch smoothly to that phone's live conversation without interrupting active emulator work.
-private struct PhysicalPhoneLiveWatcher: View {
-    @ObservedObject var model: AgentModel
-    let onIncomingTurn: () -> Void
-    @State private var lastLineCount = 0
-
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .onAppear { lastLineCount = model.lines.count }
-            .onChange(of: model.lines.count) { _, now in
-                if now > lastLineCount, let last = model.lines.last, last.at != .distantPast {
-                    onIncomingTurn()
-                }
-                lastLineCount = now
-            }
-            .onChange(of: model.heard) { _, now in
-                if !now.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    onIncomingTurn()
-                }
-            }
     }
 }
 

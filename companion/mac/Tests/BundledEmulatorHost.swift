@@ -17,6 +17,7 @@ enum BundledEmulatorHost {
         try testHVFCommandPreflightStoreAndBoardSpec()
         try testDiscoverCachingAndExplicitOverride()
         try testLocalEmulatorRegistrationIdempotency()
+        try testLegacyDiskUpgradeTo1GiBSparse()
         print("BundledEmulatorHost: all tests passed")
     }
 
@@ -754,5 +755,116 @@ enum BundledEmulatorHost {
         precondition(resolvedCheckout != nil, "Expected checkout resolver to load synthetic checkout")
         precondition(resolvedCheckout?.manifest.cores == 6, "Expected cores=6 from targets/board/qemu64.json")
         precondition(resolvedCheckout?.manifest.machine == "virt,gic-version=3")
+    }
+
+    // MARK: 9. Legacy < 1 GiB emulator.disk auto-upgrade to 1 GiB sparse disk
+
+    private static func testLegacyDiskUpgradeTo1GiBSparse() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("violet-disk-upgrade-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        // 1. Seed a legacy 16 MiB disk with non-zero bytes + companion state (provisioned.json, packages, snapshots).
+        let support = tmp.appendingPathComponent("support", isDirectory: true)
+        let storageHelper = EmulatorStorage(supportDirectory: support)
+        let legacy = try storageHelper.prepare(diskBytes: EmulatorStorage.legacyMinDiskBytes)
+        precondition(!legacy.upgradedLegacyDisk, "Initial creation should report upgradedLegacyDisk=false")
+        let legacyAttrs = try fm.attributesOfItem(atPath: legacy.diskURL.path)
+        precondition((legacyAttrs[.size] as? NSNumber)?.uint64Value == EmulatorStorage.legacyMinDiskBytes)
+
+        // Write simulated formatted QEMU_FIRST header bytes and packages data to prove in-place truncate is NOT used.
+        let legacyHeader = Data("LEGACY_QEMU_FIRST_DISK_DATA".utf8)
+        let diskHandle = try FileHandle(forWritingTo: legacy.diskURL)
+        try diskHandle.write(contentsOf: legacyHeader)
+        try diskHandle.close()
+        let pkgHandle = try FileHandle(forWritingTo: legacy.packagesURL)
+        try pkgHandle.write(contentsOf: Data("OLD_PACKAGES".utf8))
+        try pkgHandle.close()
+
+        let macPub = String(repeating: "b", count: 64)
+        let provState = EmulatorProvisioner.makeState(existing: nil, macPublicKeyHex: macPub)
+        try EmulatorProvisioner.saveState(provState, in: legacy.directory)
+        let staleSnap = legacy.directory.appendingPathComponent("snapshots/stale-key", isDirectory: true)
+        try fm.createDirectory(at: staleSnap, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: staleSnap.appendingPathComponent("meta.json"))
+        let rootKeyBefore = try Data(contentsOf: legacy.rootKeyURL)
+
+        // 2. Default prepare() detects < 1 GiB and replaces cleanly with a fresh 1 GiB sparse disk.
+        let upgraded = try storageHelper.prepare()
+        precondition(upgraded.upgradedLegacyDisk, "16 MiB disk must be auto-upgraded to 1 GiB")
+        let upgradedAttrs = try fm.attributesOfItem(atPath: upgraded.diskURL.path)
+        precondition((upgradedAttrs[.size] as? NSNumber)?.uint64Value == EmulatorStorage.defaultDiskBytes)
+        var st = Darwin.stat()
+        precondition(stat(upgraded.diskURL.path, &st) == 0 && st.st_blocks == 0,
+                     "Upgraded 1 GiB emulator.disk must be sparse (0 allocated blocks)")
+        let readHandle = try FileHandle(forReadingFrom: upgraded.diskURL)
+        let headBytes = try readHandle.read(upToCount: 4096) ?? Data()
+        try readHandle.close()
+        precondition(headBytes.count == 4096 && headBytes.allSatisfy { $0 == 0 },
+                     "Upgraded 1 GiB disk must be cleanly zeroed (not grown in place)")
+        precondition(!fm.fileExists(atPath: EmulatorProvisioner.stateURL(in: upgraded.directory).path),
+                     "Legacy upgrade must remove provisioned.json so first boot re-provisions /data")
+        let pkgRead = try FileHandle(forReadingFrom: upgraded.packagesURL)
+        let pkgHead = try pkgRead.read(upToCount: 64) ?? Data()
+        try pkgRead.close()
+        precondition(pkgHead.count == 64 && pkgHead.allSatisfy { $0 == 0 },
+                     "Upgraded packages volume must be recreated cleanly")
+        precondition(!fm.fileExists(atPath: staleSnap.path),
+                     "Legacy upgrade must purge stale VM snapshots")
+        let rootKeyAfter = try Data(contentsOf: upgraded.rootKeyURL)
+        precondition(rootKeyAfter == rootKeyBefore,
+                     "Valid VRK1 rootKey should be preserved across disk upgrade")
+
+        // 3. Subsequent default prepare() is idempotent and preserves existing 1 GiB disk & provisioned.json.
+        let marker = Data("LIVE_1GIB_DATA".utf8)
+        let w1 = try FileHandle(forWritingTo: upgraded.diskURL)
+        try w1.write(contentsOf: marker)
+        try w1.close()
+        try EmulatorProvisioner.saveState(provState, in: upgraded.directory)
+
+        let idempotent = try storageHelper.prepare()
+        precondition(!idempotent.upgradedLegacyDisk, "Already-1GiB disk must not be recreated")
+        let r1 = try FileHandle(forReadingFrom: idempotent.diskURL)
+        let r1Head = try r1.read(upToCount: marker.count) ?? Data()
+        try r1.close()
+        precondition(r1Head == marker, "1 GiB disk contents must be preserved across prepare()")
+        precondition(EmulatorProvisioner.loadState(in: idempotent.directory) == provState,
+                     "provisioned.json must be preserved when disk is already 1 GiB")
+
+        // 4. Symlink safety: a symlink at emulator.disk must be replaced atomically without clobbering target.
+        let symlinkSupport = tmp.appendingPathComponent("symlink-support", isDirectory: true)
+        let symlinkStorage = EmulatorStorage(supportDirectory: symlinkSupport)
+        let victim = tmp.appendingPathComponent("external-victim.bin")
+        try Data("DO-NOT-OVERWRITE".utf8).write(to: victim)
+        try fm.createDirectory(at: symlinkStorage.emulatorDirectory, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: symlinkStorage.emulatorDirectory.appendingPathComponent("emulator.disk"), withDestinationURL: victim)
+        let symPrepared = try symlinkStorage.prepare()
+        precondition(symPrepared.upgradedLegacyDisk, "Symlink at emulator.disk must be replaced")
+        let victimAfter = try String(contentsOf: victim, encoding: .utf8)
+        precondition(victimAfter == "DO-NOT-OVERWRITE")
+        var symSt = Darwin.stat()
+        precondition(lstat(symPrepared.diskURL.path, &symSt) == 0 && (symSt.st_mode & S_IFMT) == S_IFREG)
+
+        // 5. Explicit custom diskBytes: idempotent at custom size, upgraded when target size grows.
+        let customSupport = tmp.appendingPathComponent("custom-support", isDirectory: true)
+        let customStorage = EmulatorStorage(supportDirectory: customSupport)
+        let size8M: UInt64 = 8 * 1024 * 1024
+        let size32M: UInt64 = 32 * 1024 * 1024
+        let c1 = try customStorage.prepare(diskBytes: size8M)
+        precondition(!c1.upgradedLegacyDisk)
+        let cw = try FileHandle(forWritingTo: c1.diskURL)
+        try cw.write(contentsOf: Data("CUSTOM_8M".utf8))
+        try cw.close()
+        let c2 = try customStorage.prepare(diskBytes: size8M)
+        precondition(!c2.upgradedLegacyDisk, "Repeated prepare(diskBytes: 8M) must preserve existing 8M disk")
+        let cr = try FileHandle(forReadingFrom: c2.diskURL)
+        let cHead = try cr.read(upToCount: 9) ?? Data()
+        try cr.close()
+        precondition(cHead == Data("CUSTOM_8M".utf8))
+        let c3 = try customStorage.prepare(diskBytes: size32M)
+        precondition(c3.upgradedLegacyDisk, "Growing custom diskBytes from 8M to 32M must recreate cleanly")
+        let c3Attrs = try fm.attributesOfItem(atPath: c3.diskURL.path)
+        precondition((c3Attrs[.size] as? NSNumber)?.uint64Value == size32M)
     }
 }

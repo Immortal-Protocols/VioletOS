@@ -167,6 +167,24 @@ struct TwinDiskState: Codable, Equatable, Sendable {
     let baseCommit: String
 }
 
+/// Describes unpromoted local edits in Preview so Phone Twin only blocks conflicting `/apps/*`
+/// mutations while never freezing `/data/home.layout`, `fp.names.*`, or unrelated apps.
+struct TwinPreviewDirtyScope: Equatable, Sendable {
+    /// Unpromoted user apps (`.app`) built in Preview. Any phone `/apps/*` delta also pushes
+    /// `/apps/.home`, which would hide a Preview-only app; prefs-only updates never conflict.
+    var dirtyUserApps: Set<String> = []
+    /// Unpromoted OS app overlays (`.osOverlay`) active in Preview. Only conflicts if the
+    /// phone delta updates or removes `/apps/<targetName>` for that same target.
+    var dirtyOSApps: Set<String> = []
+    /// Unpromoted full-OS override (`.osFull`) active in Preview. Protects `/apps/*` deltas
+    /// while still allowing `prefs.blob` (`/data/home.layout`, `fp.names.*`) to sync.
+    var hasFullOSOverride: Bool = false
+
+    var isEmpty: Bool {
+        dirtyUserApps.isEmpty && dirtyOSApps.isEmpty && !hasFullOSOverride
+    }
+}
+
 protocol PhoneTwinPreviewApplier: AnyObject, Sendable {
     func applyTwinDelta(
         addedOrUpdatedApps: [TwinAppApplyItem],
@@ -202,6 +220,61 @@ final class PhoneTwinStore: @unchecked Sendable {
         var appliedManifest: TwinManifest? = nil
         var pausedAtGeneration: UInt64? = nil
         var lastSyncedAt: Date? = nil
+        /// Tracks the latest `prefs.blob` SHA applied while `/apps/*` updates were deferred by dirty Preview.
+        var appliedPrefsSha256Override: String? = nil
+        /// True when `prefs.blob` was cleared while `/apps/*` updates were deferred by dirty Preview.
+        var appliedPrefsClearedOverride: Bool = false
+
+        enum CodingKeys: String, CodingKey {
+            case schemaVersion
+            case mode
+            case phoneKey
+            case appliedGeneration
+            case appliedBaseCommit
+            case appliedManifest
+            case pausedAtGeneration
+            case lastSyncedAt
+            case appliedPrefsSha256Override
+            case appliedPrefsClearedOverride
+        }
+
+        init(
+            schemaVersion: Int = 1,
+            mode: TwinSyncMode = .stock,
+            phoneKey: String? = nil,
+            appliedGeneration: UInt64 = 0,
+            appliedBaseCommit: String? = nil,
+            appliedManifest: TwinManifest? = nil,
+            pausedAtGeneration: UInt64? = nil,
+            lastSyncedAt: Date? = nil,
+            appliedPrefsSha256Override: String? = nil,
+            appliedPrefsClearedOverride: Bool = false
+        ) {
+            self.schemaVersion = schemaVersion
+            self.mode = mode
+            self.phoneKey = phoneKey
+            self.appliedGeneration = appliedGeneration
+            self.appliedBaseCommit = appliedBaseCommit
+            self.appliedManifest = appliedManifest
+            self.pausedAtGeneration = pausedAtGeneration
+            self.lastSyncedAt = lastSyncedAt
+            self.appliedPrefsSha256Override = appliedPrefsSha256Override
+            self.appliedPrefsClearedOverride = appliedPrefsClearedOverride
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+            mode = try c.decodeIfPresent(TwinSyncMode.self, forKey: .mode) ?? .stock
+            phoneKey = try c.decodeIfPresent(String.self, forKey: .phoneKey)
+            appliedGeneration = try c.decodeIfPresent(UInt64.self, forKey: .appliedGeneration) ?? 0
+            appliedBaseCommit = try c.decodeIfPresent(String.self, forKey: .appliedBaseCommit)
+            appliedManifest = try c.decodeIfPresent(TwinManifest.self, forKey: .appliedManifest)
+            pausedAtGeneration = try c.decodeIfPresent(UInt64.self, forKey: .pausedAtGeneration)
+            lastSyncedAt = try c.decodeIfPresent(Date.self, forKey: .lastSyncedAt)
+            appliedPrefsSha256Override = try c.decodeIfPresent(String.self, forKey: .appliedPrefsSha256Override)
+            appliedPrefsClearedOverride = try c.decodeIfPresent(Bool.self, forKey: .appliedPrefsClearedOverride) ?? false
+        }
     }
 
     let supportDirectory: URL
@@ -423,7 +496,12 @@ final class PhoneTwinStore: @unchecked Sendable {
     }
 
     /// Materializes a complete staged snapshot from verified `blobs/<sha256>` entries.
-    func prepareStaging(manifest: TwinManifest, delta: TwinDelta, forcePrefs: Bool = false) throws -> PreparedStaging {
+    func prepareStaging(
+        manifest: TwinManifest,
+        delta: TwinDelta,
+        forcePrefs: Bool = false,
+        forceMeta: Bool = false
+    ) throws -> PreparedStaging {
         lock.lock()
         defer { lock.unlock() }
         try ensureDirectoriesLocked()
@@ -448,7 +526,7 @@ final class PhoneTwinStore: @unchecked Sendable {
                 let dst = appsDir.appendingPathComponent(name)
                 try linkOrCopy(from: src, to: dst)
                 let isTwinMeta = (name == ".home" || name == ".manifests")
-                if deltaNames.contains(name) || (hasAppDelta && isTwinMeta) {
+                if deltaNames.contains(name) || ((hasAppDelta || forceMeta) && isTwinMeta) {
                     applyItems.append(TwinAppApplyItem(
                         name: name,
                         path: entry.path,
@@ -479,6 +557,28 @@ final class PhoneTwinStore: @unchecked Sendable {
             }
 
             return PreparedStaging(directory: stageDir, appItems: applyItems, prefsURL: stagedPrefsURL)
+        } catch {
+            try? fm.removeItem(at: stageDir)
+            throw error
+        }
+    }
+
+    /// Materializes a temporary prefs-only staging file from `blobs/<prefsSha256>` without touching `active/`.
+    func preparePrefsOnlyStaging(prefsSha256: String) throws -> PreparedStaging {
+        lock.lock()
+        defer { lock.unlock() }
+        try ensureDirectoriesLocked()
+
+        let src = blobURL(for: prefsSha256)
+        guard fm.fileExists(atPath: src.path) else {
+            throw PhoneTwinError.applyFailed("Missing cached prefs blob.")
+        }
+        let stageDir = twinDirectory.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do {
+            let dst = stageDir.appendingPathComponent("prefs.blob")
+            try linkOrCopy(from: src, to: dst)
+            return PreparedStaging(directory: stageDir, appItems: [], prefsURL: dst)
         } catch {
             try? fm.removeItem(at: stageDir)
             throw error
@@ -591,7 +691,15 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     weak var applier: PhoneTwinPreviewApplier?
 
     /// Returns true when the Mac Preview has unpromoted local edits (`N ready for Violet`).
+    /// Used as fallback when `previewDirtyScope` is not configured.
     var isPreviewDirty: () -> Bool = { false }
+
+    /// Scoped view of active unpromoted local edits so Phone Twin only defers conflicting `/apps/*`
+    /// mutations and never freezes `/data/home.layout`, `fp.names.*`, or unrelated apps.
+    var previewDirtyScope: (() -> TwinPreviewDirtyScope)? = nil
+
+    /// Optional hook invoked after `resetToStock()` clears Preview so the host can dismiss stale OS drafts.
+    var onResetToStock: ((_ mirroredAppNames: [String]) -> Void)? = nil
 
     /// Optional log sink.
     var onLog: ((String) -> Void)?
@@ -604,6 +712,8 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     private var persisted: PhoneTwinStore.PersistedState
     private var nextReqID: UInt32 = 1
     private var syncInFlight = false
+    private var resetEpoch: UInt64 = 0
+    private var syncCompletionWaiters: [CheckedContinuation<Void, Never>] = []
     private var pendingFollowUp: (phoneKey: String, generation: UInt64, baseCommit: String)? = nil
 
     private struct ManifestWaiter {
@@ -670,7 +780,8 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             lastSyncedAt: loaded.lastSyncedAt,
             lastError: nil,
             appliedAppCount: loaded.appliedManifest?.apps.count ?? 0,
-            hasPrefsBlob: loaded.appliedManifest?.prefsSha256 != nil,
+            hasPrefsBlob: !loaded.appliedPrefsClearedOverride
+                && ((loaded.appliedPrefsSha256Override ?? loaded.appliedManifest?.prefsSha256) != nil),
             cachedBlobCount: cache.count,
             cachedBlobBytes: cache.bytes,
             lastMetrics: nil
@@ -722,21 +833,40 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             return
         }
 
-        if isPreviewDirty() {
-            // NEVER silently clobber unpromoted local edits (`N ready for Violet`).
-            onLog?("Phone Twin: Preview has unpromoted edits — deferring gen \(generation) (\(reason)) to banner.")
-            setPendingChange(TwinPendingChange(generation: generation, baseCommit: baseCommit, detectedAt: Date()), phoneKey: phoneKey)
-            return
-        }
-
         if inFlight {
             return
         }
 
-        // Clean Preview: auto-pull delta in background.
+        // Inspect remote manifest and auto-apply any non-conflicting changes (always allowing `prefs.blob`
+        // such as `/data/home.layout` and `fp.names.*` through even when Preview has unpromoted edits).
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
-            _ = try? await self.syncNow(phoneKey: phoneKey, force: false)
+            await self.runAutoSync(phoneKey: phoneKey, expectedGeneration: generation, baseCommit: baseCommit, reason: reason)
+        }
+    }
+
+    /// Re-evaluates a deferred `pendingChange` after local Preview edits are promoted or reverted.
+    func retryPendingSyncIfClean() {
+        let candidate: (phoneKey: String, pending: TwinPendingChange)? = stateLock.withLock {
+            guard !syncInFlight,
+                  let pending = lockedStatus.pendingChange,
+                  let phoneKey = lockedStatus.phoneKey ?? persisted.phoneKey else {
+                return nil
+            }
+            if persisted.mode == .stock && persisted.pausedAtGeneration == pending.generation {
+                return nil
+            }
+            return (phoneKey, pending)
+        }
+        guard let candidate else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.runAutoSync(
+                phoneKey: candidate.phoneKey,
+                expectedGeneration: candidate.pending.generation,
+                baseCommit: candidate.pending.baseCommit,
+                reason: "pending_recheck"
+            )
         }
     }
 
@@ -896,19 +1026,38 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     // MARK: - Sync Execution
 
     /// Pulls delta from `phoneKey` and applies atomically to Preview.
-    /// - Parameter force: When false, refuses to clobber a dirty Preview (`N ready for Violet`).
+    /// - Parameter force: When false, refuses to clobber conflicting unpromoted edits in Preview (`N ready for Violet`),
+    ///   while still allowing `/data/home.layout` and `fp.names.*` (`prefs.blob`) and non-conflicting updates through.
     @discardableResult
     func syncNow(phoneKey: String, force: Bool = false) async throws -> TwinSyncStatus {
-        if !force && isPreviewDirty() {
-            throw PhoneTwinError.dirtyPreviewBlocked("Preview has unpromoted edits. Use Refresh to sync from phone.")
-        }
+        try await syncNowInternal(phoneKey: phoneKey, force: force, recordDirtyError: true)
+    }
 
-        let alreadyInFlight: TwinSyncStatus? = stateLock.withLock {
+    private func runAutoSync(phoneKey: String, expectedGeneration: UInt64, baseCommit: String, reason: String) async {
+        do {
+            _ = try await syncNowInternal(phoneKey: phoneKey, force: false, recordDirtyError: false)
+        } catch PhoneTwinError.dirtyPreviewBlocked {
+            onLog?("Phone Twin: Preview has conflicting unpromoted edits — deferred gen \(expectedGeneration) (\(reason)) to banner.")
+        } catch is CancellationError {
+            // Preempted by resetToStock().
+        } catch {
+            if hasDirtyPreviewHint() {
+                setPendingChange(
+                    TwinPendingChange(generation: expectedGeneration, baseCommit: baseCommit, detectedAt: Date()),
+                    phoneKey: phoneKey
+                )
+            }
+        }
+    }
+
+    @discardableResult
+    private func syncNowInternal(phoneKey: String, force: Bool, recordDirtyError: Bool) async throws -> TwinSyncStatus {
+        let (alreadyInFlight, startResetEpoch): (TwinSyncStatus?, UInt64) = stateLock.withLock {
             if syncInFlight {
-                return lockedStatus
+                return (lockedStatus, resetEpoch)
             }
             syncInFlight = true
-            return nil
+            return (nil, resetEpoch)
         }
         if let alreadyInFlight {
             return alreadyInFlight
@@ -916,28 +1065,43 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         publishStatus { $0.syncing = true; $0.lastError = nil }
 
         defer {
-            let followUp: (phoneKey: String, generation: UInt64, baseCommit: String)? = stateLock.withLock {
+            let (followUp, waiters): ((phoneKey: String, generation: UInt64, baseCommit: String)?, [CheckedContinuation<Void, Never>]) = stateLock.withLock {
                 syncInFlight = false
                 let f = pendingFollowUp
                 pendingFollowUp = nil
-                guard let f else { return nil }
+                let ws = syncCompletionWaiters
+                syncCompletionWaiters.removeAll()
+                guard let f, resetEpoch == startResetEpoch else { return (nil, ws) }
                 let alreadySatisfied = (persisted.mode == .mirrored)
                     && (persisted.phoneKey == f.phoneKey)
                     && (persisted.appliedGeneration >= f.generation)
                     && (persisted.appliedBaseCommit == f.baseCommit)
-                return alreadySatisfied ? nil : f
+                return (alreadySatisfied ? nil : f, ws)
+            }
+            for waiter in waiters {
+                waiter.resume()
             }
             publishStatus { $0.syncing = false }
 
-            if let followUp, !isPreviewDirty() {
+            if let followUp {
                 Task.detached(priority: .utility) { [weak self] in
-                    _ = try? await self?.syncNow(phoneKey: followUp.phoneKey, force: false)
+                    await self?.runAutoSync(
+                        phoneKey: followUp.phoneKey,
+                        expectedGeneration: followUp.generation,
+                        baseCommit: followUp.baseCommit,
+                        reason: "follow_up"
+                    )
                 }
             }
         }
 
         do {
-            let metrics = try await performSyncAttempt(phoneKey: phoneKey, force: force, retriesRemaining: 3)
+            let metrics = try await performSyncAttempt(
+                phoneKey: phoneKey,
+                force: force,
+                retriesRemaining: 3,
+                startResetEpoch: startResetEpoch
+            )
             let cache = store.cacheStats()
             let p = stateLock.withLock { persisted }
             publishStatus {
@@ -949,12 +1113,17 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                 $0.lastSyncedAt = p.lastSyncedAt
                 $0.lastError = nil
                 $0.appliedAppCount = p.appliedManifest?.apps.count ?? 0
-                $0.hasPrefsBlob = p.appliedManifest?.prefsSha256 != nil
+                $0.hasPrefsBlob = !p.appliedPrefsClearedOverride
+                    && ((p.appliedPrefsSha256Override ?? p.appliedManifest?.prefsSha256) != nil)
                 $0.cachedBlobCount = cache.count
                 $0.cachedBlobBytes = cache.bytes
                 $0.lastMetrics = metrics
             }
             return statusSnapshot()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let dirtyErr as PhoneTwinError where isDirtyBlockError(dirtyErr) && !recordDirtyError {
+            throw dirtyErr
         } catch {
             let msg = error.localizedDescription
             publishStatus { $0.lastError = msg }
@@ -962,23 +1131,132 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func performSyncAttempt(phoneKey: String, force: Bool, retriesRemaining: Int) async throws -> TwinSyncMetrics {
+    private func isDirtyBlockError(_ err: PhoneTwinError) -> Bool {
+        if case .dirtyPreviewBlocked = err { return true }
+        return false
+    }
+
+    private func hasDirtyPreviewHint() -> Bool {
+        if let scope = previewDirtyScope?() {
+            return !scope.isEmpty
+        }
+        return isPreviewDirty()
+    }
+
+    private func dirtyBlockReason(for delta: TwinDelta) -> String? {
+        let hasAppDelta = !delta.addedOrUpdatedApps.isEmpty || !delta.removedAppNames.isEmpty
+        guard hasAppDelta else {
+            // `prefs.blob` updates (`/data/home.layout`, `fp.names.*`, look/Studio) never clobber apps/OS edits.
+            return nil
+        }
+        if let scope = previewDirtyScope?() {
+            if scope.isEmpty { return nil }
+            if scope.hasFullOSOverride {
+                return "Preview has an unpromoted full OS edit. Use Refresh to sync apps from phone."
+            }
+            if !scope.dirtyUserApps.isEmpty {
+                let list = scope.dirtyUserApps.sorted().joined(separator: ", ")
+                return "Preview has unpromoted app build(s) (\(list)). Use Refresh to sync apps from phone."
+            }
+            let touchedNames = Set(delta.addedOrUpdatedApps.compactMap(\.safeAppName)).union(delta.removedAppNames)
+            let conflictingOS = scope.dirtyOSApps.intersection(touchedNames).sorted()
+            if !conflictingOS.isEmpty {
+                return "Preview has unpromoted OS edit(s) for \(conflictingOS.joined(separator: ", ")). Use Refresh to sync from phone."
+            }
+            return nil
+        }
+        return isPreviewDirty() ? "Preview has unpromoted edits. Use Refresh to sync from phone." : nil
+    }
+
+    private func ensureNotReset(_ expectedEpoch: UInt64) throws {
+        let current = stateLock.withLock { resetEpoch }
+        if current != expectedEpoch {
+            throw CancellationError()
+        }
+    }
+
+    private func performSyncAttempt(
+        phoneKey: String,
+        force: Bool,
+        retriesRemaining: Int,
+        startResetEpoch: UInt64
+    ) async throws -> TwinSyncMetrics {
         let totalStart = ContinuousClock.now
+        try ensureNotReset(startResetEpoch)
 
         // 1. Request manifest
         let manifestStart = ContinuousClock.now
         let manifest = try await requestManifest(phoneKey: phoneKey)
         try PhoneTwinStore.validateManifest(manifest)
         let manifestMs = durationMs(since: manifestStart)
+        try ensureNotReset(startResetEpoch)
 
         // 2. Compute delta against currently applied manifest (if same phone and mirrored)
-        let prevManifest: TwinManifest? = stateLock.withLock {
-            (persisted.mode == .mirrored && persisted.phoneKey == phoneKey) ? persisted.appliedManifest : nil
+        let (prevManifest, prefsOverrideSha, prefsClearedOverride): (TwinManifest?, String?, Bool) = stateLock.withLock {
+            guard persisted.mode == .mirrored && persisted.phoneKey == phoneKey else {
+                let samePendingPrefs = (persisted.phoneKey == nil || persisted.phoneKey == phoneKey)
+                return (
+                    nil,
+                    samePendingPrefs ? persisted.appliedPrefsSha256Override : nil,
+                    samePendingPrefs ? persisted.appliedPrefsClearedOverride : false
+                )
+            }
+            return (persisted.appliedManifest, persisted.appliedPrefsSha256Override, persisted.appliedPrefsClearedOverride)
         }
 
-        let delta = PhoneTwinStore.computeDelta(previous: prevManifest, next: manifest)
+        let baseDelta = PhoneTwinStore.computeDelta(previous: prevManifest, next: manifest)
+        let effectivePrevPrefs: String? = prefsClearedOverride
+            ? nil
+            : (prefsOverrideSha ?? prevManifest?.prefsSha256)
+        let effectiveNeedsPrefs = (manifest.prefsSha256 != nil) && (manifest.prefsSha256 != effectivePrevPrefs)
+        let effectiveClearPrefs = (effectivePrevPrefs != nil) && (manifest.prefsSha256 == nil)
+        let delta = TwinDelta(
+            addedOrUpdatedApps: baseDelta.addedOrUpdatedApps,
+            removedAppNames: baseDelta.removedAppNames,
+            needsPrefsFetch: effectiveNeedsPrefs,
+            clearPrefs: effectiveClearPrefs,
+            unchangedAppCount: baseDelta.unchangedAppCount
+        )
 
-        // 3. Fetch only missing/changed opaque blobs (dedup by SHA-256)
+        // 3. Check scoped dirty-Preview protection BEFORE fetching app blobs.
+        //    If `/apps/*` is blocked, still sync `prefs.blob` (`twin.home_layout`, `fp.names.*`) safely,
+        //    surface `pendingChange`, and keep `appliedGeneration` at the last fully synced generation.
+        if !force, let blockReason = dirtyBlockReason(for: delta) {
+            if delta.needsPrefsFetch || delta.clearPrefs {
+                do {
+                    try await applyPrefsOnlyWhileAppsDeferred(
+                        phoneKey: phoneKey,
+                        manifest: manifest,
+                        delta: delta,
+                        startResetEpoch: startResetEpoch
+                    )
+                } catch PhoneTwinError.generationDrift where retriesRemaining > 0 {
+                    onLog?("Phone Twin: generation drifted mid-prefs-fetch; retrying manifest cleanly.")
+                    return try await performSyncAttempt(
+                        phoneKey: phoneKey,
+                        force: force,
+                        retriesRemaining: retriesRemaining - 1,
+                        startResetEpoch: startResetEpoch
+                    )
+                } catch PhoneTwinError.sizeMismatch where retriesRemaining > 0 {
+                    onLog?("Phone Twin: transient transfer size mismatch during prefs fetch; retrying.")
+                    return try await performSyncAttempt(
+                        phoneKey: phoneKey,
+                        force: force,
+                        retriesRemaining: retriesRemaining - 1,
+                        startResetEpoch: startResetEpoch
+                    )
+                }
+            }
+            try ensureNotReset(startResetEpoch)
+            setPendingChange(
+                TwinPendingChange(generation: manifest.stateGeneration, baseCommit: manifest.baseCommit, detectedAt: Date()),
+                phoneKey: phoneKey
+            )
+            throw PhoneTwinError.dirtyPreviewBlocked(blockReason)
+        }
+
+        // 4. Fetch only missing/changed opaque blobs (dedup by SHA-256)
         let fetchStart = ContinuousClock.now
         var filesFetched = 0
         var filesDeduped = 0
@@ -987,6 +1265,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
         do {
             for entry in manifest.apps {
+                try ensureNotReset(startResetEpoch)
                 if store.hasVerifiedBlob(sha256: entry.sha256, expectedSize: entry.size) {
                     filesDeduped += 1
                     bytesSaved += entry.size
@@ -1007,6 +1286,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             }
 
             if let prefsSha = manifest.prefsSha256 {
+                try ensureNotReset(startResetEpoch)
                 if store.hasVerifiedBlob(sha256: prefsSha) {
                     filesDeduped += 1
                 } else {
@@ -1026,30 +1306,45 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             }
         } catch PhoneTwinError.generationDrift where retriesRemaining > 0 {
             onLog?("Phone Twin: generation drifted mid-fetch; retrying manifest cleanly.")
-            return try await performSyncAttempt(phoneKey: phoneKey, force: force, retriesRemaining: retriesRemaining - 1)
+            return try await performSyncAttempt(
+                phoneKey: phoneKey,
+                force: force,
+                retriesRemaining: retriesRemaining - 1,
+                startResetEpoch: startResetEpoch
+            )
         } catch PhoneTwinError.sizeMismatch where retriesRemaining > 0 {
             onLog?("Phone Twin: transient transfer size mismatch (e.g. relay/direct handoff); retrying uncached blobs.")
-            return try await performSyncAttempt(phoneKey: phoneKey, force: force, retriesRemaining: retriesRemaining - 1)
+            return try await performSyncAttempt(
+                phoneKey: phoneKey,
+                force: force,
+                retriesRemaining: retriesRemaining - 1,
+                startResetEpoch: startResetEpoch
+            )
         }
         let fetchMs = durationMs(since: fetchStart)
+        try ensureNotReset(startResetEpoch)
 
-        // 4. Stage & apply atomically to Preview (rollback staging if apply fails)
+        // 5. Stage & apply atomically to Preview (rollback staging if apply fails)
         let applyStart = ContinuousClock.now
-        let staging = try store.prepareStaging(manifest: manifest, delta: delta, forcePrefs: force)
+        let staging = try store.prepareStaging(manifest: manifest, delta: delta, forcePrefs: force, forceMeta: force)
+        let shouldClearPrefs = delta.clearPrefs || (force && manifest.prefsSha256 == nil)
         do {
+            try ensureNotReset(startResetEpoch)
             if let applier {
                 try await applier.applyTwinDelta(
                     addedOrUpdatedApps: staging.appItems,
                     removedAppNames: delta.removedAppNames,
                     prefsFileURL: staging.prefsURL,
-                    clearPrefs: delta.clearPrefs
+                    clearPrefs: shouldClearPrefs
                 )
+                try ensureNotReset(startResetEpoch)
                 await applier.writePersistedTwinDiskState(TwinDiskState(
                     phoneKey: phoneKey,
                     generation: manifest.stateGeneration,
                     baseCommit: manifest.baseCommit
                 ))
             }
+            try ensureNotReset(startResetEpoch)
             try store.commitStaging(staging)
         } catch {
             store.discardStaging(staging)
@@ -1057,7 +1352,8 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         }
         let applyMs = durationMs(since: applyStart)
 
-        // 5. Persist committed mirror state
+        // 6. Persist committed mirror state
+        try ensureNotReset(startResetEpoch)
         let now = Date()
         let nextState = PhoneTwinStore.PersistedState(
             schemaVersion: 1,
@@ -1067,7 +1363,9 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             appliedBaseCommit: manifest.baseCommit,
             appliedManifest: manifest,
             pausedAtGeneration: nil,
-            lastSyncedAt: now
+            lastSyncedAt: now,
+            appliedPrefsSha256Override: nil,
+            appliedPrefsClearedOverride: false
         )
         try store.saveState(nextState)
         stateLock.withLock {
@@ -1089,6 +1387,69 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         )
     }
 
+    private func applyPrefsOnlyWhileAppsDeferred(
+        phoneKey: String,
+        manifest: TwinManifest,
+        delta: TwinDelta,
+        startResetEpoch: UInt64
+    ) async throws {
+        var staging: PhoneTwinStore.PreparedStaging? = nil
+        if delta.needsPrefsFetch, let prefsSha = manifest.prefsSha256 {
+            if !store.hasVerifiedBlob(sha256: prefsSha) {
+                let data = try await requestFetch(
+                    phoneKey: phoneKey,
+                    path: nil,
+                    kind: "prefs",
+                    expectedSha256: prefsSha,
+                    expectedSize: nil,
+                    expectedGeneration: manifest.stateGeneration,
+                    maxBytes: PhoneTwinStore.maxPrefsBytes
+                )
+                try store.storeVerifiedBlob(data: data, expectedSha256: prefsSha)
+            }
+            try ensureNotReset(startResetEpoch)
+            staging = try store.preparePrefsOnlyStaging(prefsSha256: prefsSha)
+        }
+        defer {
+            if let staging {
+                store.discardStaging(staging)
+            }
+        }
+        try ensureNotReset(startResetEpoch)
+        if let applier {
+            try await applier.applyTwinDelta(
+                addedOrUpdatedApps: [],
+                removedAppNames: [],
+                prefsFileURL: staging?.prefsURL,
+                clearPrefs: delta.clearPrefs
+            )
+        }
+        try ensureNotReset(startResetEpoch)
+        var nextState = stateLock.withLock { persisted }
+        if nextState.phoneKey == nil {
+            nextState.phoneKey = phoneKey
+        }
+        if delta.clearPrefs {
+            nextState.appliedPrefsSha256Override = nil
+            nextState.appliedPrefsClearedOverride = true
+        } else if let prefsSha = manifest.prefsSha256 {
+            nextState.appliedPrefsSha256Override = prefsSha
+            nextState.appliedPrefsClearedOverride = false
+        }
+        try store.saveState(nextState)
+        stateLock.withLock {
+            persisted = nextState
+        }
+        let cache = store.cacheStats()
+        let hasPrefs = !nextState.appliedPrefsClearedOverride
+            && ((nextState.appliedPrefsSha256Override ?? nextState.appliedManifest?.prefsSha256) != nil)
+        publishStatus {
+            $0.hasPrefsBlob = hasPrefs
+            $0.cachedBlobCount = cache.count
+            $0.cachedBlobBytes = cache.bytes
+        }
+    }
+
     // MARK: - Re-apply Cached Mirror on Preview Boot / Restart
 
     /// Re-applies the persisted mirrored snapshot from the local content-addressed blob cache
@@ -1096,8 +1457,15 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     /// When Preview's virtual disk (`emulator.disk`) already holds this exact `(phoneKey, generation, baseCommit)`,
     /// skips all redundant VSHM binary re-pushes (0 ms no-op).
     func reapplyCachedMirrorIfNeeded() async {
-        let (mode, phoneKey, manifest, inFlight) = stateLock.withLock {
-            (persisted.mode, persisted.phoneKey, persisted.appliedManifest, syncInFlight)
+        let (mode, phoneKey, manifest, inFlight, prefsOverrideSha, prefsClearedOverride) = stateLock.withLock {
+            (
+                persisted.mode,
+                persisted.phoneKey,
+                persisted.appliedManifest,
+                syncInFlight,
+                persisted.appliedPrefsSha256Override,
+                persisted.appliedPrefsClearedOverride
+            )
         }
         guard mode == .mirrored, let manifest, !inFlight, let applier else {
             return
@@ -1110,18 +1478,48 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             onLog?("Phone Twin: disk already at gen \(manifest.stateGeneration) (\(manifest.baseCommit.prefix(8))) — skipping redundant VSHM re-push.")
             return
         }
-        // Build a full delta from nil -> manifest so every cached mirrored app + prefs blob is applied.
-        let fullDelta = PhoneTwinStore.computeDelta(previous: nil, next: manifest)
+        let effectiveManifest: TwinManifest
+        if prefsClearedOverride {
+            effectiveManifest = TwinManifest(
+                baseCommit: manifest.baseCommit,
+                stateGeneration: manifest.stateGeneration,
+                apps: manifest.apps,
+                prefsSha256: nil
+            )
+        } else if let prefsOverrideSha {
+            effectiveManifest = TwinManifest(
+                baseCommit: manifest.baseCommit,
+                stateGeneration: manifest.stateGeneration,
+                apps: manifest.apps,
+                prefsSha256: prefsOverrideSha
+            )
+        } else {
+            effectiveManifest = manifest
+        }
+        // Build a full delta from nil -> effectiveManifest so every cached mirrored app + prefs blob is applied.
+        let fullDelta = PhoneTwinStore.computeDelta(previous: nil, next: effectiveManifest)
+        let scope = previewDirtyScope?()
+        let blockAllApps = scope.map { !$0.dirtyUserApps.isEmpty || $0.hasFullOSOverride } ?? false
+        let skipOSApps = scope?.dirtyOSApps ?? []
         do {
-            let staging = try store.prepareStaging(manifest: manifest, delta: fullDelta)
+            let staging = try store.prepareStaging(manifest: effectiveManifest, delta: fullDelta)
             do {
+                let itemsToApply: [TwinAppApplyItem]
+                if blockAllApps {
+                    itemsToApply = []
+                } else if !skipOSApps.isEmpty {
+                    itemsToApply = staging.appItems.filter { !skipOSApps.contains($0.name) }
+                } else {
+                    itemsToApply = staging.appItems
+                }
+                let skippedApps = itemsToApply.count != staging.appItems.count
                 try await applier.applyTwinDelta(
-                    addedOrUpdatedApps: staging.appItems,
+                    addedOrUpdatedApps: itemsToApply,
                     removedAppNames: [],
                     prefsFileURL: staging.prefsURL,
-                    clearPrefs: false
+                    clearPrefs: prefsClearedOverride
                 )
-                if let phoneKey {
+                if !skippedApps, let phoneKey {
                     await applier.writePersistedTwinDiskState(TwinDiskState(
                         phoneKey: phoneKey,
                         generation: manifest.stateGeneration,
@@ -1129,7 +1527,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                     ))
                 }
                 try store.commitStaging(staging)
-                onLog?("Phone Twin: re-applied cached mirror (gen \(manifest.stateGeneration), \(manifest.apps.count) apps) into Preview.")
+                onLog?("Phone Twin: re-applied cached mirror (gen \(manifest.stateGeneration), \(itemsToApply.count) apps) into Preview.")
             } catch {
                 store.discardStaging(staging)
                 onLog?("Phone Twin: cached mirror re-apply failed: \(error.localizedDescription)")
@@ -1143,6 +1541,24 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
     @discardableResult
     func resetToStock() async throws -> TwinSyncStatus {
+        let shouldWaitForInFlight: Bool = stateLock.withLock {
+            resetEpoch &+= 1
+            pendingFollowUp = nil
+            return syncInFlight
+        }
+        if shouldWaitForInFlight {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                stateLock.lock()
+                if syncInFlight {
+                    syncCompletionWaiters.append(cont)
+                    stateLock.unlock()
+                } else {
+                    stateLock.unlock()
+                    cont.resume()
+                }
+            }
+        }
+
         let (currentManifest, currentGen, currentPhoneKey) = stateLock.withLock {
             (persisted.appliedManifest, persisted.appliedGeneration, persisted.phoneKey)
         }
@@ -1161,12 +1577,15 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             appliedBaseCommit: nil,
             appliedManifest: nil,
             pausedAtGeneration: currentGen > 0 ? currentGen : nil,
-            lastSyncedAt: nil
+            lastSyncedAt: nil,
+            appliedPrefsSha256Override: nil,
+            appliedPrefsClearedOverride: false
         )
         try store.saveState(nextState)
         stateLock.withLock {
             persisted = nextState
         }
+        onResetToStock?(mirroredNames)
 
         let cache = store.cacheStats()
         publishStatus {

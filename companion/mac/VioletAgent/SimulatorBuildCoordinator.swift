@@ -57,6 +57,9 @@ struct SimulatorVerificationOutcome: Equatable, Sendable {
 
 final class SimulatorBuildCoordinator {
     let promotionService: PromotionService
+    private let prebuildLock = NSLock()
+    private var prebuiltBinaries: [String: URL] = [:]
+    private var inFlightPrebuilds: [String: Task<URL, Error>] = [:]
 
     /// Pure policy: only phone-originated user apps auto-deliver after a hidden simulator smoke-test.
     /// Mac-originated apps and ALL OS edits always stage in Preview and require explicit promotion.
@@ -104,7 +107,7 @@ final class SimulatorBuildCoordinator {
             caller: .unifiedBuilder,
             supportDirectory: supportDirectory,
             activeWorkspace: AppDelegate.shared.emulatorTenant?.workspace,
-            localRepo: AppDelegate.shared.effectiveLocalRepo,
+            localRepo: AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL,
             activePhoneKey: AppDelegate.shared.emulatorPhone?.key,
             isEmulatorTarget: true
         )
@@ -231,6 +234,10 @@ final class SimulatorBuildCoordinator {
         guard let arch = LocalMacOverlaySigner.buildArch(from: targetArch) else {
             throw PromotionSafetyError.releaseBuildFailed("Unsupported physical phone architecture '\(targetArch)'.")
         }
+        let osWS = HermeticToolchain.shared.osWorkspace
+        if !osWS.isCheckout && localRepo.standardizedFileURL == osWS.root.standardizedFileURL {
+            _ = try? osWS.ensureSeeded()
+        }
         let script = localRepo.appendingPathComponent("tools/violet_emu.py")
         guard FileManager.default.fileExists(atPath: script.path) else {
             throw PromotionSafetyError.releaseBuildFailed("tools/violet_emu.py not found in \(localRepo.path).")
@@ -291,6 +298,110 @@ final class SimulatorBuildCoordinator {
             }
         }
         throw PromotionSafetyError.releaseBuildFailed("Release build for '\(name)' did not return an output artifact path.")
+    }
+
+    /// Immediately starts a background target-architecture `--release` build when the user clicks
+    /// `Send to Violet`, streaming inline `building` progress ticks to the phone card and flipping
+    /// the card to `ready` once the binary is cached (or handing straight off to an already-accepted install).
+    func prebuildOSOverlay(
+        promotion: StagedPromotion,
+        phoneKey: String,
+        targetArch: String,
+        host: HostModel
+    ) {
+        guard promotion.kind == .osOverlay else { return }
+        guard let buildArch = LocalMacOverlaySigner.buildArch(from: targetArch) else { return }
+        let offerId = promotion.id
+
+        prebuildLock.lock()
+        if let existing = prebuiltBinaries[offerId], FileManager.default.fileExists(atPath: existing.path) {
+            prebuildLock.unlock()
+            _ = promotionService.sendPhoneJSON?(phoneKey, [
+                "t": "offer_status",
+                "offer_id": offerId,
+                "state": "ready",
+                "pct": 100,
+                "message": "Ready · Tap to install",
+            ])
+            return
+        }
+        if inFlightPrebuilds[offerId] != nil {
+            prebuildLock.unlock()
+            return
+        }
+
+        let buildTask = Task<URL, Error> { [weak self] in
+            guard let localRepo = await MainActor.run(body: { host.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL }) else {
+                throw PromotionSafetyError.releaseBuildFailed("No local VioletOS workspace is available to build '\(promotion.targetName)'.")
+            }
+            let ticker = Task {
+                let steps = [20, 35, 50, 65, 78, 88]
+                for pct in steps {
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    if Task.isCancelled { break }
+                    await MainActor.run {
+                        guard let self else { return }
+                        if let current = self.promotionService.promotion(id: offerId),
+                           current.state == .offered || current.state == .promoting {
+                            _ = self.promotionService.sendPhoneJSON?(phoneKey, [
+                                "t": "offer_status",
+                                "offer_id": offerId,
+                                "state": "building",
+                                "pct": pct,
+                            ])
+                        }
+                    }
+                }
+            }
+            defer { ticker.cancel() }
+            return try await Self.buildReleaseOSApp(
+                name: promotion.targetName,
+                targetArch: buildArch,
+                localRepo: localRepo,
+                supportDirectory: host.support
+            )
+        }
+        inFlightPrebuilds[offerId] = buildTask
+        prebuildLock.unlock()
+
+        Task { [weak self] in
+            do {
+                let builtURL = try await buildTask.value
+                guard let self else { return }
+                self.prebuildLock.lock()
+                self.prebuiltBinaries[offerId] = builtURL
+                self.inFlightPrebuilds.removeValue(forKey: offerId)
+                self.prebuildLock.unlock()
+                await MainActor.run {
+                    if self.promotionService.promotion(id: offerId)?.state == .offered {
+                        _ = self.promotionService.sendPhoneJSON?(phoneKey, [
+                            "t": "offer_status",
+                            "offer_id": offerId,
+                            "state": "ready",
+                            "pct": 100,
+                            "message": "Ready · Tap to install",
+                        ])
+                    }
+                }
+            } catch {
+                guard let self else { return }
+                self.prebuildLock.lock()
+                self.inFlightPrebuilds.removeValue(forKey: offerId)
+                self.prebuildLock.unlock()
+                await MainActor.run {
+                    if self.promotionService.promotion(id: offerId)?.state == .offered {
+                        self.promotionService.markFailed(id: offerId, error: error.localizedDescription)
+                        _ = self.promotionService.sendPhoneJSON?(phoneKey, [
+                            "t": "offer_status",
+                            "offer_id": offerId,
+                            "state": "failed",
+                            "pct": 0,
+                            "error": error.localizedDescription,
+                        ])
+                    }
+                }
+            }
+        }
     }
 
     /// Executes a phone-accepted promotion (`accept_offer`) — NEVER re-sends `staged_offer`.
@@ -384,13 +495,48 @@ final class SimulatorBuildCoordinator {
                         return
                     }
 
-                    // 3. Build target-architecture --release PIE ELF (never emu-fast or VBDL1).
-                    let releaseBinary = try await Self.buildReleaseOSApp(
-                        name: promotion.targetName,
-                        targetArch: buildArch,
-                        localRepo: localRepo,
-                        supportDirectory: host.support
-                    )
+                    // 3. Reuse cached/in-flight prebuild if available; otherwise build target-architecture --release PIE ELF.
+                    self.prebuildLock.lock()
+                    let cachedURL = self.prebuiltBinaries[promotion.id]
+                    let activePrebuild = self.inFlightPrebuilds[promotion.id]
+                    self.prebuildLock.unlock()
+
+                    let releaseBinary: URL
+                    if let cachedURL, FileManager.default.fileExists(atPath: cachedURL.path) {
+                        releaseBinary = cachedURL
+                    } else if let activePrebuild {
+                        releaseBinary = try await activePrebuild.value
+                    } else {
+                        await MainActor.run {
+                            _ = self.promotionService.sendPhoneJSON?(phoneKey, [
+                                "t": "offer_status",
+                                "offer_id": promotion.id,
+                                "state": "building",
+                                "pct": 15,
+                            ])
+                        }
+                        let ticker = Task {
+                            for pct in [30, 48, 65, 80, 90] {
+                                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                                if Task.isCancelled { break }
+                                await MainActor.run {
+                                    _ = self.promotionService.sendPhoneJSON?(phoneKey, [
+                                        "t": "offer_status",
+                                        "offer_id": promotion.id,
+                                        "state": "building",
+                                        "pct": pct,
+                                    ])
+                                }
+                            }
+                        }
+                        defer { ticker.cancel() }
+                        releaseBinary = try await Self.buildReleaseOSApp(
+                            name: promotion.targetName,
+                            targetArch: buildArch,
+                            localRepo: localRepo,
+                            supportDirectory: host.support
+                        )
+                    }
                     try PromotionService.validatePhysicalArtifact(url: releaseBinary, profile: "release")
 
                     // 4. Compute SHA-256 and sign canonical VOVL1\0 payload with LocalMac P-256 key.
@@ -408,12 +554,18 @@ final class SimulatorBuildCoordinator {
                         sha256: sha256Data
                     )
 
-                    // 5. Stream overlay_install -> 0x30 binary chunks -> overlay_install_end over PhoneLink.
+                    // 5. Transition phone card inline to Installing and stream overlay_install -> 0x30 chunks -> overlay_install_end.
                     await MainActor.run {
                         guard let tenant = host.tenants[phoneKey], tenant.online else {
                             done(false, "Violet phone went offline before the signed overlay could be streamed.")
                             return
                         }
+                        _ = self.promotionService.sendPhoneJSON?(phoneKey, [
+                            "t": "offer_status",
+                            "offer_id": promotion.id,
+                            "state": "installing",
+                            "pct": 25,
+                        ])
                         let streamed = tenant.streamSignedOverlay(
                             offerId: promotion.id,
                             name: promotion.targetName,

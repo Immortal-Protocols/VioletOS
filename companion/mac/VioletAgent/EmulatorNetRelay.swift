@@ -272,8 +272,7 @@ final class EmulatorNetRelay {
             pauseCondition.unlock()
             if isStopped() { break }
 
-            var hadActivity = false
-            takeFinished()
+            var hadActivity = takeFinished()
             for slot in 0..<Self.slots {
                 let seq = word(slot, 0)
                 if seq != word(slot, 2) {
@@ -300,19 +299,18 @@ final class EmulatorNetRelay {
                     OSMemoryBarrier()
                     put(slot, 2, seq)
                 }
-                if fds[slot] >= 0 {
+                if pump(slot) {
                     hadActivity = true
                 }
-                pump(slot)
             }
             let now = Date()
             if hadActivity {
                 lastActivity = now
-                usleep(2000) // 2 ms active poll
+                waitForActivity(timeoutMs: 2)
             } else if now.timeIntervalSince(lastActivity) < 0.25 {
-                usleep(2000) // 250 ms tail after activity
+                waitForActivity(timeoutMs: 2)
             } else {
-                usleep(16000) // 16 ms idle backoff
+                waitForActivity(timeoutMs: 25)
             }
         }
     }
@@ -347,7 +345,29 @@ final class EmulatorNetRelay {
         }
     }
 
-    private func takeFinished() {
+    private func waitForActivity(timeoutMs: Int32) {
+        var pfds: [pollfd] = []
+        pfds.reserveCapacity(8)
+        for slot in 0..<Self.slots {
+            let fd = fds[slot]
+            guard fd >= 0, word(slot, 3) == Self.stateOpen else { continue }
+            let rxUsed = Int(word(slot, 9) &- word(slot, 10))
+            guard rxUsed < Self.rxSize else { continue }
+            pfds.append(pollfd(fd: fd, events: Int16(POLLIN), revents: 0))
+        }
+        if pfds.isEmpty {
+            usleep(useconds_t(timeoutMs) * 1000)
+        } else {
+            let rc = pfds.withUnsafeMutableBufferPointer { buf in
+                Darwin.poll(buf.baseAddress, nfds_t(buf.count), timeoutMs)
+            }
+            if rc < 0 {
+                usleep(useconds_t(timeoutMs) * 1000)
+            }
+        }
+    }
+
+    private func takeFinished() -> Bool {
         finishedLock.lock()
         let batch = finished
         finished.removeAll(keepingCapacity: true)
@@ -367,6 +387,7 @@ final class EmulatorNetRelay {
                 put(item.slot, 3, Self.stateFailed)
             }
         }
+        return !batch.isEmpty
     }
 
     private func dial(name: String, ip: UInt32, port: UInt16) -> (Int32, UInt32) {
@@ -443,20 +464,20 @@ final class EmulatorNetRelay {
         word(slot, 0) != word(slot, 2)
     }
 
-    private func pump(_ slot: Int) {
+    private func pump(_ slot: Int) -> Bool {
         let fd = fds[slot]
         let st = word(slot, 3)
-        guard fd >= 0, (st == Self.stateOpen || st == Self.statePeerClosed) else { return }
+        guard fd >= 0, (st == Self.stateOpen || st == Self.statePeerClosed) else { return false }
         if isUDP[slot] {
-            pumpUDP(slot, fd: fd)
-            return
+            return pumpUDP(slot, fd: fd)
         }
-        guard let mem else { return }
+        guard let mem else { return false }
         let base = ringsBase(for: slot)
+        var moved = false
 
         let head = word(slot, 7)
         var tail = word(slot, 8)
-        if superseded(slot) { return }
+        if superseded(slot) { return false }
 
         while head != tail {
             let at = Int(tail % UInt32(Self.txSize))
@@ -468,9 +489,10 @@ final class EmulatorNetRelay {
                 if errno == EAGAIN || errno == EWOULDBLOCK { break }
                 put(slot, 4, 104) // ECONNRESET
                 put(slot, 3, Self.stateFailed)
-                return
+                return true
             }
             tail = tail &+ UInt32(sent)
+            moved = true
             if sent < n { break }
         }
         put(slot, 8, tail)
@@ -478,8 +500,9 @@ final class EmulatorNetRelay {
         if word(slot, 11) == 1 && head == tail && !shutWR[slot] {
             Darwin.shutdown(fd, SHUT_WR)
             shutWR[slot] = true
+            moved = true
         }
-        guard word(slot, 3) == Self.stateOpen else { return }
+        guard word(slot, 3) == Self.stateOpen else { return moved }
 
         var rin = word(slot, 9)
         let rout = word(slot, 10)
@@ -492,16 +515,19 @@ final class EmulatorNetRelay {
                 if errno == EAGAIN || errno == EWOULDBLOCK { break }
                 put(slot, 4, 104)
                 put(slot, 3, Self.stateFailed)
+                moved = true
                 break
             }
             if n == 0 {
                 put(slot, 9, rin)
                 put(slot, 3, Self.statePeerClosed)
-                return
+                return true
             }
             rin = rin &+ UInt32(n)
+            moved = true
         }
         put(slot, 9, rin)
+        return moved
     }
 
     private func readRing(base: Int, at start: UInt32, count: Int, size: Int) -> Data {
@@ -524,12 +550,13 @@ final class EmulatorNetRelay {
         return out
     }
 
-    private func pumpUDP(_ slot: Int, fd: Int32) {
-        guard let mem else { return }
+    private func pumpUDP(_ slot: Int, fd: Int32) -> Bool {
+        guard let mem else { return false }
         let base = ringsBase(for: slot)
         let head = word(slot, 7)
         var tail = word(slot, 8)
-        if superseded(slot) { return }
+        if superseded(slot) { return false }
+        var moved = false
         if Int(head &- tail) > Self.txSize {
             tail = head
         }
@@ -542,6 +569,7 @@ final class EmulatorNetRelay {
             }
             let frame = readRing(base: base, at: tail &+ 2, count: bodyLen, size: Self.txSize)
             tail = tail &+ UInt32(2 + bodyLen)
+            moved = true
             let ip = UInt32(frame[0]) | (UInt32(frame[1]) << 8) | (UInt32(frame[2]) << 16) | (UInt32(frame[3]) << 24)
             let port = UInt16(frame[4]) | (UInt16(frame[5]) << 8)
             let nameLen = Int(frame[6])
@@ -599,8 +627,10 @@ final class EmulatorNetRelay {
                 mem.storeBytes(of: frame[k], toByteOffset: base + Self.txSize + idx, as: UInt8.self)
             }
             rin = rin &+ UInt32(frame.count)
+            moved = true
         }
         put(slot, 9, rin)
+        return moved
     }
 
     // MARK: Socket helpers

@@ -905,11 +905,14 @@ mod imp {
             let fg_name = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("", |a| a.name.as_str());
             let _ = core::write!(
                 &mut out,
-                "{{\"ok\":true,\"locked\":{},\"opened\":{},\"asleep\":{},\"paired\":{},\"fg\":\"",
+                "{{\"ok\":true,\"locked\":{},\"opened\":{},\"asleep\":{},\"paired\":{},\"pythonReady\":{},\"fg\":\"",
                 trusted_ui::locked(),
                 trusted_ui::opened(),
                 self.power.asleep,
-                self.agent_paired()
+                self.agent_paired(),
+                self.fs.stat("/bin/python3").is_some()
+                    && self.fs.stat("/lib/python3.12/violet.py").is_some()
+                    && self.fs.stat("/lib/python3.12/violet_font.bin").is_some()
             );
             json_escape_into(&mut out, fg_name);
             out.push_str("\",\"apps\":[");

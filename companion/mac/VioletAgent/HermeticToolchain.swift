@@ -581,10 +581,86 @@ enum HermeticProcess {
 
 // MARK: - Writable OS workspace
 
+private struct OSStockRuntimeManifest: Equatable {
+    static let fileName = ".violet-runtime-manifest.json"
+    static let supportedSchemaVersion = 1
+
+    let runtimeSHA256: String
+    let files: [String: String]
+
+    static func computeDigest(for files: [String: String]) -> String {
+        var hasher = SHA256()
+        for rel in files.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
+            if let sum = files[rel] {
+                hasher.update(data: Data("F:\(rel):\(sum)\n".utf8))
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func loadOrCompute(at stockRoot: URL) throws -> OSStockRuntimeManifest {
+        let manifestURL = stockRoot.appendingPathComponent(fileName)
+        if let data = try? Data(contentsOf: manifestURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let schema = (json["schema_version"] as? Int) ?? (json["schema_version"] as? NSNumber)?.intValue,
+           schema == supportedSchemaVersion,
+           let runtimeSHA = json["runtime_sha256"] as? String, !runtimeSHA.isEmpty,
+           let rawFiles = json["files"] as? [String: String] {
+            return OSStockRuntimeManifest(runtimeSHA256: runtimeSHA, files: rawFiles)
+        }
+        let files = try EmulatorOSWorkspace.scanWorkspaceFiles(in: stockRoot, skipBuildArtifacts: false)
+        return OSStockRuntimeManifest(runtimeSHA256: computeDigest(for: files), files: files)
+    }
+}
+
+private struct OSWorkspaceState: Codable, Equatable {
+    static let fileName = ".os-workspace-state.json"
+    static let supportedSchemaVersion = 1
+
+    let schemaVersion: Int
+    let stockDigest: String
+    let cargoHomeStamp: String?
+    let files: [String: String]
+
+    static func load(from root: URL) -> OSWorkspaceState? {
+        let url = root.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: url),
+              let state = try? JSONDecoder().decode(OSWorkspaceState.self, from: data),
+              state.schemaVersion == supportedSchemaVersion,
+              !state.stockDigest.isEmpty else {
+            return nil
+        }
+        return state
+    }
+
+    func save(to root: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(self) + Data("\n".utf8)
+        try data.write(to: root.appendingPathComponent(Self.fileName), options: .atomic)
+    }
+}
+
 /// The OS sources the Studio edits and rebuilds: the checkout itself when the app runs from one, otherwise
 /// `<support>/os-workspace`, an APFS clone of the bundled `violet-runtime` plus the toolchain's cargo-home.
 struct EmulatorOSWorkspace {
+    private static let workspaceLock = NSRecursiveLock()
     let toolchain: HermeticToolchain
+
+    private static let sharedSourcePrefixes = [
+        "apps/lib/",
+        "apps/shield-demo/",
+        "tools/",
+        "companion/",
+        "image/",
+        "targets/",
+        "docs/",
+    ]
+    private static let sharedRootFiles: Set<String> = [
+        "apps/Cargo.toml",
+        "apps/Cargo.lock",
+        "build/violet-font.bin",
+    ]
 
     var context: HermeticToolchainContext { toolchain.context }
     var isCheckout: Bool { context.hasLocalCheckout && context.repo != nil }
@@ -610,31 +686,386 @@ struct EmulatorOSWorkspace {
     /// Whether this Mac can edit OS components at all (a checkout, a seeded workspace, or sources to seed one from).
     var canModify: Bool { isCheckout || isSeeded || stockRoot != nil }
 
+    /// Ensures `<support>/os-workspace` is seeded and synced with the active stock runtime (no-op in a checkout,
+    /// untouched when `stockRoot == nil` and already seeded). Idempotent and safe under concurrent callers.
     @discardableResult
     func ensureSeeded() throws -> URL {
-        let fm = FileManager.default
+
         if isCheckout { return root }
-        if !isSeeded {
-            guard let stock = stockRoot else {
-                throw HermeticToolchainError.unavailable("This Violet Agent doesn't include the VioletOS sources needed to rebuild OS components.")
+        return try withWorkspaceLock {
+            let tc = toolchain.discover()
+            if !isSeeded {
+                guard let stock = stockRoot else {
+                    throw HermeticToolchainError.unavailable("This Violet Agent doesn't include the VioletOS sources needed to rebuild OS components.")
+                }
+                let stockManifest = try OSStockRuntimeManifest.loadOrCompute(at: stock)
+                try stageFreshWorkspaceLocked(stock: stock, stockManifest: stockManifest, tc: tc, previousURL: nil)
+                return root
             }
-            try fm.createDirectory(at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let staging = root.deletingLastPathComponent().appendingPathComponent(".os-workspace-\(UUID().uuidString)", isDirectory: true)
-            defer { try? fm.removeItem(at: staging) }
-            try HermeticProcess.cloneTree(stock, to: staging)
-            if fm.fileExists(atPath: root.path) { try fm.removeItem(at: root) }
-            try fm.moveItem(at: staging, to: root)
+            if let stock = stockRoot {
+                let stockManifest = try OSStockRuntimeManifest.loadOrCompute(at: stock)
+                _ = try syncSeededLocked(stock: stock, stockManifest: stockManifest, tc: tc)
+            } else {
+                try ensureCargoHomeIfMissingLocked(tc: tc, in: root)
+            }
+            return root
         }
-        let cargoHome = root.appendingPathComponent("build/cargo-home", isDirectory: true)
-        if !fm.fileExists(atPath: cargoHome.path), let tc = toolchain.discover() {
-            let source = tc.cargoHome
-            if fm.fileExists(atPath: source.path) {
-                try fm.createDirectory(at: cargoHome.deletingLastPathComponent(), withIntermediateDirectories: true)
-                // A clone, not a symlink: cargo writes its package-cache lock into CARGO_HOME, and the bundle is read-only.
-                try HermeticProcess.cloneTree(source, to: cargoHome)
+    }
+
+    /// Refreshes an already-seeded `<support>/os-workspace` against `stockRoot` without lazily seeding one if absent.
+    @discardableResult
+    func syncIfSeeded() throws -> Bool {
+        guard !isCheckout, isSeeded, let stock = stockRoot else { return false }
+        return try withWorkspaceLock {
+            guard !isCheckout, isSeeded else { return false }
+            let tc = toolchain.discover()
+            let stockManifest = try OSStockRuntimeManifest.loadOrCompute(at: stock)
+            return try syncSeededLocked(stock: stock, stockManifest: stockManifest, tc: tc)
+        }
+    }
+
+    static func scanWorkspaceFiles(in base: URL, skipBuildArtifacts: Bool) throws -> [String: String] {
+        let fm = FileManager.default
+        let resolved = base.resolvingSymlinksInPath().standardizedFileURL
+        let prefix = resolved.path == "/" ? "/" : resolved.path + "/"
+        guard let en = fm.enumerator(
+            at: resolved,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        ) else {
+            return [:]
+        }
+        var out: [String: String] = [:]
+        for case let url as URL in en {
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
+            let isDir = vals?.isDirectory == true
+            if vals?.isSymbolicLink == true {
+                if isDir { en.skipDescendants() }
+                continue
+            }
+            let full = url.standardizedFileURL.path
+            guard full.hasPrefix(prefix) else { continue }
+            let rel = String(full.dropFirst(prefix.count))
+            let name = url.lastPathComponent
+            if name == ".DS_Store" || name == ".git" || name == "__pycache__" {
+                if isDir { en.skipDescendants() }
+                continue
+            }
+            if rel == OSStockRuntimeManifest.fileName || rel == OSWorkspaceState.fileName || rel == ".os-workspace.lock" {
+                continue
+            }
+            if skipBuildArtifacts && (rel == "build/cargo-home" || rel.hasPrefix("build/cargo-home/")
+                || rel == "build/open-cargo" || rel.hasPrefix("build/open-cargo/") || name == "target") {
+                if isDir { en.skipDescendants() }
+                continue
+            }
+            guard vals?.isRegularFile == true else { continue }
+            out[rel] = try HermeticToolchain.sha256Hex(of: url)
+        }
+        return out
+    }
+
+    private func withWorkspaceLock<T>(_ body: () throws -> T) throws -> T {
+        Self.workspaceLock.lock()
+        defer { Self.workspaceLock.unlock() }
+        let fm = FileManager.default
+        try fm.createDirectory(at: context.support, withIntermediateDirectories: true)
+        let lockURL = context.support.appendingPathComponent(".os-workspace.lock")
+        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
+        guard fd >= 0 else {
+            throw HermeticToolchainError.lockFailed(String(cString: strerror(errno)))
+        }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else {
+            throw HermeticToolchainError.lockFailed(String(cString: strerror(errno)))
+        }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
+    }
+
+    private func currentCargoHomeStamp(for tc: HermeticToolchainRoot?) -> String? {
+        guard let tc else { return nil }
+        let fm = FileManager.default
+        let cargoHome = tc.cargoHome.resolvingSymlinksInPath().standardizedFileURL
+        guard fm.fileExists(atPath: cargoHome.path) else { return nil }
+        var hasher = SHA256()
+        let tcManifest = tc.url.appendingPathComponent("manifest.json")
+        if let data = try? Data(contentsOf: tcManifest) {
+            hasher.update(data: Data("M:".utf8))
+            hasher.update(data: data)
+            hasher.update(data: Data("\n".utf8))
+        }
+        if let en = fm.enumerator(
+            at: cargoHome,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        ) {
+            let prefix = cargoHome.path == "/" ? "/" : cargoHome.path + "/"
+            var entries: [(rel: String, url: URL, size: Int)] = []
+            for case let url as URL in en {
+                let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                guard vals?.isSymbolicLink != true, vals?.isRegularFile == true else { continue }
+                let full = url.standardizedFileURL.path
+                guard full.hasPrefix(prefix) else { continue }
+                let rel = String(full.dropFirst(prefix.count))
+                if rel.hasPrefix(".package-cache") || rel.hasSuffix("/.package-cache") || url.lastPathComponent == ".DS_Store" {
+                    continue
+                }
+                entries.append((rel, url, vals?.fileSize ?? 0))
+            }
+            entries.sort { $0.rel.utf8.lexicographicallyPrecedes($1.rel.utf8) }
+            for entry in entries {
+                if entry.size <= 65_536, let sum = try? HermeticToolchain.sha256Hex(of: entry.url) {
+                    hasher.update(data: Data("F:\(entry.rel):\(entry.size):\(sum)\n".utf8))
+                } else {
+                    hasher.update(data: Data("S:\(entry.rel):\(entry.size)\n".utf8))
+                }
             }
         }
-        return root
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func replaceDirectoryAtomically(staging: URL, destination: URL, previousURL: URL? = nil) throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: destination.path) {
+            guard rename(staging.path, destination.path) == 0 else {
+                throw HermeticToolchainError.io("Could not install \(destination.lastPathComponent): \(String(cString: strerror(errno)))")
+            }
+            return
+        }
+        if previousURL == nil, renamex_np(staging.path, destination.path, UInt32(RENAME_SWAP)) == 0 {
+            try? fm.removeItem(at: staging)
+            return
+        }
+        let archive = previousURL ?? destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent)-prev-\(UUID().uuidString)", isDirectory: true)
+        guard rename(destination.path, archive.path) == 0 else {
+            throw HermeticToolchainError.io("Could not move previous \(destination.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        if rename(staging.path, destination.path) != 0 {
+            let err = errno
+            _ = rename(archive.path, destination.path)
+            throw HermeticToolchainError.io("Could not replace \(destination.lastPathComponent): \(String(cString: strerror(err)))")
+        }
+        if previousURL == nil {
+            try? fm.removeItem(at: archive)
+        }
+    }
+
+    private func installCargoHomeLocked(from tc: HermeticToolchainRoot?, into targetRoot: URL) throws {
+        guard let tc else { return }
+        let fm = FileManager.default
+        let source = tc.cargoHome
+        guard fm.fileExists(atPath: source.path) else { return }
+        let cargoHome = targetRoot.appendingPathComponent("build/cargo-home", isDirectory: true)
+        try fm.createDirectory(at: cargoHome.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let staging = cargoHome.deletingLastPathComponent()
+            .appendingPathComponent(".cargo-home-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: staging) }
+        // A clone, not a symlink: cargo writes its package-cache lock into CARGO_HOME, and the bundle is read-only.
+        try HermeticProcess.cloneTree(source, to: staging)
+        try replaceDirectoryAtomically(staging: staging, destination: cargoHome)
+    }
+
+    private func ensureCargoHomeIfMissingLocked(tc: HermeticToolchainRoot?, in targetRoot: URL) throws {
+        let fm = FileManager.default
+        let cargoHome = targetRoot.appendingPathComponent("build/cargo-home", isDirectory: true)
+        guard !fm.fileExists(atPath: cargoHome.path) else { return }
+        try installCargoHomeLocked(from: tc, into: targetRoot)
+    }
+
+    private func needsCargoHomeRefresh(in targetRoot: URL, tc: HermeticToolchainRoot?,
+                                       currentStamp: String?, recordedStamp: String?) -> Bool {
+        let fm = FileManager.default
+        let cargoHome = targetRoot.appendingPathComponent("build/cargo-home", isDirectory: true)
+        if let tc, fm.fileExists(atPath: tc.cargoHome.path) {
+            if !fm.fileExists(atPath: cargoHome.path) { return true }
+            return currentStamp != recordedStamp
+        }
+        return false
+    }
+
+    private func uniqueLegacyArchiveURL() -> URL {
+        let fm = FileManager.default
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = fmt.string(from: Date())
+        let base = context.support.appendingPathComponent("os-workspace-legacy-\(stamp)", isDirectory: true)
+        if !fm.fileExists(atPath: base.path) { return base }
+        return context.support.appendingPathComponent(
+            "os-workspace-legacy-\(stamp)-\(UUID().uuidString.prefix(8).lowercased())",
+            isDirectory: true
+        )
+    }
+
+    private func stageFreshWorkspaceLocked(stock: URL, stockManifest: OSStockRuntimeManifest,
+                                           tc: HermeticToolchainRoot?, previousURL: URL?) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: context.support, withIntermediateDirectories: true)
+        let staging = context.support.appendingPathComponent(".os-workspace-staging-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: staging) }
+        try HermeticProcess.cloneTree(stock, to: staging)
+        try? fm.removeItem(at: staging.appendingPathComponent(OSStockRuntimeManifest.fileName))
+        try installCargoHomeLocked(from: tc, into: staging)
+        let state = OSWorkspaceState(
+            schemaVersion: OSWorkspaceState.supportedSchemaVersion,
+            stockDigest: stockManifest.runtimeSHA256,
+            cargoHomeStamp: currentCargoHomeStamp(for: tc),
+            files: stockManifest.files
+        )
+        try state.save(to: staging)
+        try replaceDirectoryAtomically(staging: staging, destination: root, previousURL: previousURL)
+    }
+
+    private func copyStockFile(_ rel: String, from stockRoot: URL, to destRoot: URL) throws {
+        guard HermeticToolchainManifest.isSafeRelativePath(rel) else { return }
+        let fm = FileManager.default
+        let src = stockRoot.appendingPathComponent(rel)
+        let dst = destRoot.appendingPathComponent(rel)
+        let parent = dst.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let attrs = try? fm.attributesOfItem(atPath: src.path)
+        let posix = (attrs?[.posixPermissions] as? NSNumber)?.uint16Value ?? 0o644
+        let writableMode = mode_t(posix | 0o200)
+        let tmp = parent.appendingPathComponent(".\(dst.lastPathComponent).tmp-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.copyItem(at: src, to: tmp)
+        _ = chmod(tmp.path, writableMode)
+        guard rename(tmp.path, dst.path) == 0 else {
+            throw HermeticToolchainError.io("Could not update \(rel): \(String(cString: strerror(errno)))")
+        }
+    }
+
+    private func removeEmptyParentDirectories(startingAt dir: URL, stoppingAt root: URL) {
+        let fm = FileManager.default
+        let rootStd = root.resolvingSymlinksInPath().standardizedFileURL.path
+        var cursor = dir.resolvingSymlinksInPath().standardizedFileURL
+        while cursor.path != rootStd && cursor.path.hasPrefix(rootStd + "/") {
+            let entries = (try? fm.contentsOfDirectory(atPath: cursor.path)) ?? []
+            guard entries.allSatisfy({ $0 == ".DS_Store" }) else { break }
+            if entries.contains(".DS_Store") {
+                try? fm.removeItem(at: cursor.appendingPathComponent(".DS_Store"))
+            }
+            guard (try? fm.removeItem(at: cursor)) != nil else { break }
+            cursor = cursor.deletingLastPathComponent()
+        }
+    }
+
+    private func syncSeededLocked(stock: URL, stockManifest: OSStockRuntimeManifest, tc: HermeticToolchainRoot?) throws -> Bool {
+        let fm = FileManager.default
+        let cargoStamp = currentCargoHomeStamp(for: tc)
+        guard let existingState = OSWorkspaceState.load(from: root) else {
+            // Legacy pre-manifest os-workspace: baseline if byte-identical to stock, otherwise archive & re-seed cleanly.
+            let localFiles = try Self.scanWorkspaceFiles(in: root, skipBuildArtifacts: true)
+            if localFiles == stockManifest.files {
+                if tc != nil {
+                    try installCargoHomeLocked(from: tc, into: root)
+                    try? fm.removeItem(at: cargoTargetDir)
+                }
+                let baseline = OSWorkspaceState(
+                    schemaVersion: OSWorkspaceState.supportedSchemaVersion,
+                    stockDigest: stockManifest.runtimeSHA256,
+                    cargoHomeStamp: cargoStamp,
+                    files: stockManifest.files
+                )
+                try baseline.save(to: root)
+                return true
+            }
+            try stageFreshWorkspaceLocked(stock: stock, stockManifest: stockManifest, tc: tc, previousURL: uniqueLegacyArchiveURL())
+            return true
+        }
+
+        if existingState.stockDigest == stockManifest.runtimeSHA256 {
+            guard needsCargoHomeRefresh(in: root, tc: tc, currentStamp: cargoStamp, recordedStamp: existingState.cargoHomeStamp) else {
+                return false
+            }
+            try installCargoHomeLocked(from: tc, into: root)
+            try? fm.removeItem(at: cargoTargetDir)
+            let updated = OSWorkspaceState(
+                schemaVersion: OSWorkspaceState.supportedSchemaVersion,
+                stockDigest: stockManifest.runtimeSHA256,
+                cargoHomeStamp: cargoStamp,
+                files: existingState.files
+            )
+            try updated.save(to: root)
+            return true
+        }
+
+        let localFiles = try Self.scanWorkspaceFiles(in: root, skipBuildArtifacts: true)
+        if localFiles == existingState.files {
+            // Clean baselined workspace: atomic replace discards stale files & stale build/open-cargo together.
+            try stageFreshWorkspaceLocked(stock: stock, stockManifest: stockManifest, tc: tc, previousURL: nil)
+            return true
+        }
+
+        // User edits exist: 3-way sync preserves edits, updates unmodified files, adds new files, and deletes stale unmodified files.
+        for rel in existingState.files.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
+            guard stockManifest.files[rel] == nil,
+                  HermeticToolchainManifest.isSafeRelativePath(rel),
+                  let baseHash = existingState.files[rel],
+                  localFiles[rel] == baseHash else {
+                continue
+            }
+            let target = root.appendingPathComponent(rel)
+            try? fm.removeItem(at: target)
+            removeEmptyParentDirectories(startingAt: target.deletingLastPathComponent(), stoppingAt: root)
+        }
+
+        for rel in stockManifest.files.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
+            guard HermeticToolchainManifest.isSafeRelativePath(rel),
+                  let newStockHash = stockManifest.files[rel] else {
+                continue
+            }
+            let localHash = localFiles[rel]
+            let baseHash = existingState.files[rel]
+            if localHash == newStockHash { continue }
+            if localHash == nil {
+                if baseHash == nil || baseHash != newStockHash {
+                    try copyStockFile(rel, from: stock, to: root)
+                }
+            } else if let baseHash, localHash == baseHash {
+                try copyStockFile(rel, from: stock, to: root)
+            }
+        }
+
+        try? fm.removeItem(at: cargoTargetDir)
+        if needsCargoHomeRefresh(in: root, tc: tc, currentStamp: cargoStamp, recordedStamp: existingState.cargoHomeStamp) {
+            try installCargoHomeLocked(from: tc, into: root)
+        }
+        let updated = OSWorkspaceState(
+            schemaVersion: OSWorkspaceState.supportedSchemaVersion,
+            stockDigest: stockManifest.runtimeSHA256,
+            cargoHomeStamp: cargoStamp,
+            files: stockManifest.files
+        )
+        try updated.save(to: root)
+        return true
+    }
+
+    private static func isSharedSourcePath(_ rel: String) -> Bool {
+        sharedRootFiles.contains(rel) || sharedSourcePrefixes.contains { rel.hasPrefix($0) }
+    }
+
+    private func refreshSharedFilesLocked(stock: URL, stockManifest: OSStockRuntimeManifest) throws {
+        let fm = FileManager.default
+        let localFiles = try Self.scanWorkspaceFiles(in: root, skipBuildArtifacts: true)
+        for rel in localFiles.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) })
+        where Self.isSharedSourcePath(rel) && stockManifest.files[rel] == nil {
+            guard HermeticToolchainManifest.isSafeRelativePath(rel) else { continue }
+            let target = root.appendingPathComponent(rel)
+            try? fm.removeItem(at: target)
+            removeEmptyParentDirectories(startingAt: target.deletingLastPathComponent(), stoppingAt: root)
+        }
+        for rel in stockManifest.files.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) })
+        where !rel.hasPrefix("apps/open/") {
+            guard HermeticToolchainManifest.isSafeRelativePath(rel),
+                  let newHash = stockManifest.files[rel] else {
+                continue
+            }
+            if localFiles[rel] != newHash {
+                try copyStockFile(rel, from: stock, to: root)
+            }
+        }
     }
 
     static func isValidComponent(_ name: String) -> Bool {
@@ -711,13 +1142,16 @@ struct EmulatorOSWorkspace {
     }
 
     func write(component: String, file: String, contents: String) throws {
+        Self.workspaceLock.lock()
+        defer { Self.workspaceLock.unlock() }
         _ = try ensureSeeded()
         let url = try fileURL(component: component, file: file)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(contents.utf8).write(to: url, options: .atomic)
     }
 
-    /// Puts a component back to the stock sources (git HEAD in a checkout).
+    /// Puts a component back to the stock sources (git HEAD in a checkout), refreshes shared files and cargo-home,
+    /// clears stale `build/open-cargo` build outputs, and updates `.os-workspace-state.json`.
     func reset(component: String) throws {
         let fm = FileManager.default
         let dest = try componentURL(component)
@@ -727,15 +1161,361 @@ struct EmulatorOSWorkspace {
             return
         }
         guard isSeeded else { return }
-        guard let stock = stockRoot?.appendingPathComponent("apps/open/\(component)", isDirectory: true),
-              fm.fileExists(atPath: stock.path) else {
+        guard let stock = stockRoot else {
             throw HermeticToolchainError.unavailable("No stock sources for \(component).")
         }
-        let staging = dest.deletingLastPathComponent().appendingPathComponent(".\(component).reset-\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: staging) }
-        try HermeticProcess.cloneTree(stock, to: staging)
-        if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-        try fm.moveItem(at: staging, to: dest)
+        let stockComp = stock.appendingPathComponent("apps/open/\(component)", isDirectory: true)
+        guard fm.fileExists(atPath: stockComp.path) else {
+            throw HermeticToolchainError.unavailable("No stock sources for \(component).")
+        }
+        try withWorkspaceLock {
+            let tc = toolchain.discover()
+            let stockManifest = try OSStockRuntimeManifest.loadOrCompute(at: stock)
+            _ = try syncSeededLocked(stock: stock, stockManifest: stockManifest, tc: tc)
+            try refreshSharedFilesLocked(stock: stock, stockManifest: stockManifest)
+
+            let staging = dest.deletingLastPathComponent().appendingPathComponent(".\(component).reset-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: staging) }
+            try HermeticProcess.cloneTree(stockComp, to: staging)
+            try replaceDirectoryAtomically(staging: staging, destination: dest)
+
+            try installCargoHomeLocked(from: tc, into: root)
+            try? fm.removeItem(at: cargoTargetDir)
+            let newState = OSWorkspaceState(
+                schemaVersion: OSWorkspaceState.supportedSchemaVersion,
+                stockDigest: stockManifest.runtimeSHA256,
+                cargoHomeStamp: currentCargoHomeStamp(for: tc),
+                files: stockManifest.files
+            )
+            try newState.save(to: root)
+        }
+    }
+
+    /// Restores a single `apps/open/<component>` in `<support>/os-workspace` back to `stockRoot`
+    /// when running against a managed workspace (`!isCheckout`). Never touches a developer git checkout,
+    /// and returns `false` cleanly if unseeded or if `<component>` has no bundled stock counterpart.
+    @discardableResult
+    func resetComponentToStockIfManaged(_ component: String) throws -> Bool {
+        Self.workspaceLock.lock()
+        defer { Self.workspaceLock.unlock() }
+
+        guard !isCheckout, Self.isValidComponent(component) else { return false }
+        let fm = FileManager.default
+        let dest = try componentURL(component)
+        guard fm.fileExists(atPath: root.path),
+              isSeeded || fm.fileExists(atPath: dest.path) || fm.fileExists(atPath: root.appendingPathComponent("apps/open").path) else {
+            return false
+        }
+        guard let stock = stockRoot?.appendingPathComponent("apps/open/\(component)", isDirectory: true),
+              fm.fileExists(atPath: stock.path) else {
+            return false
+        }
+        try Self.replaceDirectoryPreservingTargets(from: stock, to: dest)
+        return true
+    }
+
+    /// Restores all stock-tracked source trees in `<support>/os-workspace` back to `stockRoot`
+    /// while preserving build caches (`build/open-cargo/`, `build/cargo-home/`, `build/open-toolchain/`,
+    /// `build/sel4/`, `target/`). Never modifies a local git checkout (`isCheckout == true`), and is a
+    /// no-op when `<support>/os-workspace` has not been seeded yet.
+    func resetToStock() throws {
+        Self.workspaceLock.lock()
+        defer { Self.workspaceLock.unlock() }
+
+        guard !isCheckout else { return }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path),
+              isSeeded || fm.fileExists(atPath: root.appendingPathComponent("apps").path) else {
+            return
+        }
+        guard let stock = stockRoot else {
+            throw HermeticToolchainError.unavailable("No stock VioletOS sources are available to reset os-workspace.")
+        }
+
+        let (pairs, stockNames) = try managedSourcePairs(stock: stock)
+        for pair in pairs {
+            if pair.isDir {
+                try Self.replaceDirectoryPreservingTargets(from: pair.stock, to: pair.dest)
+            } else {
+                try Self.replaceFileAtomically(from: pair.stock, to: pair.dest)
+            }
+        }
+        for item in unexpectedTopLevelItems(excluding: stockNames) {
+            try? fm.removeItem(at: item)
+        }
+    }
+
+    /// Returns `true` when `<support>/os-workspace` is a seeded managed workspace whose tracked sources
+    /// differ from `stockRoot` (modified, missing, or extra files outside build caches).
+    func hasDirtyManagedSources() -> Bool {
+        Self.workspaceLock.lock()
+        defer { Self.workspaceLock.unlock() }
+
+        guard !isCheckout else { return false }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path),
+              isSeeded || fm.fileExists(atPath: root.appendingPathComponent("apps").path),
+              let stock = stockRoot,
+              let (pairs, stockNames) = try? managedSourcePairs(stock: stock) else {
+            return false
+        }
+        if pairs.contains(where: { Self.nodesDiffer(stock: $0.stock, workspace: $0.dest) }) {
+            return true
+        }
+        return !unexpectedTopLevelItems(excluding: stockNames).isEmpty
+    }
+
+    /// Expands `stockRoot` entries into `(stock, workspaceDest, isDir)` pairs while keeping
+    /// non-stock `build/` caches (`open-cargo/`, `cargo-home/`, `open-toolchain/`, `sel4/`) intact.
+    private func managedSourcePairs(stock: URL) throws -> (pairs: [(stock: URL, dest: URL, isDir: Bool)], stockTopLevelNames: Set<String>) {
+        let fm = FileManager.default
+        let stockEntries = try fm.contentsOfDirectory(
+            at: stock,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        )
+        var pairs: [(stock: URL, dest: URL, isDir: Bool)] = []
+        var stockNames = Set<String>()
+        for stockItem in stockEntries {
+            let name = stockItem.lastPathComponent
+            if name == ".DS_Store" { continue }
+            stockNames.insert(name)
+            let isDir = (try? stockItem.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if name == "build", isDir {
+                let destBuild = root.appendingPathComponent("build", isDirectory: true)
+                let buildItems = (try? fm.contentsOfDirectory(at: stockItem, includingPropertiesForKeys: [.isDirectoryKey], options: [])) ?? []
+                for bItem in buildItems {
+                    let bName = bItem.lastPathComponent
+                    if bName == ".DS_Store" { continue }
+                    let bIsDir = (try? bItem.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    pairs.append((bItem, destBuild.appendingPathComponent(bName, isDirectory: bIsDir), bIsDir))
+                }
+            } else {
+                pairs.append((stockItem, root.appendingPathComponent(name, isDirectory: isDir), isDir))
+            }
+        }
+        return (pairs, stockNames)
+    }
+
+    private func unexpectedTopLevelItems(excluding stockNames: Set<String>) -> [URL] {
+        let fm = FileManager.default
+        let preservedTopLevel: Set<String> = ["build", "target", ".DS_Store", OSWorkspaceState.fileName, OSStockRuntimeManifest.fileName]
+        guard let existingEntries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: []) else {
+            return []
+        }
+        return existingEntries.filter {
+            let name = $0.lastPathComponent
+            return !stockNames.contains(name) && !preservedTopLevel.contains(name)
+        }
+    }
+
+    /// Returns `true` when `<support>/os-workspace/apps/open/<component>` is a seeded managed component
+    /// that differs from `stockRoot/apps/open/<component>` (ignoring `target/` build caches).
+    func hasDirtyComponentInManagedWorkspace(_ component: String) -> Bool {
+        Self.workspaceLock.lock()
+        defer { Self.workspaceLock.unlock() }
+
+        guard !isCheckout, Self.isValidComponent(component) else { return false }
+        let fm = FileManager.default
+        guard let dest = try? componentURL(component),
+              fm.fileExists(atPath: root.path),
+              isSeeded || fm.fileExists(atPath: dest.path) || fm.fileExists(atPath: root.appendingPathComponent("apps/open").path),
+              let stock = stockRoot?.appendingPathComponent("apps/open/\(component)", isDirectory: true),
+              fm.fileExists(atPath: stock.path) else {
+            return false
+        }
+        return Self.nodesDiffer(stock: stock, workspace: dest)
+    }
+
+    private enum TreeNode: Equatable {
+        case directory
+        case file(size: UInt64, url: URL)
+        case symlink(destination: String)
+    }
+
+    private static func nodesDiffer(stock: URL, workspace: URL) -> Bool {
+        let fm = FileManager.default
+        var stockIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: stock.path, isDirectory: &stockIsDir) else {
+            return fm.fileExists(atPath: workspace.path)
+        }
+        var wsIsDir: ObjCBool = false
+        let wsExists = fm.fileExists(atPath: workspace.path, isDirectory: &wsIsDir)
+        if !wsExists {
+            return true
+        }
+        if stockIsDir.boolValue != wsIsDir.boolValue {
+            return true
+        }
+        if !stockIsDir.boolValue {
+            return fileBytesDiffer(stock, workspace)
+        }
+        guard let stockMap = collectTreeNodes(under: stock),
+              let wsMap = collectTreeNodes(under: workspace) else {
+            return true
+        }
+        if stockMap.count != wsMap.count {
+            return true
+        }
+        for (rel, sNode) in stockMap {
+            guard let wNode = wsMap[rel] else { return true }
+            switch (sNode, wNode) {
+            case (.directory, .directory):
+                continue
+            case (.symlink(let a), .symlink(let b)):
+                if a != b { return true }
+            case (.file(let sa, let ua), .file(let sb, let ub)):
+                if sa != sb || fileBytesDiffer(ua, ub) {
+                    return true
+                }
+            default:
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func fileBytesDiffer(_ a: URL, _ b: URL) -> Bool {
+        guard let da = try? Data(contentsOf: a, options: .mappedIfSafe),
+              let db = try? Data(contentsOf: b, options: .mappedIfSafe) else {
+            return true
+        }
+        return da != db
+    }
+
+    private static func collectTreeNodes(under base: URL) -> [String: TreeNode]? {
+        let fm = FileManager.default
+        let baseStd = base.standardizedFileURL.path
+        let prefix = baseStd.hasSuffix("/") ? baseStd : baseStd + "/"
+        guard let en = fm.enumerator(
+            at: base,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey],
+            options: []
+        ) else {
+            return nil
+        }
+        var out: [String: TreeNode] = [:]
+        for case let url as URL in en {
+            let name = url.lastPathComponent
+            if name == ".DS_Store" { continue }
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
+            if name == "target", vals?.isDirectory == true {
+                en.skipDescendants()
+                continue
+            }
+            let full = url.standardizedFileURL.path
+            guard full.hasPrefix(prefix) else { continue }
+            let rel = String(full.dropFirst(prefix.count))
+            if vals?.isSymbolicLink == true {
+                let dst = (try? fm.destinationOfSymbolicLink(atPath: url.path)) ?? ""
+                out[rel] = .symlink(destination: dst)
+                en.skipDescendants()
+            } else if vals?.isDirectory == true {
+                out[rel] = .directory
+            } else {
+                let sz = UInt64(max(0, vals?.fileSize ?? 0))
+                out[rel] = .file(size: sz, url: url)
+            }
+        }
+        return out
+    }
+
+    private static func replaceDirectoryPreservingTargets(from stockDir: URL, to destDir: URL) throws {
+        let fm = FileManager.default
+        let parent = destDir.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let staging = parent.appendingPathComponent(".\(destDir.lastPathComponent).reset-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            if fm.fileExists(atPath: staging.path) {
+                _ = HermeticProcess.run("/bin/chmod", ["-R", "u+w", staging.path])
+                try? fm.removeItem(at: staging)
+            }
+        }
+        try HermeticProcess.cloneTree(stockDir, to: staging)
+
+        var isDir: ObjCBool = false
+        let exists = fm.fileExists(atPath: destDir.path, isDirectory: &isDir)
+        if exists && isDir.boolValue {
+            preserveTargetDirs(from: destDir, into: staging)
+            try swapDirectories(staging, with: destDir)
+        } else {
+            if exists {
+                try? fm.removeItem(at: destDir)
+            }
+            try fm.moveItem(at: staging, to: destDir)
+        }
+    }
+
+    private static func replaceFileAtomically(from stockFile: URL, to destFile: URL) throws {
+        let fm = FileManager.default
+        let parent = destFile.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let tmp = parent.appendingPathComponent(".\(destFile.lastPathComponent).reset-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tmp) }
+        try HermeticProcess.cloneTree(stockFile, to: tmp)
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: destFile.path, isDirectory: &isDir), isDir.boolValue {
+            try fm.removeItem(at: destFile)
+        }
+        if Darwin.rename(tmp.path, destFile.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    private static func preserveTargetDirs(from existingDir: URL, into stagedDir: URL) {
+        let fm = FileManager.default
+        let baseStd = existingDir.standardizedFileURL.path
+        let prefix = baseStd.hasSuffix("/") ? baseStd : baseStd + "/"
+        guard let en = fm.enumerator(
+            at: existingDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            return
+        }
+        for case let url as URL in en {
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if vals?.isSymbolicLink == true {
+                en.skipDescendants()
+                continue
+            }
+            guard vals?.isDirectory == true, url.lastPathComponent == "target" else {
+                continue
+            }
+            en.skipDescendants()
+            let full = url.standardizedFileURL.path
+            guard full.hasPrefix(prefix) else { continue }
+            let rel = String(full.dropFirst(prefix.count))
+            let dst = stagedDir.appendingPathComponent(rel, isDirectory: true)
+            if !fm.fileExists(atPath: dst.path), fm.fileExists(atPath: dst.deletingLastPathComponent().path) {
+                try? fm.moveItem(at: url, to: dst)
+            }
+        }
+    }
+
+    private static func swapDirectories(_ a: URL, with b: URL) throws {
+        if Darwin.renamex_np(a.path, b.path, UInt32(RENAME_SWAP)) == 0 {
+            return
+        }
+        let err = errno
+        guard err == ENOTSUP || err == EINVAL else {
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        let fm = FileManager.default
+        let backup = b.deletingLastPathComponent().appendingPathComponent(".\(b.lastPathComponent).swap-bak-\(UUID().uuidString)", isDirectory: true)
+        try? fm.removeItem(at: backup)
+        try fm.moveItem(at: b, to: backup)
+        do {
+            try fm.moveItem(at: a, to: b)
+            _ = HermeticProcess.run("/bin/chmod", ["-R", "u+w", backup.path])
+            try? fm.removeItem(at: backup)
+        } catch {
+            if !fm.fileExists(atPath: b.path) && fm.fileExists(atPath: backup.path) {
+                try? fm.moveItem(at: backup, to: b)
+            }
+            throw error
+
+        }
     }
 
     var cargoTargetDir: URL { root.appendingPathComponent("build/open-cargo", isDirectory: true) }

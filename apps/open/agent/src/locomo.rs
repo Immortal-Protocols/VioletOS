@@ -41,6 +41,9 @@ impl Locomo {
     }
 
     pub fn set_available(&mut self, available: bool) {
+        if !available {
+            let _ = fs::remove_file(ENDPOINT);
+        }
         if self.available == available {
             return;
         }

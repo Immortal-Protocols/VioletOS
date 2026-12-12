@@ -363,7 +363,7 @@ def main() -> int:
     ap.add_argument("--name", help="Assistant name for a new profile")
     ap.add_argument("--voice", help="Voice name for a new profile")
     ap.add_argument("--no-phone-control", action="store_true", help="Withhold phone_task and look_at_screen")
-    ap.add_argument("--emulator-tools", action="store_true", help="Expose emulator_capability tool when paired to the local emulator")
+    ap.add_argument("--emulator-tools", action="store_true", help="Expose emulator_capability tool whenever the Preview emulator is available")
     ap.add_argument("--local-only", action="store_true", help="Use local Inkling 2 Mini for every turn (no Codex CLI)")
     ap.add_argument(
         "--nano-port",

@@ -18,6 +18,9 @@ enum HermeticToolchainHost {
         try testArchiveInstallSHA256AndRollback()
         try testStrippedBuildEnvironment()
         try testOSWorkspaceAndUserAppStudio()
+        try testOSWorkspaceStockResetAndCachePreservation()
+        try testOSWorkspaceSyncAcrossBundleUpgrades()
+
         print("HermeticToolchainHost: \(checksPassed) checks passed")
     }
 
@@ -453,5 +456,386 @@ enum HermeticToolchainHost {
         try checkThrows("rejects invalid app name") {
             _ = try studio.createApp(name: "Bad Name!", title: "Bad", in: ws)
         }
+    }
+
+    // MARK: - 6. OS Workspace Stock Reset, Component Reset & Cache Preservation
+
+    private static func testOSWorkspaceStockResetAndCachePreservation() throws {
+        let tmp = try makeTempDir(tag: "ws-reset")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let tcRoot = tmp.appendingPathComponent("tc", isDirectory: true)
+        try populateToolchain(at: tcRoot)
+
+        let stockRuntime = tmp.appendingPathComponent("Resources/violet-runtime", isDirectory: true)
+        let homeApp = stockRuntime.appendingPathComponent("apps/open/home", isDirectory: true)
+        let settingsApp = stockRuntime.appendingPathComponent("apps/open/settings", isDirectory: true)
+        let libViolet = stockRuntime.appendingPathComponent("apps/lib/violet/src", isDirectory: true)
+        try fm.createDirectory(at: homeApp.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: settingsApp.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: libViolet, withIntermediateDirectories: true)
+        try fm.createDirectory(at: stockRuntime.appendingPathComponent("tools"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: stockRuntime.appendingPathComponent("build"), withIntermediateDirectories: true)
+
+        try Data("[workspace]\nmembers = [\"open/home\"]\n".utf8).write(to: stockRuntime.appendingPathComponent("apps/Cargo.toml"))
+        try Data("# stock lock\n".utf8).write(to: stockRuntime.appendingPathComponent("apps/Cargo.lock"))
+        try Data("// stock home\n".utf8).write(to: homeApp.appendingPathComponent("src/main.rs"))
+        try Data("// stock widgets\n".utf8).write(to: homeApp.appendingPathComponent("src/widgets.rs"))
+        try Data("// stock settings\n".utf8).write(to: settingsApp.appendingPathComponent("src/main.rs"))
+        try Data("// stock lib\n".utf8).write(to: libViolet.appendingPathComponent("lib.rs"))
+        try Data("#!/usr/bin/env python3\n".utf8).write(to: stockRuntime.appendingPathComponent("tools/violet_emu.py"))
+        try Data("STOCK_FONT_ATLAS".utf8).write(to: stockRuntime.appendingPathComponent("build/violet-font.bin"))
+
+        let support = tmp.appendingPathComponent("support", isDirectory: true)
+        let tc = HermeticToolchain(fixed: HermeticToolchainContext(
+            environment: ["VIOLET_TOOLCHAIN_DIR": tcRoot.path],
+            bundleURL: nil,
+            support: support,
+            repo: stockRuntime,
+            hasLocalCheckout: false,
+            stockRuntime: stockRuntime,
+            workspaceTemplate: nil
+        ))
+        let os = tc.osWorkspace
+
+        // 1. Unseeded workspace: resetToStock and resetComponentToStockIfManaged are strict no-ops.
+        try check(!os.hasDirtyManagedSources(), "unseeded workspace is not dirty")
+        try check(!os.hasDirtyComponentInManagedWorkspace("home"), "unseeded component is not dirty")
+        try os.resetToStock()
+        try check(!os.isSeeded, "resetToStock must NOT seed an unseeded workspace")
+        try check(!(try os.resetComponentToStockIfManaged("home")), "unseeded component reset returns false")
+        try check(!os.isSeeded, "component reset must NOT seed an unseeded workspace")
+
+        // 2. Seed and dirty multiple files + add untracked files + populate build caches.
+        try os.write(component: "home", file: "src/main.rs", contents: "// blue missions card\n")
+        try os.write(component: "home", file: "src/blue_missions.rs", contents: "// untracked\n")
+        try os.write(component: "settings", file: "src/main.rs", contents: "// dirty settings\n")
+        try fm.removeItem(at: os.root.appendingPathComponent("apps/open/home/src/widgets.rs"))
+        try Data("// hacked lib\n".utf8).write(to: os.root.appendingPathComponent("apps/lib/violet/src/lib.rs"))
+        try Data("[workspace]\n# dirty\n".utf8).write(to: os.root.appendingPathComponent("apps/Cargo.toml"))
+        try Data("BAD_FONT".utf8).write(to: os.root.appendingPathComponent("build/violet-font.bin"))
+        let rogueApp = os.root.appendingPathComponent("apps/open/rogue/src", isDirectory: true)
+        try fm.createDirectory(at: rogueApp, withIntermediateDirectories: true)
+        try Data("fn main() {}\n".utf8).write(to: rogueApp.appendingPathComponent("main.rs"))
+        try Data("// stray top file\n".utf8).write(to: os.root.appendingPathComponent("stray.rs"))
+
+        let openCargoCache = os.root.appendingPathComponent("build/open-cargo/aarch64/emu-fast/home.rlib")
+        let cargoHomeCache = os.root.appendingPathComponent("build/cargo-home/registry/cache/pkg.crate")
+        let toolchainCache = os.root.appendingPathComponent("build/open-toolchain/relro-seal.o")
+        let sel4Cache = os.root.appendingPathComponent("build/sel4/qemu-aarch64/initfs-build/cached.bin")
+        let componentTargetCache = os.root.appendingPathComponent("apps/open/home/target/debug/deps/lib.rlib")
+        let rootTargetCache = os.root.appendingPathComponent("target/cached-root.bin")
+        for cacheFile in [openCargoCache, cargoHomeCache, toolchainCache, sel4Cache, componentTargetCache, rootTargetCache] {
+            try fm.createDirectory(at: cacheFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("CACHE:\(cacheFile.lastPathComponent)".utf8).write(to: cacheFile)
+        }
+
+        try check(os.hasDirtyManagedSources(), "dirty os-workspace must report hasDirtyManagedSources=true")
+        try check(os.hasDirtyComponentInManagedWorkspace("home"), "dirty home must report dirty")
+        try check(os.hasDirtyComponentInManagedWorkspace("settings"), "dirty settings must report dirty")
+
+        // 3. Full resetToStock restores all tracked sources & deletes extra files while keeping ALL build caches.
+        try os.resetToStock()
+        try check(!os.hasDirtyManagedSources(), "resetToStock must clear hasDirtyManagedSources")
+        try check(!os.hasDirtyComponentInManagedWorkspace("home"), "home clean after resetToStock")
+        try check(!os.hasDirtyComponentInManagedWorkspace("settings"), "settings clean after resetToStock")
+        try check(try os.read(component: "home", file: "src/main.rs") == "// stock home\n", "home main.rs restored")
+        try check(try os.read(component: "home", file: "src/widgets.rs") == "// stock widgets\n", "deleted widgets.rs restored")
+        try check(try os.read(component: "settings", file: "src/main.rs") == "// stock settings\n", "settings main.rs restored")
+        try check(try String(contentsOf: os.root.appendingPathComponent("apps/lib/violet/src/lib.rs"), encoding: .utf8) == "// stock lib\n", "lib/violet restored")
+        try check(try String(contentsOf: os.root.appendingPathComponent("apps/Cargo.toml"), encoding: .utf8) == "[workspace]\nmembers = [\"open/home\"]\n", "apps/Cargo.toml restored")
+        try check(try String(contentsOf: os.root.appendingPathComponent("build/violet-font.bin"), encoding: .utf8) == "STOCK_FONT_ATLAS", "build/violet-font.bin restored")
+        try check(!fm.fileExists(atPath: os.root.appendingPathComponent("apps/open/home/src/blue_missions.rs").path), "untracked source file removed")
+        try check(!fm.fileExists(atPath: os.root.appendingPathComponent("apps/open/rogue").path), "untracked rogue app removed")
+        try check(!fm.fileExists(atPath: os.root.appendingPathComponent("stray.rs").path), "stray top-level file removed")
+        for cacheFile in [openCargoCache, cargoHomeCache, toolchainCache, sel4Cache, componentTargetCache, rootTargetCache] {
+            try check(try String(contentsOf: cacheFile, encoding: .utf8) == "CACHE:\(cacheFile.lastPathComponent)",
+                      "build cache preserved: \(cacheFile.lastPathComponent)")
+        }
+
+        // 4. Single-component resetComponentToStockIfManaged only resets the targeted component.
+        try os.write(component: "home", file: "src/main.rs", contents: "// dirty home 2\n")
+        try os.write(component: "home", file: "src/extra.rs", contents: "// extra\n")
+        try os.write(component: "settings", file: "src/main.rs", contents: "// dirty settings 2\n")
+        try check(try os.resetComponentToStockIfManaged("home"), "single-component reset returns true")
+        try check(!os.hasDirtyComponentInManagedWorkspace("home"), "home clean after single-component reset")
+        try check(os.hasDirtyComponentInManagedWorkspace("settings"), "settings edits preserved during single-component home reset")
+        try check(!fm.fileExists(atPath: os.root.appendingPathComponent("apps/open/home/src/extra.rs").path), "extra.rs removed in reverted component")
+        try check(fm.fileExists(atPath: componentTargetCache.path), "component target/ cache preserved")
+        try check(fm.fileExists(atPath: openCargoCache.path), "open-cargo cache preserved")
+        try check(!(try os.resetComponentToStockIfManaged("unknown_app")), "non-stock component reset returns false cleanly")
+
+        // 5. Developer checkout (isCheckout == true): Stock OS / hot-swap rollback MUST NOT clobber uncommitted edits.
+        let checkoutRepo = tmp.appendingPathComponent("dev-checkout", isDirectory: true)
+        try fm.createDirectory(at: checkoutRepo.appendingPathComponent("apps/open/home/src"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: checkoutRepo.appendingPathComponent("tools"), withIntermediateDirectories: true)
+        try Data("// committed home\n".utf8).write(to: checkoutRepo.appendingPathComponent("apps/open/home/src/main.rs"))
+        try Data("#!/usr/bin/env python3\n".utf8).write(to: checkoutRepo.appendingPathComponent("tools/violet_emu.py"))
+        _ = HermeticProcess.run("/usr/bin/git", ["-C", checkoutRepo.path, "init"])
+        _ = HermeticProcess.run("/usr/bin/git", ["-C", checkoutRepo.path, "config", "user.email", "test@violet.local"])
+        _ = HermeticProcess.run("/usr/bin/git", ["-C", checkoutRepo.path, "config", "user.name", "Tester"])
+        _ = HermeticProcess.run("/usr/bin/git", ["-C", checkoutRepo.path, "add", "."])
+        _ = HermeticProcess.run("/usr/bin/git", ["-C", checkoutRepo.path, "commit", "-m", "init"])
+        try Data("// developer uncommitted WIP\n".utf8).write(to: checkoutRepo.appendingPathComponent("apps/open/home/src/main.rs"))
+        try Data("// developer untracked file\n".utf8).write(to: checkoutRepo.appendingPathComponent("apps/open/home/src/wip.rs"))
+
+        let checkoutTC = HermeticToolchain(fixed: HermeticToolchainContext(
+            environment: ["VIOLET_TOOLCHAIN_DIR": tcRoot.path],
+            bundleURL: nil,
+            support: tmp.appendingPathComponent("checkout-support"),
+            repo: checkoutRepo,
+            hasLocalCheckout: true,
+            stockRuntime: stockRuntime,
+            workspaceTemplate: nil
+        ))
+        let osCheckout = checkoutTC.osWorkspace
+        try check(osCheckout.isCheckout, "checkout context must have isCheckout=true")
+        try check(!osCheckout.hasDirtyManagedSources(), "checkout never reports dirty managed sources")
+        try check(!osCheckout.hasDirtyComponentInManagedWorkspace("home"), "checkout never reports dirty managed component")
+        try osCheckout.resetToStock()
+        try check(!(try osCheckout.resetComponentToStockIfManaged("home")), "checkout single-component managed reset returns false")
+        try check(try String(contentsOf: checkoutRepo.appendingPathComponent("apps/open/home/src/main.rs"), encoding: .utf8) == "// developer uncommitted WIP\n",
+                  "resetToStock must NEVER destroy uncommitted developer edits in checkout")
+        try check(fm.fileExists(atPath: checkoutRepo.appendingPathComponent("apps/open/home/src/wip.rs").path),
+                  "resetToStock must NEVER delete untracked developer files in checkout")
+
+        // 6. Seeded workspace with stockRoot == nil.
+        let noStockTC = HermeticToolchain(fixed: HermeticToolchainContext(
+            environment: [:],
+            bundleURL: nil,
+            support: support,
+            repo: nil,
+            hasLocalCheckout: false,
+            stockRuntime: nil,
+            workspaceTemplate: nil
+        ))
+        let osNoStock = noStockTC.osWorkspace
+        try check(!osNoStock.hasDirtyManagedSources(), "nil stockRoot safely reports false")
+        try check(!(try osNoStock.resetComponentToStockIfManaged("home")), "nil stockRoot component reset returns false")
+        try checkThrows("resetToStock throws unavailable when seeded workspace has nil stockRoot") {
+            try osNoStock.resetToStock()
+        }
+    }
+
+    // MARK: - 7. OS Workspace Sync Across App Upgrades
+
+    private static func writeRuntimeFixture(at root: URL, files: [String: String], writeManifest: Bool) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: root.path) {
+            try fm.removeItem(at: root)
+        }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        var hashes: [String: String] = [:]
+        for (rel, body) in files {
+            let dst = root.appendingPathComponent(rel)
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = Data(body.utf8)
+            try data.write(to: dst)
+            hashes[rel] = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        if writeManifest {
+            var aggregate = SHA256()
+            for rel in hashes.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
+                aggregate.update(data: Data("F:\(rel):\(hashes[rel]!)\n".utf8))
+            }
+            let manifest: [String: Any] = [
+                "schema_version": 1,
+                "runtime_sha256": aggregate.finalize().map { String(format: "%02x", $0) }.joined(),
+                "files": hashes,
+            ]
+            let json = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+            try json.write(to: root.appendingPathComponent(".violet-runtime-manifest.json"))
+        }
+    }
+
+    private static func readRelative(_ root: URL, _ rel: String) throws -> String {
+        let data = try Data(contentsOf: root.appendingPathComponent(rel))
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func makeWorkspaceToolchain(
+        support: URL,
+        stockRuntime: URL?,
+        repo: URL?,
+        hasLocalCheckout: Bool = false
+    ) -> HermeticToolchain {
+        HermeticToolchain(context: {
+            HermeticToolchainContext(
+                environment: [:],
+                bundleURL: nil,
+                support: support,
+                repo: repo,
+                hasLocalCheckout: hasLocalCheckout,
+                stockRuntime: stockRuntime,
+                workspaceTemplate: nil
+            )
+        })
+    }
+
+    private static func testOSWorkspaceSyncAcrossBundleUpgrades() throws {
+        let fm = FileManager.default
+        let tmp = try makeTempDir(tag: "os-sync")
+        defer { try? fm.removeItem(at: tmp) }
+
+        // A. Clean baselined v1 -> v2 upgrade via syncIfSeeded(): updates glide.rs, prunes stale home/src dirs, refreshes cargo-home, clears open-cargo.
+        let supportA = tmp.appendingPathComponent("support-a", isDirectory: true)
+        let tcDirA = supportA.appendingPathComponent("toolchain/active", isDirectory: true)
+        try populateToolchain(at: tcDirA)
+        try Data("[net]\noffline = true\n# v1\n".utf8).write(to: tcDirA.appendingPathComponent("cargo-home/config.toml"))
+
+        let stockA = tmp.appendingPathComponent("stock-a/violet-runtime", isDirectory: true)
+        try writeRuntimeFixture(at: stockA, files: [
+            "tools/violet_emu.py": "# v1\n",
+            "apps/Cargo.toml": "[workspace]\n# v1\n",
+            "apps/lib/violet/src/lib.rs": "// lib v1\n",
+            "apps/open/home/src/main.rs": "// home v1\n",
+            "apps/open/home/src/glide.rs": "// v1 without top_chrome_rects\n",
+            "apps/open/home/src/obsolete.rs": "// stale v1\n",
+            "apps/open/home/src/legacy/nested.rs": "// stale nested\n",
+            "apps/open/settings/src/main.rs": "// settings v1\n",
+        ], writeManifest: true)
+
+        let tcA = makeWorkspaceToolchain(support: supportA, stockRuntime: stockA, repo: stockA)
+        let osA = tcA.osWorkspace
+        try check(!(try osA.syncIfSeeded()), "syncIfSeeded is a no-op when unseeded")
+        try check(!osA.isSeeded, "syncIfSeeded does not create os-workspace when unseeded")
+
+        _ = try osA.ensureSeeded()
+        try check(osA.isSeeded, "ensureSeeded seeds clean workspace")
+        try check(fm.fileExists(atPath: osA.root.appendingPathComponent(".os-workspace-state.json").path), "writes baseline state file")
+        try check((try readRelative(osA.root, "build/cargo-home/config.toml")).contains("# v1"), "seeds v1 cargo-home")
+
+        let staleCargoArtifact = osA.cargoTargetDir.appendingPathComponent("aarch64-unknown-linux-musl/release/home")
+        try fm.createDirectory(at: staleCargoArtifact.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("stale-elf".utf8).write(to: staleCargoArtifact)
+
+        // Upgrade bundled runtime + toolchain to v2
+        try writeRuntimeFixture(at: stockA, files: [
+            "tools/violet_emu.py": "# v2\n",
+            "apps/Cargo.toml": "[workspace]\n# v2\n",
+            "apps/lib/violet/src/lib.rs": "// lib v2\n",
+            "apps/open/home/src/main.rs": "// home v2\n",
+            "apps/open/home/src/glide.rs": "pub fn top_chrome_rects() {}\n",
+            "apps/open/home/src/new_mod.rs": "// v2 module\n",
+            "apps/open/settings/src/main.rs": "// settings v2\n",
+        ], writeManifest: true)
+        try Data("[net]\noffline = true\n# v2\n".utf8).write(to: tcDirA.appendingPathComponent("cargo-home/config.toml"))
+
+        try check(try osA.syncIfSeeded(), "syncIfSeeded syncs stale baselined workspace")
+        try check(try osA.read(component: "home", file: "src/glide.rs") == "pub fn top_chrome_rects() {}\n", "updates glide.rs cleanly")
+        try check(try osA.read(component: "home", file: "src/new_mod.rs") == "// v2 module\n", "adds new home/src file")
+        try check(!fm.fileExists(atPath: osA.root.appendingPathComponent("apps/open/home/src/obsolete.rs").path), "removes obsolete home/src file")
+        try check(!fm.fileExists(atPath: osA.root.appendingPathComponent("apps/open/home/src/legacy").path), "prunes empty obsolete directories")
+        try check(!fm.fileExists(atPath: osA.cargoTargetDir.path), "clears stale build/open-cargo target cache on sync")
+        try check((try readRelative(osA.root, "build/cargo-home/config.toml")).contains("# v2"), "refreshes build/cargo-home from upgraded toolchain")
+        try check(!(try osA.syncIfSeeded()), "second syncIfSeeded returns false when already up to date")
+
+        // B. 3-way sync with user edits (and without .violet-runtime-manifest.json via CryptoKit fallback) + reset(component:).
+        let supportB = tmp.appendingPathComponent("support-b", isDirectory: true)
+        let tcDirB = supportB.appendingPathComponent("toolchain/active", isDirectory: true)
+        try populateToolchain(at: tcDirB)
+        let stockB = tmp.appendingPathComponent("stock-b/violet-runtime", isDirectory: true)
+        try writeRuntimeFixture(at: stockB, files: [
+            "tools/violet_emu.py": "# v1\n",
+            "apps/Cargo.toml": "[workspace]\n# v1\n",
+            "apps/lib/violet/src/lib.rs": "// lib v1\n",
+            "apps/open/home/src/main.rs": "// home v1\n",
+            "apps/open/home/src/glide.rs": "// glide v1\n",
+            "apps/open/home/src/stale_unmodified.rs": "// remove me\n",
+            "apps/open/home/src/stale_edited.rs": "// obsolete baseline\n",
+            "apps/open/settings/src/main.rs": "// settings v1\n",
+        ], writeManifest: false)
+
+        let osB = makeWorkspaceToolchain(support: supportB, stockRuntime: stockB, repo: stockB).osWorkspace
+        try osB.write(component: "home", file: "src/main.rs", contents: "// user custom home main\n")
+        try osB.write(component: "home", file: "src/user_added.rs", contents: "// user added module\n")
+        try osB.write(component: "home", file: "src/stale_edited.rs", contents: "// user kept obsolete file\n")
+        try osB.write(component: "settings", file: "src/main.rs", contents: "// user custom settings\n")
+        try fm.createDirectory(at: osB.cargoTargetDir, withIntermediateDirectories: true)
+        try Data("old-obj".utf8).write(to: osB.cargoTargetDir.appendingPathComponent("home.o"))
+
+        try writeRuntimeFixture(at: stockB, files: [
+            "tools/violet_emu.py": "# v2\n",
+            "apps/Cargo.toml": "[workspace]\n# v2\n",
+            "apps/lib/violet/src/lib.rs": "// lib v2\n",
+            "apps/open/home/src/main.rs": "// home v2\n",
+            "apps/open/home/src/glide.rs": "pub fn top_chrome_rects() {}\n",
+            "apps/open/home/src/v2_added.rs": "// added in v2\n",
+            "apps/open/settings/src/main.rs": "// settings v2\n",
+        ], writeManifest: false)
+
+        _ = try osB.ensureSeeded()
+        try check(try osB.read(component: "home", file: "src/main.rs") == "// user custom home main\n", "3-way sync preserves user edit to home/src/main.rs")
+        try check(try osB.read(component: "home", file: "src/user_added.rs") == "// user added module\n", "3-way sync preserves user-added file")
+        try check(try osB.read(component: "home", file: "src/stale_edited.rs") == "// user kept obsolete file\n", "3-way sync preserves edited upstream-removed file")
+        try check(!fm.fileExists(atPath: osB.root.appendingPathComponent("apps/open/home/src/stale_unmodified.rs").path), "3-way sync removes unmodified upstream-deleted file")
+        try check(try osB.read(component: "home", file: "src/glide.rs") == "pub fn top_chrome_rects() {}\n", "3-way sync updates unmodified glide.rs via CryptoKit fallback")
+        try check(try osB.read(component: "home", file: "src/v2_added.rs") == "// added in v2\n", "3-way sync adds new v2 stock file")
+        try check(try readRelative(osB.root, "apps/lib/violet/src/lib.rs") == "// lib v2\n", "3-way sync updates shared violet crate")
+        try check(try readRelative(osB.root, "apps/Cargo.toml") == "[workspace]\n# v2\n", "3-way sync updates apps/Cargo.toml")
+        try check(!fm.fileExists(atPath: osB.cargoTargetDir.path), "3-way sync clears build/open-cargo")
+
+        // reset(component:) also refreshes stale shared files and clears build/open-cargo while keeping sibling component edits.
+        try Data("// locally dirty shared lib\n".utf8).write(to: osB.root.appendingPathComponent("apps/lib/violet/src/lib.rs"))
+        try Data("// stale extra shared\n".utf8).write(to: osB.root.appendingPathComponent("tools/stale_helper.py"))
+        try fm.createDirectory(at: osB.cargoTargetDir, withIntermediateDirectories: true)
+        try Data("cached".utf8).write(to: osB.cargoTargetDir.appendingPathComponent("stale"))
+        try osB.reset(component: "home")
+        try check(try osB.read(component: "home", file: "src/main.rs") == "// home v2\n", "reset restores stock home/src/main.rs")
+        try check(!fm.fileExists(atPath: osB.root.appendingPathComponent("apps/open/home/src/user_added.rs").path), "reset removes user-added file inside reset component")
+        try check(try readRelative(osB.root, "apps/lib/violet/src/lib.rs") == "// lib v2\n", "reset refreshes shared apps/lib/violet")
+        try check(!fm.fileExists(atPath: osB.root.appendingPathComponent("tools/stale_helper.py").path), "reset cleans stale shared files")
+        try check(try osB.read(component: "settings", file: "src/main.rs") == "// user custom settings\n", "reset preserves sibling component edits")
+        try check(!fm.fileExists(atPath: osB.cargoTargetDir.path), "reset clears build/open-cargo")
+
+        // C. Legacy un-baselined os-workspace (without .os-workspace-state.json)
+        // C1: differing legacy files are archived to os-workspace-legacy-<stamp> and re-seeded cleanly.
+        let supportC1 = tmp.appendingPathComponent("support-c1", isDirectory: true)
+        let tcDirC1 = supportC1.appendingPathComponent("toolchain/active", isDirectory: true)
+        try populateToolchain(at: tcDirC1)
+        let legacyWS = supportC1.appendingPathComponent("os-workspace", isDirectory: true)
+        try writeRuntimeFixture(at: legacyWS, files: [
+            "tools/violet_emu.py": "# old\n",
+            "apps/open/home/src/main.rs": "// old main\n",
+            "apps/open/home/src/glide.rs": "// stale missing top_chrome_rects\n",
+            "apps/open/home/src/deleted_upstream.rs": "// stale\n",
+        ], writeManifest: false)
+        let osC1 = makeWorkspaceToolchain(support: supportC1, stockRuntime: stockA, repo: stockA).osWorkspace
+        try check(osC1.isSeeded, "legacy pre-manifest workspace starts seeded")
+        _ = try osC1.ensureSeeded()
+        let archives = ((try? fm.contentsOfDirectory(atPath: supportC1.path)) ?? []).filter { $0.hasPrefix("os-workspace-legacy-") }
+        try check(archives.count == 1, "archives differing legacy workspace before re-seeding")
+        if let archiveName = archives.first {
+            let archiveURL = supportC1.appendingPathComponent(archiveName, isDirectory: true)
+            try check(try readRelative(archiveURL, "apps/open/home/src/deleted_upstream.rs") == "// stale\n", "legacy archive retains old files")
+        }
+        try check(try osC1.read(component: "home", file: "src/glide.rs") == "pub fn top_chrome_rects() {}\n", "re-seeded workspace has latest glide.rs")
+        try check(!fm.fileExists(atPath: osC1.root.appendingPathComponent("apps/open/home/src/deleted_upstream.rs").path), "re-seeded workspace has no stale legacy files")
+
+        // C2: legacy un-baselined workspace matching stock records baseline in-place without archiving.
+        let supportC2 = tmp.appendingPathComponent("support-c2", isDirectory: true)
+        try fm.createDirectory(at: supportC2, withIntermediateDirectories: true)
+        let matchingLegacy = supportC2.appendingPathComponent("os-workspace", isDirectory: true)
+        try HermeticProcess.cloneTree(stockA, to: matchingLegacy)
+        try? fm.removeItem(at: matchingLegacy.appendingPathComponent(".violet-runtime-manifest.json"))
+        let osC2 = makeWorkspaceToolchain(support: supportC2, stockRuntime: stockA, repo: stockA).osWorkspace
+        try check(try osC2.syncIfSeeded(), "records baseline for matching legacy workspace")
+        let archivesC2 = ((try? fm.contentsOfDirectory(atPath: supportC2.path)) ?? []).filter { $0.hasPrefix("os-workspace-legacy-") }
+        try check(archivesC2.isEmpty, "does not archive when legacy workspace already matches stock")
+        try check(fm.fileExists(atPath: matchingLegacy.appendingPathComponent(".os-workspace-state.json").path), "writes baseline state file for matching legacy workspace")
+
+        // D. stockRoot == nil leaves seeded workspace untouched.
+        let supportD = tmp.appendingPathComponent("support-d", isDirectory: true)
+        let wsD = supportD.appendingPathComponent("os-workspace", isDirectory: true)
+        try writeRuntimeFixture(at: wsD, files: [
+            "tools/violet_emu.py": "# standalone\n",
+            "apps/open/home/src/main.rs": "// keep me\n",
+        ], writeManifest: false)
+        let osD = makeWorkspaceToolchain(support: supportD, stockRuntime: nil, repo: nil).osWorkspace
+        try check(!(try osD.syncIfSeeded()), "syncIfSeeded is a no-op when stockRoot == nil")
+        _ = try osD.ensureSeeded()
+        try check(try osD.read(component: "home", file: "src/main.rs") == "// keep me\n", "ensureSeeded leaves seeded workspace untouched when stockRoot == nil")
+
     }
 }

@@ -288,6 +288,8 @@ final class PromotionService: ObservableObject {
 
     let storeURL: URL
     private let fm: FileManager
+    private let stateLock = NSLock()
+    private var lockedItems: [StagedPromotion] = []
 
     /// Sends a PhoneLink JSON payload to the given physical phone key. Returns true if sent online.
     var sendPhoneJSON: ((_ phoneKey: String, _ payload: [String: Any]) -> Bool)?
@@ -315,7 +317,7 @@ final class PromotionService: ObservableObject {
     /// Active (non-superseded, non-promoted, non-dismissed) staged drafts, newest first.
     /// Guaranteed at most 1 active draft per `(kind, targetName)`.
     var activePromotions: [StagedPromotion] {
-        items
+        stateLock.withLock { lockedItems }
             .filter { $0.state.isActive }
             .sorted { $0.createdAt > $1.createdAt }
     }
@@ -323,7 +325,7 @@ final class PromotionService: ObservableObject {
     /// Active promotions ordered oldest-first (`localSeq` ascending) so batch `Send`
     /// delivers the newest staged draft last and it wins the phone's single-slot offer card.
     var activePromotionsInSendOrder: [StagedPromotion] {
-        items
+        stateLock.withLock { lockedItems }
             .filter { $0.state.isActive }
             .sorted { lhs, rhs in
                 if lhs.localSeq != rhs.localSeq { return lhs.localSeq < rhs.localSeq }
@@ -334,7 +336,7 @@ final class PromotionService: ObservableObject {
     /// Look up the latest promotion for a given `(kind, targetName)`.
     func latestPromotion(kind: PromotionKind, targetName: String) -> StagedPromotion? {
         let key = "\(kind.rawValue):\(targetName)"
-        return items
+        return stateLock.withLock { lockedItems }
             .filter { $0.slotKey == key }
             .max { lhs, rhs in
                 if lhs.revision != rhs.revision { return lhs.revision < rhs.revision }
@@ -343,7 +345,57 @@ final class PromotionService: ObservableObject {
     }
 
     func promotion(id: String) -> StagedPromotion? {
-        items.first { $0.id == id }
+        stateLock.withLock { lockedItems }.first { $0.id == id }
+    }
+
+    /// Computes genuinely active unpromoted targets in Preview for scoped Phone Twin conflict checks.
+    /// Stale OS drafts when Preview is on Stock OS and orphaned app drafts whose artifact and workspace
+    /// no longer exist are excluded so they never freeze Phone Twin sync.
+    func previewDirtyTargets(
+        osOverrideActive: Bool,
+        isCheckout: Bool,
+        liveHotSwappedOSApps: Set<String> = [],
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> (userApps: Set<String>, osApps: Set<String>, hasFullOS: Bool) {
+        let active = activePromotions
+        var userApps = Set<String>()
+        var osApps = Set<String>()
+        var hasFullOS = false
+
+        for promo in active {
+            switch promo.kind {
+            case .app:
+                if !Self.isOrphanedAppPromotion(promo, fileExists: fileExists) {
+                    userApps.insert(promo.targetName)
+                }
+            case .osOverlay:
+                if osOverrideActive || isCheckout || liveHotSwappedOSApps.contains(promo.targetName) {
+                    osApps.insert(promo.targetName)
+                }
+            case .osFull:
+                if osOverrideActive || isCheckout {
+                    hasFullOS = true
+                }
+            }
+        }
+        return (userApps, osApps, hasFullOS)
+    }
+
+    private static func isOrphanedAppPromotion(_ promo: StagedPromotion, fileExists: (String) -> Bool) -> Bool {
+        guard promo.kind == .app,
+              let rawArtifact = promo.artifactPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawArtifact.isEmpty else {
+            return false
+        }
+        if fileExists(rawArtifact) {
+            return false
+        }
+        if let rawWorkspace = promo.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawWorkspace.isEmpty,
+           fileExists(rawWorkspace) {
+            return false
+        }
+        return true
     }
 
     // MARK: - Single-Slot Staging ("Latest Draft Wins")
@@ -364,44 +416,45 @@ final class PromotionService: ObservableObject {
         let cleanTarget = targetName.trimmingCharacters(in: .whitespacesAndNewlines)
         let slotKey = "\(kind.rawValue):\(cleanTarget)"
 
-        var maxRevision = 0
-        var previousActiveId: String?
+        return mutateStore {
+            var maxRevision = 0
+            var previousActiveId: String?
 
-        for idx in items.indices where items[idx].slotKey == slotKey {
-            if items[idx].revision > maxRevision {
-                maxRevision = items[idx].revision
+            for idx in lockedItems.indices where lockedItems[idx].slotKey == slotKey {
+                if lockedItems[idx].revision > maxRevision {
+                    maxRevision = lockedItems[idx].revision
+                }
+                if lockedItems[idx].state.isActive {
+                    previousActiveId = lockedItems[idx].id
+                    lockedItems[idx].state = .superseded
+                }
             }
-            if items[idx].state.isActive {
-                previousActiveId = items[idx].id
-                items[idx].state = .superseded
-            }
+
+            let seq = nextLocalSeq
+            nextLocalSeq += 1
+
+            let staged = StagedPromotion(
+                id: id,
+                kind: kind,
+                targetName: cleanTarget,
+                title: title.isEmpty ? cleanTarget : title,
+                summary: summary,
+                revision: maxRevision + 1,
+                screenshotPath: screenshotPath,
+                state: .staged,
+                createdAt: createdAt,
+                supersedesId: previousActiveId,
+                artifactPath: artifactPath,
+                workspacePath: workspacePath,
+                diffSummary: diffSummary,
+                localSeq: seq,
+                targetPhoneKey: nil,
+                lastError: nil
+            )
+            lockedItems.append(staged)
+            Self.pruneHistoryIfNeeded(&lockedItems)
+            return (true, staged)
         }
-
-        let seq = nextLocalSeq
-        nextLocalSeq += 1
-
-        let staged = StagedPromotion(
-            id: id,
-            kind: kind,
-            targetName: cleanTarget,
-            title: title.isEmpty ? cleanTarget : title,
-            summary: summary,
-            revision: maxRevision + 1,
-            screenshotPath: screenshotPath,
-            state: .staged,
-            createdAt: createdAt,
-            supersedesId: previousActiveId,
-            artifactPath: artifactPath,
-            workspacePath: workspacePath,
-            diffSummary: diffSummary,
-            localSeq: seq,
-            targetPhoneKey: nil,
-            lastError: nil
-        )
-        items.append(staged)
-        pruneHistoryIfNeeded()
-        save()
-        return staged
     }
 
     // MARK: - PhoneLink Offer Bridge
@@ -410,7 +463,9 @@ final class PromotionService: ObservableObject {
     static func makeStagedOfferPayload(
         for promo: StagedPromotion,
         macName: String,
-        baseVersion: Int = 0
+        baseVersion: Int = 0,
+        initialState: String = "ready",
+        initialPct: Int = 0
     ) -> [String: Any] {
         var payload: [String: Any] = [
             "t": "staged_offer",
@@ -424,6 +479,10 @@ final class PromotionService: ObservableObject {
             "local_seq": promo.localSeq,
             "mac_name": macName,
         ]
+        if initialState != "ready" || initialPct > 0 {
+            payload["state"] = initialState
+            payload["pct"] = max(0, min(100, initialPct))
+        }
         if let supersedes = promo.supersedesId, !supersedes.isEmpty {
             payload["supersedes"] = supersedes
         }
@@ -437,29 +496,42 @@ final class PromotionService: ObservableObject {
         phoneKey: String,
         macName: String,
         baseVersion: Int = 0,
-        isPhoneOnline: Bool
+        isPhoneOnline: Bool,
+        initialState: String = "ready",
+        initialPct: Int = 0
     ) throws -> StagedPromotion {
-        guard let idx = items.firstIndex(where: { $0.id == id }) else {
-            throw PromotionSafetyError.promotionNotFound("Staged promotion '\(id)' was not found.")
+        let prep: Result<(StagedPromotion, [String: Any]?), PromotionSafetyError> = mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else {
+                return (false, .failure(.promotionNotFound("Staged promotion '\(id)' was not found.")))
+            }
+            if lockedItems[idx].state == .superseded {
+                return (false, .failure(.supersededPromotion("Draft '\(lockedItems[idx].title)' was superseded by a newer revision.")))
+            }
+            lockedItems[idx].targetPhoneKey = phoneKey
+            lockedItems[idx].lastError = nil
+            if !isPhoneOnline {
+                lockedItems[idx].state = .queued
+                return (true, .success((lockedItems[idx], nil)))
+            }
+            let payload = Self.makeStagedOfferPayload(
+                for: lockedItems[idx],
+                macName: macName,
+                baseVersion: baseVersion,
+                initialState: initialState,
+                initialPct: initialPct
+            )
+            return (true, .success((lockedItems[idx], payload)))
         }
-        if items[idx].state == .superseded {
-            throw PromotionSafetyError.supersededPromotion("Draft '\(items[idx].title)' was superseded by a newer revision.")
-        }
-
-        items[idx].targetPhoneKey = phoneKey
-        items[idx].lastError = nil
-
-        if !isPhoneOnline {
-            items[idx].state = .queued
-            save()
-            return items[idx]
-        }
-
-        let payload = Self.makeStagedOfferPayload(for: items[idx], macName: macName, baseVersion: baseVersion)
+        let (candidate, payload) = try prep.get()
+        guard let payload else { return candidate }
         let sent = sendPhoneJSON?(phoneKey, payload) ?? false
-        items[idx].state = sent ? .offered : .queued
-        save()
-        return items[idx]
+        return mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else {
+                return (false, candidate)
+            }
+            lockedItems[idx].state = sent ? .offered : .queued
+            return (true, lockedItems[idx])
+        }
     }
 
     /// Flushes all `.queued` promotions for a physical phone as soon as it comes online.
@@ -469,21 +541,35 @@ final class PromotionService: ObservableObject {
         macName: String,
         baseVersion: Int = 0
     ) -> [StagedPromotion] {
-        var sentItems: [StagedPromotion] = []
-        for idx in items.indices {
-            guard items[idx].state == .queued else { continue }
-            if let target = items[idx].targetPhoneKey, target != phoneKey { continue }
-            items[idx].targetPhoneKey = phoneKey
-            let payload = Self.makeStagedOfferPayload(for: items[idx], macName: macName, baseVersion: baseVersion)
-            if sendPhoneJSON?(phoneKey, payload) == true {
-                items[idx].state = .offered
-                sentItems.append(items[idx])
+        let queued: [(id: String, payload: [String: Any])] = stateLock.withLock {
+            lockedItems.compactMap { item in
+                guard item.state == .queued else { return nil }
+                if let target = item.targetPhoneKey, target != phoneKey { return nil }
+                var copy = item
+                copy.targetPhoneKey = phoneKey
+                let payload = Self.makeStagedOfferPayload(for: copy, macName: macName, baseVersion: baseVersion)
+                return (item.id, payload)
             }
         }
-        if !sentItems.isEmpty {
-            save()
+        var sentIDs: [String] = []
+        for entry in queued {
+            if sendPhoneJSON?(phoneKey, entry.payload) == true {
+                sentIDs.append(entry.id)
+            }
         }
-        return sentItems
+        guard !sentIDs.isEmpty else { return [] }
+        let sentSet = Set(sentIDs)
+        return mutateStore {
+            var out: [StagedPromotion] = []
+            for idx in lockedItems.indices where sentSet.contains(lockedItems[idx].id) {
+                if lockedItems[idx].state == .queued {
+                    lockedItems[idx].targetPhoneKey = phoneKey
+                    lockedItems[idx].state = .offered
+                    out.append(lockedItems[idx])
+                }
+            }
+            return (!out.isEmpty, out)
+        }
     }
 
     /// Handles incoming PhoneLink messages (`accept_offer`, `dismiss_offer`, `offer_status`).
@@ -497,9 +583,19 @@ final class PromotionService: ObservableObject {
         guard let type = payload["t"] as? String else { return false }
         switch type {
         case "accept_offer":
-            guard let offerId = payload["offer_id"] as? String,
-                  let idx = items.firstIndex(where: { $0.id == offerId }) else { return true }
-            guard items[idx].state != .superseded else {
+            guard let offerId = payload["offer_id"] as? String else { return true }
+            enum AcceptCheck { case missing, superseded, alreadyPromoting, ready(String) }
+            let check: AcceptCheck = stateLock.withLock {
+                guard let item = lockedItems.first(where: { $0.id == offerId }) else { return .missing }
+                if item.state == .superseded { return .superseded }
+                if item.state == .promoting { return .alreadyPromoting }
+                guard let effectivePhoneKey = phoneKey ?? item.targetPhoneKey else { return .missing }
+                return .ready(effectivePhoneKey)
+            }
+            switch check {
+            case .missing, .alreadyPromoting:
+                return true
+            case .superseded:
                 if let phoneKey {
                     _ = sendPhoneJSON?(phoneKey, [
                         "t": "offer_status",
@@ -509,42 +605,47 @@ final class PromotionService: ObservableObject {
                     ])
                 }
                 return true
+            case .ready(let effectivePhoneKey):
+                let resolvedArch = (payload["arch"] as? String)
+                    .flatMap { LocalMacOverlaySigner.buildArch(from: $0) } ?? targetArch
+                executeAcceptedOffer(id: offerId, phoneKey: effectivePhoneKey, targetArch: resolvedArch) { _, _ in }
+                return true
             }
-            // Ignore duplicate accept taps while already building/streaming this offer.
-            guard items[idx].state != .promoting else { return true }
-            let effectivePhoneKey = phoneKey ?? items[idx].targetPhoneKey
-            guard let effectivePhoneKey else { return true }
-            let resolvedArch = (payload["arch"] as? String)
-                .flatMap { LocalMacOverlaySigner.buildArch(from: $0) } ?? targetArch
-            executeAcceptedOffer(id: offerId, phoneKey: effectivePhoneKey, targetArch: resolvedArch) { _, _ in }
-            return true
 
         case "dismiss_offer":
-            guard let offerId = payload["offer_id"] as? String,
-                  let idx = items.firstIndex(where: { $0.id == offerId }) else { return true }
-            items[idx].state = .dismissed
-            save()
+            guard let offerId = payload["offer_id"] as? String else { return true }
+            mutateStore {
+                guard let idx = lockedItems.firstIndex(where: { $0.id == offerId }) else { return (false, ()) }
+                lockedItems[idx].state = .dismissed
+                return (true, ())
+            }
             return true
 
         case "offer_status":
-            guard let offerId = payload["offer_id"] as? String,
-                  let idx = items.firstIndex(where: { $0.id == offerId }) else { return true }
+            guard let offerId = payload["offer_id"] as? String else { return true }
             let rawState = (payload["state"] as? String ?? "").lowercased()
-            switch rawState {
-            case "promoted", "installed", "applied", "done":
-                items[idx].state = .promoted
-                items[idx].lastError = nil
-            case "promoting", "downloading", "installing":
-                items[idx].state = .promoting
-            case "dismissed", "cancelled":
-                items[idx].state = .dismissed
-            case "failed", "rolled_back", "error":
-                items[idx].state = .failed
-                items[idx].lastError = (payload["error"] as? String) ?? "Promotion failed on phone."
-            default:
-                break
+            let errorText = (payload["error"] as? String) ?? "Promotion failed on phone."
+            mutateStore {
+                guard let idx = lockedItems.firstIndex(where: { $0.id == offerId }) else { return (false, ()) }
+                switch rawState {
+                case "promoted", "installed", "applied", "done":
+                    lockedItems[idx].state = .promoted
+                    lockedItems[idx].lastError = nil
+                    return (true, ())
+                case "promoting", "downloading", "installing":
+                    lockedItems[idx].state = .promoting
+                    return (true, ())
+                case "dismissed", "cancelled":
+                    lockedItems[idx].state = .dismissed
+                    return (true, ())
+                case "failed", "rolled_back", "error":
+                    lockedItems[idx].state = .failed
+                    lockedItems[idx].lastError = errorText
+                    return (true, ())
+                default:
+                    return (false, ())
+                }
             }
-            save()
             return true
 
         default:
@@ -597,19 +698,26 @@ final class PromotionService: ObservableObject {
         targetArch: String,
         done: @escaping (Bool, String) -> Void
     ) {
-        guard let idx = items.firstIndex(where: { $0.id == id }) else {
-            done(false, PromotionSafetyError.promotionNotFound("Staged promotion '\(id)' not found.").localizedDescription)
+        let prep: Result<StagedPromotion, PromotionSafetyError> = mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else {
+                return (false, .failure(.promotionNotFound("Staged promotion '\(id)' not found.")))
+            }
+            if lockedItems[idx].state == .superseded {
+                return (false, .failure(.supersededPromotion("This draft was superseded by a newer revision.")))
+            }
+            lockedItems[idx].state = .promoting
+            lockedItems[idx].targetPhoneKey = phoneKey
+            lockedItems[idx].lastError = nil
+            return (true, .success(lockedItems[idx]))
+        }
+        let snapshot: StagedPromotion
+        switch prep {
+        case .success(let s):
+            snapshot = s
+        case .failure(let err):
+            done(false, err.localizedDescription)
             return
         }
-        if items[idx].state == .superseded {
-            done(false, PromotionSafetyError.supersededPromotion("This draft was superseded by a newer revision.").localizedDescription)
-            return
-        }
-        items[idx].state = .promoting
-        items[idx].targetPhoneKey = phoneKey
-        items[idx].lastError = nil
-        let snapshot = items[idx]
-        save()
 
         guard let handler = onExecuteAcceptedOffer ?? releaseDeployHandler else {
             let err = "Accepted offer execution handler is not configured."
@@ -660,51 +768,177 @@ final class PromotionService: ObservableObject {
     }
 
     func markPromoted(id: String) {
-        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[idx].state = .promoted
-        items[idx].lastError = nil
-        save()
+        mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else { return (false, ()) }
+            lockedItems[idx].state = .promoted
+            lockedItems[idx].lastError = nil
+            return (true, ())
+        }
     }
 
     func markFailed(id: String, error: String) {
-        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[idx].state = .failed
-        items[idx].lastError = error
-        save()
+        mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else { return (false, ()) }
+            lockedItems[idx].state = .failed
+            lockedItems[idx].lastError = error
+            return (true, ())
+        }
     }
 
     func revert(id: String) {
-        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        let promo = items[idx]
-        items[idx].state = .dismissed
-        save()
+        let promo: StagedPromotion? = mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else { return (false, nil) }
+            let target = lockedItems[idx]
+            lockedItems[idx].state = .dismissed
+            return (true, target)
+        }
+        guard let promo else { return }
         if promo.kind == .osOverlay || promo.kind == .osFull {
             onRevertOSEdit?(promo)
         }
     }
 
     func revertAllActive() {
-        let activeOS = items.filter { $0.state.isActive && ($0.kind == .osOverlay || $0.kind == .osFull) }
-        var changed = false
-        for idx in items.indices where items[idx].state.isActive {
-            items[idx].state = .dismissed
-            changed = true
-        }
-        if changed {
-            save()
+        let activeOS: [StagedPromotion] = mutateStore {
+            let osEdits = lockedItems.filter { $0.state.isActive && ($0.kind == .osOverlay || $0.kind == .osFull) }
+            var changed = false
+            for idx in lockedItems.indices where lockedItems[idx].state.isActive {
+                lockedItems[idx].state = .dismissed
+                changed = true
+            }
+            return (changed, osEdits)
         }
         for promo in activeOS {
             onRevertOSEdit?(promo)
         }
     }
 
+    /// Quietly dismisses all active OS edits (`.osOverlay` and `.osFull`) when Preview resets to Stock OS,
+    /// without invoking `onRevertOSEdit`.
+    @discardableResult
+    func dismissOSEditsOnStockReset() -> Int {
+        mutateStore {
+            var count = 0
+            for idx in lockedItems.indices where lockedItems[idx].state.isActive {
+                if lockedItems[idx].kind == .osOverlay || lockedItems[idx].kind == .osFull {
+                    lockedItems[idx].state = .dismissed
+                    count += 1
+                }
+            }
+            return (count > 0, count)
+        }
+    }
+
+    /// Quietly dismisses all active drafts when Preview disk + OS are wiped by factory reset,
+    /// without invoking `onRevertOSEdit`.
+    @discardableResult
+    func dismissAllOnFactoryReset() -> Int {
+        mutateStore {
+            var count = 0
+            for idx in lockedItems.indices where lockedItems[idx].state.isActive {
+                lockedItems[idx].state = .dismissed
+                count += 1
+            }
+            return (count > 0, count)
+        }
+    }
+
+    /// Quietly dismisses an active `.osOverlay` draft for `targetName` after Preview rolled that component back to stock,
+    /// without invoking `onRevertOSEdit`.
+    @discardableResult
+    func dismissOSEditIfActive(targetName: String) -> Bool {
+        let clean = targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        return mutateStore {
+            var changed = false
+            for idx in lockedItems.indices where lockedItems[idx].state.isActive {
+                if lockedItems[idx].kind == .osOverlay && lockedItems[idx].targetName == clean {
+                    lockedItems[idx].state = .dismissed
+                    changed = true
+                }
+            }
+            return (changed, changed)
+        }
+    }
+
+    /// Quietly dismisses active `.app` drafts whose `targetName` was uninstalled or replaced by `names`.
+    @discardableResult
+    func dismissAppEdits(named names: Set<String>) -> Int {
+        guard !names.isEmpty else { return 0 }
+        return mutateStore {
+            var count = 0
+            for idx in lockedItems.indices where lockedItems[idx].state.isActive {
+                if lockedItems[idx].kind == .app && names.contains(lockedItems[idx].targetName) {
+                    lockedItems[idx].state = .dismissed
+                    count += 1
+                }
+            }
+            return (count > 0, count)
+        }
+    }
+
+    /// Reconciles active `staged-promotions.json` entries against the actual Preview state so
+    /// ghost OS edits (when Preview is on Stock OS) and deleted/orphaned app drafts are marked `.dismissed`.
+    @discardableResult
+    func reconcileStalePromotions(
+        osOverrideActive: Bool,
+        isCheckout: Bool,
+        liveHotSwappedOSApps: Set<String> = [],
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> Int {
+        mutateStore {
+            var dismissed = 0
+            for idx in lockedItems.indices where lockedItems[idx].state.isActive {
+                let promo = lockedItems[idx]
+                switch promo.kind {
+                case .osOverlay:
+                    if !osOverrideActive && !isCheckout && !liveHotSwappedOSApps.contains(promo.targetName) {
+                        lockedItems[idx].state = .dismissed
+                        dismissed += 1
+                    }
+                case .osFull:
+                    if !osOverrideActive && !isCheckout {
+                        lockedItems[idx].state = .dismissed
+                        dismissed += 1
+                    }
+                case .app:
+                    if Self.isOrphanedAppPromotion(promo, fileExists: fileExists) {
+                        lockedItems[idx].state = .dismissed
+                        dismissed += 1
+                    }
+                }
+            }
+            return (dismissed > 0, dismissed)
+        }
+    }
+
     // MARK: - Persistence
 
-    private func pruneHistoryIfNeeded() {
-        guard items.count > Self.maxHistoryItems else { return }
-        let active = items.filter { $0.state.isActive }
-        let inactive = items.filter { !$0.state.isActive }.suffix(max(0, Self.maxHistoryItems - active.count))
-        items = Array(inactive) + active
+    @discardableResult
+    private func mutateStore<T>(_ body: () -> (changed: Bool, result: T)) -> T {
+        stateLock.lock()
+        let outcome = body()
+        let snapshot = lockedItems
+        let seq = nextLocalSeq
+        stateLock.unlock()
+        if outcome.changed {
+            if Thread.isMainThread {
+                items = snapshot
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.items = snapshot
+                }
+            }
+            saveSnapshot(PromotionStoreSnapshot(version: 1, nextLocalSeq: seq, items: snapshot))
+        }
+        return outcome.result
+    }
+
+    private static func pruneHistoryIfNeeded(_ array: inout [StagedPromotion]) {
+        guard array.count > maxHistoryItems else { return }
+        let active = array.filter { $0.state.isActive }
+        let inactive = array.filter { !$0.state.isActive }.suffix(max(0, maxHistoryItems - active.count))
+        array = Array(inactive) + active
     }
 
     private func load() {
@@ -712,19 +946,57 @@ final class PromotionService: ObservableObject {
               let data = try? Data(contentsOf: storeURL) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let snapshot = try? decoder.decode(PromotionStoreSnapshot.self, from: data) {
-            items = snapshot.items
-            nextLocalSeq = max(1, snapshot.nextLocalSeq)
+        guard let snapshot = try? decoder.decode(PromotionStoreSnapshot.self, from: data) else { return }
+
+        var normalized = snapshot.items
+        var changed = false
+
+        // 1. Recover any `.promoting` items left behind if the app closed mid-transfer.
+        for idx in normalized.indices where normalized[idx].state == .promoting {
+            normalized[idx].state = .staged
+            changed = true
+        }
+
+        // 2. Enforce the single-slot invariant ("at most 1 active draft per slotKey") on load.
+        var newestIdxBySlot: [String: Int] = [:]
+        for idx in normalized.indices where normalized[idx].state.isActive {
+            let key = normalized[idx].slotKey
+            if let prevIdx = newestIdxBySlot[key] {
+                let prev = normalized[prevIdx]
+                let cur = normalized[idx]
+                let curNewer = (cur.revision != prev.revision)
+                    ? (cur.revision > prev.revision)
+                    : (cur.localSeq != prev.localSeq ? cur.localSeq > prev.localSeq : cur.createdAt > prev.createdAt)
+                if curNewer {
+                    normalized[prevIdx].state = .superseded
+                    newestIdxBySlot[key] = idx
+                } else {
+                    normalized[idx].state = .superseded
+                }
+                changed = true
+            } else {
+                newestIdxBySlot[key] = idx
+            }
+        }
+
+        stateLock.lock()
+        lockedItems = normalized
+        nextLocalSeq = max(1, snapshot.nextLocalSeq)
+        let seq = nextLocalSeq
+        stateLock.unlock()
+        items = normalized
+
+        if changed {
+            saveSnapshot(PromotionStoreSnapshot(version: 1, nextLocalSeq: seq, items: normalized))
         }
     }
 
-    private func save() {
+    private func saveSnapshot(_ snapshot: PromotionStoreSnapshot) {
         let dir = storeURL.deletingLastPathComponent()
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let snapshot = PromotionStoreSnapshot(version: 1, nextLocalSeq: nextLocalSeq, items: items)
         if let data = try? encoder.encode(snapshot) {
             try? data.write(to: storeURL, options: .atomic)
         }

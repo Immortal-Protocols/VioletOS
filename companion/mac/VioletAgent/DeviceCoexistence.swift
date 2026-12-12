@@ -4,8 +4,8 @@
 // - Default build & test target is the emulator; work stays local unless the user explicitly chooses "Send to Violet".
 // - Your Apps shows both devices' apps with clear origin, preserved offline caches, no same-name conflation,
 //   and per-device open/send routing.
-// - Chats shows both devices' saved chat histories in separate labeled groups, keeping stores separate and
-//   routing open/rename/delete to each chat's owning store.
+// - Chats is ONE unified chronological history across the Mac app, bundled emulator, and paired physical
+//   Violet phone(s), stored at `<support>/chats.json`.
 // Foundation only so Tests/DeviceCoexistenceHost.swift checks all of it directly.
 import Foundation
 
@@ -93,11 +93,11 @@ enum DeviceCoexistence {
     /// - When no emulator is paired yet but the app has emulator capability, returns nil so chat
     ///   boots & provisions the emulator instead of silently targeting a paired physical phone.
     /// - Falls back to the physical phone only when no emulator capability exists at all.
-    static func defaultChatTarget(phones: [PairedPhone], hasEmulatorCapability: Bool) -> PairedPhone? {
+    static func defaultChatTarget(phones: [PairedPhone], hasEmulatorCapability: @autoclosure () -> Bool) -> PairedPhone? {
         if let emu = emulatorPhone(in: phones) {
             return emu
         }
-        if hasEmulatorCapability {
+        if hasEmulatorCapability() {
             return nil
         }
         return physicalPhone(in: phones)
@@ -108,41 +108,25 @@ enum DeviceCoexistence {
         physicalPhone(in: phones)
     }
 
-    /// True when an incoming turn on the paired physical Violet should automatically focus
-    /// that phone's live chat view on the Mac. Focuses only when the user is sitting in an
-    /// empty, idle default (emulator) chat so active emulator work is never interrupted.
-    static func shouldAutoFocusIncomingPhysicalChat(
-        currentPlaceIsDefault: Bool,
-        defaultChatIsEmpty: Bool,
-        defaultDraftIsEmpty: Bool,
-        hasRunningDefaultBuild: Bool
-    ) -> Bool {
-        currentPlaceIsDefault && defaultChatIsEmpty && defaultDraftIsEmpty && !hasRunningDefaultBuild
+    /// Folder holding the unified single `chats.json` shared across Mac, emulator, and paired physical phones.
+    static func unifiedChatStoreFolder(support: URL) -> URL {
+        support
     }
 
-    /// Whether a non-default device group (such as the paired physical Violet while the emulator
-    /// is the default target) should display a live conversation row at the top of its chat group.
-    static func hasLiveDeviceConversation(
-        liveLineCount: Int,
-        heard: String,
-        streaming: String?,
-        isWorking: Bool,
-        hasPersistedLive: Bool
-    ) -> Bool {
-        liveLineCount > 0
-            || !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !(streaming?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            || isWorking
-            || hasPersistedLive
-    }
-
-    /// Sidebar title for a live device conversation row.
-    static func liveDeviceConversationTitle(
+    /// Sidebar title for the unified current chat row.
+    static func unifiedChatRowTitle(
+        currentTitleOverride: String?,
+        missionName: String?,
         firstUserText: String?,
         firstAnyText: String?,
-        heard: String,
-        fallbackDeviceName: String
+        heard: String
     ) -> String {
+        if let override = currentTitleOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+            return override
+        }
+        if let mission = missionName?.trimmingCharacters(in: .whitespacesAndNewlines), !mission.isEmpty {
+            return mission
+        }
         for raw in [firstUserText, firstAnyText, heard] {
             guard let raw else { continue }
             let words = raw.split(separator: " ").prefix(7).joined(separator: " ")
@@ -151,7 +135,14 @@ enum DeviceCoexistence {
                 return trimmed.prefix(1).uppercased() + trimmed.dropFirst()
             }
         }
-        return "Live on \(fallbackDeviceName)"
+        return "This chat"
+    }
+
+    /// Sidebar subtitle for the unified current chat row.
+    static func unifiedChatRowSubtitle(heard: String, isReplying: Bool, hasMission: Bool) -> String {
+        if !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Listening…" }
+        if isReplying { return "Live · replying" }
+        return hasMission ? "Mission · now" : "Now"
     }
 }
 
@@ -258,44 +249,5 @@ enum CoexistingAppsCatalog {
             emulatorOfflineCached: emulatorSnap?.isOfflineCached ?? false,
             physicalOfflineCached: physicalSnap?.isOfflineCached ?? false
         )
-    }
-}
-
-/// Separate labeled chat history groups for coexistence under Sidebar -> Chats.
-struct CoexistingChatGroup: Identifiable, Equatable {
-    let id: String
-    let origin: DeviceOrigin
-    let label: String
-    let chatIDs: [UUID]
-}
-
-/// Pure store-ownership coordinator for saved chat groups (Foundation-only for host tests).
-enum CoexistingChatGroups {
-    struct StoreSlice {
-        let origin: DeviceOrigin
-        let chatIDs: [UUID]
-    }
-
-    /// Build separate labeled groups for Emulator and Physical Violet whenever each has saved chats
-    /// (preserving both regardless of emulator running state or physical phone online state).
-    static func groups(emulator: StoreSlice?, physical: StoreSlice?) -> [CoexistingChatGroup] {
-        var out: [CoexistingChatGroup] = []
-        if let emulator, !emulator.chatIDs.isEmpty {
-            out.append(CoexistingChatGroup(
-                id: emulator.origin.storageKey,
-                origin: emulator.origin,
-                label: emulator.origin.displayLabel,
-                chatIDs: emulator.chatIDs
-            ))
-        }
-        if let physical, !physical.chatIDs.isEmpty {
-            out.append(CoexistingChatGroup(
-                id: physical.origin.storageKey,
-                origin: physical.origin,
-                label: physical.origin.displayLabel,
-                chatIDs: physical.chatIDs
-            ))
-        }
-        return out
     }
 }

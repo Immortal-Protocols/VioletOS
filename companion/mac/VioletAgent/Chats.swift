@@ -1,24 +1,7 @@
-// Chats and builders: what the sidebar lists. A chat is a stretch of the conversation with your agent: "New chat"
-// puts the current one away under its first words and starts the window empty again. (The agent itself keeps one
-// memory per phone, so a new chat is a clean page, not a forgotten past.) Builders are the builds and tasks the
-// agent runs, running or done. Kept per phone in its folder as chats.json.
+// Chats and builders: SwiftUI/AgentState adapters over UnifiedChatStore.swift.
+// All Mac, emulator, and physical Violet turns live in one unified chat store at <support>/chats.json.
 import Foundation
 import SwiftUI
-
-struct SavedLine: Codable, Equatable {
-    let user: Bool
-    let text: String
-}
-
-struct ChatRecord: Codable, Identifiable, Equatable {
-    let id: UUID
-    var title: String
-    let started: Date
-    let ended: Date
-    let lines: [SavedLine]
-    /// the mission this chat took on, if any
-    var mission: String? = nil
-}
 
 /// What the main area shows.
 enum AgentPlace: Hashable {
@@ -28,128 +11,34 @@ enum AgentPlace: Hashable {
     case settings
     case buyViolet
     case chat(UUID)
-    case savedChat(storeKey: String, id: UUID)
-    case liveDevice(storeKey: String)
     case builder(String)
 }
 
-final class ChatStore: ObservableObject {
-    @Published private(set) var chats: [ChatRecord] = []
-    /// The active (not-yet-archived) conversation for this device, persisted across relaunches
-    /// so phone-originated turns remain visible in this device's chat group even before reconnect.
-    @Published private(set) var live: ChatRecord? = nil
-    /// the current chat holds what was said since this moment
-    @Published private(set) var since: Date = .distantPast
-    private let file: URL?
-
-    /// the mission the current chat has taken on
-    @Published private(set) var mission: String?
-
-    private struct Saved: Codable {
-        var chats: [ChatRecord]
-        var since: Date
-        var mission: String?
-        var live: ChatRecord? = nil
-    }
-
-    init(folder: URL?) {
-        file = folder?.appendingPathComponent("chats.json")
-        if let file, let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode(Saved.self, from: data) {
-            chats = saved.chats
-            since = saved.since
-            mission = saved.mission
-            live = saved.live
-        }
-    }
-
-    private static var stores: [ObjectIdentifier: ChatStore] = [:]
-    /// One per phone, kept in its folder.
+extension ChatStore {
+    /// Unified store shared by all devices under the host's Application Support folder.
     static func of(_ model: AgentModel) -> ChatStore {
-        if let s = stores[ObjectIdentifier(model)] { return s }
-        let s = ChatStore(folder: model.support)
-        stores[ObjectIdentifier(model)] = s
-        return s
+        forSupport(model.host.support)
     }
 
-    /// For the preview: made-up chats, kept in memory.
-    init(preview chats: [ChatRecord], since: Date = .distantPast) {
-        file = nil
-        self.chats = chats
-        self.since = since
-    }
-
-    /// Puts what was said in the current chat away under its first words, and starts an empty one.
+    /// Puts what was said in the current unified chat away under its title, and starts an empty one.
     func newChat(from items: [ConversationItem]) {
-        let itemLines: [SavedLine] = items.compactMap {
-            if case .message(let user, let text, _, _) = $0.kind { return SavedLine(user: user, text: text) }
+        let itemLines: [SavedLine] = items.compactMap { item in
+            if case .message(let user, let text, _, _) = item.kind {
+                return SavedLine(
+                    user: user,
+                    text: text,
+                    at: item.at == .distantPast ? nil : item.at,
+                    sourceKey: nil,
+                    lineID: item.id
+                )
+            }
             return nil
         }
-        let lines = Self.mergeLines(base: live?.lines ?? [], incoming: itemLines)
-        if let first = lines.first(where: \.user) ?? lines.first {
-            let title = mission.flatMap(Mission.named)?.name ?? Self.title(first.text)
-            let itemStart = items.first.map { $0.at == .distantPast ? Date() : $0.at }
-            let started = live?.started ?? itemStart ?? Date()
-            chats.insert(ChatRecord(id: UUID(), title: title, started: started, ended: Date(), lines: lines, mission: mission), at: 0)
-        }
-        live = nil
-        since = Date()
-        mission = nil
-        save()
-    }
-
-    /// Synchronizes live lines from this device's AgentModel (at >= since) into `live` and persists
-    /// them to chats.json so phone-originated conversations appear live and survive app relaunch.
-    func syncLive(lines raw: [(user: Bool, text: String, at: Date)]) {
-        let current = raw.filter { $0.at >= since && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !current.isEmpty else { return }
-        let incoming = current.map { SavedLine(user: $0.user, text: $0.text) }
-        let merged = Self.mergeLines(base: live?.lines ?? [], incoming: incoming)
-        guard merged != live?.lines else { return }
-        let first = merged.first(where: \.user) ?? merged[0]
-        let title = mission.flatMap(Mission.named)?.name ?? Self.title(first.text)
-        let started = live?.started ?? (current.first?.at == .distantPast ? Date() : current.first?.at) ?? Date()
-        let ended = (current.last?.at == .distantPast ? Date() : current.last?.at) ?? Date()
-        live = ChatRecord(id: live?.id ?? UUID(), title: title, started: started, ended: ended, lines: merged, mission: mission)
-        save()
-    }
-
-    /// Merges persisted pre-relaunch live lines with new live lines without duplicating overlapping suffixes.
-    static func mergeLines(base: [SavedLine], incoming: [SavedLine]) -> [SavedLine] {
-        guard !base.isEmpty else { return incoming }
-        guard !incoming.isEmpty else { return base }
-        if incoming.count >= base.count && Array(incoming.prefix(base.count)) == base {
-            return incoming
-        }
-        let maxOverlap = min(base.count, incoming.count)
-        for overlap in stride(from: maxOverlap, through: 1, by: -1) {
-            if Array(base.suffix(overlap)) == Array(incoming.prefix(overlap)) {
-                return base + incoming.dropFirst(overlap)
-            }
-        }
-        return base + incoming
-    }
-
-    /// An earlier chat becomes the current one again (it leaves the list; what it said goes back to the agent).
-    func reopen(_ id: UUID) -> ChatRecord? {
-        guard let i = chats.firstIndex(where: { $0.id == id }) else { return nil }
-        let record = chats.remove(at: i)
-        since = Date()
-        mission = record.mission
-        save()
-        return record
-    }
-
-    /// The current chat takes on a mission.
-    func takeOn(_ missionID: String) {
-        mission = missionID
-        save()
-    }
-
-    func rename(_ id: UUID, to title: String) {
-        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, let i = chats.firstIndex(where: { $0.id == id }) else { return }
-        chats[i].title = t
-        save()
+        newChat(
+            fromLines: itemLines,
+            startedAt: items.first?.at,
+            missionTitle: mission.flatMap(Mission.named)?.name
+        )
     }
 
     /// What the current chat is called: its first words.
@@ -158,23 +47,6 @@ final class ChatStore: ObservableObject {
             if case .message(let user, let text, _, _) = item.kind, user { return title(text) }
         }
         return nil
-    }
-
-    func delete(_ id: UUID) {
-        chats.removeAll { $0.id == id }
-        save()
-    }
-
-    static func title(_ text: String) -> String {
-        let words = text.split(separator: " ").prefix(7).joined(separator: " ")
-        let trimmed = words.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
-        return trimmed.prefix(1).uppercased() + trimmed.dropFirst()
-    }
-
-    private func save() {
-        guard let file else { return }
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(Saved(chats: chats, since: since, mission: mission, live: live)).write(to: file, options: .atomic)
     }
 }
 

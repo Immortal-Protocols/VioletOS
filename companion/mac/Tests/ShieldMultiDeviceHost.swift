@@ -65,12 +65,20 @@ enum ShieldMultiDeviceHost {
 
         // Both phones run the same binary with the same pid and hash. Learning
         // A's benign vector must leave B's first observation novel.
+        // Also verify `modelHealth` stays invariant across telemetry frames (no spurious HostModel/AgentModel refreshes).
+        let healthBeforeTelemetry = a.ui.modelHealth
+        var healthEmissions = 0
+        let healthCancellable = a.ui.$modelHealth.dropFirst().sink { _ in healthEmissions += 1 }
+        defer { healthCancellable.cancel() }
+
         let benign = frame(2, "1\t7\treader\tfabbcafe\tEXEC\t0\t0\treader\t")
         a.receiveAgent(benign, session: sessionA) { _ in }
         wait("a scored") { a.ui.snap.windowsScored == 1 }
         a.receiveAgent(benign, session: sessionA) { _ in }
         b.receiveAgent(benign, session: sessionB) { _ in }
         wait("per-phone novelty") { a.ui.snap.windowsScored == 2 && b.ui.snap.windowsScored == 1 }
+        precondition(a.ui.modelHealth == healthBeforeTelemetry && healthEmissions == 0,
+                     "Telemetry scoring must not emit modelHealth changes (got \(healthEmissions))")
         precondition(a.ui.snap.decisions.first?.novelty == 0)
         precondition(b.ui.snap.decisions.first?.novelty == ShieldSchema.noHistory)
         precondition(emulator.ui.snap.events == 0)

@@ -41,6 +41,18 @@ final class Codex {
     private var isBuilder: Bool { label == "builder" }
     private static let builderPermissions = "violet_phone_builder"
 
+    private var builderWriteRoots: [URL] {
+        var seen: Set<String> = [workspace.standardizedFileURL.path]
+        var out: [URL] = [workspace]
+        for root in additionalWriteRoots {
+            let std = root.standardizedFileURL.path
+            if seen.insert(std).inserted {
+                out.append(root)
+            }
+        }
+        return out
+    }
+
     private var permissionArguments: [String] {
         if isAppAnswerer { return AppQuestionPermissions.arguments }
         guard isBuilder else { return [] }
@@ -49,9 +61,10 @@ final class Codex {
         let cliHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot").path
         func path(_ value: String) -> String { String(decoding: try! encoder.encode(value), as: UTF8.self) }
         let denied = ([cliHome] + deniedDirectories.map(\.path)).map { "\(path($0)) = \"deny\"" }
-        // The narrower workspace grant carves this phone out of the denied phones
-        // directory. The denial also covers phones paired after this thread starts.
-        let rules = (denied + ["\(path(workspace.path)) = \"write\""]).joined(separator: ", ")
+        // The narrower workspace grant carves this phone (and any writable OS workspace) out of denied paths.
+        // The denial also covers phones paired after this thread starts.
+        let writeRules = builderWriteRoots.map { "\(path($0.path)) = \"write\"" }
+        let rules = (denied + writeRules).joined(separator: ", ")
         let profile = "permissions.\(Self.builderPermissions)={ extends = \":workspace\", filesystem = { \(rules) }, network = { enabled = false } }"
         return ["--strict-config", "-c", "default_permissions=\"\(Self.builderPermissions)\"", "-c", profile]
     }
@@ -61,6 +74,7 @@ final class Codex {
     let label: String
     var architecture: String?
     var deniedDirectories: [URL] = []
+    var additionalWriteRoots: [URL] = []
 
     /// false: the standard tier, for answers that should take their time rather than come at once
     private var fast = true
@@ -211,6 +225,7 @@ final class Codex {
     }
 
     func newThread(_ ready: @escaping (String?) -> Void) {
+        let expectedRoots = builderWriteRoots.map(\.path)
         var params: [String: Any] = [
             "cwd": workspace.path, "approvalPolicy": "never", "sandbox": sandbox,
             "model": model, "serviceTier": tier, "developerInstructions": instructions, "dynamicTools": tools,
@@ -219,15 +234,16 @@ final class Codex {
             params["ephemeral"] = true
             params.removeValue(forKey: "sandbox")
             params["permissions"] = Self.builderPermissions
-            params["runtimeWorkspaceRoots"] = [workspace.path]
+            params["runtimeWorkspaceRoots"] = expectedRoots
         }
         call("thread/start", params) { [weak self] r, err in
             guard let self else { return }
             if let err { return ready(err) }
             if self.isBuilder {
+                let actualRoots = r?["runtimeWorkspaceRoots"] as? [String] ?? []
                 guard let active = r?["activePermissionProfile"] as? [String: Any],
                       active["id"] as? String == Self.builderPermissions,
-                      r?["runtimeWorkspaceRoots"] as? [String] == [self.workspace.path] else {
+                      Set(actualRoots) == Set(expectedRoots) else {
                     return ready("Codex did not activate the phone builder permissions.")
                 }
             }

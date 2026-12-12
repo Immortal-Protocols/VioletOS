@@ -100,8 +100,53 @@ enum LocomoPlugin {
     @MainActor private static var controlling = false
     @MainActor private static var controlWaiter: CheckedContinuation<Void, Never>?
 
+    /// Event-driven tracker for whether Locomo Music is running, avoiding synchronous
+    /// `NSWorkspace.shared.runningApplications` LaunchServices XPC on the Main Thread.
+    private final class ProcessMonitor {
+        static let shared = ProcessMonitor()
+
+        private let lock = NSLock()
+        private var running: Bool = false
+        private var observers: [NSObjectProtocol] = []
+
+        private init() {
+            running = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == LocomoPlugin.bundleID }
+            let nc = NSWorkspace.shared.notificationCenter
+            let launchObs = nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == LocomoPlugin.bundleID else { return }
+                self?.setRunning(true)
+            }
+            let termObs = nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == LocomoPlugin.bundleID else { return }
+                let stillRunning = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == LocomoPlugin.bundleID }
+                self?.setRunning(stillRunning)
+            }
+            observers = [launchObs, termObs]
+        }
+
+        private func setRunning(_ next: Bool) {
+            lock.lock()
+            let changed = (running != next)
+            running = next
+            lock.unlock()
+            if changed {
+                NotificationCenter.default.post(name: LocomoPlugin.runningStateDidChangeNotification, object: nil)
+            }
+        }
+
+        var isRunning: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return running
+        }
+    }
+
+    static let runningStateDidChangeNotification = Notification.Name("VioletLocomoRunningStateDidChange")
+
     static var isAppRunning: Bool {
-        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == bundleID }
+        ProcessMonitor.shared.isRunning
     }
 
     @MainActor

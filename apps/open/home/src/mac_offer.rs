@@ -45,6 +45,7 @@ pub enum OfferKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfferState {
+    Building(u8),
     Ready,
     Installing(u8),
     Failed,
@@ -66,13 +67,17 @@ pub struct Offer {
 impl Offer {
     pub fn height(&self) -> f32 {
         match self.state {
-            OfferState::Installing(_) => HEIGHT_PROGRESS,
+            OfferState::Building(_) | OfferState::Installing(_) => HEIGHT_PROGRESS,
             OfferState::Ready | OfferState::Failed => HEIGHT,
         }
     }
 
     pub fn is_installing(&self) -> bool {
         matches!(self.state, OfferState::Installing(_))
+    }
+
+    pub fn is_building(&self) -> bool {
+        matches!(self.state, OfferState::Building(_))
     }
 
     /// Parse the compact `agent.offer` ephemeral setting (`KIND|STATE|PCT|TITLE`).
@@ -94,6 +99,7 @@ impl Offer {
             return None;
         }
         let state = match state_str {
+            "building" => OfferState::Building(pct),
             "ready" => OfferState::Ready,
             "installing" => OfferState::Installing(pct),
             "failed" => OfferState::Failed,
@@ -162,6 +168,19 @@ impl Offer {
 
     pub fn subtitle(&self) -> String {
         match self.state {
+            OfferState::Building(pct) => {
+                if !self.summary.is_empty() && self.summary.contains("when ready") {
+                    if pct > 0 {
+                        format!("{} \u{00B7} {pct}%", self.summary)
+                    } else {
+                        self.summary.clone()
+                    }
+                } else if pct > 0 {
+                    format!("Building\u{2026} {pct}%")
+                } else {
+                    "Building\u{2026}".into()
+                }
+            }
             OfferState::Installing(pct) => {
                 if pct > 0 {
                     format!("Installing\u{2026} {pct}%")
@@ -188,7 +207,7 @@ impl Offer {
                     if !self.summary.is_empty() {
                         self.summary.clone()
                     } else {
-                        "Personal OS build \u{00B7} Tap to review".into()
+                        "Ready \u{00B7} Tap to install".into()
                     }
                 }
             },
@@ -376,7 +395,7 @@ pub fn draw(
     let dcy = (dr.y0 + dr.y1) as f32 * 0.5 / s;
     draw_cross(cv, dcx, dcy, 5.5, st::SOFT);
 
-    if let OfferState::Installing(pct) = offer.state {
+    if let OfferState::Building(pct) | OfferState::Installing(pct) = offer.state {
         let bar_x = x0 + LINE_IN;
         let bar_w = (w - 2.0 * LINE_IN).max(20.0);
         let bar_y = y0 + HEIGHT_PROGRESS - LINE_UP - LINE_H;

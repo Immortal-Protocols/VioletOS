@@ -268,13 +268,56 @@ enum Appearance: String, CaseIterable, Identifiable {
     var name: String { self == .system ? "As the Mac is" : self == .light ? "Light" : "Dark" }
 }
 
+/// In-memory cache of appearance `UserDefaults` values, refreshed automatically on
+/// `UserDefaults.didChangeNotification` so `Violet.*` style getters avoid per-view defaults I/O.
+private final class StyleDefaultsCache {
+    static let shared = StyleDefaultsCache()
+
+    private let lock = NSLock()
+    private var _look: Look = .studio
+    private var _keyTone: KeyTone = .black
+    private var _theme: Theme = .aluminium
+    private var _texture: Texture = .none
+    private var observer: NSObjectProtocol?
+
+    private init() {
+        reload()
+        observer = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: AgentIsolation.defaults,
+            queue: nil
+        ) { [weak self] _ in
+            self?.reload()
+        }
+    }
+
+    private func reload() {
+        let d = AgentIsolation.defaults
+        let l = Look(rawValue: d.string(forKey: "look") ?? "") ?? .studio
+        let k = KeyTone(rawValue: d.string(forKey: "keyTone") ?? "") ?? .black
+        let th = Theme(rawValue: d.string(forKey: "theme") ?? "") ?? .aluminium
+        let tx = Texture(rawValue: d.string(forKey: "texture") ?? "") ?? .none
+        lock.lock()
+        _look = l
+        _keyTone = k
+        _theme = th
+        _texture = tx
+        lock.unlock()
+    }
+
+    var look: Look { lock.lock(); defer { lock.unlock() }; return _look }
+    var keyTone: KeyTone { lock.lock(); defer { lock.unlock() }; return _keyTone }
+    var theme: Theme { lock.lock(); defer { lock.unlock() }; return _theme }
+    var texture: Texture { lock.lock(); defer { lock.unlock() }; return _texture }
+}
+
 /// The look: Liquid (rounded, Liquid Glass) or Violet (the brand's: tight corners, solid surfaces, hairlines).
 enum Look: String, CaseIterable, Identifiable {
     case studio, liquid, violet
     var id: String { rawValue }
     var name: String { self == .studio ? "Studio" : self == .liquid ? "Liquid glass" : "Violet" }
     /// Studio is the default: white, flat grey tiles, black keys (taste/studio)
-    static var current: Look { Look(rawValue: AgentIsolation.defaults.string(forKey: "look") ?? "") ?? .studio }
+    static var current: Look { StyleDefaultsCache.shared.look }
 }
 
 /// The talk key's colour.
@@ -292,7 +335,7 @@ enum KeyTone: String, CaseIterable, Identifiable {
     }
     /// what stands on it
     var onFill: Color { self == .black ? Violet.onKey : .white }
-    static var current: KeyTone { KeyTone(rawValue: AgentIsolation.defaults.string(forKey: "keyTone") ?? "") ?? .black }
+    static var current: KeyTone { StyleDefaultsCache.shared.keyTone }
 }
 
 /// The window as ChatGPT's and Codex's are: an empty unified toolbar under a hidden title, so the Mac draws its own
@@ -338,7 +381,7 @@ enum Theme: String, CaseIterable, Identifiable {
     case aluminium, sage, paper, mist, olive, slate, graphite, felt, night
     var id: String { rawValue }
     var name: String { rawValue.capitalized }
-    static var current: Theme { Theme(rawValue: AgentIsolation.defaults.string(forKey: "theme") ?? "") ?? .aluminium }
+    static var current: Theme { StyleDefaultsCache.shared.theme }
 
     /// light and dark of each tone (the ink's softer levels are its alphas)
     struct Palette {
@@ -379,7 +422,7 @@ enum Texture: String, CaseIterable, Identifiable {
     case none, grain, pile
     var id: String { rawValue }
     var name: String { self == .none ? "None" : rawValue.capitalized }
-    static var current: Texture { Texture(rawValue: AgentIsolation.defaults.string(forKey: "texture") ?? "") ?? .none }
+    static var current: Texture { StyleDefaultsCache.shared.texture }
 
     /// strength, light and dark (taste/grounds: grain .02 / .035, pile .025 / .05)
     func alpha(dark: Bool) -> CGFloat {

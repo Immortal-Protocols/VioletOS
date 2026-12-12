@@ -57,6 +57,14 @@ final class RingEngine {
     /// How loud the voice is now, 0 to 1 (a real level, or a pulse that decays).
     func push(_ l: Double) { level = max(level, max(0, min(1, l))) }
 
+    /// True when the ring is in `.idle` and all active-mode blends and voice impulses have settled to rest.
+    var isSettledIdle: Bool {
+        mode == .idle && eased < 0.002 && level < 0.002 && thinkMix < 0.002 && joinMix < 0.002 && loadMix < 0.002
+    }
+
+    /// Resets frame-delta tracking before resuming from a paused idle state so `dt` does not jump.
+    func resetClock() { last = nil }
+
     /// Steps by the time that has passed since the last frame.
     func step(to now: Date) {
         let dt = min(0.05, last.map { max(0, now.timeIntervalSince($0)) } ?? 1.0 / 60)
@@ -168,24 +176,49 @@ struct AgentRing: View {
     var colour: Color = Violet.ink
     var engine: RingEngine? = nil
     @State private var own = RingEngine()
+    @State private var idlePaused = true
     @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
         let e = engine ?? own
-        // at rest the ring only breathes (30 fps); active modes cap at 60 fps instead of 120 Hz ProMotion burn
-        TimelineView(.animation(minimumInterval: mode == .idle ? 1.0 / 30 : 1.0 / 60, paused: still && mode == .idle)) { timeline in
+        let isPaused = still ? (mode == .idle) : (mode == .idle && idlePaused)
+        // Active modes cap at 60 fps; `.idle` settles smoothly at 30 fps and pauses cleanly at rest (0 fps).
+        TimelineView(.animation(minimumInterval: mode == .idle ? 1.0 / 30 : 1.0 / 60, paused: isPaused)) { timeline in
             Canvas { g, size in
                 e.mode = mode
                 if let level { e.push(level) }
-                e.step(to: timeline.date)
+                if !isPaused {
+                    e.step(to: timeline.date)
+                    if mode == .idle && e.isSettledIdle && !idlePaused {
+                        DispatchQueue.main.async { idlePaused = true }
+                    }
+                }
                 // a small ring (beside a line of text) draws its dots a fifth finer, so it reads as light as the text
                 let side = min(size.width, size.height)
                 e.draw(&g, centre: CGPoint(x: size.width / 2, y: size.height / 2), size: side, colour: colour,
                        fine: side <= 44 ? 0.8 : min(1, 0.8 + 0.2 * (side - 44) / 46))
             }
         }
+        .onChange(of: mode) { _, next in
+            if next != .idle {
+                e.resetClock()
+                idlePaused = false
+            } else if !e.isSettledIdle {
+                idlePaused = false
+            }
+        }
         // a typed or spoken word is a small pulse; a real voice level comes in through `level`
-        .onChange(of: pulse) { _, _ in e.push(0.18 + Double.random(in: 0...0.12)) }
+        .onChange(of: pulse) { _, _ in
+            e.resetClock()
+            idlePaused = false
+            e.push(0.18 + Double.random(in: 0...0.12))
+        }
+        .onChange(of: level) { _, next in
+            if next != nil {
+                e.resetClock()
+                idlePaused = false
+            }
+        }
         .accessibilityHidden(true)
     }
 }
