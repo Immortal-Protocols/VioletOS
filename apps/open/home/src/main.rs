@@ -241,10 +241,9 @@ fn leave_edit(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fon
     c.copy_rows(&still.canvas, tiles.y0, tiles.y1);
     let all = c.bounds();
     still::unmark(c, home, s, fonts, all);
-    // the rows above the tiles' part, under the glass once Home has scrolled: edit mode's
-    // frames lay only the tiles' part, so tiles that changed places there without Home
-    // scrolling still stood where they were (a strip of the screen's width, a few rows tall)
-    if home.scroll > 0.0 && tiles.y0 > 0 {
+    // Edit buttons protrude above the first row even at scroll=0. The still
+    // canvas restores only the tiles, so redraw this small top band as well.
+    if tiles.y0 > 0 {
         let band = Rect::new(0, 0, c.w as i32, tiles.y0);
         home.still = true;
         home.draw(c, fonts, s, band);
@@ -4840,10 +4839,23 @@ mod preview {
         let row_start = tiles.y0 as usize * W;
         assert_eq!(still.canvas.px[row_start..], edit_ref.px[row_start..], "edit still canvas must not contain Ask Violet pill/fade");
 
+        // Edit frames place remove buttons above the first tiles, including in the
+        // top margin outside the still canvas. Done must erase those tips at scroll=0.
+        for i in 0..2 {
+            let (x, y) = super::remove::middle(home.tile_rect(i).unwrap());
+            super::remove::draw(&mut c, x, y, 1.0, 1.0, all);
+        }
+        let top_rows = tiles.y0 as usize * W;
+        let mut rest_ref = Canvas::new(W, H);
+        home.editing = false;
+        home.draw(&mut rest_ref, &fonts, &s, all);
+        assert_ne!(c.px[..top_rows], rest_ref.px[..top_rows], "badge tips must exercise the top margin");
+
         // `leave_edit` with the Done foot already retracted restores the resting `Ask Violet` bar.
         home.editing = false;
         home.foot.place(false);
         super::leave_edit(&mut c, &mut home, &s, &fonts, &still, tiles);
+        assert_eq!(c.px[..top_rows], rest_ref.px[..top_rows], "Done must clear remove buttons above the first row");
         assert_eq!(
             c.get((bar_px.x0 + bar_px.x1) / 2, (bar_px.y0 + bar_px.y1) / 2),
             0xFF00_0000
