@@ -307,9 +307,9 @@ struct UpdateSettingsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle("Check for updates automatically", isOn: $updater.automaticChecksEnabled)
+            Toggle("Check for updates automatically", isOn: updater.isConfigured ? $updater.automaticChecksEnabled : .constant(false))
                 .toggleStyle(.switch)
-                .disabled(Store.profile == "Dev")
+                .disabled(!updater.isConfigured || Store.profile == "Dev")
                 .font(Violet.text(13))
                 .foregroundStyle(Violet.ink)
             HStack(alignment: .center, spacing: 12) {
