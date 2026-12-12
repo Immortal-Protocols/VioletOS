@@ -96,8 +96,8 @@ enum ModelInstallerHost {
         let run = executor.latestRun!
 
         // 2. Measured download progress
-        let total: Int64 = 17_100_000_000
-        let partial: Int64 = 6_840_000_000
+        let total: Int64 = ModelInstallCatalog.estimatedInklingBytes
+        let partial: Int64 = 6_934_000_000
         run.onEvent(ModelInstallEvent(
             phase: .downloading,
             targetModelID: "inkling-llm",
@@ -232,7 +232,7 @@ enum ModelInstallerHost {
         run1.onEvent(ModelInstallEvent(
             phase: .downloading,
             targetModelID: "inkling-llm",
-            progress: ModelInstallProgress(downloadedBytes: 2_000_000_000, totalBytes: 17_100_000_000),
+            progress: ModelInstallProgress(downloadedBytes: 2_000_000_000, totalBytes: ModelInstallCatalog.estimatedInklingBytes),
             detail: "Downloading…",
             hasResumableData: true
         ))
@@ -321,7 +321,7 @@ enum ModelInstallerHost {
         run.onEvent(ModelInstallEvent(
             phase: .downloading,
             targetModelID: "inkling-llm",
-            progress: ModelInstallProgress(downloadedBytes: 9_405_000_000, totalBytes: 17_100_000_000, bytesPerSecond: 42_000_000),
+            progress: ModelInstallProgress(downloadedBytes: ModelInstallCatalog.estimatedInklingBytes * 55 / 100, totalBytes: ModelInstallCatalog.estimatedInklingBytes, bytesPerSecond: 42_000_000),
             detail: "Downloading model-00003-of-00004.safetensors",
             hasResumableData: true
         ))
@@ -334,7 +334,7 @@ enum ModelInstallerHost {
         run.onEvent(ModelInstallEvent(
             phase: .downloading,
             targetModelID: "inkling-llm",
-            progress: ModelInstallProgress(downloadedBytes: 12_825_000_000, totalBytes: 17_100_000_000, bytesPerSecond: 48_000_000),
+            progress: ModelInstallProgress(downloadedBytes: ModelInstallCatalog.estimatedInklingBytes * 75 / 100, totalBytes: ModelInstallCatalog.estimatedInklingBytes, bytesPerSecond: 48_000_000),
             detail: "Downloading model-00004-of-00004.safetensors",
             hasResumableData: true
         ))
@@ -363,6 +363,9 @@ enum ModelInstallerHost {
         assert(allMissing.excludedOptionalNames.contains("Locomo Music"))
         assert(allMissing.buttonTitle == "Install All (6)", "got \(allMissing.buttonTitle)")
         assert(allMissing.scopeSubtitle.contains("Locomo Music"))
+        assert(allMissing.scopeSubtitle.contains("21.3 GB"), "fresh install estimates include all current speech models")
+        assert(ModelInstallCatalog.estimatedInklingBytes == 17_335_000_000)
+        assert(ModelInstallCatalog.estimatedSpeechBytes == 3_900_000_000)
         assert(allMissing.canInstall)
 
         // 2. Inkling installed -> Install All reconciles to 5 speech models only

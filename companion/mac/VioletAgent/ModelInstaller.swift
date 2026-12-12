@@ -247,6 +247,11 @@ struct ModelInstallRuntimeState: Equatable, Sendable {
 }
 
 enum ModelInstallCatalog {
+    // Decimal bytes. Progress reported by installers takes precedence over estimates.
+    static let estimatedInklingBytes: Int64 = 17_335_000_000
+    static let estimatedSpeechBytes: Int64 = 3_900_000_000
+    static let downloadSize = "21.3 GB"
+
     static let displayNames: [String: String] = [
         "inkling-llm": "Inkling 2 Mini",
         "voice-vad": "Silero VAD",
@@ -907,7 +912,7 @@ final class FixtureModelInstallExecutor: ModelInstallExecutor, @unchecked Sendab
                 return
             }
 
-            let total: Int64 = unit == .inkling ? 17_100_000_000 : 1_400_000_000
+            let total: Int64 = unit == .inkling ? ModelInstallCatalog.estimatedInklingBytes : ModelInstallCatalog.estimatedSpeechBytes
             let startBytes: Int64 = self.resumableUnits.contains(unit) ? total / 3 : 0
             let targetID = unit == .inkling ? "inkling-llm" : "voice-asr-final"
             for frac in [0.35, 0.72, 1.0] {
@@ -1046,8 +1051,8 @@ final class ModelInstallCoordinator {
                 phase: .downloading,
                 targetModelID: "inkling-llm",
                 progress: ModelInstallProgress(
-                    downloadedBytes: 6_840_000_000,
-                    totalBytes: 17_100_000_000,
+                    downloadedBytes: 6_934_000_000,
+                    totalBytes: ModelInstallCatalog.estimatedInklingBytes,
                     bytesPerSecond: 54_200_000,
                     currentItem: "model-00002-of-00004.safetensors",
                     completedItems: 1,
@@ -1070,8 +1075,8 @@ final class ModelInstallCoordinator {
             )
             units[.inkling] = UnitState(
                 phase: .failed("Unable to reach the download server. Check your internet connection and retry."),
-                progress: ModelInstallProgress(downloadedBytes: 4_100_000_000, totalBytes: 17_100_000_000),
-                detail: "Partial download preserved (4.1 GB of 17.1 GB).",
+                progress: ModelInstallProgress(downloadedBytes: 4_100_000_000, totalBytes: ModelInstallCatalog.estimatedInklingBytes),
+                detail: "Partial download preserved (4.1 GB of 17.3 GB).",
                 errorMessage: "Unable to reach the download server. Check your internet connection and retry.",
                 hasResumableData: true
             )
@@ -1086,7 +1091,7 @@ final class ModelInstallCoordinator {
             )
             units[.inkling] = UnitState(
                 phase: .cancelled,
-                progress: ModelInstallProgress(downloadedBytes: 5_200_000_000, totalBytes: 17_100_000_000),
+                progress: ModelInstallProgress(downloadedBytes: 5_200_000_000, totalBytes: ModelInstallCatalog.estimatedInklingBytes),
                 detail: "Download paused. Partial files were kept so you can resume.",
                 hasResumableData: true
             )
@@ -1493,7 +1498,7 @@ final class ModelInstallCoordinator {
                 modelID: "inkling-llm",
                 phase: .idle,
                 progress: unit.progress,
-                detail: hasPartial ? "Partial download found · resume to finish" : "Not installed (~17 GB download)",
+                detail: hasPartial ? "Partial download found · resume to finish" : "Not installed (~17.3 GB download)",
                 hasResumableData: hasPartial,
                 canCancel: false,
                 canResume: hasPartial,
@@ -1715,13 +1720,13 @@ final class ModelInstallCoordinator {
             scopeSubtitle = "All \(requiredIDs.count) required Local Voice and Chat models are installed."
         } else if includesInkling && includesSpeech {
             buttonTitle = canResume ? "Resume All (\(missingIDs.count))" : "Install All (\(missingIDs.count))"
-            scopeSubtitle = "Installs Inkling 2 Mini and \(speechMissingCount) speech models (~18.5 GB). Optional plugins like Locomo Music stay separate."
+            scopeSubtitle = "Installs Inkling 2 Mini and \(speechMissingCount) speech models (~\(ModelInstallCatalog.downloadSize)). Optional plugins like Locomo Music stay separate."
         } else if includesSpeech {
             buttonTitle = canResume ? "Resume Voice Models (\(speechMissingCount))" : "Install All (\(speechMissingCount))"
             scopeSubtitle = "Installs \(speechMissingCount) speech models (VAD, ASR, Smart-Turn, TTS). Inkling 2 Mini is installed; optional plugins stay separate."
         } else {
             buttonTitle = canResume ? "Resume Inkling" : "Install Inkling"
-            scopeSubtitle = "Installs Inkling 2 Mini (~17 GB). Speech models are installed; optional plugins like Locomo Music stay separate."
+            scopeSubtitle = "Installs Inkling 2 Mini (~17.3 GB). Speech models are installed; optional plugins like Locomo Music stay separate."
         }
 
         return InstallAllScope(

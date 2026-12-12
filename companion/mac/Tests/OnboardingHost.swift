@@ -24,7 +24,7 @@ struct OnboardingHost {
         return coordinator.snapshot
     }
 
-    static func main() {
+    static func main() throws {
         // who sees setup
         let nobody = ExistingSignals()
         var done = OnboardingRecord(); done.done = true
@@ -59,6 +59,31 @@ struct OnboardingHost {
         check(LocalSupport.check(MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 9_000_000_000)) == .needsSpace(freeGB: 9), "9 GB free is too little")
         check(LocalSupport.check(MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 9_000_000_000, localInstalled: true)) == .supported,
               "models already here need no more room")
+        check(LocalSupport.spaceGB == 24 && LocalSupport.downloadSize == "21.3 GB", "fresh install includes current speech models and reserve")
+        for free in [19_000_000_000, 23_999_999_999] as [Int64] {
+            check(!LocalSupport.check(MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: free)).canInstall,
+                  "actual free bytes below 24 decimal GB must block a fresh install")
+        }
+        check(LocalSupport.check(MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 24_000_000_000)).canInstall,
+              "24 decimal GB admits a fresh install")
+        check(LocalSupport.check(MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 0, localInstalled: true)).canInstall,
+              "existing model paths and retries stay usable on a full disk")
+        // Compare the live onboarding measurement with the installer's actual convention.
+        let diskProbe = Process()
+        let diskOutput = Pipe()
+        diskProbe.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        diskProbe.arguments = ["-c", "import shutil,sys;print(shutil.disk_usage(sys.argv[1]).free)", NSHomeDirectory()]
+        diskProbe.standardOutput = diskOutput
+        try diskProbe.run()
+        let output = diskOutput.fileHandleForReading.readDataToEndOfFile()
+        diskProbe.waitUntilExit()
+        let pythonFree = Int64(String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+        let live = MacFacts.live(installed: false, volume: FileManager.default.homeDirectoryForCurrentUser)
+        check(diskProbe.terminationStatus == 0 && pythonFree != nil && live.freeBytes != nil, "actual disk probe succeeds")
+        if let pythonFree, let actualFree = live.freeBytes {
+            check(abs(actualFree - pythonFree) < 256 * 1_024 * 1_024,
+                  "live onboarding uses actual free bytes, excluding purgeable capacity (allow concurrent writes)")
+        }
         check(LocalSupport.needsMemory(haveGB: 16).limitation?.contains("16 GB") == true, "the limit names what this Mac has")
         check(LocalSupport.supported.limitation == nil, "a supported Mac has nothing to explain")
         check(MacFacts.fixture(["VIOLET_MAC_FIXTURE": "memory16"]).map(LocalSupport.check) == .needsMemory(haveGB: 16), "the unsupported-Mac fixture")
@@ -112,7 +137,7 @@ struct OnboardingHost {
         check(LocalModelsBadge.overall(snapshot(.idle)) == nil, "nothing to measure before it starts")
         check(LocalModelsBadge.overall(snapshot(.ready)) == 1, "all here is all of it")
         if let part = LocalModelsBadge.overall(snapshot(.resumable)) {
-            check(abs(part - 1.4 / 18.5) < 0.001, "the voice models alone are their share of the whole")
+            check(abs(part - 3.9 / (17.335 + 3.9)) < 0.001, "the voice models alone are their share of the whole")
         } else { check(false, "the voice models alone are measured") }
 
         // taking the download up again at launch
@@ -140,7 +165,7 @@ struct OnboardingHost {
         var voices = snapshot(.downloading)
         voices.activeUnit = .speechStack
         voices.localVoiceGroup.progress = ModelInstallProgress(downloadedBytes: 50, totalBytes: 100, completedItems: 2, totalItems: 5)
-        if let part = LocalModelsBadge.overall(voices) { check(abs(part - 1.4 * 0.5 / 18.5) < 0.001, "the voice models count the ones done, not one file") }
+        if let part = LocalModelsBadge.overall(voices) { check(abs(part - 3.9 * 0.5 / (17.335 + 3.9)) < 0.001, "the voice models count the ones done, not one file") }
         else { check(false, "the voice models are measured as they arrive") }
 
         // a newly paired phone's one new chat
