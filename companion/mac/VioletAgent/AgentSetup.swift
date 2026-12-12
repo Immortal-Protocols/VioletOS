@@ -150,8 +150,14 @@ struct AdvancedAgentOptions: View {
             if !model.codexInstalled {
                 Button(installing ? "Installing Codex…" : "Install Codex") { installCodex() }
                     .disabled(installing)
-            } else if model.codexSignIn == .required || model.codexSignIn == .inTerminal {
-                Button(model.codexSignIn == .inTerminal ? "Restart sign-in…" : "Sign in with ChatGPT…",
+            } else if model.codexSignIn == .inBrowser {
+                Text(ChatGPTSignIn.handoff).font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Button("Cancel sign-in", action: model.cancelCodexSignIn)
+                    Button("Open the browser again", action: model.signInToCodex)
+                }
+            } else if model.codexSignIn == .required {
+                Button(model.codexConnectionMessage.map { $0.hasSuffix("Try again.") } == true ? "Try again" : "Sign in with ChatGPT…",
                        action: model.signInToCodex)
             } else if !signedIn {
                 Text(model.codexState).font(.caption).foregroundStyle(.secondary)

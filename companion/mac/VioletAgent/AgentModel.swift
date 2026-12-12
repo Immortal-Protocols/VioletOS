@@ -21,7 +21,7 @@ struct Line: Identifiable {
 
 final class AgentModel: ObservableObject {
     private let handsetDictation = HandsetDictation()
-    enum CodexSignIn { case checking, required, inTerminal, signedIn }
+    enum CodexSignIn { case checking, required, inBrowser, signedIn }
 
     struct ModelDownloadProgress: Decodable, Equatable {
         let title: String
@@ -206,7 +206,8 @@ final class AgentModel: ObservableObject {
     @Published private(set) var appModelState = "Waiting for the builder's model…"
     private let codexHome: URL
     private var activeLogin: CodexLogin?
-    private var terminalLogin: (command: CodexLogin.TerminalCommand, deadline: Date, restart: Bool)?
+    /// the ChatGPT sign-in open in the browser
+    private var browserLogin: ChatGPTSignIn?
     private var refreshBuilderAfterBuild = false
     /// Optional Codex app builder (when signed into ChatGPT).
     private var builder: Codex?
@@ -1223,42 +1224,44 @@ final class AgentModel: ObservableObject {
                          "required": ["repo"]]],
     ]
 
+    /// ChatGPT sign-in in the default browser, through the Codex app server (no Terminal). Asked again while one
+    /// is open (its tab was lost), that one ends and a new one opens. A Mac already signed in connects at once.
     func signInToCodex() {
-        if let terminalLogin {
-            do {
-                try terminalLogin.command.cancel()
-                self.terminalLogin?.restart = true
-                reportCodexConnection("Restarting ChatGPT sign-in…")
-            } catch {
-                reportCodexConnection("Could not restart sign-in: \(error.localizedDescription)")
-            }
-            return
-        }
+        if browserLogin != nil { cancelCodexSignIn() }
         guard codexSignIn == .required || !codexInstalled else { return }
         guard let binary = Codex.cloudBinary() else {
             reportCodexConnection("Codex is missing. Reinstall Violet Agent or install Codex CLI and try again.")
             return
         }
         codexInstalled = true
-        do {
-            let login = CodexLogin(home: codexHome, binary: binary)
-            try login.prepare()
-            let command = try login.terminalCommand()
-            terminalLogin = (command, Date().addingTimeInterval(15 * 60), false)
-            codexSignIn = .inTerminal
-            reportCodexConnection("Complete ChatGPT sign-in in the browser. Terminal shows sign-in progress.")
-            let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
-            NSWorkspace.shared.open([command.script], withApplicationAt: terminal, configuration: .init()) { [weak self] _, error in
-                guard let error else { return }
-                DispatchQueue.main.async {
-                    guard self?.terminalLogin?.command.directory == command.directory else { return }
-                    self?.finishTerminalLogin(error: "Could not open Terminal: \(error.localizedDescription)")
-                }
+        let attempt = ChatGPTSignIn(login: CodexLogin(home: codexHome, binary: binary), openBrowser: ChatGPTBrowser.open)
+        browserLogin = attempt
+        codexSignIn = .inBrowser
+        reportCodexConnection(ChatGPTSignIn.handoff)
+        attempt.start { [weak self, weak attempt] outcome in
+            guard let self, let attempt, self.browserLogin === attempt else { return }
+            self.browserLogin = nil
+            switch outcome {
+            case .signedIn(let already):
+                // the browser kept the focus: Violet comes forward with ChatGPT connected
+                if !already { ChatGPTBrowser.comeBack() }
+                self.finishCodexSignIn(error: nil)
+            case .canceled:
+                self.codexSignIn = .required
+                self.reportCodexConnection("Sign-in canceled.")
+            case .failed(let why):
+                self.finishCodexSignIn(error: why)
             }
-        } catch {
-            codexSignIn = .required
-            reportCodexConnection("Could not start sign-in: \(error.localizedDescription)")
         }
+    }
+
+    /// Stops the ChatGPT sign-in open in the browser.
+    func cancelCodexSignIn() {
+        guard let attempt = browserLogin else { return }
+        browserLogin = nil
+        attempt.cancel()
+        codexSignIn = .required
+        reportCodexConnection("Sign-in canceled.")
     }
 
     private func reportCodexConnection(_ message: String) {
@@ -1266,21 +1269,7 @@ final class AgentModel: ObservableObject {
         codexState = message
     }
 
-    private func checkTerminalLogin() {
-        guard let terminalLogin else { return }
-        if let status = terminalLogin.command.exitStatus {
-            finishTerminalLogin(error: status == 0 ? nil : "Sign-in did not finish. Try again.")
-            if status != 0 && terminalLogin.restart { signInToCodex() }
-        } else if Date() >= terminalLogin.deadline {
-            try? terminalLogin.command.cancel()
-            self.terminalLogin?.deadline = .distantFuture
-            reportCodexConnection("Closing the expired ChatGPT sign-in…")
-        }
-    }
-
-    private func finishTerminalLogin(error: String?) {
-        terminalLogin?.command.cleanUp()
-        terminalLogin = nil
+    private func finishCodexSignIn(error: String?) {
         if let error {
             codexSignIn = .required
             reportCodexConnection(error)
@@ -2413,7 +2402,7 @@ final class AgentModel: ObservableObject {
         }
         // Keep a disconnected phone's worker briefly for reconnects and background results.
         if !online, phone?.isPrimary != true, let idleSince, Date().timeIntervalSince(idleSince) > 600,
-           building == nil, !locomoRunning, terminalLogin == nil, !downloadingVoiceModels {
+           building == nil, !locomoRunning, browserLogin == nil, !downloadingVoiceModels {
             started = false
             self.idleSince = nil
             agent.terminate()
@@ -2423,9 +2412,6 @@ final class AgentModel: ObservableObject {
             if let key = phone?.key { host.configureAppModel(nil, for: key, label: "", login: nil) }
             writeStatus()
             return true
-        }
-        if terminalLogin != nil {
-            checkTerminalLogin()
         }
         if downloadingVoiceModels || voiceStarting || modelProgressPath != nil {
             refreshModelProgress()

@@ -282,7 +282,7 @@ struct OnboardingScreen: Equatable {
     /// The one line under the choices: the sign-in while it is open, what went wrong with it, or this Mac's limit.
     var message: Message? {
         switch chatGPT {
-        case .waiting: return Message(text: "Finish signing in in your browser. A Terminal window shows the progress.", busy: true)
+        case .waiting: return Message(text: "Finish signing in to ChatGPT in your browser, then come back here.", busy: true)
         case .didNotFinish: return Message(text: "Sign-in didn’t finish. Try again.", problem: true)
         case .unavailable:
             let local = support.limitation.map { " " + $0 } ?? ""
@@ -490,7 +490,7 @@ enum NewChatRule {
 
 // MARK: fixtures
 
-/// ChatGPT made up for previews and tests (`VIOLET_CHATGPT_FIXTURE`): nothing is started and no Terminal opens.
+/// ChatGPT made up for previews and tests (`VIOLET_CHATGPT_FIXTURE`): nothing is started and no browser opens.
 enum ChatGPTFixture: String {
     case signedOut, signedIn
     /// signed out; a sign-in ends well, is cancelled, or fails, a moment after it starts
