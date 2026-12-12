@@ -353,7 +353,7 @@ struct AgentShell<PhonePage: View>: View {
                 // on Violet phone the phone is the page itself, so the panel slides away; back on Agent it slides in
                 ZStack {
                     if panelShown {
-                        PhonePanel(emulator: Emulator.shared, building: runningBuild, close: hidePhone)
+                        PhonePanel(emulator: Emulator.shared, building: runningBuild, close: hidePhone, pair: { tab = .phone })
                             .id(stamp)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
@@ -403,8 +403,8 @@ struct AgentShell<PhonePage: View>: View {
             if tab == .agent && place != .settings && place != .buyViolet {
                 Button { if phonePanel { hidePhone() } else { showPhone() } } label: { Image(systemName: "iphone") }
                     .buttonStyle(PanelKey(on: phonePanel))
-                    .help(phonePanel ? "Hide the phone" : "Show the phone")
-                    .accessibilityLabel("Phone")
+                    .help(phonePanel ? "Hide Preview" : "Show Preview")
+                    .accessibilityLabel("Preview")
                     .accessibilityIdentifier("topbar.phone_panel_toggle")
                     .accessibilityAddTraits(phonePanel ? .isSelected : [])
             }
@@ -440,14 +440,9 @@ struct AgentShell<PhonePage: View>: View {
                      canOpenOnPhone: catalog.canOpenOnPhone,
                      phoneName: phone?.name ?? state.phoneName,
                      physicalVioletName: host.physicalPhone?.displayName,
-                     physicalVioletOnline: host.physicalTenant?.online ?? false,
                      open: { place = .builder($0) },
                      openApp: { openPairedApp($0) },
                      openBuilderApp: { openBuilderApp($0) },
-                     sendBuilderToViolet: { b in
-                         guard let pkg = b.build.appName else { return }
-                         host.sendAppToPhysicalViolet(name: pkg, title: b.build.title, fileURL: b.build.file) { _, _ in }
-                     },
                      studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
                      missions: { place = .missions })
         case .buyViolet:
@@ -468,13 +463,6 @@ struct AgentShell<PhonePage: View>: View {
                             openOnPhone: b.build.appName != nil ? { openBuilderApp(b) } : nil,
                             studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
                             canSendToViolet: b.origin.isEmulator && b.build.installed && b.build.appName != nil && host.physicalPhone != nil,
-                            physicalVioletName: host.physicalPhone?.displayName,
-                            physicalVioletOnline: host.physicalTenant?.online ?? false,
-                            sendToViolet: b.build.appName.map { pkg in
-                                { done in
-                                    host.sendAppToPhysicalViolet(name: pkg, title: b.build.title, fileURL: b.build.file, done: done)
-                                }
-                            },
                             stop: { actions.stopBuild(rawID) },
                             retry: { actions.retryBuild(rawID) },
                             share: { draft = "Share \(b.build.title) to the store"; place = .current })
