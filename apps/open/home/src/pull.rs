@@ -2495,6 +2495,8 @@ pub(crate) mod tests {
             build: None,
             built: None,
             update: None,
+            mac_offer: None,
+            offer_sheet: None,
         }
     }
 }

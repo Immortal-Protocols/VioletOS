@@ -3730,6 +3730,15 @@ extension Emulator {
                 launch: input.launch,
                 persist: input.persist
             )
+            await MainActor.run {
+                _ = AppDelegate.shared.promotionService.stage(
+                    kind: .osOverlay,
+                    targetName: input.name,
+                    title: input.title ?? input.name.capitalized,
+                    summary: "Verified in Preview (hot-swap)",
+                    workspacePath: AppDelegate.shared.effectiveLocalRepo?.path ?? self.osWorkspaceURL?.path
+                )
+            }
             return .json(try Self.encodeCapabilityJSON(res))
 
         case .appsRollback:
@@ -3738,6 +3747,14 @@ extension Emulator {
                 name: input.name,
                 toStock: input.toStock
             )
+            if input.toStock {
+                await MainActor.run {
+                    if let active = AppDelegate.shared.promotionService.latestPromotion(kind: .osOverlay, targetName: input.name),
+                       active.state.isActive {
+                        AppDelegate.shared.promotionService.revert(id: active.id)
+                    }
+                }
+            }
             return .json(try Self.encodeCapabilityJSON(res))
 
         case .appsLaunch:
@@ -3833,13 +3850,19 @@ extension Emulator {
             }
         }
 
-        let pythonPath = Self.python(in: localRepo) ?? "/usr/bin/python3"
-        var args = [violetEmuScript.path, "build-app", cleanName, "--arch", arch]
+        var baseEnv = ProcessInfo.processInfo.environment
+        baseEnv["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (baseEnv["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        let env = HermeticToolchain.shared.buildEnvironment(
+            base: baseEnv,
+            workspace: context.activeWorkspace,
+            support: context.supportDirectory
+        )
+        let hermeticPython = env["VIOLET_HOST_PYTHON"].flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
+        let pythonPath = hermeticPython ?? Self.python(in: localRepo) ?? "/usr/bin/python3"
+        var args = [violetEmuScript.path, "build-app", cleanName, "--arch", arch, "--profile", "emu-fast"]
         if input.offline {
             args.append("--offline")
         }
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
 
         let res = try await Self.runSubprocess(
             executableURL: URL(fileURLWithPath: pythonPath),
@@ -3895,10 +3918,16 @@ extension Emulator {
             throw CapabilityError.unavailable("tools/agent_build.py not found in \(localRepo.path).")
         }
 
-        let pythonPath = Self.python(in: localRepo) ?? "/usr/bin/python3"
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        var baseEnv = ProcessInfo.processInfo.environment
+        baseEnv["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (baseEnv["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        var env = HermeticToolchain.shared.buildEnvironment(
+            base: baseEnv,
+            workspace: validatedWS,
+            support: context.supportDirectory
+        )
         env["VIOLET_AGENT_WORKSPACE"] = validatedWS.path
+        let hermeticPython = env["VIOLET_HOST_PYTHON"].flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
+        let pythonPath = hermeticPython ?? Self.python(in: localRepo) ?? "/usr/bin/python3"
 
         let res = try await Self.runSubprocess(
             executableURL: URL(fileURLWithPath: pythonPath),
@@ -4401,7 +4430,12 @@ struct PhonePanel: View {
     /// what is being built now, if anything
     let building: BuilderSummary?
     let close: () -> Void
+    @ObservedObject private var host = AppDelegate.shared
+    @ObservedObject private var promotions = AppDelegate.shared.promotionService
     @State private var showingControls = false
+    @State private var showingPromotionPopover = false
+    @State private var promotingAll = false
+    @State private var promotionNotice: String?
     @State private var quickText = ""
 
     var body: some View {
@@ -4447,9 +4481,81 @@ struct PhonePanel: View {
                 .padding(.bottom, 6)
             }
 
-            Spacer(minLength: 8)
-            screen.frame(maxWidth: .infinity)
-            Spacer(minLength: 8)
+            let activeDrafts = promotions.activePromotions
+            if !activeDrafts.isEmpty {
+                let phoneName = host.physicalPhone?.displayName ?? "Violet"
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Button {
+                            showingPromotionPopover.toggle()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(Violet.live)
+                                    .frame(width: 6, height: 6)
+                                Text("\(activeDrafts.count) ready for \(phoneName)")
+                                    .font(Violet.text(12).weight(.medium))
+                                    .foregroundStyle(Violet.ink)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Violet.inkSoft)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .popover(isPresented: $showingPromotionPopover, arrowEdge: .bottom) {
+                            PromotionStagingPopover(
+                                promotions: promotions,
+                                host: host,
+                                close: { showingPromotionPopover = false }
+                            )
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button(promotingAll ? "Sending…" : "Send") {
+                            promotingAll = true
+                            promotionNotice = nil
+                            host.promoteAllActiveToPhysicalPhone { _, msg in
+                                promotingAll = false
+                                promotionNotice = msg
+                            }
+                        }
+                        .buttonStyle(Pill(kind: .dark, height: 24))
+                        .disabled(promotingAll || host.physicalPhone == nil)
+                        .help(host.physicalPhone == nil ? "Pair a Violet phone first" : "Send staged Preview changes to \(phoneName)")
+                        .accessibilityIdentifier("promotion.send")
+
+                        Button("Revert") {
+                            promotionNotice = nil
+                            promotions.revertAllActive()
+                        }
+                        .buttonStyle(Pill(kind: .raised, height: 24))
+                        .disabled(promotingAll)
+                        .help("Revert staged Preview changes")
+                        .accessibilityIdentifier("promotion.revert")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Violet.line, lineWidth: 1))
+                    .accessibilityIdentifier("promotion.bar")
+
+                    if let promotionNotice, !promotionNotice.isEmpty {
+                        Text(promotionNotice)
+                            .font(Violet.text(11))
+                            .foregroundStyle(Violet.inkSoft)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.bottom, 8)
+                .transition(.opacity)
+            }
+
+            screen
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .layoutPriority(-1)
+                .padding(.vertical, 4)
 
             if emulator.state == .running {
                 HStack(spacing: 6) {
@@ -4535,6 +4641,192 @@ struct PhonePanel: View {
     }
 
     private var screen: some View { EmulatorScreen(emulator: emulator).frame(maxHeight: 610) }
+}
+
+private struct PromotionStagingPopover: View {
+    @ObservedObject var promotions: PromotionService
+    @ObservedObject var host: HostModel
+    let close: () -> Void
+    @State private var expandedDiffID: String?
+    @State private var busyID: String?
+    @State private var notice: String?
+
+    var body: some View {
+        let items = promotions.activePromotions
+        let phoneName = host.physicalPhone?.displayName ?? "Violet"
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Ready for \(phoneName)")
+                    .font(Violet.text(13).weight(.semibold))
+                    .foregroundStyle(Violet.ink)
+                Spacer()
+                Text("\(items.count)")
+                    .font(Violet.text(11).weight(.medium))
+                    .foregroundStyle(Violet.inkSoft)
+            }
+
+            if items.isEmpty {
+                Text("Preview and \(phoneName) are in sync.")
+                    .font(Violet.text(12))
+                    .foregroundStyle(Violet.inkSoft)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(items) { item in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text(item.title)
+                                        .font(Violet.text(12.5).weight(.medium))
+                                        .foregroundStyle(Violet.ink)
+                                    Text(kindLabel(item.kind))
+                                        .font(Violet.text(10.5))
+                                        .foregroundStyle(Violet.inkSoft)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Violet.fill))
+                                    Text("r\(item.revision)")
+                                        .font(Violet.text(10.5))
+                                        .foregroundStyle(Violet.inkFaint)
+                                    Spacer()
+                                    if item.state == .queued {
+                                        Text("Queued")
+                                            .font(Violet.text(10.5).weight(.medium))
+                                            .foregroundStyle(Violet.live)
+                                    } else if item.state == .promoting {
+                                        Text("Sending…")
+                                            .font(Violet.text(10.5).weight(.medium))
+                                            .foregroundStyle(Violet.live)
+                                    } else if item.state == .failed {
+                                        Text("Failed")
+                                            .font(Violet.text(10.5).weight(.medium))
+                                            .foregroundStyle(Color.red)
+                                    }
+                                }
+
+                                if !item.summary.isEmpty {
+                                    Text(item.summary)
+                                        .font(Violet.text(11.5))
+                                        .foregroundStyle(Violet.inkSoft)
+                                        .lineLimit(2)
+                                }
+
+                                if let err = item.lastError, !err.isEmpty {
+                                    Text(err)
+                                        .font(Violet.text(11))
+                                        .foregroundStyle(Color.red)
+                                        .lineLimit(2)
+                                }
+
+                                if expandedDiffID == item.id, let diff = item.diffSummary, !diff.isEmpty {
+                                    Text(diff)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(Violet.inkSoft)
+                                        .padding(6)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(Violet.fill))
+                                }
+
+                                HStack(spacing: 6) {
+                                    if let diff = item.diffSummary, !diff.isEmpty {
+                                        Button(expandedDiffID == item.id ? "Hide diff" : "Diff") {
+                                            expandedDiffID = (expandedDiffID == item.id) ? nil : item.id
+                                        }
+                                        .buttonStyle(Pill(kind: .raised, height: 24))
+                                    }
+                                    Spacer()
+                                    Button("Revert") {
+                                        promotions.revert(id: item.id)
+                                    }
+                                    .buttonStyle(Pill(kind: .raised, height: 24))
+                                    .disabled(busyID == item.id)
+
+                                    Button(busyID == item.id ? "Sending…" : "Send") {
+                                        busyID = item.id
+                                        notice = nil
+                                        host.promoteDraftToPhysicalPhone(id: item.id) { _, msg in
+                                            busyID = nil
+                                            notice = msg
+                                        }
+                                    }
+                                    .buttonStyle(Pill(kind: .dark, height: 24))
+                                    .disabled(busyID == item.id || host.physicalPhone == nil)
+                                }
+                            }
+                            .padding(8)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Violet.side))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Violet.line, lineWidth: 1))
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+            }
+
+            if let notice, !notice.isEmpty {
+                Text(notice)
+                    .font(Violet.text(11))
+                    .foregroundStyle(Violet.inkSoft)
+            }
+        }
+        .padding(12)
+        .frame(width: 300)
+    }
+
+    private func kindLabel(_ kind: PromotionKind) -> String {
+        switch kind {
+        case .app: return "App"
+        case .osOverlay: return "OS Overlay"
+        case .osFull: return "Custom OS"
+        }
+    }
+}
+
+/// Direct `CALayer` surface for 60 Hz emulator frames — avoids SwiftUI diffing and `Image` churn.
+private struct EmulatorSurfaceView: NSViewRepresentable {
+    let emulator: Emulator
+
+    final class SurfaceNSView: NSView {
+        weak var emulator: Emulator?
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layerContentsRedrawPolicy = .never
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override func makeBackingLayer() -> CALayer {
+            let l = CALayer()
+            l.contentsGravity = .resizeAspect
+            l.magnificationFilter = .trilinear
+            l.minificationFilter = .trilinear
+            l.actions = ["contents": NSNull()]
+            return l
+        }
+        deinit {
+            if let l = layer {
+                emulator?.detachSurface(l)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> SurfaceNSView {
+        let view = SurfaceNSView()
+        view.emulator = emulator
+        if let layer = view.layer {
+            emulator.attachSurface(layer)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: SurfaceNSView, context: Context) {
+        if nsView.emulator !== emulator {
+            if let layer = nsView.layer {
+                nsView.emulator?.detachSurface(layer)
+                nsView.emulator = emulator
+                emulator.attachSurface(layer)
+            } else {
+                nsView.emulator = emulator
+            }
+        }
+    }
 }
 
 /// The phone's screen, live: the emulator's frame in a phone's body, taps passed through; before it runs, what to do

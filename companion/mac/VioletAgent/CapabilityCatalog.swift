@@ -61,6 +61,7 @@ enum CapabilityAudience: String, Codable, Sendable, Hashable {
     case http
     case macChat
     case emulatorBuilder
+    case unifiedBuilder
     case ui
 }
 
@@ -942,7 +943,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/status",
             actionDiscriminator: nil,
             lane: .readFast,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Get live status of the Mac VioletOS emulator (running state, OS layer, boot health, pairing status, supportDir, control socket, and local VioletOS repoPath if available).",
             inputSchema: .object(properties: [:]),
             mutating: false
@@ -954,7 +955,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/start",
             actionDiscriminator: nil,
             lane: .lifecycle,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Start the VioletOS emulator if not already running.",
             inputSchema: .object(properties: [:]),
             mutating: true
@@ -978,7 +979,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/reboot",
             actionDiscriminator: nil,
             lane: .lifecycle,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Start or cleanly reboot the VioletOS emulator (reloading any updated initfs.cpio or qemu64.bin from disk).",
             inputSchema: .object(properties: [:]),
             mutating: true
@@ -1045,7 +1046,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/screenshot",
             actionDiscriminator: nil,
             lane: .readFast,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Capture a live 720x1600 PNG screenshot from the running VioletOS emulator framebuffer.",
             inputSchema: .object(properties: [
                 "source": .string(description: "Screenshot source (ram or phonelink)", enumValues: ["ram", "phonelink"]),
@@ -1080,7 +1081,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/input/tap",
             actionDiscriminator: nil,
             lane: .inputPower,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Tap the emulator screen at pixel coordinates (x, y).",
             inputSchema: .object(
                 properties: [
@@ -1099,7 +1100,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/input/swipe",
             actionDiscriminator: nil,
             lane: .inputPower,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Swipe across the emulator screen from (x1, y1) to (x2, y2).",
             inputSchema: .object(
                 properties: [
@@ -1120,7 +1121,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/input/home",
             actionDiscriminator: nil,
             lane: .inputPower,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Perform the VioletOS home swipe-up gesture on the emulator.",
             inputSchema: .object(properties: [:]),
             mutating: true
@@ -1132,7 +1133,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/logs",
             actionDiscriminator: nil,
             lane: .readFast,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Read recent emulator logs (serial, runtime, qemu, host, or agent).",
             inputSchema: .object(
                 properties: [
@@ -1150,7 +1151,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/os/status",
             actionDiscriminator: nil,
             lane: .readFast,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Inspect emulator OS layering, stock/override digests, and watchdog boot verification state.",
             inputSchema: .object(properties: [:]),
             mutating: false
@@ -1162,7 +1163,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/os/initfs/list",
             actionDiscriminator: nil,
             lane: .readFast,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "List entries inside the active or stock initfs.cpio archive.",
             inputSchema: .object(properties: [
                 "base": .string(description: "Archive base (active or stock)", enumValues: ["active", "stock"])
@@ -1176,7 +1177,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/os/initfs/patch",
             actionDiscriminator: nil,
             lane: .lifecycle,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Patch entries inside the mutable initfs.cpio OS override and optionally reboot the emulator cleanly.",
             inputSchema: .object(
                 properties: [
@@ -1207,7 +1208,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/os/apply",
             actionDiscriminator: nil,
             lane: .lifecycle,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Apply custom OS override artifacts (initfs.cpio, qemu64.bin, qemu64.json, rollback-floor) and optionally reboot.",
             inputSchema: .object(properties: [
                 "initfsPath": .string(description: "Path to custom initfs.cpio"),
@@ -1226,7 +1227,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/os/reset",
             actionDiscriminator: nil,
             lane: .lifecycle,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Reset the emulator OS override back to bundled Stock OS (preserving /data and installed user apps) and optionally reboot.",
             inputSchema: .object(properties: [
                 "reboot": .boolean(description: "Reboot emulator immediately if running", defaultValue: true)
@@ -1240,7 +1241,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/os/build-app",
             actionDiscriminator: nil,
             lane: .build,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Build a single built-in VioletOS app from the local checkout, optionally patch it into initfs.cpio, and reboot cleanly.",
             inputSchema: .object(
                 properties: [
@@ -1280,7 +1281,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/apps",
             actionDiscriminator: nil,
             lane: .readFast,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "List built-in ROM apps and user-installed apps on the VioletOS emulator.",
             inputSchema: .object(properties: [:]),
             mutating: false
@@ -1292,7 +1293,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/apps/build",
             actionDiscriminator: nil,
             lane: .build,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Build a workspace app (Python or Rust) for VioletOS inside a managed workspace.",
             inputSchema: .object(
                 properties: [
@@ -1313,7 +1314,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/apps/install",
             actionDiscriminator: nil,
             lane: .ramTransfer,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Install a user app (VBDL1 bundle, ELF binary, or Python script) onto the running emulator, or patch a built-in ROM app.",
             inputSchema: .object(
                 properties: [
@@ -1337,7 +1338,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/apps/launch",
             actionDiscriminator: nil,
             lane: .inputPower,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Launch an installed or built-in app on the VioletOS emulator.",
             inputSchema: .object(
                 properties: [
@@ -1354,7 +1355,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/apps/uninstall",
             actionDiscriminator: nil,
             lane: .ramTransfer,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Uninstall a user app from the VioletOS emulator.",
             inputSchema: .object(
                 properties: [
@@ -1422,7 +1423,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/input/text",
             actionDiscriminator: nil,
             lane: .inputPower,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Inject UTF-8 text into the focused guest app via the VSHM command ring.",
             inputSchema: .object(
                 properties: [
@@ -1439,7 +1440,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/input/key",
             actionDiscriminator: nil,
             lane: .inputPower,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Send a hardware/HID key event via the VSHM command ring.",
             inputSchema: .object(
                 properties: [
@@ -1457,7 +1458,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/input/multitouch",
             actionDiscriminator: nil,
             lane: .inputPower,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Send up to 6 simultaneous touch contacts via the VSHM display touch ring.",
             inputSchema: .object(
                 properties: [
@@ -1485,7 +1486,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/shm/stats",
             actionDiscriminator: nil,
             lane: .readFast,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Read live VSHM shared-memory ring status, telemetry, and latency stats.",
             inputSchema: .object(properties: [:]),
             mutating: false
@@ -1497,7 +1498,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/ui/tree",
             actionDiscriminator: nil,
             lane: .readFast,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Read the live VioletOS semantic UI tree (violet.ui_tree.v1), active app, lock/compositor state, and element screen-space bounds.",
             inputSchema: .object(properties: [:]),
             mutating: false
@@ -1509,7 +1510,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/ui/tap",
             actionDiscriminator: nil,
             lane: .inputPower,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Tap a VioletOS UI element by semantic id, package, or label (resolves live bounds from ui-tree, zero hardcoded coordinates).",
             inputSchema: .object(
                 properties: [
@@ -1528,7 +1529,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/ui/region-color",
             actionDiscriminator: nil,
             lane: .readFast,
-            audiences: [.http, .macChat, .emulatorBuilder, .ui],
+            audiences: [.http, .macChat, .emulatorBuilder, .unifiedBuilder, .ui],
             summary: "Sample inset interior pixels of a semantic UI element or device rect directly from guest.ram framebuffer and return dominant HSV hue/RGB.",
             inputSchema: .object(
                 properties: [
@@ -1547,7 +1548,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/apps/hotswap",
             actionDiscriminator: nil,
             lane: .ramTransfer,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Live RAM hot-swap a built-in VioletOS app ELF via VHSP (zero reboot) and optionally persist to initfs override.",
             inputSchema: .object(
                 properties: [
@@ -1570,7 +1571,7 @@ enum CapabilityCatalog {
             httpPath: "/v1/apps/rollback",
             actionDiscriminator: nil,
             lane: .ramTransfer,
-            audiences: [.http, .macChat, .ui],
+            audiences: [.http, .macChat, .unifiedBuilder, .ui],
             summary: "Rollback a hot-swapped built-in app to last-known-good or bundled stock.",
             inputSchema: .object(
                 properties: [
@@ -1638,6 +1639,11 @@ enum CapabilityCatalog {
         specs
             .filter { $0.audiences.contains(audience) }
             .map { $0.codexToolDefinition() }
+    }
+
+    /// Returns `.unifiedBuilder` when OS workspace modification is permitted, otherwise `.emulatorBuilder`.
+    static func builderAudience(canModifyOS: Bool) -> CapabilityAudience {
+        canModifyOS ? .unifiedBuilder : .emulatorBuilder
     }
 
     static func capabilitiesManifest(authRequired: Bool) -> CapabilityListOutput {

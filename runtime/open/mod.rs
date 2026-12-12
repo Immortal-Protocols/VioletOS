@@ -106,6 +106,7 @@ pub mod timesync;
 pub mod tz;
 pub mod update;
 pub mod hotswap;
+pub mod overlay;
 pub mod lock;
 pub mod power;
 
@@ -409,6 +410,7 @@ pub struct Runtime {
     screen_access: snapshot::ScreenAccess,
     pub ephemeral_settings: alloc::collections::BTreeMap<String, String>,
     pub hotswap: hotswap::State,
+    pub overlay: overlay::State,
     /// Last time `poll_runtime` kicked idle `/data` write-back (`last_flush_ns`)
     /// and polled `GET FOCUS` (`last_focus_ns`), plus the lock state sent.
     last_flush_ns: u64,
@@ -564,6 +566,7 @@ impl Runtime {
         // The pages apps may map (system/procmgr/frames.rs): the pool less
         // the heaps below and the unpacked image above. Until this, none.
         memory::seal();
+        let base_os_digest = sentinel::sha256(image);
         let mut fs = Files::new(image);
         // The volume is encrypted (services/storage/mount.rs): its key first.
         // A passcode locks the phone before anything is shown, and /data and
@@ -660,6 +663,7 @@ impl Runtime {
             screen_access: snapshot::ScreenAccess::default(),
             ephemeral_settings: alloc::collections::BTreeMap::new(),
             hotswap: hotswap::State::new(),
+            overlay: overlay::State::new(base_os_digest),
             wifi: wifi::Wifi::default(),
             location: location::Location::default(),
             frames: frames::Frames::default(),
@@ -684,6 +688,7 @@ impl Runtime {
         btlink::data_ready();
         self.store = appstore::Store::load(self.fs.local_mut(), &mut data::AppWindow);
         self.book = manifest::Book::load(&mut self.fs);
+        self.overlay_load();
         // The Shield's mode is read from /data again (guard.rs).
         self.shield.loaded = false;
         if !listed {
@@ -828,6 +833,19 @@ impl Runtime {
         }
     }
 
+    /// Whether `path` (with content digest `digest`) is an active,
+    /// P-256-verified personal `/apps/*` overlay.
+    pub(crate) fn is_overlay_authentic(&self, path: &str, digest: &[u8; 32]) -> bool {
+        self.overlay.is_authentic(path, digest)
+    }
+
+    /// Whether `path` (with content digest `digest`) is backed by an
+    /// authenticated runtime layer (either QEMU VHSP hotswap or a signed
+    /// personal `/apps/*` overlay) and therefore keeps `Origin::Image` trust.
+    pub(crate) fn is_authentic_layer(&self, path: &str, digest: &[u8; 32]) -> bool {
+        self.is_hotswap_authentic(path, digest) || self.is_overlay_authentic(path, digest)
+    }
+
     #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
     #[inline(always)]
     pub fn hotswap_init_boot(&mut self) {}
@@ -927,7 +945,7 @@ impl Runtime {
             None => self.fs.contents(&program).ok_or("not a file")?,
         };
         let digest = via.or(preset_digest).unwrap_or_else(|| sentinel::sha256(image));
-        let authentic = self.is_hotswap_authentic(&program, &digest);
+        let authentic = self.is_authentic_layer(&program, &digest);
         let new_hash = !authentic && (self.fs.from_layer(&program) || owned_first.is_some() || via.is_some());
         let owner = self.shield_owner(path, &digest, caller); // Violet Shield
         let measured = program.clone();
@@ -1337,10 +1355,14 @@ impl Runtime {
         self.shield.ring.emit(ev);
         if self.foreground == Some(index) {
             self.foreground = None;
+            let now = sys::now_ns();
             let skip_shell = meta.as_ref().is_some_and(|(p, pid, ec, _, _)| {
-                !self.hotswap.suppress_reap
-                    && self.hotswap.should_rollback_on_reap(p, *pid, *ec, sys::now_ns())
-                    && p == HOME_APP
+                let hotswap_rb = !self.hotswap.suppress_reap
+                    && self.hotswap.should_rollback_on_reap(p, *pid, *ec, now);
+                let overlay_rb = !self.overlay.suppress_reap
+                    && (self.overlay.pending.as_ref().is_some_and(|x| x.path == *p && x.new_pid == *pid)
+                        || self.overlay.probation.as_ref().is_some_and(|x| x.path == *p && x.pid == *pid && now < x.until_ns));
+                (hotswap_rb || overlay_rb) && p == HOME_APP
             });
             if !skip_shell {
                 self.show_home();
@@ -1354,6 +1376,7 @@ impl Runtime {
         }
         if let Some((path, pid, exit_code, was_home, was_front)) = meta {
             self.on_hotswap_reaped(index, &path, pid, exit_code, was_home, was_front);
+            self.on_overlay_reaped(&path, pid, exit_code, was_home, was_front);
         }
     }
 
@@ -2039,6 +2062,7 @@ impl Runtime {
         self.usb_requests();
         self.usb_installs();
         self.hotswap_poll(t0);
+        self.overlay_poll(t0);
         // (A large bundle found at start is hashed a window at a time as
         // Storage reads it, and mounted once it checks out: `page_ins`.)
         let t1 = sys::now_ns();
@@ -2500,7 +2524,9 @@ impl Runtime {
                 self.last_sentinel = now;
                 self.shield_tick(now);
             }
-            self.hotswap_poll(sys::now_ns());
+            let poll_now = sys::now_ns();
+            self.hotswap_poll(poll_now);
+            self.overlay_poll(poll_now);
             if handled == 0 {
                 busy_since = 0;
                 self.idle(now);
@@ -2649,6 +2675,9 @@ impl Runtime {
         }
         #[cfg(all(qemu_board, target_arch = "aarch64"))]
         if let Some(d) = self.hotswap.next_deadline() {
+            wake = wake.min(d);
+        }
+        if let Some(d) = self.overlay.next_deadline() {
             wake = wake.min(d);
         }
         wake.min(now + 50_000_000)
@@ -3062,10 +3091,14 @@ pub fn run() -> ! {
             let rt = unsafe { &mut *(runtime as *mut Runtime) };
             rt.recover(served);
             rt.hotswap_on_warm_restart();
+            rt.overlay_on_warm_restart();
             rt.run()
         }
     }
     let rt = boot();
+    if trusted_ui::opened() {
+        rt.overlay_load();
+    }
     rt.hotswap_init_boot();
     contain::STATE.settle(rt as *mut Runtime as usize);
     rt.run()

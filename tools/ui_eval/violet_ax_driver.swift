@@ -229,7 +229,7 @@ func findElements(in root: AXUIElement, query: Query, limit: Int = 64) -> [AXUIE
 
 // MARK: - Actions
 
-func clickElement(_ el: AXUIElement) -> [String: Any] {
+func clickElement(_ el: AXUIElement, allowHidFallback: Bool = false) -> [String: Any] {
     let actions = axActions(el)
     if actions.contains(kAXPressAction as String) {
         let err = AXUIElementPerformAction(el, kAXPressAction as CFString)
@@ -243,7 +243,10 @@ func clickElement(_ el: AXUIElement) -> [String: Any] {
             return ["ok": true, "method": "AXConfirm", "element": elementSummary(el)]
         }
     }
-    // Dynamic live-bounds fallback ONLY when AXPress is unavailable (never hardcoded coords).
+    guard allowHidFallback else {
+        return fail("ax_press_unavailable", "Element has no AXPress/AXConfirm action and HID mouse fallback is disabled to avoid hijacking the user's cursor.", extra: ["element": elementSummary(el)])
+    }
+    // Dynamic live-bounds fallback ONLY when explicitly opted in via allowHidFallback.
     guard let frame = axFrame(el), frame.width > 0, frame.height > 0 else {
         return fail("click_failed", "Element has no AXPress action and no valid AXFrame.", extra: ["element": elementSummary(el)])
     }
@@ -258,13 +261,16 @@ func clickElement(_ el: AXUIElement) -> [String: Any] {
     return ["ok": true, "method": "CGEventDynamicCenter", "point": ["x": pt.x, "y": pt.y], "element": elementSummary(el)]
 }
 
-func setTextElement(_ el: AXUIElement, text: String, pressReturn: Bool) -> [String: Any] {
-    _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+func setTextElement(_ el: AXUIElement, text: String, pressReturn: Bool, allowHidFallback: Bool = false) -> [String: Any] {
     let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef)
     var method = "AXValue"
     if err != .success {
-        // Fallback: focus + CGEvent unicode typing if SwiftUI TextField rejects direct AXValue write.
-        _ = clickElement(el)
+        guard allowHidFallback else {
+            return fail("ax_value_unavailable", "AXValue error \(err.rawValue) and HID keyboard fallback is disabled to avoid stealing focus.", extra: ["element": elementSummary(el)])
+        }
+        // Fallback: focus + CGEvent unicode typing ONLY when explicitly opted in.
+        _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        _ = clickElement(el, allowHidFallback: true)
         let utf16 = Array(text.utf16)
         if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
            let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
@@ -278,10 +284,16 @@ func setTextElement(_ el: AXUIElement, text: String, pressReturn: Bool) -> [Stri
         }
     }
     if pressReturn {
-        if let down = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true),
-           let up = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false) {
+        let actions = axActions(el)
+        if actions.contains(kAXConfirmAction as String),
+           AXUIElementPerformAction(el, kAXConfirmAction as CFString) == .success {
+            method += "+AXConfirm"
+        } else if allowHidFallback,
+                  let down = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false) {
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
+            method += "+CGEventReturn"
         }
     }
     return ["ok": true, "method": method, "element": elementSummary(el)]
@@ -403,9 +415,10 @@ func dispatch(_ req: [String: Any]) -> [String: Any] {
             return fail("not_found", "No matching AX element.", extra: ["id": q.id as Any, "role": q.role as Any, "title": q.title as Any])
         }
         let target = matches[q.index]
+        let allowHid = req["allowHidFallback"] as? Bool ?? req["allow_hid_fallback"] as? Bool ?? false
         switch cmd {
         case "click":
-            return clickElement(target)
+            return clickElement(target, allowHidFallback: allowHid)
         case "read":
             var out = elementSummary(target)
             out["childrenText"] = collectText(target, maxDepth: 6)
@@ -413,7 +426,7 @@ func dispatch(_ req: [String: Any]) -> [String: Any] {
         case "set-text", "set_text":
             let text = req["text"] as? String ?? ""
             let pressReturn = req["pressReturn"] as? Bool ?? req["press_return"] as? Bool ?? false
-            return setTextElement(target, text: text, pressReturn: pressReturn)
+            return setTextElement(target, text: text, pressReturn: pressReturn, allowHidFallback: allowHid)
         default:
             return fail("unknown_cmd", "Unsupported command.")
         }
