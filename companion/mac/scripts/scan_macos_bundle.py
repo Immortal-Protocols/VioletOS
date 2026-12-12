@@ -401,7 +401,7 @@ def scan_bundle(
                 ):
                     if not ents.get(req_ent):
                         local_probs.append(f"Missing required entitlement {req_ent} on {rel}")
-            if rel == "Contents/Helpers/toolchain/bin/rustc":
+            if rel in ("Contents/Helpers/toolchain/bin/rustc", "Contents/Helpers/toolchain/bin/python-speech"):
                 req_ent = "com.apple.security.cs.disable-library-validation"
                 if not ents.get(req_ent):
                     local_probs.append(f"Missing required entitlement {req_ent} on {rel}")

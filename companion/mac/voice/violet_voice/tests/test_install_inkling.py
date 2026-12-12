@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import signal
 import subprocess
 import sys
@@ -38,6 +39,13 @@ def make_tar_gz(entries: dict[str, bytes]) -> bytes:
             info.mode = 0o755 if name.endswith("nano") else 0o644
             tar.addfile(info, io.BytesIO(content))
     return buf.getvalue()
+
+
+class ProductionPins(unittest.TestCase):
+    def test_runtime_hashes_are_full_sha256_values(self):
+        installer = runpy.run_path(str(SCRIPT_PATH))
+        for key in ("RUNTIME_SOURCE_SHA256", "RUNTIME_BINARY_SHA256"):
+            self.assertRegex(installer[key], r"^[0-9a-f]{64}$", key)
 
 
 class FixtureServer:

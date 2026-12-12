@@ -174,7 +174,11 @@ export class Codex extends EventEmitter {
   }
 
   async verifyVoiceAccount() {
-    const account = await this.rpc('account/read', { refreshToken: true });
+    // Mac chat and voice share CODEX_HOME. Avoid competing refreshes on startup.
+    let account = await this.rpc('account/read', { refreshToken: false });
+    if (account.account?.type !== 'chatgpt') {
+      account = await this.rpc('account/read', { refreshToken: true });
+    }
     if (account.account?.type !== 'chatgpt') {
       throw Object.assign(Error('Sign in with ChatGPT is required'), { code: 'chatgpt_login_required' });
     }

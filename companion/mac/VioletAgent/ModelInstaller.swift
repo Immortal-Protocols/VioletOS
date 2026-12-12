@@ -306,6 +306,9 @@ enum ModelInstallErrorClassifier {
         logTail: String?
     ) -> (message: String, resumable: Bool) {
         let resumable = payload?.resumable ?? (unit == .inkling)
+        if unit == .speechStack && payload?.errorCode?.lowercased() == "missing_tool" {
+            return (SpeechSetupPython.unavailableMessage, false)
+        }
         if let msg = payload?.error?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
             return (msg, resumable)
         }
@@ -323,8 +326,6 @@ enum ModelInstallErrorClassifier {
                 return ("An incomplete \(unit.displayName) folder is already present. Remove it and retry.", false)
             case "locked":
                 return ("Another installation for \(unit.displayName) is already running.", resumable)
-            case "missing_tool":
-                return ("Python 3.12 is required to install local voice models. Install Python 3.12 and retry.", false)
             case "cancelled":
                 return ("Installation was cancelled.", resumable)
             default:
@@ -347,7 +348,7 @@ enum ModelInstallErrorClassifier {
             return ("A downloaded file failed verification. Retry to download it again.", resumable)
         }
         if lower.contains("python 3.12 not found") || lower.contains("python3.12: command not found") {
-            return ("Python 3.12 is required to install local voice models. Install Python 3.12 and retry.", false)
+            return (SpeechSetupPython.unavailableMessage, false)
         }
         if lower.contains("401") || lower.contains("403") || lower.contains("404") || lower.contains("500") || lower.contains("502") || lower.contains("503") {
             return ("The download server returned an error while fetching \(unit.displayName). Retry in a moment.", resumable)
@@ -407,6 +408,51 @@ protocol ModelInstallExecutor: Sendable {
     func hasResumablePartialData(unit: ModelInstallUnit) -> Bool
 }
 
+// Shared by the installer coordinator and the legacy voice setup entry point.
+// A distributed app carries its interpreter. Only checkout builds search host tools.
+enum SpeechSetupPython {
+    static let unavailableMessage = "The speech installer is missing a component. Update Violet and try again."
+
+    static func executable(
+        repo: URL,
+        support: URL,
+        bundleURL: URL = Bundle.main.bundleURL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String? {
+        for key in ["VOICE_PYTHON", "ROSE_PYTHON"] {
+            if let value = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return value
+            }
+        }
+        let fm = FileManager.default
+        let development = fm.fileExists(atPath: repo.appendingPathComponent(".git").path)
+            || bundleURL.pathExtension != "app"
+        if let value = environment["VIOLET_TOOLCHAIN_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+            let root = URL(fileURLWithPath: (value as NSString).expandingTildeInPath)
+            for name in ["python-speech", "python3.12"] {
+                let path = root.appendingPathComponent("bin/" + name).path
+                if fm.isExecutableFile(atPath: path) { return path }
+            }
+        }
+        var roots = [bundleURL.appendingPathComponent("Contents/Helpers/toolchain"),
+                     support.appendingPathComponent("toolchain/active")]
+        if development { roots.append(repo.appendingPathComponent("build/toolchain/staged")) }
+        for root in roots {
+            // The speech helper permits loading the signed app's native ML packages.
+            // General build Python keeps its stricter signing configuration.
+            for name in development ? ["python-speech", "python3.12"] : ["python-speech"] {
+                let path = root.appendingPathComponent("bin/" + name).path
+                if fm.isExecutableFile(atPath: path) { return path }
+            }
+        }
+        guard development else { return nil }
+        var candidates = [repo.appendingPathComponent("build/sel4/venv/bin/python3.12").path]
+        candidates += (environment["PATH"] ?? "").split(separator: ":").map { "\($0)/python3.12" }
+        candidates += ["/opt/homebrew/bin/python3.12", "/usr/local/bin/python3.12"]
+        return candidates.first { $0.hasPrefix("/") && fm.isExecutableFile(atPath: $0) }
+    }
+}
+
 // MARK: - Live Process Executor
 
 final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable {
@@ -417,6 +463,7 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
         let inklingAssetsDirectory: URL
         let environment: [String: String]
         let pollIntervalSeconds: TimeInterval
+        let bundleURL: URL
 
         init(
             repo: URL,
@@ -424,7 +471,8 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
             voiceEnvironmentTarget: URL,
             inklingAssetsDirectory: URL,
             environment: [String: String] = ProcessInfo.processInfo.environment,
-            pollIntervalSeconds: TimeInterval = 0.2
+            pollIntervalSeconds: TimeInterval = 0.2,
+            bundleURL: URL = Bundle.main.bundleURL
         ) {
             self.repo = repo
             self.support = support
@@ -432,6 +480,7 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
             self.inklingAssetsDirectory = inklingAssetsDirectory
             self.environment = environment
             self.pollIntervalSeconds = pollIntervalSeconds
+            self.bundleURL = bundleURL
         }
     }
 
@@ -559,12 +608,6 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
         return env
     }
 
-    private func executable(_ name: String, in env: [String: String]) -> String? {
-        env["PATH"]?.split(separator: ":").map { "\($0)/\(name)" }.first {
-            $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0)
-        }
-    }
-
     private func execute(
         unit: ModelInstallUnit,
         config: Configuration,
@@ -580,59 +623,34 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
             try? fm.removeItem(at: progressFile.appendingPathExtension("tmp"))
         }
 
-        if unit == .speechStack {
-            let env = sanitizedEnvironment(overrides: [:])
-            if env["VOICE_PYTHON"] == nil && env["ROSE_PYTHON"] == nil && executable("python3.12", in: env) == nil {
-                guard let brew = executable("brew", in: env) else {
-                    return .failed(
-                        message: "Python 3.12 is required to install local voice models. Install Homebrew and Python 3.12, then retry.",
-                        resumable: false
-                    )
-                }
-                onEvent(ModelInstallEvent(
-                    phase: .preparing,
-                    detail: "Installing Python 3.12 prerequisite via Homebrew…",
-                    hasResumableData: false
-                ))
-                let brewResult = runProcess(
-                    executable: brew,
-                    arguments: ["install", "python@3.12"],
-                    logFile: logFile,
-                    append: false,
-                    environment: env,
-                    progressFile: nil,
-                    unit: unit,
-                    token: token,
-                    onEvent: onEvent
-                )
-                if token.isCancelled {
-                    return .cancelled(resumable: false)
-                }
-                if brewResult.exitCode != 0 {
-                    return .failed(
-                        message: "Couldn’t install Python 3.12 prerequisite. See model-setup.log and retry.",
-                        resumable: false
-                    )
-                }
-            }
-        }
-
         let executablePath: String
         let arguments: [String]
         let overrides: [String: String]
         switch unit {
         case .inkling:
             let script = config.repo.appendingPathComponent("companion/mac/voice/install_inkling.py")
-            executablePath = "/usr/bin/python3"
+            let bundled = config.bundleURL.appendingPathComponent("Contents/Helpers/toolchain/bin/python3.12")
+            if fm.isExecutableFile(atPath: bundled.path) {
+                executablePath = bundled.path
+            } else if config.bundleURL.pathExtension != "app" || fm.fileExists(atPath: config.repo.appendingPathComponent(".git").path) {
+                executablePath = "/usr/bin/python3"
+            } else {
+                return .failed(message: "The Inkling installer is missing a component. Update Violet and try again.", resumable: false)
+            }
             arguments = [script.path, config.inklingAssetsDirectory.path, "--progress-file", progressFile.path]
-            overrides = ["VIOLET_INKLING_PROGRESS_PATH": progressFile.path]
+            overrides = ["VIOLET_INKLING_PROGRESS_PATH": progressFile.path, "PYTHONDONTWRITEBYTECODE": "1"]
         case .speechStack:
+            guard let python = SpeechSetupPython.executable(repo: config.repo, support: config.support,
+                bundleURL: config.bundleURL, environment: config.environment) else {
+                return .failed(message: SpeechSetupPython.unavailableMessage, resumable: false)
+            }
             let script = config.repo.appendingPathComponent("companion/mac/voice/setup.sh")
             executablePath = "/bin/bash"
             arguments = [script.path]
             overrides = [
                 "VIOLET_MODEL_PROGRESS_PATH": progressFile.path,
                 "VOICE_ENV": config.voiceEnvironmentTarget.path,
+                "VOICE_PYTHON": python,
             ]
         }
 

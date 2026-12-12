@@ -23,7 +23,7 @@ VERSION = "0.3.76"
 MODEL_URL = "https://huggingface.co/mlx-community/Inkling-2-Mini-4bit"
 MODEL_REVISION = "9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62"
 RUNTIME_BINARY_SHA256 = "05e0cd457c86f947d4d37fa9d0b40138a76e777a9a8cd14d9f42f7487dbaf11e"
-RUNTIME_SOURCE_SHA256 = "f9dce5ffb36caab48687d15f7db3b1c6f210178a4a4ee9a0b3d5279"
+RUNTIME_SOURCE_SHA256 = "f9dce5ffb36caab48687d15f7db3b1c6f210178a4e9dd798a4a4ee9a0b3d5279"
 
 
 class InstallError(Exception):

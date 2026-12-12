@@ -294,7 +294,7 @@ def assemble_app(
                     rel = p.relative_to(out_app).as_posix()
                     if p.name.startswith("codex"):
                         cmd += ["--entitlements", str(codex_ent)]
-                    elif rel == "Contents/Helpers/toolchain/bin/rustc":
+                    elif rel in ("Contents/Helpers/toolchain/bin/rustc", "Contents/Helpers/toolchain/bin/python-speech"):
                         cmd += ["--entitlements", str(rustc_ent)]
                     subprocess.run([*cmd, str(p)], check=True, capture_output=True)
 

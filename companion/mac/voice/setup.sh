@@ -7,14 +7,17 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 env="${VOICE_ENV:-$repo/build/voice-env}"
-python="${VOICE_PYTHON:-$(command -v python3.12 || echo /opt/homebrew/bin/python3.12)}"
+python="${VOICE_PYTHON:-${ROSE_PYTHON:-$(command -v python3.12 || true)}}"
+# Never cache bytecode in the signed application. Keep setup isolated from user site packages.
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+unset PYTHONHOME PYTHONPATH
 progress_path="${VIOLET_MODEL_PROGRESS_PATH:-}"
 child_pid=""
 
 emit_progress() {
   [[ -n "$progress_path" ]] || return 0
   local phase="$1" title="$2" detail="$3" step="$4" error_msg="${5:-}" error_code="${6:-}"
-  /usr/bin/python3 - "$progress_path" "$phase" "$title" "$detail" "$step" "$error_msg" "$error_code" <<'PY' 2>/dev/null || true
+  "$python" -B - "$progress_path" "$phase" "$title" "$detail" "$step" "$error_msg" "$error_code" <<'PY' 2>/dev/null || true
 import json, sys, time
 from pathlib import Path
 path = Path(sys.argv[1])
@@ -58,22 +61,30 @@ run_step() {
 }
 
 if [[ ! -x "$python" ]]; then
-  emit_progress "failed" "Python 3.12 required" "Python 3.12 was not found. Install Python 3.12 and retry." 1 "Python 3.12 was not found. Install Python 3.12 and retry." "missing_tool"
-  echo "Python 3.12 not found at $python" >&2
+  echo "Speech runtime missing. Update Violet and retry." >&2
   exit 1
 fi
 
-if [[ ! -x "$env/bin/python" ]]; then
-  emit_progress "preparing" "Preparing voice environment" "Creating isolated Python environment…" 1
-  run_step "$python" -m venv "$env"
+# venv preserves existing interpreter aliases, even stale links into a moved app.
+# Recreate only those links when switching to the signed Speech helper, keeping packages.
+if [[ "$python" == */python-speech && -f "$env/pyvenv.cfg" && ! "$env/bin/python" -ef "$python" ]]; then
+  for alias in python python3 python3.12 python-speech; do
+    if [[ -L "$env/bin/$alias" ]]; then
+      unlink "$env/bin/$alias"
+    fi
+  done
 fi
 
-emit_progress "installing" "Installing voice runtime" "Updating Python packaging tools…" 1
-run_step "$env/bin/pip" install -q -U pip
+# A cancelled venv creation may leave a valid interpreter without pip.
+if [[ ! -x "$env/bin/python" ]] || ! "$env/bin/python" -B -m pip --version >/dev/null 2>&1; then
+  emit_progress "preparing" "Preparing Speech" "Setting up the local speech tools…" 1
+  run_step "$python" -B -m venv "$env"
+fi
 
-emit_progress "installing" "Installing voice runtime" "Installing MLX speech packages…" 1
-run_step "$env/bin/pip" install -q -r "$here/requirements.txt"
+emit_progress "installing" "Installing Speech" "Installing speech packages…" 1
+run_step "$env/bin/python" -B -m pip install --disable-pip-version-check --only-binary=:all: -q -r "$here/requirements.txt"
 
-run_step "$env/bin/python" "$here/violet_voice/download_models.py"
-command -v node >/dev/null || echo "Install Node if using Codex CLI mode: brew install node" >&2
+# Detect native extension loading failures before downloading models or marking Speech ready.
+run_step "$env/bin/python" -B -c 'import mlx.core, numpy, soundfile, cryptography.hazmat.bindings._rust'
+run_step "$env/bin/python" -B "$here/violet_voice/download_models.py"
 echo "Violet voice environment ready: $env"
