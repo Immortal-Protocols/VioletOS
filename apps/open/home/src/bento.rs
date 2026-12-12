@@ -1468,7 +1468,6 @@ impl Home {
         Rect::new(0, r.y0, violet::W as i32, violet::H as i32)
     }
 
-    /// Search's caret, after what was typed in the field at rest (device px).
     /// Studio's field (owner-keyboard): the grey field, a magnifier, the words (the name grey
     /// before anything is typed), the clear disc with something typed, the round black key.
     fn draw_studio_field(&self, canvas: &mut Canvas, state: &State, field: Rect, dy: i32) {
@@ -1486,7 +1485,8 @@ impl Home {
         let words_top = top + (STUDIO_FIELD_H - style.line) / 2.0;
         let was = canvas.clip();
         canvas.set_clip(was.intersect(fp::bounds(STUDIO_WORDS_X, top, STUDIO_CLEAR.0 - 14.0 - STUDIO_WORDS_X, STUDIO_FIELD_H).offset(0, 0)));
-        self.fonts.label(canvas, style, if placeholder { "Search or ask" } else { &self.query }, STUDIO_WORDS_X, words_top, if placeholder { st::TILE_INK } else { st::INK });
+        let (words_x, _) = self.studio_search_positions();
+        self.fonts.label(canvas, style, if placeholder { "Search or ask" } else { &self.query }, words_x, words_top, if placeholder { st::TILE_INK } else { st::INK });
         canvas.set_clip(was);
         if !placeholder {
             let (x, r) = STUDIO_CLEAR;
@@ -1496,19 +1496,28 @@ impl Home {
             let a = 3.5 * fp::SCALE;
             canvas.line(ccx - a, ccy - a, ccx + a, ccy + a, 1.5 * fp::SCALE, 0xFFFFFFFF);
             canvas.line(ccx + a, ccy - a, ccx - a, ccy + a, 1.5 * fp::SCALE, 0xFFFFFFFF);
-            if self.searching && !self.no_caret {
-                canvas.fill(self.caret().offset(0, dy), st::INK);
-            }
         }
-        // (9 Dec: no microphone key in Studio's field)
+        if self.searching && !self.no_caret {
+            canvas.fill(self.caret().offset(0, dy), st::INK);
+        }
+    }
+
+    // Keep the insertion point clear of the placeholder and scroll long queries past the magnifier.
+    fn studio_search_positions(&self) -> (f32, f32) {
+        if self.query.is_empty() {
+            return (STUDIO_WORDS_X, STUDIO_WORDS_X - 4.0);
+        }
+        let end = STUDIO_WORDS_X + self.fonts.width(fp::studio::text_style(), &self.query) + 1.0;
+        let scroll = (end - (STUDIO_CLEAR.0 - 17.0)).max(0.0);
+        (STUDIO_WORDS_X - scroll, end - scroll)
     }
 
     pub fn caret(&self) -> Rect {
         if fp::studio::on() {
             let top = field().y0 as f32 / fp::SCALE;
             let style = fp::studio::text_style();
-            let x = STUDIO_WORDS_X + if self.query.is_empty() { 0.0 } else { self.fonts.width(style, &self.query) + 1.0 };
-            return fp::bounds(x, top + (STUDIO_FIELD_H - style.line) / 2.0, 1.5, style.line);
+            let (_, x) = self.studio_search_positions();
+            return fp::bounds(x, top + (STUDIO_FIELD_H - style.line) / 2.0, 2.0, style.line);
         }
         let top = field().y0 as f32 / fp::SCALE;
         let x = layout::MARGIN + space::S16 + if self.query.is_empty() { 0.0 } else { self.fonts.width(fp::t().label, &self.query) };
@@ -1519,14 +1528,7 @@ impl Home {
     /// open: its last frame is search without the caret). Returns where it was drawn.
     pub fn draw_caret(&self, canvas: &mut Canvas) -> Rect {
         let r = self.caret();
-        // (Studio: black, and only once something is typed, as the reference shows the field)
-        if fp::studio::on() {
-            if !self.query.is_empty() {
-                canvas.fill(r, fp::studio::INK);
-            }
-            return r;
-        }
-        canvas.fill(r, fp::look().boxes.accent);
+        canvas.fill(r, if fp::studio::on() { fp::studio::INK } else { fp::look().boxes.accent });
         r
     }
 
@@ -2007,6 +2009,33 @@ mod resize_tests {
 #[cfg(test)]
 mod phone_tests {
     use super::*;
+
+    #[test]
+    fn studio_search_shows_insertion_point_before_typing_and_after_clear() {
+        let _look = fp::look::hold_worn();
+        fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("theme", "studio")]));
+        let state = crate::pull::tests::state();
+        let mut home = Home::new();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        for query in ["", "maps", &"w".repeat(60), ""] {
+            home.query = query.to_owned();
+            let r = home.caret();
+            assert!(r.x1 < fp::px(STUDIO_CLEAR.0 - STUDIO_CLEAR.1));
+            let pixel = |cv: &Canvas| cv.get(r.x0, (r.y0 + r.y1) / 2);
+            home.searching = false;
+            home.draw_studio_field(&mut cv, &state, field(), 0);
+            assert_eq!(pixel(&cv), fp::studio::TILE);
+            home.searching = true;
+            home.no_caret = true;
+            home.draw_studio_field(&mut cv, &state, field(), 0);
+            assert_eq!(pixel(&cv), fp::studio::TILE);
+            home.draw_caret(&mut cv);
+            assert_eq!(pixel(&cv), fp::studio::INK);
+            home.no_caret = false;
+            home.draw_studio_field(&mut cv, &state, field(), 0);
+            assert_eq!(pixel(&cv), fp::studio::INK);
+        }
+    }
 
     #[test]
     fn all_apps_pack_into_half_tiles_for_odd_and_even_counts() {
