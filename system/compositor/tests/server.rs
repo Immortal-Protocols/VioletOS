@@ -3736,3 +3736,91 @@ fn every_scanout_pixel_mutation_bumps_seq_and_covers_changed_rows() {
     call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0));
     check_step("wake lock redraw", &mut p, &mut snap, &mut last_seq);
 }
+
+#[test]
+fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
+    let status: u32 = (1 << 31) | (3 * 60 + 28) | (1 << 16) | (1 << 17) | (87 << 18);
+    let (mut d, mut p) = phone(None);
+
+    let send_sync = |d: &mut Display, p: &mut Phone, studio: bool, ground: Option<u32>| {
+        p.now += 16_700_000;
+        let mut flags = SYNC_FOCUSED | SYNC_APP;
+        if let Some(g) = ground {
+            flags |= sync_ground_bits(g);
+        }
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
+        m.put_text(b"Home");
+        m.data[24..28].copy_from_slice(&status.to_le_bytes());
+        m.tail[7] = if studio { 2 } else { 0 };
+        call(d, p, m);
+    };
+
+    let has_ink = |p: &Phone, pred: fn(u32) -> bool| -> bool {
+        (0..BAND_H).any(|y| (30..130).any(|x| pred(p.pixel(x, y))))
+    };
+
+    // 1. Studio Light (#FFFFFF): zero stone #DDDDDB/#E0DFD8 seam; time uses dark STUDIO_INK.
+    p.surface.fill(0xffff_ffff);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    send_sync(&mut d, &mut p, true, Some(0xffff_ffff));
+    assert_eq!(p.pixel(2, 2), 0xffff_ffff);
+    assert_eq!(p.pixel(360, 35), 0xffff_ffff);
+    assert_eq!(p.pixel(360, BAND_H - 1), 0xffff_ffff);
+    assert!(has_ink(&p, |px| ui::luma(px) < 40), "Studio light band prints dark ink");
+
+    // 2. Switching live to Studio Dark (#0F0F0F -> #000000): top band repaints dark with light ink.
+    for dark_ground in [0xff0f_0f0fu32, 0xff00_0000u32] {
+        p.surface.fill(dark_ground);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        send_sync(&mut d, &mut p, true, Some(dark_ground));
+        assert_eq!(p.pixel(2, 2), dark_ground);
+        assert_eq!(p.pixel(360, 35), dark_ground);
+        assert_eq!(p.pixel(360, BAND_H - 1), dark_ground);
+        assert!(has_ink(&p, |px| ui::luma(px) > 200), "Studio dark band prints light ink for {dark_ground:#x}");
+    }
+
+    // 3. Elfenbein (#E0DFD8), including Studio form + Elfenbein theme (`head_fade` must not white-wash).
+    for studio in [false, true] {
+        p.surface.fill(0xffe0_dfd8);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        send_sync(&mut d, &mut p, studio, Some(0xffe0_dfd8));
+        assert_eq!(p.pixel(360, 0), 0xffe0_dfd8, "studio={studio}: row 0 stays #E0DFD8 without white wash");
+        assert_eq!(p.pixel(360, 35), 0xffe0_dfd8, "studio={studio}: center stays #E0DFD8");
+    }
+
+    // 4. Night / Elfenbein dark (#1F1D1C).
+    p.surface.fill(0xff1f_1d1c);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    send_sync(&mut d, &mut p, false, Some(0xff1f_1d1c));
+    assert_eq!(p.pixel(2, 2), 0xff1f_1d1c);
+    assert!(has_ink(&p, |px| ui::luma(px) > 200));
+
+    // 5. Omitting SYNC_HAS_GROUND preserves legacy BAND_BG fallback when !band_over_app.
+    send_sync(&mut d, &mut p, false, None);
+    if !cfg!(band_over_app) {
+        assert_eq!(p.pixel(2, 2), ui::BAND_BG);
+    }
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn in_studio_dark_a_prompt_keeps_light_band_ink() {
+    let status: u32 = (1 << 31) | (3 * 60 + 28) | (1 << 17) | (87 << 18);
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xff0f_0f0f);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | sync_ground_bits(0xff0f_0f0f));
+    m.put_text(b"Compass");
+    m.data[24..28].copy_from_slice(&status.to_le_bytes());
+    m.tail[7] = 2;
+    call(&mut d, &mut p, m);
+    let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_LOCATION).with_arg(321);
+    ask.put_text(b"Compass");
+    assert_eq!(call(&mut d, &mut p, ask).op, OK);
+    for _ in 0..34 {
+        p.now += 16_700_000;
+        d.tick(&mut p);
+    }
+    let bright: usize = (16..48).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
+    assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
+}

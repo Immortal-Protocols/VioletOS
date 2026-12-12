@@ -169,7 +169,8 @@ impl Runtime {
             } else if let Ok(n) = self.launch(super::appstore::INSTALLER, &[], None) {
                 self.set_foreground(Some(n));
                 if self.focused {
-                    super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, super::device::LAUNCH_GROUND);
+                    let bg = self.launch_ground();
+                    super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, bg);
                 }
             }
             return;

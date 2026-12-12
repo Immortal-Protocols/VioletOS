@@ -16,7 +16,29 @@ pub const TWIN_GEN_FILE: &str = "/data/.twin-gen";
 /// Read-only initfs file holding the baked OS git commit SHA.
 pub const COMMIT_FILE: &str = "/etc/violet-commit";
 /// Upper bound on mirrored preferences payload (matches `/data/.settings`).
-pub const MAX_PREFS_BYTES: usize = 4096;
+pub const MAX_PREFS_BYTES: usize = 16 * 1024;
+/// Upper bound on serialized `/data/home.layout` mirrored via `twin.home_layout=`.
+pub const MAX_HOME_LAYOUT_BYTES: usize = 16 * 1024;
+/// Explicit sentinel emitted when `/data/home.layout` does not exist on the phone.
+pub const HOME_LAYOUT_ABSENT: &str = "-";
+
+/// Action derived from `twin_prefs.blob` for `/data/home.layout`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HomeLayoutAction {
+    Replace(String),
+    Unlink,
+    Keep,
+}
+
+/// Result of planning a `twin_prefs.blob` application against existing `/data/.settings`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwinPrefsPlan {
+    pub merged_settings: String,
+    pub home_layout: HomeLayoutAction,
+    pub bumped_rev: u64,
+    pub invalid_home_layout: bool,
+    pub truncated_settings: bool,
+}
 
 /// Monotonic generation counter for Phone Twin storage boundaries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,13 +215,7 @@ pub fn is_mirrorable_app_path(path: &str) -> bool {
     true
 }
 
-/// Filter `/data/.settings` into a canonical, deterministic, non-secret opaque
-/// preferences blob (`key=value\n` sorted lexicographically by key).
-///
-/// Defense-in-depth: strips ephemeral IPC keys, security/network/pairing keys,
-/// any key with credential/secret tokens, and any value resembling a token,
-/// PEM key, JWT, URL with credentials, or high-entropy secret.
-pub fn filter_mirrorable_prefs(raw: &str) -> String {
+fn collect_mirrorable_entries(raw: &str) -> BTreeMap<&str, &str> {
     let mut entries: BTreeMap<&str, &str> = BTreeMap::new();
     for line in raw.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -214,17 +230,62 @@ pub fn filter_mirrorable_prefs(raw: &str) -> String {
         }
         entries.insert(key, value);
     }
-    let mut out = String::new();
+    entries
+}
+
+/// Serialize `entries` within `MAX_PREFS_BYTES` in lexicographic key order, reserving budget
+/// for priority keys (such as `fp.rev`, `fp.form`, `fp.look`, `fp.theme`) and `keep_priority`
+/// entries first so optional tail entries cannot push critical keys out. Returns `(text, truncated)`.
+fn serialize_prefs_bounded<'a>(
+    entries: &BTreeMap<impl AsRef<str> + Ord, impl AsRef<str>>,
+    keep_priority: impl Fn(&str, &str) -> bool,
+) -> (String, bool) {
+    let mut selected: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut used = 0usize;
+    let mut truncated = false;
     for (k, v) in entries {
-        if out.len() + k.len() + 1 + v.len() + 1 > MAX_PREFS_BYTES {
-            break;
+        let (ks, vs) = (k.as_ref(), v.as_ref());
+        if keep_priority(ks, vs) {
+            let need = ks.len() + 1 + vs.len() + 1;
+            if used + need <= MAX_PREFS_BYTES {
+                selected.insert(ks, vs);
+                used += need;
+            } else {
+                truncated = true;
+            }
         }
+    }
+    for (k, v) in entries {
+        let (ks, vs) = (k.as_ref(), v.as_ref());
+        if !keep_priority(ks, vs) {
+            let need = ks.len() + 1 + vs.len() + 1;
+            if used + need <= MAX_PREFS_BYTES {
+                selected.insert(ks, vs);
+                used += need;
+            } else {
+                truncated = true;
+            }
+        }
+    }
+    let mut out = String::with_capacity(used);
+    for (k, v) in selected {
         out.push_str(k);
         out.push('=');
         out.push_str(v);
         out.push('\n');
     }
-    out
+    (out, truncated)
+}
+
+/// Filter `/data/.settings` into a canonical, deterministic, non-secret opaque
+/// preferences blob (`key=value\n` sorted lexicographically by key).
+///
+/// Defense-in-depth: strips ephemeral IPC keys, security/network/pairing keys,
+/// any key with credential/secret tokens, and any value resembling a token,
+/// PEM key, JWT, URL with credentials, or high-entropy secret.
+pub fn filter_mirrorable_prefs(raw: &str) -> String {
+    let entries = collect_mirrorable_entries(raw);
+    serialize_prefs_bounded(&entries, |k, _| is_priority_pref_key(k)).0
 }
 
 /// Returns `true` if a preference entry must NEVER be mirrored off the phone.
@@ -258,11 +319,23 @@ pub fn is_excluded_pref_entry(key: &str, value: &str) -> bool {
         "stun.",
         "cellular.",
         "sim.",
+        "twin.",
     ];
     for p in EXCLUDED_PREFIXES {
         if key_lower.starts_with(p) {
             return true;
         }
+    }
+
+    // Custom Home tile names (`fp.names.<app_id>`) use the app identifier as the
+    // key suffix. Do not discard names for apps whose id happens to contain words
+    // like `wifi`, `bt`, `pin`, or `lock` — only validate suffix syntax and value.
+    if let Some(app_id) = key.strip_prefix("fp.names.") {
+        let valid_id = !app_id.is_empty()
+            && app_id.len() <= 55
+            && !app_id.contains("..")
+            && app_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        return !valid_id || looks_like_secret_value(value);
     }
 
     // 2. Tokenize key on `.`, `_`, `-`, and camelCase boundaries, and reject any
@@ -506,5 +579,195 @@ pub fn push_u64(out: &mut String, mut n: u64) {
     }
     for &b in &buf[i..] {
         out.push(b as char);
+    }
+}
+
+/// Validates that `s` is a complete single-line JSON object (`{ ... }`) so a truncated
+/// `twin.home_layout` payload never overwrites `/data/home.layout` with corrupt JSON.
+pub fn is_valid_json_object(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() < 2 || trimmed.len() > MAX_HOME_LAYOUT_BYTES {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
+        return false;
+    }
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_str = false;
+    let mut escape = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b < 0x20 && !( !in_str && matches!(b, b' ' | b'\t') ) {
+            return false;
+        }
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => {
+                if stack.len() >= 64 {
+                    return false;
+                }
+                stack.push(if b == b'{' { b'}' } else { b']' });
+            }
+            b'}' | b']' => {
+                if stack.pop() != Some(b) {
+                    return false;
+                }
+                if stack.is_empty() && idx + 1 != bytes.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    !in_str && !escape && stack.is_empty()
+}
+
+/// Compacts `/data/home.layout` bytes into a single-line validated JSON object suitable for
+/// `twin.home_layout=<json>` export.
+pub fn format_home_layout_pref(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_HOME_LAYOUT_BYTES {
+        return None;
+    }
+    let text = core::str::from_utf8(raw).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut one_line = String::with_capacity(text.len());
+    let mut in_str = false;
+    let mut escape = false;
+    for b in text.bytes() {
+        if in_str {
+            if b == b'\n' || b == b'\r' {
+                return None;
+            }
+            one_line.push(b as char);
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            if matches!(b, b'\r' | b'\n') {
+                continue;
+            }
+            if b == b'"' {
+                in_str = true;
+            }
+            one_line.push(b as char);
+        }
+    }
+    is_valid_json_object(&one_line).then_some(one_line)
+}
+
+fn is_priority_pref_key(k: &str) -> bool {
+    matches!(
+        k,
+        "fp.rev"
+            | "fp.form"
+            | "fp.look"
+            | "fp.theme"
+            | "fp.appearance"
+            | "fp.ground"
+            | "fp.box"
+            | "fp.iconTheme"
+            | "fp.icons"
+            | "fp.v"
+    )
+}
+
+/// Parse `twin_prefs.blob` and merge mirrored preferences with local/excluded keys in
+/// `existing_settings`. Empty `blob` resets `/data/home.layout` (`Unlink`), explicit
+/// `twin.home_layout=` / `twin.home_layout=-` unlinks it, valid JSON replaces it, and a
+/// non-empty blob omitting `twin.home_layout=` preserves any existing `/data/home.layout`.
+pub fn plan_twin_prefs_apply(existing_settings: &str, blob: &[u8]) -> TwinPrefsPlan {
+    let mut entries: BTreeMap<String, String> = BTreeMap::new();
+    let mut old_rev: u64 = 0;
+    for line in existing_settings.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if k == "fp.rev" {
+            old_rev = old_rev.max(v.trim().parse::<u64>().unwrap_or(0));
+        }
+        if is_excluded_pref_entry(k, v) {
+            entries.insert(String::from(k), String::from(v));
+        }
+    }
+
+    let mut new_rev: u64 = 0;
+    let mut home_layout = if blob.is_empty() {
+        HomeLayoutAction::Unlink
+    } else {
+        HomeLayoutAction::Keep
+    };
+    let mut invalid_home_layout = false;
+
+    if let Ok(raw) = core::str::from_utf8(blob) {
+        let mut prefs_only = String::with_capacity(raw.len());
+        for line in raw.lines() {
+            if let Some(layout_raw) = line.strip_prefix("twin.home_layout=") {
+                let trimmed = layout_raw.trim();
+                if trimmed.is_empty() || trimmed == HOME_LAYOUT_ABSENT {
+                    home_layout = HomeLayoutAction::Unlink;
+                    invalid_home_layout = false;
+                } else if is_valid_json_object(trimmed) {
+                    home_layout = HomeLayoutAction::Replace(String::from(trimmed));
+                    invalid_home_layout = false;
+                } else {
+                    invalid_home_layout = true;
+                }
+                continue;
+            }
+            prefs_only.push_str(line);
+            prefs_only.push('\n');
+        }
+        for (k, v) in collect_mirrorable_entries(&prefs_only) {
+            if k == "fp.rev" {
+                new_rev = new_rev.max(v.trim().parse::<u64>().unwrap_or(0));
+            }
+            entries.insert(String::from(k), String::from(v));
+        }
+    }
+
+    // Prevent Preview's QEMU schema migrations (< 12, < 15, < 20 in `look.rs`) from
+    // overwriting mirrored phone preferences (where physical phones stop at `fp.v=19`).
+    if !blob.is_empty() && entries.keys().any(|k| k.starts_with("fp.") && k != "fp.rev") {
+        let cur_v = entries.get("fp.v").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if cur_v < 20 {
+            entries.insert(String::from("fp.v"), String::from("20"));
+        }
+    }
+
+    let bumped_rev = old_rev.max(new_rev).saturating_add(1);
+    let mut rev_str = String::new();
+    push_u64(&mut rev_str, bumped_rev);
+    entries.insert(String::from("fp.rev"), rev_str.clone());
+    match home_layout {
+        HomeLayoutAction::Replace(_) => { entries.insert(String::from("twin.layout_rev"), rev_str); }
+        HomeLayoutAction::Unlink => { entries.remove("twin.layout_rev"); }
+        HomeLayoutAction::Keep => {}
+    }
+
+
+    let (merged, truncated_settings) = serialize_prefs_bounded(&entries, |k, v| {
+        is_priority_pref_key(k) || is_excluded_pref_entry(k, v)
+    });
+
+    TwinPrefsPlan {
+        merged_settings: merged,
+        home_layout,
+        bumped_rev,
+        invalid_home_layout,
+        truncated_settings,
     }
 }

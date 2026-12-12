@@ -477,14 +477,14 @@ pub const FILES_COMPONENT: u32 = 29;
 // controller first. Every reply's `value` is Display's state word:
 // SCREEN_MODE (0 app, 1 lock, 2 passcode pad, 3 prompt) and the ST_* bits.
 pub const DISPLAY_COMPONENT: u32 = 5;
-/// What the Open Runtime shows (value: the SYNC_* bits; arg: notifications
-/// in the low 16 bits and Shield warnings in the high 16; data: the title of
-/// the app in front). Display does a slice of a running passcode check, the
-/// idle lock and any drawing. Reply arg: the EV_* events since the last
-/// SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER). The
-/// request's tail[0..4] is the pid of the app in front (0: none), which a
-/// pairing prompt is shown over; tail[4..7] is the voice glow state
-/// (VOICE_* flags, agent output level 0..=255, mic input level 0..=255).
+/// What the Open Runtime shows (value: the SYNC_* bits, plus optional 24-bit ground RGB in
+/// bits 8..=31 when SYNC_HAS_GROUND is set; arg: notifications in the low 16 bits and Shield
+/// warnings in the high 16; data: the title of the app in front). Display does a slice of a
+/// running passcode check, the idle lock and any drawing. Reply arg: the EV_* events since the
+/// last SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER). The request's
+/// tail[0..4] is the pid of the app in front (0: none), which a pairing prompt is shown over;
+/// tail[4..7] is the voice glow state (VOICE_* flags, agent output level 0..=255, mic input
+/// level 0..=255); tail[7] carries look flags (bit 0 drop_top, bit 1 studio, bit 2 key_home).
 pub const SCREEN_SYNC: u32 = 0x5c01;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
 /// Runtime's two), of which rows changed: value x0 | y0 << 16, arg x1 | y1
@@ -661,6 +661,23 @@ pub const SYNC_INSTALLED: u32 = 4;
 pub const SYNC_MIC: u32 = 8;
 pub const SYNC_CAM: u32 = 16;
 pub const SYNC_ASLEEP: u32 = 32;
+pub const SYNC_HAS_GROUND: u32 = 1 << 6;
+
+/// Pack an active theme ground color (`0xAARRGGBB` / `0x00RRGGBB`) into `SCREEN_SYNC` `value`
+/// bits 6 and 8..=31 (`SYNC_*` flags keep bits 0..=5).
+pub const fn sync_ground_bits(ground: u32) -> u32 {
+    SYNC_HAS_GROUND | ((ground & 0x00ff_ffff) << 8)
+}
+
+/// Unpack the active ground color (`0xffRRGGBB`) from `SCREEN_SYNC` `value` when `SYNC_HAS_GROUND`
+/// is set.
+pub const fn sync_ground(value: u32) -> Option<u32> {
+    if value & SYNC_HAS_GROUND != 0 {
+        Some(0xff00_0000 | (value >> 8))
+    } else {
+        None
+    }
+}
 /// The band's status word (SYNC data[24..28]; system/compositor/status_band.rs `paint_over`,
 /// runtime/open/trusted_ui.rs `band_status`), past the minute (0..16), Wi-Fi (16), the battery
 /// (17, its charge 18..25) and the mobile signal (25..28): the data goes over the mobile network,

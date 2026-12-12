@@ -193,7 +193,7 @@ fn top_chrome_rects(home: &Home, s: &State, area: Rect) -> [Option<Rect>; 4] {
     if home.searching {
         return [None, None, None, None];
     }
-    let field = if crate::bento::bar_always() {
+    let field = if crate::bento::bar_always() && !home.bar_hidden {
         let r = crate::bento::field()
             .union(crate::bento::mic())
             .offset(0, -violet::faceplate::px(home.scroll))
@@ -364,8 +364,8 @@ impl Glide {
         }
         let chrome = top_chrome_rects(home, s, area);
         let plain = chrome.iter().all(Option::is_none);
-        if !plain || stage.plain.is_none() {
-            let ground = violet::faceplate::g().chassis;
+        let ground = violet::faceplate::g().chassis;
+        if !plain || stage.plain != Some((area, ground)) {
             if let Some(base) = stage.base.as_mut() {
                 paint_base(base, home, s, fonts, area, ground, chrome);
             }
@@ -961,5 +961,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn top_chrome_rects_tracks_bar_always_and_all_banners() {
+        struct BannerReset;
+        impl Drop for BannerReset {
+            fn drop(&mut self) {
+                let _ = crate::update_card::show(None);
+                let _ = crate::mac_offer::show(None);
+                let _ = crate::build::show(None);
+            }
+        }
+        let _reset = BannerReset;
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("searchBar", "always")]));
+
+        let mut s = crate::pull::tests::state();
+        s.apps = crate::carrysim::apps();
+        s.update = Some(crate::update_card::Banner::Available(17));
+        let _ = crate::update_card::show(s.update.as_ref());
+        s.mac_offer = crate::mac_offer::Offer::parse_setting("app|ready|0|Timer");
+        let _ = crate::mac_offer::show(s.mac_offer.as_ref());
+        s.build = Some(violet::faceplate::building::Build {
+            title: "Rounds".into(),
+            stage: violet::faceplate::building::Stage::Building,
+        });
+        let _ = crate::build::show(s.build.as_ref());
+
+        let mut home = Home::new();
+        home.editing = true;
+        home.arrange(&s.apps);
+        let area = Rect::new(0, violet::faceplate::px(crate::bento::FIELD_Y), violet::W as i32, violet::H as i32);
+
+        let all = top_chrome_rects(&home, &s, area);
+        assert!(all.iter().all(Option::is_some), "expected all 4 top chrome slots populated: {all:?}");
+
+        home.bar_hidden = true;
+        let hidden_bar = top_chrome_rects(&home, &s, area);
+        assert!(hidden_bar[0].is_none(), "bar_hidden must omit search field from top_chrome_rects");
+        assert!(hidden_bar[1..].iter().all(Option::is_some));
     }
 }

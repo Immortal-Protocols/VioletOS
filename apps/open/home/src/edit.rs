@@ -3,11 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock},
+    time::SystemTime,
 };
 
 const FILE: &str = "/data/home.layout";
 const TEMP: &str = "/data/home.layout.tmp";
+const MANIFESTS_FILE: &str = "/apps/.manifests";
 pub const SUGGEST: &str = "suggest-";
 /// The reference's offer of an application that is not there (the Mac draws the design's
 /// scenes with it; the phone shows only what is built: `on_home`).
@@ -19,7 +22,7 @@ const CATALOG: [(&str, &str, &str); 5] = [
     ("calendar", "Calendar", "calendar"),
 ];
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
     pub order: Vec<String>,
@@ -78,14 +81,192 @@ pub fn snapshot_names(out: &mut HashMap<String, String>) -> u64 {
 pub fn renamed(id: &str) -> Option<String> {
     NAMES.lock().ok()?.iter().find(|(k, _)| k == id).map(|(_, v)| v.clone())
 }
+struct SaveState {
+    pending: Option<Vec<u8>>,
+    in_flight: bool,
+    /// Snapshot of what Home last loaded from or wrote to the layout file.
+    /// `None` = not yet observed; `Some(None)` = file did not exist; `Some(Some(b))` = exact bytes.
+    known_disk: Option<Option<Vec<u8>>>,
+}
+
+struct LayoutSaver {
+    file: PathBuf,
+    state: Arc<(Mutex<SaveState>, Condvar)>,
+}
+
+impl LayoutSaver {
+    fn new(file: PathBuf, temp: PathBuf) -> Self {
+        let pair = Arc::new((
+            Mutex::new(SaveState {
+                pending: None,
+                in_flight: false,
+                known_disk: None,
+            }),
+            Condvar::new(),
+        ));
+        let bg = Arc::clone(&pair);
+        let bg_file = file.clone();
+        let bg_temp = temp;
+        let _ = std::thread::Builder::new().name("home-layout-save".into()).spawn(move || {
+            let (lock, cvar) = &*bg;
+            loop {
+                let (data, expected) = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    while guard.pending.is_none() {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                    }
+                    let data = guard.pending.take().unwrap();
+                    let expected = guard.known_disk.clone();
+                    guard.in_flight = true;
+                    (data, expected)
+                };
+                let disk_now = fs::read(&bg_file).ok();
+                let mut wrote = false;
+                let mut aborted_external = false;
+                if let Some(ref exp) = expected {
+                    if &disk_now != exp {
+                        aborted_external = true;
+                        println!("home: layout save skipped stale snapshot");
+                    }
+                }
+                if !aborted_external {
+                    match fs::write(&bg_temp, &data).and_then(|()| fs::rename(&bg_temp, &bg_file)) {
+                        Ok(()) => wrote = true,
+                        Err(err) => println!("home: layout save: {err}"),
+                    }
+                }
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                guard.in_flight = false;
+                if !aborted_external && wrote && guard.known_disk == expected {
+                    guard.known_disk = Some(Some(data));
+                }
+                cvar.notify_all();
+            }
+        });
+        Self { file, state: pair }
+    }
+
+    fn save(&self, bytes: Vec<u8>) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.pending = Some(bytes);
+        cvar.notify_one();
+    }
+
+    fn load_checking_external(&self) -> (Layout, bool) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        // Wait for any in-flight write, and let non-external pending writes finish before checking disk.
+        loop {
+            if guard.in_flight {
+                guard = match cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                continue;
+            }
+            if guard.pending.is_some() {
+                let disk_probe = fs::read(&self.file).ok();
+                if let Some(ref exp) = guard.known_disk {
+                    if &disk_probe != exp {
+                        // External writer (e.g. Phone Twin) already updated/removed the file: drop stale pending save.
+                        guard.pending = None;
+                        break;
+                    }
+                }
+                guard = match cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                continue;
+            }
+            break;
+        }
+        let disk_now = fs::read(&self.file).ok();
+        let external = guard.known_disk.as_ref().is_some_and(|prev| prev != &disk_now);
+        guard.known_disk = Some(disk_now.clone());
+        drop(guard);
+        let mut layout: Layout = disk_now
+            .as_deref()
+            .and_then(|s| serde_json::from_slice(s).ok())
+            .unwrap_or_default();
+        let migrated = layout.normalize_sizes();
+        if migrated {
+            if let Ok(bytes) = serde_json::to_vec(&layout) { self.save(bytes); }
+        }
+        layout.games = crate::games::read();
+        (layout, external)
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        while guard.in_flight || guard.pending.is_some() {
+            guard = match cvar.wait(guard) {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+        }
+    }
+}
+
+fn default_saver() -> &'static LayoutSaver {
+    static SAVER: OnceLock<LayoutSaver> = OnceLock::new();
+    SAVER.get_or_init(|| LayoutSaver::new(PathBuf::from(FILE), PathBuf::from(TEMP)))
+}
+
 impl Layout {
-    pub fn load() -> Self {
-        let mut layout: Self = fs::read(FILE)
+    /// Normalize any legacy `Full` or `Quarter` size entries to `TileSize::Half` while keeping
+    /// card order, hidden apps, custom names, install tracking, and recents intact.
+    pub fn normalize_sizes(&mut self) -> bool {
+        let mut changed = false;
+        for size in self.sizes.values_mut() {
+            if *size != TileSize::Half {
+                *size = TileSize::Half;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn load_from(path: &Path) -> (Self, bool) {
+        let mut layout: Self = fs::read(path)
             .ok()
             .and_then(|s| serde_json::from_slice(&s).ok())
             .unwrap_or_default();
+        let migrated = layout.normalize_sizes();
         layout.games = crate::games::read();
-        layout
+        (layout, migrated)
+    }
+
+    pub fn load() -> Self {
+        Self::load_checking_external().0
+    }
+
+    /// Loads `/data/home.layout` after synchronizing with any background save, returning
+    /// `(layout, true)` if an external writer (such as Phone Twin) modified or removed
+    /// the file since Home last observed it.
+    pub fn load_checking_external() -> (Self, bool) {
+        default_saver().load_checking_external()
     }
     /// The names given are what the tiles print from here on.
     pub fn publish_names(&self) {
@@ -185,13 +366,30 @@ impl Layout {
 
     /// Persist a catalog change and tell Home whether an app moved to the top.
     pub fn record_installations(&mut self, installed: &[App]) -> bool {
-        let (changed, added) = self.update_installations(installed, read_image_apps());
+        let image = read_image_apps();
+        let (changed, added) = self.update_installations(installed, &image);
         if changed {
             if let Err(err) = self.save() {
                 println!("home: layout save: {err}");
             }
         }
         added
+    }
+
+    /// Used when Phone Twin just wrote a mirrored `/data/home.layout` from the physical phone:
+    /// preserve the phone's exact `order`, `hidden`, `sizes`, and `new_apps` verbatim without
+    /// un-hiding apps, marking them `New`, or shoving them to index 0.
+    pub fn sync_mirrored_installations(&mut self, installed: &[App]) {
+        if installed.is_empty() {
+            return;
+        }
+        let image = read_image_apps();
+        let external = |app: &&App| !image.contains(&app.name) && !protected(&app.name);
+        let current: HashSet<_> = installed.iter().filter(external).map(|app| app.name.clone()).collect();
+        if self.known_installed.as_ref() != Some(&current) {
+            self.known_installed = Some(current);
+            let _ = self.save();
+        }
     }
 
     fn update_installations(&mut self, installed: &[App], image: &HashSet<String>) -> (bool, bool) {
@@ -210,11 +408,11 @@ impl Layout {
         let mut added = false;
         for app in installed.iter().filter(external).rev() {
             if !previous.contains(&app.name)
+                && !self.order.contains(&app.name)
+                && !self.hidden.contains(&app.name)
                 && (!crate::games::is_game(&app.name) || self.games.contains(&app.name))
             {
-                self.hidden.remove(&app.name);
                 self.new_apps.insert(app.name.clone());
-                self.order.retain(|id| *id != app.name);
                 self.order.insert(0, app.name.clone());
                 added = true;
             }
@@ -246,45 +444,19 @@ impl Layout {
     /// Serialize the layout in memory and hand the write+rename to a single background
     /// writer thread (coalescing back-to-back saves) so flash I/O never stalls the UI thread.
     pub fn save(&self) -> io::Result<()> {
-        let bytes = serde_json::to_vec(self)?;
-        static SAVER: OnceLock<Arc<(Mutex<Option<Vec<u8>>>, Condvar)>> = OnceLock::new();
-        let slot = SAVER.get_or_init(|| {
-            let pair = Arc::new((Mutex::new(None::<Vec<u8>>), Condvar::new()));
-            let bg = Arc::clone(&pair);
-            let _ = std::thread::Builder::new().name("home-layout-save".into()).spawn(move || {
-                let (lock, cvar) = &*bg;
-                loop {
-                    let data = {
-                        let mut guard = match lock.lock() {
-                            Ok(g) => g,
-                            Err(e) => e.into_inner(),
-                        };
-                        while guard.is_none() {
-                            guard = match cvar.wait(guard) {
-                                Ok(g) => g,
-                                Err(e) => e.into_inner(),
-                            };
-                        }
-                        guard.take().unwrap()
-                    };
-                    if let Err(err) = fs::write(TEMP, &data).and_then(|()| fs::rename(TEMP, FILE)) {
-                        println!("home: layout save: {err}");
-                    }
-                }
-            });
-            pair
-        });
-        let (lock, cvar) = &**slot;
-        let mut guard = match lock.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
+        let bytes = if self.sizes.values().any(|size| *size != TileSize::Half) {
+            let mut normalized = self.clone();
+            normalized.normalize_sizes();
+            serde_json::to_vec(&normalized)?
+        } else {
+            serde_json::to_vec(self)?
         };
-        *guard = Some(bytes);
-        cvar.notify_one();
+        default_saver().save(bytes);
         Ok(())
     }
     pub fn visible(&self, installed: &[App], visit: usize) -> Vec<App> {
-        self.visible_on(installed, visit, read_image_apps(), phone())
+        let image = read_image_apps();
+        self.visible_on(installed, visit, &image, phone())
     }
 
     pub fn visible_on(&self, installed: &[App], visit: usize, image: &HashSet<String>, phone: bool) -> Vec<App> {
@@ -367,12 +539,46 @@ pub fn image_apps(manifests: &str) -> HashSet<String> {
         .collect()
 }
 
-fn read_image_apps() -> &'static HashSet<String> {
-    static IMAGE_APPS: OnceLock<HashSet<String>> = OnceLock::new();
-    IMAGE_APPS.get_or_init(|| {
-        let manifests = fs::read_to_string("/apps/.manifests").unwrap_or_default();
-        image_apps(&manifests)
-    })
+static IMAGE_APPS_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct ImageAppsCache {
+    gen: u64,
+    meta: Option<(u64, Option<SystemTime>)>,
+    apps: Arc<HashSet<String>>,
+}
+
+static IMAGE_APPS_CACHE: Mutex<Option<ImageAppsCache>> = Mutex::new(None);
+
+/// Invalidates the cached `/apps/.manifests` built-in image set (e.g. on `APPS_CHANGED`).
+pub fn invalidate_image_apps() {
+    IMAGE_APPS_GEN.fetch_add(1, Ordering::Release);
+}
+
+fn read_image_apps_at(path: &Path, cache: &Mutex<Option<ImageAppsCache>>) -> Arc<HashSet<String>> {
+    let gen = IMAGE_APPS_GEN.load(Ordering::Acquire);
+    let meta = fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(c) = guard.as_ref() {
+            if c.gen == gen && c.meta == meta {
+                return Arc::clone(&c.apps);
+            }
+        }
+    }
+    let manifests = fs::read_to_string(path).unwrap_or_default();
+    let parsed = Arc::new(image_apps(&manifests));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(ImageAppsCache {
+            gen,
+            meta,
+            apps: Arc::clone(&parsed),
+        });
+    }
+    parsed
+}
+
+fn read_image_apps() -> Arc<HashSet<String>> {
+    read_image_apps_at(Path::new(MANIFESTS_FILE), &IMAGE_APPS_CACHE)
 }
 
 /// The phone (and its emulator), not the Mac that draws the design's scenes.
@@ -599,4 +805,221 @@ mod tests {
         assert_eq!(fb_layout.names, bulk_layout.names);
         assert_eq!(fb_calls.len(), 5);
     }
+
+    #[test]
+    fn image_apps_cache_reloads_when_manifests_updated_live() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
+        let dir = std::env::temp_dir().join(format!(
+            "violet_home_manifests_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let manifests_path = dir.join(".manifests");
+        let cache = Mutex::new(None);
+
+        // Preview initfs initially ships `@ladybird` in `/apps/.manifests`, hiding it on Home.
+        fs::write(&manifests_path, "@missions\n@store\n@arcade\n@settings\n@ladybird\n").unwrap();
+        let installed = listed(&["missions", "store", "arcade", "settings", "ladybird"]);
+        let layout = Layout::default();
+
+        let img1 = read_image_apps_at(&manifests_path, &cache);
+        assert!(img1.contains("ladybird"));
+        let names1: Vec<String> = layout
+            .visible_on(&installed, 0, &img1, true)
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names1, ["missions", "store", "arcade", "settings"]);
+
+        // Phone Twin pushes phone's `/apps/.manifests` without `@ladybird` (and invalidates cache).
+        fs::write(&manifests_path, "@missions\n@store\n@arcade\n@settings\n").unwrap();
+        invalidate_image_apps();
+        let img2 = read_image_apps_at(&manifests_path, &cache);
+        assert!(!img2.contains("ladybird"));
+        let names2: Vec<String> = layout
+            .visible_on(&installed, 0, &img2, true)
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names2, ["missions", "store", "arcade", "settings", "ladybird"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_saver_guards_against_stale_overwrite_and_reloads_external_twin() {
+        let dir = std::env::temp_dir().join(format!(
+            "violet_home_saver_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("home.layout");
+        let temp = dir.join("home.layout.tmp");
+        let saver = LayoutSaver::new(file.clone(), temp.clone());
+
+        // 1. Initial load sees missing file (`known_disk = Some(None)`).
+        let (l0, ext0) = saver.load_checking_external();
+        assert!(!ext0);
+        assert!(l0.order.is_empty());
+
+        // 2. Normal local save persists cleanly and subsequent reload sees `external == false`.
+        let mut local_layout = Layout::default();
+        local_layout.order = vec!["missions".into(), "music".into()];
+        saver.save(serde_json::to_vec(&local_layout).unwrap());
+        saver.wait_idle();
+        let (l1, ext1) = saver.load_checking_external();
+        assert!(!ext1);
+        assert_eq!(l1.order, ["missions", "music"]);
+
+        // 3. Simulate Phone Twin replacing `/data/home.layout` externally while Home had stale `local_bytes`.
+        let mut stale_local = Layout::default();
+        stale_local.order = vec!["notes".into()];
+        let stale_bytes = serde_json::to_vec(&stale_local).unwrap();
+        let mut twin_layout = Layout::default();
+        twin_layout.order = vec!["missions".into(), "ladybird".into(), "store".into()];
+        twin_layout.sizes.insert("ladybird".into(), TileSize::Half);
+        let twin_bytes = serde_json::to_vec(&twin_layout).unwrap();
+
+        fs::write(&file, &twin_bytes).unwrap();
+        saver.save(stale_bytes);
+        saver.wait_idle();
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            twin_bytes,
+            "background save must not clobber externally updated /data/home.layout"
+        );
+        let (reloaded, ext2) = saver.load_checking_external();
+        assert!(ext2);
+        assert_eq!(reloaded.order, ["missions", "ladybird", "store"]);
+        assert_eq!(reloaded.sizes.get("ladybird"), Some(&TileSize::Half));
+
+        // 4. External unlink (clearPrefs / Reset to Stock) also reports external change cleanly.
+        fs::remove_file(&file).unwrap();
+        let (cleared, ext3) = saver.load_checking_external();
+        assert!(ext3);
+        assert!(cleared.order.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missions_order_studio_vs_classic_and_update_installations_keeps_placed_ladybird() {
+        let _look = violet::faceplate::look::hold_worn();
+        let installed = listed(&["missions", "store", "arcade", "settings", "ladybird", "music"]);
+        let image = image_apps("@missions\n@store\n@arcade\n@settings\n@music\n");
+
+        // Phone synced layout places `ladybird` explicitly after `store`, omits `ladybird` from `known_installed`.
+        let mut layout = Layout::default();
+        layout.order = vec!["store".into(), "missions".into(), "ladybird".into(), "arcade".into(), "settings".into()];
+        layout.known_installed = Some(HashSet::new());
+
+        // `update_installations` updates `known_installed` WITHOUT yanking pre-ordered `ladybird` to index 0.
+        let (changed, added) = layout.update_installations(&installed, &image);
+        assert!(changed);
+        assert!(!added);
+        assert_eq!(layout.order, ["store", "missions", "ladybird", "arcade", "settings"]);
+
+        // Classic mode respects `home.layout.order` (`store` before `missions`).
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "faceplate")]));
+        let classic_names: Vec<String> = layout
+            .visible_on(&installed, 0, &image, true)
+            .into_iter()
+            .filter(|a| !a.name.starts_with(SUGGEST))
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(classic_names, ["store", "missions", "ladybird", "arcade", "settings", "music"]);
+
+        // Studio mode keeps Missions pinned at index 0.
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
+        let studio_names: Vec<String> = layout
+            .visible_on(&installed, 0, &image, true)
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(studio_names, ["missions", "store", "ladybird", "arcade", "settings", "music"]);
+    }
+
+    #[test]
+    fn read_names_handles_long_store_app_ids_and_clears_reset_names() {
+        let mut layout = Layout::default();
+        let ids = ["calculator-advanced", "ladybird"];
+        layout.read_names_with(ids.iter().copied(), &mut |cmd| {
+            if cmd == "get-prefix fp.names." {
+                "fp.names.calculator-advanced=Calc+Pro\nfp.names.ladybird=Web+Browser\n".into()
+            } else {
+                "error unexpected".into()
+            }
+        });
+        assert_eq!(layout.names.get("calculator-advanced").map(String::as_str), Some("Calc Pro"));
+        assert_eq!(layout.names.get("ladybird").map(String::as_str), Some("Web Browser"));
+
+        // Clearing via `-` removes stale name cleanly and fallback `get` works for long keys.
+        layout.read_names_with(ids.iter().copied(), &mut |cmd| match cmd {
+            "get-prefix fp.names." => "error too large".into(),
+            "get fp.names.calculator-advanced" => "Calc+Pro".into(),
+            "get fp.names.ladybird" => "-".into(),
+            _ => "error missing".into(),
+        });
+        assert_eq!(layout.names.get("calculator-advanced").map(String::as_str), Some("Calc Pro"));
+        assert!(!layout.names.contains_key("ladybird"));
+    }
+    #[test]
+    fn migration_normalizes_full_and_quarter_to_half_preserving_metadata() {
+        let _look = violet::faceplate::look::hold_worn();
+        let dir = std::env::temp_dir().join(format!("violet-home-layout-mig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("home.layout");
+        let raw = r#"{"order":["missions","music","compass","settings"],"hidden":["notes"],"sizes":{"missions":"Full","music":"Half","compass":"Quarter"},"known_installed":["missions","music","compass","settings"],"new_apps":["compass"],"recent":["music","settings"]}"#;
+        fs::write(&file, raw).unwrap();
+
+        let (mut loaded, migrated) = Layout::load_from(&file);
+        assert!(migrated, "Full and Quarter entries must trigger size migration");
+        assert_eq!(loaded.order, vec!["missions", "music", "compass", "settings"]);
+        assert_eq!(loaded.hidden, HashSet::from(["notes".to_string()]));
+        assert_eq!(loaded.new_apps, HashSet::from(["compass".to_string()]));
+        assert_eq!(loaded.known_installed, Some(HashSet::from(["missions".into(), "music".into(), "compass".into(), "settings".into()])));
+        assert_eq!(loaded.recent, vec!["music", "settings"]);
+        assert_eq!(
+            loaded.sizes,
+            HashMap::from([
+                ("missions".into(), TileSize::Half),
+                ("music".into(), TileSize::Half),
+                ("compass".into(), TileSize::Half),
+            ])
+        );
+        // Custom names via shared settings survive intact across layout migration.
+        loaded.read_names_with(["missions", "compass"].into_iter(), &mut |cmd| {
+            if cmd == "get-prefix fp.names." { "fp.names.compass=Wayfinder\n".into() } else { "error".into() }
+        });
+        assert_eq!(loaded.names.get("compass").map(String::as_str), Some("Wayfinder"));
+
+        // Persist normalized JSON and confirm re-loading requires no further migration.
+        let serialized = serde_json::to_vec(&loaded).unwrap();
+        assert!(!String::from_utf8_lossy(&serialized).contains('\n'), "single-line JSON for Twin mirror");
+        fs::write(&file, &serialized).unwrap();
+        let (reloaded, migrated_again) = Layout::load_from(&file);
+        assert!(!migrated_again);
+        assert_eq!(reloaded.sizes, loaded.sizes);
+        assert_eq!(reloaded.order, loaded.order);
+        assert_eq!(reloaded.hidden, loaded.hidden);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn mirrored_catalog_refresh_preserves_order_hidden_and_new_badges() {
+        let mut layout = Layout::default();
+        layout.order = vec!["notes".into(), "calculator".into()];
+        layout.hidden.insert("notes".into());
+        layout.new_apps.insert("calculator".into());
+        let order = layout.order.clone();
+        let hidden = layout.hidden.clone();
+        let new_apps = layout.new_apps.clone();
+        layout.sync_mirrored_installations(&listed(&["notes", "calculator", "compass"]));
+        assert_eq!(layout.order, order);
+        assert_eq!(layout.hidden, hidden);
+        assert_eq!(layout.new_apps, new_apps);
+    }
+
 }

@@ -4,6 +4,34 @@ extern crate alloc;
 #[path = "../twin.rs"]
 mod twin;
 
+#[allow(dead_code)]
+mod syscall {
+    pub const ENOENT: i32 = -2;
+    pub const EEXIST: i32 = -17;
+    pub const ENOTDIR: i32 = -20;
+    pub const EISDIR: i32 = -21;
+    pub const ENOTEMPTY: i32 = -39;
+}
+
+#[allow(dead_code)]
+mod vma {
+    pub fn resize_file(buf: &mut alloc::vec::Vec<u8>, len: u64, _zero_tail: bool) -> Result<(), i32> {
+        let new_len = usize::try_from(len).map_err(|_| -27)?;
+        buf.resize(new_len, 0);
+        Ok(())
+    }
+}
+
+#[path = "../sort.rs"]
+#[allow(dead_code)]
+mod sort;
+#[path = "../fs.rs"]
+#[allow(dead_code)]
+mod fs;
+#[path = "../fileops.rs"]
+#[allow(dead_code)]
+mod fileops;
+
 #[test]
 fn state_generation_monotonic_across_reboots() {
     let mut s = twin::TwinState::new();
@@ -203,4 +231,127 @@ fn storage_boundary_path_classification_and_prefs_change_tracking() {
     let mirrored_changed = twin::filter_mirrorable_prefs("fp.theme=dark\nwifi.ssid=OfficeNet\n");
     assert!(state.update_mirrored_prefs(&mirrored_changed));
     assert!(!state.update_mirrored_prefs(&mirrored_changed));
+}
+
+#[test]
+fn plan_twin_prefs_preserves_fp_names_even_with_sensitive_tokens_and_clamps_fp_v() {
+    let existing = "wifi.ssid=HomeWiFi\nrelay.url=127.0.0.1:8787\nfp.rev=5\nfp.form=studio\n";
+    let blob = concat!(
+        "fp.rev=2\n",
+        "fp.v=19\n",
+        "fp.form=faceplate\n",
+        "fp.names.wifi-speed=Fast+Net\n",
+        "fp.names.lock-screen=Vault\n",
+        "fp.names.calculator-advanced=Scientific\n",
+        "fp.names.secret=Bearer token_abc\n",
+        "twin.not_a_setting=should_not_leak\n",
+        "twin.home_layout={\"order\":[\"missions\",\"ladybird\",\"store\"],\"sizes\":{\"ladybird\":\"Half\"}}\n",
+    );
+    let plan = twin::plan_twin_prefs_apply(existing, blob.as_bytes());
+    assert!(!plan.invalid_home_layout);
+    assert!(!plan.truncated_settings);
+    assert_eq!(plan.bumped_rev, 6);
+    assert_eq!(
+        plan.home_layout,
+        twin::HomeLayoutAction::Replace(String::from(
+            "{\"order\":[\"missions\",\"ladybird\",\"store\"],\"sizes\":{\"ladybird\":\"Half\"}}"
+        ))
+    );
+    assert!(plan.merged_settings.contains("fp.rev=6\n"));
+    assert!(plan.merged_settings.contains("fp.v=20\n"), "Moto fp.v=19 must clamp >=20 to avoid QEMU migration overwrite");
+    assert!(plan.merged_settings.contains("fp.form=faceplate\n"));
+    assert!(plan.merged_settings.contains("fp.names.wifi-speed=Fast+Net\n"));
+    assert!(plan.merged_settings.contains("fp.names.lock-screen=Vault\n"));
+    assert!(plan.merged_settings.contains("fp.names.calculator-advanced=Scientific\n"));
+    assert!(!plan.merged_settings.contains("fp.names.secret="));
+    assert!(!plan.merged_settings.contains("twin.not_a_setting="));
+    assert!(!plan.merged_settings.contains("twin.home_layout="));
+    assert!(plan.merged_settings.contains("wifi.ssid=HomeWiFi\n"));
+    assert!(plan.merged_settings.contains("relay.url=127.0.0.1:8787\n"));
+}
+
+#[test]
+fn plan_twin_prefs_partial_vs_reset_and_truncated_json_safety() {
+    let existing = "wifi.ssid=Home\nfp.rev=10\nfp.theme=studio\n";
+
+    // Non-empty partial blob omitting `twin.home_layout=` must preserve existing layout.
+    let partial = twin::plan_twin_prefs_apply(existing, b"fp.theme=moss\n");
+    assert_eq!(partial.home_layout, twin::HomeLayoutAction::Keep);
+    assert!(!partial.invalid_home_layout);
+    assert!(partial.merged_settings.contains("fp.theme=moss\n"));
+
+    // Explicit absent marker `twin.home_layout=-` or empty `twin.home_layout=` unlinks layout.
+    let absent = twin::plan_twin_prefs_apply(existing, b"fp.theme=moss\ntwin.home_layout=-\n");
+    assert_eq!(absent.home_layout, twin::HomeLayoutAction::Unlink);
+    let empty_val = twin::plan_twin_prefs_apply(existing, b"fp.theme=moss\ntwin.home_layout=\n");
+    assert_eq!(empty_val.home_layout, twin::HomeLayoutAction::Unlink);
+
+    // Empty blob (clearPrefs / stock reset) unlinks layout and drops mirrored keys while keeping local keys.
+    let cleared = twin::plan_twin_prefs_apply(existing, b"");
+    assert_eq!(cleared.home_layout, twin::HomeLayoutAction::Unlink);
+    assert!(!cleared.merged_settings.contains("fp.theme="));
+    assert!(!cleared.merged_settings.contains("fp.v="));
+    assert!(cleared.merged_settings.contains("wifi.ssid=Home\n"));
+    assert!(cleared.merged_settings.contains("fp.rev=11\n"));
+
+    // Truncated JSON from an older transport must be rejected cleanly without corrupting disk.
+    let truncated = twin::plan_twin_prefs_apply(existing, b"fp.theme=moss\ntwin.home_layout={\"order\":[\"missions\"");
+    assert_eq!(truncated.home_layout, twin::HomeLayoutAction::Keep);
+    assert!(truncated.invalid_home_layout);
+
+    // Multi-line JSON formatting compacts cleanly and rejects > MAX_HOME_LAYOUT_BYTES.
+    let pretty = b"{\n  \"order\": [\"missions\", \"store\"],\n  \"sizes\": {}\n}\n";
+    assert_eq!(
+        twin::format_home_layout_pref(pretty).as_deref(),
+        Some("{  \"order\": [\"missions\", \"store\"],  \"sizes\": {}}")
+    );
+    let huge = vec![b'{'; twin::MAX_HOME_LAYOUT_BYTES + 1];
+    assert!(twin::format_home_layout_pref(&huge).is_none());
+}
+
+#[test]
+fn plan_twin_prefs_never_truncates_priority_or_excluded_keys_under_capacity() {
+    let mut big_blob = String::from("fp.rev=42\nfp.form=studio\nfp.look=Studio\nfp.theme=moss\nfp.appearance=dark\n");
+    for i in 0..700 {
+        big_blob.push_str(&format!("fp.names.app_{i:03}=Tile+Name+{i:03}\n"));
+    }
+    let plan = twin::plan_twin_prefs_apply("wifi.ssid=LabNet\n", big_blob.as_bytes());
+    assert!(plan.truncated_settings);
+    assert!(plan.merged_settings.len() <= twin::MAX_PREFS_BYTES);
+    assert!(plan.merged_settings.contains("fp.rev=43\n"));
+    assert!(plan.merged_settings.contains("fp.form=studio\n"));
+    assert!(plan.merged_settings.contains("fp.look=Studio\n"));
+    assert!(plan.merged_settings.contains("fp.theme=moss\n"));
+    assert!(plan.merged_settings.contains("fp.appearance=dark\n"));
+    assert!(plan.merged_settings.contains("wifi.ssid=LabNet\n"));
+}
+
+#[test]
+fn fs_home_layout_replace_recovers_from_missing_dir_and_stale_dir_collision() {
+    let mut fs = fs::Fs::new(b"");
+    let layout = b"{\"order\":[\"missions\",\"ladybird\",\"store\"]}";
+
+    assert!(fs.replace("/data/home.layout", layout, 100));
+    assert_eq!(fs.contents("/data/home.layout"), Some(&layout[..]));
+
+    // If `/data/home.layout` collides with a stale directory, `fs.replace` fails;
+    // unlinking the conflicting directory and retrying recovers cleanly.
+    assert!(fs.unlink("/data/home.layout", false).is_ok());
+    assert!(fs.mkdir("/data/home.layout").is_ok());
+    assert!(!fs.replace("/data/home.layout", layout, 101));
+    assert!(fs.is_dir("/data/home.layout"));
+    assert!(fs.unlink("/data/home.layout", true).is_ok());
+    assert!(fs.replace("/data/home.layout", layout, 101));
+    assert_eq!(fs.contents("/data/home.layout"), Some(&layout[..]));
+}
+
+#[test]
+fn mirrored_layout_revision_tracks_replace_keep_and_reset() {
+    let plan = twin::plan_twin_prefs_apply("fp.rev=7\n", b"twin.home_layout={\"order\":[\"notes\"]}\n");
+    assert!(plan.merged_settings.contains("twin.layout_rev=8\n"));
+    let partial = twin::plan_twin_prefs_apply(&plan.merged_settings, b"fp.theme=moss\n");
+    assert!(partial.merged_settings.contains("twin.layout_rev=8\n"));
+    let cleared = twin::plan_twin_prefs_apply(&partial.merged_settings, b"");
+    assert!(!cleared.merged_settings.contains("twin.layout_rev="));
+    assert!(!twin::filter_mirrorable_prefs(&plan.merged_settings).contains("twin.layout_rev="));
 }

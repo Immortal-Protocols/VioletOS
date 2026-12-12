@@ -236,10 +236,34 @@ pub fn band_ink(mut under: impl FnMut(u32, u32) -> u32, last: u32) -> u32 {
     if mean < if light { 140 } else { 116 } { LIGHT_INK } else { colors::INK_1 }
 }
 
+/// Preferred foreground ink for an opaque background `bg`.
+pub fn ink_for(bg: u32, studio: bool) -> u32 {
+    if luma(bg) < 128 {
+        if studio { STUDIO_NUMBER } else { LIGHT_INK }
+    } else if studio {
+        STUDIO_INK
+    } else {
+        colors::INK_1
+    }
+}
+
+/// The battery's number in the band's ground (bars.js `.bat b { color: var(--fp-chassis) }`):
+/// uses `ground` when its lightness matches the pill's contrast side, falling back to light/dark defaults.
+pub fn number_ink_on(ink: u32, ground: Option<u32>) -> u32 {
+    let dark_pill = luma(ink) < 128;
+    if let Some(g) = ground {
+        let rgb = 0xff00_0000 | g;
+        if dark_pill == (luma(rgb) >= 128) {
+            return rgb;
+        }
+    }
+    if dark_pill { colors::CHASSIS } else { tokens::theme::ash::dark::CHASSIS }
+}
+
 /// The battery's number in the band's ground (bars.js `.bat b { color: var(--fp-chassis) }`):
 /// the light ground under dark print, the dark ground under light print.
 pub fn number_ink(ink: u32) -> u32 {
-    if luma(ink) < 128 { colors::CHASSIS } else { tokens::theme::ash::dark::CHASSIS }
+    number_ink_on(ink, None)
 }
 
 /// The time, h:mm without a leading nought, from the band's inset: tabular figures, each at
@@ -347,6 +371,12 @@ fn signal(p: &mut Pen<impl Hardware>, right: f32, lit: u32, ink: u32) {
 /// voice is live its bars, in `ink`. `studio`: in Studio's print, its battery round at its ends
 /// with a white number.
 pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32, studio: bool) {
+    paint_over_on(p, status, indicators, voice, ink, studio, None);
+}
+
+/// Draw status glyphs over an existing band background, matching the battery cutout to `ground`
+/// when provided and contrasting cleanly against dark/light ink.
+pub fn paint_over_on(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32, studio: bool, ground: Option<u32>) {
     let ink = if studio && ink == colors::INK_1 { STUDIO_INK } else { ink };
     // (9 Dec, night, the owner: "on the agent view remove the orange and white lines at the top"; faceplate
     // e684639) in Studio the voice bars are not drawn: the time, the signal and the charge stay
@@ -380,7 +410,22 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
             signal(p, right, cell - 1, ink);
         }
         if status & (1 << 17) != 0 {
-            let number = if studio && luma(ink) < 128 { STUDIO_NUMBER } else { number_ink(ink) };
+            let number = if let Some(g) = ground {
+                let rgb = 0xff00_0000 | g;
+                if (luma(ink) < 128) == (luma(rgb) >= 128) {
+                    rgb
+                } else if studio && luma(ink) < 128 {
+                    STUDIO_NUMBER
+                } else if studio {
+                    tokens::theme::studio::dark::CHASSIS
+                } else {
+                    number_ink_on(ink, None)
+                }
+            } else if studio && luma(ink) < 128 {
+                STUDIO_NUMBER
+            } else {
+                number_ink_on(ink, None)
+            };
             let corner = if studio { STUDIO_BATTERY_CORNER } else { BATTERY_CORNER };
             battery(p, (status >> 18) & 0x7f, ink, number, status & ST_CHARGING != 0, corner, studio);
         }
@@ -425,8 +470,16 @@ pub fn screen_share_lamp(p: &mut Pen<impl Hardware>, indicators: u32) {
 /// The band on its own ground (a board with the hardware layer: the app's rows start below it),
 /// Studio's white in Studio.
 pub fn paint(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool) {
-    p.rect(0, 0, W, BAND_H, if studio { STUDIO_NUMBER } else { colors::CHASSIS });
-    paint_over(p, status, indicators, voice, colors::INK_1, studio);
+    paint_with(p, status, indicators, voice, studio, None);
+}
+
+/// Draw the band on its own background using an explicit theme `ground` (`0xffRRGGBB`) and matching
+/// adaptive ink, or falling back to Studio white / Ash stone when `ground` is `None`.
+pub fn paint_with(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool, ground: Option<u32>) {
+    let bg = ground.map(|g| 0xff00_0000 | g).unwrap_or(if studio { STUDIO_NUMBER } else { colors::CHASSIS });
+    let ink = if ground.is_some() { ink_for(bg, studio) } else { colors::INK_1 };
+    p.rect(0, 0, W, BAND_H, bg);
+    paint_over_on(p, status, indicators, voice, ink, studio, Some(bg));
 }
 
 // ---------------------------------------------------------------- the island (round 22)
@@ -502,15 +555,21 @@ pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
 /// laid towards white, all of it at the top, nothing at the band's foot (an app's own head edge is white
 /// there already, so it shows no change). Laid each time the row is composed from the app's surface, so it
 /// is never laid twice.
-pub fn head_fade(p: &mut Pen<impl Hardware>, y: u32) {
+/// Soft head fade at row `y` blending scrolled content into `color` (`0x00RRGGBB`).
+pub fn head_fade_in(p: &mut Pen<impl Hardware>, y: u32, color: u32) {
     let u = (y as f32 + 0.5) / BAND_H as f32;
     if u >= 1.0 {
         return;
     }
+    let rgb = color & 0x00ff_ffff;
     let a = 0.94 * (1.0 - u) * (1.0 - u) * (1.0 + 2.0 * u); // eased out to nothing at the foot
     for x in 0..W as i32 {
-        over(p, x, y as i32, 0x00ff_ffff, a);
+        over(p, x, y as i32, rgb, a);
     }
+}
+
+pub fn head_fade(p: &mut Pen<impl Hardware>, y: u32) {
+    head_fade_in(p, y, 0x00ff_ffff);
 }
 
 /// Lay `color` over the pixel at (x, y) by `alpha`, inside the band.

@@ -81,7 +81,7 @@ fn exchange(home: &mut bento::Home, s: &mut ui::State, d: &mut Drag, grab: (i32,
     s.apps.insert(to, item);
     d.tile = Some(to);
     home.layout.order = s.apps.iter().map(|a| a.name.clone()).collect();
-    home.arrange(&s.apps);
+    home.arrange_for(&s.apps, s);
     let tiles = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
     let still = flat.take().or_else(|| was_flat.take());
     *gliding = Some(glide::Glide::start(home, s, fonts, stage, tiles, from, None, still, gliding.take(), now));
@@ -204,7 +204,17 @@ fn enter_edit(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fon
     if s.setup_shown() {
         let foot = setup_rows(c);
         home.editing = true;
+        home.still = true;
         home.draw(c, fonts, s, foot);
+        home.still = false;
+        home.editing = false;
+        c.reset_clip();
+    } else if crate::key::form().is_some() && !home.searching {
+        // Clear the resting `Ask Violet` bar & bottom fade before capturing the edit-mode still canvas.
+        home.editing = true;
+        home.still = true;
+        home.draw(c, fonts, s, crate::key::area());
+        home.still = false;
         home.editing = false;
         c.reset_clip();
     }
@@ -249,6 +259,10 @@ fn leave_edit(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fon
         home.draw(c, fonts, s, foot);
         home.editing = was;
         c.reset_clip();
+    } else if !home.foot.shown() && home.key_stands(s) {
+        c.set_clip(crate::key::area());
+        home.draw_agent_key(c, s);
+        c.reset_clip();
     }
     mark_layout_drawn(home, s);
 }
@@ -256,7 +270,8 @@ fn leave_edit(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fon
 /// The rows of Home's first-run foot, from the top of its fade to the screen's foot.
 fn setup_rows(c: &Canvas) -> Rect {
     let card = bento::Home::setup_card_rect();
-    Rect::new(0, (card.y0 - violet::faceplate::px(8.0)).max(0), c.w as i32, c.h as i32)
+    let over = if violet::faceplate::studio::on() { 0 } else { violet::faceplate::px(bento::Home::SETUP_FADE) };
+    Rect::new(0, (card.y0 - over).max(0), c.w as i32, c.h as i32)
 }
 
 /// Each tile's width and height (device px), for the canvases edit mode wants.
@@ -601,7 +616,7 @@ fn move_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, 
             let card = bento::Home::setup_card_rect();
             let n = shift.abs();
             // (in Studio the foot's box begins where its fade does: faceplate e5e53c9)
-            let over = if violet::faceplate::studio::on() { 0 } else { violet::faceplate::px(8.0) };
+            let over = if violet::faceplate::studio::on() { 0 } else { violet::faceplate::px(bento::Home::SETUP_FADE) };
             let top = card.y0 - over - n;
             foot = foot.union(Rect::new(0, top.max(r.y0), r.x1, r.y1));
         }
@@ -726,7 +741,7 @@ fn bin_now(home: &mut bento::Home, s: &mut ui::State, installed: &[ui::App], vis
     }
     home.gone = None;
     home.foot.reset();
-    home.arrange(&s.apps);
+    home.arrange_for(&s.apps, s);
 }
 
 /// A tile is taken hold of while another still goes into the bin: that one is gone now. If the
@@ -752,6 +767,127 @@ fn send_agent_cmd(seq: &mut u32, cmd: &str) {
 }
 
 /// Snapshot of the layout geometry that the Home surface `c` was last full-drawn for.
+fn should_defer_layout_reload(editing: bool, has_drag: bool) -> bool {
+    editing || has_drag
+}
+
+fn record_home_installations(layout: &mut edit::Layout, installed: &[ui::App]) -> bool {
+    let revision = violet::sys("get twin.layout_rev");
+    if revision.trim().parse::<u64>().is_ok() {
+        layout.sync_mirrored_installations(installed);
+        false
+    } else {
+        layout.record_installations(installed)
+    }
+}
+
+/// Applies a freshly loaded `edit::Layout` into `home` and `s`, returning `true` when
+/// visible apps, tile sizes, custom names, badges, recent items, games, or index mode changed.
+#[allow(clippy::too_many_arguments)]
+fn apply_reloaded_layout(
+    home: &mut bento::Home,
+    s: &mut ui::State,
+    installed: &[ui::App],
+    visit: usize,
+    art: &mut ui::Art,
+    fonts: &Fonts,
+    landing: &mut Option<land::Landing>,
+    stage: &mut glide::Stage,
+    loaded: edit::Layout,
+    external: bool,
+    names_loader: &mut impl FnMut(&mut edit::Layout, &[ui::App]),
+) -> bool {
+    let snap = HomeVisualSnapshot::of(home, s);
+    home.layout = loaded;
+    if !external {
+        let _ = record_home_installations(&mut home.layout, installed);
+    }
+    s.apps = home.layout.visible(installed, visit);
+    names_loader(&mut home.layout, &s.apps);
+    if snap.differs_from(home, s, false) {
+        home.clear_tile_cache();
+        pull::forget();
+        art.prepare(fonts, &s.apps);
+        home.arrange_for(&s.apps, s);
+        drop_landing(landing, stage);
+        land::publish(home, s);
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reload_layout_into_home(
+    home: &mut bento::Home,
+    s: &mut ui::State,
+    installed: &[ui::App],
+    visit: usize,
+    art: &mut ui::Art,
+    fonts: &Fonts,
+    landing: &mut Option<land::Landing>,
+    stage: &mut glide::Stage,
+) -> bool {
+    edit::invalidate_image_apps();
+    let (loaded, external) = edit::Layout::load_checking_external();
+    apply_reloaded_layout(
+        home,
+        s,
+        installed,
+        visit,
+        art,
+        fonts,
+        landing,
+        stage,
+        loaded,
+        external,
+        &mut |layout, apps| layout.read_names(apps.iter().map(|a| a.name.as_str())),
+    )
+}
+
+/// Snapshot of all Home layout and appearance state that affects tile placement,
+/// sizes, names, badges, or artwork, used to detect live reloads cleanly.
+#[derive(Clone, PartialEq)]
+struct HomeVisualSnapshot {
+    apps: Vec<ui::App>,
+    cells: Vec<bento::Cell>,
+    sizes: std::collections::HashMap<String, bento::TileSize>,
+    names: std::collections::HashMap<String, String>,
+    new_apps: std::collections::HashSet<String>,
+    recent: Vec<String>,
+    games: Vec<String>,
+    index: bool,
+    look_id: usize,
+}
+
+impl HomeVisualSnapshot {
+    fn of(home: &bento::Home, s: &ui::State) -> Self {
+        Self {
+            apps: s.apps.clone(),
+            cells: home.cells.clone(),
+            sizes: home.layout.sizes.clone(),
+            names: home.layout.names.clone(),
+            new_apps: home.layout.new_apps.clone(),
+            recent: home.layout.recent.clone(),
+            games: home.layout.games.clone(),
+            index: home.index,
+            look_id: violet::faceplate::look() as *const _ as usize,
+        }
+    }
+
+    fn differs_from(&self, home: &bento::Home, s: &ui::State, look_changed: bool) -> bool {
+        look_changed
+            || self.apps != s.apps
+            || self.sizes != home.layout.sizes
+            || self.names != home.layout.names
+            || self.new_apps != home.layout.new_apps
+            || self.recent != home.layout.recent
+            || self.games != home.layout.games
+            || self.index != home.index
+            || self.look_id != (violet::faceplate::look() as *const _ as usize)
+    }
+}
+
 /// Partial redraws (`pictures` icon updates, `scroll_tiles` pixel copies) are only valid
 /// while `DRAWN_LAYOUT` matches the current `layout_sig(home, s)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -760,6 +896,7 @@ struct LayoutSig {
     scroll_px: i32,
     cells: Vec<bento::Cell>,
     apps: Vec<String>,
+    names_gen: u64,
     look_id: usize,
     index: bool,
 }
@@ -774,6 +911,7 @@ fn layout_sig(home: &bento::Home, s: &ui::State) -> LayoutSig {
         scroll_px: violet::faceplate::px(home.scroll),
         cells: home.cells.clone(),
         apps: s.apps.iter().map(|a| a.name.clone()).collect(),
+        names_gen: edit::names_gen(),
         look_id: violet::faceplate::look() as *const _ as usize,
         index: home.index,
     }
@@ -796,6 +934,7 @@ fn layout_matches_except_scroll(home: &bento::Home, s: &ui::State) -> bool {
             prev.grid_y_px == cur.grid_y_px
                 && prev.cells == cur.cells
                 && prev.apps == cur.apps
+                && prev.names_gen == cur.names_gen
                 && prev.look_id == cur.look_id
                 && prev.index == cur.index
         })
@@ -841,7 +980,7 @@ fn take_build(home: &mut bento::Home, s: &mut ui::State, build: Option<violet::f
     s.build = build;
     let moved = build::show(s.build.as_ref());
     if moved {
-        home.arrange(&s.apps);
+        home.arrange_for(&s.apps, s);
     }
     moved
 }
@@ -850,7 +989,7 @@ fn take_update(home: &mut bento::Home, s: &mut ui::State, banner: Option<update_
     s.update = banner;
     let moved = update_card::show(s.update.as_ref());
     if moved {
-        home.arrange(&s.apps);
+        home.arrange_for(&s.apps, s);
     }
     moved
 }
@@ -862,7 +1001,7 @@ fn take_mac_offer(home: &mut bento::Home, s: &mut ui::State, offer: Option<mac_o
     s.mac_offer = offer;
     let moved = mac_offer::show(s.mac_offer.as_ref());
     if moved {
-        home.arrange(&s.apps);
+        home.arrange_for(&s.apps, s);
     }
     moved
 }
@@ -1020,25 +1159,27 @@ fn main() {
     mac_offer::show(s.mac_offer.as_ref());
     build::show(s.build.as_ref());
     let mut installed=s.apps.clone();
-    home.layout.record_installations(&installed);
+    record_home_installations(&mut home.layout, &installed);
     let mut visit=0usize;
     home.index=violet::faceplate::look().is("home","index");
     pull::read_spring();
     s.apps=home.layout.visible(&installed,visit);
     home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
     art.prepare(&fonts, &s.apps);
-    let (requests, pending) = mpsc::channel::<(bool, ui::State)>();
-    let (updates, snapshots) = mpsc::channel();
+    let (requests, pending) = mpsc::channel::<(bool, u64, ui::State)>();
+    let (updates, snapshots) = mpsc::channel::<(bool, u64, ui::State)>();
     std::thread::spawn(move || {
-        while let Ok((full, mut state)) = pending.recv() {
+        while let Ok((full, epoch, mut state)) = pending.recv() {
             if full { status_with_nonvisual(&mut state, true) } else { poll_agent(&mut state, false) }
-            if updates.send((full, state)).is_err() { break; }
+            if updates.send((full, epoch, state)).is_err() { break; }
         }
     });
+    let mut apps_epoch: u64 = 0;
+    let mut deferred_layout_reload = false;
     let mut polling = false;
     // search's picture and edit mode's canvases are all made ahead (Home may sleep)
     let mut ahead_done = false;
-    home.arrange(&s.apps);
+    home.arrange_for(&s.apps, &s);
     refresh();
     let mut whats_new_screen: Option<whats_new::Screen> = None;
     let mut pending_whatsnew_seen: Option<u32> = None;
@@ -1071,7 +1212,7 @@ fn main() {
     }
     land::publish(&home, &s);
     println!("home: ready");
-    if requests.send((true, s.clone())).is_ok() {
+    if requests.send((true, apps_epoch, s.clone())).is_ok() {
         polling = true;
     }
     let mut online = false;
@@ -1128,11 +1269,9 @@ fn main() {
     // Home as it stood when the power sheet came, sharp: the sheet's frames are laid over it
     let mut sheet_under: Option<Canvas> = None;
     // (9 Dec, Studio) a long hold on a tile: the black menu by it (hold.rs); its Rename's sheet
-    // (rename.rs); a size chosen in it, or a tile taken off Home: the tiles glide to their new
-    // places (glide.rs, without edit mode's tremble); the menu's Edit Home: edit mode begins
+    // (rename.rs); the menu's Edit Home: edit mode begins
     let mut hold: Option<hold::Menu> = None;
     let mut renaming: Option<rename::Rename> = None;
-    let mut resized: Option<glide::Glide> = None;
     let mut edit_now = false;
     // a touch on the keyboard of the Rename sheet, until it lifts
     let mut rename_keys = false;
@@ -1157,7 +1296,6 @@ fn main() {
             && s.offer_sheet.is_none()
             && hold.is_none()
             && renaming.is_none()
-            && resized.is_none()
             && whats_new_screen.is_none()
             && !grid.moving()
             && drag.is_none()
@@ -1175,7 +1313,6 @@ fn main() {
                         || s.sheet.as_ref().is_some_and(|sh| sh.moving() || sh.animating(Instant::now()))
                         || hold.as_ref().is_some_and(|m| m.animating(Instant::now()))
                         || renaming.as_ref().is_some_and(|r| r.moving())
-                        || resized.is_some()
                         || whats_new_screen.as_ref().is_some_and(|wn| wn.animating(Instant::now())))));
         let timeout = if need_paced {
             let now = Instant::now();
@@ -1261,20 +1398,14 @@ fn main() {
             Ok(e) if e.focus_gained() => {
                 let was_searching = home.searching;
                 let was_editing = home.editing;
-                let was_look = violet::faceplate::look() as *const _ as usize;
-                let was_index = home.index;
-                let was_apps = s.apps.clone();
-                let was_cells = home.cells.clone();
+                let was_snap = HomeVisualSnapshot::of(&home, &s);
                 let was_scroll = home.scroll;
                 let was_build = s.build.clone();
                 let was_update = s.update.clone();
                 let was_mac_offer = s.mac_offer.clone();
                 let was_grid_y = bento::grid_y();
-                let was_names = home.layout.names.clone();
-                let was_new_apps = home.layout.new_apps.clone();
                 let was_had_overlay = hold.is_some()
                     || renaming.is_some()
-                    || resized.is_some()
                     || s.sheet.is_some()
                     || s.offer_sheet.is_some()
                     || pull.is_some()
@@ -1290,7 +1421,6 @@ fn main() {
                 drag = None;
                 hold = None;
                 renaming = None;
-                resized = None;
                 rename_keys = false;
                 owe_draw = false;
                 s.launch_error = None;
@@ -1298,12 +1428,17 @@ fn main() {
                 home.searching = false;
                 home.query.clear();
                 visit=visit.wrapping_add(1);
-                violet::faceplate::refresh();
+                edit::invalidate_image_apps();
+                apps_epoch = apps_epoch.wrapping_add(1);
+                let look_changed = violet::faceplate::refresh();
                 pull::read_spring();
                 home.index=violet::faceplate::look().is("home","index");
                 on_keys = false;
                 home.editing=violet::sys("get home.edit")=="on";
                 if home.editing{let _=violet::sys("set home.edit off");}
+                let (loaded_layout, layout_externally_updated) = edit::Layout::load_checking_external();
+                home.layout = loaded_layout;
+                deferred_layout_reload = false;
                 let dismiss="/tmp/.faceplate-suggestion.dismiss";
                 if let Ok(id) = std::fs::read_to_string(dismiss) {
                     let _ = std::fs::remove_file(dismiss);
@@ -1321,7 +1456,9 @@ fn main() {
                 let build_moved = take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
                 // the games their owner put on Home in the Arcade (or took off) since
                 home.layout.games=games::read();
-                install_arrival_pending |= home.layout.record_installations(&installed);
+                if !layout_externally_updated {
+                    install_arrival_pending |= record_home_installations(&mut home.layout, &installed);
+                }
                 if install_arrival_pending {
                     home.scroll = 0.0;
                     grid.set(0.0);
@@ -1333,7 +1470,11 @@ fn main() {
                 s.apps=home.layout.visible(&installed,visit);
                 // (the names given in the hold menu's Rename or in My Violet)
                 home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
-                if was_apps != s.apps {
+                if was_snap.differs_from(&home, &s, look_changed) {
+                    home.clear_tile_cache();
+                    pull::forget();
+                }
+                if was_snap.apps != s.apps {
                     art.prepare(&fonts, &s.apps);
                 }
                 home.lifted=None;
@@ -1350,17 +1491,14 @@ fn main() {
                 // keeps where it was, within the scroll it really has (the first run's room too).
                 let kept = home.scroll;
                 bin_now(&mut home, &mut s, &installed, visit, &mut swallow, &mut stage);
-                home.arrange(&s.apps);
+                home.arrange_for(&s.apps, &s);
                 home.scroll = bento::snap_within(kept, home.max_scroll_for(&s));
-                let now_look = violet::faceplate::look() as *const _ as usize;
                 let grid_y_changed = (was_grid_y - bento::grid_y()).abs() > 0.5
                     || update_moved
                     || mac_offer_moved
                     || build_moved;
-                let layout_changed = was_look != now_look
-                    || was_index != home.index
-                    || was_apps != s.apps
-                    || was_cells != home.cells
+                let layout_changed = was_snap.differs_from(&home, &s, look_changed)
+                    || was_snap.cells != home.cells
                     || was_scroll != home.scroll
                     || grid_y_changed
                     || !layout_matches_canvas(&home, &s);
@@ -1387,8 +1525,6 @@ fn main() {
                     || was_build != s.build
                     || was_update != s.update
                     || was_mac_offer != s.mac_offer
-                    || was_names != home.layout.names
-                    || was_new_apps != home.layout.new_apps
                     || s.launch_error.is_some()
                     || (cfg!(target_os = "macos")
                         && glance.as_ref().and_then(|g| g.now()).map(|t| (t.day, t.hour, t.minute)) != shown_tick);
@@ -1446,7 +1582,6 @@ fn main() {
                 sheet_under = None;
                 hold = None;
                 renaming = None;
-                resized = None;
                 rename_keys = false;
                 // (a tile still taking its landing or press is whole again in Home's surface,
                 // which the runtime shows round what is opening now: it stayed there smaller
@@ -1485,41 +1620,57 @@ fn main() {
             // gives way under it and comes back (land.rs)
             // (taken back: the app was caught again before it arrived)
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
+                edit::invalidate_image_apps();
+                apps_epoch = apps_epoch.wrapping_add(1);
                 let look_changed = violet::faceplate::refresh();
                 home.index = violet::faceplate::look().is("home", "index");
-                if !home.editing && drag.is_none() {
-                    home.layout = edit::Layout::load();
+                let prev_snap = HomeVisualSnapshot::of(&home, &s);
+                let prev_mac_offer = s.mac_offer.clone();
+                let mut layout_externally_updated = false;
+                if !should_defer_layout_reload(home.editing, drag.is_some()) {
+                    let (loaded, external) = edit::Layout::load_checking_external();
+                    home.layout = loaded;
+                    layout_externally_updated = external;
+                    deferred_layout_reload = false;
+                } else {
+                    deferred_layout_reload = true;
                 }
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
-                let prev = s.apps.clone();
-                let prev_mac_offer = s.mac_offer.clone();
                 // (9 Dec) an app installed: the build/offer on Home goes as the app arrives, read now
                 // rather than at the next poll (the tiles would jump up under the landing)
                 let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
                 let moved = take_mac_offer(&mut home, &mut s, next_offer)
                     | take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
-                install_arrival_pending |= home.layout.record_installations(&installed);
+                if !deferred_layout_reload && !layout_externally_updated {
+                    install_arrival_pending |= record_home_installations(&mut home.layout, &installed);
+                }
                 if install_arrival_pending && !home.editing && !home.searching && drag.is_none() {
                     home.scroll = 0.0;
                     grid.set(0.0);
                 }
                 s.apps = home.layout.visible(&installed, visit);
                 home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
-                if prev != s.apps || moved || prev_mac_offer != s.mac_offer || look_changed {
+                let visual_differs = prev_snap.differs_from(&home, &s, look_changed)
+                    || moved
+                    || prev_mac_offer != s.mac_offer;
+                if visual_differs {
+                    home.clear_tile_cache();
+                    pull::forget();
                     art.prepare(&fonts, &s.apps);
-                    home.arrange(&s.apps);
+                    home.arrange_for(&s.apps, &s);
                     drop_landing(&mut landing, &mut stage);
                     land::publish(&home, &s);
                     if home.editing {
                         drop_still(&mut flat, &mut stage);
                         drop_still(&mut was_flat, &mut stage);
+                        owe_draw = true;
                     } else if !home.searching
                         && s.sheet.is_none()
                         && hold.is_none()
                         && renaming.is_none()
-                        && resized.is_none()
                         && whats_new_screen.is_none()
                     {
+                        owe_draw = false;
                         draw_settled(&mut c, &mut s, &home, &glance, &mut screen, &mut stage);
                         if focused && drag.is_none() && std::mem::take(&mut install_arrival_pending) {
                             landing = land::Landing::install_arrival_in(&home, &s, &mut stage);
@@ -1567,15 +1718,9 @@ fn main() {
             Ok(e) if e.kind == KEY_DOWN && e.code == KEY_POWER => {
                 println!("home: power sheet");
                 // (the hold menu or the Rename sheet goes at once: Home as it stood under it)
-                if hold.is_some() || renaming.is_some() || resized.is_some() {
+                if hold.is_some() || renaming.is_some() {
                     let held = hold.take().map(|m| (m.base, m.tile_shown.then_some(m.tile)));
                     let under = renaming.take().map(|r| r.under);
-                    if let Some(g) = resized.take() {
-                        if let Some(st) = g.finish(&mut stage, &home, &s, Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32)) {
-                            stage.keep_screen(st.canvas);
-                        }
-                        owe_draw = true;
-                    }
                     match (held, under) {
                         _ if owe_draw => {
                             owe_draw = false;
@@ -2395,35 +2540,6 @@ fn main() {
                         continue;
                     }
                     if bento::Home::done().contains(e.x,e.y)||d.tile.is_none(){home.editing=false;violet::haptic("tick");}
-                    else if !home.index && d.began.elapsed()<Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64){
-                        let i=d.tile.unwrap();
-                        if home.size_key(i).map(bento::key_reach).is_some_and(|r|r.contains(e.x,e.y)&&r.contains(d.start_x,d.start_y)){
-                            // another size (Round 24): the tile keeps its place, the others are
-                            // pushed down or let up, and all of them glide there (glide.rs)
-                            let now=Instant::now();
-                            let from=gliding.as_ref().map_or_else(|| home.rects(&s.apps), |g| g.rects(&home,&s,now));
-                            let name=s.apps[i].name.clone();
-                            let top=home.tile_rect(i).map_or(0,|r|r.y0);
-                            let next=home.next_size(i);
-                            violet::haptic(violet::faceplate::interactions::resize::KEY);
-                            home.resize_in_place(&s.apps,&name,next);
-                            if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
-                            s.apps=home.layout.visible(&installed,visit);
-                            home.arrange(&s.apps);
-                            // if it had to change its row, the screen goes with it: under the
-                            // finger it has not moved
-                            if let Some(r)=s.apps.iter().position(|a|a.name==name).and_then(|j|home.tile_rect(j)) {
-                                if r.y0!=top {
-                                    home.scroll=bento::snap_within(home.scroll+(r.y0-top) as f32/violet::faceplate::SCALE,home.max_scroll());
-                                    grid.set(home.scroll);
-                                }
-                            }
-                            let still=flat.take().or_else(|| was_flat.take());
-                            gliding=Some(glide::Glide::start(&home,&s,&fonts,&mut stage,tiles,from,Some(name),still,gliding.take(),Instant::now()));
-                            s.pressed=None;
-                            continue;
-                        }
-                    }
                 }
                 // edit mode ended: its still picture as it stands, a glide under way ended at once
                 // (its tiles in their places) and the tiles drawn apart put in theirs
@@ -2442,14 +2558,21 @@ fn main() {
                     home.apart.clear();
                     bin_now(&mut home, &mut s, &installed, visit, &mut swallow, &mut stage);
                 }
-                home.arrange(&s.apps);s.pressed=None;
+                home.arrange_for(&s.apps, &s);s.pressed=None;
                 // (still in edit mode nothing has changed: its frames go on; ended, Home at rest
                 // is made from the still picture, if every tile stands in it where it stands now
                 // (else Home is drawn whole), and the key at the foot goes down over it)
                 if !home.editing {
+                    if !should_defer_layout_reload(home.editing, drag.is_some())
+                        && std::mem::take(&mut deferred_layout_reload)
+                    {
+                        if reload_layout_into_home(&mut home, &mut s, &installed, visit, &mut art, &fonts, &mut landing, &mut stage) {
+                            owe_draw = true;
+                        }
+                    }
                     let began = Instant::now();
                     match left {
-                        Some(st) if still_fits(&st, &home, &s, tiles) => {
+                        Some(st) if !owe_draw && still_fits(&st, &home, &s, tiles) => {
                             leave_edit(&mut c, &mut home, &s, &fonts, &st, tiles);
                             stage.keep_screen(st.canvas);
                             // (Home under the key at the foot, as it goes down)
@@ -2469,6 +2592,7 @@ fn main() {
                             if let Some(st) = other {
                                 stage.keep_screen(st.canvas);
                             }
+                            owe_draw = false;
                             draw(&mut c,&mut s,&home,&glance,&mut screen);
                             println!("home: edit mode ended in {:.1} ms (Home drawn whole)", began.elapsed().as_secs_f64() * 1000.0);
                         }
@@ -2814,6 +2938,27 @@ fn main() {
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
         }
+        if !should_defer_layout_reload(home.editing, drag.is_some())
+            && std::mem::take(&mut deferred_layout_reload)
+        {
+            if reload_layout_into_home(&mut home, &mut s, &installed, visit, &mut art, &fonts, &mut landing, &mut stage) {
+                if !home.searching
+                    && s.sheet.is_none()
+                    && hold.is_none()
+                    && renaming.is_none()
+
+                    && whats_new_screen.is_none()
+                    && !grid.moving()
+                    && pull.is_none()
+                {
+                    owe_draw = false;
+                    draw_settled(&mut c, &mut s, &home, &glance, &mut screen, &mut stage);
+                    showed_frame = true;
+                } else {
+                    owe_draw = true;
+                }
+            }
+        }
         if pending_open.as_ref().is_some_and(|o| Instant::now() >= o.3) {
             let (name, path, i, _) = pending_open.take().unwrap();
             println!("home: opening {} (from search)", name);
@@ -2865,6 +3010,16 @@ fn main() {
                     if done {
                         pull = None;
                         PULLING.store(false, std::sync::atomic::Ordering::Relaxed);
+                        if owe_draw {
+                            owe_draw = false;
+                            if home.searching {
+                                let all = c.bounds();
+                                home.draw(&mut c, &fonts, &s, all);
+                                show(&mut c, &mut screen, all, &home, &s);
+                            } else {
+                                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                            }
+                        }
                         // its last frame is already Home at rest (or search without caret):
                         // no redundant post-close full redraw; in search, add the caret alone
                         if home.searching {
@@ -2924,7 +3079,7 @@ fn main() {
             }
             // Home only draws its own clock status on macOS; skip full redraw on handset.
             if cfg!(target_os = "macos") {
-                if focused && (hold.is_some() || renaming.is_some() || resized.is_some()) {
+                if focused && (hold.is_some() || renaming.is_some()) {
                     owe_draw = true;
                 } else if focused {
                     draw(&mut c, &mut s, &home, &glance, &mut screen);
@@ -3102,7 +3257,7 @@ fn main() {
                         d.tile = held.and_then(|n| s.apps.iter().position(|a| a.name == n));
                     }
                     home.gone = None;
-                    home.arrange(&s.apps);
+                    home.arrange_for(&s.apps, &s);
                     let still = flat.take().or_else(|| was_flat.take());
                     gliding = Some(glide::Glide::start(&home, &s, &fonts, &mut stage, tiles, from, None, still, gliding.take(), Instant::now()));
                 }
@@ -3238,10 +3393,9 @@ fn main() {
             });
             c.copy_rows(under, r.y0, r.y1);
             home.draw_done(&mut c);
-            if !home.foot.key_moving() && s.setup_shown() {
-                // (10 Dec, on the phone) the key is down: the first run's foot comes back with it. The
-                // copy under the key is Home without that foot, and left as it was it stood until the
-                // next whole drawing (the foot gone, its fade in strips over the drawings, seconds on)
+            if !home.foot.key_moving() && (s.setup_shown() || home.key_stands(&s)) {
+                // (10 Dec, on the phone) the key is down: the first run's foot or resting agent's
+                // key comes back with it so Home under it never sits missing the footer.
                 draw(&mut c, &mut s, &home, &glance, &mut screen);
             } else {
                 show(&mut c, &mut screen, r, &home, &s);
@@ -3287,14 +3441,23 @@ fn main() {
             };
             if gone {
                 // down: Home as it was under it (with its glass again), or drawn whole if it
-                // was not kept
+                // was not kept or invalidated while covered
                 s.sheet = None;
                 match sheet_under.take() {
-                    Some(under) => {
+                    Some(under) if !owe_draw => {
                         c.copy_rows(&under, 0, c.h as i32);
+                        stage.keep_screen(under);
                         show(&mut c, &mut screen, all, &home, &s);
                     }
-                    None => draw(&mut c, &mut s, &home, &glance, &mut screen),
+                    Some(under) => {
+                        stage.keep_screen(under);
+                        owe_draw = false;
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    }
+                    None => {
+                        owe_draw = false;
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    }
                 }
             } else if let (Some(sh), Some(under)) = (s.sheet.as_ref(), sheet_under.as_ref()) {
                 sheet::frame(&mut c, under, &home.fonts, sh, all, now);
@@ -3304,44 +3467,13 @@ fn main() {
             }
             showed_frame = true;
         }
-        // (9 Dec) the tiles gliding to their places after a size chosen in the hold menu, or a
-        // tile taken off Home: into Home as it stands under the menu, or onto the glass
-        let tiles_area = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
-        if resized.is_some() && s.sheet.is_none() && frame_due {
-            let now = frame_now;
-            let ended = match (resized.as_mut(), hold.as_mut()) {
-                (Some(g), Some(m)) => g.frame(&mut m.base, &mut stage, &home, &s, tiles_area, &[], home.motion_ms, now),
-                (Some(g), None) => g.frame(&mut c, &mut stage, &home, &s, tiles_area, &[], home.motion_ms, now),
-                _ => None,
-            };
-            if let Some(m) = hold.as_mut() {
-                m.compose(&mut c, tiles_area, now);
-            }
-            if let Some(st) = ended {
-                stage.keep_screen(st.canvas);
-                resized = None;
-                // (at rest: Home as it draws itself, its pictures' films and all)
-                match hold.as_mut() {
-                    Some(m) => {
-                        home.draw(&mut m.base, &fonts, &s, tiles_area);
-                    }
-                    None if renaming.is_none() => {
-                        owe_draw = false;
-                        draw(&mut c, &mut s, &home, &glance, &mut screen);
-                    }
-                    None => owe_draw = true,
-                }
-            }
-            show(&mut c, &mut screen, tiles_area, &home, &s);
-            showed_frame = true;
-        }
         // the hold menu growing, fading, closing
         if let Some(m) = hold.as_mut().filter(|m| m.animating(frame_now) && frame_due) {
             let now = frame_now;
             if m.gone(now) {
                 let m = hold.take().unwrap();
                 c.copy_rows(&m.base, 0, c.h as i32);
-                if owe_draw && resized.is_none() {
+                if owe_draw {
                     owe_draw = false;
                     draw(&mut c, &mut s, &home, &glance, &mut screen);
                 } else {
@@ -3368,7 +3500,7 @@ fn main() {
                 let r = renaming.take().unwrap();
                 c.copy_rows(&r.under, 0, c.h as i32);
                 stage.keep_screen(r.under);
-                if owe_draw && resized.is_none() {
+                if owe_draw {
                     owe_draw = false;
                     draw(&mut c, &mut s, &home, &glance, &mut screen);
                 } else {
@@ -3476,7 +3608,7 @@ fn main() {
             if full || last_agent.elapsed() >= agent_period(&s) {
                 if full { last_status = Instant::now(); }
                 last_agent = Instant::now();
-                polling = requests.send((full, s.clone())).is_ok();
+                polling = requests.send((full, apps_epoch, s.clone())).is_ok();
             }
         }
         // search's picture, drawn ahead a strip a frame while nothing else moves, so the first
@@ -3514,9 +3646,8 @@ fn main() {
                             pending_whatsnew_seen = Some(v);
                         }
                     }
-                    let all = c.bounds();
-                    home.draw(&mut c, &fonts, &s, all);
-                    show(&mut c, &mut screen, all, &home, &s);
+                    owe_draw = false;
+                    draw(&mut c, &mut s, &home, &glance, &mut screen);
                 } else if wn.animating(now) || whats_new_boil_last.elapsed() >= Duration::from_millis(260) {
                     whats_new_boil_last = now;
                     let all = c.bounds();
@@ -3528,9 +3659,10 @@ fn main() {
                 }
             }
         }
-        if focused && !home.searching && !home.editing && s.sheet.is_none() && s.offer_sheet.is_none() && hold.is_none() && renaming.is_none() && resized.is_none() && whats_new_screen.is_none() && !owe_draw && !grid.moving() && drag.is_none() && pull.is_none() && !showed_frame {
-            if !layout_matches_canvas(&home, &s) {
+        if focused && !home.searching && !home.editing && s.sheet.is_none() && s.offer_sheet.is_none() && hold.is_none() && renaming.is_none() && whats_new_screen.is_none() && !grid.moving() && drag.is_none() && pull.is_none() && !showed_frame {
+            if owe_draw || !layout_matches_canvas(&home, &s) {
                 // Never stamp partial icon patches onto a surface drawn for a different layout/grid_y.
+                owe_draw = false;
                 home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
                 draw_settled(&mut c, &mut s, &home, &glance, &mut screen, &mut stage);
             } else {
@@ -3636,7 +3768,7 @@ fn main() {
             last_fetch = Instant::now();
             refresh();
         }
-        if let Ok((full, update)) = snapshots.try_recv() {
+        if let Ok((full, snap_epoch, update)) = snapshots.try_recv() {
             polling = false;
             let setup = s.setup;
             let (wifi_name, wifi_joining) = (s.wifi_name.clone(), s.wifi_joining);
@@ -3660,8 +3792,12 @@ fn main() {
             if full {
                 moved |= take_update(&mut home, &mut s, update.update);
                 moved |= take_build(&mut home, &mut s, update.build, boot_at);
-                installed=update.apps;
-                s.apps=home.layout.visible(&installed,visit);
+                if snap_epoch == apps_epoch {
+                    installed = update.apps;
+                    s.apps = home.layout.visible(&installed, visit);
+                } else {
+                    last_status = Instant::now() - STATUS_PERIOD;
+                }
                 s.running = update.running;
                 s.shield = update.shield;
                 s.wifi = update.wifi;
@@ -3676,7 +3812,7 @@ fn main() {
                 if apps != s.apps { art.prepare(&fonts, &s.apps); }
             }
             if apps != s.apps || moved {
-                home.arrange(&s.apps);
+                home.arrange_for(&s.apps, &s);
                 // the tiles moved: a landing's box is not its tile's any more, and the runtime
                 // and UI tree are told where they stand now (land.rs)
                 drop_landing(&mut landing, &mut stage);
@@ -3702,7 +3838,7 @@ fn main() {
             let _ = (&shield, charging, listening, &notice, can_lock);
             if full_changed {
                 shown_tick = tick;
-                if hold.is_some() || renaming.is_some() || resized.is_some() || whats_new_screen.is_some() {
+                if hold.is_some() || renaming.is_some() || whats_new_screen.is_some() {
                     // (under the hold menu, Rename sheet, or What's new screen: once they are gone)
                     owe_draw = true;
                 } else if home.editing && s.sheet.is_none() {
@@ -3730,7 +3866,7 @@ fn main() {
                     show(&mut c, &mut screen, r, &home, &s);
                 }
             } else if running_changed {
-                if hold.is_some() || renaming.is_some() || resized.is_some() || whats_new_screen.is_some() {
+                if hold.is_some() || renaming.is_some() || whats_new_screen.is_some() {
                     owe_draw = true;
                 } else if home.editing && s.sheet.is_none() {
                     drop_still(&mut flat, &mut stage);
@@ -4660,11 +4796,74 @@ mod preview {
         assert_eq!(names, ["missions", "store", "arcade", "settings"]);
         assert_eq!(ui::display_label(&apps[1]), "Apps");
         let cells = super::bento::pack(&apps, &std::collections::HashMap::new(), false);
-        assert_eq!(cells[0], super::bento::Cell { column: 0, row: 0, width: 4, height: 2 });
-        assert_eq!(cells[1], super::bento::Cell { column: 0, row: 2, width: 2, height: 2 });
-        assert_eq!(cells[2], super::bento::Cell { column: 2, row: 2, width: 2, height: 2 });
-        assert_eq!(cells[3], super::bento::Cell { column: 2, row: 4, width: 2, height: 2 });
+        assert_eq!(cells[0], super::bento::Cell { column: 0, row: 0, width: 2, height: 2 });
+        assert_eq!(cells[1], super::bento::Cell { column: 2, row: 0, width: 2, height: 2 });
+        assert_eq!(cells[2], super::bento::Cell { column: 0, row: 2, width: 2, height: 2 });
+        assert_eq!(cells[3], super::bento::Cell { column: 2, row: 2, width: 2, height: 2 });
         violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+    }
+
+    #[test]
+    fn enter_and_leave_edit_clear_and_restore_agent_key_and_preserve_setup_scroll() {
+        use violet::{Canvas, Fonts, Rect, H, W};
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[
+            ("form", "studio"),
+            ("theme", "studio"),
+            ("agentKey", "bar"),
+        ]));
+        let fonts = Fonts::faceplate();
+        let mut s = many();
+        let mut home = super::bento::Home::new();
+        home.arrange_for(&s.apps, &s);
+        let tiles = Rect::new(0, violet::faceplate::px(super::bento::FIELD_Y), W as i32, H as i32);
+
+        // Render resting Home with the black `Ask Violet` bar at the bottom.
+        let mut c = Canvas::new(W, H);
+        let all = c.bounds();
+        home.draw(&mut c, &fonts, &s, all);
+        let bar_px = home.key_layout(&s).unwrap().key_rect();
+        assert_eq!(
+            c.get((bar_px.x0 + bar_px.x1) / 2, (bar_px.y0 + bar_px.y1) / 2),
+            0xFF00_0000
+        );
+
+        // `enter_edit` clears `key::area()` before capturing edit mode's `Still` canvas.
+        let mut stage = super::glide::Stage::default();
+        let still = super::enter_edit(&mut c, &mut home, &s, &fonts, &mut stage, &[], tiles);
+        assert!(home.editing);
+        let mut edit_ref = Canvas::new(W, H);
+        let edit_all = edit_ref.bounds();
+        home.still = true;
+        home.draw(&mut edit_ref, &fonts, &s, edit_all);
+        home.still = false;
+        let row_start = tiles.y0 as usize * W;
+        assert_eq!(still.canvas.px[row_start..], edit_ref.px[row_start..], "edit still canvas must not contain Ask Violet pill/fade");
+
+        // `leave_edit` with the Done foot already retracted restores the resting `Ask Violet` bar.
+        home.editing = false;
+        home.foot.place(false);
+        super::leave_edit(&mut c, &mut home, &s, &fonts, &still, tiles);
+        assert_eq!(
+            c.get((bar_px.x0 + bar_px.x1) / 2, (bar_px.y0 + bar_px.y1) / 2),
+            0xFF00_0000
+        );
+
+        // `arrange_for` keeps scroll inside `setup_clearance()` rather than truncating to `max_scroll()`,
+        // and `max_scroll_for` does not double-count `key::room()` when setup is visible.
+        s.setup = ui::Setup::Wifi;
+        assert!(home.max_scroll_for(&s) < home.max_scroll(), "setup replaces agentKey (104 < 124) without double-counting");
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[
+            ("form", "studio"),
+            ("theme", "studio"),
+            ("agentKey", "off"),
+        ]));
+        home.arrange_for(&s.apps, &s);
+        let max_with_setup = home.max_scroll_for(&s);
+        assert!(max_with_setup > home.max_scroll());
+        home.scroll = max_with_setup;
+        home.arrange_for(&s.apps, &s);
+        assert_eq!(home.scroll, max_with_setup);
     }
 
     #[test]
@@ -4789,5 +4988,110 @@ mod preview {
                 assert_eq!(c.px[idx], sharp_snapshot[idx], "top-edge pixel ({x},{y}) was corrupted by blur during disjoint partial redraw");
             }
         }
+    }
+
+    #[test]
+    fn home_visual_snapshot_detects_sizes_names_badges_recent_games_and_look_diffs() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
+        let mut s = state(0);
+        s.apps = vec![
+            ui::App { name: "missions".into(), title: "Missions".into() },
+            ui::App { name: "store".into(), title: "Store".into() },
+            ui::App { name: "ladybird".into(), title: "Browser".into() },
+        ];
+        let mut home = super::bento::Home::new();
+        home.layout = crate::edit::Layout::default();
+        home.arrange(&s.apps);
+        let base = super::HomeVisualSnapshot::of(&home, &s);
+        assert!(!base.differs_from(&home, &s, false));
+
+        // 1. Tile size change (while `s.apps` stays identical).
+        home.layout.sizes.insert("ladybird".into(), super::bento::TileSize::Full);
+        assert!(base.differs_from(&home, &s, false));
+        home.layout.sizes.clear();
+
+        // 2. Custom tile rename (`fp.names.*`) change (while `s.apps` stays identical).
+        home.layout.names.insert("ladybird".into(), "Fast Web".into());
+        assert!(base.differs_from(&home, &s, false));
+        home.layout.names.clear();
+
+        // 3. New badge / recent / Arcade games / index / look change.
+        home.layout.new_apps.insert("ladybird".into());
+        assert!(base.differs_from(&home, &s, false));
+        home.layout.new_apps.clear();
+
+        home.layout.recent.push("ladybird".into());
+        assert!(base.differs_from(&home, &s, false));
+        home.layout.recent.clear();
+
+        home.layout.games.push("chess".into());
+        assert!(base.differs_from(&home, &s, false));
+        home.layout.games.clear();
+
+        home.index = !home.index;
+        assert!(base.differs_from(&home, &s, false));
+        home.index = !home.index;
+
+        assert!(base.differs_from(&home, &s, true));
+
+        // 4. Custom rename publication invalidates both `pull::results_sig` and `pull::tiles_sig` and `LayoutSig`.
+        super::mark_layout_drawn(&home, &s);
+        let r_sig_before = super::pull::results_sig(&home, &s);
+        let t_sig_before = super::pull::tiles_sig(&home, &s);
+        home.layout.names.insert("ladybird".into(), "Web".into());
+        home.layout.publish_names();
+        assert_ne!(super::pull::results_sig(&home, &s), r_sig_before);
+        assert_ne!(super::pull::tiles_sig(&home, &s), t_sig_before);
+        assert!(!super::layout_matches_canvas(&home, &s));
+    }
+
+    #[test]
+    fn deferred_layout_reload_flushes_when_normal_drag_ends_and_rearranges_tiles() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
+        let installed = vec![
+            ui::App { name: "missions".into(), title: "Missions".into() },
+            ui::App { name: "store".into(), title: "Store".into() },
+            ui::App { name: "ladybird".into(), title: "Browser".into() },
+        ];
+        let mut s = state(0);
+        s.apps = installed.clone();
+        let mut home = super::bento::Home::new();
+        home.layout = crate::edit::Layout::default();
+        home.arrange(&s.apps);
+        let fonts = violet::Fonts::faceplate();
+        let mut art = ui::Art::new();
+        let mut landing = None;
+        let mut stage = super::glide::Stage::default();
+
+        // While dragging (`!editing, has_drag == true`), reload is deferred.
+        assert!(super::should_defer_layout_reload(false, true));
+        assert!(super::should_defer_layout_reload(true, false));
+        // Once normal `TOUCH_UP` clears `drag` (`!editing, has_drag == false`), reload runs immediately.
+        assert!(!super::should_defer_layout_reload(false, false));
+
+        let mut synced = crate::edit::Layout::default();
+        synced.sizes.insert("ladybird".into(), super::bento::TileSize::Full);
+        let changed = super::apply_reloaded_layout(
+            &mut home,
+            &mut s,
+            &installed,
+            0,
+            &mut art,
+            &fonts,
+            &mut landing,
+            &mut stage,
+            synced,
+            true,
+            &mut |layout, _| {
+                layout.names.insert("ladybird".into(), "Fast Web".into());
+                layout.publish_names();
+            },
+        );
+        assert!(changed);
+        assert_eq!(home.layout.sizes.get("ladybird"), Some(&super::bento::TileSize::Half));
+        assert_eq!(home.tile_rect(2).map(|r| r.width()), home.tile_rect(0).map(|r| r.width()));
+        assert_eq!(crate::edit::renamed("ladybird").as_deref(), Some("Fast Web"));
     }
 }

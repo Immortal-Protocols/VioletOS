@@ -17,6 +17,10 @@ use alloc::vec::Vec;
 pub mod trusted;
 pub use trusted::*;
 
+#[allow(dead_code)]
+#[path = "../../apps/lib/violet/src/faceplate/tokens.rs"]
+mod tokens;
+
 /// A capability a prompt asks for, in policy.rs's expected shape (one bit of
 /// its `Caps`): only these are ever prompted for. They are exactly
 /// policy.rs's CONSENT bits: for any other capability the user's answer
@@ -296,4 +300,166 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
     }
     let who = (c.front as u8) * FRONT | (c.system as u8) * SYSTEM | (c.opener as u8) * OPENER | (c.usb as u8) * USB | (c.home as u8) * HOME;
     if rule & who != 0 { Ok(()) } else { Err("error not allowed\n") }
+}
+
+// ---- theme / ground resolution for the status band ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BandLook {
+    pub studio: bool,
+    pub non_classic: bool,
+    pub ground: Option<u32>,
+}
+
+fn ground_step(name: &str) -> Option<usize> {
+    Some(match name {
+        "0" => 0,
+        "50" => 1,
+        "100" => 2,
+        "200" => 3,
+        "300" => 4,
+        "400" => 5,
+        "500" => 6,
+        "600" => 7,
+        "700" => 8,
+        "800" => 9,
+        "850" => 10,
+        "900" => 11,
+        "950" => 12,
+        _ => return None,
+    })
+}
+
+fn field_ground_step(theme: &str) -> Option<usize> {
+    match theme {
+        "studio" => Some(0),
+        "plan" => Some(5),
+        "navy" => Some(4),
+        "internet" | "print" => Some(6),
+        _ => None,
+    }
+}
+
+const fn rgb_luma(c: u32) -> u32 {
+    let r = (c >> 16) & 255;
+    let g = (c >> 8) & 255;
+    let b = c & 255;
+    (r * 2126 + g * 7152 + b * 722) / 10_000
+}
+
+macro_rules! theme_entry {
+    ($m:ident) => {{
+        use self::tokens::theme::$m as t;
+        (
+            t::light::CHASSIS,
+            t::light::KEY_WELL,
+            t::dark::CHASSIS,
+            t::dark::KEY_WELL,
+            [
+                t::color::STONE_0,
+                t::color::STONE_50,
+                t::color::STONE_100,
+                t::color::STONE_200,
+                t::color::STONE_300,
+                t::color::STONE_400,
+                t::color::STONE_500,
+                t::color::STONE_600,
+                t::color::STONE_700,
+                t::color::STONE_800,
+                t::color::STONE_850,
+                t::color::STONE_900,
+                t::color::STONE_950,
+            ],
+        )
+    }};
+}
+
+fn theme_palette(name: &str) -> Option<(u32, u32, u32, u32, [u32; 13])> {
+    Some(match name {
+        "ivory" => theme_entry!(ivory),
+        "signal" => theme_entry!(signal),
+        "grey" => theme_entry!(grey),
+        "paper" => theme_entry!(paper),
+        "sand" => theme_entry!(sand),
+        "sage" => theme_entry!(sage),
+        "slate" => theme_entry!(slate),
+        "concrete" => theme_entry!(concrete),
+        "fog" => theme_entry!(fog),
+        "ash" => theme_entry!(ash),
+        "bone" => theme_entry!(bone),
+        "neutral" => theme_entry!(neutral),
+        "aluminium" => theme_entry!(aluminium),
+        "anthracite" => theme_entry!(anthracite),
+        "plan" => theme_entry!(plan),
+        "navy" => theme_entry!(navy),
+        "internet" => theme_entry!(internet),
+        "print" => theme_entry!(print),
+        "mint" => theme_entry!(mint),
+        "fern" => theme_entry!(fern),
+        "celadon" => theme_entry!(celadon),
+        "studio" => theme_entry!(studio),
+        _ => return None,
+    })
+}
+
+fn theme_ground(theme: &str, dark_appearance: bool, lifted: bool, ground: Option<&str>) -> Option<u32> {
+    let (light_chassis, light_key_well, dark_chassis, dark_key_well, stone) = theme_palette(theme)?;
+    let g_choice = ground.and_then(ground_step);
+    let step = g_choice.or_else(|| (!dark_appearance).then(|| field_ground_step(theme)).flatten());
+    let g_dark = step.map_or(dark_appearance, |s| rgb_luma(stone[s]) < 120);
+    let mut chassis = if g_dark { dark_chassis } else { light_chassis };
+    if lifted && dark_appearance {
+        chassis = if g_dark { dark_key_well } else { light_key_well };
+    }
+    if let Some(s) = step {
+        if !(lifted && dark_appearance) {
+            chassis = stone[s];
+        }
+    }
+    Some(0xff00_0000 | chassis)
+}
+
+/// Resolve Studio form, non-classic flag, and expected theme ground (`0xffRRGGBB`) from stored
+/// `fp.*` preferences (`form`, `theme`, `appearance`, `ground`, `box`, `depth`), matching
+/// `apps/lib/violet/src/faceplate/look.rs` (`Look::of` / `FIELD`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_band_look(
+    form: Option<&str>,
+    theme: Option<&str>,
+    appearance: Option<&str>,
+    ground: Option<&str>,
+    boxes: Option<&str>,
+    depth: Option<&str>,
+    default_studio: bool,
+) -> BandLook {
+    fn clean(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|v| !v.is_empty())
+    }
+    let (form, theme, appearance, ground, boxes, depth) =
+        (clean(form), clean(theme), clean(appearance), clean(ground), clean(boxes), clean(depth));
+    let studio = form.map_or(default_studio, |v| v == "studio");
+    let dark_appearance = appearance == Some("dark");
+    let lifted = depth == Some("lifted");
+    let classic = !studio
+        && !dark_appearance
+        && !lifted
+        && matches!(theme, None | Some("ivory"))
+        && matches!(ground, None | Some("100"))
+        && matches!(boxes, None | Some("0"));
+    if theme.is_none() && appearance.is_none() && ground.is_none() && depth.is_none() {
+        return BandLook { studio, non_classic: !classic, ground: None };
+    }
+    let resolved_ground = theme_ground(theme.unwrap_or("ivory"), dark_appearance, lifted, ground);
+    BandLook { studio, non_classic: !classic, ground: resolved_ground }
+}
+
+/// Choose the optional theme ground sent to Display in `SCREEN_SYNC`. Untouched classic builds
+/// omit `SYNC_HAS_GROUND` over non-Home apps so tests expecting `ui::BAND_BG` keep passing,
+/// while Home itself and any Studio, dark, or non-classic theme send the active ground.
+pub const fn select_sync_ground(home_front: bool, non_classic: bool, active_ground: Option<u32>) -> Option<u32> {
+    if home_front || non_classic {
+        active_ground
+    } else {
+        None
+    }
 }

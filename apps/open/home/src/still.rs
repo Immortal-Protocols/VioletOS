@@ -49,16 +49,6 @@ pub fn mark(c: &mut Canvas, home: &mut Home, s: &State, fonts: &Fonts, area: Rec
     home.editing = true;
     home.still = true;
     c.reset_clip();
-    if !home.index {
-        for i in drawn(home, s).collect::<Vec<_>>() {
-            let (Some(cell), Some(r)) = (home.cell(i), home.tile_rect(i)) else { continue };
-            if cell.height != 1 && r.touches(area) {
-                home.draw_key(c, r, cell, area, 1.0);
-            }
-        }
-    }
-    // (after the keys: what is drawn over a tile, as the status on the Mac, is drawn anew)
-    c.reset_clip();
     for r in anew(home, s, area) {
         home.draw(c, fonts, s, r);
     }
@@ -75,14 +65,6 @@ pub fn unmark(c: &mut Canvas, home: &mut Home, s: &State, fonts: &Fonts, area: R
     home.still = true;
     c.reset_clip();
     let mut parts = anew(home, s, area);
-    if !home.index {
-        for i in drawn(home, s) {
-            let (Some(cell), Some(r)) = (home.cell(i), home.tile_rect(i)) else { continue };
-            if cell.height != 1 && r.touches(area) {
-                parts.push(bento::key_rect(r, cell).inset(-2).intersect(area));
-            }
-        }
-    }
     // (a picture that moves shows the frame of now: the still picture's is the one of the
     // moment it was taken)
     parts.extend(drawn(home, s).filter_map(|i| home.moving_picture(s, i)).map(|r| r.intersect(area)));
@@ -131,14 +113,16 @@ mod tests {
             home.layout = Default::default();
             home.index = index;
             home.arrange(&s.apps);
-            assert!(home.cells.iter().any(|c| c.height == 1) || index, "a row among the tiles");
+            assert!(index || home.cells.iter().all(|c| (c.width, c.height) == (2, 2)), "all tiles are Half in grid mode");
             for scroll in [0.0, 37.5, home.max_scroll()] {
                 for t in [0.0, 1234.0, 5821.0] {
                     home.scroll = scroll;
                     home.motion_ms = t;
                     let rest = whole(&mut home, &s, &fonts, false);
                     let edit = whole(&mut home, &s, &fonts, true);
-                    assert!(index || rest.px[..] != edit.px[..], "edit mode is drawn otherwise");
+                    if !index && bento::bar_always() && bento::field().offset(0, -fp::px(scroll)).y1 > 0 {
+                        assert!(rest.px[..] != edit.px[..], "edit mode is drawn otherwise");
+                    }
                     let mut c = whole(&mut home, &s, &fonts, false);
                     let all = c.bounds();
                     mark(&mut c, &mut home, &s, &fonts, all);

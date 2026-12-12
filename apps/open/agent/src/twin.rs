@@ -30,13 +30,42 @@ pub trait TwinBackend {
     fn open_app(&self, path: &str) -> io::Result<Box<dyn Read>>;
 }
 
+/// Maximum response read from `/dev/violet/sys` for Phone Twin commands (`twin-apps`, `twin-prefs`).
+const MAX_SYS_READ_BYTES: usize = 256 * 1024;
+
+fn sys_read_all(cmd: &str) -> String {
+    use std::io::Write;
+    let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/violet/sys") else {
+        return String::new();
+    };
+    if f.write_all(format!("{cmd}\n").as_bytes()).is_err() {
+        return String::new();
+    }
+    read_to_end_bounded(&mut f, MAX_SYS_READ_BYTES)
+}
+
+fn read_to_end_bounded(r: &mut impl Read, max_bytes: usize) -> String {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while out.len() < max_bytes {
+        let room = (max_bytes - out.len()).min(buf.len());
+        match r.read(&mut buf[..room]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
 /// Production backend backed by `/dev/violet/sys` (`twin-state`, `twin-apps`, `twin-prefs`)
 /// and read-only `/apps/*` files.
 pub struct SysTwinBackend;
 
 impl TwinBackend for SysTwinBackend {
     fn state(&self) -> (u64, String) {
-        let raw = violet::sys("twin-state");
+        let raw = sys_read_all("twin-state");
         let line = raw.trim();
         if !line.is_empty() && !line.starts_with("error") {
             if let Some((gen_s, commit)) = line.split_once('\t') {
@@ -65,7 +94,7 @@ impl TwinBackend for SysTwinBackend {
     }
 
     fn app_paths(&self) -> Vec<String> {
-        let raw = violet::sys("twin-apps");
+        let raw = sys_read_all("twin-apps");
         if raw.trim_start().starts_with("error") {
             return Vec::new();
         }
@@ -81,8 +110,8 @@ impl TwinBackend for SysTwinBackend {
     }
 
     fn prefs_bytes(&self) -> Vec<u8> {
-        let raw = violet::sys("twin-prefs");
-        if raw.trim_start().starts_with("error") {
+        let raw = sys_read_all("twin-prefs");
+        if raw.trim_start().starts_with("error") || raw.is_empty() {
             return Vec::new();
         }
         raw.into_bytes()
@@ -828,5 +857,81 @@ mod tests {
             "[bench] twin_manifest cold={cold_us}us warm={warm_us}us | 1MiB encrypted twin_fetch ({chunk_records} chunks)={xfer_ms:.2}ms ({:.1} MiB/s)",
             1000.0 / xfer_ms.max(0.001)
         );
+    }
+
+    #[test]
+    fn read_to_end_bounded_reads_past_4096_bytes_with_eintr() {
+        struct ChunkedSysReader {
+            data: Vec<u8>,
+            pos: usize,
+            calls: usize,
+        }
+        impl Read for ChunkedSysReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+                }
+                let rem = self.data.len().saturating_sub(self.pos);
+                let take = rem.min(buf.len()).min(700);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        let mut payload = String::from("fp.rev=9\nfp.form=studio\n");
+        for i in 0..160 {
+            payload.push_str(&format!("fp.names.app{i:03}=Tile+{i:03}\n"));
+        }
+        payload.push_str("twin.home_layout={\"order\":[\"missions\"");
+        for i in 0..400 {
+            payload.push_str(&format!(",\"app{i:03}\""));
+        }
+        payload.push_str("]}\n");
+        assert!(payload.len() > 7500, "test payload must exceed legacy 4096-byte violet::sys cap");
+
+        let mut reader = ChunkedSysReader {
+            data: payload.as_bytes().to_vec(),
+            pos: 0,
+            calls: 0,
+        };
+        let got = read_to_end_bounded(&mut reader, MAX_SYS_READ_BYTES);
+        assert_eq!(got, payload.trim());
+    }
+
+    #[test]
+    fn manifest_and_fetch_preserve_large_home_layout_past_4096_bytes() {
+        let mut large_prefs = String::from("fp.rev=3\nfp.form=studio\n");
+        for i in 0..160 {
+            large_prefs.push_str(&format!("fp.names.app{i:03}=Named+{i:03}\n"));
+        }
+        large_prefs.push_str("twin.home_layout={\"order\":[\"missions\"");
+        for i in 0..420 {
+            large_prefs.push_str(&format!(",\"tile{i:03}\""));
+        }
+        large_prefs.push_str("],\"sizes\":{\"missions\":\"Full\"}}\n");
+        assert!(large_prefs.len() > 7500);
+
+        let b = FakeBackend::new(1, "abcdef1");
+        *b.prefs.borrow_mut() = large_prefs.as_bytes().to_vec();
+        let mut eng = TwinEngine::new();
+        let manifest = eng.build_manifest(&b, Some(&json!(1)));
+        assert_eq!(manifest["prefs_sha256"], sha256_hex(large_prefs.as_bytes()));
+
+        let mut raw = Vec::new();
+        let mut jsons = Vec::new();
+        eng.handle_fetch(
+            &b,
+            &json!({"t": "twin_fetch", "id": 51, "kind": "prefs"}),
+            |kind, body| match kind {
+                0x10 => jsons.push(serde_json::from_slice::<Value>(body).unwrap()),
+                CHUNK_KIND => raw.extend_from_slice(&body[8..]),
+                _ => panic!("unexpected record kind"),
+            },
+        );
+        assert_eq!(raw, large_prefs.as_bytes());
+        assert_eq!(jsons[1]["t"], "twin_fetch_end");
+        assert_eq!(jsons[1]["ok"], true);
     }
 }

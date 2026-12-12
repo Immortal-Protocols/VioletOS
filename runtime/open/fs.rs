@@ -299,7 +299,7 @@ impl Fs {
             let existing = if self.hidden.contains(path) { None } else { self.image.get(path) };
             let (data, mode) = match existing {
                 Some(e) => (if truncate { Vec::new() } else { e.data.to_vec() }, e.mode),
-                None if create && self.dirs.contains(parent(path)) && keepable(path) => (Vec::new(), S_IFREG | 0o644),
+                None if create && self.dirs.contains(parent(path)) && !self.is_dir(path) && keepable(path) => (Vec::new(), S_IFREG | 0o644),
                 None => return None,
             };
             self.hidden.remove(path);

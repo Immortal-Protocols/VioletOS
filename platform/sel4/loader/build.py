@@ -91,7 +91,7 @@ if variant == "moto" and DEVELOPER_KEY_ID in package_signer.keys:
 run(common+incs+defines+["-I",out,"-I",platform_include,"-std=gnu11","-c",repo/"system/supervisor/supervisor.c","-o","supervisor.o"])
 root_objects=["root.S.o","supervisor.o","strings.c.o","catalog.o"]
 if variant=="qemu":
-    run([rustc,"--edition=2021","--target=armv7a-none-eabi","--crate-type=staticlib","--cfg","package_volume","-Cpanic=abort","-Copt-level=s",repo/"system/package-manager/volume.rs","-o","volume.a"])
+    run([rustc,"--edition=2021","--target=armv7a-none-eabi","--crate-type=staticlib","--cfg","package_volume","--cfg","large_catalog","-Cpanic=abort","-Copt-level=s",repo/"system/package-manager/volume.rs","-o","volume.a"])
     root_objects.insert(2,"volume.a")
     root_objects.extend(signing_objects)
 else:
