@@ -286,7 +286,8 @@ def main():
         with ModelServer(str(path), Engine(runtime, SpeechModels())) as server:
             # The parent's pipe also closes on a crash or forced quit.
             def watch_host():
-                sys.stdin.buffer.read()
+                while os.read(sys.stdin.fileno(), 4096):
+                    pass
                 server.shutdown()
             threading.Thread(target=watch_host, daemon=True).start()
             server.serve_forever()
