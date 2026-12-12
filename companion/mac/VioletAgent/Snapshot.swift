@@ -37,7 +37,7 @@ enum Snapshot {
         Task { @MainActor in
             let w = NSWindow(contentRect: NSRect(origin: NSPoint(x: -12000, y: -12000), size: size),
                              styleMask: [.borderless], backing: .buffered, defer: false)
-            w.appearance = NSAppearance(named: UserDefaults.standard.string(forKey: "appearance") == "dark" ? .darkAqua : .aqua)
+            w.appearance = NSAppearance(named: AgentIsolation.defaults.string(forKey: "appearance") == "dark" ? .darkAqua : .aqua)
             w.contentView = NSHostingView(rootView: root())
             w.orderFrontRegardless()
             window = w
@@ -63,7 +63,7 @@ enum Snapshot {
                              backing: .buffered, defer: false)
             w.title = "Violet Agent · preview"
             WindowChrome.apply(to: w)
-            w.appearance = NSAppearance(named: UserDefaults.standard.string(forKey: "appearance") == "dark" ? .darkAqua : .aqua)
+            w.appearance = NSAppearance(named: AgentIsolation.defaults.string(forKey: "appearance") == "dark" ? .darkAqua : .aqua)
             w.contentView = NSHostingView(rootView: root())
             w.isReleasedWhenClosed = false
             w.center()

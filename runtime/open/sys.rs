@@ -48,7 +48,9 @@ pub const TIMER_BADGE: u32 = 1 << 27;
 /// The badge Display signals with when Touch has put a report in the ring
 /// that may be this process's (handset).
 pub const TOUCH_BADGE: u32 = 1 << 26;
-pub const NOTIFY_BADGES: u32 = TIMER_BADGE | TOUCH_BADGE;
+/// The badge Touch signals on QEMU VSHM command/bulk doorbells (0xA5).
+pub const SHM_BADGE: u32 = 1 << 25;
+pub const NOTIFY_BADGES: u32 = TIMER_BADGE | TOUCH_BADGE | SHM_BADGE;
 /// Above the 100 every process runs at, while the timer works: the Open
 /// Runtime then sleeps between events and wakes ahead of polling services.
 pub const EVENT_PRIORITY: u32 = 150;
@@ -62,6 +64,21 @@ pub fn timer_ready() -> bool {
 /// Whether the supervisor granted a GPU service capability in `SLOT_GPU`.
 pub fn gpu_probe() -> bool {
     if copy(SLOT_PROBE, SLOT_GPU).is_err() {
+        return false;
+    }
+    delete(SLOT_PROBE);
+    true
+}
+
+/// The supervisor's mark that it mapped the hot-swap window (`HOTSWAP`): a
+/// read-only copy of its first frame here (supervisor.c `open_runtime`,
+/// clear of timekeeper slots 29/30 and reply slot 31, below `SLOT_DYNAMIC = 64`).
+pub const SLOT_HOTSWAP: u32 = 32;
+
+/// Whether the hot-swap window is mapped: the window is touched only then,
+/// so a runtime on an older supervisor never faults on it.
+pub fn hotswap_probe() -> bool {
+    if copy(SLOT_PROBE, SLOT_HOTSWAP).is_err() {
         return false;
     }
     delete(SLOT_PROBE);
@@ -200,6 +217,11 @@ pub const FILES_WINDOW: usize = 0x091b_0000;
 pub const GPU_WINDOW: usize = 0x091d_0000;
 pub const INITFS: usize = 0x1000_0000;
 pub const INITFS_BYTES: usize = 0x0600_0000;
+/// The emulator's hot-swap window (hotswap.rs, supervisor.c `open_runtime`):
+/// 16 MiB of guest RAM the Mac writes, cached and never executable. Mapped
+/// on the AArch64 emulator only.
+pub const HOTSWAP: usize = 0x1800_0000;
+pub const HOTSWAP_BYTES: usize = 0x0100_0000;
 pub const POOL_VA: usize = 0x2000_0000;
 
 /// Where the pool is mapped in this process (pool.rs `page_va`).

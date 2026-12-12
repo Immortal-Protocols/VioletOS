@@ -22,6 +22,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,7 @@ _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 import violet_build_cas as cas
+import violet_toolchain as tc
 LIMIT = 0x06000000
 TARGET = "armv7-unknown-linux-musleabihf"
 
@@ -58,9 +60,13 @@ ARCHES = {
 def arch_of(arch=None):
     """`arch`, or VIOLET_ARCH (aarch64 unless set)."""
     if arch is None:
-        sys.path.insert(0, str(ROOT / "image/packages"))
-        import violet_arch
-        arch = violet_arch.selected()
+        pkg_dir = ROOT / "image/packages"
+        if (pkg_dir / "violet_arch.py").is_file():
+            sys.path.insert(0, str(pkg_dir))
+            import violet_arch
+            arch = violet_arch.selected()
+        else:
+            arch = os.environ.get("VIOLET_ARCH") or "aarch64"
     return arch
 
 
@@ -69,34 +75,36 @@ def app(arch=None):
 
 
 def toolchain(target=TARGET):
-    """rustc with the musl target installed, and the rust-lld that ships with it."""
-    import shutil
-    candidates = [os.environ.get("VIOLET_HOST_RUSTC"), shutil.which("rustc"),
-                  str(ROOT / "build/spike1/rustup/toolchains/1.91.1-aarch64-apple-darwin/bin/rustc")]
-    # Any rustup toolchain under build/ with the target (Ladybird's, for one).
-    candidates += sorted(glob.glob(str(ROOT / "build/*/rustup/toolchains/*/bin/rustc")))
-    for rustc in filter(None, candidates):
-        if not Path(rustc).exists():
-            continue
-        sysroot = Path(subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True).stdout.strip())
-        host = next(line.split()[1] for line in subprocess.run([rustc, "-vV"], capture_output=True, text=True).stdout.splitlines()
-                    if line.startswith("host:"))
-        if (sysroot / "lib/rustlib" / target).is_dir():
-            return Path(rustc), lld_for(sysroot, host)
+    """rustc with the musl target installed, and the linker (ld.lld or rust-lld) that ships with it."""
+    rustc = tc.find_rustc(target, repo=ROOT)
+    if rustc is not None:
+        sysroot = tc.rust_sysroot(rustc)
+        host = tc.rust_host(rustc) or ""
+        if sysroot:
+            return Path(rustc), lld_for(sysroot, host, rustc=rustc)
+        lld, _ = tc.find_lld(rustc, repo=ROOT)
+        if lld is not None:
+            return Path(rustc), lld
     raise SystemExit(f"Install the Rust target first: rustup target add {target}"
                      + (" (or python3 targets/qemu64/toolchain.py)" if target != TARGET else ""))
 
 
-def lld_for(sysroot, host, env=None):
-    """The toolchain's rust-lld. Newer toolchains link it against the
-    libLLVM.dylib in the sysroot's lib folder, which only rustc's own
-    invocations find, so add that folder to the dynamic loader's fallback path."""
-    lib = str(sysroot / "lib")
+def lld_for(sysroot, host, env=None, rustc=None):
+    """The linker for musl targets: the hermetic toolchain's ld.lld when using
+    the hermetic rustc, otherwise the toolchain's rust-lld (adding sysroot/lib
+    to DYLD_FALLBACK_LIBRARY_PATH when it dynamically links libLLVM)."""
     target_env = os.environ if env is None else env
+    root = tc.find_toolchain_root(ROOT, target_env)
+    hermetic_rustc = bool(root and rustc and Path(rustc).parent == Path(root) / "bin")
+    if root and (hermetic_rustc or os.path.normpath(str(sysroot)) == os.path.normpath(str(root))):
+        cand = Path(root) / "bin/ld.lld"
+        if cand.is_file():
+            return cand
+    lib = str(Path(sysroot) / "lib")
     paths = [p for p in target_env.get("DYLD_FALLBACK_LIBRARY_PATH", "").split(":") if p]
     if lib not in paths:
         target_env["DYLD_FALLBACK_LIBRARY_PATH"] = ":".join(paths + [lib])
-    return sysroot / "lib/rustlib" / host / "bin/rust-lld"
+    return Path(sysroot) / "lib/rustlib" / host / "bin/rust-lld"
 
 
 def pie():
@@ -118,7 +126,6 @@ def relro_seal(out=None, arch="aarch32"):
     no .init_array entry seals nothing, so the build stops rather than link it."""
     a = ARCHES[arch]
     source = ROOT / "tools/relro_seal.rs"
-    out = Path(out or a["seal"])
     rustc, _ = toolchain(a["target"])
     rustc_ver = cas.tool_version(rustc, "-vV")
     rustc_sys = cas.rust_sysroot(rustc)
@@ -128,6 +135,11 @@ def relro_seal(out=None, arch="aarch32"):
     cas_dir_p = cas.cas_dir(ROOT, "initfs")
     cas_obj = cas_dir_p / f"relro-{key}.o"
     cas_sha = cas_dir_p / f"relro-{key}.sha256"
+    requested = Path(out or a["seal"])
+    if not tc.is_writable_dir(requested.parent):
+        out = cas_obj if cas.cas_writable(cas_dir_p) else Path(tempfile.gettempdir()) / f"violet-relro-{key}.o"
+    else:
+        out = requested
     if cas_obj.is_file() and cas_sha.is_file() and cas.sha256_file(cas_obj) == cas_sha.read_text().strip():
         expected = cas_sha.read_text().strip()
         if not out.is_file() or cas.sha256_file(out) != expected:
@@ -148,8 +160,13 @@ def relro_seal(out=None, arch="aarch32"):
             raise SystemExit(f"tools/relro_seal.rs built for {a['target']} has no .init_array entry: "
                              "it would leave every program's RELRO writable. Port its seal to this architecture first.")
         part.replace(out)
-        cas.apfs_clone_file(out, cas_obj)
-        cas_sha.write_text(cas.sha256_file(cas_obj))
+        if cas.cas_writable(cas_dir_p):
+            try:
+                if out != cas_obj:
+                    cas.apfs_clone_file(out, cas_obj)
+                cas_sha.write_text(cas.sha256_file(out))
+            except OSError:
+                pass
     return out
 
 
@@ -209,41 +226,59 @@ def build_rust(source, out, arch="aarch32"):
     with cas.cas_lock(cas_dir / ".lock"):
         dep = Path(out).with_suffix(".d")
         env = os.environ.copy()
-        lld_for(Path(rustc_sys), next(l.split()[1] for l in cas.tool_version(rustc, "-vV").splitlines() if l.startswith("host:")), env=env)
+        lld_for(Path(rustc_sys), next(l.split()[1] for l in cas.tool_version(rustc, "-vV").splitlines() if l.startswith("host:")), env=env, rustc=rustc)
         subprocess.run([*cmd, f"--emit=dep-info={dep},link", source, "-o", out], env=env, check=True)
         closure = cas.encode_closure(cas.parse_dep_info(dep), ROOT, out.parent)
-        if closure is not None:
-            cas.apfs_clone_file(out, cas_bin)
-            meta_p.write_text(json.dumps({"sha256": cas.sha256_file(cas_bin), "deps": closure}))
+        if closure is not None and cas.cas_writable(cas_dir):
+            try:
+                cas.apfs_clone_file(out, cas_bin)
+                meta_p.write_text(json.dumps({"sha256": cas.sha256_file(cas_bin), "deps": closure}))
+            except OSError:
+                pass
 
 
 def cargo_build_env(arch):
     """The Cargo workspace in apps/ (the built-in apps and their shared crate),
-    for ARMv7 (or AArch64) musl. ring, under rustls, compiles a little C with the NDK's clang."""
-    import shutil
+    for ARMv7 (or AArch64) musl. ring, under rustls, compiles C with clang + llvm-ar."""
     a = ARCHES[arch]
     TARGET = a["target"]
     rustc, _ = toolchain(TARGET)
     sysroot = Path(cas.rust_sysroot(rustc))
     host = next(l.split()[1] for l in cas.tool_version(rustc, "-vV").splitlines() if l.startswith("host:"))
     env = dict(os.environ)
-    lld = lld_for(sysroot, host, env=env)
-    cargo = rustc.parent / "cargo"
-    if not cargo.exists():
-        cargo = Path(shutil.which("cargo") or "cargo")
-    ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
-    bins = list(ndk.glob("toolchains/llvm/prebuilt/*/bin"))
-    if not bins:
-        raise SystemExit("Install the Android NDK (its clang builds ring for the Rust apps)")
+    lld = lld_for(sysroot, host, env=env, rustc=rustc)
+    cargo = tc.find_cargo(rustc, repo=ROOT, env=env)
+    if cargo is None:
+        raise SystemExit("Install cargo alongside rustc")
+    clang = tc.find_llvm_bin("clang", repo=ROOT, env=env)
+    ar = tc.find_llvm_bin("llvm-ar", repo=ROOT, env=env)
+    if clang is None or ar is None:
+        raise SystemExit("Install the hermetic toolchain or Android NDK (its clang builds ring for the Rust apps)")
     key = TARGET.replace("-", "_")
     from plain_path import plain
-    cargo_home = env.setdefault("CARGO_HOME", str(ROOT / "build/cargo-home"))
-    remap_rust = cas.rust_remap_flags(ROOT, ROOT / "build/open-cargo", cargo_home=cargo_home, sysroot=str(sysroot))
-    remap_c = " ".join(cas.c_remap_flags(plain(ROOT), plain(ROOT / "build/open-cargo"), cargo_home=str(plain(cargo_home))))
+    default_ch = tc.find_cargo_home(ROOT, env=env)
+    if "CARGO_HOME" not in env:
+        if default_ch and tc.is_writable_dir(default_ch):
+            env["CARGO_HOME"] = str(default_ch)
+        elif default_ch:
+            cas_ch = cas.cas_dir(ROOT, "cargo-home")
+            if cas.cas_writable(cas_ch) and not (cas_ch / "registry").is_dir():
+                cas.apfs_clone_tree(default_ch.resolve(), cas_ch)
+                if sys.platform == "darwin":
+                    subprocess.run(["/bin/chmod", "-R", "u+w", str(cas_ch)], check=False)
+            env["CARGO_HOME"] = str(cas_ch)
+        else:
+            env["CARGO_HOME"] = str(ROOT / "build/cargo-home")
+    cargo_home = env["CARGO_HOME"]
+    target_dir = ROOT / "build/open-cargo"
+    if not tc.is_writable_dir(target_dir):
+        target_dir = cas.cas_dir(ROOT, "open-cargo")
+    remap_rust = cas.rust_remap_flags(ROOT, target_dir, cargo_home=cargo_home, sysroot=str(sysroot))
+    remap_c = " ".join(cas.c_remap_flags(plain(ROOT), plain(target_dir), cargo_home=str(plain(cargo_home))))
     seal = relro_seal(arch=arch) if pie() else None
     env.update({
-        f"CC_{key}": str(bins[0] / "clang"),
-        f"AR_{key}": str(bins[0] / "llvm-ar"),
+        f"CC_{key}": str(clang),
+        f"AR_{key}": str(ar),
         f"CFLAGS_{key}": f"{a['cflags']} {remap_c}".strip(),
         f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
         # (9 Dec) no unwind tables: the apps abort on a panic (tools/no-unwind.ld)
@@ -251,9 +286,17 @@ def cargo_build_env(arch):
             "-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, seal=seal, arch=arch),
             *remap_rust, "-C", f"link-arg=-T{ROOT / 'tools/no-unwind.ld'}",
         ])),
-        "CARGO_TARGET_DIR": str(ROOT / "build/open-cargo"),
+        "CARGO_TARGET_DIR": str(target_dir),
         "RUSTC": str(rustc),
+        "VIOLET_HOST_RUSTC": str(rustc),
     })
+    host_cc, sdk = tc.find_host_cc_linker(repo=ROOT, env=env)
+    if host_cc:
+        env.setdefault("CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER", str(host_cc))
+        if sdk and not env.get("SDKROOT"):
+            env["SDKROOT"] = str(sdk)
+    tc_root = tc.find_toolchain_root(ROOT, env)
+    tc._prepend_path(env, [Path(tc_root) / "bin" if tc_root else None, rustc.parent, clang.parent])
     _cargo_dev_profile_env(env)
     return cargo, env
 
@@ -278,15 +321,18 @@ def build_cargo(work, arch="aarch32"):
 
 def ladybird_toolchain(version, TARGET=TARGET):
     """A rustc at least as new as Ladybird's pinned Rust, with the musl target.
-    VIOLET_LADYBIRD_RUSTC names one; otherwise rustup's toolchain of that
-    version or newer (in ~/.rustup or in a RUSTUP_HOME under build/), or rustc on PATH."""
+    VIOLET_LADYBIRD_RUSTC names one; otherwise the hermetic toolchain, rustup's
+    toolchain of that version or newer (in ~/.rustup or in a RUSTUP_HOME under build/),
+    or rustc on PATH."""
     import glob
     import shutil
     wanted = tuple(int(n) for n in version.split("."))
     exact = sorted(glob.glob(str(Path.home() / f".rustup/toolchains/{version}-*/bin/rustc")))
     all_home = sorted(glob.glob(str(Path.home() / ".rustup/toolchains/*/bin/rustc")))
     all_build = sorted(glob.glob(str(ROOT / "build/*/rustup/toolchains/*/bin/rustc")))
-    candidates = [os.environ.get("VIOLET_LADYBIRD_RUSTC"), *exact, *all_home, *all_build, shutil.which("rustc")]
+    hermetic = tc.toolchain_bin("rustc", repo=ROOT)
+    candidates = [os.environ.get("VIOLET_LADYBIRD_RUSTC"), str(hermetic) if hermetic else None,
+                  *exact, *all_home, *all_build, shutil.which("rustc")]
     seen = set()
     for rustc in filter(None, candidates):
         if rustc in seen or not Path(rustc).exists():
@@ -350,11 +396,16 @@ def build_ladybird(folder, arch="aarch32"):
     env["VIOLET_RUSTC_CANONICAL_CRATES"] = "ak,libweb_html_tokenizer,violet,ladybird"
     if "DYLD_FALLBACK_LIBRARY_PATH" in env:
         env["VIOLET_RUSTC_DYLD"] = env["DYLD_FALLBACK_LIBRARY_PATH"]
-    ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
-    bins = list(ndk.glob("toolchains/llvm/prebuilt/*/bin"))
-    if bins:
-        env.update({f"CC_{key}": str(bins[0] / "clang"), f"AR_{key}": str(bins[0] / "llvm-ar"),
+    clang = tc.find_llvm_bin("clang", repo=ROOT, env=env)
+    ar = tc.find_llvm_bin("llvm-ar", repo=ROOT, env=env)
+    if clang and ar:
+        env.update({f"CC_{key}": str(clang), f"AR_{key}": str(ar),
                     f"CFLAGS_{key}": f"{a['cflags']} {remap_c}".strip()})
+    host_cc, sdk = tc.find_host_cc_linker(repo=ROOT, env=env)
+    if host_cc:
+        env.setdefault("CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER", str(host_cc))
+        if sdk and not env.get("SDKROOT"):
+            env["SDKROOT"] = str(sdk)
     _cargo_dev_profile_env(env)
     build = ["rustc", "--release", "--locked", "--target", TARGET, "--bin", "ladybird", "--", *map(str, pie_flags(rustc, seal=seal, arch=arch))] if pie() \
         else ["build", "--release", "--locked", "--target", TARGET]
@@ -376,17 +427,24 @@ def build_go(folder, out, arch="aarch32"):
 
 
 def c_toolchain(arch="aarch32"):
-    """clang from the Android NDK with the musl sysroot built by tools/build_python.py."""
+    """clang from the hermetic toolchain (or Android NDK) with the musl sysroot."""
     sys.path.insert(0, str(ROOT / "tools"))
     import build_python
+    clang = tc.find_llvm_bin("clang", repo=ROOT)
+    if clang is None:
+        raise SystemExit("Install the hermetic toolchain or Android NDK (clang not found)")
     t = build_python.TARGETS[arch]
-    ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
-    bin_dir = next(ndk.glob("toolchains/llvm/prebuilt/*/bin"))
     sysroot = t.sysroot
-    builtins = next(ndk.glob(f"toolchains/llvm/prebuilt/*/lib/clang/*/lib/linux/{t.builtins}"))
     if not (sysroot / "lib/libc.a").exists():
-        raise SystemExit("Build the musl sysroot first: " + f"VIOLET_ARCH={arch} "
-                         + "python3 tools/build_python.py musl")
+        hermetic_sysroot = tc.find_musl_sysroot(arch, repo=ROOT)
+        if hermetic_sysroot is not None:
+            sysroot = hermetic_sysroot
+        else:
+            raise SystemExit("Build the musl sysroot first: " + f"VIOLET_ARCH={arch} "
+                             + "python3 tools/build_python.py musl")
+    builtins = tc.find_builtins(arch, clang_bin=clang, repo=ROOT)
+    if builtins is None:
+        raise SystemExit(f"Missing compiler-rt builtins ({t.builtins})")
     flags = [*ARCHES[arch]["c_flags"], f"--sysroot={sysroot}", "-isystem", str(sysroot / "include")]
     link = ["-static", "-fuse-ld=lld", "-nostdlib", str(sysroot / "lib/crt1.o"), str(sysroot / "lib/crti.o")]
     if pie():
@@ -396,7 +454,7 @@ def c_toolchain(arch="aarch32"):
         link = ["-static-pie", "-Wl,-z,text", "-Wl,-z,relro", "-fuse-ld=lld", "-nostdlib", str(sysroot / "lib/rcrt1.o"),
                 str(sysroot / "lib/crti.o"), str(relro_seal(arch=arch))]
     tail = [f"-L{sysroot / 'lib'}", "-lc", str(builtins), str(sysroot / "lib/crtn.o")]
-    return bin_dir / "clang", flags, link, tail
+    return clang, flags, link, tail
 
 
 def build_c(folder, out, arch="aarch32"):
@@ -424,9 +482,12 @@ def build_c(folder, out, arch="aarch32"):
         dep = Path(out).with_suffix(".d")
         subprocess.run([clang, *flags, "-O2", *link, "-MMD", "-MF", dep, *map(str, sources), "-lm", *tail, "-o", out], check=True)
         closure = cas.encode_closure(cas.parse_dep_info(dep), ROOT, out.parent)
-        if closure is not None:
-            cas.apfs_clone_file(out, cas_bin)
-            meta_p.write_text(json.dumps({"sha256": cas.sha256_file(cas_bin), "deps": closure}))
+        if closure is not None and cas.cas_writable(cas_dir):
+            try:
+                cas.apfs_clone_file(out, cas_bin)
+                meta_p.write_text(json.dumps({"sha256": cas.sha256_file(cas_bin), "deps": closure}))
+            except OSError:
+                pass
 
 
 # The dynamic loader the Open Runtime runs (runtime/open/elf.rs): musl's libc.so.
@@ -527,12 +588,14 @@ def musl_loader(arch="aarch32"):
     t = t.plain()   # musl's configure and Makefile split paths with spaces
     work = t.work / "musl-shared"
     source = loader_source(build_python.fetch(build_python.MUSL, t.work), t.work / "musl-loader-src")
-    b = build_python.ndk_bin()
-    builtins = build_python.plain(build_python.builtins_for(t, b))
-    b = build_python.plain(b)
-    tools = {"AR": str(b / "llvm-ar"), "RANLIB": str(b / "llvm-ranlib")}
+    clang_bin = tc.find_llvm_bin("clang", repo=ROOT) or (build_python.ndk_bin() / "clang")
+    ar_bin = tc.find_llvm_bin("llvm-ar", repo=ROOT) or (build_python.ndk_bin() / "llvm-ar")
+    ranlib_bin = tc.find_llvm_bin("llvm-ranlib", repo=ROOT) or (build_python.ndk_bin() / "llvm-ranlib")
+    builtins = build_python.plain(tc.find_builtins(arch, clang_bin=clang_bin, repo=ROOT) or build_python.builtins_for(t))
+    clang_p = build_python.plain(clang_bin)
+    tools = {"AR": str(build_python.plain(ar_bin)), "RANLIB": str(build_python.plain(ranlib_bin))}
     work.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, CC=f"{b / 'clang'} {t.flags}", **tools)
+    env = dict(os.environ, CC=f"{clang_p} {t.flags}", **tools)
     subprocess.run([source / "configure", "--prefix=/", f"--target={t.triple}", "--disable-static"],
                    cwd=work, env=env, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["make", f"-j{os.cpu_count()}", *[f"{k}={v}" for k, v in tools.items()], f"LIBCC={builtins}", "lib/libc.so"],
@@ -545,9 +608,11 @@ def stripped(lib):
     """(9 Dec) musl's libc.so without its static symbol table (.symtab, .strtab: 249 KB, 55 KB
     gzipped in the boot image); its dynamic symbols, which the loader and the programs it starts
     use, stay."""
-    sys.path.insert(0, str(ROOT / "tools"))
-    import build_python
-    strip = build_python.ndk_bin() / "llvm-strip"
+    strip = tc.find_llvm_bin("llvm-strip", repo=ROOT)
+    if strip is None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import build_python
+        strip = build_python.ndk_bin() / "llvm-strip"
     out = lib.with_name(lib.name + ".stripped")
     subprocess.run([strip, "--strip-all", lib, "-o", out], check=True)
     return out.read_bytes()
@@ -562,10 +627,12 @@ def build_c_dynamic(folder, out, arch="aarch32"):
     import build_python
     t = build_python.TARGETS[arch]
     clang, flags, _, _ = c_toolchain(arch)
-    sysroot = t.sysroot
+    sysroot = Path(next(f[10:] for f in flags if str(f).startswith("--sysroot=")))
     lib = musl_loader(arch)
     LOADER = ARCHES[arch]["loader"]
-    builtins = next(Path(clang).parent.parent.glob(f"lib/clang/*/lib/linux/{t.builtins}"))
+    builtins = tc.find_builtins(arch, clang_bin=clang, repo=ROOT)
+    if builtins is None:
+        raise SystemExit(f"Missing compiler-rt builtins ({t.builtins})")
     sources = sorted(str(p) for p in folder.glob("*.c"))
     subprocess.run([clang, *flags, "-O2", "-fPIE", "-pie", "-fuse-ld=lld", "-nostdlib", sysroot / "lib/Scrt1.o",
                     sysroot / "lib/crti.o", *sources, f"-L{lib.parent}", "-lc", builtins, sysroot / "lib/crtn.o",
@@ -611,13 +678,17 @@ def root_certificates():
         if keychain.exists():
             st = keychain.stat()
             cache_key = hashlib.sha256(f"macos-kc-v1\0{st.st_size}\0{st.st_mtime_ns}".encode()).hexdigest()[:16]
-            cached = cas.cas_dir(ROOT, "initfs") / f"ca-{cache_key}.crt"
-            tmp = cached.with_name(f".{cached.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            try:
-                tmp.write_bytes(out)
-                os.replace(tmp, cached)
-            finally:
-                tmp.unlink(missing_ok=True)
+            cas_initfs = cas.cas_dir(ROOT, "initfs")
+            cached = cas_initfs / f"ca-{cache_key}.crt"
+            if cas.cas_writable(cas_initfs):
+                tmp = cached.with_name(f".{cached.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                try:
+                    tmp.write_bytes(out)
+                    os.replace(tmp, cached)
+                except OSError:
+                    pass
+                finally:
+                    tmp.unlink(missing_ok=True)
     return out
 
 
@@ -775,17 +846,21 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         data = asset.read_bytes()
         if asset.suffix == ".ttf":
             fkey = hashlib.sha256(f"{font_trim_sha}\0{glyphs_h_sha}\0{cas.sha256_bytes(data)}".encode()).hexdigest()[:16]
-            cf = cas.cas_dir(ROOT, "initfs") / f"font-{fkey}.ttf"
+            cas_initfs = cas.cas_dir(ROOT, "initfs")
+            cf = cas_initfs / f"font-{fkey}.ttf"
             if cf.is_file():
                 data = cf.read_bytes()
             else:
                 data = trim_font(data)
-                tmp = cf.with_name(f".{cf.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-                try:
-                    tmp.write_bytes(data)
-                    os.replace(tmp, cf)
-                finally:
-                    tmp.unlink(missing_ok=True)
+                if cas.cas_writable(cas_initfs):
+                    tmp = cf.with_name(f".{cf.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                    try:
+                        tmp.write_bytes(data)
+                        os.replace(tmp, cf)
+                    except OSError:
+                        pass
+                    finally:
+                        tmp.unlink(missing_ok=True)
         return f"etc/fonts/{asset.relative_to(fonts)}", (data, 0o100444)
 
     allow_fixed = __import__("elf_check").fixed_allowed() if "elf_check" in sys.modules else None
@@ -914,6 +989,17 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     files["etc/hosts"] = (b"127.0.0.1 localhost\n", 0o100644)
     files["etc/nsswitch.conf"] = (b"hosts: files dns\n", 0o100644)
     files["etc/ssl/certs/ca-certificates.crt"] = (certs_fut.result(), 0o100644)
+    # Bake OS git commit SHA for Phone Twin base_commit identification (zero Rust rebuild cost).
+    base_commit = os.environ.get("VIOLET_BASE_COMMIT", "").strip()
+    if not base_commit:
+        try:
+            r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                base_commit = r.stdout.strip()
+        except Exception:
+            base_commit = ""
+    if base_commit:
+        files["etc/violet-commit"] = (f"{base_commit}\n".encode(), 0o100444)
     # Optional "What's new" release notes for Home (never fails a build if absent).
     wn_override = os.environ.get("VIOLET_WHATS_NEW_FILE", "").strip()
     sys_ver = os.environ.get("VIOLET_SYSTEM_VERSION", "").strip()

@@ -260,8 +260,8 @@ impl Frames for Arena {
 }
 
 fn now_ns() -> u64 {
-    // The board says how fast the counter runs; the kernel lets user level read it.
-    (u128::from(arch::counter()) * 1_000_000_000 / u128::from(board::TIMER_HZ)) as u64
+    // Read CNTFRQ_EL0 dynamically so TCG (62.5 MHz) and HVF (24 MHz) keep wall time.
+    (u128::from(arch::counter()) * 1_000_000_000 / u128::from(arch::counter_frequency().max(1))) as u64
 }
 
 enum End {

@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import zipfile
 from pathlib import Path
@@ -22,6 +23,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import assemble_release_app as ara  # noqa: E402
 import bundle_emulator as be  # noqa: E402
+import bundle_runtime as br  # noqa: E402
 import mac_build_utils as mbu  # noqa: E402
 import scan_macos_bundle as smb  # noqa: E402
 import shield_models as sm  # noqa: E402
@@ -604,6 +606,536 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx_r2:
                 release_pipeline.main(["--publish-live", "--no-cpu-lock"])
             self.assertIn("--confirm-live-r2", str(ctx_r2.exception))
+
+    def test_sign_bundle_inside_out_rustc_entitlements_symlinks_and_smoke(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = _make_minimal_app(root)
+            tc_helpers = app / "Contents" / "Helpers" / "toolchain"
+            tc_res = app / "Contents" / "Resources" / "toolchain"
+            (tc_helpers / "bin").mkdir(parents=True)
+            (tc_helpers / "lib" / "python3_12" / "lib-dynload").mkdir(parents=True)
+            (tc_res / "bin").mkdir(parents=True)
+            (tc_res / "lib" / "python3.12").mkdir(parents=True)
+
+            rustc = tc_helpers / "bin" / "rustc"
+            cargo = tc_helpers / "bin" / "cargo"
+            clang19 = tc_helpers / "bin" / "clang-19"
+            py_so = tc_helpers / "lib" / "python3_12" / "lib-dynload" / "mod.cpython-312-darwin.so"
+            _make_thin_arm64_binary(rustc)
+            _make_thin_arm64_binary(cargo)
+            _make_thin_arm64_binary(clang19)
+            _make_thin_arm64_binary(py_so)
+
+            # Symlinks in split layout + bin/clang -> clang-19 symlink
+            (tc_helpers / "bin" / "clang").symlink_to("clang-19")
+            (tc_helpers / "lib" / "python3.12").symlink_to("../../../Resources/toolchain/lib/python3.12")
+            (tc_res / "bin" / "rustc").symlink_to("../../../Helpers/toolchain/bin/rustc")
+            (tc_res / "lib" / "python3.12" / "ntpath.py").write_text("# C:/Users/Barney\n", encoding="utf-8")
+
+            parsed_rustc_ent = plistlib.loads(snm.RUSTC_ENTITLEMENTS_PLIST.encode("utf-8"))
+            self.assertEqual(parsed_rustc_ent, {"com.apple.security.cs.disable-library-validation": True})
+
+            ent = root / "app.entitlements"
+            codex_ent = root / "codex.entitlements"
+            rustc_ent = root / "rustc.entitlements"
+            ent.write_text("<plist><dict/></plist>\n", encoding="utf-8")
+            codex_ent.write_text(snm.CODEX_ENTITLEMENTS_PLIST, encoding="utf-8")
+            rustc_ent.write_text(snm.RUSTC_ENTITLEMENTS_PLIST, encoding="utf-8")
+
+            recorded: list[tuple[str, list[str]]] = []
+
+            class FakeRunner:
+                def run(self, name, cmd, **kwargs):
+                    recorded.append((name, [str(c) for c in cmd]))
+                    if name.startswith("smoke-"):
+                        return subprocess.CompletedProcess(cmd, 0, stdout=f"{Path(cmd[0]).name} 1.91.1\n", stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            res = snm.sign_bundle_inside_out(
+                FakeRunner(),
+                app,
+                "DEVID",
+                ent,
+                codex_ent,
+                rustc_entitlements=rustc_ent,
+            )
+            signed_paths = [c[-1] for n, c in recorded if n == "sign-machos"]
+            self.assertEqual(len(signed_paths), len(set(signed_paths)))
+            self.assertNotIn(str(tc_helpers / "bin" / "clang"), signed_paths)
+            self.assertNotIn(str(tc_res / "bin" / "rustc"), signed_paths)
+            # Deepest-first: python3_12/lib-dynload/*.so signed before bin/rustc
+            self.assertLess(signed_paths.index(str(py_so)), signed_paths.index(str(rustc)))
+
+            rustc_cmds = [c for n, c in recorded if n == "sign-machos" and c[-1] == str(rustc)]
+            self.assertEqual(len(rustc_cmds), 1)
+            self.assertIn("--entitlements", rustc_cmds[0])
+            self.assertIn(str(rustc_ent), rustc_cmds[0])
+            self.assertIn("Contents/Helpers/toolchain/bin/rustc", res["nested_machos_signed"])
+
+            # Verify smoke_test_helpers runs rustc, cargo, and symlinked clang
+            recorded.clear()
+            smoke = snm.smoke_test_helpers(FakeRunner(), app)
+            smoke_bins = [item["binary"] for item in smoke]
+            self.assertEqual(
+                sorted(smoke_bins),
+                [
+                    "Contents/Helpers/toolchain/bin/cargo",
+                    "Contents/Helpers/toolchain/bin/clang",
+                    "Contents/Helpers/toolchain/bin/rustc",
+                ],
+            )
+
+
+class SplitToolchainScannerTests(unittest.TestCase):
+    def _build_split_toolchain_app(self, root: Path) -> Path:
+        app = _make_minimal_app(root)
+        tc_helpers = app / "Contents" / "Helpers" / "toolchain"
+        tc_res = app / "Contents" / "Resources" / "toolchain"
+        (tc_helpers / "bin").mkdir(parents=True)
+        (tc_helpers / "lib" / "python3_12" / "lib-dynload").mkdir(parents=True)
+        (tc_res / "bin").mkdir(parents=True)
+        (tc_res / "lib" / "python3.12").mkdir(parents=True)
+        (tc_res / "lib" / "rustlib" / "aarch64-unknown-linux-musl" / "lib").mkdir(parents=True)
+
+        rustc = tc_helpers / "bin" / "rustc"
+        _make_thin_arm64_binary(rustc)
+        with rustc.open("ab") as fh:
+            fh.write(b"\x00/Users/runner/work/rust/rustc\x00")
+        _make_thin_arm64_binary(tc_helpers / "lib" / "python3_12" / "lib-dynload" / "zlib.so")
+
+        (tc_res / "lib" / "rustlib" / "aarch64-unknown-linux-musl" / "lib" / "libstd.rlib").write_bytes(
+            b"!<arch>\n/Users/runner/.cargo/registry/src/std.rs\n"
+        )
+        (tc_res / "lib" / "python3.12" / "ntpath.py").write_text(
+            'def _doc():\n    return "/Users/Barney"\n',
+            encoding="utf-8",
+        )
+        # Symlinks across Helpers <-> Resources (including symlinked dir)
+        (tc_helpers / "lib" / "python3.12").symlink_to("../../../Resources/toolchain/lib/python3.12")
+        (tc_res / "bin" / "rustc").symlink_to("../../../Helpers/toolchain/bin/rustc")
+        return app
+
+    def test_toolchain_user_path_allowlist_and_no_double_count_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = self._build_split_toolchain_app(root)
+
+            rep = smb.scan_bundle(
+                app,
+                expected_bundle_id="com.immortal.violet.agent",
+                expected_arch="arm64",
+                team_id="3UGCLFLDJ6",
+                verify_signed=False,
+                allow_resource_macho=False,
+                extra_forbidden_terms=[],
+            )
+            self.assertTrue(rep["passed"], rep["problems"])
+            # Real files: Info.plist, VioletAgent, rustc, zlib.so, libstd.rlib, ntpath.py = 6 (symlinks & symlinked dirs ignored)
+            self.assertEqual(rep["file_count"], 6)
+            self.assertEqual(rep["macho_count"], 3)
+
+            # /Users/Barney in any file other than ntpath.py must fail
+            other_py = app / "Contents" / "Resources" / "toolchain" / "lib" / "python3.12" / "other.py"
+            other_py.write_text('x = "/Users/Barney/leak"\n', encoding="utf-8")
+            rep_barney = smb.scan_bundle(
+                app,
+                expected_bundle_id="com.immortal.violet.agent",
+                expected_arch="arm64",
+                team_id="3UGCLFLDJ6",
+                verify_signed=False,
+                allow_resource_macho=False,
+                extra_forbidden_terms=[],
+            )
+            self.assertFalse(rep_barney["passed"])
+            self.assertTrue(any("/Users/Barney" in p and "other.py" in p for p in rep_barney["problems"]))
+            other_py.unlink()
+
+            # Developer /Users/<name> leak in either Helpers or Resources fails even with allow_guest_image_paths
+            leak = app / "Contents" / "Resources" / "toolchain" / "lib" / "leak.txt"
+            leak.write_text("/Users/bigdaddy/local/path\n", encoding="utf-8")
+            rep_dev = smb.scan_bundle(
+                app,
+                expected_bundle_id="com.immortal.violet.agent",
+                expected_arch="arm64",
+                team_id="3UGCLFLDJ6",
+                verify_signed=False,
+                allow_resource_macho=False,
+                extra_forbidden_terms=[],
+                allow_guest_image_paths=True,
+            )
+            self.assertFalse(rep_dev["passed"])
+            self.assertTrue(any("/Users/bigdaddy" in p for p in rep_dev["problems"]))
+
+    def test_verify_signed_checks_rustc_disable_library_validation_and_no_get_task_allow(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = self._build_split_toolchain_app(Path(td))
+            app_res = app.resolve()
+            rustc_res = (app / "Contents" / "Helpers" / "toolchain" / "bin" / "rustc").resolve()
+            ok_sub = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            base_cs = {
+                "identifier": "com.immortal.violet.agent",
+                "format": "Mach-O thin (arm64)",
+                "flags": "CodeDirectory flags=0x10000(runtime)",
+                "runtime": True,
+                "adhoc": False,
+                "authorities": ["Developer ID Application: Test (3UGCLFLDJ6)"],
+                "team_id": "3UGCLFLDJ6",
+                "timestamp": "Dec 10, 2026",
+            }
+
+            def _run_with_rustc_ents(rustc_ents: dict) -> dict:
+                def fake_inspect(path: Path):
+                    pres = path.resolve()
+                    if pres == app_res:
+                        ents = {"com.apple.security.device.audio-input": True, "com.apple.security.device.camera": True}
+                    elif pres == rustc_res:
+                        ents = rustc_ents
+                    else:
+                        ents = {}
+                    return True, "", base_cs, ents
+
+                with mock.patch.object(smb, "inspect_codesign_and_entitlements", side_effect=fake_inspect), \
+                     mock.patch.object(smb, "run_cmd", return_value=ok_sub):
+                    return smb.scan_bundle(
+                        app,
+                        expected_bundle_id="com.immortal.violet.agent",
+                        expected_arch="arm64",
+                        team_id="3UGCLFLDJ6",
+                        verify_signed=True,
+                        allow_resource_macho=False,
+                        extra_forbidden_terms=[],
+                    )
+
+            rep_missing = _run_with_rustc_ents({})
+            self.assertFalse(rep_missing["passed"])
+            self.assertIn("com.apple.security.cs.disable-library-validation", "\n".join(rep_missing["problems"]))
+
+            rep_gta = _run_with_rustc_ents({
+                "com.apple.security.cs.disable-library-validation": True,
+                "com.apple.security.get-task-allow": True,
+            })
+            self.assertFalse(rep_gta["passed"])
+            self.assertIn("get-task-allow", "\n".join(rep_gta["problems"]))
+
+            rep_ok = _run_with_rustc_ents({"com.apple.security.cs.disable-library-validation": True})
+            self.assertTrue(rep_ok["passed"], rep_ok["problems"])
+
+
+class BundleRuntimeTests(unittest.TestCase):
+    def _make_fake_repo(self, root: Path, *, include_violet_toolchain: bool = False) -> None:
+        for script_name in br.COMPANION_SCRIPTS:
+            p = root / "companion" / "mac" / "scripts" / script_name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"# {script_name}\n", encoding="utf-8")
+        for rel, _skip in br.REQUIRED_TREES:
+            p = root / rel / "src.txt"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"asset {rel}\n", encoding="utf-8")
+        for rel in br.REQUIRED_FILES:
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"# {rel}\n", encoding="utf-8")
+        if include_violet_toolchain:
+            p = root / "tools" / "violet_toolchain.py"
+            p.write_text("# optional toolchain resolver\n", encoding="utf-8")
+        # Forbidden artifacts that must be filtered out
+        (root / "apps" / "open" / "ladybird" / "build").mkdir(parents=True, exist_ok=True)
+        (root / "apps" / "open" / "ladybird" / "build" / "huge.o").write_bytes(b"obj")
+        (root / "apps" / "open" / "home" / "target").mkdir(parents=True, exist_ok=True)
+        (root / "apps" / "open" / "home" / "target" / "bin").write_bytes(b"elf")
+        (root / "apps" / "lib" / "violet" / "tests").mkdir(parents=True, exist_ok=True)
+        (root / "apps" / "lib" / "violet" / "tests" / "unit.rs").write_text("test\n", encoding="utf-8")
+        (root / "tools" / "agent-example" / "node_modules").mkdir(parents=True, exist_ok=True)
+        (root / "tools" / "agent-example" / "node_modules" / "x.js").write_text("x\n", encoding="utf-8")
+        (root / "tools" / "agent-example" / "__pycache__").mkdir(parents=True, exist_ok=True)
+        (root / "tools" / "agent-example" / "__pycache__" / "a.pyc").write_bytes(b"pyc")
+        (root / "tools" / "agent-example" / "test_app.py").write_text("assert True\n", encoding="utf-8")
+        (root / "tools" / "agent-example" / "app_test.py").write_text("assert True\n", encoding="utf-8")
+        (root / "tools" / "agent-example" / "secret.pem").write_text("pem\n", encoding="utf-8")
+        (root / "tools" / "agent-example" / "secret.key").write_text("key\n", encoding="utf-8")
+        (root / "tools" / "agent-example" / "cache.pyc").write_bytes(b"pyc")
+        (root / "tools" / "agent-example" / "cache.pyo").write_bytes(b"pyo")
+
+    def test_bundle_runtime_copies_new_assets_skips_forbidden_and_rejects_user_leaks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            res = tmp / "Resources"
+            self._make_fake_repo(repo, include_violet_toolchain=False)
+
+            rep = br.bundle_runtime(repo, res)
+            self.assertTrue(rep["passed"])
+            rt = res / "violet-runtime"
+            self.assertFalse((rt / "tools" / "violet_toolchain.py").exists())
+            self.assertTrue((rt / "apps" / "Cargo.toml").is_file())
+            self.assertTrue((rt / "apps" / "Cargo.lock").is_file())
+            self.assertTrue((rt / "apps" / "lib" / "violet" / "src.txt").is_file())
+            self.assertTrue((rt / "apps" / "lib" / "atlas" / "src.txt").is_file())
+            self.assertTrue((rt / "apps" / "open" / "src.txt").is_file())
+            self.assertTrue((rt / "apps" / "shield-demo" / "src.txt").is_file())
+            self.assertTrue((rt / "targets" / "qemu" / "open-test-apps" / "sounds" / "src.txt").is_file())
+            self.assertTrue((rt / "tools" / "agent-example" / "src.txt").is_file())
+            self.assertTrue((rt / "tools" / "build_python.py").is_file())
+            self.assertTrue((rt / "tools" / "build_python_package.py").is_file())
+            self.assertTrue((rt / "image" / "packages" / "violet_arch.py").is_file())
+            self.assertTrue((rt / "targets" / "board" / "board.py").is_file())
+
+            # Filtered paths must not exist
+            for forbidden in (
+                rt / "apps" / "open" / "ladybird" / "build",
+                rt / "apps" / "open" / "home" / "target",
+                rt / "apps" / "lib" / "violet" / "tests",
+                rt / "tools" / "agent-example" / "node_modules",
+                rt / "tools" / "agent-example" / "__pycache__",
+                rt / "tools" / "agent-example" / "test_app.py",
+                rt / "tools" / "agent-example" / "app_test.py",
+                rt / "tools" / "agent-example" / "secret.pem",
+                rt / "tools" / "agent-example" / "secret.key",
+                rt / "tools" / "agent-example" / "cache.pyc",
+                rt / "tools" / "agent-example" / "cache.pyo",
+            ):
+                self.assertFalse(forbidden.exists(), f"Should have skipped {forbidden}")
+
+            # Optional tools/violet_toolchain.py is copied when present
+            self._make_fake_repo(repo, include_violet_toolchain=True)
+            br.bundle_runtime(repo, res)
+            self.assertTrue((rt / "tools" / "violet_toolchain.py").is_file())
+
+            # Leaked /Users/<name> fails audit
+            (repo / "apps" / "open" / "leak.rs").write_text('const P: &str = "/Users/alice/dev";\n', encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx:
+                br.bundle_runtime(repo, res)
+            self.assertIn("/Users/alice", str(ctx.exception))
+
+    def test_bundle_runtime_against_live_repo_stays_clean_and_small(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            res = Path(td) / "Resources"
+            rep = br.bundle_runtime(REPO_ROOT, res)
+            self.assertTrue(rep["passed"], rep["problems"])
+            self.assertLess(rep["total_bytes"], 40 << 20)
+            rt = res / "violet-runtime"
+            self.assertTrue((rt / "apps" / "Cargo.toml").is_file())
+            self.assertTrue((rt / "apps" / "open" / "home" / "src" / "main.rs").is_file())
+            self.assertTrue((rt / "apps" / "lib" / "violet" / "Cargo.toml").is_file())
+            self.assertTrue((rt / "tools" / "build_python_package.py").is_file())
+
+
+class AssembleReleaseAppToolchainTests(unittest.TestCase):
+    def _run_assemble_with_mocks(
+        self,
+        tmp: Path,
+        *,
+        toolchain_cache: Path | None,
+        bundle_toolchain_flag: bool,
+        fake_tc_mod,
+        sign_identity: str = "-",
+        skip_codesign: bool = False,
+    ) -> tuple[list[list[str]], list[tuple[str, list[str]]]]:
+        built_app = _make_minimal_app(tmp / "built")
+        out_app = tmp / "out" / "Violet Agent.app"
+        repo_root = tmp / "repo"
+        repo_root.mkdir()
+        sparkle_stage = tmp / "sparkle"
+        sparkle_stage.mkdir()
+        cli_archives = tmp / "cli"
+        cli_archives.mkdir()
+        shield_stage = tmp / "shield"
+        shield_stage.mkdir()
+        ent = tmp / "VioletAgent.entitlements"
+        ent.write_text("<plist><dict/></plist>\n", encoding="utf-8")
+
+        recorded_subprocs: list[list[str]] = []
+        recorded_snm: list[tuple[str, list[str]]] = []
+
+        def fake_subproc(cmd, **kwargs):
+            s_cmd = [str(c) for c in cmd]
+            recorded_subprocs.append(s_cmd)
+            return subprocess.CompletedProcess(s_cmd, 0, stdout="", stderr="")
+
+        def fake_sign_inside_out(runner, app, identity, app_ent, codex_ent, rustc_entitlements=None):
+            recorded_snm.append(("sign_bundle_inside_out", [str(app), str(identity), str(rustc_entitlements)]))
+            return {"nested_machos_signed": [], "nested_bundles_signed": []}
+
+        with mock.patch.object(ara, "bundle_toolchain", fake_tc_mod), \
+             mock.patch.object(ara.companion_accounts, "bundle"), \
+             mock.patch.object(ara.shield_models, "bundle_assets", return_value=0), \
+             mock.patch.object(ara.bundle_runtime, "bundle_runtime"), \
+             mock.patch.object(ara.sparkle_framework, "cmd_embed", return_value=0), \
+             mock.patch.object(ara.sparkle_framework, "validate_app_bundle", return_value=[]), \
+             mock.patch.object(ara.snm, "sign_bundle_inside_out", side_effect=fake_sign_inside_out), \
+             mock.patch.object(ara.subprocess, "run", side_effect=fake_subproc):
+            ara.assemble_app(
+                built_app=built_app,
+                out_app=out_app,
+                repo_root=repo_root,
+                sparkle_stage=sparkle_stage,
+                public_ed_key="test-key",
+                cli_archives=cli_archives,
+                shield_stage=shield_stage,
+                emulator_cache=None,
+                emulator_image_dir=None,
+                bundle_emulator_flag=False,
+                toolchain_cache=toolchain_cache,
+                bundle_toolchain_flag=bundle_toolchain_flag,
+                sign_identity=sign_identity,
+                skip_codesign=skip_codesign,
+                entitlements=ent,
+            )
+        return recorded_subprocs, recorded_snm
+
+    def test_missing_toolchain_cache_raises_system_exit_and_no_toolchain_skips(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            calls: list[str] = []
+            fake_tc = types.SimpleNamespace(
+                APP_TOOLCHAIN_REL="Contents/Helpers/toolchain",
+                bundle_into_app=lambda app, src: calls.append("bundle") or {},
+                verify_toolchain=lambda root: calls.append("verify") or {"passed": True, "problems": [], "warnings": []},
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                self._run_assemble_with_mocks(
+                    tmp / "missing",
+                    toolchain_cache=tmp / "nonexistent-stage",
+                    bundle_toolchain_flag=True,
+                    fake_tc_mod=fake_tc,
+                )
+            self.assertIn("VIOLET_TOOLCHAIN_CACHE", str(ctx.exception))
+            self.assertEqual(calls, [])
+
+            # --no-toolchain skips both bundling and verification
+            self._run_assemble_with_mocks(
+                tmp / "disabled",
+                toolchain_cache=None,
+                bundle_toolchain_flag=False,
+                fake_tc_mod=fake_tc,
+            )
+            self.assertEqual(calls, [])
+
+    def test_assemble_bundles_signs_rustc_adhoc_deepest_first_and_verifies_toolchain(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tc_cache = tmp / "staged-toolchain"
+            tc_cache.mkdir()
+            (tc_cache / "manifest.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
+
+            events: list[tuple[str, str]] = []
+            rustc_ent_seen: list[dict] = []
+            sample_macho = tmp / "sample_macho"
+            _make_thin_arm64_binary(sample_macho)
+
+            def fake_bundle_into_app(app: Path, src: Path) -> dict:
+                events.append(("bundle", str(src)))
+                tc_h = app / "Contents" / "Helpers" / "toolchain"
+                tc_r = app / "Contents" / "Resources" / "toolchain"
+                (tc_h / "bin").mkdir(parents=True)
+                (tc_h / "lib" / "python3_12" / "lib-dynload").mkdir(parents=True)
+                (tc_r / "bin").mkdir(parents=True)
+                shutil.copyfile(sample_macho, tc_h / "bin" / "rustc")
+                (tc_h / "bin" / "rustc").chmod(0o755)
+                shutil.copyfile(sample_macho, tc_h / "lib" / "python3_12" / "lib-dynload" / "mod.so")
+                (tc_h / "lib" / "python3_12" / "lib-dynload" / "mod.so").chmod(0o755)
+                (tc_r / "bin" / "rustc").symlink_to("../../../Helpers/toolchain/bin/rustc")
+                return {"machos": 2}
+
+            def fake_verify_toolchain(root: Path, *, compile_smoke: bool = False) -> dict:
+                events.append(("verify", str(root)))
+                return {"passed": True, "problems": [], "warnings": []}
+
+            fake_tc = types.SimpleNamespace(
+                APP_TOOLCHAIN_REL="Contents/Helpers/toolchain",
+                bundle_into_app=fake_bundle_into_app,
+                verify_toolchain=fake_verify_toolchain,
+            )
+
+            built_app = _make_minimal_app(tmp / "built")
+            out_app = tmp / "out" / "Violet Agent.app"
+            repo_root = tmp / "repo"
+            repo_root.mkdir()
+            for d in ("sparkle", "cli", "shield"):
+                (tmp / d).mkdir()
+            ent = tmp / "VioletAgent.entitlements"
+            ent.write_text("<plist><dict/></plist>\n", encoding="utf-8")
+
+            signed_order: list[str] = []
+
+            def fake_subproc(cmd, **kwargs):
+                s_cmd = [str(c) for c in cmd]
+                if s_cmd[:4] == ["codesign", "--force", "--sign", "-"]:
+                    target = s_cmd[-1]
+                    signed_order.append(target)
+                    if "--entitlements" in s_cmd and target.endswith("Contents/Helpers/toolchain/bin/rustc"):
+                        ep = Path(s_cmd[s_cmd.index("--entitlements") + 1])
+                        rustc_ent_seen.append(plistlib.loads(ep.read_bytes()))
+                return subprocess.CompletedProcess(s_cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(ara, "bundle_toolchain", fake_tc), \
+                 mock.patch.object(ara.companion_accounts, "bundle"), \
+                 mock.patch.object(ara.shield_models, "bundle_assets", return_value=0), \
+                 mock.patch.object(ara.bundle_runtime, "bundle_runtime"), \
+                 mock.patch.object(ara.sparkle_framework, "cmd_embed", return_value=0), \
+                 mock.patch.object(ara.sparkle_framework, "validate_app_bundle", return_value=[]), \
+                 mock.patch.object(ara.subprocess, "run", side_effect=fake_subproc):
+                ara.assemble_app(
+                    built_app=built_app,
+                    out_app=out_app,
+                    repo_root=repo_root,
+                    sparkle_stage=tmp / "sparkle",
+                    public_ed_key="test-key",
+                    cli_archives=tmp / "cli",
+                    shield_stage=tmp / "shield",
+                    emulator_cache=None,
+                    emulator_image_dir=None,
+                    bundle_emulator_flag=False,
+                    toolchain_cache=tc_cache,
+                    bundle_toolchain_flag=True,
+                    sign_identity="-",
+                    skip_codesign=False,
+                    entitlements=ent,
+                )
+
+            self.assertEqual([e[0] for e in events], ["bundle", "verify"])
+            self.assertEqual(events[1][1], str(out_app.resolve() / "Contents" / "Helpers" / "toolchain"))
+            self.assertEqual(rustc_ent_seen, [{"com.apple.security.cs.disable-library-validation": True}])
+            deep_so = str((out_app / "Contents" / "Helpers" / "toolchain" / "lib" / "python3_12" / "lib-dynload" / "mod.so").resolve())
+            rustc_bin = str((out_app / "Contents" / "Helpers" / "toolchain" / "bin" / "rustc").resolve())
+            self.assertLess(signed_order.index(deep_so), signed_order.index(rustc_bin))
+            # Symlinked rustc in Resources must not be signed
+            self.assertNotIn(str((out_app / "Contents" / "Resources" / "toolchain" / "bin" / "rustc")), signed_order)
+
+            # Failing verify_toolchain fails assemble_app
+            fake_tc_bad = types.SimpleNamespace(
+                APP_TOOLCHAIN_REL="Contents/Helpers/toolchain",
+                bundle_into_app=fake_bundle_into_app,
+                verify_toolchain=lambda root: {"passed": False, "problems": ["missing lld"], "warnings": []},
+            )
+            with self.assertRaises(SystemExit) as ctx_bad:
+                self._run_assemble_with_mocks(
+                    tmp / "badverify",
+                    toolchain_cache=tc_cache,
+                    bundle_toolchain_flag=True,
+                    fake_tc_mod=fake_tc_bad,
+                    skip_codesign=True,
+                )
+            self.assertIn("missing lld", str(ctx_bad.exception))
+
+
+class BuildShellScriptsTests(unittest.TestCase):
+    def test_preview_and_release_shell_scripts_syntax_and_toolchain_wiring(self) -> None:
+        for script_name in ("build_dev_preview_app.sh", "build_release_app.sh"):
+            script = SCRIPTS_DIR / script_name
+            r = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"bash -n failed for {script_name}: {r.stderr}")
+            text = script.read_text(encoding="utf-8")
+            self.assertIn("VIOLET_BUNDLE_TOOLCHAIN", text)
+            self.assertIn("VIOLET_TOOLCHAIN_CACHE", text)
+            self.assertIn("build/toolchain/staged", text)
+            self.assertIn("--toolchain-cache", text)
+            self.assertIn("--no-toolchain", text)
+        preview_text = (SCRIPTS_DIR / "build_dev_preview_app.sh").read_text(encoding="utf-8")
+        self.assertIn("Toolchain total:", preview_text)
+        self.assertIn("Contents/Helpers/toolchain", preview_text)
+        self.assertIn("Contents/Resources/toolchain", preview_text)
 
 
 if __name__ == "__main__":

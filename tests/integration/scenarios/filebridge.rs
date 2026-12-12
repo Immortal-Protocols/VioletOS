@@ -384,3 +384,39 @@ fn open_files_follow_a_rename_of_their_file_or_its_directory() {
     assert_eq!(Fs::renamed_path("/data/dd/x", "/data/d", "/data/e"), None, "a sibling with a longer name");
     assert_eq!(Fs::renamed_path("/data/b", "/data/a", "/data/b"), None, "the old file at the new name is not this one");
 }
+
+#[test]
+fn twin_storage_boundary_tracks_home_layout_and_settings() {
+    let (mut rt, _b) = fb::phone(vec![Some(fb::App {
+        owner: String::from("home"),
+        origin: 1,
+        manifest: String::from("read /data\nwrite /data\n"),
+    })]);
+    let home = rt.who(0, "/data/home.layout");
+    let _ = rt.fs.take_twin_dirty();
+    let _ = rt.fs.take_settings_dirty();
+
+    // Staging write to /data/home.layout.tmp must NOT mark twin dirty.
+    assert!(rt.fs.create_as(&home, "/data/home.layout.tmp", true, true, 1));
+    assert!(rt.fs.write_as(&home, "/data/home.layout.tmp", 0, false, b"{\"order\":[\"store\"]}", 1).is_ok());
+    assert!(!rt.fs.take_twin_dirty(), "temp staging write must not bump generation");
+
+    // Atomic rename to /data/home.layout (how Home saves tile edits/removals) MUST mark twin dirty.
+    assert_eq!(rt.fs.rename_as(&home, "/data/home.layout.tmp", "/data/home.layout"), Ok(()));
+    assert!(rt.fs.take_twin_dirty(), "rename onto /data/home.layout must mark twin dirty");
+    assert!(!rt.fs.take_twin_dirty(), "take_twin_dirty must clear the flag");
+
+    // Deleting /data/home.layout MUST also mark twin dirty.
+    assert_eq!(rt.fs.unlink_as(&home, "/data/home.layout", false), Ok(()));
+    assert!(rt.fs.take_twin_dirty(), "unlink of /data/home.layout must mark twin dirty");
+
+    // Replacing /data/.settings marks settings_dirty (not twin_dirty directly).
+    assert!(rt.fs.replace("/data/.settings", b"fp.theme=dark\n", 2));
+    assert!(!rt.fs.take_twin_dirty());
+    assert!(rt.fs.take_settings_dirty());
+
+    // Writing /data/.twin-gen itself must NEVER mark dirty (prevents recursion).
+    assert!(rt.fs.replace("/data/.twin-gen", b"42\n", 3));
+    assert!(!rt.fs.take_twin_dirty());
+    assert!(!rt.fs.take_settings_dirty());
+}

@@ -12,6 +12,7 @@ mod glide;
 mod hold;
 mod key;
 mod land;
+mod mac_offer;
 mod press;
 mod pull;
 mod remove;
@@ -249,6 +250,7 @@ fn leave_edit(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fon
         home.editing = was;
         c.reset_clip();
     }
+    mark_layout_drawn(home, s);
 }
 
 /// The rows of Home's first-run foot, from the top of its fade to the screen's foot.
@@ -427,6 +429,18 @@ fn unblur(c: &mut Canvas) {
     });
 }
 
+/// Restores sharp top-edge rows if a partial redraw rect `r` intersects the blurred top edge,
+/// so bounding-box unions (`dirty = dirty.union(r)`) can never bake blurred pixels into `EDGE.clean`.
+fn unblur_if_touched(c: &mut Canvas, r: Rect) {
+    let touched = EDGE.with(|e| {
+        let rows = e.borrow().rows as i32;
+        rows > 0 && r.y0 < rows && r.y1 > 0
+    });
+    if touched {
+        unblur(c);
+    }
+}
+
 /// A pull begun on what the screen shows now, sharp: the glass is taken off first, so blurred
 /// rows never become the pull's picture.
 fn begin_pull(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fonts) -> pull::Pull {
@@ -532,7 +546,9 @@ fn scroll_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts
     // the tiles run to the top of the glass, under the band and the soft edge
     screen.begin_frame();
     unblur(c);
+    let whole = whole || !layout_matches_except_scroll(home, s);
     if move_tiles(c, home, s, fonts, was, whole) {
+        mark_layout_drawn(home, s);
         show(c, screen, Rect::new(0, 0, violet::W as i32, violet::H as i32), home, s);
         true
     } else {
@@ -732,7 +748,83 @@ fn bin_before_pick(home: &mut bento::Home, s: &mut ui::State, installed: &[ui::A
 
 fn send_agent_cmd(seq: &mut u32, cmd: &str) {
     *seq = seq.wrapping_add(1);
-    let _ = violet::sys(&format!("set agent.cmd {}:{cmd}", *seq));
+    let _ = violet::sys(&format!("set agent.cmd {}-{}:{cmd}", std::process::id(), *seq));
+}
+
+/// Snapshot of the layout geometry that the Home surface `c` was last full-drawn for.
+/// Partial redraws (`pictures` icon updates, `scroll_tiles` pixel copies) are only valid
+/// while `DRAWN_LAYOUT` matches the current `layout_sig(home, s)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LayoutSig {
+    grid_y_px: i32,
+    scroll_px: i32,
+    cells: Vec<bento::Cell>,
+    apps: Vec<String>,
+    look_id: usize,
+    index: bool,
+}
+
+thread_local! {
+    static DRAWN_LAYOUT: std::cell::RefCell<Option<LayoutSig>> = const { std::cell::RefCell::new(None) };
+}
+
+fn layout_sig(home: &bento::Home, s: &ui::State) -> LayoutSig {
+    LayoutSig {
+        grid_y_px: violet::faceplate::px(bento::grid_y()),
+        scroll_px: violet::faceplate::px(home.scroll),
+        cells: home.cells.clone(),
+        apps: s.apps.iter().map(|a| a.name.clone()).collect(),
+        look_id: violet::faceplate::look() as *const _ as usize,
+        index: home.index,
+    }
+}
+
+fn mark_layout_drawn(home: &bento::Home, s: &ui::State) {
+    let sig = layout_sig(home, s);
+    DRAWN_LAYOUT.with(|d| *d.borrow_mut() = Some(sig));
+}
+
+fn layout_matches_canvas(home: &bento::Home, s: &ui::State) -> bool {
+    let cur = layout_sig(home, s);
+    DRAWN_LAYOUT.with(|d| d.borrow().as_ref() == Some(&cur))
+}
+
+fn layout_matches_except_scroll(home: &bento::Home, s: &ui::State) -> bool {
+    let cur = layout_sig(home, s);
+    DRAWN_LAYOUT.with(|d| {
+        d.borrow().as_ref().is_some_and(|prev| {
+            prev.grid_y_px == cur.grid_y_px
+                && prev.cells == cur.cells
+                && prev.apps == cur.apps
+                && prev.look_id == cur.look_id
+                && prev.index == cur.index
+        })
+    })
+}
+
+/// Suppresses an already-in-flight poll from resurrecting a `mac_offer` that the user
+/// just dismissed on Home before Agent's 100 ms `agent.cmd` poll processes `offer_dismiss`.
+fn filter_dismissed_offer(
+    offer: Option<mac_offer::Offer>,
+    dismissed: &mut Option<(String, String, Instant)>,
+) -> Option<mac_offer::Offer> {
+    const GRACE: Duration = Duration::from_millis(1500);
+    let Some(o) = offer else {
+        *dismissed = None;
+        return None;
+    };
+    if let Some((ref id, ref title, at)) = *dismissed {
+        let same = if !id.is_empty() && !o.offer_id.is_empty() {
+            *id == o.offer_id
+        } else {
+            *title == o.title
+        };
+        if same && at.elapsed() < GRACE {
+            return None;
+        }
+        *dismissed = None;
+    }
+    Some(o)
 }
 
 /// (9 Dec) Home is told of the build on Home (build.rs): kept in its state, its picture begins
@@ -757,6 +849,18 @@ fn take_build(home: &mut bento::Home, s: &mut ui::State, build: Option<violet::f
 fn take_update(home: &mut bento::Home, s: &mut ui::State, banner: Option<update_card::Banner>) -> bool {
     s.update = banner;
     let moved = update_card::show(s.update.as_ref());
+    if moved {
+        home.arrange(&s.apps);
+    }
+    moved
+}
+
+fn take_mac_offer(home: &mut bento::Home, s: &mut ui::State, offer: Option<mac_offer::Offer>) -> bool {
+    if offer.is_none() {
+        s.offer_sheet = None;
+    }
+    s.mac_offer = offer;
+    let moved = mac_offer::show(s.mac_offer.as_ref());
     if moved {
         home.arrange(&s.apps);
     }
@@ -792,6 +896,8 @@ fn main() {
         build: None,
         built: None,
         update: None,
+        mac_offer: None,
+        offer_sheet: None,
     };
     let mut drag: Option<Drag> = None;
     let mut home = bento::Home::new();
@@ -830,6 +936,7 @@ fn main() {
             parsed.thinking = violet::sys("get agent.isle").split('|').nth(2) == Some("1");
         }
         s.agent = parsed;
+        s.mac_offer = mac_offer::Offer::read();
     };
     let boot_at = Instant::now();
     let discovered_update = update_card::spawn_checker();
@@ -842,7 +949,7 @@ fn main() {
         }
     };
     let read_update_for_status = read_update_banner.clone();
-    let status = move |s: &mut ui::State| {
+    let status_with_nonvisual = move |s: &mut ui::State, include_nonvisual: bool| {
         s.apps = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
         let st = violet::fields(&violet::sys("status"));
         s.listening = st.get("listening").is_some_and(|v| v == "1");
@@ -850,7 +957,7 @@ fn main() {
         if let Some(b) = st_batt {
             s.battery = b;
         }
-        if !s.agent.active() {
+        if !s.agent.active() && (include_nonvisual || cfg!(target_os = "macos") || st_batt.is_none()) {
             let pw = violet::fields(&violet::sys("power"));
             if let Some(b) = pw.get("battery").and_then(|v| v.parse::<i32>().ok()).filter(|b| (0..=100).contains(b)) {
                 s.battery = b;
@@ -858,8 +965,10 @@ fn main() {
             s.charging = pw.get("charge").is_some_and(|v| v == "charging" || v == "full");
         }
         s.running = violet::sys("running").split_whitespace().map(String::from).collect();
-        s.notice = latest_notice(&violet::sys("notifications"));
-        s.can_lock = violet::fields(&violet::sys("passcode")).get("set").is_some_and(|v| v == "1");
+        if include_nonvisual {
+            s.notice = latest_notice(&violet::sys("notifications"));
+            s.can_lock = violet::fields(&violet::sys("passcode")).get("set").is_some_and(|v| v == "1");
+        }
         let sh = violet::fields(&violet::sys("shield"));
         s.shield = ui::Shield {
             known: sh.contains_key("linked"),
@@ -877,7 +986,8 @@ fn main() {
         };
         s.wifi_name = String::from_utf8_lossy(&w.ssid).trim().to_string();
         s.wifi_joining = w.busy.as_deref() == Some("joining");
-        s.setup = ui::Setup::needed(&w, st.get("paired").map(|v| v == "1"));
+        let emulator = st.get("emulator").is_some_and(|v| v == "1");
+        s.setup = ui::Setup::needed_for(&w, st.get("paired").map(|v| v == "1"), emulator);
         // (9 Dec) the build on Home, as the agent tells it (build.rs)
         s.build = violet::faceplate::building::read();
         s.update = read_update_for_status();
@@ -889,6 +999,7 @@ fn main() {
         // pull.rs `results_sig`)
         let all = c.bounds();
         home.draw(c, &fonts, s, all);
+        mark_layout_drawn(home, s);
         show(c, screen, all, home, s);
     };
     // Home drawn whole apart and put into its surface only where it changed, a row at a time
@@ -901,13 +1012,29 @@ fn main() {
         let mut apart = stage.screen();
         land::draw_apart(c, &mut apart, all, |cv, r| home.draw(cv, &fonts, s, r));
         stage.keep_screen(apart);
+        mark_layout_drawn(home, s);
         show(c, screen, all, home, s);
     };
-    status(&mut s);
+    status_with_nonvisual(&mut s, false);
     update_card::show(s.update.as_ref());
+    mac_offer::show(s.mac_offer.as_ref());
     build::show(s.build.as_ref());
     let mut installed=s.apps.clone();
-    home.layout.record_installations(&installed);
+    let read_twin_layout_rev = || {
+        let raw = violet::sys("get twin.layout_rev");
+        let t = raw.trim();
+        if t.is_empty() || t == "empty" || t == "-" || t.starts_with("error") {
+            String::new()
+        } else {
+            t.to_string()
+        }
+    };
+    let mut last_twin_layout_rev = read_twin_layout_rev();
+    if !last_twin_layout_rev.is_empty() {
+        home.layout.sync_mirrored_installations(&installed);
+    } else {
+        home.layout.record_installations(&installed);
+    }
     let mut visit=0usize;
     home.index=violet::faceplate::look().is("home","index");
     pull::read_spring();
@@ -918,7 +1045,7 @@ fn main() {
     let (updates, snapshots) = mpsc::channel();
     std::thread::spawn(move || {
         while let Ok((full, mut state)) = pending.recv() {
-            if full { status(&mut state) } else { poll_agent(&mut state, false) }
+            if full { status_with_nonvisual(&mut state, true) } else { poll_agent(&mut state, false) }
             if updates.send((full, state)).is_err() { break; }
         }
     });
@@ -958,6 +1085,9 @@ fn main() {
     }
     land::publish(&home, &s);
     println!("home: ready");
+    if requests.send((true, s.clone())).is_ok() {
+        polling = true;
+    }
     let mut online = false;
     let mut last_fetch = Instant::now();
     let mut last_status = Instant::now();
@@ -1022,6 +1152,8 @@ fn main() {
     let mut rename_keys = false;
     // Home changed while the menu or the sheet stood over it: drawn whole once they are gone
     let mut owe_draw = false;
+    // Briefly suppresses in-flight poll results for a `mac_offer` the user just dismissed on Home.
+    let mut dismissed_offer: Option<(String, String, Instant)> = None;
     // Home under the key at the foot while the key goes down after edit mode, without it
     let mut foot_under: Option<Canvas> = None;
     // the exact way edit mode has scrolled Home under a carried tile (Home is drawn at it on
@@ -1036,6 +1168,7 @@ fn main() {
             && !home.searching
             && !home.editing
             && s.sheet.is_none()
+            && s.offer_sheet.is_none()
             && hold.is_none()
             && renaming.is_none()
             && resized.is_none()
@@ -1149,12 +1282,15 @@ fn main() {
                 let was_scroll = home.scroll;
                 let was_build = s.build.clone();
                 let was_update = s.update.clone();
+                let was_mac_offer = s.mac_offer.clone();
+                let was_grid_y = bento::grid_y();
                 let was_names = home.layout.names.clone();
                 let was_new_apps = home.layout.new_apps.clone();
                 let was_had_overlay = hold.is_some()
                     || renaming.is_some()
                     || resized.is_some()
                     || s.sheet.is_some()
+                    || s.offer_sheet.is_some()
                     || pull.is_some()
                     || s.pressed.is_some()
                     || press.is_some()
@@ -1193,11 +1329,22 @@ fn main() {
                 let catalog_raw = std::fs::read_to_string("/apps/.home").unwrap_or_default();
                 installed = ui::apps(&catalog_raw);
                 // (9 Dec) the build on Home as it is now (the tiles stand under it)
-                take_update(&mut home, &mut s, read_update_banner());
-                take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
+                let update_moved = take_update(&mut home, &mut s, read_update_banner());
+                let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
+                let mac_offer_moved = take_mac_offer(&mut home, &mut s, next_offer);
+                let build_moved = take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
                 // the games their owner put on Home in the Arcade (or took off) since
                 home.layout.games=games::read();
-                install_arrival_pending |= home.layout.record_installations(&installed);
+                let cur_twin_rev = read_twin_layout_rev();
+                if !cur_twin_rev.is_empty() && cur_twin_rev != last_twin_layout_rev {
+                    last_twin_layout_rev = cur_twin_rev;
+                    home.layout = edit::Layout::load();
+                    home.layout.sync_mirrored_installations(&installed);
+                } else if !cur_twin_rev.is_empty() {
+                    home.layout.sync_mirrored_installations(&installed);
+                } else {
+                    install_arrival_pending |= home.layout.record_installations(&installed);
+                }
                 if install_arrival_pending {
                     home.scroll = 0.0;
                     grid.set(0.0);
@@ -1229,11 +1376,17 @@ fn main() {
                 home.arrange(&s.apps);
                 home.scroll = bento::snap_within(kept, home.max_scroll_for(&s));
                 let now_look = violet::faceplate::look() as *const _ as usize;
+                let grid_y_changed = (was_grid_y - bento::grid_y()).abs() > 0.5
+                    || update_moved
+                    || mac_offer_moved
+                    || build_moved;
                 let layout_changed = was_look != now_look
                     || was_index != home.index
                     || was_apps != s.apps
                     || was_cells != home.cells
-                    || was_scroll != home.scroll;
+                    || was_scroll != home.scroll
+                    || grid_y_changed
+                    || !layout_matches_canvas(&home, &s);
                 // (the runtime reads the tiles' corner for the next opening from the list too:
                 // told in the look Home is shown in now; skip write when nothing moved since FOCUS_LOST)
                 if layout_changed || was_editing || was_searching {
@@ -1256,6 +1409,7 @@ fn main() {
                     || was_had_overlay
                     || was_build != s.build
                     || was_update != s.update
+                    || was_mac_offer != s.mac_offer
                     || was_names != home.layout.names
                     || was_new_apps != home.layout.new_apps
                     || s.launch_error.is_some()
@@ -1354,31 +1508,56 @@ fn main() {
             // gives way under it and comes back (land.rs)
             // (taken back: the app was caught again before it arrived)
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
+                let look_changed = violet::faceplate::refresh();
+                home.index = violet::faceplate::look().is("home", "index");
+                if !home.editing && drag.is_none() {
+                    home.layout = edit::Layout::load();
+                }
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 let prev = s.apps.clone();
-                // (9 Dec) an app installed: the build on Home goes as the app arrives, read now
+                let prev_mac_offer = s.mac_offer.clone();
+                // (9 Dec) an app installed: the build/offer on Home goes as the app arrives, read now
                 // rather than at the next poll (the tiles would jump up under the landing)
-                let moved = take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
-                install_arrival_pending |= home.layout.record_installations(&installed);
+                let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
+                let moved = take_mac_offer(&mut home, &mut s, next_offer)
+                    | take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
+                let cur_twin_rev = read_twin_layout_rev();
+                if !cur_twin_rev.is_empty() && cur_twin_rev != last_twin_layout_rev {
+                    last_twin_layout_rev = cur_twin_rev;
+                    home.layout = edit::Layout::load();
+                    home.layout.sync_mirrored_installations(&installed);
+                } else if !cur_twin_rev.is_empty() {
+                    home.layout.sync_mirrored_installations(&installed);
+                } else {
+                    install_arrival_pending |= home.layout.record_installations(&installed);
+                }
                 if install_arrival_pending && !home.editing && !home.searching && drag.is_none() {
                     home.scroll = 0.0;
                     grid.set(0.0);
                 }
                 s.apps = home.layout.visible(&installed, visit);
-                if prev != s.apps || moved {
+                home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
+                if prev != s.apps || moved || prev_mac_offer != s.mac_offer || look_changed {
                     art.prepare(&fonts, &s.apps);
                     home.arrange(&s.apps);
                     drop_landing(&mut landing, &mut stage);
-                    if !focused {
-                        land::publish(&home, &s);
-                    } else if home.editing {
+                    land::publish(&home, &s);
+                    if home.editing {
                         drop_still(&mut flat, &mut stage);
                         drop_still(&mut was_flat, &mut stage);
-                    } else if !home.searching && s.sheet.is_none() {
+                    } else if !home.searching
+                        && s.sheet.is_none()
+                        && hold.is_none()
+                        && renaming.is_none()
+                        && resized.is_none()
+                        && whats_new_screen.is_none()
+                    {
                         draw_settled(&mut c, &mut s, &home, &glance, &mut screen, &mut stage);
-                        if drag.is_none() && std::mem::take(&mut install_arrival_pending) {
+                        if focused && drag.is_none() && std::mem::take(&mut install_arrival_pending) {
                             landing = land::Landing::install_arrival_in(&home, &s, &mut stage);
                         }
+                    } else {
+                        owe_draw = true;
                     }
                 }
             }
@@ -1694,6 +1873,60 @@ fn main() {
                         wn.draw(&mut c, &home.fonts, now);
                     }
                     show(&mut c, &mut screen, all, &home, &s);
+                }
+            }
+            Ok(e) if s.offer_sheet.is_some() && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) => {
+                match e.kind {
+                    TOUCH_DOWN => {
+                        if let Some(sh) = s.offer_sheet.as_mut() {
+                            sh.pressed = sh.hit(e.x, e.y);
+                            if sh.pressed.is_some() {
+                                violet::haptic("press");
+                            }
+                        }
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    }
+                    TOUCH_MOVE => {
+                        if let Some(sh) = s.offer_sheet.as_mut() {
+                            if sh.pressed.is_some() && sh.hit(e.x, e.y) != sh.pressed {
+                                sh.pressed = None;
+                                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                            }
+                        }
+                    }
+                    TOUCH_UP => {
+                        let action = s.offer_sheet.as_mut().and_then(|sh| {
+                            let p = sh.pressed.take();
+                            if p.is_some() && sh.hit(e.x, e.y) == p {
+                                p
+                            } else {
+                                None
+                            }
+                        });
+                        match action {
+                            Some(mac_offer::SheetHit::Install) => {
+                                violet::haptic("commit");
+                                println!("home: personal OS offer confirmed -> offer_accept");
+                                send_agent_cmd(&mut cmd_seq, "offer_accept");
+                                s.offer_sheet = None;
+                                if let Some(mut o) = s.mac_offer.clone() {
+                                    o.state = mac_offer::OfferState::Installing(0);
+                                    if take_mac_offer(&mut home, &mut s, Some(o)) {
+                                        drop_still(&mut flat, &mut stage);
+                                        drop_landing(&mut landing, &mut stage);
+                                        land::publish(&home, &s);
+                                    }
+                                }
+                            }
+                            Some(mac_offer::SheetHit::Dismiss) => {
+                                violet::haptic("tick");
+                                s.offer_sheet = None;
+                            }
+                            None => {}
+                        }
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    }
+                    _ => {}
                 }
             }
             Ok(e) if e.kind == TOUCH_DOWN && s.sheet.is_some() => {
@@ -2419,12 +2652,57 @@ fn main() {
                                 if take_update(&mut home, &mut s, Some(update_card::Banner::Starting(v))) {
                                     drop_still(&mut flat, &mut stage);
                                     drop_landing(&mut landing, &mut stage);
+                                    land::publish(&home, &s);
                                 }
                                 s.pressed = None;
                                 draw(&mut c, &mut s, &home, &glance, &mut screen);
                             }
                             _ => {
                                 // Downloading or verifying in place: stay right on Home.
+                            }
+                        }
+                        break 'up_arm;
+                    }
+                    // Personal "From your Mac" staged offer card (`mac_offer.rs`)
+                    if i == ui::MAC_OFFER_DISMISS {
+                        violet::haptic("tick");
+                        println!("home: mac_offer dismissed");
+                        if let Some(o) = &s.mac_offer {
+                            dismissed_offer = Some((o.offer_id.clone(), o.title.clone(), Instant::now()));
+                        }
+                        send_agent_cmd(&mut cmd_seq, "offer_dismiss");
+                        if take_mac_offer(&mut home, &mut s, None) {
+                            drop_still(&mut flat, &mut stage);
+                            drop_landing(&mut landing, &mut stage);
+                            land::publish(&home, &s);
+                        }
+                        s.pressed = None;
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        break 'up_arm;
+                    }
+                    if i == ui::MAC_OFFER {
+                        violet::haptic("tick");
+                        if let Some(offer) = s.mac_offer.clone() {
+                            if !offer.is_installing() {
+                                match offer.kind {
+                                    mac_offer::OfferKind::App => {
+                                        println!("home: mac_offer app accepted -> offer_accept");
+                                        send_agent_cmd(&mut cmd_seq, "offer_accept");
+                                        let mut next = offer;
+                                        next.state = mac_offer::OfferState::Installing(0);
+                                        if take_mac_offer(&mut home, &mut s, Some(next)) {
+                                            drop_still(&mut flat, &mut stage);
+                                            drop_landing(&mut landing, &mut stage);
+                                            land::publish(&home, &s);
+                                        }
+                                    }
+                                    mac_offer::OfferKind::Os => {
+                                        println!("home: mac_offer os -> opening confirmation sheet");
+                                        s.offer_sheet = Some(mac_offer::ConfirmSheet::new(offer));
+                                    }
+                                }
+                                s.pressed = None;
+                                draw(&mut c, &mut s, &home, &glance, &mut screen);
                             }
                         }
                         break 'up_arm;
@@ -3286,7 +3564,12 @@ fn main() {
                 }
             }
         }
-        if !home.searching && !home.editing && s.sheet.is_none() && hold.is_none() && renaming.is_none() && resized.is_none() && whats_new_screen.is_none() && !grid.moving() && drag.is_none() && pull.is_none() && !showed_frame {
+        if focused && !home.searching && !home.editing && s.sheet.is_none() && s.offer_sheet.is_none() && hold.is_none() && renaming.is_none() && resized.is_none() && whats_new_screen.is_none() && !owe_draw && !grid.moving() && drag.is_none() && pull.is_none() && !showed_frame {
+            if !layout_matches_canvas(&home, &s) {
+                // Never stamp partial icon patches onto a surface drawn for a different layout/grid_y.
+                home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
+                draw_settled(&mut c, &mut s, &home, &glance, &mut screen, &mut stage);
+            } else {
             let pictures_began = Instant::now();
             let before = home.motion_ms;
             home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
@@ -3324,16 +3607,19 @@ fn main() {
                 };
                 let area = if moved { home.picture_rect(i) } else { home.changed_picture(&s, i, before) };
                 if let Some(r) = area {
+                    unblur_if_touched(&mut c, r);
                     home.draw(&mut c, &fonts, &s, r);
                     dirty = dirty.union(r);
                 }
             }
             // (9 Dec) the build on Home's picture, drawn by a pen round and round, or growing
             if let Some(r) = home.changed_update(&s, before) {
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             }
             if let Some(r) = home.changed_build(&s, before) {
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             }
@@ -3347,18 +3633,22 @@ fn main() {
                 }
                 key_said = says;
                 let r = key::area();
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             } else if let Some(r) = home.key_moving(&s) {
                 // while it moves (its width, its words, its line, its pulse): every frame
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             } else if let Some(r) = home.changed_key(&s, before) {
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             }
             // (9 Dec) the first run's key while the phone joins a network: its ring turns
             if let Some(r) = home.changed_setup(&s, before) {
+                unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             }
@@ -3371,6 +3661,7 @@ fn main() {
             let took = pictures_began.elapsed();
             if took > Duration::from_millis(12) {
                 println!("home: pictures took {} ms ({} running, area {}x{})", took.as_millis(), s.running.len(), dirty.width(), dirty.height());
+            }
             }
         } else {
             // Keep motion_ms current while pictures are suppressed (search, overlays, motion
@@ -3399,7 +3690,9 @@ fn main() {
             s.agent = update.agent;
             let build = s.build.clone();
             let prev_update = s.update.clone();
-            let mut moved = false;
+            let prev_mac_offer = s.mac_offer.clone();
+            let next_offer = filter_dismissed_offer(update.mac_offer, &mut dismissed_offer);
+            let mut moved = take_mac_offer(&mut home, &mut s, next_offer);
             if full {
                 moved |= take_update(&mut home, &mut s, update.update);
                 moved |= take_build(&mut home, &mut s, update.build, boot_at);
@@ -3420,10 +3713,10 @@ fn main() {
             }
             if apps != s.apps || moved {
                 home.arrange(&s.apps);
-                // the tiles moved: a landing's box is not its tile's any more, and while
-                // something else is in front the runtime is told where they stand now (land.rs)
+                // the tiles moved: a landing's box is not its tile's any more, and the runtime
+                // and UI tree are told where they stand now (land.rs)
                 drop_landing(&mut landing, &mut stage);
-                if !focused { land::publish(&home, &s); }
+                land::publish(&home, &s);
             }
             if wifi != ui::WifiStatus::Connected && s.wifi == ui::WifiStatus::Connected && glance.is_none() {
                 last_fetch = Instant::now();
@@ -3434,10 +3727,12 @@ fn main() {
             // and shield/charging/listening/notice/can_lock are never drawn by Home. Skip full
             // redraws for invisible status fields, and dirty-rect only changed `running` lamps.
             let full_changed = apps != s.apps
+                || moved
                 || setup != s.setup
                 || (s.setup_shown() && (wifi != s.wifi || wifi_name != s.wifi_name || wifi_joining != s.wifi_joining))
                 || build != s.build
                 || prev_update != s.update
+                || prev_mac_offer != s.mac_offer
                 || (cfg!(target_os = "macos") && (tick != shown_tick || wifi != s.wifi || battery != s.battery));
             let running_changed = running != s.running;
             let _ = (&shield, charging, listening, &notice, can_lock);
@@ -3490,6 +3785,7 @@ fn main() {
                         if let Some(r) = home.tile_rect(i) {
                             let r = r.intersect(screen_bounds);
                             if !r.is_empty() {
+                                unblur_if_touched(&mut c, r);
                                 land::draw_apart(&mut c, &mut apart, r, |cv, part| home.draw(cv, &fonts, &s, part));
                                 over_key(&mut c, &home, &s, r);
                                 dirty = dirty.union(r);
@@ -3972,6 +4268,8 @@ mod preview {
             build: None,
             built: None,
             update: None,
+            mac_offer: None,
+            offer_sheet: None,
         }
     }
 
@@ -4055,6 +4353,14 @@ mod preview {
         assert_eq!(Setup::needed(&no_radio, Some(true)), Setup::Ready);
         assert_eq!(Setup::needed(&unavailable, Some(false)), Setup::Pair);
         assert_eq!(Setup::needed(&hosting, Some(true)), Setup::Ready);
+
+        // QEMU/emulator mode suppresses physical-handset Wi-Fi and pairing onboarding cards
+        // while leaving real handset onboarding (`emulator == false`) intact.
+        assert_eq!(Setup::needed_for(&off, Some(false), true), Setup::Ready);
+        assert_eq!(Setup::needed_for(&joining, None, true), Setup::Ready);
+        assert_eq!(Setup::needed_for(&up, Some(false), true), Setup::Ready);
+        assert_eq!(Setup::needed_for(&off, Some(false), false), Setup::Wifi);
+        assert_eq!(Setup::needed_for(&up, Some(false), false), Setup::Pair);
 
         let _look = violet::faceplate::look::hold_worn();
         let mut s = state(0);
@@ -4395,5 +4701,129 @@ mod preview {
         assert_eq!(cells[2], super::bento::Cell { column: 2, row: 2, width: 2, height: 2 });
         assert_eq!(cells[3], super::bento::Cell { column: 2, row: 4, width: 2, height: 2 });
         violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+    }
+
+    #[test]
+    fn frame_zero_pixels_are_identical_when_nonvisual_status_fields_are_deferred() {
+        use violet::{Canvas, Fonts, W, H};
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
+        let fonts = Fonts::faceplate();
+        let full = state(0);
+        let mut deferred = full.clone();
+        deferred.notice = Some("deferred notice".into());
+        deferred.can_lock = true;
+        deferred.charging = true;
+        deferred.shield = ui::Shield { known: true, on: true, linked: true, warnings: 3 };
+        let mut full_with_diffs = full.clone();
+        full_with_diffs.notice = None;
+        full_with_diffs.can_lock = false;
+        full_with_diffs.charging = false;
+        full_with_diffs.shield = ui::Shield::default();
+
+        let mut home = super::bento::Home::new();
+        home.arrange(&deferred.apps);
+        let all = violet::Rect::new(0, 0, W as i32, H as i32);
+
+        let mut c1 = Canvas::new(W, H);
+        home.draw(&mut c1, &fonts, &full_with_diffs, all);
+        let mut c2 = Canvas::new(W, H);
+        home.draw(&mut c2, &fonts, &deferred, all);
+        assert!(c1.px[..] == c2.px[..], "deferring non-visual status fields must produce identical frame-0 pixels");
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+    }
+
+    #[test]
+    fn mac_offer_room_change_invalidates_drawn_layout_signature() {
+        let _look = violet::faceplate::look::hold_worn();
+        let _ = super::mac_offer::show(None);
+        let _ = super::update_card::show(None);
+        let _ = super::build::show(None);
+        let mut s = state(0);
+        let mut home = super::bento::Home::new();
+        home.arrange(&s.apps);
+        super::mark_layout_drawn(&home, &s);
+        assert!(super::layout_matches_canvas(&home, &s));
+
+        // Showing a mac_offer shifts grid_y even though home.cells is unchanged.
+        let cells_before = home.cells.clone();
+        let ready = super::mac_offer::Offer::parse_setting("app|ready|0|Pomodoro").unwrap();
+        assert!(super::take_mac_offer(&mut home, &mut s, Some(ready)));
+        assert_eq!(home.cells, cells_before, "grid cell coords stay identical while pixel grid_y shifts");
+        assert!(!super::layout_matches_canvas(&home, &s), "drawn layout must be stale after mac_offer appears");
+        assert!(!super::layout_matches_except_scroll(&home, &s));
+
+        super::mark_layout_drawn(&home, &s);
+        assert!(super::layout_matches_canvas(&home, &s));
+
+        // Transitioning Ready (76 pt) -> Installing (86 pt) shifts grid_y by 10 pt.
+        let installing = super::mac_offer::Offer::parse_setting("app|installing|20|Pomodoro").unwrap();
+        assert!(super::take_mac_offer(&mut home, &mut s, Some(installing)));
+        assert!(!super::layout_matches_canvas(&home, &s), "drawn layout must be stale after height growth");
+
+        super::mark_layout_drawn(&home, &s);
+        // Clearing mac_offer shifts grid_y back up by 90 pt.
+        assert!(super::take_mac_offer(&mut home, &mut s, None));
+        assert!(!super::layout_matches_canvas(&home, &s), "drawn layout must be stale after mac_offer clears");
+
+        super::mark_layout_drawn(&home, &s);
+        // Adding a new app invalidates layout signature even without banner changes.
+        s.apps.push(ui::App { name: "pomodoro".into(), title: "Pomodoro".into() });
+        home.arrange(&s.apps);
+        assert!(!super::layout_matches_canvas(&home, &s));
+    }
+
+    #[test]
+    fn filter_dismissed_offer_suppresses_inflight_poll_and_allows_new_offer() {
+        let mut dismissed = Some((String::from("off-1"), String::from("Pomodoro"), std::time::Instant::now()));
+        let mut same = super::mac_offer::Offer::parse_setting("app|installing|20|Pomodoro").unwrap();
+        same.offer_id = "off-1".into();
+        assert!(super::filter_dismissed_offer(Some(same), &mut dismissed).is_none());
+
+        let mut newer = super::mac_offer::Offer::parse_setting("app|ready|0|Timer").unwrap();
+        newer.offer_id = "off-2".into();
+        let kept = super::filter_dismissed_offer(Some(newer), &mut dismissed);
+        assert_eq!(kept.as_ref().map(|o| o.offer_id.as_str()), Some("off-2"));
+        assert!(dismissed.is_none());
+    }
+
+    #[test]
+    fn disjoint_partial_redraw_in_top_edge_does_not_bake_blur_into_clean() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+        let s = state(0);
+        let mut home = super::bento::Home::new();
+        home.scroll = 120.0;
+        let mut c = violet::Canvas::new(violet::W, violet::H);
+        // Paint a high-contrast sharp pattern in the top edge so blur visibly changes pixels.
+        for y in 0..240 {
+            for x in 0..violet::W {
+                c.px[y * violet::W + x] = if (x / 8 + y / 8) % 2 == 0 { 0xFF10_1010 } else { 0xFFF0_F0F0 };
+            }
+        }
+        let sharp_snapshot = c.px[..240 * violet::W].to_vec();
+        let bounds = c.bounds();
+        super::glaze(&mut c, bounds, &home, &s);
+
+        // Simulate two disjoint partial redraws: one in the top-right blur band, one lower-left.
+        // Without `unblur_if_touched`, `dirty = r_top_right.union(r_bottom_left)` spans the
+        // untouched top-left blurred region and bakes blurred pixels into `EDGE.clean`.
+        let r_top_right = violet::Rect::new(500, 10, 650, 90);
+        let r_bottom_left = violet::Rect::new(20, 400, 200, 520);
+        super::unblur_if_touched(&mut c, r_top_right);
+        c.fill(r_top_right, 0xFF38_B2AC);
+        super::unblur_if_touched(&mut c, r_bottom_left);
+        c.fill(r_bottom_left, 0xFF38_B2AC);
+        let dirty = r_top_right.union(r_bottom_left);
+        super::glaze(&mut c, dirty, &home, &s);
+
+        // Unblur for scroll: untouched top-left pixels (x=20..400, y=10..90) must remain 100% sharp!
+        super::unblur(&mut c);
+        for y in 10..90 {
+            for x in 20..400 {
+                let idx = y * violet::W + x;
+                assert_eq!(c.px[idx], sharp_snapshot[idx], "top-edge pixel ({x},{y}) was corrupted by blur during disjoint partial redraw");
+            }
+        }
     }
 }

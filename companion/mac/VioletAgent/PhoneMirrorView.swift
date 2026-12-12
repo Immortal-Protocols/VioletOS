@@ -102,6 +102,7 @@ struct PhoneMirrorView: View {
             }
             .aspectRatio(9.0 / 20.0, contentMode: .fit)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityIdentifier("phone_mirror.canvas")
             .shadow(color: VioletPalette.ink.opacity(0.14), radius: 14, x: 0, y: 6)
 
             // Live Mirror Controls
@@ -113,6 +114,7 @@ struct PhoneMirrorView: View {
                 }
                 .buttonStyle(VioletEditorialButtonStyle(variant: .secondary, compact: true))
                 .disabled(!model.online || busyAction)
+                .accessibilityIdentifier("phone_mirror.home")
 
                 Button {
                     Task { await refreshOnce() }
@@ -121,6 +123,7 @@ struct PhoneMirrorView: View {
                 }
                 .buttonStyle(VioletEditorialButtonStyle(variant: .secondary, compact: true))
                 .disabled(!model.online || busyAction)
+                .accessibilityIdentifier("phone_mirror.refresh")
 
                 Spacer()
 
@@ -135,6 +138,7 @@ struct PhoneMirrorView: View {
                     }
                 }
                 .buttonStyle(VioletEditorialButtonStyle(variant: .secondary, compact: true))
+                .accessibilityIdentifier("phone_mirror.live_toggle")
             }
 
             if let err = model.activeMirrorError, model.activeMirrorFrame != nil {

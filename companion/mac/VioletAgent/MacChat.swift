@@ -45,8 +45,8 @@ final class MacChat: ObservableObject {
     }
     /// the account's models (from ChatGPT, once it has started), and the one and the thinking level chosen
     @Published private(set) var models: [ChatModel] = []
-    @Published private(set) var model = UserDefaults.standard.string(forKey: "violet.chat.model") ?? "gpt-6.2-sol"
-    @Published private(set) var effort = UserDefaults.standard.string(forKey: "violet.chat.effort") ?? "high"
+    @Published private(set) var model = AgentIsolation.defaults.string(forKey: "violet.chat.model") ?? "gpt-6.2-sol"
+    @Published private(set) var effort = AgentIsolation.defaults.string(forKey: "violet.chat.effort") ?? "high"
     /// the thinking levels the picker offers ("ultra" hands work to other agents, which a chat without tools has none of)
     static let efforts = ["low", "medium", "high", "xhigh", "max"]
     static func effortName(_ e: String) -> String {
@@ -61,7 +61,7 @@ final class MacChat: ObservableObject {
     /// Answers with this model from the next message on (the chat carries on).
     func choose(model id: String) {
         model = id
-        UserDefaults.standard.set(id, forKey: "violet.chat.model")
+        AgentIsolation.defaults.set(id, forKey: "violet.chat.model")
         codex?.use(model: id)
         // a level the new model does not offer falls to the nearest one it does
         if let m = models.first(where: { $0.id == id }), !m.efforts.contains(effort),
@@ -73,7 +73,7 @@ final class MacChat: ObservableObject {
     /// Thinks this hard from the next message on.
     func choose(effort e: String) {
         effort = e
-        UserDefaults.standard.set(e, forKey: "violet.chat.effort")
+        AgentIsolation.defaults.set(e, forKey: "violet.chat.effort")
         codex?.effort = e
     }
 
@@ -96,6 +96,8 @@ final class MacChat: ObservableObject {
     private var codex: Codex?
     private var waiting: [String] = []
     private var partial: [String: String] = [:]
+    private var turnTools: Set<String> = []
+    private var turnLineIDs: [String] = []
     private var signingIn: CodexLogin.TerminalCommand?
     /// someone else shows the answer (the preview): the words so far, then the whole answer
     private var listener: ((_ partial: String?, _ final: String?) -> Void)?
@@ -108,32 +110,52 @@ final class MacChat: ObservableObject {
 
     Building apps: the app shows a card with a Build button only for a line of exactly this form, as the last line \
     of your answer: BUILD: <short app name> | <one sentence: what it does and how it is used>. Without that line \
-    there is no button, so never say "tap Build" or offer to build without it. Write it when you propose a new app \
-    for their phone (one screen, what a tap does), when they change what an app you proposed should be (with the \
-    new description), when they ask you to build one, and in your first answer to a message that starts with \
-    "Mission:" for an app mission (for their own idea, choose one small, useful app yourself). Do not write it in \
-    answers that only discuss, ask or chat, and never explain the line. The app builds on their phone or on the \
-    VioletOS emulator, so never say you cannot build.
+    there is no button, so never say "tap Build" or offer to build without it. Write it ONLY when you are proposing \
+    an app that has not been built or installed yet: when you propose a new app for their phone (one screen, what a \
+    tap does), when they change what an app you proposed should be (with the new description), when they ask you to \
+    build one and you have not built or installed it with tools in this turn, and in your first answer to a message \
+    that starts with "Mission:" for an app mission (for their own idea, choose one small, useful app yourself). \
+    NEVER write a BUILD: line when you already built, installed, or hot-swapped the app in the same turn using \
+    tools (`emulator_apps_build`, `emulator_apps_install`, `emulator_os_build_app`, `emulator_apps_hotswap`, etc.) \
+    — the app is already built or installed, so a Build button would be redundant. Do not write it in answers that \
+    only discuss, ask or chat, and never explain the line. The app builds on their phone or on the VioletOS \
+    emulator, so never say you cannot build.
 
     Plans: when you plan work with them (a mission that is not an app, or when they ask how something would be \
     done), end with one line of this form, which the app shows as a plan: PLAN: <step> | <step> | <step> (three to \
     seven short steps, each a few words, in the order you would do them). Never both a BUILD and a PLAN line. \
     Be warm and direct.
+
+    Emulator & OS control: you have direct typed tools (`emulator_status`, `emulator_os_build_app`, \
+    `emulator_apps_build`, `emulator_apps_install`, `emulator_apps_hotswap`, `emulator_apps_rollback`, \
+    `emulator_apps_list`, `emulator_apps_launch`, `emulator_apps_uninstall`, `emulator_screenshot`, \
+    `emulator_input_tap`, `emulator_input_swipe`, `emulator_input_home`, `emulator_input_text`, \
+    `emulator_input_key`, `emulator_input_multitouch`, `emulator_power_key`, `emulator_power_wake`, \
+    `emulator_accel`, `emulator_shm_stats`, `emulator_logs`, `emulator_os_patch_initfs`, `emulator_os_reset`, \
+    `emulator_reboot`) to inspect, drive, and modify the live VioletOS emulator without touching the signed \
+    `.app` bundle. When you have write access to a VioletOS checkout (check `emulator_status` for `repoPath`), \
+    edit built-in OS apps such as `apps/open/home` and use `emulator_os_build_app` (which builds the app and \
+    hot-swaps it live in RAM via VHSP when available, or patches `initfs.cpio` + reboots otherwise) or \
+    `emulator_apps_hotswap`, then verify visually with `emulator_screenshot`. For workspace user apps, use \
+    `emulator_apps_build` and `emulator_apps_install` (with `launch: true` when testing on screen). Whenever you \
+    already built, installed, or hot-swapped an app with these tools in this turn, do not emit a `BUILD:` line.
     """
+    /// Build/install/deploy tools that suppress any redundant trailing `BUILD:` proposal card in the same turn.
+    static var buildInstallTools: Set<String> { MacChatProposalPolicy.buildInstallTools }
+
+    static func shouldSuppressProposal(forInvokedTools tools: Set<String>) -> Bool {
+        MacChatProposalPolicy.shouldSuppressProposal(forInvokedTools: tools)
+    }
 
     /// The answer without its build line, and the app it proposes, if any.
-    static func split(_ text: String) -> (text: String, proposal: (title: String, brief: String)?) {
-        var kept: [Substring] = []
-        var proposal: (String, String)?
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let l = line.trimmingCharacters(in: .whitespaces)
-            if l.uppercased().hasPrefix("PLAN:") { continue }
-            if l.uppercased().hasPrefix("BUILD:") {
-                let parts = l.dropFirst(6).split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-                if let title = parts.first, !title.isEmpty { proposal = (title, parts.count > 1 ? parts[1] : title) }
-            } else { kept.append(line) }
-        }
-        return (kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), proposal)
+    /// When `suppressProposal` is true, any `BUILD:` line is still stripped from `text` and `proposal` is always `nil`.
+    static func split(_ text: String, suppressProposal: Bool = false) -> (text: String, proposal: (title: String, brief: String)?) {
+        MacChatProposalPolicy.split(text, suppressProposal: suppressProposal)
+    }
+
+    /// Convenience overload that suppresses proposals automatically when `invokedTools` contains a build/install tool.
+    static func split(_ text: String, invokedTools: Set<String>) -> (text: String, proposal: (title: String, brief: String)?) {
+        MacChatProposalPolicy.split(text, invokedTools: invokedTools)
     }
 
     /// The plan an answer ends with (its PLAN line), if any.
@@ -184,9 +206,42 @@ final class MacChat: ObservableObject {
         let login = CodexLogin(home: codexHome, binary: binary)
         try? login.prepare()
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let localRepo: URL? = AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL
+        if let localRepo, localRepo == Emulator.shared.osWorkspaceURL, !HermeticToolchain.shared.osWorkspace.isSeeded {
+            try? FileManager.default.createDirectory(at: localRepo, withIntermediateDirectories: true)
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = try? HermeticToolchain.shared.osWorkspace.ensureSeeded()
+            }
+        }
+        let chatWorkspace = localRepo ?? workspace
+        let chatSandbox = localRepo != nil ? "workspace-write" : "read-only"
         // the model and thinking level chosen in the picker (by default ChatGPT's newest, thinking it through on the
         // standard tier: a real answer, not an instant one); a change applies from the next message
-        let c = Codex("chat", workspace: workspace, instructions: Self.instructions, tools: [], sandbox: "read-only", effort: effort, fast: false)
+        let c = Codex("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: CapabilityCatalog.codexTools(for: .macChat), sandbox: chatSandbox, effort: effort, fast: false)
+        c.onTool = { [weak self] name, args, done in
+            self?.recordTurnTool(name)
+            Task {
+                let context = await MainActor.run { () -> CapabilityExecutionContext in
+                    let host = AppDelegate.shared
+                    return CapabilityExecutionContext(
+                        caller: .macChat,
+                        supportDirectory: Emulator.shared.supportDirectory,
+                        activeWorkspace: host.emulatorTenant?.workspace,
+                        localRepo: host.effectiveLocalRepo ?? localRepo,
+                        activePhoneKey: host.emulatorPhone?.key,
+                        isEmulatorTarget: true
+                    )
+                }
+                let result = await Emulator.shared.coordinator.executeCodexTool(
+                    name: name,
+                    arguments: args,
+                    context: context
+                )
+                await MainActor.run {
+                    done(result)
+                }
+            }
+        }
         c.use(model: model)
         c.modelPerTurn = true
         c.onModels = { [weak self] list in
@@ -212,16 +267,25 @@ final class MacChat: ObservableObject {
         c.onMessage = { [weak self] item, text in
             guard let self else { return }
             self.partial.removeValue(forKey: item)
-            if let listener = self.listener { self.listener = nil; listener(nil, text); return }
+            let suppressProposal = Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
+            if let listener = self.listener {
+                self.listener = nil
+                let delivered = suppressProposal ? Self.split(text, suppressProposal: true).text : text
+                listener(nil, delivered)
+                return
+            }
             self.settledID = item
             self.streaming = nil
             self.thinking = nil
-            let (said, proposal) = Self.split(text)
+            let (said, proposal) = Self.split(text, suppressProposal: suppressProposal)
+            self.turnLineIDs.append(item)
             self.lines.append(Line(id: item, user: false, text: said, at: Date(), proposal: proposal?.title, brief: proposal?.brief,
                                    plan: proposal == nil ? Self.plan(text) : nil))
         }
         c.onTurnEnd = { [weak self] ok in
             guard let self else { return }
+            self.turnTools.removeAll()
+            self.turnLineIDs.removeAll()
             if let listener = self.listener {
                 self.listener = nil
                 listener(nil, self.partial.values.first ?? (ok ? "" : "ChatGPT didn’t finish that answer."))
@@ -240,6 +304,8 @@ final class MacChat: ObservableObject {
             guard let self, self.codex === c else { return }
             self.codex = nil
             self.thinking = nil
+            self.turnTools.removeAll()
+            self.turnLineIDs.removeAll()
             if self.status == .ready || self.status == .starting { self.status = .failed("ChatGPT stopped on this Mac. Send again to restart it.") }
         }
         codex = c
@@ -266,8 +332,22 @@ final class MacChat: ObservableObject {
         })
     }
 
+    private func recordTurnTool(_ name: String) {
+        turnTools.insert(name)
+        guard Self.shouldSuppressProposal(forInvokedTools: turnTools), !turnLineIDs.isEmpty else { return }
+        let ids = Set(turnLineIDs)
+        for i in lines.indices where ids.contains(lines[i].id) && lines[i].proposal != nil {
+            lines[i].proposal = nil
+            lines[i].brief = nil
+        }
+    }
+
     /// An answer from ChatGPT shown by someone else (the preview); nothing is added to this chat's lines.
     func ask(_ text: String, _ update: @escaping (_ partial: String?, _ final: String?) -> Void) {
+        if codex?.activeTurn == nil {
+            turnTools.removeAll()
+            turnLineIDs.removeAll()
+        }
         listener = update
         if status == .ready, let codex { codex.say(text) } else { waiting.append(text); start() }
     }
@@ -288,6 +368,10 @@ final class MacChat: ObservableObject {
         // a chat taken up again: ChatGPT gets what was said before with the first new message
         let said = earlier.map { "Earlier in this chat:\n\($0)\n\nNow: \(text)" } ?? text
         earlier = nil
+        if codex?.activeTurn == nil {
+            turnTools.removeAll()
+            turnLineIDs.removeAll()
+        }
         if status == .ready, let codex { codex.say(said) } else { waiting.append(said); start() }
     }
 
@@ -318,6 +402,8 @@ final class MacChat: ObservableObject {
         thinking = nil
         queued = []
         partial = [:]
+        turnTools.removeAll()
+        turnLineIDs.removeAll()
     }
 
     /// Takes up an earlier chat: its words stand again and the next message carries them to ChatGPT.
@@ -327,6 +413,15 @@ final class MacChat: ObservableObject {
         // dated from now, in their order: the current chat shows what was said since it began
         lines = saved.enumerated().map { i, l in Line(id: UUID().uuidString, user: l.user, text: l.text, at: now.addingTimeInterval(Double(i + 1) * 0.001)) }
         earlier = saved.map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
+    }
+
+    private struct WriterContext {
+        let recipe: String
+        let guide: String
+        let example: String
+        let design: String
+        let skill: String
+        let briefSkill: String
     }
 
     /// Signs this Mac out of ChatGPT (`codex logout` with the app's Codex home).
@@ -418,6 +513,7 @@ final class MacChat: ObservableObject {
     /// is paired, built there by the phone's own builder.
     struct MacBuild: Identifiable {
         let id: String
+        let jobID: UUID
         let title: String
         let brief: String
         let started: Date
@@ -436,124 +532,233 @@ final class MacChat: ObservableObject {
         var installed = false
         /// paired phone key this build belongs to (nil when started before a phone was paired)
         var phoneKey: String? = nil
+        /// pre-built binary path so handOff and installMacApp never run MacAppBuild.run twice
+        var builtBinary: URL? = nil
     }
 
     @Published private(set) var builds: [MacBuild] = []
     private var writers: [String: Codex] = [:]
 
-    /// installs a checked app on a paired phone: name, title, the folder it was written in, and the answer
-    typealias Installer = (_ name: String, _ title: String, _ folder: URL, _ done: @escaping (Bool, String) -> Void) -> Void
+    /// installs a checked app on a paired phone: name, title, the folder it was written in, optional pre-built binary, and callback
+    typealias Installer = (_ name: String, _ title: String, _ folder: URL, _ builtBinary: URL?, _ done: @escaping (Bool, String) -> Void) -> Void
+
+    private static func normalizedAppSlug(from title: String) -> String {
+        let ascii = title.lowercased().unicodeScalars.filter {
+            ($0.value >= 97 && $0.value <= 122)
+                || ($0.value >= 48 && $0.value <= 57)
+                || $0 == "_"
+                || $0 == "-"
+        }
+        let raw = String(String.UnicodeScalarView(ascii).prefix(12))
+        let candidate = raw.isEmpty ? "app" : raw
+        return (try? CapabilityPathValidator.validateAppName(candidate)) ?? "app"
+    }
 
     func build(title: String, brief: String, phoneKey: String? = nil, install: Installer? = nil) {
-        guard !builds.contains(where: { $0.title == title && $0.status == .running }) else { return }
-        guard let binary = Codex.cloudBinary() else { status = .failed("Codex isn’t on this Mac, so nothing can be written here."); return }
+        let name = Self.normalizedAppSlug(from: title)
+        // Red-Team #9: dedupe active builds by normalized package slug + target workspace/phoneKey.
+        guard !builds.contains(where: {
+            $0.name == name && $0.phoneKey == phoneKey && ($0.status == .running || $0.status == .queued)
+        }) else { return }
+        guard let binary = Codex.cloudBinary() else {
+            status = .failed("Codex isn’t on this Mac, so nothing can be written here.")
+            return
+        }
         let id = UUID().uuidString
-        let slug = String(title.lowercased().filter { $0.isLetter || $0.isNumber }.prefix(12))
-        let name = slug.isEmpty ? "app" : slug
+        let jobID = UUID()
         let folder = workspace.deletingLastPathComponent().appendingPathComponent("mac-builds/\(name)-\(id.prefix(6))")
-        try? FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // the phone builder's workspace, as it starts (its guide, build script and examples): a clone, so it costs nothing
-        let template = AppDelegate.shared.workspaceTemplate
-        if (try? FileManager.default.copyItem(at: template, to: folder)) == nil {
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        }
-        // the text atlas, so the check here draws the app's words as the phone will
-        let atlas = AppDelegate.shared.repo.appendingPathComponent("build/violet-font.bin")
-        let pylib = folder.appendingPathComponent("pylib/violet_font.bin")
-        if FileManager.default.fileExists(atPath: atlas.path) {
-            try? FileManager.default.removeItem(at: pylib)
-            try? FileManager.default.copyItem(at: atlas, to: pylib)
-        }
-        var b = MacBuild(id: id, title: title, brief: brief, started: Date(), folder: folder)
-        b.name = name
-        b.phoneKey = phoneKey
+        let b = MacBuild(
+            id: id,
+            jobID: jobID,
+            title: title,
+            brief: brief,
+            started: Date(),
+            folder: folder,
+            detail: "Queued on this Mac",
+            status: .queued,
+            position: 0,
+            name: name,
+            phoneKey: phoneKey
+        )
         builds.append(b)
         installers[id] = install
-        let login = CodexLogin(home: codexHome, binary: binary)
-        try? login.prepare()
-        // A Python app: it needs no compiler, ./build checks it on this Mac, and the writer answers in text, so none of
-        // Codex's tools are needed. The guide's Python part and its working example go in with the request.
-        let agents = (try? String(contentsOf: folder.appendingPathComponent("AGENTS.md"), encoding: .utf8))
-            ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/AGENTS.md"), encoding: .utf8)) ?? ""
-        let recipe = agents.range(of: "## Python recipe").map { String(agents[$0.lowerBound...].prefix(2500)) } ?? ""
-        let guide = agents.range(of: "### The phone, from Python").map { String(agents[$0.lowerBound...].prefix(3500)) } ?? ""
-        let example = (try? String(contentsOf: folder.appendingPathComponent("python/tally/main.py"), encoding: .utf8))
-            ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/pyexample/main.py"), encoding: .utf8)) ?? ""
-        // Violet's look and the rules every app keeps (tools/agent-workspace/DESIGN.md), so no app comes out in the
-        // old dark default
-        let design = (try? String(contentsOf: folder.appendingPathComponent("DESIGN.md"), encoding: .utf8))
-            ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/DESIGN.md"), encoding: .utf8)) ?? ""
-        // the design skill (the order to apply DESIGN.md in, and the worst cases to check): the writer has no tools
-        // to open it, so it goes in with the request, without its front matter
-        let skillPath = ".agents/skills/violet-app-design/SKILL.md"
-        let skillText = (try? String(contentsOf: folder.appendingPathComponent(skillPath), encoding: .utf8))
-            ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/" + skillPath), encoding: .utf8)) ?? ""
-        let skill = skillText.components(separatedBy: "\n---\n").dropFirst().joined(separator: "\n---\n")
-        // the brief skill comes first: what the app is for, how the best apps of its kind show the same things,
-        // and how that becomes a Violet screen (it is written into main.py's docstring)
-        let briefPath = ".agents/skills/violet-app-brief/SKILL.md"
-        let briefText = (try? String(contentsOf: folder.appendingPathComponent(briefPath), encoding: .utf8))
-            ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/" + briefPath), encoding: .utf8)) ?? ""
-        let brief = briefText.components(separatedBy: "\n---\n").dropFirst().joined(separator: "\n---\n")
-        let c = Codex("writer", workspace: folder, instructions: """
-        You write one small app for VioletOS, an open phone system, as one Python file (main.py) for its phone. \
-        Answer with the complete contents of main.py and nothing else: no prose, no markdown fences, no tools. \
-        One screen, readable, with short comments. Use only what the guide and the working example below use. \
-        It must look and behave as DESIGN.md says (its values, tiles, the one round key, pressed tiles, kept data, \
-        empty states, undo): never the violet module's old dark colours (BACKGROUND, PANEL, ACCENT). \
-        If it needs the internet or the Mac's model, make its first line `# caps: net` (or `# caps: llm`, or both: \
-        `# caps: net llm`; the other words are audio-out, mic, camera, bluetooth), ask with violet.ask first, and \
-        show a failed request on screen: the check on the Mac has no network.
 
-        First, the brief (its result is main.py's docstring):
-        \(brief)
+        let template = AppDelegate.shared.workspaceTemplate
+        let repo = AppDelegate.shared.repo
+        let hostBuilds = AppDelegate.shared.buildServices.builds
+        let codexHome = self.codexHome
 
-        \(design)
+        hostBuilds.submit(jobID) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    hostBuilds.finish(jobID)
+                    return
+                }
+                guard let current = self.builds.first(where: { $0.id == id }), current.status == .queued else {
+                    hostBuilds.finish(jobID)
+                    return
+                }
+                self.updateBuild(id) {
+                    $0.status = .running
+                    $0.position = 1
+                    $0.detail = "Preparing workspace"
+                }
 
-        Work through this before you answer:
-        \(skill)
+                // Copy workspaceTemplate and load writer instructions off @MainActor.
+                let prepared: Result<WriterContext, Error> = await Task.detached(priority: .userInitiated) {
+                    do {
+                        let fm = FileManager.default
+                        try fm.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if (try? fm.copyItem(at: template, to: folder)) == nil {
+                            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                        }
+                        let atlas = repo.appendingPathComponent("build/violet-font.bin")
+                        let pylib = folder.appendingPathComponent("pylib/violet_font.bin")
+                        if fm.fileExists(atPath: atlas.path) {
+                            try? fm.createDirectory(at: pylib.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            try? fm.removeItem(at: pylib)
+                            try? fm.copyItem(at: atlas, to: pylib)
+                        }
 
-        \(recipe)
+                        let agents = (try? String(contentsOf: folder.appendingPathComponent("AGENTS.md"), encoding: .utf8))
+                            ?? (try? String(contentsOf: repo.appendingPathComponent("tools/agent-workspace/AGENTS.md"), encoding: .utf8)) ?? ""
+                        let recipe = agents.range(of: "## Python recipe").map { String(agents[$0.lowerBound...].prefix(2500)) } ?? ""
+                        let guide = agents.range(of: "### The phone, from Python").map { String(agents[$0.lowerBound...].prefix(3500)) } ?? ""
+                        let example = (try? String(contentsOf: folder.appendingPathComponent("python/tally/main.py"), encoding: .utf8))
+                            ?? (try? String(contentsOf: repo.appendingPathComponent("tools/agent-workspace/pyexample/main.py"), encoding: .utf8)) ?? ""
+                        let design = (try? String(contentsOf: folder.appendingPathComponent("DESIGN.md"), encoding: .utf8))
+                            ?? (try? String(contentsOf: repo.appendingPathComponent("tools/agent-workspace/DESIGN.md"), encoding: .utf8)) ?? ""
+                        let skillPath = ".agents/skills/violet-app-design/SKILL.md"
+                        let skillText = (try? String(contentsOf: folder.appendingPathComponent(skillPath), encoding: .utf8))
+                            ?? (try? String(contentsOf: repo.appendingPathComponent("tools/agent-workspace/" + skillPath), encoding: .utf8)) ?? ""
+                        let skill = skillText.components(separatedBy: "\n---\n").dropFirst().joined(separator: "\n---\n")
+                        let briefPath = ".agents/skills/violet-app-brief/SKILL.md"
+                        let briefText = (try? String(contentsOf: folder.appendingPathComponent(briefPath), encoding: .utf8))
+                            ?? (try? String(contentsOf: repo.appendingPathComponent("tools/agent-workspace/" + briefPath), encoding: .utf8)) ?? ""
+                        let briefSkill = briefText.components(separatedBy: "\n---\n").dropFirst().joined(separator: "\n---\n")
+                        return .success(WriterContext(
+                            recipe: recipe,
+                            guide: guide,
+                            example: example,
+                            design: design,
+                            skill: skill,
+                            briefSkill: briefSkill
+                        ))
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
 
-        \(guide)
+                guard let buildState = self.builds.first(where: { $0.id == id }), buildState.status == .running else {
+                    self.finishBuildQueueSlot(id)
+                    return
+                }
 
-        The working example, python/tally/main.py:
-        \(example)
-        """, tools: [], sandbox: "read-only", effort: "high", fast: false)
-        c.onActivity = { [weak self] a in
-            if a == "thinking" { self?.updateBuild(id) { if $0.code.isEmpty { $0.detail = "Thinking it through" } } }
-        }
-        // The code arrives a few characters at a time. It reaches the window at most ten times a second, as whole
-        // pieces, so the window draws what was written, not every token as it comes.
-        c.onDelta = { [weak self] _, delta in
-            guard let self else { return }
-            self.pendingCode[id, default: ""] += delta
-            guard self.flushing.insert(id).inserted else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.flushCode(id) }
-        }
-        c.onMessage = { [weak self] _, text in
-            self?.pendingCode[id] = nil
-            self?.updateBuild(id) { $0.code = text }
-        }
-        c.onTurnEnd = { [weak self] ok in
-            guard let self else { return }
-            Task { @MainActor in await self.check(id, ok: ok) }
-        }
-        writers[id] = c
-        c.start(login: login, account: { _ in }, ready: { [weak self, weak c] error in
-            guard let self else { return }
-            if let error {
-                self.updateBuild(id) { $0.status = .failed; $0.detail = error }
-                return
+                let ctx: WriterContext
+                switch prepared {
+                case .success(let value):
+                    ctx = value
+                case .failure(let error):
+                    self.finishBuildQueueSlot(id)
+                    self.updateBuild(id) { $0.status = .failed; $0.detail = "Workspace preparation failed: \(error.localizedDescription)" }
+                    return
+                }
+
+                let login = CodexLogin(home: codexHome, binary: binary)
+                do {
+                    try login.prepare()
+                } catch {
+                    self.finishBuildQueueSlot(id)
+                    self.updateBuild(id) { $0.status = .failed; $0.detail = error.localizedDescription }
+                    return
+                }
+
+                let c = Codex("writer", workspace: folder, instructions: """
+                You write one small app for VioletOS, an open phone system, as one Python file (main.py) for its phone. \
+                Answer with the complete contents of main.py and nothing else: no prose, no markdown fences, no tools. \
+                One screen, readable, with short comments. Use only what the guide and the working example below use. \
+                It must look and behave as DESIGN.md says (its values, tiles, the one round key, pressed tiles, kept data, \
+                empty states, undo): never the violet module's old dark colours (BACKGROUND, PANEL, ACCENT). \
+                If it needs the internet or the Mac's model, make its first line `# caps: net` (or `# caps: llm`, or both: \
+                `# caps: net llm`; the other words are audio-out, mic, camera, bluetooth), ask with violet.ask first, and \
+                show a failed request on screen: the check on the Mac has no network.
+
+                First, the brief (its result is main.py's docstring):
+                \(ctx.briefSkill)
+
+                \(ctx.design)
+
+                Work through this before you answer:
+                \(ctx.skill)
+
+                \(ctx.recipe)
+
+                \(ctx.guide)
+
+                The working example, python/tally/main.py:
+                \(ctx.example)
+                """, tools: [], sandbox: "read-only", effort: "high", fast: false)
+                c.onActivity = { [weak self] a in
+                    if a == "thinking" { self?.updateBuild(id) { if $0.code.isEmpty { $0.detail = "Thinking it through" } } }
+                }
+                c.onDelta = { [weak self] _, delta in
+                    guard let self else { return }
+                    self.pendingCode[id, default: ""] += delta
+                    guard self.flushing.insert(id).inserted else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.flushCode(id) }
+                }
+                c.onMessage = { [weak self] _, text in
+                    self?.pendingCode[id] = nil
+                    self?.updateBuild(id) { $0.code = text }
+                }
+                c.onTurnEnd = { [weak self] ok in
+                    guard let self else { return }
+                    Task { @MainActor in await self.check(id, ok: ok) }
+                }
+                c.onStop = { [weak self, weak c] in
+                    guard let self, let c, self.writers[id] === c else { return }
+                    self.writers[id] = nil
+                    self.finishBuildQueueSlot(id)
+                    if let current = self.builds.first(where: { $0.id == id }),
+                       current.status == .running || current.status == .queued {
+                        self.updateBuild(id) {
+                            $0.status = .failed
+                            $0.detail = "The writer stopped unexpectedly. Try again."
+                        }
+                    }
+                }
+                self.writers[id] = c
+                self.updateBuild(id) { $0.detail = "Starting the writer" }
+                c.start(login: login, account: { _ in }, ready: { [weak self, weak c] error in
+                    guard let self else { return }
+                    if let error {
+                        self.finishWriter(id)
+                        self.finishBuildQueueSlot(id)
+                        self.updateBuild(id) { $0.status = .failed; $0.detail = error }
+                        return
+                    }
+                    guard let active = self.builds.first(where: { $0.id == id }), active.status == .running else {
+                        self.finishWriter(id)
+                        self.finishBuildQueueSlot(id)
+                        return
+                    }
+                    self.updateBuild(id) { $0.detail = "Thinking it through" }
+                    c?.say("Write this app: \(title). \(brief)")
+                })
             }
-            self.updateBuild(id) { $0.detail = "Thinking it through" }
-            c?.say("Write this app: \(title). \(brief)")
-        })
+        }
     }
 
     private var installers: [String: Installer] = [:]
     private var pendingCode: [String: String] = [:]
     private var flushing: Set<String> = []
+    private var finishedQueueSlots: Set<String> = []
+
+    private func finishBuildQueueSlot(_ id: String) {
+        guard finishedQueueSlots.insert(id).inserted,
+              let jobID = builds.first(where: { $0.id == id })?.jobID else { return }
+        AppDelegate.shared.buildServices.builds.finish(jobID)
+    }
 
     private func flushCode(_ id: String) {
         flushing.remove(id)
@@ -568,24 +773,30 @@ final class MacChat: ObservableObject {
     }
 
     /// Saves what was written, builds and checks it here; a failed check goes back to the writer (twice at most);
-    /// a good one is installed on the phone when there is one.
+    /// syncs into the target workspace while inside `buildServices.builds`, then hands off to `AppBuildDeployPipeline`.
     @MainActor private func check(_ id: String, ok: Bool) async {
-        guard let b = builds.first(where: { $0.id == id }) else { return }
+        guard let b = builds.first(where: { $0.id == id }), b.status == .running else {
+            finishWriter(id)
+            finishBuildQueueSlot(id)
+            return
+        }
         let source = Self.unfenced(b.code)
         guard ok, source.contains("violet") else {
             finishWriter(id)
+            finishBuildQueueSlot(id)
             return updateBuild(id) { $0.status = .failed; $0.detail = ok ? "The answer wasn’t a whole app. Try again." : "ChatGPT didn’t finish writing it. Try again." }
         }
         let lines = source.split(separator: "\n", omittingEmptySubsequences: false).count
         let app = b.folder.appendingPathComponent("python/\(b.name)")
-        try? FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
-        try? source.write(to: app.appendingPathComponent("main.py"), atomically: true, encoding: .utf8)
-        try? b.title.write(to: app.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
-        // what the app may use, from a `# caps: net llm` line at its top, into the manifest ./build reads
-        try? FileManager.default.removeItem(at: app.appendingPathComponent("manifest.txt"))
-        if let caps = Self.caps(in: source) {
-            try? "caps: \(caps.joined(separator: " "))\n".write(to: app.appendingPathComponent("manifest.txt"), atomically: true, encoding: .utf8)
-        }
+        try? await Task.detached(priority: .userInitiated) {
+            try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+            try source.write(to: app.appendingPathComponent("main.py"), atomically: true, encoding: .utf8)
+            try b.title.write(to: app.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
+            try? FileManager.default.removeItem(at: app.appendingPathComponent("manifest.txt"))
+            if let caps = Self.caps(in: source) {
+                try "caps: \(caps.joined(separator: " "))\n".write(to: app.appendingPathComponent("manifest.txt"), atomically: true, encoding: .utf8)
+            }
+        }.value
         updateBuild(id) { b in
             b.code = source
             if !b.steps.contains(where: { $0.hasPrefix("Wrote it") }) { b.steps.append("Wrote it: \(lines) lines of Python") }
@@ -593,7 +804,12 @@ final class MacChat: ObservableObject {
             b.position = 3
         }
         let built = await MacAppBuild.run(b.name, in: b.folder)
-        guard built.ok else {
+        guard builds.first(where: { $0.id == id })?.status == .running else {
+            finishWriter(id)
+            finishBuildQueueSlot(id)
+            return
+        }
+        guard built.ok, let builtPath = built.path else {
             if b.fixes < 2, let writer = writers[id] {
                 // the error goes back to the writer once or twice: it answers with the whole file again
                 updateBuild(id) { b in b.fixes += 1; b.code = ""; b.steps.append("Fixing what the check found"); b.detail = "Fixing it" }
@@ -601,19 +817,51 @@ final class MacChat: ObservableObject {
                 return
             }
             finishWriter(id)
+            finishBuildQueueSlot(id)
             return updateBuild(id) { $0.status = .failed; $0.detail = "It didn’t pass its check: " + String(built.error.suffix(300)) }
         }
         finishWriter(id)
+
+        // Sync sources & raw built artifact into the target phone's workspace inside the build queue slot
+        // so YourAppsCatalog & SourcePeek stay in sync without racing AgentModel.startBuild.
+        let builtURL = URL(fileURLWithPath: builtPath)
+        var installFolder = b.folder
+        var installBinaryURL = builtURL
+        if let key = b.phoneKey ?? AppDelegate.shared.shownPhone?.key,
+           let targetWorkspace = AppDelegate.shared.tenants[key]?.workspace {
+            do {
+                let synced = try await AppBuildDeployPipeline.syncBuiltAppToWorkspace(
+                    name: b.name,
+                    from: b.folder,
+                    to: targetWorkspace,
+                    builtBinaryURL: builtURL
+                )
+                installFolder = targetWorkspace
+                installBinaryURL = synced.binaryURL
+            } catch {
+                finishBuildQueueSlot(id)
+                return updateBuild(id) {
+                    $0.status = .failed
+                    $0.detail = "Workspace sync failed: \(error.localizedDescription)"
+                }
+            }
+        }
+        finishBuildQueueSlot(id)
+
         updateBuild(id) { b in
             b.steps.append("Checked it on this Mac")
             b.detail = ""
+            b.builtBinary = installBinaryURL
         }
         guard let install = installers[id] else {
             return updateBuild(id) { $0.status = .done; $0.position = 3 }
         }
         updateBuild(id) { $0.detail = "Putting it on your phone"; $0.position = 3.6 }
-        install(b.name, b.title, b.folder) { [weak self] ok, text in
+        inFlightHandOff.insert(id)
+        install(b.name, b.title, installFolder, installBinaryURL) { [weak self] ok, text in
             DispatchQueue.main.async {
+                self?.inFlightHandOff.remove(id)
+                if ok { self?.handed.insert(id) }
                 self?.updateBuild(id) { b in
                     b.status = ok ? .done : .failed
                     b.position = ok ? 4 : 3.6
@@ -625,8 +873,8 @@ final class MacChat: ObservableObject {
     }
 
     private func finishWriter(_ id: String) {
-        writers[id]?.stop()
-        writers[id] = nil
+        let w = writers.removeValue(forKey: id)
+        w?.stop()
     }
 
     /// The source without the fences a model sometimes adds anyway.
@@ -651,21 +899,28 @@ final class MacChat: ObservableObject {
     }
 
     private var handed: Set<String> = []
+    private var inFlightHandOff: Set<String> = []
 
     /// Installs the apps checked here before a phone was paired, once each.
+    /// Marks `handed` only after install succeeds (Red-Team #12).
     func handOff(_ install: @escaping Installer, phoneKey: String? = nil) {
-        for b in builds where b.status == .done && !b.installed && !handed.contains(b.id)
+        for b in builds where b.status == .done && !b.installed && !handed.contains(b.id) && !inFlightHandOff.contains(b.id)
             && (b.phoneKey == nil || b.phoneKey == phoneKey) {
-            handed.insert(b.id)
+            inFlightHandOff.insert(b.id)
             let id = b.id
+            let builtBinary = b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")
             updateBuild(id) {
                 $0.detail = "Putting it on your phone"
                 $0.status = .running
                 $0.position = 3.6
                 if let phoneKey { $0.phoneKey = phoneKey }
             }
-            install(b.name, b.title, b.folder) { [weak self] ok, text in
+            install(b.name, b.title, b.folder, builtBinary) { [weak self] ok, text in
                 DispatchQueue.main.async {
+                    self?.inFlightHandOff.remove(id)
+                    if ok {
+                        self?.handed.insert(id)
+                    }
                     self?.updateBuild(id) { b in
                         b.status = ok ? .done : .failed
                         b.installed = ok
@@ -678,9 +933,10 @@ final class MacChat: ObservableObject {
     }
 
     func stopBuild(_ id: String) {
-        writers[id]?.interrupt()
-        writers[id]?.stop()
-        writers[id] = nil
+        let writer = writers.removeValue(forKey: id)
+        writer?.interrupt()
+        writer?.stop()
+        finishBuildQueueSlot(id)
         updateBuild(id) { $0.status = .stopped; $0.detail = "Stopped." }
     }
 
@@ -721,16 +977,17 @@ final class MacChat: ObservableObject {
             }
         }
         for b in scopedBuilds {
+            let active = b.status == .running || b.status == .queued
             var card = BuildCardState(title: b.title, status: b.status, position: b.position, detail: b.detail, steps: b.steps,
-                                      seconds: b.status == .running ? nil : Date().timeIntervalSince(b.started),
-                                      started: b.status == .running ? b.started : nil, canStop: b.status == .running,
+                                      seconds: active ? nil : Date().timeIntervalSince(b.started),
+                                      started: active ? b.started : nil, canStop: active,
                                       retryLabel: b.status == .failed || b.status == .stopped ? "try again" : nil)
             card.code = b.code.isEmpty ? nil : Self.unfenced(b.code)
             card.installed = b.installed
             card.appName = b.name
             card.deviceID = b.phoneKey
             // the checked app, as ./build wrote it (the program with its manifest): one file a friend can install
-            let built = b.folder.appendingPathComponent("target/python/\(b.name)")
+            let built = b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")
             if b.status == .done, FileManager.default.fileExists(atPath: built.path) { card.file = built }
             out.append(ConversationItem(id: b.id, at: b.started, kind: .build(card)))
         }

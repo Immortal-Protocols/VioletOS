@@ -17,6 +17,7 @@ pub mod marks;
 pub mod orb;
 pub mod parts;
 pub mod scroll;
+pub mod semantics;
 pub mod soft;
 pub mod spring;
 /// (8 Dec) Studio's parts: the page, rows, keys, the places at the foot, the search field, figures.

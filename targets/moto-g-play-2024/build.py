@@ -28,6 +28,9 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+if str(REPO / "tools") not in sys.path:
+    sys.path.insert(0, str(REPO / "tools"))
+import violet_toolchain as tc
 ARCH = "aarch64"
 ROOT_PA = 0xc0400000
 ROOT_BYTES = 0x200000
@@ -87,22 +90,17 @@ def module(name, path):
 
 
 def find_rustc(target):
-    """Find rustc with the target installed, including the checkout's AArch64 toolchain."""
-    candidates = [os.environ.get("RUSTC"), os.environ.get("VIOLET_HOST_RUSTC"), shutil.which("rustc")]
+    """Find rustc with the target installed, including the hermetic toolchain and checkout rustup."""
+    rustc = tc.find_rustc(target, repo=REPO)
+    if rustc is not None:
+        return str(rustc)
     if shutil.which("rustup"):
         r = subprocess.run(["rustup", "which", "rustc"], capture_output=True, text=True)
         if r.returncode == 0 and r.stdout.strip():
-            candidates.insert(0, r.stdout.strip())
-    home_cargo = Path.home() / ".cargo/bin/rustc"
-    if home_cargo.exists():
-        candidates.append(str(home_cargo))
-    candidates.extend(sorted((REPO / "build/rust-aarch64/rustup").glob("toolchains/*/bin/rustc")))
-    for rustc in filter(None, candidates):
-        if not Path(rustc).exists():
-            continue
-        sysroot = subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
-        if sysroot and (Path(sysroot) / "lib/rustlib" / target).is_dir():
-            return str(rustc)
+            cand = Path(r.stdout.strip())
+            sysroot = tc.rust_sysroot(cand)
+            if sysroot and (sysroot / "lib/rustlib" / target).is_dir():
+                return str(cand)
     sys.exit(f"No rustc with target {target}: run `rustup target add {target}` "
              "or prepare the checkout's toolchain with `python3 targets/qemu64/toolchain.py`")
 
@@ -152,16 +150,16 @@ def kernel_source(parent, out):
 def build_kernel(out, timeout_sec=0, cores=8):
     """Build seL4 17.0.0 AArch64 for fogona with linux-svc + ellis-timer + fogona-reset patches."""
     parent = module("violet_kernel_build", REPO / "kernel/sel4/build.py")
-    ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
-    bins = list(ndk.glob("toolchains/llvm/prebuilt/*/bin/clang"))
-    if not bins:
-        sys.exit("Set ANDROID_NDK_HOME to the Android NDK directory.")
-    py = REPO / "build/sel4/venv/bin/python3"
-    if not py.exists():
-        sys.exit("Run `make setup` once to install the seL4 Python venv.")
+    clang_bin = tc.find_llvm_bin("clang", repo=REPO)
+    if clang_bin is None:
+        sys.exit("Install the hermetic toolchain or set ANDROID_NDK_HOME to the Android NDK directory.")
+    py = parent._kernel_python()
     env = os.environ.copy()
+    cmake_bin = tc.find_cmake(repo=REPO, env=env)
+    ninja_bin = tc.find_ninja(repo=REPO, env=env)
+    tool_dirs = [str(p.parent) for p in (py, clang_bin, cmake_bin, ninja_bin) if p is not None]
     env.update(
-        PATH=os.pathsep.join([str(py.parent), str(bins[0].parent), env["PATH"]]),
+        PATH=os.pathsep.join([*dict.fromkeys(tool_dirs), env.get("PATH", "")]),
         CMAKE_POLICY_VERSION_MINIMUM="3.5",
     )
     src = kernel_source(parent, out)
@@ -216,7 +214,7 @@ def build_kernel(out, timeout_sec=0, cores=8):
         shutil.rmtree(kernel)
     subprocess.run(
         [
-            "cmake", "-GNinja", "-S", src, "-B", kernel,
+            str(cmake_bin or "cmake"), "-GNinja", "-S", src, "-B", kernel,
             "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
             "-DTRIPLE=aarch64-none-elf",
             "-DPYTHON3=" + str(py),
@@ -234,7 +232,7 @@ def build_kernel(out, timeout_sec=0, cores=8):
         "sel4_arch_include/aarch64/sel4/sel4_arch/types_gen.h",
     ]
     subprocess.run(
-        ["ninja", "-C", kernel, "kernel.elf", *["libsel4/" + f for f in generated]],
+        [str(ninja_bin or "ninja"), "-C", kernel, "kernel.elf", *["libsel4/" + f for f in generated]],
         env=env,
         check=True,
     )
@@ -390,7 +388,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     stack = module("qemu64_stack_build", REPO / "targets/qemu64/stack.py")
 
     cc, incs = qemu64.kernel_tools(kernel)
-    ld, objcopy, nm = (cc.with_name(n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
+    ld, objcopy, nm = (qemu64._llvm_sibling(cc, n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
 
     common = [
         cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz",

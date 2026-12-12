@@ -14,7 +14,7 @@ Like the 32-bit kernels, this is seL4's code and **not a verified seL4 configura
 | --- | --- | --- |
 | `src/arch/arm/64/traps.S` | [linux-svc.patch](linux-svc.patch) | Seven instructions at the system call entry: `svc #0` is dispatched on x8 instead of x7, and an x8 outside 0..2^31-1 is reported as 0x10000. |
 | `libsel4/sel4_arch_include/aarch64/sel4/sel4_arch/syscalls.h` | [linux-svc.patch](linux-svc.patch) | libsel4's seven system call stubs issue `svc #1`. |
-| `src/arch/arm/machine/gic_v3.c` | [gic-single-core.py](../../../platform/sel4/board/gic-single-core.py) | As the 32-bit kernels: one redistributor frame per booted core. |
+| `src/arch/arm/machine/gic_v3.c` | [gic-v3-mmio.py](gic-v3-mmio.py) | As the 32-bit kernels (one redistributor frame per booted core via `gic-single-core.py`), plus non-writeback MMIO writes so HVF MMIO traps preserve `ISV=1`. |
 | `tools/hardware.yml` | [gic-single-core.py](../../../platform/sel4/board/gic-single-core.py) | As the 32-bit kernels: the `violet,ellis-boot-gic` device rule. |
 | `include/arch/arm/arch/64/mode/object/structures.bf` | [ellis-wifi.patch](ellis-wifi.patch) | Adds `ellis_wifi_cap` (arch cap tag 29) on ellis. |
 | `include/arch/arm/arch/64/mode/object/structures.h` | [ellis-wifi.patch](ellis-wifi.patch) | The cap has no size, object or region, like the ASID control cap. |
@@ -27,6 +27,16 @@ Like the 32-bit kernels, this is seL4's code and **not a verified seL4 configura
 | `src/kernel/boot.c` | [ellis-timer.patch](ellis-timer.patch) | The root task (the supervisor) starts with the flag. |
 | `include/arch/arm/arch/smp/ipi.h` | [ellis-park.patch](ellis-park.patch) | Adds the remote call `IpiRemoteCall_EllisPark` (ellis only) and its handler's prototype. |
 | `src/arch/arm/smp/ipi.c` | [ellis-park.patch](ellis-park.patch) | `handleRemoteCall` runs `ellisParkLocal` (power_invoke.h) for it and returns: the core meets the caller's barrier itself, then powers off. |
+| `include/arch/arm/arch/64/mode/types.h` | [aarch64-8bit-asid.patch](aarch64-8bit-asid.patch) | Enables 8-bit `hw_asid_t` for QEMU (`CONFIG_ARM_8BIT_ASID`, off on the handset). |
+| `include/arch/arm/arch/64/mode/machine.h` | [aarch64-8bit-asid.patch](aarch64-8bit-asid.patch) | `check16BitASID` passes under `CONFIG_ARM_8BIT_ASID` without requiring `ID_AA64MMFR0_EL1.ASIDBits == 16` or `TCR_EL1.AS == 1`. |
+| `include/arch/arm/arch/64/mode/model/statedata.h` | [aarch64-8bit-asid.patch](aarch64-8bit-asid.patch) | Declares `armKSHWASIDTable` and `armKSNextASID` for `CONFIG_ARM_8BIT_ASID`. |
+| `src/arch/arm/64/model/statedata.c` | [aarch64-8bit-asid.patch](aarch64-8bit-asid.patch) | Defines `armKSHWASIDTable` and `armKSNextASID` for `CONFIG_ARM_8BIT_ASID` (keeping hypervisor VCPU state under `CONFIG_ARM_HYPERVISOR_SUPPORT`). |
+| `include/arch/arm/armv/armv8-a/64/armv/context_switch.h` | [aarch64-8bit-asid.patch](aarch64-8bit-asid.patch) | Maps virtual ASID through `getHWASID` in `armv_contextSwitch`. |
+| `include/arch/arm/arch/64/mode/kernel/vspace.h` | [aarch64-8bit-asid.patch](aarch64-8bit-asid.patch) | Declares `getHWASID` and accesses `stored_hw_vmid`/`stored_vmid_valid` in `asid_map_vspace` padding[11:1]. |
+| `src/arch/arm/64/kernel/vspace.c` | [aarch64-8bit-asid.patch](aarch64-8bit-asid.patch) | SMP-safe 8-bit HW-ASID allocation/eviction, `deleteASID`/`deleteASIDPool`, and TLB invalidation under `CONFIG_ARM_8BIT_ASID`. |
+| `src/fastpath/fastpath.c` | [aarch64-8bit-asid.patch](aarch64-8bit-asid.patch) | All three IPC/fault fastpaths use `stored_vmid_valid` and `stored_hw_vmid` under `CONFIG_ARM_8BIT_ASID`. |
+| `include/drivers/timer/arm_generic.h` | [ellis-dynamic-timer.patch](ellis-dynamic-timer.patch) | Reloads `CNT_TVAL` from `ellis_timer_reload` under `CONFIG_ELLIS_DYNAMIC_TIMER` (QEMU only). |
+| `src/drivers/timer/generic_timer.c` | [ellis-dynamic-timer.patch](ellis-dynamic-timer.patch) | Core 0 initializes `ellis_timer_reload` from `CNTFRQ_EL0` so QEMU boots under both HVF (24 MHz) and TCG (62.5 MHz). |
 
 ### Files added
 

@@ -43,26 +43,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import build_initfs  # noqa: E402
 import elf_check  # noqa: E402
+import violet_toolchain as tc  # noqa: E402
 
 DEFAULT = ROOT / "build/agent-workspace"
 TEMPLATE = ROOT / "tools/agent-workspace"
 
 
 def _default_host_python():
-    configured = os.environ.get("VIOLET_HOST_PYTHON")
-    if configured:
-        return configured
-    candidates = [
-        "/opt/homebrew/bin/python3.12",
-        shutil.which("python3.12"),
-        "/opt/homebrew/bin/python3",
-        "/usr/local/bin/python3",
-        sys.executable,
-    ]
-    for candidate in candidates:
-        if candidate and Path(candidate).exists():
-            return candidate
-    return "/opt/homebrew/bin/python3.12"
+    return str(tc.find_host_python(ROOT))
 
 
 HOST_PYTHON = _default_host_python()
@@ -74,27 +62,38 @@ CHECK_SECONDS = 8
 def environment(work, *, target_flags=False):
     arch = build_initfs.arch_of()
     a = build_initfs.ARCHES[arch]
-    rustc, lld = build_initfs.toolchain(a["target"])
-    cargo = rustc.parent / "cargo"
-    ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
-    bins = list(ndk.glob("toolchains/llvm/prebuilt/*/bin"))
-    if not bins:
-        raise SystemExit("Install the Android NDK (its clang builds ring)")
-    key = a["target"].replace("-", "_")
-    env = dict(os.environ, **{
-        f"CC_{key}": str(bins[0] / "clang"),
-        f"AR_{key}": str(bins[0] / "llvm-ar"),
+    target = a["target"]
+    rustc, lld = build_initfs.toolchain(target)
+    cargo = tc.find_cargo(rustc, repo=ROOT)
+    if cargo is None:
+        raise SystemExit("Install cargo alongside rustc")
+    clang = tc.find_llvm_bin("clang", repo=ROOT)
+    ar = tc.find_llvm_bin("llvm-ar", repo=ROOT)
+    if clang is None or ar is None:
+        raise SystemExit("Install the hermetic toolchain or Android NDK (its clang builds ring)")
+    key = target.replace("-", "_")
+    env = tc.apply_build_env(
+        os.environ,
+        arch=arch,
+        rust_target=target,
+        repo=ROOT,
+        cargo_home=work / ".cargo-home",
+    )
+    env.update({
+        f"CC_{key}": str(clang),
+        f"AR_{key}": str(ar),
         f"CFLAGS_{key}": a["cflags"],
         f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
         "CARGO_TARGET_DIR": str(work / "target"),
         "CARGO_HOME": str(work / ".cargo-home"),
         "RUSTC": str(rustc),
+        "VIOLET_HOST_RUSTC": str(rustc),
         "TMPDIR": str(work / "target/tmp"),
     })
     if target_flags:
         # The target's link inputs live in the phone's own workspace. Keep
         # Application Support paths intact when Cargo passes them to rustc.
-        seal = build_initfs.relro_seal(work / "target" / a["target"] / "relro-seal.o", arch=arch) if build_initfs.pie() else None
+        seal = build_initfs.relro_seal(work / "target" / target / "relro-seal.o", arch=arch) if build_initfs.pie() else None
         flags = ["-C", "linker-flavor=ld.lld", *a["cpu"], *build_initfs.pie_flags(rustc, seal=seal, arch=arch)]
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(map(str, flags))
     (work / "target/tmp").mkdir(parents=True, exist_ok=True)
@@ -132,9 +131,10 @@ def setup(work):
     font = ROOT / "build/violet-font.bin"
     if font.exists():
         shutil.copy2(font, pylib / "violet_font.bin")
+    host_py = tc.workspace_python(ROOT)
     for command in ("build", "build-server", "release"):
         script = work / command
-        script.write_text(script.read_text().replace("@ROOT@", str(ROOT)))
+        script.write_text(script.read_text().replace("@ROOT@", str(ROOT)).replace("@PYTHON@", host_py))
         script.chmod(0o755)
     has_native_sources = (ROOT / "apps/lib/violet").is_dir() and (ROOT / "tools/agent-example/stopwatch").is_dir()
     if not has_native_sources:
@@ -148,15 +148,20 @@ def setup(work):
     toml = (example / "Cargo.toml").read_text().replace('name = "stopwatch"', 'name = "example"')
     (example / "Cargo.toml").write_text(toml)
     (example / "app.txt").write_text("Example\n")
-    violet = os.path.relpath(ROOT / "apps/lib/violet", work)
-    cargo_toml = (work / "Cargo.toml").read_text().replace("@VIOLET@", violet)
+    violet_literal = json.dumps(str(ROOT / "apps/lib/violet"))
+    cargo_toml = (work / "Cargo.toml").read_text().replace('"@VIOLET@"', violet_literal).replace("@VIOLET@", str(ROOT / "apps/lib/violet"))
     (work / "Cargo.toml").write_text(cargo_toml)
-    # The crates violet needs, from the image build's registry, so builds run offline.
+    # The crates violet needs, from the image build's or toolchain's registry, so builds run offline.
     home = work / ".cargo-home"
     if not home.exists():
-        src = ROOT / "build/cargo-home"
-        if src.exists():
-            subprocess.run(["cp", "-c", "-R", str(src), str(home)], check=True)
+        src = tc.find_cargo_home(ROOT)
+        if src and src.exists():
+            resolved = src.resolve()
+            if sys.platform == "darwin":
+                subprocess.run(["/bin/cp", "-RHc", str(resolved), str(home)], check=True)
+                subprocess.run(["/bin/chmod", "-R", "u+w", str(home)], check=False)
+            else:
+                shutil.copytree(resolved, home, symlinks=True)
         else:
             home.mkdir()
     try:
@@ -201,8 +206,15 @@ def refresh_sdk(template, work):
     manifest = None
     if has_native:
         original = os.path.relpath(ROOT / "apps/lib/violet", template)
+        violet_json = json.dumps(str(ROOT / "apps/lib/violet"))
         manifest = (template / "Cargo.toml").read_text().replace(
-            f'path = "{original}"', "path = " + json.dumps(str(ROOT / "apps/lib/violet")))
+            f'path = "{original}"', "path = " + violet_json).replace('path = "@VIOLET@"', "path = " + violet_json)
+        manifest = re.sub(
+            r'(violet\s*=\s*\{\s*path\s*=\s*)"(?:[^"\\]|\\.)*"',
+            lambda m: m.group(1) + violet_json,
+            manifest,
+        )
+    host_py = tc.workspace_python(ROOT)
     paths = ("build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py",
              "pylib/violet.py", "pylib/violet_font.bin", "python/tally/main.py",
              *sorted(str(f.relative_to(template)) for f in (template / ".agents/skills").rglob("*") if f.is_file()))
@@ -214,7 +226,12 @@ def refresh_sdk(template, work):
             continue
         if dest.parent.is_symlink() or dest.is_symlink():
             raise ValueError(f"Expected a regular workspace SDK path: {dest}")
-        data = manifest.encode() if path == "Cargo.toml" and manifest is not None else src.read_bytes()
+        if path == "Cargo.toml" and manifest is not None:
+            data = manifest.encode()
+        elif path in ("build", "build-server", "release"):
+            data = src.read_text().replace("@ROOT@", str(ROOT)).replace("@PYTHON@", host_py).encode()
+        else:
+            data = src.read_bytes()
         if dest.is_file() and dest.read_bytes() == data and dest.stat().st_mode == src.stat().st_mode:
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)

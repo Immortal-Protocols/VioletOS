@@ -64,8 +64,8 @@
       "why": "libsel4's seven system call stubs issue svc #1 to match."
     },
     "src/arch/arm/machine/gic_v3.c": {
-      "from": "platform/sel4/board/gic-single-core.py",
-      "why": "On ellis the redistributor region is one 128 KiB frame per booted core instead of a fixed 1 MiB."
+      "from": "kernel/sel4/aarch64/gic-v3-mmio.py",
+      "why": "On ellis the redistributor region is one 128 KiB frame per booted core instead of a fixed 1 MiB, and distributor/redistributor setup loops emit non-writeback str instructions so Apple HVF MMIO traps always set ESR_EL2.ISV=1."
     },
     "tools/hardware.yml": {
       "from": "platform/sel4/board/gic-single-core.py",
@@ -114,6 +114,46 @@
     "src/arch/arm/smp/ipi.c": {
       "from": "kernel/sel4/aarch64/ellis-park.patch",
       "why": "handleRemoteCall runs ellisParkLocal for IpiRemoteCall_EllisPark and returns: the parked core meets the caller's barrier itself before PSCI CPU_OFF, and comes back here after CPU_ON."
+    },
+    "include/arch/arm/arch/64/mode/types.h": {
+      "from": "kernel/sel4/aarch64/aarch64-8bit-asid.patch",
+      "why": "With CONFIG_ARM_8BIT_ASID (QEMU only), hw_asid_t is 8-bit (1..255) instead of 16-bit so TTBR0_EL1 runs natively on Apple HVF without requiring TCR_EL1.AS=1."
+    },
+    "include/arch/arm/arch/64/mode/machine.h": {
+      "from": "kernel/sel4/aarch64/aarch64-8bit-asid.patch",
+      "why": "With CONFIG_ARM_8BIT_ASID, check16BitASID returns true without requiring ID_AA64MMFR0_EL1.ASIDBits==16 or TCR_EL1.AS=1."
+    },
+    "include/arch/arm/arch/64/mode/model/statedata.h": {
+      "from": "kernel/sel4/aarch64/aarch64-8bit-asid.patch",
+      "why": "Exposes armKSHWASIDTable and armKSNextASID for 8-bit EL1 HW-ASID rotation."
+    },
+    "src/arch/arm/64/model/statedata.c": {
+      "from": "kernel/sel4/aarch64/aarch64-8bit-asid.patch",
+      "why": "Allocates armKSHWASIDTable and armKSNextASID for CONFIG_ARM_8BIT_ASID while keeping hypervisor VCPU globals under CONFIG_ARM_HYPERVISOR_SUPPORT."
+    },
+    "include/arch/arm/armv/armv8-a/64/armv/context_switch.h": {
+      "from": "kernel/sel4/aarch64/aarch64-8bit-asid.patch",
+      "why": "Translates the virtual 16-bit ASID through getHWASID when switching user VSpace roots under CONFIG_ARM_8BIT_ASID."
+    },
+    "include/arch/arm/arch/64/mode/kernel/vspace.h": {
+      "from": "kernel/sel4/aarch64/aarch64-8bit-asid.patch",
+      "why": "Declares getHWASID and stores the 8-bit HW-ASID and valid bit in asid_map_vspace's unused padding[11:1] under CONFIG_ARM_8BIT_ASID."
+    },
+    "src/arch/arm/64/kernel/vspace.c": {
+      "from": "kernel/sel4/aarch64/aarch64-8bit-asid.patch",
+      "why": "Enables SMP-safe 8-bit HW-ASID allocation/eviction (skipping HW-ASIDs active on any core), deleteASID/Pool cleanup, and ASID/VA TLB invalidation under CONFIG_ARM_8BIT_ASID."
+    },
+    "src/fastpath/fastpath.c": {
+      "from": "kernel/sel4/aarch64/aarch64-8bit-asid.patch",
+      "why": "All three fastpaths (call, reply_recv, vm_fault) validate stored_vmid_valid and switch TTBR0_EL1 using stored_hw_vmid under CONFIG_ARM_8BIT_ASID."
+    },
+    "include/drivers/timer/arm_generic.h": {
+      "from": "kernel/sel4/aarch64/ellis-dynamic-timer.patch",
+      "why": "With CONFIG_ELLIS_DYNAMIC_TIMER (QEMU only), resetTimer programs ellis_timer_reload computed from CNTFRQ_EL0 at boot so both HVF (24 MHz) and TCG (62.5 MHz) tick at CONFIG_TIMER_TICK_MS."
+    },
+    "src/drivers/timer/generic_timer.c": {
+      "from": "kernel/sel4/aarch64/ellis-dynamic-timer.patch",
+      "why": "Initializes ellis_timer_reload on core 0 from CNTFRQ_EL0 during initGenericTimer when CONFIG_ELLIS_DYNAMIC_TIMER is enabled."
     }
   },
   "added": {
@@ -175,7 +215,7 @@
     }
   },
   "sources": {
-    "kernel/sel4/aarch64/config.cmake": "6b070cd96cad45e43803da5d33e6e9f60e7125ba9a0bb42a28f38d3c73b5930b",
+    "kernel/sel4/aarch64/config.cmake": "0872b49c42561ff6c416a76374aae80cddf19c7da542ebd8b1b612bfb641db30",
     "kernel/sel4/aarch64/linux-svc.patch": "0e8fc3de8d2fc133d482fbb9e276804532f5bd7413bdcd99566d068cccaa4f6d",
     "platform/sel4/board/kernel-overlay.dts": "shared",
     "platform/sel4/board/moto-radio-memory.dts": "shared",
@@ -191,7 +231,10 @@
     "platform/sel4/board/wifi/power.h": "8fb8bbca56cfcaf6dfcdde7d71d7e7082474fb68ed3b5815083fbf0ea8a68085",
     "kernel/sel4/aarch64/ellis-park.patch": "e9756990d1af1335f8b17d8f418d88134bc72b773a33a5a2711e2b825d45d011",
     "platform/sel4/board/moto64-memory.dts": "59379871753b29f885f072027b690e57ffe6315a308b150d7ad0489d86bab6ed",
-    "platform/sel4/board/qemu64-memory.dts": "18a6f361fc3ec90d81cd9df83fd9be50b088561c85e7313c7bc3a2d8aff94f2c"
+    "platform/sel4/board/qemu64-memory.dts": "18a6f361fc3ec90d81cd9df83fd9be50b088561c85e7313c7bc3a2d8aff94f2c",
+    "kernel/sel4/aarch64/aarch64-8bit-asid.patch": "1fdd4cd9313a4f3dcf2fb2c9768476acdb74e999717cbcd52d91bdbc738f8dc5",
+    "kernel/sel4/aarch64/ellis-dynamic-timer.patch": "e5c4324a5796dcc6abf2e27134afeb7d54e261f331dab7fa89cdc5ccee5b9826",
+    "kernel/sel4/aarch64/gic-v3-mmio.py": "24f9ff9274122a345d77aaa6d3f92c0f6a15aca50852dd6936b8955d613475a9"
   },
   "options": {
     "CMAKE_TOOLCHAIN_FILE": {

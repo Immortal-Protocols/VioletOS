@@ -107,6 +107,25 @@ CONVERSATION_POLICY += voice_identity.POLICY_LINE + '\n'
 CONVERSATION_TOOLS += journal_life.TOOLS
 CONVERSATION_POLICY += journal_life.POLICY + '\n'
 
+EMULATOR_CAPABILITY_TOOL = {
+    'type': 'function',
+    'name': 'emulator_capability',
+    'description': (
+        'Execute a typed VioletOS emulator capability (only available when paired to the local emulator). '
+        'Examples: status, screenshot, logs, input.tap, input.swipe, input.home, power.key, '
+        'apps.list, apps.launch, os.status, os.build_app, os.reset, reboot.'
+    ),
+    'inputSchema': {
+        'type': 'object',
+        'properties': {
+            'capability': {'type': 'string', 'description': 'Capability ID such as status, screenshot, logs, input.tap, apps.list, apps.launch, os.build_app, reboot'},
+            'params': {'type': 'object', 'description': 'Optional capability parameters', 'additionalProperties': True},
+        },
+        'required': ['capability'],
+        'additionalProperties': False,
+    },
+}
+
 
 @dataclass
 class Session:
@@ -155,8 +174,9 @@ class TaskAnnouncement:
 
 class CodexConductor:
     def __init__(self, phone, bus, speaker, transcripts, model='gpt-6.1-terra', client_factory=CodexClient,
-                 identity=None, life=None, computer_link=None):
+                 identity=None, life=None, computer_link=None, emulator_tools=False):
         self.phone, self.bus, self.speaker, self.store = phone, bus, speaker, transcripts
+        self.emulator_tools = bool(emulator_tools)
         # The owner's name and voice for the assistant; in memory unless the producer passes its saved one.
         self.identity = identity or voice_identity.VoiceIdentity()
         self.life = life
@@ -204,7 +224,10 @@ class CodexConductor:
         return policy + self._character_policy()
 
     def _conversation_tools(self):
-        return list(CONVERSATION_TOOLS)
+        tools = list(CONVERSATION_TOOLS)
+        if getattr(self, 'emulator_tools', False):
+            tools.append(EMULATOR_CAPABILITY_TOOL)
+        return tools
 
     def _character_policy(self):
         if self.life is not None and hasattr(self.life, 'context'):
@@ -1022,6 +1045,12 @@ class CodexConductor:
             if result.get('ok'):
                 self.bus.emit('voice', voice=result['voice'])
             return result, None
+        if name == 'emulator_capability':
+            if not getattr(self, 'emulator_tools', False):
+                return {'ok': False, 'errorCode': 'forbidden', 'error': 'Emulator tools are not enabled for this phone.'}, None
+            capability = str(a.get('capability') or '').strip()
+            params = a.get('params') if isinstance(a.get('params'), dict) else {}
+            return self.phone._call('emulator_capability', {'capability': capability, 'params': params}), None
         return {'ok': False, 'reason': 'Unknown tool'}, None
 
     def _app_tool(self, s, name, a):

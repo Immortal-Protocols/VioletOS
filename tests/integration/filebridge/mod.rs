@@ -17,6 +17,8 @@ pub mod fileops;
 /// runtime/open/mod.rs's `data` on AArch64.
 #[path = "../../../runtime/open/datalink.rs"]
 pub mod data;
+#[path = "../../../runtime/open/twin.rs"]
+pub mod twin;
 #[path = "../../../runtime/open/vfs.rs"]
 pub mod vfs;
 pub use vfs::{Files, Who};

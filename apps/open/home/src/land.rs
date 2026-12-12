@@ -123,11 +123,54 @@ pub fn corner() -> i32 {
     (violet::faceplate::look().corner.tile * violet::faceplate::SCALE).round() as i32
 }
 
-/// Tell the runtime where every tile stands now.
+/// Tell the runtime where every tile stands now (both `/tmp/.home-tiles` for app-motion
+/// landing and `/tmp/.ui-tree-home.json` for semantic UI tree inspection).
 pub fn publish(home: &Home, s: &State) {
     // (on the Mac too: the host's scenes of the landing read it, tools/faceplate_scenes_home30.py)
     if let Err(err) = std::fs::write(TILES, list(home, s)) {
         println!("home: tiles not told: {err}");
+    }
+    let _ = violet::faceplate::semantics::publish(&ui_tree(home, s));
+}
+
+/// Build the `violet.ui_tree.v1` semantic snapshot of Home's current laid-out tiles & controls.
+pub fn ui_tree(home: &Home, s: &State) -> violet::faceplate::semantics::UiTreeSnapshot {
+    use violet::faceplate::semantics::{UiElement, UiTreeSnapshot};
+    let mut elements = Vec::with_capacity(s.apps.len() + 3);
+    for (i, app) in s.apps.iter().enumerate() {
+        if app.name.starts_with(crate::edit::SUGGEST) || home.gone.as_deref() == Some(app.name.as_str()) {
+            continue;
+        }
+        if let Some(r) = home.tile_rect(i) {
+            let label = home.layout.names.get(&app.name).cloned().unwrap_or_else(|| app.title.clone());
+            let mut el = UiElement::from_rect(format!("tile.{}", app.name), "app_tile", label, r);
+            el.package = Some(app.name.clone());
+            el.running = s.running.contains(&app.path());
+            el.lead = i == 0;
+            elements.push(el);
+        }
+    }
+    if let Some(k) = home.key_layout(s) {
+        let r = violet::faceplate::bounds(k.key.0, k.key.1, k.key.2, k.key.3);
+        elements.push(UiElement::from_rect("home.agent_key", "button", "Ask Violet", r));
+    }
+    if let Some(r) = home.update_rect() {
+        elements.push(UiElement::from_rect("home.update_card", "card", "Update", r));
+    }
+    if let Some(r) = home.mac_offer_rect() {
+        let label = s.mac_offer.as_ref().map_or_else(|| "From your Mac".to_string(), |o| o.title.clone());
+        elements.push(UiElement::from_rect("home.mac_offer_card", "card", label, r));
+        elements.push(UiElement::from_rect("home.mac_offer_dismiss", "button", "Dismiss", crate::mac_offer::dismiss_rect(r)));
+    }
+    if let Some(r) = home.build_rect() {
+        elements.push(UiElement::from_rect("home.build_card", "card", "Build", r));
+    }
+    UiTreeSnapshot {
+        app: String::from("home"),
+        scroll_y: violet::faceplate::px(home.scroll),
+        editing: home.editing,
+        searching: home.searching,
+        elements,
     }
 }
 
@@ -577,6 +620,8 @@ mod tests {
             build: None,
             built: None,
             update: None,
+            mac_offer: None,
+            offer_sheet: None,
         }
     }
 
@@ -608,6 +653,8 @@ mod tests {
             build: None,
             built: None,
             update: None,
+            mac_offer: None,
+            offer_sheet: None,
         };
         s.apps.push(crate::ui::App { name: format!("{}community", crate::edit::SUGGEST), title: "Community".into() });
         home.arrange(&s.apps);

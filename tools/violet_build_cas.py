@@ -8,21 +8,65 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 
 
+def _in_app_bundle(path) -> bool:
+    return ".app/Contents/" in os.path.abspath(str(path))
+
+
+def _can_write_dir(path) -> bool:
+    p = Path(path)
+    while not p.exists():
+        if p.parent == p:
+            return False
+        p = p.parent
+    return p.is_dir() and os.access(str(p), os.W_OK | os.X_OK)
+
+
 def cas_dir(repo, *parts):
-    base = Path(os.environ.get("VIOLET_CAS_DIR") or (Path(repo) / "build/cas"))
-    path = base.joinpath(*parts)
-    path.mkdir(parents=True, exist_ok=True)
+    explicit = os.environ.get("VIOLET_CAS_DIR")
+    if explicit:
+        path = Path(explicit).joinpath(*parts)
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return path
+    repo_base = Path(repo) / "build/cas"
+    if not _in_app_bundle(repo) and _can_write_dir(repo_base):
+        path = repo_base.joinpath(*parts)
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            if os.access(str(path), os.W_OK | os.X_OK):
+                return path
+        except OSError:
+            pass
+    fallback = Path(tempfile.gettempdir()) / f"violet-cas-{os.getuid()}"
+    path = fallback.joinpath(*parts)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     return path
+
+
+def cas_writable(path) -> bool:
+    p = Path(path)
+    return p.is_dir() and not _in_app_bundle(p) and os.access(str(p), os.W_OK | os.X_OK)
 
 
 @contextmanager
 def cas_lock(lock_path):
     lock_path = Path(lock_path)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+") as handle:
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+")
+    except OSError:
+        yield
+        return
+    with handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
 

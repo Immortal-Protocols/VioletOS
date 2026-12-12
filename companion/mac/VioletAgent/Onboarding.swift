@@ -110,8 +110,8 @@ enum OnboardingLaunch: Equatable {
 
     /// arguments that drive the app from a script or show made-up screens: setup never stands in their way
     static let automation: Set<String> = ["--preview", "--pair", "--show-code", "--say", "--install", "--uninstall",
-                                          "--write-app", "--unpair", "--unpair-remote", "--emulator", "--backend",
-                                          "--record-mic", "--ring-frames", "--app-icon"]
+                                          "--write-app", "--unpair", "--unpair-remote", "--emulator", "--emulator-ctl",
+                                          "--headless", "--backend", "--record-mic", "--ring-frames", "--app-icon"]
 
     static func decide(record: OnboardingRecord?, signals: ExistingSignals, arguments: [String], fresh: Bool) -> OnboardingLaunch {
         if fresh { return .show }

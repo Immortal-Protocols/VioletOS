@@ -25,6 +25,9 @@ pub const AGENT_KEY: usize = usize::MAX - 11;
 pub const AGENT_MIC: usize = usize::MAX - 12;
 /// Compact Studio update card right under the header when an OTA update is available/downloading/ready.
 pub const UPDATE: usize = usize::MAX - 13;
+/// Personal "From your Mac" staged offer card right below `UPDATE`, and its right-edge `×` dismiss target.
+pub const MAC_OFFER: usize = usize::MAX - 14;
+pub const MAC_OFFER_DISMISS: usize = usize::MAX - 15;
 
 /// Apps that ship in /apps (kept for test compatibility).
 pub const BUILT_IN: [(&str, &str); 5] = [
@@ -125,6 +128,16 @@ impl Setup {
     /// usable Wi-Fi radio or the phone is already online via Phone Internet; once
     /// online, ask to pair until the runtime reports `paired=1`.
     pub fn needed(w: &violet::wifi::State, paired: Option<bool>) -> Self {
+        Self::needed_for(w, paired, false)
+    }
+
+    /// Same as `needed`, except in QEMU/emulator mode (`emulator=1` from `@sys status`),
+    /// where `virtio-net` provides connectivity and Preview runs inside the Mac app, so
+    /// physical-handset Wi-Fi and Mac-pairing onboarding cards are suppressed.
+    pub fn needed_for(w: &violet::wifi::State, paired: Option<bool>, emulator: bool) -> Self {
+        if emulator {
+            return Self::Ready;
+        }
         let can_wifi = !w.link.is_empty() && w.link != "unavailable";
         if can_wifi && w.connected == 0 && !w.hosting {
             return Self::Wifi;
@@ -165,6 +178,10 @@ pub struct State {
     pub built: Option<(String, std::time::Instant)>,
     /// System OTA update banner right under the header (`update_card.rs`).
     pub update: Option<crate::update_card::Banner>,
+    /// Personal "From your Mac" staged offer card (`mac_offer.rs`).
+    pub mac_offer: Option<crate::mac_offer::Offer>,
+    /// Confirmation sheet for installing a personal OS build (`mac_offer.rs`).
+    pub offer_sheet: Option<crate::mac_offer::ConfirmSheet>,
 }
 
 impl State {

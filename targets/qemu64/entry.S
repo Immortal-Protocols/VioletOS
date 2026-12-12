@@ -14,13 +14,13 @@
 // The boot page tables, memory attributes by index as the kernel's page
 // tables use them (0 device nGnRnE, 1 device nGnRE, 2 device GRE, 3 normal
 // uncached, 4 normal, 5 normal write-through), 48-bit addresses in both
-// halves, 4 KiB granule, cached inner-shareable table walks, 16-bit ASIDs,
+// halves, 4 KiB granule, cached inner-shareable table walks, 8-bit ASIDs,
 // the physical address size the CPU reports; then MMU and caches on. Every
 // core runs it (the secondaries below too).
 .macro boot_mmu
     ldr     x9, =0x0000aaff440c0400
     msr     mair_el1, x9
-    ldr     x9, =((16) | (1 << 8) | (1 << 10) | (3 << 12) | (16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30) | (1 << 36))
+    ldr     x9, =((16) | (1 << 8) | (1 << 10) | (3 << 12) | (16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30))
     mrs     x10, id_aa64mmfr0_el1
     bfi     x9, x10, #32, #3
     msr     tcr_el1, x9
@@ -29,6 +29,7 @@
     ldr     x9, =TABLE_UPPER
     msr     ttbr1_el1, x9
     isb
+    ic      iallu
     tlbi    vmalle1
     dsb     sy
     isb
@@ -48,10 +49,25 @@ _start:
     cmp     x9, #(1 << 2)
     b.ne    stop                    // only EL1: the kernel is not built as a hypervisor
     // As the handset's firmware does: every private interrupt of this core
-    // is non-secure Group 1, so the kernel's timer interrupt is delivered.
+    // and every SPI on the distributor is non-secure Group 1.
     ldr     x9, =GICR_IGROUPR0
     mov     w10, #0xffffffff
     str     w10, [x9]
+    // And every SPI (INTID 32..32*(ITLinesNumber+1)-1) is non-secure Group 1
+    // (seL4 skips GICD_IGROUPRn on CONFIG_PLAT_ELLIS because handset TZ does
+    // it; QEMU resets SPIs to Group 0 unless the stub sets them here).
+    ldr     x9, =GICD_BASE
+    ldr     w10, [x9, #0x0004]      // GICD_TYPER
+    and     w10, w10, #0x1f         // ITLinesNumber (max GICD_IGROUPR index)
+    add     x9, x9, #0x0080         // GICD_IGROUPR0
+    mov     w11, #0xffffffff
+    mov     w12, #1
+2:  cmp     w12, w10
+    b.gt    3f
+    str     w11, [x9, x12, lsl #2]
+    add     w12, w12, #1
+    b       2b
+3:  dsb     sy
     boot_mmu
 #ifdef VERIFY_ENTRY
     // Verified boot (verify.c, the system image only): the kernel and the

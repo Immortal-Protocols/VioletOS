@@ -43,7 +43,13 @@ final class HostModel: ObservableObject {
     let pairingKeysAvailable: Bool
     let appModel = AppModelService()
     let buildServices = HostBuildServices()
+    let promotionService: PromotionService
+    let simulatorBuildCoordinator: SimulatorBuildCoordinator
+    let phoneTwinSync: PhoneTwinSyncEngine
     var legacyWorkspaceOwner: String? { saved.legacyWorkspaceOwner }
+    private let logLock = NSLock()
+    private let emulatorContextLock = NSLock()
+    private var emulatorContextSnapshot: (workspace: URL?, phoneKey: String?) = (nil, nil)
 
     private var local: LocalCompanion?
     private var localPort: UInt16?
@@ -65,10 +71,11 @@ final class HostModel: ObservableObject {
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let env = ProcessInfo.processInfo.environment
+        let explicitSupport = AgentIsolation.requestedSupportDirectory
         let profile = Store.profile
-        support = base.appendingPathComponent(profile.isEmpty ? "Violet Agent" : "Violet Agent \(profile)")
+        support = explicitSupport ?? base.appendingPathComponent(profile.isEmpty ? "Violet Agent" : "Violet Agent \(profile)")
         codexHome = env["VIOLET_AGENT_CODEX_HOME"].map { URL(fileURLWithPath: $0) }
-            ?? (!profile.isEmpty ? support : base.appendingPathComponent("Violet Agent"))
+            ?? (AgentIsolation.isIsolated ? support : base.appendingPathComponent("Violet Agent"))
                 .appendingPathComponent("Codex")
         let envRepo = (env["VIOLET_REPO"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let infoRepo = (Bundle.main.object(forInfoDictionaryKey: "VioletRepoPath") as? String ?? "")
@@ -97,17 +104,36 @@ final class HostModel: ObservableObject {
         workspaceTemplate = hasLocalCheckout
             ? repo.appendingPathComponent("build/agent-workspace-template", isDirectory: true)
             : support.appendingPathComponent("agent-workspace-template", isDirectory: true)
+        let tcSupport = support
+        let tcRepo = repo
+        let tcHasLocalCheckout = hasLocalCheckout
+        let tcWorkspaceTemplate = workspaceTemplate
+        let tcStockRuntime = bundledRuntime.flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+        HermeticToolchain.configureSharedContext {
+            HermeticToolchainContext(
+                environment: ProcessInfo.processInfo.environment,
+                bundleURL: Bundle.main.bundleURL,
+                support: tcSupport,
+                repo: tcRepo,
+                hasLocalCheckout: tcHasLocalCheckout,
+                stockRuntime: tcStockRuntime,
+                workspaceTemplate: tcWorkspaceTemplate
+            )
+        }
         let isolatedCompanion = !hasLocalCheckout
             || BundledEmulatorSource.discover() != nil
-            || (!profile.isEmpty && profile != "Dev")
+            || AgentIsolation.isIsolated
         localCompanionDirectory = isolatedCompanion
             ? support.appendingPathComponent("local-companion", isDirectory: true)
             : repo.appendingPathComponent("build/local-companion", isDirectory: true)
-        voiceEnvironmentTarget = hasLocalCheckout
+        voiceEnvironmentTarget = (hasLocalCheckout && !AgentIsolation.isIsolated)
             ? repo.appendingPathComponent("build/voice-env", isDirectory: true)
             : support.appendingPathComponent("voice-env", isDirectory: true)
         let stored = Store.initial
         let initial = stored ?? Saved(seed: "", phones: [])
+        promotionService = PromotionService(supportDirectory: support)
+        simulatorBuildCoordinator = SimulatorBuildCoordinator(promotionService: promotionService)
+        phoneTwinSync = PhoneTwinSyncEngine(supportDirectory: support)
         pairingKeysAvailable = stored != nil
         identity = Store.identity(initial)
         saved = initial
@@ -209,6 +235,59 @@ final class HostModel: ObservableObject {
             return MacFacts.live(installed: installed, volume: FileManager.default.homeDirectoryForCurrentUser)
         })
         onboarding.startLocalInstall = { [weak self] in self?.installAllLocalVoice() }
+
+        promotionService.sendPhoneJSON = { [weak self] phoneKey, payload in
+            guard let self, let tenant = self.tenants[phoneKey], tenant.online else { return false }
+            tenant.sendPhoneJSON(payload)
+            return true
+        }
+        phoneTwinSync.transport = self
+        phoneTwinSync.applier = Emulator.shared
+        phoneTwinSync.isPreviewDirty = { [weak self] in
+            guard let self else { return false }
+            return !self.promotionService.activePromotions.isEmpty
+        }
+        phoneTwinSync.onLog = { [weak self] msg in
+            self?.log(msg)
+        }
+        promotionService.onExecuteAcceptedOffer = { [weak self] promotion, phoneKey, targetArch, done in
+            guard let self else {
+                done(false, "Host unavailable.")
+                return
+            }
+            self.simulatorBuildCoordinator.executeAcceptedOffer(
+                promotion: promotion,
+                phoneKey: phoneKey,
+                targetArch: targetArch,
+                host: self,
+                done: done
+            )
+        }
+        promotionService.onRevertOSEdit = { promo in
+            Task { @MainActor in
+                let ctx = CapabilityExecutionContext(
+                    caller: .ui,
+                    supportDirectory: Emulator.shared.supportDirectory,
+                    activeWorkspace: AppDelegate.shared.emulatorTenant?.workspace,
+                    localRepo: AppDelegate.shared.effectiveLocalRepo,
+                    activePhoneKey: AppDelegate.shared.emulatorPhone?.key,
+                    isEmulatorTarget: true
+                )
+                if promo.kind == .osOverlay {
+                    _ = await Emulator.shared.coordinator.executeCodexTool(
+                        name: "emulator_apps_rollback",
+                        arguments: ["name": promo.targetName, "toStock": true, "launch": true, "persist": true],
+                        context: ctx
+                    )
+                } else if promo.kind == .osFull {
+                    _ = await Emulator.shared.coordinator.executeCodexTool(
+                        name: "emulator_os_reset",
+                        arguments: ["reboot": true],
+                        context: ctx
+                    )
+                }
+            }
+        }
     }
 
     /// The paired physical Violet phone, if any (never the local emulator).
@@ -229,6 +308,178 @@ final class HostModel: ObservableObject {
     /// Tenant model for the paired local emulator, if any.
     var emulatorTenant: AgentModel? {
         emulatorPhone.flatMap { tenants[$0.key] }
+    }
+
+    /// Writable VioletOS repository checkout, whether started from a local repo or attached via `VIOLET_EMULATOR_ROOT` / `emulatorRoot`.
+    var effectiveLocalRepo: URL? {
+        hasLocalCheckout ? repo : Emulator.shared.root
+    }
+
+    /// Thread-safe snapshot of the active emulator workspace & phone key for `EmulatorControlServer`.
+    func refreshEmulatorContextSnapshot() {
+        let emuPhone = emulatorPhone
+        let emuTenant = emuPhone.flatMap { tenants[$0.key] }
+        emulatorContextLock.lock()
+        emulatorContextSnapshot = (workspace: emuTenant?.workspace, phoneKey: emuPhone?.key)
+        emulatorContextLock.unlock()
+    }
+
+    private func readEmulatorContextSnapshot() -> (workspace: URL?, phoneKey: String?) {
+        emulatorContextLock.lock()
+        defer { emulatorContextLock.unlock() }
+        return emulatorContextSnapshot
+    }
+
+    /// Starts the Unix domain socket `EmulatorControlServer` backed by `Emulator.shared.coordinator`.
+    @MainActor func startEmulatorControlServer() {
+        refreshEmulatorContextSnapshot()
+        let checkoutRepo = hasLocalCheckout ? repo : nil
+        EmulatorControlServer.shared.start(
+            coordinator: Emulator.shared.coordinator,
+            backend: Emulator.shared,
+            contextProvider: { [weak self] in
+                let ctx = self?.readEmulatorContextSnapshot() ?? (workspace: nil, phoneKey: nil)
+                return CapabilityExecutionContext(
+                    caller: .http,
+                    supportDirectory: Emulator.shared.supportDirectory,
+                    activeWorkspace: ctx.workspace,
+                    localRepo: checkoutRepo ?? Emulator.shared.root,
+                    activePhoneKey: ctx.phoneKey,
+                    isEmulatorTarget: true
+                )
+            }
+        )
+    }
+
+    @MainActor func ensureEmulatorPythonAndFont() async throws {
+        guard let tenant = emulatorTenant else {
+            throw CapabilityError.unavailable(
+                "Emulator is not paired yet; wait for the emulator to finish booting before installing Python apps."
+            )
+        }
+        try await tenant.ensureEmulatorPythonAndFont()
+    }
+
+    @MainActor func syncEmulatorInstalledApp(
+        name: String,
+        title: String,
+        workspace: URL?,
+        artifactURL: URL?,
+        bytes: Int
+    ) {
+        emulatorTenant?.syncEmulatorInstalledApp(
+            name: name,
+            title: title,
+            workspace: workspace,
+            artifactURL: artifactURL,
+            bytes: bytes
+        )
+        promotionService.stage(
+            kind: .app,
+            targetName: name,
+            title: title,
+            summary: "Verified in Preview",
+            artifactPath: artifactURL?.path,
+            workspacePath: workspace?.path
+        )
+    }
+
+    /// Offers a staged draft to the paired physical Violet phone (or queues it cleanly if offline).
+    /// - `.osOverlay` / `.osFull`: always sends `staged_offer` (state `.offered`); live signed transfer runs on phone `accept_offer`.
+    /// - `.app`: sends `staged_offer` if the phone advertised `staged_offers: true` in `hello`; otherwise installs live immediately.
+    func promoteDraftToPhysicalPhone(id: String, done: @escaping (Bool, String) -> Void) {
+        guard let physical = DeviceCoexistence.explicitSendToVioletTarget(phones: saved.phones),
+              let tenant = tenants[physical.key] else {
+            done(false, "Pair a Violet phone first to send changes to it.")
+            return
+        }
+        guard let promo = promotionService.promotion(id: id) else {
+            done(false, PromotionSafetyError.promotionNotFound("Staged promotion '\(id)' not found.").localizedDescription)
+            return
+        }
+        let macName = Host.current().localizedName ?? "Your Mac"
+        let baseVersion = tenant.phoneVersion
+        if !tenant.online {
+            do {
+                _ = try promotionService.offerToPhone(
+                    id: id,
+                    phoneKey: physical.key,
+                    macName: macName,
+                    baseVersion: baseVersion,
+                    isPhoneOnline: false
+                )
+                done(true, "Queued for \(physical.displayName) — will send when it connects.")
+            } catch {
+                done(false, error.localizedDescription)
+            }
+            return
+        }
+
+        let shouldOfferFirst: Bool
+        switch promo.kind {
+        case .osOverlay, .osFull:
+            shouldOfferFirst = true
+        case .app:
+            shouldOfferFirst = tenant.phoneSupportsStagedOffers
+        }
+
+        if shouldOfferFirst {
+            do {
+                let offered = try promotionService.offerToPhone(
+                    id: id,
+                    phoneKey: physical.key,
+                    macName: macName,
+                    baseVersion: baseVersion,
+                    isPhoneOnline: true
+                )
+                if offered.state == .offered {
+                    done(true, "Sent offer for \(offered.title) to \(physical.displayName). Tap Install on your phone.")
+                } else {
+                    done(true, "Queued for \(physical.displayName) — will send when it connects.")
+                }
+            } catch {
+                done(false, error.localizedDescription)
+            }
+            return
+        }
+
+        let arch = tenant.phoneArch ?? physical.architecture ?? "aarch64"
+        promotionService.executeAcceptedOffer(id: id, phoneKey: physical.key, targetArch: arch, done: done)
+    }
+
+    /// Promotes all currently active staged drafts to the paired physical Violet phone (or queues them if offline).
+    func promoteAllActiveToPhysicalPhone(done: @escaping (Bool, String) -> Void) {
+        let active = promotionService.activePromotionsInSendOrder
+        guard !active.isEmpty else {
+            done(true, "Everything is already in sync.")
+            return
+        }
+        guard let physical = DeviceCoexistence.explicitSendToVioletTarget(phones: saved.phones) else {
+            done(false, "Pair a Violet phone first to send changes to it.")
+            return
+        }
+        let group = DispatchGroup()
+        var failures: [String] = []
+        let lock = NSLock()
+        for item in active {
+            group.enter()
+            promoteDraftToPhysicalPhone(id: item.id) { ok, msg in
+                if !ok {
+                    lock.lock()
+                    failures.append("\(item.title): \(msg)")
+                    lock.unlock()
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            if failures.isEmpty {
+                let online = self.physicalTenant?.online ?? false
+                done(true, online ? "Sent \(active.count) item(s) to \(physical.displayName)." : "Queued \(active.count) item(s) for \(physical.displayName).")
+            } else {
+                done(false, failures.joined(separator: " "))
+            }
+        }
     }
 
     /// True when this Mac can boot the bundled or local-checkout VioletOS emulator.
@@ -252,7 +503,13 @@ final class HostModel: ObservableObject {
     func openApp(on target: AppOpenTarget) {
         switch target {
         case .emulator(let pkg):
-            emulatorTenant?.openAppOnPhone(pkg) { _, _, _, _ in }
+            if Emulator.shared.ramInspector.shmRing.isGuestReady {
+                Task { @MainActor in
+                    _ = try? await Emulator.shared.launchApp(name: pkg)
+                }
+            } else {
+                emulatorTenant?.openAppOnPhone(pkg) { _, _, _, _ in }
+            }
         case .physical(let deviceID, let pkg):
             tenants[deviceID]?.openAppOnPhone(pkg) { _, _, _, _ in }
         }
@@ -324,7 +581,11 @@ final class HostModel: ObservableObject {
             tenants[staleKey]?.close()
             tenants.removeValue(forKey: staleKey)
         }
+        if AgentIsolation.isIsolated, commandTarget == nil {
+            commandTarget = phone.key
+        }
         attach(phone)
+        refreshEmulatorContextSnapshot()
         let after = shownPhone?.key
         onboarding.paired(key: phone.key, known: known, emulator: true,
                           shown: after == phone.key, swaps: after != before)
@@ -788,6 +1049,7 @@ final class HostModel: ObservableObject {
             existing.phone = p
             configureCommands(for: existing)
             existing.connect(localPort: localPort)
+            refreshEmulatorContextSnapshot()
             return
         }
         do {
@@ -800,6 +1062,7 @@ final class HostModel: ObservableObject {
             _ = ConversationLedger.of(tenant)
             configureCommands(for: tenant)
             tenant.connect(localPort: localPort)
+            refreshEmulatorContextSnapshot()
             if refreshModels {
                 refreshLocalModels()
             }
@@ -834,6 +1097,7 @@ final class HostModel: ObservableObject {
         guard let tenant = tenants.removeValue(forKey: key) else { return }
         saved.forget(key)
         Store.save(saved)
+        refreshEmulatorContextSnapshot()
         // Give a locally requested encrypted unpair a chance to leave via HTTP polling.
         tenant.detach()
         configureAppModel(nil, for: key, label: "", login: nil)
@@ -976,12 +1240,155 @@ final class HostModel: ObservableObject {
     private func log(_ message: String) {
         let line = Data(("\(ISO8601DateFormatter().string(from: Date())) \(message)\n").utf8)
         let file = support.appendingPathComponent("host.log")
+        logLock.lock()
+        defer { logLock.unlock() }
         if let h = try? FileHandle(forWritingTo: file) {
             defer { try? h.close() }
             _ = try? h.seekToEnd()
             try? h.write(contentsOf: line)
         } else {
-            try? line.write(to: file)
+            try? line.write(to: file, options: .atomic)
         }
+    }
+
+    // MARK: - Zero-Mouse-Hijack Mac Eval Hooks
+
+    /// Dispatches a chat message through the active conversation composer path without touching
+    /// the user's mouse, keyboard, or window focus.
+    @MainActor func sendMacChat(text: String, newChat: Bool = false) -> [String: Any] {
+        let localOnly = onboarding.record.path == .local
+        let shown = shownPhone
+        let model = shown.flatMap { tenants[$0.key] }
+        let useMac: Bool
+        let canCompose: Bool
+        let composeHint: String
+
+        if let model {
+            useMac = !model.canCompose && MacChat.available && !localOnly
+            if useMac {
+                let mac = MacChat.shared
+                if mac.status == .off { mac.start() }
+                let readiness = Self.macChatReadiness(mac.status, codexSignInRequired: model.codexSignIn == .required)
+                canCompose = readiness.canCompose
+                composeHint = readiness.hint
+            } else {
+                canCompose = model.canCompose
+                composeHint = model.speechEnabled ? "Available when the models are running" : "The agent is off on this Mac"
+            }
+        } else {
+            useMac = true
+            let mac = MacChat.shared
+            if mac.status == .off { mac.start() }
+            let readiness = Self.macChatReadiness(mac.status, codexSignInRequired: false)
+            canCompose = readiness.canCompose
+            composeHint = readiness.hint
+        }
+
+        switch ChatSendRouter.decide(
+            draft: text,
+            filePaths: [],
+            canCompose: canCompose,
+            composeHint: composeHint
+        ) {
+        case .ignoreEmpty:
+            return ["ok": false, "sent": false, "error": "Chat message text is empty."]
+        case .blocked(let reason, _):
+            return [
+                "ok": false,
+                "sent": false,
+                "blocked": true,
+                "reason": reason,
+                "provider": useMac ? "mac_chat" : "phone_agent",
+                "phoneKey": shown?.key ?? ""
+            ]
+        case .send(let cleanText):
+            if useMac {
+                let mac = MacChat.shared
+                if newChat { mac.newChat() }
+                mac.send(cleanText)
+            } else if let model {
+                let ledger = ConversationLedger.of(model)
+                ledger.send(cleanText)
+            }
+            return [
+                "ok": true,
+                "sent": true,
+                "provider": useMac ? "mac_chat" : "phone_agent",
+                "phoneKey": shown?.key ?? "",
+                "text": cleanText
+            ]
+        }
+    }
+
+    private static func macChatReadiness(_ status: MacChat.Status, codexSignInRequired: Bool) -> (canCompose: Bool, hint: String) {
+        let mapped: ChatSendRouter.MacProviderStatus
+        switch status {
+        case .off: mapped = .off
+        case .starting: mapped = .starting
+        case .signIn: mapped = .signIn
+        case .ready: mapped = codexSignInRequired ? .signIn : .ready
+        case .failed(let why): mapped = .failed(why)
+        }
+        return ChatSendRouter.macReadiness(for: mapped)
+    }
+
+    /// Captures the Violet Agent main window to PNG using `CGWindowListCreateImage` without
+    /// activating the app or hijacking mouse/keyboard focus. Falls back to view bitmap rendering
+    /// if the window server image is unavailable (e.g. offscreen or headless test).
+    @MainActor func captureMainWindowPNG() -> Data? {
+        let candidates = NSApp.windows.filter { w in
+            w.isVisible && w.frame.width >= 200 && w.frame.height >= 200 && w.level == .normal
+        }
+        guard let window = NSApp.mainWindow ?? candidates.first ?? NSApp.windows.first else {
+            return nil
+        }
+        let windowID = CGWindowID(window.windowNumber)
+        if windowID != kCGNullWindowID,
+           let cgImage = Self.captureWindowImageViaCGWindowList(windowID: windowID) {
+            let rep = NSBitmapImageRep(cgImage: cgImage)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                return png
+            }
+        }
+        guard let frameView = window.contentView else { return nil }
+        let bounds = frameView.bounds
+        guard bounds.width > 0, bounds.height > 0,
+              let rep = frameView.bitmapImageRepForCachingDisplay(in: bounds) else {
+            return nil
+        }
+        frameView.cacheDisplay(in: bounds, to: rep)
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    private static func captureWindowImageViaCGWindowList(windowID: CGWindowID) -> CGImage? {
+        typealias CGWindowListCreateImageFn = @convention(c) (
+            CGRect,
+            CGWindowListOption,
+            CGWindowID,
+            CGWindowImageOption
+        ) -> Unmanaged<CGImage>?
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else {
+            return nil
+        }
+        let fn = unsafeBitCast(sym, to: CGWindowListCreateImageFn.self)
+        return fn(.null, .optionIncludingWindow, windowID, [.boundsIgnoreFraming, .bestResolution])?.takeRetainedValue()
+    }
+}
+
+extension HostModel: PhoneTwinTransport {
+    func sendTwinJSON(phoneKey: String, payload: [String: Any]) -> Bool {
+        let sendBlock: () -> Bool = {
+            guard let tenant = self.tenants[phoneKey],
+                  tenant.phone?.relay != PhoneLink.emulatorRelay,
+                  tenant.online else {
+                return false
+            }
+            tenant.sendPhoneJSON(payload)
+            return true
+        }
+        if Thread.isMainThread {
+            return sendBlock()
+        }
+        return DispatchQueue.main.sync(execute: sendBlock)
     }
 }

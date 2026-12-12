@@ -1,4 +1,8 @@
 #!/bin/sh
 # ./build NAME — build apps/NAME for the phone (see AGENTS.md).
 here=$(cd "$(dirname "$0")" && pwd)
-exec /usr/bin/python3 "@ROOT@/tools/agent_build.py" build "$1" "$here"
+py="${VIOLET_HOST_PYTHON:-}"
+[ -x "$py" ] || py="@PYTHON@"
+[ -x "$py" ] || py=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
+export PYTHONDONTWRITEBYTECODE=1
+exec "$py" "@ROOT@/tools/agent_build.py" build "$1" "$here"

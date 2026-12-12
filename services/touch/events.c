@@ -22,6 +22,10 @@ extern bool touch_sample_inject(unsigned *x, unsigned *y, bool *down, bool *any_
                                 unsigned *slot_words, unsigned max_slots);
 extern bool touch_irq_still_low(void);
 #endif
+#if defined(VIOLET_QEMU) && !defined(VIOLET_MOTO) && !defined(VIOLET_FOGONA)
+extern bool touch_irq_dbl_mode(void);
+extern void touch_irq_take_signals(bool *touch_wake, bool *shm_wake);
+#endif
 static seL4_MessageInfo_t message(unsigned words) {
     return seL4_MessageInfo_new(0,0,0,words);
 }
@@ -39,7 +43,8 @@ enum { EVENT_PRIORITY = 151, INJECT_BADGE = 1u << 21 };
 #else
 enum { EVENT_PRIORITY = 150 };
 #endif
-enum { IRQ_SLOT = 9, OPEN_SLOT = 10, TCB_SLOT = 11, IRQ_BADGE = 1u << 20, RING_CAP = 64,
+enum { IRQ_SLOT = 9, OPEN_SLOT = 10, TCB_SLOT = 11, SHM_WAKE_SLOT = 12,
+       IRQ_BADGE = 1u << 20, RING_CAP = 64,
        RING_GIVEN = 0x31515249 /* "IRQ1" */, RING_LIVE = 0x4556494c /* "LIVE" */,
        MT_MAGIC = 0x31544d52 /* "RMT1" */, MT_CAP = 32, MT_HDR = 260, MT_DATA = 264,
        MT_WORDS = 14, HEARTBEAT = 1023 };
@@ -100,14 +105,18 @@ void touch_task(void) {
     unsigned last_mt_words[2 * MAX_MT_SLOTS] = {0};
     bool mt_seen = false;
 #endif
-#if defined(VIOLET_MOTO) || defined(VIOLET_FOGONA)
+#if defined(VIOLET_MOTO) || defined(VIOLET_FOGONA) || (defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA))
 #ifdef VIOLET_MOTO
     /* The supervisor's mark says the ring's page is there, and with it the
        heartbeat: from now on the watchdog is kicked only while it moves. */
     if (!error[0] && ring[0] == RING_GIVEN)
         watchdog_heartbeat(&ring[HEARTBEAT]);
 #endif
+#if defined(VIOLET_QEMU) && !defined(VIOLET_MOTO) && !defined(VIOLET_FOGONA)
+    irq = !error[0] && touch_irq_dbl_mode() && ring[0] == RING_GIVEN && touch_irq_start() && !seL4_IRQHandler_Ack(IRQ_SLOT);
+#else
     irq = !error[0] && ring[0] == RING_GIVEN && touch_irq_start() && !seL4_IRQHandler_Ack(IRQ_SLOT);
+#endif
     if (irq) {
         ring[2] = 0;
         ring[3] = 0;
@@ -130,6 +139,32 @@ void touch_task(void) {
         watchdog_progress();
         bool handled_note = false;
         if (irq && (badge & IRQ_BADGE)) {
+#if defined(VIOLET_QEMU) && !defined(VIOLET_MOTO) && !defined(VIOLET_FOGONA)
+            if (touch_irq_dbl_mode()) {
+                handled_note = true;
+                ring[3] = ring[3] + 1;
+                bool mine = touch_irq_take();
+                if (!mine) {
+                    if (++idle_irqs > 2000) {
+                        touch_irq_stop();
+                        ring[1] = 0;
+                        irq = false;
+                    } else {
+                        seL4_IRQHandler_Ack(IRQ_SLOT);
+                    }
+                } else {
+                    idle_irqs = 0;
+                    window_irqs = 0;
+                    (void)touch_irq_take();
+                    bool tw = false, sw = false;
+                    touch_irq_take_signals(&tw, &sw);
+                    seL4_IRQHandler_Ack(IRQ_SLOT);
+                    if (tw) seL4_Signal(OPEN_SLOT);
+                    if (sw) seL4_Signal(SHM_WAKE_SLOT);
+                }
+                continue;
+            }
+#endif
             /* Latch hardware counter right at IRQ wakeup before SPI reads. */
             unsigned irq_ticks = ticks();
             handled_note = true;

@@ -41,5 +41,15 @@ if(KernelPlatformEllis)
             TIMER drivers/timer/arm_generic.h INTERRUPT_CONTROLLER arch/machine/gic_v3.h
             CLK_MAGIC 4611686019llu CLK_SHIFT 58u KERNEL_WCET 10u)
     endif()
+    # QEMU HVF (Apple Silicon): host exposes 8-bit ASIDs and a 24 MHz generic
+    # timer instead of Cortex-A53 TCG's 16-bit ASIDs and 62.5 MHz timer. Keep
+    # the handset (VioletHandsetBoard=ON) on upstream 16-bit ASIDs and 13 MHz.
+    if(VioletHandsetBoard)
+        config_set(KernelArm8BitASID ARM_8BIT_ASID OFF)
+        config_set(KernelEllisDynamicTimer ELLIS_DYNAMIC_TIMER OFF)
+    else()
+        config_set(KernelArm8BitASID ARM_8BIT_ASID ON)
+        config_set(KernelEllisDynamicTimer ELLIS_DYNAMIC_TIMER ON)
+    endif()
 endif()
 add_sources(DEP "KernelPlatformEllis" CFILES src/arch/arm/machine/gic_v3.c src/arch/arm/machine/l2c_nop.c)

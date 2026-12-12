@@ -288,6 +288,7 @@ struct AgentScreen: View {
                         if speaking {
                             turn(anchor: ringAt == "presence", named: !Self.isAgentMessage(state.items.last)) {
                                 PresenceRow(live: state.live, streaming: state.streaming, thinkingAbove: ringPlace == .named)
+                                    .accessibilityIdentifier("chat.presence")
                             }
                             .transition(.asymmetric(insertion: .resolve, removal: .identity))
                         }
@@ -311,6 +312,7 @@ struct AgentScreen: View {
                     .frame(maxWidth: .infinity)
                 }
                 .scrollIndicators(.never)
+                .accessibilityIdentifier("chat.history")
                 // new words keep the end in view without a jump
                 .defaultScrollAnchor(.bottom, for: .sizeChanges)
                 .modifier(SoftEdges())
@@ -1101,6 +1103,95 @@ struct ShareWithFriend: View {
     }
 }
 
+/// Reusable promotion button for BuildRow and other surfaces.
+/// Shows "Send to <PhoneName>", "Queued for <PhoneName>", "On <PhoneName>", or "Superseded".
+struct PromoteToPhoneButton: View {
+    let appName: String
+    let title: String
+    let fileURL: URL?
+    var promotionID: String? = nil
+    var onNotice: ((String) -> Void)? = nil
+
+    @ObservedObject private var host = AppDelegate.shared
+    @ObservedObject private var promotions = AppDelegate.shared.promotionService
+    @State private var sending = false
+
+    private var matchedPromotion: StagedPromotion? {
+        if let promotionID, let exact = promotions.promotion(id: promotionID) {
+            return exact
+        }
+        return promotions.latestPromotion(kind: .app, targetName: appName)
+    }
+
+    var body: some View {
+        if let physical = host.physicalPhone {
+            let online = host.physicalTenant?.online ?? false
+            let state = matchedPromotion?.state
+            let isSuperseded = state == .superseded
+            let isPromoting = sending || state == .promoting
+            let isQueued = state == .queued
+            let isPromoted = state == .promoted
+
+            Button {
+                guard !isSuperseded, !isPromoting else { return }
+                sending = true
+                onNotice?("")
+                let promo: StagedPromotion
+                if let existing = matchedPromotion, existing.state.isActive {
+                    promo = existing
+                } else {
+                    promo = promotions.stage(
+                        kind: .app,
+                        targetName: appName,
+                        title: title,
+                        summary: "Verified in Preview",
+                        artifactPath: fileURL?.path,
+                        workspacePath: host.emulatorTenant?.workspace.path
+                    )
+                }
+                host.promoteDraftToPhysicalPhone(id: promo.id) { ok, msg in
+                    sending = false
+                    if ok {
+                        onNotice?(online ? "Sent to \(physical.displayName)." : msg)
+                    } else {
+                        onNotice?(msg)
+                    }
+                }
+            } label: {
+                Label(
+                    buttonTitle(phoneName: physical.displayName, online: online, isSuperseded: isSuperseded, isPromoting: isPromoting, isQueued: isQueued, isPromoted: isPromoted),
+                    systemImage: buttonIcon(isSuperseded: isSuperseded, isQueued: isQueued, isPromoted: isPromoted)
+                )
+            }
+            .buttonStyle(Pill(kind: .raised, height: 40))
+            .disabled(isSuperseded || isPromoting)
+            .accessibilityIdentifier("promotion.send")
+        }
+    }
+
+    private func buttonTitle(
+        phoneName: String,
+        online: Bool,
+        isSuperseded: Bool,
+        isPromoting: Bool,
+        isQueued: Bool,
+        isPromoted: Bool
+    ) -> String {
+        if isSuperseded { return "Superseded" }
+        if isPromoting { return "Sending…" }
+        if isQueued { return "Queued for \(phoneName)" }
+        if isPromoted { return "On \(phoneName)" }
+        return online ? "Send to \(phoneName)" : "Queue for \(phoneName)"
+    }
+
+    private func buttonIcon(isSuperseded: Bool, isQueued: Bool, isPromoted: Bool) -> String {
+        if isSuperseded { return "clock.arrow.circlepath" }
+        if isQueued { return "clock.badge.checkmark" }
+        if isPromoted { return "checkmark.circle" }
+        return "arrow.up.forward.app"
+    }
+}
+
 private struct BuildRow: View {
     let build: BuildCardState
     var screen: NSImage? = nil
@@ -1115,6 +1206,7 @@ private struct BuildRow: View {
     @State private var codeOpen = false
     @State private var sendingToViolet = false
     @State private var sendToVioletNotice: String?
+    @State private var showingStudio = false
 
     var body: some View {
         steps.frame(maxWidth: 440, alignment: .leading)
@@ -1140,29 +1232,39 @@ private struct BuildRow: View {
                 case .done:
                     if build.installed {
                         Button { showPhone(); open?() } label: { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
-                        if let physical = host.physicalPhone, let appName = build.appName {
-                            let online = host.physicalTenant?.online ?? false
-                            Button {
-                                sendingToViolet = true
-                                sendToVioletNotice = nil
-                                host.sendAppToPhysicalViolet(name: appName, title: build.title, fileURL: build.file) { ok, msg in
-                                    sendingToViolet = false
-                                    sendToVioletNotice = ok ? "Sent to \(physical.displayName)." : msg
+                        if let appName = build.appName {
+                            PromoteToPhoneButton(
+                                appName: appName,
+                                title: build.title,
+                                fileURL: build.file,
+                                onNotice: { msg in
+                                    sendToVioletNotice = msg.isEmpty ? nil : msg
                                 }
-                            } label: {
-                                Label(sendingToViolet ? "Sending…" : (online ? "Send to Violet" : "\(physical.displayName) is offline"),
-                                      systemImage: "arrow.up.forward.app")
-                            }
-                            .buttonStyle(Pill(kind: .raised, height: 40))
-                            .disabled(!online || sendingToViolet)
+                            )
                         }
                         Button("Share to the store", action: share).buttonStyle(Pill(kind: .raised, height: 40))
                         ShareWithFriend(build: build)
+                        if build.appName != nil {
+                            Button { showingStudio = true } label: {
+                                Label("Edit & Rebuild…", systemImage: "chevron.left.forwardslash.chevron.right")
+                            }
+                            .buttonStyle(Pill(kind: .raised, height: 40))
+                            .accessibilityLabel("Edit & Rebuild")
+                            .accessibilityIdentifier("chatBuildEditRebuildButton")
+                        }
                     } else {
                         Button(action: showPhone) { Label("Connect the emulator", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
                     }
                 case .failed, .stopped:
                     if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark, height: 40)) }
+                    if build.appName != nil {
+                        Button { showingStudio = true } label: {
+                            Label("Edit & Rebuild…", systemImage: "chevron.left.forwardslash.chevron.right")
+                        }
+                        .buttonStyle(Pill(kind: .raised, height: 40))
+                        .accessibilityLabel("Edit & Rebuild")
+                        .accessibilityIdentifier("chatBuildEditRebuildButton")
+                    }
                 case .running, .queued:
                     Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
                     if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(kind: .raised, height: 40)) }
@@ -1177,6 +1279,14 @@ private struct BuildRow: View {
         }
         // the card moves when a step comes or goes, never for each letter of code that arrives
         .animation(Violet.spring, value: motion)
+        .sheet(isPresented: $showingStudio) {
+            AppStudioSheet(
+                initialWorkspace: host.emulatorTenant?.studioWorkspaceURL,
+                initialAppName: build.appName,
+                startInNewAppMode: false,
+                close: { showingStudio = false }
+            )
+        }
     }
 
     private var running: Bool { build.status == .running || build.status == .queued }
@@ -1286,8 +1396,11 @@ private struct ApprovalCard: View {
             HStack(spacing: 6) {
                 Spacer()
                 Button("Not now", action: deny).buttonStyle(Pill())
+                    .accessibilityIdentifier("chat.approval.deny")
                 Button("Always on this phone", action: always).buttonStyle(Pill())
+                    .accessibilityIdentifier("chat.approval.always")
                 Button("Allow", action: once).buttonStyle(Pill(kind: .dark)).keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("chat.approval.allow")
             }
             .padding(.top, 6)
         }
