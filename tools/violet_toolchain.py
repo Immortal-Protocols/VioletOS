@@ -349,7 +349,8 @@ def rustc_candidates(repo=ROOT, env=None) -> list:
         cands += sorted(glob.glob(str(root / f"build/spike1/rustup/toolchains/{PINNED_RUST}-*/bin/rustc")))
         # Any rustup toolchain under build/ with the target (Ladybird's, for one).
         cands += sorted(glob.glob(str(root / "build/*/rustup/toolchains/*/bin/rustc")))
-    cands += sorted(glob.glob(str(OK_X20_HOST_TOOLS / f"rustup/toolchains/{PINNED_RUST}-*/bin/rustc")))
+    if not _in_app_bundle(HERE) and not hermetic and "Application Support/Violet Agent" not in str(HERE):
+        cands += sorted(glob.glob(str(OK_X20_HOST_TOOLS / f"rustup/toolchains/{PINNED_RUST}-*/bin/rustc")))
     home = Path(e.get("RUSTUP_HOME") or (Path.home() / ".rustup"))
     cands += sorted(glob.glob(str(home / f"toolchains/{PINNED_RUST}-*/bin/rustc")))
     cands += sorted(glob.glob(str(home / "toolchains/stable-*/bin/rustc")))
@@ -612,6 +613,8 @@ def find_dtc(repo=ROOT, env=None):
         cand = root / "build/sel4/dtc-1.7.2/dtc"
         if _is_exe(cand):
             return cand
+    if _in_app_bundle(HERE) or "Application Support/Violet Agent" in str(HERE):
+        return None
     cand = OK_X20_HOST_TOOLS / "dtc-1.7.2/dtc"
     return cand if _is_exe(cand) else None
 

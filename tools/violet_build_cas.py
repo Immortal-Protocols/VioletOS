@@ -179,7 +179,11 @@ def c_remap_flags(repo, out=None, extra=None, cargo_home=None):
                     seen.add(variant)
                     pairs.append((variant, alias))
         pairs.sort(key=lambda item: (len(item[0]), item[0]))
-    return [f"-ffile-prefix-map={src}={dst}" for src, dst in pairs]
+    return [
+        f"-ffile-prefix-map={src}={dst}"
+        for src, dst in pairs
+        if not any(ch.isspace() for ch in src)
+    ]
 
 
 def rel_module_path(path, base_dir, repo):
