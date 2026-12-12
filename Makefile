@@ -13,7 +13,10 @@ moto64: moto
 # The 32-bit (AArch32) handset image, build/sel4/moto/boot.img.
 moto32: setup
 	$(PYTHON) tools/build_sel4.py moto32
-# The open apps' C library for AArch64 (the c64 test app and C programs).
+# The open apps' C libraries for each architecture's C programs.
+MUSL32 := build/open-toolchain/sysroot/lib/libc.a
+$(MUSL32):
+	VIOLET_ARCH=aarch32 $(PYTHON) tools/build_python.py musl
 MUSL64 := build/open-toolchain/aarch64/sysroot/lib/libc.a
 $(MUSL64):
 	VIOLET_ARCH=aarch64 $(PYTHON) tools/build_python.py musl
@@ -206,7 +209,12 @@ SYSTEM_TEST_ENV = VIOLET_SYSTEM_VERSION=2 VIOLET_UPDATE_URL=https://updates.viol
 test-system: qemu-image
 	$(PYTHON) targets/qemu/test_system.py
 # The 32-bit system's test, as below.
-test-system32: setup
+# Both policy-test apps run main.py inside the AArch32 guest.
+PYTHON32 := build/open-toolchain/python-root/bin/python3
+$(PYTHON32): $(MUSL32)
+	VIOLET_ARCH=aarch32 $(PYTHON) tools/build_python.py python
+
+test-system32: setup $(PYTHON32)
 	@mkdir -p build/tests/abi
 	# One shell line: whatever step fails (the image build, the loader check
 	# or QEMU), the normal image is built again, so no later run boots the
