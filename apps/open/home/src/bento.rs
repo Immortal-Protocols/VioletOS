@@ -28,7 +28,7 @@ pub fn top_y() -> f32 {
 
 /// Where the tiles begin: at Home's top, or under the update / build banners while they are there.
 pub fn grid_y() -> f32 {
-    top_y() + crate::update_card::room() + crate::build::room()
+    top_y() + crate::update_card::room() + crate::mac_offer::room() + crate::build::room()
 }
 const WIDTH: f32 = device::HANDSET.width;
 const DECK: f32 = WIDTH - 2.0 * layout::MARGIN;
@@ -784,6 +784,17 @@ impl Home {
         if !self.editing && self.update_rect().is_some_and(|r| r.contains(x, y)) {
             return Some(crate::ui::UPDATE);
         }
+        // Personal "From your Mac" staged offer card right below update_card (not in edit mode)
+        if !self.editing {
+            if let Some(r) = self.mac_offer_rect() {
+                if crate::mac_offer::dismiss_rect(r).contains(x, y) {
+                    return Some(crate::ui::MAC_OFFER_DISMISS);
+                }
+                if r.contains(x, y) {
+                    return Some(crate::ui::MAC_OFFER);
+                }
+            }
+        }
         // (9 Dec) the build on Home, first (not in edit mode, where only the tiles are moved)
         if !self.editing && self.build_rect().is_some_and(|r| r.contains(x, y)) {
             return Some(crate::ui::BUILD);
@@ -855,8 +866,13 @@ impl Home {
     }
 
     /// (9 Dec) The build on Home's box on the glass, while it is there (build.rs).
+    /// Personal "From your Mac" staged offer card right below `update_card` (`mac_offer.rs`).
+    pub fn mac_offer_rect(&self) -> Option<Rect> {
+        crate::mac_offer::shown().then(|| crate::mac_offer::rest(top_y() + crate::update_card::room()).offset(0, -fp::px(self.scroll)))
+    }
+
     pub fn build_rect(&self) -> Option<Rect> {
-        crate::build::shown().then(|| crate::build::rest(top_y() + crate::update_card::room()).offset(0, -fp::px(self.scroll)))
+        crate::build::shown().then(|| crate::build::rest(top_y() + crate::update_card::room() + crate::mac_offer::room()).offset(0, -fp::px(self.scroll)))
     }
 
     /// Where the build on Home's picture shows another frame than it did at `before` (ms).
@@ -978,6 +994,21 @@ impl Home {
                     canvas.set_clip(visible);
                 }
             }
+            // Personal "From your Mac" staged offer card right below update_card
+            if let (Some(o), Some(r)) = (&state.mac_offer, self.mac_offer_rect()) {
+                if r.touches(visible) {
+                    crate::mac_offer::draw(
+                        canvas,
+                        &self.fonts,
+                        o,
+                        r,
+                        visible,
+                        self.is_pressed(state, crate::ui::MAC_OFFER),
+                        self.is_pressed(state, crate::ui::MAC_OFFER_DISMISS),
+                    );
+                    canvas.set_clip(visible);
+                }
+            }
             // (9 Dec) the build on Home, first, scrolling with the tiles
             if let (Some(b), Some(r)) = (&state.build, self.build_rect()) {
                 if r.touches(visible) {
@@ -1033,6 +1064,9 @@ impl Home {
                 if !self.still && (self.editing || self.foot.shown()) {
                     self.draw_done(canvas);
                 }
+                if let Some(sheet) = &state.offer_sheet {
+                    sheet.draw(canvas, &self.fonts);
+                }
                 if let Some(sheet) = &state.sheet {
                     crate::sheet::draw_sheet(canvas, &self.fonts, sheet, sheet.bar(std::time::Instant::now()));
                 }
@@ -1086,6 +1120,9 @@ impl Home {
             self.draw_done(canvas);
         } else if !self.still && !self.searching && !self.editing && state.setup_shown() {
             self.draw_setup(canvas, state);
+        }
+        if let Some(sheet) = &state.offer_sheet {
+            sheet.draw(canvas, &self.fonts);
         }
         if let Some(sheet) = &state.sheet {
             crate::sheet::draw_sheet(canvas, &self.fonts, sheet, sheet.bar(std::time::Instant::now()));
@@ -1869,6 +1906,12 @@ impl Home {
         if i == crate::ui::UPDATE {
             return self.update_rect();
         }
+        if i == crate::ui::MAC_OFFER {
+            return self.mac_offer_rect();
+        }
+        if i == crate::ui::MAC_OFFER_DISMISS {
+            return self.mac_offer_rect().map(crate::mac_offer::dismiss_rect);
+        }
         if i == crate::ui::BUILD {
             return self.build_rect();
         }
@@ -2243,6 +2286,8 @@ mod phone_tests {
                 build: None,
                 built: None,
                 update: None,
+                mac_offer: None,
+                offer_sheet: None,
             };
             if s.apps.len() < 15 {
                 for k in s.apps.len()..16 {

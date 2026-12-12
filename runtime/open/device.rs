@@ -2701,6 +2701,7 @@ impl Runtime {
             s.pending = None;
             s.copy = None;
             self.on_hotswap_flushed(i);
+            self.on_overlay_flushed(i);
             return;
         }
         let x0 = r.x.min(WIDTH as u32);
@@ -2719,6 +2720,7 @@ impl Runtime {
         self.shell.motion_dirty = None;
         if self.flush_present(i) {
             self.on_hotswap_flushed(i);
+            self.on_overlay_flushed(i);
         }
     }
 
@@ -2802,6 +2804,7 @@ impl Runtime {
         for i in 0..MAX_APPS {
             if self.present_pending(i) && self.flush_present(i) {
                 self.on_hotswap_flushed(i);
+                self.on_overlay_flushed(i);
             }
         }
     }
@@ -3279,7 +3282,7 @@ impl Runtime {
     fn is_trusted_installer(&self, i: usize) -> bool {
         self.apps[i].as_ref().is_some_and(|a| {
             !a.new_hash
-                && (!self.fs.from_layer(&a.path) || self.is_hotswap_authentic(&a.path, &a.digest))
+                && (!self.fs.from_layer(&a.path) || self.is_authentic_layer(&a.path, &a.digest))
                 && matches!(
                     a.path.as_str(),
                     super::HOME_APP | super::wifi::SETTINGS_APP | super::appstore::INSTALLER | super::STORE_APP
@@ -3290,7 +3293,7 @@ impl Runtime {
     fn is_image_installer(&self, i: usize) -> bool {
         self.apps[i].as_ref().is_some_and(|a| {
             !a.new_hash
-                && (!self.fs.from_layer(&a.path) || self.is_hotswap_authentic(&a.path, &a.digest))
+                && (!self.fs.from_layer(&a.path) || self.is_authentic_layer(&a.path, &a.digest))
                 && a.path == super::appstore::INSTALLER
         })
     }
@@ -3483,7 +3486,7 @@ impl Runtime {
             Some("screen-access") => {
                 let app = self.apps[i].as_ref().unwrap();
                 let image = !app.new_hash
-                    && (!self.fs.from_layer(&app.path) || self.is_hotswap_authentic(&app.path, &app.digest));
+                    && (!self.fs.from_layer(&app.path) || self.is_authentic_layer(&app.path, &app.digest));
                 return self.screen_access_command(app.pid, image && app.path == super::wifi::SETTINGS_APP, image && app.path == super::appstore::INSTALLER, words)
             }
             Some("screen-share") => match words.next() {
@@ -3574,6 +3577,13 @@ impl Runtime {
             Some("update") => {
                 let path = self.apps[i].as_ref().map_or(String::new(), |a| a.path.clone());
                 super::update::command(&path, &mut self.fs, words)
+            }
+            // Signed personal `/apps/*` overlays + probation watchdog (overlay.rs).
+            Some("overlay") => {
+                if !self.is_trusted_installer(i) {
+                    return String::from("error only system apps may manage overlays\n");
+                }
+                self.overlay_command(i, words)
             }
             // App memory: the pool left, and what each running app holds (its pages,
             // its screen surface), in KiB. "@sys memory" over USB.

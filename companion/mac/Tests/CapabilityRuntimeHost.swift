@@ -90,6 +90,27 @@ enum CapabilityRuntimeHost {
             try check(name != "emulator_disk_reset", "emulatorBuilder must exclude disk.reset")
         }
 
+        // Verify .unifiedBuilder has BOTH user-app/preview tools AND OS-edit tools, but still excludes disk.reset.
+        let unifiedTools = CapabilityCatalog.codexTools(for: .unifiedBuilder)
+        let unifiedToolNames = Set(unifiedTools.compactMap { $0["name"] as? String })
+        let requiredUnified: Set<String> = [
+            "emulator_os_build_app",
+            "emulator_apps_hotswap",
+            "emulator_apps_rollback",
+            "emulator_os_reset",
+            "emulator_apps_build",
+            "emulator_apps_install",
+            "emulator_screenshot",
+            "emulator_ui_tree",
+            "emulator_ui_region_color",
+        ]
+        for req in requiredUnified {
+            try check(unifiedToolNames.contains(req), "unifiedBuilder missing required tool \(req)")
+        }
+        try check(!unifiedToolNames.contains("emulator_disk_reset"), "unifiedBuilder must exclude emulator_disk_reset")
+        try check(CapabilityCatalog.builderAudience(canModifyOS: true) == .unifiedBuilder, "builderAudience(canModifyOS: true) must be .unifiedBuilder")
+        try check(CapabilityCatalog.builderAudience(canModifyOS: false) == .emulatorBuilder, "builderAudience(canModifyOS: false) must be .emulatorBuilder")
+
         // Verify schema JSON round-trips cleanly.
         for tool in macTools {
             let schema = tool["inputSchema"] as? [String: Any]
@@ -440,6 +461,29 @@ enum CapabilityRuntimeHost {
             builderBlocked = (err.httpStatus == 403)
         }
         try check(builderBlocked, "emulatorBuilder must be forbidden from os.build_app")
+
+        // Unified builder MUST be permitted to execute os.build_app, while still forbidden from disk.reset.
+        let unifiedBuildRes = try await coordinator.execute(
+            capability: .osBuildApp,
+            argumentsData: Data("{\"name\":\"home\",\"arch\":\"aarch64\",\"patchInitfs\":false,\"reboot\":false}".utf8),
+            context: CapabilityExecutionContext(caller: .unifiedBuilder, supportDirectory: support, isEmulatorTarget: true)
+        )
+        if case .json = unifiedBuildRes {
+            // Expected JSON result
+        } else {
+            throw Failure(message: "unifiedBuilder os.build_app must return JSON")
+        }
+        var unifiedDiskResetBlocked = false
+        do {
+            _ = try await coordinator.execute(
+                capability: .diskReset,
+                argumentsData: Data("{\"confirm\":true}".utf8),
+                context: CapabilityExecutionContext(caller: .unifiedBuilder, supportDirectory: support, isEmulatorTarget: true)
+            )
+        } catch let err as CapabilityError {
+            unifiedDiskResetBlocked = (err.httpStatus == 403)
+        }
+        try check(unifiedDiskResetBlocked, "unifiedBuilder must still be forbidden from disk.reset")
 
         // Physical target check via coordinator.
         var physicalBlocked = false

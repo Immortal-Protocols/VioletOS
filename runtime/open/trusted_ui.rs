@@ -113,7 +113,11 @@ struct State {
     usb: bool,
     /// Pixel V10 dual-ear top-bar voice glow state.
     voice: VoiceUi,
+    /// Pending LocalMac overlay signing key enrollment prompt: `(sentinel_pid, pubkey, mac_name)`.
+    enroll_prompt: Option<(u32, [u8; 65], String)>,
 }
+
+const ENROLL_PROMPT_PID: u32 = 0x7fff_fffe;
 
 static mut STATE: Option<State> = None;
 fn st() -> &'static mut State {
@@ -148,6 +152,7 @@ fn st() -> &'static mut State {
             asleep: false,
             usb: false,
             voice: VoiceUi::default(),
+            enroll_prompt: None,
         })
     }
 }
@@ -213,6 +218,9 @@ pub fn screen_off() {
     s.screen_share = None;
     s.screen_prompt = None;
     s.screen_denied = None;
+    if let Some((pid, _, _)) = s.enroll_prompt.take() {
+        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+    }
     call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
 }
 /// Active ephemeral screen share, if Display still holds it.
@@ -730,6 +738,15 @@ impl Runtime {
             note("screen share revoked");
         }
         if bt_answered {
+        } else if events & EV_ANSWER != 0 && st().enroll_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered) {
+            let (_, pubkey, mac_name) = st().enroll_prompt.take().unwrap();
+            let allow = events & EV_ALLOW != 0;
+            if allow && !locked() {
+                self.overlay_finish_enroll(pubkey, &mac_name);
+                note("local mac enrolled");
+            } else {
+                note("local mac enroll denied");
+            }
         } else if events & EV_ANSWER != 0 && st().screen_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered) {
             let (pid, owner, one_shot) = st().screen_prompt.take().unwrap();
             let allow = events & EV_ALLOW != 0;
@@ -992,7 +1009,7 @@ impl Runtime {
         let Some(a) = self.apps[i].as_ref() else { return (String::new(), false) };
         // The app's own name: an installed bundle runs as /apps/NAME/bin/....
         let name = a.path.strip_prefix("/apps/").map_or(a.path.as_str(), |r| r.split('/').next().unwrap_or(r));
-        let authentic = !a.new_hash && self.is_hotswap_authentic(&a.path, &a.digest);
+        let authentic = !a.new_hash && self.is_authentic_layer(&a.path, &a.digest);
         let installed = (!authentic && self.fs.from_layer(&a.path)) || a.new_hash;
         let listed = core::str::from_utf8(self.fs.contents("/apps/.home").unwrap_or(&[])).unwrap_or("");
         let title = listed.lines().filter(|_| !installed).find_map(|l| l.strip_prefix(name)?.strip_prefix('\t')).unwrap_or(name);
@@ -1009,7 +1026,7 @@ impl Runtime {
         let image = self
             .apps[i]
             .as_ref()
-            .is_some_and(|a| !a.new_hash && (!self.fs.from_layer(path) || self.is_hotswap_authentic(path, &a.digest)));
+            .is_some_and(|a| !a.new_hash && (!self.fs.from_layer(path) || self.is_authentic_layer(path, &a.digest)));
         let is = |p: &str| image && path == p;
         let (home, settings, agent) = (is(super::HOME_APP), is(super::wifi::SETTINGS_APP), is(super::appstore::INSTALLER));
         let covered = covers();
@@ -1022,6 +1039,31 @@ impl Runtime {
             usb: st().usb,
             locked: locked(),
             covered,
+        }
+    }
+
+    /// Raise Display's trusted prompt to enroll a LocalMac P-256 signing key for `/apps/*` overlays.
+    /// Strictly refused while locked, asleep, or covered by system UI.
+    pub fn request_overlay_enroll(&mut self, pubkey: [u8; 65], mac_name: &str) -> Result<&'static str, &'static str> {
+        if locked() || covers() || st().asleep || !opened() {
+            return Err("locked or busy");
+        }
+        if st().consent.prompt.is_some()
+            || st().asked.is_some()
+            || st().screen_prompt.is_some()
+            || st().enroll_prompt.is_some()
+        {
+            return Err("busy");
+        }
+        let title = if mac_name.len() > 24 { &mac_name[..24] } else { mac_name };
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_INSTALL_APPS).with_arg(ENROLL_PROMPT_PID);
+        m.put_text(title.as_bytes());
+        if call(m).op == OK {
+            st().enroll_prompt = Some((ENROLL_PROMPT_PID, pubkey, String::from(mac_name)));
+            note("local mac enroll prompt");
+            Ok("consent_required")
+        } else {
+            Err("busy")
         }
     }
 

@@ -81,6 +81,15 @@ pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, co
                 json!({"status": "unavailable", "errorCode": trimmed})
             }
         }
+        // Inspect the active "From your Mac" staged offer (if any).
+        "offer_status" => {
+            if let Ok(raw) = std::fs::read_to_string("/tmp/.agent-offer.json") {
+                if let Ok(offer) = serde_json::from_str::<Value>(&raw) {
+                    return json!({"status": "ok", "offer": offer});
+                }
+            }
+            json!({"status": "ok", "offer": Value::Null})
+        }
         _ => json!({"status": "unsupported", "reason": format!("{action} is not available on VioletOS")}),
     }
 }

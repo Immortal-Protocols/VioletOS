@@ -73,6 +73,26 @@ class MacAXError(RuntimeError):
     pass
 
 
+def launch_preview_background(
+    app_bundle: Path,
+    *,
+    support_dir: Optional[Path] = None,
+    extra_args: Optional[List[str]] = None,
+) -> subprocess.CompletedProcess[str]:
+    """Launch Violet Agent Preview passively in the background (`open -g -n`)
+    so automated tests never pop windows on top of the user's active screen."""
+    cmd: List[str] = ["open", "-g", "-n", str(app_bundle)]
+    app_args: List[str] = []
+    if support_dir is not None:
+        app_args.extend(["--support-dir", str(support_dir)])
+    if extra_args:
+        app_args.extend(extra_args)
+    if app_args:
+        cmd.append("--args")
+        cmd.extend(app_args)
+    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+
 class MacAXClient:
     """Persistent NDJSON client for `violet_ax_driver.swift` (<2ms per AX query)."""
 

@@ -447,6 +447,82 @@ pub fn run_update<S: Source>(
     result
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomBuild {
+    pub mac_name: String,
+    pub title: String,
+}
+
+impl CustomBuild {
+    pub fn parse_setting(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() || s == "-" || s.starts_with("error") {
+            return None;
+        }
+        let mut parts = s.splitn(2, '|');
+        let mac = parts.next()?.trim().replace('~', " ");
+        let title = parts.next().unwrap_or("Personal build").trim().replace('~', " ");
+        if mac.is_empty() || mac == "-" {
+            return None;
+        }
+        Some(Self {
+            mac_name: mac,
+            title: if title.is_empty() || title == "-" { "Personal build".into() } else { title },
+        })
+    }
+
+    pub fn read() -> Option<Self> {
+        let raw = violet::sys("get agent.custom_os");
+        if let Some(cb) = Self::parse_setting(&raw) {
+            return Some(cb);
+        }
+        let body = std::fs::read_to_string("/data/custom_os.json").ok()?;
+        let b = body.as_bytes();
+        let mut i = 0;
+        let mut mac_name = None;
+        let mut title = None;
+        skip_ws(b, &mut i);
+        if b.get(i) != Some(&b'{') {
+            return None;
+        }
+        i += 1;
+        while i < b.len() {
+            skip_ws(b, &mut i);
+            if b.get(i) == Some(&b'}') {
+                break;
+            }
+            let key = parse_json_str(b, &mut i)?;
+            skip_ws(b, &mut i);
+            if b.get(i) != Some(&b':') {
+                break;
+            }
+            i += 1;
+            skip_ws(b, &mut i);
+            if b.get(i) == Some(&b'"') {
+                let val = parse_json_str(b, &mut i)?;
+                match key.as_str() {
+                    "mac_name" => mac_name = Some(val),
+                    "title" => title = Some(val),
+                    _ => {}
+                }
+            } else {
+                while i < b.len() && b[i] != b',' && b[i] != b'}' {
+                    i += 1;
+                }
+            }
+            skip_ws(b, &mut i);
+            if b.get(i) == Some(&b',') {
+                i += 1;
+            }
+        }
+        let mac = mac_name.filter(|s| !s.trim().is_empty())?;
+        Some(Self {
+            mac_name: mac,
+            title: title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Personal build".into()),
+        })
+    }
+}
+
 pub struct App {
     pub exit: bool,
     phase: Arc<Mutex<Phase>>,
@@ -457,7 +533,11 @@ pub struct App {
     slot: String,
     trial: bool,
     pressed: bool,
+    revert_pressed: bool,
     back: bool,
+    /// Active personal Mac build (overlay or custom OS), kept strictly separate from Official VioletOS.
+    custom_build: Option<CustomBuild>,
+    cmd_seq: u32,
     /// How far its two keys have gone down: on the spring `press`, not in one frame. 0 the
     /// back key, 1 Download and install.
     presses: parts::Presses,
@@ -477,7 +557,10 @@ impl App {
             slot: String::new(),
             trial: false,
             pressed: false,
+            revert_pressed: false,
             back: false,
+            custom_build: None,
+            cmd_seq: 0,
             presses: parts::Presses::default(),
             fonts: Typography::load(),
             apps: 0,
@@ -497,6 +580,7 @@ impl App {
     pub fn enter(&mut self) {
         self.exit = false;
         self.pressed = false;
+        self.revert_pressed = false;
         // (the page is seen anew: a key held as it went is at rest)
         self.presses.clear();
         let info = violet::sys("update info");
@@ -510,7 +594,8 @@ impl App {
         self.apps = std::fs::read_to_string("/apps/.home").unwrap_or_default().lines().filter(|l| !l.split('\t').next().unwrap_or("").trim().is_empty()).count();
         // A check with no update staged still says which version runs.
         self.system = field(&violet::sys("update check"), "system");
-        println!("settings: updates, system={:?} {}", self.system, self.slot);
+        self.custom_build = CustomBuild::read();
+        println!("settings: updates, system={:?} {} custom={:?}", self.system, self.slot, self.custom_build);
     }
     pub fn animating(&self) -> bool {
         self.busy()
@@ -614,11 +699,42 @@ impl App {
     fn on_key(&self, x: f32, y: f32) -> bool {
         if studio::on() {
             let phase = self.phase();
-            let (top, h) = build::card(&self.fonts, &build::card_words(&phase, URL.is_some()).1);
+            let has_custom = self.custom_build.is_some();
+            let (top, h) = build::card(&self.fonts, &build::card_words(&phase, URL.is_some()).1, has_custom);
             return build::pressable(&phase, URL.is_some()) && (studio::X..studio::X + studio::W).contains(&x) && (top..top + h).contains(&y);
         }
         let Some(top) = self.plan(&self.phase()).4 else { return false };
         (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= top && y < top + key_h()
+    }
+
+    fn on_revert_key(&self, x: f32, y: f32) -> bool {
+        if self.custom_build.is_none() || self.busy() {
+            return false;
+        }
+        if studio::on() {
+            let (top, h) = build::custom_card();
+            return (studio::X..studio::X + studio::W).contains(&x) && (top..top + h).contains(&y);
+        }
+        let phase = self.phase();
+        let (_, _, _, note, key) = self.plan(&phase);
+        let base = if let Some(ky) = key {
+            ky + key_h() + layout::STACK_LG
+        } else {
+            note + parts::note_height(&self.fonts, NOTE, FULL) + layout::STACK_LG
+        };
+        let top = base + parts::caption_style().line + layout::STACK_SM + studio::ROW_TWO + layout::STACK_SM;
+        (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= top && y < top + key_h()
+    }
+
+    fn revert_custom_os(&mut self) {
+        self.cmd_seq = self.cmd_seq.wrapping_add(1);
+        println!("settings: returning to official VioletOS (cmd_seq={})", self.cmd_seq);
+        let _ = violet::sys("overlay revert");
+        let _ = std::fs::remove_file("/data/custom_os.json");
+        let _ = violet::sys("set agent.custom_os -");
+        let _ = violet::sys(&format!("set agent.cmd {}:revert_custom_os", self.cmd_seq));
+        self.custom_build = None;
+        violet::faceplate::feel::haptic("success");
     }
 
     fn restart(&mut self) {
@@ -635,14 +751,16 @@ impl App {
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.on_key(x, y) && !self.busy();
+                self.revert_pressed = self.on_revert_key(x, y);
                 self.back = studio::back_hit_any(x, y);
                 // Download and install (strong) and the back key (square) are felt as they go down
-                if self.pressed || self.back {
+                if self.pressed || self.revert_pressed || self.back {
                     violet::faceplate::feel::haptic("press");
                 }
             }
             TOUCH_MOVE => {
                 self.pressed &= self.on_key(x, y);
+                self.revert_pressed &= self.on_revert_key(x, y);
                 self.back &= studio::back_hit_any(x, y);
             }
             TOUCH_UP => {
@@ -654,8 +772,11 @@ impl App {
                     } else {
                         self.start();
                     }
+                } else if self.revert_pressed && self.on_revert_key(x, y) {
+                    self.revert_custom_os();
                 }
                 self.pressed = false;
+                self.revert_pressed = false;
                 self.back = false;
             }
             _ => {}
@@ -671,6 +792,7 @@ impl App {
     /// A finger that was this page's draws the page back now: nothing it touched is pressed.
     pub fn cancel_touch(&mut self) {
         self.pressed = false;
+        self.revert_pressed = false;
         self.back = false;
     }
 
@@ -681,7 +803,18 @@ impl App {
             // (9 Dec) in Studio the page is the build of the system the phone runs
             parts::ground(c);
             studio::head(c, f, "Updates", self.back, self.presses.travel(0, self.back));
-            build::draw(c, f, &phase, self.system, self.apps, URL.is_some(), self.pressed, self.born.elapsed().as_secs_f64());
+            build::draw(
+                c,
+                f,
+                &phase,
+                self.system,
+                self.apps,
+                URL.is_some(),
+                self.pressed,
+                self.custom_build.as_ref(),
+                self.revert_pressed,
+                self.born.elapsed().as_secs_f64(),
+            );
             fp::home_indicator(c);
             return;
         }
@@ -735,6 +868,19 @@ impl App {
                 parts::large_key_moving(c, f, (x, y, FULL, h), "Download and install", "download", Tone::Strong, self.pressed, self.presses.travel(1, self.pressed));
             }
         }
+        if let Some(cb) = &self.custom_build {
+            let base = if let Some(ky) = key {
+                ky + key_h() + layout::STACK_LG
+            } else {
+                note + parts::note_height(f, NOTE, FULL) + layout::STACK_LG
+            };
+            studio::label_any(c, f, "From your Mac", x, base);
+            let row_y = base + parts::caption_style().line + layout::STACK_SM;
+            let row = Row::new(format!("Custom build from {}", cb.mac_name)).caption(cb.title.clone());
+            studio::list_any(c, f, x, row_y, &[row], None);
+            let btn_y = row_y + studio::ROW_TWO + layout::STACK_SM;
+            parts::key_moving(c, f, x, btn_y, FULL, key_h(), "Return to official VioletOS", None, Tone::Key, self.revert_pressed, 0.0);
+        }
         fp::home_indicator(c);
     }
 }
@@ -774,17 +920,21 @@ fn line_of(phase: &Phase) -> (String, bool) {
 /// says where the phone stands. What it shows is the update's own state (`Phase`): a download
 /// fills the first four fifths of the parts, the check of what came the last fifth.
 mod build {
-    use super::{line_of, Phase};
+    use super::{line_of, CustomBuild, Phase};
     use crate::studio;
     use violet::faceplate::{self as fp, interactions, studio as st, Style, Typography};
-    use violet::{Canvas, Color};
+    use violet::{Canvas, Color, Rect};
 
     /// The figure's block (`.st-cellfig`), then 24, the parts, 24, the card. (9 Dec, the owner:
     /// "the containers don't follow consistent padding": a part and the card are rows of
     /// Settings, 86 high with their two lines, every line one line.)
     const STEP_H: f32 = studio::ROW_TWO;
+    const STEP_H_COMPACT: f32 = 66.0;
     const CARD_H: f32 = studio::ROW_TWO;
+    const CARD_H_COMPACT: f32 = 74.0;
+    const CUSTOM_H: f32 = 76.0;
     const STACK: f32 = 24.0;
+    const STACK_COMPACT: f32 = 14.0;
     /// A part's words 26 in, its disc 26 from its end; the card's disc 26 in, its words 18 after it.
     const STEP_IN: f32 = 26.0;
     const STEP_END: f32 = 26.0;
@@ -796,13 +946,29 @@ mod build {
     /// The grey of a part that waits (#E0E0E0), the card's second line (white at .64).
     const WAITS: Color = 0xFFE0E0E0;
     const CARD_SOFT: Color = 0xA3FFFFFF;
+    const WHITE: Color = 0xFFFF_FFFF;
+    const WHITE_PRESSED: Color = 0xFFF2_F2F2;
+    const DASH_INK: Color = 0xFF22_2222;
 
-    fn steps_top() -> f32 {
-        studio::PAGE_TOP + studio::FIGURE_H + STACK
+    fn stack(has_custom: bool) -> f32 {
+        if has_custom { STACK_COMPACT } else { STACK }
     }
 
-    fn card_top() -> f32 {
-        steps_top() + 4.0 * STEP_H + 3.0 * studio::seam() + STACK
+    fn step_h(has_custom: bool) -> f32 {
+        if has_custom { STEP_H_COMPACT } else { STEP_H }
+    }
+
+    fn steps_top(has_custom: bool) -> f32 {
+        studio::PAGE_TOP + studio::FIGURE_H + stack(has_custom)
+    }
+
+    fn card_top(has_custom: bool) -> f32 {
+        steps_top(has_custom) + 4.0 * step_h(has_custom) + 3.0 * studio::seam() + stack(has_custom)
+    }
+
+    pub fn custom_card() -> (f32, f32) {
+        let top = card_top(true) + CARD_H_COMPACT + STACK_COMPACT;
+        (top, CUSTOM_H)
     }
 
     /// A part's name and what it is (14/20, the soft ink): -0.12 px of tracking.
@@ -873,9 +1039,41 @@ mod build {
         vec![fp::parts::one_line_text(f, what_style(), second, card_w())]
     }
 
-    /// The card's top and height: a row's, 86.
-    pub fn card(_f: &Typography, _second: &str) -> (f32, f32) {
-        (card_top(), CARD_H)
+    /// The card's top and height: a row's, 86 (or 74 when the lower personal build row is also shown).
+    pub fn card(_f: &Typography, _second: &str, has_custom: bool) -> (f32, f32) {
+        (card_top(has_custom), if has_custom { CARD_H_COMPACT } else { CARD_H })
+    }
+
+    fn draw_dashed_rect(cv: &mut Canvas, r: Rect, ink: Color) {
+        let s = fp::SCALE;
+        let stroke = (1.5 * s).max(1.5);
+        let inset = stroke * 0.5 + 0.5;
+        let x0 = r.x0 as f32 + inset;
+        let y0 = r.y0 as f32 + inset;
+        let x1 = r.x1 as f32 - inset;
+        let y1 = r.y1 as f32 - inset;
+        let rad = (st::ROW_RADIUS * s).min((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
+        let dash = 5.0 * s;
+        let gap = 4.0 * s;
+        let seg = |cv: &mut Canvas, ax: f32, ay: f32, bx: f32, by: f32| {
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 0.5 {
+                return;
+            }
+            let (ux, uy) = (dx / len, dy / len);
+            let mut t = 0.0;
+            while t < len {
+                let end = (t + dash).min(len);
+                cv.line(ax + ux * t, ay + uy * t, ax + ux * end, ay + uy * end, stroke, ink);
+                t += dash + gap;
+            }
+        };
+        seg(cv, x0 + rad, y0, x1 - rad, y0);
+        seg(cv, x1, y0 + rad, x1, y1 - rad);
+        seg(cv, x1 - rad, y1, x0 + rad, y1);
+        seg(cv, x0, y1 - rad, x0, y0 + rad);
     }
 
     /// The tick of a done part: the design's path M6.5 12.5 l3.5 3.5 7.5-8 in a box of 18 (of 24),
@@ -891,8 +1089,20 @@ mod build {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(cv: &mut Canvas, f: &Typography, phase: &Phase, system: Option<u32>, apps: usize, server: bool, pressed: bool, t: f64) {
+    pub fn draw(
+        cv: &mut Canvas,
+        f: &Typography,
+        phase: &Phase,
+        system: Option<u32>,
+        apps: usize,
+        server: bool,
+        pressed: bool,
+        custom_build: Option<&CustomBuild>,
+        revert_pressed: bool,
+        t: f64,
+    ) {
         let s = fp::SCALE;
+        let has_custom = custom_build.is_some();
         let busy = progress(phase).1;
         let version = match phase {
             Phase::Ready(v) | Phase::UpToDate(v) => v.to_string(),
@@ -903,15 +1113,17 @@ mod build {
         // the four parts
         let states = steps(phase);
         let (x, w) = (studio::X, studio::W);
+        let sh = step_h(has_custom);
+        let st_top = steps_top(has_custom);
         for (j, [name, what]) in interactions::updates::STEPS.iter().enumerate() {
-            let top = steps_top() + j as f32 * (STEP_H + studio::seam());
-            st::tile(cv, x, top, w, STEP_H, st::TILE);
+            let top = st_top + j as f32 * (sh + studio::seam());
+            st::tile(cv, x, top, w, sh, st::TILE);
             let what = what.replace("{apps}", &apps.to_string());
-            let words = top + (STEP_H - 40.0) / 2.0;
+            let words = top + (sh - 40.0) / 2.0;
             let room = w - STEP_IN - STEP_END - DISC - 12.0;
             fp::parts::one_line(cv, f, name_style(), name, x + STEP_IN, words, room, st::INK);
             fp::parts::one_line(cv, f, what_style(), &what, x + STEP_IN, words + 20.0, room, st::SOFT);
-            let (cx, cy) = (x + w - STEP_END - DISC / 2.0, top + STEP_H / 2.0);
+            let (cx, cy) = (x + w - STEP_END - DISC / 2.0, top + sh / 2.0);
             match states[j] {
                 Step::Done => {
                     cv.circle(cx * s, cy * s, DISC / 2.0 * s, st::KEY);
@@ -924,7 +1136,7 @@ mod build {
         // the card at the foot
         let (first, second, mark) = card_words(phase, server);
         let first = if first.is_empty() { line_of(phase).0 } else { first.to_string() };
-        let (top, h) = card(f, &second);
+        let (top, h) = card(f, &second, has_custom);
         let down = pressed && pressable(phase, server);
         cv.round_rect(st::rect(x, top, w, h), st::ROW_RADIUS * s, if down { st::KEY_PRESSED } else { st::KEY });
         let (cx, cy) = (x + CARD_IN + CARD_DISC / 2.0, top + h / 2.0);
@@ -945,6 +1157,19 @@ mod build {
         fp::parts::clip(cv, f, title_style(), &first, tx, words, card_w(), st::ON_KEY);
         for (i, line) in rows.iter().enumerate() {
             f.label(cv, what_style(), line, tx, words + 20.0 + 20.0 * i as f32, CARD_SOFT);
+        }
+        // Separate lower personal Mac build status + revert action (never mixed into Official VioletOS vN)
+        if let Some(cb) = custom_build {
+            let (ctop, ch) = custom_card();
+            let cr = st::rect(x, ctop, w, ch);
+            cv.round_rect(cr, st::ROW_RADIUS * s, if revert_pressed { WHITE_PRESSED } else { WHITE });
+            draw_dashed_rect(cv, cr, DASH_INK);
+            let room = w - 2.0 * STEP_IN;
+            let heading = format!("Custom build from {}", cb.mac_name);
+            let action = "Return to official VioletOS";
+            let wy = ctop + (ch - 40.0) / 2.0;
+            fp::parts::one_line(cv, f, name_style(), &heading, x + STEP_IN, wy, room, st::INK);
+            fp::parts::one_line(cv, f, what_style(), action, x + STEP_IN, wy + 20.0, room, st::SOFT);
         }
     }
 
