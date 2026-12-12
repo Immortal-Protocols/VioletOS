@@ -393,7 +393,7 @@ enum HermeticToolchainHost {
             .write(to: stockRuntime.appendingPathComponent("tools/agent-example/stopwatch/Cargo.toml"))
         try Data("Stopwatch\n".utf8)
             .write(to: stockRuntime.appendingPathComponent("tools/agent-example/stopwatch/app.txt"))
-        try Data("fn main() {}\n".utf8)
+        try Data(#"violet::header(c, &fonts, "Stopwatch");"#.utf8)
             .write(to: stockRuntime.appendingPathComponent("tools/agent-example/stopwatch/src/main.rs"))
 
         let support = tmp.appendingPathComponent("support", isDirectory: true)
@@ -448,6 +448,7 @@ enum HermeticToolchainHost {
         try check(UserAppWorkspaceHelper.apps(in: ws).map(\.name) == ["counter"], "lists created studio app")
         let toml = try String(contentsOf: created.folder.appendingPathComponent("Cargo.toml"), encoding: .utf8)
         try check(toml.contains("name = \"counter\""), "Cargo.toml package name rewritten")
+        try check(try studio.readMain(created).contains(#"violet::header(c, &fonts, "Counter");"#), "template header uses the new app title")
         try studio.writeMain(created, contents: "fn main() { /* counter */ }\n")
         try check(try studio.readMain(created) == "fn main() { /* counter */ }\n", "studio readMain/writeMain round-trip")
         try checkThrows("rejects duplicate app name") {
