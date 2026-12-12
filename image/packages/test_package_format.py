@@ -186,12 +186,12 @@ class Format(unittest.TestCase):
             inspect(self.keys.dev.sign(body[:HEADER] + b"\0" + body[HEADER + 1 :], 1))
         # Window limits: the trailer does not count against the image. Services
         # with their own stack (Radio 7, Touch 4, ...) get 0x80000, the Open
-        # Runtime 0xA0000; Runtime 0x38000; the launcher and catalog apps 0x3E000.
+        # Runtime 0xB0000; Runtime 0x38000; the launcher and catalog apps 0x3E000.
         self.assertEqual(inspect(self.keys.dev.sign(unsigned(7, size=0x80000), 1)), 7)
         self.assertEqual(inspect(self.keys.dev.sign(unsigned(4, size=0x80000), 1)), 4)
-        self.assertEqual(inspect(self.keys.dev.sign(unsigned(24, size=0xA0000), 1)), 24)
+        self.assertEqual(inspect(self.keys.dev.sign(unsigned(24, size=0xB0000), 1)), 24)
         self.assertEqual(inspect(self.keys.dev.sign(unsigned(1, size=0x3E000), 1)), 1)
-        for identity, size in [(7, 0x81000), (4, 0x81000), (1, 0x3F000), (3, 0x39000), (24, 0xA1000)]:
+        for identity, size in [(7, 0x81000), (4, 0x81000), (1, 0x3F000), (3, 0x39000), (24, 0xB1000)]:
             with self.assertRaises(ValueError):
                 inspect(self.keys.dev.sign(unsigned(identity, size=size), 1))
         # The handset's Radio is ABI 3 (128 KiB of private RAM) or ABI 4 (192 KiB); nothing else is.
@@ -356,10 +356,11 @@ class Format(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds boot window"):
             pack(big + [self.keys.dev.sign(unsigned(3, size=0x38000), 1)])
         # The handset's banks take 1.4375 MiB (catalog_volume.rs, supervisor.c
-        # CATALOG_LIMIT); QEMU's windows stay at one MiB, and so does unpack's default.
+        # CATALOG_LIMIT); both QEMU architectures use the same bound.
+        # The generic unpack default remains one MiB.
         self.assertEqual((package_format.catalog_limit("moto"), package_format.catalog_limit("qemu", "aarch32"),
                           package_format.catalog_limit("qemu", "aarch64")),
-                         (package_format.HANDSET_LIMIT, package_format.LIMIT, package_format.HANDSET_LIMIT))
+                         (package_format.HANDSET_LIMIT,) * 3)
         handset = pack(big + [self.keys.dev.sign(unsigned(3), 1)], limit=package_format.HANDSET_LIMIT)
         self.assertGreater(len(handset), package_format.LIMIT)
         self.assertEqual(sorted(unpack(handset, package_format.HANDSET_LIMIT)), [1, 3, 4, 5, 6, 7])

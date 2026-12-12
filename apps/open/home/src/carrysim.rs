@@ -706,7 +706,7 @@ mod tests {
     #[test]
     fn the_still_picture_kept_while_carrying_is_homes_own() {
         let _look = violet::faceplate::look::hold_worn();
-        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("reduce", "on")]));
         let mut s = crate::preview::state(0);
         s.apps = apps();
         // (no film running: a tile drawn at two moments is the same tile)

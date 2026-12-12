@@ -92,8 +92,16 @@ struct State {
     pub(super) edge_rows: Option<bool>,
     /// What Display is told of the look in SYNC tail[7]: bit 0, the agent's liquid at the top
     /// edge over the front camera (round 34's `agentDrop`: top) or beside the power key; bit 1,
-    /// the prompts in Studio (`fp.form` studio). Read once, and again whenever either is set.
+    /// the prompts in Studio (`fp.form` studio). Read once, and again whenever look settings change.
     pub(super) drop_top: Option<u8>,
+    /// True when the stored look settings deviate from untouched classic Ivory defaults.
+    pub(super) non_classic: bool,
+    /// Active theme ground (`0xffRRGGBB`) resolved from `fp.*` look settings.
+    pub(super) fp_ground: Option<u32>,
+    /// True after `/tmp/.home-tiles` reports a new `ground` value, until `fp.*` overrides it.
+    pub(super) prefer_home_ground: bool,
+    /// Last `ground` value observed in `/tmp/.home-tiles`.
+    pub(super) last_home_ground: Option<u32>,
     /// Cached `time.city` index (`0..20`, default 0 = San Francisco) and `time.24h` (default false = 12-hour).
     pub(super) time_city: Option<usize>,
     pub(super) time_24h: Option<bool>,
@@ -140,6 +148,10 @@ fn st() -> &'static mut State {
             hush_at: 0,
             edge_rows: None,
             drop_top: None,
+            non_classic: false,
+            fp_ground: None,
+            prefer_home_ground: false,
+            last_home_ground: None,
             time_city: None,
             time_24h: None,
             fp_unlock: None,
@@ -325,9 +337,13 @@ pub fn edge_rows_set(three: bool) {
     st().edge_rows = Some(three);
 }
 
-/// `fp.agentDrop` or `fp.form` was set: read them again.
+/// `fp.*` look settings changed: invalidate cached look/ground state so the next tick reloads it.
 pub fn drop_top_set() {
-    st().drop_top = None;
+    let s = st();
+    s.drop_top = None;
+    s.non_classic = false;
+    s.fp_ground = None;
+    s.prefer_home_ground = false;
 }
 
 /// `time.city` was set: city index `0..20` for status-bar local time.
@@ -532,6 +548,47 @@ fn put_title(m: &mut Message, title: &str) {
 }
 
 impl Runtime {
+    /// Synchronize cached `fp.*` look state and `/tmp/.home-tiles` ground, preferring whichever
+    /// changed more recently so both Settings toggles and Home renders take effect immediately.
+    fn sync_band_look(&mut self) -> (u8, bool, Option<u32>) {
+        let hg = self.home_ground();
+        if hg != st().last_home_ground {
+            st().last_home_ground = hg;
+            if hg.is_some() {
+                st().prefer_home_ground = true;
+            }
+        }
+        if st().drop_top.is_none() {
+            let is = |key, value| self.setting(key).is_some_and(|v| v.trim() == value) as u8;
+            let keyed = self.setting("fp.agentKey").is_some_and(|v| !matches!(v.trim(), "" | "off")) as u8;
+            let form = self.setting("fp.form");
+            let theme = self.setting("fp.theme");
+            let appearance = self.setting("fp.appearance");
+            let ground = self.setting("fp.ground");
+            let boxes = self.setting("fp.box");
+            let depth = self.setting("fp.depth");
+            let look = sysui::resolve_band_look(
+                form.as_deref(),
+                theme.as_deref(),
+                appearance.as_deref(),
+                ground.as_deref(),
+                boxes.as_deref(),
+                depth.as_deref(),
+                cfg!(band_over_app),
+            );
+            st().drop_top = Some(is("fp.agentDrop", "top") | (look.studio as u8) << 1 | keyed << 2);
+            st().non_classic = look.non_classic;
+            st().fp_ground = look.ground;
+        }
+        let s = st();
+        let active_ground = if s.prefer_home_ground { hg.or(s.fp_ground) } else { s.fp_ground.or(hg) };
+        (s.drop_top.unwrap_or(0), s.non_classic, active_ground)
+    }
+
+    pub(super) fn active_ground(&mut self) -> Option<u32> {
+        self.sync_band_look().2
+    }
+
     /// One pass of the loop: the prompt Display should show, what the band
     /// says, a slice of a running passcode check (Display's, done in its
     /// SYNC), and overlays coming and going.
@@ -598,21 +655,15 @@ impl Runtime {
         let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 };
         let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent, words);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
-        if st().drop_top.is_none() {
-            let is = |key, value| self.setting(key).is_some_and(|v| v.trim() == value) as u8;
-            let keyed = self.setting("fp.agentKey").is_some_and(|v| !matches!(v.trim(), "" | "off")) as u8;
-            // Studio's prompts: `fp.form` studio, or on the phone with no form set at all, where the
-            // applications draw Studio too (apps/lib/violet faceplate/look.rs PHONE_BASE). (9 Dec: the
-            // phone had no fp.form, its apps were Studio and its prompts were still the old ones)
-            let form = self.setting("fp.form");
-            let studio = form.as_deref().map_or(cfg!(band_over_app), |v| v.trim() == "studio") as u8;
-            st().drop_top = Some(is("fp.agentDrop", "top") | studio << 1 | keyed << 2);
-        }
+        let (drop_top, non_classic, active_ground) = self.sync_band_look();
         // tail[7]: bit 0, the agent's liquid at the top edge (round 34); bit 1, Studio's prompts;
         // bit 2 (9 Dec), the agent's key stands at the foot of Home and Home is in front: the
         // droplet gives way to it there (Faceplate os/agentkey.js)
         let home_front = app.is_some() && app == self.home;
-        let drop = st().drop_top.unwrap_or(0) & if home_front { 7 } else { 3 };
+        let drop = drop_top & if home_front { 7 } else { 3 };
+        if let Some(rgb) = sysui::select_sync_ground(home_front, non_classic, active_ground) {
+            flags |= sync_ground_bits(rgb);
+        }
         let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status, island, drop as u32];
         let sync_period = if !st().asleep && v_flags & VOICE_ACTIVE != 0 {
             if cfg!(any(moto_board, fogona_board)) { 80_000_000 } else { 40_000_000 }

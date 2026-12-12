@@ -884,7 +884,8 @@ mod imp {
                 Ok(n) => {
                     self.set_foreground(Some(n));
                     if !trusted_ui::locked() && !trusted_ui::covers() && !self.power.asleep {
-                        device::fill(0, 0, device::WIDTH, device::HEIGHT, device::LAUNCH_GROUND);
+                        let bg = self.launch_ground();
+                        device::fill(0, 0, device::WIDTH, device::HEIGHT, bg);
                     }
                     self.refresh(n);
                     self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);

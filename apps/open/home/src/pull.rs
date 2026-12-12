@@ -370,7 +370,7 @@ thread_local! {
 }
 
 /// What search's picture shows besides the query: the applications (their names and titles),
-/// the look, and the keyboard's page and shift.
+/// custom tile renames, recent items, the look, and the keyboard's page and shift.
 pub fn results_sig(home: &Home, state: &State) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -378,23 +378,28 @@ pub fn results_sig(home: &Home, state: &State) -> u64 {
         a.name.hash(&mut h);
         a.title.hash(&mut h);
     }
+    crate::edit::names_gen().hash(&mut h);
+    home.layout.recent.hash(&mut h);
     (fp::look() as *const fp::Look as usize).hash(&mut h);
     format!("{:?}{:?}", home.keyboard.page, home.keyboard.shift).hash(&mut h);
     h.finish()
 }
 
 /// What the tiles' picture of a pull shows: where Home is scrolled, the tiles and their lamps,
-/// the minute, the look. A pull that came to rest with search open keeps its picture of the
-/// tiles (`KEPT`) under this, and the pull that closes search takes it back while it is
-/// still this: drawing it anew held the first frame of every close 70 to 85 ms on the phone.
+/// custom names, new-app badges, the minute, the look. A pull that came to rest with search
+/// open keeps its picture of the tiles (`KEPT`) under this, and the pull that closes search
+/// takes it back while it is still this: drawing it anew held the first frame of every close
+/// 70 to 85 ms on the phone.
 pub fn tiles_sig(home: &Home, state: &State) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     home.scroll.to_bits().hash(&mut h);
     home.index.hash(&mut h);
+    crate::edit::names_gen().hash(&mut h);
     for (i, a) in state.apps.iter().enumerate() {
         a.name.hash(&mut h);
         a.title.hash(&mut h);
+        home.layout.new_apps.contains(&a.name).hash(&mut h);
         // (where it stands and how large: sizes change in edit mode)
         home.tile_rect(i).map(|r| (r.x0, r.y0, r.x1, r.y1)).hash(&mut h);
     }

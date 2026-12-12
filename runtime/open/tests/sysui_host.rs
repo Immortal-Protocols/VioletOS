@@ -659,3 +659,47 @@ fn band_key_and_marked_notifications() {
     assert!(lines.ends_with("SETTINGS\tWi-Fi joined\n"));
 }
 
+#[test]
+fn band_look_resolves_studio_elfenbein_dark_and_classic_ground_policy() {
+    // Empty settings follow `default_studio` with `ground == None`.
+    assert_eq!(
+        resolve_band_look(None, None, None, None, None, None, false),
+        BandLook { studio: false, non_classic: false, ground: None }
+    );
+    assert_eq!(
+        resolve_band_look(None, None, None, None, None, None, true),
+        BandLook { studio: true, non_classic: true, ground: None }
+    );
+
+    // Classic QEMU look (CLASSIC_PHONE_BASE): non_classic = false, ground = Ivory Stone 100 (#E0DFD8).
+    let classic = resolve_band_look(None, Some("ivory"), Some("light"), Some("100"), Some("0"), None, false);
+    assert_eq!(classic, BandLook { studio: false, non_classic: false, ground: Some(0xffe0_dfd8) });
+    // Classic non-Home apps omit SYNC_HAS_GROUND so `ui::BAND_BG` tests stay green; Home sends #E0DFD8.
+    assert_eq!(select_sync_ground(false, classic.non_classic, classic.ground), None);
+    assert_eq!(select_sync_ground(true, classic.non_classic, classic.ground), Some(0xffe0_dfd8));
+
+    // Studio Light (EMULATOR_STUDIO_BASE / PHONE_BASE): FIELD ground 0 -> pure #FFFFFF everywhere.
+    let studio_light = resolve_band_look(Some("studio"), Some("studio"), Some("light"), Some("theme"), Some("theme"), None, false);
+    assert_eq!(studio_light, BandLook { studio: true, non_classic: true, ground: Some(0xffff_ffff) });
+    assert_eq!(select_sync_ground(true, studio_light.non_classic, studio_light.ground), Some(0xffff_ffff));
+    assert_eq!(select_sync_ground(false, studio_light.non_classic, studio_light.ground), Some(0xffff_ffff));
+
+    // Studio Dark (deep -> #0F0F0F, lifted -> #1C1C1C, Night preset 950 -> #000000).
+    let studio_dark = resolve_band_look(Some("studio"), Some("studio"), Some("dark"), Some("theme"), Some("theme"), Some("deep"), false);
+    assert_eq!(studio_dark, BandLook { studio: true, non_classic: true, ground: Some(0xff0f_0f0f) });
+    let studio_lifted = resolve_band_look(Some("studio"), Some("studio"), Some("dark"), Some("theme"), Some("theme"), Some("lifted"), false);
+    assert_eq!(studio_lifted.ground, Some(0xff1c_1c1c));
+    let studio_night = resolve_band_look(Some("studio"), Some("studio"), Some("dark"), Some("950"), Some("900"), None, false);
+    assert_eq!(studio_night.ground, Some(0xff00_0000));
+
+    // Elfenbein dark / Night, Paper, and Ash themes.
+    let ivory_dark = resolve_band_look(Some("faceplate"), Some("ivory"), Some("dark"), Some("theme"), Some("theme"), None, false);
+    assert_eq!(ivory_dark, BandLook { studio: false, non_classic: true, ground: Some(0xff1f_1d1c) });
+    let ivory_night = resolve_band_look(Some("faceplate"), Some("ivory"), Some("light"), Some("950"), Some("900"), None, false);
+    assert_eq!(ivory_night, BandLook { studio: false, non_classic: true, ground: Some(0xff13_1211) });
+    let ash = resolve_band_look(None, Some("ash"), Some("light"), Some("theme"), Some("theme"), None, false);
+    assert_eq!(ash, BandLook { studio: false, non_classic: true, ground: Some(0xffdd_dddb) });
+    let paper = resolve_band_look(Some("faceplate"), Some("paper"), Some("light"), Some("theme"), Some("theme"), None, false);
+    assert!(paper.non_classic && paper.ground.is_some());
+}
+

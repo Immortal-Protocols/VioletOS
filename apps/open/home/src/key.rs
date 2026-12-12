@@ -52,6 +52,15 @@ pub const FRAME_EVERY: f64 = 1000.0 / 60.0;
 pub const SCREEN_W: f32 = SCREEN.0;
 
 const SCREEN: (f32, f32) = (fp::tokens::device::HANDSET.width, fp::tokens::device::HANDSET.height);
+/// Top of the bottom fade zone above the agent's key (logical pt).
+pub const AREA_TOP: f32 = 660.0;
+/// Logical y where the fade reaches 100% solid `ground` — cleanly above every pill top
+/// (`Thumb` at 708.0, `Bar` at 716.0, `Capsule` at 720.0).
+pub const SOLID_Y: f32 = 700.0;
+pub const FADE_H: f32 = SCREEN.1 - AREA_TOP;
+/// Extra bottom scroll clearance reserved below the last row when the agent's key is shown
+/// (`800 - foot(28) - 124 = 648`, leaving 12 pt crisp gap above `AREA_TOP = 660`).
+pub const ROOM: f32 = 124.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
@@ -150,12 +159,12 @@ pub fn installed(was: Option<&Build>, now: Option<&Build>) -> Option<String> {
 
 /// The room Home keeps under its last tile while the look has a key (`--os-akey-room`).
 pub fn room() -> f32 {
-    if form().is_some() { K::ROOM } else { 0.0 }
+    if form().is_some() { ROOM } else { 0.0 }
 }
 
-/// The fade the key stands over: the screen's last 120.
+/// The fade zone the key stands over: from `AREA_TOP` (660 pt) to the bottom of the screen.
 pub fn area() -> Rect {
-    fp::bounds(0.0, SCREEN.1 - K::FADE, SCREEN.0, K::FADE)
+    fp::bounds(0.0, AREA_TOP, SCREEN.0, FADE_H)
 }
 
 /// Where everything of the key stands, logical (os/agentkey.js CSS).
@@ -524,22 +533,30 @@ fn draw_ring(canvas: &mut Canvas, (cx, cy, size): (f32, f32, f32), mode: ring::M
     canvas.set_clip(previous);
 }
 
-/// The fade over what Home drew under it: from nothing to the ground over its first 62 %, the
-/// ground under that (`.os-akey::before`), within the canvas's clip.
+/// Smoothly dissolve tiles over `AREA_TOP..SOLID_Y` (`660..700` pt) into solid `ground` on a
+/// 40 pt smoothstep S-curve, then fill solid `ground` from `SOLID_Y` to the bottom edge so cards
+/// never butt against or bleed around the `Ask Violet` bar (`716..772` pt).
 fn fade(canvas: &mut Canvas, ground: Color) {
     let r = area().intersect(canvas.clip());
     if r.is_empty() {
         return;
     }
-    let top = area().y0 as f32;
-    let span = K::FADE * fp::SCALE * 0.62;
-    for y in r.y0..r.y1 {
-        let a = ((y as f32 + 0.5 - top) / span).clamp(0.0, 1.0);
-        if a >= 1.0 {
+    let top = fp::px(AREA_TOP) as f32;
+    let solid_px = fp::px(SOLID_Y);
+    let span = (solid_px as f32 - top).max(1.0);
+    let fade_end = r.y1.min(solid_px);
+    for y in r.y0..fade_end {
+        let t = ((y as f32 + 0.5 - top) / span).clamp(0.0, 1.0);
+        let a = t * t * (3.0 - 2.0 * t);
+        let w = (a * 256.0).round() as u32;
+        if w >= 256 {
             canvas.fill(Rect::new(r.x0, y, r.x1, y + 1), ground);
-        } else if a > 0.0 {
-            canvas.blend_span_weight(y, r.x0, r.x1, ground, (a * 256.0) as u32);
+        } else if w > 0 {
+            canvas.blend_span_weight(y, r.x0, r.x1, ground, w);
         }
+    }
+    if r.y1 > solid_px {
+        canvas.fill(Rect::new(r.x0, r.y0.max(solid_px), r.x1, r.y1), ground);
     }
 }
 
@@ -879,10 +896,10 @@ mod tests {
         assert_eq!((form(), room()), (None, 0.0));
         for (v, f) in [("capsule", Form::Capsule), ("thumb", Form::Thumb), ("bar", Form::Bar)] {
             fp::look::wear(fp::look::settings_from(&[("agentKey", v)]));
-            assert_eq!((form(), room()), (Some(f), 96.0));
+            assert_eq!((form(), room()), (Some(f), ROOM));
         }
         fp::look::wear(fp::look::Settings::default());
-        assert_eq!(area(), fp::bounds(0.0, 680.0, 360.0, 120.0));
+        assert_eq!(area(), fp::bounds(0.0, AREA_TOP, 360.0, FADE_H));
     }
 
     // ---------- the motion (os/agentkey.js; interactions.agentKey.motion; tools/akey-rig.mjs in
@@ -1103,18 +1120,42 @@ mod tests {
         }
     }
 
-    /// The fade: nothing at its top, the ground from 62 % of its height down.
+    /// Smoothstep fade clears tiles strictly above every `Ask Violet` pill top and respects theme ground.
     #[test]
     fn the_fade_goes_to_the_ground() {
         let _look = fp::look::hold_worn();
-        fp::look::wear(fp::look::Settings::default());
-        let ground = fp::g().chassis;
-        let mut c = Canvas::new(violet::W, violet::H);
-        c.fill(c.bounds(), 0xFF00_0000);
-        fade(&mut c, ground);
-        assert_eq!(c.get(10, fp::px(680.0) - 1), 0xFF00_0000);
-        assert_ne!(c.get(10, fp::px(700.0)), 0xFF00_0000);
-        assert_eq!(c.get(10, fp::px(680.0 + 0.62 * 120.0) + 1), ground);
-        assert_eq!(c.get(10, violet::H as i32 - 1), ground);
+        for settings in [
+            fp::look::Settings::default(),
+            fp::look::settings_from(fp::look::PHONE_BASE),
+            fp::look::settings_from(&[("form", "studio"), ("theme", "studio"), ("appearance", "dark")]),
+        ] {
+            fp::look::wear(settings);
+            let ground = fp::g().chassis;
+            let fill_other = if ground == 0xFF00_0000 { 0xFFFF_FFFF } else { 0xFF00_0000 };
+            let mut c = Canvas::new(violet::W, violet::H);
+            c.fill(c.bounds(), fill_other);
+            fade(&mut c, ground);
+            // Strictly untouched above AREA_TOP (660 pt)
+            assert_eq!(c.get(10, fp::px(AREA_TOP) - 1), fill_other);
+            // Transitioning around midpoint (680 pt) on smoothstep curve
+            let mid = c.get(10, fp::px(680.0));
+            assert_ne!(mid, fill_other);
+            assert_ne!(mid, ground);
+            // 100% solid ground from SOLID_Y (700 pt) down through Thumb (708), Bar (716), Capsule (720), and bottom (800)
+            for y in [SOLID_Y, 708.0, 716.0, 720.0, 772.0] {
+                assert_eq!(c.get(10, fp::px(y)), ground, "expected solid ground at {y} pt");
+            }
+            assert_eq!(c.get(10, violet::H as i32 - 1), ground);
+        }
+    }
+
+    #[test]
+    fn agent_key_room_clears_fade_top() {
+        let _look = fp::look::hold_worn();
+        fp::look::wear(fp::look::settings_from(&[("agentKey", "bar")]));
+        assert_eq!(room(), 124.0);
+        assert_eq!(area(), fp::bounds(0.0, 660.0, 360.0, 140.0));
+        fp::look::wear(fp::look::settings_from(&[("agentKey", "off")]));
+        assert_eq!(room(), 0.0);
     }
 }

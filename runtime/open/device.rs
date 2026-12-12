@@ -1267,7 +1267,7 @@ pub fn row_height(n: usize) -> usize {
 const SETTINGS: &str = super::manifest::SETTINGS;
 
 fn setting_key(k: &str) -> bool {
-    (1..=24).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 /// High-frequency live IPC keys (Home <-> Agent UI state) live strictly in RAM
@@ -1445,7 +1445,8 @@ impl Runtime {
             Ok(i) => {
                 self.shell.message.clear();
                 self.set_foreground(Some(i));
-                fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND);
+                let bg = self.launch_ground();
+                fill(0, 0, WIDTH, HEIGHT, bg);
             }
             Err(e) => {
                 crate::log!("could not start {}: {}", path, e);
@@ -1821,9 +1822,14 @@ impl Runtime {
 
     /// Home's ground (0xAARRGGBB), the first line of its list of tiles ("ground 0x..."): the
     /// tile's place is filled with it while the app's window is away from it.
-    fn home_ground(&mut self) -> Option<u32> {
+    pub(super) fn home_ground(&mut self) -> Option<u32> {
         self.sync_home_tiles();
         self.shell.home_tiles.ground
+    }
+
+    /// Active fill color when clearing before an app's first frame, falling back to `LAUNCH_GROUND`.
+    pub(super) fn launch_ground(&mut self) -> u32 {
+        self.active_ground().unwrap_or(LAUNCH_GROUND)
     }
 
     /// The corner of Home's tiles (device px), from its list of tiles ("corner N").
@@ -1936,7 +1942,8 @@ impl Runtime {
                 self.front(Some(n), true);
                 self.shield_fronted(p.caller, n);
                 if self.shell.motion.is_none_or(|m| m.owner != p.pid) {
-                    fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND);
+                    let bg = self.launch_ground();
+                    fill(0, 0, WIDTH, HEIGHT, bg);
                 }
             }
             Err(e) => {
@@ -2683,7 +2690,10 @@ impl Runtime {
         let shown = self.apps[i].as_ref().and_then(|a| a.surface.as_ref()).map(|s| s.shown);
         match shown {
             Some(b) => self.present(i, PresentRect { x: 0, y: 0, width: WIDTH as u32, height: HEIGHT as u32, buffer_index: b, flags: 0 }),
-            None => fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND),
+            None => {
+                let bg = self.launch_ground();
+                fill(0, 0, WIDTH, HEIGHT, bg);
+            }
         }
     }
 
@@ -3438,7 +3448,10 @@ impl Runtime {
                     match self.launch(path, &[], Some(i)) {
                         Ok(n) => {
                             // in front, with Violet Shield told who put it there
-                            if !self.bring_moving(i, n, tile) { fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND); }
+                            if !self.bring_moving(i, n, tile) {
+                                let bg = self.launch_ground();
+                                fill(0, 0, WIDTH, HEIGHT, bg);
+                            }
                             String::from("ok\n")
                         }
                         Err(e) => err_line(&e),
@@ -3644,16 +3657,20 @@ impl Runtime {
                     return String::from("error only the agent may read twin prefs\n");
                 }
                 let mut out = super::twin::filter_mirrorable_prefs(&self.settings_text());
-                if let Some(raw_layout) = self.fs.with("/data/home.layout", |d| d.to_vec()) {
-                    if raw_layout.len() <= 16 * 1024 {
-                        if let Ok(text) = core::str::from_utf8(&raw_layout) {
-                            let one_line = text.trim();
-                            if !one_line.is_empty() && !one_line.contains('\n') && !one_line.contains('\r') {
-                                out.push_str("twin.home_layout=");
-                                out.push_str(one_line);
-                                out.push('\n');
-                            }
+                match self.fs.with("/data/home.layout", |d| d.to_vec()) {
+                    Some(raw_layout) if !raw_layout.is_empty() => {
+                        if let Some(one_line) = super::twin::format_home_layout_pref(&raw_layout) {
+                            out.push_str("twin.home_layout=");
+                            out.push_str(&one_line);
+                            out.push('\n');
+                        } else {
+                            crate::log!("twin-prefs: omitting invalid or oversized /data/home.layout ({} bytes)", raw_layout.len());
                         }
+                    }
+                    _ => {
+                        out.push_str("twin.home_layout=");
+                        out.push_str(super::twin::HOME_LAYOUT_ABSENT);
+                        out.push('\n');
                     }
                 }
                 out
@@ -4119,6 +4136,29 @@ impl Runtime {
         }
     }
 
+    pub(super) fn sync_trusted_ui_setting(key: &str, value: &str) {
+        if key == "fp.edgeRows" {
+            super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
+        }
+        if matches!(
+            key,
+            "fp.agentDrop" | "fp.form" | "fp.agentKey" | "fp.theme" | "fp.appearance" | "fp.ground" | "fp.box" | "fp.depth" | "fp.look"
+        ) {
+            super::trusted_ui::drop_top_set();
+        }
+        if key == "time.city" {
+            if let Ok(city) = value.parse::<usize>() {
+                super::trusted_ui::time_city_set(city);
+            }
+        }
+        if key == "fp.unlock" {
+            super::trusted_ui::fp_unlock_set(matches!(value.trim(), "1" | "on" | "true"));
+        }
+        if key == "time.24h" {
+            super::trusted_ui::time_24h_set(matches!(value, "1" | "on" | "true"));
+        }
+    }
+
     #[inline(never)]
     pub(super) fn sys_set(&mut self, mut words: core::str::SplitWhitespace<'_>) -> String {
         let (Some(key), Some(value)) = (words.next().filter(|k| setting_key(k)), words.next()) else {
@@ -4134,23 +4174,7 @@ impl Runtime {
             }
             return String::from("ok\n");
         }
-        if key == "fp.edgeRows" {
-            super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
-        }
-        if key == "fp.agentDrop" || key == "fp.form" || key == "fp.agentKey" {
-            super::trusted_ui::drop_top_set();
-        }
-        if key == "time.city" {
-            if let Ok(city) = value.parse::<usize>() {
-                super::trusted_ui::time_city_set(city);
-            }
-        }
-        if key == "fp.unlock" {
-            super::trusted_ui::fp_unlock_set(matches!(value.trim(), "1" | "on" | "true"));
-        }
-        if key == "time.24h" {
-            super::trusted_ui::time_24h_set(matches!(value, "1" | "on" | "true"));
-        }
+        Self::sync_trusted_ui_setting(key, value);
         let prev_raw = self.settings_text();
         let mut text = String::new();
         for l in prev_raw.lines() {
@@ -4163,7 +4187,7 @@ impl Runtime {
         text.push('=');
         text.push_str(value);
         text.push('\n');
-        if text.len() <= 4096 && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+        if text.len() <= super::twin::MAX_PREFS_BYTES && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
             self.sync_twin_dirty();
             String::from("ok\n")
         } else {

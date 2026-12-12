@@ -22,15 +22,14 @@ import sys
 LIMIT = 1 << 20
 # The handset's built-in and installed catalogs: its catalog banks
 # (system/package-manager/catalog_volume.rs LIMIT under package_catalog) and
-# the supervisor's CATALOG_LIMIT. The 64-bit QEMU image's catalog windows are
-# 2 MiB (supervisor.c, tools/run.py), so it takes as much; the 32-bit QEMU
-# image's stay 1 MiB.
+# the supervisor's CATALOG_LIMIT. Both QEMU architectures reserve
+# 2 MiB catalog windows (supervisor.c, tools/run.py), so they take as much.
 HANDSET_LIMIT = 0x170000
 
 
 def catalog_limit(target, arch=None):
     """The largest catalog the supervisor of `target` (built for `arch`) boots."""
-    if target == "moto" or (target == "qemu" and selected_arch(arch) == "aarch64"):
+    if target in ("moto", "qemu"):
         return HANDSET_LIMIT
     return LIMIT
 HEADER = 24
@@ -39,7 +38,7 @@ TRAILER = 80
 
 
 # Services whose stack is outside their image (supervisor.c own_stack) may
-# fill 0x80000 bytes, the Open Runtime (24) 0xA0000 (supervisor.c
+# fill 0x80000 bytes, the Open Runtime (24) 0xB0000 (supervisor.c
 # OPEN_WINDOW); Runtime (3) 0x38000; the rest 0x3E000.
 # supervisor.c TOTAL - 1: the most records a catalog may hold (parse).
 MAX_RECORDS = 31
@@ -50,7 +49,7 @@ def package_window(identity):
     if identity == 3:
         return 0x38000
     if identity == 24:
-        return 0xA0000
+        return 0xB0000
     return 0x80000 if identity in OWN_STACK else 0x3E000
 
 

@@ -425,6 +425,8 @@ struct Band {
     status: u32,
     /// In Studio's print (the Open Runtime's SYNC: the look's `form`, tail[7] bit 1).
     studio: bool,
+    /// Active theme ground (`0xffRRGGBB`) from SYNC `value` (`SYNC_HAS_GROUND`), if provided.
+    ground: Option<u32>,
     title: [u8; TITLE],
     len: usize,
     app: bool,
@@ -752,7 +754,7 @@ pub struct Display {
 impl Display {
     pub fn new() -> Display {
         *printed() = ui::Droplet::new();
-        let band = Band { status: 0, studio: false, title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
+        let band = Band { status: 0, studio: false, ground: None, title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
         Display {
             comp: Compositor::new(),
             ui: Ui::new(),
@@ -1455,7 +1457,7 @@ impl Display {
             self.revoke_screen_share(true);
         }
         let text = m.text();
-        let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0 && cfg!(band_over_app), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
+        let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0, ground: crate::protocol::sync_ground(m.value), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
         band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1 | ((self.screen_share.is_some() as u32) << 2);
         for &b in text[..TITLE].iter().take_while(|&&b| b != 0) {
             band.title[band.len] = trusted::clean(b);
@@ -2839,12 +2841,21 @@ impl Display {
             return;
         }
         let band_row = y < j.band_rows;
-        // (a dark band ink: a light ground under it) the soft edge what scrolls goes under
-        if band_row && !self.edge_on && self.band.studio && ui::luma(j.ink) < 128 {
-            ui::head_fade(pen, y);
-        }
+        // Fade scrolled content into the active ground when its light/dark polarity matches `j.ink`.
+        let fade = if self.band.studio {
+            match self.band.ground {
+                Some(g) if (ui::luma(g) < 128) == (ui::luma(j.ink) >= 128) => Some(g & 0x00ff_ffff),
+                None if ui::luma(j.ink) < 128 => Some(0x00ff_ffff),
+                _ => None,
+            }
+        } else {
+            None
+        };
         if band_row && !self.edge_on {
-            ui::paint_over(pen, self.band.status, self.band.indicators, &j.voice, j.ink, self.band.studio);
+            if let Some(rgb) = fade {
+                ui::head_fade_in(pen, y, rgb);
+            }
+            ui::paint_over_on(pen, self.band.status, self.band.indicators, &j.voice, j.ink, self.band.studio, self.band.ground);
         } else if band_row {
             ui::screen_share_lamp(pen, self.band.indicators);
         }
@@ -2951,7 +2962,7 @@ impl Display {
                 if r < BAND_H {
                     // the band as it stands while the system asks, in its own ink over the scrim
                     let mut pen = Pen { hw: &mut *hw, clip: Rect::new(0, r, W, r + 1), row: Some((r, &mut row[..])) };
-                    ui::band_system(&mut pen, Mode::Prompt, indicators, status, true);
+                    ui::band_system_on(&mut pen, Mode::Prompt, indicators, status, true, self.band.ground);
                 }
                 hw.put_row(r, 0, &row[..]);
             }
@@ -3083,9 +3094,9 @@ impl Display {
             {
                 let mut pen = Pen::new(&mut *hw, clip);
                 if mode != Mode::App {
-                    ui::band_system(&mut pen, mode, self.band.indicators, self.band.status, self.ui.studio);
+                    ui::band_system_on(&mut pen, mode, self.band.indicators, self.band.status, self.ui.studio, self.band.ground);
                 } else {
-                    ui::band_app(&mut pen, self.band.status, self.band.indicators, &self.voice.render(), self.band.studio);
+                    ui::band_app_on(&mut pen, self.band.status, self.band.indicators, &self.voice.render(), self.band.studio, self.band.ground);
                 }
             }
             hw.scanout_wrote(Rect::new(0, 0, W, BAND_H));

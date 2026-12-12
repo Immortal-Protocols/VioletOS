@@ -717,6 +717,7 @@ impl Runtime {
         }
         // The Shield's mode is read from /data again (guard.rs).
         self.shield.loaded = false;
+        trusted_ui::drop_top_set();
         if !listed {
             log!("/data: not read whole; nothing is written back this run");
         }
@@ -1909,16 +1910,23 @@ impl Runtime {
             return false;
         }
         let path = alloc::format!("/data/{}", rel);
+        let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+        if rel == "home.layout" && offset == 0 && !append && data.is_empty() {
+            let unlinked = self.unlink_data_file(&path);
+            let _ = data::sync(&mut self.fs);
+            self.apps_changed();
+            return unlinked.is_ok();
+        }
         if data.is_empty() && offset > 0 {
             log!("data-push saved {} ({} bytes)", path, offset);
             return true;
         }
-        let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
         #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
         let rt_who = ();
         #[cfg(not(all(target_os = "none", not(target_arch = "aarch64"))))]
         let rt_who = vfs::Who { owner: String::new(), origin: 0, manifest: String::new() };
         if offset == 0 && !append {
+            let _ = self.fs.mkdir("/data");
             let mut cur = String::from("/data");
             let parts: Vec<&str> = rel.split('/').collect();
             for part in &parts[..parts.len().saturating_sub(1)] {
@@ -1941,76 +1949,91 @@ impl Runtime {
         // and notifying Home) so Preview visually mirrors the phone's theme, Studio mode, and prefs.
         if rel == "twin_prefs.blob" && offset == 0 && !append {
             self.apply_twin_prefs_blob(data, now);
+        } else if rel == "home.layout" && offset == 0 && !append {
+            let _ = data::sync(&mut self.fs);
+            self.apps_changed();
         } else if rel == "twin_disk_state.json" && offset == 0 && !append {
             let _ = data::sync(&mut self.fs);
         }
         true
     }
 
+    fn replace_data_file_with_retry(&mut self, path: &str, bytes: &[u8], now: u32) -> bool {
+        if self.fs.replace(path, bytes, now) {
+            return true;
+        }
+        log!("twin prefs: fs.replace failed for {}, retrying after parent/unlink", path);
+        let _ = self.fs.mkdir("/data");
+        if self.fs.is_dir(path) {
+            let _ = self.fs.unlink(path, true);
+        } else {
+            let _ = self.fs.unlink(path, false);
+        }
+        if self.fs.replace(path, bytes, now) {
+            return true;
+        }
+        log!("twin prefs: retry fs.replace still failed for {} ({} bytes)", path, bytes.len());
+        false
+    }
+
+    fn unlink_data_file(&mut self, path: &str) -> Result<bool, i32> {
+        if self.fs.stat(path).is_none() {
+            return Ok(false);
+        }
+        let dir = self.fs.is_dir(path);
+        match self.fs.unlink(path, dir) {
+            Ok(()) => Ok(true),
+            Err(e) if e == syscall::ENOENT => Ok(false),
+            Err(e) => {
+                log!("twin prefs: failed to unlink {} (err {})", path, e);
+                Err(e)
+            }
+        }
+    }
+
     /// Apply a Phone Twin preferences blob (`key=value\n`, or empty to clear mirrored prefs)
     /// into `/data/.settings`, preserving excluded/local keys and bumping `fp.rev` so Home refreshes.
     fn apply_twin_prefs_blob(&mut self, data: &[u8], now: u32) {
-        let mut entries: alloc::collections::BTreeMap<String, String> = alloc::collections::BTreeMap::new();
-        let mut old_rev: u64 = 0;
-        for line in self.settings_text().lines() {
-            let Some((k, v)) = line.split_once('=') else { continue };
-            if k == "fp.rev" {
-                old_rev = old_rev.max(v.trim().parse::<u64>().unwrap_or(0));
-            }
-            // Keep all local/excluded keys untouched (network, wifi, agent, ui, security, etc.).
-            if twin::is_excluded_pref_entry(k, v) {
-                entries.insert(String::from(k), String::from(v));
-            }
+        let plan = twin::plan_twin_prefs_apply(&self.settings_text(), data);
+        if plan.invalid_home_layout {
+            log!("twin prefs: ignoring invalid/truncated twin.home_layout");
         }
-        let mut new_rev: u64 = 0;
-        let mut twin_home_layout: Option<String> = None;
-        if let Ok(raw) = core::str::from_utf8(data) {
-            let mut prefs_only = String::with_capacity(raw.len());
-            for line in raw.lines() {
-                if let Some(layout_json) = line.strip_prefix("twin.home_layout=") {
-                    let trimmed = layout_json.trim();
-                    if !trimmed.is_empty() && trimmed.len() <= 16 * 1024 {
-                        twin_home_layout = Some(String::from(trimmed));
-                    }
-                    continue;
+        if plan.truncated_settings {
+            log!("twin prefs: /data/.settings truncated at {} byte cap", twin::MAX_PREFS_BYTES);
+        }
+        let layout_touched = match &plan.home_layout {
+            twin::HomeLayoutAction::Replace(layout_json) => {
+                self.replace_data_file_with_retry("/data/home.layout", layout_json.as_bytes(), now)
+            }
+            twin::HomeLayoutAction::Unlink => matches!(self.unlink_data_file("/data/home.layout"), Ok(true)),
+            twin::HomeLayoutAction::Keep => false,
+        };
+        let settings_ok = self.replace_data_file_with_retry(
+            manifest::SETTINGS,
+            plan.merged_settings.as_bytes(),
+            now,
+        );
+        if settings_ok {
+            for line in plan.merged_settings.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    Self::sync_trusted_ui_setting(k, v);
                 }
-                prefs_only.push_str(line);
-                prefs_only.push('\n');
-            }
-            let filtered = twin::filter_mirrorable_prefs(&prefs_only);
-            for line in filtered.lines() {
-                let Some((k, v)) = line.split_once('=') else { continue };
-                if k == "fp.rev" {
-                    new_rev = new_rev.max(v.trim().parse::<u64>().unwrap_or(0));
-                }
-                entries.insert(String::from(k), String::from(v));
             }
         }
-        if let Some(layout_json) = twin_home_layout {
-            let _ = self.fs.replace("/data/home.layout", layout_json.as_bytes(), now);
-        } else {
-            let _ = self.fs.unlink("/data/home.layout", false);
-        }
-        // Always advance `fp.rev` so Faceplate apps (especially Home) reload look/theme/Studio state.
-        let bumped_rev = old_rev.max(new_rev).saturating_add(1);
-        let mut rev_str = String::new();
-        twin::push_u64(&mut rev_str, bumped_rev);
-        entries.insert(String::from("fp.rev"), rev_str);
-
-        let mut merged = String::new();
-        for (k, v) in entries {
-            if merged.len() + k.len() + 1 + v.len() + 1 > twin::MAX_PREFS_BYTES {
-                break;
+        if settings_ok || layout_touched {
+            trusted_ui::drop_top_set();
+            if !data::sync(&mut self.fs) {
+                log!("twin prefs: data::sync failed after prefs update");
             }
-            merged.push_str(&k);
-            merged.push('=');
-            merged.push_str(&v);
-            merged.push('\n');
-        }
-        if self.fs.replace(manifest::SETTINGS, merged.as_bytes(), now) {
-            let _ = data::sync(&mut self.fs);
             self.apps_changed();
-            log!("twin prefs applied to {} (fp.rev={}, {} bytes)", manifest::SETTINGS, bumped_rev, merged.len());
+            log!(
+                "twin prefs applied to {} (fp.rev={}, {} bytes, settings_ok={}, layout_touched={})",
+                manifest::SETTINGS,
+                plan.bumped_rev,
+                plan.merged_settings.len(),
+                settings_ok,
+                layout_touched,
+            );
         }
     }
 

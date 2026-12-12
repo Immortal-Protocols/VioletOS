@@ -2626,3 +2626,65 @@ fn doorbell_rings_only_when_host_caught_up_and_publishes_capability() {
     assert_eq!(hw.rings, 3);
     assert_eq!(hw.inner.tail()[3], 0);
 }
+
+#[test]
+fn band_paints_active_theme_grounds_with_adaptive_ink_and_cutout() {
+    let status = (1 << 31) | (3 * 60 + 28) | (1 << 16) | (1 << 17) | (87 << 18);
+    // Check Studio Light (#FFFFFF), Studio Dark (#0F0F0F / #000000), Elfenbein (#E0DFD8), and Night (#1F1D1C).
+    for (ground, studio, dark) in [
+        (0xffff_ffffu32, true, false),
+        (0xff0f_0f0fu32, true, true),
+        (0xff00_0000u32, true, true),
+        (0xffe0_dfd8u32, false, false),
+        (0xff1f_1d1cu32, false, true),
+    ] {
+        let mut hw = Fake::new();
+        {
+            let mut pen = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
+            ui::band_app_on(&mut pen, status, 0, &ui::VoiceRender::ZERO, studio, Some(ground));
+        }
+        assert_eq!(hw.screen[0], ground, "row 0 background for {ground:#x}");
+        assert_eq!(hw.screen[(35 * W + 360) as usize], ground, "center gap matches {ground:#x}");
+        assert_eq!(hw.screen[((trusted::BAND_H - 1) * W + 360) as usize], ground, "bottom band row matches {ground:#x}");
+        // Verify battery box interior uses adaptive ink and numeral cutout uses `ground` (or contrasting ink).
+        let (bx, by, bw, bh) = ui::battery_box_in(87, false, studio);
+        let (x0, y0, x1, y1) = (bx as u32, by as u32, (bx + bw) as u32, (by + bh) as u32);
+        let mut saw_ink = false;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = hw.screen[(y * W + x) as usize];
+                let lum = ui::luma(px);
+                if dark {
+                    saw_ink |= lum > 220;
+                } else {
+                    saw_ink |= lum < 40;
+                }
+            }
+        }
+        assert!(saw_ink, "expected contrasting battery ink on ground {ground:#x}");
+    }
+
+    // Verify `head_fade_in` fades toward `ground` (no white wash on Elfenbein, dark fade on Studio Dark).
+    for (ground, under) in [(0xffe0_dfd8u32, 0xff40_4040u32), (0xff0f_0f0fu32, 0xffd0_d0d0u32)] {
+        let mut hw = Fake::new();
+        hw.screen[(trusted::BAND_H * W) as usize..].fill(under);
+        hw.screen[..(trusted::BAND_H * W) as usize].fill(under);
+        {
+            let mut p = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
+            ui::head_fade_in(&mut p, 0, ground);
+        }
+        let top = hw.screen[360];
+        let want_ch = |shift: u32| ((ground >> shift) & 255) as i32;
+        assert!((((top >> 16) & 255) as i32 - want_ch(16)).abs() <= 16, "fade top {top:#x} near ground {ground:#x}");
+        assert!((((top >> 8) & 255) as i32 - want_ch(8)).abs() <= 16, "fade top {top:#x} near ground {ground:#x}");
+        assert!(((top & 255) as i32 - want_ch(0)).abs() <= 16, "fade top {top:#x} near ground {ground:#x}");
+
+        // Pure uniform ground pixels stay bit-exact under `head_fade_in`.
+        hw.screen[..(trusted::BAND_H * W) as usize].fill(ground);
+        {
+            let mut p = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
+            ui::head_fade_in(&mut p, 0, ground);
+        }
+        assert_eq!(hw.screen[360], ground, "uniform ground {ground:#x} must stay seamless");
+    }
+}

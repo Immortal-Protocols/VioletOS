@@ -1,7 +1,6 @@
 use super::Disk;
-/// The largest catalog a bank holds: 1 MiB on 32-bit QEMU's catalog volume,
-/// 1.4375 MiB on the handset (package_catalog) and on 64-bit QEMU
-/// (large_catalog), whose built-in catalogs no longer fit in one MiB
+/// The largest catalog a bank holds: 1.4375 MiB on the handset
+/// (package_catalog) and both QEMU architectures (large_catalog).
 /// (image/packages/package_format.py HANDSET_LIMIT, supervisor.c
 /// CATALOG_LIMIT, emmc.rs PackageDisk::COUNT = 2 * BANK).
 #[cfg(any(package_catalog, large_catalog))]

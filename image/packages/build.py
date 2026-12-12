@@ -478,7 +478,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "files_fault_probe"] if name in ("open", "files") and target == "qemu" and arch == "aarch64"
               and env_snapshot.get("VIOLET_RELEASE") != "1" else []),
             *(["--cfg", "boot_trace", "--cfg", "package_catalog"] if target == "moto" and name == "storage" else []),
-            *(["--cfg", "large_catalog"] if target == "qemu" and arch == "aarch64" and name == "storage" else []),
+            *(["--cfg", "large_catalog"] if target == "qemu" and name == "storage" else []),
             *(["--cfg", "large_slices"] if target == "qemu" and arch == "aarch64" and name == "procmgr" else []),
             *(["--cfg", "disk_root_key"] if target == "moto" and name == "storage" else []),
             *(["--cfg", "slot_mark"] if target == "moto" and name == "storage" and arch == "aarch64" else []),

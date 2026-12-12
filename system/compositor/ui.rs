@@ -27,7 +27,7 @@ mod prompt_type;
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
 pub use status_band::{paint_droplet, DOTS_ACCENT};
-pub use status_band::{luma, band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, screen_share_lamp, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
+pub use status_band::{luma, band_ink, dots_box, droplet_row, paint_edge, paint_over, paint_over_on, reach_columns, regrow, screen_share_lamp, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
 pub use status_band::{IslandView, PHASE_SPEAKING, PHASE_THINKING};
 #[allow(unused_imports)]
 pub use status_band::{battery_box, battery_box_in, BATTERY, LOW, ST_CHARGING, ST_LTE, ST_NO_SIM, STUDIO_INK};
@@ -458,11 +458,16 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
 /// (no app's pixels reach these rows at all), and still MIC, CAM and SCR. `studio`: a prompt in
 /// Studio, whose band is ink (`band_studio`); `status` the band's status word.
 pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, status: u32, studio: bool) {
+    band_system_on(p, mode, indicators, status, studio, None);
+}
+
+/// Like `band_system`, using `ground` when painting Studio's prompt band so dark themes keep legible ink.
+pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, status: u32, studio: bool, ground: Option<u32>) {
     #[cfg(band_over_app)]
     if studio && mode == Mode::Prompt {
-        return band_studio(p, status, indicators);
+        return band_studio(p, status, indicators, ground);
     }
-    let _ = (studio, status);
+    let _ = (studio, status, ground);
     p.rect(0, 0, W, BAND_H, ACCENT);
     p.text(16, 44, b"VIOLET SYSTEM", 3, BG);
     let what: &[u8] = match mode {
@@ -489,14 +494,22 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, sta
 /// it is while the system asks: no strip, no word; the time, the signal, the charge and the lamps in
 /// the band's own ink over what lies under them (the app's rows under the prompt's scrim).
 #[cfg(band_over_app)]
-fn band_studio<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32) {
-    status_band::paint_over(p, status, indicators, &VoiceRender::ZERO, status_band::colors::INK_1, true);
+fn band_studio<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, ground: Option<u32>) {
+    let ink = ground
+        .map(|g| status_band::ink_for(0xff00_0000 | g, true))
+        .unwrap_or(status_band::colors::INK_1);
+    status_band::paint_over_on(p, status, indicators, &VoiceRender::ZERO, ink, true, ground);
     status_band::screen_share_lamp(p, indicators);
 }
 
 /// The soft edge under the band over a Studio app on a light ground (status_band::head_fade).
 pub fn head_fade<B: Hardware>(p: &mut Pen<B>, y: u32) {
     status_band::head_fade(p, y);
+}
+
+/// The soft edge under the band fading toward `color` (`0x00RRGGBB`, `status_band::head_fade_in`).
+pub fn head_fade_in<B: Hardware>(p: &mut Pen<B>, y: u32, color: u32) {
+    status_band::head_fade_in(p, y, color);
 }
 
 /// The band over the app's own pixels: the time, the charge and the lamps in `ink`, an ink that
@@ -519,6 +532,11 @@ pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, 
 /// The app's name and origin are also retained for system permission prompts.
 pub fn band_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool) {
     status_band::paint(p, status, indicators, voice, studio);
+}
+
+/// Like `band_app`, matching the band's background and adaptive ink to `ground` when supplied.
+pub fn band_app_on<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool, ground: Option<u32>) {
+    status_band::paint_with(p, status, indicators, voice, studio, ground);
 }
 
 /// The lock screen or the passcode pad, below the band. `wait`: seconds of

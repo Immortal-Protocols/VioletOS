@@ -203,12 +203,12 @@ enum { GPU = FINGERPRINT + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
        GPU_OPEN_PAGES = 16, GPU_MMIO_VA = 0x0a000000, GPU_DRAM_VA = 0x10000000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
-// its image may run on up to 0x1a0000 (640 KiB), still below its IPC buffer
+// its image may run on up to 0x1b0000 (704 KiB), still below its IPC buffer
 // at 0x200000; nothing else of it is mapped there. The services (own_stack)
 // keep their stacks out of the image too, and get 512 KiB (SERVICE_WINDOW,
 // also the most a USB upload may be: only Radio and USB Diagnostics are
 // uploaded, never the Open Runtime).
-enum { OPEN_WINDOW = 0xa0000, SERVICE_WINDOW = 0x80000 };
+enum { OPEN_WINDOW = 0xb0000, SERVICE_WINDOW = 0x80000 };
 // Display's capabilities beside its endpoint (services/display/process.rs),
 // and the badge Touch's signal reaches it with (handset). Display's thread
 // has a notification of its own bound to it: the timekeeper's deadlines and
@@ -1200,9 +1200,9 @@ extern bool volume_reject(unsigned active);
 static unsigned volume_bank;
 // The largest catalog this supervisor boots or composes: 1.4375 MiB on the
 // handset (image/packages/package_format.py HANDSET_LIMIT, catalog_volume.rs)
-// and on 64-bit QEMU (its staged and installed windows are 2 MiB, below);
-// 1 MiB on 32-bit QEMU and Fogona (single 1 MiB windows).
-#if defined(VIOLET_MOTO) || (VM_AARCH64 && defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA))
+// and QEMU (its staged and installed windows are 2 MiB, below);
+// Fogona has its own catalog bound and mapping in fogona_supervisor.h.
+#if defined(VIOLET_MOTO) || (defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA))
 enum { CATALOG_LIMIT = 0x170000 };
 #else
 enum { CATALOG_LIMIT = 1 << 20 };
@@ -2229,11 +2229,16 @@ static void wire(void) {
   new_catalog = device(0, 0x49c00000, 0x09c00000, 21);
   device_attrs = 0;
 #else
+  // AArch32 sections are 1 MiB, so map each catalog as two adjacent sections.
   const struct archive *staged = device(0, 0x49400000, 0x09400000, 20);
-  const struct archive *previous = device(0, 0x49500000, 0x09500000, 20);
-  inbox = device(0, 0x49600000, 0x09600000, 20);
-  local_catalog = device(0, 0x49700000, 0x09700000, 20);
-  new_catalog = device(0, 0x49800000, 0x09800000, 20);
+  device(0, 0x49500000, 0x09500000, 20);
+  const struct archive *previous = device(0, 0x49600000, 0x09600000, 20);
+  device(0, 0x49700000, 0x09700000, 20);
+  inbox = device(0, 0x49800000, 0x09800000, 20);
+  local_catalog = device(0, 0x49a00000, 0x09a00000, 20);
+  device(0, 0x49b00000, 0x09b00000, 20);
+  new_catalog = device(0, 0x49c00000, 0x09c00000, 20);
+  device(0, 0x49d00000, 0x09d00000, 20);
 #endif
   if (!generation || source == 3)
     source = staged->magic ? 1 : 0;
