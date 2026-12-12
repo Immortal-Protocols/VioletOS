@@ -1637,10 +1637,23 @@ struct UserAppWorkspaceHelper {
             .replacingOccurrences(of: "name = \"stopwatch\"", with: "name = \"\(name)\"")
         try Data(toml.utf8).write(to: tomlURL, options: .atomic)
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        try Data(((cleanTitle.isEmpty ? name.capitalized : cleanTitle) + "\n").utf8)
+        let displayTitle = cleanTitle.isEmpty ? name.capitalized : cleanTitle
+        try Data((displayTitle + "\n").utf8)
             .write(to: staging.appendingPathComponent("app.txt"), options: .atomic)
+        // Escape the user-supplied title as Rust string data, including quotes and backslashes.
+        let main = staging.appendingPathComponent("src/main.rs")
+        let source = try String(contentsOf: main, encoding: .utf8)
+        let literal = displayTitle.unicodeScalars.map { scalar -> String in
+            if scalar.value < 32 || scalar == "\"" || scalar == "\\" {
+                return "\\u{\(String(scalar.value, radix: 16))}"
+            }
+            return String(scalar)
+        }.joined()
+        let customized = source.replacingOccurrences(of: #"violet::header(c, &fonts, "Stopwatch");"#,
+                                                    with: "violet::header(c, &fonts, \"\(literal)\");")
+        try Data(customized.utf8).write(to: main, options: .atomic)
         try fm.moveItem(at: staging, to: folder)
-        return StudioUserApp(name: name, title: cleanTitle.isEmpty ? name.capitalized : cleanTitle, folder: folder)
+        return StudioUserApp(name: name, title: displayTitle, folder: folder)
     }
 
     func readMain(_ app: StudioUserApp) throws -> String {

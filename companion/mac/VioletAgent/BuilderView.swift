@@ -157,9 +157,12 @@ struct AppsPage: View {
     @State private var reviewedSend: ReviewedAppSend?
     @State private var showingSendReview = false
     @State private var sendNotice: String?
-    @State private var showingStudio = false
-    @State private var studioAppName: String?
-    @State private var studioNewAppMode = false
+    private struct StudioRequest: Identifiable {
+        let id = UUID()
+        var app: String? = nil
+        var create = false
+    }
+    @State private var studioRequest: StudioRequest?
 
     var body: some View {
         ScrollView {
@@ -171,9 +174,7 @@ struct AppsPage: View {
                     .padding(.top, 8).padding(.bottom, 16)
                 HStack(spacing: 8) {
                     Button {
-                        studioAppName = nil
-                        studioNewAppMode = true
-                        showingStudio = true
+                        studioRequest = StudioRequest(create: true)
                     } label: {
                         Label("New App…", systemImage: "plus")
                     }
@@ -182,9 +183,7 @@ struct AppsPage: View {
                     .accessibilityIdentifier("appsPageNewAppButton")
 
                     Button {
-                        studioAppName = nil
-                        studioNewAppMode = false
-                        showingStudio = true
+                        studioRequest = StudioRequest(create: false)
                     } label: {
                         Label("App Studio…", systemImage: "hammer")
                     }
@@ -245,19 +244,17 @@ struct AppsPage: View {
                                             }
                                         }
                                         Button("Edit & Rebuild…") {
-                                            studioAppName = pkg
-                                            studioNewAppMode = false
-                                            showingStudio = true
+                                            studioRequest = StudioRequest(app: pkg)
                                         }
                                     }
                                 }
                         }
                     }
                 }
-                Text("On your phone").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                Text("Built-in apps").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
                     .padding(.top, 30).padding(.bottom, 12)
                 // the phone's apps as its Home draws them: a tile each, the name at top left, the mark at bottom left
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 6)], spacing: 6) {
                     ForEach(BuiltInApp.all) { app in
                         Button {
                             if canOpenOnPhone, let openApp {
@@ -289,12 +286,12 @@ struct AppsPage: View {
         } message: {
             Text(reviewedSend?.detail ?? "Review the app and destination before sending.")
         }
-        .sheet(isPresented: $showingStudio) {
+        .sheet(item: $studioRequest) { request in
             AppStudioSheet(
                 initialWorkspace: studioWorkspace,
-                initialAppName: studioAppName,
-                startInNewAppMode: studioNewAppMode,
-                close: { showingStudio = false }
+                initialAppName: request.app,
+                startInNewAppMode: request.create,
+                close: { studioRequest = nil }
             )
         }
     }
