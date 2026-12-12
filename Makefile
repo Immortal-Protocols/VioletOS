@@ -211,8 +211,10 @@ test-system: qemu-image
 # The 32-bit system's test, as below.
 # Both policy-test apps run main.py inside the AArch32 guest.
 PYTHON32 := build/open-toolchain/python-root/bin/python3
+# Check the recipe stamp even when a cached interpreter is newer than this checkout.
+.PHONY: $(PYTHON32)
 $(PYTHON32): $(MUSL32)
-	VIOLET_ARCH=aarch32 $(PYTHON) tools/build_python.py python
+	VIOLET_ARCH=aarch32 $(PYTHON) tools/build_python.py ensure
 
 test-system32: setup $(PYTHON32)
 	@mkdir -p build/tests/abi

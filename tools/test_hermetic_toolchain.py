@@ -2,6 +2,7 @@
 """Unit tests for tools/violet_toolchain.py and hermetic build pipeline integration."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -305,6 +306,33 @@ class ReadOnlyCasAndMuslCloneTests(unittest.TestCase):
             self.assertTrue(seal_path.is_file())
             self.assertTrue(str(seal_path).startswith(str(fake_cas)))
             self.assertFalse((bundle_repo / "build").exists())
+
+    def test_guest_python_metadata_and_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = build_python.Target("aarch64", "", "aarch64-linux-musl", "aarch64-android", Path(tmp))
+            lib = t.pyroot / "lib/python3.12"
+            lib.mkdir(parents=True)
+            config = lib / "_sysconfigdata__linux_aarch64-linux-gnu.py"
+            binary = t.pyroot / "bin/python3"
+            binary.parent.mkdir()
+            binary.write_bytes(b"interpreter")
+            source = "/Users/test/Build Folder"
+            settings = {"CC": source + "/bin/clang", "SIZEOF_VOID_P": 8,
+                        "CFLAGS": "-I" + source + "/include", "prefix": "/"}
+            config.write_text("build_time_vars = " + repr(settings))
+            build_python.portable_sysconfig(lib, [(source, "/violet"), (source + "/bin/clang", "clang")])
+            result = ast.literal_eval(ast.parse(config.read_text()).body[0].value)
+            self.assertEqual(result, dict(settings, CC="clang", CFLAGS="-I/violet/include"))
+            self.assertFalse(build_python.runtime_current(t))
+            t.python_build.mkdir()
+            stamp = t.python_build / ".installed-runtime"
+            stamp.write_text(build_python.runtime_stamp(t))
+            self.assertTrue(build_python.runtime_current(t))
+            binary.write_bytes(b"old interpreter")
+            self.assertFalse(build_python.runtime_current(t))
+            binary.write_bytes(b"interpreter")
+            config.write_text("build_time_vars = " + repr(settings))
+            self.assertFalse(build_python.runtime_current(t))
 
     def test_build_musl_clones_verified_hermetic_sysroot_without_network(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
