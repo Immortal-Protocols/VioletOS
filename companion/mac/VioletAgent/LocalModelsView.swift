@@ -256,6 +256,7 @@ private struct ModelRowItem: Identifiable {
     let externallyInstalling: Bool
     /// the model being fetched now, when the row stands for several
     var activeItemName: String? = nil
+    var waitingDetail: String? = nil
     var parts: [ModelRowPart] = []
 
     var resourceTexts: [String] {
@@ -334,6 +335,9 @@ extension ModelRowItem {
     }
 
     func face(_ actions: LocalModelsViewActions) -> ModelRowFace {
+        if let waitingDetail, state != .ready && state != .running {
+            return ModelRowFace(line: waitingDetail, word: "Waiting", spoken: "Waiting")
+        }
         if externallyInstalling {
             return ModelRowFace(line: nonEmptyDetail ?? "Installing…", spoken: "Installing", bar: true)
         }
@@ -670,6 +674,13 @@ struct LocalModelsListView: View {
     @State private var width: CGFloat = 640
     @AppStorage("models.speechPartsShown") private var speechPartsShown = false
 
+    private var speechDependencyWait: String? {
+        if entries.contains(where: { $0.id == "bro-voice" && ($0.state == .ready || $0.state == .running || $0.state == .starting) }) {
+            return nil
+        }
+        return LocalModelStartup.speechDependencyWait(installSnapshot)
+    }
+
     private var compact: Bool { width < ModelsLayout.compactBelow }
 
     /// A fixed order, so nothing moves when a model starts: what you talk to first, then what builds on it.
@@ -835,7 +846,9 @@ struct LocalModelsListView: View {
             diskBytes: usage?.disk.bytes,
             ram: usage?.ram,
             tooltip: tips.joined(separator: " · "),
-            externallyInstalling: locomoInstalling && entry.id == "locomo-music"
+            externallyInstalling: locomoInstalling && entry.id == "locomo-music",
+            waitingDetail: ModelInstallUnit.speechStack.modelIDs.contains(entry.id)
+                ? speechDependencyWait : nil
         )
     }
 
@@ -885,6 +898,7 @@ struct LocalModelsListView: View {
             tooltip: parts.map { "\($0.name): \($0.identifier)" }.joined(separator: "\n"),
             externallyInstalling: false,
             activeItemName: install?.phase == .downloading ? lead.name : nil,
+            waitingDetail: speechDependencyWait,
             parts: parts.map {
                 ModelRowPart(id: $0.id, name: $0.name, purpose: Self.purpose(for: $0.id),
                              diskBytes: resourceSnapshot.entry(for: $0.id)?.disk.bytes)

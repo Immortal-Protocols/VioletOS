@@ -454,8 +454,8 @@ struct LiveConversation: View {
         s.composeHint = model.speechEnabled ? "Available when the models are running" : "The agent is off on this Mac"
         // local models alone were chosen at setup: while they arrive, say so (nothing asks for ChatGPT)
         if localOnly, !model.canCompose {
-            s.composeHint = host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady
-                ? LocalWait.starting : LocalWait.waiting(host.modelInstallSnapshot).hint
+            s.composeHint = model.localSetupHint ?? (host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady
+                ? LocalWait.starting : LocalWait.waiting(host.modelInstallSnapshot).hint)
         }
         let anyHeard = tenants.map(\.heard).first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? model.heard
         let anyTenantStreaming = tenants.compactMap(\.streamingReply).first
@@ -504,7 +504,10 @@ struct LiveConversation: View {
         s.chatGPT = model.codexSignIn == .signedIn ? true : (model.codexSignIn == .required ? false : nil)
         // when ChatGPT on this Mac is the one talking, its own sign-in is the one that counts
         if useMac { s.chatGPT = mac.status == .signIn ? false : (mac.account != nil || mac.status == .ready ? true : s.chatGPT) }
-        if !s.canCompose, model.inklingStartupError != nil {
+        if !s.canCompose, let hint = model.localSetupHint {
+            s.composeHint = hint
+            s.notice = hint
+        } else if !s.canCompose, model.inklingStartupError != nil {
             s.composeHint = "Set up Inkling in Settings → Models to chat locally."
             s.notice = s.composeHint
         }

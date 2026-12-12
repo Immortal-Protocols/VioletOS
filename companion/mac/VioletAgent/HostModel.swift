@@ -216,14 +216,10 @@ final class HostModel: ObservableObject {
             switch unit {
             case .inkling:
                 self.modelActionMessage = "Inkling 2 Mini installed."
-                for tenant in self.tenants.values {
-                    tenant.retryInkling()
-                }
+                for tenant in self.tenants.values { tenant.localModelInstalled(.inkling) }
             case .speechStack:
                 self.modelActionMessage = "Local voice models installed."
-                for tenant in self.tenants.values {
-                    tenant.modelSetupFinished(ready: true, error: nil)
-                }
+                for tenant in self.tenants.values { tenant.localModelInstalled(.speechStack) }
             }
             self.refreshLocalModels()
             self.refreshModelResources(forceDiskRescan: true)
