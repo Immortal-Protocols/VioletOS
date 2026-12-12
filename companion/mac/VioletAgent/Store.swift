@@ -48,7 +48,9 @@ struct Saved: Codable {
     var phones: [PairedPhone]
     var name: String?    // what the user calls the agent; "Violet" when unset
     var voice: String?   // the Phonon voice
-    var backend: String? // "local" (default) or "bro" (pixel-voice)
+    var backend: String? // legacy voice backend
+    /// Set only by a new explicit onboarding choice, never inferred from sign-in.
+    var preferredConversationBackend: String?
     var phonesWithFirstApp: Set<String>?
     var legacyWorkspaceOwner: String?
     var appModel: Bool?  // legacy setting migrated into the original phone profile
@@ -87,6 +89,7 @@ struct Saved: Codable {
             return phones[i]
         }
         var phone = incoming
+        phone.backend = phone.backend ?? preferredConversationBackend
         phone.name = cleanName
         phone.isPrimary = phones.isEmpty
         phone.discreetOnMac = !phones.isEmpty
@@ -140,6 +143,7 @@ struct Saved: Codable {
             return phones[i]
         }
         var phone = PairedPhone(key: key, name: "VioletOS emulator", relay: relay)
+        phone.backend = preferredConversationBackend
         phone.isPrimary = phones.isEmpty
         phone.discreetOnMac = false
         phone.addedAt = Date()

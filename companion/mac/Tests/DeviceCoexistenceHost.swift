@@ -13,6 +13,9 @@ enum DeviceCoexistenceHost {
         try testBothPairedEmulatorRunningAndStopped()
         try testOfflinePairedPhysicalPhone()
         try testEmulatorOnly()
+        testAssistantSelectionTargets()
+        testConversationContextIsolation()
+        try testAssistantSelectionPersistsAndReconnects()
         try testSameNameAppsNoConflationAndDistinctOpenRouting()
         try testUnifiedChatStoreAndCrossDeviceLiveTurns()
         try testUnifiedChatRowLabelsAndRenameDelete()
@@ -114,6 +117,116 @@ enum DeviceCoexistenceHost {
         precondition(DeviceCoexistence.shouldShowBuyViolet(phones: phones) == true)
         precondition(DeviceCoexistence.defaultChatTarget(phones: phones, hasEmulatorCapability: true)?.key == emulatorKey)
         precondition(DeviceCoexistence.explicitSendToVioletTarget(phones: phones) == nil)
+    }
+
+    private static func testConversationContextIsolation() {
+        let mixed = [
+            SavedLine(user: true, text: "Legacy unattributed private message"),
+            SavedLine(user: true, text: "Phone private message", sourceKey: physicalKey),
+            SavedLine(user: true, text: "Mac private message", sourceKey: "mac"),
+            SavedLine(user: true, text: "My favorite color is lavender", sourceKey: emulatorKey),
+            SavedLine(user: false, text: "Guest private reply", sourceKey: "guest"),
+            SavedLine(user: false, text: "I will remember lavender", sourceKey: emulatorKey),
+            SavedLine(user: true, text: "  \n  ", sourceKey: emulatorKey),
+        ]
+        let context = DeviceCoexistence.conversationContext(sourceKey: emulatorKey, lines: mixed)
+        precondition(context.map(\.text) == ["My favorite color is lavender", "I will remember lavender"],
+                     "Same-chat model switching must preserve relevant history in chronological order")
+        precondition(context.map(\.user) == [true, false])
+        precondition(DeviceCoexistence.conversationContext(sourceKey: physicalKey, lines: mixed).map(\.text)
+                     == ["Phone private message"], "Another phone's messages must remain separate")
+        precondition(DeviceCoexistence.conversationContext(sourceKey: emulatorKey, lines: []).isEmpty,
+                     "A new chat must start with no previous conversation")
+        precondition(DeviceCoexistence.conversationContext(sourceKey: "missing", lines: mixed).isEmpty)
+
+        let many = (0..<120).map { SavedLine(user: $0 % 2 == 0, text: "Turn \($0)", sourceKey: emulatorKey) }
+        let bounded = DeviceCoexistence.conversationContext(sourceKey: emulatorKey, lines: many)
+        precondition(bounded == Array(many.suffix(80)), "Keep the newest context within the message limit")
+        let long = [SavedLine(user: true, text: String(repeating: "é", count: 40_000), sourceKey: emulatorKey),
+                    SavedLine(user: false, text: "Latest reply", sourceKey: emulatorKey)]
+        let capped = DeviceCoexistence.conversationContext(sourceKey: emulatorKey, lines: long)
+        precondition(capped.map { $0.text.count }.reduce(0, +) <= 32_000)
+        precondition(capped.last?.text == "Latest reply", "Length bounds must keep the newest reply intact")
+    }
+
+    private static func testAssistantSelectionTargets() {
+        let physical = makePhysical()
+        let emulator = makeEmulator()
+        let pair = [physical, emulator]
+        let expected = Set([physicalKey, emulatorKey])
+
+        // The Mac composer and the handset represent the same assistant when one
+        // physical phone is paired. A saved offline phone must still receive the
+        // preference so reconnect cannot silently restore the previous assistant.
+        for phones in [pair, Array(pair.reversed())] {
+            for source in [physicalKey, emulatorKey] {
+                let targets = DeviceCoexistence.assistantSelectionTargets(sourceKey: source, phones: phones)
+                precondition(Set(targets) == expected, "One-phone assistant selection must include Preview and handset")
+                precondition(targets.count == expected.count, "Each profile must be updated once")
+                precondition(DeviceCoexistence.assistantSelectionTargets(sourceKey: source, phones: phones) == targets,
+                             "Reselecting Bro must still target a handset that missed an earlier change")
+            }
+        }
+
+        precondition(DeviceCoexistence.assistantSelectionTargets(sourceKey: emulatorKey, phones: [emulator]) == [emulatorKey])
+        precondition(DeviceCoexistence.assistantSelectionTargets(sourceKey: physicalKey, phones: [physical]) == [physicalKey])
+        precondition(DeviceCoexistence.assistantSelectionTargets(sourceKey: "forgotten", phones: pair).isEmpty,
+                     "A stale picker must never change a different device")
+        precondition(DeviceCoexistence.assistantSelectionTargets(sourceKey: emulatorKey, phones: []).isEmpty)
+
+        var guest = PairedPhone(key: String(repeating: "c", count: 64), name: "Guest Violet", relay: Store.productionRelay)
+        guest.isPrimary = false
+        guest.discreetOnMac = true
+        let sharedHub = [physical, emulator, guest]
+        for phones in [sharedHub, Array(sharedHub.reversed())] {
+            for source in [physicalKey, emulatorKey, guest.key] {
+                precondition(DeviceCoexistence.assistantSelectionTargets(sourceKey: source, phones: phones) == [source],
+                             "Multiple paired handsets require explicit device selection, even if one is primary")
+            }
+        }
+    }
+
+    private static func testAssistantSelectionPersistsAndReconnects() throws {
+        var handset = makePhysical(label: "My Violet")
+        handset.backend = "local"
+        handset.voice = "blue"
+        handset.agentName = "Violet"
+        handset.allowPublishing = false
+        var emulator = makeEmulator()
+        emulator.backend = "bro"
+        var saved = Saved(seed: String(repeating: "d", count: 64), phones: [handset, emulator])
+
+        // Rechoosing the already selected Bro option repairs the handset's old
+        // preference. No live connection is required to save an offline profile.
+        let selected = saved.selectConversationBackend("bro", sourceKey: emulatorKey)
+        precondition(Set(selected) == Set([physicalKey, emulatorKey]))
+        precondition(saved.phones.allSatisfy { $0.backend == "bro" })
+        var expectedHandset = handset
+        expectedHandset.backend = "bro"
+        precondition(saved.phones.first { $0.key == physicalKey } == expectedHandset,
+                     "Assistant changes must preserve the phone's other permissions and preferences")
+
+        var restored = try JSONDecoder().decode(Saved.self, from: JSONEncoder().encode(saved))
+        precondition(restored.phones == saved.phones, "A Mac restart must preserve both assistant preferences")
+        let reconnected = restored.paired(PairedPhone(key: physicalKey, name: "Violet phone", relay: "new-relay"))
+        precondition(reconnected.backend == "bro", "A fresh connection must retain the saved assistant")
+        precondition(reconnected.voice == handset.voice && reconnected.allowPublishing == false)
+        precondition(Set(restored.selectConversationBackend("local", sourceKey: physicalKey)) == Set([physicalKey, emulatorKey]))
+        precondition(restored.phones.allSatisfy { $0.backend == "local" }, "Switching back to Violet must reach both profiles")
+        let beforeStale = restored.phones
+        precondition(restored.selectConversationBackend("bro", sourceKey: "forgotten").isEmpty)
+        precondition(restored.phones == beforeStale)
+
+        var guest = PairedPhone(key: String(repeating: "e", count: 64), name: "Guest Violet", relay: Store.productionRelay)
+        guest.backend = "local"
+        guest.discreetOnMac = true
+        restored.phones.append(guest)
+        precondition(restored.selectConversationBackend("bro", sourceKey: emulatorKey) == [emulatorKey])
+        precondition(restored.phones.first { $0.key == physicalKey }?.backend == "local")
+        precondition(restored.phones.first { $0.key == guest.key } == guest,
+                     "Changing the Mac's assistant must preserve every guest profile")
+        let multiRestored = try JSONDecoder().decode(Saved.self, from: JSONEncoder().encode(restored))
+        precondition(multiRestored.phones == restored.phones)
     }
 
     private static func testSameNameAppsNoConflationAndDistinctOpenRouting() throws {

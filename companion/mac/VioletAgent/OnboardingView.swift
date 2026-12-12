@@ -47,6 +47,7 @@ final class Onboarding: ObservableObject {
     let fixture: OnboardingFixture
     /// starts the local models' install (the host's)
     var startLocalInstall: () -> Void = {}
+    var selectConversationAssistant: (ModelPath?) -> Void = { _ in }
     private let store: OnboardingStore
     private let facts: () -> MacFacts
 
@@ -97,6 +98,7 @@ final class Onboarding: ObservableObject {
     /// Setup ends: the choice is kept, the local models start arriving if they were chosen, and the app opens on
     /// the Violet tab. No path (nil) is "set up later" with nothing to choose from.
     func complete(_ path: ModelPath?) {
+        selectConversationAssistant(path)
         change { $0.path = path; $0.done = true }
         needed = false
         ShellRouter.shared.pending = .violetTab

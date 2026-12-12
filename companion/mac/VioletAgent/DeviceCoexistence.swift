@@ -62,6 +62,37 @@ enum VioletTabState: Equatable {
 
 /// Coexistence policy helpers shared by HostModel, Sidebar, Your Apps, and Chats.
 enum DeviceCoexistence {
+    /// The unified assistant picker controls Preview and the sole paired handset.
+    /// Count saved identities, including offline phones, so connection churn never
+    /// redirects a selection to a different person's phone. With several handsets
+    /// there is no implicit shared assistant scope, so only the source is changed.
+    static func assistantSelectionTargets(sourceKey: String, phones: [PairedPhone]) -> [String] {
+        guard phones.contains(where: { $0.key == sourceKey }) else { return [] }
+        let physical = phones.filter { !$0.isEmulator }
+        guard physical.count == 1 else { return [sourceKey] }
+        var targets = [sourceKey]
+        for phone in phones where phone.isEmulator || phone.key == physical[0].key {
+            if !targets.contains(phone.key) { targets.append(phone.key) }
+        }
+        return targets
+    }
+
+    /// Only this device's active chat is supplied to its assistant. Legacy lines
+    /// without a source cannot safely be attributed to a device.
+    static func conversationContext(sourceKey: String, lines: [SavedLine]) -> [SavedLine] {
+        var remaining = 32_000
+        var result: [SavedLine] = []
+        for line in lines.reversed() where line.sourceKey == sourceKey {
+            guard result.count < 80, remaining > 0 else { break }
+            guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let text = String(line.text.suffix(remaining))
+            result.append(SavedLine(user: line.user, text: text, at: line.at,
+                                    sourceKey: line.sourceKey, lineID: line.lineID))
+            remaining -= text.count
+        }
+        return result.reversed()
+    }
+
     /// The paired physical Violet phone (primary physical phone first, else first physical phone).
     static func physicalPhone(in phones: [PairedPhone]) -> PairedPhone? {
         phones.first { !$0.isEmulator && $0.isPrimary == true }
@@ -143,6 +174,20 @@ enum DeviceCoexistence {
         if !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Listening…" }
         if isReplying { return "Live · replying" }
         return hasMission ? "Mission · now" : "Now"
+    }
+}
+
+extension Saved {
+    /// Persist the complete assistant selection, even when the source already
+    /// uses it or a target has no running tenant. Reconnection loads this profile.
+    @discardableResult
+    mutating func selectConversationBackend(_ backend: String, sourceKey: String) -> [String] {
+        let targets = DeviceCoexistence.assistantSelectionTargets(sourceKey: sourceKey, phones: phones)
+        let keys = Set(targets)
+        for i in phones.indices where keys.contains(phones[i].key) {
+            phones[i].backend = backend
+        }
+        return targets
     }
 }
 

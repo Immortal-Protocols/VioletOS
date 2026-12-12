@@ -7,7 +7,7 @@ Launched by VoiceAgent.swift inside build/voice-env/bin/python:
 Runs the local MLX audio pipeline (Silero VAD, Nemotron/Parakeet ASR, Smart-Turn,
 Phonon TTS), manages voice identity, transcripts, and journal, and routes turns to:
   - Local Inkling 2 Mini on NanoServer (--local-only --nano-port PORT)
-  - Local Inkling 2 Mini (fast chat) + Codex CLI (tools, phone tasks, builds, journal)
+  - ChatGPT through Codex CLI (--assistant codex)
 
 Communicates with Violet Agent over length-prefixed stdin/stdout frames (frames.py).
 """
@@ -81,8 +81,10 @@ def seed_identity(profile: Path, name: str | None, voice: str | None) -> None:
     os.chmod(path, 0o600)
 
 
-def recent_conversation(directory: Path) -> list[dict[str, object]]:
-    """Read the redacted messages that were actually sent or heard."""
+def recent_conversation(directory: Path, conversation: str | None = None) -> list[dict[str, object]]:
+    """Read one explicitly identified conversation's redacted sent/heard messages."""
+    if not conversation:
+        return []
     path = directory.expanduser() / "conversations.sqlite3"
     if not path.is_file():
         return []
@@ -91,9 +93,9 @@ def recent_conversation(directory: Path) -> list[dict[str, object]]:
             rows = db.execute(
                 """
                 SELECT kind, data FROM events
-                WHERE session = 'conversation' AND kind IN ('user_message', 'assistant_heard')
+                WHERE conversation = ? AND session = 'conversation' AND kind IN ('user_message', 'assistant_heard')
                 ORDER BY seq DESC LIMIT 200
-                """
+                """, (conversation,)
             ).fetchall()
         history = []
         for kind, data in reversed(rows):
@@ -132,6 +134,8 @@ class VoiceServer:
         model_socket: str | None = None,
         on_model_disconnect=None,
         emulator_tools: bool = False,
+        assistant: str | None = None,
+        require_conversation: bool = False,
     ):
         from violet_voice.bus import Bus
         from violet_voice.phone import VioletPhone
@@ -140,7 +144,10 @@ class VoiceServer:
         from violet_voice.voice_identity import IdentityStore, VoiceIdentity
 
         self.profile = profile
-        self.local_only = local_only
+        self.assistant = assistant or ("local" if local_only else "codex")
+        if self.assistant not in ("local", "hybrid", "codex") or (local_only and self.assistant != "local"):
+            raise ValueError("Invalid assistant selection")
+        self.local_only = self.assistant == "local"
         self.nano_port = nano_port
         self.phone_control = phone_control
         self.emulator_tools = bool(emulator_tools)
@@ -168,6 +175,32 @@ class VoiceServer:
         self.ready = False
         self._stopping = threading.Event()
         self._load_s: dict[str, float] = {}
+        self._conversation_lock = threading.RLock()
+        self._conversation_ready = threading.Event()
+        self._conversation_lines = []
+        self._conductor_started = False
+        self.require_conversation = require_conversation
+
+    def set_conversation(self, lines) -> None:
+        if not isinstance(lines, list) or any(
+            not isinstance(row, dict) or type(row.get("user")) is not bool
+            or not isinstance(row.get("text"), str) for row in lines
+        ):
+            raise ValueError("Invalid conversation context")
+        history = [{"user": row["user"], "text": row["text"]} for row in lines if row["text"].strip()]
+        with self._conversation_lock:
+            if self.conductor is not None and self._conductor_started:
+                was_ready = self.ready
+                self.ready = False
+                self.conductor.set_conversation_context(history, reset=True)
+                self.ready = was_ready
+            self._conversation_lines = history
+            self._conversation_ready.set()
+
+    def submit_text(self, text: str, *, origin: str = "phone") -> None:
+        with self._conversation_lock:
+            if self.ready and self.conductor is not None:
+                self.conductor.inject_text_turn(text, origin=origin)
 
     def _step(self, name: str, detail: str, fn):
         self.bus.emit("status", state="loading", detail=detail)
@@ -196,7 +229,7 @@ class VoiceServer:
         from violet_voice.local_inkling import InklingUnavailable, LocalInklingChat
 
         try:
-            if not self.nano_port:
+            if self.assistant != "codex" and not self.nano_port:
                 raise InklingUnavailable("No local model server was configured")
             from violet_voice.conductor import LocalInklingConductor, VioletConductor
             from violet_voice.listener import Listener
@@ -238,6 +271,7 @@ class VoiceServer:
                 life=life,
             )
             conductor.bridge = self.bridge
+            conductor.assistant = self.assistant
             conductor.phone_control = self.phone_control
             conductor.emulator_tools = self.emulator_tools
             conductor.set_speak_mac_replies(self.speak_mac_replies)
@@ -258,18 +292,22 @@ class VoiceServer:
                 res, _ = conductor._conversation_tool(name, args)
                 return res
 
-            conductor.local = LocalInklingChat(
-                system=conductor.local_system,
-                port=self.nano_port,
-                history=recent_conversation(self.transcripts.directory),
-                local_only=self.local_only,
-                emulator_tools=self.emulator_tools,
-                tool_executor=exec_tool if self.local_only else None,
-                log=lambda line: print(line, flush=True),
-            )
+            if self.assistant != "codex":
+                conductor.local = LocalInklingChat(
+                    system=conductor.local_system,
+                    port=self.nano_port,
+                    history=[],
+                    local_only=self.local_only,
+                    emulator_tools=self.emulator_tools,
+                    tool_executor=exec_tool,
+                    log=lambda line: print(line, flush=True),
+                )
 
             self.conductor = conductor
-            self._step("inkling", "Checking Inkling 2 Mini", conductor.local.start)
+            if conductor.local is not None:
+                self._step("inkling", "Checking Inkling 2 Mini", conductor.local.start)
+            if self.require_conversation and not self._conversation_ready.wait(15):
+                raise RuntimeError("Active conversation context was not supplied")
             self._step("conductor", "Starting conversation engine", self._start_conductor)
 
             self.transport.on_mic = self.listener.push
@@ -298,7 +336,10 @@ class VoiceServer:
     def _start_conductor(self) -> None:
         if self._stopping.is_set():
             return
-        self.conductor.start()
+        with self._conversation_lock:
+            self.conductor.set_conversation_context(self._conversation_lines)
+            self.conductor.start()
+            self._conductor_started = True
 
     def shutdown(self) -> None:
         if self._stopping.is_set():
@@ -340,8 +381,9 @@ class VoiceServer:
                     self.conductor.on_listen(ListenEvent("noise"))
 
     def _on_listen(self, ev) -> None:
-        if self.conductor is not None:
-            self.conductor.on_listen(ev)
+        with self._conversation_lock:
+            if self.ready and self.conductor is not None:
+                self.conductor.on_listen(ev)
 
     def _on_phone(self, what: str, info: dict | None = None) -> None:
         if self.conductor is not None:
@@ -365,6 +407,8 @@ def main() -> int:
     ap.add_argument("--no-phone-control", action="store_true", help="Withhold phone_task and look_at_screen")
     ap.add_argument("--emulator-tools", action="store_true", help="Expose emulator_capability tool whenever the Preview emulator is available")
     ap.add_argument("--local-only", action="store_true", help="Use local Inkling 2 Mini for every turn (no Codex CLI)")
+    ap.add_argument("--assistant", choices=("local", "hybrid", "codex"), help="Explicit provider for every typed and voice turn")
+    ap.add_argument("--conversation-context-required", action="store_true", help="Wait for the host's active chat context before accepting turns")
     ap.add_argument(
         "--nano-port",
         type=int,
@@ -374,6 +418,10 @@ def main() -> int:
     a = ap.parse_args()
 
     local_only = a.local_only or os.environ.get("VIOLET_LOCAL_ONLY", "0") == "1"
+    if a.assistant in ("codex", "hybrid") and local_only:
+        ap.error("Cloud access conflicts with local-only mode")
+    if a.assistant is not None:
+        local_only = a.assistant == "local"
     emulator_tools = bool(a.emulator_tools or os.environ.get("VIOLET_EMULATOR_CAPABILITY") == "1")
     nano_port = a.nano_port or int(os.environ.get("VIOLET_NANO_PORT", "0"))
     profile = a.profile.expanduser()
@@ -384,9 +432,6 @@ def main() -> int:
     else:
         os.environ.setdefault("VIOLET_TRANSCRIPT_DIR", str(profile / "transcripts"))
     seed_identity(profile, a.name, a.voice)
-
-    history = recent_conversation(Path(os.environ["VIOLET_TRANSCRIPT_DIR"]).resolve())
-    frames.event(ev="bus", msg={"kind": "conversation_history", "lines": history})
 
     bridge = Bridge()
     stop_event = threading.Event()
@@ -400,6 +445,8 @@ def main() -> int:
         model_socket=a.model_socket,
         on_model_disconnect=stop_event.set,
         emulator_tools=emulator_tools,
+        assistant=a.assistant,
+        require_conversation=a.conversation_context_required,
     )
     server.bus.subscribe(lambda msg: msg.get("kind") in QUIET or frames.event(ev="bus", msg=msg))
 
@@ -427,9 +474,17 @@ def main() -> int:
                 server.transport.report(c.get("msg") or {})
             elif cmd == "speak_mac_replies":
                 server.set_speak_mac_replies(bool(c.get("on", False)))
+            elif cmd == "conversation":
+                try:
+                    server.set_conversation(c.get("lines"))
+                except Exception:
+                    server.ready = False
+                    traceback.print_exc()
+                    server.bus.emit("error", message="The active chat could not be prepared. Restart the assistant to try again.")
+                    server.bus.emit("status", state="loading", detail="Active chat setup failed")
             elif cmd == "text" and conductor is not None:
                 origin = str(c.get("origin") or "phone")
-                conductor.inject_text_turn(str(c.get("text", "")), origin=origin)
+                server.submit_text(str(c.get("text", "")), origin=origin)
             elif cmd == "interrupt" and conductor is not None:
                 conductor._background(conductor._interrupt_reply, "phone tap")
             elif cmd == "rename" and conductor is not None and conductor.identity is not None:
@@ -452,7 +507,7 @@ def main() -> int:
         stop_event.set()
 
     threading.Thread(target=commands, name="violet-frames", daemon=True).start()
-    print(f"[violet] voice server; profile {profile}; mode={'local-inkling' if local_only else 'inkling+codex'}", flush=True)
+    print(f"[violet] voice server; profile {profile}; mode={server.assistant}", flush=True)
     server.start()
     while not stop_event.wait(0.5):
         pass

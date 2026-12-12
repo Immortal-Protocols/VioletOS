@@ -18,7 +18,8 @@ final class MacChat: ObservableObject {
                                 workspace: AppDelegate.shared.support.appendingPathComponent("mac-chat"))
 
     /// the current chat's words, kept on disk so quitting the app never loses them
-    @Published private(set) var lines: [Line] = [] { didSet { if lines != oldValue { saveLines() } } }
+    @Published private(set) var lines: [Line] = [] { didSet { if lines != oldValue { saveLines(); onConversationChanged?(lines) } } }
+    var onConversationChanged: (([Line]) -> Void)?
     /// the ChatGPT account this Mac is signed in with (its email), once ChatGPT has started
     @Published private(set) var account: String?
     /// an earlier chat taken up again: what was said, for ChatGPT with the next message
@@ -243,7 +244,7 @@ final class MacChat: ObservableObject {
         c.use(model: model)
         c.modelPerTurn = true
         c.onModels = { [weak self] list in
-            guard let self else { return }
+            guard let self, self.codex === c else { return }
             self.models = list.compactMap { m in
                 guard let id = m["id"] as? String else { return nil }
                 let offered = ((m["supportedReasoningEfforts"] as? [[String: Any]]) ?? []).compactMap { $0["reasoningEffort"] as? String }
@@ -254,7 +255,7 @@ final class MacChat: ObservableObject {
             if !self.models.contains(where: { $0.id == self.model }) { self.model = c.model }
         }
         c.onDelta = { [weak self] item, delta in
-            guard let self else { return }
+            guard let self, self.codex === c else { return }
             self.partial[item, default: ""] += delta
             // the build line is for the app, not for reading: it never shows while the answer streams
             let shown = Self.split(self.partial[item] ?? "").text
@@ -263,7 +264,7 @@ final class MacChat: ObservableObject {
             self.streaming = shown
         }
         c.onMessage = { [weak self] item, text in
-            guard let self else { return }
+            guard let self, self.codex === c else { return }
             self.partial.removeValue(forKey: item)
             let suppressProposal = Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
             if let listener = self.listener {
@@ -281,7 +282,7 @@ final class MacChat: ObservableObject {
                                    plan: proposal == nil ? Self.plan(text) : nil))
         }
         c.onTurnEnd = { [weak self] ok in
-            guard let self else { return }
+            guard let self, self.codex === c else { return }
             self.turnTools.removeAll()
             self.turnLineIDs.removeAll()
             if let listener = self.listener {
@@ -310,7 +311,8 @@ final class MacChat: ObservableObject {
         status = .starting
         let launchCodex = {
             c.start(login: login, account: { [weak self, weak c] signedIn in
-                if !signedIn { self?.status = .signIn; self?.account = nil } else { self?.account = c?.accountEmail }
+                guard let self, let c, self.codex === c else { return }
+                if !signedIn { self.status = .signIn; self.account = nil } else { self.account = c.accountEmail }
             }, ready: { [weak self] error in
                 guard let self, self.codex === c else { return }
                 if let error {
@@ -425,6 +427,29 @@ final class MacChat: ObservableObject {
         if shouldRestart {
             start()
         }
+    }
+
+    /// End this provider session without discarding the visible current chat.
+    func pause() {
+        let previous = codex
+        codex = nil
+        previous?.interrupt()
+        previous?.stop()
+        if status != .signIn { status = .off }
+        waiting = []
+        queued = []
+        streaming = nil
+        thinking = nil
+        partial = [:]
+        listener = nil
+        turnTools.removeAll()
+        turnLineIDs.removeAll()
+    }
+
+    /// A private device chat receives only that device's current conversation.
+    func setConversationContext(_ saved: [SavedLine]) {
+        pause()
+        earlier = saved.isEmpty ? nil : saved.map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
     }
 
     /// Takes up an earlier chat: its words stand again and the next message carries them to ChatGPT.

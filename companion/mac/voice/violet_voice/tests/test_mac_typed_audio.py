@@ -9,6 +9,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 try:
@@ -146,6 +147,75 @@ def _wait_for(predicate, timeout: float = 3.0) -> bool:
     return False
 
 
+class ActiveConversationContextTests(unittest.TestCase):
+    def test_voice_startup_uses_latest_explicit_context_before_starting(self):
+        from violet_voice.host import VoiceServer
+        with tempfile.TemporaryDirectory() as tmp:
+            server = VoiceServer(Path(tmp), voice=None, local_only=True, nano_port=1234,
+                                 phone_control=False, bridge=_FakeBridge(), require_conversation=True)
+            self.addCleanup(server.transcripts.close)
+            first = [{"user": True, "text": "old selected chat"}]
+            server.set_conversation(first)
+            current = [{"user": True, "text": "current chat"}, {"user": False, "text": "current reply"}]
+            server.set_conversation(current)
+            current[0]["text"] = "caller mutation"
+            self.assertTrue(server._conversation_ready.is_set())
+            conductor = Mock()
+            server.conductor = conductor
+            order = []
+            conductor.set_conversation_context.side_effect = lambda rows, **kw: order.append(("context", rows))
+            conductor.start.side_effect = lambda: order.append(("start", None))
+            server._start_conductor()
+            self.assertEqual(order, [("context", [{"user": True, "text": "current chat"},
+                                                   {"user": False, "text": "current reply"}]),
+                                     ("start", None)])
+            conductor.set_conversation_context.reset_mock()
+            server.set_conversation([])
+            conductor.set_conversation_context.assert_called_once_with([], reset=True)
+            for bad in (None, {}, [{"user": 1, "text": "bad role"}], [{"user": True, "text": 3}]):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    server.set_conversation(bad)
+            self.assertEqual(server._conversation_lines, [])
+
+    def test_failed_context_switch_blocks_following_typed_and_voice_turns(self):
+        from violet_voice.host import VoiceServer
+        with tempfile.TemporaryDirectory() as tmp:
+            server = VoiceServer(Path(tmp), voice=None, local_only=True, nano_port=1234,
+                                 phone_control=False, bridge=_FakeBridge())
+            self.addCleanup(server.transcripts.close)
+            server.conductor = Mock()
+            server._conductor_started = True
+            server.ready = True
+            server.conductor.set_conversation_context.side_effect = RuntimeError("cannot open new context")
+            with self.assertRaises(RuntimeError):
+                server.set_conversation([])
+            self.assertFalse(server.ready)
+            server.submit_text("should wait for a valid context", origin="mac_text")
+            server._on_listen(ListenEvent("turn_end", text="voice should wait too"))
+            server.conductor.inject_text_turn.assert_not_called()
+            server.conductor.on_listen.assert_not_called()
+
+    def test_transcript_restore_requires_an_explicit_chat_in_the_same_profile(self):
+        from violet_voice.host import recent_conversation
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Transcripts(Path(tmp) / "phone-a")
+            second = Transcripts(Path(tmp) / "phone-b")
+            self.addCleanup(first.close)
+            self.addCleanup(second.close)
+            old = first.new("local")
+            first.append(old, "conversation", "user_message", {"text": "old chat private"})
+            current = first.new("codex")
+            first.append(current, "conversation", "user_message", {"text": "active question"})
+            first.append(current, "app-1", "assistant_heard", {"text": "background app task"})
+            first.append(current, "conversation", "assistant_heard", {"text": "active answer"})
+            second.append(current, "conversation", "user_message", {"text": "other phone private"})
+            self.assertEqual(recent_conversation(first.directory), [])
+            self.assertEqual(recent_conversation(first.directory, "absent"), [])
+            self.assertEqual(recent_conversation(first.directory, current),
+                             [{"user": True, "text": "active question"},
+                              {"user": False, "text": "active answer"}])
+
+
 class MacTypedAudioTests(unittest.TestCase):
     def _make_conductor(self, replies: list[str]):
         tmp = tempfile.TemporaryDirectory()
@@ -210,7 +280,7 @@ class MacTypedAudioTests(unittest.TestCase):
         # Transcript DB kept both user and assistant messages for restore.
         from violet_voice.host import recent_conversation
 
-        history = recent_conversation(transcripts.directory)
+        history = recent_conversation(transcripts.directory, conductor.conversation)
         texts = [row["text"] for row in history]
         self.assertIn("Build a daily quote app", texts)
         self.assertIn("Starting your daily quote app build now.", texts)
