@@ -175,7 +175,7 @@ class ToolchainDiscoveryTests(unittest.TestCase):
                 split_resources=app_root / "Resources/toolchain",
             )
             env = {"PATH": "/usr/bin:/bin"}
-            with patch.object(tc, "XCODE_SDK_GLOBS", ()):
+            with patch.object(tc.sys, "platform", "darwin"), patch.object(tc, "XCODE_SDK_GLOBS", ()):
                 built = tc.apply_build_env(env, repo=runtime)
             self.assertEqual(built["VIOLET_TOOLCHAIN_DIR"], str(helpers_tc))
             self.assertEqual(built["RUSTC"], str(helpers_tc / "bin/rustc"))
@@ -198,6 +198,7 @@ class ToolchainDiscoveryTests(unittest.TestCase):
                              helpers_tc / "lib/clang/19/lib/linux/libclang_rt.builtins-aarch64-android.a")
             self.assertEqual(tc.find_cargo_home(repo=runtime, env=env), helpers_tc / "cargo-home")
 
+    @patch.object(tc.sys, "platform", "darwin")
     def test_host_cc_linker_with_xcode_sdk_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -358,6 +359,7 @@ class AgentBuildAndEmuTests(unittest.TestCase):
 
             work = base / "Application Support/Violet Agent/studio-workspace"
             with patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "VIOLET_CAS_DIR": str(base / "cas")}, clear=True), \
+                    patch.object(tc.sys, "platform", "darwin"), \
                     patch.object(agent_build, "ROOT", repo), \
                     patch.object(agent_build, "TEMPLATE", repo / "tools/agent-workspace"), \
                     patch.object(build_initfs, "ROOT", repo), \
