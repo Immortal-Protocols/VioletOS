@@ -194,6 +194,22 @@ impl Layout {
         added
     }
 
+    /// Used when Phone Twin just wrote a mirrored `/data/home.layout` from the physical phone:
+    /// preserve the phone's exact `order`, `hidden`, `sizes`, and `new_apps` verbatim without
+    /// un-hiding apps, marking them `New`, or shoving them to index 0.
+    pub fn sync_mirrored_installations(&mut self, installed: &[App]) {
+        if installed.is_empty() {
+            return;
+        }
+        let image = read_image_apps();
+        let external = |app: &&App| !image.contains(&app.name) && !protected(&app.name);
+        let current: HashSet<_> = installed.iter().filter(external).map(|app| app.name.clone()).collect();
+        if self.known_installed.as_ref() != Some(&current) {
+            self.known_installed = Some(current);
+            let _ = self.save();
+        }
+    }
+
     fn update_installations(&mut self, installed: &[App], image: &HashSet<String>) -> (bool, bool) {
         if installed.is_empty() {
             return (false, false);

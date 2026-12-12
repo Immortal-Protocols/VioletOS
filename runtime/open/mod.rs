@@ -1981,6 +1981,7 @@ impl Runtime {
                 entries.insert(String::from(k), String::from(v));
             }
         }
+        let has_twin_layout = twin_home_layout.is_some();
         if let Some(layout_json) = twin_home_layout {
             let _ = self.fs.replace("/data/home.layout", layout_json.as_bytes(), now);
         } else {
@@ -1990,7 +1991,12 @@ impl Runtime {
         let bumped_rev = old_rev.max(new_rev).saturating_add(1);
         let mut rev_str = String::new();
         twin::push_u64(&mut rev_str, bumped_rev);
-        entries.insert(String::from("fp.rev"), rev_str);
+        entries.insert(String::from("fp.rev"), rev_str.clone());
+        if has_twin_layout {
+            entries.insert(String::from("twin.layout_rev"), rev_str);
+        } else {
+            entries.remove("twin.layout_rev");
+        }
 
         let mut merged = String::new();
         for (k, v) in entries {

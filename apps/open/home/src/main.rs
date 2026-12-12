@@ -1020,7 +1020,21 @@ fn main() {
     mac_offer::show(s.mac_offer.as_ref());
     build::show(s.build.as_ref());
     let mut installed=s.apps.clone();
-    home.layout.record_installations(&installed);
+    let read_twin_layout_rev = || {
+        let raw = violet::sys("get twin.layout_rev");
+        let t = raw.trim();
+        if t.is_empty() || t == "empty" || t == "-" || t.starts_with("error") {
+            String::new()
+        } else {
+            t.to_string()
+        }
+    };
+    let mut last_twin_layout_rev = read_twin_layout_rev();
+    if !last_twin_layout_rev.is_empty() {
+        home.layout.sync_mirrored_installations(&installed);
+    } else {
+        home.layout.record_installations(&installed);
+    }
     let mut visit=0usize;
     home.index=violet::faceplate::look().is("home","index");
     pull::read_spring();
@@ -1321,7 +1335,16 @@ fn main() {
                 let build_moved = take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
                 // the games their owner put on Home in the Arcade (or took off) since
                 home.layout.games=games::read();
-                install_arrival_pending |= home.layout.record_installations(&installed);
+                let cur_twin_rev = read_twin_layout_rev();
+                if !cur_twin_rev.is_empty() && cur_twin_rev != last_twin_layout_rev {
+                    last_twin_layout_rev = cur_twin_rev;
+                    home.layout = edit::Layout::load();
+                    home.layout.sync_mirrored_installations(&installed);
+                } else if !cur_twin_rev.is_empty() {
+                    home.layout.sync_mirrored_installations(&installed);
+                } else {
+                    install_arrival_pending |= home.layout.record_installations(&installed);
+                }
                 if install_arrival_pending {
                     home.scroll = 0.0;
                     grid.set(0.0);
@@ -1498,7 +1521,16 @@ fn main() {
                 let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
                 let moved = take_mac_offer(&mut home, &mut s, next_offer)
                     | take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
-                install_arrival_pending |= home.layout.record_installations(&installed);
+                let cur_twin_rev = read_twin_layout_rev();
+                if !cur_twin_rev.is_empty() && cur_twin_rev != last_twin_layout_rev {
+                    last_twin_layout_rev = cur_twin_rev;
+                    home.layout = edit::Layout::load();
+                    home.layout.sync_mirrored_installations(&installed);
+                } else if !cur_twin_rev.is_empty() {
+                    home.layout.sync_mirrored_installations(&installed);
+                } else {
+                    install_arrival_pending |= home.layout.record_installations(&installed);
+                }
                 if install_arrival_pending && !home.editing && !home.searching && drag.is_none() {
                     home.scroll = 0.0;
                     grid.set(0.0);
