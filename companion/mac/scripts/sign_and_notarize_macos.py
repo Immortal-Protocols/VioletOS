@@ -69,6 +69,16 @@ CODEX_ENTITLEMENTS_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 """
 
+RUSTC_ENTITLEMENTS_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+</dict>
+</plist>
+"""
+
 
 class Runner:
     def __init__(self, log_dir: Path):
@@ -245,12 +255,58 @@ def git_head_commit(repo_dir: Path) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def collect_sign_targets(
+    app: Path,
+    *,
+    exclude_files: set[Path] | None = None,
+    bundle_suffixes: tuple[str, ...] = BUNDLE_SUFFIXES,
+) -> tuple[list[Path], list[Path]]:
+    """Collect real Mach-O files and nested bundles deepest-first, ignoring symlinks and deduping realpaths."""
+    excluded = {p.resolve() for p in (exclude_files or set())}
+    machos: list[Path] = []
+    bundles: list[Path] = []
+    seen_real_files: set[Path] = set()
+    seen_real_dirs: set[Path] = set()
+
+    for root, dirs, files in os.walk(app, followlinks=False):
+        root_p = Path(root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            dp = root_p / d
+            if dp.is_symlink():
+                continue
+            rd = dp.resolve()
+            if rd in seen_real_dirs:
+                continue
+            seen_real_dirs.add(rd)
+            if dp.name.endswith(bundle_suffixes):
+                bundles.append(dp)
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for name in sorted(files):
+            p = root_p / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            rp = p.resolve()
+            if rp in excluded or rp in seen_real_files:
+                continue
+            if inspect_macho(p) is not None:
+                seen_real_files.add(rp)
+                machos.append(p)
+
+    machos.sort(key=lambda p: (len(p.parts), str(p)), reverse=True)
+    bundles.sort(key=lambda p: (len(p.parts), str(p)), reverse=True)
+    return machos, bundles
+
+
 def sign_bundle_inside_out(
     runner: Runner,
     app: Path,
     identity: str,
     app_entitlements: Path,
     codex_entitlements: Path,
+    rustc_entitlements: Path | None = None,
 ) -> dict:
     # 1. Strip debug symbols (-S) from main app executable so no /Users/<dev> OSO stabs remain
     info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
@@ -262,13 +318,17 @@ def sign_bundle_inside_out(
 
     # 3. Collect all Mach-O files inside the app EXCEPT the main executable and Sparkle.framework/**
     # (Sparkle.framework has nested executables/bundles that must be signed strictly bottom-up).
-    all_machos = [
-        p
-        for p in app.rglob("*")
-        if not p.is_symlink() and p.is_file() and p != main_exec and inspect_macho(p) is not None
-    ]
-    all_machos.sort(key=lambda p: (len(p.parts), str(p)), reverse=True)
+    all_machos, nested_bundles = collect_sign_targets(app, exclude_files={main_exec})
     leaf_machos = [p for p in all_machos if "Contents/Frameworks/Sparkle.framework/" not in p.as_posix()]
+
+    temp_ent_dir: tempfile.TemporaryDirectory | None = None
+    active_rustc_ent = rustc_entitlements
+    if active_rustc_ent is None and any(
+        p.relative_to(app).as_posix() == "Contents/Helpers/toolchain/bin/rustc" for p in leaf_machos
+    ):
+        temp_ent_dir = tempfile.TemporaryDirectory(prefix="violet-rustc-ent-")
+        active_rustc_ent = Path(temp_ent_dir.name) / "rustc-helper.entitlements"
+        active_rustc_ent.write_text(RUSTC_ENTITLEMENTS_PLIST, encoding="utf-8")
 
     def _sign_leaf(p: Path) -> None:
         cmd = [
@@ -280,31 +340,41 @@ def sign_bundle_inside_out(
             "--options",
             "runtime",
         ]
+        rel = p.relative_to(app).as_posix()
         if p.name.startswith("codex"):
             cmd += ["--entitlements", str(codex_entitlements)]
         elif p.name == "qemu-system-aarch64":
             cmd += ["--entitlements", str(QEMU_ENTITLEMENTS_PATH)]
+        elif rel == "Contents/Helpers/toolchain/bin/rustc":
+            assert active_rustc_ent is not None
+            cmd += ["--entitlements", str(active_rustc_ent)]
         cmd.append(str(p))
         runner.run("sign-machos", cmd, retries=4)
 
-    if leaf_machos:
-        # Cap TSA concurrent timestamp calls at 6 workers with retry/backoff to avoid Apple TSA 429/503
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(leaf_machos))) as pool:
-            list(pool.map(_sign_leaf, leaf_machos))
+    try:
+        if leaf_machos:
+            from itertools import groupby
 
-    # 3b. If the bundled emulator is present, refresh manifest.json SHA-256 digests
-    # now that qemu-system-aarch64 has its final Developer ID signature, BEFORE
-    # signing the top-level app bundle (which seals Contents/Resources/).
+            # Cap TSA concurrent timestamp calls at 6 workers with retry/backoff to avoid Apple TSA 429/503
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(leaf_machos))) as pool:
+                for _depth, group_iter in groupby(leaf_machos, key=lambda p: len(p.parts)):
+                    list(pool.map(_sign_leaf, list(group_iter)))
+    finally:
+        if temp_ent_dir is not None:
+            temp_ent_dir.cleanup()
+
+    # 3b. If the bundled emulator or toolchain is present, refresh manifest.json SHA-256 digests
+    # now that Mach-Os have their final Developer ID signatures, BEFORE signing the top-level app bundle.
     if (app / "Contents" / "Resources" / "Emulator" / "manifest.json").is_file():
         refresh_emulator_manifest(app)
+    if (app / "Contents" / "Resources" / "toolchain" / "manifest.json").is_file():
+        try:
+            import bundle_toolchain
+            bundle_toolchain.refresh_manifest(app)
+        except ImportError:
+            pass
 
     # 4. Sign non-Sparkle nested bundles strictly deepest-depth-first (same depth runs in parallel)
-    nested_bundles = [
-        p
-        for p in app.rglob("*")
-        if not p.is_symlink() and p.is_dir() and p.name.endswith(BUNDLE_SUFFIXES)
-    ]
-    nested_bundles.sort(key=lambda p: (len(p.parts), str(p)), reverse=True)
     non_sparkle_bundles = [b for b in nested_bundles if "Contents/Frameworks/Sparkle.framework" not in b.as_posix()]
     if non_sparkle_bundles:
         from itertools import groupby
@@ -388,20 +458,40 @@ def sign_bundle_inside_out(
 
 
 def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
-    targets = [
-        p
-        for p in sorted(app.rglob("*"))
-        if not p.is_symlink()
-        and p.is_file()
-        and (
-            p.name.startswith("codex")
-            or p.name.startswith("gh-")
-            or p.name == "gh"
-            or p.name == "qemu-system-aarch64"
-            or p.name == "violet-glass"
-        )
-        and inspect_macho(p) is not None
-    ]
+    targets: list[Path] = []
+    seen_targets: set[Path] = set()
+    for root, dirs, files in os.walk(app, followlinks=False):
+        root_p = Path(root)
+        dirs[:] = sorted(d for d in dirs if not (root_p / d).is_symlink())
+        for name in sorted(files):
+            p = root_p / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            if (
+                name.startswith("codex")
+                or name.startswith("gh-")
+                or name == "gh"
+                or name == "qemu-system-aarch64"
+                or name == "violet-glass"
+                or name == "emulator-supervisor"
+            ) and inspect_macho(p) is not None:
+                rp = p.resolve()
+                if rp not in seen_targets:
+                    seen_targets.add(rp)
+                    targets.append(p)
+
+    tc_bin = app / "Contents" / "Helpers" / "toolchain" / "bin"
+    for tool_name in ("rustc", "cargo", "clang"):
+        cand = tc_bin / tool_name
+        if cand.exists():
+            resolved = cand.resolve()
+            if resolved.is_file() and inspect_macho(resolved) is not None:
+                # Invoke via cand path so symlinked wrappers like clang -> clang-19 preserve argv[0].
+                if cand not in targets and resolved not in seen_targets:
+                    seen_targets.add(resolved)
+                    targets.append(cand)
+                elif resolved in seen_targets and cand not in targets:
+                    targets.append(cand)
     if not targets:
         return []
 
@@ -592,9 +682,11 @@ def main() -> int:
     runner.steps.append({"step": "copy-app", "returncode": 0, "seconds": round(time.time() - t_cp, 2)})
     (logs_dir / "steps.json").write_text(json.dumps(runner.steps, indent=2) + "\n", encoding="utf-8")
 
-    # Write deterministic codex helper entitlements to logs_dir for full auditability
+    # Write deterministic helper entitlements to logs_dir for full auditability
     codex_ent_path = logs_dir / "codex-helper.entitlements"
     codex_ent_path.write_text(CODEX_ENTITLEMENTS_PLIST, encoding="utf-8")
+    rustc_ent_path = logs_dir / "rustc-helper.entitlements"
+    rustc_ent_path.write_text(RUSTC_ENTITLEMENTS_PLIST, encoding="utf-8")
 
     # Sign inside-out (strips main binary debug symbols, clears xattrs, signs Mach-Os -> bundles -> app)
     print("[release] Stripping debug symbols, clearing xattrs, and signing inside-out...")
@@ -604,6 +696,7 @@ def main() -> int:
         args.identity,
         entitlements,
         codex_ent_path,
+        rustc_entitlements=rustc_ent_path,
     )
 
     # Scan signed bundle (checks Info.plist, no dev paths, dylibs, signatures, entitlements, xattrs)

@@ -13,6 +13,7 @@ Checks:
   - Every Mach-O binary & nested bundle: valid codesign, TeamIdentifier, Developer ID authority, Hardened Runtime, secure timestamp, no ad-hoc
   - Top-level app: codesign --verify --deep --strict --verbose=4, expected entitlements, NO com.apple.security.get-task-allow
   - Bundled codex binary: preserves com.apple.security.cs.allow-jit & com.apple.security.cs.allow-unsigned-executable-memory
+  - Bundled rustc binary: preserves com.apple.security.cs.disable-library-validation and NO get-task-allow
   - Absence of quarantine/Finder/resource-fork xattrs
 """
 from __future__ import annotations
@@ -21,6 +22,7 @@ import argparse
 import concurrent.futures
 import getpass
 import json
+import os
 import plistlib
 import re
 import subprocess
@@ -236,103 +238,126 @@ def scan_bundle(
     nested_bundles = []
     file_count = 0
     user_path_hits = {}
+    seen_real_files: set[Path] = set()
 
-    for p in sorted(app.rglob("*")):
-        rel = p.relative_to(app).as_posix()
-
-        # Check forbidden directory names
-        if p.is_dir() and not p.is_symlink():
-            if p.name in FORBIDDEN_FILENAMES or (
-                p.name.lower() in ("tests", "test") and "violet-runtime" in rel
-            ):
-                problems.append(f"Forbidden directory in bundle: {rel}")
-            if p.name.endswith(BUNDLE_SUFFIXES):
-                nested_bundles.append(p)
-            continue
-
-        if p.is_symlink() or not p.is_file():
-            continue
-
-        file_count += 1
-        base = p.name
-
-        if base in FORBIDDEN_FILENAMES:
-            problems.append(f"Forbidden file in bundle: {rel}")
-        if base.lower().endswith(FORBIDDEN_SUFFIXES):
-            problems.append(f"Forbidden key/bytecode file in bundle: {rel}")
-        if FORBIDDEN_TEST_RE.search(rel):
-            problems.append(f"Test file in bundle: {rel}")
-
-        # Nested archives containing Mach-O binaries break or bloat notarization
-        if base.lower().endswith((".zip", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar")):
-            archive_machos = inspect_archive_for_macho(p)
-            if archive_machos:
-                problems.append(
-                    f"Archive inside bundle contains Mach-O binaries ({archive_machos[:3]}): {rel}"
-                )
-
-        # In-process Mach-O header/load-command parsing (no lipo/otool subprocesses)
-        minfo = inspect_macho(p)
-        macho = minfo is not None
-
-        # Chunked scan for /Users/<name> leaks and forbidden terms (avoids loading 274M+ blobs into RAM)
-        is_third_party_cli = macho and (
-            base.startswith("codex") or base.startswith("gh-") or base == "gh"
-        )
-        is_guest_image = rel.startswith("Contents/Resources/Emulator/image/")
-        found_users = scan_user_paths(p, USER_PATH_RE)
-        for uname in found_users:
-            if is_third_party_cli and uname == "runner":
+    for root, dirs, files in os.walk(app, followlinks=False):
+        root_p = Path(root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            dp = root_p / d
+            # Never follow or count symlinked directories (e.g. split toolchain symlinks).
+            if dp.is_symlink():
                 continue
-            # Python's stdlib ntpath.py docstring contains splitroot('C:/Users/Barney').
-            if is_guest_image and uname == "Barney":
-                continue
-            user_path_hits.setdefault(f"/Users/{uname}", []).append(rel)
-            if is_guest_image and allow_guest_image_paths:
-                warnings.append(f"Guest image build path '/Users/{uname}' in {rel} (allowed for local preview)")
-            else:
-                problems.append(f"Developer path '/Users/{uname}' found in {rel}")
-
-        if forbidden_terms_bytes:
-            low = p.read_bytes().lower()
-            for term in forbidden_terms_bytes:
-                if term in low:
-                    problems.append(f"Forbidden term {term.decode('utf-8', 'replace')!r} in {rel}")
-
-        if macho and minfo is not None:
-            archs = minfo["archs"]
-            libs = minfo.get("all_libs", minfo["libs"])
-            bad_libs = [lib for lib in libs if not lib.startswith(ALLOWED_DYLIB_PREFIXES)]
-            if bad_libs:
-                problems.append(f"Non-system dynamic library deps in {rel}: {bad_libs}")
-            minos = minfo["minos"]
-
-            if expected_arch not in archs:
-                problems.append(f"Mach-O missing {expected_arch} slice ({archs}): {rel}")
-            elif (
-                expected_arch == "arm64"
-                and archs != ["arm64"]
-                and not rel.startswith("Contents/Frameworks/libswift")
+            rel_d = dp.relative_to(app).as_posix()
+            if dp.name in FORBIDDEN_FILENAMES or (
+                dp.name.lower() in ("tests", "test") and "violet-runtime" in rel_d
             ):
-                warnings.append(f"Mach-O has extra architectures ({archs}): {rel}")
+                problems.append(f"Forbidden directory in bundle: {rel_d}")
+            if dp.name.endswith(BUNDLE_SUFFIXES):
+                nested_bundles.append(dp)
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
 
-            if not rel.startswith(ALLOWED_CODE_DIRS):
-                msg = f"Mach-O binary placed outside standard code dirs: {rel}"
-                if allow_resource_macho:
-                    warnings.append(msg)
+        for name in sorted(files):
+            p = root_p / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            rp = p.resolve()
+            if rp in seen_real_files:
+                continue
+            seen_real_files.add(rp)
+
+            rel = p.relative_to(app).as_posix()
+            file_count += 1
+            base = p.name
+
+            if base in FORBIDDEN_FILENAMES:
+                problems.append(f"Forbidden file in bundle: {rel}")
+            if base.lower().endswith(FORBIDDEN_SUFFIXES):
+                problems.append(f"Forbidden key/bytecode file in bundle: {rel}")
+            if FORBIDDEN_TEST_RE.search(rel):
+                problems.append(f"Test file in bundle: {rel}")
+
+            # Nested archives containing Mach-O binaries break or bloat notarization
+            if base.lower().endswith((".zip", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar")):
+                archive_machos = inspect_archive_for_macho(p)
+                if archive_machos:
+                    problems.append(
+                        f"Archive inside bundle contains Mach-O binaries ({archive_machos[:3]}): {rel}"
+                    )
+
+            # In-process Mach-O header/load-command parsing (no lipo/otool subprocesses)
+            minfo = inspect_macho(p)
+            macho = minfo is not None
+
+            # Chunked scan for /Users/<name> leaks and forbidden terms (avoids loading 274M+ blobs into RAM)
+            is_third_party_cli = macho and (
+                base.startswith("codex") or base.startswith("gh-") or base == "gh"
+            )
+            is_toolchain = rel.startswith((
+                "Contents/Helpers/toolchain/",
+                "Contents/Resources/toolchain/",
+            ))
+            is_guest_image = rel.startswith("Contents/Resources/Emulator/image/")
+            found_users = scan_user_paths(p, USER_PATH_RE)
+            for uname in found_users:
+                if is_third_party_cli and uname == "runner":
+                    continue
+                if is_toolchain and uname == "runner":
+                    continue
+                # Python's stdlib ntpath.py docstring contains '/Users/Barney'.
+                if (is_guest_image or (is_toolchain and base == "ntpath.py")) and uname == "Barney":
+                    continue
+                user_path_hits.setdefault(f"/Users/{uname}", []).append(rel)
+                if is_guest_image and allow_guest_image_paths:
+                    warnings.append(f"Guest image build path '/Users/{uname}' in {rel} (allowed for local preview)")
                 else:
-                    problems.append(msg)
+                    problems.append(f"Developer path '/Users/{uname}' found in {rel}")
 
-            rec = {
-                "path": rel,
-                "size_bytes": p.stat().st_size,
-                "archs": archs,
-                "minos": minos,
-                "dylib_count": len(libs),
-                "bad_dylibs": bad_libs,
-            }
-            macho_records.append(rec)
-            macho_candidates.append((p, rel, base, rec))
+            if forbidden_terms_bytes:
+                low = p.read_bytes().lower()
+                for term in forbidden_terms_bytes:
+                    if term in low:
+                        problems.append(f"Forbidden term {term.decode('utf-8', 'replace')!r} in {rel}")
+
+            if macho and minfo is not None:
+                archs = minfo["archs"]
+                libs = minfo.get("all_libs", minfo["libs"])
+                bad_libs = [lib for lib in libs if not lib.startswith(ALLOWED_DYLIB_PREFIXES)]
+                if bad_libs:
+                    problems.append(f"Non-system dynamic library deps in {rel}: {bad_libs}")
+                minos = minfo["minos"]
+
+                if expected_arch not in archs:
+                    problems.append(f"Mach-O missing {expected_arch} slice ({archs}): {rel}")
+                elif (
+                    expected_arch == "arm64"
+                    and archs != ["arm64"]
+                    and not rel.startswith("Contents/Frameworks/libswift")
+                ):
+                    warnings.append(f"Mach-O has extra architectures ({archs}): {rel}")
+
+                if not rel.startswith(ALLOWED_CODE_DIRS):
+                    msg = f"Mach-O binary placed outside standard code dirs: {rel}"
+                    if allow_resource_macho:
+                        warnings.append(msg)
+                    else:
+                        problems.append(msg)
+
+                rec = {
+                    "path": rel,
+                    "size_bytes": p.stat().st_size,
+                    "archs": archs,
+                    "minos": minos,
+                    "dylib_count": len(libs),
+                    "bad_dylibs": bad_libs,
+                }
+                macho_records.append(rec)
+                macho_candidates.append((p, rel, base, rec))
+
+    macho_records.sort(key=lambda r: r["path"])
+    macho_candidates.sort(key=lambda item: item[1])
+    nested_bundles.sort(key=lambda b: b.relative_to(app).as_posix())
 
     # 3. Verify Mach-O signatures, nested bundles, and top-level app in parallel when --verify-signed
     nested_bundle_records = []
@@ -376,6 +401,10 @@ def scan_bundle(
                 ):
                     if not ents.get(req_ent):
                         local_probs.append(f"Missing required entitlement {req_ent} on {rel}")
+            if rel == "Contents/Helpers/toolchain/bin/rustc":
+                req_ent = "com.apple.security.cs.disable-library-validation"
+                if not ents.get(req_ent):
+                    local_probs.append(f"Missing required entitlement {req_ent} on {rel}")
             return rel, err, cs, local_probs
 
         def _inspect_bundle(b: Path) -> tuple[dict, list[str]]:
@@ -405,6 +434,9 @@ def scan_bundle(
 
         for _rel, _err, _cs, mprobs in macho_futs:
             problems.extend(mprobs)
+        rustc_path = app / "Contents" / "Helpers" / "toolchain" / "bin" / "rustc"
+        if rustc_path.is_symlink():
+            problems.append("Contents/Helpers/toolchain/bin/rustc must be a real Mach-O file, not a symlink")
         for rec_b, bprobs in bundle_futs:
             nested_bundle_records.append(rec_b)
             problems.extend(bprobs)
