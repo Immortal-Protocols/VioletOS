@@ -1296,7 +1296,7 @@ impl Runtime {
     }
 
     /// Titles from /apps/.home ("name<TAB>title" lines), for the apps that have one.
-    fn titles(&self) -> Vec<(String, String)> {
+    pub(super) fn titles(&self) -> Vec<(String, String)> {
         let Some(home) = self.fs.contents("/apps/.home") else { return Vec::new() };
         core::str::from_utf8(home)
             .unwrap_or("")
@@ -2516,7 +2516,9 @@ impl Runtime {
 
     pub fn event(&mut self, i: usize, e: InputEvent) {
         if self.foreground == Some(i) && matches!(e.kind, EVENT_TOUCH_DOWN | EVENT_TOUCH_UP) {
-            self.frames.input_delivered(sys::now_ns());
+            let now = sys::now_ns();
+            self.frames.input_delivered(now);
+            self.shm.note_touch_delivered(now);
         }
         if self.foreground == Some(i) && e.kind == EVENT_LIFECYCLE && e.value == LIFECYCLE_FOCUS_GAINED {
             self.frames.focus_at = Some(sys::now_ns());
@@ -2683,7 +2685,10 @@ impl Runtime {
         }
     }
 
-    pub fn present(&mut self, i: usize, r: PresentRect) {
+    pub fn present(&mut self, i: usize, mut r: PresentRect) {
+        if let Some(full) = self.on_hotswap_present(i, r.buffer_index) {
+            r = full;
+        }
         let on_screen = self.focused && self.foreground == Some(i) && self.app_shown();
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return };
         if r.buffer_index > 1 {
@@ -2695,6 +2700,7 @@ impl Runtime {
         if !on_screen {
             s.pending = None;
             s.copy = None;
+            self.on_hotswap_flushed(i);
             return;
         }
         let x0 = r.x.min(WIDTH as u32);
@@ -2711,7 +2717,9 @@ impl Runtime {
         });
         s.copy = Some(s.copy.map_or([x0, y0, x1, y1], union));
         self.shell.motion_dirty = None;
-        self.flush_present(i);
+        if self.flush_present(i) {
+            self.on_hotswap_flushed(i);
+        }
     }
 
     /// Copy app i's presented rows into the back surface once Display has
@@ -2792,8 +2800,8 @@ impl Runtime {
     /// Presents waiting for the panel to move on.
     pub fn flush_presents(&mut self) {
         for i in 0..MAX_APPS {
-            if self.present_pending(i) {
-                self.flush_present(i);
+            if self.present_pending(i) && self.flush_present(i) {
+                self.on_hotswap_flushed(i);
             }
         }
     }
@@ -3271,7 +3279,7 @@ impl Runtime {
     fn is_trusted_installer(&self, i: usize) -> bool {
         self.apps[i].as_ref().is_some_and(|a| {
             !a.new_hash
-                && !self.fs.from_layer(&a.path)
+                && (!self.fs.from_layer(&a.path) || self.is_hotswap_authentic(&a.path, &a.digest))
                 && matches!(
                     a.path.as_str(),
                     super::HOME_APP | super::wifi::SETTINGS_APP | super::appstore::INSTALLER | super::STORE_APP
@@ -3281,7 +3289,9 @@ impl Runtime {
 
     fn is_image_installer(&self, i: usize) -> bool {
         self.apps[i].as_ref().is_some_and(|a| {
-            !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::appstore::INSTALLER
+            !a.new_hash
+                && (!self.fs.from_layer(&a.path) || self.is_hotswap_authentic(&a.path, &a.digest))
+                && a.path == super::appstore::INSTALLER
         })
     }
 
@@ -3461,10 +3471,19 @@ impl Runtime {
                 out.push('\n');
                 return out;
             }
+            // Semantic UI Tree (`violet.ui_tree.v1`): aggregates live foreground/lock/compositor
+            // state with `/tmp/.ui-tree-<app>.json` (or `/tmp/.home-tiles` fallback for Home).
+            Some("ui-tree") => {
+                if !self.is_image_installer(i) {
+                    return String::from("error only the agent may query ui-tree\n");
+                }
+                return self.sys_ui_tree();
+            }
             // Explicit screen-share control: revoke immediately or query active share.
             Some("screen-access") => {
                 let app = self.apps[i].as_ref().unwrap();
-                let image = !app.new_hash && !self.fs.from_layer(&app.path);
+                let image = !app.new_hash
+                    && (!self.fs.from_layer(&app.path) || self.is_hotswap_authentic(&app.path, &app.digest));
                 return self.screen_access_command(app.pid, image && app.path == super::wifi::SETTINGS_APP, image && app.path == super::appstore::INSTALLER, words)
             }
             Some("screen-share") => match words.next() {
@@ -3600,6 +3619,13 @@ impl Runtime {
                 }
                 None => String::from("error\n"),
             },
+            Some("get-prefix") => {
+                let prefix = words.next().filter(|k| setting_key(k));
+                match (prefix, words.next()) {
+                    (Some(prefix), None) => self.sys_get_prefix(prefix),
+                    _ => String::from("error\n"),
+                }
+            }
             Some("set") => self.sys_set(words),
             // Off unless Settings turned the Mac link on (shield.rs `LINK_FILE`).
             Some("shield-agent") if !self.shield.link => String::from("error off"),
@@ -3676,6 +3702,88 @@ impl Runtime {
             },
             _ => String::from("error unknown command\n"),
         }
+    }
+
+    /// Aggregate live compositor/lock/foreground state with `/tmp/.ui-tree-<app>.json`
+    /// (falling back to `/tmp/.home-tiles` when Home is active and no JSON tree exists yet).
+    pub(super) fn sys_ui_tree(&self) -> String {
+        use core::fmt::Write as _;
+        let fg_app = self
+            .foreground
+            .and_then(|f| self.apps[f].as_ref())
+            .map_or("home", |a| a.name.as_str());
+        let active_app = if fg_app.is_empty() || fg_app == "apps" { "home" } else { fg_app };
+        let locked = super::trusted_ui::locked();
+        let covers = super::trusted_ui::covers();
+        let asleep = self.power.asleep;
+        let focused = self.focused;
+        let frame_seq = self.frames.flips;
+
+        let mut tree_path = String::with_capacity(24 + active_app.len());
+        tree_path.push_str("/tmp/.ui-tree-");
+        tree_path.push_str(active_app);
+        tree_path.push_str(".json");
+
+        let app_tree: Option<String> = self.fs.with(&tree_path, |bytes| {
+            if bytes.len() <= 24 * 1024 {
+                core::str::from_utf8(bytes)
+                    .ok()
+                    .map(|s| s.trim())
+                    .filter(|s| s.starts_with('{') && s.ends_with('}'))
+                    .map(String::from)
+            } else {
+                None
+            }
+        }).flatten();
+
+        let mut out = String::with_capacity(256 + app_tree.as_ref().map_or(256, |s| s.len()));
+        out.push_str("{\"ok\":true,\"schema\":\"violet.ui_tree.v1\",\"active_app\":\"");
+        for ch in active_app.chars() {
+            if ch == '"' || ch == '\\' { out.push('\\'); }
+            out.push(ch);
+        }
+        let _ = core::write!(
+            &mut out,
+            "\",\"focused\":{},\"locked\":{},\"covers\":{},\"asleep\":{},\"frame_seq\":{},\"screen\":[{},{}]",
+            focused, locked, covers, asleep, frame_seq, WIDTH, HEIGHT
+        );
+        if let Some(raw_tree) = app_tree {
+            out.push_str(",\"tree\":");
+            out.push_str(&raw_tree);
+        } else if active_app == "home" {
+            // Synthesize fallback Home tiles from `/tmp/.home-tiles` if Home hasn't written JSON yet.
+            let synth: Option<String> = self.fs.with(HOME_TILES, |bytes| {
+                let text = core::str::from_utf8(bytes).ok()?;
+                let mut s = String::from("{\"schema\":\"violet.ui_tree.v1\",\"app\":\"home\",\"screen\":[720,1600],\"elements\":[");
+                let mut first = true;
+                for line in text.lines() {
+                    let mut it = line.split_whitespace();
+                    let Some(path) = it.next() else { continue };
+                    let Some(pkg) = path.strip_prefix("/apps/") else { continue };
+                    let (Some(x), Some(y), Some(w), Some(h)) = (
+                        it.next().and_then(|v| v.parse::<i32>().ok()),
+                        it.next().and_then(|v| v.parse::<i32>().ok()),
+                        it.next().and_then(|v| v.parse::<i32>().ok()),
+                        it.next().and_then(|v| v.parse::<i32>().ok()),
+                    ) else { continue };
+                    if !first { s.push(','); }
+                    first = false;
+                    let visible = w > 0 && h > 0 && x + w > 0 && x < WIDTH as i32 && y + h > 0 && y < HEIGHT as i32;
+                    let _ = core::write!(
+                        &mut s,
+                        "{{\"id\":\"tile.{pkg}\",\"role\":\"app_tile\",\"package\":\"{pkg}\",\"label\":\"{pkg}\",\"rect\":[{x},{y},{w},{h}],\"visible\":{visible}}}"
+                    );
+                }
+                s.push_str("]}");
+                Some(s)
+            }).flatten();
+            if let Some(s) = synth {
+                out.push_str(",\"tree\":");
+                out.push_str(&s);
+            }
+        }
+        out.push_str("}\n");
+        out
     }
 }
 
@@ -3792,7 +3900,7 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn reap_named(&mut self, name: &str) {
+    pub(super) fn reap_named(&mut self, name: &str) {
         let installed = super::appstore::app_path(name);
         if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, &installed)) {
             self.reap(n);
@@ -3800,7 +3908,7 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn finish_app_change(&mut self, name: &str, wipe_data: bool) {
+    pub(super) fn finish_app_change(&mut self, name: &str, wipe_data: bool) {
         if wipe_data {
             self.forget_app(name);
         } else {
@@ -3901,7 +4009,35 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn sys_set(&mut self, mut words: core::str::SplitWhitespace<'_>) -> String {
+    fn sys_get_prefix(&self, prefix: &str) -> String {
+        let mut out = String::new();
+        for l in self.settings_text().lines() {
+            if let Some((k, v)) = l.split_once('=') {
+                if k.starts_with(prefix) && !is_ephemeral_setting(k) {
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(v);
+                    out.push('\n');
+                }
+            }
+        }
+        for (k, v) in &self.ephemeral_settings {
+            if is_ephemeral_setting(k) && k.starts_with(prefix) {
+                out.push_str(k);
+                out.push('=');
+                out.push_str(v);
+                out.push('\n');
+            }
+        }
+        if out.is_empty() {
+            String::from("empty\n")
+        } else {
+            out
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn sys_set(&mut self, mut words: core::str::SplitWhitespace<'_>) -> String {
         let (Some(key), Some(value)) = (words.next().filter(|k| setting_key(k)), words.next()) else {
             return String::from("error\n");
         };
@@ -4086,7 +4222,7 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn remove_installed(&mut self, name: &str, protect_image: bool) -> Result<(), &'static str> {
+    pub(super) fn remove_installed(&mut self, name: &str, protect_image: bool) -> Result<(), &'static str> {
         let installed = super::appstore::app_path(name);
         let has_image = self.fs.local().has_image_app(name);
         let has_store_entry = self.store.entries.iter().any(|e| e.name == name && !e.package);

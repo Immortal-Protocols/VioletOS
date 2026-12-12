@@ -66,6 +66,8 @@ pub mod sender;
 pub mod sockets;
 pub mod sort;
 pub mod touch;
+pub mod shm_ring;
+pub mod shm;
 pub mod sysui;
 pub mod mic_policy;
 pub mod trusted_ui;
@@ -103,6 +105,7 @@ pub mod sntp;
 pub mod timesync;
 pub mod tz;
 pub mod update;
+pub mod hotswap;
 pub mod lock;
 pub mod power;
 
@@ -157,6 +160,7 @@ impl Log {
             Self::page().add(1).write_volatile(0);
             Self::page().write_volatile(0x474f4c4f); // "OLOG"
         }
+        shm::early_init();
     }
     /// One line of the log (the `log!` macro), with its prefix.
     #[inline(never)]
@@ -175,6 +179,7 @@ impl Log {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             Self::page().add(1).write_volatile(head.wrapping_add(bytes.len() as u32));
         }
+        shm::write_log(bytes);
     }
 }
 #[macro_export]
@@ -397,10 +402,13 @@ pub struct Runtime {
     pub life: lifecycle::Book,
     /// The power key: screen off and on, the power sheet (power.rs).
     pub power: power::Power,
+    /// QEMU-only unified shared-memory ring state (zero-sized elsewhere).
+    pub shm: shm::Shm,
     /// Ephemeral RAM-only shared keys (e.g. `agent.*` live UI IPC) so high-frequency
     /// updates never thrash UFS flash storage.
     screen_access: snapshot::ScreenAccess,
     pub ephemeral_settings: alloc::collections::BTreeMap<String, String>,
+    pub hotswap: hotswap::State,
     /// Last time `poll_runtime` kicked idle `/data` write-back (`last_flush_ns`)
     /// and polled `GET FOCUS` (`last_focus_ns`), plus the lock state sent.
     last_flush_ns: u64,
@@ -651,6 +659,7 @@ impl Runtime {
             last_sentinel: 0,
             screen_access: snapshot::ScreenAccess::default(),
             ephemeral_settings: alloc::collections::BTreeMap::new(),
+            hotswap: hotswap::State::new(),
             wifi: wifi::Wifi::default(),
             location: location::Location::default(),
             frames: frames::Frames::default(),
@@ -659,6 +668,7 @@ impl Runtime {
             ring: touch::Ring::default(),
             tiered: None,
             power: power::Power::default(),
+            shm: shm::Shm::new(),
             // Requests made before this boot are not repeated.
             usb_serial: if cfg!(moto_board) { unsafe { (0x0900_1000 as *const u32).read_volatile() } } else { 0 },
             last_flush_ns: 0,
@@ -720,6 +730,10 @@ impl Runtime {
         self.warm_next = now + 400_000_000;
         let Some(h) = self.home else { return };
         if self.foreground != Some(h) || !self.focused || self.shell_moving() || trusted_ui::covers() {
+            return;
+        }
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        if self.hotswap.ready && self.hotswap.is_hot(now) {
             return;
         }
         if now.saturating_sub(self.last_touch_ns) < 1_500_000_000 || self.apps[h].as_ref().is_none_or(|a| a.surface.as_ref().is_none_or(|s| !s.has_frame)) {
@@ -799,13 +813,76 @@ impl Runtime {
         Ok(())
     }
 
+    /// Whether `path` (with content digest `digest`) is an active,
+    /// `VHSP`-authenticated dev hot-swap binary on AArch64 QEMU. Always
+    /// false on physical handsets and 32-bit builds.
+    pub(crate) fn is_hotswap_authentic(&self, path: &str, digest: &[u8; 32]) -> bool {
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        {
+            return self.hotswap.is_authentic(path, digest);
+        }
+        #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+        {
+            let _ = (path, digest);
+            false
+        }
+    }
+
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub fn hotswap_init_boot(&mut self) {}
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub fn hotswap_on_warm_restart(&mut self) {}
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub fn hotswap_has_request(&self) -> bool { false }
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub fn hotswap_poll(&mut self, _now_ns: u64) {}
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub(crate) fn on_hotswap_present(&mut self, _i: usize, _buf_idx: u32) -> Option<abi::PresentRect> { None }
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub(crate) fn on_hotswap_flushed(&mut self, _i: usize) {}
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    #[inline(always)]
+    pub(crate) fn on_hotswap_reaped(&mut self, _slot: usize, _path: &str, _pid: u32, _exit_code: Option<i32>, _was_home: bool, _was_front: bool) {}
+
+    pub(super) fn holds_exclusive_hw(&self, i: usize) -> bool {
+        self.apps.get(i).and_then(|a| a.as_ref()).is_some_and(|a| {
+            a.fds.iter().flatten().any(|f| {
+                matches!(
+                    f.borrow().kind,
+                    device::Kind::Mic { revoked: false, .. }
+                        | device::Kind::Audio { .. }
+                        | device::Kind::Camera { .. }
+                        | device::Kind::Hci { .. }
+                        | device::Kind::Bluetooth { .. }
+                )
+            })
+        })
+    }
+
     /// Start a program from the file system. Scripts name their interpreter
     /// on a "#!" line; a ".py" file without one runs under /bin/python3.
     pub fn launch(&mut self, path: &str, args: &[String], caller: Option<usize>) -> Result<usize, String> {
-        self.launch_with_pid(path, args, caller, None)
+        self.launch_with_preset(path, args, caller, None, None)
     }
 
     pub(super) fn launch_with_pid(&mut self, path: &str, args: &[String], caller: Option<usize>, preset_pid: Option<u32>) -> Result<usize, String> {
+        self.launch_with_preset(path, args, caller, preset_pid, None)
+    }
+
+    pub(super) fn launch_with_preset(
+        &mut self,
+        path: &str,
+        args: &[String],
+        caller: Option<usize>,
+        preset_pid: Option<u32>,
+        preset_digest: Option<[u8; 32]>,
+    ) -> Result<usize, String> {
         // Loading a program can take a while; Audio and Radio keep running.
         let _lowered = sys::Lowered::new();
         let began = sys::now_ns();
@@ -849,8 +926,9 @@ impl Runtime {
             None if via.is_some() => &[][..],
             None => self.fs.contents(&program).ok_or("not a file")?,
         };
-        let digest = via.unwrap_or_else(|| sentinel::sha256(image));
-        let new_hash = self.fs.from_layer(&program) || owned_first.is_some() || via.is_some();
+        let digest = via.or(preset_digest).unwrap_or_else(|| sentinel::sha256(image));
+        let authentic = self.is_hotswap_authentic(&program, &digest);
+        let new_hash = !authentic && (self.fs.from_layer(&program) || owned_first.is_some() || via.is_some());
         let owner = self.shield_owner(path, &digest, caller); // Violet Shield
         let measured = program.clone();
         if via.is_some() {
@@ -1197,6 +1275,15 @@ impl Runtime {
             }
             _ => Vec::new(),
         };
+        let meta = self.apps[index].as_ref().map(|a| {
+            (
+                a.path.clone(),
+                a.pid,
+                a.exit_code,
+                self.home == Some(index),
+                self.foreground == Some(index),
+            )
+        });
         let Some(mut app) = self.apps[index].take() else { return };
         // Its descriptors close with it: their peers' waits may end.
         self.waits.full();
@@ -1250,13 +1337,23 @@ impl Runtime {
         self.shield.ring.emit(ev);
         if self.foreground == Some(index) {
             self.foreground = None;
-            self.show_home();
+            let skip_shell = meta.as_ref().is_some_and(|(p, pid, ec, _, _)| {
+                !self.hotswap.suppress_reap
+                    && self.hotswap.should_rollback_on_reap(p, *pid, *ec, sys::now_ns())
+                    && p == HOME_APP
+            });
+            if !skip_shell {
+                self.show_home();
+            }
         }
         for j in helpers {
             if let Some(c) = self.apps[j].as_mut() {
                 c.exit_code.get_or_insert(137);
                 self.reap(j);
             }
+        }
+        if let Some((path, pid, exit_code, was_home, was_front)) = meta {
+            self.on_hotswap_reaped(index, &path, pid, exit_code, was_home, was_front);
         }
     }
 
@@ -1735,6 +1832,109 @@ impl Runtime {
     /// window to /apps/NAME. Control words: 0 commit serial (USB), 1 done
     /// serial, 2 result; file offset at byte 16, length at 20, the name from
     /// byte 24.
+    /// Shared /data write helper used by both `usb_installs` and VSHM `CMD_DATA_WRITE`.
+    pub(super) fn install_data_chunk_slice(&mut self, rel: &str, offset: usize, data: &[u8], append: bool) -> bool {
+        if matches!(rel, ".publish-code" | ".publish-key") {
+            let path = if rel == ".publish-key" { "/data/.publish-key" } else { "/data/.publish-code" };
+            let valid = data.len() == 65 && data[32] == b'.' && data.iter().enumerate().all(|(i, b)|
+                i == 32 || b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+            if data.is_empty() {
+                return offset == 65;
+            }
+            let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+            return offset == 0
+                && valid
+                && self.fs.replace(path, data, now)
+                && data::sync(&mut self.fs)
+                && self.fs.saved(path, data);
+        }
+        let valid_data = !rel.is_empty()
+            && !rel.starts_with('/')
+            && !rel.starts_with('.')
+            && rel.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
+        if !valid_data {
+            return false;
+        }
+        let path = alloc::format!("/data/{}", rel);
+        if data.is_empty() && offset > 0 {
+            log!("data-push saved {} ({} bytes)", path, offset);
+            return true;
+        }
+        let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+        #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
+        let rt_who = ();
+        #[cfg(not(all(target_os = "none", not(target_arch = "aarch64"))))]
+        let rt_who = vfs::Who { owner: String::new(), origin: 0, manifest: String::new() };
+        if offset == 0 && !append {
+            let mut cur = String::from("/data");
+            let parts: Vec<&str> = rel.split('/').collect();
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                cur.push('/');
+                cur.push_str(part);
+                let _ = self.fs.mkdir(&cur);
+            }
+            let _ = self.fs.create_as(&rt_who, &path, true, true, now);
+        }
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let chunk = (data.len() - pos).min(56 * 1024);
+            if self.fs.write_as(&rt_who, &path, (offset + pos) as u64, append, &data[pos..pos + chunk], now).is_err() {
+                return false;
+            }
+            pos += chunk;
+        }
+        true
+    }
+
+    /// Shared raw `/apps/<name>` staging helper used by both `usb_installs` and VSHM.
+    pub(super) fn install_raw_app_chunk_slice(&mut self, name: &str, offset: usize, data: &[u8]) -> bool {
+        let valid = !name.is_empty() && !name.contains('/') && !name.starts_with('.');
+        if !valid {
+            return false;
+        }
+        let path = alloc::format!("/apps/{}", name);
+        let staged = alloc::format!("/apps/.{}.part", name);
+        let ok = match self.fs.writable(&staged, true, offset == 0, 0) {
+            Some(file) => {
+                if file.len() < offset {
+                    false
+                } else {
+                    file.truncate(offset);
+                    let want = file.len() + data.len();
+                    let step = if want > file.capacity() { (want - file.len()).max(1 << 20) } else { 0 };
+                    if file.try_reserve_exact(step).is_err() {
+                        log!("not enough memory to install {}", path);
+                        false
+                    } else {
+                        file.extend_from_slice(data);
+                        true
+                    }
+                }
+            }
+            None => false,
+        };
+        if ok && offset == 0 {
+            log!("installing {}", path);
+        }
+        ok
+    }
+
+    /// Commits a staged raw `/apps/.<name>.part` install to `/apps/<name>`.
+    pub(super) fn finish_raw_app_install(&mut self, name: &str, total_len: usize) -> bool {
+        let valid = !name.is_empty() && !name.contains('/') && !name.starts_with('.');
+        if !valid || total_len == 0 {
+            return false;
+        }
+        let path = alloc::format!("/apps/{}", name);
+        let staged = alloc::format!("/apps/.{}.part", name);
+        let ok = self.fs.contents(&staged).map_or(false, |d| d.len() == total_len) && self.fs.rename(&staged, &path).is_ok();
+        if ok {
+            log!("installed {} ({} bytes)", path, total_len);
+            self.shell.dirty = true;
+        }
+        ok
+    }
+
     #[cfg(any(moto_board, fogona_board, all(qemu_board, target_arch = "aarch64")))]
     fn usb_installs(&mut self) {
         let control = 0x0950_0000 as *mut u32;
@@ -1781,68 +1981,9 @@ impl Runtime {
             }
             return;
         }
-        // Station-only provisioning. Acknowledge only a committed, verified code.
-        // Old firmware rejects this hidden path instead of claiming success.
-        if matches!(name.as_str(), "data/.publish-code" | "data/.publish-key") {
-            let path = if name == "data/.publish-key" { "/data/.publish-key" } else { "/data/.publish-code" };
-            let valid = data.len() == 65 && data[32] == b'.' && data.iter().enumerate().all(|(i,b)|
-                i == 32 || b.is_ascii_digit() || (b'a'..=b'f').contains(b));
-            let ok = if len == 0 {
-                offset == 65
-            } else {
-                let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
-                offset == 0 && valid && self.fs.replace(path, data, now)
-                    && data::sync(&mut self.fs)
-                    && self.fs.saved(path, data)
-            };
-            unsafe {
-                control.add(2).write_volatile(if ok { 0 } else { 1 });
-                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-                control.add(1).write_volatile(commit);
-            }
-            return;
-        }
-        // Developer USB push to /data/<rel>: streams directly into disk-backed /data and syncs on EOF.
         if let Some(rel) = name.strip_prefix("data/") {
-            let valid_data = !rel.is_empty()
-                && !rel.starts_with('/')
-                && !rel.starts_with('.')
-                && rel.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
-            let path = alloc::format!("/data/{}", rel);
-            let ok = if !valid_data {
-                false
-            } else if len == 0 && offset > 0 {
-                // Let poll_runtime's async data::flush commit to eMMC without blocking Core 0.
-                log!("usb data-push saved {} ({} bytes)", path, offset);
-                true
-            } else {
-                let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
-                #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
-                let rt_who = ();
-                #[cfg(not(all(target_os = "none", not(target_arch = "aarch64"))))]
-                let rt_who = vfs::Who { owner: String::new(), origin: 0, manifest: String::new() };
-                if offset == 0 {
-                    let mut cur = String::from("/data");
-                    let parts: Vec<&str> = rel.split('/').collect();
-                    for part in &parts[..parts.len().saturating_sub(1)] {
-                        cur.push('/');
-                        cur.push_str(part);
-                        let _ = self.fs.mkdir(&cur);
-                    }
-                    let _ = self.fs.create_as(&rt_who, &path, true, true, now);
-                }
-                let mut written = true;
-                let mut pos = 0usize;
-                while pos < data.len() {
-                    let chunk = (data.len() - pos).min(56 * 1024);
-                    if self.fs.write_as(&rt_who, &path, (offset + pos) as u64, false, &data[pos..pos + chunk], now).is_err() {
-                        written = false;
-                        break;
-                    }
-                    pos += chunk;
-                }
-                written
-            };
+            let slice = if len == 0 { &[][..] } else { data };
+            let ok = self.install_data_chunk_slice(rel, offset, slice, false);
             unsafe {
                 control.add(2).write_volatile(if ok { 0 } else { 1 });
                 core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
@@ -1850,48 +1991,11 @@ impl Runtime {
             }
             return;
         }
-        let path = alloc::format!("/apps/{}", name);
-        // Blocks go to a hidden staging file; an empty block at the end swaps
-        // it into place, so a push that fails leaves the working copy alone.
-        let staged = alloc::format!("/apps/.{}.part", name);
-        let valid = !name.is_empty() && !name.contains('/') && !name.starts_with('.');
-        if valid && len == 0 && offset > 0 {
-            let ok = self.fs.contents(&staged).map_or(false, |d| d.len() == offset) && self.fs.rename(&staged, &path).is_ok();
-            if ok {
-                log!("installed {} ({} bytes)", path, offset);
-                self.shell.dirty = true;
-            }
-            unsafe {
-                control.add(2).write_volatile(if ok { 0 } else { 1 });
-                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-                control.add(1).write_volatile(commit);
-            }
-            return;
-        }
-        let ok = valid && match self.fs.writable(&staged, true, offset == 0, 0) {
-            Some(file) => {
-                if file.len() < offset {
-                    false
-                } else {
-                    file.truncate(offset);
-                    // Grow in 1 MiB steps rather than doubling, and fail the
-                    // install (not the runtime) when the heap is full.
-                    let want = file.len() + data.len();
-                    let step = if want > file.capacity() { (want - file.len()).max(1 << 20) } else { 0 };
-                    if file.try_reserve_exact(step).is_err() {
-                        log!("not enough memory to install {}", path);
-                        false
-                    } else {
-                        file.extend_from_slice(data);
-                        true
-                    }
-                }
-            }
-            None => false,
+        let ok = if len == 0 && offset > 0 {
+            self.finish_raw_app_install(&name, offset)
+        } else {
+            self.install_raw_app_chunk_slice(&name, offset, data)
         };
-        if ok && offset == 0 {
-            log!("installing {}", path);
-        }
         unsafe {
             control.add(2).write_volatile(if ok { 0 } else { 1 });
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
@@ -1934,6 +2038,7 @@ impl Runtime {
         self.publish_clock();
         self.usb_requests();
         self.usb_installs();
+        self.hotswap_poll(t0);
         // (A large bundle found at start is hashed a window at a time as
         // Storage reads it, and mounted once it checks out: `page_ins`.)
         let t1 = sys::now_ns();
@@ -2033,6 +2138,16 @@ impl Runtime {
     /// app on screen has core 1 and its other processes cores 2 and 3
     /// (cores.rs), so a change of app in front moves both.
     fn set_tiers(&mut self) {
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        let front = self
+            .hotswap
+            .pending
+            .as_ref()
+            .filter(|p| p.want_foreground)
+            .map(|p| p.new_slot)
+            .or(self.foreground)
+            .filter(|_| self.focused);
+        #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
         let front = self.foreground.filter(|_| self.focused);
         if front == self.tiered || (!sys::mcs() && sys::cores() == 1) {
             return;
@@ -2076,10 +2191,18 @@ impl Runtime {
         if self.usb_install_ns != 0 && self.last_poll.wrapping_sub(self.usb_install_ns) < 1_000_000_000 {
             return 1_000_000;
         }
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        if self.hotswap.ready && self.hotswap.is_hot(self.last_poll) {
+            return 1_000_000;
+        }
         if !busy {
             return 50_000_000;
         }
         if self.ring.live() {
+            #[cfg(all(qemu_board, target_arch = "aarch64"))]
+            if self.hotswap.ready && self.focused {
+                return 8_000_000;
+            }
             return 16_000_000;
         }
         // Every sample with a finger down moves last_touch_ns (device.rs).
@@ -2241,6 +2364,7 @@ impl Runtime {
     }
 
     fn run(&mut self) -> ! {
+        self.shm_init();
         // Since when the loop has had calls to serve on every pass (cores.rs).
         let mut busy_since = 0u64;
         loop {
@@ -2264,6 +2388,9 @@ impl Runtime {
                     }
                     if r.badge & sys::TOUCH_BADGE != 0 {
                         self.on_wake_badge();
+                    }
+                    if r.badge & sys::SHM_BADGE != 0 {
+                        self.on_shm_badge();
                     }
                     continue;
                 }
@@ -2331,6 +2458,7 @@ impl Runtime {
             self.power_tick(now);
             self.fp_tick();
             self.drain_touch();
+            self.shm_poll();
             // The band, prompts, the passcode pad and the lock screen.
             self.ui_tick(now);
             self.set_tiers();
@@ -2372,6 +2500,7 @@ impl Runtime {
                 self.last_sentinel = now;
                 self.shield_tick(now);
             }
+            self.hotswap_poll(sys::now_ns());
             if handled == 0 {
                 busy_since = 0;
                 self.idle(now);
@@ -2407,6 +2536,10 @@ impl Runtime {
         if !sys::timer_ready() {
             return sys::yield_now();
         }
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        if self.hotswap.ready && self.hotswap_has_request() {
+            return;
+        }
         let sleep = self.next_wake(now).saturating_sub(sys::now_ns());
         if sleep < 50_000 {
             return;
@@ -2419,6 +2552,9 @@ impl Runtime {
         self.stats.pass_start = 0; // a pass measures work, not sleep
         if r.badge & sys::TOUCH_BADGE != 0 {
             self.on_wake_badge();
+        }
+        if r.badge & sys::SHM_BADGE != 0 {
+            self.on_shm_badge();
         }
         if r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0 {
             let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
@@ -2456,6 +2592,9 @@ impl Runtime {
                 0
             };
             wake = wake.min(now + wait);
+        }
+        if self.shm.has_pending_cmd() {
+            return now;
         }
         if self.pending_open_ready() {
             wake = now;
@@ -2507,6 +2646,10 @@ impl Runtime {
             wake = wake.min(now + 100_000); // a sync waits on the write-back's passes
         } else if data::busy() || data::waiting() {
             wake = wake.min(now + 1_000_000); // Storage's next piece or answer to the write-back
+        }
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        if let Some(d) = self.hotswap.next_deadline() {
+            wake = wake.min(d);
         }
         wake.min(now + 50_000_000)
     }
@@ -2918,10 +3061,12 @@ pub fn run() -> ! {
             // Set by `settle` below: the runtime, which is never freed or moved.
             let rt = unsafe { &mut *(runtime as *mut Runtime) };
             rt.recover(served);
+            rt.hotswap_on_warm_restart();
             rt.run()
         }
     }
     let rt = boot();
+    rt.hotswap_init_boot();
     contain::STATE.settle(rt as *mut Runtime as usize);
     rt.run()
 }

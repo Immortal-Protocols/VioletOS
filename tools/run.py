@@ -7,9 +7,12 @@ import os
 import binascii
 import hashlib
 import json
+import platform
+import plistlib
 import re
 import selectors
 from qemu_power import Monitor
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -65,16 +68,79 @@ RAM_SIZE = 1024**3
 # The emulator's Wi-Fi: two open networks and a WPA2 one (password "violet-home").
 DEFAULT_NETWORKS = ["VIOLET LAB", "GUEST WIFI", {"name": "VIOLET HOME", "password": "violet-home"}]
 
-def machine(image=None, watchdog=False, scenario=0, disk=None, catalogs=(None,None),peer=None,arch=None):
+def _hvf_preflight(emulator_binary):
+    """Return (True, None) if host and `emulator_binary` can run QEMU -accel hvf."""
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return False, "Apple Hypervisor requires Apple Silicon macOS"
+    hv = subprocess.run(["sysctl", "-n", "kern.hv_support"], capture_output=True, text=True, check=False)
+    if hv.returncode != 0 or hv.stdout.strip() != "1":
+        return False, "kern.hv_support is unavailable"
+    resolved = emulator_binary if ("/" in emulator_binary or os.sep in emulator_binary) else shutil.which(emulator_binary)
+    if not resolved or not Path(resolved).is_file():
+        return False, f"QEMU binary {emulator_binary!r} not found"
+    verify = subprocess.run(["codesign", "--verify", resolved], capture_output=True, text=True, check=False)
+    if verify.returncode != 0:
+        return False, f"codesign verification failed for {resolved}"
+    ent = subprocess.run(
+        ["codesign", "-d", "--entitlements", "-", "--xml", resolved],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ent.returncode != 0:
+        return False, f"unable to read entitlements on {resolved}"
+    raw = ent.stdout
+    start = raw.find("<?xml")
+    end = raw.rfind("</plist>")
+    if start < 0 or end < 0:
+        return False, f"{resolved} has no XML entitlements"
+    try:
+        plist = plistlib.loads(raw[start : end + len("</plist>")].encode("utf-8"))
+    except Exception as exc:
+        return False, f"invalid entitlements plist on {resolved}: {exc}"
+    if plist.get("com.apple.security.hypervisor") is not True:
+        return False, f"{resolved} lacks com.apple.security.hypervisor entitlement"
+    return True, None
+
+
+def resolve_accel(emulator_binary, arch, accel=None):
+    """Resolve effective accelerator ('hvf' or 'tcg') and optional fallback reason."""
+    raw = accel if accel is not None else os.environ.get("VIOLET_EMULATOR_ACCEL")
+    if raw is None:
+        return "tcg", None
+    policy = str(raw).strip().lower()
+    if policy == "":
+        return "tcg", None
+    if policy not in ("auto", "hvf", "tcg"):
+        raise SystemExit(f"Unsupported VIOLET_EMULATOR_ACCEL={policy!r}; expected auto, hvf, or tcg")
+    if arch != "aarch64":
+        if policy == "hvf":
+            raise SystemExit(f"HVF acceleration is unsupported for architecture {arch!r}")
+        return "tcg", None
+    if policy == "tcg":
+        return "tcg", None
+    ok, reason = _hvf_preflight(emulator_binary)
+    if ok:
+        return "hvf", None
+    if policy == "hvf":
+        raise SystemExit(f"HVF acceleration requested but unavailable: {reason}")
+    return "tcg", reason
+
+
+def machine(image=None, watchdog=False, scenario=0, disk=None, catalogs=(None,None),peer=None,arch=None,accel=None):
     arch = arch_of(arch)
     # The default is the directory as it was at import (tests rely on that).
     image = IMAGES[arch] if image is None else image
     network="guestport" if peer is not None else "wifi"
     emulator, boot = boot_devices(Path(image), arch)
+    chosen_accel, _ = resolve_accel(emulator[0], arch, accel=accel)
+    if chosen_accel == "hvf" and len(emulator) >= 5 and emulator[3] == "-cpu":
+        emulator = list(emulator)
+        emulator[4] = "host"
     # The cores the image's kernel is built for, exactly: its boot core waits
     # for every one (qemu64.json "cores"; the 32-bit image has one unless VIOLET_CORES says).
     cores = os.environ.get("VIOLET_CORES") or (str(json.loads((Path(image)/"qemu64.json").read_text()).get("cores", 1)) if arch == "aarch64" else "1")
-    cmd = emulator + ["-accel", "tcg", "-m", "1G", "-smp", cores, "-display", "none",
+    cmd = emulator + ["-accel", chosen_accel, "-m", "1G", "-smp", cores, "-display", "none",
            "-monitor", "none", "-global","virtio-mmio.force-legacy=false",
            "-netdev","user,id=wifi,restrict=on","-device",
            f"virtio-net-device,netdev={network},bus=virtio-mmio-bus.8,mac=52:54:00:56:00:01", "-no-reboot"]
@@ -173,42 +239,40 @@ def finish(process):
         process.kill()
         process.wait()
 
-def main(viewer, watchdog=False):
-    # watchdog: the fixture's watchdog register enabled (machine), as
-    # targets/qemu/test_open_apps.py checks it on CI's one boot.
-    IMAGE = image_for()
-    with tempfile.TemporaryDirectory(prefix="violet-qemu-") as tmp, endpoint_peer() as peer:
-        ram = Path(tmp)/"guest.ram"
-        with ram.open("wb") as stream:
-            stream.truncate(RAM_SIZE)
-        disk = IMAGE / "stopwatch.disk"
-        # VIOLET_EMULATOR_DISK: another disk, of a gibibyte, for large bundles
-        # (services/storage/extent.rs `qemu_apps`); the usual one is untouched.
-        large = os.environ.get("VIOLET_EMULATOR_DISK")
-        if large:
-            disk = Path(large)
-        try:
-            with disk.open("xb") as stream:
-                stream.truncate(1024**2)
-        except FileExistsError:
-            pass
-        # Sectors 4096 onward hold installed apps (runtime/open/appstore.rs).
-        size = 1024**3 if large else 16 * 1024**2
-        if disk.stat().st_size < size:
-            with disk.open("r+b") as stream:
-                stream.truncate(size)
-        state_dir=IMAGE/"installed"
-        catalogs=launch_catalogs(state_dir)
-        selected=catalogs[0]
-        last_source=1
-        cmd = machine(watchdog=watchdog,disk=disk,catalogs=catalogs,peer=peer) + ["-object", f"memory-backend-file,id=ram,size=1G,mem-path={ram},share=on",
-                           "-machine", "memory-backend=ram", "-serial", "stdio"]
-        monitor_path=Path(tmp)/"power.sock"
-        cmd+=["-qmp",f"unix:{monitor_path},server=on,wait=off"]
+def _saw_dirty_framebuffer(ram: Path) -> bool:
+    offset = (0x7945_0000 - 0x4000_0000) + 720 * 1600 * 4
+    try:
+        with ram.open("rb") as mem:
+            mem.seek(offset)
+            magic = int.from_bytes(mem.read(4), "little")
+        return magic == 0x5452_4944
+    except OSError:
+        return False
+
+
+def _run_session(IMAGE, tmp, ram, disk, catalogs, viewer, watchdog, accel):
+    with ram.open("wb") as stream:
+        stream.truncate(RAM_SIZE)
+    monitor_path = Path(tmp) / "power.sock"
+    try:
+        monitor_path.unlink()
+    except FileNotFoundError:
+        pass
+    state_dir = IMAGE / "installed"
+    selected = catalogs[0]
+    last_source = 1
+
+    with endpoint_peer() as peer:
+        cmd = machine(watchdog=watchdog, disk=disk, catalogs=catalogs, peer=peer, accel=accel) + [
+            "-object", f"memory-backend-file,id=ram,size=1G,mem-path={ram},share=on",
+            "-machine", "memory-backend=ram", "-serial", "stdio",
+            "-qmp", f"unix:{monitor_path},server=on,wait=off",
+        ]
         # Open apps' TCP sockets go through the Mac (Radio serves them on the handset).
-        net=NetRelay(ram)
+        net = NetRelay(ram)
         net.start()
-        guest = subprocess.Popen(cmd,pass_fds=(peer,), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        started_at = time.monotonic()
+        guest = subprocess.Popen(cmd, pass_fds=(peer,), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
         # VIOLET_EMULATOR_BUNDLE=NAME[:TITLE]=FILE.vbdl installs a bundle once
         # the system is up, as `moto-package bundle-push` does on the handset.
         bundle = os.environ.get("VIOLET_EMULATOR_BUNDLE")
@@ -228,14 +292,14 @@ def main(viewer, watchdog=False):
                 print(f"emulator: {name} {'installed' if ok else 'refused (see the log)'}", file=sys.stderr, flush=True)
             threading.Thread(target=install, daemon=True).start()
         try:
-            monitor=Monitor(monitor_path,guest)
+            monitor = Monitor(monitor_path, guest)
             window = subprocess.Popen([viewer, ram], stdout=subprocess.PIPE)
-            inputs=selectors.DefaultSelector()
-            inputs.register(window.stdout,selectors.EVENT_READ)
-            asleep=False
-            waiting_for_wake=False
-            presses=0
-            pending=b""
+            inputs = selectors.DefaultSelector()
+            inputs.register(window.stdout, selectors.EVENT_READ)
+            asleep = False
+            waiting_for_wake = False
+            presses = 0
+            pending = b""
 
             try:
                 while window.poll() is None and guest.poll() is None:
@@ -243,53 +307,98 @@ def main(viewer, watchdog=False):
                     # then the power key's level and press count, which the viewer writes.
                     with ram.open("rb") as mem:
                         mem.seek(0x09002004)
-                        power=int.from_bytes(mem.read(4),"little")
+                        power = int.from_bytes(mem.read(4), "little")
                         mem.seek(0x09002048)
-                        pressed=int.from_bytes(mem.read(4),"little")
-                    if power==2:
+                        pressed = int.from_bytes(mem.read(4), "little")
+                    if power == 2:
                         monitor.command("quit")
                         guest.wait(timeout=3)
-                        return 0
-                    if power==3:
+                        return ("done", 0)
+                    if power == 3:
                         with ram.open("r+b") as mem:
                             mem.seek(0x09002004)
                             mem.write((0).to_bytes(4, "little"))
                         monitor.command("system_reset")
-                        asleep=False;waiting_for_wake=False
+                        asleep = False; waiting_for_wake = False
                         continue
-                    if power==0:waiting_for_wake=False
+                    if power == 0:
+                        waiting_for_wake = False
                     # Asleep, the guest is paused until the power key is pressed
                     # again; it then sees the press and turns the screen back on.
-                    if power==1 and not asleep and not waiting_for_wake:
-                        monitor.command("stop");asleep=True;presses=pressed
-                    elif asleep and pressed!=presses:
-                        monitor.command("cont");asleep=False;waiting_for_wake=True
+                    if power == 1 and not asleep and not waiting_for_wake:
+                        monitor.command("stop"); asleep = True; presses = pressed
+                    elif asleep and pressed != presses:
+                        monitor.command("cont"); asleep = False; waiting_for_wake = True
                     if inputs.select(.015):
-                        pending+=os.read(window.stdout.fileno(),256)
-                        while len(pending)>=6:
-                            event,pending=pending[:6],pending[6:]
+                        pending += os.read(window.stdout.fileno(), 256)
+                        while len(pending) >= 6:
+                            event, pending = pending[:6], pending[6:]
                             # Touches do not reach a screen that is off.
-                            if asleep:continue
-                            guest.stdin.write(event);guest.stdin.flush()
+                            if asleep:
+                                continue
+                            guest.stdin.write(event); guest.stdin.flush()
                     if selected:
                         with ram.open("rb") as mem:
                             mem.seek(0x09300008)
-                            generation=int.from_bytes(mem.read(4),"little")
-                            source=int.from_bytes(mem.read(4),"little")
-                        if generation and source!=last_source and source in (0,2):
-                            acknowledge_rollback(state_dir,selected.stem,source)
-                            selected=catalogs[1] if source==2 else None
-                            last_source=source
+                            generation = int.from_bytes(mem.read(4), "little")
+                            source = int.from_bytes(mem.read(4), "little")
+                        if generation and source != last_source and source in (0, 2):
+                            acknowledge_rollback(state_dir, selected.stem, source)
+                            selected = catalogs[1] if source == 2 else None
+                            last_source = source
 
                 if guest.poll() is not None:
+                    elapsed = time.monotonic() - started_at
+                    if accel == "hvf" and elapsed < 15.0 and not _saw_dirty_framebuffer(ram):
+                        return ("retry_tcg", f"QEMU exited early under HVF (status {guest.returncode})")
                     raise SystemExit(f"QEMU exited while the window was open (status {guest.returncode})")
-                return window.returncode
+                return ("done", window.returncode)
             finally:
-                inputs.close();monitor.close();window.stdout.close();finish(window)
+                inputs.close(); monitor.close(); window.stdout.close(); finish(window)
         finally:
-            guest.stdin.close()
+            if guest.stdin is not None:
+                guest.stdin.close()
             finish(guest)
             net.stop()
+
+
+def main(viewer, watchdog=False):
+    # watchdog: the fixture's watchdog register enabled (machine), as
+    # targets/qemu/test_open_apps.py checks it on CI's one boot.
+    IMAGE = image_for()
+    arch = arch_of()
+    emulator, _ = boot_devices(IMAGE, arch)
+    req_policy = (os.environ.get("VIOLET_EMULATOR_ACCEL") or "auto").strip().lower()
+    initial_accel, preflight_reason = resolve_accel(emulator[0], arch, accel=req_policy)
+    if preflight_reason:
+        print(f"emulator: HVF unavailable ({preflight_reason}); falling back to TCG", file=sys.stderr, flush=True)
+
+    with tempfile.TemporaryDirectory(prefix="violet-qemu-") as tmp:
+        ram = Path(tmp) / "guest.ram"
+        disk = IMAGE / "stopwatch.disk"
+        # VIOLET_EMULATOR_DISK: another disk, of a gibibyte, for large bundles
+        # (services/storage/extent.rs `qemu_apps`); the usual one is untouched.
+        large = os.environ.get("VIOLET_EMULATOR_DISK")
+        if large:
+            disk = Path(large)
+        try:
+            with disk.open("xb") as stream:
+                stream.truncate(1024**2)
+        except FileExistsError:
+            pass
+        # Sectors 4096 onward hold installed apps (runtime/open/appstore.rs).
+        size = 1024**3 if large else 16 * 1024**2
+        if disk.stat().st_size < size:
+            with disk.open("r+b") as stream:
+                stream.truncate(size)
+        state_dir = IMAGE / "installed"
+        catalogs = launch_catalogs(state_dir)
+
+        outcome, result = _run_session(IMAGE, tmp, ram, disk, catalogs, viewer, watchdog, initial_accel)
+        if outcome == "retry_tcg" and req_policy == "auto":
+            print(f"emulator: {result}; falling back to TCG", file=sys.stderr, flush=True)
+            outcome, result = _run_session(IMAGE, tmp, ram, disk, catalogs, viewer, watchdog, "tcg")
+        return result
 
 if __name__=="__main__":
     signal.signal(signal.SIGTERM, lambda *_: exit(0))

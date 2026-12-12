@@ -1,0 +1,47 @@
+--- a/include/drivers/timer/arm_generic.h
++++ b/include/drivers/timer/arm_generic.h
+@@ -39,9 +39,16 @@ static inline void ackDeadlineIRQ(void)
+ }
+ #else /* CONFIG_KERNEL_MCS */
+ #include <arch/machine/timer.h>
++#ifdef CONFIG_ELLIS_DYNAMIC_TIMER
++extern uint32_t ellis_timer_reload;
++#endif
+ static inline void resetTimer(void)
+ {
++#ifdef CONFIG_ELLIS_DYNAMIC_TIMER
++    SYSTEM_WRITE_WORD(CNT_TVAL, ellis_timer_reload);
++#else
+     SYSTEM_WRITE_WORD(CNT_TVAL, TIMER_RELOAD);
++#endif
+     /* Ensure that the timer deasserts the IRQ before GIC EOIR/DIR.
+      * This is sufficient to remove the pending state from the GICR
+      * and avoid the interrupt happening twice because of the level
+--- a/src/drivers/timer/generic_timer.c
++++ b/src/drivers/timer/generic_timer.c
+@@ -6,8 +6,25 @@
+ 
+ #include <drivers/timer/arm_generic.h>
+ 
++#ifdef CONFIG_ELLIS_DYNAMIC_TIMER
++#include <model/statedata.h>
++uint32_t ellis_timer_reload = TIMER_RELOAD;
++#endif
++
+ BOOT_CODE void initGenericTimer(void)
+ {
++#ifdef CONFIG_ELLIS_DYNAMIC_TIMER
++    if (SMP_TERNARY(CURRENT_CPU_INDEX() == 0, true)) {
++        word_t freq = 0;
++        SYSTEM_READ_WORD(CNTFRQ, freq);
++        if (freq >= 1000) {
++            uint64_t ticks = ((uint64_t)freq * CONFIG_TIMER_TICK_MS) / 1000ULL;
++            if (ticks >= 1 && ticks <= UINT32_MAX) {
++                ellis_timer_reload = (uint32_t)ticks;
++            }
++        }
++    }
++#endif
+     if (config_set(CONFIG_DEBUG_BUILD)) {
+         /* check the frequency is correct */
+         word_t gpt_cntfrq = 0;
