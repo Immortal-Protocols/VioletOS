@@ -1245,8 +1245,13 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "touch_ok     ", tm[2]);
     p = fg_append_kv(dst, p, cap, "touch_err    ", tm[3]);
     p = fg_append_kv(dst, p, cap, "touch_irq_lo ", tm[4]);
-    p = fg_append_kv(dst, p, cap, "touch_xy     ", ((unsigned long)tm[5] << 16) | (tm[6] & 0xffffu));
-    p = fg_append_kv(dst, p, cap, "touch_down   ", tm[7]);
+    /* Where the finger is on the system's own keys is what is being typed: not said
+     * (services/display/process.rs HIDE_WORD). */
+    unsigned long xy = ((unsigned long)tm[5] << 16) | (tm[6] & 0xffffu), down = tm[7];
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (fg_disp_status_mapped && fg_disp_status && (fg_disp_status[450] & 2u)) xy = down = 0;
+    p = fg_append_kv(dst, p, cap, "touch_xy     ", xy);
+    p = fg_append_kv(dst, p, cap, "touch_down   ", down);
   }
   if (fg_touch_ring_mapped) {
     volatile const unsigned *tr = (volatile const unsigned *)FG_VA_TOUCH_RING;
@@ -1537,6 +1542,11 @@ static void fg_handle_setup(void) {
           fg_ep0_data_buf[i * 3u + 1u] = (unsigned char)((px >> 8) & 0xffu);
           fg_ep0_data_buf[i * 3u + 2u] = (unsigned char)(px & 0xffu);
         }
+        /* A recovery code is, or was a moment ago, on the glass (Display sets the word before the
+         * first pixel, services/display/process.rs HIDE_WORD): read after the pixels. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (fg_disp_status_mapped && fg_disp_status && (fg_disp_status[450] & 1u))
+          for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = 0;
       }
       fg_ep0_tx_len = len; fg_ep0_state = 1;
       fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
@@ -2038,7 +2048,7 @@ static void fg_radio_window(unsigned pa, unsigned bytes, seL4_CapRights_t rights
 }
 #endif
 
-#ifdef FOGONA_FP_SERVICE
+#ifdef FOGONA_KEY_SERVICE
 static struct {
   unsigned pa, va, count, bits;
   seL4_CPtr first;
@@ -2327,7 +2337,7 @@ static void fogona_map_devices(void) {
   /* PSCI SYSTEM_RESET (0x84000009) for warm reboot (e.g. OTA slot switch). */
   check(seL4_CNode_Mint(procs[POWER].task.caps, 16, CAP_BITS, seL4_CapInitThreadCNode,
                         seL4_CapSMC, SEL4_DEPTH, seL4_AllRights, 0x84000009u));
-#ifdef FOGONA_FP_SERVICE
+#ifdef FOGONA_KEY_SERVICE
   if (procs[FINGERPRINT].task.pd) {
     /* Least-privilege badged SMC caps for FINGERPRINT (slots 16..27 + 6..8;
      * leaves FAULT_SLOT=15, FP_SLOT_STORAGE=5, TK_WAIT_SLOT=29, TK_KICK_SLOT=30, REPLY_SLOT=31 clear). */
@@ -2717,16 +2727,19 @@ static void fogona_display_map(void) {
     fg_gpu_mapped = 1;
   }
 #endif
-#ifdef FOGONA_FP_SERVICE
+#ifdef FOGONA_KEY_SERVICE
   if (procs[FINGERPRINT].task.pd) {
     /* Carve and map strictly ascending PA inside [0xf0000000, 0xf4000000) after
      * Camera (0xf0000000..0xf0ffffff), between the GPU's 0xf1000000..0xf1ffffff and
      * its buffer pool at 0xf2c00000..0xf3ffffff, below kernel RAM at 0xf4000000:
-     *   0xf2000000..0xf23fffff (4 MiB RO cacheable): signed fpctzapp.fpta staged by loader
+     *   0xf2000000..0xf23fffff (4 MiB RO cacheable): signed fpctzapp.fpta staged by loader,
+     *                                                only in an image with the sensor
      *   0xf2400000..0xf2bfffff (8 MiB RW uncached):  SHMBridge DMA region */
     fg_fp_count = 0;
+#ifdef FOGONA_FP_SERVICE
     fg_fp_carve(FG_PA_FP_TA, 0x0a000000u, 0x00400000u,
                 seL4_CanRead, seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever);
+#endif
     fg_fp_carve(FG_PA_FP_SHM, 0x0b000000u, 0x00800000u,
                 seL4_AllRights, seL4_ARM_ExecuteNever);
     for (unsigned i = 0; i < fg_fp_count; ++i) {

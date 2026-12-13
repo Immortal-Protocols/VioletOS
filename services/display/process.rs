@@ -42,6 +42,9 @@ const SURFACES: usize = 0x0600_0000;
 const SURFACE_STEP: usize = 0x10_0000;
 const OPEN_SURFACE: [usize; 2] = [0x0a20_0000, 0x0aa0_0000];
 const RING: usize = 0x0980_7000;
+/// Shared with the key service (services/fingerprint/keypage.rs).
+#[cfg(key_service)]
+const KEY_PAGE: usize = 0x0981_4000;
 const KEY_WINDOW: usize = 0x0981_0000;
 /// Handset: Display's status page, which USB Diagnostics reads
 /// (`moto-package display-status`), and the display engine's registers:
@@ -170,6 +173,10 @@ const OPEN_SURFACES_BYTES: u32 = 0x0100_0000;
 /// The status page: "VDS1" (written last), then what `publish` says.
 const STATUS_MAGIC: u32 = 0x3153_4456;
 const PUBLISH_NS: u64 = 100_000_000;
+/// The status page's word for what USB may not show (fogona_supervisor.h reads it), and how long
+/// that is still said after Display is done with it.
+const HIDE_WORD: usize = 450;
+const HIDE_HOLD_MS: u32 = 250;
 /// Capability slots (supervisor.c, Display's block in `wire` and the
 /// handset's touch wiring): Touch's endpoint, Storage's, this process's own
 /// VSpace (to clean scanout on AArch32), and the Open Runtime's notification
@@ -273,6 +280,10 @@ struct Board {
     /// The status page: when it was written last, and how often.
     published_ns: u64,
     sequence: u32,
+    /// What the status page says USB may not show (server.rs HIDE_CODE, HIDE_TOUCH), and when
+    /// what is over is taken back (0: nothing is).
+    hiding: u32,
+    hide_until: u64,
     /// Optional GPU BLIT_2D offload state (0 = unprobed, 1 = active, 2 = unavailable).
     gpu_state: u8,
     /// Whether Open surface 0/1 was written directly to DRAM by GPU DMA, and any RO cache rows
@@ -917,6 +928,29 @@ impl Board {
         faults(&mut c[4..8]);
         c[8] = PROBE_ADDRESS;
         self.confined = c;
+    }
+
+    /// Before the first pixel of what is hidden, and until the frames that held it are off the
+    /// glass: `hidden` is what Display still hides (server.rs `Display::hidden`).
+    fn hide_over(&mut self, hidden: u32, now: u64) {
+        self.put_hiding(self.hiding | hidden);
+        if self.hiding == hidden {
+            self.hide_until = 0;
+        } else if self.hide_until == 0 {
+            self.hide_until = now + HIDE_HOLD_MS as u64 * 1_000_000;
+        } else if now >= self.hide_until {
+            self.hide_until = 0;
+            self.put_hiding(hidden);
+        }
+    }
+
+    fn put_hiding(&mut self, hide: u32) {
+        if cfg!(fogona_board) && self.hiding != hide {
+            self.hiding = hide;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            unsafe { (STATUS as *mut u32).add(HIDE_WORD).write_volatile(hide) };
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// The status page for USB Diagnostics, at most every PUBLISH_NS:
@@ -1800,8 +1834,17 @@ impl server::Board for Board {
     fn now_ns(&mut self) -> u64 {
         clock_ns()
     }
+    fn hide(&mut self, hide: u32) {
+        self.put_hiding(self.hiding | hide);
+    }
     fn scan_line(&mut self) -> Option<(u32, u32)> {
         self.beam_line()
+    }
+    #[cfg(key_service)]
+    fn key_page(&mut self) -> Option<server::keypage::Page> {
+        // Safety: the supervisor maps the page for this process and the key
+        // service alone, for as long as it lives.
+        Some(unsafe { server::keypage::Page::new(KEY_PAGE as *mut u8) })
     }
     fn fp_state(&mut self) -> Option<server::FpState> {
         if !cfg!(fp_service) {
@@ -1947,6 +1990,8 @@ pub fn run() -> ! {
         writable: false,
         published_ns: 0,
         sequence: 0,
+        hiding: 0,
+        hide_until: 0,
         gpu_state: 0,
         gpu_dma: [false; 2],
         open_ro_stale: [Damage::new(), Damage::new()],
@@ -2000,6 +2045,7 @@ pub fn run() -> ! {
             } else {
                 ms
             };
+            let ms = if board.hide_until != 0 { Some(ms.map_or(HIDE_HOLD_MS, |m| m.min(HIDE_HOLD_MS))) } else { ms };
             if let Some(ms) = ms {
                 let at = now + ms as u64 * 1_000_000;
                 if armed.map_or(true, |a| at < a || a <= now) {
@@ -2030,6 +2076,7 @@ pub fn run() -> ! {
                 unsafe { worker_signal(SLOT_OPEN_WAKE) };
             }
             let now = board.now_ns();
+            board.hide_over(d.hidden(), now);
             board.publish(&d, now);
             board.shm.publish(&d, now);
             board.beam_check();
@@ -2038,6 +2085,7 @@ pub fn run() -> ! {
         d.call(&mut board, badge, m).reply();
         // After the answer: the caller does not wait for the status page.
         let now = board.now_ns();
+        board.hide_over(d.hidden(), now);
         board.publish(&d, now);
         board.shm.publish(&d, now);
         board.beam_check();
