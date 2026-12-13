@@ -4140,3 +4140,75 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     let bright: usize = (16..48).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
     assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
 }
+
+#[test]
+fn right_pull_follows_the_contact_and_leaves_bottom_navigation_alone() {
+    if !cfg!(band_over_app) { return; }
+    let flags = SYNC_APP | SYNC_FOCUSED | SYNC_CHAT_TAB;
+    let bg = 0xfff3_f2ed;
+    for y in [95, 750, 1510] {
+        let (mut d, mut p) = phone(None);
+        p.surface.fill(bg);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        let tick = |d: &mut Display, p: &mut Phone, title: &str, n| {
+            let mut events = 0;
+            for _ in 0..n {
+                p.now += 16_700_000;
+                events |= sync(d, p, flags, title).arg;
+            }
+            events
+        };
+        tick(&mut d, &mut p, "Home", 4);
+        assert_eq!(p.pixel(718, y as u32), bg);
+        assert_eq!(p.pixel(360, 1594), bg);
+        assert_eq!(tap(&mut d, &mut p, 712, y), vec![(712, y, true), (712, y, false)]);
+        for x in [8, 360, 712] {
+            assert_eq!(finger(&mut d, &mut p, x, 1590, true), vec![(x, 1590, true)]);
+            finger(&mut d, &mut p, x, 1590, false);
+        }
+        assert!(finger(&mut d, &mut p, 713, 770, true).is_empty());
+        assert_eq!(finger(&mut d, &mut p, 706, 706, true), vec![(713, 770, true), (706, 706, true)]);
+        assert_eq!(finger(&mut d, &mut p, 670, 650, false).len(), 1);
+        assert_eq!(finger(&mut d, &mut p, 6, y, true), vec![(6, y, true)]);
+        assert_eq!(finger(&mut d, &mut p, 230, y, true), vec![(230, y, true)]);
+        finger(&mut d, &mut p, 230, y, false);
+        let end_y = if y < 800 { 1500 } else { 100 };
+        for distance in [60, 300] {
+            for k in 0..=10 {
+                p.now += 25_000_000;
+                assert!(finger(&mut d, &mut p, 714 - k * distance / 10, y, true).is_empty());
+            }
+            tick(&mut d, &mut p, "Home", 2);
+            assert_eq!(p.pixel(708, y as u32), 0xff00_0000);
+            let other = if y < 800 { 1370 } else { 250 };
+            assert_eq!(p.pixel(708, other), bg);
+            assert_eq!(p.pixel(8, y as u32), bg);
+            // Keep the same contact and depth through a full sweep and reversal.
+            for row in [100, 1500, 100, end_y] {
+                p.now += 25_000_000;
+                assert!(finger(&mut d, &mut p, 714 - distance, row, true).is_empty());
+                tick(&mut d, &mut p, "Home", 1);
+                assert_eq!(p.pixel(708, row as u32), 0xff00_0000);
+                assert_eq!(p.pixel(708, (1600 - row) as u32), bg);
+            }
+            p.now += 200_000_000;
+            finger(&mut d, &mut p, 714 - distance, end_y, false);
+            let ev = tick(&mut d, &mut p, "Home", if distance == 60 { 40 } else { 1 });
+            assert_eq!(ev & EV_AGENT_OPEN != 0, distance == 300);
+            if distance == 60 { assert_eq!(p.pixel(708, end_y as u32), bg); }
+        }
+        agent_page(&mut p);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        tick(&mut d, &mut p, "AGENT", 60);
+        assert_eq!(p.pixel(360, 1596), AGENT_PAGE);
+        lip(&mut d, &mut p, LIP_HOLD, -0.8, false);
+        p.surface.fill(bg);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        assert_ne!(p.pixel(710, end_y as u32), bg);
+        assert_eq!(p.pixel(710, (1600 - end_y) as u32), bg);
+        assert_eq!(p.pixel(8, y as u32), bg);
+        lip(&mut d, &mut p, LIP_CLOSE, -2.0, true);
+        tick(&mut d, &mut p, "Home", 60);
+        assert_eq!(p.pixel(718, end_y as u32), bg);
+    }
+}

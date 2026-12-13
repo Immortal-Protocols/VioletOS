@@ -1419,6 +1419,8 @@ pub mod droplet {
         pub phase: u8,
         /// At the top edge (round 33) rather than beside the power key.
         top: bool,
+        // The last thumb height also anchors the return from chat.
+        chat_y: Option<f32>,
         out: Spr,
         plateau: Spr,
         cy: Spr,
@@ -1545,7 +1547,7 @@ pub mod droplet {
     impl Droplet {
         pub const fn new() -> Self {
             Droplet {
-                phase: HIDDEN, top: false, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
+                phase: HIDDEN, top: false, chat_y: None, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
                 pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SIDE.shoulder), alpha: 1.0, arrived: false, fade_t: 0.0, late: false,
                 close_t: 0.0, going: false, waiting: false, close_p: 1.0, close_tau: CLOSE_TAU, lip_base: 1.0, page_wait: false, leaving: false, leave_t: 0.0, leave_tau: CLOSE_TAU, leave_from: (0.0, 0.0),
                 hint: Spr::at(0.0), answered: false, start: (0.0, 0.0), held_cy: KEY_Y,
@@ -1554,7 +1556,7 @@ pub mod droplet {
         }
 
         fn g(&self) -> Shape {
-            if self.top { TOP } else { SIDE }
+            if let Some(mid) = self.chat_y { Shape { mid, ..SIDE } } else if self.top { TOP } else { SIDE }
         }
         /// The edge's length and the screen's depth from it (logical px).
         fn along(&self) -> f32 {
@@ -1572,6 +1574,7 @@ pub mod droplet {
         /// its clock and whether the agent had answered.
         fn fresh(&self) -> Droplet {
             let mut d = Droplet::new();
+            d.chat_y = self.chat_y;
             (d.tone, d.top, d.t, d.answered, d.calm, d.dots_ink) = (self.tone, self.top, self.t, self.answered, self.calm, self.dots_ink);
             d
         }
@@ -1593,6 +1596,28 @@ pub mod droplet {
                 self.phase = SHOWN;
                 self.out = Spr { x: 0.0, v: 0.0, to: g.out };
             }
+        }
+
+        pub fn chat_pull(&self) -> bool {
+            self.chat_y.is_some()
+        }
+
+        pub fn forget_chat_origin(&mut self) {
+            if !self.visible() {
+                self.chat_y = None;
+            }
+        }
+
+        /// A committed inward drag begins flush with the glass edge.
+        pub fn pull_right(&mut self, x: f32, y: f32) {
+            *self = self.fresh();
+            self.top = false;
+            self.chat_y = Some(y);
+            self.cy = Spr::at(y);
+            self.phase = HELD;
+            self.start = (y, W - x);
+            self.held_cy = y;
+            self.last = (W - x, 0.0);
         }
 
         pub fn top(&self) -> bool {
@@ -1899,7 +1924,7 @@ pub mod droplet {
 
         /// The finger moved: the droplet follows it in, one to one (pushed back toward the edge
         /// it gives half as much and keeps 3, agent.js onMove); its middle follows it along the
-        /// edge by half, and its plateau grows by a quarter of the pull.
+        /// edge by half for voice and one to one for chat.
         pub fn drag(&mut self, x: f32, y: f32, t: f32) {
             if self.phase != HELD {
                 return;
@@ -1915,9 +1940,14 @@ pub mod droplet {
                 self.speed = self.speed * 0.4 + v * 0.6;
                 self.last = (d, t);
             }
-            let follow = (a - self.start.0).clamp(-70.0, 70.0) * FOLLOWS;
-            let out = if self.pull >= 0.0 { g.out + self.pull } else { (g.out + self.pull * 0.5).max(3.0) };
-            for (s, to) in [(&mut self.out, out), (&mut self.plateau, g.plateau + self.pull.max(0.0) / 4.0), (&mut self.cy, self.held_cy + follow)] {
+            let center = if let Some(mid) = &mut self.chat_y {
+                *mid = a;
+                a
+            } else {
+                self.held_cy + (a - self.start.0).clamp(-70.0, 70.0) * FOLLOWS
+            };
+            let out = if self.chat_pull() { d } else if self.pull >= 0.0 { g.out + self.pull } else { (g.out + self.pull * 0.5).max(3.0) };
+            for (s, to) in [(&mut self.out, out), (&mut self.plateau, g.plateau + self.pull.max(0.0) / 4.0), (&mut self.cy, center)] {
                 s.to = to;
                 s.x = to;
                 s.v = 0.0;
@@ -1935,6 +1965,14 @@ pub mod droplet {
             self.forget(t);
             // (os/agent.js: pulled `commit − out` from where it stands, or flicked in)
             // (a tap opens it too, os/agent.js: the dots say it can be opened)
+            if self.chat_pull() {
+                if self.pull >= COMMIT || (self.pull >= 16.0 && self.speed >= FLICK) {
+                    self.launch();
+                    return OPEN;
+                }
+                self.leave((-self.speed).max(0.0));
+                return NOTHING;
+            }
             if self.pull >= COMMIT - g.out || self.speed >= FLICK || self.moved < TAP_SLOP {
                 self.launch();
                 return OPEN;
