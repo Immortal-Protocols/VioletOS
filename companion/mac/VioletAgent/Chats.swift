@@ -60,7 +60,7 @@ extension ChatRecord {
         s.canCompose = false
         s.online = true
         s.items = lines.enumerated().map { i, line in
-            ConversationItem(id: "\(id)-\(i)", at: started.addingTimeInterval(Double(i)),
+            ConversationItem(id: MissionPage.savedID(line.lineID) ?? "\(id)-\(i)", at: started.addingTimeInterval(Double(i)),
                              kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil))
         }
         return s
@@ -70,7 +70,7 @@ extension ChatRecord {
 /// A builder in the sidebar: a build or task, its title and where it is.
 struct BuilderSummary: Identifiable, Equatable {
     let id: String
-    let build: BuildCardState
+    var build: BuildCardState
     /// True when this entry is backed by the paired phone's last cached inventory while the phone is offline.
     var isOfflineCached: Bool = false
     /// Which device this app/build belongs to (Emulator vs Physical Violet).
@@ -79,11 +79,19 @@ struct BuilderSummary: Identifiable, Equatable {
     var canOpen: Bool = true
     /// Original un-scoped build/entry ID (for stop/retry on the owning device).
     var rawID: String? = nil
+    var sourceWorkspace: URL? = nil
+
+    /// The sidebar displays a compact copy. Details and retry keep the original request.
+    var sidebarSummary: BuilderSummary {
+        var summary = self
+        summary.build.title = build.displayTitle
+        return summary
+    }
 
     var stage: String {
         switch build.status {
         case .queued: return "Waiting"
-        case .running: return build.detail.isEmpty ? "Building" : build.detail
+        case .running: return build.activity
         case .done: return build.installed ? "Installed" : "Built"
         case .failed: return "Needs you"
         case .stopped: return "Stopped"
@@ -150,7 +158,7 @@ struct BuilderSummary: Identifiable, Equatable {
                         card.file = YourAppsCatalog.localShareFile(for: matchedApp.name, in: workspace)
                     }
                 }
-                return BuilderSummary(id: id, build: card, isOfflineCached: snapshot.isOfflineCached && matchedApp != nil)
+                return BuilderSummary(id: id, build: card, isOfflineCached: snapshot.isOfflineCached && matchedApp != nil, sourceWorkspace: workspace)
             case .installed(let app, let file):
                 let card = BuildCardState(
                     title: PhoneAppCatalog.displayLabel(for: app),
@@ -168,7 +176,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     file: file,
                     deviceID: inventory.deviceID
                 )
-                return BuilderSummary(id: entry.id, build: card, isOfflineCached: snapshot.isOfflineCached)
+                return BuilderSummary(id: entry.id, build: card, isOfflineCached: snapshot.isOfflineCached, sourceWorkspace: workspace)
             }
         }
         return (builders, snapshot)
@@ -253,7 +261,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     isOfflineCached: item.isOfflineCached,
                     origin: item.origin,
                     canOpen: item.canOpen,
-                    rawID: rawID
+                    rawID: rawID, sourceWorkspace: workspace
                 ))
             case .installed(let app, let file):
                 let card = BuildCardState(
@@ -272,7 +280,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     isOfflineCached: item.isOfflineCached,
                     origin: item.origin,
                     canOpen: item.canOpen,
-                    rawID: item.rawEntryID
+                    rawID: item.rawEntryID, sourceWorkspace: workspace
                 ))
             }
         }
