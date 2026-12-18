@@ -695,6 +695,7 @@ final class HostModel: ObservableObject {
     @MainActor func resetActiveConversationsForNewChat() {
         // nothing said under another ChatGPT account goes on in a phone's own conversation either
         if modelChoices.accountChanged { tenants.values.forEach { $0.forgetHandsetWords() } }
+        VoiceChat.log("new chat: the New chat key or ⌘N")
         modelChoices.newChat()
         MacChat.shared.newChat()
         currentChatChanged()
@@ -1141,9 +1142,9 @@ final class HostModel: ObservableObject {
         // the workspace first: a fresh profile (no phone, Voice off) has none until a build makes it
         Task { @MainActor [weak self, weak builder] in
             guard let self, let builder, self.macBuilder?.builder === builder else { return }
-            if MacLocalBuildSteps.needsWorkspace(exists: FileManager.default.fileExists(atPath: workspace.path)) {
+            if !MacLocalBuildSteps.ready(workspace) {
                 events.progress("Preparing the app workspace…")
-                guard await tenant.workspaceForBuild() else {
+                guard await tenant.workspaceForBuild(), MacLocalBuildSteps.ready(workspace) else {
                     self.log("Mac chat local builder: the app workspace could not be prepared")
                     self.macBuilderEvents?.done(false, "The app workspace could not be prepared on this Mac. Try again.")
                     return
@@ -1246,8 +1247,8 @@ final class HostModel: ObservableObject {
             case .error(let why): phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid, error: why))
             case .again: phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid))
             case .accept(let new):
-                if new { engine.newChat(id: say.id); currentChatChanged() }
-                else if say.id != engine.chatID { engine.open(say.id); currentChatChanged() }
+                if new { VoiceChat.log("new chat: a phone started \(say.id.prefix(8))"); engine.newChat(id: say.id); currentChatChanged() }
+                else if say.id != engine.chatID { VoiceChat.log("chat: a phone wrote in \(say.id.prefix(8))"); engine.open(say.id); currentChatChanged() }
                 if !engine.answersLocally, engine.status == .off { engine.start() }
                 let sent = engine.send(say.text, via: "phone", from: key, mid: say.mid)
                 phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid,
