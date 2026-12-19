@@ -1779,6 +1779,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("PublisherHost", [va / "AgentIsolation.swift", va / "HostJobQueue.swift", va / "Publisher.swift", ts / "PublisherHost.swift"], REPO / "build/tests/companion-publisher/host", 10),
         ("AppModelHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexDirectTools.swift", va / "CodexLogin.swift", ts / "AppModelHost.swift", ts / "AppModelCodexHost.swift"], REPO / "build/tests/companion-app-model/host", 8),
         ("LocalModelsStatusHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", va / "ModelResourceUsage.swift", va / "LocalModelRows.swift", ts / "LocalModelsStatusHost.swift"], REPO / "build/tests/companion-local-models/host", 10),
+        ("AgentDraftHost", [va / "AgentDraft.swift", va / "AgentSkill.swift", ts / "AgentDraftHost.swift"], REPO / "build/tests/companion-onboarding/draft", 10),
         ("OnboardingHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", va / "BuildPlace.swift", va / "UnifiedChatStore.swift", ts / "OnboardingHost.swift"], REPO / "build/tests/companion-onboarding/host", 10),
         ("MacGuidanceHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", ts / "MacGuidanceHost.swift"], REPO / "build/tests/companion-onboarding/guidance", 10),
         ("MacTypedAudioHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelSelection.swift", va / "VoiceBackend.swift", va / "BroAgent.swift", ts / "MacTypedAudioHost.swift"], REPO / "build/tests/companion-mac-typed-audio/host", 8),
@@ -1820,6 +1821,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ChatLockHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexDirectTools.swift", va / "CodexLogin.swift", ts / "ChatLockFake.swift", ts / "ChatLockHost.swift"], REPO / "build/tests/companion-chat-lock/host", 8),
         # Real commands under the chat's lock, run by the Codex the app ships; without that binary (CI) it skips itself.
         ("ChatLockProbeHost", [va / "ChatLock.swift", ts / "ChatLockProbeHost.swift"], REPO / "build/tests/companion-chat-lock/probe", 8),
+        ("LeaderboardHost", [va / "LeaderboardData.swift", ts / "LeaderboardHost.swift"], REPO / "build/tests/companion-missions/leaderboard", 12),
         ("AppSlugHost", [va / "AppSlug.swift", ts / "AppSlugHost.swift"], REPO / "build/tests/companion-store/app-slug", 12),
         ("ChatSendRouterHost", [va / "ChatSendRouter.swift", ts / "ChatSendRouterHost.swift"], REPO / "build/tests/companion-store/chat-send-router", 12),
         ("HandsetTextQueueAdversarialHost", [va / "ChatSendRouter.swift", ts / "HandsetTextQueueAdversarialHost.swift"], REPO / "build/tests/companion-store/handset-text-queue", 12),
