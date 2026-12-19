@@ -28,15 +28,18 @@ A folder python/NAME with main.py is a Python app: `build` checks it with this M
 Python 3.12, runs it once against a fake screen with taps across it (errors
 fail the build), and writes it as one #!/bin/python3 file.
 """
+import ast
 import fcntl
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -126,8 +129,9 @@ def setup(work):
     shutil.copytree(TEMPLATE / "servers/rust-example", rust_server, dirs_exist_ok=True)
     pylib = work / "pylib"
     pylib.mkdir(exist_ok=True)
-    shutil.copy2(ROOT / "apps/lib/python/violet.py", pylib / "violet.py")
-    shutil.copy2(ROOT / "apps/lib/python/violet.py", work / "violet.py")
+    for module in ("violet.py", "studio.py"):
+        shutil.copy2(ROOT / "apps/lib/python" / module, pylib / module)
+        shutil.copy2(ROOT / "apps/lib/python" / module, work / module)
     font = ROOT / "build/violet-font.bin"
     if font.exists():
         shutil.copy2(font, pylib / "violet_font.bin")
@@ -216,7 +220,7 @@ def refresh_sdk(template, work):
         )
     host_py = tc.workspace_python(ROOT)
     paths = ("build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py",
-             "pylib/violet.py", "pylib/violet_font.bin", "python/tally/main.py",
+             "pylib/violet.py", "studio.py", "pylib/studio.py", "pylib/violet_font.bin", "python/tally/main.py",
              *sorted(str(f.relative_to(template)) for f in (template / ".agents/skills").rglob("*") if f.is_file()))
     if has_native:
         paths = ("Cargo.toml", *paths)
@@ -350,16 +354,96 @@ def build_python(work, name):
     except subprocess.TimeoutExpired:
         checked = f"still running after {CHECK_SECONDS} s of check taps, without errors"
     out = out_dir / name
+    try:
+        source = with_studio(source)
+    except SystemExit as e:
+        return fail(f"{e}\n")
     if not source.startswith("#!"):
         source = "#!/bin/python3\n" + source
     try:
         out.write_bytes(with_manifest(app, source.encode()))
     except SystemExit as e:
         return fail(f"{e}\n")
+    shown = first_screen(check_script, data.parent / f"first-{name}", env, out_dir / f"{name}.png")
     seconds = round(time.monotonic() - start, 1)
-    print(json.dumps({"ok": True, "name": name, "title": title, "path": str(out), "bytes": out.stat().st_size,
-                      "seconds": seconds, "language": "python", "check": checked}))
+    line = {"ok": True, "name": name, "title": title, "path": str(out), "bytes": out.stat().st_size,
+            "seconds": seconds, "language": "python", "check": checked}
+    if shown:
+        line["screen"] = str(shown)
+    print(json.dumps(line))
     return 0
+
+
+def first_screen(script, data, env, png):
+    """The app's first screen as a person sees it on first open (nothing kept, no taps), as a PNG.
+    Best effort: an app that fails or keeps running here still built."""
+    png.unlink(missing_ok=True)
+    shutil.rmtree(data, ignore_errors=True)
+    data.mkdir(parents=True)
+    ppm = data / "screen.ppm"
+    env = dict(env, VIOLET_FAKE_EVENTS="", VIOLET_FAKE_DATA=str(data), VIOLET_FAKE_SCREEN=str(ppm))
+    try:
+        subprocess.run([HOST_PYTHON, str(script)], cwd=data, env=env, capture_output=True, timeout=5)
+        head, size, depth, raw = ppm.read_bytes().split(b"\n", 3)
+        w, h = map(int, size.split())
+        rows = b"".join(b"\x00" + raw[y * w * 3:(y + 1) * w * 3] for y in range(h))
+        chunk = lambda kind, body: (struct.pack(">I", len(body)) + kind + body
+                                    + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+        png.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                        + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
+        return png
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def _imports_studio(tree):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(a.name.split(".")[0] == "studio" for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "studio" and not node.level:
+            return True
+    return False
+
+
+def with_studio(source):
+    """An app written with the studio module carries it: phones have no studio.py, and the phone's
+    violet.py may predate it. A one-line loader goes before the app's first statement (after a
+    docstring and `from __future__` imports), wherever and however the app imports studio."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    if not _imports_studio(tree):
+        return source
+    studio = (ROOT / "apps/lib/python/studio.py").read_text()
+    loader = ("import sys as _vs, types as _vt; _vm = _vt.ModuleType('studio'); _vm.__file__ = 'studio.py'; "
+              f"exec(compile({studio!r}, 'studio.py', 'exec'), _vm.__dict__); _vs.modules['studio'] = _vm")
+    body = list(tree.body)
+    i = 0
+    if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) \
+            and isinstance(body[0].value.value, str):
+        i = 1
+    while i < len(body) and isinstance(body[i], ast.ImportFrom) and body[i].module == "__future__":
+        i += 1
+    lines = source.splitlines(keepends=True)
+    if i > 0:
+        # on the end of the docstring's or last future import's line: the app's line numbers stay
+        end = body[i - 1].end_lineno - 1
+        line = lines[end].rstrip("\r\n")
+        nl = lines[end][len(line):] or "\n"
+        code, hash_, comment = line.partition("#") if not isinstance(body[i - 1], ast.Expr) else (line, "", "")
+        lines[end] = code.rstrip() + "; " + loader + ("  " + hash_ + comment if hash_ else "") + nl
+        return "".join(lines)
+    first = body[0] if body else None
+    at = 0
+    if first is not None:
+        at = min([first.lineno] + [d.lineno for d in getattr(first, "decorator_list", [])]) - 1
+    if lines and lines[0].startswith("#!") and at == 0:
+        at = 1
+    lines.insert(at, loader + "\n")
+    return "".join(lines)
 
 
 def with_manifest(app, program):

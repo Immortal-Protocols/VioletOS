@@ -20,10 +20,11 @@ class _InjectedCrash(BaseException):
 def _check_ui(spec: AppSpec, frame: tuple[list[tuple[str, int, int, int, int]], dict[str, tuple[int, int, int, int]]], expected: str) -> None:
     labels, boxes = frame
     words = [lbl[0] for lbl in labels]
-    if expected not in words:
+    # studio shows "Count" over "0" for Label("Count") + BigNumber("Count 0"): two labels in a row count too
+    if expected not in words and not any(f"{a} {b}" == expected for a, b in zip(words, words[1:])):
         raise AssertionError(f"expected status {expected!r}; visible={words}")
-    if "‹ Home" not in boxes and "< Home" not in boxes:
-        raise AssertionError(f"missing '< Home' button; buttons={list(boxes)}")
+    if "‹ Home" in boxes or "< Home" in boxes:
+        raise AssertionError("an old '< Home' button: apps go home with the swipe up (DESIGN.md)")
     for btn in spec.buttons:
         if btn not in boxes:
             raise AssertionError(f"missing button {btn!r}; buttons={list(boxes)}")
@@ -114,7 +115,11 @@ def judge_python(spec: AppSpec, work: Path) -> tuple[bool, str]:
             return super().button(x, y, w, h, label, *a, **kw)
 
         def show(self, *a, **kw):
-            frames.append((list(getattr(self, "_labels", [])), dict(getattr(self, "_boxes", {}))))
+            boxes = dict(getattr(self, "_boxes", {}))
+            studio = sys.modules.get("studio")
+            if studio is not None and hasattr(studio, "targets"):
+                boxes.update(studio.targets())   # studio draws its own tiles, not Screen.button
+            frames.append((list(getattr(self, "_labels", [])), boxes))
             return super().show(*a, **kw)
 
     def hooked_events(*_a, **_kw):
@@ -133,6 +138,10 @@ def judge_python(spec: AppSpec, work: Path) -> tuple[bool, str]:
                 x, y = bx + bw // 2, by + bh // 2
             yield violet.Event("down", x, y)
             yield violet.Event("up", x, y)
+            if any(w.startswith("Tap again") or w == "Sure?" for w, *_ in frames[-1][0]):
+                # studio asks once before Reset, Clear or Delete: confirm it
+                yield violet.Event("down", x, y)
+                yield violet.Event("up", x, y)
             if action != "__outside__":
                 spec.step_fn(state, action)
             _check_ui(spec, frames[-1], spec.status_fn(state))
