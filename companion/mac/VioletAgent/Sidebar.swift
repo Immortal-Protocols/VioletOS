@@ -172,6 +172,7 @@ struct AgentShell<PhonePage: View>: View {
 
     @ObservedObject private var updater = AppUpdater.shared
     @ObservedObject private var router = ShellRouter.shared
+    @ObservedObject private var directory = AppDirectoryStore.shared
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
 
     /// Your apps as the page that follows a build needs them: which app each is, and on which device.
@@ -700,11 +701,22 @@ struct AgentShell<PhonePage: View>: View {
                      canOpenOnPhone: catalog.canOpenOnPhone,
                      phoneName: phone?.name ?? state.phoneName,
                      physicalVioletName: host.physicalPhone?.displayName,
+                     directory: directory,
+                     installed: Set(state.phoneApps.apps.map(\.name)),
                      open: { place = .builder($0) },
                      openApp: { openPairedApp($0) },
                      openBuilderApp: { openBuilderApp($0) },
+                     get: installFromDirectory,
+                     share: { GitHubShares.shared.ask($0.build, workspace: $0.sourceWorkspace) },
                      studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
-                     newApp: { begin(.newApp) }, missions: { place = .missions })
+                     missions: { place = .missions },
+                     newApp: startNewApp)
+        case .games:
+            GamesPage(directory: directory,
+                      installed: Set(state.phoneApps.apps.map(\.name)),
+                      canOpenOnPhone: coexistingApps.canOpenOnPhone,
+                      openApp: { openPairedApp($0) },
+                      get: installFromDirectory)
         case .buyViolet:
             BuyVioletPage(openVioletTab: { tab = .phone })
         case .settings:
@@ -935,6 +947,15 @@ struct AgentShell<PhonePage: View>: View {
         return NewAppChat.untouched(said: said, made: made)
     }
 
+    private func startNewApp() {
+        // The first request uses send directly. Keep the owner's unfinished words in
+        // the composer so starting an app never submits or discards their draft.
+        let unfinished = draft.text
+        workspace.setChatHidden(false)
+        begin(.newApp)
+        draft.text = unfinished
+    }
+
     private func begin(_ turn: FirstTurn) {
         if case .newApp = turn, newAppChatUntouched {
             // pressed again with nothing said since: that chat is the one to write in, not another with the same name
@@ -1053,6 +1074,22 @@ struct AgentShell<PhonePage: View>: View {
         return a
     }
 
+    private func installFromDirectory(_ app: DirectoryApp) {
+        guard directory.apps.contains(app), app.release != nil else {
+            DirectoryInstall.shared.notice = "This release is no longer available. Reopen the listing to check for updates."
+            return
+        }
+        showPhone()
+        DirectoryInstall.shared.start(app)
+    }
+
+    private func showDirectoryDraft(_ request: String) {
+        workspace.setChatHidden(false)
+        draft.add(request)
+        place = .current
+        composerFocusRequest += 1
+    }
+
     private func newChat() {
         workspace.setChatHidden(false)
         waitingForAgent = nil
@@ -1141,13 +1178,18 @@ struct Sidebar: View {
             .accessibilityIdentifier("sidebar.nav.missions")
             row(selected: place == .apps, action: { place = .apps }) {
                 Image(systemName: "square.grid.2x2").font(.system(size: 12.5)).frame(width: 16)
-                Text("Your apps")
+                Text("Apps")
                 Spacer(minLength: 4)
                 if !builders.isEmpty {
                     Text("\(builders.count)").font(Violet.text(12).monospacedDigit()).foregroundStyle(Violet.inkFaint)
                 }
             }
             .accessibilityIdentifier("sidebar.nav.apps")
+            row(selected: place == .games, action: { place = .games }) {
+                Image(systemName: "gamecontroller").font(.system(size: 12.5)).frame(width: 16)
+                Text("Games")
+            }
+            .accessibilityIdentifier("sidebar.nav.games")
             // Reserve space for history even on a short window with a long build queue.
             GeometryReader { space in
                 VStack(alignment: .leading, spacing: 0) {

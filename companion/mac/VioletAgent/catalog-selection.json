@@ -1,0 +1,171 @@
+{
+  "entries": [
+    {
+      "title": "Arrakis",
+      "package": "arrakis",
+      "kind": "games"
+    },
+    {
+      "title": "Synth",
+      "package": "synth",
+      "kind": "media"
+    },
+    {
+      "title": "MAD MAX",
+      "package": "madmax",
+      "kind": "games"
+    },
+    {
+      "title": "Pluck",
+      "package": "pluck",
+      "kind": "media"
+    },
+    {
+      "title": "Dead Air",
+      "package": "hurlink",
+      "kind": "games"
+    },
+    {
+      "title": "Sketch",
+      "package": "sketch",
+      "kind": "tools"
+    },
+    {
+      "title": "Mulholland Drive",
+      "package": "mulholland",
+      "kind": "games"
+    },
+    {
+      "title": "Scanner",
+      "package": "scanner",
+      "kind": "tools"
+    },
+    {
+      "title": "Sunslip",
+      "package": "sunslip",
+      "kind": "games"
+    },
+    {
+      "title": "Roadkill",
+      "package": "roadkill",
+      "kind": "games"
+    },
+    {
+      "title": "Typewriter",
+      "package": "typewriter",
+      "kind": "tools"
+    },
+    {
+      "title": "Night Shift",
+      "package": "nightshift",
+      "kind": "games"
+    },
+    {
+      "title": "Dead West",
+      "package": "highmoon",
+      "kind": "games"
+    },
+    {
+      "title": "Moon Lander",
+      "package": "moonlander",
+      "kind": "games"
+    },
+    {
+      "title": "Meld",
+      "package": "meld",
+      "kind": "games"
+    },
+    {
+      "title": "Hypernova",
+      "package": "hypernova",
+      "kind": "games"
+    },
+    {
+      "title": "Converter",
+      "package": "converter",
+      "kind": "tools"
+    },
+    {
+      "title": "Out Of Office",
+      "package": "outofoffice",
+      "kind": "games"
+    },
+    {
+      "title": "Sandwake",
+      "package": "sandwake",
+      "kind": "games"
+    },
+    {
+      "title": "Ink and Water",
+      "package": "inkwater",
+      "kind": "tools"
+    },
+    {
+      "title": "Metronome",
+      "package": "metro",
+      "kind": "media"
+    },
+    {
+      "title": "Watercolor",
+      "package": "watercolor",
+      "kind": "tools"
+    },
+    {
+      "title": "Window Seat",
+      "package": "windowseat",
+      "kind": "games"
+    }
+  ],
+  "builtIns": [
+    {
+      "title": "Chess",
+      "package": "chess",
+      "kind": "games"
+    },
+    {
+      "title": "Recorder",
+      "package": "recorder",
+      "kind": "tools"
+    },
+    {
+      "title": "Calculator",
+      "package": "calculator",
+      "kind": "tools"
+    },
+    {
+      "title": "Arcade",
+      "package": "arcade",
+      "kind": "tools"
+    },
+    {
+      "title": "Store",
+      "package": "store",
+      "kind": "tools"
+    },
+    {
+      "title": "Missions",
+      "package": "missions",
+      "kind": "tools"
+    },
+    {
+      "title": "Settings",
+      "package": "settings",
+      "kind": "tools"
+    },
+    {
+      "title": "Home",
+      "package": "home",
+      "kind": "tools"
+    },
+    {
+      "title": "Agent",
+      "package": "agent",
+      "kind": "tools"
+    },
+    {
+      "title": "My Violet",
+      "package": "myviolet",
+      "kind": "tools"
+    }
+  ]
+}
