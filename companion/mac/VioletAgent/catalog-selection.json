@@ -28,7 +28,7 @@
     },
     {
       "title": "Dead Air",
-      "package": "hurlink",
+      "package": "dead-air",
       "kind": "games",
       "owner": "Leanderlorenzo",
       "artwork": "leanderlorenzo-hurlink"
@@ -77,14 +77,14 @@
     },
     {
       "title": "Night Shift",
-      "package": "nightshift",
+      "package": "night-shift",
       "kind": "games",
       "owner": "Leanderlorenzo",
       "artwork": "leanderlorenzo-nightshift"
     },
     {
       "title": "Dead West",
-      "package": "highmoon",
+      "package": "dead-west",
       "kind": "games",
       "owner": "Leanderlorenzo",
       "artwork": "leanderlorenzo-highmoon"
@@ -108,13 +108,6 @@
       "title": "Converter",
       "package": "converter",
       "kind": "tools"
-    },
-    {
-      "title": "Out Of Office",
-      "package": "outofoffice",
-      "kind": "games",
-      "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-outofoffice"
     },
     {
       "title": "Sandwake",
