@@ -34,6 +34,14 @@ enum ModSource {
                 try fm.copyItem(at: file, to: out)
             } else { throw CocoaError(.fileReadNoPermission) }
         }
+        // Rewrite storage paths only in the derivative, including headers and Rust sources.
+        if let members = fm.enumerator(at: destination, includingPropertiesForKeys: nil) {
+            for case let file as URL in members where ["c", "h", "rs", "py"].contains(file.pathExtension) {
+                let code = try String(contentsOf: file, encoding: .utf8)
+                let rewritten = code.replacingOccurrences(of: "/data/" + original, with: "/data/" + package)
+                if code != rewritten { try rewritten.write(to: file, atomically: true, encoding: .utf8) }
+            }
+        }
         let cargo = destination.appendingPathComponent("Cargo.toml")
         if fm.fileExists(atPath: cargo.path) {
             var text = try String(contentsOf: cargo, encoding: .utf8)
