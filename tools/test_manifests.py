@@ -80,6 +80,48 @@ class Manifests(unittest.TestCase):
             agent_build.clone_workspace(template, one)
             self.assertEqual((one / "target/warm").read_bytes(), b"modified")
 
+    def test_trusted_registry_lock_preserves_existing_and_seeds_offline_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "apps").mkdir()
+            work = root / "work"
+            work.mkdir()
+            (root / "apps/Cargo.lock").write_text('version = 4\n[[package]]\nname = "serde"\nversion = "1.0.229"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "trusted"\n')
+            (work / "Cargo.lock").write_text('version = 4\n[[package]]\nname = "existing"\nversion = "1.0.0"\n')
+            with patch.object(agent_build, "ROOT", root):
+                agent_build.seed_trusted_registry_lock(work)
+                once = (work / "Cargo.lock").read_text()
+                agent_build.seed_trusted_registry_lock(work)
+            self.assertIn('name = "existing"', once)
+            self.assertIn('name = "serde"', once)
+            self.assertEqual((work / "Cargo.lock").read_text(), once)
+
+    def test_c_entry_dispatch_never_runs_repository_build_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            app = work / "apps/cdemo"
+            app.mkdir(parents=True)
+            (app / "phone.c").write_text("int main(void) { return 0; }")
+            marker = work / "ran-hook"
+            (app / "build.py").write_text("open(" + repr(str(marker)) + ", 'w').write('bad')")
+            with patch.object(agent_build, "build_c_app", return_value=0) as build:
+                self.assertEqual(agent_build.build(work, "cdemo"), 0)
+                build.assert_called_once_with(work, "cdemo")
+            self.assertFalse(marker.exists())
+            (app / "Cargo.toml").touch()
+            with self.assertRaisesRegex(SystemExit, "one entry point"):
+                agent_build.build(work, "cdemo")
+
+    def test_c_entry_rejects_symlinked_sources_before_toolchain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            app = work / "apps/cdemo"
+            app.mkdir(parents=True)
+            (app / "phone.c").symlink_to(work / "outside.c")
+            with patch.object(agent_build.build_initfs, "arch_of", return_value="aarch64"):
+                with self.assertRaisesRegex(SystemExit, "regular files"):
+                    agent_build.build_c_app(work, "cdemo")
+
     def test_agent_build_rejects_misnamed_capabilities_before_compiling(self):
         for language, entry, manifest in [("apps", "Cargo.toml", "manifest.yaml"), ("python", "main.py", "manifest.yml")]:
             with self.subTest(language=language), tempfile.TemporaryDirectory() as tmp:
