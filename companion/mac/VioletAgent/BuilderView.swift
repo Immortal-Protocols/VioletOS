@@ -80,7 +80,7 @@ struct BuilderView: View {
                                 Button("Edit & Rebuild") { showingStudio = true }
                                     .accessibilityIdentifier("builderEditRebuildButton")
                             }
-                            Button("Share to the Store", action: share)
+                            GitHubPublicationActions(build: build, share: share)
                             ShareWithFriend(build: build)
                         } label: { Label("More", systemImage: "ellipsis") }
                         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill(height: 40))
@@ -308,6 +308,8 @@ struct DirectoryInstallNotice: View {
 /// Apps: the directory of everything people have shared for Violet, with the apps you made at the top. Open an
 /// app for its sheet; Get downloads its published release.
 struct AppsPage: View {
+    @ObservedObject private var publications = GitHubShares.shared
+    @ObservedObject private var publishingAccount = GitHubAccount.shared
     let builders: [BuilderSummary]
     var emptyState: YourAppsCatalog.EmptyState = .nothingYet
     var isOfflineCached: Bool = false
@@ -327,6 +329,8 @@ struct AppsPage: View {
     var studioWorkspace: URL? = nil
     let missions: () -> Void
     var newApp: () -> Void = {}
+    var mod: (ModRequest) -> Void = { _ in }
+    var canMod = true
     @Environment(\.showPhone) private var showPhone
     @State private var reviewedSend: ReviewedAppSend?
     @State private var showingSendReview = false
@@ -361,7 +365,7 @@ struct AppsPage: View {
         return selection.applyBuiltIns(system)
     }
     private var featured: DirectoryApp? {
-        AppDirectory.featured(shared: directory.apps, builtIn: Self.builtIn, pictured: { !DirectoryArt.shots(for: $0.package).isEmpty })
+        AppDirectory.featured(shared: directory.apps, builtIn: Self.builtIn, pictured: { !DirectoryArt.shots(for: $0).isEmpty })
     }
 
     var body: some View {
@@ -402,6 +406,10 @@ struct AppsPage: View {
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
         .task(id: installed) { await install.refreshInventory() }
         .task { await directory.refresh() }
+        .task(id: builders.map(\.id).joined(separator: "|") + (publishingAccount.name ?? "") + String(describing: directory.status)) {
+            if publishingAccount.name == nil { publishingAccount.refresh() }
+            for b in builders { publications.adoptCatalogRelease(b.build, workspace: b.sourceWorkspace) }
+        }
         .confirmationDialog(reviewedSend?.titleText ?? "Send to phone?", isPresented: $showingSendReview, titleVisibility: .visible) {
             Button(reviewedSend?.actionTitle ?? "Send") {
                 reviewedSend?.send { _, message in sendNotice = message }
@@ -447,6 +455,7 @@ struct AppsPage: View {
             }
         }
         .animation(Violet.hover, value: boxShown)
+        .environment(\.modApp, ModAction(enabled: canMod, run: mod))
         // `--preview apps --preview-box PACKAGE`: the page with that app's box open, to photograph it
         .onAppear {
             let args = CommandLine.arguments
@@ -498,7 +507,7 @@ struct AppsPage: View {
                     ForEach(shown) { b in
                         AppPoster(title: b.build.name, subtitle: b.stage, package: b.build.appName ?? b.build.title,
                                   screenshot: DirectoryArt.projectShot(b), action: mineAction(b).label,
-                                  open: { shownMine = b }, act: { mineAction(b).run() })
+                                  open: { shownMine = b }, act: { mineAction(b).run() }, modRequest: ModRequest(b))
                             .contextMenu { mineMenu(b) }
                     }
                 }
@@ -536,7 +545,13 @@ struct AppsPage: View {
     private func mineAction(_ b: BuilderSummary) -> (label: String, run: () -> Void) {
         if running(b) { return ("Follow", { open(b.id) }) }
         if b.build.status == .failed || b.build.status == .stopped { return ("Continue", { open(b.id) }) }
-        if b.build.installed, b.build.appName != nil { return ("Share", { share(b) }) }
+        if b.build.installed, b.build.appName != nil {
+            let request = GitHubShares.shared.request(for: b.build, workspace: b.sourceWorkspace)
+            if let release = GitHubShares.shared.publication(request)?.release {
+                return ("View release", { NSWorkspace.shared.open(release) })
+            }
+            return ("Share app", { share(b) })
+        }
         return ("Open", { open(b.id) })
     }
 
@@ -559,7 +574,7 @@ struct AppsPage: View {
                 }
             }
             Button("Edit and rebuild") { studioRequest = StudioRequest(app: pkg) }
-            Button("Share to the Store") { share(b) }
+            GitHubPublicationActions(build: b.build, workspace: b.sourceWorkspace, share: { share(b) })
         }
     }
 
@@ -647,6 +662,19 @@ enum DirectoryArt {
     }
 
     /// The app's screenshots, in the order to show them; empty when the page has none of it.
+    /// Approved galleries use image 1 for the card crop and image 2 for the full screen.
+    static func detailShots(for app: DirectoryApp) -> [NSImage] {
+        let shots = shots(for: app)
+        let approved = DirectorySelection.load(beside: nil)?.entries.contains { $0.matches(app) && $0.artwork != nil } ?? false
+        return approved ? Array(shots.dropFirst()) : shots
+    }
+
+    static func shots(for app: DirectoryApp) -> [NSImage] {
+        let selection = DirectorySelection.load(beside: nil)
+        let artwork = selection?.entries.first(where: { $0.matches(app) })?.artwork
+        return shots(for: artwork ?? app.package)
+    }
+
     static func shots(for package: String) -> [NSImage] {
         if let known = cache[package] { return known }
         let found = (1...3).compactMap { n in
@@ -678,12 +706,14 @@ struct DirectoryPosterGrid: View {
     let act: (DirectoryApp) -> Void
 
     var body: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Phi.s8), count: 4),
+        // 126 points for both actions plus the caption's 26 points of padding.
+        // Keep four posters at the normal column width, fewer when the window is narrow.
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 152), spacing: Phi.s8)],
                   alignment: .leading, spacing: Phi.s8) {
             ForEach(items) { app in
                 AppPoster(title: app.title, subtitle: app.builtIn ? "Built in" : app.maker, package: app.package,
-                          screenshot: DirectoryArt.shots(for: app.package).first,
-                          action: actionLabel(app), busy: busy(app), open: { open(app) }, act: { act(app) })
+                          screenshot: DirectoryArt.shots(for: app).first,
+                          action: actionLabel(app), busy: busy(app), open: { open(app) }, act: { act(app) }, modRequest: ModRequest(app))
                     .accessibilityIdentifier("\(identifier).\(app.id)")
             }
         }
@@ -700,6 +730,7 @@ private struct AppPoster: View {
     var busy = false
     let open: () -> Void
     let act: () -> Void
+    var modRequest: ModRequest? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -727,8 +758,7 @@ private struct AppPoster: View {
                         Text(subtitle).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                Button(action, action: act).buttonStyle(Pill(height: 30)).disabled(busy)
-                    .accessibilityLabel(action + " " + title)
+                CatalogActions(action: action, busy: busy, request: modRequest, compact: true, act: act)
             }.padding(Phi.s13)
         }
         .background(Violet.raised)
@@ -764,7 +794,7 @@ struct FeaturedApp: View {
     private static let height: CGFloat = 233
 
     var body: some View {
-        let shots = Array(DirectoryArt.shots(for: app.package).prefix(screenCount))
+        let shots = Array(DirectoryArt.shots(for: app).prefix(screenCount))
         HStack(alignment: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 Caps("Featured")
@@ -782,9 +812,7 @@ struct FeaturedApp: View {
                     .lineLimit(2)
                     .padding(.top, Phi.s13)
                 Spacer(minLength: Phi.s21)
-                Button(action, action: act).buttonStyle(Pill(height: Phi.s34))
-                .disabled(busy)
-                    .accessibilityLabel(action + " " + app.title)
+                CatalogActions(action: action, busy: busy, request: ModRequest(app), height: Phi.s34, act: act)
             }
             .padding(.vertical, Phi.s21)
             .padding(.leading, Phi.s34)
@@ -843,12 +871,11 @@ struct DirectoryAppSheet: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Button(action, action: act).buttonStyle(Pill(height: Phi.s34))
-                .disabled(busy)
-                    .keyboardShortcut(.defaultAction)
-                    .accessibilityIdentifier("apps.sheet.action")
                 CloseKey(close: close)
             }
+            CatalogActions(action: action, busy: busy, request: ModRequest(app), height: Phi.s34, beforeMod: close, actionIdentifier: "apps.sheet.action", act: act)
+                .accessibilityIdentifier("apps.sheet.actions")
+                .padding(.top, Phi.s21)
             ViewThatFits(in: .vertical) {
                 about
                 ScrollView { about }.scrollIndicators(.never)
@@ -861,7 +888,7 @@ struct DirectoryAppSheet: View {
 
     private var about: some View {
         VStack(alignment: .leading, spacing: 0) {
-            let shots = DirectoryArt.shots(for: app.package)
+            let shots = DirectoryArt.detailShots(for: app)
             if !shots.isEmpty {
                 HStack(alignment: .top, spacing: Phi.s13) {
                     // three across the box: its 476 inside, less two gaps, over three
@@ -921,15 +948,18 @@ struct YourAppSheet: View {
                 Spacer(minLength: 0)
                 CloseKey(close: close)
             }
-            HStack(spacing: Phi.s8) {
+            VStack(alignment: .leading, spacing: Phi.s8) {
+              HStack(spacing: Phi.s8) {
                 if let openLabel {
                     Button(openLabel, action: open).buttonStyle(Pill(height: Phi.s34)).disabled(!canOpen)
                         .accessibilityIdentifier("apps.mine.open")
                 }
+                ModButton(request: ModRequest(builder), before: close)
                 Button(running ? "Follow the build" : "Keep building", action: keepBuilding).buttonStyle(Pill(height: Phi.s34))
                     .accessibilityIdentifier("apps.mine.keepBuilding")
+              }
                 if build.installed, build.appName != nil, !running {
-                    Button("Share to the Store", action: share).buttonStyle(Pill(height: Phi.s34))
+                    GitHubPublicationActions(build: build, share: share).buttonStyle(Pill(height: Phi.s34))
                         .accessibilityIdentifier("apps.mine.share")
                 }
             }
@@ -938,7 +968,7 @@ struct YourAppSheet: View {
             VStack(spacing: 2) {
                 SheetLine(name: builder.origin.isEmulator ? "Preview" : builder.origin.displayLabel,
                           value: running ? builder.stage : (builder.isOfflineCached ? "Offline cache" : builder.line))
-                SheetLine(name: "The directory", value: "Share it to the Store and it appears here for everyone.")
+                SheetLine(name: "The directory", value: "Publish a downloadable release to make this app eligible for the Store.")
             }
             .clipShape(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous))
         }
@@ -970,7 +1000,8 @@ extension AppDirectoryStore {
     /// The one directory the window reads. A preview (`--preview`) shows a made-up one and reaches no network.
     static let shared: AppDirectoryStore = PreviewScreen.requested != nil
         ? AppDirectoryStore(cache: nil, fetch: { previewAnswer })
-        : AppDirectoryStore(cache: Emulator.shared.supportDirectory.appendingPathComponent("app-directory.json"))
+        : AppDirectoryStore(cache: Emulator.shared.supportDirectory.appendingPathComponent("app-directory.json"),
+                            hosted: { try await HostedDirectory.request() })
 
     private static var previewAnswer: Data {
         // a few of the apps that are really shared, so the preview shows their real icons and screens

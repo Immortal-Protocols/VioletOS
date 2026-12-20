@@ -201,7 +201,7 @@ enum GitHubConnectHostTest {
         // not connected: the question can be put, and confirming shares nothing
         let prompt = GitHubShares.releasePrompt(request, repository: URL(string: "https://github.com/owner/game")!)
         precondition(prompt.contains(workspace.path) && prompt.contains("python/game") && prompt.contains("apps/game"))
-        precondition(prompt.contains("game-violet-aarch64.elf") && prompt.contains("Python-only") && prompt.contains("non-draft"))
+        precondition(prompt.contains("game-violet-aarch64.elf") && prompt.contains("Keep Python apps in Python") && prompt.contains("game-violet.py") && prompt.contains("non-draft"))
         let shares = GitHubShares(sharer: sharer, account: c)
         precondition(!shares.takesRelease(prompt), "arbitrary pasted instructions cannot publish")
         let remembered = shares.rememberHandoff(request, repository: URL(string: "https://github.com/owner/game")!)
@@ -217,6 +217,26 @@ enum GitHubConnectHostTest {
         // connecting from the question's sheet, then the question stands and waits for the press
         c.connect(); wait { c.name != nil }
         precondition(c.name == "owner" && shares.asking == request && sharer.asked.isEmpty, "connecting shares nothing")
+        let receiptFile = root.appendingPathComponent("published-apps.json")
+        let receipts = GitHubShares(sharer: sharer, account: c, receiptURL: receiptFile)
+        let repo = URL(string: "https://github.com/owner/game-aabbcc001122")!
+        let release = URL(string: "https://github.com/owner/game-aabbcc001122/releases/tag/v1")!
+        precondition(receipts.rememberPublication(request, repository: repo))
+        precondition(receipts.publication(request)?.release == nil, "source publication is distinct from a release")
+        precondition(receipts.rememberPublication(request, repository: repo, release: release))
+        let reopened = GitHubShares(sharer: sharer, account: c, receiptURL: receiptFile)
+        precondition(reopened.publication(request)?.release == release, "verified release survives relaunch")
+        var otherProject = request
+        otherProject.workspace = root.appendingPathComponent("other-workspace")
+        precondition(reopened.publication(otherProject) == nil, "same app in another workspace has its own receipt")
+        precondition(!reopened.rememberPublication(request, repository: URL(string: "https://github.com/another/game-aabbcc001122")!, release: release))
+        precondition(!reopened.rememberPublication(request, repository: repo, release: URL(string: "https://example.com/release")!))
+        precondition(!reopened.rememberPublication(request, repository: repo, release: URL(string: "https://github.com/owner/another/releases/tag/v1")!))
+        precondition(reopened.rememberPublication(request, repository: repo))
+        precondition(reopened.publication(request)?.release == release, "updating source retains the previous release link")
+        let disconnected = GitHubAccount(cli: nil, openBrowser: { _ in false }, copy: { _ in })
+        let otherAccount = GitHubShares(sharer: sharer, account: disconnected, receiptURL: receiptFile)
+        precondition(otherAccount.publication(request) == nil, "receipts never appear for an unverified account")
         // Cancel
         shares.cancel()
         precondition(shares.asking == nil && !shares.confirm() && sharer.asked.isEmpty && shares.states.isEmpty)
