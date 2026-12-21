@@ -30,6 +30,17 @@ static void contact(uint8_t *data) {
     }
     static uint8_t current[6], pending[6];
     static unsigned count;
+    static bool fifo;
+    // Without the FIFO the PL011 holds one received byte, so QEMU passes the
+    // host's reports through a byte per poll: about 37 a second, against the
+    // 60-120 a second a dragging pointer sends, and a drag fell seconds
+    // behind. With it, a poll reads a whole report. QEMU empties the receive
+    // FIFO when FEN changes, so switch it on only while nothing is waiting
+    // (and between reports), so no report loses a byte.
+    if (!fifo && count == 0 && (uart[6]&16)) {
+        uart[11] |= 0x10u; /* UARTLCR_H.FEN */
+        fifo = true;
+    }
     while (!(uart[6]&16)) {
         pending[count++]=uart[0];
         if (count==6) {
