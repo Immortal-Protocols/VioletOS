@@ -8,7 +8,7 @@
 //!
 //! Every length is a logical point (360 × 800) measured on the reference; the canvas is in device
 //! pixels (× SCALE). The page scrolls as one (`.mg-scroll`) and stands at its end.
-use violet::clipboard::{Editor, Field};
+use violet::clipboard::{Editor, Field, Handles};
 use violet::faceplate::{self as fp, interactions::messages as im, studio as st, Style, Typography};
 use violet::{Canvas, Color, Rect};
 
@@ -376,6 +376,22 @@ impl Draft {
         Some(local)
     }
 
+    pub fn handles(&self, f: &Typography, text: &str, editor: &Editor, bottom_row: f32) -> Handles {
+        let mut handles = Handles::default();
+        let sel = editor.selection();
+        if !sel.is_empty() {
+            for (i, row) in self.rows.iter().enumerate() {
+                let line = &text[row.clone()];
+                if let Some(local) = self.selection(i, editor, line) {
+                    let rect = field(bottom_row - self.extra() + i as f32 * 20.0).anchor(f, &local, line);
+                    if row.start <= sel.start { handles.first = Some(rect); }
+                    if row.end >= sel.end { handles.last = Some(rect); }
+                }
+            }
+        }
+        handles
+    }
+
     pub fn anchor(&self, f: &Typography, text: &str, editor: &Editor, bottom_row: f32) -> Rect {
         let top = bottom_row - self.extra();
         self.rows.iter().enumerate().filter_map(|(i, row)| {
@@ -406,10 +422,13 @@ fn draw_foot(cv: &mut Canvas, f: &Typography, top: f32, p: &Page) {
         let line = &text[row.clone()];
         let offset = i as f32 * 20.0;
         if let Some(local) = p.draft.selection(i, p.editor, line).filter(|_| typing) {
-            field(top + offset).draw(cv, f, &local, line, st::INK);
+            field(top + offset).draw_row(cv, f, &local, line, st::INK);
         } else {
             f.label(cv, style, line, SIDE + FIELD_IN, line_top + offset, st::INK);
         }
+    }
+    if typing {
+        p.draft.handles(f, text, p.editor, top + extra).draw(cv, st::INK);
     }
     send_key(cv, sx, sy, side, p.can_send, p.send_down);
 }

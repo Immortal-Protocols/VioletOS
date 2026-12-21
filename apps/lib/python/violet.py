@@ -618,7 +618,7 @@ class TextEditor:
         return self.insert("") if action == CUT else True
 
     def _dismiss(self):
-        self._hold = None
+        self._tap = self._drag = self._hold = None
         if self._menu:
             self._menu = False
             sys_command("edit 0")
@@ -673,6 +673,17 @@ class TextEditor:
             yield start, line, (left, top), span
             top += 40
 
+    def _grips(self, box):
+        a, b = self.selection
+        if self.focused and a != b:
+            for start, line, _, span in self._lines(box):
+                if span:
+                    l, top, r, bottom = span
+                    if start <= a:
+                        yield l, top - 5, top, b
+                    if b <= start + len(line):
+                        yield r, bottom + 5, top, a
+
     def draw(self, screen, box):
         """Draw into (x, y, width, height) in screen pixels, at least 120 high."""
         from unicodedata import normalize
@@ -694,6 +705,10 @@ class TextEditor:
                 screen.text(x, top, normalize("NFC", line), 28, BLACK, bg=tile)
                 if self.focused and span and not self.read_only:
                     screen.rect(span[0], y, 3, 40, BLACK)
+
+        for x, y, top, _ in self._grips(box):
+            screen.rect(x - 1, top, 3, 40, BLACK)
+            screen.rect(x - 6, y - 6, 13, 13, BLACK, radius=6)
 
     def _hit(self, box, x, y):
         start, line, (left, _), _ = min(self._lines(box), key=lambda row: abs(row[2][1] + 20 - y))
@@ -736,23 +751,51 @@ class TextEditor:
             self._dismiss()
             return redraw
         if event and event.down:
+            grips = sorted(self._grips(box), key=lambda p: (p[0] - event.x)**2 + (p[1] - event.y)**2)
+            previous = self._tap
             self._dismiss()
+            for x, y, top, fixed in grips:
+                if (x - event.x)**2 + (y - event.y)**2 <= 30**2:
+                    self._drag = (fixed, x - event.x, top + 20 - event.y)
+                    return True
+            self._tap = previous
             self.focused = True
             self._hold = (event.x, event.y, event.t_us or time.monotonic_ns() // 1000)
             return True
         if not self.focused:
             return False
+        if self._drag and event and (event.move or event.up):
+            fixed, dx, dy = self._drag
+            if event.move:
+                self._anchor, self._caret = fixed, self._hit(box, event.x + dx, event.y + dy)
+            else:
+                self._drag = None
+                self._show_menu(box)
+            return True
         if self._hold and (event is None or event.move or event.up):
             x, y, down = self._hold
             now = (event and event.t_us) or time.monotonic_ns() // 1000
             if event and (event.x - x) ** 2 + (event.y - y) ** 2 > 18 ** 2:
-                self._hold = None
+                self._hold = self._tap = None
             elif now - down >= _HOLD_US:
-                self._hold = None
+                self._hold = self._tap = None
                 self._long_press(self._hit(box, x, y), box)
                 return True
             elif event and event.up:
-                self.select(self._hit(box, x, y))
+                at = self._hit(box, x, y)
+                a, b = self.selection
+                self._hold = None
+                if self._tap:
+                    px, py, then = self._tap
+                    self._tap = None
+                    if 0 <= now - then <= 300_000 and (px - x)**2 + (py - y)**2 <= 34**2:
+                        self._long_press(at, box)
+                        return True
+                if a <= at < b:
+                    self._show_menu(box)
+                else:
+                    self.select(at)
+                    self._tap = (x, y, now)
                 return True
         if event is None:
             return False

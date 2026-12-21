@@ -244,6 +244,22 @@ class TextEditing(unittest.TestCase):
         violet.sys_command.assert_not_called()
         self.assertIsNone(field.timeout())
 
+    def test_double_tap_and_drag_across_lines(self):
+        field = violet.TextEditor("café one\nnext")
+        for ts in (10_000, 190_000):
+            self.event(field, 1, x=97, y=360, ts=ts)
+            self.event(field, 3, x=97, y=360, ts=ts + 50_000)
+        self.assertEqual(field.selection, (0, 4))
+        field.draw(self.screen, self.box)
+        first, last = field._grips(self.box)
+        x, y = last[:2]
+        self.event(field, 1, x=x, y=y)
+        self.event(field, 2, x=360, y=y + 40)
+        self.event(field, 3, x=360, y=y + 40)
+        self.assertEqual(field.selection, (0, len(field.text)))
+        self.assertEqual(len(list(field._grips(self.box))), 2)
+        self.io.open.assert_not_called()
+
     def test_declarative_ui_dispatches_to_the_focused_field(self):
         first, second = violet.ui.TextEditor(), violet.ui.TextEditor()
         stream = [violet.Event("down", 100, 480), violet.Event("up", 100, 480),

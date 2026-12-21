@@ -20,7 +20,7 @@ use violet::faceplate::{
     Style, Typography,
 };
 use violet::{
-    clipboard::{Action, Editor, Field, Hold, Policy},
+    clipboard::{Action, Editor, Field, Handles, Hold, Policy},
     device,
     keyboard::{self, Key, Keyboard},
     Canvas, Fonts, Rect, Screen,
@@ -833,6 +833,25 @@ impl Notes {
         Some(fp::bounds(left, y, (right - left).max(1.5), style.line))
     }
 
+    fn handles(&self) -> Handles {
+        let sel = self.editor.selection();
+        if sel.is_empty() || !self.typing { return Handles::default(); }
+        let Page::Edit(i) = self.page else {
+            return Handles::single(self.search_field().anchor(&self.fonts, &self.editor, &self.search));
+        };
+        let (_, top, foot) = page(self.up());
+        let line = fp::t().heading.line;
+        let rect = |row: usize| {
+            let y = top + row as f32 * line - fp::snap(self.text_scroll);
+            if row >= self.lines.len() || y < top || y + line > foot { return None; }
+            self.mark(&self.book.notes[i].2, row, y)
+        };
+        Handles {
+            first: rect(self.lines.partition_point(|&(s, _)| s <= sel.start).saturating_sub(1)),
+            last: rect(self.lines.partition_point(|&(s, _)| s < sel.end).saturating_sub(1)),
+        }
+    }
+
     fn show_menu(&mut self) {
         let (text, anchor) = match self.page {
             Page::List => (&self.search, self.search_field().anchor(&self.fonts, &self.editor, &self.search)),
@@ -938,6 +957,9 @@ impl Notes {
             }
         });
         cv.set_clip(clip);
+        if typing {
+            self.handles().draw(cv, if studio_on() { studio::INK } else { fp::g().accent });
+        }
     }
 
     // ------------------------------------------------------------ the notice
@@ -1310,6 +1332,18 @@ impl Notes {
                 if let Page::Edit(i) = self.page {
                     if y >= page(self.up()).1 {
                         let p = self.hit_text(x, y);
+                        if self.typing && self.editor.selection().contains(&p) {
+                            self.show_menu();
+                            return;
+                        }
+                        if self.typing && self.editor.selection() == (p..p) {
+                            let row = self.caret_row();
+                            let line = page(self.up()).1 + row as f32 * fp::t().heading.line - fp::snap(self.text_scroll);
+                            if row < self.lines.len() && self.mark(&self.book.notes[i].2, row, line)
+                                .is_some_and(|r| (r.x0 - fp::px(x)).abs() < 22 && (line..line + fp::t().heading.line).contains(&y)) {
+                                self.show_menu();
+                            }
+                        }
                         self.editor.select(&self.book.notes[i].2, p..p);
                     }
                 }
@@ -1329,8 +1363,26 @@ impl Notes {
         // finger then carries it, and lets it go with its own speed. (Only a note arriving or coming back: one leaving is the list's.)
         let stamp = fp::scroll::stamp(self.stamp, Instant::now());
         if kind == TOUCH_MOVE {
+            if let Some((fixed, x, y)) = self.hold.dragging(px, py) {
+                let pos = self.hit_text(x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+                let text = match self.page {
+                    Page::Edit(i) => &self.book.notes[i].2,
+                    Page::List => &self.search,
+                };
+                self.editor.select(text, fixed..pos);
+                self.drawn_foot = None;
+                return true;
+            }
+            if self.hold.active() { return false; }
             self.hold.moved(px, py);
-        } else if kind == TOUCH_UP && self.hold.finish() {
+        } else if kind == TOUCH_UP {
+            if self.hold.dragging(px, py).is_some() {
+                self.show_menu();
+            } else if let Some((x, y)) = self.hold.lift(px, py) {
+                self.hold_text(x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+            }
+        }
+        if kind == TOUCH_UP && self.hold.finish() {
             self.down = None;
             self.pressed = None;
             self.flow.cancel(Instant::now());
@@ -1338,6 +1390,11 @@ impl Notes {
         }
         if kind == TOUCH_DOWN {
             self.hold.finish();
+            if self.pane.is_none() && self.hold.grab(px, py, self.editor.selection(), self.handles()) {
+                self.flow.cancel(Instant::now());
+                self.down = None;
+                return false;
+            }
             self.spare_ready = false;
             let (x, y) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
             if let (Some(pane), Page::Edit(_)) = (self.pane.as_mut(), self.page) {
@@ -1528,7 +1585,7 @@ impl Notes {
 
     /// The application left the front in the middle of something: let go of it.
     fn let_go(&mut self) {
-        self.hold.finish();
+        self.hold = Hold::default();
         self.down = None;
         self.pressed = None;
         // (a key held as it went is at rest when the screen is seen again, not springing up)

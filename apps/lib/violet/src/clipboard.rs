@@ -4,7 +4,7 @@
 mod field;
 mod hold;
 pub use field::Field;
-pub use hold::Hold;
+pub use hold::{Handles, Hold};
 
 use crate::{
     keyboard::{Key, Keyboard},

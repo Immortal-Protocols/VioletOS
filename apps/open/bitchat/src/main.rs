@@ -21,7 +21,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use keyboard::{Key, Keyboard};
-use violet::clipboard::{Action, Editor, Field, Hold, Policy, LIMIT};
+use violet::clipboard::{Action, Editor, Field, Handles, Hold, Policy, LIMIT};
 use violet::device::{EDIT, LIFECYCLE, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use violet::faceplate::{self as fp, tokens::gesture, Typography};
 use violet::{colors::*, mix, rgb, Canvas, Fonts, Rect, Screen, W};
@@ -387,7 +387,10 @@ impl App {
             // The field moves up with the keyboard. Use its resting frame.
             let anchor = if self.studio {
                 let floor = if self.typing { 800.0 - violet::keyboard::HEIGHT } else { 800.0 };
-                self.draft.anchor(t, &self.text, &self.editor, studio::field_top(floor))
+                let top = studio::field_top(floor);
+                let mut rect = self.draft.anchor(t, &self.text, &self.editor, top);
+                rect.y0 = fp::px(top - self.draft.extra());
+                rect
             } else {
                 self.field().anchor(t, &self.editor, &self.text)
             };
@@ -413,22 +416,28 @@ impl App {
         if Action::from_event(e) == Some(Action::SelectAll) { self.show_menu(t); }
     }
 
-    fn place_caret(&mut self, t: &Typography, x: f32, y: f32, hold: bool) {
-        let pos = if self.studio {
+    fn hit_text(&self, t: &Typography, x: f32, y: f32) -> usize {
+        if self.studio {
             self.draft.hit(t, &self.text, x, y, studio::field_top(self.floor()))
         } else {
             self.field().hit(t, &self.editor, &self.text, x)
-        };
+        }
+    }
+
+    fn place_caret(&mut self, t: &Typography, x: f32, y: f32, hold: bool) {
+        let pos = self.hit_text(t, x, y);
+        let reopen = self.typing && (self.editor.selection().contains(&pos)
+            || self.editor.selection() == (pos..pos));
         if hold {
             if !self.editor.selection().contains(&pos) { self.editor.word(&self.text, pos); }
-        } else {
+        } else if !reopen {
             self.editor.select(&self.text, pos..pos);
         }
         if self.studio {
             self.draft = studio::Draft::new(t, &self.text, self.editor.caret());
             self.type_on(true);
         } else { self.typing = true; }
-        if hold { self.show_menu(t); }
+        if hold || reopen { self.show_menu(t); }
     }
 
     fn bubble(&self, x: i32, y: i32) -> Option<(String, Rect)> {
@@ -450,6 +459,16 @@ impl App {
             TOUCH_DOWN => {
                 self.hold.finish();
                 self.selected = None;
+                if self.typing && !self.editor.selection().is_empty() {
+                    let handles = if self.studio {
+                        self.draft.handles(t, &self.text, &self.editor, studio::field_top(self.floor()))
+                    } else { Handles::single(self.field().anchor(t, &self.editor, &self.text)) };
+                    if self.hold.grab(e.x, e.y, self.editor.selection(), handles) {
+                        self.finger = None;
+                        self.flow.cancel(Instant::now());
+                        return false;
+                    }
+                }
                 let field = if self.studio {
                     let hit = self.draft_hit(e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE);
                     hit == studio::Hit::Field || (hit == studio::Hit::Page && !self.flow.moving()
@@ -459,8 +478,24 @@ impl App {
                 };
                 if field { self.hold.begin(e.x, e.y); }
             }
-            TOUCH_MOVE => self.hold.moved(e.x, e.y),
-            TOUCH_UP if self.hold.finish() => return true,
+            TOUCH_MOVE => {
+                if let Some((fixed, x, y)) = self.hold.dragging(e.x, e.y) {
+                    let at = self.hit_text(t, x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+                    self.editor.select(&self.text, fixed..at);
+                    if self.studio { self.draft = studio::Draft::new(t, &self.text, self.editor.caret()); }
+                    return true;
+                }
+                if self.hold.active() { return false; }
+                self.hold.moved(e.x, e.y);
+            }
+            TOUCH_UP => {
+                if self.hold.dragging(e.x, e.y).is_some() {
+                    self.show_menu(t);
+                } else if let Some((x, y)) = self.hold.lift(e.x, e.y) {
+                    self.long_press(t, x, y);
+                }
+                if self.hold.finish() { return true; }
+            }
             _ => {}
         }
         if self.studio {
@@ -1047,7 +1082,7 @@ fn main() {
                     dirty = true;
                 }
                 Input::Touch(e) if e.kind == LIFECYCLE => {
-                    app.hold.finish();
+                    app.hold = Hold::default();
                     app.selected = None;
                     app.finger = None;
                     app.pressed = None;
@@ -1055,7 +1090,7 @@ fn main() {
                 }
                 Input::Touch(e) => dirty |= app.touch(&e, &type_),
                 Input::Focus => {
-                    app.hold.finish();
+                    app.hold = Hold::default();
                     app.selected = None;
                     // a setting of Design may have changed while another application was in front
                     fp::refresh();

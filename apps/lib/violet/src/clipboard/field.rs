@@ -1,6 +1,6 @@
 //! One-line text geometry in Faceplate points. The same clipped range drives
 //! drawing, tap hit testing and the system menu's anchor in device pixels.
-use super::Editor;
+use super::{Editor, Handles};
 use crate::faceplate::{self as fp, Style, Typography};
 use crate::{Canvas, Color, Rect};
 use std::borrow::Cow;
@@ -75,6 +75,14 @@ impl Field {
     }
 
     pub fn draw(&self, cv: &mut Canvas, f: &Typography, editor: &Editor, text: &str, ink: Color) {
+        self.draw_row(cv, f, editor, text, ink);
+        if !editor.selection().is_empty() {
+            Handles::single(self.anchor(f, editor, text)).draw(cv, ink);
+        }
+    }
+
+    /// Paint one row of a wrapped field. Its owner draws both handles once.
+    pub fn draw_row(&self, cv: &mut Canvas, f: &Typography, editor: &Editor, text: &str, ink: Color) {
         let clip = cv.clip();
         cv.set_clip(clip.intersect(fp::bounds(self.left, self.top - 2.0, self.width, self.style.line + 4.0)));
         let rect = self.anchor(f, editor, text);

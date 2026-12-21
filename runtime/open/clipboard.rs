@@ -11,13 +11,22 @@ const CUT: u16 = 4;
 const PASTE: u16 = 5;
 const UNDO: u16 = 6;
 const MORE: u16 = 7;
-const HEIGHT: i32 = 120;
+const NEXT: u16 = 8;
+const PREVIOUS: u16 = 9;
+const LINK_COPY: u16 = 10;
+const SOLO_PASTE: u16 = 11;
+const HEIGHT: i32 = 120; // Full touch target around the 44 pt pill.
+const PLATE: i32 = 88;
+const SIDE: i32 = 32;
+const GAP: i32 = 18;
+const INK: &[u8] = include_bytes!("edit-art.bin");
+const MASKS: usize = 11;
+
 // Keep the Studio masks within Open's fixed package window. Decode only
 // visible scanlines, once per cell, with no heap allocation during drawing.
-fn scanline(action: u16, row: i32, dst: &mut [u8; 144]) {
-    const INK: &[u8] = include_bytes!("edit-art.bin");
-    let i = ((action as usize - 1) * 84 + row as usize) * 2;
-    let mut src = 7 * 84 * 2 + u16::from_le_bytes([INK[i], INK[i + 1]]) as usize;
+fn scanline(action: u16, row: i32, dst: &mut [u8; 160]) {
+    let i = MASKS + ((action as usize - 1) * 44 + row as usize) * 2;
+    let mut src = MASKS + MASKS * 44 * 2 + u16::from_le_bytes([INK[i], INK[i + 1]]) as usize;
     let mut x = 0;
     while x < dst.len() {
         let end = x + INK[src] as usize;
@@ -161,6 +170,15 @@ impl Clipboard {
             if !down {
                 let release = if (x, y) == (0, 0) { inside } else { hit == Some(code) };
                 m.held = None;
+                if release && matches!(code, NEXT | PREVIOUS) {
+                    let mut next = Menu::page(m.mask, m.anchor, m.reduced, now, code == NEXT)?;
+                    next.start = (0.86, 1.);
+                    let bounds = next.bounds();
+                    *m = next;
+                    self.damage(bounds);
+                    self.damage(b);
+                    return Some(0);
+                }
                 self.damage(b);
                 return Some(if release { code } else { 0 });
             }
@@ -217,9 +235,9 @@ impl Clipboard {
         // visible frame. Keep a 120 px hit target around the compact pill.
         let scale = 0.16 + 0.84 * m.progress.clamp(0., 1.01);
         let w = (m.width as f32 * scale + 0.5) as i32;
-        let h = (100. * (0.62 + 0.38 * p) + 0.5) as i32;
+        let h = (PLATE as f32 * (0.68 + 0.32 * p) + 0.5) as i32;
         let x = m.left + ((m.origin - m.left) as f32 * (1. - scale)) as i32;
-        let gap = (10. * p + 0.5) as i32;
+        let gap = ((HEIGHT - PLATE) as f32 * 0.5 * p + 0.5) as i32;
         let y = if m.above { m.top + HEIGHT - h - gap } else { m.top + gap };
         let [x0, y0, x1, y1] = clip.map(|a| a as i32);
         if x0 <= x && x1 >= x + w && y0 <= y && y1 >= y + h && p >= 0.8 && m.visible_at.is_none() {
@@ -227,11 +245,11 @@ impl Clipboard {
         }
         let r = h.min(w) / 2;
         for j in y.max(y0)..(y + h).min(y1) {
-            let row = (j - y) * 100 / h;
+            let row = j - y - h / 2;
             let dy = (j - y).max(h - 1 - (j - y)) - (h - 1 - r);
             let mut col = 0;
             let mut decoded = 0;
-            let mut mask = [0u8; 144];
+            let mut mask = [0u8; 160];
             for i in x.max(x0)..(x + w).min(x1) {
                 let dx = (i - x).max(w - 1 - (i - x)) - (w - 1 - r);
                 let edge = if dx > 0 && dy > 0 {
@@ -249,20 +267,25 @@ impl Clipboard {
                 let (action, right) = m.cells[col];
                 let left = if col == 0 { 0 } else { m.cells[col - 1].1 };
                 let bg = if m.held == Some((action, true)) { 224 } else { 240 };
-                let (a, b) = (u - (left + right) / 2 + 72, row - 8);
-                let ink = if (0..144).contains(&a) && (0..84).contains(&b) {
-                    if action != decoded {
-                        scanline(action, b, &mut mask);
-                        decoded = action;
+                // Let the surface grow from its anchor. Keep letterforms at
+                // their native size instead of stretching them with the pill.
+                let art = Menu::artwork(m.mask, action);
+                let mid = (left + right) * w / (2 * m.width);
+                let (a, b) = (i - x - mid + 80, row + 22);
+                let alpha = ((p - 0.48) * 2.4).clamp(0., 1.);
+                let ink = if alpha > 0. && (0..160).contains(&a) && (0..44).contains(&b) {
+                    if art != decoded {
+                        scanline(art, b, &mut mask);
+                        decoded = art;
                     }
                     mask[a as usize] as u32
                 } else {
                     0
                 };
-                let tone = if col > 0 && u - left < 2 && (26..74).contains(&row) {
-                    216
+                let tone = if col > 0 && i - x == (left * w + m.width - 1) / m.width && (-17..17).contains(&row) {
+                    207
                 } else {
-                    bg * (255 - ink) / 255
+                    bg * (255 - (alpha * ink as f32) as u32) / 255
                 };
                 pixel(i as usize, j as usize, tone, (edge as f32 * p) as u32);
             }
@@ -270,7 +293,9 @@ impl Clipboard {
     }
 }
 struct Menu {
-    cells: [(u16, i32); 7],
+    mask: u16,
+    anchor: [i32; 4],
+    cells: [(u16, i32); 4],
     count: usize,
     left: i32,
     top: i32,
@@ -287,48 +312,97 @@ struct Menu {
     closing: bool,
 }
 impl Menu {
-    fn new(mask: u16, [l, t, r, b]: [i32; 4], reduced: bool, now: u64) -> Option<Self> {
-        if l < 0 || l > r || r > 720 || t < 0 || t > b || b > 1600 || mask & !0xfe != 0 {
+    fn new(mask: u16, anchor: [i32; 4], reduced: bool, now: u64) -> Option<Self> {
+        Self::page(mask, anchor, reduced, now, false)
+    }
+
+    fn artwork(mask: u16, action: u16) -> u16 {
+        match action {
+            COPY if mask == (1 << COPY | 1 << MORE) => LINK_COPY,
+            PASTE if mask == 1 << PASTE => SOLO_PASTE,
+            _ => action,
+        }
+    }
+
+    fn page(mask: u16, anchor: [i32; 4], reduced: bool, now: u64, second: bool) -> Option<Self> {
+        let [l, t, r, b] = anchor;
+        if l < 0
+            || l > r
+            || r > 720
+            || t < 0
+            || t > b
+            || b > 1600
+            || mask & !0xfe != 0
+            || mask == 0
+            || mask.count_ones() > 6
+        {
             return None;
         }
-        // Leave the Studio title and back button clear on first-line
-        // selections. Prefer the top edge for long, screen-filling ranges.
-        let room_below = b + 18 + HEIGHT <= 1488;
-        let above = t >= 160 + 18 + HEIGHT || (!room_below && t >= 48 + 18 + HEIGHT);
-        let top = if above { t - 18 - HEIGHT } else { b + 18 };
+        let room_below = b + GAP + HEIGHT <= 1488;
+        let above = t >= 160 + GAP + HEIGHT || (!room_below && t >= 48 + GAP + HEIGHT);
+        let top = if above { t - GAP - HEIGHT } else { b + GAP };
         if top + HEIGHT > 1488 {
             return None;
         }
-        let mut cells = [(0, 0); 7];
-        let mut width = 0;
-        let mut count = 0;
+
         let mut ordered = [CUT, COPY, PASTE, SELECT, ALL, UNDO, MORE];
         if mask & (1 << COPY) == 0 {
-            ordered = [SELECT, ALL, PASTE, UNDO, MORE, CUT, COPY];
+            ordered = [PASTE, SELECT, ALL, UNDO, MORE, CUT, COPY];
         }
+        let mut actions = [0u16; 6];
+        let mut total = 0;
+        let cell_width = |code| {
+            let ink = INK[Self::artwork(mask, code) as usize - 1] as i32;
+            if code == NEXT || code == PREVIOUS || code == MORE {
+                88
+            } else {
+                (ink + 56).max(112)
+            }
+        };
+        let mut full = 0;
         for code in ordered {
             if mask & (1 << code) == 0 {
                 continue;
             }
-            width += match code {
-                SELECT => 148,
-                ALL => 144,
-                CUT if mask.count_ones() >= 6 => 84,
-                _ if mask.count_ones() >= 6 => 104,
-                _ => 120,
-            };
-            if width > 688 {
-                return None;
-            }
+            actions[total] = code;
+            total += 1;
+            full += cell_width(code);
+        }
+        // A page boundary is an internal system control. No app edit event
+        // or transfer grant is generated by changing the visible page.
+        let paged = total > 4 || full > 720 - 2 * SIDE;
+        let mut cells = [(0, 0); 4];
+        let mut width = 0;
+        let mut count = 0;
+        let mut add = |code| {
+            width += cell_width(code);
             cells[count] = (code, width);
             count += 1;
+        };
+        if second {
+            if !paged {
+                return None;
+            }
+            add(PREVIOUS);
+            for code in &actions[3..total] {
+                add(*code);
+            }
+        } else {
+            for code in &actions[..if paged { 3 } else { total }] {
+                add(*code);
+            }
+            if paged {
+                add(NEXT);
+            }
         }
-        if count == 0 {
+        if width > 720 - 2 * SIDE {
             return None;
         }
         let origin = (l + r) / 2;
-        let left = (origin - width / 2).clamp(16, 704 - width);
+        let left = (origin - width / 2).clamp(SIDE, 720 - SIDE - width);
         Some(Self {
+            mask,
+            anchor,
             cells,
             count,
             left,
@@ -357,7 +431,7 @@ impl Menu {
         // underlying app. An invisible corner must never grant a Paste.
         let edge_x = (x - self.left).min(self.left + self.width - 1 - x);
         let edge_y = (y - self.top).min(self.top + HEIGHT - 1 - y);
-        if edge_x < 0 || (50 - edge_x).max(0).pow(2) + (60 - edge_y).pow(2) > 60 * 60 {
+        if edge_x < 0 || (PLATE / 2 - edge_x).max(0).pow(2) + (60 - edge_y).pow(2) > 60 * 60 {
             return None;
         }
         self.cells[..self.count]

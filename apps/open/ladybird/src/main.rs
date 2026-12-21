@@ -38,7 +38,7 @@ use tabs::{ErrorInfo, Location, ReaderArticle, SecurityKind, TabManager};
 use url::Url;
 use vds::{GlassClient, GlassConfig, GlassMode, VdsPage};
 use video::{VideoPlayer, VideoSource};
-use violet::clipboard::{Action, Editor, Hold, Policy};
+use violet::clipboard::{Action, Editor, Handles, Hold, Policy};
 use violet::device::{EDIT, LIFECYCLE, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use violet::faceplate::{
     self as fp,
@@ -3511,6 +3511,14 @@ impl Browser {
             || matches!(self.edit, EditMode::Form(_)) && chrome::form_frame(self.kb_up()).contains(x, y)
     }
 
+    fn edit_field(&self) -> Option<(violet::clipboard::Field, &str)> {
+        match &self.edit {
+            EditMode::Address(text) => Some((chrome::address_field(), text)),
+            EditMode::Form(form) => Some((chrome::form_field(self.kb_up(), form.password), &form.value)),
+            EditMode::None => None,
+        }
+    }
+
     fn place_caret(&mut self, x: i32, y: i32, hold: bool) {
         let (field, text) = match &self.edit {
             EditMode::Address(text) => (chrome::address_field(), text),
@@ -3994,9 +4002,40 @@ impl Browser {
             TOUCH_DOWN => {
                 self.hold.finish();
                 self.selection = None;
+                if self.sheet.is_none() && !self.editor.selection().is_empty()
+                    && let Some((field, text)) = self.edit_field()
+                {
+                    let rect = field.anchor(&self.fp_fonts, &self.editor, text);
+                    if self.hold.grab(x, y, self.editor.selection(), Handles::single(rect)) {
+                        self.down = None;
+                        self.flow.cancel(now);
+                        return Dirty::None;
+                    }
+                }
             }
-            TOUCH_MOVE => self.hold.moved(x, y),
-            TOUCH_UP if self.hold.finish() => return Dirty::Full,
+            TOUCH_MOVE => {
+                if let Some((fixed, px, _)) = self.hold.dragging(x, y) {
+                    if let Some((field, text)) = self.edit_field() {
+                        let at = field.hit(&self.fp_fonts, &self.editor, text, px as f32 / fp::SCALE);
+                        match &self.edit {
+                            EditMode::Address(text) => self.editor.select(text, fixed..at),
+                            EditMode::Form(form) => self.editor.select(&form.value, fixed..at),
+                            EditMode::None => {}
+                        }
+                    }
+                    return Dirty::Full;
+                }
+                if self.hold.active() { return Dirty::None; }
+                self.hold.moved(x, y);
+            }
+            TOUCH_UP => {
+                if self.hold.dragging(x, y).is_some() {
+                    self.show_menu();
+                } else if let Some((px, py)) = self.hold.lift(x, y) {
+                    self.long_press(px, py);
+                }
+                if self.hold.finish() { return Dirty::Full; }
+            }
             _ => {}
         }
 
@@ -4471,7 +4510,7 @@ impl Browser {
     }
 
     fn let_go(&mut self) {
-        self.hold.finish();
+        self.hold = Hold::default();
         self.selection = None;
         self.down = None;
         self.pressed = None;

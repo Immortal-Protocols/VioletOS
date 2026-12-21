@@ -113,3 +113,28 @@ fn first_line_menu_avoids_the_header_and_transparent_corners() {
     });
     assert!(painted);
 }
+
+#[test]
+fn overflow_navigation_requires_visible_pages_and_never_grants_paste() {
+    let mut c = Clipboard::default();
+    let show = |c: &mut Clipboard, t| {
+        let damage = c.tick(t).unwrap();
+        c.draw(damage, t, |x, y, _, _| {
+            assert!((16..704).contains(&x));
+            assert!(y < 520);
+        });
+    };
+    let tap = |c: &mut Clipboard, x, t| {
+        assert_eq!(c.touch(x, 442, true, false, t), Some(0));
+        c.touch(x, 442, false, false, t + 1)
+    };
+    assert!(c.open(126, [350, 520, 370, 560], false, 0));
+    show(&mut c, 400_000_000);
+    assert_eq!(tap(&mut c, 548, 500_000_000), Some(0));
+    assert_eq!(tap(&mut c, 251, 500_000_008), Some(0));
+    show(&mut c, 900_000_000);
+    assert_eq!(tap(&mut c, 114, 1_000_000_000), Some(0));
+    show(&mut c, 1_400_000_000);
+    assert!(c.read(Some(1), MAX, 1_499_999_999).is_none());
+    assert_eq!(tap(&mut c, 421, 1_500_000_000), Some(5));
+}
