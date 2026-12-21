@@ -228,9 +228,13 @@ impl Clipboard {
     pub fn draw(&mut self, clip: [u32; 4], now: u64, mut pixel: impl FnMut(usize, usize, u32, u32)) {
         let Some(m) = &mut self.menu else { return };
         let p = m.progress.clamp(0., 1.);
-        if p <= 0. {
+        if p <= 0. && m.closing {
             return;
         }
+        // Give the first narrow surface a visible leading frame. Letters
+        // and separators arrive together once even the widest label fits.
+        let opacity = if m.closing { p } else { 0.13 + 0.87 * p };
+        let alpha = ((p - 0.65) / 0.28).clamp(0., 1.);
         // iOS 27 UITextView recording: 52 of 320 points on the first
         // visible frame. Keep a 120 px hit target around the compact pill.
         let scale = 0.16 + 0.84 * m.progress.clamp(0., 1.01);
@@ -272,7 +276,6 @@ impl Clipboard {
                 let art = Menu::artwork(m.mask, action);
                 let mid = (left + right) * w / (2 * m.width);
                 let (a, b) = (i - x - mid + 80, row + 22);
-                let alpha = ((p - 0.48) * 2.4).clamp(0., 1.);
                 let ink = if alpha > 0. && (0..160).contains(&a) && (0..44).contains(&b) {
                     if art != decoded {
                         scanline(art, b, &mut mask);
@@ -283,11 +286,11 @@ impl Clipboard {
                     0
                 };
                 let tone = if col > 0 && i - x == (left * w + m.width - 1) / m.width && (-17..17).contains(&row) {
-                    207
+                    bg - (33. * alpha) as u32
                 } else {
                     bg * (255 - (alpha * ink as f32) as u32) / 255
                 };
-                pixel(i as usize, j as usize, tone, (edge as f32 * p) as u32);
+                pixel(i as usize, j as usize, tone, (edge as f32 * opacity) as u32);
             }
         }
     }

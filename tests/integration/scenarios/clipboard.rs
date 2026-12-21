@@ -138,3 +138,29 @@ fn overflow_navigation_requires_visible_pages_and_never_grants_paste() {
     assert!(c.read(Some(1), MAX, 1_499_999_999).is_none());
     assert_eq!(tap(&mut c, 421, 1_500_000_000), Some(5));
 }
+
+#[test]
+fn opening_reserves_space_before_fading_in_labels() {
+    let mut c = Clipboard::default();
+    assert!(c.open(126, [350, 520, 370, 560], false, 0));
+    let mut sample = |t| {
+        let damage = c.tick(t).unwrap();
+        let (mut left, mut right, mut dark) = (720, 0, 255);
+        c.draw(damage, t, |x, y, tone, alpha| {
+            assert!(y < 520);
+            if alpha > 0 {
+                left = left.min(x);
+                right = right.max(x);
+                dark = dark.min(tone);
+            }
+        });
+        (right + 1 - left, dark)
+    };
+    let (initial, first_ink) = sample(0);
+    assert!((72..=76).contains(&initial));
+    assert_eq!(first_ink, 240);
+    let (growing, ink) = sample(35_000_000);
+    assert!(growing > initial && growing < 300);
+    assert_eq!(ink, 240);
+    assert_eq!(sample(375_000_000), (464, 0));
+}

@@ -3234,6 +3234,9 @@ impl Browser {
         let is_start = self.tabs.current().location == Location::Start;
         let is_reader = self.tabs.current().reader_mode && self.tabs.current().reader.is_some();
 
+        // Resolve the pressed bookmark before replacing the hit map for this frame.
+        let chosen = self.selection.as_ref().and_then(|(_, _, rect)|
+            self.start_hits.iter().find(|hit| hit.rect == *rect).map(|hit| hit.press_id));
         self.start_hits.clear();
         self.reader_links.clear();
         self.error_btns = None;
@@ -3254,8 +3257,6 @@ impl Browser {
         } else if is_start {
             let elapsed_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
             let globe_frame = fp::film_frame("browser", elapsed_ms, false);
-            let chosen = self.selection.as_ref().and_then(|(_, _, rect)|
-                self.start_hits.iter().find(|hit| hit.rect == *rect).map(|hit| hit.press_id));
             let res = start::draw(
                 cv,
                 &self.fp_fonts,
