@@ -118,8 +118,12 @@ fn files_go_through_the_bridge_and_come_back_after_a_restart() {
     assert!(rt.fs.create_as(&me, "/data/notes.out", true, true, 7) && rt.fs.write_as(&me, "/data/notes.out", 0, false, b"out", 7).is_ok());
     assert_eq!(rt.fs.rename_as(&me, "/data/notes.out", "/tmp/out"), Ok(()));
     assert_eq!(rt.fs.local().contents("/tmp/out"), Some(&b"out"[..]));
-    // The 16 MiB bound on a file is the bridge's too (vma.rs resize_file).
-    assert_eq!(rt.fs.write_as(&me, "/data/notes/a.txt", 17 << 20, false, b"x", 8), Err(-27));
+    // No 16 MiB bound on an app's file any more (docs/large-app-files.md):
+    // past 64 KiB it is written straight to the volume, and the app's quota
+    // decides. This test volume is tiny, so the write is refused with
+    // EDQUOT. The file keeps what it had.
+    assert_eq!(rt.fs.write_as(&me, "/data/notes/a.txt", 17 << 20, false, b"x", 8), Err(-122));
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes/a.txt", 0, 64).as_deref(), Some(&b"\0\0\0ab"[..]));
     // An fsync of a file waits for the write-back's passes (Wait::Sync on
     // the phone), then says it is stored.
     let sync = fb::data::fsync(&mut rt.fs, &me, Some("/data/notes.bigger"), 0, 1);
@@ -419,4 +423,82 @@ fn twin_storage_boundary_tracks_home_layout_and_settings() {
     assert!(rt.fs.replace("/data/.twin-gen", b"42\n", 3));
     assert!(!rt.fs.take_twin_dirty());
     assert!(!rt.fs.take_settings_dirty());
+}
+
+/// docs/large-app-files.md: an installed app downloads a book larger than
+/// 64 KiB into its own folder. It goes straight to the volume: nothing of it
+/// stays in the bridge's heap, `write` itself answers EDQUOT at the quota,
+/// statfs says how much is left, another app sees none of it, and
+/// uninstalling (the runtime removing the app's names) gives the room back.
+#[test]
+fn an_apps_download_goes_to_the_volume_not_the_bridges_heap() {
+    let voxture = Some(App { owner: "voxture".into(), origin: 1, manifest: "caps: net\n".into() });
+    // QEMU's usual 16 MiB disk: a 2 MiB data volume, a quarter of it per app.
+    let (mut rt, b) = fb::phone_on(vec![voxture, notes()], 32768);
+    let me = rt.who(0, "/data/voxture");
+    let free = |rt: &mut fb::Runtime, who: &fb::Who| fb::data::statfs(&mut rt.fs, who, "/data/voxture/books").map(|w| w[1] as u64 * 4096);
+    let before = free(&mut rt, &me).expect("statfs");
+    assert!(before > 400_000, "{before}");
+    assert_eq!(rt.fs.mkdir_as(&me, "/data/voxture"), Ok(()));
+    assert_eq!(rt.fs.mkdir_as(&me, "/data/voxture/books"), Ok(()));
+    let part = "/data/voxture/books/one.mp3.part";
+    assert!(rt.fs.create_as(&me, part, true, true, 1));
+    let book: Vec<u8> = (0..400_000u32).map(|i| (i * 13 % 251) as u8).collect();
+    let held = crate::heapcount::live();
+    let mut end = 0;
+    for chunk in book.chunks(64 * 1024) {
+        end = rt.fs.write_as(&me, part, end, false, chunk, 2).expect("write");
+    }
+    assert_eq!(end, book.len() as u64);
+    // The bridge keeps its size only, and its heap did not grow with it.
+    assert_eq!(b.borrow().server.fs.remote_size(part), Some(book.len() as u64));
+    let grew = crate::heapcount::live().saturating_sub(held);
+    assert!(grew < 32 * 1024, "the bridge holds {grew} bytes more after the download");
+    assert_eq!(rt.fs.stat_as(&me, part).map(|s| s.size), Some(book.len() as u64));
+    // statfs tells the app what it used.
+    let left = free(&mut rt, &me).unwrap();
+    assert!(before - left >= book.len() as u64, "{before} -> {left}");
+    // Complete: fsync, rename to its final name, read back.
+    let done = "/data/voxture/books/one.mp3";
+    assert!(matches!(fb::data::fsync(&mut rt.fs, &me, Some(part), 0, 3), fb::data::Sync::Now(0) | fb::data::Sync::Later(_)));
+    assert_eq!(rt.fs.rename_as(&me, part, done), Ok(()));
+    assert!(rt.fs.stat_as(&me, part).is_none());
+    assert_eq!(rt.fs.read_at_as(&me, done, 0, 1 << 20).as_deref(), Some(&book[..]));
+    // A second book past what is left: write itself says EDQUOT.
+    let two = "/data/voxture/books/two.mp3";
+    assert!(rt.fs.create_as(&me, two, true, true, 4));
+    let mut r = Ok(0);
+    let mut at = 0;
+    for chunk in book.chunks(64 * 1024) {
+        r = rt.fs.write_as(&me, two, at, false, chunk, 4);
+        match r {
+            Ok(e) => at = e,
+            Err(_) => break,
+        }
+    }
+    assert_eq!(r, Err(-122), "EDQUOT");
+    assert!(free(&mut rt, &me).unwrap() < 16 * 4096);
+    // Another app: none of it, and its own quota untouched.
+    let other = rt.who(1, done);
+    assert!(rt.fs.stat_as(&other, done).is_none());
+    assert_eq!(rt.fs.read_at_as(&other, done, 0, 16), None);
+    assert_eq!(rt.fs.rename_as(&other, done, "/data/notes.book"), Err(-2));
+    let notes_who = rt.who(1, "/data/notes");
+    let theirs = fb::data::statfs(&mut rt.fs, &notes_who, "/data/notes").unwrap();
+    assert_eq!(theirs[4], 0, "nothing charged to notes");
+    assert_eq!(fb::data::statfs(&mut rt.fs, &other, "/data/voxture"), Err(-2), "nor may it ask about voxture");
+    // A fault in the bridge loses nothing of it; a clean restart neither.
+    b.borrow_mut().fault_next = true;
+    assert!(rt.fs.stat_as(&me, done).is_none(), "the call in flight fails");
+    assert_eq!(rt.fs.read_at_as(&me, done, 300_000, 8).as_deref(), Some(&book[300_000..300_008]));
+    fb::restart(&b, &mut rt);
+    let me = rt.who(0, "/data/voxture");
+    assert_eq!(rt.fs.read_at_as(&me, done, 0, 1 << 20).as_deref(), Some(&book[..]));
+    // Uninstall: the runtime removes the app's names (manifest.rs forget_app).
+    for (p, dir) in [(two, false), (done, false), ("/data/voxture/books", true), ("/data/voxture", true)] {
+        assert_eq!(rt.fs.unlink(p, dir), Ok(()), "{p}");
+    }
+    assert!(fb::data::sync(&mut rt.fs));
+    let back = free(&mut rt, &me).unwrap();
+    assert!(back + 8 * 4096 >= before, "{back} of {before} back");
 }

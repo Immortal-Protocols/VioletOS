@@ -84,6 +84,12 @@ pub const LIST: u32 = 18;
 /// Whether the volume holds exactly the data for the path (fileops.rs
 /// `saved`): `value` 1 or 0. The runtime's own files only.
 pub const STORED: u32 = 19;
+/// What the app may still store (the runtime: the owner of the path): the
+/// eight words of Storage's STATFS (services/storage/vfsproto.rs), in
+/// 4 KiB blocks: the volume's blocks, the blocks the app may still use,
+/// the volume's files, the files it may still make, then its blocks,
+/// block limit, files and file limit.
+pub const STATFS: u32 = 20;
 
 // ---- Storage itself, for what is still the Open Runtime's ----
 

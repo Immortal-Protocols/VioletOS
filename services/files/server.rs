@@ -119,7 +119,7 @@ impl Server {
                     None => answer(Ok(0)),
                 }
             }
-            STAT | READ | CREATE | WRITE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC => self.file(m, win),
+            STAT | READ | CREATE | WRITE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC | STATFS => self.file(m, win),
             RELAY => self.relay(m, win),
             SECTORS => self.sectors(m, win),
             // A page-in's read, made while the Open Runtime serves on: the
@@ -154,7 +154,7 @@ impl Server {
         }) else {
             return answer(Err(EINVAL));
         };
-        let write = !matches!(m.op, STAT | READ | LIST | FSYNC);
+        let write = !matches!(m.op, STAT | READ | LIST | FSYNC | STATFS);
         let check = if m.op == FSYNC && path.is_empty() { Ok(()) } else { allowed(&a, &path, write) };
         if let Err(e) = check.and_then(|()| if m.op == RENAME { allowed(&a, &to, true) } else { Ok(()) }) {
             return answer(Err(e));
@@ -194,28 +194,24 @@ impl Server {
                 true => answer(Ok(0)),
                 false => answer(Err(ENOENT)),
             },
-            WRITE => {
-                if let Err(e) = super::data::materialize(&mut self.fs, &path) {
-                    return answer(Err(e));
-                }
-                match self.fs.write_at(&path, wide(m, 0), word(m, 3) != 0, data, word(m, 2)) {
-                    Ok(end) => with_words(answer(Ok(end as u32)), &[(end >> 32) as u32]),
-                    Err(e) => answer(Err(e)),
-                }
-            }
-            RESIZE => {
-                if let Err(e) = super::data::materialize(&mut self.fs, &path) {
-                    return answer(Err(e));
-                }
-                answer(self.fs.resize(&path, wide(m, 0), word(m, 2)).map(|()| 0))
-            }
+            // An app's file over 64 KiB goes straight to the volume
+            // (data.rs `write_at`, docs/large-app-files.md); others here.
+            WRITE => match super::data::write_at(&mut self.fs, &path, wide(m, 0), word(m, 3) != 0, data, word(m, 2)) {
+                Ok(end) => with_words(answer(Ok(end as u32)), &[(end >> 32) as u32]),
+                Err(e) => answer(Err(e)),
+            },
+            RESIZE => answer(super::data::resize(&mut self.fs, &path, wide(m, 0), word(m, 2)).map(|()| 0)),
             MKDIR => answer(self.fs.mkdir(&path).map(|()| 0)),
             UNLINK => answer(self.fs.unlink(&path, m.value == 1).map(|()| 0)),
-            RENAME => {
-                if let Err(e) = super::data::materialize(&mut self.fs, &path) {
-                    return answer(Err(e));
+            RENAME => answer(super::data::rename(&mut self.fs, &path, &to).map(|()| 0)),
+            // An app is told its own quota, whatever path of its own it
+            // names; the runtime that of the path's owner.
+            STATFS => {
+                let key = if runtime { path.clone() } else { alloc::format!("/data/{}", a.owner) };
+                match super::data::statfs(&mut self.fs, &(), &key) {
+                    Ok(w) => with_words(answer(Ok(0)), &w),
+                    Err(e) => answer(Err(e)),
                 }
-                answer(self.fs.rename(&path, &to).map(|()| 0))
             }
             LIST => {
                 // A listing of /data shows an app only what it may reach.

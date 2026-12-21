@@ -460,6 +460,24 @@ impl Fs {
             l.remote_size = None;
         }
     }
+    /// A file whose bytes are on the volume only from now on (a streamed
+    /// /data file, services/storage/writeback.rs `write_through`): `size`
+    /// of them, written at `mtime`. What was held of it here is dropped.
+    pub fn set_remote(&mut self, path: &str, size: u64, mtime: u32) {
+        let mode = self.layer.get(path).map_or(S_IFREG | 0o644, |l| l.mode);
+        self.hidden.remove(path);
+        self.layer.insert(String::from(path), Layer { data: Vec::new(), mode, mtime, remote_size: Some(size) });
+    }
+    /// A streamed file renamed on the volume (`rename_through`): moved here
+    /// too, with nothing to save for either name.
+    pub fn rename_remote(&mut self, from: &str, to: &str) {
+        let Some(l) = self.layer.remove(from) else { return };
+        self.hidden.insert(String::from(from));
+        self.hidden.remove(to);
+        self.changed.remove(from);
+        self.changed.remove(to);
+        self.layer.insert(String::from(to), l);
+    }
     /// Free a cleanly committed large file's RAM buffer, keeping its metadata disk-backed.
     pub fn evict_clean(&mut self, path: &str) {
         if !self.changed.contains(path) {

@@ -131,3 +131,23 @@ impl Journal {
         map.get(key).map(|v| v == "1" || v == "true").unwrap_or(default)
     }
 }
+
+/// Bytes the app `app` (its name, as in `/data/NAME`) may still store in
+/// `/data`: what its quota leaves or the free space on the volume,
+/// whichever is smaller (`statvfs`'s `f_bavail * f_frsize`;
+/// docs/large-app-files.md). Check it before a large download. A file
+/// over 64 KiB is written straight to storage, so it can be as large as
+/// this says. None if the system cannot tell.
+pub fn free_bytes(app: &str) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Journal::data_dir();
+    // On the phone, the app's own name (it may not exist yet); on a Mac
+    // test run, the fake data folder.
+    let path = if dir == std::path::Path::new("/data") { dir.join(app) } else { dir };
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { core::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    Some(s.f_bavail as u64 * s.f_frsize as u64)
+}

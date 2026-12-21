@@ -993,12 +993,15 @@ impl Runtime {
             }
             397 => Done(ENOSYS), // statx: C libraries fall back to fstatat64
             266 | 267 => {
-                // statfs64: report a small in-memory file system.
-                let mut b = [0u8; 84];
-                b[..4].copy_from_slice(&0x01021994u32.to_le_bytes());
-                b[4..8].copy_from_slice(&4096u32.to_le_bytes());
-                self.wr(i, v[2], &b);
-                Done(0)
+                // statfs64 and fstatfs64 (AArch64's statfs and fstatfs, enter64.rs).
+                let p = if n == 266 {
+                    match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) }
+                } else {
+                    let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
+                    let f = f.borrow();
+                    match &f.kind { Kind::File { path } | Kind::Dir { path, .. } => path.clone(), _ => String::new() }
+                };
+                Done(self.statfs(i, &p, v[2]))
             }
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
@@ -2316,6 +2319,41 @@ impl Runtime {
         b[96..104].copy_from_slice(&st.inode.to_le_bytes());
         if self.wr(i, buf, &b) { 0 } else { EFAULT }
     }
+    /// statfs64 of `path` into `buf` (84 bytes, struct statfs64). Under
+    /// /data: what the app may still store there, as Storage counts its
+    /// quota and the volume (docs/large-app-files.md): `f_bavail` blocks of
+    /// `f_frsize` bytes. Elsewhere a small in-memory file system, as before.
+    fn statfs(&mut self, i: usize, path: &str, buf: Va) -> i32 {
+        let mut b = [0u8; 84];
+        b[..4].copy_from_slice(&0x01021994u32.to_le_bytes());
+        b[4..8].copy_from_slice(&4096u32.to_le_bytes());
+        if path == "/data" || path.starts_with("/data/") {
+            if let Err(e) = self.path_allowed(i, path, false) {
+                return e; // policy (manifest.rs): another app's files do not exist
+            }
+            let who = self.who(i, path);
+            // An app's own quota, whatever path of its own it names.
+            let key = match self.apps[i].as_ref() {
+                Some(app) if !app.owner.is_empty() => alloc::format!("/data/{}", app.owner),
+                _ => String::from(path),
+            };
+            let w = match super::data::statfs(&mut self.fs, &who, &key) {
+                Ok(w) => w,
+                Err(e) => return e,
+            };
+            // f_blocks, f_bfree, f_bavail, f_files, f_ffree (u64 each), f_namelen, f_frsize.
+            for (at, v) in [(8, w[0]), (16, w[1]), (24, w[1]), (32, w[2]), (40, w[3])] {
+                b[at..at + 8].copy_from_slice(&(v as u64).to_le_bytes());
+            }
+            b[56..60].copy_from_slice(&255u32.to_le_bytes());
+            b[60..64].copy_from_slice(&4096u32.to_le_bytes());
+        }
+        if !self.wr(i, buf, &b) {
+            return EFAULT;
+        }
+        0
+    }
+
     fn stat_path(&mut self, i: usize, path: &str, buf: Va) -> i32 {
         if let Err(e) = self.path_allowed(i, path, false) {
             return e; // policy (manifest.rs): another app's files do not exist

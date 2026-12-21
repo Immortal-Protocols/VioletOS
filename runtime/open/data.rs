@@ -71,7 +71,7 @@ pub use edge::*;
 #[cfg(target_os = "none")]
 mod edge {
     use super::writeback;
-    use super::writeback::proto::{answer_raw, encode_raw, Req, REPLY, VFS};
+    use super::writeback::proto::{answer_raw, encode_raw, encode_raw2, Req, REPLY, VFS};
     use super::writeback::{Port, Reply};
     use crate::protocol::*;
 
@@ -149,6 +149,11 @@ mod edge {
         fn call(&mut self, r: &Req, path: &[u8], data: &[u8]) -> Reply {
             settle();
             let n = unsafe { encode_raw(WINDOW, r, path, data) };
+            call_encoded(n, &mut self.0)
+        }
+        fn call2(&mut self, r: &Req, path: &[u8], path2: &[u8], data: &[u8]) -> Reply {
+            settle();
+            let n = unsafe { encode_raw2(WINDOW, r, path, path2, data) };
             call_encoded(n, &mut self.0)
         }
         /// The background pass: hand the request to Runtime and return; the
@@ -307,6 +312,11 @@ impl View for Fs {
         }
     }
     fn contents(&self, path: &str) -> Option<&[u8]> {
+        // A file on the volume only has no bytes here: its empty buffer
+        // must never be sent as its contents.
+        if Fs::remote_size(self, path).is_some() {
+            return None;
+        }
         Fs::contents(self, path)
     }
     fn is_dir(&self, path: &str) -> bool {
@@ -348,6 +358,15 @@ impl View for Fs {
         Fs::evict_clean(self, path);
         #[cfg(not(any(files_bridge, not(target_os = "none"))))]
         let _ = path;
+    }
+    fn remote_size(&self, path: &str) -> Option<u64> {
+        Fs::remote_size(self, path)
+    }
+    fn set_remote(&mut self, path: &str, size: u64, mtime: u32) {
+        Fs::set_remote(self, path, size, mtime);
+    }
+    fn moved_remote(&mut self, from: &str, to: &str) {
+        Fs::rename_remote(self, from, to);
     }
 }
 
@@ -392,6 +411,54 @@ pub fn load_counted(fs: &mut Fs) -> (usize, i32) {
 #[cfg(any(files_bridge, not(target_os = "none")))]
 pub fn read_chunk(fs: &mut Fs, path: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, i32> {
     saver().read_chunk(fs, &mut Storage(0), path, offset, max_len)
+}
+
+/// write() of a /data file (the file bridge's WRITE): an app's file that
+/// is or would become larger than `writeback::KEEP` is written straight to
+/// the volume (`Saver::write_through`: no copy here, no size bound but the
+/// app's quota, a full quota or volume answered EDQUOT or ENOSPC now);
+/// any other is written here and saved by the write-back as before.
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn write_at(fs: &mut Fs, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<u64, i32> {
+    if writeback::streams(path) && fs.stat(path).is_some_and(|s| s.mode & super::fs::S_IFMT == super::fs::S_IFREG) {
+        let size = fs.stat(path).map_or(0, |s| s.size);
+        let end = if append { size } else { at }.saturating_add(data.len() as u64);
+        if fs.remote_size(path).is_some() || end > writeback::KEEP as u64 {
+            return saver().write_through(fs, &mut Storage(0), path, at, append, data, now);
+        }
+    }
+    materialize(fs, path)?;
+    fs.write_at(path, at, append, data, now)
+}
+/// truncate() and ftruncate() of a /data file: as `write_at` decides.
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn resize(fs: &mut Fs, path: &str, len: u64, now: u32) -> Result<(), i32> {
+    if writeback::streams(path) && fs.stat(path).is_some_and(|s| s.mode & super::fs::S_IFMT == super::fs::S_IFREG) && (fs.remote_size(path).is_some() || len > writeback::KEEP as u64) {
+        return saver().truncate_through(fs, &mut Storage(0), path, len, now);
+    }
+    materialize(fs, path)?;
+    fs.resize(path, len, now)
+}
+/// rename() within /data: a streamed file is renamed on the volume at
+/// once (`Saver::rename_through`), any other here and saved later.
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn rename(fs: &mut Fs, from: &str, to: &str) -> Result<(), i32> {
+    if fs.remote_size(from).is_some() && writeback::streams(from) && writeback::streams(to) {
+        if fs.is_dir(to) {
+            return Err(super::syscall::EISDIR);
+        }
+        if !fs.is_dir(to.rfind('/').map_or(DIR, |i| &to[..i])) {
+            return Err(super::syscall::ENOENT);
+        }
+        return saver().rename_through(fs, &mut Storage(0), from, to);
+    }
+    materialize(fs, from)?;
+    fs.rename(from, to)
+}
+/// statfs() of /data for the owner of `path` (an app's name under /data):
+/// Storage's STATFS (`Saver::statfs`).
+pub fn statfs(fs: &mut Fs, _who: &super::Who, path: &str) -> Result<[u32; 8], i32> {
+    saver().statfs(fs, &mut Storage(0), path)
 }
 
 /// Materialize a disk-backed `/data` file into RAM before an in-place write/resize/rename.

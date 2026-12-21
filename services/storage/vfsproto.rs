@@ -279,14 +279,23 @@ pub fn encode(win: &mut [u8], r: &Req, path: &[u8], path2: &[u8], who: &[u8], da
 /// # Safety
 /// `win` must be valid for `WINDOW` bytes.
 pub unsafe fn encode_raw(win: *mut u8, r: &Req, path: &[u8], data: &[u8]) -> usize {
-    if path.len() > PATH_MAX || data.len() > DATA_MAX {
+    encode_raw2(win, r, path, &[], data)
+}
+/// `encode_raw` with a second path (RENAME's new name).
+///
+/// # Safety
+/// `win` must be valid for `WINDOW` bytes.
+pub unsafe fn encode_raw2(win: *mut u8, r: &Req, path: &[u8], path2: &[u8], data: &[u8]) -> usize {
+    if path.len() > PATH_MAX || path2.len() > PATH_MAX || data.len() > DATA_MAX {
         return 0;
     }
-    let head = [r.op, r.flags, r.offset as u32, (r.offset >> 32) as u32, data.len() as u32, r.mode, r.time, r.epoch, path.len() as u32, 0];
+    let names = path.len() as u32 | (path2.len() as u32) << 16;
+    let head = [r.op, r.flags, r.offset as u32, (r.offset >> 32) as u32, data.len() as u32, r.mode, r.time, r.epoch, names, 0];
     core::ptr::copy_nonoverlapping(head.as_ptr() as *const u8, win, HEAD);
     core::ptr::copy_nonoverlapping(path.as_ptr(), win.add(HEAD), path.len());
-    core::ptr::copy_nonoverlapping(data.as_ptr(), win.add(HEAD + path.len()), data.len());
-    HEAD + path.len() + data.len()
+    core::ptr::copy_nonoverlapping(path2.as_ptr(), win.add(HEAD + path.len()), path2.len());
+    core::ptr::copy_nonoverlapping(data.as_ptr(), win.add(HEAD + path.len() + path2.len()), data.len());
+    HEAD + path.len() + path2.len() + data.len()
 }
 /// # Safety
 /// `win` must be valid for `WINDOW` bytes.
