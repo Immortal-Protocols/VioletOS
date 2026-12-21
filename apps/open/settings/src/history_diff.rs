@@ -1,7 +1,8 @@
 //! Preview the same typed state that the owner will restore. A note's first
 //! field is its identity. Titles, positions and edit times can all change.
+use crate::catalog;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub type Note = (i64, i64, String);
 
@@ -172,12 +173,16 @@ const HOME_ERROR: &str = "Incompatible Home layout";
 
 /// Home serializes ordered lists, unordered sets and one map. Compare their
 /// meanings, ignoring JSON whitespace and a HashSet's incidental iteration order.
-fn layout(bytes: &[u8]) -> Result<BTreeMap<&'static str, String>, &'static str> {
+fn layout(
+    bytes: &[u8],
+    catalog: &HomeCatalog,
+    studio: bool,
+) -> Result<BTreeMap<&'static str, String>, &'static str> {
     let mut fields = BTreeMap::new();
-    if bytes.is_empty() {
-        return Ok(fields);
-    }
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| HOME_ERROR)?;
+    let mut order = Vec::new();
+    let mut hidden = HashSet::new();
+    let value: Value = serde_json::from_slice(if bytes.is_empty() { b"{}" } else { bytes })
+        .map_err(|_| HOME_ERROR)?;
     for (key, value) in value.as_object().ok_or(HOME_ERROR)? {
         let label = match key.as_str() {
             "order" => "Home order",
@@ -216,11 +221,30 @@ fn layout(bytes: &[u8]) -> Result<BTreeMap<&'static str, String>, &'static str> 
             apps.sort_unstable();
             apps.dedup();
         }
+        if key == "order" {
+            order.extend(apps.iter().map(|id| id.to_string()));
+        } else if key == "hidden" {
+            hidden.extend(apps.iter().map(|id| id.to_string()));
+        }
         if !apps.is_empty() {
             fields.insert(label, apps.join(", "));
         } else if key == "known_installed" {
             fields.insert(label, "None".into());
         }
+    }
+    let view = catalog::LayoutView {
+        order: &order,
+        hidden: &hidden,
+        games: &catalog.games,
+    };
+    let installed = catalog::apps(&catalog.listing, studio);
+    let tiles = view.visible(&installed, &catalog.image, true, studio);
+    let labels = tiles
+        .iter()
+        .map(|app| catalog::display_label(app, studio))
+        .collect::<Vec<_>>();
+    if !labels.is_empty() {
+        fields.insert("Visible tiles", labels.join(", "));
     }
     Ok(fields)
 }
@@ -245,8 +269,57 @@ fn compare(before: BTreeMap<&str, String>, after: BTreeMap<&str, String>) -> Cha
         .collect()
 }
 
-pub fn describe_home(live: &[u8], past: &[u8]) -> Result<Changes, &'static str> {
-    Ok(compare(layout(live)?, layout(past)?))
+#[derive(Default)]
+struct HomeCatalog {
+    listing: String,
+    image: HashSet<String>,
+    games: Vec<String>,
+}
+
+impl HomeCatalog {
+    fn changes(
+        &self,
+        live: &[u8],
+        past: &[u8],
+        studio: bool,
+        target: bool,
+    ) -> Result<Changes, &'static str> {
+        let mut before = layout(live, self, studio)?;
+        let mut after = layout(past, self, target)?;
+        let from = before.remove("Visible tiles");
+        let to = after.remove("Visible tiles");
+        if from != to {
+            before.insert("Home order", from.unwrap_or_else(|| "None".into()));
+            after.insert("Home order", to.unwrap_or_else(|| "None".into()));
+        } else if before.get("Home order") != after.get("Home order") {
+            // Identical visible order can still have different saved overrides.
+            for fields in [&mut before, &mut after] {
+                if let Some(value) = fields.remove("Home order") {
+                    fields.insert("Saved tile order", value);
+                }
+            }
+        }
+        Ok(compare(before, after))
+    }
+}
+
+pub fn describe_home(
+    live: &[u8],
+    past: &[u8],
+    target_prefs: &[u8],
+) -> Result<Changes, &'static str> {
+    let studio = violet::faceplate::studio::on();
+    let target = String::from_utf8_lossy(target_prefs)
+        .lines()
+        .find_map(|s| s.strip_prefix("fp.form="))
+        .map_or(studio, |s| s == "studio");
+    let read = |path: &str| std::fs::read_to_string(path).map_err(|_| HOME_ERROR);
+    let catalog = HomeCatalog {
+        listing: read("/apps/.home")?,
+        image: catalog::image_apps(&read("/apps/.manifests")?),
+        games: crate::games::read(),
+    };
+    catalog.changes(live, past, studio, target)
 }
 
 fn preferences(bytes: &[u8]) -> BTreeMap<&'static str, String> {
@@ -373,13 +446,33 @@ mod tests {
     }
 
     #[test]
+    fn home_uses_the_same_visible_order_as_the_studio_grid() {
+        let catalog = HomeCatalog {
+            listing: "calculator\tCalculator\nsettings\tSettings\nnotes\tNotes\nstore\tStore\ntick\tTick\nagent\tAgent\nchess\tChess\n".into(),
+            image: catalog::image_apps("@settings\n@store\n@calculator\n@notes\n@agent\n@chess\n"),
+            games: vec![],
+        };
+        let current = br#"{"order":["tick","store","calculator","settings","notes"]}"#;
+        let partial = br#"{"order":["tick"]}"#;
+        assert_eq!(catalog.changes(current, partial, true, true).unwrap(), [(
+            "Home order".into(), "Now · Tick, Apps, Calculator, Settings, Notes\nAfter restore · Tick, Apps, Settings, Calculator, Notes".into()
+        )]);
+        let default = catalog.changes(partial, &[], true, true).unwrap();
+        assert!(default[0]
+            .1
+            .ends_with("Apps, Settings, Calculator, Notes, Tick"));
+    }
+
+    #[test]
     fn home_distinguishes_sequences_from_sets_and_fails_closed() {
+        let catalog = HomeCatalog::default();
+        let describe_home = |now: &[u8], then: &[u8]| catalog.changes(now, then, true, true);
         let now = br#"{"order":["a","b"],"hidden":["a","b"]}"#;
         let then = br#"{"order":["b","a"],"hidden":["b","a"]}"#;
         assert_eq!(
             describe_home(now, then).unwrap(),
             [(
-                "Home order".into(),
+                "Saved tile order".into(),
                 "Now · a, b\nAfter restore · b, a".into()
             )]
         );

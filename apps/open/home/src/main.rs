@@ -5,6 +5,7 @@ mod build;
 mod carry;
 #[cfg(test)]
 mod carrysim;
+mod catalog;
 mod clock;
 mod edit;
 mod foot;

@@ -14,6 +14,11 @@ mod updates;
 mod studio;
 mod history;
 mod history_diff;
+#[path = "../../home/src/catalog.rs"]
+mod catalog;
+#[allow(dead_code)]
+#[path = "../../home/src/games.rs"]
+mod games;
 #[path = "../../../../runtime/open/history_format.rs"]
 mod history_format;
 

@@ -197,7 +197,11 @@ impl Plan {
                     if live.s.apps != past.s.apps {
                         return Err("Restore matching app versions first".into());
                     }
-                    changes.extend(diff::describe_home(&live.s.home, &past.s.home)?);
+                    changes.extend(diff::describe_home(
+                        &live.s.home,
+                        &past.s.home,
+                        &past.s.prefs,
+                    )?);
                     changes.extend(diff::describe_settings(&live.s.prefs, &past.s.prefs));
                     "full"
                 } else {

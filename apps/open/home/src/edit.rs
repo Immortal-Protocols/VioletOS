@@ -11,7 +11,7 @@ use std::{
 const FILE: &str = "/data/home.layout";
 const TEMP: &str = "/data/home.layout.tmp";
 const MANIFESTS_FILE: &str = "/apps/.manifests";
-pub const SUGGEST: &str = "suggest-";
+pub use crate::catalog::{image_apps, protected, SUGGEST};
 /// The reference's offer of an application that is not there (the Mac draws the design's
 /// scenes with it; the phone shows only what is built: `on_home`).
 const CATALOG: [(&str, &str, &str); 5] = [
@@ -485,58 +485,11 @@ impl Layout {
     }
 
     pub fn visible_on(&self, installed: &[App], visit: usize, image: &HashSet<String>, phone: bool) -> Vec<App> {
-        let has_store = installed.iter().any(|a| a.name == "store");
-        let mut apps: Vec<_> = installed
-            .iter()
-            // Faceplate opens the system Agent from the power key or Settings.
-            .filter(|a| a.name != "agent")
-            // Legacy violet-repos is suppressed when the built-in Store is present.
-            .filter(|a| !(has_store && a.name == "violet-repos"))
-            // a game lives in the Arcade; it has a tile on Home only if its owner put one there
-            // (Round 25), and then whether it was hidden before does not matter
-            .filter(|a| if crate::games::is_game(&a.name) { self.games.contains(&a.name) } else {
-                // Image apps follow `on_home` (keeping unbuilt/internal image apps like
-                // bitchat, community off Home); user-installed apps (present in `/apps/.home` and
-                // not in `/apps/.manifests`) appear on Home unless hidden by the user.
-                // (no manifests to read, as on the Mac that draws the owner's scenes: everything is
-                // the image's, and Home shows only what is built for this design)
-                let is_image = image.is_empty() || image.contains(&a.name) || a.name == "community";
-                (!phone || !is_image || on_home(&a.name)) && (!self.hidden.contains(&a.name) || protected(&a.name))
-            })
-            .cloned()
-            .collect();
-        apps.sort_by_key(|a| {
-            self.order
-                .iter()
-                .position(|n| n == &a.name)
-                .unwrap_or(usize::MAX)
-        });
-        // round 29: Community is not built (taken off, "make it the build screen ... don't like
-        // it yet"); its tile stays on Home and opens its page in the Store, "not built yet · Ask
-        // the agent", even where the earlier Community (round 27) is still installed
-        // (8 Dec, the owner: "just to test it, the browser, camera and messages; when you tap on that it
-        // should have the Build with Violet screen where it's just the icon") three tiles not built yet,
-        // each opening its page: its picture, Build with Violet, Take it off Home
-        if phone && !violet::faceplate::studio::on() && !self.hidden.contains(&format!("{SUGGEST}community")) {
-            // the classic look: the Store's offer of Community, as before Studio
-            apps.push(App { name: format!("{SUGGEST}community"), title: "Community".to_string() });
-        } else if phone {
-            // (9 Dec, night, the owner: "Missions should always be at the top: a rule that always
-            // applies") in Studio Missions is Home's first tile, wherever it was put
-            if violet::faceplate::studio::on() {
-                if let Some(at) = apps.iter().position(|a| a.name == "missions").filter(|&at| at > 0) {
-                    let m = apps.remove(at);
-                    apps.insert(0, m);
-                }
-            }
-            // (9 Dec) My Violet stands after them, the last tile, unless its owner has moved it
-            if !self.order.iter().any(|n| n == "myviolet") {
-                if let Some(at) = apps.iter().position(|a| a.name == "myviolet") {
-                    let mine = apps.remove(at);
-                    apps.push(mine);
-                }
-            }
-        }
+        let mut apps = crate::catalog::LayoutView {
+            order: &self.order,
+            hidden: &self.hidden,
+            games: &self.games,
+        }.visible(installed, image, phone, violet::faceplate::studio::on());
         // (on the phone no tile offers an application that is not built: the Store has them)
         let options: Vec<_> = CATALOG
             .iter()
@@ -552,16 +505,6 @@ impl Layout {
         }
         apps
     }
-}
-
-/// Parse built-in image app names (`@<name>` headers) from `/apps/.manifests`.
-pub fn image_apps(manifests: &str) -> HashSet<String> {
-    manifests
-        .lines()
-        .filter_map(|line| line.strip_prefix('@'))
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .collect()
 }
 
 static IMAGE_APPS_GEN: AtomicU64 = AtomicU64::new(1);
@@ -613,38 +556,6 @@ fn phone() -> bool {
     PHONE || std::env::var_os("FACEPLATE_PHONE").is_some()
 }
 
-/// The applications other than games that Home shows on the phone: the design's own (os/shell.js
-/// CORE at 6c4c3f4: Music, Recorder, Calculator, Compass, Notes, Maps, the Arcade, Health,
-/// Pixels, the Store and Settings; Chess and Meld are games, on Home when their owner puts them
-/// there, games.rs). Community is not built (round 29): its tile is the Store's offer of it
-/// (`visible`), never the earlier application.
-pub fn on_home(name: &str) -> bool {
-    // (9 Dec) the owner's set is Studio's; the classic look keeps the set it had (CI's QEMU tests tap it)
-    if !violet::faceplate::studio::on() {
-        return matches!(
-            name,
-            "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
-                | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
-                | "abi64" | "sounds"
-        );
-    }
-    matches!(
-        name,
-        // (8 Dec, the owner: "the essential apps we need are missions, music, compass, recorder, and
-        // then health, calculator, arcade, notes, store, settings"): Maps and Icons are off Home
-        // (9 Dec) My Violet, your applications (faceplate os/shell.js CORE)
-        "missions" | "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "arcade"
-            | "health" | "store" | "violet-repos" | "settings" | "myviolet"
-            // (9 Dec) Messages is built (bitchat in Studio): its real tile, not the page of one not built
-            | "bitchat"
-            | "abi64" | "sounds"
-    )
-}
-pub fn protected(id: &str) -> bool {
-    // (9 Dec, night, the owner: "Recorder should be a system app") Recorder stays on Home with Settings and
-    // the Store; it is in the image, so it cannot be uninstalled either (runtime: "a built-in app")
-    matches!(id, "settings" | "store" | "violet-repos" | "recorder")
-}
 pub fn open_suggestion(app: &App) -> bool {
     if app.name.starts_with(SUGGEST) {
         let path = "/tmp/.faceplate-suggestion";
@@ -704,7 +615,7 @@ mod tests {
         // (Studio's set: the look is worn here, not left to whichever test ran before)
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
         let installed = listed(&["music", "meld", "moonlander", "hypernova", "orbit", "ladybird", "bitchat", "fingerid", "chess", "arcade", "community", "missions"]);
-        let mut names: Vec<_> = installed.iter().filter(|a| on_home(&a.name)).map(|a| a.name.clone()).collect();
+        let mut names: Vec<_> = installed.iter().filter(|a| crate::catalog::on_home(&a.name, violet::faceplate::studio::on())).map(|a| a.name.clone()).collect();
         names.sort();
         assert_eq!(names, ["arcade", "bitchat", "missions", "music"]);
     }

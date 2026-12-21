@@ -40,11 +40,7 @@ pub const BUILT_IN: [(&str, &str); 5] = [
     ("settings", "Settings"),
 ];
 
-#[derive(Clone, PartialEq)]
-pub struct App {
-    pub name: String,
-    pub title: String,
-}
+pub use crate::catalog::App;
 
 impl App {
     pub fn path(&self) -> String {
@@ -194,68 +190,12 @@ impl State {
     }
 }
 
-/// Parse `/apps/.home` lines ("name<TAB>title"), hiding internal/dock-removed apps.
 pub fn apps(listing: &str) -> Vec<App> {
-    let mut seen = HashSet::new();
-    let mut found = Vec::new();
-    for line in listing.lines() {
-        let Some((name, title)) = line.split_once('\t') else { continue };
-        let name = name.trim();
-        let title = title.trim();
-        // (9 Dec) in Studio bitchat is Messages, designed (faceplate os/apps/messages.js): it is on Home
-        if name.is_empty() || name == "home" || (name == "bitchat" && !violet::faceplate::studio::on()) || !seen.insert(name.to_string()) {
-            continue;
-        }
-        found.push(App { name: name.to_string(), title: title.to_string() });
-    }
-    // Prefer built-in `music` (Faceplate Music + Locomo) over legacy `/data` `locomo` when both are present.
-    if found.iter().any(|a| a.name == "music") {
-        found.retain(|a| a.name != "locomo");
-    }
-    // Prefer built-in `store` over legacy `/data` `violet-repos` when both are present.
-    if found.iter().any(|a| a.name == "store") {
-        found.retain(|a| a.name != "violet-repos");
-    }
-    // Home's order (round 25: the Arcade after Maps, its games after it when their owner puts
-    // them on Home; round 29: Community is installed, not the system's own, so it comes after
-    // the Store and Settings, as os/shell.js's CORE leaves it out), followed by the handset's
-    // remaining applications.
-    let mut out = Vec::with_capacity(found.len());
-    // Clean-boot Studio order: Missions (full-width black), Apps (store), Arcade, Settings,
-    // followed by any other installed apps.
-    const STUDIO_ORDER: [&str; 22] = ["missions", "store", "violet-repos", "arcade", "settings", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
-        "myviolet", "maps", "chess", "meld", "hypernova", "moonlander", "pixels", "community", "ladybird"];
-    const CLASSIC_ORDER: [&str; 18] = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
-        "violet-repos", "store", "settings", "community", "ladybird", "missions"];
-    let order: &[&str] = if violet::faceplate::studio::on() { &STUDIO_ORDER } else { &CLASSIC_ORDER };
-    for &name in order {
-        if let Some(pos) = found.iter().position(|a| a.name == name) {
-            out.push(found.remove(pos));
-        }
-    }
-    out.extend(found);
-    out
+    crate::catalog::apps(listing, violet::faceplate::studio::on())
 }
 
-/// Editorial display label for known apps.
 pub fn display_label(a: &App) -> &str {
-    match a.name.as_str() {
-        "locomo" | "music" => "Music",
-        "afterglow" => "TV",
-        "kino" => "Kino",
-        "podcasts" => "Podcasts",
-        "books" => "Books",
-        "violet-repos" | "store" => if violet::faceplate::studio::on() { "Apps" } else { "Store" },
-        "agent" => "Agent",
-        "obskura" => "Camera",
-        "buzz" => "Chat",
-        "bitchat" => "Messages",
-        "settings" => "Settings",
-        "missions" => "Missions",
-        // the games' names, as the Arcade prints them (games.rs)
-        game if crate::games::is_game(game) => crate::games::name(game).unwrap_or(if a.title.is_empty() { &a.name } else { &a.title }),
-        _ => if a.title.is_empty() { &a.name } else { &a.title },
-    }
+    crate::catalog::display_label(a, violet::faceplate::studio::on())
 }
 
 pub const CATEGORY_COUNT: usize = 5;
