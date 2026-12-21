@@ -26,16 +26,17 @@ const THIN: f32 = 4.5;
 const LOADING: tokens::Spring = preset(0.40, 0.87);
 const RELEASE: tokens::Spring = preset(0.36, 0.70);
 const HIDE: tokens::Spring = preset(0.25, 0.93);
-const SWEEP: tokens::Spring = preset(0.225, 0.95);
+const DETACH: tokens::Spring = preset(0.277, 0.765);
+const RETURN: tokens::Spring = preset(0.220, 0.905);
+const STEPS: usize = VOLUME_MAX as usize;
+const STAGGER: u64 = 20_500_000; // 20.5 ms between droplets on the first reveal
 const MID: f32 = 499.;
 const BAR_HEIGHT: f32 = 246.;
 const TOP: f32 = MID - BAR_HEIGHT * 0.5;
 const BOTTOM: f32 = MID + BAR_HEIGHT * 0.5;
-const CENTER: f32 = 15.;
+const INSET: f32 = 17.;
 const BAR_WIDTH: f32 = 14.;
-const SHADOW_REACH: f32 = 10.;
-const SHADOW_DROP: f32 = 1.5;
-const SHADOW_ALPHA: f32 = 0.065;
+const RADIUS: f32 = 6.28;
 // Moto G Play (2024) has a right-hand rocker with power below it.
 // Use the same geometry on the emulator, in 720-wide display coordinates.
 const WIDTH: u32 = 720;
@@ -67,7 +68,7 @@ impl Spring {
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Frame {
     reveal: f32,
-    fill: f32,
+    drops: [f32; STEPS],
     pull: [f32; 2],
     up: f32,
     down: f32,
@@ -101,7 +102,6 @@ pub struct Hud {
     watchdog: u64,
     power: bool,
     contact: Option<Contact>,
-    drag: Option<f32>,
     pressure: f32,
     held_since: u64,
     repeats: u8,
@@ -112,7 +112,8 @@ pub struct Hud {
     pub next_frame: u64,
     pub reduce: bool,
     reveal: Spring,
-    fill: Spring,
+    drops: [Spring; STEPS],
+    shown_at: u64,
     pull: [Spring; 2],
     edges: [Spring; 3],
     pub frame: Frame,
@@ -138,7 +139,6 @@ impl Hud {
     }
     fn release(&mut self, now: u64) {
         self.virtual_dir = 0;
-        self.drag = None;
         self.pressure = 0.;
         self.hide_at = now + DWELL;
     }
@@ -190,7 +190,7 @@ impl Hud {
             return (true, None);
         }
         let x = (WIDTH as i32 - 1).saturating_sub(x);
-        let seam = BOTTOM - BAR_HEIGHT * self.frame.fill;
+        let seam = BOTTOM - BAR_HEIGHT * self.level.unwrap_or(0) as f32 / MAX;
         match self.contact {
             // A grab on the fill boundary may become a drag. Wait for
             // intent so picking up a quiet slider never briefly mutes it.
@@ -219,7 +219,6 @@ impl Hud {
         let over = excess * BAR_HEIGHT;
         self.pressure = over.signum() * PULL
             * (1. - math::expf(-over.abs() / studio::stretch::REACH));
-        self.drag = Some(value);
         let level = (value * MAX + 0.5) as u32;
         (true, (self.level != Some(level)).then_some(Action::Set(level)))
     }
@@ -240,7 +239,6 @@ impl Hud {
             if !self.frame.visible() { self.next_frame = 0; }
         }
         if old.is_none() && local.is_none() && held == 0 {
-            self.fill.x = level as f32 / MAX;
             return None;
         }
         let changed = old != Some(level);
@@ -251,9 +249,8 @@ impl Hud {
             _ => 0,
         };
         if step && (first || held == 0) { self.pulse(dir, now); }
-        if self.reveal.x <= 0. && self.hide_at <= now {
-            self.fill.x = old.unwrap_or(level) as f32 / MAX;
-            self.fill.v = 0.;
+        if !self.frame.meter() && now >= self.hide_at {
+            self.shown_at = now;
         }
         self.hide_at = now + DWELL;
         // Every confirmed step gets a cue, including consecutive repeats.
@@ -292,8 +289,28 @@ impl Hud {
         };
         let show = self.held() || now < self.hide_at;
         let target = if show { 1. } else { 0. };
-        let level = self.level.unwrap_or(0) as f32 / MAX;
-        let fill = self.drag.unwrap_or(level);
+        // A press after an idle display can be many seconds after the last paint.
+        // Limit the entrance to time since the first confirmed step, with at
+        // least one fresh frame for a press sampled during this exact poll.
+        let dt = if show && !self.frame.meter() {
+            dt.min(now.saturating_sub(self.shown_at).max(period))
+        } else { dt };
+        let level = self.level.unwrap_or(0) as usize;
+        let sliding = matches!(self.contact, Some(Contact::Slider));
+        // The first reveal ripples from the bottom. Repeats already have a
+        // cadence from Audio. Don't queue another cascade during a reversal.
+        for (i, drop) in self.drops.iter_mut().enumerate() {
+            let active = show && i < level;
+            if self.reduce {
+                *drop = Spring { x: if active { 1. } else { 0. }, v: 0. };
+            } else if active {
+                let at = self.shown_at + STAGGER * i as u64;
+                let elapsed = if sliding { dt } else { dt.min(now.saturating_sub(at)) };
+                drop.advance(1., elapsed, &DETACH);
+            } else {
+                drop.advance(0., dt, &RETURN);
+            }
+        }
         let buttons = [
             self.physical == 1 || self.virtual_dir > 0 || now < self.pulse_until[0],
             self.physical == 2 || self.virtual_dir < 0 || now < self.pulse_until[1],
@@ -301,23 +318,17 @@ impl Hud {
         ];
         if self.reduce {
             self.reveal = Spring { x: target, v: 0. };
-            self.fill = Spring { x: fill, v: 0. };
             self.pull = [Spring::default(); 2];
         } else {
             self.reveal.advance(target, dt, if show { &SNAP } else { &HIDE });
             let long = now.saturating_sub(self.held_since) >= VOLUME_DELAY_MS as u64 * MS;
-            if self.drag.is_some() {
-                self.fill = Spring { x: fill, v: 0. };
-            } else {
-                self.fill.advance(fill, dt, if long && self.held() { &SWEEP } else { &PRESS });
-            }
             // The two caps have independent displacement and velocity. A
             // rebound through zero compresses the same cap, never the other.
             for (end, s) in self.pull.iter_mut().enumerate() {
                 let held = if end == 0 { self.physical == 1 || self.virtual_dir > 0 }
                            else { self.physical == 2 || self.virtual_dir < 0 };
-                let at_limit = level == if end == 0 { 1. } else { 0. };
-                let goal = if self.drag.is_some() {
+                let at_limit = level == if end == 0 { STEPS } else { 0 };
+                let goal = if sliding {
                     (if end == 0 { self.pressure } else { -self.pressure }).max(0.)
                 } else if held && long && at_limit {
                     PULL
@@ -327,7 +338,7 @@ impl Hud {
                     0.
                 };
                 let response = if goal == 0. { &RELEASE }
-                    else if self.drag.is_some() || goal < PULL { &PRESS }
+                    else if sliding || goal < PULL { &PRESS }
                     else { &LOADING };
                 s.advance(goal, dt, response);
             }
@@ -339,7 +350,7 @@ impl Hud {
         let reveal = self.reveal.x.max(0.);
         self.frame = Frame {
             reveal: if reveal < 0.003 { 0. } else { reveal },
-            fill: self.fill.x.clamp(0., 1.),
+            drops: self.drops.map(|d| d.x),
             pull: self.pull.map(|s| s.x.clamp(-5., PULL + 2.)),
             up: self.edges[0].x.max(0.),
             down: self.edges[1].x.max(0.),
@@ -361,6 +372,26 @@ fn over(dst: u32, src: u32, coverage: f32) -> u32 {
 fn bulge(y: f32, center: f32, flat: f32) -> f32 {
     let u = (1. - ((y - center).abs() - flat) / 40.).clamp(0., 1.);
     8.5 * u * u * (3. - 2. * u)
+}
+
+// A smooth union of signed distances. The intersection rounds off as
+// ink stretches between the glass and a moving bead.
+#[inline]
+fn join(a: f32, b: f32, radius: f32) -> f32 {
+    let overlap = (radius - (a - b).abs()).max(0.);
+    a.min(b) - overlap * overlap / (4. * radius)
+}
+
+#[inline]
+fn distance(x: f32, y: f32) -> f32 {
+    math::sqrtf(x * x + y * y)
+}
+
+// Black ink on Studio, light ink on a dark app. Read only the destination
+// pixel, so clipped redraws and full frames always choose the same contrast.
+fn ink(bg: u32) -> u32 {
+    let light = ((bg >> 16) & 255) + 2 * ((bg >> 8) & 255) + (bg & 255);
+    if light < 440 { 0xffffff } else { 0 }
 }
 
 impl Frame {
@@ -390,39 +421,76 @@ impl Frame {
         let opacity = (p * 1.7).min(1.);
         let nudge = self.up.max(self.down);
         let cy = (self.down - self.up) * 7.;
-        let cx = WIDTH as f32 - CENTER - nudge * 8.5 + (1. - p) * (CENTER + BAR_WIDTH * 0.5 + 2.);
         let tension = ((self.pull[0] + self.pull[1]) / PULL).clamp(-0.10, 1.);
-        let width = BAR_WIDTH - THIN * tension;
-        // Studio's 23/56 slider radius, scaled with the narrowing cross
-        // section. The face has a short flat cap even at full extension.
-        let r = width * studio::CORNER / studio::HEIGHT;
-        let flat = width * 0.5 - r;
-        // Stretch only the active end. The opposite end stays planted.
-        let top = TOP + cy + (1. - p) * 48. - self.pull[0];
-        let bottom = BOTTOM + cy - (1. - p) * 48. + self.pull[1];
-        let cap_distance = |v: f32| (top + r - v).max(v - bottom + r).max(0.);
-        let dy = cap_distance(y);
-        let shadow_dy = cap_distance(y - SHADOW_DROP);
-        let outer = r + SHADOW_REACH;
-        if shadow_dy >= outer { return; }
-        // Measure falloff from the moving rim so the shadow doesn't get
-        // darker as the bar narrows. Keep the face and its fill unshifted.
-        let span_inv = 1. / (outer * outer - r * r);
-        let fraction = (y - (bottom - (bottom - top) * self.fill) + 0.5).clamp(0., 1.);
-        for x in x0.max(METER[0])..x1.min(WIDTH) {
-            let dx = ((x as f32 + 0.5 - cx).abs() - flat).max(0.);
-            let shadow_d2 = dx * dx + shadow_dy * shadow_dy;
-            if shadow_d2 >= outer * outer { continue; }
-            let px = &mut row[(x - x0) as usize];
-            let fade = 1. - (shadow_d2 - r * r).max(0.) * span_inv;
-            *px = over(*px, 0, opacity * SHADOW_ALPHA * fade * fade * fade);
-            // Squared distance normalized to a one-pixel antialiased rim.
-            let d2 = dx * dx + dy * dy;
-            let coverage = (0.5 + (r * r - d2) / (2. * r)).clamp(0., 1.);
-            if coverage > 0. {
-                let glass = over(*px, 0x444448, 0.73);
-                let meter = over(glass, 0xffffff, fraction);
-                *px = over(*px, meter, coverage * opacity);
+        let cap = 0.5 * (BAR_WIDTH - THIN * tension);
+        let top = TOP + cy + (1. - p) * 48. - self.pull[0] + cap;
+        let bottom = BOTTOM + cy - (1. - p) * 48. + self.pull[1] - cap;
+        let pitch = (bottom - top) / (MAX - 1.);
+        let radius = RADIUS - 1.5 * tension;
+        let inset = INSET + nudge * 9.;
+        let guide = INSET + nudge * 8.5 - (1. - p) * 24.;
+        // Only visit droplets that can touch this scanline. In the steady
+        // state a row crosses at most one. All x values run in from the right.
+        if y < top - 10. || y > bottom + 10. { return; }
+        let first = ((bottom - y - 10.) / pitch) as usize;
+        for i in first..STEPS {
+            let center = bottom - pitch * i as f32;
+            let dy = y - center;
+            if dy > 10. { break; }
+            if dy < -10. { continue; }
+            let travel = self.drops[i];
+            let t = travel.clamp(0., 1.);
+            if t < 1. && dy.abs() < 2. {
+                for x in x0.max(WIDTH - 30)..x1.min(WIDTH) {
+                    let u = (WIDTH - x) as f32 - 0.5;
+                    if (u - guide).abs() >= 2. { continue; }
+                    let a = (0.5 + 1.32 * opacity - distance(u - guide, dy)).clamp(0., 1.);
+                    let px = &mut row[(x - x0) as usize];
+                    *px = over(*px, ink(*px), a * 0.27 * opacity * (1. - t));
+                }
+            }
+            if travel <= 0.008 { continue; }
+            let edge = (bulge(center, 427., 40.) * self.up)
+                .max(bulge(center, 572., 40.) * self.down);
+            let cx = edge + (inset - edge) * travel;
+            // Handle the frequent, detached circle without evaluating any
+            // liquid geometry or touching the surrounding app pixels.
+            if t >= 0.958 {
+                if dy.abs() >= radius + 0.5 { continue; }
+                let left = (WIDTH as f32 - cx - radius - 1.) as u32;
+                let right = (WIDTH as f32 - cx + radius + 1.) as u32;
+                for x in x0.max(left)..x1.min(right).min(WIDTH) {
+                    let dx = (WIDTH - x) as f32 - 0.5 - cx;
+                    let a = (0.5 + radius - distance(dx, dy)).clamp(0., 1.);
+                    let px = &mut row[(x - x0) as usize];
+                    *px = over(*px, ink(*px), a * opacity);
+                }
+                continue;
+            }
+            // The rim rises first. A rounded head then pulls a progressively
+            // thinner neck behind it until surface tension snaps it free.
+            let stretch = math::sinf(core::f32::consts::PI * t).max(0.);
+            let s = (t / 0.71).min(1.);
+            let size = radius * (0.26 + 0.74 * s * s * (3. - 2. * s));
+            let rx = size * (1. + 0.16 * stretch);
+            let ry = size * (1. - 0.085 * stretch);
+            let lip = 3.4 * stretch;
+            let neck = ((0.86 - t) / 0.4).clamp(0., 1.) * stretch;
+            let tail = dy - 2. * stretch;
+            for x in x0.max(WIDTH - 38)..x1.min(WIDTH) {
+                let u = (WIDTH - x) as f32 - 0.5;
+                let head = distance(u - cx, dy * rx / ry) - rx;
+                let wall = distance(u - edge + 2.7, tail * (lip + 1.5) / (lip * 1.24 + 1.2)) - lip - 1.5;
+                let mut d = join(head, wall, 3.2);
+                if neck > 0.04 && u >= edge - 1. && u < cx {
+                    let part = ((u - edge) / (cx - edge)).clamp(0., 1.);
+                    let k = 2. * part - 1.;
+                    let r = neck * (2.35 + 4.7 * k * k);
+                    let bridge = ((dy - 2. * stretch * (1. - part)).abs() - r).max(u - cx + 0.45 * rx);
+                    d = join(d, bridge, 1.6 * neck);
+                }
+                let px = &mut row[(x - x0) as usize];
+                *px = over(*px, ink(*px), (0.5 - d).clamp(0., 1.) * opacity);
             }
         }
     }

@@ -26,18 +26,26 @@ fn tap(h: &mut Hud) {
 }
 
 #[test]
-fn first_frame_is_already_thin_then_moves_back_toward_the_edge() {
-    let mut h=ready();
-    tap(&mut h);
-    for t in (16..400).step_by(8) {
-        let r = row(h.advance(t*MS),510);
-        assert!(r.iter().filter(|&&c| c == 0xffffffff).count() <= 14);
+fn a_cold_reveal_pulls_ink_from_the_rim_then_detaches_one_drop_at_a_time() {
+    let mut h = ready();
+    let start = 5000 * MS;
+    h.observe(15, [0; 8], Some(Action::Set(15)), start);
+    let mut connected = false;
+    let mut counts = Vec::new();
+    for t in (0..=650).step_by(5) {
+        let f = h.advance(start + t * MS);
+        if t == 0 { assert!(shapes(f, 90).is_empty()); }
+        if t <= 100 {
+            connected |= (550..625).any(|y| row(f, y)[712..].iter().all(|&c| c & 255 < 120));
+        }
+        // Only count the detached heads, away from the rightmost pixels.
+        let n = shapes(f, 90).len();
+        if counts.last() != Some(&n) { counts.push(n); }
     }
-    let r = row(h.frame,510);
-    assert_eq!(r[704],0xffffffff);
-    assert_ne!(r[704],row(h.frame,410)[704]);
-    assert_eq!(r[677],0xffe0dfd7);
-    assert!(!h.advance(2000*MS).visible());
+    assert!(connected, "missing liquid bridge during emergence");
+    assert_eq!(counts, (0..=15).collect::<Vec<_>>());
+    assert!(row(h.frame, 615)[710..].iter().all(|&c| c == 0xffe0dfd7));
+    assert!(!h.advance(start + 2000 * MS).visible());
 }
 #[test]
 fn virtual_hold_repeat_reversal_stale_release_and_watchdog() {
@@ -114,24 +122,48 @@ fn reduced_motion_and_partial_redraws() {
 }
 
 #[test]
-fn shadow_fades_from_the_rim_and_falls_slightly_below_the_bar() {
+fn each_level_has_one_separate_drop_per_step_and_guides_for_unused_steps() {
     let mut h = ready();
     h.reduce = true;
+    for level in 0..=15 {
+        let t = (10 + level as u64 * 16) * MS;
+        h.observe(level, [0; 8], Some(Action::Set(level)), t);
+        let f = h.advance(t);
+        let drops = shapes(f, 90);
+        let all = shapes(f, 190);
+        assert_eq!(drops.len(), level as usize);
+        assert_eq!(all.len(), 15);
+        assert!(all.windows(2).all(|pair| pair[0].1 + 2 < pair[1].0));
+        for i in 0..15 {
+            let y = (615. - i as f32 * 232. / 14.) as u32;
+            let mut dark = [0xff121212];
+            f.paint(&mut dark, 703, y);
+            assert_eq!(row(f, y)[703] == 0xff000000, i < level);
+            assert_eq!(dark[0] == 0xffffffff, i < level);
+        }
+    }
+}
+
+#[test]
+fn a_step_down_retracts_only_the_last_drop_and_clipped_frames_match() {
+    let mut h = ready();
     tap(&mut h);
-    let frame = h.advance(18 * MS);
-    let shade = |x, y| {
-        let mut px = [0xffffffff];
-        frame.paint(&mut px, x, y);
-        255 - (px[0] & 255)
-    };
-    // The left side of the resting fill starts at x=698. Preserve a
-    // little separation on white without the old wide, dark halo.
-    assert_eq!(shade(688, 550), 0);
-    assert!((10..=17).contains(&shade(697, 550)));
-    assert!((688..697).all(|x| shade(x, 550) <= shade(x + 1, 550)));
-    assert_eq!(shade(699, 550), 0);
-    assert!(shade(705, 624) > shade(705, 373));
-    assert_eq!(shade(705, 634), 0);
+    h.advance(700 * MS);
+    h.observe(8, [0; 8], Some(Action::Set(8)), 710 * MS);
+    let mut connected = false;
+    for t in (710..=910).step_by(10) {
+        let f = h.advance(t * MS);
+        assert_eq!(row(f, 499)[703], 0xff000000);
+        for y in 475..490 {
+            let whole = row(f, y);
+            connected |= whole[712..].iter().all(|&c| c & 255 < 120);
+            let mut clip = [0xffe0dfd7; 13];
+            f.paint(&mut clip, 707, y);
+            assert_eq!(clip, whole[707..]);
+        }
+    }
+    assert!(connected);
+    assert_eq!(shapes(h.frame, 90).len(), 8);
 }
 
 #[test]
@@ -162,41 +194,58 @@ fn both_ends_remain_long_and_thin_until_the_button_is_released() {
             if t == 1500 { h.key(dir, 0, t * MS); }
             assert_eq!(h.repeating(t * MS), None);
             let f = h.advance(t * MS);
-            if t < 190 { continue; }
+            if t < 520 { continue; }
             let (height, width) = dimensions(f);
             match t {
-                200 => assert!((247..=253).contains(&height)),
                 800..=1490 => {
-                    assert!((279..=281).contains(&height), "t={t} h={height}");
-                    assert!((9..=10).contains(&width), "t={t} w={width}");
+                    assert!(height.abs_diff(if dir > 0 { 280 } else { 273 }) <= 2, "t={t} h={height}");
+                    assert!(width.abs_diff(if dir > 0 { 10 } else { 3 }) <= 1, "t={t} w={width}");
                 }
-                1550 => assert!((261..280).contains(&height)),
+                1550 => assert!((259..280).contains(&height), "h={height}"),
                 2050.. => {
-                    assert_eq!(height, 246);
-                    assert_eq!(width, 14);
+                    assert!(height.abs_diff(if dir > 0 { 245 } else { 235 }) <= 1, "h={height}");
+                    assert!(width.abs_diff(if dir > 0 { 13 } else { 3 }) <= 1);
                 }
                 _ => {}
             }
             length.push(height);
-            // Even the stretched lower end and its shadow clear the power key.
+            // Even the stretched lower droplet must clear the power key.
             assert_eq!(row(f, volume_hud::POWER[1]), [0xffe0dfd7; 720]);
         }
         assert!(length.windows(2).all(|a| a[0].abs_diff(a[1]) <= 4));
-        assert!(length.iter().rev().take(50).any(|&h| h < 246), "missing rebound");
+        assert!(length.iter().rev().take(50).any(|&h| h < *length.last().unwrap()), "missing rebound");
         assert_eq!(h.level(), Some(limit));
     }
 }
 
+// Connected rows of ink, excluding the separate right-hand rocker.
+fn shapes(f: Frame, threshold: u32) -> Vec<(usize, usize, usize)> {
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for y in 310..680 {
+        let mut strip = [0xffe0dfd7; 26];
+        f.paint(&mut strip, 684, y);
+        let width = strip.iter().filter(|&&c| c & 255 < threshold).count();
+        if width == 0 { continue; }
+        if let Some(last) = runs.last_mut() {
+            if last.1 == y as usize {
+                last.1 += 1;
+                last.2 = last.2.max(width);
+                continue;
+            }
+        }
+        runs.push((y as usize, y as usize + 1, width));
+    }
+    runs
+}
+
 fn dimensions(f: Frame) -> (usize, usize) {
-    // At either end the ink is solid. Skip the shadow and the outer bezel.
-    let ink = |px: u32| (px & 255) >= 242 || (px & 255) < 150;
-    let height = (310..680).filter(|&y| row(f, y)[690..709].iter().any(|&c| ink(c))).count();
-    let width = row(f, 500)[675..714].iter().filter(|&&c| ink(c)).count();
-    (height, width)
+    let all = shapes(f, 190);
+    assert_eq!(all.len(), 15);
+    (all[14].1 - all[0].0, all[7].2)
 }
 
 #[test]
-fn a_stationary_press_on_the_bar_ramps_and_ticks_once_per_level() {
+fn a_stationary_press_on_the_droplets_ramps_and_ticks_once_per_level() {
     let mut h = Hud::default();
     h.observe(0, [0; 8], None, 1);
     h.advance(1);
@@ -239,11 +288,13 @@ fn consecutive_physical_steps_and_steady_limit_do_not_drop_or_duplicate_cues() {
     }
     tail[4] = 0;
     assert_eq!(h.observe(15, tail, None, 660 * MS), None);
-    assert_eq!(dimensions(h.advance(1100 * MS)), (246, 14));
+    let f = h.advance(1100 * MS);
+    assert_eq!(shapes(f, 90).len(), 15);
+    assert!((244..=246).contains(&dimensions(f).0));
 }
 
 #[test]
-fn release_mid_ramp_stops_the_level_and_regrab_keeps_the_cap_continuous() {
+fn release_mid_ramp_stops_the_level_and_regrab_keeps_the_tip_continuous() {
     let mut h = ready();
     h.key(1, 1, MS);
     h.observe(9, [0; 8], Some(Action::Step(1)), MS);
@@ -292,7 +343,7 @@ fn idle_glass_and_the_opposite_edge_pass_through_to_the_app() {
 }
 
 #[test]
-fn picking_up_the_fill_does_not_mute_first_and_a_stationary_grab_repeats() {
+fn picking_up_the_last_droplet_does_not_mute_first_and_a_stationary_grab_repeats() {
     for drag in [true, false] {
         let mut h = ready();
         h.observe(1, [0; 8], None, 5 * MS);
