@@ -53,6 +53,14 @@ The window is your agent ([Sidebar.swift](VioletAgent/Sidebar.swift), [AgentView
 
 Building from a checkout on an iCloud-synced Desktop: codesign refuses the Finder information iCloud adds to new bundle folders, so give `xcodebuild` a `-derivedDataPath` outside it. Without `build/shield`, xcodegen still lists the Core ML packages and the build fails; run `make shield-train` first, or generate from a copy of `project.yml` without those three entries.
 
+## Use your own agent
+
+Choose **Use your own agent** above **Violet** in the sidebar. Violet copies a setup prompt and leaves the current chat or page in place. Paste with ⌘V in a coding agent that can access this Mac and send it. The Codex and Claude buttons open a draft when those apps are installed. If the draft opens empty, paste the copied prompt.
+
+Choose **Show emulator only** to keep Preview beside your editor. **Show chat** brings the conversation back.
+
+The prompt points to `agent-skills/preview/violet/SKILL.md` and `connection.md` in this profile’s support folder. They tell the agent how to check the local emulator with Violet’s bundled tools and verify a fresh screenshot. The agent may need permission to read the guide or use the local control socket. A source download and a physical phone are both optional.
+
 ## Mod an app or game
 
 **Mod** sits beside Get, Open and Play on Apps and Games, including featured apps, cards and details. It starts a separate chat that asks what you want to change, preserving the composer draft. An active reply or pending first message must finish before another Mod starts. Directory downloads and installs keep running.
