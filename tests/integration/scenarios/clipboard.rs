@@ -140,7 +140,7 @@ fn overflow_navigation_requires_visible_pages_and_never_grants_paste() {
 }
 
 #[test]
-fn opening_reserves_space_before_fading_in_labels() {
+fn opening_scales_labels_with_the_pill_before_settling_at_native_size() {
     let mut c = Clipboard::default();
     assert!(c.open(126, [350, 520, 370, 560], false, 0));
     let mut sample = |t| {
@@ -161,6 +161,6 @@ fn opening_reserves_space_before_fading_in_labels() {
     assert_eq!(first_ink, 240);
     let (growing, ink) = sample(35_000_000);
     assert!(growing > initial && growing < 300);
-    assert_eq!(ink, 240);
+    assert!(ink < 190);
     assert_eq!(sample(375_000_000), (464, 0));
 }

@@ -231,10 +231,9 @@ impl Clipboard {
         if p <= 0. && m.closing {
             return;
         }
-        // Give the first narrow surface a visible leading frame. Letters
-        // and separators arrive together once even the widest label fits.
+        // The text is already visible on the first expanding frames.
         let opacity = if m.closing { p } else { 0.13 + 0.87 * p };
-        let alpha = ((p - 0.65) / 0.28).clamp(0., 1.);
+        let alpha = (p * 2.6).min(1.);
         // iOS 27 UITextView recording: 52 of 320 points on the first
         // visible frame. Keep a 120 px hit target around the compact pill.
         let scale = 0.16 + 0.84 * m.progress.clamp(0., 1.01);
@@ -248,12 +247,20 @@ impl Clipboard {
             m.visible_at = Some(now);
         }
         let r = h.min(w) / 2;
+        // Uniformly scale the Studio masks about the centre of each cell.
+        // Use 8 fractional bits and pixel-centred bilinear sampling while
+        // opening or closing. At rest each glyph is exactly its baked mask.
+        let step = (m.width * 256 + w / 2) / w;
+        let glyph_coord = |d: i32| d * step + (step - 256) / 2;
         for j in y.max(y0)..(y + h).min(y1) {
             let row = j - y - h / 2;
             let dy = (j - y).max(h - 1 - (j - y)) - (h - 1 - r);
             let mut col = 0;
             let mut decoded = 0;
             let mut mask = [0u8; 160];
+            let mut below = [0u8; 160];
+            let b = glyph_coord(row) + 22 * 256;
+            let fy = (b & 255) as u32;
             for i in x.max(x0)..(x + w).min(x1) {
                 let dx = (i - x).max(w - 1 - (i - x)) - (w - 1 - r);
                 let edge = if dx > 0 && dy > 0 {
@@ -271,21 +278,28 @@ impl Clipboard {
                 let (action, right) = m.cells[col];
                 let left = if col == 0 { 0 } else { m.cells[col - 1].1 };
                 let bg = if m.held == Some((action, true)) { 224 } else { 240 };
-                // Let the surface grow from its anchor. Keep letterforms at
-                // their native size instead of stretching them with the pill.
                 let art = Menu::artwork(m.mask, action);
                 let mid = (left + right) * w / (2 * m.width);
-                let (a, b) = (i - x - mid + 80, row + 22);
-                let ink = if alpha > 0. && (0..160).contains(&a) && (0..44).contains(&b) {
+                let a = glyph_coord(i - x - mid) + 80 * 256;
+                let ink = if alpha > 0. && (0..159 * 256).contains(&a) && (0..43 * 256).contains(&b) {
                     if art != decoded {
-                        scanline(art, b, &mut mask);
+                        scanline(art, b >> 8, &mut mask);
+                        if fy != 0 {
+                            scanline(art, (b >> 8) + 1, &mut below);
+                        }
                         decoded = art;
                     }
-                    mask[a as usize] as u32
+                    let k = (a >> 8) as usize;
+                    let fx = (a & 255) as u32;
+                    let line = |row: &[u8; 160]| row[k] as u32 * (256 - fx) + row[k + 1] as u32 * fx;
+                    (line(&mask) * (256 - fy) + line(&below) * fy + 32768) >> 16
                 } else {
                     0
                 };
-                let tone = if col > 0 && i - x == (left * w + m.width - 1) / m.width && (-17..17).contains(&row) {
+                let tone = if col > 0
+                    && i - x == (left * w + m.width - 1) / m.width
+                    && (-17 * 256..17 * 256).contains(&glyph_coord(row))
+                {
                     bg - (33. * alpha) as u32
                 } else {
                     bg * (255 - (alpha * ink as f32) as u32) / 255
