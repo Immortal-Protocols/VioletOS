@@ -43,7 +43,8 @@ pub struct Hold {
     pending: Option<(Instant, i32, i32)>,
     fired: bool,
     tap: Option<(Instant, i32, i32)>,
-    drag: Option<(usize, i32, i32)>,
+    origin: Option<(i32, i32)>,
+    drag: Option<(Option<usize>, i32, i32)>,
 }
 
 impl Hold {
@@ -62,14 +63,27 @@ impl Hold {
         };
         *self = Self::default();
         self.drag = Some((
-            if first { range.end } else { range.start },
+            Some(if first { range.end } else { range.start }),
             px - x,
             (rect.y0 + rect.y1) / 2 - y,
         ));
         true
     }
 
-    pub fn dragging(&self, x: i32, y: i32) -> Option<(usize, i32, i32)> {
+    /// After a hold, a deliberate slide moves the insertion point. Crossing
+    /// the motion threshold before recognition remains an ordinary scroll.
+    pub fn track_caret(&mut self, x: i32, y: i32, editor: &super::Editor) {
+        if self
+            .origin
+            .is_some_and(|(u, v)| (x as f32 - u as f32).hypot(y as f32 - v as f32) > SLOP)
+        {
+            self.origin = None;
+            self.drag = Some((None, 0, 0));
+            editor.dismiss();
+        }
+    }
+
+    pub fn dragging(&self, x: i32, y: i32) -> Option<(Option<usize>, i32, i32)> {
         self.drag.map(|(fixed, dx, dy)| (fixed, x + dx, y + dy))
     }
 
@@ -106,6 +120,7 @@ impl Hold {
         self.pending = None;
         self.tap = None;
         self.fired = true;
+        self.origin = Some((x, y));
         Some((x, y))
     }
 
@@ -133,7 +148,9 @@ impl Hold {
     /// True if the lift belongs to a menu or a selection handle.
     pub fn finish(&mut self) -> bool {
         self.pending = None;
-        std::mem::take(&mut self.fired) || self.drag.take().is_some()
+        self.origin = None;
+        let dragged = self.drag.take().is_some();
+        std::mem::take(&mut self.fired) || dragged
     }
 }
 
@@ -155,11 +172,11 @@ mod tests {
         assert!(hold.finish());
         let rect = Rect::new(50, 30, 170, 70);
         assert!(hold.grab(166, 79, 2..17, Handles::single(rect)));
-        assert_eq!(hold.dragging(27, 79), Some((2, 31, 50)));
+        assert_eq!(hold.dragging(27, 79), Some((Some(2), 31, 50)));
         assert!(hold.finish());
         assert!(!hold.finish());
         assert!(hold.grab(50, 25, 2..17, Handles::single(rect)));
-        assert_eq!(hold.dragging(90, 25), Some((17, 90, 50)));
+        assert_eq!(hold.dragging(90, 25), Some((Some(17), 90, 50)));
     }
 
     #[test]

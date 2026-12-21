@@ -3254,6 +3254,8 @@ impl Browser {
         } else if is_start {
             let elapsed_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
             let globe_frame = fp::film_frame("browser", elapsed_ms, false);
+            let chosen = self.selection.as_ref().and_then(|(_, _, rect)|
+                self.start_hits.iter().find(|hit| hit.rect == *rect).map(|hit| hit.press_id));
             let res = start::draw(
                 cv,
                 &self.fp_fonts,
@@ -3262,9 +3264,10 @@ impl Browser {
                 VIEW_TOP,
                 view_bottom,
                 scroll,
-                self.pressed,
+                self.pressed.or(chosen),
                 &self.presses,
                 globe_frame,
+                chosen,
             );
             self.start_height = res.height;
             self.start_hits = res.hits;
@@ -3290,7 +3293,7 @@ impl Browser {
             self.draw_web_page(cv, VIEW_TOP, view_bottom);
         }
 
-        if let Some((_, _, rect)) = self.selection.as_ref() {
+        if !is_start && let Some((_, _, rect)) = self.selection.as_ref() {
             cv.round_rect_alpha(*rect, 6.0, fp::g().ink_1, 0.16);
         }
 
@@ -3538,6 +3541,8 @@ impl Browser {
                 self.editor.word(text, pos);
             }
             self.show_menu();
+        } else if self.editor.selection().contains(&pos) || self.editor.selection() == (pos..pos) {
+            self.show_menu();
         } else {
             self.editor.select(text, pos..pos);
         }
@@ -3554,6 +3559,12 @@ impl Browser {
                 (text, if href.is_some() { Policy::Link } else { Policy::ReadOnly }, *anchor)
             }
         };
+        let mut anchor = anchor;
+        match self.edit {
+            EditMode::Address(_) => anchor.y1 = fp::px(chrome::TOP_BAR_Y + chrome::TOP_BAR_H),
+            EditMode::Form(_) => anchor.y0 = chrome::form_frame(self.kb_up()).y0,
+            EditMode::None => {}
+        }
         self.editor.menu(text, policy, anchor);
     }
 
@@ -4014,12 +4025,13 @@ impl Browser {
                 }
             }
             TOUCH_MOVE => {
+                if self.edit_field().is_some() { self.hold.track_caret(x, y, &self.editor); }
                 if let Some((fixed, px, _)) = self.hold.dragging(x, y) {
                     if let Some((field, text)) = self.edit_field() {
                         let at = field.hit(&self.fp_fonts, &self.editor, text, px as f32 / fp::SCALE);
                         match &self.edit {
-                            EditMode::Address(text) => self.editor.select(text, fixed..at),
-                            EditMode::Form(form) => self.editor.select(&form.value, fixed..at),
+                            EditMode::Address(text) => self.editor.select(text, fixed.unwrap_or(at)..at),
+                            EditMode::Form(form) => self.editor.select(&form.value, fixed.unwrap_or(at)..at),
                             EditMode::None => {}
                         }
                     }

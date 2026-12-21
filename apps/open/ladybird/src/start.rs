@@ -48,6 +48,7 @@ pub fn draw(
     pressed: Option<u64>,
     presses: &parts::Presses,
     globe_frame: usize,
+    selected: Option<u64>,
 ) -> StartLayout {
     let g = fp::g();
     let b = fp::b();
@@ -134,6 +135,9 @@ pub fn draw(
 
     y += hero_h + space::S4;
     cv.shifted(shift_dy, |cv| {
+        // Leave the subtitle line clear where the first row's menu opens.
+        // Reserve its height so the bookmark stays under the finger.
+        if matches!(selected, Some(1000 | 1001)) { return; }
         fonts.label(
             cv,
             t.caption,

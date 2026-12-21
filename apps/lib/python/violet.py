@@ -618,7 +618,7 @@ class TextEditor:
         return self.insert("") if action == CUT else True
 
     def _dismiss(self):
-        self._tap = self._drag = self._hold = None
+        self._scrub = self._tap = self._drag = self._hold = None
         if self._menu:
             self._menu = False
             sys_command("edit 0")
@@ -630,7 +630,12 @@ class TextEditor:
         spans = [span for _, _, _, span in self._lines(box) if span]
         if mask and spans:
             x0, y0, x1, y1 = zip(*spans)
-            self._menu = sys_command(f"edit {mask} {min(x0)} {min(y0)} {max(x1)} {max(y1)}") == "ok"
+            top, bottom = min(y0), max(y1)
+            # Keep the pill separate from compact grey fields. In a tall
+            # editor it follows only the visible part of the selection.
+            if box[3] <= 240:
+                top, bottom = box[1], box[1] + box[3]
+            self._menu = sys_command(f"edit {mask} {min(x0)} {top} {max(x1)} {bottom}") == "ok"
 
     @staticmethod
     def _advance(f, ch):
@@ -764,10 +769,18 @@ class TextEditor:
             return True
         if not self.focused:
             return False
+        if self._scrub and event and (event.move or event.up):
+            x, y = self._scrub
+            if event.up:
+                self._scrub = None
+            elif (event.x - x)**2 + (event.y - y)**2 > 18**2:
+                self._dismiss()
+                self._drag = (None, 0, 0)
         if self._drag and event and (event.move or event.up):
             fixed, dx, dy = self._drag
             if event.move:
-                self._anchor, self._caret = fixed, self._hit(box, event.x + dx, event.y + dy)
+                self._caret = self._hit(box, event.x + dx, event.y + dy)
+                self._anchor = self._caret if fixed is None else fixed
             else:
                 self._drag = None
                 self._show_menu(box)
@@ -780,6 +793,8 @@ class TextEditor:
             elif now - down >= _HOLD_US:
                 self._hold = self._tap = None
                 self._long_press(self._hit(box, x, y), box)
+                if not self.read_only and (event is None or not event.up):
+                    self._scrub = (x, y)
                 return True
             elif event and event.up:
                 at = self._hit(box, x, y)

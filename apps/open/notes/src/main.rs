@@ -869,6 +869,11 @@ impl Notes {
                         bounds = bounds.union(rect.intersect(clip));
                     }
                 }
+                // A menu below the first line should clear a short second
+                // line, too. Avoid stranding the next line against the pill.
+                if !bounds.is_empty() && bounds.y0 < fp::px(top + line) && self.lines.len() <= 3 {
+                    bounds.y1 = bounds.y1.max(fp::px(top + line * self.lines.len() as f32 - fp::snap(self.text_scroll)));
+                }
                 (text, bounds)
             }
         };
@@ -885,7 +890,18 @@ impl Notes {
             Page::Edit(i) => &self.book.notes[i].2,
         };
         self.typing = true;
-        if !self.editor.selection().contains(&pos) {
+        let trailing_space = match self.page {
+            Page::Edit(_) => {
+                let line = ((y + fp::snap(self.text_scroll) - page(self.up()).1) / fp::t().heading.line) as usize;
+                self.lines.get(line).is_none_or(|&(a, b)| {
+                    pos == b && x > layout::INSET + self.fonts.width(fp::t().heading, &text[a..b]) + 5.0
+                })
+            }
+            Page::List => false,
+        };
+        if trailing_space {
+            self.editor.select(text, pos..pos);
+        } else if !self.editor.selection().contains(&pos) {
             self.editor.word(text, pos);
         }
         self.show_menu();
@@ -1363,13 +1379,14 @@ impl Notes {
         // finger then carries it, and lets it go with its own speed. (Only a note arriving or coming back: one leaving is the list's.)
         let stamp = fp::scroll::stamp(self.stamp, Instant::now());
         if kind == TOUCH_MOVE {
+            self.hold.track_caret(px, py, &self.editor);
             if let Some((fixed, x, y)) = self.hold.dragging(px, py) {
                 let pos = self.hit_text(x as f32 / fp::SCALE, y as f32 / fp::SCALE);
                 let text = match self.page {
                     Page::Edit(i) => &self.book.notes[i].2,
                     Page::List => &self.search,
                 };
-                self.editor.select(text, fixed..pos);
+                self.editor.select(text, fixed.unwrap_or(pos)..pos);
                 self.drawn_foot = None;
                 return true;
             }
@@ -1756,6 +1773,17 @@ mod tests {
         assert_eq!(n.editor.selection(), 0..(url.len() + 1));
         let rect = n.mark(&n.book.notes[i].2, 0, top).unwrap();
         assert!(rect.width() > 24 && rect.y0 == fp::px(top));
+        let handles = n.handles();
+        assert_eq!(handles.first, Some(rect));
+        assert_eq!(handles.last, Some(rect));
+        n.touch(device::TOUCH_DOWN, rect.x1, rect.y1 + 5);
+        n.touch(device::TOUCH_MOVE, rect.x0 + rect.width() / 2, rect.y1 + 5);
+        n.touch(device::TOUCH_UP, rect.x0 + rect.width() / 2, rect.y1 + 5);
+        assert_eq!(n.editor.selection().start, 0);
+        assert!((1..url.len()).contains(&n.editor.caret()));
+        n.hold_text(W - layout::INSET, top + 5.0);
+        assert!(n.editor.selection().is_empty());
+        assert_eq!(n.editor.caret(), url.len() + 1);
     }
 
     #[test]

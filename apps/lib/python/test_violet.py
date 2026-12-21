@@ -215,7 +215,7 @@ class TextEditing(unittest.TestCase):
         self.event(field, 3, x=84, y=380, ts=1_600_000)
         self.assertEqual(field.selection, (0, 5))
         end = 72 + violet.text_width("Hello", 28)
-        violet.sys_command.assert_called_once_with(f"edit 62 72 360 {end} 400")
+        violet.sys_command.assert_called_once_with(f"edit 62 72 {self.box[1]} {end} {self.box[1] + self.box[3]}")
         field.draw(self.screen, self.box)
         self.assertEqual(pixel(self.screen, 78, 362), 0xC7C7C7)
         self.event(field, 13, violet.SELECT_ALL)
@@ -243,6 +243,18 @@ class TextEditing(unittest.TestCase):
         self.event(field, 3, x=72, y=400, ts=800_000)
         violet.sys_command.assert_not_called()
         self.assertIsNone(field.timeout())
+
+    def test_slide_after_hold_tracks_caret_and_reanchors_on_lift(self):
+        field = violet.TextEditor("Hello world")
+        self.event(field, 1, x=84, y=380, ts=1_000_000)
+        self.event(field, 2, x=86, y=380, ts=1_500_000)
+        self.assertEqual(field.selection, (0, 5))
+        self.event(field, 2, x=360, y=380, ts=1_580_000)
+        self.assertEqual(field.selection, (11, 11))
+        violet.sys_command.assert_called_with("edit 0")
+        self.event(field, 3, x=360, y=380, ts=1_650_000)
+        self.assertTrue(field._menu)
+        self.io.open.assert_not_called()
 
     def test_double_tap_and_drag_across_lines(self):
         field = violet.TextEditor("café one\nnext")

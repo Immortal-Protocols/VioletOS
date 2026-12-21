@@ -479,9 +479,10 @@ impl App {
                 if field { self.hold.begin(e.x, e.y); }
             }
             TOUCH_MOVE => {
+                if self.selected.is_none() { self.hold.track_caret(e.x, e.y, &self.editor); }
                 if let Some((fixed, x, y)) = self.hold.dragging(e.x, e.y) {
                     let at = self.hit_text(t, x as f32 / fp::SCALE, y as f32 / fp::SCALE);
-                    self.editor.select(&self.text, fixed..at);
+                    self.editor.select(&self.text, fixed.unwrap_or(at)..at);
                     if self.studio { self.draft = studio::Draft::new(t, &self.text, self.editor.caret()); }
                     return true;
                 }
