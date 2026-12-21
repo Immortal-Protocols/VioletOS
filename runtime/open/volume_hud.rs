@@ -70,6 +70,7 @@ pub struct Frame {
     reveal: f32,
     drops: [f32; STEPS],
     pull: [f32; 2],
+    travel: [f32; 2],
     up: f32,
     down: f32,
     power: f32,
@@ -104,6 +105,7 @@ pub struct Hud {
     contact: Option<Contact>,
     pressure: f32,
     held_since: u64,
+    press_from: u32,
     repeats: u8,
     hide_at: u64,
     pulse_until: [u64; 2],
@@ -116,6 +118,7 @@ pub struct Hud {
     shown_at: u64,
     pull: [Spring; 2],
     edges: [Spring; 3],
+    travel: [Spring; 2],
     pub frame: Frame,
 }
 
@@ -148,6 +151,7 @@ impl Hud {
             1 | 2 => {
                 if action == 1 && self.virtual_dir == dir { return None; }
                 self.held_since = now;
+                self.press_from = self.level.unwrap_or(0);
                 self.repeats = 0;
                 self.virtual_dir = if action == 1 { dir } else { 0 };
                 self.repeat = now + VOLUME_DELAY_MS as u64 * MS;
@@ -233,6 +237,7 @@ impl Hud {
         let held = tail[4] & 3;
         let first = self.physical != held;
         if first {
+            if held != 0 { self.press_from = old.unwrap_or(level); }
             self.physical = held;
             self.held_since = now;
             if held == 0 { self.hide_at = now + DWELL; }
@@ -319,6 +324,7 @@ impl Hud {
         if self.reduce {
             self.reveal = Spring { x: target, v: 0. };
             self.pull = [Spring::default(); 2];
+            self.travel = [Spring::default(); 2];
         } else {
             self.reveal.advance(target, dt, if show { &SNAP } else { &HIDE });
             let long = now.saturating_sub(self.held_since) >= VOLUME_DELAY_MS as u64 * MS;
@@ -341,6 +347,15 @@ impl Hud {
                     else if sliding || goal < PULL { &PRESS }
                     else { &LOADING };
                 s.advance(goal, dt, response);
+
+                // The rim leans into a tap, travels with confirmed repeats,
+                // then follows the last stretch. Audio still owns the level.
+                let shift = if buttons[end] {
+                    let steps = if held { level.abs_diff(self.press_from as usize) } else { 1 };
+                    let repeat = steps.saturating_sub(1).min(10) as f32;
+                    14. + 1.6 * repeat + 9. * (s.x / PULL).clamp(0., 1.)
+                } else { 0. };
+                self.travel[end].advance(shift, dt, &SNAP);
             }
         }
         for (s, active) in self.edges.iter_mut().zip(buttons) {
@@ -352,6 +367,7 @@ impl Hud {
             reveal: if reveal < 0.003 { 0. } else { reveal },
             drops: self.drops.map(|d| d.x),
             pull: self.pull.map(|s| s.x.clamp(-5., PULL + 2.)),
+            travel: self.travel.map(|s| s.x.clamp(0., 40.)),
             up: self.edges[0].x.max(0.),
             down: self.edges[1].x.max(0.),
             power: self.edges[2].x.max(0.),
@@ -395,6 +411,15 @@ fn ink(bg: u32) -> u32 {
 }
 
 impl Frame {
+    // Both the droplet necks and the bezel use this contour. Shortening
+    // the flat part as it moves keeps the lower end clear of the power key
+    // even at maximum travel (572 + 40 + 25 + 40 = 677).
+    fn rocker(&self, y: f32) -> f32 {
+        let [up, down] = self.travel;
+        (bulge(y, 427. - up, 40. - 0.375 * up) * self.up)
+            .max(bulge(y, 572. + down, 40. - 0.375 * down) * self.down)
+    }
+
     /// Clip to just the freshly presented columns. No scratch surface or
     /// allocation, and no read outside the damage rectangle.
     pub fn paint(&self, row: &mut [u32], x0: u32, y: u32) {
@@ -405,9 +430,7 @@ impl Frame {
         }
         // The compressed bezel occludes the meter as it slides into view.
         // This keeps the outer contour continuous even on a fast reversal.
-        let extent = (bulge(y, 427., 40.) * self.up)
-            .max(bulge(y, 572., 40.) * self.down)
-            .max(bulge(y, 790., 70.) * self.power);
+        let extent = self.rocker(y).max(bulge(y, 790., 70.) * self.power);
         if extent > 0. {
             for x in x0.max(WIDTH - 14)..x1.min(WIDTH) {
                 let px = &mut row[(x - x0) as usize];
@@ -450,8 +473,7 @@ impl Frame {
                 }
             }
             if travel <= 0.008 { continue; }
-            let edge = (bulge(center, 427., 40.) * self.up)
-                .max(bulge(center, 572., 40.) * self.down);
+            let edge = self.rocker(center);
             let cx = edge + (inset - edge) * travel;
             // Handle the frequent, detached circle without evaluating any
             // liquid geometry or touching the surrounding app pixels.

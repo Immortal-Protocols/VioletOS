@@ -360,3 +360,61 @@ fn picking_up_the_last_droplet_does_not_mute_first_and_a_stationary_grab_repeats
         assert_eq!(h.touch(705, 588, false, true, 660 * MS), (true, None));
     }
 }
+
+// Follow the connected patch at the rim, excluding any emerging beads.
+fn rim_center(f: Frame, key: u32) -> f32 {
+    let dark = |y| row(f, y)[716] & 255 < 90;
+    assert!(dark(key));
+    let (mut top, mut bottom) = (key, key);
+    while dark(top - 1) { top -= 1; }
+    while dark(bottom + 1) { bottom += 1; }
+    (top + bottom + 1) as f32 * 0.5
+}
+
+#[test]
+fn rocker_follows_confirmed_repeats_and_the_endpoint_pull_in_both_directions() {
+    for (dir, key, start) in [(1, 427, 0), (-1, 572, 15)] {
+        let mut h = Hud::default();
+        h.observe(start, [0; 8], None, 1);
+        h.advance(1);
+        let mut level = start as i32;
+        for t in (10..=1650).step_by(5) {
+            let now = t * MS;
+            let action = if t == 10 { h.key(dir, 1, now) } else { h.repeating(now) };
+            if let Some(command) = action {
+                level += dir as i32;
+                h.observe(level as u32, [0; 8], Some(command), now);
+            }
+            let f = h.advance(now);
+            if matches!(t, 265 | 795 | 1600) {
+                let advance = (key as f32 - rim_center(f, key)) * dir as f32;
+                let expected = match t { 265 => 13.0..=15.0, 795 => 22.0..=29.0, _ => 38.0..=40.0 };
+                assert!(expected.contains(&advance), "dir={dir} t={t} shift={advance}");
+            }
+            assert_eq!(row(f, 680), [0xffe0dfd7; 720]);
+        }
+        h.key(dir, 0, 1660 * MS);
+        let released = h.advance(1700 * MS);
+        let shift = (key as f32 - rim_center(released, key)) * dir as f32;
+        assert!((16.0..36.0).contains(&shift), "release shift={shift}");
+        let rest = h.advance(2100 * MS);
+        assert!(rest.meter());
+        assert!((290..680).all(|y| row(rest, y)[719] == 0xffe0dfd7));
+    }
+}
+
+#[test]
+fn short_physical_press_leans_the_rim_without_moving_the_power_key() {
+    for (dir, key, level) in [(1, 427, 9), (2, 572, 7)] {
+        let mut h = ready();
+        h.power(true);
+        h.observe(level, [1, 0, 0, 0, dir, dir, 0, 0], None, 10 * MS);
+        let f = h.advance(100 * MS);
+        let delta = (rim_center(f, key) - key as f32).abs();
+        assert!((9.0..15.0).contains(&delta));
+        assert!((rim_center(f, 790) - 790.).abs() <= 0.5);
+        h.reduce = true;
+        let reduced = h.advance(110 * MS);
+        assert!((290..900).all(|y| row(reduced, y)[719] == 0xffe0dfd7));
+    }
+}
