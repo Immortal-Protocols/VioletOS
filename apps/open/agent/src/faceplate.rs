@@ -157,6 +157,9 @@ pub struct Touch {
     /// whether it has taken them sideways.
     tips: Option<f32>,
     sideways: bool,
+    /// It came down on the keyboard: the shared keyboard has it, down to the lift (a held
+    /// delete repeats, then takes words).
+    keys: bool,
 }
 pub struct Composer {
     /// The ring over the first words of an empty conversation (round 25: the grille and the
@@ -2168,12 +2171,10 @@ impl Agent {
         if let Some(feel) = edit.press.and_then(Press::feel) {
             fp::feel::haptic(feel);
         }
-        if on_keys && paired && !edit.menu && !edit.attachment_menu && edit.dictation.is_none() {
-            edit.keys.pressed = edit.keys.key_for_text(x, y, &edit.draft);
-            if edit.keys.pressed.is_some() {
-                fp::feel::haptic("tick");
-            }
-        }
+        // the keyboard's touches go to the shared keyboard, which feels and draws the key down and
+        // returns what it writes: delete, space and send at once, a letter as the finger lifts
+        let keys = on_keys && paired && !edit.menu && !edit.attachment_menu && edit.dictation.is_none();
+        let typed = if keys { edit.keys.touch(violet::device::TOUCH_DOWN, x, y, &edit.draft) } else { Vec::new() };
         // (Studio) the suggestions scroll sideways under the finger
         let top = edit.plate_y(edit.field_rows(f).len());
         let tips = (in_studio && paired && !talk && !on_keys && !edit.attachment_menu && studio::tip_at(edit, top, lx, ly).is_some()).then(|| {
@@ -2183,7 +2184,10 @@ impl Agent {
             edit.tips.set(g);
             v
         });
-        edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught, tips, sideways: false });
+        edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught, tips, sideways: false, keys });
+        for key in typed {
+            self.typed_key(key);
+        }
         self.dirty = true;
     }
 
@@ -2193,6 +2197,15 @@ impl Agent {
         let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let edit = &mut self.composer;
         let Some(touch) = edit.touch.as_mut() else { return };
+        if touch.keys {
+            // (sliding from key to key, a second thumb: the keyboard's own model)
+            let typed = edit.keys.touch(violet::device::TOUCH_MOVE, x, y, &edit.draft);
+            for key in typed {
+                self.typed_key(key);
+            }
+            self.dirty = true;
+            return;
+        }
         let (dx, dy) = (lx - touch.x, ly - touch.y);
         if dx.abs().max(dy.abs()) > tokens::press::CANCEL_DISTANCE && (edit.press.take().is_some() | edit.keys.pressed.take().is_some()) {
             self.dirty = true;
@@ -2239,6 +2252,18 @@ impl Agent {
             return false;
         }
         let edit = &mut self.composer;
+        if edit.touch.is_some_and(|t| t.keys) {
+            // the letter under the finger is written as it lifts; the touch is the keyboard's, so
+            // it is no tap
+            edit.touch = None;
+            edit.press = None;
+            let typed = edit.keys.touch(violet::device::TOUCH_UP, 0, 0, &edit.draft);
+            for key in typed {
+                self.typed_key(key);
+            }
+            self.dirty = true;
+            return true;
+        }
         if edit.press.take().is_some() | edit.keys.pressed.take().is_some() {
             self.dirty = true;
         }
@@ -2274,6 +2299,8 @@ impl Agent {
     pub fn let_go(&mut self) {
         let edit = &mut self.composer;
         let pressed = edit.press.take().is_some() | edit.keys.pressed.take().is_some();
+        // (a key held when the finger was taken writes nothing, and a held delete stops)
+        edit.keys.cancel();
         if let Some(touch) = edit.touch.take() {
             if touch.scrolling {
                 edit.log.borrow_mut().scroll.cancel(Instant::now());
@@ -2357,6 +2384,19 @@ impl Agent {
         self.update_mic();
         self.dirty = true;
     }
+    /// The keyboard's own time, as at `now`: a held delete repeats (letters, then words, #181)
+    /// and the letter over a lifted finger goes.
+    pub fn tick_keys(&mut self, now: Instant) {
+        if !self.composer.typing {
+            return;
+        }
+        let (keys, redraw) = self.composer.keys.tick_at(now);
+        for key in keys {
+            self.typed_key(key);
+        }
+        self.dirty |= redraw;
+    }
+
     pub fn typed_key(&mut self, key: Key) {
         if self.composer.dictation.is_some() {
             return;
@@ -3369,6 +3409,62 @@ mod tests {
         a.let_go();
         assert!(a.composer.touch.is_none());
         assert!(!a.composer.log.borrow().scroll.tracking(), "not held when it comes back");
+    }
+
+    /// (#181, PR #353 review) Delete held in the composer goes through the shared keyboard:
+    /// letters at first, then whole words; it stops as the finger lifts or is taken away.
+    #[test]
+    fn delete_held_in_the_composer_takes_letters_then_words() {
+        let _look = classic();
+        let f = Typography::load();
+        let typing = || {
+            let mut a = crate::test_agent();
+            a.saved.peer = Some([9; 32]);
+            a.composer.typing = true;
+            a.composer.keys.stand();
+            a.composer.draft = "one two three four five six seven eight nine ten".into();
+            a
+        };
+        // the delete key's middle, in logical px from the keyboard's top (the third row)
+        let (x, y) = (fp::px(333.5), violet::keyboard::TOP + fp::px(136.));
+        let mut a = typing();
+        assert_eq!(a.composer.keys.key_at(x, y), Some(Key::Back));
+        let t0 = Instant::now();
+        a.touch_down(x, y, 1_000, &f);
+        assert_eq!(a.composer.draft, "one two three four five six seven eight nine te", "one letter as it goes down");
+        // (each check falls midway between two repeats, so a slow machine has room)
+        a.tick_keys(t0 + Duration::from_millis(1590));
+        assert_eq!(a.composer.draft, "one two three four five six", "twenty letters, one every 60 ms");
+        a.tick_keys(t0 + Duration::from_millis(1820));
+        assert_eq!(a.composer.draft, "one two three four ", "then a word every 150 ms");
+        assert!(a.touch_up(2_000), "the keyboard's touch is no tap");
+        a.tick_keys(t0 + Duration::from_secs(10));
+        assert_eq!(a.composer.draft, "one two three four ", "lifted, it stops");
+        // taken away with no lift: it stops too
+        let mut a = typing();
+        a.touch_down(x, y, 1_000, &f);
+        a.let_go();
+        a.tick_keys(Instant::now() + Duration::from_secs(10));
+        assert_eq!(a.composer.draft, "one two three four five six seven eight nine te");
+        assert_eq!(a.composer.keys.pressed, None);
+    }
+
+    /// A letter tapped in the composer is written once, as the finger lifts.
+    #[test]
+    fn a_letter_tapped_in_the_composer_is_written_once_as_it_lifts() {
+        let _look = classic();
+        let f = Typography::load();
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        a.composer.typing = true;
+        a.composer.keys.stand();
+        // `x` in the third row
+        let (x, y) = (fp::px(109.), violet::keyboard::TOP + fp::px(136.));
+        assert_eq!(a.composer.keys.key_at(x, y), Some(Key::Char('x')));
+        a.touch_down(x, y, 1_000, &f);
+        assert_eq!(a.composer.draft, "", "nothing while it is down");
+        assert!(a.touch_up(2_000), "no tap after it, so not written twice");
+        assert_eq!(a.composer.draft, "x");
     }
 
     #[test]

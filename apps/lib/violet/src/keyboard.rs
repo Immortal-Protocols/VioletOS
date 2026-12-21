@@ -505,7 +505,8 @@ impl Keyboard {
         self.tick_at(Instant::now())
     }
 
-    fn tick_at(&mut self, now: Instant) -> (Vec<Key>, bool) {
+    /// `tick` as at `now`: an application's tests drive a held key with it, with no sleep.
+    pub fn tick_at(&mut self, now: Instant) -> (Vec<Key>, bool) {
         let mut out = Vec::new();
         let mut redraw = false;
         if let Some(held) = self.held.as_mut() {
@@ -521,6 +522,14 @@ impl Keyboard {
             redraw = true;
         }
         (out, redraw)
+    }
+
+    /// The finger was taken away with no lift (Home's gesture, the screen lost the front): the
+    /// key under it is let go and writes nothing, and a held delete stops.
+    pub fn cancel(&mut self) {
+        self.held = None;
+        self.pressed = None;
+        self.shown = None;
     }
 
     /// When `tick` next has something to do, if it has.
@@ -574,6 +583,11 @@ impl Keyboard {
                     return false;
                 }
                 text.push(c);
+                // the sentence has begun on the hardware keyboard, in its own case: the capital
+                // the full stop asked for is no longer owed to the next tap
+                if c.is_alphanumeric() && std::mem::take(&mut self.auto_shift) {
+                    self.shift = Shift::Off;
+                }
             }
             Key::Back => return text.pop().is_some(),
             Key::BackWord => return delete_word(text),
@@ -1162,6 +1176,37 @@ mod tests {
             k.press_at(key, &mut s, 256, t0);
         }
         assert_eq!(s, "hello. ");
+    }
+
+    #[test]
+    fn a_letter_from_a_bluetooth_keyboard_takes_the_full_stops_capital() {
+        // (PR #353 review) two spaces tapped, a lowercase `w` on Bluetooth, an `o` tapped
+        let mut k = Keyboard::default();
+        let mut s = two_spaces(&mut k, "hello", QUICK);
+        k.press(Key::Typed('w'), &mut s, 256);
+        k.press(Key::Char('o'), &mut s, 256);
+        assert_eq!(s, "hello. wo", "the hardware letter keeps its case, the tap is not a capital");
+        // a capital on the hardware keyboard is its own too
+        let mut k = Keyboard::default();
+        let mut s = two_spaces(&mut k, "hello", QUICK);
+        for key in [Key::Typed('W'), Key::Char('e')] {
+            k.press(key, &mut s, 256);
+        }
+        assert_eq!(s, "hello. We");
+        // punctuation typed on it leaves the capital owed: `. "Hi`
+        let mut k = Keyboard::default();
+        let mut s = two_spaces(&mut k, "hello", QUICK);
+        for key in [Key::Typed('"'), Key::Char('h')] {
+            k.press(key, &mut s, 256);
+        }
+        assert_eq!(s, "hello. \"H");
+        // and a shift the writer pressed is theirs: a hardware letter does not take it
+        let mut k = Keyboard::default();
+        let mut s = String::from("a");
+        for key in [Key::Shift, Key::Typed('b'), Key::Char('c')] {
+            k.press(key, &mut s, 256);
+        }
+        assert_eq!(s, "abC");
     }
 
     #[test]
