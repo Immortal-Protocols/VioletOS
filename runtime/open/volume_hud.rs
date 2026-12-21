@@ -30,7 +30,12 @@ const DETACH: tokens::Spring = preset(0.277, 0.765);
 const RETURN: tokens::Spring = preset(0.220, 0.905);
 const STEPS: usize = VOLUME_MAX as usize;
 const STAGGER: u64 = 20_500_000; // 20.5 ms between droplets on the first reveal
-const MID: f32 = 499.;
+const FOLLOW: tokens::Spring = preset(0.192, 0.84);
+// Moto G Play, in 720 × 1600 screen coordinates. Move the key hit
+// regions, liquid rim, guide dots and drag endpoints as a unit.
+const MID: f32 = 419.;
+const UP_KEY: f32 = MID - 72.;
+const DOWN_KEY: f32 = MID + 73.;
 const BAR_HEIGHT: f32 = 246.;
 const TOP: f32 = MID - BAR_HEIGHT * 0.5;
 const BOTTOM: f32 = MID + BAR_HEIGHT * 0.5;
@@ -40,7 +45,8 @@ const RADIUS: f32 = 6.28;
 // Moto G Play (2024) has a right-hand rocker with power below it.
 // Use the same geometry on the emulator, in 720-wide display coordinates.
 const WIDTH: u32 = 720;
-pub const METER: [u32; 4] = [WIDTH - 52, 290, WIDTH, 680];
+// Includes the 55 px shoulder of the traveling rim at either stretched end.
+pub const METER: [u32; 4] = [WIDTH - 52, MID as u32 - 230, WIDTH, MID as u32 + 230];
 pub const POWER: [u32; 4] = [WIDTH - 14, 680, WIDTH, 900];
 
 #[derive(Default, Copy, Clone, Debug, PartialEq)]
@@ -71,6 +77,7 @@ pub struct Frame {
     drops: [f32; STEPS],
     pull: [f32; 2],
     travel: [f32; 2],
+    follow_y: Option<f32>,
     up: f32,
     down: f32,
     power: f32,
@@ -113,6 +120,8 @@ pub struct Hud {
     pub next_poll: u64,
     pub next_frame: u64,
     pub reduce: bool,
+    pub follow: bool,
+    position: Spring,
     reveal: Spring,
     drops: [Spring; STEPS],
     shown_at: u64,
@@ -194,6 +203,7 @@ impl Hud {
             return (true, None);
         }
         let x = (WIDTH as i32 - 1).saturating_sub(x);
+        let near_key = (TOP as i32 - 16..BOTTOM as i32 + 8).contains(&y);
         let seam = BOTTOM - BAR_HEIGHT * self.level.unwrap_or(0) as f32 / MAX;
         match self.contact {
             // A grab on the fill boundary may become a drag. Wait for
@@ -203,9 +213,9 @@ impl Hud {
                 self.contact = Some(Contact::Grab(y, now));
                 return (true, None);
             }
-            None if (emulated && (0..20).contains(&x) && (360..630).contains(&y))
+            None if (emulated && (0..20).contains(&x) && near_key)
                 || (self.frame.reveal > 0.15 && (0..34).contains(&x)
-                    && (360..630).contains(&y) && (y - MID as i32).abs() > 25) => {
+                    && near_key && (y - MID as i32).abs() > 25) => {
                 self.contact = Some(Contact::Button(y));
                 return (true, self.key(if y < MID as i32 { 1 } else { -1 }, 1, now));
             }
@@ -256,6 +266,9 @@ impl Hud {
         if step && (first || held == 0) { self.pulse(dir, now); }
         if !self.frame.meter() && now >= self.hide_at {
             self.shown_at = now;
+            // Start a fresh press at the previous confirmed step, never
+            // at the opposite end or a stale position from the last drag.
+            self.position = Spring { x: old.unwrap_or(level) as f32, v: 0. };
         }
         self.hide_at = now + DWELL;
         // Every confirmed step gets a cue, including consecutive repeats.
@@ -350,7 +363,7 @@ impl Hud {
 
                 // The rim leans into a tap, travels with confirmed repeats,
                 // then follows the last stretch. Audio still owns the level.
-                let shift = if buttons[end] {
+                let shift = if buttons[end] && !self.follow {
                     let steps = if held { level.abs_diff(self.press_from as usize) } else { 1 };
                     let repeat = steps.saturating_sub(1).min(10) as f32;
                     14. + 1.6 * repeat + 9. * (s.x / PULL).clamp(0., 1.)
@@ -358,7 +371,12 @@ impl Hud {
                 self.travel[end].advance(shift, dt, &SNAP);
             }
         }
-        for (s, active) in self.edges.iter_mut().zip(buttons) {
+        let tracking = self.follow && !self.reduce;
+        if tracking {
+            self.position.advance(level as f32, dt, &FOLLOW);
+        }
+        for (i, (s, active)) in self.edges.iter_mut().zip(buttons).enumerate() {
+            let active = active || (tracking && sliding && i < 2);
             if self.reduce { *s = Spring::default(); }
             else { s.advance(if active { 1. } else { 0. }, dt, if active { &PRESS } else { &SNAP }); }
         }
@@ -368,6 +386,14 @@ impl Hud {
             drops: self.drops.map(|d| d.x),
             pull: self.pull.map(|s| s.x.clamp(-5., PULL + 2.)),
             travel: self.travel.map(|s| s.x.clamp(0., 40.)),
+            // One continuous contour follows the fill boundary. Use the
+            // stretched endpoints too, so the rim stays with the last dot.
+            follow_y: if tracking {
+                let top = TOP - self.pull[0].x.clamp(-5., PULL + 2.);
+                let bottom = BOTTOM + self.pull[1].x.clamp(-5., PULL + 2.);
+                let cy = (self.edges[1].x - self.edges[0].x) * 7.;
+                Some(bottom + cy - (bottom - top) * (self.position.x / MAX).clamp(0., 1.))
+            } else { None },
             up: self.edges[0].x.max(0.),
             down: self.edges[1].x.max(0.),
             power: self.edges[2].x.max(0.),
@@ -412,12 +438,14 @@ fn ink(bg: u32) -> u32 {
 
 impl Frame {
     // Both the droplet necks and the bezel use this contour. Shortening
-    // the flat part as it moves keeps the lower end clear of the power key
-    // even at maximum travel (572 + 40 + 25 + 40 = 677).
+    // the flat part keeps the original rocker close to the physical key.
     fn rocker(&self, y: f32) -> f32 {
+        if let Some(center) = self.follow_y {
+            return bulge(y, center, 15.) * (self.up + self.down).min(1.);
+        }
         let [up, down] = self.travel;
-        (bulge(y, 427. - up, 40. - 0.375 * up) * self.up)
-            .max(bulge(y, 572. + down, 40. - 0.375 * down) * self.down)
+        (bulge(y, UP_KEY - up, 40. - 0.375 * up) * self.up)
+            .max(bulge(y, DOWN_KEY + down, 40. - 0.375 * down) * self.down)
     }
 
     /// Clip to just the freshly presented columns. No scratch surface or

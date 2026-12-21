@@ -2926,6 +2926,7 @@ impl Runtime {
         let old = self.shell.volume.frame;
         if !old.visible() && self.shell.volume.starting(now) {
             self.shell.volume.reduce = self.setting("fp.reduce").as_deref() == Some("on");
+            self.shell.volume.follow = self.setting("fp.volumeFollow").as_deref() == Some("on");
         }
         let period = (u64::from(self.beam.period_us()) * 1000).clamp(5_000_000, 33_333_333);
         let new = self.shell.volume.advance_panel(now, period);

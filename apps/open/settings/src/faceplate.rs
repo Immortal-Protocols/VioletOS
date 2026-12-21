@@ -613,6 +613,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 vec![
                     switch("Touch signals", Some("The handset answers a press with a tap"), "haptics", "on", "off"),
                     switch("Reduce motion", Some("Parts change place without moving"), "reduce", "on", "off"),
+                    switch("Follow volume", Some("Edge moves with each step"), "volumeFollow", "on", "off"),
                 ],
             ),
         ],
@@ -3485,7 +3486,7 @@ mod tests {
             (Page::Display, &["appearance", "theme"]),
             (Page::Home, &["home", "searchBar", "topEdge", "dots", "join", "icons", "motion", "searchMove"]),
             (Page::Agent, &["agentSpeakMac", "agentLook", "edgeRows"]),
-            (Page::Sound, &["haptics", "reduce"]),
+            (Page::Sound, &["haptics", "reduce", "volumeFollow"]),
         ];
         for (at, keys) in table {
             assert_eq!(&keys_of(*at, &st), keys, "{at:?}");

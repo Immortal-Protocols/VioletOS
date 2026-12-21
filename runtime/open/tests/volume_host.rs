@@ -36,7 +36,7 @@ fn a_cold_reveal_pulls_ink_from_the_rim_then_detaches_one_drop_at_a_time() {
         let f = h.advance(start + t * MS);
         if t == 0 { assert!(shapes(f, 90).is_empty()); }
         if t <= 100 {
-            connected |= (550..625).any(|y| row(f, y)[712..].iter().all(|&c| c & 255 < 120));
+            connected |= (470..545).any(|y| row(f, y)[712..].iter().all(|&c| c & 255 < 120));
         }
         // Only count the detached heads, away from the rightmost pixels.
         let n = shapes(f, 90).len();
@@ -44,7 +44,7 @@ fn a_cold_reveal_pulls_ink_from_the_rim_then_detaches_one_drop_at_a_time() {
     }
     assert!(connected, "missing liquid bridge during emergence");
     assert_eq!(counts, (0..=15).collect::<Vec<_>>());
-    assert!(row(h.frame, 615)[710..].iter().all(|&c| c == 0xffe0dfd7));
+    assert!(row(h.frame, 535)[710..].iter().all(|&c| c == 0xffe0dfd7));
     assert!(!h.advance(start + 2000 * MS).visible());
 }
 #[test]
@@ -67,8 +67,8 @@ fn real_key_changes_once_at_limit_and_release_keeps_the_meter_alive() {
     let mut tail=[1,0,0,0,1,1,0,0];
     assert_eq!(h.observe(15,tail,None,10*MS),Some("commit"));
     let f=h.advance(100*MS);
-    assert_eq!(row(f,427)[716],0xff000000);
-    assert_ne!(row(f,572)[716],0xff000000);
+    assert_eq!(row(f,347)[716],0xff000000);
+    assert_ne!(row(f,492)[716],0xff000000);
     tail[0]+=1;
     assert_eq!(h.observe(15,tail,None,320*MS),None);
     assert!(h.advance(2500*MS).meter());
@@ -80,12 +80,12 @@ fn real_key_changes_once_at_limit_and_release_keeps_the_meter_alive() {
 #[test]
 fn slider_owns_its_drag_and_clamps_both_ends() {
     let mut h=ready();
-    assert_eq!(h.touch(715,430,true,false,1),(false,None));
+    assert_eq!(h.touch(715,350,true,false,1),(false,None));
     tap(&mut h);
     h.advance(200*MS);
-    assert_eq!(h.touch(150,520,true,true,201*MS),(false,None));
+    assert_eq!(h.touch(150,440,true,true,201*MS),(false,None));
     assert_eq!(h.touch(701,820,true,true,202*MS),(false,None));
-    assert_eq!(h.touch(702,500,true,false,205*MS),(true,Some(Action::Set(7))));
+    assert_eq!(h.touch(702,420,true,false,205*MS),(true,Some(Action::Set(7))));
     assert_eq!(h.touch(300,90,true,false,210*MS),(true,Some(Action::Set(15))));
     assert_eq!(h.touch(401,1500,true,false,235*MS),(true,Some(Action::Set(0))));
     assert_eq!(h.touch(0,0,false,false,265*MS),(true,None));
@@ -109,8 +109,8 @@ fn reduced_motion_and_partial_redraws() {
     h.reduce=true;
     tap(&mut h);
     let f=h.advance(18*MS);
-    assert!(row(f,427)[719] & 255 > 180, "no black edge deformation");
-    for y in [380,385,450,600,612,635] {
+    assert!(row(f,347)[719] & 255 > 180, "no black edge deformation");
+    for y in [300,305,370,520,532,555] {
         let r=row(f,y);
         for x in 668..720 {
             let mut px=[0xffe0dfd7];
@@ -135,7 +135,7 @@ fn each_level_has_one_separate_drop_per_step_and_guides_for_unused_steps() {
         assert_eq!(all.len(), 15);
         assert!(all.windows(2).all(|pair| pair[0].1 + 2 < pair[1].0));
         for i in 0..15 {
-            let y = (615. - i as f32 * 232. / 14.) as u32;
+            let y = (535. - i as f32 * 232. / 14.) as u32;
             let mut dark = [0xff121212];
             f.paint(&mut dark, 703, y);
             assert_eq!(row(f, y)[703] == 0xff000000, i < level);
@@ -153,8 +153,8 @@ fn a_step_down_retracts_only_the_last_drop_and_clipped_frames_match() {
     let mut connected = false;
     for t in (710..=910).step_by(10) {
         let f = h.advance(t * MS);
-        assert_eq!(row(f, 499)[703], 0xff000000);
-        for y in 475..490 {
+        assert_eq!(row(f, 419)[703], 0xff000000);
+        for y in 395..410 {
             let whole = row(f, y);
             connected |= whole[712..].iter().all(|&c| c & 255 < 120);
             let mut clip = [0xffe0dfd7; 13];
@@ -171,7 +171,7 @@ fn same_spot_tapped_twice_means_two_steps() {
     let mut h = ready();
     for (time,level) in [(10,9),(205,10)] {
         let t=time*MS;
-        let (hit,cmd) = h.touch(707,420,true,true,t);
+        let (hit,cmd) = h.touch(707,340,true,true,t);
         assert!(hit);
         assert_eq!(cmd,Some(Action::Step(1)));
         h.observe(level,[0;8],cmd,t);
@@ -221,7 +221,7 @@ fn both_ends_remain_long_and_thin_until_the_button_is_released() {
 // Connected rows of ink, excluding the separate right-hand rocker.
 fn shapes(f: Frame, threshold: u32) -> Vec<(usize, usize, usize)> {
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
-    for y in 310..680 {
+    for y in 185..655 {
         let mut strip = [0xffe0dfd7; 26];
         f.paint(&mut strip, 684, y);
         let width = strip.iter().filter(|&&c| c & 255 < threshold).count();
@@ -249,7 +249,7 @@ fn a_stationary_press_on_the_droplets_ramps_and_ticks_once_per_level() {
     let mut h = Hud::default();
     h.observe(0, [0; 8], None, 1);
     h.advance(1);
-    for (start, y, dir, target) in [(10, 427, 1, 15), (2100, 572, -1, 0)] {
+    for (start, y, dir, target) in [(10, 347, 1, 15), (2100, 492, -1, 0)] {
         let (hit, mut cmd) = h.touch(705, y, true, true, start * MS);
         assert!(hit);
         let mut ticks = Vec::new();
@@ -313,7 +313,7 @@ fn release_mid_ramp_stops_the_level_and_regrab_keeps_the_tip_continuous() {
 
 #[test]
 fn the_right_bezel_occludes_the_entering_meter_on_both_buttons() {
-    for (dir, y, new_level) in [(1, 427, 9), (-1, 572, 7)] {
+    for (dir, y, new_level) in [(1, 347, 9), (-1, 492, 7)] {
         let mut h = ready();
         let press = h.key(dir, 1, 10 * MS);
         h.observe(new_level, [0; 8], press, 10 * MS);
@@ -330,13 +330,13 @@ fn the_right_bezel_occludes_the_entering_meter_on_both_buttons() {
 fn idle_glass_and_the_opposite_edge_pass_through_to_the_app() {
     let mut h = ready();
     for x in [0, 3, 14, 640, 699] {
-        assert_eq!(h.touch(x, 427, true, true, 10 * MS), (false, None));
+        assert_eq!(h.touch(x, 347, true, true, 10 * MS), (false, None));
     }
-    assert_eq!(h.touch(719, 572, true, true, 20 * MS), (true, Some(Action::Step(-1))));
-    assert_eq!(h.touch(696, 407, true, true, 50 * MS), (true, Some(Action::Set(13))));
-    assert_eq!(h.touch(696, 392, true, true, 60 * MS), (true, Some(Action::Set(14))));
-    assert_eq!(h.touch(696, 376, true, true, 70 * MS), (true, Some(Action::Set(15))));
-    assert_eq!(h.touch(696, 622, true, true, 80 * MS), (true, Some(Action::Set(0))));
+    assert_eq!(h.touch(719, 492, true, true, 20 * MS), (true, Some(Action::Step(-1))));
+    assert_eq!(h.touch(696, 327, true, true, 50 * MS), (true, Some(Action::Set(13))));
+    assert_eq!(h.touch(696, 312, true, true, 60 * MS), (true, Some(Action::Set(14))));
+    assert_eq!(h.touch(696, 296, true, true, 70 * MS), (true, Some(Action::Set(15))));
+    assert_eq!(h.touch(696, 542, true, true, 80 * MS), (true, Some(Action::Set(0))));
     assert_eq!(h.repeating(460 * MS), None);
     h.touch(0, 0, false, true, 500 * MS);
     assert!(!h.captured());
@@ -348,16 +348,16 @@ fn picking_up_the_last_droplet_does_not_mute_first_and_a_stationary_grab_repeats
         let mut h = ready();
         h.observe(1, [0; 8], None, 5 * MS);
         h.advance(300 * MS);
-        assert_eq!(h.touch(705, 588, true, true, 310 * MS), (true, None));
+        assert_eq!(h.touch(705, 508, true, true, 310 * MS), (true, None));
         assert_eq!(h.repeating(439 * MS), None);
         if drag {
-            assert_eq!(h.touch(705, 568, true, true, 450 * MS), (true, Some(Action::Set(3))));
+            assert_eq!(h.touch(705, 488, true, true, 450 * MS), (true, Some(Action::Set(3))));
             assert_eq!(h.repeating(610 * MS), None);
         } else {
             assert_eq!(h.repeating(480 * MS), Some(Action::Step(-1)));
             assert_eq!(h.repeating(610 * MS), Some(Action::Step(-1)));
         }
-        assert_eq!(h.touch(705, 588, false, true, 660 * MS), (true, None));
+        assert_eq!(h.touch(705, 508, false, true, 660 * MS), (true, None));
     }
 }
 
@@ -373,7 +373,7 @@ fn rim_center(f: Frame, key: u32) -> f32 {
 
 #[test]
 fn rocker_follows_confirmed_repeats_and_the_endpoint_pull_in_both_directions() {
-    for (dir, key, start) in [(1, 427, 0), (-1, 572, 15)] {
+    for (dir, key, start) in [(1, 347, 0), (-1, 492, 15)] {
         let mut h = Hud::default();
         h.observe(start, [0; 8], None, 1);
         h.advance(1);
@@ -399,13 +399,13 @@ fn rocker_follows_confirmed_repeats_and_the_endpoint_pull_in_both_directions() {
         assert!((16.0..36.0).contains(&shift), "release shift={shift}");
         let rest = h.advance(2100 * MS);
         assert!(rest.meter());
-        assert!((290..680).all(|y| row(rest, y)[719] == 0xffe0dfd7));
+        assert!((185..655).all(|y| row(rest, y)[719] == 0xffe0dfd7));
     }
 }
 
 #[test]
 fn short_physical_press_leans_the_rim_without_moving_the_power_key() {
-    for (dir, key, level) in [(1, 427, 9), (2, 572, 7)] {
+    for (dir, key, level) in [(1, 347, 9), (2, 492, 7)] {
         let mut h = ready();
         h.power(true);
         h.observe(level, [1, 0, 0, 0, dir, dir, 0, 0], None, 10 * MS);
@@ -415,6 +415,78 @@ fn short_physical_press_leans_the_rim_without_moving_the_power_key() {
         assert!((rim_center(f, 790) - 790.).abs() <= 0.5);
         h.reduce = true;
         let reduced = h.advance(110 * MS);
-        assert!((290..900).all(|y| row(reduced, y)[719] == 0xffe0dfd7));
+        assert!((185..900).all(|y| row(reduced, y)[719] == 0xffe0dfd7));
     }
+}
+
+fn moving_center(f: Frame) -> f32 {
+    // The thin outer contour stays connected even as drops detach.
+    let mut widest = (0, 0);
+    let mut start = 0;
+    for y in 150..680 {
+        let black = row(f, y)[716] & 255 < 90;
+        if black && start == 0 { start = y; }
+        if !black && start != 0 {
+            if y - start > widest.1 - widest.0 { widest = (start, y); }
+            start = 0;
+        }
+        if y < volume_hud::METER[1] || y >= volume_hud::METER[3] {
+            assert_eq!(row(f, y), [0xffe0dfd7; 720], "outside damage at y={y}");
+        }
+    }
+    assert!(widest.1 - widest.0 > 50, "missing rim");
+    (widest.0 + widest.1) as f32 * 0.5
+}
+
+#[test]
+fn follow_volume_travels_the_entire_meter_and_reverses_without_a_jump() {
+    for dir in [1i8, -1] {
+        let mut h = Hud::default();
+        h.follow = true;
+        let mut level = if dir > 0 { 0 } else { 15 };
+        h.observe(level, [0;8], None, 1);
+        h.advance(1);
+        let mut samples = Vec::new();
+        for t in (10..=1650).step_by(10) {
+            let now = t * MS;
+            let command = if t == 10 { h.key(dir, 1, now) } else { h.repeating(now) };
+            if let Some(cmd) = command {
+                level = (level as i32 + dir as i32) as u32;
+                h.observe(level, [0;8], Some(cmd), now);
+            }
+            let f = h.advance(now);
+            if t >= 200 { samples.push(moving_center(f)); }
+        }
+        assert!((samples[0] - samples.last().unwrap()) * dir as f32 > 245.);
+        assert!(samples.windows(2).all(|w| (w[1] - w[0]).abs() < 10.));
+        let end = *samples.last().unwrap();
+        assert!((end - (419. - 164. * dir as f32)).abs() < 2., "endpoint {end}");
+        let reverse = h.key(-dir, 1, 1651 * MS);
+        h.observe((level as i32 - dir as i32) as u32, [0;8], reverse, 1651 * MS);
+        assert!((moving_center(h.advance(1652 * MS)) - end).abs() < 2.);
+        h.key(-dir, 0, 1760 * MS);
+        let f = h.advance(2200 * MS);
+        assert!(f.meter());
+        assert!((185..655).all(|y| row(f, y)[719] == 0xffe0dfd7));
+    }
+}
+
+#[test]
+fn each_following_tap_starts_near_the_last_level_and_reduce_motion_wins() {
+    let mut h = ready();
+    h.follow = true;
+    let mut prior = 419.;
+    for step in 1..=5 {
+        let now = (3000 + step * 190) * MS;
+        let cmd = h.key(1, 2, now);
+        h.observe(8 + step as u32, [0;8], cmd, now);
+        h.advance(now);
+        let center = moving_center(h.advance(now + 90 * MS));
+        assert!(center < prior - 9. && center > prior - 40., "tap {step}: {prior} to {center}");
+        prior = center;
+    }
+    h.reduce = true;
+    let f = h.advance(4060 * MS);
+    assert_eq!(shapes(f, 90).len(), 13);
+    assert!((185..655).all(|y| row(f, y)[719] == 0xffe0dfd7));
 }
