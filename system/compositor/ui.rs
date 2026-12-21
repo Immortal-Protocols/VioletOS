@@ -997,7 +997,12 @@ fn join(out: &mut [u8], parts: &[&[u8]]) -> usize {
 fn studio_lock<B: Hardware>(p: &mut Pen<B>, ui: &Ui, wait: u64, notes: u32, warnings: u32, fp_note: &str) {
     let pass = &ui.pass;
     p.rect(0, BAND_H, W, H - BAND_H, PAPER);
-    dots(p, &[0x38, 0x44, 0x44, 0xfe, 0x82, 0x92, 0x82, 0xfe, 0], 360., 211., 12., BLACK);
+    let lock = [0x38, 0x44, 0x44, 0xfe, 0x82, 0x92, 0x82, 0xfe, 0];
+    for y in 157..265 {
+        if let Some((x, line)) = p.span(y, 306, 414) {
+            dot_row(line, x as i32 - 360, y as i32 - 211, &lock, 12., BLACK);
+        }
+    }
     QUESTION.centre(p, 290, b"Enter passcode", BLACK, 256);
 
     let n = pass.digits.len as u32;
@@ -1064,21 +1069,22 @@ fn studio_lock<B: Hardware>(p: &mut Pen<B>, ui: &Ui, wait: u64, notes: u32, warn
 }
 
 /// Studio's nine-column symbols, with no dependency on an unlocked app.
-fn dots<B: Hardware>(p: &mut Pen<B>, rows: &[u16; 9], cx: f32, cy: f32, pitch: f32, ink: u32) {
-    let r = pitch * 0.37;
-    let pad = r as i32 + 1;
-    for (j, row) in rows.iter().enumerate() {
-        for i in 0..9 {
-            if row & (1 << i) == 0 { continue; }
-            let x = cx + (i as f32 - 4.) * pitch;
-            let y = cy + (j as f32 - 4.) * pitch;
-            for py in y as i32 - pad..=y as i32 + pad {
-                for px in x as i32 - pad..=x as i32 + pad {
-                    let (u, v) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
-                    let a = (r + 0.5 - sqrtf(u * u + v * v)).clamp(0., 1.);
-                    if let Some(c) = p.px(px, py) { *c = status_band::mix(*c, ink, a); }
-                }
-            }
+fn dot_row(line: &mut [u32], left: i32, y: i32, symbol: &[u16; 9], pitch: f32, ink: u32) {
+    let v = y as f32 + 0.5;
+    if v.abs() >= 4.5 * pitch { return; }
+    let j = ((v / pitch + 4.5) as usize).min(8);
+    let dy = v - (j as f32 - 4.) * pitch;
+    let mut bits = symbol[j];
+    let radius = pitch * 0.37 + 0.5;
+    while bits != 0 {
+        let x = (bits.trailing_zeros() as f32 - 4.) * pitch - left as f32;
+        bits &= bits - 1;
+        let start = (x - radius) as usize;
+        let end = ((x + radius) as usize + 1).min(line.len());
+        for i in start..end {
+            let dx = i as f32 + 0.5 - x;
+            let coverage = radius - sqrtf(dx * dx + dy * dy);
+            line[i] = status_band::mix(line[i], ink, coverage);
         }
     }
 }
@@ -1089,6 +1095,7 @@ pub fn torch<B: Hardware>(p: &mut Pen<B>, cx: i32, cy: i32, state: u32, depth: f
     // Keep the active contrast and replace the glyph until readback succeeds.
     let unknown = state == crate::protocol::TORCH_UNKNOWN;
     let active = (2..=5).contains(&state) || unknown;
+    let depth = depth.clamp(-0.1, 1.1);
     let r = 55.0 - 6.0 * depth;
     let light = if studio { !active } else { active };
     let fill = match (studio, light) {
@@ -1098,21 +1105,37 @@ pub fn torch<B: Hardware>(p: &mut Pen<B>, cx: i32, cy: i32, state: u32, depth: f
         (false, false) => PANEL,
     };
     let ink = if (6..=8).contains(&state) { 0xff80_8080 } else if light { BLACK } else { PAPER };
-    p.rect((cx - 60) as u32, (cy - 60) as u32, 120, 120, if studio { PAPER } else { BG });
-    if state == 0 { return; }
-    for y in -57..57 {
-        for x in -57..57 {
-            let (u, v) = (x as f32 + 0.5, y as f32 + 0.5);
-            let a = (r + 0.5 - sqrtf(u * u + v * v)).clamp(0., 1.);
-            if let Some(pixel) = p.px(cx + x, cy + y) {
-                *pixel = status_band::mix(*pixel, fill, a);
-            }
-        }
-    }
     let symbol = if unknown {
         [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0, 0x10, 0]
     } else {
         [0xfe, 0x82, 0xfe, 0x44, 0x38, 0x28, 0x38, 0x28, 0x38]
     };
-    dots(p, &symbol, cx as f32, cy as f32, 7. - depth, ink);
+    // Assemble each scanline off screen. Never expose the empty disc
+    // between erasing the old glyph and drawing the new one.
+    let ground = if studio { PAPER } else { BG };
+    let mut line = [ground; 120];
+    for y in -60..60 {
+        let y_screen = (cy + y) as u32;
+        let x_screen = (cx - 60) as u32;
+        let v = y as f32 + 0.5;
+        if state != 0 {
+            let half = sqrtf((r + 0.5) * (r + 0.5) - v * v) as usize;
+            line.fill(ground);
+            if half != 0 {
+                line[60 - half..60 + half].fill(fill);
+                let full = sqrtf((r - 0.5) * (r - 0.5) - v * v) as usize;
+                for i in full..=half {
+                    let u = i as f32 + 0.5;
+                    let color = status_band::mix(ground, fill, r + 0.5 - sqrtf(u * u + v * v));
+                    line[59 - i] = color;
+                    line[60 + i] = color;
+                }
+            }
+            dot_row(&mut line, -60, y, &symbol, 7. - depth, ink);
+        }
+        if let Some((x, dest)) = p.span(y_screen, x_screen, x_screen + 120) {
+            let offset = (x - x_screen) as usize;
+            dest.copy_from_slice(&line[offset..offset + dest.len()]);
+        }
+    }
 }
