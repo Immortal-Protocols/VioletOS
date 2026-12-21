@@ -4657,7 +4657,7 @@ fn notice_keeps_the_pressed_item_and_never_gives_the_app_a_tail() {
     notify(&mut d, &mut p, 21, 2, "New", false);
     advance_notice(&mut d, &mut p, 600);
     assert_eq!(&p.screen[..band.len()], &band);
-    assert_eq!(p.pixel(350, 108), 0xfff0f0f0);
+    assert_eq!(p.pixel(350, 108), 0xffdedede);
     assert!(finger(&mut d, &mut p, 360, 150, true).is_empty());
     notify(&mut d, &mut p, 21, 3, "While held", false);
     notify(&mut d, &mut p, 56, 4, "Other", false);
@@ -4734,13 +4734,18 @@ fn notice_interrupted_by_lock_discards_queue_action_and_preview() {
 }
 
 #[test]
-fn notice_requires_both_fragments_and_pauses_expiry_during_a_drag() {
+fn notice_requires_all_fragments_and_pauses_expiry_during_a_drag() {
     let (mut d, mut p) = phone(None);
     let body = Message::new(EXECUTE, SCREEN_NOTICE_TEXT, 32);
     let header = Message::new(EXECUTE, SCREEN_NOTICE, 32);
     assert_eq!(call(&mut d, &mut p, body).op, OK);
     assert_eq!(call(&mut d, &mut p, header).op, INVALID);
     assert_eq!(call(&mut d, &mut p, body.with_arg(1)).op, INVALID);
+    for index in 0..3 {
+        assert_eq!(call(&mut d, &mut p, body.with_arg(index)).op, OK);
+    }
+    assert_eq!(call(&mut d, &mut p, header).op, INVALID);
+    assert_eq!(call(&mut d, &mut p, body.with_arg(3)).op, INVALID);
     assert!(d.comp.scene.notice.is_empty());
     notify(&mut d, &mut p, 32, 45, "Hello", false);
     advance_notice(&mut d, &mut p, 4400);
@@ -4757,4 +4762,58 @@ fn notice_requires_both_fragments_and_pauses_expiry_during_a_drag() {
     assert!(d.comp.scene.notice.is_empty());
     let r = sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "NOTES");
     assert_eq!(r.arg & (EV_NOTICE_OPEN | EV_NOTICE_HOLD | EV_NOTICE_COMMIT), 0);
+}
+
+/// A moving crop used to cut the bottom arc off both keys during a hold.
+/// Inspect the actual panel, not just the resting geometry. The side of
+/// each rounded key has to end earlier than the middle on every frame.
+#[test]
+fn notice_actions_keep_both_arcs_and_their_labels_during_expansion() {
+    for large in [false, true] {
+        let (mut d, mut p) = phone(None);
+        let band = p.screen[..(BAND_H * W) as usize].to_vec();
+        notify(&mut d, &mut p, 67, 3, "Saved · Pick up the prints on the way to the studio", large);
+        advance_notice(&mut d, &mut p, 600);
+        assert!(finger(&mut d, &mut p, 360, 160, true).is_empty());
+        advance_notice(&mut d, &mut p, 480);
+        let mut frames = 0;
+        let mut previous = 0;
+        for _ in 0..36 {
+            advance_notice(&mut d, &mut p, 16);
+            assert_eq!(&p.screen[..band.len()], &band);
+            let r = d.comp.scene.notice;
+            assert!(r.y0 >= BAND_H && r.y1 >= previous);
+            previous = r.y1;
+            // Both samples are clear of the text and always inside the width.
+            // Use only rows below the last body line.
+            let key = |x| {
+                let mut rows = (r.y0 + if large { 200 } else { 178 }..r.y1 - 16)
+                    .filter(|&y| p.pixel(x, y) & 255 < 180);
+                let first = rows.next()?;
+                Some((first, rows.next_back().unwrap_or(first)))
+            };
+            if let Some((a, b)) = key(117) {
+                let (left, right) = key(82).expect("unbroken side of Open");
+                assert!(left > a && right < b, "Open sliced at row {b} with {a} {left} {right}, height {}, large {large}", r.y1 - r.y0);
+                assert!(b - a > 45 && r.y1 - b >= 20);
+                frames += 1;
+            }
+        }
+        assert!(frames > 15);
+        assert!(finger(&mut d, &mut p, 360, 160, false).is_empty());
+        // A restricted consent atlas used to drop the O in Open and both
+        // s glyphs in Dismiss. Check actual ink spans on the final panel.
+        let r = d.comp.scene.notice;
+        for (open, centre, width) in [(true, if large { 360 } else { 206 }, 72), (false, if large { 360 } else { 514 }, 102)] {
+            let cy = r.y1 - 20 - 56 - if large && open { 128 } else { 0 };
+            let mut columns = (centre - 86..centre + 86).filter(|&x| {
+                (cy - 19..cy + 20).any(|y| {
+                    let channel = p.pixel(x, y) & 255;
+                    if open { channel > 200 } else { channel < 80 }
+                })
+            });
+            let first = columns.next().expect("key has a label");
+            assert!(columns.next_back().unwrap() - first >= width, "incomplete label");
+        }
+    }
 }

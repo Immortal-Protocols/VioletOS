@@ -663,8 +663,9 @@ pub const SCREEN_OS_BACK: u32 = 0x5c0f;
 /// trusted.rs CAP_USB: the person's answer, and the passcode, on Display
 /// (INVALID: there is no disk to keep it on).
 pub const SCREEN_USB: u32 = 0x5c10;
-/// Two body packets (value = sender PID, arg = 0 then 1), followed by
-/// title[20], mark[12], opaque app route[8]. Header flags: installed, large.
+/// Four 40-byte fragments with sender PID and sequential args 0..3 carry
+/// preview[80], Studio mark[72] and padding. The atomic header carries
+/// title[20], route[8] and bits 0 installed, 1 large text, 2 has a mark.
 pub const SCREEN_NOTICE_TEXT: u32 = 0x5c11;
 pub const SCREEN_NOTICE: u32 = 0x5c12;
 /// What Display says a computer on the cable may do, in one word of its

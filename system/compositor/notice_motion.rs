@@ -204,7 +204,7 @@ impl Motion {
             let goal = if self.leaving { -(height as f32) - 12. } else { 0. };
             self.offset.advance(goal, dt, if self.leaving { 28. } else { 17. }, reduce);
         }
-        self.reveal.advance(if self.expanded { extra as f32 } else { 0. }, dt, 20., reduce);
+        self.reveal.advance(if self.expanded { extra as f32 } else { 0. }, dt, 24., reduce);
         action
     }
 }

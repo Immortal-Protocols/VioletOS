@@ -191,11 +191,9 @@ impl Face {
     }
 }
 
-/// `under` with `ink` laid over it by `a` (0..255).
-fn blend(under: u32, ink: u32, a: u32) -> u32 {
-    let ch = |s: u32| ((((under >> s) & 255) * (255 - a) + ((ink >> s) & 255) * a + 127) / 255) << s;
-    0xff00_0000 | ch(16) | ch(8) | ch(0)
-}
+// A fading glyph may land on the transparent overlay. Retain the plane's
+// coverage instead of forcing every touched pixel fully opaque.
+use super::status_band::source_over as blend;
 
 /// A glyph's runs, its ink's top left corner at (x, y).
 fn draw<B: Hardware>(p: &mut Pen<B>, g: &Glyph, x: i32, y: i32, ink: u32, share: u32) {
@@ -204,14 +202,18 @@ fn draw<B: Hardware>(p: &mut Pen<B>, g: &Glyph, x: i32, y: i32, ink: u32, share:
     if y >= p.clip.y1 as i32 || y + g.h <= p.clip.y0 as i32 {
         return;
     }
-    let (total, mut i, mut at) = (g.w * g.h, 0, g.at);
+    // Overlay composition requests one scanline at a time. Decode only
+    // through that strip and skip all ink runs above it.
+    let first = (p.clip.y0 as i32 - y).max(0) * g.w;
+    let total = g.h.min(p.clip.y1 as i32 - y) * g.w;
+    let (mut i, mut at) = (0, g.at);
     while i < total {
         let b = ATLAS[at];
         at += 1;
         let (n, level) = ((b >> 4) as i32 + 1, (b & 15) as u32);
         if level != 0 {
             let a = level * 17 * share >> 8;
-            for k in i..i + n {
+            for k in i.max(first)..(i + n).min(total) {
                 if let Some(px) = p.px(x + k % g.w, y + k / g.w) {
                     *px = blend(*px, ink, a);
                 }

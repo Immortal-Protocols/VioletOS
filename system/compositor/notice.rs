@@ -21,7 +21,8 @@ struct Note {
     route: [u8; 8],
     title: [u8; 20],
     text: [u8; 80],
-    mark: [u8; 12],
+    mark: [[u8; 3]; 24],
+    has_mark: bool,
     installed: bool,
     large: bool,
     count: u8,
@@ -37,7 +38,7 @@ pub struct Notices {
     pub printed: Frame,
     remaining: u64,
     clock: u64,
-    staged: Option<(u32, [u8; 80], u32)>,
+    staged: Option<(u32, [u8; 160], u32)>,
     open: Option<(u32, [u8; 8])>,
     feedback: u32,
 }
@@ -85,14 +86,14 @@ impl Notices {
         if m.value == 0 {
             return Message::error(INVALID);
         }
-        // Two 40-byte body fragments followed by an atomic header. A lock,
+        // Four 40-byte body fragments followed by an atomic header. A lock,
         // wrong sender, missing fragment or out-of-order write aborts staging.
         if m.key == SCREEN_NOTICE_TEXT {
             if m.arg == 0 {
-                self.staged = Some((m.value, [0; 80], 0));
+                self.staged = Some((m.value, [0; 160], 0));
             }
             if let Some((pid, bytes, next)) = &mut self.staged {
-                if *pid == m.value && m.arg < 2 && m.arg == *next {
+                if *pid == m.value && m.arg < 4 && m.arg == *next {
                     let at = m.arg as usize * 40;
                     bytes[at..at + 32].copy_from_slice(&m.data);
                     bytes[at + 32..at + 40].copy_from_slice(&m.tail);
@@ -100,16 +101,17 @@ impl Notices {
                     return Message::result(0);
                 }
             }
-        } else if let Some((pid, text, 2)) = self.staged.take() {
+        } else if let Some((pid, body, 4)) = self.staged.take() {
             if pid == m.value {
                 let note = Note {
                     pid,
-                    text,
+                    text: body[..80].try_into().unwrap(),
                     route: m.tail,
                     installed: m.arg & 1 != 0,
                     large: m.arg & 2 != 0,
                     title: m.data[..20].try_into().unwrap(),
-                    mark: m.data[20..].try_into().unwrap(),
+                    mark: core::array::from_fn(|i| body[80 + i * 3..83 + i * 3].try_into().unwrap()),
+                    has_mark: m.arg & 5 == 4,
                     count: 1,
                 };
                 self.push(note, now);
