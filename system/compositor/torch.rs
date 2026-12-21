@@ -2,8 +2,8 @@
 //! Times are monotonic nanoseconds. A displaced or interrupted hold stays
 //! cancelled until every finger has lifted.
 const HOLD: u64 = 480_000_000;
-pub const X: i32 = 112;
-pub const Y: i32 = 684;
+pub const X: i32 = 140;
+pub const Y: i32 = 685;
 
 #[derive(Default)]
 pub struct Shortcut {

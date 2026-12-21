@@ -674,6 +674,7 @@ struct SystemAsk {
 
 pub struct Display {
     torch: torch::Shortcut,
+    torch_dirty: bool,
     pub comp: Compositor,
     pub ui: Ui,
     band: Band,
@@ -916,6 +917,7 @@ impl Display {
             front_pid: 0,
             bt_state: 0,
             torch: torch::Shortcut::default(),
+            torch_dirty: false,
             brightness: 100,
             screen_share: None,
             system: None,
@@ -1614,7 +1616,9 @@ impl Display {
         // they were drawn)
         if self.ui.prompt.is_none() && !self.ui.snapshot_prompt {
             // (Studio's prompts are only in the phone's Display: elsewhere the plain ones, and their keys)
-            self.ui.studio = m.tail[7] & 2 != 0 && cfg!(band_over_app);
+            let studio = m.tail[7] & 2 != 0 && cfg!(band_over_app);
+            self.dirty |= self.ui.mode() == Mode::Lock && studio != self.ui.studio;
+            self.ui.studio = studio;
         }
         self.work(hw, now);
         let _ = self.idle(now);
@@ -2365,7 +2369,7 @@ impl Display {
             self.band_press = None;
         }
         if mode == Mode::Lock && self.focused && !self.off && self.brightness != 0 {
-            self.dirty |= self.torch.step(now, self.voice.reduced, |value, signal| hw.torch(value, signal));
+            self.torch_dirty |= self.torch.step(now, self.voice.reduced, |value, signal| hw.torch(value, signal));
         } else {
             self.torch.cancel();
         }
@@ -3398,6 +3402,15 @@ impl Display {
             }
             self.ask_ns = 0;
         }
+        if core::mem::take(&mut self.torch_dirty) && mode == Mode::Lock && !self.dirty {
+            let t0 = hw.ticks();
+            let (x, y) = (torch::X as u32, torch::Y as u32);
+            let area = Rect::new(x - 60, y - 60, x + 60, y + 60);
+            hw.scanout_sync_back();
+            ui::torch(&mut Pen::new(hw, area), torch::X, torch::Y, self.torch.state, self.torch.depth, self.ui.studio);
+            hw.scanout_wrote(area);
+            self.comp.finish(hw, t0, 120 * 120, area.y0, area.y1);
+        }
         if mode != Mode::App && self.dirty {
             self.dirty = false;
             let t0 = hw.ticks();
@@ -3425,7 +3438,7 @@ impl Display {
                 } else {
                     ui::overlay(&mut pen, &self.ui, mode, self.wait, self.counts.0, self.counts.1, self.fp_note);
                     if mode == Mode::Lock && self.torch.state != 0 {
-                        ui::torch(&mut pen, torch::X, torch::Y, self.torch.state, self.torch.depth);
+                        ui::torch(&mut pen, torch::X, torch::Y, self.torch.state, self.torch.depth, self.ui.studio);
                     }
                     (BAND_H, H)
                 }

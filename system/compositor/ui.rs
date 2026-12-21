@@ -421,6 +421,10 @@ pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, 
     if studio && mode == Mode::Prompt {
         return band_studio(p, status, indicators, ground);
     }
+    #[cfg(band_over_app)]
+    if studio && mode == Mode::Lock {
+        return status_band::paint_with(p, status, indicators, &VoiceRender::ZERO, true, Some(PAPER));
+    }
     let _ = (studio, status, ground);
     p.rect(0, 0, W, BAND_H, ACCENT);
     p.text(16, 44, b"VIOLET SYSTEM", 3, BG);
@@ -497,6 +501,10 @@ pub fn band_app_on<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, vo
 /// back-off left; `notes` and `warnings`: counts the lock screen shows (never
 /// who sent a notification or what it says). `fp_note`: optional biometric hint.
 pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, notes: u32, warnings: u32, fp_note: &str) {
+    #[cfg(band_over_app)]
+    if ui.studio && mode == Mode::Lock {
+        return studio_lock(p, ui, wait, notes, warnings, fp_note);
+    }
     let pass = &ui.pass;
     p.rect(0, BAND_H, W, H - BAND_H, BG);
     p.centered(150, pass.title().as_bytes(), 5, INK);
@@ -939,7 +947,12 @@ fn lay_scrim<B: Hardware>(p: &mut Pen<B>) {
 /// 128 high is a card), each row's ends smoothed by how much of their pixel the curve covers.
 #[cfg(band_over_app)]
 fn round_rect<B: Hardware>(p: &mut Pen<B>, x: u32, y: u32, w: u32, h: u32, color: u32) {
-    let r = if h > 128 { 54 } else { 38 };
+    rounded(p, x, y, w, h, if h > 128 { 54 } else { 38 }, color);
+}
+
+#[cfg(band_over_app)]
+fn rounded<B: Hardware>(p: &mut Pen<B>, x: u32, y: u32, w: u32, h: u32, r: u32, color: u32) {
+    let r = r.min(w / 2).min(h / 2);
     let c = p.clip;
     for k in 0..h {
         // (only the rows of the pen's clip: a card coming in is drawn a strip at a time)
@@ -978,41 +991,128 @@ fn join(out: &mut [u8], parts: &[&[u8]]) -> usize {
     n
 }
 
-/// The same 24-unit outline as Studio's flashlight, drawn by trusted Display
-/// without loading any app assets. The 120 px target never moves.
-pub fn torch<B: Hardware>(p: &mut Pen<B>, cx: i32, cy: i32, state: u32, depth: f32) {
-    let active = (2..=5).contains(&state);
-    let r = 56.0 - 6.0 * depth;
-    let scale = (r - 29.0) / 12.0;
-    let fill = if active { 255 } else if state == 10 { 205 } else { 54 };
-    let ink = if active { 0 } else if state == 10 { 0 } else if state == 1 || state == 9 { 255 } else { 151 };
-    let luma = |v: u32| 0xff000000 | v * 0x10101;
-    for y in -58..=58 {
-        for x in -58..=58 {
-            let d = (x*x+y*y) as f32;
-            let a = ((r*r-d)/(2.0*r)+0.5).clamp(0.0,1.0);
-            if a == 0.0 { continue; }
-            let Some(pixel) = p.px(cx+x,cy+y) else { continue };
-            *pixel = overlay_blend(*pixel, (luma(fill) & 0xffffff) | ((a*255.0) as u32)<<24);
-            if d > 31.0*31.0 { continue; }
-            let (u,v) = ((x as f32).abs()/scale, y as f32/scale);
-            let mut dist = 1000.0_f32;
-            let mut stroke = |x0:f32,y0:f32,x1:f32,y1:f32| {
-                let (dx,dy) = (x1-x0,y1-y0);
-                let t = (((u-x0)*dx+(v-y0)*dy)/(dx*dx+dy*dy)).clamp(0.0,1.0);
-                let (i,j) = (u-x0-t*dx,v-y0-t*dy);
-                dist = dist.min(i*i+j*j);
-            };
-            stroke(0.,-8.,5.,-8.);
-            stroke(5.,-8.,5.,-4.);
-            stroke(0.,-5.,5.,-5.);
-            stroke(5.,-4.,2.5,-1.);
-            stroke(2.5,-1.,2.5,9.);
-            stroke(2.5,9.,0.,9.);
-            stroke(0.,2.,0.,3.);
-            if active { stroke(0.,-10.,0.,-12.); stroke(4.,-10.,5.,-11.5); }
-            let coverage = (0.5+(0.81-dist)*scale/1.8).clamp(0.0,1.0);
-            *pixel = luma((fill as f32+(ink as f32-fill as f32)*coverage+0.5) as u32);
+/// Studio's lock surface uses only Display's embedded Inter and dot masks.
+/// Keep the keypad geometry, capture and all decisions in trusted.rs.
+#[cfg(band_over_app)]
+fn studio_lock<B: Hardware>(p: &mut Pen<B>, ui: &Ui, wait: u64, notes: u32, warnings: u32, fp_note: &str) {
+    let pass = &ui.pass;
+    p.rect(0, BAND_H, W, H - BAND_H, PAPER);
+    dots(p, &[0x38, 0x44, 0x44, 0xfe, 0x82, 0x92, 0x82, 0xfe, 0], 360., 211., 12., BLACK);
+    QUESTION.centre(p, 290, b"Enter passcode", BLACK, 256);
+
+    let n = pass.digits.len as u32;
+    let pitch = if n > 14 { 20 } else { 40 };
+    for i in 0..n {
+        let x = (W - n * pitch) / 2 + i * pitch;
+        let d = pitch / 2;
+        rounded(p, x + d / 2, 389 - d / 2, d, d, d / 2, BLACK);
+    }
+    let mut digits = [0; 20];
+    let mut line = [0; 48];
+    if wait > 0 {
+        let n = join(&mut line, &[b"Try again in ", trusted::dec(wait, &mut digits), b" s"]);
+        WHY.centre(p, 422, &line[..n], BLACK, 256);
+    } else {
+        WHY.centre(p, 422, pass.note.as_bytes(), BLACK, 256);
+    }
+    if notes > 0 {
+        let n = join(&mut line, &[trusted::dec(notes as u64, &mut digits), if notes == 1 { b" notification" } else { b" notifications" }]);
+        WHY.centre(p, 470, &line[..n], BLACK, WHY_SHARE);
+    }
+    if warnings > 0 {
+        let n = join(&mut line, &[b"Shield warnings: ", trusted::dec(warnings as u64, &mut digits)]);
+        WHY.centre(p, 516, &line[..n], BLACK, 256);
+    }
+    WHY.centre(p, 562, fp_note.as_bytes(), BLACK, 256);
+
+    let key = |p: &mut Pen<B>, k: u8, [x, y, w, h]: [u32; 4]| {
+        let selected = k == trusted::OK || (k == trusted::SHIFT && pass.shift);
+        let fill = if selected { BLACK } else { GREY };
+        let ink = if selected { PAPER } else { BLACK };
+        let cx = x + w / 2;
+        let cy = y + h / 2;
+        if k == trusted::SWITCH {
+            rounded(p, cx - 55, y, 110, 110, 55, fill);
+        } else {
+            rounded(p, x, y, w, h, if pass.keyboard { 22 } else { 38 }, fill);
+        }
+        if k < 10 && !pass.keyboard {
+            FIGURES.key_digit(p, cx, cy, k, ink);
+            return;
+        }
+        let glyph = [if k < 10 { b'0' + k } else if pass.shift { k.to_ascii_uppercase() } else { k }];
+        let text: &[u8] = match k {
+            trusted::DEL if pass.keyboard => b"Del",
+            trusted::DEL => b"Delete",
+            trusted::OK => b"OK",
+            trusted::SWITCH => if pass.keyboard { b"123" } else { b"ABC" },
+            trusted::SHIFT => b"Shift",
+            _ => &glyph,
+        };
+        WHY.print(p, (cx * 16) as i32 - WHY.width(text) as i32 / 2, cy - WHY.line / 2, text, ink, 256);
+    };
+    if pass.keyboard {
+        for n in trusted::kb_keys(false) {
+            let (k, r) = trusted::kb_key(n);
+            key(p, k, r);
+        }
+    } else {
+        for n in trusted::pad_keys(false) {
+            key(p, trusted::pad_key(n), trusted::pad_rect(n));
         }
     }
+}
+
+/// Studio's nine-column symbols, with no dependency on an unlocked app.
+fn dots<B: Hardware>(p: &mut Pen<B>, rows: &[u16; 9], cx: f32, cy: f32, pitch: f32, ink: u32) {
+    let r = pitch * 0.37;
+    let pad = r as i32 + 1;
+    for (j, row) in rows.iter().enumerate() {
+        for i in 0..9 {
+            if row & (1 << i) == 0 { continue; }
+            let x = cx + (i as f32 - 4.) * pitch;
+            let y = cy + (j as f32 - 4.) * pitch;
+            for py in y as i32 - pad..=y as i32 + pad {
+                for px in x as i32 - pad..=x as i32 + pad {
+                    let (u, v) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
+                    let a = (r + 0.5 - sqrtf(u * u + v * v)).clamp(0., 1.);
+                    if let Some(c) = p.px(px, py) { *c = status_band::mix(*c, ink, a); }
+                }
+            }
+        }
+    }
+}
+
+/// The 120 px target never moves. Redraw only this square during the hold.
+pub fn torch<B: Hardware>(p: &mut Pen<B>, cx: i32, cy: i32, state: u32, depth: f32, studio: bool) {
+    // Unknown means the driver is still trying to turn the lamp off.
+    // Keep the active contrast and replace the glyph until readback succeeds.
+    let unknown = state == crate::protocol::TORCH_UNKNOWN;
+    let active = (2..=5).contains(&state) || unknown;
+    let r = 55.0 - 6.0 * depth;
+    let light = if studio { !active } else { active };
+    let fill = match (studio, light) {
+        (true, true) => GREY,
+        (true, false) => BLACK,
+        (false, true) => PAPER,
+        (false, false) => PANEL,
+    };
+    let ink = if (6..=8).contains(&state) { 0xff80_8080 } else if light { BLACK } else { PAPER };
+    p.rect((cx - 60) as u32, (cy - 60) as u32, 120, 120, if studio { PAPER } else { BG });
+    if state == 0 { return; }
+    for y in -57..57 {
+        for x in -57..57 {
+            let (u, v) = (x as f32 + 0.5, y as f32 + 0.5);
+            let a = (r + 0.5 - sqrtf(u * u + v * v)).clamp(0., 1.);
+            if let Some(pixel) = p.px(cx + x, cy + y) {
+                *pixel = status_band::mix(*pixel, fill, a);
+            }
+        }
+    }
+    let symbol = if unknown {
+        [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0, 0x10, 0]
+    } else {
+        [0xfe, 0x82, 0xfe, 0x44, 0x38, 0x28, 0x38, 0x28, 0x38]
+    };
+    dots(p, &symbol, cx as f32, cy as f32, 7. - depth, ink);
 }

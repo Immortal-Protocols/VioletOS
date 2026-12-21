@@ -159,6 +159,15 @@ def art(repo):
     data = repo / "handoff/data"
     dots = json.loads((data / "dots.json").read_text())
     icons = json.loads((data / "icons.json").read_text())
+    # The system shortcut is newer than the Faceplate handoff.
+    icons["icons"].setdefault("flashlight", [
+        ".#######.", ".#.....#.", ".#######.", "..#...#..", "...###...",
+        "...#.#...", "...###...", "...#.#...", "...###...",
+    ])
+    icons["line"]["icons"].setdefault("flashlight", [
+        ["g", 7, 4, 17, 4, 17, 8, 14.5, 11, 14.5, 21, 9.5, 21, 9.5, 11, 7, 8],
+        ["l", 7, 7, 17, 7], ["l", 12, 14, 12, 15],
+    ])
     pixel = json.loads((data / "pixel.json").read_text())
     figures = json.loads((data / "figures.json").read_text())
     lines = [HEAD, "#[rustfmt::skip]", "pub fn film(name: &str) -> Option<(f64, &'static [[u16; 16]])> {", "    Some(match name {"]

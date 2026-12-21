@@ -4680,3 +4680,28 @@ fn lock_torch_rejects_pocket_taps_and_cancels_without_leaking_keys() {
     enter(&mut d,&mut p,"1357");
     assert_eq!(mode(&mut d,&mut p),Mode::App);
 }
+
+#[cfg(band_over_app)]
+#[test]
+fn studio_lock_lamp_damages_only_its_key_and_never_shows_unknown_as_off() {
+    let (mut d, mut p) = phone_with(Some("1357"), false);
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_APP | SYNC_FOCUSED);
+    m.tail[7] = 2;
+    call(&mut d, &mut p, m);
+    assert_eq!(p.pixel(40, 550), 0xffff_ffff);
+    assert_eq!(p.pixel(100, 685), 0xfff0_f0f0);
+    let before = p.screen[..PIXELS].to_vec();
+    for state in [TORCH_OFF + 2, TORCH_UNKNOWN, TORCH_OFF] {
+        p.light = state;
+        p.now += 300_000_000;
+        d.tick(&mut p);
+        let expected = if state == TORCH_OFF { 0xfff0_f0f0 } else { 0xff00_0000 };
+        assert_eq!(p.pixel(100, 685), expected);
+        for (i, old) in before.iter().enumerate() {
+            if !(80..200).contains(&(i % 720)) || !(625..745).contains(&(i / 720)) {
+                assert_eq!(p.screen[i], *old);
+            }
+        }
+    }
+    assert_eq!(p.pulses, 0);
+}

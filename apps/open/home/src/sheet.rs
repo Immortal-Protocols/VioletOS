@@ -82,8 +82,18 @@ impl Sheet {
         }
         let old = self.light;
         self.read_light("torch", now);
-        if old != self.light && self.start.is_some() { self.release_light(); }
-        old != self.light
+        self.reconcile_light(old)
+    }
+
+    fn reconcile_light(&mut self, old: u32) -> bool {
+        if old == self.light { return false; }
+        // A rejected start with confirmed darkness (9) clears to off (1)
+        // on the next poll. A retry already under the finger is still valid.
+        // Cancel for any other transition, especially a forced shutoff.
+        if self.start.is_some() && (old, self.light) != (9, 1) {
+            self.release_light();
+        }
+        true
     }
 
     pub fn light_down(&mut self, x: i32, y: i32) {
@@ -128,6 +138,9 @@ impl Sheet {
         } else { current };
         if target != current {
             self.read_light(["torch off", "torch 1", "torch 2", "torch 3", "torch 4"][target as usize], Instant::now());
+            if !matches!(self.light, 1..=5) {
+                self.release_light();
+            }
         }
     }
 
@@ -408,53 +421,63 @@ fn draw_light(c: &mut Canvas, f: &Typography, s: &Sheet, dy: i32) {
     let tile = studio::LIGHT.offset(0,dy);
     let on = (2..=5).contains(&s.light);
     let held = s.pressed == Some(SheetHit::Light);
-    let (bg,ink) = match (on,held) {
-        (true,true) => (st::KEY_PRESSED,st::ON_KEY),
-        (true,false) => (st::KEY,st::ON_KEY),
-        (false,true) => (st::CHOSEN,st::INK),
-        _ => (st::TILE,st::INK),
-    };
-    c.round_rect(tile, corner, bg);
+    // Only shutdown is a primary action. Invert the lamp alone on confirmation.
+    c.round_rect(tile, corner, if held { st::CHOSEN } else { st::TILE });
     let label = match s.light {
-        1 => "Flashlight", 2..=5 => "Flashlight on", 6 => "Battery too low",
-        7 => "Cooling down", 8 => "Camera in use", 9 => "Try flashlight again",
-        10 => "Retry turning off", _ => "Flashlight unavailable",
+        1..=5 => "Flashlight",
+        6 => "Battery too low",
+        7 => "Cooling down",
+        8 => "Camera in use",
+        9 => "Try flashlight again",
+        10 => "Retry turning off",
+        _ => "Flashlight unavailable",
     };
     let t = tile.y0 as f32 / fp::SCALE;
     let text = fp::Style { size: 15., line: 20., tracking_em: 0., ..fp::t().body };
-    f.label(c, text, label, 48., t + 21.5, ink);
-    let side = 32. - 3.5*s.depth.value;
-    fp::icon(c, "flashlight", 300.-side/2., t+(63.-side)/2., side, ink);
-    if on {
-        for n in 0..4 {
-            let tone = if n < s.light - 1 { st::ON_KEY } else { 0xff606060 };
-            c.round_rect(st::rect(233. + n as f32*9., t+25., 5., 13.), 5., tone);
-        }
+    f.label(c, text, label, 48., t + 21.5, st::INK);
+    if (1..=5).contains(&s.light) {
+        let value = ["Off", "Level 1", "Level 2", "Level 3", "Level 4"][(s.light - 1) as usize];
+        let width = f.width(text, value);
+        f.label(c, text, value, 260. - width, t + 21.5, st::TILE_INK);
     }
+    let r = 22. - 3. * s.depth.value;
+    let side = r * 1.1;
+    c.circle(300. * fp::SCALE, (t + 31.5) * fp::SCALE, r * fp::SCALE, if on { st::KEY } else { st::GROUND });
+    fp::icon(c, "flashlight", 300. - side / 2., t + (63. - side) / 2., side, if on { st::ON_KEY } else { st::INK });
 }
 
 fn draw_meter(c: &mut Canvas, s: &Sheet) {
     use fp::studio as st;
     let amount = s.meter.value.clamp(0., 1.);
-    if amount > 0. {
-        // Four live levels above the dark stop. Clip one continuous pill so
-        // the dividers stay straight and the outer corners stay concentric.
-        c.round_rect_alpha(c.bounds(), 0., st::KEY, 0.65 * amount);
-        let top = 217. + 30. * (1. - amount);
-        let body = st::rect(116., top, 128., 320.);
-        let old = c.clip();
-        c.round_rect_alpha(body, st::ROW_RADIUS * fp::SCALE, st::KEY, amount * 0.85);
-        let middle = body.y0 + 4 * 128;
-        for i in 0..4 {
-            let y = middle - i * 128;
-            c.set_clip(old.intersect(Rect::new(body.x0, y - 128, body.x1, y - 2)));
-            let lit = i as u32 + 1 < s.light && s.light <= 5;
-            let tone = if lit { st::ON_KEY } else { 0xff222222 };
-            c.round_rect_alpha(body, st::ROW_RADIUS * fp::SCALE, tone, amount);
-        }
+    if amount <= 0. || !matches!(s.light, 1..=5) { return; }
+
+    // Mask the controls below while tracking. Open from the thumb and
+    // preserve the spring's velocity when the gesture reverses.
+    c.round_rect_alpha(c.bounds(), 0., 0xff48_4848, amount);
+    let scale = 0.18 + 0.82 * amount;
+    let cx = 180. + (1. - amount) * 120.;
+    let cy = 400. + (1. - amount) * 215.;
+    let top = cy - 170. * scale;
+    let body = st::rect(cx - 64. * scale, top, 128. * scale, 340. * scale);
+    let radius = st::ROW_RADIUS * fp::SCALE * scale;
+    let old = c.clip();
+    // The last segment is the off stop. Separate lit bands with soft
+    // hairlines, dark ones with ink. Only the two ends have corners.
+    c.round_rect_alpha(body, radius, 0xff30_3030, amount);
+    for i in 0..4 {
+        let y = body.y0 + (4 - i) * body.height() / 5;
+        let y0 = body.y0 + (3 - i) * body.height() / 5;
+        let lit = i as u32 + 1 < s.light && s.light <= 5;
+        let divider = if lit { 0xffbc_bcbc } else { 0xff0c_0c0c };
+        let tone = if lit { st::ON_KEY } else { 0xff18_1818 };
+        c.set_clip(old.intersect(Rect::new(body.x0, y0, body.x1, y - 1)));
+        c.round_rect_alpha(body, radius, tone, amount);
         c.set_clip(old);
-        let side = 52. * amount;
-        fp::icon(c, "flashlight", 180. - side / 2., top - 78. - side / 2., side, st::ON_KEY);
+        c.round_rect_alpha(Rect::new(body.x0, y - 1, body.x1, y), 0., divider, amount);
+    }
+    let side = 46. * amount;
+    if side >= 9. {
+        fp::icon(c, "flashlight", cx - side / 2., top - 88. * scale - side / 2., side, st::ON_KEY);
     }
 }
 
@@ -625,6 +648,39 @@ mod tests {
         let (mid_y, b) = ((KEY_FACEPLATE.y0 + KEY_FACEPLATE.y1) / 2 + 30, &fp::look().boxes);
         assert_eq!(c.get(KEY_FACEPLATE.x0 + 12, mid_y), b.fault_level);
         assert_eq!(c.get(KEY_FACEPLATE.x0 + KEY_FACEPLATE.width() / 2 + 20, mid_y), b.fault);
+    }
+
+    #[test]
+    fn a_retry_survives_the_off_poll_but_a_safety_cutout_ends_the_gesture() {
+        let _look = violet::faceplate::look::hold_worn();
+        let mut s = Sheet { light: 9, ..Sheet::default() };
+        s.light_down(600, 1230);
+        s.light = 1;
+        assert!(s.reconcile_light(9));
+        assert_eq!(s.pressed, Some(SheetHit::Light));
+        s.light = 7;
+        assert!(s.reconcile_light(1));
+        assert!(s.start.is_none() && s.pressed.is_none());
+    }
+
+    #[test]
+    fn adjusting_masks_the_sheet_and_tracks_confirmed_levels() {
+        let _look = violet::faceplate::look::hold_worn();
+        let mut c = Canvas::new(W, H);
+        let mut s = Sheet::default();
+        s.meter.set(1.);
+        for level in 0..=4 {
+            s.light = level + 1;
+            c.fill(c.bounds(), 0xff11_2233);
+            draw_meter(&mut c, &s);
+            assert_eq!(c.get(120, 1230), c.get(60, 300), "no power row under the meter");
+            assert_ne!(c.get(120, 1230), 0xff11_2233);
+            for i in 0..4 {
+                assert_eq!(c.get(360, 936 - 136 * i) == fp::studio::ON_KEY, (i as u32) < level);
+            }
+            assert_ne!(c.get(360, 1072), fp::studio::ON_KEY, "off stop");
+            assert_eq!(c.clip(), c.bounds());
+        }
     }
 
     #[test]

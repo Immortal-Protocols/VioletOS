@@ -101,6 +101,32 @@ impl Face {
         None
     }
 
+    /// The pairing atlas already carries 100 px digits. Box-filter two
+    /// rows at a time for a 50 px key face, centred on its actual ink.
+    pub fn key_digit(&self, p: &mut Pen<impl Hardware>, cx: u32, cy: u32, digit: u8, ink: u32) {
+        let Some(g) = self.glyph(b'0' + digit) else { return };
+        let mut pair = [0u16; 64];
+        let (mut i, mut at) = (0, g.at);
+        let x = cx as i32 - g.w / 4;
+        let y = cy as i32 - g.h / 4;
+        while i < g.w * g.h {
+            let b = ATLAS[at];
+            at += 1;
+            for _ in 0..=(b >> 4) {
+                let (col, row) = (i % g.w, i / g.w);
+                let a = &mut pair[(col / 2) as usize];
+                *a += (b & 15) as u16 * 17;
+                if (col % 2 == 1 || col + 1 == g.w) && (row % 2 == 1 || row + 1 == g.h) {
+                    if let Some(px) = p.px(x + col / 2, y + row / 2) {
+                        *px = blend(*px, ink, *a as u32 / 4);
+                    }
+                    *a = 0;
+                }
+                i += 1;
+            }
+        }
+    }
+
     /// The kerning between `a` and `b`, in sixteenths of a device px.
     fn kern(&self, a: u8, b: u8) -> i32 {
         if !self.kerned {
