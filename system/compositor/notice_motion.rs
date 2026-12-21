@@ -4,10 +4,13 @@
 use super::ui::expf;
 
 const HOLD: u64 = 500_000_000;
+// Track vertical movement early. Keep a separate tolerance for horizontal
+// jitter and require deliberate travel before projecting a flick.
+const TRACK: i32 = 7;
 const SLOP: i32 = 20;
 // A pull should take the same travel regardless of how many lines the
 // current text size needs. The reveal spring runs in finger coordinates.
-const PULL: f32 = 156.;
+const PULL: f32 = 134.;
 const RUBBER: f32 = 62.;
 const STALE: u64 = 75_000_000;
 
@@ -67,6 +70,7 @@ struct Finger {
 
 #[derive(Default)]
 pub struct Motion {
+    press: Spring,
     offset: Spring,
     reveal: Spring,
     extent: u32,
@@ -97,6 +101,9 @@ impl Motion {
             .filter(|f| !f.dragged && !f.held && !f.cancelled)
             .map_or(Target::Outside, |f| f.target)
     }
+    pub fn press(&self) -> u32 {
+        (self.press.x + 0.5) as u32
+    }
     pub fn offset(&self) -> i32 {
         self.offset.x as i32
     }
@@ -118,6 +125,7 @@ impl Motion {
         self.leaving = false;
         self.at = now;
         self.offset.v = 0.;
+        self.reveal.v = 0.;
         self.finger = Some(Finger {
             x,
             y,
@@ -149,6 +157,8 @@ impl Motion {
         let Some(f) = self.finger.as_mut() else { return Action::None };
         let dx = x - f.x;
         let dy = y - f.y;
+        // Small movements can start a preview without disqualifying a
+        // tap or hold. Once a significant drag starts, lock its axis.
         if !f.dragged && dx.abs().max(dy.abs()) > SLOP {
             f.dragged = true;
             f.cancelled |= dx.abs() >= dy.abs();
@@ -164,10 +174,12 @@ impl Motion {
             f.at = now;
             f.last = y;
         }
-        if f.dragged && !f.cancelled {
-            // First open the content under the finger, then resist overtravel.
-            // Reversing direction retraces the same path through either edge.
-            let mut raw = f.origin + dy as f32;
+        if !f.cancelled && (f.dragged || (!f.held && !self.expanded)) {
+            // Take up the tracking tolerance without a jump. A compact
+            // pull reveals, then stretches. A caught expansion stays at
+            // its current height while the user moves the entire card.
+            let travel = dy.signum() * (dy.abs() - TRACK).max(0);
+            let mut raw = f.origin + travel as f32;
             if !self.expanded {
                 let pull = raw + f.reveal;
                 self.reveal.x = pull.clamp(0., PULL);
@@ -187,7 +199,7 @@ impl Motion {
         }
         if f.dragged {
             let v = if now.saturating_sub(f.at) > STALE { 0. } else { f.velocity };
-            self.offset.v = if !self.expanded && self.offset.x == 0. {
+            self.offset.v = if self.offset.x == 0. && self.reveal.x < PULL {
                 self.reveal.v = v;
                 0.
             } else if self.offset.x > 0. {
@@ -199,11 +211,11 @@ impl Motion {
             // Project in points using the notification framework's signed v²
             // model, then return to 2x panel pixels. Compact thresholds are
             // tuned for this panel. These are not hardware constants.
-            let projected = dy as f32 + v * v.abs() / (2. * 10_000. * 0.998 * 2. * 2.);
-            if dy < -SLOP && projected <= -72. {
+            let projected = v * v.abs() / (2. * 10_000. * 0.998 * 2. * 2.);
+            if dy < -SLOP && self.offset.x + projected <= -65. {
                 return Action::Dismiss;
             }
-            if dy > SLOP && projected >= 92. && !self.expanded {
+            if dy > SLOP && self.reveal.x + projected >= 78. && !self.expanded {
                 self.expanded = true;
                 return Action::Expand;
             }
@@ -227,13 +239,15 @@ impl Motion {
         let dt = now.saturating_sub(self.at) as f32 * 1e-9;
         self.at = now;
         let action = self.hold(now);
+        let pressing = matches!(self.pressed(), Target::Body | Target::Toggle);
+        self.press.advance(if pressing { 256. } else { 0. }, dt, 38., reduce);
         if !self.captured() {
             let goal = if self.leaving { -(height as f32) - 12. } else { 0. };
             self.offset.advance(goal, dt, if self.leaving { 28. } else { 17. }, reduce);
         }
         self.extent = extra;
-        if self.expanded || !self.captured() {
-            self.reveal.advance(if self.expanded { PULL } else { 0. }, dt, 24., reduce);
+        if self.finger.as_ref().is_none_or(|f| f.held) {
+            self.reveal.advance(if self.expanded { PULL } else { 0. }, dt, 21., reduce);
         }
         action
     }
@@ -242,6 +256,36 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movement_previews_before_the_tap_threshold_and_holds_still_work() {
+        let mut m = Motion::default();
+        m.down(Target::Body, 340, 150, 0);
+        m.advance(50_000_000, 140, 134, false);
+        assert!((1..256).contains(&m.press()));
+        m.touch(341, 162, true, Target::Body, 80_000_000);
+        assert_eq!(m.extra(), 5);
+        assert_eq!(m.advance(501_000_000, 140, 134, false), Action::Expand);
+        assert_eq!(m.touch(341, 162, false, Target::Body, 520_000_000), Action::None);
+        assert_eq!(m.extra(), 134);
+    }
+
+    #[test]
+    fn catch_an_expansion_and_flick_without_a_jump_or_a_tap() {
+        let mut m = Motion::default();
+        m.down(Target::Toggle, 636, 155, 0);
+        assert_eq!(m.touch(636, 155, false, Target::Toggle, 50_000_000), Action::Expand);
+        m.advance(124_000_000, 140, 134, false);
+        let caught = m.extra();
+        assert!((1..134).contains(&caught));
+        m.down(Target::Body, 280, 155, 128_000_000);
+        m.advance(180_000_000, 200, 134, false);
+        assert_eq!(m.extra(), caught);
+        m.touch(280, 118, true, Target::Body, 201_000_000);
+        assert_eq!(m.extra(), caught);
+        assert_eq!(m.offset(), -30);
+        assert_eq!(m.touch(280, 50, false, Target::Outside, 224_000_000), Action::Dismiss);
+    }
 
     #[test]
     fn partial_swipe_projects_velocity_and_regrabs_the_moving_surface() {

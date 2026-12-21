@@ -41,6 +41,17 @@ def pack(pixels):
     return bits
 
 
+def recorder():
+    # Studio's five-stroke line mark (faceplate/art.rs, app_line). Align
+    # the strokes to the mask grid so the five weights and gaps agree.
+    bits = bytearray(SIDE * SIDE // 8)
+    for x, half in zip((4, 8, 12, 16, 20), (3, 6, 10, 5, 3)):
+        for y in range(12 - half, 12 + half):
+            for column in (x - 1, x):
+                bits[3*y + column//8] |= 1 << (column % 8)
+    return bits
+
+
 def agent_ring():
     # Agent lives on the system edge and has no Home tile. Take only
     # the dark grains from the centre of its native icon, never the plate.
@@ -54,7 +65,10 @@ def agent_ring():
             y, x = divmod(i, SIDE)
             grains = sum(pixels.getpixel((16 + 4*x + a, 16 + 4*y + b)) < 150
                          for a in range(4) for b in range(4))
-            if grains >= 2 and (2*x - 23)**2 + (2*y - 23)**2 < 23**2:
+            # Stagger the threshold so the grains survive the reduction
+            # as separate flecks instead of fusing into a polygon.
+            threshold = 1 if (x + y) % 2 == 0 else 6
+            if grains >= threshold and (2*x - 23)**2 + (2*y - 23)**2 < 23**2:
                 mask[i // 8] |= 1 << (i % 8)
         return mask
 
@@ -63,6 +77,6 @@ if __name__ == "__main__":
     marks = ROOT / "apps/lib/violet/marks/pixels-64.bin"
     out = bytearray()
     for name, pixels in pictures(marks.read_bytes()):
-        out.extend(bytes([len(name)]) + name + pack(pixels))
+        out.extend(bytes([len(name)]) + name + (recorder() if name == b"recorder" else pack(pixels)))
     out.extend(b"\x05agent" + agent_ring())
     (ROOT / "runtime/open/notice-marks.bin").write_bytes(out)

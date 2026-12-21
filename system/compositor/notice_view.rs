@@ -13,16 +13,20 @@ const INK: u32 = 0xffffffff;
 const SOFT: u32 = 0xffbcbcbc;
 const SUBTITLE: u32 = 0xffdddddd;
 const KEY_INK: u32 = 0xff101010;
-const DISCLOSURE: u32 = 96;
+const DISCLOSURE: u32 = 112;
 // At rest, leave 8 px of daylight before Studio’s search row at y=228.
 const CLEARANCE: u32 = 16;
 const TOP: u32 = BAND_H + CLEARANCE;
-const LEFT: u32 = 40;
+// Match the Studio foot and Notes rows. The inner and outer bottom
+// arcs share a centre, including when the actions stack.
+const LEFT: u32 = 24;
 const RIGHT: u32 = W - LEFT;
-const TEXT: u32 = LEFT + 112;
-const KEY: u32 = 112;
-const PAD: u32 = 20;
-const GAP: u32 = 16;
+const TEXT: u32 = LEFT + 116;
+const ROW_RADIUS: u32 = 46;
+const KEY_RADIUS: u32 = 38;
+const KEY: u32 = 126;
+const PAD: u32 = ROW_RADIUS - KEY_RADIUS;
+const GAP: u32 = 8;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Line {
@@ -160,7 +164,7 @@ impl Layout {
         }
     }
     fn buttons(&self) -> u32 {
-        self.compact() + self.leading() * self.n.saturating_sub(1) + 8
+        self.compact() + self.leading() * self.n.saturating_sub(1)
     }
     pub fn extra(&self) -> u32 {
         self.buttons() + if self.large { KEY * 2 + GAP } else { KEY } + PAD - self.compact()
@@ -171,6 +175,7 @@ impl Layout {
 pub struct Frame {
     pub rect: Rect,
     opacity: u32,
+    inset: u32,
     pub layout: Layout,
     pressed: Target,
 }
@@ -180,6 +185,7 @@ impl Default for Frame {
         Self {
             rect: Rect::default(),
             opacity: 0,
+            inset: 0,
             layout: Layout::default(),
             pressed: Target::Outside,
         }
@@ -193,11 +199,18 @@ impl Frame {
         // Ease into the clearance below the camera. As upward travel
         // continues, fade the whole pill instead of wiping it at the band.
         let up = (-offset).max(0) as u32;
-        let top = TOP + offset.max(0) as u32 - CLEARANCE * up / (CLEARANCE + up);
-        let opacity = 256 - (up * 256 / (height + 8)).min(256);
+        // Take up the safe gap first. As the top reaches the band, the
+        // lower edge keeps following the finger and the sides draw in.
+        let inset = (up.saturating_sub(CLEARANCE) / 3).min(22) + motion.press() / 64;
+        let top = TOP + offset.max(0) as u32 - up.min(CLEARANCE);
+        let fraction = (up * 256 / (height + 8)).min(256);
+        let opacity = 256 - fraction;
         Self {
-            rect: if opacity == 0 { Rect::default() } else { Rect::new(LEFT, top, RIGHT, top + height) },
+            rect: if opacity == 0 { Rect::default() } else {
+                Rect::new(LEFT + inset, top, RIGHT - inset, top + height - inset)
+            },
             opacity,
+            inset,
             layout,
             pressed: motion.pressed(),
         }
@@ -208,12 +221,12 @@ impl Frame {
     fn button(&self, target: Target) -> (Rect, u32) {
         let first = target == Target::Open;
         let vertical = self.layout.large;
-        let y = self.rect.y0 + self.layout.buttons() + if !first && vertical { KEY + GAP } else { 0 };
+        let y = self.rect.y0 + self.layout.buttons() - self.inset + if !first && vertical { KEY + GAP } else { 0 };
         let room = self.rect.y1.saturating_sub(y + PAD).min(KEY);
-        let share = (room.saturating_sub(48) * 256) / (KEY - 48);
-        let inset = (256 - share) * 12 / 256 + if self.pressed == target { 4 } else { 0 };
-        let left = if vertical || first { LEFT + PAD } else { W / 2 + GAP / 2 };
-        let right = if vertical || !first { RIGHT - PAD } else { W / 2 - GAP / 2 };
+        let share = (room.saturating_sub(54) * 256) / (KEY - 54);
+        let inset = (256 - share) * 4 / 256 + if self.pressed == target { 4 } else { 0 };
+        let left = if vertical || first { self.rect.x0 + PAD } else { W / 2 + GAP / 2 };
+        let right = if vertical || !first { self.rect.x1 - PAD } else { W / 2 - GAP / 2 };
         let dy = inset / 2;
         (Rect::new(left + inset, y + dy, right - inset, y + room.saturating_sub(dy)), share)
     }
@@ -221,7 +234,7 @@ impl Frame {
         if !self.rect.contains(x, y) {
             return Target::Outside;
         }
-        if x >= (RIGHT - DISCLOSURE) as i32 && y < (self.rect.y0 + self.layout.compact()) as i32 {
+        if x >= (RIGHT - DISCLOSURE) as i32 && y < (self.rect.y0 + self.layout.compact() - self.inset) as i32 {
             return Target::Toggle;
         }
         for t in [Target::Open, Target::Dismiss] {
@@ -230,7 +243,7 @@ impl Frame {
                 return t;
             }
         }
-        if y >= (self.rect.y0 + self.layout.buttons()) as i32 {
+        if y >= (self.rect.y0 + self.layout.buttons() - self.inset) as i32 {
             Target::Outside
         } else {
             Target::Body
@@ -241,32 +254,36 @@ impl Frame {
         if y < self.rect.y0 || y >= self.rect.y1 { return; }
         let l = &self.layout;
         let height = self.rect.y1 - self.rect.y0;
-        let added = height - l.compact();
-        let radius = (l.compact() / 2).saturating_sub(added / 6).max(48);
+        let header = l.compact() - self.inset;
+        let added = height - header;
+        let radius = (header / 2).saturating_sub(added / 5).max(ROW_RADIUS);
         let dy = y - self.rect.y0;
         let tile = if self.pressed == Target::Body { DOWN } else { TILE };
-        round_row(p, self.opacity, y, LEFT, RIGHT, dy, height, radius, tile);
-        let mid = self.rect.y0 + l.compact() / 2;
+        round_row(p, self.opacity, y, self.rect.x0, self.rect.x1, dy, height, radius, tile);
+        let mid = self.rect.y0 + header / 2;
         let top = mid as i32 - 42;
         let iy = y as i32 - mid as i32;
-        let icon_mid = LEFT + 60;
+        let icon_mid = LEFT + 64 + self.inset / 2;
         if let Some(rows) = &l.icon {
-            // Resample the 24 px Home mask onto the plate. Bilinear coverage
-            // keeps the pen and waveform clear without a backing tile.
-            if (-30..30).contains(&iy) {
-                let fy = (iy + 30) * 2 - 3;
-                let sample = |x: i32, y: i32| -> u32 {
-                    if (0..24).contains(&x) && (0..24).contains(&y)
-                        && rows[y as usize][x as usize / 8] & (1 << (x % 8)) != 0 { 1 } else { 0 }
+            // Interpolate between the 24 mask sample centres. Decode two
+            // scanlines once, then sharpen the coverage ramp for thin ink.
+            if (-29..29).contains(&iy) {
+                let fy = (iy + 29) as u32 * 2;
+                let row = |v: u32| {
+                    let [lo, mid, hi] = rows[v as usize];
+                    u32::from_le_bytes([lo, mid, hi, 0])
                 };
-                if let Some((start, pixels)) = p.span(y, icon_mid - 30, icon_mid + 30) {
+                let (above, below) = (row(fy / 5), row(fy / 5 + 1));
+                if let Some((start, pixels)) = p.span(y, icon_mid - 29, icon_mid + 29) {
                     for (i, px) in pixels.iter_mut().enumerate() {
-                        let fx = (start + i as u32 + 30 - icon_mid) as i32 * 2 - 3;
-                        let (u, v) = (fx.div_euclid(5), fy.div_euclid(5));
-                        let (a, b) = (fx.rem_euclid(5) as u32, fy.rem_euclid(5) as u32);
-                        let at = |r| sample(u, r) * (5 - a) + sample(u + 1, r) * a;
-                        let cover = at(v) * (5 - b) + at(v + 1) * b;
-                        if cover != 0 { *px = ui::mix(*px, INK, (cover * self.opacity) as f32 / 6400.); }
+                        let fx = (start + i as u32 + 29 - icon_mid) * 2;
+                        let (a, b) = (fx % 5, fy % 5);
+                        let at = |r: u32| {
+                            let bits = r >> (fx / 5);
+                            (bits & 1) * (5 - a) + ((bits >> 1) & 1) * a
+                        };
+                        let cover = (at(above) * (5 - b) + at(below) * b).saturating_sub(6).min(13);
+                        if cover != 0 { *px = ui::mix(*px, INK, (cover * self.opacity) as f32 / 3328.); }
                     }
                 }
             }
@@ -282,11 +299,15 @@ impl Frame {
         if (-12..=12).contains(&iy) {
             let turn = 1. - 2. * (added as f32 / l.extra() as f32).min(1.);
             let colour = if self.pressed == Target::Toggle { INK } else { SOFT };
-            for x in -15i32..=15 {
-                let d = (iy as f32 - (6. - x.abs() as f32 * 0.86) * turn).abs();
-                let a = (3. - d).clamp(0., 1.) * self.opacity as f32 / 256.;
+            // Distance to the two segments gives the same round end caps
+            // and line weight throughout the turn.
+            for x in -14i32..=14 {
+                let (dx, dy) = (x.abs() as f32, iy as f32 - 5.5 * turn);
+                let t = ((dx - dy * turn) / (1. + turn * turn)).clamp(0., 11.);
+                let d = ui::sqrtf((dx - t) * (dx - t) + (dy + t * turn) * (dy + t * turn));
+                let a = (2.25 - d).clamp(0., 1.) * self.opacity as f32 / 256.;
                 if a > 0. {
-                    if let Some(px) = p.px((RIGHT - 56) as i32 + x, y as i32) {
+                    if let Some(px) = p.px((RIGHT - 60 - self.inset / 2) as i32 + x, y as i32) {
                         *px = ui::mix(*px, colour, a);
                     }
                 }
@@ -319,7 +340,7 @@ impl Frame {
                 _ => 0xff333333,
             };
             let h = r.y1 - r.y0;
-            round_row(p, self.opacity, y, r.x0, r.x1, y - r.y0, h, 38.min(h / 2), ui::mix(tile, fill, alpha));
+            round_row(p, self.opacity, y, r.x0, r.x1, y - r.y0, h, KEY_RADIUS.min(h / 2), ui::mix(tile, fill, alpha));
             let text: &[u8] = if open { b"Open" } else { b"Dismiss" };
             let ink = ui::mix(tile, if open { KEY_INK } else { INK }, alpha);
             let mid = ((r.y0 + r.y1) / 2) as i32;

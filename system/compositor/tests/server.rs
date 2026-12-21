@@ -4793,9 +4793,9 @@ fn notice_actions_keep_both_arcs_and_their_labels_during_expansion() {
                 Some((first, rows.next_back().unwrap_or(first)))
             };
             if let Some((a, b)) = key(117) {
-                let (left, right) = key(82).expect("unbroken side of Open");
+                let (left, right) = key(44).expect("unbroken side of Open");
                 assert!(left > a && right < b, "Open sliced at row {b} with {a} {left} {right}, height {}, large {large}", r.y1 - r.y0);
-                assert!(b - a > 45 && r.y1 - b >= 20);
+                assert!(b - a > 45 && r.y1 - b >= 8);
                 frames += 1;
             }
         }
@@ -4804,8 +4804,8 @@ fn notice_actions_keep_both_arcs_and_their_labels_during_expansion() {
         // A restricted consent atlas used to drop the O in Open and both
         // s glyphs in Dismiss. Check actual ink spans on the final panel.
         let r = d.comp.scene.notice;
-        for (open, centre, width) in [(true, if large { 360 } else { 206 }, 72), (false, if large { 360 } else { 514 }, 102)] {
-            let cy = r.y1 - 20 - 56 - if large && open { 128 } else { 0 };
+        for (open, centre, width) in [(true, if large { 360 } else { 194 }, 72), (false, if large { 360 } else { 526 }, 102)] {
+            let cy = r.y1 - 8 - 63 - if large && open { 134 } else { 0 };
             let mut columns = (centre - 86..centre + 86).filter(|&x| {
                 (cy - 19..cy + 20).any(|y| {
                     let channel = p.pixel(x, y) & 255;
@@ -4903,4 +4903,49 @@ fn notice_visiting_the_sender_removes_active_and_queued_items() {
     advance_notice(&mut d, &mut p, 500);
     assert!(d.comp.scene.notice.is_empty());
     assert_eq!(call(&mut d, &mut p, m).arg & EV_NOTICE_OPEN, 0);
+}
+
+#[test]
+fn notice_header_and_actions_follow_the_studio_grid() {
+    for large in [false, true] {
+        let (mut d, mut p) = phone(None);
+        notice_wire::send(9, "/apps/recorder", "Recorder", false, 11, "Recording stopped", large,
+            |m| call(&mut d, &mut p, m));
+        advance_notice(&mut d, &mut p, 600);
+        let compact = d.comp.scene.notice;
+        assert_eq!((compact.x0, compact.x1), (24, W - 24));
+        let mid = (compact.y0 + compact.y1) / 2;
+        // Studio line icon, five distinct bars, no surrounding tile.
+        let bars = (40..134).filter(|&x| (p.pixel(x, mid) & 255) > 150
+            && (p.pixel(x - 1, mid) & 255) <= 150).count();
+        assert_eq!(bars, 5);
+        let header = (50..670).map(|x| p.pixel(x, mid)).collect::<Vec<_>>();
+        assert!(tap(&mut d, &mut p, 635, mid as i32).is_empty());
+        advance_notice(&mut d, &mut p, 600);
+        let card = d.comp.scene.notice;
+        assert_eq!((card.x0, card.y0, card.x1), (24, compact.y0, W - 24));
+        assert_eq!((50..590).map(|x| p.pixel(x, mid)).collect::<Vec<_>>(), header[..540]);
+        // On both sides of the bottom corner, verify the eight-pixel
+        // inset and the concentric arcs on real painted rows.
+        let y = compact.y1 + 63;
+        for x in [24, 31] {
+            assert_eq!(p.pixel(x, y), 0xff111111);
+        }
+        assert_eq!(p.pixel(32, y), 0xffffffff);
+        assert_eq!(p.pixel(104, compact.y1 + 125), 0xffffffff);
+        let gap_start = if large { compact.y1 + 126 } else { 356 };
+        for n in gap_start..gap_start + 8 {
+            assert_eq!(if large { p.pixel(104, n) } else { p.pixel(n, y) }, 0xff111111);
+        }
+        assert_eq!(p.pixel(W - 108, card.y1 - 9), 0xff333333);
+        assert_eq!(p.pixel(W - 108, card.y1 - 8), 0xff111111);
+        // The edge pixel can be one level lighter or darker after blending.
+        assert!((50..=52).contains(&(p.pixel(W - 33, card.y1 - 46) & 255)));
+        // Along the diagonal, the 46 px corner starts 14 px in and
+        // the 38 px button corner another six pixels farther in.
+        let corner = |d| p.pixel(card.x1 - 1 - d, card.y1 - 1 - d);
+        assert_eq!(corner(8), p.surface[((card.y1 - 9) * W + card.x1 - 9) as usize]);
+        assert_eq!(corner(16), 0xff111111);
+        assert_eq!(corner(22), 0xff333333);
+    }
 }
