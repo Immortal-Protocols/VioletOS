@@ -176,7 +176,9 @@ fn keys(page: Page, address: bool) -> Vec<(Key, f32, f32, f32, f32)> {
     out
 }
 
-/// Every key on the page and where it is, in device pixels.
+/// Every key on the page and where it is, in device pixels (for the tests and the Mac host's
+/// typed keys).
+#[cfg(any(test, all(target_os = "macos", violet_mac_host)))]
 fn layout(page: Page, address: bool) -> Vec<(Key, Rect)> {
     keys(page, address).into_iter().map(|(key, x, y, w, h)| (key, fp::bounds(x, y, w, h))).collect()
 }
