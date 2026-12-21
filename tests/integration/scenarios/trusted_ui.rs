@@ -309,6 +309,11 @@ fn background_alert_keeps_its_touch_and_opens_only_the_sender() {
     assert_eq!(w.finger(360, 160, false), None);
     assert_eq!(w.rt.foreground, Some(sender));
     w.advance_ms(900);
+    // The receiver's foreground confirmation never queues behind the alert.
+    assert_eq!(w.tap(360, 160), Some(sender));
+    assert_eq!(w.rt.foreground, Some(sender));
+    assert_eq!(w.app(receiver).sys("notify New background event"), "ok");
+    w.advance_ms(650);
     assert_eq!(w.tap(360, 160), None);
     assert_eq!(w.rt.foreground, Some(receiver));
 }

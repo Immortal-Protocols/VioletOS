@@ -2394,6 +2394,11 @@ impl Agent {
         }
         self.submit_handoff(message);
     }
+    pub(crate) fn reveal_latest_reply(&mut self) {
+        self.composer.log.borrow_mut().at_end = true;
+        self.dirty = true;
+    }
+
     /// Receive any foreground draft (`/tmp/.faceplate-ask`) or one-tap auto-send
     /// (`/tmp/.faceplate-send`) handoff from built-in image apps.
     pub fn receive_handoff(&mut self) {

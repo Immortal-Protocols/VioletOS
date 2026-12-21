@@ -1608,7 +1608,11 @@ impl Display {
         if was_off && !self.off {
             hw.set_brightness(self.brightness);
         }
-        self.front_pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
+        let front = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
+        if front != self.front_pid {
+            self.front_pid = front;
+            self.notices.foreground(front);
+        }
         self.voice.update(m.tail[4], m.tail[5], m.tail[6], m.tail[7], m.data[31]);
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
         self.drop_top = m.tail[7] & 1 != 0;

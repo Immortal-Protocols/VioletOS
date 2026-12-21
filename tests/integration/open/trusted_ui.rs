@@ -451,7 +451,7 @@ impl Runtime {
                 let (title, installed) = self.app_title(i);
                 let text = line.trim_start().strip_prefix("notify").unwrap_or("").trim();
                 with(|s| s.notes.post(&title, installed, text));
-                if self.focused && !covers() && !locked() {
+                if self.focused && self.foreground != Some(i) && !covers() && !locked() {
                     let a = self.apps[i].as_ref().unwrap();
                     notice_wire::send(a.pid, &a.path, &title, installed, 0, text, false, call);
                 }

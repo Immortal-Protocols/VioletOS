@@ -924,6 +924,17 @@ impl Agent {
         }
     }
 
+    fn should_alert_reply(&self, packet: &serde_json::Value) -> bool {
+        // Only an answer to a typed turn on this device. A live spoken
+        // answer, replay or partial transcript needs no second interruption.
+        !self.focused && self.session.is_none() && packet["who"] == "agent"
+            && packet["conversation_id"].as_str() == Some(self.chat.conversation.as_str())
+            && packet["final"] == true
+            && packet["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+            && packet["message_id"].as_str().is_some_and(|id|
+                !id.is_empty() && self.chat.seen(id, true) && !self.chat.seen(id, false))
+    }
+
     fn allow_incoming_speech(&self) -> bool {
         !self.speech_origin_mac || self.speak_mac_replies
     }
@@ -1121,6 +1132,7 @@ impl Agent {
                 let id = v["message_id"].as_str().unwrap_or("");
                 if !id.is_empty() && self.chat.seen(id, user) { return }
                 if v["final"].as_bool().unwrap_or(true) {
+                    let alert = self.should_alert_reply(&v);
                     if !user {
                         self.partial = None;
                     }
@@ -1133,6 +1145,10 @@ impl Agent {
                     }
                     if !id.is_empty() { self.chat.remember_transcript(id, user); }
                     self.persist_chat();
+                    if alert {
+                        // Leave the conversation itself in the app.
+                        violet::notify(0, "Your reply is ready");
+                    }
                 } else if !user {
                     self.partial = Some(words);
                 }
@@ -2744,6 +2760,9 @@ fn main() {
         while let Some(msg) = first.take().or_else(|| if handled < 64 { rx.try_recv().ok() } else { None }) {
             handled += 1;
             match msg {
+                Msg::Ui(e) if e.notification().is_some() => {
+                    a.reveal_latest_reply();
+                }
                 Msg::Ui(e) if e.focus_gained() => {
                     violet::faceplate::refresh();
                     // Home's compact voice surface and this full Agent screen share one

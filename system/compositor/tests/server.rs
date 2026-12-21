@@ -4657,7 +4657,7 @@ fn notice_keeps_the_pressed_item_and_never_gives_the_app_a_tail() {
     notify(&mut d, &mut p, 21, 2, "New", false);
     advance_notice(&mut d, &mut p, 600);
     assert_eq!(&p.screen[..band.len()], &band);
-    assert_eq!(p.pixel(350, 108), 0xffdedede);
+    assert_eq!(p.pixel(350, 108), 0xff111111);
     assert!(finger(&mut d, &mut p, 360, 150, true).is_empty());
     notify(&mut d, &mut p, 21, 3, "While held", false);
     notify(&mut d, &mut p, 56, 4, "Other", false);
@@ -4788,7 +4788,7 @@ fn notice_actions_keep_both_arcs_and_their_labels_during_expansion() {
             // Use only rows below the last body line.
             let key = |x| {
                 let mut rows = (r.y0 + if large { 200 } else { 178 }..r.y1 - 16)
-                    .filter(|&y| p.pixel(x, y) & 255 < 180);
+                    .filter(|&y| p.pixel(x, y) & 255 > 100);
                 let first = rows.next()?;
                 Some((first, rows.next_back().unwrap_or(first)))
             };
@@ -4809,11 +4809,98 @@ fn notice_actions_keep_both_arcs_and_their_labels_during_expansion() {
             let mut columns = (centre - 86..centre + 86).filter(|&x| {
                 (cy - 19..cy + 20).any(|y| {
                     let channel = p.pixel(x, y) & 255;
-                    if open { channel > 200 } else { channel < 80 }
+                    if open { channel < 80 } else { channel > 180 }
                 })
             });
             let first = columns.next().expect("key has a label");
             assert!(columns.next_back().unwrap() - first >= width, "incomplete label");
         }
     }
+}
+
+#[test]
+fn notice_disclosure_is_reversible_and_the_icon_has_no_backing() {
+    for large in [false, true] {
+        let (mut d, mut p) = phone(None);
+        notify(&mut d, &mut p, 9, 2, "Your reply is ready", large);
+        advance_notice(&mut d, &mut p, 600);
+        let compact = d.comp.scene.notice;
+        let cy = (compact.y0 + compact.y1) / 2;
+        assert_eq!(p.pixel(69, cy), 0xff111111);
+        assert!((cy-24..cy+24).any(|y| (80..120).any(|x| p.pixel(x,y) & 255 > 200)));
+        for opening in [true, false] {
+            assert!(tap(&mut d, &mut p, 620, 150).is_empty());
+            advance_notice(&mut d, &mut p, 500);
+            assert_eq!(d.comp.scene.notice.y1 > compact.y1, opening);
+            let r = sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "HOME");
+            assert_eq!(r.arg & (EV_NOTICE_OPEN | EV_NOTICE_COMMIT), 0);
+        }
+        assert!(tap(&mut d, &mut p, 360, 157).is_empty());
+        let r = sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "HOME");
+        assert_ne!(r.arg & EV_NOTICE_OPEN, 0);
+        assert_eq!(u64::from_le_bytes(r.tail), 2);
+    }
+}
+
+#[test]
+fn notice_follows_the_pull_and_releases_without_activating_a_key() {
+    let (mut d, mut p) = phone(None);
+    notify(&mut d, &mut p, 9, 2, "First line", false);
+    advance_notice(&mut d, &mut p, 600);
+    let rest = d.comp.scene.notice;
+    assert!(finger(&mut d, &mut p, 344, 150, true).is_empty());
+    for dy in [35, 55, 71, 38] {
+        advance_notice(&mut d, &mut p, 40);
+        assert!(finger(&mut d, &mut p, 344, 150+dy, true).is_empty());
+        advance_notice(&mut d, &mut p, 16);
+        let partial = d.comp.scene.notice;
+        assert_eq!(partial.y0, rest.y0);
+        assert!(partial.y1 > rest.y1 && partial.y1 < rest.y1 + 140);
+    }
+    advance_notice(&mut d, &mut p, 120);
+    assert!(finger(&mut d, &mut p, 344, 188, false).is_empty());
+    advance_notice(&mut d, &mut p, 500);
+    assert_eq!(d.comp.scene.notice, rest);
+    let r = sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "HOME");
+    assert_eq!(r.arg & (EV_NOTICE_OPEN | EV_NOTICE_HOLD | EV_NOTICE_COMMIT), 0);
+}
+
+#[test]
+fn notice_retries_do_not_prolong_a_burst_or_replay_stale_groups() {
+    let (mut d, mut p) = phone(None);
+    notify(&mut d, &mut p, 9, 1, "Finished", false);
+    advance_notice(&mut d, &mut p, 4400);
+    notify(&mut d, &mut p, 9, 1, "Finished", false);
+    notify(&mut d, &mut p, 9, 2, "Next", false);
+    advance_notice(&mut d, &mut p, 700);
+    advance_notice(&mut d, &mut p, 600);
+    assert!(d.comp.scene.notice.is_empty());
+    notify(&mut d, &mut p, 3, 11, "New", false);
+    advance_notice(&mut d, &mut p, 600);
+    assert!(finger(&mut d, &mut p, 310, 150, true).is_empty());
+    notify(&mut d, &mut p, 8, 20, "While away", false);
+    advance_notice(&mut d, &mut p, 14000);
+    assert!(finger(&mut d, &mut p, 310, 150, false).is_empty());
+    advance_notice(&mut d, &mut p, 650);
+    assert!(tap(&mut d, &mut p, 510, 290).is_empty());
+    advance_notice(&mut d, &mut p, 500);
+    advance_notice(&mut d, &mut p, 500);
+    assert!(d.comp.scene.notice.is_empty());
+}
+
+#[test]
+fn notice_visiting_the_sender_removes_active_and_queued_items() {
+    let (mut d, mut p) = phone(None);
+    notify(&mut d, &mut p, 9, 1, "Finished", false);
+    advance_notice(&mut d, &mut p, 600);
+    assert!(finger(&mut d, &mut p, 310, 150, true).is_empty());
+    notify(&mut d, &mut p, 9, 2, "More", false);
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    m.tail[..4].copy_from_slice(&9u32.to_le_bytes());
+    call(&mut d, &mut p, m);
+    assert!(finger(&mut d, &mut p, 310, 150, false).is_empty());
+    advance_notice(&mut d, &mut p, 500);
+    advance_notice(&mut d, &mut p, 500);
+    assert!(d.comp.scene.notice.is_empty());
+    assert_eq!(call(&mut d, &mut p, m).arg & EV_NOTICE_OPEN, 0);
 }

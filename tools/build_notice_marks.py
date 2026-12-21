@@ -1,4 +1,4 @@
-"""Pack the Studio app marks at rest for the compositor. Run after render_marks.mjs."""
+"""Pack the Studio app marks at rest for the compositor. Run with Pillow after render_marks.mjs."""
 
 from pathlib import Path
 import struct
@@ -41,9 +41,28 @@ def pack(pixels):
     return bits
 
 
+def agent_ring():
+    # Agent lives on the system edge and has no Home tile. Take only
+    # the dark grains from the centre of its native icon, never the plate.
+    from PIL import Image
+
+    icon = ROOT / "companion/mac/VioletAgent/Assets.xcassets/AppIcon.appiconset/agent-128.png"
+    with Image.open(icon) as image:
+        pixels = image.convert("L")
+        mask = bytearray(SIDE * SIDE // 8)
+        for i in range(SIDE * SIDE):
+            y, x = divmod(i, SIDE)
+            grains = sum(pixels.getpixel((16 + 4*x + a, 16 + 4*y + b)) < 150
+                         for a in range(4) for b in range(4))
+            if grains >= 2 and (2*x - 23)**2 + (2*y - 23)**2 < 23**2:
+                mask[i // 8] |= 1 << (i % 8)
+        return mask
+
+
 if __name__ == "__main__":
     marks = ROOT / "apps/lib/violet/marks/pixels-64.bin"
     out = bytearray()
     for name, pixels in pictures(marks.read_bytes()):
         out.extend(bytes([len(name)]) + name + pack(pixels))
+    out.extend(b"\x05agent" + agent_ring())
     (ROOT / "runtime/open/notice-marks.bin").write_bytes(out)

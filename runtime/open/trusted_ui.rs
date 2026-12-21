@@ -1156,6 +1156,13 @@ impl Runtime {
         let (title, installed) = self.app_title(i);
         st().notes.post(&title, installed, text);
         if !self.focused || covers() || locked() || st().asleep { return; }
+        // An app already in view owns its feedback. A helper from the same
+        // installed bundle counts as visible too. Home has no page for an
+        // unsuccessful system rollback, so let that trusted error through.
+        if self.home != Some(i) && (self.foreground == Some(i)
+            || self.bundle_of(i).is_some_and(|id| self.foreground.and_then(|f| self.bundle_of(f)) == Some(id))) {
+            return;
+        }
         let Some(app) = &self.apps[i] else { return };
         let pid = app.pid;
         let large = self.setting("fp.largeAlerts").is_some_and(|v| v.trim() == "on");

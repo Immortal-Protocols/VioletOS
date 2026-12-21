@@ -385,8 +385,6 @@ impl Pane {
 }
 
 struct Notes {
-    /// A save confirmation belongs to a completed edit, never a keystroke.
-    edited: bool,
     /// The touch being handled was sampled at this time (`Event::t_us`): for the list's speed.
     stamp: u64,
     fonts: Typography,
@@ -435,7 +433,6 @@ struct Notes {
 impl Notes {
     fn new(book: Book, base: &str) -> Self {
         Self {
-            edited: false,
             fonts: Typography::load(),
             legacy: Fonts::faceplate(),
             base: base.into(),
@@ -935,7 +932,6 @@ impl Notes {
 
     /// Open a note: it arrives from the right; the keyboard comes once it is there.
     fn open(&mut self, i: usize) {
-        self.edited = false;
         self.page = Page::Edit(i);
         self.typing = false;
         self.pressed = None;
@@ -969,17 +965,10 @@ impl Notes {
         pane.way = Way::Out;
         pane.held = false;
         pane.at.to(W, false, velocity, Instant::now());
-        let empty = self.book.notes[i].2.trim().is_empty();
-        if empty {
+        if self.book.notes[i].2.trim().is_empty() {
             self.book.notes.remove(i);
         }
-        let before = self.book.revision;
         self.save();
-        if !empty && self.edited && self.book.revision != before {
-            let note = &self.book.notes[i];
-            let title: String = note.2.trim().lines().next().unwrap_or_default().chars().take(60).collect();
-            violet::notify(note.0 as u64, &format!("Saved · {title}"));
-        }
         self.page = Page::List;
         self.typing = false;
         self.pressed = None;
@@ -994,8 +983,6 @@ impl Notes {
     fn delete_open(&mut self) {
         let Page::Edit(i) = self.page else { return };
         let empty = self.book.notes[i].2.trim().is_empty();
-        // Trash uses the same closing animation but has no saved item to reopen.
-        self.edited = false;
         self.close(0.0);
         if !empty {
             self.erase(i);
@@ -1106,7 +1093,6 @@ impl Notes {
                     return;
                 }
                 note.1 = violet::time::now_utc();
-                self.edited = true;
                 self.save();
                 self.relay();
                 self.follow_caret();
@@ -1419,13 +1405,7 @@ fn main() {
         pending = None;
         // handle everything that queued up, then draw once
         while let Some(e) = next {
-            if let Some(created) = e.notification() {
-                if let Some(i) = notes.book.notes.iter().position(|n| n.0 as u64 == created) {
-                    notes.let_go();
-                    notes.open(i);
-                    dirty = true;
-                }
-            } else if e.kind == device::LIFECYCLE {
+            if e.kind == device::LIFECYCLE {
                 notes.let_go();
                 if e.focus_gained() {
                     // a setting of Appearance may have changed while another application was in front
@@ -1836,10 +1816,7 @@ mod tests {
         let mut notes = fresh("trash");
         notes.open(0);
         notes.pane = None;
-        notes.input(Key::Typed('x'));
-        assert!(notes.edited);
         notes.delete_open();
-        assert!(!notes.edited, "do not announce a saved note while deleting it");
         assert_eq!((notes.page, notes.book.notes.len()), (Page::List, 2));
         assert!(matches!(notes.notice.as_ref().map(|n| &n.said), Some(Said::Deleted(0, _))));
         assert!(notes.pane.as_ref().is_some_and(|p| p.way == Way::Out));

@@ -26,6 +26,7 @@ struct Note {
     installed: bool,
     large: bool,
     count: u8,
+    posted: u64,
 }
 
 #[derive(Default)]
@@ -113,6 +114,7 @@ impl Notices {
                     mark: core::array::from_fn(|i| body[80 + i * 3..83 + i * 3].try_into().unwrap()),
                     has_mark: m.arg & 5 == 4,
                     count: 1,
+                    posted: now,
                 };
                 self.push(note, now);
                 return Message::result(0);
@@ -132,6 +134,11 @@ impl Notices {
 
     fn push(&mut self, mut note: Note, now: u64) {
         let Some(front) = self.active else { return self.show(note, now) };
+        // Retries are idempotent even while the original is being read.
+        if core::iter::once(&front).chain(self.waiting.iter().flatten())
+            .any(|n| n.pid == note.pid && n.route == note.route && n.text == note.text) {
+            return;
+        }
         // Never retarget a press or change the contents someone is reading.
         if front.pid == note.pid
             && !self.motion.captured()
@@ -142,10 +149,6 @@ impl Notices {
             note.count = front.count.saturating_add(1);
             self.layout = Layout::new(&note);
             self.active = Some(note);
-            // A noisy sender cannot starve other apps indefinitely.
-            if self.waiting[0].is_none() {
-                self.remaining = TIMEOUT;
-            }
             return;
         }
         for entry in &mut self.waiting {
@@ -163,6 +166,19 @@ impl Notices {
         *self.waiting.last_mut().unwrap() = Some(note);
     }
 
+    // The person followed a different route to the sender. Retire its
+    // surface and any queued group. Keep ownership through the final lift.
+    pub fn foreground(&mut self, pid: u32) {
+        if pid == 0 { return; }
+        if self.active.is_some_and(|n| n.pid == pid) {
+            self.motion.retire();
+        }
+        if let Some(i) = self.waiting.iter().position(|e| e.is_some_and(|n| n.pid == pid)) {
+            self.waiting[i..].rotate_left(1);
+            *self.waiting.last_mut().unwrap() = None;
+        }
+    }
+
     pub fn active(&self) -> bool {
         self.active.is_some()
     }
@@ -174,6 +190,10 @@ impl Notices {
         match a {
             Action::Expand => {
                 self.remaining = READING;
+                self.feedback = EV_NOTICE_HOLD;
+            }
+            Action::Collapse => {
+                self.remaining = TIMEOUT;
                 self.feedback = EV_NOTICE_HOLD;
             }
             Action::Open | Action::Dismiss => {
@@ -239,10 +259,13 @@ impl Notices {
             self.act(a);
             if self.motion.gone(h) {
                 self.active = None;
-                if let Some(next) = self.waiting[0].take() {
+                while let Some(next) = self.waiting[0].take() {
                     self.waiting.rotate_left(1);
+                    // After a long read, old events belong in history.
+                    if now.saturating_sub(next.posted) > READING { continue; }
                     self.show(next, now);
                     self.motion.advance(now, self.layout.compact(), self.layout.extra(), reduce);
+                    break;
                 }
             }
         }

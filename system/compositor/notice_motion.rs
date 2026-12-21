@@ -5,11 +5,16 @@ use super::ui::expf;
 
 const HOLD: u64 = 500_000_000;
 const SLOP: i32 = 20;
+// A pull should take the same travel regardless of how many lines the
+// current text size needs. The reveal spring runs in finger coordinates.
+const PULL: f32 = 156.;
+const RUBBER: f32 = 62.;
 const STALE: u64 = 75_000_000;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Target {
     Body,
+    Toggle,
     Open,
     Dismiss,
     Outside,
@@ -19,6 +24,7 @@ pub enum Target {
 pub enum Action {
     None,
     Expand,
+    Collapse,
     Open,
     Dismiss,
 }
@@ -51,6 +57,7 @@ struct Finger {
     at: u64,
     last: i32,
     origin: f32,
+    reveal: f32,
     velocity: f32,
     target: Target,
     dragged: bool,
@@ -62,6 +69,7 @@ struct Finger {
 pub struct Motion {
     offset: Spring,
     reveal: Spring,
+    extent: u32,
     finger: Option<Finger>,
     at: u64,
     pub expanded: bool,
@@ -93,13 +101,17 @@ impl Motion {
         self.offset.x as i32
     }
     pub fn extra(&self) -> u32 {
-        self.reveal.x.max(0.0) as u32
+        (self.reveal.x.clamp(0., PULL) * self.extent as f32 / PULL + 0.5) as u32
     }
     pub fn gone(&self, height: u32) -> bool {
         self.leaving && self.offset.x <= -(height as f32)
     }
     pub fn leave(&mut self) {
         self.leaving = true;
+    }
+    pub fn retire(&mut self) {
+        if let Some(f) = &mut self.finger { f.cancelled = true; }
+        self.leave();
     }
     pub fn down(&mut self, target: Target, x: i32, y: i32, now: u64) {
         // Re-grab the current presentation position, including a timeout exit.
@@ -114,6 +126,7 @@ impl Motion {
             last: y,
             velocity: 0.,
             origin: self.offset.x,
+            reveal: self.reveal.x.clamp(0., PULL),
             target,
             dragged: false,
             cancelled: false,
@@ -152,9 +165,16 @@ impl Motion {
             f.last = y;
         }
         if f.dragged && !f.cancelled {
-            // Rubber band only beyond the resting edge. Upward travel is 1:1.
-            let raw = f.origin + dy as f32;
-            self.offset.x = if raw < 0. { raw } else { raw / (1. + raw / 102.) };
+            // First open the content under the finger, then resist overtravel.
+            // Reversing direction retraces the same path through either edge.
+            let mut raw = f.origin + dy as f32;
+            if !self.expanded {
+                let pull = raw + f.reveal;
+                self.reveal.x = pull.clamp(0., PULL);
+                self.reveal.v = 0.;
+                raw = pull - self.reveal.x;
+            }
+            self.offset.x = if raw < 0. { raw } else { raw / (1. + raw / RUBBER) };
         }
         let hold = self.hold(now);
         if down {
@@ -167,15 +187,18 @@ impl Motion {
         }
         if f.dragged {
             let v = if now.saturating_sub(f.at) > STALE { 0. } else { f.velocity };
-            self.offset.v = if self.offset.x > 0. {
-                let gain = (1. - self.offset.x / 102.).max(0.);
+            self.offset.v = if !self.expanded && self.offset.x == 0. {
+                self.reveal.v = v;
+                0.
+            } else if self.offset.x > 0. {
+                let gain = (1. - self.offset.x / RUBBER).max(0.);
                 v * gain * gain
             } else {
                 v
             };
             // Project in points using the notification framework's signed v²
             // model, then return to 2x panel pixels. Compact thresholds are
-            // tuned for our 136 px surface. These are not hardware constants.
+            // tuned for this panel. These are not hardware constants.
             let projected = dy as f32 + v * v.abs() / (2. * 10_000. * 0.998 * 2. * 2.);
             if dy < -SLOP && projected <= -72. {
                 return Action::Dismiss;
@@ -191,6 +214,10 @@ impl Motion {
         }
         match f.target {
             Target::Open | Target::Body => Action::Open,
+            Target::Toggle => {
+                self.expanded = !self.expanded;
+                if self.expanded { Action::Expand } else { Action::Collapse }
+            }
             Target::Dismiss => Action::Dismiss,
             Target::Outside => Action::None,
         }
@@ -204,7 +231,10 @@ impl Motion {
             let goal = if self.leaving { -(height as f32) - 12. } else { 0. };
             self.offset.advance(goal, dt, if self.leaving { 28. } else { 17. }, reduce);
         }
-        self.reveal.advance(if self.expanded { extra as f32 } else { 0. }, dt, 24., reduce);
+        self.extent = extra;
+        if self.expanded || !self.captured() {
+            self.reveal.advance(if self.expanded { PULL } else { 0. }, dt, 24., reduce);
+        }
         action
     }
 }

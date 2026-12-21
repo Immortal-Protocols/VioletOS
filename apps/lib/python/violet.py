@@ -429,7 +429,7 @@ def _fake_events(timeout):
 # ---- The system ----
 
 def notify(route, text):
-    """Post an alert. A tap returns the unsigned 64-bit route via Event.notification."""
+    """Foreground posts go to history. A background alert tap returns route via Event.notification."""
     return sys_command(f"notify-at {int(route)} {' '.join(text.split())}").strip() == "ok"
 
 

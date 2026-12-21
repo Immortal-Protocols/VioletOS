@@ -200,7 +200,8 @@ pub const MT_MOVE: u16 = 11;
 pub const MT_UP: u16 = 12;
 pub const NOTIFICATION: u16 = 13;
 
-/// Post a private alert. A tap returns this app-local identifier through events().
+/// Post an event worth returning to. Foreground posts go to history quietly.
+/// A tap on a background alert returns this app-local identifier through events().
 pub fn notify(route: u64, text: &str) -> bool {
     let clean = text.replace(['\r', '\n', '\t'], " ");
     sys(&format!("notify-at {route} {clean}")).trim() == "ok"

@@ -354,3 +354,24 @@ fn dismissed_model_error_does_not_linger_in_the_composer() {
     a.receive_chat_models(&picker_snapshot("codex", "newer"));
     assert_eq!(a.composer.message, "An unrelated send failure");
 }
+
+#[test]
+fn only_a_fresh_background_answer_to_our_turn_should_alert() {
+    let _look = faceplate::classic();
+    let mut a = test_agent();
+    let turn = a.chat.enqueue("When is pickup?".into()).unwrap();
+    let scope = a.chat.conversation.clone();
+    let reply = json!({"t":"transcript","conversation_id":scope,"message_id":turn,"who":"agent","text":"At five.","final":true});
+    a.focused = true;
+    assert!(!a.should_alert_reply(&reply));
+    a.focused = false;
+    assert!(a.should_alert_reply(&reply));
+    for (field, other) in [("message_id", json!("unknown")), ("conversation_id", json!("old")),
+        ("who", json!("user")), ("text", json!(" ")), ("final", json!(false))] {
+        let mut changed = reply.clone();
+        changed[field] = other;
+        assert!(!a.should_alert_reply(&changed));
+    }
+    a.on_json(reply.clone());
+    assert!(!a.should_alert_reply(&reply));
+}
