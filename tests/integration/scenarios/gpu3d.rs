@@ -1546,3 +1546,43 @@ fn cold_opening_motion_completes_on_gpu_present() {
     assert!(w.rt.motion.is_some(), "closing motion must NOT be cleared by GPU present");
     assert_eq!(gpu.borrow().present_ipcs, 1, "present dropped during close");
 }
+
+#[path = "../../../targets/moto-g-play-2024/gpu_pool.rs"]
+mod gpu_pool;
+
+#[test]
+fn switching_3d_apps_reuses_a_full_screen_target_after_small_uploads() {
+    let pool = 0xf2c0_0000..0xf400_0000;
+    // 720x1600 color and tiled 768x1600 depth. Violet 3D creates this first.
+    let size = (720 + 768) * 1600 * 4;
+    let target = gpu_pool::find_space(pool.clone(), size, true, std::iter::empty()).unwrap();
+    let objects = 1_810_432;
+    let app = gpu_pool::find_space(pool.clone(), objects, false, std::iter::once(target..target + size)).unwrap();
+    // Violet 3D goes to the background and keeps its meshes. Python allocates
+    // vertex and index buffers before requesting its own color/depth target.
+    let retained = app..app + objects;
+    let vb = gpu_pool::find_space(pool.clone(), 8192, false, std::iter::once(retained.clone())).unwrap();
+    let live = [vb..vb + 8192, retained];
+    let next = gpu_pool::find_space(pool.clone(), size, true, live.iter().cloned()).unwrap();
+    assert_eq!(next, target);
+    assert!(live.iter().all(|r| r.end <= next || r.start >= next + size));
+    // A second target still fits, but no third one should overlap either.
+    let both = live.into_iter().chain([next..next + size]);
+    let extra = gpu_pool::find_space(pool.clone(), size, true, both.clone()).unwrap();
+    assert_eq!(extra + size, next);
+    assert_eq!(gpu_pool::find_space(pool, size, true, both.chain([extra..next])), None);
+}
+
+#[test]
+fn gpu_pool_respects_gaps_boundaries_and_unsorted_allocations() {
+    for bits in 0..256 {
+        let used: Vec<_> = (0..8).rev().filter(|i| bits & (1 << i) != 0).map(|i| i..i + 1).collect();
+        for size in 1..=9 {
+            let fits = (0..8).filter(|&p| {
+                p + size <= 8 && (p..p + size).all(|i| bits & (1 << i) == 0)
+            });
+            assert_eq!(gpu_pool::find_space(0..8, size, false, used.iter().cloned()), fits.clone().next());
+            assert_eq!(gpu_pool::find_space(0..8, size, true, used.iter().cloned()), fits.last());
+        }
+    }
+}

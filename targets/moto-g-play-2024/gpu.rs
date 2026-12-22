@@ -9,6 +9,8 @@
 
 #[path = "ir3_enc.rs"]
 pub mod ir3_enc;
+#[path = "gpu_pool.rs"]
+mod gpu_pool;
 
 use crate::process::proto;
 use crate::protocol::{ticks, ticks_per_ms, BUSY, DENIED, INVALID, OFFLINE};
@@ -1097,43 +1099,10 @@ impl Gpu {
     }
 
     /// First-fit 4 KiB-aligned interval allocator across BOTH legacy GEM BOs and 3D handles.
-    fn alloc_pool_range(&self, size: u32) -> Option<u32> {
-        let mut cand = GEM_POOL_PA;
-        loop {
-            let end = cand.checked_add(size)?;
-            if end > GEM_POOL_END {
-                return None;
-            }
-            let mut bumped = false;
-            for b in &self.bos {
-                if !b.in_use() {
-                    continue;
-                }
-                let b_end = b.pa + b.size;
-                if cand < b_end && end > b.pa {
-                    cand = b_end;
-                    bumped = true;
-                    break;
-                }
-            }
-            if bumped {
-                continue;
-            }
-            for r in &self.res {
-                if !r.in_use() {
-                    continue;
-                }
-                let r_end = r.pa + r.size;
-                if cand < r_end && end > r.pa {
-                    cand = r_end;
-                    bumped = true;
-                    break;
-                }
-            }
-            if !bumped {
-                return Some(cand);
-            }
-        }
+    fn alloc_pool_range(&self, size: u32, target: bool) -> Option<u32> {
+        let bos = self.bos.iter().filter(|b| b.in_use()).map(|b| b.pa..b.pa + b.size);
+        let resources = self.res.iter().filter(|r| r.in_use()).map(|r| r.pa..r.pa + r.size);
+        gpu_pool::find_space(GEM_POOL_PA..GEM_POOL_END, size, target, bos.chain(resources))
     }
 
     pub fn gem_new(&mut self, req_size: u32, _flags: u32) -> Option<(u32, u64, u32)> {
@@ -1145,7 +1114,7 @@ impl Gpu {
             return None;
         }
         let slot_idx = self.bos.iter().position(|b| !b.in_use())?;
-        let cand = self.alloc_pool_range(size)?;
+        let cand = self.alloc_pool_range(size, false)?;
 
         zero_device_words(pa_to_va(cand), size);
         self.bos[slot_idx] = BoSlot { pa: cand, size };
@@ -2709,7 +2678,7 @@ impl Gpu {
         let Some(slot_idx) = self.res.iter().position(|r| !r.in_use()) else {
             return Err(BUSY);
         };
-        let Some(pa) = self.alloc_pool_range(size) else {
+        let Some(pa) = self.alloc_pool_range(size, proto_slot.kind == RES_TARGET) else {
             return Err(BUSY);
         };
         zero_device_words(pa_to_va(pa), size);
