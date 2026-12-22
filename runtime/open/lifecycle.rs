@@ -214,6 +214,13 @@ pub fn pick_victim(apps: &[Option<Candidate>], max_class: u8) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// The app to close for a new process that finds every slot taken: of those
+/// that were only warmed (`warm[i]`: app i's pid) the last, but never the one
+/// at the `root` of the tree that starts the process.
+pub fn pick_warm(warm: &[Option<u32>], root: usize) -> Option<usize> {
+    (0..warm.len()).filter(|&i| i != root && warm[i].is_some()).max_by_key(|&i| warm[i])
+}
+
 /// A page fault the pool cannot serve: the app to close for it (the
 /// faulting app itself is `protected`). `privileged`: it is the app in front,
 /// Home, the agent or a child of one, and may close any app behind (up to
@@ -433,6 +440,14 @@ mod tests {
         assert_eq!(pick_victim(&[settings(State::Frozen, 0), c(State::Visible, 9)], 3), Some(0));
         assert_eq!(pick_victim(&[settings(State::Frozen, 0)], 1), None);
         assert_eq!(pick_victim(&[settings(State::Visible, 0)], 3), None);
+    }
+
+    #[test]
+    fn a_warmed_app_is_not_closed_for_a_process_of_its_own() {
+        let warm = [None, Some(107), None, Some(109)];
+        assert_eq!(pick_warm(&warm, 0), Some(3), "the one warmed last");
+        assert_eq!(pick_warm(&warm, 3), Some(1), "it starts a process itself");
+        assert_eq!(pick_warm(&warm[..2], 1), None, "and there is no other: EAGAIN");
     }
 
     #[test]

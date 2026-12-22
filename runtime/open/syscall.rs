@@ -3915,7 +3915,7 @@ impl Runtime {
         }
         let limit = self.app_limit.min(self.untypeds.len());
         if self.apps[..limit].iter().all(Option::is_some) {
-            self.reclaim_warm();
+            self.reclaim_warm(i);
         }
         // The app in front (and its other processes) may close an app behind
         // it for the slot, as opening an app does; anyone else is refused.
@@ -4599,7 +4599,7 @@ impl Runtime {
             // that nobody opened yet (`reclaim_warm`).
             let limit = self.app_limit.min(self.untypeds.len());
             if self.apps[..limit].iter().all(Option::is_some) {
-                self.reclaim_warm();
+                self.unswapped(i, Some(slot), |rt| rt.reclaim_warm(i));
             }
             let system = self.holds(i, super::policy::Cap::System);
             while system && self.apps[..limit].iter().all(Option::is_some) && self.reclaim_for_slot(Some(i)) {}

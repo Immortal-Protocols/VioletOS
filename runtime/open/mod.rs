@@ -1314,12 +1314,12 @@ impl Runtime {
         true
     }
 
-    /// For a new process that finds every slot taken: the app `warm_tick`
-    /// started last, if nobody opened it since. Those are there only to open
-    /// quicker, so any app's process comes before them.
-    pub(crate) fn reclaim_warm(&mut self) {
-        let warm = (0..MAX_APPS).filter(|&n| self.apps[n].as_ref().is_some_and(|a| a.warm));
-        if let Some(n) = warm.max_by_key(|&n| self.apps[n].as_ref().map(|a| a.pid)) {
+    /// For a new process of app `caller` that finds every slot taken: the app
+    /// `warm_tick` started last, if nobody opened it since. Those are there
+    /// only to open quicker, so any other app's process comes before them.
+    pub(crate) fn reclaim_warm(&mut self, caller: usize) {
+        let warm: Vec<Option<u32>> = self.apps.iter().map(|a| a.as_ref().filter(|a| a.warm).map(|a| a.pid)).collect();
+        if let Some(n) = lifecycle::pick_warm(&warm, self.root(caller)) {
             self.close_for_memory(n, "app slot limit");
             // Whoever starts processes will start more: nothing is warmed for a minute.
             self.warm_next = sys::now_ns() + 60_000_000_000;
