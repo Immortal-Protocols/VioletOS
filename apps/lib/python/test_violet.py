@@ -243,6 +243,59 @@ class TextEditing(unittest.TestCase):
         self.event(field, 7, value=2)
         violet.sys_command.assert_called_with("edit 0")
 
+    def test_whole_graphemes_for_keys_selection_deletion_and_undo(self):
+        for cluster in ["e\u0301", "✌️", "👩🏽‍🚀", "👨‍👩‍👧‍👧", "🇩🇪", "1️⃣", "क्ष", "한", "\r\n"]:
+            with self.subTest(cluster=cluster):
+                field = violet.TextEditor("A" + cluster + "B", focused=True)
+                end = 1 + len(cluster)
+                field.select(2)
+                self.assertEqual(field.caret, 1)
+                self.event(field, 4, 0x14F)
+                self.assertEqual(field.caret, end)
+                self.event(field, 4, 0x150)
+                self.assertEqual(field.caret, 1)
+                self.event(field, 4, 0x14C)
+                self.assertEqual(field.text, "AB")
+                self.assertTrue(field.undo())
+                field.select(end, 2)
+                if end > 2:
+                    self.assertEqual((field.selection, field.caret), ((1, end), 1))
+                    self.assertTrue(self.event(field, 13, violet.COPY))
+                    self.io.write.assert_called_with(123, cluster.encode())
+                field.select(end)
+                self.event(field, 4, 0x12A)
+                self.assertEqual((field.text, field.caret), ("AB", 1))
+
+    def test_insert_can_join_the_clusters_on_either_side(self):
+        field = violet.TextEditor("👩🚀", focused=True)
+        field.select(1)
+        field.insert("\u200d")
+        self.assertEqual((field.text, field.caret), ("👩‍🚀", 3))
+        self.event(field, 4, 0x12A)
+        self.assertEqual((field.text, field.caret), ("", 0))
+        self.assertTrue(field.undo())
+        self.assertTrue(field.undo())
+        self.assertEqual((field.text, field.caret), ("👩🚀", 1))
+
+    def test_touch_wrap_and_masking_keep_the_same_grapheme_stops(self):
+        value = "e\u0301👩🏽‍🚀🇩🇪"
+        stops = [0, 2, 6, 8]
+        for password in [False, True]:
+            field = violet.TextEditor(value, focused=True, password=password)
+            # Even narrower than one glyph, wrap only between clusters.
+            box = (40, 300, 65, 160)
+            rows = list(field._lines(box))
+            self.assertEqual(len(rows), 3)
+            for i, (_, line, (x, y), _) in enumerate(rows):
+                self.assertEqual(line, ["•" if password else ("é", "👩🏽‍🚀", "🇩🇪")[i]])
+                self.assertEqual(field._hit(box, x, y + 20), stops[i])
+                self.assertEqual(field._hit(box, x + 200, y + 20), stops[i + 1])
+            field.select(2, 6)
+            field.draw(self.screen, self.box)
+            span = next(field._lines(self.box))[3]
+            self.assertEqual(span[0], 72 + violet.text_width("•" if password else "é", 28))
+            self.assertEqual(span[2], 72 + violet.text_width("••" if password else "é👩🏽‍🚀", 28))
+
     def test_tap_cursor_multiline_release_and_drift(self):
         field = violet.TextEditor("café\nnext")
         self.event(field, 1, x=72, y=400, ts=10_000)
