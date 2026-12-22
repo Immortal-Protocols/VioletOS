@@ -992,13 +992,6 @@ impl Runtime {
         st().voice.active
     }
 
-    pub(super) fn side_agent_active(&self) -> bool {
-        let s = st();
-        // Use the same layout byte sent to Display. A top droplet or a
-        // dedicated Home key leaves the whole right edge available.
-        s.voice.active && s.told[9] & 0b101 == 0
-    }
-
     /// Start or end the live Agent voice call (used by Power double-press).
     pub fn toggle_agent_voice_call(&mut self, now: u64) -> &'static str {
         self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power double")

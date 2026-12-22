@@ -516,7 +516,9 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// data[31] bit 7 selects the three-row Edge ramp.
 pub const SCREEN_SYNC: u32 = 0x5c01;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
-/// Runtime's two), of which rows changed: value x0 | y0 << 16, arg x1 | y1
+/// Runtime's two), data[1] marks a clean surface, data[2..4] holds the system
+/// volume control's lower edge in display pixels (little endian, 0 if hidden).
+/// Changed rows: value x0 | y0 << 16, arg x1 | y1
 /// << 16. Reply arg: what the composition took, in microseconds. DENIED:
 /// not in front; BUSY: system UI covers the screen (nothing of the surface
 /// is shown). Every reply, refusals too, says where to draw next: data[0]

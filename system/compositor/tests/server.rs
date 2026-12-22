@@ -2035,6 +2035,45 @@ fn on_home_the_droplet_gives_way_to_the_agents_key() {
 }
 
 #[test]
+fn the_agent_yields_to_the_full_volume_rail_without_moving_its_key() {
+    if !cfg!(band_over_app) { return; }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xffff_ffff);
+    let full = Rect::new(0, 0, W, H);
+    show(&mut d, &mut p, full);
+    for _ in 0..40 {
+        p.now += 16_666_667;
+        sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]);
+    }
+    assert_eq!(p.pixel(719, 500), 0xff00_0000);
+    for bottom in [467u16, 511, 0] {
+        let back = d.comp.back();
+        p.surfaces[back.buf] = p.surface.clone();
+        let mut m = Message::new(EXECUTE, SCREEN_SHOW, 0);
+        m.arg = W | H << 16;
+        m.data[0] = back.buf as u8;
+        m.data[2..4].copy_from_slice(&bottom.to_le_bytes());
+        p.now += 16_666_667;
+        assert_eq!(call(&mut d, &mut p, m).op, OK);
+        if p.frame_wanted { assert!(d.comp.frame_done(&mut p, false)); }
+        for _ in 0..if bottom == 0 { 18 } else { 1 } {
+            p.now += 16_666_667;
+            sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]);
+        }
+        assert_eq!(p.pixel(715, 595), 0xff00_0000);
+        if bottom == 0 {
+            assert_eq!(p.pixel(719, 500), 0xff00_0000);
+        } else {
+            for y in 430..u32::from(bottom) + 8 {
+                assert_eq!(p.pixel(719, y), 0xffff_ffff, "Agent over volume at {y}");
+            }
+            assert!(!finger(&mut d, &mut p, 710, 461, true).is_empty());
+            finger(&mut d, &mut p, 710, 461, false);
+        }
+    }
+}
+
+#[test]
 fn on_the_handset_the_power_keys_droplet_comes_out_and_is_pulled_to_open_the_agent() {
     if !cfg!(band_over_app) {
         return;

@@ -95,13 +95,11 @@ fn slider_owns_its_drag_and_clamps_both_ends() {
 fn agent_touches_never_start_a_volume_gesture() {
     for emulated in [false, true] {
         let mut h = ready();
-        h.side_agent(true);
         tap(&mut h);
         let f = h.advance(700 * MS);
         assert!(f.visible());
-        // The Agent comes out at y=595. Include its upper shoulder, hit
-        // slop and the former shadow below it, with the meter still open.
-        for y in 430..900 {
+        // The Agent owns touches below the rail and its 24 px drag margin.
+        for y in 485..900 {
             assert_eq!(row(f, y), [0xffe0dfd7; 720]);
             for x in [645, 698, 714, 719] {
                 assert_eq!(h.touch(x, y as i32, true, emulated, 701 * MS), (false, None));
@@ -564,41 +562,43 @@ fn default_physical_rocker_tracks_confirmed_steps_up_and_down() {
 }
 
 #[test]
-fn rail_stays_centered_between_keys_with_or_without_the_side_agent() {
-    for active in [false, true] {
-        let mut h = ready();
-        h.side_agent(active);
-        h.reduce = true;
-        for level in 0..=15 {
-            let now = (10 + level as u64 * 20) * MS;
-            h.observe(level, [0; 8], Some(Action::Set(level)), now);
-            let f = h.advance(now);
-            let all = shapes(f, 190);
-            assert_eq!(all.len(), 15);
-            assert_eq!(shapes(f, 90).len(), level as usize);
-            let mid = (all[7].0 + all[7].1) / 2;
-            assert_eq!(mid, (282 + 394) / 2);
+fn full_size_rail_stays_centered_between_the_keys() {
+    let mut h = ready();
+    h.reduce = true;
+    for level in 0..=15 {
+        let now = (10 + level as u64 * 20) * MS;
+        h.observe(level, [0; 8], Some(Action::Set(level)), now);
+        let f = h.advance(now);
+        let all = shapes(f, 190);
+        assert_eq!(all.len(), 15);
+        assert_eq!(shapes(f, 90).len(), level as usize);
+        if level == 15 {
+            let (height, width) = dimensions(f);
+            assert!(height.abs_diff(246) <= 2 && width.abs_diff(13) <= 1);
         }
-        let (top, bottom) = if active { (259, 417) } else { (215, 461) };
-        assert_eq!(h.touch(670, 339, true, false, 400 * MS).1, Some(Action::Set(7)));
-        assert_eq!(h.touch(670, bottom, true, false, 410 * MS).1, Some(Action::Set(0)));
-        h.observe(0, [0; 8], Some(Action::Set(0)), 410 * MS);
-        assert_eq!(h.touch(670, top, true, false, 420 * MS).1, Some(Action::Set(15)));
+        let mid = (all[7].0 + all[7].1) / 2;
+        assert_eq!(mid, (282 + 394) / 2);
     }
+    let (top, bottom) = (215, 461);
+    assert_eq!(h.touch(670, 339, true, false, 400 * MS).1, Some(Action::Set(7)));
+    assert_eq!(h.touch(670, bottom, true, false, 410 * MS).1, Some(Action::Set(0)));
+    h.observe(0, [0; 8], Some(Action::Set(0)), 410 * MS);
+    assert_eq!(h.touch(670, top, true, false, 420 * MS).1, Some(Action::Set(15)));
 }
 
 #[test]
-fn side_agent_clears_both_rocker_modes_during_a_hold_and_rebound() {
+fn reported_volume_edge_contains_both_rocker_modes_through_hold_and_rebound() {
     for at_keys in [false, true] {
         let mut h = ready();
         h.at_keys = at_keys;
-        h.side_agent(true);
         let cmd = h.key(-1, 1, 10 * MS);
         h.observe(0, [0; 8], cmd, 10 * MS);
         for t in (10..=1600).step_by(5) {
             if t == 900 { h.key(-1, 0, t * MS); }
             let f = h.advance(t * MS);
-            for y in 430..520 {
+            let edge = u32::from(f.lower_edge());
+            assert!(edge <= volume_hud::METER[3]);
+            for y in edge..520 {
                 let mut strip = [0xffe0dfd7; 52];
                 f.paint(&mut strip, 668, y);
                 assert_eq!(strip, [0xffe0dfd7; 52], "overlap at {t} ms, y={y}");

@@ -39,26 +39,14 @@ const UP_KEY: f32 = 282.;
 const DOWN_KEY: f32 = 394.;
 const MID: f32 = (UP_KEY + DOWN_KEY) * 0.5;
 const BAR_HEIGHT: f32 = 246.;
+const TOP: f32 = MID - BAR_HEIGHT * 0.5;
+const BOTTOM: f32 = MID + BAR_HEIGHT * 0.5;
 const INSET: f32 = 17.;
 const BAR_WIDTH: f32 = 14.;
 const RADIUS: f32 = 6.28;
 const WIDTH: u32 = 720;
 const ROOM: u32 = 173;
 pub const METER: [u32; 4] = [WIDTH - 52, MID as u32 - ROOM, WIDTH, MID as u32 + ROOM];
-
-// The side Agent's upper shoulder can reach row 438. Fit the rail
-// around the same hardware midpoint, including both elastic end stops.
-#[derive(Default, Clone, Copy, PartialEq)]
-struct Rail {
-    compact: bool,
-}
-impl Rail {
-    fn scale(self) -> f32 { if self.compact { 0.64 } else { 1. } }
-    fn height(self) -> f32 { BAR_HEIGHT * self.scale() }
-    fn bottom(self) -> f32 { MID + self.height() * 0.5 }
-    fn room(self) -> f32 { if self.compact { 92. } else { ROOM as f32 } }
-    fn stretch(self) -> f32 { if self.compact { 0.24 } else { 1. } }
-}
 
 #[derive(Default, Copy, Clone, Debug, PartialEq)]
 struct Spring {
@@ -84,7 +72,6 @@ impl Spring {
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Frame {
-    rail: Rail,
     reveal: f32,
     drops: [f32; STEPS],
     pull: [f32; 2],
@@ -94,6 +81,19 @@ pub struct Frame {
     down: f32,
 }
 impl Frame {
+    // Follow the lower cap through the reveal, stretch and rebound. Display
+    // needs this edge with the same frame, even between app presentations.
+    pub fn lower_edge(&self) -> u16 {
+        if !self.visible() { return 0; }
+        let cap = BOTTOM + (self.down - self.up) * 7. - (1. - self.reveal) * 48. + self.pull[1] + 5.;
+        let rim = match self.follow_y {
+            Some(y) if self.up + self.down > 0. => y + 55.,
+            None if self.down > 0. => DOWN_KEY + 80. + 0.625 * self.travel[1],
+            _ => 0.,
+        };
+        (cap.max(rim) + 1.).min(METER[3] as f32) as u16
+    }
+
     pub fn visible(&self) -> bool { self.reveal > 0. || self.up > 0. || self.down > 0. }
 }
 
@@ -140,14 +140,6 @@ pub struct Hud {
 }
 
 impl Hud {
-    // Keep the chosen size through dismissal so the last Agent frames
-    // can drain without the meter springing back under the finger.
-    pub fn side_agent(&mut self, active: bool) {
-        if active || !self.frame.visible() {
-            self.frame.rail.compact = active;
-        }
-    }
-
     pub fn captured(&self) -> bool { self.contact.is_some() }
     pub fn level(&self) -> Option<u32> { self.level }
 
@@ -213,15 +205,8 @@ impl Hud {
             return (true, None);
         }
         let x = (WIDTH as i32 - 1).saturating_sub(x);
-        let rail = self.frame.rail;
-        let height = rail.height();
-        let bottom = rail.bottom();
-        let top = bottom - height;
-        if self.contact.is_none() && (y as f32 - MID).abs() >= rail.room() {
-            return (false, None);
-        }
-        let near_key = (top as i32 - 16..bottom as i32 + 8).contains(&y);
-        let seam = bottom - height * self.level.unwrap_or(0) as f32 / MAX;
+        let near_key = (TOP as i32 - 16..BOTTOM as i32 + 8).contains(&y);
+        let seam = BOTTOM - BAR_HEIGHT * self.level.unwrap_or(0) as f32 / MAX;
         match self.contact {
             // A grab on the fill boundary may become a drag. Wait for
             // intent so picking up a quiet slider never briefly mutes it.
@@ -237,17 +222,17 @@ impl Hud {
                 return (true, self.key(if y < MID as i32 { 1 } else { -1 }, 1, now));
             }
             None if self.frame.reveal > 0.15 && (0..78).contains(&x)
-                && (top as i32 - 24..bottom as i32 + 24).contains(&y) => {}
+                && (TOP as i32 - 24..BOTTOM as i32 + 24).contains(&y) => {}
             None => return (false, None),
             Some(Contact::Button(start) | Contact::Grab(start, _)) if y.abs_diff(start) < 12 => return (true, None),
             _ => {}
         }
         self.virtual_dir = 0;
         self.contact = Some(Contact::Slider);
-        let raw = (bottom - y as f32) / height;
+        let raw = (BOTTOM - y as f32) / BAR_HEIGHT;
         let value = raw.clamp(0., 1.);
         let excess = raw - value;
-        let over = excess * height;
+        let over = excess * BAR_HEIGHT;
         self.pressure = over.signum() * PULL
             * (1. - math::expf(-over.abs() / studio::stretch::REACH));
         let level = (value * MAX + 0.5) as u32;
@@ -397,21 +382,17 @@ impl Hud {
             else { s.advance(if active { 1. } else { 0. }, dt, if active { &PRESS } else { &SNAP }); }
         }
         let reveal = self.reveal.x.max(0.);
-        let rail = self.frame.rail;
-        let pull = self.pull.map(|s| s.x.clamp(-5., PULL + 2.));
         self.frame = Frame {
-            rail,
             reveal: if reveal < 0.003 { 0. } else { reveal },
             drops: self.drops.map(|d| d.x),
-            pull,
+            pull: self.pull.map(|s| s.x.clamp(-5., PULL + 2.)),
             travel: self.travel.map(|s| s.x.clamp(0., 40.)),
             // Follow every step. At a limit the dots stretch farther than
-            // the finger pad so its shoulder can round off before the Agent.
+            // the finger pad so its shoulder can round off near each end.
             follow_y: if tracking {
-                let half = rail.height() * if rail.compact { 0.42 } else { 0.5 };
-                let top = MID - half - 0.35 * pull[0] * rail.stretch();
-                let bottom = MID + half + 0.35 * pull[1] * rail.stretch();
-                let cy = (self.edges[1].x - self.edges[0].x) * 7. * rail.stretch();
+                let top = TOP - 0.35 * self.pull[0].x.clamp(-5., PULL + 2.);
+                let bottom = BOTTOM + 0.35 * self.pull[1].x.clamp(-5., PULL + 2.);
+                let cy = (self.edges[1].x - self.edges[0].x) * 7.;
                 Some(bottom + cy - (bottom - top) * (self.position.x / MAX).clamp(0., 1.))
             } else { None },
             up: self.edges[0].x.max(0.),
@@ -430,8 +411,8 @@ fn over(dst: u32, src: u32, coverage: f32) -> u32 {
     0xff000000u32 | mix(0xff00ff) | mix(0xff00)
 }
 
-fn bulge(offset: f32, flat: f32) -> f32 {
-    let u = (1. - (offset.abs() - flat) / 40.).clamp(0., 1.);
+fn bulge(y: f32, center: f32, flat: f32) -> f32 {
+    let u = (1. - ((y - center).abs() - flat) / 40.).clamp(0., 1.);
     8.5 * u * u * (3. - 2. * u)
 }
 
@@ -462,18 +443,16 @@ impl Frame {
     // Both the droplet necks and the bezel use this contour. Shortening
     // the flat part keeps the original rocker close to the physical key.
     fn rocker(&self, y: f32) -> f32 {
-        let scale = self.rail.scale();
-        let room = self.rail.room() - (y - MID).abs();
-        let t = (room / (16. * scale)).clamp(0., 1.);
-        let extent = if let Some(center) = self.follow_y {
-            bulge((y - center) / scale, 15.) * (self.up + self.down).min(1.)
-        } else {
-            let [up, down] = self.travel.map(|d| d * self.rail.stretch());
-            let pad = |d: f32| if self.rail.compact { 12. } else { 40. - 0.375 * d };
-            (bulge((y - UP_KEY + up) / scale, pad(up)) * self.up)
-                .max(bulge((y - DOWN_KEY - down) / scale, pad(down)) * self.down)
-        };
-        extent * t * t * (3. - 2. * t)
+        if let Some(center) = self.follow_y {
+            // Ease the outer shoulder back into the bezel at an end stop.
+            // Keep the dots and drag endpoints on their original scale.
+            let room = (y - METER[1] as f32).min(METER[3] as f32 - y);
+            let t = (room / 16.).clamp(0., 1.);
+            return bulge(y, center, 15.) * (self.up + self.down).min(1.) * t * t * (3. - 2. * t);
+        }
+        let [up, down] = self.travel;
+        (bulge(y, UP_KEY - up, 40. - 0.375 * up) * self.up)
+            .max(bulge(y, DOWN_KEY + down, 40. - 0.375 * down) * self.down)
     }
 
     /// Clip to just the freshly presented columns. No scratch surface or
@@ -499,16 +478,13 @@ impl Frame {
         let p = self.reveal;
         let opacity = (p * 1.7).min(1.);
         let nudge = self.up.max(self.down);
-        let scale = self.rail.scale();
-        let stretch = self.rail.stretch();
-        let cy = (self.down - self.up) * 7. * stretch;
+        let cy = (self.down - self.up) * 7.;
         let tension = ((self.pull[0] + self.pull[1]) / PULL).clamp(-0.10, 1.);
-        let cap = 0.5 * (BAR_WIDTH - THIN * tension) * scale;
-        let half = self.rail.height() * 0.5 - (1. - p) * 48. * scale - cap;
-        let top = MID + cy - half - self.pull[0] * stretch;
-        let bottom = MID + cy + half + self.pull[1] * stretch;
+        let cap = 0.5 * (BAR_WIDTH - THIN * tension);
+        let top = TOP + cy + (1. - p) * 48. - self.pull[0] + cap;
+        let bottom = BOTTOM + cy - (1. - p) * 48. + self.pull[1] - cap;
         let pitch = (bottom - top) / (MAX - 1.);
-        let radius = (RADIUS - 1.5 * tension) * scale;
+        let radius = RADIUS - 1.5 * tension;
         let inset = INSET + nudge * 9.;
         let guide = INSET + nudge * 8.5 - (1. - p) * 24.;
         // Only visit droplets that can touch this scanline. In the steady
@@ -595,6 +571,7 @@ impl Layer {
     }
 
     pub fn visible(&self) -> bool { self.current.is_some() }
+    pub fn lower_edge(&self) -> u16 { self.current.as_ref().map_or(0, Frame::lower_edge) }
 
     pub fn changed(&self, next: Frame) -> bool {
         self.current != next.visible().then_some(next)

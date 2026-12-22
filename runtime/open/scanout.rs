@@ -843,6 +843,7 @@ fn show_with_flags(gpu_dma: bool) -> Option<u32> {
     m.arg = a.x1 | a.y1 << 16;
     m.data[0] = buf as u8;
     m.data[1] = gpu_dma as u8;
+    m.data[2..4].copy_from_slice(&volume().lower_edge().to_le_bytes());
     let r = m.call(sys::SLOT_DISPLAY);
     super::trusted_ui::note_word(r.value);
     answered(&r);
