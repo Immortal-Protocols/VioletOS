@@ -3727,8 +3727,9 @@ impl Runtime {
     /// fork, and clone without CLONE_VM: a new app slot with a copy of the
     /// caller's memory (procmgr.rs `fork_into`), its descriptors (shared open
     /// files, as on Linux), signal actions and mask, and one thread: the
-    /// caller's, returning 0. It counts against the app limit and never closes
-    /// another app to make room. AArch64: the same, through the A64 fork
+    /// caller's, returning 0. It counts against the app limit; to make room it
+    /// closes an app nobody opened yet (`reclaim_warm`), and for the app in
+    /// front one behind it. AArch64: the same, through the A64 fork
     /// gate (../arch/signal64.rs FORK_HELPER, abi64.rs `fork_gate64`), the
     /// child starting from the caller's whole context.
     fn fork(&mut self, i: usize, slot: usize, exit_signal: u32, flags: u32, ptid: Va, ctid: Va, m: &[u32; 16]) -> Outcome {
@@ -3865,6 +3866,9 @@ impl Runtime {
         let at = signal::place(ctx.sp.into(), &t.alt, false)?;
         let bytes = signal::encode(&ctx, &Info::default(), t.blocked, &t.alt, &signal::Trap::default());
         let (gate, at32) = (u32::try_from(app.space.gate()).ok()?, u32::try_from(at).ok()?);
+        if self.apps[..limit].iter().all(Option::is_some) {
+            self.reclaim_warm();
+        }
         if !self.wr(i, at, &bytes) {
             return None;
         }
@@ -4390,7 +4394,8 @@ impl Runtime {
         if vfork {
             // A slot of its own. Only an app that may start apps (as
             // "launch" needs) closes background apps for it; any other
-            // gets EAGAIN, as fork does, and cannot end other apps.
+            // gets EAGAIN, as fork does, and cannot end other apps but one
+            // that nobody opened yet (`reclaim_warm`).
             let limit = self.app_limit.min(self.untypeds.len());
             let system = self.holds(i, super::policy::Cap::System);
             while system && self.apps[..limit].iter().all(Option::is_some) && self.reclaim_for_slot(Some(i)) {}
@@ -4508,3 +4513,6 @@ fn app_digest(rt: &Runtime, j: usize) -> [u8; 32] {
 pub fn rusage_bytes() -> usize {
     if super::vma::WIDE { super::arch::compat::RUSAGE64 } else { super::arch::compat::RUSAGE32 }
 }
+            if self.apps[..limit].iter().all(Option::is_some) {
+                self.reclaim_warm();
+            }

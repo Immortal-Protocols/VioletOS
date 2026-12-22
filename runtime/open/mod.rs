@@ -1309,6 +1309,18 @@ impl Runtime {
     /// Tear an app down: its threads stop and its memory returns to the pool.
     pub fn reap(&mut self, index: usize) {
         // The programs an installed bundle's program started from its own
+    /// For a new process that finds every slot taken: the app `warm_tick`
+    /// started last, if nobody opened it since. Those are there only to open
+    /// quicker, so any app's process comes before them.
+    pub(crate) fn reclaim_warm(&mut self) {
+        let warm = (0..MAX_APPS).filter(|&n| self.apps[n].as_ref().is_some_and(|a| a.warm));
+        if let Some(n) = warm.max_by_key(|&n| self.apps[n].as_ref().map(|a| a.pid)) {
+            self.close_for_memory(n, "app slot limit");
+            // Whoever starts processes will start more: nothing is warmed for a minute.
+            self.warm_next = sys::now_ns() + 60_000_000_000;
+        }
+    }
+
         // bundle (a browser's network, GPU and render processes) end with
         // it, as an app's processes do: an orphan the lifecycle freezes in
         // the background could never see its connection close and exit.
