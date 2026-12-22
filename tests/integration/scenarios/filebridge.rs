@@ -541,3 +541,24 @@ fn a_file_takes_the_name_of_a_folder_that_was_moved() {
     }
     assert_eq!((at(&mut rt, 1, "/data/weather.tmp"), at(&mut rt, 1, "/data/weather.now")), (String::new(), "cloudy".to_string()));
 }
+
+#[test]
+fn a_file_does_not_replace_a_folder() {
+    let (mut rt, b) = fb::phone_with(65_536, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    for d in ["", "/bin", "/full"] {
+        assert_eq!(rt.fs.mkdir_as(&me, &format!("/data/notes{d}")), Ok(()), "{d}");
+    }
+    put(&mut rt, 0, "/data/notes/f", b"precious");
+    put(&mut rt, 0, "/data/notes/full/x", b"inside");
+    assert!(fb::data::sync(&mut rt.fs));
+    for to in ["/data/notes/bin", "/data/notes/full", "/data/notes"] {
+        assert_eq!(rt.fs.rename_as(&me, "/data/notes/f", to), Err(-21), "{to}");
+    }
+    fb::restart(&b, &mut rt);
+    assert_eq!((at(&mut rt, 0, "/data/notes/f"), at(&mut rt, 0, "/data/notes/full/x")), ("precious".to_string(), "inside".to_string()));
+    // The same outside /data.
+    assert_eq!(rt.fs.mkdir_as(&me, "/tmp/dir"), Ok(()));
+    assert!(rt.fs.local_mut().replace("/tmp/x", b"x", 1));
+    assert_eq!(rt.fs.rename_as(&me, "/tmp/x", "/tmp/dir"), Err(-21));
+}

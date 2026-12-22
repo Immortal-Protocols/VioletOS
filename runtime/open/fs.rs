@@ -397,6 +397,9 @@ impl Fs {
         if !self.dirs.contains(parent(to)) {
             return Err(super::syscall::ENOENT);
         }
+        if self.is_dir(to) {
+            return Err(super::syscall::EISDIR);
+        }
         if !keepable(to) {
             return Err(ENAMETOOLONG);
         }
