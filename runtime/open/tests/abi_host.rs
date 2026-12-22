@@ -795,6 +795,17 @@ fn orphans_go_to_the_nearest_ancestor_that_takes_them() {
 }
 
 #[test]
+fn an_orphan_that_went_with_its_parent_can_be_waited_for() {
+    let child = |status| Child { pid: 41, status, exit_signal: SIGCHLD, group: 20 };
+    assert_eq!(orphan_status(&child(None), true), None, "it runs on");
+    assert_eq!(orphan_status(&child(Some(exited(3))), false), Some(exited(3)), "a zombie, as it ended");
+    // The parent was killed between vfork and its child's execve.
+    let status = orphan_status(&child(None), false);
+    assert_eq!(status, Some(signaled(SIGKILL, false)));
+    assert_eq!(wait_pick(&[child(status)], -1, 10), Ok(Some(0)), "wait4(-1) does not wait for ever");
+}
+
+#[test]
 fn a_stat_line_has_the_fields_where_linux_has_them() {
     let line = stat_line(&table()[2], "a (long) program name", 'S', 3);
     let (head, rest) = line.trim_end().rsplit_once(')').unwrap();

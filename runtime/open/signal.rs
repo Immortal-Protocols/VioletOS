@@ -581,6 +581,12 @@ pub fn exited(code: i32) -> u32 {
 pub fn signaled(sig: u32, core: bool) -> u32 {
     (sig & 0x7f) | if core { 0x80 } else { 0 }
 }
+/// The wait status of a child whose parent has ended, for the process that
+/// takes it over; None: it runs on. One that is not `there` any more was a
+/// vfork child before its execve, a thread of that parent, and went with it.
+pub fn orphan_status(c: &Child, there: bool) -> Option<u32> {
+    c.status.or_else(|| (!there).then(|| signaled(SIGKILL, false)))
+}
 /// SIGCHLD's si_code and si_status for a wait status.
 pub fn child_code(status: u32) -> (i32, u32) {
     if status & 0x7f == 0 {

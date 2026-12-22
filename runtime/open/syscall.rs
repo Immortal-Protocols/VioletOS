@@ -4196,7 +4196,9 @@ impl Runtime {
         };
         let reaper = signal::adopter(&self.process_table(), ppid);
         for c in children {
-            if let Some((k, None)) = self.find_pid(c.pid).filter(|_| c.status.is_none()) {
+            let at = self.find_pid(c.pid);
+            let status = signal::orphan_status(c, at.is_some());
+            if let Some((k, None)) = at.filter(|_| status.is_none()) {
                 let s = self.swapped_slot(k);
                 self.unswapped(k, s, |rt| rt.apps[k].as_mut().unwrap().sig.ppid = reaper);
             }
@@ -4206,7 +4208,7 @@ impl Runtime {
                     let kept = &mut rt.apps[r].as_mut().unwrap().sig.children;
                     if signal::room_for_child(kept) {
                         kept.push(signal::Child { status: None, exit_signal: signal::SIGCHLD, ..*c });
-                        if let Some(status) = c.status {
+                        if let Some(status) = status {
                             rt.child_ended(r, c.pid, status);
                         }
                     }
