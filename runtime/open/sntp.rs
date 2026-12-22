@@ -349,6 +349,16 @@ impl Client {
         }
     }
 
+    /// A Wi-Fi join can replace LTE without an offline interval. Don't carry
+    /// the old route's retry delay onto the new one. poll still enforces the
+    /// per-server minimum interval, including across repeated link changes.
+    pub fn wifi_joined(&mut self, now_ns: u64) {
+        if !self.wall.synced {
+            self.failures = 0;
+            self.next_ns = now_ns.saturating_add(SETTLE_NS);
+        }
+    }
+
     pub fn poll(&mut self, now_ns: u64, online: bool) -> Do {
         if let Some(r) = &self.round {
             let answered = r.servers.iter().all(|s| matches!(s, Server::Closed { .. }));
