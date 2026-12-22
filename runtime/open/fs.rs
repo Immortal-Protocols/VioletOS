@@ -387,6 +387,17 @@ impl Fs {
         })
     }
 
+    /// renameat2's flags, `taken` saying whether both names are there:
+    /// RENAME_NOREPLACE leaves a name that is taken alone. Any other is
+    /// refused, and programs then do without it.
+    pub fn rename_flags(flags: u32, taken: impl FnOnce() -> bool) -> Result<(), i32> {
+        match flags {
+            0 => Ok(()),
+            1 if taken() => Err(super::syscall::EEXIST),
+            1 => Ok(()),
+            _ => Err(EINVAL),
+        }
+    }
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
         if self.is_dir(from) {
             return self.rename_dir(from, to);

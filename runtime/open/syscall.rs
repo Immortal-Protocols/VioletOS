@@ -1138,6 +1138,8 @@ impl Runtime {
                 // Violet Shield: a rename changes both names and takes the contents along.
                 if let Some(o) = self.gate_rename(i, &from, &to) { return o; }
                 if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return Done(e); } // policy
+                let there = |p: &str| self.fs.stat_as(&self.who(i, p), p).is_some();
+                if let Err(e) = fs::Fs::rename_flags(if n == 382 { a[4] } else { 0 }, || there(&from) && there(&to)) { return Done(e); }
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
                 let kept = if from == to { None } else { self.keep_open(i, &to) };
                 Done(match self.fs.rename_as(&who, &from, &to) {

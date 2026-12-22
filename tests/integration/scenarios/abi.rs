@@ -81,6 +81,31 @@ fn sigkill_and_sigstop_cannot_be_caught() {
 }
 
 #[test]
+fn renameat2_replaces_nothing_when_told_so() {
+    let (mut w, i) = phone();
+    let mut p = w.app(i);
+    let at = i64::from(AT_FDCWD) as u64;
+    let mut rename = |from: &str, to: &str, flags: u64| {
+        assert_eq!((p.write_file("/data/csig.a", b"A"), p.write_file("/data/csig.b", b"B")), (Ok(()), Ok(())));
+        let (f, t) = (p.string(0, from), p.string(0x800, to));
+        let r = p.syscall64(276, [at, u64::from(f), at, u64::from(t), flags, 0]);
+        let kept = [p.read_file("/data/csig.a"), p.read_file("/data/csig.b")].map(|r| r.unwrap_or_default());
+        let _ = p.unlink("/data/csig.c");
+        (r as i32, kept)
+    };
+    let both = [b"A".to_vec(), b"B".to_vec()];
+    // RENAME_NOREPLACE: a taken name stays, a free one is given.
+    assert_eq!(rename("/data/csig.a", "/data/csig.b", 1), (crate::open::syscall::EEXIST, both.clone()));
+    assert_eq!(rename("/data/csig.none", "/data/csig.b", 1), (ENOENT, both.clone()));
+    assert_eq!(rename("/data/csig.a", "/data/csig.c", 1), (0, [vec![], b"B".to_vec()]));
+    // RENAME_EXCHANGE and the rest: not known, and nothing is lost.
+    for flags in [2, 3, 4, 1 << 31] {
+        assert_eq!(rename("/data/csig.a", "/data/csig.b", flags), (EINVAL, both.clone()), "{flags}");
+    }
+    assert_eq!(rename("/data/csig.a", "/data/csig.b", 0), (0, [vec![], b"A".to_vec()]));
+}
+
+#[test]
 fn an_app_signals_itself_and_its_descendants_only() {
     // cproc: the kill rule, a child killed by a signal and its wait status.
     let (mut w, parent) = phone();
