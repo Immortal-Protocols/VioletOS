@@ -492,6 +492,17 @@ impl Saver {
     /// then the commit, without waiting for Storage when the port can send.
     fn pass_wanted(&mut self, v: &mut dyn View, port: &mut dyn Port) -> u32 {
         let scope = self.wants[0].scope.clone();
+        // With its requests used up it hears what failed, as from `sync`: some
+        // name may always be due again. It goes on if nothing failed (a large
+        // file), or while removals may still make the room there was not.
+        if self.wants[0].used >= SYNC {
+            let why = self.why_not_all(scope.as_deref());
+            let more_room = why != Why::Io && v.changed().iter().any(|p| self.ready_for(v, p, true));
+            if why != Why::Later && !more_room {
+                self.give(0, Err(why));
+                return 0;
+            }
+        }
         self.make_way(v, scope.as_deref());
         let mut used = self.run_sending(v, port, PASS, scope.as_deref(), true);
         self.wants[0].used += used;

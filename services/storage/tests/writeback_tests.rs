@@ -1274,6 +1274,59 @@ fn syncs_of_several_apps_are_all_answered() {
     assert_eq!(p.w.tree(), f.kept());
 }
 
+/// An app with more names that cannot be saved than there are passes in the
+/// longest wait, so that one of them is always due again, and an app that goes
+/// on renaming: the sync of the one is answered, and the next in line too.
+#[test]
+fn an_apps_sync_is_answered_whatever_fails_and_whoever_renames() {
+    for (code, why) in [(EDQUOT, Why::Quota), (EIO, Why::Io)] {
+        let dev = disk(4096);
+        let (mut s, mut f, mut p) = late(&dev, 0);
+        f.write("/data/w.a", b"a");
+        assert_eq!(s.sync(&mut f, &mut p, None).0, Ok(()));
+        for k in 0..600 {
+            f.write(&format!("/data/n.{k}"), b"n");
+        }
+        (p.w.fail, p.w.code) = (Some((PUT, usize::MAX, false)), code);
+        assert!(s.want(&mut f, 1, None).is_none());
+        s.rename(&mut f, &mut p, "/data/w.a", "/data/w.b").unwrap();
+        assert!(s.want(&mut f, 2, Some("/data/w.b")).is_none());
+        let mut answers = vec![];
+        for k in 1..2 * SYNC {
+            s.pass(&mut f, &mut p);
+            answers.extend([1, 2].into_iter().filter_map(|id| Some((id, s.take_answer(id)?.0))));
+            if k % 20 == 0 {
+                let (from, to) = if k % 40 == 0 { ("/data/w.a", "/data/w.b") } else { ("/data/w.b", "/data/w.a") };
+                s.rename(&mut f, &mut p, from, to).unwrap();
+            }
+        }
+        assert_eq!(answers, [(1, Err(why)), (2, Ok(()))]);
+    }
+}
+
+/// An app at its quota that removes old files for a large one: its sync does not
+/// say that there is no room while some of them are still to go.
+#[test]
+fn an_apps_sync_waits_for_the_room_that_removals_make() {
+    let dev = disk(4096);
+    let (mut s, mut f, mut p) = late(&dev, 0);
+    let share = p.w.c.call(STATFS, 0, 0, 0, "", "", "app", &[]).map(|r| le32(&r.1, 20)).unwrap() as usize * 4096;
+    for k in 0..16 {
+        f.write(&format!("/data/app.{k}"), &vec![k; share / 16 - 8192]);
+    }
+    assert_eq!(s.sync(&mut f, &mut p, None).0, Ok(()));
+    for k in 0..16 {
+        f.unlink(&format!("/data/app.{k}"));
+    }
+    f.write("/data/app.new", &vec![b'n'; share * 9 / 10]);
+    let answers = [1, 2].map(|id| {
+        assert!(s.want(&mut f, id, Some("/data/app.new")).is_none());
+        wait_for(&mut s, &mut f, &mut p, id, 2000).map(|a| a.0 .0)
+    });
+    assert_eq!(answers, [Some(Err(Why::Later)), Some(Ok(()))], "more requests than one call may send");
+    assert_eq!(p.w.tree(), f.kept());
+}
+
 /// The same bytes under a name again, when the volume no longer has them
 /// there: they are sent. (A file is skipped only while what `stored` says of
 /// its name is so.)
