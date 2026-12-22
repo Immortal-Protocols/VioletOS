@@ -2903,6 +2903,16 @@ impl Runtime {
                 let r = self.write(i, *fd, *buf, *len, None);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
+            Wait::SendMsg { fd, buf, len, rights } => {
+                let r = self.write(i, *fd, *buf, *len, None);
+                if r == super::syscall::EAGAIN {
+                    return None;
+                }
+                if r >= 0 {
+                    self.push_unix_fds(i, *fd, rights.clone());
+                }
+                Some(r)
+            }
             Wait::Read { fd, buf, len } => {
                 let r = self.read_now(i, *fd, *buf, *len);
                 (r != super::syscall::EAGAIN).then_some(r)

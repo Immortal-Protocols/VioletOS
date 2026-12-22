@@ -1057,6 +1057,14 @@ impl Runtime {
         r
     }
 
+    pub(super) fn push_unix_fds(&mut self, i: usize, fd: i32, rights: Vec<super::FileRef>) {
+        if let Some(sock) = self.socket_file(i, fd) {
+            if let Some((ref tx, _)) = sock.borrow().unix_fds {
+                tx.borrow_mut().push_back(rights);
+            }
+        }
+    }
+
     /// sendmsg and recvmsg: the address and the first buffer of the vector.
     pub(super) fn message_call(&mut self, i: usize, fd: i32, msg: Va, flags: u32, send: bool) -> Outcome {
         // struct msghdr and struct iovec in the app's ABI (../arch/compat.rs):
@@ -1092,17 +1100,19 @@ impl Runtime {
                 let carrier = self.socket_file(i, fd).and_then(|s| s.borrow().unix_fds.clone());
                 for raw_fd in fds {
                     let Some(f) = self.file(i, raw_fd) else { return Done(EBADF) };
-                    // An AF_UNIX socket may travel (Ladybird hands every new IPC
-                    // connection to the other process this way), but not into
-                    // its own connection: queued there, it would keep itself
-                    // alive (an Rc cycle Linux's garbage collector would find).
-                    if let (Some((tx, rx)), Some((ctx, crx))) = (f.borrow().unix_fds.as_ref(), carrier.as_ref()) {
-                        let same = |a: &super::device::FdQueue, b: &super::device::FdQueue| alloc::rc::Rc::ptr_eq(a, b);
-                        if same(tx, ctx) || same(tx, crx) || same(rx, ctx) || same(rx, crx) {
-                            return Done(EOPNOTSUPP);
+                    if let Some((ctx, crx)) = carrier.as_ref() {
+                        // An AF_UNIX socket may travel (Ladybird hands every new IPC
+                        // connection to the other process this way), but not into
+                        // its own connection: queued there, it would keep itself
+                        // alive (an Rc cycle Linux's garbage collector would find).
+                        if let Some((tx, rx)) = f.borrow().unix_fds.as_ref() {
+                            let same = |a: &super::device::FdQueue, b: &super::device::FdQueue| alloc::rc::Rc::ptr_eq(a, b);
+                            if same(tx, ctx) || same(tx, crx) || same(rx, ctx) || same(rx, crx) {
+                                return Done(EOPNOTSUPP);
+                            }
                         }
+                        rights.push(f);
                     }
-                    rights.push(f);
                 }
             }
             let to = if name != 0 {
@@ -1115,14 +1125,12 @@ impl Runtime {
             };
             let r = self.send_call(i, fd, base, len, flags, to);
             if !rights.is_empty() {
-                if let Done(n) = r {
-                    if n >= 0 {
-                        if let Some(sock) = self.socket_file(i, fd) {
-                            if let Some((ref tx, _)) = sock.borrow().unix_fds {
-                                tx.borrow_mut().push_back(rights);
-                            }
-                        }
+                match r {
+                    Block(Wait::Send { fd, buf, len }, deadline) => {
+                        return Block(Wait::SendMsg { fd, buf, len, rights }, deadline);
                     }
+                    Done(n) if n >= 0 => self.push_unix_fds(i, fd, rights),
+                    _ => {}
                 }
             }
             r

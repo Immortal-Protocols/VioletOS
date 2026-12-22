@@ -217,6 +217,7 @@ pub enum Wait {
     /// A blocking connect, or a send waiting for room in the socket's ring.
     Connect { fd: i32 },
     Send { fd: i32, buf: vma::Va, len: u32 },
+    SendMsg { fd: i32, buf: vma::Va, len: u32, rights: Vec<FileRef> },
     /// Held by a Violet Shield freeze; answered with EACCES when the app thaws.
     Frozen,
     /// A call that finished while its app was frozen (lifecycle or Shield):
@@ -1664,7 +1665,7 @@ impl Runtime {
                 let result = match wait {
                     Wait::Futex { .. } => syscall::ETIMEDOUT,
                     Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep | Wait::Yield => 0,
-                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Audio { .. } | Wait::Send { .. } => syscall::EAGAIN,
+                    Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Audio { .. } | Wait::Send { .. } | Wait::SendMsg { .. } => syscall::EAGAIN,
                     Wait::Accept { .. } => syscall::EAGAIN,
                     Wait::Connect { .. } => -110,
                     Wait::Frozen | Wait::Consent { .. } => syscall::EACCES,
@@ -1708,7 +1709,7 @@ impl Runtime {
         };
         let followed = match w {
             Wait::Futex { .. } | Wait::Sleep | Wait::Signal | Wait::Frozen => true,
-            Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::RecvMsg { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
+            Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::RecvMsg { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::SendMsg { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
             Wait::Poll { fds, .. } => fds.iter().all(|&(f, _)| f < 0 || fd(f, &mut out)),
             Wait::Epoll { epfd, .. } => match app.fds.get(*epfd as usize) {
                 Some(Some(e)) => {
