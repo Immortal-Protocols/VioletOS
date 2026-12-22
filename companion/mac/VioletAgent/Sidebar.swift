@@ -453,6 +453,9 @@ struct AgentShell<PhonePage: View>: View {
                          theme: $theme, texture: $texture, stamp: stamp, updater: updater,
                          cloudConnected: state.chatGPT == true, connectCloud: actions.connectCloud ?? actions.signIn,
                          signOutCloud: actions.signOut,
+                         antigravityConnected: state.antigravity == true || host.antigravitySignIn == .signedIn,
+                         connectAntigravity: actions.connectAntigravity ?? { host.signInToAntigravity() },
+                         signOutAntigravity: actions.signOutAntigravity ?? { host.signOutOfAntigravity() },
                          openUpdate: updater.beginInstallFromSidebar)
         case .builder(let id):
             let catalog = coexistingApps
@@ -1000,7 +1003,11 @@ private struct SettingsPage: View {
     let connectCloud: (() -> Void)?
     /// signs this Mac out of ChatGPT, when it can be done from here
     var signOutCloud: (() -> Void)? = nil
+    var antigravityConnected: Bool = false
+    var connectAntigravity: (() -> Void)? = nil
+    var signOutAntigravity: (() -> Void)? = nil
     let openUpdate: () -> Void
+    @ObservedObject private var host = AppDelegate.shared
 
     private enum Section: String, CaseIterable {
         case look = "Look"
@@ -1081,10 +1088,28 @@ private struct SettingsPage: View {
     }
 
     private var cloudModels: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ModelsSectionHeading("ChatGPT account")
+        let effective = host.effectiveCloudProvider
+        let bothConnected = cloudConnected && antigravityConnected
+        return VStack(alignment: .leading, spacing: 8) {
+            ModelsSectionHeading("Cloud accounts")
                 .frame(minHeight: 22)
-            ModelsAccountRow(connected: cloudConnected, connect: connectCloud, signOut: signOutCloud)
+            ModelsAccountRow(
+                connected: cloudConnected,
+                isDefault: cloudConnected && effective == .codex,
+                makeDefault: bothConnected ? { host.setDefaultCloudProvider(.codex) } : nil,
+                connect: connectCloud,
+                signOut: signOutCloud
+            )
+            ModelsAccountRow(
+                title: "Google Antigravity",
+                subtitle: "Gemini and partner models for chat, voice, and app builds",
+                connected: antigravityConnected,
+                isDefault: antigravityConnected && effective == .antigravity,
+                makeDefault: bothConnected ? { host.setDefaultCloudProvider(.antigravity) } : nil,
+                connect: host.antigravityInstalled ? connectAntigravity : nil,
+                install: host.antigravityInstalled ? nil : { host.installAntigravity() },
+                signOut: signOutAntigravity
+            )
         }
     }
 

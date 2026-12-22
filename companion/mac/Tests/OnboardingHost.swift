@@ -110,6 +110,15 @@ struct OnboardingHost {
         screen.chatGPT = .signedIn("me@example.com")
         check(screen.primary == .go && screen.line(for: .chatGPT).contains("me@example.com") && !screen.offersLater, "signed in: continue")
         check(ModelPath.both.wantsLocal && ModelPath.both.wantsChatGPT && !ModelPath.local.wantsChatGPT && !ModelPath.chatGPT.wantsLocal, "what each choice wants")
+        var agyScreen = OnboardingScreen(support: .supported, chatGPT: .unavailable, antigravity: .signedOut, cloudProvider: .antigravity, pick: .both)
+        check(agyScreen.available(.both) && agyScreen.available(.chatGPT), "Cloud and Both work when only Antigravity is available")
+        check(agyScreen.primary == .connect && agyScreen.primaryTitle == "Connect Google Antigravity", "Both + Antigravity connects Antigravity")
+        check(agyScreen.line(for: .both).contains("Google Antigravity"), "Both subtitle names selected cloud provider")
+        agyScreen.antigravity = .signedIn("you@gmail.com")
+        check(agyScreen.primary == .go && agyScreen.line(for: .chatGPT).contains("you@gmail.com"), "Antigravity signed in continues")
+        check(OnboardingScreen.resolveCloud(.codex, chatGPT: .unavailable, antigravity: .signedOut) == .antigravity, "falls back to available cloud provider")
+        let installScreen = OnboardingScreen(support: .supported, chatGPT: .signedOut, antigravity: .unavailable, cloudProvider: .antigravity, pick: .both)
+        check(installScreen.primary == .install && installScreen.primaryTitle == "Install Google Antigravity" && installScreen.offersLater, "offers Install when agy is not yet installed")
 
         // the sidebar's word
         var local = OnboardingRecord(); local.done = true; local.path = .local
