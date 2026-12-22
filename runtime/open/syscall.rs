@@ -1508,6 +1508,7 @@ impl Runtime {
                 Kind::Screen
             }
             "/dev/violet/events" => Kind::Events,
+            "/dev/violet/clipboard" => Kind::Clipboard,
             "/dev/violet/sys" => Kind::Sys { pending: Vec::new() },
             "/dev/violet/usb-serial" => {
                 let pid = self.apps[i].as_ref().unwrap().pid;
@@ -1744,6 +1745,7 @@ impl Runtime {
             // Commands are lines: a batch longer than RW_SLICE is refused
             // whole, never cut inside a line and run as two commands.
             Kind::Sys { .. } | Kind::Bio { .. } if len > super::device::RW_SLICE => return EINVAL,
+            Kind::Clipboard if len as usize > super::clipboard::MAX => return EINVAL,
             Kind::UsbSerial(_) => len.min(64),
             Kind::Vpn { .. } if len > 1473 => return -90,
             // One call moves at most RW_SLICE: the count comes back short and
@@ -1763,6 +1765,14 @@ impl Runtime {
                 len as i32
             }
             Kind::Null | Kind::Random => len as i32,
+            Kind::Clipboard => {
+                let front = self.edit_pid(i);
+                if flags & 3 == 0 || !self.clipboard.write(front, &data, sys::now_ns()) {
+                    return EACCES;
+                }
+                self.edit_feedback("commit");
+                len as i32
+            }
             Kind::UsbSerial(port) => {
                 if !self.serial_in_front(i, port.pid) || self.quarantined(i) || !self.holds(i, super::policy::Cap::UsbSerial) {
                     return EACCES;
@@ -4403,6 +4413,7 @@ impl Runtime {
     /// The first thread of an execve'd program, with the caller's mask and
     /// pending signals.
     fn exec_start(&mut self, j: usize, pid: u32, loaded: super::procmgr::Loaded, blocked: u64, pending: Vec<Info>, program: &str) {
+        if self.foreground == Some(j) { self.clipboard.blur(); }
         #[cfg(not(target_arch = "aarch64"))]
         let started = match (u32::try_from(loaded.sp), u32::try_from(loaded.entry)) {
             (Ok(sp), Ok(entry)) => self.spawn(j, pid, sys::Regs { sp, ..Default::default() }, entry),

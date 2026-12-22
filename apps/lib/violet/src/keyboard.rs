@@ -3,6 +3,8 @@
 //! lost, a touch is weighed rather than taken at its word, and a letter is written when
 //! the finger lifts. Every printable ASCII character can be typed: the reference's two
 //! layers and, behind the `#+=` key it draws, the signs they leave out.
+mod trackpad;
+pub use trackpad::Pad;
 use std::cell::OnceCell;
 use std::time::{Duration, Instant};
 
@@ -60,6 +62,7 @@ struct Held {
 
 #[derive(Default)]
 pub struct Keyboard {
+    pad: trackpad::Trackpad,
     address: bool,
     typeface: OnceCell<Typography>,
     action: Option<&'static str>,
@@ -67,6 +70,8 @@ pub struct Keyboard {
     pub shift: Shift,
     /// Take every touch at its word: codes and passwords.
     pub exact: bool,
+    /// Passwords use a neutral callout and never contribute prediction context.
+    private: bool,
     held: Option<Held>,
     /// The letter above the finger stays a moment after the finger has lifted.
     shown: Option<(Key, Instant)>,
@@ -319,6 +324,7 @@ impl Keyboard {
 
     /// Let it fall back under the edge.
     pub fn hide(&mut self) {
+        self.cancel_touch();
         self.shown_once = true;
         self.glide(1.0);
     }
@@ -384,6 +390,14 @@ impl Keyboard {
         Self { action: Some(label), ..Self::default() }
     }
 
+    /// Suppress prediction and show a dot in the callout while editing a secret.
+    pub fn set_private(&mut self, private: bool) {
+        if private != self.private {
+            self.cancel_touch();
+            self.private = private;
+        }
+    }
+
     /// Exact targets: the key under a point, with no weighing (device pixels).
     pub fn key_at(&self, x: i32, y: i32) -> Option<Key> {
         if y < TOP {
@@ -403,9 +417,9 @@ impl Keyboard {
     /// Which key a touch that fell at (x, y) meant: steps 1 to 5 of HANDOFF 5.7.
     fn read(&self, x: f32, y: f32, context: &str) -> Option<Key> {
         let all = keys(self.page, self.address);
-        let y = if self.exact { y } else { y - LIFT };
+        let y = if self.exact || self.private { y } else { y - LIFT };
         let hit = nearest(&all, x, y, false)?;
-        if is_letter(hit) && self.page == Page::Letters && !self.exact {
+        if is_letter(hit) && self.page == Page::Letters && !self.exact && !self.private {
             return meant(&all, x, y, likely(context).as_ref()).or(Some(hit));
         }
         Some(hit)
@@ -413,13 +427,14 @@ impl Keyboard {
 
     /// A touch on the keyboard. Hand it every touch that begins on the tray (device pixels)
     /// and the text before the caret; it returns the keys to apply with `press`, in order: a
-    /// letter when the finger lifts (or when a second finger comes down), space, delete and
+    /// letter when the finger lifts (or when a second finger comes down), a space on release, delete and
     /// the action key at once. Shift and the layer key are handled here and not returned.
     pub fn touch(&mut self, kind: u16, x: i32, y: i32, context: &str) -> Vec<Key> {
         // (read against the keys where they are drawn: while the tray rises they are lower)
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE - self.drop());
         let mut out = Vec::new();
         let now = Instant::now();
+        if self.space_touch(kind, x, y, now, &mut out) { return out; }
         match kind {
             TOUCH_DOWN => self.down(x, y, context, now, &mut out),
             TOUCH_MOVE => {
@@ -475,7 +490,12 @@ impl Keyboard {
         }
         // (what has just been written counts for the weighing of this touch)
         let written: String = out.iter().filter_map(|k| if let Key::Char(c) = k { Some(*c) } else { None }).collect();
-        let Some(key) = self.read(x, y, &format!("{context}{written}")) else { return };
+        let key = if self.private || self.exact {
+            self.read(x, y, "")
+        } else {
+            self.read(x, y, &format!("{context}{written}"))
+        };
+        let Some(key) = key else { return };
         // every key is felt as it goes down (keyboard.js: one tick on pointerdown)
         fp::feel::haptic("tick");
         let mut held = Held { key: Some(key), from: (x, y), last: (x, y), aimed: false, repeat: None, words: None, gone: false };
@@ -493,6 +513,7 @@ impl Keyboard {
                 held.repeat = Some(now + REPEAT_AFTER);
                 held.words = Some(now + WORDS_AFTER);
             }
+            Key::Space => self.arm_space(now),
             _ => out.push(key),
         }
         self.held = Some(held);
@@ -508,7 +529,7 @@ impl Keyboard {
     /// `tick` as at `now`: an application's tests drive a held key with it, with no sleep.
     pub fn tick_at(&mut self, now: Instant) -> (Vec<Key>, bool) {
         let mut out = Vec::new();
-        let mut redraw = false;
+        let mut redraw = self.update_pad(now);
         if let Some(held) = self.held.as_mut() {
             // letters at first, then whole words: each repeat is one or the other, by when it falls
             while let Some(at) = held.repeat.filter(|at| *at <= now) {
@@ -527,16 +548,15 @@ impl Keyboard {
     /// The finger was taken away with no lift (Home's gesture, the screen lost the front): the
     /// key under it is let go and writes nothing, and a held delete stops.
     pub fn cancel(&mut self) {
-        self.held = None;
-        self.pressed = None;
-        self.shown = None;
+        self.cancel_touch();
     }
 
     /// When `tick` next has something to do, if it has.
     pub fn next_tick(&self) -> Option<Instant> {
         let repeat = self.held.and_then(|h| h.repeat);
         let linger = self.shown.filter(|_| self.held.is_none()).map(|(_, until)| until);
-        [repeat, linger].into_iter().flatten().min()
+        let fade = self.pad.fade.moving().then(Instant::now);
+        [repeat, linger, self.pad.deadline, fade].into_iter().flatten().min()
     }
 
     /// Apply a key to the text. Returns false for a key that changed nothing.
@@ -569,7 +589,7 @@ impl Keyboard {
                     return false;
                 }
                 // (codes, passwords and addresses are taken as typed)
-                let sentences = !self.exact && !self.address;
+                let sentences = !self.private && !self.exact && !self.address;
                 if sentences && last_space.is_some_and(|at| now.saturating_duration_since(at) <= DOUBLE_SPACE) && end_sentence(text) {
                     self.shift = Shift::Once;
                     self.auto_shift = true;
@@ -589,7 +609,11 @@ impl Keyboard {
                     self.shift = Shift::Off;
                 }
             }
-            Key::Back => return text.pop().is_some(),
+            Key::Back => {
+                use unicode_segmentation::UnicodeSegmentation;
+                let Some((at, _)) = text.grapheme_indices(true).next_back() else { return false };
+                text.truncate(at);
+            }
             Key::BackWord => return delete_word(text),
             Key::Go => return false,
             Key::Shift => {
@@ -680,6 +704,10 @@ impl Keyboard {
                 }
             };
             let ink = if dark { if strong { 0xFF000000 } else { 0xFFFFFFFF } } else if studio { if strong { 0xFFFFFFFF } else { 0xFF0F0F0F } } else if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
+            let fade = self.pad.fade.value.clamp(0., 1.);
+            let cap = if studio { if dark { DARK.key } else { 0xFFFFFFFF } } else { boxes.key };
+            let bg = crate::mix(bg, crate::mix(cap, tray, 0.38), fade);
+            let ink = crate::mix(ink, bg, fade);
             // a pressed key is drawn a little smaller and is still the same target
             let k = if down && !studio { 0.94 } else { 1.0 }; // (Studio: no shrink, the callout says it)
             c.round_rect(fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k), CORNER * fp::SCALE, bg);
@@ -712,13 +740,17 @@ impl Keyboard {
             // a letter stands in the middle of its key by its body, not by its line: 1 px up
             let (style, lift) = if studio { (fp::Style { mono: false, size: if function { ik::FN_LETTER } else { ik::LETTER }, line: 24.0, weight: 400, tracking_em: 0.0, uppercase: false }, if function { 0.0 } else { 2.0 }) } // (letters' line box 5.25 under the key's top, as owner-wifi-password measures)
                 else if function { (fp::t().caption.into(), 0.0) } else { (fp::t().heading.into(), grid::SEAM_TIGHT / 2.0) };
-            fonts.label_mid(c, style, label, x, x + w, my - style.line / 2.0 - lift, ink);
+            if studio && function {
+                fonts.key_label(c, style, label, fp::bounds(x, y, w, h), ink);
+            } else {
+                fonts.label_mid(c, style, label, x, x + w, my - style.line / 2.0 - lift, ink);
+            }
         }
         // the letter under the finger, shown above it: the finger hides the key it is on
-        if let Some((key, _)) = self.shown {
+        if let Some(key) = self.shown.map(|(key, _)| key).or_else(|| self.pressed.filter(|k| is_letter(*k))) {
             if studio {
                 if let (Some(&(_, x, y, w, h)), Key::Char(ch)) = (all.iter().find(|k| k.0 == key), key) {
-                    let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
+                    let text = if self.private { "•".to_owned() } else if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
                     balloon(c, fonts, x, y + drop, w, h, &text, studio && asked_dark);
                 }
                 c.set_shift_y(shift);
@@ -730,7 +762,7 @@ impl Keyboard {
                 let py = y + drop - GAP - ph;
                 c.round_rect(fp::bounds(px, py, pw, ph), CORNER * fp::SCALE, ground.strong);
                 if let Key::Char(ch) = key {
-                    let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
+                    let text = if self.private { "•".to_owned() } else if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
                     fonts.label_mid(c, fp::t().title, &text, px, px + pw, py + (ph - fp::t().title.line) / 2.0, ground.on_strong);
                 }
             }
@@ -746,10 +778,10 @@ fn shift_glyph(c: &mut Canvas, mx: f32, my: f32, on: bool, ink: crate::canvas::C
     let p = |x: f32, y: f32| ((mx + (x - 12.0)) * s, (my + (y - 12.0)) * s);
     let pts = [p(12.0, 3.5), p(20.5, 12.0), p(16.0, 12.0), p(16.0, 20.0), p(8.0, 20.0), p(8.0, 12.0), p(3.5, 12.0)];
     if on {
-        let (a, b, c0, d, e, f, g) = (pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6]);
-        c.triangle([[a.0, a.1], [b.0, b.1], [g.0, g.1]], ink);
-        c.triangle([[f.0, f.1], [c0.0, c0.1], [d.0, d.1]], ink);
-        c.triangle([[f.0, f.1], [d.0, d.1], [e.0, e.1]], ink);
+        // The stem is a single solid shape. Overlap the arrow head by two
+        // pixels so neither diagonal nor horizontal antialiasing seams show.
+        c.triangle([[pts[0].0, pts[0].1], [pts[1].0, pts[1].1], [pts[6].0, pts[6].1]], ink);
+        c.fill(fp::bounds(mx - 4., my - 1., 8., 9.), ink);
     }
     for i in 0..pts.len() {
         let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
@@ -821,6 +853,60 @@ mod tests {
     fn at(key: Key) -> (i32, i32) {
         let (_, r) = layout(Page::Letters, false).into_iter().find(|(k, _)| *k == key).unwrap();
         ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+    }
+
+    #[test]
+    fn private_callouts_hide_the_letter_even_when_the_case_changes() {
+        let _look = fp::look::hold_worn();
+        fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]));
+        let mut keys = Keyboard::default();
+        keys.stand();
+        keys.set_private(true);
+        let (x, y) = at(Key::Char('q'));
+        keys.touch(TOUCH_DOWN, x, y, "");
+        let head = |keys: &Keyboard| {
+            let mut c = Canvas::new(720, 1600);
+            keys.draw_with_appearance(&mut c, false, false);
+            c.px[..(y as usize - 50) * 720].to_vec()
+        };
+        let hidden = head(&keys);
+        keys.shift = Shift::Once;
+        assert!(head(&keys) == hidden);
+        keys.set_private(false);
+        assert!(keys.pressed.is_none());
+        assert!(head(&keys) != hidden);
+        keys.touch(TOUCH_DOWN, x, y, "");
+        assert!(head(&keys) != hidden);
+    }
+
+    #[test]
+    fn solid_shift_and_centered_actions() {
+        let mut c = Canvas::new(720, 1600);
+        c.fill(c.bounds(), 0xffffffff);
+        shift_glyph(&mut c, 24., 24., true, 0xff000000);
+        for y in 44..64 {
+            for x in 41..55 {
+                assert_eq!(c.get(x,y), 0xff000000, "shift at {x}, {y}");
+            }
+        }
+        for label in ["search", "return", "done", "go"] {
+            let fonts = Typography::load();
+            let r = layout(Page::Letters, false).into_iter().find(|(key,_)| *key == Key::Go).unwrap().1;
+            c.fill(r, 0xff1c1c1c);
+            let style = fp::Style { mono: false, size: ik::FN_LETTER, line: 24., weight: 400, tracking_em: 0., uppercase: false };
+            fonts.key_label(&mut c, style, label, r, 0xffffffff);
+            let (mut l, mut t, mut right, mut bottom) = (r.x1, r.y1, r.x0, r.y0);
+            for y in r.y0+6..r.y1-6 {
+                for x in r.x0+9..r.x1-9 {
+                    if c.get(x,y) & 255 > 150 {
+                        l=l.min(x); right=right.max(x+1); t=t.min(y); bottom=bottom.max(y+1);
+                    }
+                }
+            }
+            assert!(right>l && bottom>t);
+            assert!((l+right-r.x0-r.x1).abs() <= 3, "{label} x {l} {right}");
+            assert!((t+bottom-r.y0-r.y1).abs() <= 3, "{label} y {t} {bottom}");
+        }
     }
 
     #[test]
@@ -995,10 +1081,10 @@ mod tests {
         assert!(k.touch(TOUCH_DOWN, x, y, "").is_empty());
         assert_eq!(k.shown.map(|s| s.0), Some(Key::Char('h')), "the letter stands above the finger");
         assert_eq!(k.touch(TOUCH_UP, x, y, ""), vec![Key::Char('h')]);
-        // space acts on touch-down
+        // Space is deferred so a hold never needs a compensating deletion.
         let (sx, sy) = at(Key::Space);
-        assert_eq!(k.touch(TOUCH_DOWN, sx, sy, "h"), vec![Key::Space]);
-        assert!(k.touch(TOUCH_UP, sx, sy, "h ").is_empty());
+        assert!(k.touch(TOUCH_DOWN, sx, sy, "h").is_empty());
+        assert_eq!(k.touch(TOUCH_UP, sx, sy, "h"), vec![Key::Space]);
     }
 
     #[test]

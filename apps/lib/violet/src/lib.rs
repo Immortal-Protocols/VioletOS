@@ -3,9 +3,12 @@
 //! 720x1600 canvas, text in the Go fonts, and HTTPS with rustls.
 pub mod agent;
 pub mod camera;
+pub mod clipboard;
 pub mod canvas;
 pub mod compositor;
 pub mod device;
+pub mod editing;
+mod emoji;
 pub mod faceplate;
 pub mod frame;
 pub mod haptic;

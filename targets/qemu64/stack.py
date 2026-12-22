@@ -177,8 +177,10 @@ def build(out):
         with ThreadPoolExecutor(4) as pool:
             f_verify_c = pool.submit(run, common + ["-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding", "-c",
                                                    REPO / "system/package-manager/verify_crypto.c", "-o", "verify-crypto.o"])
+            # ota.rs embeds this version via option_env! in the verified root.
+            # A cached default-v1 object cannot be reused for an OS 20 build.
             f_pkg_v = pool.submit(_cas_rust_step, "pkg-verify", ["--crate-type=lib", "--emit=obj"],
-                                  REPO / "system/package-manager/verify.rs", "package-verify.o", ("VIOLET_PACKAGE_KEYS_RS",))
+                                  REPO / "system/package-manager/verify.rs", "package-verify.o", ("VIOLET_PACKAGE_KEYS_RS", "VIOLET_SYSTEM_VERSION"))
             f_vol = pool.submit(_cas_rust_step, "volume", ["--crate-type=staticlib", "--cfg", "package_volume", "--cfg", "large_catalog"],
                                 REPO / "system/package-manager/volume.rs", "volume.a", ("VIOLET_CATALOG_VOLUME_RS",))
             f_entry = pool.submit(run, common + [f"-DROOT_BYTES={ROOT_BYTES:#x}", "-c", loader / "root64.S", "-o", "supervisor-entry.o"])
