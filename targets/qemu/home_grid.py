@@ -195,7 +195,11 @@ def open_icon(name):
     x, y = HOME_ICONS[name]
     # Setup::needed_for returns Ready in QEMU. Stay within the grid's
     # own scroll range even when an optional agent key adds more room.
-    wanted = min(HOME_SCROLL_LIMIT, max(0, y - 800))
+    # A tile within one row of center is fully visible. A short drag just
+    # to center it can leave Home coasting and consume the following tap.
+    wanted = _home_scroll
+    if abs(y - _home_scroll - 800) > 340:
+        wanted = min(HOME_SCROLL_LIMIT, max(0, y - 800))
     # Home's Scroller::moved absorbs gesture::SLOP (10 logical = 20 output px) before scrolling.
     SLOP_PX = 20
     while abs(wanted - _home_scroll) >= 20:
