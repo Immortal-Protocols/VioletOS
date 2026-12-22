@@ -1239,7 +1239,8 @@ fn main() {
         s.wifi_name = String::from_utf8_lossy(&w.ssid).trim().to_string();
         s.wifi_joining = w.busy.as_deref() == Some("joining");
         let emulator = st.get("emulator").is_some_and(|v| v == "1");
-        s.setup = ui::Setup::needed_for(&w, st.get("paired").map(|v| v == "1"), emulator);
+        let chat = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1") && st.get("chat").is_some_and(|v| v == "1");
+        s.setup = ui::Setup::needed_for(&w, st.get("paired").map(|v| v == "1" || chat), emulator);
         // (9 Dec) the build on Home, as the agent tells it (build.rs)
         s.build = violet::faceplate::building::read();
         s.update = read_update_for_status();

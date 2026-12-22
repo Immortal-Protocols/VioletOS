@@ -1,0 +1,45 @@
+# Violet Agent direct text trial
+
+This opt-in developer image lets the built-in Agent connect to OpenAI over Wi-Fi using [Sign in with ChatGPT for open-source clients](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). The phone remains the OAuth client. It needs the matching Violet Sign In browser installed once. It requires no Mac relay or developer API key for chat. An eligible ChatGPT account and permission to use the plan are required.
+
+Use Settings → Agent → ChatGPT or your Mac → Continue with ChatGPT. With an existing Mac pairing the row reads Open Violet Agent. Always check the host shown in the separate browser before signing in. Cancel returns to Agent. In this trial the account is bound to one verified subject on this installation. Sign out clears local credentials and requests revocation. Reconnect using that same account. The Mac option starts the regular client for that Agent process. Restart Agent to return to the trial.
+
+The trial keeps the current conversation in RAM, sending up to eight turns of context to [Responses](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference). New chat clears it. ChatGPT history is separate. The phone selects the first visible model offered by the plan. Opening an app needs an explicit tap on a matching Home title. The [preview limits](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) exclude transcription. This trial has no microphone, live voice, remote control or app building in direct mode.
+
+## Build
+
+Use a dedicated checkout with the usual VioletOS AArch64 toolchain and ARM64 Docker. Follow the board guide for the factory inputs, Wi-Fi tar and the temporary boot procedure. A first Ladybird build can take a long time. The browser script checks out a pinned port in its own directory, applies the trial changes and packages a chunked bundle. Use a fresh directory or one previously created by the script.
+
+```sh
+port="$PWD/build/violet-auth"
+JOBS=10 tools/chatgpt-trial/build-browser.sh "$port"
+bundle="$port/out/violet-auth.vbdl"
+export VIOLET_AUTH_BROWSER_SHA256="$(python3 tools/chatgpt-trial/pin.py "$bundle")"
+export VIOLET_CHATGPT_TRIAL=1 VIOLET_OPEN_LDSO=1
+make qemu-image
+VIOLET_EMULATOR_BUNDLE="violet-auth:Violet Sign In=$bundle" make emulator
+```
+
+For the Moto G Play 2024 build in the same shell, supply the board guide's Wi-Fi archive.
+
+```sh
+python3 targets/moto-g-play-2024/build.py --wlan-firmware "$PWD/build/wlan-firmware-efs.tar"
+```
+
+After a temporary boot, with the owner's USB access enabled on the intended development handset only, use the board's `fogona-host` to install the exact bundle.
+
+```sh
+build/sel4/fogona/fogona-host --location "$LOCATION" "bundle-push=violet-auth:Violet Sign In" < "$bundle"
+```
+
+No credentials belong in the build, browser arguments, USB transfers or logs. Never copy a Mac token to the handset. The browser has only network access. Its digest covers the chunk hashes. Changing the bundle requires a new digest and OS build. Only the built-in Agent can bind the trial's port 1001 on loopback and only the pinned browser can connect. The Agent verifies the returned state, PKCE exchange, signed ID token, account binding and plan scopes. It keeps the registration and rotating credentials in Agent-owned storage under /data. Developer images and prototype browser builds need security review before use with sensitive accounts. Keep this trial out of releases.
+
+## Verification
+
+```sh
+make test-integration
+cargo test --manifest-path apps/Cargo.toml -p agent -p violet -p home -p settings
+cargo test --manifest-path apps/Cargo.toml -p agent standalone::auth::tests::public_endpoints -- --ignored
+```
+
+The last check connects to public endpoints without an account. For a handset check, confirm the running build, start at Settings, approve browser network access, sign in, send a short question and a follow-up, clear the chat, cancel a proposed app launch, then sign out. Confirm failure paths with a missing browser and cancelled consent. Automated checks cannot establish successful consent or a real reply.

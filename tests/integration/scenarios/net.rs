@@ -255,6 +255,15 @@ impl Lo {
 }
 
 #[test]
+fn the_sign_in_callback_is_reserved_and_the_browser_must_match() {
+    assert!(loopback::may_bind(loopback::AUTH_PORT, false).is_err());
+    assert!(loopback::may_bind(loopback::AUTH_PORT, true).is_ok());
+    assert!(!loopback::auth_browser("violet-auth", false));
+    assert!(!loopback::auth_browser("another", true));
+    assert!(loopback::auth_browser("violet-auth", true));
+}
+
+#[test]
 fn an_app_serves_on_loopback_over_ipv4_and_ipv6() {
     // netserve: a server on the phone's loopback, reached at 127.0.0.1, ::1
     // and ::ffff:127.0.0.1; a refused port; ENETUNREACH for a real IPv6 address.

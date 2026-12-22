@@ -161,8 +161,11 @@ impl Runtime {
         if !paired && cfg!(band_over_app) {
             log!("power key held: agent unpaired, its edge comes all the same");
         }
-        if !paired && !cfg!(band_over_app) {
-            log!("power key held: agent unpaired, opening agent");
+        // A text-only session has no voice overlay. Open its keyboard directly.
+        let typing = option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")
+            && self.setting("agent.mode").as_deref() != Some("mac");
+        if typing || (!paired && !cfg!(band_over_app)) {
+            log!("power key held: opening agent");
             if let Some(n) = (0..super::MAX_APPS)
                 .find(|&n| self.apps[n].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER))
             {

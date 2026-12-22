@@ -3810,6 +3810,8 @@ impl Runtime {
             }
             // Bring an app to the front, starting it if it is not running.
             Some("open") => match words.next() {
+                Some("/apps/violet-auth") if option_env!("VIOLET_CHATGPT_TRIAL") == Some("1")
+                    && !self.store.trusted_auth_browser() => String::from("error sign-in browser unavailable\n"),
                 Some(path) => {
                     if self.apps[i].as_ref().is_some_and(|a| self.shell.replacement_open.as_ref()
                         .is_some_and(|r| r.matches(path, a.pid, sys::now_ns(), words.clone().next() == Some("explicit")))) {
@@ -4999,6 +5001,14 @@ impl Runtime {
             (" paired=", self.agent_paired_lately() as u64),
             (" emulator=", (!cfg!(any(moto_board, fogona_board))) as u64),
         ]);
+        if option_env!("VIOLET_CHATGPT_TRIAL") == Some("1") && self.home == Some(i) {
+            // Only the setup card needs this bit. Never report a Mac pairing
+            // for a text session or pass account identifiers to Home.
+            let signed_in = self.fs.with("/data/agent.openai-session", |d| {
+                d.windows(10).any(|w| w == b"\"refresh\":")
+            }).unwrap_or(false);
+            push_kv_u(&mut s, " chat=", signed_in as u64);
+        }
         if cfg!(band_over_app) {
             s.push_str(" band=over");
         }

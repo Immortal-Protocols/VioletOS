@@ -162,7 +162,7 @@ pub fn get(url: &str, headers: &[(&str, &str)]) -> io::Result<Response> {
 /// Stream an HTTPS GET response body directly (for large payloads like signed OTA bundles).
 /// Returns `(status, content_length, reader)`.
 pub fn get_stream(url: &str, headers: &[(&str, &str)]) -> io::Result<(u16, Option<u64>, Box<dyn Read + Send>)> {
-    let (status, content_length, _location, reader) = open_stream_once(url, headers)?;
+    let (status, content_length, _location, reader) = open_stream_once(url, headers, None)?;
     Ok((status, content_length, reader))
 }
 
@@ -177,7 +177,7 @@ pub fn get_stream_follow(
     let mut cur = url.to_string();
     for hop in 0..=max_redirects {
         let headers = if hop == 0 { initial_headers } else { redirect_headers };
-        let (status, content_length, location, reader) = open_stream_once(&cur, headers)?;
+        let (status, content_length, location, reader) = open_stream_once(&cur, headers, None)?;
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = location {
                 if hop == max_redirects {
@@ -200,18 +200,32 @@ pub fn get_stream_follow(
     Err(io::Error::other("too many HTTP redirects"))
 }
 
-fn open_stream_once(url: &str, headers: &[(&str, &str)]) -> io::Result<(u16, Option<u64>, Option<String>, Box<dyn Read + Send>)> {
+/// A single streaming POST. Never follow a redirect or resend the body on a failed connection.
+pub fn post_stream(url: &str, headers: &[(&str, &str)], body: &[u8]) -> io::Result<(u16, Box<dyn Read + Send>)> {
+    let (status, _, _, reader) = open_stream_once(url, headers, Some(body))?;
+    Ok((status, reader))
+}
+
+fn open_stream_once(url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> io::Result<(u16, Option<u64>, Option<String>, Box<dyn Read + Send>)> {
     if has_ctrl(url) || headers.iter().any(|(k, v)| has_ctrl(k) || has_ctrl(v)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "control character in request"));
     }
     let (host, path) = split(url)?;
     let mut conn = connect(host)?;
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n");
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
+    if let Some(body) = body {
+        let _ = conn.get_mut().sock.set_read_timeout(Some(Duration::from_secs(90)));
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     req.push_str("\r\n");
     conn.get_mut().write_all(req.as_bytes())?;
+    if let Some(body) = body {
+        conn.get_mut().write_all(body)?;
+    }
     conn.get_mut().flush()?;
 
     let mut line = String::new();
