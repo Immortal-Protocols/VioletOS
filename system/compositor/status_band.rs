@@ -1381,6 +1381,7 @@ pub mod droplet {
     /// shoulder (logical px).
     #[derive(Clone, Copy, Default, PartialEq)]
     pub struct Outline {
+        clear_until: f32,
         o: f32,
         half: f32,
         cy: f32,
@@ -1389,7 +1390,7 @@ pub mod droplet {
 
     impl Outline {
         /// Nowhere.
-        pub const ZERO: Outline = Outline { o: 0.0, half: 0.0, cy: 0.0, sh: 0.0 };
+        pub const ZERO: Outline = Outline { clear_until: 0.0, o: 0.0, half: 0.0, cy: 0.0, sh: 0.0 };
 
         /// How far in from its edge it reaches at `a` along it (logical px; 0: not there).
         pub fn at(&self, a: f32) -> f32 {
@@ -1397,10 +1398,16 @@ pub mod droplet {
                 return 0.0;
             }
             let d = (a - self.cy).abs();
-            if d <= self.half {
-                return self.o;
+            let reach = if d <= self.half { self.o } else {
+                self.o * shoulder_at(1.0 - (d - self.half) / self.sh.max(0.01))
+            };
+            // Only the top of the side liquid yields to the rocker. Round
+            // it into the edge without moving the dots or the power key.
+            if self.clear_until > 0.0 && a < self.clear_until + 28.0 {
+                let t = ((a - self.clear_until) / 28.0).clamp(0.0, 1.0);
+                return reach * t * t * (3.0 - 2.0 * t);
             }
-            self.o * shoulder_at(1.0 - (d - self.half) / self.sh.max(0.01))
+            reach
         }
 
         /// The same with its shoulders `k` × longer, carried on smoothly under the edge past its
@@ -1422,6 +1429,7 @@ pub mod droplet {
     #[derive(Clone, Copy)]
     pub struct Droplet {
         pub phase: u8,
+        volume_edge: Spr,
         /// At the top edge (round 33) rather than beside the power key.
         top: bool,
         out: Spr,
@@ -1550,7 +1558,7 @@ pub mod droplet {
     impl Droplet {
         pub const fn new() -> Self {
             Droplet {
-                phase: HIDDEN, top: false, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
+                phase: HIDDEN, volume_edge: Spr::at(0.0), top: false, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
                 pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SIDE.shoulder), alpha: 1.0, arrived: false, fade_t: 0.0, late: false,
                 close_t: 0.0, going: false, waiting: false, close_p: 1.0, close_tau: CLOSE_TAU, lip_base: 1.0, page_wait: false, leaving: false, leave_t: 0.0, leave_tau: CLOSE_TAU, leave_from: (0.0, 0.0),
                 hint: Spr::at(0.0), answered: false, start: (0.0, 0.0), held_cy: KEY_Y,
@@ -1577,6 +1585,7 @@ pub mod droplet {
         /// its clock and whether the agent had answered.
         fn fresh(&self) -> Droplet {
             let mut d = Droplet::new();
+            d.volume_edge = self.volume_edge;
             (d.tone, d.top, d.t, d.answered, d.calm, d.dots_ink) = (self.tone, self.top, self.t, self.answered, self.calm, self.dots_ink);
             d
         }
@@ -1855,7 +1864,29 @@ pub mod droplet {
         /// row: the shape, its breath's sine with it, is the same for all of them).
         pub fn outline(&self) -> Outline {
             let (o, half, cy, sh) = self.shape();
-            Outline { o, half, cy, sh }
+            Outline { o, half, cy, sh, clear_until: self.clear_until() }
+        }
+
+        /// Shared edge of the presented surface, in device pixels. A frame
+        /// cannot move the Agent's boundary beyond the physical power key.
+        pub fn set_volume_edge(&mut self, bottom: u16, reduced: bool) -> bool {
+            let next = if bottom == 0 { 0.0 } else { (bottom as f32 / SCALE + 6.0).min(KEY_Y - KEY_LEN / 2.0) };
+            let changed = self.volume_edge.to != next;
+            // Yield on the exact frame that approaches. Ease back when
+            // the finger lifts, including reversals during the rebound.
+            if reduced || next >= self.volume_edge.x || !self.visible() {
+                self.volume_edge = Spr::at(next);
+            } else {
+                self.volume_edge.to = next;
+            }
+            changed && !self.top && self.visible()
+        }
+
+        fn clear_until(&self) -> f32 {
+            if self.top { return 0.0; }
+            // Release the space continuously as the Agent becomes a page.
+            let p = if self.covers() { self.pour.x } else { self.lip_p().unwrap_or(0.0) };
+            self.volume_edge.x * (1.0 - p * 4.0).clamp(0.0, 1.0)
         }
 
         /// The colour it is drawn in now: black, giving way to the agent's screen's tone over
@@ -1878,7 +1909,7 @@ pub mod droplet {
             }
             let (a, d) = self.edge_xy(x, y);
             let (o, half, cy, sh) = self.shape();
-            if d > o + 30.0 || (a - cy).abs() > half + sh * 0.5 + 24.0 {
+            if a < self.clear_until() || d > o + 30.0 || (a - cy).abs() > half + sh * 0.5 + 24.0 {
                 return false;
             }
             self.phase = HELD;
@@ -1986,6 +2017,9 @@ pub mod droplet {
         pub fn step(&mut self, dt: f32) -> bool {
             let dt = dt.clamp(0.0, 0.05);
             self.t += dt;
+            if self.volume_edge.step(dt, (0.22, 1.0), PX) && self.volume_edge.x < self.volume_edge.to {
+                self.volume_edge = Spr::at(self.volume_edge.to);
+            }
             if self.phase == CLOSING {
                 if self.waiting {
                     // held whole: nothing moves, nothing to print again until it goes
@@ -2141,7 +2175,7 @@ pub mod droplet {
             }
             let (o, half, cy, sh) = self.shape();
             let half = half + sh * 0.5 + 24.0;
-            Some(self.device(cy - half, cy + half, o + 30.0))
+            Some(self.device((cy - half).max(self.clear_until()), cy + half, o + 30.0))
         }
 
         /// How much of the device pixel (px, py) the droplet covers, 0 to 1.

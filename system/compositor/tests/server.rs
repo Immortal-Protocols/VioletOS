@@ -2035,6 +2035,89 @@ fn on_home_the_droplet_gives_way_to_the_agents_key() {
 }
 
 #[test]
+fn the_agent_yields_to_the_full_volume_rail_without_moving_its_key() {
+    if !cfg!(band_over_app) { return; }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xffff_ffff);
+    let full = Rect::new(0, 0, W, H);
+    show(&mut d, &mut p, full);
+    for _ in 0..40 {
+        p.now += 16_666_667;
+        sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]);
+    }
+    assert_eq!(p.pixel(719, 500), 0xff00_0000);
+    for bottom in [467u16, 511, 0] {
+        let back = d.comp.back();
+        p.surfaces[back.buf] = p.surface.clone();
+        let mut m = Message::new(EXECUTE, SCREEN_SHOW, 0);
+        m.arg = W | H << 16;
+        m.data[0] = back.buf as u8;
+        m.data[2..4].copy_from_slice(&bottom.to_le_bytes());
+        p.now += 16_666_667;
+        assert_eq!(call(&mut d, &mut p, m).op, OK);
+        if p.frame_wanted { assert!(d.comp.frame_done(&mut p, false)); }
+        for _ in 0..if bottom == 0 { 18 } else { 1 } {
+            p.now += 16_666_667;
+            sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]);
+        }
+        assert_eq!(p.pixel(715, 595), 0xff00_0000);
+        if bottom == 0 {
+            assert_eq!(p.pixel(719, 500), 0xff00_0000);
+        } else {
+            for y in 430..u32::from(bottom) + 8 {
+                assert_eq!(p.pixel(719, y), 0xffff_ffff, "Agent over volume at {y}");
+            }
+            assert!(!finger(&mut d, &mut p, 710, 461, true).is_empty());
+            finger(&mut d, &mut p, 710, 461, false);
+        }
+    }
+}
+
+#[test]
+fn dismissing_volume_under_a_prompt_restores_both_agent_ink_and_touch_on_uncover() {
+    if !cfg!(band_over_app) { return; }
+    for layer in [false, true] {
+        let (mut d, mut p) = phone_with(None, layer);
+        p.layer_alpha = layer;
+        p.surface.fill(0xffff_ffff);
+        let full = Rect::new(0, 0, W, H);
+        show(&mut d, &mut p, full);
+        let settle = |d: &mut Display, p: &mut Phone| {
+            for _ in 0..40 {
+                p.now += 16_666_667;
+                sync_island(d, p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]);
+            }
+        };
+        settle(&mut d, &mut p);
+        // With an alpha layer, the Agent is in the overlay, not the app buffer.
+        let shoulder = (500 * W + 719) as usize;
+        assert_eq!(p.screen[shoulder], 0xff00_0000);
+        let back = d.comp.back();
+        p.surfaces[back.buf] = p.surface.clone();
+        let mut m = Message::new(EXECUTE, SCREEN_SHOW, 0);
+        m.arg = W | H << 16;
+        m.data[0] = back.buf as u8;
+        m.data[2..4].copy_from_slice(&511u16.to_le_bytes());
+        assert_eq!(call(&mut d, &mut p, m).op, OK);
+        if p.frame_wanted { assert!(d.comp.frame_done(&mut p, false)); }
+        assert_ne!(p.screen[shoulder], 0xff00_0000);
+        assert!(!tap(&mut d, &mut p, 710, 500).is_empty());
+
+        let mut prompt = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(9);
+        prompt.put_text(b"RECORDER");
+        assert_eq!(call(&mut d, &mut p, prompt).op, OK);
+        // This is the last SHOW. Display keeps its surface despite returning BUSY.
+        assert_eq!(show(&mut d, &mut p, full).op, BUSY);
+        let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
+        p.now += 2_000_000_000;
+        tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+        settle(&mut d, &mut p);
+        assert_eq!(p.screen[shoulder], 0xff00_0000);
+        assert!(tap(&mut d, &mut p, 710, 500).is_empty());
+    }
+}
+
+#[test]
 fn on_the_handset_the_power_keys_droplet_comes_out_and_is_pulled_to_open_the_agent() {
     if !cfg!(band_over_app) {
         return;

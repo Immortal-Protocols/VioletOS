@@ -860,7 +860,18 @@ impl Runtime {
                     }
                 }
                 let fd = a[0] as i32;
-                let (base, len) = match super::iov::run(&mut Io { rt: self, i, fd, write: n == 146, vec: v[1] }, a[2], super::device::RW_SLICE) {
+                let mut io = Io { rt: self, i, fd, write: n == 146, vec: v[1] };
+                // A clipboard transaction has a single, indivisible buffer.
+                // Never commit a prefix or leave a grant behind on a bad iovec.
+                if io.rt.file(i, fd).is_some_and(|f| matches!(f.borrow().kind, Kind::Clipboard)) {
+                    use super::iov::Vectored;
+                    if let Some((base, len)) = (a[2] == 1).then(|| io.entry(0)).flatten() {
+                        return Done(io.io(base, len));
+                    }
+                    self.clipboard.reject_transfer(self.edit_pid(i));
+                    return Done(if a[2] == 1 { EFAULT } else { EINVAL });
+                }
+                let (base, len) = match super::iov::run(&mut io, a[2], super::device::RW_SLICE) {
                     super::iov::Outcome::Done(r) => return Done(r),
                     super::iov::Outcome::Wait { base, len } => (base, len),
                 };
@@ -1508,6 +1519,7 @@ impl Runtime {
                 Kind::Screen
             }
             "/dev/violet/events" => Kind::Events,
+            "/dev/violet/clipboard" => Kind::Clipboard,
             "/dev/violet/sys" => Kind::Sys { pending: Vec::new() },
             "/dev/violet/usb-serial" => {
                 let pid = self.apps[i].as_ref().unwrap().pid;
@@ -1727,6 +1739,15 @@ impl Runtime {
             return self.socket_send(i, fd, buf, len, None);
         }
         if matches!(f.borrow().kind, Kind::Hci { .. } | Kind::Bluetooth { .. }) && self.quarantined(i) { return EACCES; }
+        // Spend a foreground clipboard grant before any failure, including
+        // an oversized write, wrong descriptor mode or unreadable user pages.
+        let clipboard = if matches!(f.borrow().kind, Kind::Clipboard) {
+            let permit = self.clipboard.begin_write(self.edit_pid(i), sys::now_ns(),
+                super::shield::fd_writes(f.borrow().flags), len as usize);
+            if len as usize > super::clipboard::MAX { return EINVAL; }
+            if permit.is_none() { return EACCES; }
+            permit
+        } else { None };
         // A pipe keeps what its reader has not taken on the runtime heap:
         // bounded per pipe and per writer (lifecycle.rs `pipe_room`), and
         // only what fits is copied. No reader left: EPIPE.
@@ -1763,6 +1784,13 @@ impl Runtime {
                 len as i32
             }
             Kind::Null | Kind::Random => len as i32,
+            Kind::Clipboard => {
+                if !clipboard.is_some_and(|permit| self.clipboard.commit(permit, &data)) {
+                    return EACCES;
+                }
+                self.edit_feedback("commit");
+                len as i32
+            }
             Kind::UsbSerial(port) => {
                 if !self.serial_in_front(i, port.pid) || self.quarantined(i) || !self.holds(i, super::policy::Cap::UsbSerial) {
                     return EACCES;
@@ -4403,6 +4431,7 @@ impl Runtime {
     /// The first thread of an execve'd program, with the caller's mask and
     /// pending signals.
     fn exec_start(&mut self, j: usize, pid: u32, loaded: super::procmgr::Loaded, blocked: u64, pending: Vec<Info>, program: &str) {
+        if self.foreground == Some(j) { self.clipboard.blur(); }
         #[cfg(not(target_arch = "aarch64"))]
         let started = match (u32::try_from(loaded.sp), u32::try_from(loaded.entry)) {
             (Ok(sp), Ok(entry)) => self.spawn(j, pid, sys::Regs { sp, ..Default::default() }, entry),

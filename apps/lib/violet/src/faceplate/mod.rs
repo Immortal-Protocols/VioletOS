@@ -268,16 +268,25 @@ impl Typography {
         self.label(canvas, style, value, (left + right - self.width(style, value)) / 2.0, top, color)
     }
 
+    /// Center a keyboard action by the outline of the word, independent
+    /// of side bearings and the typeface's unused descender space.
+    pub(crate) fn key_label(&self, cv: &mut Canvas, style: Style, word: &str, key: Rect, ink: Color) {
+        let face = self.face(&style);
+        let b = face.key_ink(word);
+        let x = (key.x0 + key.x1 - b.x0 - b.x1) / 2;
+        let y = (key.y0 + key.y1 - b.y0 - b.y1) / 2;
+        face.draw_run(cv, word, x, y, ink, 0., true);
+    }
+
     /// Shorten a line with an ellipsis until it is no wider than `width`.
     pub fn fit(&self, style: impl Into<Style>, value: &str, width: f32) -> String {
         let style = style.into();
         if self.width(style, value) <= width {
             return value.to_string();
         }
-        let mut chars: Vec<char> = value.chars().collect();
-        while chars.len() > 1 {
-            chars.pop();
-            let trial = chars.iter().collect::<String>().trim_end().to_string() + "…";
+        let mut text = value.to_string();
+        while crate::emoji::pop(&mut text) && !text.is_empty() {
+            let trial = text.trim_end().to_string() + "…";
             if self.width(style, &trial) <= width {
                 return trial;
             }

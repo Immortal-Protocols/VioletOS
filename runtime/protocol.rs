@@ -403,6 +403,22 @@ pub const AUDIO_COMPONENT: u32 = 22;
 /// Runtime's capability slot for the Audio endpoint.
 pub const AUDIO_SLOT: u32 = 2;
 pub const VOLUME_MAX: u32 = 15;
+/// Physical and emulated keys share a hold cadence. A VOLUME reply also
+/// carries in tail[0..4] a little-endian hardware step counter (including
+/// attempts past an end), in tail[4] the held keys and in tail[5] the last
+/// step direction. Bit 0 is up, bit 1 down. The level/flags ABI is unchanged.
+pub const VOLUME_DELAY_MS: u32 = 300;
+/// Ease into the sweep after the first repeat. Even at full speed a
+/// 26 ms handset tick has time to coast before the next level.
+pub const fn volume_repeat_ms(repeats: u8) -> u32 {
+    match repeats {
+        0 => 72,
+        1 => 64,
+        2 => 58,
+        3 => 54,
+        _ => 52,
+    }
+}
 /// EXECUTE VOLUME values beside an absolute level 0..=VOLUME_MAX.
 pub const VOLUME_UP: u32 = 0x100;
 pub const VOLUME_DOWN: u32 = 0x101;
@@ -500,7 +516,9 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// data[31] bit 7 selects the three-row Edge ramp.
 pub const SCREEN_SYNC: u32 = 0x5c01;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
-/// Runtime's two), of which rows changed: value x0 | y0 << 16, arg x1 | y1
+/// Runtime's two), data[1] marks a clean surface, data[2..4] holds the system
+/// volume control's lower edge in display pixels (little endian, 0 if hidden).
+/// Changed rows: value x0 | y0 << 16, arg x1 | y1
 /// << 16. Reply arg: what the composition took, in microseconds. DENIED:
 /// not in front; BUSY: system UI covers the screen (nothing of the surface
 /// is shown). Every reply, refusals too, says where to draw next: data[0]

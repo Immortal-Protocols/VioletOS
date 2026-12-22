@@ -27,8 +27,10 @@ pub mod gpu;
 pub mod pcmmix;
 pub mod flip;
 mod app_motion;
+mod clipboard;
 /// One frame of an app's movement, drawn (device.rs `render_motion`).
 mod motion_draw;
+mod volume_hud;
 pub mod haptic;
 mod location;
 pub mod frames;
@@ -352,6 +354,7 @@ pub struct Runtime {
     pub home: Option<usize>,
     home_tried: bool,
     pub shell: device::Shell,
+    clipboard: clipboard::Clipboard,
     next_pid: u32,
     /// The random generator behind getrandom, AT_RANDOM and app layouts.
     pub entropy: entropy::Drbg,
@@ -644,6 +647,7 @@ impl Runtime {
             focused: false,
             foreground: None,
             shell: device::Shell::default(),
+            clipboard: clipboard::Clipboard::default(),
             next_pid: 100,
             entropy,
             contact: None,
@@ -763,6 +767,11 @@ impl Runtime {
         self.warm_next = now + 400_000_000;
         let Some(h) = self.home else { return };
         if self.foreground != Some(h) || !self.focused || self.shell_moving() || trusted_ui::covers() {
+            return;
+        }
+        // A stationary rocker hold can outlast the touch idle timer. A cold
+        // launch here blocks scanout between volume_tick and flush_presents.
+        if self.shell.volume.deadline(now).is_some() {
             return;
         }
         #[cfg(all(qemu_board, target_arch = "aarch64"))]
@@ -1383,6 +1392,7 @@ impl Runtime {
         let ev = TelemetryEvent::new(sys::now_ns(), AppId(app.pid), EventKind::Exit, 0, status.as_bytes());
         self.shield.ring.emit(ev);
         if self.foreground == Some(index) {
+            self.clipboard.blur();
             self.foreground = None;
             let now = sys::now_ns();
             let skip_shell = meta.as_ref().is_some_and(|(p, pid, ec, _, _)| {
@@ -2604,7 +2614,9 @@ impl Runtime {
                 app_motion::report_time(prev, now, k, n).max(last_t)
             };
             last_t = t_ns;
-            self.touch_with_slot(x, y, down, slot, mt.is_none(), t_ns);
+            if !self.edit_touch(x, y, down, slot, t_ns) {
+                self.touch_with_slot(x, y, down, slot, mt.is_none(), t_ns);
+            }
         }
         if let Some((slots, m)) = mt {
             self.touch_slots(&slots[..m], now);
@@ -2808,6 +2820,8 @@ impl Runtime {
             self.gesture_tick(now);
             self.beam.tick();
             self.motion_tick(sys::now_ns());
+            self.edit_tick(sys::now_ns());
+            self.volume_tick(sys::now_ns());
             self.warm_tick(now);
             self.flush_presents();
             self.location.tick(self.foreground.filter(|_| self.focused && !trusted_ui::covers()), now);
@@ -2921,8 +2935,14 @@ impl Runtime {
         let busy = self.focused || self.apps.iter().any(|a| a.is_some());
         let mut wake = self.last_poll + self.poll_interval(busy);
         wake = wake.min(self.last_sentinel + 100_000_000);
+        if let Some(due) = self.clipboard.deadline() {
+            wake = wake.min(due);
+        }
         if let Some(b) = self.frames.bench {
             wake = wake.min(b.next_ns);
+        }
+        if let Some(due) = self.shell.volume.deadline(now) {
+            wake = wake.min(due);
         }
         if let Some(due) = self.motion_deadline(now) {
             wake = wake.min(due);

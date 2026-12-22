@@ -3,6 +3,7 @@
 //! a line-oriented system control file. Also the app list ("shell") the Open
 //! Runtime draws when no app is in front.
 use super::abi::*;
+use super::volume_hud::{self, Action as VolumeAction};
 use super::policy::Cap;
 use super::sys::{self, PAGE};
 use super::vma::Va;
@@ -46,6 +47,7 @@ pub enum Kind {
     Vpn { owner: u32, claim: u32 },
     UsbSerial(super::usb_serial::Port),
     Events,
+    Clipboard,
     Sys { pending: Vec<u8> },
     /// Biometrics control & status (/dev/violet/bio; Sentinel `biometrics` cap).
     Bio { pending: Vec<u8> },
@@ -793,6 +795,7 @@ struct PendingOpen {
 
 #[derive(Default)]
 pub struct Shell {
+    pub(super) volume: volume_hud::Hud,
     motion: Option<super::app_motion::Motion>,
     /// Dirty-rect state for the previous motion frame when Home behind it is static.
     motion_dirty: Option<MotionDirty>,
@@ -1583,6 +1586,12 @@ impl Runtime {
     /// agent's screen goes back to 1; an app holding it gets its lift where the finger was last
     /// (there is no cancel event yet).
     pub(super) fn touch_lost(&mut self, why: &str) {
+        self.clipboard.cancel_contact();
+        if self.shell.volume.captured() {
+            self.shell.volume.touch(0, 0, false, false, sys::now_ns());
+            self.shell.held = false;
+            return;
+        }
         if !self.shell.armed {
             // (a finger waited out since coming to the front: it is off the glass now)
             self.shell.armed = true;
@@ -2175,11 +2184,7 @@ impl Runtime {
                 };
                 // Keep dirty strips >= 64 rows full-width so Display uses GPU A2D blit + `clean_back()`
                 // on `fogona_beam`; `Flip::begin` already carried any stale side strips into `back`.
-                if my1 >= my0 + 64 {
-                    super::scanout::mark_dirty(0, my0, W as u32, my1);
-                } else {
-                    super::scanout::mark_dirty(mx0, my0, mx1, my1);
-                }
+                super::scanout::mark_motion(mx0, my0, mx1, my1);
                 self.shell.motion_dirty = can_dirty.then_some(MotionDirty {
                     rect: curr_rect,
                     home_pid: home_id,
@@ -2376,7 +2381,12 @@ impl Runtime {
 
     /// Deliver multi-touch slot changes (`EVENT_TOUCH_SLOT_*`) to an opted-in foreground app.
     pub fn touch_slots(&mut self, slots: &[super::touch::MultiSlot], now: u64) {
-        let active_count = slots.iter().filter(|s| s.down).count() as i32;
+        if self.shell.volume.captured() { return; }
+        let hidden = self.clipboard.filter_slots(slots.iter().filter(|s| s.down).map(|s| {
+            (s.id, s.x, s.y, self.shell.mt_slots.get(s.id as usize).is_some_and(Option::is_some))
+        }));
+        let visible = |s: &super::touch::MultiSlot| s.id < 16 && hidden & (1 << s.id) == 0;
+        let active_count = slots.iter().filter(|s| s.down && visible(s)).count() as i32;
         if active_count > 0 {
             self.last_touch_ns = now;
         }
@@ -2403,7 +2413,7 @@ impl Runtime {
         let mut seen = [false; 16];
         for s in slots {
             let idx = s.id as usize;
-            if idx >= 16 {
+            if !visible(s) {
                 continue;
             }
             seen[idx] = true;
@@ -2474,6 +2484,16 @@ impl Runtime {
             self.shell.held = down;
             return;
         };
+        if self.shell.volume.captured() || (!self.shell.held && down && self.audio && self.app_shown()
+            && self.focused && !super::trusted_ui::covers())
+        {
+            let (captured, action) = self.shell.volume.touch(x, y, down, cfg!(qemu_board), now);
+            if captured {
+                self.shell.held = down;
+                if let Some(action) = action { self.change_volume(action, now); }
+                return;
+            }
+        }
         if self.home_contact(i, x, y, down, now) { return; }
         // Holding the top edge for a second returns to the app list.
         if down && !self.shell.held {
@@ -2531,6 +2551,15 @@ impl Runtime {
     }
 
     pub fn event(&mut self, i: usize, e: InputEvent) {
+        if self.foreground == Some(i) && matches!(e.kind, EVENT_KEY_DOWN | EVENT_KEY_UP | EVENT_TEXT) {
+            if let Some(code) = self.clipboard.key(e.kind, e.code) {
+                self.edit_action(i, code);
+                return;
+            }
+            if e.kind == EVENT_TEXT || (e.kind == EVENT_KEY_DOWN && e.code < 0x1e0) {
+                self.clipboard.close(sys::now_ns());
+            }
+        }
         if self.foreground == Some(i) && matches!(e.kind, EVENT_TOUCH_DOWN | EVENT_TOUCH_UP) {
             let now = sys::now_ns();
             self.frames.input_delivered(now);
@@ -2574,6 +2603,11 @@ impl Runtime {
         // a finger the system holds in the edge strip (undecided, or holding a window) whose
         // movement ends here: the rest of its contact is no one's until it lifts (never a move
         // without its press on the next app)
+        if self.shell.volume.captured() {
+            self.shell.volume.touch(0, 0, false, false, now);
+            self.shell.held = false;
+            self.shell.swallow = true;
+        }
         let edge_held = self.shell.held && self.shell.motion.is_some_and(|m| m.has_contact());
         if !keep {
             self.shell.motion = None;
@@ -2668,6 +2702,7 @@ impl Runtime {
         let now_ns = sys::now_ns();
         let now = now_ns / 1000;
         if value == LIFECYCLE_FOCUS_LOST && self.foreground == Some(i) {
+            self.clipboard.blur();
             self.release_mt_slots(now_ns);
         }
         if value == LIFECYCLE_FOCUS_LOST && self.audio {
@@ -2785,8 +2820,18 @@ impl Runtime {
                     dst += n;
                 }
             }
+            // The system volume layer is composited last by scanout::wrote.
+            self.clipboard.draw([x0, y0, x1, y1], sys::now_ns(), |x, y, tone, alpha| {
+                // Clipped to the area we just copied, in the back surface.
+                let dst = (fb + y * STRIDE + x * 4) as *mut u32;
+                let old = unsafe { dst.read() };
+                let component = |shift: u32| (((old >> shift) & 255) * (256 - alpha) + tone * alpha) >> 8;
+                unsafe { dst.write(0xff00_0000 | component(16) << 16 | component(8) << 8 | component(0)); }
+            });
             super::scanout::wrote(x0, y0, x1, y1);
-            if x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32 {
+            if !self.clipboard.showing() && self.clipboard.deadline().is_none()
+                && x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32
+            {
                 super::scanout::mark_clean_current(pid, s.presents, s.shown);
             }
             s.copy = None;
@@ -2819,6 +2864,80 @@ impl Runtime {
         // The present's cost: the copies to the surface and Display's composition.
         self.frames.presented(start.saturating_sub(copied), end, ((x1 - x0) * (y1 - y0)) as u64);
         true
+    }
+
+    fn volume_reply(&mut self, reply: Message, local: Option<VolumeAction>, now: u64) {
+        if reply.op != OK { return; }
+        if self.shell.volume.level().is_some_and(|old| old != reply.value) {
+            if let Some(i) = self.foreground {
+                self.event(i, InputEvent {
+                    timestamp_us: now / 1000, kind: EVENT_VOLUME_CHANGED, code: 0,
+                    x: 0, y: 0, value: reply.value as i32,
+                });
+            }
+        }
+        if let Some(kind) = self.shell.volume.observe(reply.value, reply.tail, local, now) {
+            if self.setting("fp.haptics").as_deref() != Some("off") {
+                #[cfg(all(qemu_board, target_arch = "aarch64"))]
+                self.publish_volume_feedback(kind == "commit");
+                #[cfg(not(qemu_board))]
+                super::haptic::play(kind);
+            }
+        }
+    }
+
+    fn change_volume(&mut self, action: VolumeAction, now: u64) {
+        let value = match action {
+            VolumeAction::Step(1) => VOLUME_UP,
+            VolumeAction::Step(_) => VOLUME_DOWN,
+            VolumeAction::Set(value) => value,
+        };
+        let reply = request(EXECUTE, VOLUME, value);
+        self.volume_reply(reply, Some(action), now);
+    }
+
+    #[cfg(all(qemu_board, target_arch = "aarch64"))]
+    pub(super) fn volume_key(&mut self, dir: i8, action: u32) -> Option<u32> {
+        if !self.focused || !self.audio || self.power.asleep { return None; }
+        let now = sys::now_ns();
+        if let Some(cmd) = self.shell.volume.key(dir, action, now) {
+            self.change_volume(cmd, now);
+        }
+        self.shell.volume.level()
+    }
+
+    pub(super) fn volume_tick(&mut self, now: u64) {
+        if !self.focused || !self.audio || self.power.asleep || super::trusted_ui::covers() {
+            if self.shell.volume.captured() {
+                self.shell.swallow = true;
+                self.shell.held = false;
+            }
+            self.shell.volume = Default::default();
+            super::scanout::set_volume(self.shell.volume.frame);
+            return;
+        }
+        if let Some(cmd) = self.shell.volume.repeating(now) {
+            self.change_volume(cmd, now);
+        }
+        // Audio publishes the debounced buttons alongside its level, including
+        // presses at a limit. No extra IPC to the hardware service on this read.
+        if now >= self.shell.volume.next_poll {
+            self.shell.volume.next_poll = now + self.shell.volume.poll_interval();
+            self.volume_reply(request(GET, VOLUME, 0), None, now);
+        }
+        if now < self.shell.volume.next_frame {
+            // Retry if Display still owned the back surface on the last tick.
+            super::scanout::set_volume(self.shell.volume.frame);
+            return;
+        }
+        let old = self.shell.volume.frame;
+        if !old.visible() && self.shell.volume.starting(now) {
+            self.shell.volume.reduce = self.setting("fp.reduce").as_deref() == Some("on");
+            self.shell.volume.at_keys = self.setting("fp.volumeFollow").as_deref() == Some("off");
+        }
+        let period = (u64::from(self.beam.period_us()) * 1000).clamp(5_000_000, 33_333_333);
+        let new = self.shell.volume.advance_panel(now, period);
+        super::scanout::set_volume(new);
     }
 
     /// Presents waiting for the panel to move on.
@@ -3122,6 +3241,15 @@ impl Runtime {
         // Violet Shield judged a write-only open as a write only: it cannot read.
         let write_only = !super::shield::fd_reads(f.flags);
         let data: Vec<u8> = match &mut f.kind {
+            Kind::Clipboard => {
+                let front = self.edit_pid(i);
+                let bytes = self.clipboard.read(front, len as usize, sys::now_ns(), !write_only);
+                if write_only { return EBADF; }
+                let Some(bytes) = bytes else { return EACCES };
+                let result = bytes.to_vec();
+                if !result.is_empty() { self.edit_feedback("press"); }
+                result
+            }
             Kind::UsbSerial(port) => {
                 if write_only || !self.serial_in_front(i, port.pid) || self.quarantined(i) || !self.holds(i, Cap::UsbSerial) {
                     return EACCES;
@@ -3892,6 +4020,7 @@ impl Runtime {
                 }
             }
             Some(verb @ ("passcode" | "usb" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
+            Some("edit") => String::from(self.edit_menu(i, words)),
             // the motor, for the app in front (apps/lib/violet/src/haptic.rs)
             Some("haptic") => match words.next() {
                 Some(kind) if self.foreground == Some(i) || self.home == Some(i) => {
@@ -4621,5 +4750,75 @@ impl Runtime {
                 Ok(())
             }
         }
+    }
+}
+
+impl Runtime {
+    /// Recheck at the actual transfer. Inheriting or passing the descriptor
+    /// conveys no authority, even across a foreground/background round trip.
+    pub(super) fn edit_pid(&self, i: usize) -> Option<u32> {
+        if !self.focused || self.foreground != Some(i) || self.power.asleep ||
+            super::trusted_ui::covers() || super::trusted_ui::locked() || !self.app_shown() {
+            return None;
+        }
+        self.apps.get(i)?.as_ref().map(|a| a.pid)
+    }
+
+    pub(super) fn edit_feedback(&self, kind: &str) {
+        if self.setting("fp.haptics").as_deref() != Some("off") {
+            super::haptic::play(kind);
+        }
+    }
+
+    fn edit_menu(&mut self, i: usize, mut words: core::str::SplitWhitespace<'_>) -> &'static str {
+        if self.edit_pid(i).is_none() { return "error not in front\n"; }
+        let now = sys::now_ns();
+        let Some(mask) = words.next().and_then(|v| v.parse::<u16>().ok()) else { return "error mask\n" };
+        if mask == 0 {
+            self.clipboard.close(now);
+            return "ok\n";
+        }
+        let mut anchor = [0; 4];
+        for n in &mut anchor {
+            let Some(x) = words.next().and_then(|v| v.parse().ok()) else { return "error anchor\n" };
+            *n = x;
+        }
+        let reduced = self.setting("fp.reduce").as_deref() == Some("on");
+        if words.next().is_some() || !self.clipboard.open(mask, anchor, reduced, now) {
+            return "error menu\n";
+        }
+        if self.clipboard.showing() {
+            self.edit_feedback("tick");
+        }
+        "ok\n"
+    }
+
+    fn edit_action(&mut self, i: usize, code: u16) {
+        let Some(pid) = self.edit_pid(i) else { return };
+        let now = sys::now_ns();
+        let app = self.apps[i].as_mut().unwrap();
+        if app.events.len() >= 256 { return; }
+        self.clipboard.issue(pid, code, now);
+        app.events.push_back(InputEvent { timestamp_us: now / 1000, kind: EVENT_EDIT, code, ..InputEvent::default() });
+    }
+
+    pub(super) fn edit_touch(&mut self, x: i32, y: i32, down: bool, slot: Option<u8>, now: u64) -> bool {
+        let front = self.foreground.filter(|&i| self.shell.armed && !self.shell.swallow && self.edit_pid(i).is_some());
+        if front.is_none() { self.clipboard.blur(); }
+        let Some(code) = self.clipboard.touch(x, y, down, slot, self.shell.held, now) else { return false };
+        if down { self.last_touch_ns = now; }
+        if let Some(i) = front.filter(|_| code != 0) { self.edit_action(i, code); }
+        true
+    }
+
+    pub(super) fn edit_tick(&mut self, now: u64) {
+        let Some(i) = self.foreground else { return };
+        if !self.focused || self.power.asleep || super::trusted_ui::covers() {
+            self.clipboard.blur();
+            return;
+        }
+        let Some([x,y,x1,y1]) = self.clipboard.tick(now) else { return };
+        let Some(b) = self.apps[i].as_ref().and_then(|a| a.surface.as_ref()).map(|s| s.shown) else { return };
+        self.present(i, PresentRect { x, y, width: x1-x, height: y1-y, buffer_index: b, flags: 0 });
     }
 }
