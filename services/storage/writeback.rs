@@ -671,6 +671,7 @@ impl Saver {
         let new = key(from).is_none() || (dirty && !first && (left || self.vacated(from)));
         if key(to).is_none() {
             self.dead(v, from);
+            self.evict_on_commit.retain(|p| p != from); // its bytes are only here now
         }
         let mut names: Vec<String> = if dir { left_in(v, from).cloned().collect() } else { Vec::new() };
         if dirty {

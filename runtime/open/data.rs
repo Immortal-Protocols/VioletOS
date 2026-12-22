@@ -431,8 +431,14 @@ pub fn materialize(fs: &mut Fs, path: &str) -> Result<(), i32> {
 
 /// rename(): a file or a folder takes the name `to`, and what waits to be
 /// sent of it with it. The bytes stay where they are, in memory or on the
-/// volume, which gets the new name in its turn (writeback.rs `rename`).
+/// volume, which gets the new name in its turn (writeback.rs `rename`). A name
+/// the volume does not keep has them in memory: they are brought in first.
 pub fn rename(fs: &mut Fs, from: &str, to: &str) -> Result<(), i32> {
+    #[cfg(any(files_bridge, not(target_os = "none")))]
+    if writeback::key(to).is_none() {
+        fs.may_rename(from, to)?;
+        materialize(fs, from)?;
+    }
     saver().rename(fs, &mut Storage(0), from, to)
 }
 

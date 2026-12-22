@@ -620,6 +620,42 @@ fn a_rename_brings_no_bytes_into_memory() {
     }
 }
 
+/// But the volume has nothing under an updater's staging name (writeback.rs
+/// `key`): a file that gets one is in memory, whole, however far its save was.
+#[test]
+fn a_large_file_is_whole_under_a_name_the_volume_does_not_keep() {
+    let (big, staging, back) = ("/data/notes/big", "/data/notes/x.ota-staging", "/data/notes/back");
+    // Two pieces of `big`, then those of another file, then the commit.
+    let mut committed = 0;
+    for passes in 0..12 {
+        let (mut rt, b) = fb::phone_with(65_536, vec![notes()]);
+        let me = rt.who(0, big);
+        assert_eq!(rt.fs.mkdir_as(&me, "/data/notes"), Ok(()));
+        put(&mut rt, 0, big, &[b'b'; 100_000]);
+        put(&mut rt, 0, "/data/notes/other", &[b'o'; 300_000]);
+        for _ in 0..passes {
+            fb::data::flush(&mut rt.fs);
+        }
+        let stored = b.borrow().server.fs.remote_size(big);
+        committed += stored.is_some() as u32;
+        assert_eq!(rt.fs.rename_as(&me, big, "/data/notes/none/x.ota-staging"), Err(ENOENT));
+        assert_eq!(b.borrow().server.fs.remote_size(big), stored, "a refused rename reads nothing");
+        for (from, to) in [(big, staging), (staging, back)] {
+            assert_eq!(rt.fs.rename_as(&me, from, to), Ok(()));
+            assert!(fb::data::sync(&mut rt.fs));
+            for at in [0, 99_990] {
+                assert_eq!(rt.fs.read_at_as(&me, to, at, 10).as_deref(), Some(&[b'b'; 10][..]), "{to} at {at}, {passes}");
+            }
+        }
+        fb::restart(&b, &mut rt);
+        assert_eq!(rt.fs.stat_as(&me, back).map(|s| s.size), Some(100_000));
+        assert_eq!(rt.fs.read_at_as(&me, back, 99_990, 64).as_deref(), Some(&[b'b'; 10][..]));
+        // The next phone's bridge, in this thread.
+        fb::bridge::data::after_fault();
+    }
+    assert!((1..11).contains(&committed), "{committed} of 12");
+}
+
 /// A rename takes no room, so it is done whatever is in the folder and
 /// however full the app's share is, and what is written next is stored too.
 #[test]
