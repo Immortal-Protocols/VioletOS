@@ -3201,8 +3201,19 @@ impl Runtime {
                 return self.wake(i, slot, info.signo as i32);
             }
         }
-        let Ok(regs) = sys::tcb_read(tcb) else { return };
-        let mut ctx = ctx_of(&regs);
+        // AArch64: the parts of its A64 context that the frame's 32-bit form
+        // has (`call_regs64` widens them again), and the call it made.
+        #[cfg(target_arch = "aarch64")]
+        let (mut ctx, number) = {
+            let Ok(c) = sys::tcb_read_context(tcb) else { return };
+            let r = super::abi64::regs_of(&c);
+            (signal::Context { r: [0; 13], sp: r.sp as u32, lr: r.x[30] as u32, pc: 0, cpsr: r.pstate as u32 }, r.x[8])
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let mut ctx = {
+            let Ok(regs) = sys::tcb_read(tcb) else { return };
+            ctx_of(&regs)
+        };
         ctx.r[..8].copy_from_slice(&saved[..8]);
         ctx.pc = saved[8];
         let Some(ctx) = self.interrupted(i, slot, ctx) else { return };
@@ -3214,7 +3225,7 @@ impl Runtime {
             #[cfg(target_arch = "aarch64")]
             let rem = {
                 let w = sys::widened(Some(cap), &saved);
-                if w[sys::MR_SYSCALL] == 101 { w[1] } else { w[3] }
+                if number == 101 { w[1] } else { w[3] }
             };
             #[cfg(not(target_arch = "aarch64"))]
             let rem = {
