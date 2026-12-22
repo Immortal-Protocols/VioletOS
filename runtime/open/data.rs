@@ -26,6 +26,7 @@ pub mod writeback;
 use writeback::{Limiter, Saver, View, Why};
 
 pub const DIR: &str = "/data";
+const EXDEV: i32 = -18;
 // The runtime is one thread; these are touched only from its loop.
 #[cfg(target_os = "none")]
 static mut SAVER: Saver = Saver::new();
@@ -421,6 +422,25 @@ pub fn materialize(fs: &mut Fs, path: &str) -> Result<(), i32> {
     }
     fs.set_resident(path, buf);
     Ok(())
+}
+
+/// Before the folder `from` takes the name `to`, with nothing changed yet:
+/// what Linux refuses, and EXDEV if its app's part of the volume cannot hold
+/// it under both names, as it has to until the new ones are stored. (A
+/// program copies the folder then; what it removes makes room.) Returns the
+/// bytes in its files.
+pub fn may_move(fs: &mut Fs, from: &str, to: &str) -> Result<u64, i32> {
+    if from == to || !fs.is_dir(from) {
+        return Ok(0);
+    }
+    fs.may_move(from, to)?;
+    let mut names = fs.below(from);
+    names.push(String::from(from));
+    let sizes: Vec<u64> = names.iter().filter_map(|p| fs.stat(p)).map(|s| s.size).collect();
+    if writeback::key(to).is_some() && !saver().fits(fs, &mut Storage(0), from, to, &sizes) {
+        return Err(EXDEV);
+    }
+    Ok(names.iter().filter(|p| !fs.is_dir(p)).filter_map(|p| fs.stat(p)).map(|s| s.size).sum())
 }
 
 /// Write back every changed file now, however long it takes (the runtime's

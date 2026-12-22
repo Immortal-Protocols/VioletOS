@@ -562,3 +562,99 @@ fn a_file_does_not_replace_a_folder() {
     assert!(rt.fs.local_mut().replace("/tmp/x", b"x", 1));
     assert_eq!(rt.fs.rename_as(&me, "/tmp/x", "/tmp/dir"), Err(-21));
 }
+
+/// A rename brings a large file's bytes, or a folder's, into the bridge's
+/// memory; one that is refused leaves none there.
+#[test]
+fn a_refused_rename_keeps_no_bytes_in_memory() {
+    let (mut rt, b) = fb::phone_with(2_097_152, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    for d in ["", "/d", "/full"] {
+        assert_eq!(rt.fs.mkdir_as(&me, &format!("/data/notes{d}")), Ok(()), "{d}");
+    }
+    let files = ["/data/notes/d/a", "/data/notes/d/b", "/data/notes/f"];
+    for f in files {
+        put(&mut rt, 0, f, &[7; 300_000]);
+    }
+    put(&mut rt, 0, "/data/notes/full/x", b"inside");
+    assert!(fb::data::sync(&mut rt.fs));
+    let on_volume = |path: &str| b.borrow().server.fs.remote_size(path) == Some(300_000);
+    assert!(files.iter().all(|f| on_volume(f)));
+    let long = format!("/data/notes/{}", "n".repeat(256));
+    for (from, to, why) in [
+        ("d", "/data/notes/none/x", ENOENT),
+        ("d", "/data/notes/full", -39),
+        ("d", "/data/notes/d/x", -22),
+        ("d", long.as_str(), -36),
+        ("f", "/data/notes/none/x", ENOENT),
+        ("f", "/data/notes/full", -21),
+    ] {
+        assert_eq!(rt.fs.rename_as(&me, &format!("/data/notes/{from}"), to), Err(why), "{from} {to}");
+        assert!(files.iter().all(|f| on_volume(f)), "{from} {to}");
+    }
+    // Nor one that ends half way: Storage has less of the second file than the bridge expects.
+    b.borrow_mut().server.fs.loaded_remote("/data/notes/d/b", 300_001, 1);
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/d", "/data/notes/e"), Err(-5));
+    assert!(on_volume("/data/notes/d/a"));
+}
+
+/// Until its new names are stored a folder is on the volume twice, and in
+/// the bridge's memory once more. One the app's quota (its blocks, its
+/// number of files) or that memory cannot hold so is refused with nothing
+/// changed, and `mv` copies it file by file.
+#[test]
+fn a_folder_that_cannot_be_held_twice_is_refused() {
+    let (d, e) = ("/data/notes/d", "/data/notes/e");
+    // The app may have 116 blocks of the first disk, and 69 files and folders.
+    for (sectors, files, size, unsaved, moved) in [
+        (32_768, 33, 1, 0, true),
+        (32_768, 34, 1, 0, false),
+        (32_768, 3, 60_000, 0, true),
+        (32_768, 4, 60_000, 0, false),
+        (32_768, 2, 60_000, 180_000, true),
+        (32_768, 2, 60_000, 200_000, false),
+        (2_097_152, 69, 60_000, 0, true),
+        (2_097_152, 70, 60_000, 0, false),
+    ] {
+        let what = format!("{files} files of {size}, {unsaved} unsaved");
+        let (mut rt, b) = fb::phone_with(sectors, vec![notes(), weather()]);
+        let me = rt.who(0, d);
+        for dir in ["/data/notes", d] {
+            assert_eq!(rt.fs.mkdir_as(&me, dir), Ok(()));
+        }
+        for k in 0..files {
+            put(&mut rt, 0, &format!("{d}/{k}"), &vec![b'0' + (k % 10) as u8; size]);
+        }
+        put(&mut rt, 1, "/data/weather.tmp", b"cloudy");
+        assert!(fb::data::sync(&mut rt.fs), "{what}");
+        if unsaved > 0 {
+            put(&mut rt, 0, "/data/notes/x", &vec![1; unsaved]);
+        }
+        let names = at(&mut rt, 0, d);
+        assert_eq!(rt.fs.rename_as(&me, d, e), if moved { Ok(()) } else { Err(-18) }, "{what}");
+        if !moved {
+            assert_eq!((at(&mut rt, 0, d), rt.fs.stat_as(&me, e).is_none()), (names.clone(), true), "{what}");
+            assert!(fb::data::sync(&mut rt.fs), "{what}");
+            assert_eq!(rt.fs.mkdir_as(&me, e), Ok(()));
+            for k in 0..files {
+                put(&mut rt, 0, &format!("{e}/{k}"), &vec![b'0' + (k % 10) as u8; size]);
+            }
+            for k in 0..files {
+                assert_eq!(rt.fs.unlink_as(&me, &format!("{d}/{k}"), false), Ok(()));
+            }
+            assert_eq!(rt.fs.unlink_as(&me, d, true), Ok(()));
+        }
+        let other = rt.who(1, "/data/weather.tmp");
+        assert_eq!(rt.fs.rename_as(&other, "/data/weather.tmp", "/data/weather.now"), Ok(()));
+        assert!((0..100).any(|_| fb::data::sync(&mut rt.fs)), "{what}");
+        fb::restart(&b, &mut rt);
+        assert_eq!((at(&mut rt, 0, e), rt.fs.stat_as(&me, d).is_none()), (names, true), "{what}");
+        for k in 0..files {
+            assert_eq!(rt.fs.stat_as(&me, &format!("{e}/{k}")).map(|s| s.size), Some(size as u64), "{what}");
+            assert!(at(&mut rt, 0, &format!("{e}/{k}")).starts_with((b'0' + (k % 10) as u8) as char), "{what}");
+        }
+        assert_eq!((at(&mut rt, 1, "/data/weather.tmp"), at(&mut rt, 1, "/data/weather.now")), (String::new(), "cloudy".to_string()));
+        // The next phone's bridge, in this thread.
+        fb::bridge::data::after_fault();
+    }
+}

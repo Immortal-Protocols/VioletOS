@@ -53,6 +53,7 @@ impl Fs {
     }
     #[inline]
     pub fn rename_as(&mut self, _: &Who, from: &str, to: &str) -> Result<(), i32> {
+        super::data::may_move(self, from, to)?;
         self.rename(from, to)
     }
     #[inline]

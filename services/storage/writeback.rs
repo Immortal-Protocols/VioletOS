@@ -179,6 +179,11 @@ fn rel(path: &str) -> &[u8] {
     path.as_bytes().get(DIR.len() + 1..).unwrap_or(&[])
 }
 
+/// The app a path's room is counted for (as vfs.rs `owner_key`).
+fn owner(path: &str) -> &[u8] {
+    rel(path).split(|&c| c == b'/' || c == b'.').next().unwrap_or(&[])
+}
+
 /// An empty buffer that holds `size` bytes, if there is the memory: sized
 /// once, so that loading a file never needs two copies of it at a time.
 fn room(size: u64) -> Option<Vec<u8>> {
@@ -478,6 +483,31 @@ impl Saver {
         Ok(port.data().to_vec())
     }
 
+    /// Has the volume room for files of these sizes (a folder: 4096) under
+    /// `to`, beside what the same app has changed outside `from` and is not
+    /// stored yet? Yes, too, when nothing is written back or Storage does not
+    /// say: a save finds out then, as for a file.
+    pub fn fits(&mut self, v: &mut dyn View, port: &mut dyn Port, from: &str, to: &str, sizes: &[u64]) -> bool {
+        self.settle(v, port);
+        if !self.ready || self.ask(port, STATFS, 0, 0, 0, to, &[], &mut 0).is_err() {
+            return true;
+        }
+        let Some(free) = port.data().get(..16).map(|d| (le32(d, 4) as u64, le32(d, 12) as u64)) else { return true };
+        let staged = self.stage.iter().map(|st| &st.path);
+        let unsaved = v.changed().iter().chain(staged).filter(|p| owner(p) == owner(to) && !within(p, Some(from)));
+        let unsaved = unsaved.filter_map(|p| if v.is_dir(p) { Some(4096) } else { v.contents(p).map(|d| d.len() as u64) });
+        // Three to spare: the folder `to` is in may grow, and Storage keeps two.
+        let (mut blocks, mut names) = (3, 0);
+        for size in sizes.iter().copied().chain(unsaved) {
+            // Past a file's first 12 blocks, more say where they are.
+            let data = size.div_ceil(4096);
+            blocks += data + if data > 12 { 1 + data / 500 } else { 0 };
+            names += 1;
+        }
+        // A folder's block has room for 15 names or more.
+        blocks + names / 15 <= free.0 && names <= free.1
+    }
+
     /// One pass of the runtime's loop: at most `PASS` requests, and a commit
     /// when due.
     pub fn pass(&mut self, v: &mut dyn View, port: &mut dyn Port) -> u32 {
@@ -650,7 +680,7 @@ impl Saver {
         }
         match r.status {
             0 => {
-                self.dirty |= op >= PUT && op != COMMIT;
+                self.dirty |= op >= PUT && !matches!(op, COMMIT | STATFS);
                 Ok(r)
             }
             e => {

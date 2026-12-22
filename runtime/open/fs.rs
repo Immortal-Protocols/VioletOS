@@ -425,13 +425,8 @@ impl Fs {
         note(&mut self.moved, from);
         Ok(())
     }
-    /// A folder and everything in it, to a name that is free or an empty
-    /// folder's. Storage gets it as files do: the new names first, then the
-    /// old ones go. A power cut between the two leaves both.
-    fn rename_dir(&mut self, from: &str, to: &str) -> Result<(), i32> {
-        if from == to {
-            return Ok(());
-        }
+    /// May the folder `from` become `to`, a name that is free or an empty folder's?
+    pub fn may_move(&self, from: &str, to: &str) -> Result<(), i32> {
         if Self::renamed_path(to, from, to).is_some() {
             return Err(EINVAL); // into itself
         }
@@ -439,10 +434,19 @@ impl Fs {
             return Err(super::syscall::ENOENT);
         }
         match self.stat(to) {
-            Some(st) if st.mode & S_IFMT != S_IFDIR => return Err(super::syscall::ENOTDIR),
-            Some(_) if !self.list(to).is_empty() => return Err(super::syscall::ENOTEMPTY),
-            _ => {}
+            Some(st) if st.mode & S_IFMT != S_IFDIR => Err(super::syscall::ENOTDIR),
+            Some(_) if !self.list(to).is_empty() => Err(super::syscall::ENOTEMPTY),
+            _ => Ok(()),
         }
+    }
+    /// A folder and everything in it. Storage gets it as files do: the new
+    /// names first, then the old ones go. A power cut between the two leaves
+    /// both.
+    fn rename_dir(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        if from == to {
+            return Ok(());
+        }
+        self.may_move(from, to)?;
         let mut names = self.below(from);
         names.push(String::from(from));
         for old in &names {
