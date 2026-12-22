@@ -355,6 +355,8 @@ pub struct Runtime {
     next_pid: u32,
     /// The random generator behind getrandom, AT_RANDOM and app layouts.
     pub entropy: entropy::Drbg,
+    /// /proc/sys/kernel/random/boot_id, made when first read.
+    pub boot_name: String,
     contact: Option<u32>,
     last_poll: u64,
     /// Loop statistics, logged every 30 s while apps run.
@@ -646,6 +648,7 @@ impl Runtime {
             shell: device::Shell::default(),
             next_pid: 100,
             entropy,
+            boot_name: String::new(),
             contact: None,
             last_poll: 0,
             stats: Stats::default(),
@@ -1105,7 +1108,7 @@ impl Runtime {
             frozen: None,
             used_ns: sys::now_ns(),
             life: Default::default(),
-            sig: signal::Proc::new(0),
+            sig: signal::Proc { kin: signal::Kin { born: sys::now_ns(), ..Default::default() }, ..signal::Proc::new(0) },
             warm: false,
             multitouch: false,
         };
@@ -1306,9 +1309,6 @@ impl Runtime {
         true
     }
 
-    /// Tear an app down: its threads stop and its memory returns to the pool.
-    pub fn reap(&mut self, index: usize) {
-        // The programs an installed bundle's program started from its own
     /// For a new process that finds every slot taken: the app `warm_tick`
     /// started last, if nobody opened it since. Those are there only to open
     /// quicker, so any app's process comes before them.
@@ -1321,6 +1321,9 @@ impl Runtime {
         }
     }
 
+    /// Tear an app down: its threads stop and its memory returns to the pool.
+    pub fn reap(&mut self, index: usize) {
+        // The programs an installed bundle's program started from its own
         // bundle (a browser's network, GPU and render processes) end with
         // it, as an app's processes do: an orphan the lifecycle freezes in
         // the background could never see its connection close and exit.

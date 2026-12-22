@@ -187,6 +187,21 @@ pub fn discard(q: &mut Vec<Info>, sig: u32) {
     q.retain(|p| p.signo != sig);
 }
 
+/// Where a process stands among the others. `fork` and `execve` keep it, but a
+/// child has a start of its own and is no reaper.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Kin {
+    /// Its process group and session (setpgid, setsid); 0: its own pid, as for
+    /// every app the runtime starts.
+    pub group: u32,
+    pub session: u32,
+    /// Descendants that lose their parent become its children
+    /// (PR_SET_CHILD_SUBREAPER).
+    pub reaper: bool,
+    /// When it started (ns).
+    pub born: u64,
+}
+
 /// Per process: actions, process-directed pending signals, the parent,
 /// children (running or zombie), timers, the signal that ended it, and the
 /// descriptors to close at exec (`C` is the runtime's record of one).
@@ -194,6 +209,7 @@ pub struct Proc<C> {
     pub actions: Box<[Action; 64]>,
     pub pending: Vec<Info>,
     pub ppid: u32,
+    pub kin: Kin,
     pub children: Vec<Child>,
     pub timers: Vec<Timer>,
     /// The wait status of the signal that ended the process (0: none).
@@ -203,7 +219,7 @@ pub struct Proc<C> {
 
 impl<C: Clone> Proc<C> {
     pub fn new(ppid: u32) -> Self {
-        Proc { actions: Box::new([Action::default(); 64]), pending: Vec::new(), ppid, children: Vec::new(), timers: Vec::new(), term: 0, cloexec: Vec::new() }
+        Proc { actions: Box::new([Action::default(); 64]), pending: Vec::new(), ppid, kin: Kin::default(), children: Vec::new(), timers: Vec::new(), term: 0, cloexec: Vec::new() }
     }
     pub fn action(&self, sig: u32) -> Action {
         if bit(sig) == 0 { Action::default() } else { self.actions[sig as usize - 1] }
@@ -224,7 +240,7 @@ impl<C: Clone> Proc<C> {
     /// What fork gives the child: the same actions and close-on-exec records,
     /// nothing pending, no children, no timers.
     pub fn fork_copy(&self, ppid: u32) -> Self {
-        Proc { actions: self.actions.clone(), pending: Vec::new(), ppid, children: Vec::new(), timers: Vec::new(), term: 0, cloexec: self.cloexec.clone() }
+        Proc { actions: self.actions.clone(), pending: Vec::new(), ppid, kin: Kin::default(), children: Vec::new(), timers: Vec::new(), term: 0, cloexec: self.cloexec.clone() }
     }
     /// What survives exec: caught signals go back to their default action,
     /// ignored ones stay ignored; POSIX timers are deleted (the interval
@@ -555,6 +571,8 @@ pub struct Child {
     pub status: Option<u32>,
     /// The signal its end sends the parent (clone's low byte; fork: SIGCHLD).
     pub exit_signal: u32,
+    /// Its process group, kept here for a wait on one after it has ended.
+    pub group: u32,
 }
 
 pub fn exited(code: i32) -> u32 {
@@ -572,14 +590,15 @@ pub fn child_code(status: u32) -> (i32, u32) {
     }
 }
 
-/// wait4's choice among `children` for argument `pid` (process groups are
-/// not modelled: every child is in the caller's group, whose id is its pid).
+/// wait4's choice among `children` for argument `pid`: any (-1), the caller's
+/// process group `group` (0), that child, or the process group -pid.
 /// Err: no child matches (ECHILD). Ok(None): matching children are all running.
-pub fn wait_pick(children: &[Child], pid: i32, me: u32) -> Result<Option<usize>, ()> {
+pub fn wait_pick(children: &[Child], pid: i32, group: u32) -> Result<Option<usize>, ()> {
     let matches = |c: &Child| match pid {
-        -1 | 0 => true,
+        -1 => true,
+        0 => c.group == group,
         p if p > 0 => c.pid == p as u32,
-        p => p.unsigned_abs() == me,
+        p => c.group == p.unsigned_abs(),
     };
     let mut any = false;
     for (k, c) in children.iter().enumerate() {
@@ -597,6 +616,75 @@ pub fn wait_pick(children: &[Child], pid: i32, me: u32) -> Result<Option<usize>,
 /// `chain` is the target's ancestry, parent first.
 pub fn may_signal(sender: u32, target: u32, chain: &[u32]) -> bool {
     target == sender || chain.contains(&sender)
+}
+
+/// A line of the process table, for the rules below.
+#[derive(Clone, Copy, Debug)]
+pub struct Process {
+    pub pid: u32,
+    pub ppid: u32,
+    /// `group` and `session` as they are, never 0.
+    pub kin: Kin,
+}
+fn process(table: &[Process], pid: u32) -> Option<&Process> {
+    table.iter().find(|p| p.pid == pid)
+}
+/// The ancestors of `pid` that still run, parent first.
+fn ancestry(table: &[Process], pid: u32) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut p = pid;
+    while let Some(parent) = process(table, p).and_then(|p| process(table, p.ppid)).filter(|_| chain.len() < table.len()) {
+        p = parent.pid;
+        chain.push(p);
+    }
+    chain
+}
+/// Whom kill with `pid` below 1 reaches, as places in `table`: everything the
+/// sender may signal but itself (-1), its process group (0), or group -pid. Of
+/// a group only those it may signal.
+pub fn group_targets(table: &[Process], sender: u32, pid: i32) -> Result<Vec<usize>, i32> {
+    let group = if pid == 0 { process(table, sender).map_or(0, |p| p.kin.group) } else { pid.unsigned_abs() };
+    let named: Vec<usize> = (0..table.len()).filter(|&k| if pid == -1 { table[k].pid != sender } else { table[k].kin.group == group }).collect();
+    let reached: Vec<usize> = named.iter().copied().filter(|&k| may_signal(sender, table[k].pid, &ancestry(table, table[k].pid))).collect();
+    match (reached.is_empty(), pid == -1 || named.is_empty()) {
+        (false, _) => Ok(reached),
+        (true, true) => Err(-3), // ESRCH
+        (true, false) => Err(-1), // EPERM
+    }
+}
+/// setpgid(pid, group) by `caller`: it, or a child of its, joins a group of
+/// the caller's session or leads one of its own. The process and its new group.
+pub fn regroup(table: &[Process], caller: u32, pid: u32, group: u32) -> Result<(u32, u32), i32> {
+    let pid = if pid == 0 { caller } else { pid };
+    let group = if group == 0 { pid } else { group };
+    if group > i32::MAX as u32 {
+        return Err(-22); // EINVAL
+    }
+    let (Some(me), Some(it)) = (process(table, caller), process(table, pid)) else { return Err(-3) };
+    if pid != caller && it.ppid != caller {
+        return Err(-3); // ESRCH
+    }
+    let known = group == pid || table.iter().any(|p| p.kin.group == group && p.kin.session == me.kin.session);
+    if it.kin.group != group && (it.kin.session != me.kin.session || it.kin.session == pid || !known) {
+        return Err(-1); // EPERM
+    }
+    Ok((pid, group))
+}
+/// Who takes the children of a process whose parent is `ppid`, as it ends: the
+/// nearest ancestor that said so (PR_SET_CHILD_SUBREAPER); 0: nobody.
+pub fn adopter(table: &[Process], ppid: u32) -> u32 {
+    core::iter::once(ppid).chain(ancestry(table, ppid)).find(|&p| process(table, p).is_some_and(|p| p.kin.reaper)).unwrap_or(0)
+}
+/// /proc/PID/stat, as Linux writes it. No processor times or memory: they are 0.
+pub fn stat_line(p: &Process, name: &str, state: char, threads: usize) -> alloc::string::String {
+    alloc::format!(
+        "{} ({name:.15}) {state} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+        p.pid,
+        p.ppid.max(1),
+        p.kin.group,
+        p.kin.session,
+        p.kin.born / 10_000_000, // ticks, 100 a second
+    )
 }
 
 // ---- execve ----

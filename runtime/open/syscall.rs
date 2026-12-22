@@ -534,8 +534,18 @@ impl Runtime {
             224 => Done(tid as i32),
             20 => Done(self.apps[i].as_ref().unwrap().pid as i32),
             64 => Done(match self.apps[i].as_ref().unwrap().sig.ppid { 0 => 1, p => p as i32 }),
-            65 | 132 | 147 | 66 => Done(self.apps[i].as_ref().unwrap().pid as i32),
-            57 => Done(0),
+            65 => Done(self.kin(i, self.swapped_slot(i)).group as i32),
+            132 | 147 => Done(match self.kin_of(i, a[0]) {
+                Some(kin) => (if n == 132 { kin.group } else { kin.session }) as i32,
+                None => ESRCH,
+            }),
+            66 => Done(self.setsid(i)),
+            57 => Done(self.setpgid(i, a[0], a[1])),
+            // prctl: only PR_SET_CHILD_SUBREAPER does anything.
+            172 if a[0] == 36 => {
+                self.apps[i].as_mut().unwrap().sig.kin.reaper = a[1] != 0;
+                Done(0)
+            }
             24 | 47 | 49 | 50 | 199 | 200 | 201 | 202 => Done(0),
             205 | 80 => Done(0),
             256 => {
@@ -1686,16 +1696,9 @@ impl Runtime {
                     .collect();
                 Kind::Dir { path, entries, pos: 0 }
             }
-            "/proc/self/task" => {
-                let app = self.apps[i].as_ref().unwrap();
-                let mut entries: Vec<(String, bool)> = app
-                    .threads
-                    .iter()
-                    .map(|t| (alloc::format!("{}", t.tid), true))
-                    .collect();
-                if entries.is_empty() {
-                    entries.push((alloc::format!("{}", app.pid), true));
-                }
+            _ if self.proc_path(i, &path).is_some_and(|(_, rest)| rest == "task") => {
+                let ((k, s), _) = self.proc_path(i, &path).unwrap();
+                let entries = self.tasks(k, s).into_iter().map(|tid| (alloc::format!("{tid}"), true)).collect();
                 Kind::Dir { path, entries, pos: 0 }
             }
             _ => {
@@ -1733,31 +1736,81 @@ impl Runtime {
         Done(self.install(i, OpenFile::new(kind, flags), 0))
     }
 
-    /// The /proc files programs read for facts about themselves, as Linux
-    /// writes them: /proc/self/status (and /proc/PID/status of the caller;
-    /// Ladybird's Core::Process::is_being_debugged reads TracerPid and fails
-    /// without it), /proc/self/cgroup, and /proc/sys/vm/overcommit_memory
-    /// (mimalloc). None for any other path.
-    fn proc_text(&self, i: usize, path: &str) -> Option<String> {
-        let app = self.apps[i].as_ref()?;
-        let own = alloc::format!("/proc/{}/", app.pid);
-        let rest = path.strip_prefix("/proc/self/").or_else(|| path.strip_prefix(own.as_str()));
-        match rest {
-            Some("status") => {
-                let name = app.path.rsplit('/').next().unwrap_or("");
-                let threads = app.threads.len().max(1);
-                Some(alloc::format!(
-                    "Name:\t{name:.15}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{ppid}\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nFDSize:\t{fds}\nGroups:\t\nThreads:\t{threads}\nSigQ:\t0/0\nCpus_allowed_list:\t0-{cpus}\n",
-                    pid = app.pid,
-                    ppid = match app.sig.ppid { 0 => 1, p => p },
-                    fds = app.fds.len().max(64),
-                    cpus = sys::cores().max(1) - 1,
-                ))
-            }
-            Some("cgroup") => Some(String::from("0::/\n")),
-            _ if path == "/proc/sys/vm/overcommit_memory" => Some(String::from("0\n")),
-            _ => None,
+    /// The process a /proc path names, for the caller to look at (itself, as
+    /// `self` or by pid, or one of its own tree), and the rest of the path.
+    fn proc_path<'a>(&self, i: usize, path: &'a str) -> Option<((usize, Option<usize>), &'a str)> {
+        let (who, rest) = path.strip_prefix("/proc/")?.split_once('/')?;
+        if who == "self" {
+            return Some(((i, self.swapped_slot(i)), rest));
         }
+        let (k, s) = self.find_pid(who.parse().ok()?)?;
+        (self.root_of(k) == self.root_of(i)).then_some(((k, s), rest))
+    }
+    /// The threads of process (k, s).
+    fn tasks(&self, k: usize, s: Option<usize>) -> Vec<u32> {
+        let (Some(app), pid) = (self.apps[k].as_ref(), self.ident(k, s).0) else { return Vec::new() };
+        let child = s.filter(|&s| app.threads.get(s).is_some_and(|t| t.sig.vfork.is_some()));
+        let mut all: Vec<u32> = match child {
+            Some(_) => Vec::new(),
+            None => app.threads.iter().filter(|t| t.alive && t.sig.vfork.is_none()).map(|t| t.tid).collect(),
+        };
+        if !all.contains(&pid) {
+            all.insert(0, pid);
+        }
+        all
+    }
+
+    /// The /proc files programs read, as Linux writes them. Of the caller, or
+    /// a process of its own tree: status (Ladybird's
+    /// Core::Process::is_being_debugged reads TracerPid and fails without it),
+    /// cgroup, stat (no processor times: they are not counted) and the
+    /// children of a thread, by which a program finds what its commands
+    /// started. Of the system: vm/overcommit_memory (mimalloc) and the boot's
+    /// random name. None for any other path.
+    fn proc_text(&mut self, i: usize, path: &str) -> Option<String> {
+        match path {
+            "/proc/sys/vm/overcommit_memory" => return Some(String::from("0\n")),
+            "/proc/sys/kernel/random/boot_id" => return self.boot_name(),
+            _ => {}
+        }
+        let ((k, s), rest) = self.proc_path(i, path)?;
+        let app = self.apps[k].as_ref()?;
+        let name = app.path.rsplit('/').next().unwrap_or("");
+        let (pid, ppid) = match self.ident(k, s) { (pid, 0) => (pid, 1), both => both };
+        let tasks = self.tasks(k, s);
+        match rest {
+            "status" => Some(alloc::format!(
+                "Name:\t{name:.15}\nUmask:\t0022\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{ppid}\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nFDSize:\t{fds}\nGroups:\t\nThreads:\t{threads}\nSigQ:\t0/0\nCpus_allowed_list:\t0-{cpus}\n",
+                state = if k == i { "R (running)" } else { "S (sleeping)" },
+                threads = tasks.len(),
+                fds = app.fds.len().max(64),
+                cpus = sys::cores().max(1) - 1,
+            )),
+            "cgroup" => Some(String::from("0::/\n")),
+            "stat" => Some(signal::stat_line(&self.process(k, s), name, if k == i { 'R' } else { 'S' }, tasks.len())),
+            _ => {
+                let tid: u32 = rest.strip_prefix("task/")?.strip_suffix("/children")?.parse().ok()?;
+                if !tasks.contains(&tid) {
+                    return None;
+                }
+                // All of them under the first thread: whose thread began which is not kept.
+                let mine = self.process_table().into_iter().filter(|p| tid == pid && p.ppid == pid);
+                Some(mine.map(|p| alloc::format!("{} ", p.pid)).collect())
+            }
+        }
+    }
+    /// A random name (a version 4 UUID) for the time since this start.
+    fn boot_name(&mut self) -> Option<String> {
+        if self.boot_name.is_empty() {
+            let mut b = [0u8; 16];
+            if !self.entropy.fill(&mut b) {
+                return None;
+            }
+            (b[6], b[8]) = (b[6] & 0x0f | 0x40, b[8] & 0x3f | 0x80);
+            let n = u128::from_be_bytes(b);
+            self.boot_name = alloc::format!("{:08x}-{:04x}-{:04x}-{:04x}-{:012x}\n", n >> 96, n >> 80 & 0xffff, n >> 64 & 0xffff, n >> 48 & 0xffff, n & 0xffff_ffff_ffff);
+        }
+        Some(self.boot_name.clone())
     }
 
     fn read(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> Outcome {
@@ -2530,6 +2583,7 @@ pub struct Vfork {
     pub cloexec: Vec<CloseOnExec>,
     pub children: Vec<signal::Child>,
     pub ppid: u32,
+    pub kin: signal::Kin,
     /// Signals sent to the child's pid, and its timers.
     pub pending: Vec<Info>,
     pub timers: Vec<signal::Timer>,
@@ -2659,6 +2713,7 @@ impl Runtime {
         core::mem::swap(&mut sig.cloexec, &mut v.cloexec);
         core::mem::swap(&mut sig.children, &mut v.children);
         core::mem::swap(&mut sig.ppid, &mut v.ppid);
+        core::mem::swap(&mut sig.kin, &mut v.kin);
         core::mem::swap(&mut sig.pending, &mut v.pending);
         core::mem::swap(&mut sig.timers, &mut v.timers);
         v.swapped = !v.swapped;
@@ -2688,6 +2743,84 @@ impl Runtime {
                 None => (app.pid, app.sig.ppid),
             },
         }
+    }
+    /// Process (i, s)'s group, session and start, found as `ident` finds its pid.
+    fn kin(&self, i: usize, s: Option<usize>) -> signal::Kin {
+        let Some(app) = self.apps[i].as_ref() else { return signal::Kin::default() };
+        let v_at = |s: usize| app.threads.get(s).and_then(|t| t.sig.vfork.as_deref());
+        let own = match s.and_then(v_at) {
+            Some(v) if v.swapped => None,
+            Some(v) => Some(v),
+            None => self.swapped_slot(i).and_then(v_at),
+        };
+        let kin = own.map_or(app.sig.kin, |v| v.kin);
+        let or_own = |id: u32| if id == 0 { self.ident(i, s).0 } else { id };
+        signal::Kin { group: or_own(kin.group), session: or_own(kin.session), ..kin }
+    }
+    /// What the caller may learn of process `pid` (0: itself), one of its own tree.
+    fn kin_of(&self, i: usize, pid: u32) -> Option<signal::Kin> {
+        let (k, s) = if pid == 0 { (i, self.swapped_slot(i)) } else { self.find_pid(pid)? };
+        (self.root_of(k) == self.root_of(i)).then(|| self.kin(k, s))
+    }
+    /// Put process `pid` in process group `group` (and in a session of its own).
+    fn regroup(&mut self, pid: u32, group: u32, leads: bool) {
+        for app in self.apps.iter_mut().flatten() {
+            let super::App { pid: own, sig, threads, .. } = app;
+            let vforks = threads.iter_mut().filter_map(|t| t.sig.vfork.as_deref_mut()).map(|v| (v.pid, &mut v.kin, &mut v.children));
+            for (at, kin, children) in core::iter::once((*own, &mut sig.kin, &mut sig.children)).chain(vforks) {
+                if at == pid {
+                    kin.group = group;
+                    if leads {
+                        kin.session = group;
+                    }
+                }
+                for c in children.iter_mut().filter(|c| c.pid == pid) {
+                    c.group = group;
+                }
+            }
+        }
+    }
+    /// setsid: the caller leads a new session and process group. (A session's
+    /// leader keeps the one it has and gets its id, not EPERM: programs written
+    /// for this system call it from an app's first process.)
+    fn setsid(&mut self, i: usize) -> i32 {
+        let pid = self.apps[i].as_ref().unwrap().pid;
+        let kin = self.kin(i, self.swapped_slot(i));
+        if kin.session != pid {
+            if kin.group == pid {
+                return EPERM;
+            }
+            self.regroup(pid, pid, true);
+        }
+        pid as i32
+    }
+    /// setpgid (signal.rs `regroup`).
+    fn setpgid(&mut self, i: usize, pid: u32, group: u32) -> i32 {
+        let me = self.apps[i].as_ref().unwrap().pid;
+        match signal::regroup(&self.process_table(), me, pid, group) {
+            Ok((pid, group)) => {
+                self.regroup(pid, group, false);
+                0
+            }
+            Err(e) => e,
+        }
+    }
+    /// Every process: the apps, and the vfork children running in them.
+    fn processes(&self) -> Vec<(usize, Option<usize>)> {
+        let mut all = Vec::new();
+        for (k, app) in self.apps.iter().enumerate() {
+            let Some(app) = app else { continue };
+            all.push((k, None));
+            all.extend((0..app.threads.len()).filter(|&s| app.threads[s].alive && app.threads[s].sig.vfork.is_some()).map(|s| (k, Some(s))));
+        }
+        all
+    }
+    fn process_table(&self) -> Vec<signal::Process> {
+        self.processes().into_iter().map(|(k, s)| self.process(k, s)).collect()
+    }
+    fn process(&self, k: usize, s: Option<usize>) -> signal::Process {
+        let (pid, ppid) = self.ident(k, s);
+        signal::Process { pid, ppid, kin: self.kin(k, s) }
     }
     /// Violet Shield froze another process of app `i`'s owner: one that
     /// forked it, or one it forked (freezes are per process; forks share an owner).
@@ -2948,19 +3081,11 @@ impl Runtime {
             }
         } else if pid > 0 {
             targets.extend(self.find_pid(pid as u32));
-        } else if pid == 0 || pid == -1 || pid.unsigned_abs() == me {
-            // 0 (and -pgid): the caller and its children, all in its group;
-            // -1: everything it may signal but itself.
-            if pid != -1 {
-                // The caller's own process: a vfork child calling is its thread.
-                targets.push((i, self.swapped_slot(i)));
-            }
-            for (k, app) in self.apps.iter().enumerate() {
-                if let Some(app) = app {
-                    if k != i && self.descends(app.pid, me) {
-                        targets.push((k, None));
-                    }
-                }
+        } else {
+            let all = self.processes();
+            match signal::group_targets(&self.process_table(), me, pid) {
+                Ok(reached) => targets.extend(reached.into_iter().map(|k| all[k])),
+                Err(e) => return Done(e),
             }
         }
         if targets.is_empty() {
@@ -3741,6 +3866,9 @@ impl Runtime {
             return Done(EAGAIN);
         }
         let limit = self.app_limit.min(self.untypeds.len());
+        if self.apps[..limit].iter().all(Option::is_some) {
+            self.reclaim_warm();
+        }
         // The app in front (and its other processes) may close an app behind
         // it for the slot, as opening an app does; anyone else is refused.
         // A browser starts a process for a new site's network and images:
@@ -3826,8 +3954,10 @@ impl Runtime {
             }
         };
         let pid = self.next_pid_bump();
+        let kin = self.child_kin(i);
         let p = self.apps[i].as_ref().unwrap();
-        let sig = p.sig.fork_copy(p.pid);
+        let mut sig = p.sig.fork_copy(p.pid);
+        sig.kin = kin;
         self.apps[j] = Some(self.child_app(i, pid, space, cnode, sig));
         #[cfg(target_arch = "aarch64")]
         let started = self.spawn64(j, pid, start);
@@ -3848,7 +3978,7 @@ impl Runtime {
         if flags & CLONE_PARENT_SETTID != 0 {
             self.wr32(i, ptid, pid);
         }
-        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal });
+        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group });
         Done(pid as i32)
     }
 
@@ -3866,9 +3996,6 @@ impl Runtime {
         let at = signal::place(ctx.sp.into(), &t.alt, false)?;
         let bytes = signal::encode(&ctx, &Info::default(), t.blocked, &t.alt, &signal::Trap::default());
         let (gate, at32) = (u32::try_from(app.space.gate()).ok()?, u32::try_from(at).ok()?);
-        if self.apps[..limit].iter().all(Option::is_some) {
-            self.reclaim_warm();
-        }
         if !self.wr(i, at, &bytes) {
             return None;
         }
@@ -3923,6 +4050,11 @@ impl Runtime {
         }
     }
 
+    /// Where a child the caller starts now stands: in its group and session.
+    fn child_kin(&self, i: usize) -> signal::Kin {
+        signal::Kin { reaper: false, born: sys::now_ns(), ..self.kin(i, self.swapped_slot(i)) }
+    }
+
     /// vfork, and clone with CLONE_VM|CLONE_VFORK (posix_spawn): the child is
     /// a thread in the parent's memory with its own process identity; the
     /// parent waits until it calls execve or exits.
@@ -3931,6 +4063,7 @@ impl Runtime {
             return Done(EAGAIN);
         }
         let pid = self.next_pid_bump();
+        let kin = self.child_kin(i);
         let app = self.apps[i].as_ref().unwrap();
         let parent = &app.threads[slot];
         let (tcb, blocked) = (parent.tcb, parent.sig.blocked);
@@ -3966,6 +4099,7 @@ impl Runtime {
             cloexec: app.sig.cloexec.clone(),
             children: Vec::new(),
             ppid: app.pid,
+            kin,
             pending: Vec::new(),
             timers: Vec::new(),
             parent_slot: slot,
@@ -3982,7 +4116,7 @@ impl Runtime {
         let app = self.apps[i].as_mut().unwrap();
         app.threads[s].sig.blocked = blocked;
         app.threads[s].sig.vfork = Some(alloc::boxed::Box::new(v));
-        app.sig.children.push(signal::Child { pid, status: None, exit_signal });
+        app.sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group });
         app.threads[slot].sig.waiting = signal::WaitFor::Vfork { child: pid };
         Block(Wait::Signal, None)
     }
@@ -4045,7 +4179,8 @@ impl Runtime {
     }
 
     /// The reap hook (mod.rs): app `app` has ended. Its parent learns of it;
-    /// its own children have no parent any more.
+    /// its own children go to the nearest ancestor that takes orphans
+    /// (PR_SET_CHILD_SUBREAPER), or have no parent any more.
     pub fn proc_ended(&mut self, app: &super::App) {
         let status = match (app.sig.term, app.exit_code) {
             (0, Some(c)) => signal::exited(c),
@@ -4057,10 +4192,23 @@ impl Runtime {
             Some(v) => (v.pid, v.ppid, &v.children),
             None => (app.pid, app.sig.ppid, &app.sig.children),
         };
-        for c in children.iter().filter(|c| c.status.is_none()) {
-            if let Some((k, None)) = self.find_pid(c.pid) {
+        let reaper = signal::adopter(&self.process_table(), ppid);
+        for c in children {
+            if let Some((k, None)) = self.find_pid(c.pid).filter(|_| c.status.is_none()) {
                 let s = self.swapped_slot(k);
-                self.unswapped(k, s, |rt| rt.apps[k].as_mut().unwrap().sig.ppid = 0);
+                self.unswapped(k, s, |rt| rt.apps[k].as_mut().unwrap().sig.ppid = reaper);
+            }
+            if let Some((r, None)) = self.find_pid(reaper) {
+                let s = self.swapped_slot(r);
+                self.unswapped(r, s, |rt| {
+                    let kept = &mut rt.apps[r].as_mut().unwrap().sig.children;
+                    if signal::room_for_child(kept) {
+                        kept.push(signal::Child { status: None, exit_signal: signal::SIGCHLD, ..*c });
+                        if let Some(status) = c.status {
+                            rt.child_ended(r, c.pid, status);
+                        }
+                    }
+                });
             }
         }
         if ppid != 0 {
@@ -4118,7 +4266,7 @@ impl Runtime {
         let Some(app) = self.apps[i].as_ref() else { return };
         let signal::WaitFor::Child { pid, status, options, waitid, rusage } = app.threads[s].sig.waiting else { return };
         let infop = waitid.then_some(status);
-        match signal::wait_pick(&app.sig.children, pid, app.pid) {
+        match signal::wait_pick(&app.sig.children, pid, self.kin(i, self.swapped_slot(i)).group) {
             Err(()) => self.wake(i, s, ECHILD),
             Ok(None) => {}
             Ok(Some(k)) => {
@@ -4131,7 +4279,7 @@ impl Runtime {
     /// wait4(pid, status, options, rusage), and waitid with `infop`.
     fn wait4(&mut self, i: usize, slot: usize, pid: i32, status: Va, options: u32, rusage: Va, infop: Option<Va>) -> Outcome {
         let app = self.apps[i].as_ref().unwrap();
-        match signal::wait_pick(&app.sig.children, pid, app.pid) {
+        match signal::wait_pick(&app.sig.children, pid, self.kin(i, self.swapped_slot(i)).group) {
             Err(()) => Done(ECHILD),
             Ok(Some(k)) => Done(self.wait_result(i, k, status, options, rusage, infop)),
             Ok(None) if options & 1 != 0 => {
@@ -4397,6 +4545,9 @@ impl Runtime {
             // gets EAGAIN, as fork does, and cannot end other apps but one
             // that nobody opened yet (`reclaim_warm`).
             let limit = self.app_limit.min(self.untypeds.len());
+            if self.apps[..limit].iter().all(Option::is_some) {
+                self.reclaim_warm();
+            }
             let system = self.holds(i, super::policy::Cap::System);
             while system && self.apps[..limit].iter().all(Option::is_some) && self.reclaim_for_slot(Some(i)) {}
             // The app in front (and its other processes) may close one app
@@ -4425,7 +4576,7 @@ impl Runtime {
             let mut fds = v.fds;
             Self::close_on_exec(&mut fds, &v.cloexec);
             let mut sig = signal::Proc::new(v.ppid);
-            (sig.actions, sig.children, sig.pending) = (v.actions, v.children, v.pending);
+            (sig.kin, sig.actions, sig.children, sig.pending) = (v.kin, v.actions, v.children, v.pending);
             sig.exec_reset();
             let mut app = self.child_app(i, v.pid, space, cnode, sig);
             (app.name, app.path, app.fds, app.cwd, app.digest, app.new_hash, app.owner) = (name, path, fds, v.cwd, digest, new_hash, owner);
@@ -4513,6 +4664,3 @@ fn app_digest(rt: &Runtime, j: usize) -> [u8; 32] {
 pub fn rusage_bytes() -> usize {
     if super::vma::WIDE { super::arch::compat::RUSAGE64 } else { super::arch::compat::RUSAGE32 }
 }
-            if self.apps[..limit].iter().all(Option::is_some) {
-                self.reclaim_warm();
-            }

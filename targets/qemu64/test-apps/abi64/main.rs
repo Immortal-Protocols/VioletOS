@@ -10,7 +10,10 @@
 //! by its handler), and a sleep afterwards must still end on time.
 //! On more than one core: a thread spinning in user code takes a signal sent
 //! to it, fork copies while another thread writes as from one instant, and
-//! another app's fsync does not hold this app's calls.
+//! another app's fsync does not hold this app's calls. A thread waiting in a
+//! call takes its signal too. A supervisor (the program started again through
+//! /proc/self/exe, in a session of its own) finds what its command started
+//! through /proc and ends the group.
 use std::os::unix::thread::{JoinHandleExt, RawPthread};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,6 +37,13 @@ extern "C" {
     fn pthread_kill(t: RawPthread, sig: i32) -> i32;
     fn fork() -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn pipe(fds: *mut i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, len: usize) -> isize;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn setsid() -> i32;
+    fn getsid(pid: i32) -> i32;
+    fn getpgid(pid: i32) -> i32;
+    fn prctl(option: i32, ...) -> i32;
     fn _exit(code: i32) -> !;
 }
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -109,6 +119,18 @@ fn main() {
         println!("survived");
         std::process::exit(0);
     }
+    if std::env::args().nth(1).as_deref() == Some("supervise") {
+        supervise();
+    }
+    if std::env::args().nth(1).as_deref() == Some("leave") {
+        // Its child outlives it, and is the supervisor's then.
+        println!("{}", Command::new("/proc/self/exe").arg("wait").stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_or(0, |c| c.id()));
+        std::process::exit(0);
+    }
+    if std::env::args().nth(1).as_deref() == Some("wait") {
+        std::thread::sleep(Duration::from_secs(20));
+        std::process::exit(0);
+    }
     unsafe {
         signal(10, on_usr1 as *const () as usize);
         raise(10);
@@ -157,6 +179,9 @@ fn main() {
     let back = std::fs::read("/data/abi64").ok();
     println!("abi64: /data marker kept {} read back {}", kept.is_ok(), back.as_deref() == Some(&marker[..]));
     spinner();
+    waiter();
+    let out = Command::new("/proc/self/exe").arg("supervise").output();
+    println!("abi64: {}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
     fork_while_writing();
     sync_beside();
     let refused = |mode: &str, alive: &str| {
@@ -208,6 +233,52 @@ fn spinner() {
     }
     let took = start.elapsed().as_millis();
     println!("abi64: a thread spinning in user code took its signal {} ({} ms)", t.is_finished(), took);
+}
+
+/// A thread waiting in a read that nothing will answer takes a signal sent to
+/// it: the handler runs and the read ends with EINTR (syscall.rs `interrupt`).
+fn waiter() {
+    let mut ends = [0i32; 2];
+    let act = SigAction { flags: 0, ..handler(on_usr1 as *const () as usize) };
+    unsafe {
+        sigaction(10, &act, std::ptr::null_mut());
+        pipe(ends.as_mut_ptr());
+    }
+    let from = ends[0];
+    let before = HITS.load(Ordering::SeqCst);
+    let t = std::thread::spawn(move || {
+        let got = unsafe { read(from, [0u8; 1].as_mut_ptr().cast(), 1) };
+        (got, std::io::Error::last_os_error().kind())
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    unsafe { pthread_kill(t.as_pthread_t(), 10) };
+    let start = Instant::now();
+    while !t.is_finished() && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ended = t.is_finished() && t.join().is_ok_and(|r| r == (-1, std::io::ErrorKind::Interrupted));
+    println!("abi64: a thread waiting in a read took its signal {} time and the read ended {}", HITS.load(Ordering::SeqCst) - before, ended);
+}
+
+/// What fx (github.com/vercel-labs/fx) does around a shell command, and
+/// others like it: a session of its own, orphans kept (PR_SET_CHILD_SUBREAPER),
+/// /proc to find what the command started, and one kill for the group.
+fn supervise() -> ! {
+    let me = std::process::id() as i32;
+    let own = unsafe { setsid() == me && getsid(0) == me && getpgid(0) == me && prctl(36, 1usize) == 0 };
+    let left = Command::new("/proc/self/exe").arg("leave").output();
+    let orphan: i32 = left.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or(0);
+    // pid (name) state ppid group session
+    let stat = std::fs::read_to_string(format!("/proc/{orphan}/stat")).unwrap_or_default();
+    let fields: Vec<i32> = stat.rsplit(") ").next().unwrap_or("").split(' ').skip(1).take(3).filter_map(|f| f.parse().ok()).collect();
+    let children = std::fs::read_to_string(format!("/proc/{me}/task/{me}/children")).unwrap_or_default();
+    let found = fields == [me, me, me] && children.trim() == orphan.to_string();
+    unsafe { signal(15, 1) }; // SIG_IGN: the signal is for the rest of the group
+    let sent = unsafe { kill(-me, 15) };
+    let mut status = 0;
+    let reaped = unsafe { waitpid(orphan, &mut status, 0) } == orphan;
+    println!("a supervisor leads its session {own}, found the orphan {found}, ended the group {}", sent == 0 && reaped && status == 15);
+    std::process::exit(0);
 }
 
 /// fork while another thread writes two words a megabyte apart, the first

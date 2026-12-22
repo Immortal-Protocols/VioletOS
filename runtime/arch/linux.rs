@@ -115,6 +115,7 @@ pub const CALLS: &[Call] = &[
     Call { name: "times", aarch64: 153, aarch32_name: "times", aarch32: 43, layout: Layout::Words },
     Call { name: "setpgid", aarch64: 154, aarch32_name: "setpgid", aarch32: 57, layout: Layout::Same },
     Call { name: "getpgid", aarch64: 155, aarch32_name: "getpgid", aarch32: 132, layout: Layout::Same },
+    Call { name: "getsid", aarch64: 156, aarch32_name: "getsid", aarch32: 147, layout: Layout::Same },
     Call { name: "setsid", aarch64: 157, aarch32_name: "setsid", aarch32: 66, layout: Layout::Same },
     Call { name: "uname", aarch64: 160, aarch32_name: "uname", aarch32: 122, layout: Layout::Same },
     Call { name: "getrlimit", aarch64: 163, aarch32_name: "ugetrlimit", aarch32: 191, layout: Layout::Words },

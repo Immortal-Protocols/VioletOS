@@ -107,7 +107,7 @@ fn exec_and_fork_keep_what_linux_keeps() {
     p.timers.push(Timer { id: 0, at: 5, ..Default::default() });
     p.timers.push(Timer { id: ITIMER, at: 9, ..Default::default() });
     p.cloexec.push(3);
-    p.children.push(Child { pid: 200, status: None, exit_signal: SIGCHLD });
+    p.children.push(Child { pid: 200, status: None, exit_signal: SIGCHLD, group: 100 });
     queue(&mut p.pending, Info { signo: 12, ..Default::default() });
     let child = p.fork_copy(100);
     assert_eq!(child.ppid, 100);
@@ -290,12 +290,13 @@ fn wait_statuses_and_matching() {
     assert_eq!(child_code(exited(3)), (CLD_EXITED, 3));
     assert_eq!(child_code(signaled(9, false)), (CLD_KILLED, 9));
     assert_eq!(child_code(signaled(11, true)), (CLD_DUMPED, 11));
-    let kids = [Child { pid: 201, status: None, exit_signal: SIGCHLD }, Child { pid: 202, status: Some(0x100), exit_signal: SIGCHLD }];
+    let kids = [Child { pid: 201, status: None, exit_signal: SIGCHLD, group: 100 }, Child { pid: 202, status: Some(0x100), exit_signal: SIGCHLD, group: 100 }];
     assert_eq!(wait_pick(&kids, -1, 100), Ok(Some(1)));
     assert_eq!(wait_pick(&kids, 201, 100), Ok(None));
     assert_eq!(wait_pick(&kids, 202, 100), Ok(Some(1)));
     assert_eq!(wait_pick(&kids, 0, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, -100, 100), Ok(Some(1)));
+    assert_eq!(wait_pick(&kids, 0, 7), Err(()), "children in another group");
+    assert_eq!(wait_pick(&kids, -100, 7), Ok(Some(1)));
     assert_eq!(wait_pick(&kids, 300, 100), Err(()));
     assert_eq!(wait_pick(&kids, -55, 100), Err(()));
     assert_eq!(wait_pick(&[], -1, 100), Err(()));
@@ -582,7 +583,7 @@ fn alignment_faults_are_told_apart() {
 fn zombies_and_children_are_capped() {
     let mut kids = Vec::new();
     while room_for_child(&kids) {
-        kids.push(Child { pid: 100 + kids.len() as u32, status: Some(0), exit_signal: SIGCHLD });
+        kids.push(Child { pid: 100 + kids.len() as u32, status: Some(0), exit_signal: SIGCHLD, group: 100 });
         assert!(kids.len() <= 1000, "children are never capped");
     }
     assert_eq!(kids.len(), MAX_CHILDREN);
@@ -746,4 +747,62 @@ fn aarch64_programs_keep_their_whole_addresses() {
     assert!(!vma::WIDE);
     assert_eq!(elf::plan(&f).unwrap_err(), "not a 32-bit little-endian ELF file");
     assert_eq!(elf::LOADER, "/lib/ld-musl-armhf.so.1");
+}
+
+/// Shell 10 with a supervisor 20 (a session of its own, takes orphans) whose
+/// command 30 started 40; job 50 leads its own group; 90 is another app.
+fn table() -> Vec<Process> {
+    let p = |pid, ppid, group, session, reaper| Process { pid, ppid, kin: Kin { group, session, reaper, born: 1_230_000_000 } };
+    vec![p(10, 0, 10, 10, false), p(20, 10, 20, 20, true), p(30, 20, 20, 20, false), p(40, 30, 20, 20, false), p(50, 10, 50, 10, false), p(60, 10, 10, 10, false), p(90, 0, 90, 90, false)]
+}
+
+#[test]
+fn a_signal_to_a_group_reaches_its_members_the_sender_may_signal() {
+    let t = table();
+    let pids = |sender, pid| group_targets(&t, sender, pid).map(|k| k.into_iter().map(|k| t[k].pid).collect::<Vec<_>>());
+    assert_eq!(pids(10, 0), Ok(vec![10, 60]), "0: the caller's group, not a job's or another session's");
+    assert_eq!(pids(10, -20), Ok(vec![20, 30, 40]));
+    assert_eq!(pids(10, -50), Ok(vec![50]));
+    assert_eq!(pids(10, -1), Ok(vec![20, 30, 40, 50, 60]), "-1: everything below it, not itself");
+    assert_eq!(pids(60, 0), Ok(vec![60]), "its parent is in its group, but not its to signal");
+    assert_eq!(pids(30, -20), Ok(vec![30, 40]));
+    assert_eq!(pids(10, -90), Err(-1), "another app's group: EPERM");
+    assert_eq!(pids(10, -77), Err(-3), "nobody's group: ESRCH");
+    assert_eq!(pids(50, -1), Err(-3));
+}
+
+#[test]
+fn a_process_moves_itself_and_its_children_between_groups_of_its_session() {
+    let t = table();
+    assert_eq!(regroup(&t, 60, 0, 0), Ok((60, 60)), "it leads a group of its own");
+    assert_eq!(regroup(&t, 10, 60, 50), Ok((60, 50)), "a child joins a job");
+    assert_eq!(regroup(&t, 10, 0, 0), Ok((10, 10)), "where it is already");
+    assert_eq!(regroup(&t, 10, 60, 77), Err(-1), "no such group");
+    assert_eq!(regroup(&t, 10, 60, 20), Err(-1), "a group of another session");
+    assert_eq!(regroup(&t, 10, 20, 10), Err(-1), "the leader of another session");
+    assert_eq!(regroup(&t, 60, 50, 50), Err(-3), "not its child");
+    assert_eq!(regroup(&t, 10, 30, 30), Err(-3), "a grandchild");
+    assert_eq!(regroup(&t, 10, 60, u32::MAX), Err(-22));
+}
+
+#[test]
+fn orphans_go_to_the_nearest_ancestor_that_takes_them() {
+    let t = table();
+    assert_eq!(adopter(&t, 20), 20, "30 ends: 40 goes to its supervisor");
+    assert_eq!(adopter(&t, 30), 20);
+    assert_eq!(adopter(&t, 10), 0, "20 ends: nobody above it takes them");
+    assert_eq!(adopter(&t, 0), 0);
+}
+
+#[test]
+fn a_stat_line_has_the_fields_where_linux_has_them() {
+    let line = stat_line(&table()[2], "a (long) program name", 'S', 3);
+    let (head, rest) = line.trim_end().rsplit_once(')').unwrap();
+    assert_eq!(head, "30 (a (long) progra");
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // proc(5) counts from 1: state is field 3.
+    let field = |n: usize| fields[n - 3];
+    assert_eq!((field(3), field(4), field(5), field(6)), ("S", "20", "20", "20"));
+    assert_eq!((field(20), field(22)), ("3", "123"), "threads, and the start in ticks");
+    assert_eq!(fields.len(), 50, "52 fields");
 }
