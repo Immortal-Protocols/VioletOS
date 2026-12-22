@@ -613,6 +613,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 vec![
                     switch("Touch signals", Some("The handset answers a press with a tap"), "haptics", "on", "off"),
                     switch("Reduce motion", Some("Parts change place without moving"), "reduce", "on", "off"),
+                    switch("Follow volume", Some("Edge moves with each step"), "volumeFollow", "on", "off"),
                 ],
             ),
         ],
@@ -3485,7 +3486,7 @@ mod tests {
             (Page::Display, &["appearance", "theme"]),
             (Page::Home, &["home", "searchBar", "topEdge", "dots", "join", "icons", "motion", "searchMove"]),
             (Page::Agent, &["agentSpeakMac", "agentLook", "edgeRows"]),
-            (Page::Sound, &["haptics", "reduce"]),
+            (Page::Sound, &["haptics", "reduce", "volumeFollow"]),
         ];
         for (at, keys) in table {
             assert_eq!(&keys_of(*at, &st), keys, "{at:?}");
@@ -3675,9 +3676,7 @@ mod tests {
         look::wear(Settings::default());
     }
 
-    /// settings.js `sound` and `display`: Touch signals and Reduce motion are switches under the
-    /// volume; Dark appearance a switch under the brightness, the themes under it. A switch
-    /// thrown sets its setting to the other value at once, and is felt as a commit.
+    /// Check the switches below volume and brightness, their initial states and tap feedback.
     #[test]
     fn sound_and_display_have_their_switches() {
         let _held = look::hold_worn();
@@ -3685,10 +3684,12 @@ mod tests {
         let st = Status::default();
         let sound = page(Page::Sound, &st);
         assert!(matches!(sound[0], Part::Slider { key: "volume", .. }));
-        assert_eq!(row_labels(&sound[1]), ["Touch signals", "Reduce motion"]);
+        assert_eq!(row_labels(&sound[1]), ["Touch signals", "Reduce motion", "Follow volume"]);
         let Part::Rows { rows, .. } = &sound[1] else { panic!() };
         assert_eq!(rows[0].0.trail, Trail::Switch(1.0), "touch signals on by default");
         assert_eq!(rows[1].0.trail, Trail::Switch(0.0), "motion not reduced by default");
+        assert_eq!(rows[2].0.trail, Trail::Switch(0.0), "edge starts at the rocker");
+        assert_eq!(rows[2].1, Act::Switch { key: "volumeFollow", on: "on", off: "off" });
         assert_eq!(rows[0].0.caption.as_deref(), Some("The handset answers a press with a tap"));
         let display = page(Page::Display, &st);
         assert!(matches!(display[0], Part::Slider { key: "brightness", .. }));
