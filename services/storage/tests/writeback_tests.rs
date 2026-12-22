@@ -779,6 +779,45 @@ fn a_new_folder_does_not_take_a_removed_file_to_its_next_name() {
     }
 }
 
+/// The same for a file made in the place of a removed one, moved on by several
+/// renames and then removed or replaced itself: with nothing of it to be
+/// stored, those renames move nothing of what the volume has under its first name.
+#[test]
+fn a_removed_file_does_not_take_another_removed_one_along() {
+    for last in ["removed", "removed and made again", "replaced"] {
+        for fail in [None, Some((RENAME, 2, false)), Some((REMOVE, 2, true))] {
+            let dev = disk(512);
+            let (mut s, mut f, mut w) = start(&dev);
+            for n in ["a", "b", "o"] {
+                f.write(&format!("/data/n.{n}"), n.as_bytes());
+            }
+            settle(&mut s, &mut f, &mut w);
+            f.unlink("/data/n.a");
+            f.write("/data/n.a", b"new");
+            for (from, to) in [("/data/n.a", "/data/n.t"), ("/data/n.b", "/data/n.a"), ("/data/n.t", "/data/n.b")] {
+                s.rename(&mut f, &mut w, from, to).unwrap();
+            }
+            if last == "replaced" {
+                s.rename(&mut f, &mut w, "/data/n.o", "/data/n.b").unwrap();
+            } else {
+                f.unlink("/data/n.b");
+            }
+            if last == "removed and made again" {
+                f.write("/data/n.b", b"a");
+            }
+            w.fail = fail;
+            for _ in 0..200 {
+                s.pass(&mut f, &mut w);
+                for (p, _) in w.tree().iter().filter(|t| t.1.as_deref() == Some(b"a")) {
+                    assert!(p == "n.a" || (p == "n.b" && last == "removed and made again"), "{last}, {fail:?}: the file removed as n.a is {p}");
+                }
+            }
+            assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+            assert_eq!(w.tree(), f.kept(), "{last}, {fail:?}");
+        }
+    }
+}
+
 #[test]
 fn after_storage_lost_what_was_sent_nothing_more_is_written() {
     let dev = disk(512);

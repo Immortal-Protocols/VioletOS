@@ -256,6 +256,10 @@ struct Move {
     bad: Option<Bad>,
 }
 impl Move {
+    /// What the volume has under `from` is to be removed.
+    fn gone(from: String) -> Move {
+        Move { from, to: String::new(), clear: Vec::new(), first: None, there: true, over: false, dir: false, bad: None }
+    }
     /// Is the rename about `path`, a folder above it or a name below it?
     fn touches(&self, path: &str) -> bool {
         related(&self.from, path) || related(&self.to, path)
@@ -807,11 +811,19 @@ impl Saver {
     /// be stored, and if a rename was only to bring it there, it goes where it is.
     fn dead(&mut self, v: &mut dyn View, name: &str) {
         for i in (0..self.moves.len()).rev() {
-            if self.moves[i].first.as_deref() == Some(name) {
-                (self.moves[i].first, self.moves[i].bad) = (None, None);
-            }
+            let first = self.moves[i].first.as_deref() == Some(name);
             if self.moves[i].to != name || self.moves[i].unsure() || self.moves[i + 1..].iter().any(|m| m.touches(name)) {
+                if first {
+                    // The renames after it have nothing to move. What the volume has
+                    // under `from` may be another file, removed before: it goes there.
+                    let from = self.moves[i].from.clone();
+                    self.never_stored(v, i);
+                    self.moves.insert(i, Move::gone(from));
+                }
                 continue;
+            }
+            if first {
+                (self.moves[i].first, self.moves[i].bad) = (None, None);
             }
             // What was removed of a folder is still in it where it is.
             let below: Vec<String> = left_in(v, name).cloned().collect();
@@ -973,7 +985,7 @@ impl Saver {
                         self.never_stored(v, i);
                         if e == Some(ENOTDIR) {
                             // The removed file that has the folder's old name goes, in its turn.
-                            self.moves.insert(i, Move { from, to: String::new(), clear: Vec::new(), first: None, there: true, over: false, dir: false, bad: None });
+                            self.moves.insert(i, Move::gone(from));
                         }
                     }
                     (Step::Clear, _) if e.is_none() || none => {

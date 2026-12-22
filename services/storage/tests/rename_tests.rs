@@ -130,8 +130,8 @@ struct File {
     first: Vec<usize>,
     /// Names it had, with their folder's later names: where the volume may
     /// have it once it is removed, or while it cannot be stored (its folder
-    /// does not wait for it). A folder that takes the name of a removed file
-    /// does not take the file along to its next one.
+    /// does not wait for it). What takes the name of a removed file does not
+    /// take that file along to its next one.
     passed: BTreeSet<String>,
     versions: Vec<Vec<u8>>,
     gone: bool,
@@ -195,7 +195,7 @@ impl Model {
         }
         let dir = self.now[from].is_none();
         for f in &mut self.files {
-            let new = |p: &String| (inside(p, from) && !(dir && p == from)).then(|| format!("{to}{}", &p[from.len()..]));
+            let new = |p: &String| (dir && p != from && inside(p, from)).then(|| format!("{to}{}", &p[from.len()..]));
             f.passed = f.names.iter().chain(&f.passed).filter_map(new).chain(f.passed.iter().cloned()).collect();
         }
         for old in self.now.keys().filter(|p| inside(p, from)).cloned().collect::<Vec<_>>() {
