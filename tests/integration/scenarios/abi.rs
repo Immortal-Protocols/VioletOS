@@ -106,6 +106,24 @@ fn renameat2_replaces_nothing_when_told_so() {
 }
 
 #[test]
+fn a_working_directory_follows_its_folder_when_that_is_renamed() {
+    // mkdir a; cd a/in; mv a b; touch x; mkdir a: x is in b/in.
+    let (mut w, i) = phone();
+    let mut p = w.app(i);
+    for dir in ["/data/csig", "/data/csig/a", "/data/csig/a/in", "/data/csig/ab"] {
+        assert_eq!(p.mkdir(dir), Ok(0), "{dir}");
+    }
+    let cd = p.string(0, "/data/csig/a/in");
+    assert_eq!(p.syscall(12, [cd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(p.rename("/data/csig/ab", "/data/csig/ac"), Ok(0), "another folder's name");
+    assert_eq!(p.rename("../../a", "../../b"), Ok(0));
+    assert_eq!(p.stat("."), Ok(0));
+    assert_eq!(p.mkdir("/data/csig/a"), Ok(0));
+    assert_eq!(p.write_file("x", b"x"), Ok(()));
+    assert_eq!(p.read_file("/data/csig/b/in/x"), Ok(b"x".to_vec()));
+}
+
+#[test]
 fn an_app_signals_itself_and_its_descendants_only() {
     // cproc: the kill rule, a child killed by a signal and its wait status.
     let (mut w, parent) = phone();

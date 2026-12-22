@@ -387,6 +387,13 @@ impl Fs {
         })
     }
 
+    /// `path`, an open file's or a working directory, after that rename.
+    pub fn follow(path: &mut String, from: &str, to: &str) {
+        if let Some(p) = Self::renamed_path(path, from, to) {
+            *path = p;
+        }
+    }
+
     /// renameat2's flags, `taken` saying whether both names are there:
     /// RENAME_NOREPLACE leaves a name that is taken alone. Any other is
     /// refused, and programs then do without it.

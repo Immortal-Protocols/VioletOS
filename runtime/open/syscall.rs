@@ -2687,16 +2687,20 @@ impl Runtime {
         }
     }
 
-    /// After a rename the open files follow their file: `from`, or anything
-    /// under it when it was a directory, is now under `to`.
+    /// After a rename the open files follow their file, and processes their
+    /// working directory: `from`, or anything under it when it was a
+    /// directory, is now under `to`.
     fn retarget(&mut self, from: &str, to: &str) {
-        for app in self.apps.iter().flatten() {
+        for app in self.apps.iter_mut().flatten() {
+            fs::Fs::follow(&mut app.cwd, from, to);
+            // A vfork child's, or its parent's while the child makes a call.
+            for v in app.threads.iter_mut().filter_map(|t| t.sig.vfork.as_mut()) {
+                fs::Fs::follow(&mut v.cwd, from, to);
+            }
             for f in app.fds.iter().flatten() {
                 let mut f = f.borrow_mut();
                 if let Kind::File { path } | Kind::Dir { path, .. } = &mut f.kind {
-                    if let Some(p) = fs::Fs::renamed_path(path, from, to) {
-                        *path = p;
-                    }
+                    fs::Fs::follow(path, from, to);
                 }
             }
         }

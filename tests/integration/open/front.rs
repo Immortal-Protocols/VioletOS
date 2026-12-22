@@ -262,7 +262,12 @@ impl Runtime {
                 if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return e; }
                 let there = |p: &str| self.fs.stat(p).is_some();
                 if let Err(e) = super::fs::Fs::rename_flags(if n == 382 { a[4] } else { 0 }, || there(&from) && there(&to)) { return e; }
-                match self.fs.rename(&from, &to) { Ok(()) => 0, Err(e) => e }
+                if let Err(e) = self.fs.rename(&from, &to) { return e; }
+                // syscall.rs `retarget`
+                for app in self.apps.iter_mut().flatten() {
+                    super::fs::Fs::follow(&mut app.cwd, &from, &to);
+                }
+                0
             }
             // truncate, ftruncate, truncate64, ftruncate64 (syscall.rs 92 | 93 | 193 | 194)
             92 | 93 | 193 | 194 => {
