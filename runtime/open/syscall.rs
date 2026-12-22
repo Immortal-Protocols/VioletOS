@@ -7,6 +7,7 @@
 //! the svc address minus 4 in either instruction set, so the reply sets
 //! FaultIP four bytes on: the instruction after the svc.
 use super::abi::*;
+use super::arch::compat;
 use super::device::{Kind, OpenFile, BUFFER_BYTES, HEIGHT, STRIDE, WIDTH};
 use super::fs::{self, S_IFCHR, S_IFDIR, S_IFMT};
 use super::policy::{AccessMode, Action};
@@ -201,6 +202,23 @@ fn address_answer(va: Va) -> Outcome {
     sys::set_result(va as u32, va);
     Done(va as u32 as i32)
 }
+/// AArch32's `struct stat64`, which the AArch64 `struct stat` and `struct statx` are made from (compat.rs).
+fn stat64(st: fs::Stat) -> [u8; compat::STAT32] {
+    let mut b = [0u8; compat::STAT32];
+    b[..8].copy_from_slice(&1u64.to_le_bytes());
+    b[12..16].copy_from_slice(&(st.inode as u32).to_le_bytes());
+    b[16..20].copy_from_slice(&st.mode.to_le_bytes());
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[48..56].copy_from_slice(&st.size.to_le_bytes());
+    b[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    b[64..72].copy_from_slice(&((st.size + 511) / 512).to_le_bytes());
+    for at in [72usize, 80, 88] {
+        b[at..at + 4].copy_from_slice(&st.mtime.to_le_bytes());
+    }
+    b[96..104].copy_from_slice(&st.inode.to_le_bytes());
+    b
+}
+
 impl Runtime {
     pub fn syscall(&mut self, i: usize, slot: usize, mrs: &[u32; 16]) {
         let mut saved = [0u32; 9];
@@ -834,7 +852,7 @@ impl Runtime {
                 }
                 Done(r)
             }
-            145 | 146 => {
+            145 | 146 | 361 | 362 => {
                 // The walk over the buffers, with its limits: iov.rs.
                 struct Io<'a> {
                     rt: &'a mut Runtime,
@@ -860,6 +878,16 @@ impl Runtime {
                     }
                 }
                 let fd = a[0] as i32;
+                // preadv, pwritev: at an offset of their own, and the file's stays (as pread64 below).
+                if matches!(n, 361 | 362) {
+                    let Some(f) = self.file(i, fd) else { return Done(EBADF) };
+                    if !matches!(f.borrow().kind, Kind::File { .. } | Kind::MemFd { .. }) { return Done(ESPIPE); }
+                    let offset = u64::from(a[3]) | u64::from(a[4]) << 32;
+                    let saved = core::mem::replace(&mut f.borrow_mut().offset, offset);
+                    let o = super::iov::run(&mut Io { rt: self, i, fd, write: n == 362, vec: v[1] }, a[2], super::device::RW_SLICE);
+                    f.borrow_mut().offset = saved;
+                    return Done(match o { super::iov::Outcome::Done(r) => r, super::iov::Outcome::Wait { .. } => EAGAIN });
+                }
                 let (base, len) = match super::iov::run(&mut Io { rt: self, i, fd, write: n == 146, vec: v[1] }, a[2], super::device::RW_SLICE) {
                     super::iov::Outcome::Done(r) => return Done(r),
                     super::iov::Outcome::Wait { base, len } => (base, len),
@@ -991,7 +1019,19 @@ impl Runtime {
                 let p = match self.at(i, a[0] as i32, v[1]) { Ok(p) => p, Err(e) => return Done(e) };
                 Done(self.stat_path(i, &p, v[2]))
             }
-            397 => Done(ENOSYS), // statx: C libraries fall back to fstatat64
+            397 => {
+                // statx(dirfd, path, flags, mask, buf). A C library falls back to fstatat64
+                // without it; Go, Rust's rustix and Zig's library do not all.
+                let st = if a[2] & 0x1000 != 0 && self.rstr(i, v[1]).map_or(false, |s| s.is_empty()) {
+                    self.stat_of_fd(i, a[0] as i32)
+                } else {
+                    self.at(i, a[0] as i32, v[1]).and_then(|p| self.stat_of_path(i, &p))
+                };
+                Done(match st {
+                    Ok(st) => if self.wr(i, v[4], &compat::stat_to_statx(&stat64(st))) { 0 } else { EFAULT },
+                    Err(e) => e,
+                })
+            }
             266 | 267 => {
                 // statfs64: report a small in-memory file system.
                 let mut b = [0u8; 84];
@@ -1093,9 +1133,24 @@ impl Runtime {
             85 | 332 => {
                 let (dirfd, ptr, buf, len) = if n == 85 { (AT_FDCWD, v[0], v[1], a[2]) } else { (a[0] as i32, v[1], v[2], a[3]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
-                if p == "/proc/self/exe" {
-                    let exe = self.apps[i].as_ref().unwrap().path.clone();
-                    let bytes = &exe.as_bytes()[..exe.len().min(len as usize)];
+                let link = if p == "/proc/self/exe" {
+                    Some(self.apps[i].as_ref().unwrap().path.clone())
+                } else if let Some(fd) = p.strip_prefix("/proc/self/fd/") {
+                    // How programs ask for the path of a file they opened (realpath, Zig's Dir.realPath).
+                    match fd.parse().ok().and_then(|fd: i32| Some((fd, self.file(i, fd)?))) {
+                        Some((fd, f)) => Some(match &f.borrow().kind {
+                            Kind::File { path } | Kind::Dir { path, .. } => path.clone(),
+                            Kind::Pipe { .. } => alloc::format!("pipe:[{fd}]"),
+                            Kind::Tcp { .. } | Kind::Udp { .. } => alloc::format!("socket:[{fd}]"),
+                            _ => String::from("anon_inode:[violet]"),
+                        }),
+                        None => return Done(ENOENT),
+                    }
+                } else {
+                    None
+                };
+                if let Some(link) = link {
+                    let bytes = &link.as_bytes()[..link.len().min(len as usize)];
                     let count = bytes.len() as i32;
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
                 }
@@ -2301,41 +2356,35 @@ impl Runtime {
         }
     }
 
-    fn put_stat(&mut self, i: usize, st: fs::Stat, buf: Va) -> i32 {
-        let mut b = [0u8; 104];
-        b[..8].copy_from_slice(&1u64.to_le_bytes());
-        b[12..16].copy_from_slice(&(st.inode as u32).to_le_bytes());
-        b[16..20].copy_from_slice(&st.mode.to_le_bytes());
-        b[20..24].copy_from_slice(&1u32.to_le_bytes());
-        b[48..56].copy_from_slice(&st.size.to_le_bytes());
-        b[56..60].copy_from_slice(&4096u32.to_le_bytes());
-        b[64..72].copy_from_slice(&((st.size + 511) / 512).to_le_bytes());
-        for at in [72usize, 80, 88] {
-            b[at..at + 4].copy_from_slice(&st.mtime.to_le_bytes());
+    fn put_stat(&mut self, i: usize, st: Result<fs::Stat, i32>, buf: Va) -> i32 {
+        match st {
+            Ok(st) => if self.wr(i, buf, &stat64(st)) { 0 } else { EFAULT },
+            Err(e) => e,
         }
-        b[96..104].copy_from_slice(&st.inode.to_le_bytes());
-        if self.wr(i, buf, &b) { 0 } else { EFAULT }
     }
     fn stat_path(&mut self, i: usize, path: &str, buf: Va) -> i32 {
-        if let Err(e) = self.path_allowed(i, path, false) {
-            return e; // policy (manifest.rs): another app's files do not exist
-        }
+        let st = self.stat_of_path(i, path);
+        self.put_stat(i, st, buf)
+    }
+    fn stat_of_path(&mut self, i: usize, path: &str) -> Result<fs::Stat, i32> {
+        self.path_allowed(i, path, false)?; // policy (manifest.rs): another app's files do not exist
         if matches!(path, "/dev/dri/renderD128" | "/dev/violet/gpu") {
             return if super::gpu::present() {
-                self.put_stat(i, fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: 0x6472_6980 }, buf)
+                Ok(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: 0x6472_6980 })
             } else {
-                ENOENT
+                Err(ENOENT)
             };
         }
-        match self.fs.stat_as(&self.who(i, path), path) {
-            Some(st) => self.put_stat(i, st, buf),
-            None => ENOENT,
-        }
+        self.fs.stat_as(&self.who(i, path), path).map(|st| fs::private(path, st)).ok_or(ENOENT)
     }
     fn fstat(&mut self, i: usize, fd: i32, buf: Va) -> i32 {
-        let Some(f) = self.file(i, fd) else { return EBADF };
+        let st = self.stat_of_fd(i, fd);
+        self.put_stat(i, st, buf)
+    }
+    fn stat_of_fd(&mut self, i: usize, fd: i32) -> Result<fs::Stat, i32> {
+        let f = self.file(i, fd).ok_or(EBADF)?;
         let st = match &f.borrow().kind {
-            Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
+            Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path).map(|st| fs::private(path, st)),
             Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
             // Sockets and pipes say what they are, as on Linux: a helper that
             // takes over a descriptor (Ladybird's take_over_socket_from_system_server)
@@ -2344,10 +2393,7 @@ impl Runtime {
             Kind::Pipe { .. } => Some(fs::Stat { mode: 0o010000 | 0o600, size: 0, mtime: 0, inode: fd as u64 + 1 }),
             _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1 }),
         };
-        match st {
-            Some(st) => self.put_stat(i, st, buf),
-            None => ENOENT,
-        }
+        st.ok_or(ENOENT)
     }
 
     fn getdents(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> Outcome {

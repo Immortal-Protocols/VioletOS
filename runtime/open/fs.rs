@@ -30,6 +30,14 @@ pub struct Layer {
     pub remote_size: Option<u64>,
 }
 
+/// What an app is told of a file below /data. The policy shows such a file to
+/// its owner alone, so the bits of group and others are left out: programs
+/// that keep keys refuse a folder that others could read, and chmod, which
+/// answers 0 and keeps nothing, would not convince them.
+pub fn private(path: &str, st: Stat) -> Stat {
+    if path.starts_with("/data/") { Stat { mode: st.mode & !0o077, ..st } } else { st }
+}
+
 #[derive(Clone, Copy)]
 pub struct BundleBacking {
     /// First 512-byte sector of the bundle inside the app store extent.

@@ -510,6 +510,14 @@ fn structures_convert_between_the_abis() {
     assert_eq!((q(0), q(8), l(16), l(20)), (1, 0xabcd_0000_0042, 0o100644, 1));
     assert_eq!((q(48), l(56), q(64)), (0x1_2345_6789, 4096, 9));
     assert_eq!((q(88), q(96)), (1_795_000_000, 5), "st_mtime, st_mtime_nsec");
+    // The same as struct statx (Linux's offsets), which keeps ctime before mtime.
+    let d = stat_to_statx(&s);
+    let q = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+    let l = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+    assert_eq!((l(0), l(4), l(16), u16::from_le_bytes([d[28], d[29]])), (0x7ff, 4096, 1, 0o100644), "mask, blksize, nlink, mode");
+    assert_eq!((q(32), q(40), q(48)), (0xabcd_0000_0042, 0x1_2345_6789, 9), "ino, size, blocks");
+    assert_eq!((q(64), q(96), q(112), l(120)), (0, 0, 1_795_000_000, 5), "atime, ctime, mtime");
+    assert_eq!((l(136), l(140)), (0, 1), "the device st_dev names");
     // timeval, rlimit: word-sized fields; RLIM_INFINITY is all ones in each.
     assert_eq!(timeval(&AARCH32, 7, 8).1, 8);
     let (t, n) = timeval(&AARCH64, -1, 8);
@@ -598,6 +606,12 @@ fn the_dispatcher_gets_every_address_whole() {
     assert_eq!(wide(80, [3, high, 0, 0, 0, 0]).1, After::Stat(high));
     assert_eq!(wide(67, [3, high, 64, 0x1_2345_6789, 0, 0]).0, [3, high, 64, 0, 0x2345_6789, 1]);
     assert_eq!(wide(163, [7, high, 0, 0, 0, 0]).0, [0, 7, 0, high, 0, 0]);
+    // preadv and pwritev: the list where it was, the offset a pair after the count.
+    for n in [69, 70] {
+        assert_eq!(wide(n, [3, high, 2, 0x1_2345_6789, 0, 0]).0, [3, high, 2, 0x2345_6789, 1, 0]);
+    }
+    // statx's path and its buffer.
+    assert_eq!(wide(291, [3, high, 0x100, 0x7ff, high + 64, 0]).0, [3, high, 0x100, 0x7ff, high + 64, 0]);
     // A sign-extended address stays one no app has (above user space).
     assert_eq!(wide(64, [1, 0xffff_ffff_bef0_0000, 16, 0, 0, 0]).0[1], 0xffff_ffff_bef0_0000);
 }
@@ -631,6 +645,8 @@ fn aarch64_calls_enter_the_one_dispatcher_as_their_aarch32_meaning() {
     assert_eq!(translate(62, [3, (-8i64) as u64, 2, 0, 0, 0]), call(19, [3, (-8i32) as u32, 2, 0, 0, 0]));
     assert_eq!(translate(62, [3, 1 << 33, 0, 0, 0, 0]), Entry::Answer(EOVERFLOW), "an offset lseek's int cannot answer");
     assert_eq!(translate(67, [3, 0x1000, 64, 0x1_2345_6789, 0, 0]), call(180, [3, 0x1000, 64, 0, 0x2345_6789, 1]));
+    assert_eq!(translate(69, [3, 0x1000, 2, 0x1_2345_6789, 0, 0]), call(361, [3, 0x1000, 2, 0x2345_6789, 1, 0]), "no pad before preadv's pair");
+    assert_eq!(translate(70, [3, 0x1000, 2, 0x1_2345_6789, 0, 0]), call(362, [3, 0x1000, 2, 0x2345_6789, 1, 0]));
     assert_eq!(translate(46, [3, 0x1_0000_0010, 0, 0, 0, 0]), call(194, [3, 0, 0x10, 1, 0, 0]));
     assert_eq!(translate(223, [3, 0x10, 0x20, 4, 0, 0]), call(270, [3, 4, 0x10, 0, 0x20, 0]));
     // mmap's byte offset is mmap2's pages, and must be page aligned.
