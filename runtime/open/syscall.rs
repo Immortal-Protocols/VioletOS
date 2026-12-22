@@ -334,6 +334,9 @@ impl Runtime {
         match outcome {
             Done(r) => {
                 saved[0] = r as u32;
+                if let Some(t) = self.apps[i].as_mut().and_then(|a| a.threads.get_mut(slot)) {
+                    t.sig.waited();
+                }
                 if !self.deliverable(i, slot) {
                     return sys::reply(&saved);
                 }
@@ -354,6 +357,7 @@ impl Runtime {
                 let reply = self.k.slot();
                 if sys::save_caller(reply).is_err() || (sys::mcs() && self.k.refill_reply().is_err()) {
                     self.k.release(reply);
+                    self.apps[i].as_mut().unwrap().threads[slot].sig.waited();
                     saved[0] = EAGAIN as u32;
                     sys::reply(&saved);
                     return;
@@ -635,8 +639,7 @@ impl Runtime {
                 };
                 let t = &mut self.apps[i].as_mut().unwrap().threads[slot].sig;
                 if let Some(mask) = mask {
-                    t.suspend_mask = Some(t.blocked);
-                    t.blocked = mask & !signal::UNBLOCKABLE;
+                    t.wait_with(mask);
                 }
                 t.waiting = signal::WaitFor::Suspend;
                 Block(Wait::Signal, None)
@@ -1295,7 +1298,8 @@ impl Runtime {
                     168 => (a[2] as i32 >= 0).then(|| u64::from(a[2]) * 1_000_000),
                     _ => if v[2] == 0 { None } else { self.timespec(i, v[2], n == 414) },
                 };
-                self.poll(i, v[0], a[1], timeout)
+                if let Err(e) = self.wait_mask(i, slot, if n == 168 { 0 } else { v[3] }, a[4]) { return Done(e); }
+                self.poll(i, slot, v[0], a[1], timeout)
             }
             142 | 335 | 413 => Done(ENOSYS),
             250 | 357 => Done(self.install(i, OpenFile::new(Kind::Epoll { interest: Vec::new(), reported: Vec::new() }, 2), 0)),
@@ -1305,11 +1309,12 @@ impl Runtime {
                 if max == 0 {
                     return Done(EINVAL);
                 }
+                if let Err(e) = self.wait_mask(i, slot, if n == 252 { 0 } else { v[4] }, a[5]) { return Done(e); }
                 let got = self.epoll_collect(i, a[0] as i32, v[1], max);
-                if got != 0 || a[3] == 0 {
+                if got != 0 || (a[3] == 0 && !self.let_in(i, slot)) {
                     return Done(got);
                 }
-                let deadline = (a[3] as i32 > 0).then(|| sys::now_ns() + u64::from(a[3]) * 1_000_000);
+                let deadline = (a[3] as i32 >= 0).then(|| sys::now_ns() + u64::from(a[3]) * 1_000_000);
                 Block(Wait::Epoll { epfd: a[0] as i32, events: v[1], max }, deadline)
             }
             351 | 356 => Done(self.install(i, OpenFile::new(Kind::EventFd { count: u64::from(a[0]) }, 2 | a[1] & O_NONBLOCK), 0)),
@@ -2495,7 +2500,26 @@ impl Runtime {
         Done(if self.wr(i, buf, &out) { n } else { EFAULT })
     }
 
-    fn poll(&mut self, i: usize, ptr: Va, nfds: u32, timeout: Option<u64>) -> Outcome {
+    /// The signal mask that ppoll and epoll_pwait wait with, if the caller
+    /// gave one: the signals it lets in end the wait (`finish`).
+    fn wait_mask(&mut self, i: usize, slot: usize, ptr: Va, size: u32) -> Result<(), i32> {
+        if ptr == 0 {
+            return Ok(());
+        }
+        if size != 8 {
+            return Err(EINVAL);
+        }
+        let b = self.rd(i, ptr, 8).ok_or(EFAULT)?;
+        self.apps[i].as_mut().unwrap().threads[slot].sig.wait_with(u64::from_le_bytes(b[..8].try_into().unwrap()));
+        Ok(())
+    }
+    /// Has that mask let in a signal that was pending? It ends a call that
+    /// was not to wait, too.
+    fn let_in(&self, i: usize, slot: usize) -> bool {
+        self.apps[i].as_ref().unwrap().threads[slot].sig.suspend_mask.is_some() && self.deliverable(i, slot)
+    }
+
+    fn poll(&mut self, i: usize, slot: usize, ptr: Va, nfds: u32, timeout: Option<u64>) -> Outcome {
         let mut fds = Vec::new();
         for k in 0..nfds.min(1024) {
             let Some(at) = ptr.checked_add(8 * Va::from(k)) else { return Done(EFAULT) };
@@ -2515,7 +2539,7 @@ impl Runtime {
             }
         }
         match timeout {
-            Some(0) => Done(0),
+            Some(0) if !self.let_in(i, slot) => Done(0),
             Some(t) => Block(wait, Some(sys::now_ns() + t)),
             None => Block(wait, None),
         }

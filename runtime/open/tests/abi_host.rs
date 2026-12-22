@@ -249,6 +249,26 @@ fn async_delivery_waits_for_it_and_ge_state() {
 }
 
 #[test]
+fn a_wait_with_its_own_mask_lets_a_blocked_signal_in() {
+    // A server keeps SIGCHLD blocked and opens it for ppoll alone.
+    let own = bit(SIGCHLD) | bit(15);
+    let mut t: Thread<()> = Thread::new(own);
+    queue(&mut t.pending, Info { signo: SIGCHLD, ..Default::default() });
+    assert_eq!(pick(&t.pending, !t.blocked), None);
+    t.wait_with(bit(15) | bit(SIGKILL));
+    assert_eq!(pick(&t.pending, !t.blocked), Some(0), "it ends the wait");
+    assert_eq!(t.blocked & bit(SIGKILL), 0);
+    // A handler's frame has the thread's own mask to restore (syscall.rs `frame`);
+    // with none, the end of the call does.
+    assert_eq!(t.suspend_mask, Some(own));
+    t.waited();
+    assert_eq!((t.blocked, t.suspend_mask), (own, None));
+    // A call that brought no mask changes none.
+    t.waited();
+    assert_eq!(t.blocked, own);
+}
+
+#[test]
 fn restart_rules() {
     let restarts = |nr, flags| restarts(&[0, 0, 0, 0, 0, 0, 0, nr, 0, 0, 0, 0, 0], flags);
     assert!(restarts(3, SA_RESTART)); // read

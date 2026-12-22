@@ -1445,6 +1445,7 @@ impl Runtime {
         let Some(reply) = t.reply.take() else { return };
         t.wait = None;
         t.deadline = None;
+        t.sig.waited();
         if result == PAGE_RESUME {
             // A fault (Wait::Page): an empty answer runs the thread again at the access.
             sys::send(reply, &[]);

@@ -276,7 +276,8 @@ pub struct Thread<V> {
     pub pending: Vec<Info>,
     pub alt: AltStack,
     pub waiting: WaitFor,
-    /// sigsuspend: the mask to restore once a handler has run.
+    /// The thread's own mask while a call waits with another (`wait_with`),
+    /// to restore once a handler has run or the call ends without one.
     pub suspend_mask: Option<u64>,
     /// Faults delivered to a handler with no system call between: a handler
     /// that returns without fixing the cause is stopped after FAULT_LIMIT.
@@ -315,6 +316,18 @@ impl<V> Thread<V> {
     /// A new thread inherits its creator's mask and nothing else.
     pub fn new(blocked: u64) -> Self {
         Thread { blocked: blocked & !UNBLOCKABLE, pending: Vec::new(), alt: AltStack::default(), waiting: WaitFor::None, suspend_mask: None, faults: 0, vfork: None, forking: None, held_call: false }
+    }
+    /// Wait with `mask`, as sigsuspend, ppoll and epoll_pwait are asked to.
+    pub fn wait_with(&mut self, mask: u64) {
+        self.suspend_mask = Some(self.blocked);
+        self.blocked = mask & !UNBLOCKABLE;
+    }
+    /// The call is answered, and no handler has taken the mask (its frame
+    /// restores it then).
+    pub fn waited(&mut self) {
+        if let Some(own) = self.suspend_mask.take() {
+            self.blocked = own;
+        }
     }
 }
 
