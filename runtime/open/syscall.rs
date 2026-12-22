@@ -3179,7 +3179,7 @@ impl Runtime {
         // pause, sigsuspend and sigtimedwait end with EINTR whatever SA_RESTART says.
         let waits = matches!(app.threads[slot].sig.waiting, signal::WaitFor::Suspend | signal::WaitFor::Set { .. });
         let flags = app.sig.action(info.signo).flags;
-        if !waits && signal::restarts(ctx.r[7], flags) {
+        if !waits && signal::restarts(&ctx.r, flags) {
             ctx.pc = ctx.pc.wrapping_sub(if signal::thumb(ctx.cpsr) { 2 } else { 4 });
         } else {
             ctx.r[0] = EINTR as u32;

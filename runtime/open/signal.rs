@@ -493,11 +493,15 @@ pub const FORK_NR: u32 = 0xf0000;
 
 // ---- interrupted system calls ----
 
-/// Whether a blocking call interrupted by a handler with SA_RESTART is
-/// started again (the rest return EINTR, as Linux's poll, select, epoll,
-/// sleeps, connect and the signal waits do whatever the flag).
-pub fn restarts(nr: u32, flags: u32) -> bool {
+/// Whether a blocking call (its number and arguments, as in `r`)
+/// interrupted by a handler with SA_RESTART is started again (the rest
+/// return EINTR, as Linux's poll, select, epoll, sleeps, connect and the
+/// signal waits do whatever the flag, and a futex wait with a timeout: it
+/// would get its whole time again).
+pub fn restarts(r: &[u32; 13], flags: u32) -> bool {
+    let (nr, timed) = (r[7], matches!(r[7], 240 | 422) && r[3] != 0);
     flags & SA_RESTART != 0
+        && !timed
         && matches!(nr, 3 | 4 | 145 | 146 | 114 | 280 | 240 | 422 | 54 | 285 | 289..=292 | 296 | 297 | 366)
 }
 

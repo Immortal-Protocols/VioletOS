@@ -250,12 +250,17 @@ fn async_delivery_waits_for_it_and_ge_state() {
 
 #[test]
 fn restart_rules() {
+    let restarts = |nr, flags| restarts(&[0, 0, 0, 0, 0, 0, 0, nr, 0, 0, 0, 0, 0], flags);
     assert!(restarts(3, SA_RESTART)); // read
     assert!(restarts(114, SA_RESTART)); // wait4
     assert!(restarts(240, SA_RESTART)); // futex
     assert!(!restarts(3, 0), "without SA_RESTART: EINTR");
     for never in [168, 336, 414, 142, 252, 346, 162, 265, 407, 179, 29, 177, 283] {
         assert!(!restarts(never, SA_RESTART), "{never} never restarts");
+    }
+    // sem_timedwait: a timer with a handler would give it its second again and again.
+    for futex in [240, 422] {
+        assert!(!signal::restarts(&[0x1000, 128, 1, 0x7ff0, 0, 0, 0, futex, 0, 0, 0, 0, 0], SA_RESTART), "{futex} with a timeout");
     }
 }
 
