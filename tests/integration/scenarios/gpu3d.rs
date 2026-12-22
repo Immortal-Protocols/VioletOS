@@ -1547,6 +1547,10 @@ fn cold_opening_motion_completes_on_gpu_present() {
     assert_eq!(gpu.borrow().present_ipcs, 1, "present dropped during close");
 }
 
+// Exercise the actual A610 instruction words, including multi-input shaders.
+#[path = "../../../targets/moto-g-play-2024/ir3_enc.rs"]
+mod ir3_enc;
+
 #[path = "../../../targets/moto-g-play-2024/gpu_pool.rs"]
 mod gpu_pool;
 

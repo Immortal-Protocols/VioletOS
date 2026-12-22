@@ -36,10 +36,13 @@ pub const MOD_ABS: u32 = 1 << 15;
 
 /// Sync / repeat flags in `hi`.
 pub const FLAG_NONE: u32 = 0;
-pub const FLAG_SS: u32 = 1 << 27;
+// Cat2 control bits are numbered from the high dword here. In the
+// 64-bit IR3 encoding, SRC1_R, SS, EI and SY are bits 43, 44, 47 and 60.
+// See Mesa src/freedreno/isa/ir3-cat2.xml. Bit 59 is JP, not SS.
+pub const FLAG_SS: u32 = 1 << 12;
 pub const FLAG_SY: u32 = 1 << 28;
-pub const FLAG_EI: u32 = 1 << 11;
-pub const FLAG_SRC0_R: u32 = 1 << 15;
+pub const FLAG_EI: u32 = 1 << 15;
+pub const FLAG_SRC0_R: u32 = 1 << 11;
 
 /// Cat 2 opcodes (`hi[26:21]`).
 pub const OPC2_ADD_F: u32 = 0x00;
@@ -158,7 +161,7 @@ impl Ir3Builder {
         let hi = 0x4010_0000
             | ((opc & 0x3f) << 21)
             | ((cond & 0x7) << 16)
-            | ((rpt & 0x7) << 8)
+            | ((rpt & 0x3) << 8)
             | flags
             | (dst & 0xff);
         self.emit(lo, hi);
@@ -194,6 +197,8 @@ impl Ir3Builder {
 
     /// `(rpt{rpt})bary.f [(ei)]dst, (r){var_loc}, ij_reg`
     pub fn bary_f(&mut self, dst: u32, var_loc: u32, ij_reg: u32, rpt: u32, ei: bool) {
+        // Advance the attribute on repeats. Releasing inputs (EI) before
+        // the last bary.f lets another wave overwrite the remaining values.
         let flags = FLAG_SRC0_R | if ei { FLAG_EI } else { 0 };
         self.cat2(
             OPC2_BARY_F,
@@ -543,6 +548,34 @@ pub fn build_hud_2d_fs() -> Ir3Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_input_shaders_advance_attributes_and_release_only_the_last_input() {
+        // IR3 cat2 bits 43 (source increment) and 47 (end input) coincide
+        // in single-input compositor fixtures. Check them independently here.
+        let lit = build_lit_mesh_fs();
+        assert_eq!(&lit.as_slice()[..6], &[
+            0x2000, 0x4730_0b04, // color.xyzw, still need normal and UV
+            0x2004, 0x4730_0b08, // normal.xyz + fog, still need UV
+            0x2008, 0x4730_890c, // UV.xy, last input
+        ]);
+        assert_eq!(&build_hud_2d_fs().as_slice()[..4], &[
+            0x2000, 0x4730_0b04, 0x2004, 0x4730_8908,
+        ]);
+        assert_eq!(&build_unlit_color_fs().as_slice()[..4], &[
+            0x2000, 0x4730_0b04, 0x2004, 0x4730_8808,
+        ]);
+    }
+
+    #[test]
+    fn normal_multiply_waits_for_reciprocal_square_root() {
+        let vs = build_lit_mesh_vs();
+        let rsq = vs.as_slice().chunks_exact(2)
+            .position(|pair| pair == [24, 0x8030_001a]).unwrap();
+        let next = 2 * (rsq + 1);
+        // (ss)mul.f r4.x, r4.x, r6.z. Bit 44 waits for the SFU. Bit 59 is JP.
+        assert_eq!(&vs.as_slice()[next..next + 2], &[0x001a_0010, 0x4070_1010]);
+    }
 
     /// Bit-exact reproduction of all 9 silicon-proven A610 compositor shaders from `gpu.rs`.
     #[test]
