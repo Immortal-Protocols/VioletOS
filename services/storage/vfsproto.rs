@@ -51,6 +51,10 @@ pub const STAT: u32 = 7;
 /// Write in place at `offset` (`CREATE`, `EXCL`, `TRUNC`).
 pub const WRITE: u32 = 8;
 pub const TRUNCATE: u32 = 9;
+/// Move a file, or a folder with all that is in it, to the second path in one
+/// step, in the place of the file or the empty folder that is there. A file
+/// follows its path to another owner only for the runtime itself (`FORCE`),
+/// a folder never does (EXDEV).
 pub const RENAME: u32 = 10;
 pub const CHMOD: u32 = 11;
 /// blocks, free, inodes, free inodes of the volume (as `who` may use them),
@@ -197,10 +201,10 @@ pub const EXCL: u32 = 8;
 pub const TRUNC: u32 = 16;
 /// With `who`: the runtime's policy shares the path's top name with it.
 pub const SHARED: u32 = 32;
-/// `PUT` and `MKDIR`: make the folders above the path if they are missing,
-/// and take the place of what is there under the name: a folder that
-/// exists is fine, a file gives way to a folder and an empty folder to a
-/// file (ENOTEMPTY if it is not empty).
+/// `PUT`, `MKDIR` and `RENAME`: make the folders above the (new) path if they
+/// are missing, and take the place of what is there under the name: a folder
+/// that exists is fine for `MKDIR`, a file gives way to a folder and an empty
+/// folder to a file (ENOTEMPTY if it is not empty).
 pub const FORCE: u32 = 64;
 
 pub const ENOENT: i32 = -2;
@@ -218,6 +222,24 @@ pub const ENAMETOOLONG: i32 = -36;
 pub const ENOTEMPTY: i32 = -39;
 pub const ESTALE: i32 = -116;
 pub const EDQUOT: i32 = -122;
+
+/// The longest name of an owner.
+pub const KEY: usize = 24;
+/// Names the runtime keeps for Settings (wifi.rs; shared to it by its
+/// manifest), not an app's own: the system's, like the dot names, so that
+/// the reserve keeps saving them on a full volume.
+const SYSTEM: [&[u8]; 2] = [b"networks", b"relay"];
+/// Who owns a path: None for the system (dot names, /data itself, and a
+/// first part too long to be an app's name).
+pub fn owner_key(path: &[u8]) -> Option<&[u8]> {
+    let path = path.strip_prefix(b"/").unwrap_or(path);
+    let name = path.split(|&c| c == b'/').next().unwrap_or(b"");
+    if SYSTEM.contains(&name) {
+        return None;
+    }
+    let key = name.split(|&c| c == b'.').next().unwrap_or(b"");
+    (!key.is_empty() && key.len() <= KEY).then_some(key)
+}
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Req {
@@ -271,10 +293,17 @@ pub fn encode(win: &mut [u8], r: &Req, path: &[u8], path2: &[u8], who: &[u8], da
     Some(total)
 }
 
-/// The client's way to write a request with one path and no `who`, and to
-/// read the answer's head, without the checks of slices: the Open Runtime
-/// has little room for code. Same bytes as `encode` and `answer` (the host
-/// tests compare them). Returns the request's length, 0 if it does not fit.
+/// The second path and the data of a client's request: `RENAME` has no data,
+/// and its new name travels in that place (`encode_raw`, writeback.rs `Port`).
+pub fn second(op: u32, data: &[u8]) -> (&[u8], &[u8]) {
+    data.split_at(if op == RENAME { data.len() } else { 0 })
+}
+
+/// The client's way to write a request without `who` (`RENAME`'s second path
+/// as `data`: `second`), and to read the answer's head, without the checks of
+/// slices: the Open Runtime has little room for code. Same bytes as `encode`
+/// and `answer` (the host tests compare them). Returns the request's length,
+/// 0 if it does not fit.
 ///
 /// # Safety
 /// `win` must be valid for `WINDOW` bytes.
@@ -282,7 +311,11 @@ pub unsafe fn encode_raw(win: *mut u8, r: &Req, path: &[u8], data: &[u8]) -> usi
     if path.len() > PATH_MAX || data.len() > DATA_MAX {
         return 0;
     }
-    let head = [r.op, r.flags, r.offset as u32, (r.offset >> 32) as u32, data.len() as u32, r.mode, r.time, r.epoch, path.len() as u32, 0];
+    let (path2, rest) = second(r.op, data);
+    if path2.len() > PATH_MAX {
+        return 0;
+    }
+    let head = [r.op, r.flags, r.offset as u32, (r.offset >> 32) as u32, rest.len() as u32, r.mode, r.time, r.epoch, (path.len() | path2.len() << 16) as u32, 0];
     core::ptr::copy_nonoverlapping(head.as_ptr() as *const u8, win, HEAD);
     core::ptr::copy_nonoverlapping(path.as_ptr(), win.add(HEAD), path.len());
     core::ptr::copy_nonoverlapping(data.as_ptr(), win.add(HEAD + path.len()), data.len());

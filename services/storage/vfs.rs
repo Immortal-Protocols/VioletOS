@@ -50,16 +50,11 @@ pub trait Legacy {
     fn file(&mut self, slot: u32, out: &mut [u8]) -> Result<Option<([u8; 16], usize)>, ()>;
 }
 
-const KEY: usize = 24;
 /// Owners that hold something at one time (one fewer than VioletFS has
 /// quota rows for: the system takes one).
 pub const OWNERS: usize = 120;
 const REC: usize = 32;
 const SYS: &[u8] = b".vfs";
-/// Names the runtime keeps for Settings (wifi.rs; shared to it by its
-/// manifest), not an app's own: the system's, like the dot names, so that
-/// the reserve keeps saving them on a full volume.
-const SYSTEM: [&[u8]; 2] = [b"networks", b"relay"];
 const LEGACY_SLOTS: u32 = 32;
 
 type R<T> = Result<T, i32>;
@@ -118,16 +113,6 @@ fn top(path: &[u8]) -> &[u8] {
 /// `name` is `owner` or `owner.ANYTHING` (policy.rs `covers`).
 fn covers(owner: &[u8], name: &[u8]) -> bool {
     name.strip_prefix(owner).is_some_and(|rest| rest.is_empty() || rest[0] == b'.')
-}
-/// Who owns a path: None for the system (dot names, /data itself, and a
-/// first part too long to be an app's name).
-pub fn owner_key(path: &[u8]) -> Option<&[u8]> {
-    let name = top(path);
-    if SYSTEM.contains(&name) {
-        return None;
-    }
-    let key = name.split(|&c| c == b'.').next().unwrap_or(b"");
-    (!key.is_empty() && key.len() <= KEY).then_some(key)
 }
 
 /// May the app `who` reach `path` at all? (The mode bits come after.)
@@ -538,7 +523,8 @@ impl<D: BlockDev + Clone> Vfs<D> {
     fn walk<'p>(&mut self, path: &'p [u8]) -> R<(u32, u32, &'p [u8])> {
         self.walk_to(path, false)
     }
-    /// `make`: folders above the last part that are missing are made.
+    /// `make`: folders above the last part that are missing are made, and a
+    /// file where one belongs gives way.
     fn walk_to<'p>(&mut self, path: &'p [u8], make: bool) -> R<(u32, u32, &'p [u8])> {
         let p = rel(path);
         if p.is_empty() {
@@ -564,15 +550,21 @@ impl<D: BlockDev + Clone> Vfs<D> {
                     Err(e) => self.ck(Err(e)),
                 };
             }
-            dir = match found {
-                Err(Error::NotFound) if make => {
-                    let owner = self.owner_id(owner_key(path), true)?.unwrap_or(0);
-                    self.limit(owner)?;
-                    self.room(owner, 4096)?;
-                    fs!(self.create(dir, part, S_DIR | 0o755, owner))
-                }
+            let mut next = match found {
+                Err(Error::NotFound) if make => 0,
                 found => self.ck(found)?,
             };
+            if make && next != 0 && fs!(self.stat(next)).mode & S_IFMT != S_DIR {
+                fs!(self.unlink(dir, part));
+                next = 0;
+            }
+            if next == 0 {
+                let owner = self.owner_id(owner_key(path), true)?.unwrap_or(0);
+                self.limit(owner)?;
+                self.room(owner, 4096)?;
+                next = fs!(self.create(dir, part, S_DIR | 0o755, owner));
+            }
+            dir = next;
         }
         Err(EINVAL)
     }
@@ -812,22 +804,51 @@ impl<D: BlockDev + Clone> Vfs<D> {
             }
             RENAME => {
                 may(who, r.flags, path2, true)?;
-                // The owner of a file follows from its path: it cannot move
-                // to another owner's names by a rename.
-                if owner_key(path) != owner_key(path2) {
+                // The owner of a file follows from its path: an app cannot
+                // move one to another owner's names by a rename.
+                let given = owner_key(path) != owner_key(path2);
+                if given && !force {
                     return Err(EXDEV);
                 }
                 let (from, ino, name) = self.walk(path)?;
-                let (to, _, new) = self.walk(path2)?;
                 if ino == 0 {
                     return Err(ENOENT);
                 }
-                if from == 0 || to == 0 {
+                let n = fs!(self.stat(ino));
+                let dir = n.mode & S_IFMT == S_DIR;
+                if given && dir {
+                    return Err(EXDEV); // each inode in it has an owner
+                }
+                // Not into itself: known before a folder is made on the way.
+                if from == 0 || rel(path2).strip_prefix(rel(path)).is_some_and(|rest| dir && rest.starts_with(b"/")) {
+                    return Err(EINVAL);
+                }
+                let (to, mut old, new) = self.walk_to(path2, force)?;
+                if to == 0 {
                     return Err(EINVAL);
                 }
                 self.dir_writable(who, from)?;
                 self.dir_writable(who, to)?;
-                fs!(self.rename(from, name, to, new));
+                if force && old != 0 && old != ino && (fs!(self.stat(old)).mode & S_IFMT == S_DIR) != dir {
+                    if dir {
+                        fs!(self.unlink(to, new));
+                    } else {
+                        fs!(self.rmdir(to, new));
+                    }
+                    old = 0;
+                }
+                if given {
+                    let owner = self.owner_id(owner_key(path2), true)?.unwrap_or(0);
+                    self.limit(owner)?;
+                    fs!(self.chown_over(ino, owner, old));
+                    if let Err(e) = self.fs.rename(from, name, to, new) {
+                        let _ = self.fs.chown(ino, n.owner);
+                        return self.ck(Err(e));
+                    }
+                    self.release(n.owner)?;
+                } else {
+                    fs!(self.rename(from, name, to, new));
+                }
                 done(0)
             }
             CHMOD => {
