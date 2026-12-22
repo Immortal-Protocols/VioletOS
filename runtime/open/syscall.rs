@@ -2824,6 +2824,9 @@ impl Runtime {
                 }
                 for c in children.iter_mut().filter(|c| c.pid == pid) {
                     c.group = group;
+                    if leads {
+                        c.session = group;
+                    }
                 }
             }
         }
@@ -2842,10 +2845,16 @@ impl Runtime {
         }
         pid as i32
     }
-    /// setpgid (signal.rs `regroup`).
+    /// setpgid (signal.rs `regroup`). The first command of a pipeline may have
+    /// ended before the next one joins its group, so ended children count.
     fn setpgid(&mut self, i: usize, pid: u32, group: u32) -> i32 {
         let me = self.apps[i].as_ref().unwrap().pid;
-        match signal::regroup(&self.process_table(), me, pid, group) {
+        let mut table = self.process_table();
+        for app in self.apps.iter().flatten() {
+            let vforks = app.threads.iter().filter_map(|t| t.sig.vfork.as_deref()).map(|v| (v.pid, &v.children));
+            table.extend(core::iter::once((app.pid, &app.sig.children)).chain(vforks).flat_map(|(parent, c)| signal::ended(parent, c)));
+        }
+        match signal::regroup(&table, me, pid, group) {
             Ok((pid, group)) => {
                 self.regroup(pid, group, false);
                 0
@@ -4026,7 +4035,7 @@ impl Runtime {
         if flags & CLONE_PARENT_SETTID != 0 {
             self.wr32(i, ptid, pid);
         }
-        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group });
+        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session });
         Done(pid as i32)
     }
 
@@ -4165,7 +4174,7 @@ impl Runtime {
         let app = self.apps[i].as_mut().unwrap();
         app.threads[s].sig.blocked = blocked;
         app.threads[s].sig.vfork = Some(alloc::boxed::Box::new(v));
-        app.sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group });
+        app.sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session });
         app.threads[slot].sig.waiting = signal::WaitFor::Vfork { child: pid };
         Block(Wait::Signal, None)
     }

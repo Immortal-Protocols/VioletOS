@@ -428,7 +428,7 @@ impl Runtime {
                     let (pid, ppid, status) = (app.pid, app.sig.ppid, signal::signaled(sig, core));
                     // The parent finds the wait status (signal.rs `Child`).
                     if let Some(parent) = self.index_of(ppid).and_then(|p| self.apps[p].as_mut()) {
-                        parent.sig.children.push(signal::Child { pid, status: Some(status), exit_signal: signal::SIGCHLD, group: 0 });
+                        parent.sig.children.push(signal::Child { pid, status: Some(status), exit_signal: signal::SIGCHLD, group: 0, session: 0 });
                     }
                     self.end(k, 128 + sig as i32);
                 }

@@ -229,7 +229,7 @@ fn limits_from_signal_rs_hold_where_the_runtime_applies_them() {
     // most; a "#!" line that names nothing is refused.
     assert_eq!(signal::timer_ns(1_000), signal::TIMER_MIN);
     assert_eq!(signal::timer_ns(5_000_000), 5_000_000);
-    let kids: Vec<signal::Child> = (0..signal::MAX_CHILDREN as u32).map(|pid| signal::Child { pid, status: Some(0), exit_signal: 17, group: 0 }).collect();
+    let kids: Vec<signal::Child> = (0..signal::MAX_CHILDREN as u32).map(|pid| signal::Child { pid, status: Some(0), exit_signal: 17, group: 0, session: 0 }).collect();
     assert!(!signal::room_for_child(&kids) && signal::room_for_child(&kids[1..]));
     assert_eq!(signal::shebang(b"#!/bin/python3 -u\nprint(1)\n"), Some(Ok(("/bin/python3", Some("-u")))));
     assert_eq!(signal::shebang(b"#! \n"), Some(Err(())));

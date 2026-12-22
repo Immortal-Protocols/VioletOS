@@ -588,8 +588,10 @@ pub struct Child {
     pub status: Option<u32>,
     /// The signal its end sends the parent (clone's low byte; fork: SIGCHLD).
     pub exit_signal: u32,
-    /// Its process group, kept here for a wait on one after it has ended.
+    /// Its process group and session, kept here for after it has ended: a
+    /// wait on the group, and `ended`.
     pub group: u32,
+    pub session: u32,
 }
 
 pub fn exited(code: i32) -> u32 {
@@ -651,6 +653,12 @@ pub struct Process {
 }
 fn process(table: &[Process], pid: u32) -> Option<&Process> {
     table.iter().find(|p| p.pid == pid)
+}
+/// The lines of those of `parent`'s children that have ended: each keeps its
+/// pid and its group until it is waited for.
+pub fn ended(parent: u32, children: &[Child]) -> impl Iterator<Item = Process> + '_ {
+    let line = move |c: &Child| Process { pid: c.pid, ppid: parent, kin: Kin { group: c.group, session: c.session, ..Kin::default() } };
+    children.iter().filter(|c| c.status.is_some()).map(line)
 }
 /// The ancestors of `pid` that still run, parent first.
 fn ancestry(table: &[Process], pid: u32) -> Vec<u32> {
