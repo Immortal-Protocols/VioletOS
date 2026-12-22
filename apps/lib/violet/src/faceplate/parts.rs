@@ -741,6 +741,18 @@ pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placehold
     }
 }
 
+/// Keep the original plate, hint and clear key while the editor owns
+/// text scrolling, selection, handles and the insertion point.
+pub fn editing_search(cv: &mut Canvas, f: &Typography, y: f32, placeholder: &str, text: &str,
+                      editor: &crate::clipboard::Editor, gestures: &crate::editing::Gestures) {
+    let field = crate::editing::Layout::search(f, y);
+    search(cv, f, layout::MARGIN, y, FULL, placeholder, text, false);
+    if !text.is_empty() {
+        cv.fill(bounds(field.left, field.top, field.width + 1., field.style.line), field_tone());
+    }
+    gestures.draw(cv, &field, editor, text, 0., b().ink_1, true);
+}
+
 /// Is a touch on the clear key of a search field that holds text.
 pub fn search_clear_hit(x: f32, field_x: f32, w: f32) -> bool {
     x >= field_x + w - size::TARGET
@@ -1861,6 +1873,20 @@ mod tests {
             println!("{pairs:?}: key {:08x} pressed {:08x} well {:08x} key_field {:08x}", bx.key, bx.key_pressed, bx.key_well, bx.key_field);
         }
         wear(settings_from(&[]));
+    }
+
+    /// The mean of each channel over a part of a canvas.
+    fn mean(cv: &Canvas, r: Rect) -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let c = cv.get(x, y);
+                for (i, at) in [16, 8, 0].iter().enumerate() {
+                    sum[i] += ((c >> at) & 0xff) as f32;
+                }
+            }
+        }
+        sum.map(|s| s / (r.width() * r.height()) as f32)
     }
 
     #[test]

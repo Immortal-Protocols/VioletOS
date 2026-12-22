@@ -3,7 +3,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::canvas::{Canvas, Color};
+use crate::canvas::{Canvas, Color, Rect};
+use crate::emoji::{self, Unit};
 
 struct Glyph {
     metrics: fontdue::Metrics,
@@ -189,7 +190,19 @@ impl Face {
         // A line wholly above or below the clip only needs its advance.
         let (top, bottom) = (y - (self.size * 1.5) as i32, y + (self.size * 0.6) as i32 + 1);
         let visible = bottom > clip.y0 && top < clip.y1;
-        for ch in s.chars() {
+        for unit in emoji::units(s) {
+            let ch = match unit {
+                Unit::Emoji(glyph) => {
+                    if visible {
+                        let size = self.size.round() as i32;
+                        emoji::draw(c, glyph, pen.round() as i32, y - (size * 11 / 12), size, color);
+                    }
+                    pen += self.size + tracking;
+                    previous = None;
+                    continue;
+                }
+                Unit::Text(ch) => ch,
+            };
             if kern {
                 if let Some(last) = previous {
                     pen += self.family.font().horizontal_kern(last, ch, self.size).unwrap_or(0.0);
@@ -215,17 +228,49 @@ impl Face {
         pen.round() as i32
     }
 
+    /// The visible bounds relative to the pen and baseline for a short
+    /// button label, with the same kerning and rounding as draw_run.
+    pub(crate) fn key_ink(&self, text: &str) -> Rect {
+        let mut pen = 0_f32;
+        let mut previous = None;
+        let mut ink = Rect::new(0, 0, 0, 0);
+        for ch in text.chars() {
+            if let Some(last) = previous {
+                pen += self.family.font().horizontal_kern(last, ch, self.size).unwrap_or(0.);
+            }
+            let glyph = self.glyph(ch);
+            let m = &glyph.metrics;
+            let x = (pen + m.xmin as f32).round() as i32;
+            let y = -m.ymin - m.height as i32;
+            if m.width > 0 && m.height > 0 {
+                let r = Rect::new(x, y, x + m.width as i32, y + m.height as i32);
+                ink = if ink.is_empty() { r } else { ink.union(r) };
+            }
+            pen += m.advance_width;
+            previous = Some(ch);
+        }
+        ink
+    }
+
     pub(crate) fn tracked_width(&self, s: &str, tracking: f32) -> f32 {
         let mut previous = None;
-        s.chars().map(|ch| {
-            let kern = previous.and_then(|last| self.family.font().horizontal_kern(last, ch, self.size)).unwrap_or(0.0);
-            previous = Some(ch);
-            self.advance(ch) + tracking + kern
+        emoji::units(s).map(|unit| {
+            match unit {
+                Unit::Emoji(_) => { previous = None; self.size + tracking }
+                Unit::Text(ch) => {
+                    let kern = previous.and_then(|last| self.family.font().horizontal_kern(last, ch, self.size)).unwrap_or(0.0);
+                    previous = Some(ch);
+                    self.advance(ch) + tracking + kern
+                }
+            }
         }).sum()
     }
 
     pub fn width(&self, s: &str) -> i32 {
-        s.chars().map(|ch| self.advance(ch)).sum::<f32>().round() as i32
+        emoji::units(s).map(|unit| match unit {
+            Unit::Emoji(_) => self.size,
+            Unit::Text(ch) => self.advance(ch),
+        }).sum::<f32>().round() as i32
     }
 
     /// Draw s centred between x0 and x1.
@@ -235,17 +280,43 @@ impl Face {
 
     /// Shorten s with an ellipsis until it fits in width pixels.
     pub fn fit(&self, s: &str, width: i32) -> String {
-        let mut chars: Vec<char> = s.chars().collect();
         if self.width(s) <= width {
             return s.to_string();
         }
-        while chars.len() > 1 {
-            chars.pop();
-            let t: String = chars.iter().collect::<String>().trim_end().to_string() + "…";
+        let mut text = s.to_string();
+        while emoji::pop(&mut text) && !text.is_empty() {
+            let t = text.trim_end().to_string() + "…";
             if self.width(&t) <= width {
                 return t;
             }
         }
         "…".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Rect;
+
+    #[test]
+    fn color_sequences_have_one_advance_and_respect_the_clip() {
+        let face = Fonts::load().regular(48.0);
+        let value = "A👨‍👩‍👧‍👦❤️";
+        let advance = face.width("A") + 96;
+        assert_eq!(face.width(value), advance);
+        let mut canvas = Canvas::new(240, 100);
+        canvas.fill(canvas.bounds(), 0xfff0_f0f0);
+        canvas.set_clip(Rect::new(20, 0, 220, 100));
+        assert_eq!(face.draw(&mut canvas, value, 0, 60, 0xff00_0000), advance);
+        let mut colors = std::collections::HashSet::new();
+        for y in 0..100 {
+            for x in 0..240 {
+                if !(20..220).contains(&x) { assert_eq!(canvas.get(x, y), 0xfff0_f0f0); }
+                else { colors.insert(canvas.get(x, y)); }
+            }
+        }
+        assert!(colors.len() > 8);
+        assert_eq!(face.fit("A👨‍👩‍👧‍👦❤️", face.width("A…")), "A…");
     }
 }
