@@ -130,7 +130,8 @@ struct File {
     first: Vec<usize>,
     /// Names it had, with their folder's later names: where the volume may
     /// have it once it is removed, or while it cannot be stored (its folder
-    /// does not wait for it).
+    /// does not wait for it). A folder that takes the name of a removed file
+    /// does not take the file along to its next one.
     passed: BTreeSet<String>,
     versions: Vec<Vec<u8>>,
     gone: bool,
@@ -192,8 +193,9 @@ impl Model {
         if same {
             self.steady.insert(to.into());
         }
+        let dir = self.now[from].is_none();
         for f in &mut self.files {
-            let new = |p: &String| inside(p, from).then(|| format!("{to}{}", &p[from.len()..]));
+            let new = |p: &String| (inside(p, from) && !(dir && p == from)).then(|| format!("{to}{}", &p[from.len()..]));
             f.passed = f.names.iter().chain(&f.passed).filter_map(new).chain(f.passed.iter().cloned()).collect();
         }
         for old in self.now.keys().filter(|p| inside(p, from)).cloned().collect::<Vec<_>>() {
@@ -201,8 +203,10 @@ impl Model {
             let f = self.now.remove(&old).unwrap();
             if let Some(f) = f {
                 let f = &mut self.files[f];
+                // It may have had that name in the folder before, and been away since.
+                let first = f.names.iter().zip(&f.first).filter(|n| *n.0 == old).map(|n| *n.1).min();
                 f.names.push(new.clone());
-                f.first.push(if old == from { f.versions.len() - 1 } else { f.first[f.first.len() - 1] });
+                f.first.push(if old == from { f.versions.len() - 1 } else { first.unwrap() });
             }
             self.now.insert(new, f);
             self.steady.remove(&old);
@@ -543,6 +547,9 @@ impl World {
                         0 => self.mkdir(&inside),
                         1 => self.write(&inside, 30, false),
                         _ => {}
+                    }
+                    if self.rng.below(3) == 0 {
+                        self.rename(&p, &a);
                     }
                     self.meanwhile(&inside);
                 } else {

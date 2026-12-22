@@ -715,6 +715,49 @@ fn a_file_takes_the_place_of_a_folder_whose_files_were_moved() {
     }
 }
 
+/// A folder made in the place of a removed file and renamed before the volume
+/// saw any of it does not take that file along: it never had the folder's new name.
+#[test]
+fn a_new_folder_does_not_take_a_removed_file_to_its_next_name() {
+    for (what, size) in [("", 7), ("a large file", KEEP + 1), ("a file replaced in passing", 7), ("a stored file moves in", 7), ("moved twice", 7), ("its parent goes", 7)] {
+        let dev = disk(512);
+        let (mut s, mut f, mut w) = start(&dev);
+        let removed = bytes(1, size);
+        f.mkdir("/data/n");
+        f.write("/data/n/d", &removed);
+        f.write("/data/n.x", b"X");
+        settle(&mut s, &mut f, &mut w);
+        if what == "a file replaced in passing" {
+            s.rename(&mut f, &mut w, "/data/n.x", "/data/n/d").unwrap();
+        }
+        f.unlink("/data/n/d");
+        f.mkdir("/data/n/d");
+        f.write("/data/n/d/a", b"A");
+        if what == "a stored file moves in" {
+            s.rename(&mut f, &mut w, "/data/n.x", "/data/n/d/x").unwrap();
+        }
+        if what == "moved twice" {
+            s.rename(&mut f, &mut w, "/data/n/d", "/data/n.s").unwrap();
+            s.rename(&mut f, &mut w, "/data/n.s", "/data/n.t").unwrap();
+        } else {
+            s.rename(&mut f, &mut w, "/data/n/d", "/data/n.t").unwrap();
+        }
+        if what == "its parent goes" {
+            s.rename(&mut f, &mut w, "/data/n", "/data/n.gone").unwrap();
+            f.unlink("/data/n.gone");
+        }
+        for t in states(&mut s, &mut f, &mut w) {
+            assert!(!matches!(t.get("n.t"), Some(Some(_))), "{what}: {:?}", t.keys());
+        }
+        // The old name is free, for the same bytes too.
+        f.mkdir("/data/n");
+        f.write("/data/n/d", &removed);
+        assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()), "{what}");
+        assert_eq!(w.tree(), f.kept(), "{what}");
+        w.c.fsck();
+    }
+}
+
 #[test]
 fn after_storage_lost_what_was_sent_nothing_more_is_written() {
     let dev = disk(512);
@@ -1168,7 +1211,7 @@ fn syncs_of_several_apps_are_all_answered() {
 fn the_same_bytes_are_stored_again_once_the_volume_has_them_no_more() {
     type Do = fn(&mut Saver, &mut Files, &mut Wire);
     // Each leaves "same" under a name of which the volume had "same" once.
-    let ways: [(&str, Do); 10] = [
+    let ways: [(&str, Do); 11] = [
         ("mv f g; rm g; echo same > g", |s, f, w| {
             s.rename(f, w, "/data/n.f", "/data/n.g").unwrap();
             f.unlink("/data/n.g");
@@ -1221,6 +1264,17 @@ fn the_same_bytes_are_stored_again_once_the_volume_has_them_no_more() {
             f.unlink("/data/n.f/o");
             f.unlink("/data/n.f");
             f.write("/data/n.f", b"same");
+        }),
+        // The volume has just said that it has no folder f.
+        ("rm f; mkdir f; echo > f/x; mv f g; mv g/x h; rm -r g; echo same > g", |s, f, w| {
+            f.unlink("/data/n.f");
+            f.mkdir("/data/n.f");
+            f.write("/data/n.f/x", b"x");
+            s.rename(f, w, "/data/n.f", "/data/n.g").unwrap();
+            s.rename(f, w, "/data/n.g/x", "/data/n.h").unwrap();
+            s.pass(f, w);
+            f.unlink("/data/n.g");
+            f.write("/data/n.g", b"same");
         }),
         ("rm -r d; echo > d; mv d g; rm g; mkdir g; echo same > g/f", |s, f, w| {
             f.unlink("/data/n.d/f");

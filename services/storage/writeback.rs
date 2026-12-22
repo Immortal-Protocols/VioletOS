@@ -245,7 +245,9 @@ struct Move {
     /// The file was written to since it was stored: its present name. It is
     /// stored before it moves.
     first: Option<String>,
-    /// The volume has an older version of that file under `from` (it is asked).
+    /// The volume has an older version of that file under `from`, or the folder.
+    /// If that is not known it is asked: a new folder may be in the place of a
+    /// removed file, which is not to get the folder's next name.
     there: bool,
     /// Store it under `to`: there was no room for it beside what is there.
     over: bool,
@@ -273,7 +275,7 @@ impl Move {
 /// The parts of a `Move`.
 #[derive(Clone, Copy)]
 enum Step {
-    /// Is there an older version of the file?
+    /// Is there an older version of the file, or the folder?
     Look,
     /// The last name of `clear`.
     Clear,
@@ -670,6 +672,9 @@ impl Saver {
                 v.set_stored(&p, None);
             }
         }
+        if dir {
+            v.set_stored(from, None); // of a removed file that had its name
+        }
         v.rename(from, to);
         for p in &names {
             v.set_changed(p, false);
@@ -690,7 +695,7 @@ impl Saver {
             return Ok(());
         }
         let first = (dirty && !dir && !first).then(|| String::from(to));
-        self.log(v, Move { from: String::from(from), to: String::from(to), clear, first, there: stored, over: false, dir, bad: None });
+        self.log(v, Move { from: String::from(from), to: String::from(to), clear, first, there: if dir { !dirty } else { stored }, over: false, dir, bad: None });
         Ok(())
     }
     /// Has the volume nothing under `path` once the renames so far are done?
@@ -724,7 +729,7 @@ impl Saver {
                 if m.from == new.to {
                     return; // back under its first name
                 }
-                new.there = m.first.is_none() || m.there;
+                new.there = m.there || (m.first.is_none() && !m.dir);
                 new.first = m.first.or(new.first);
                 new.from = m.from;
                 continue;
@@ -947,7 +952,13 @@ impl Saver {
                 match (step, e) {
                     (_, Some(ESTALE)) => {}
                     (Step::Look, None) => (m.there, m.bad) = (true, None),
-                    (Step::Look, _) if none => self.never_stored(v, i),
+                    (Step::Look, _) if none => {
+                        self.never_stored(v, i);
+                        if e == Some(ENOTDIR) {
+                            // The removed file that has the folder's old name goes, in its turn.
+                            self.moves.insert(i, Move { from, to: String::new(), clear: Vec::new(), first: None, there: true, over: false, dir: false, bad: None });
+                        }
+                    }
                     (Step::Clear, _) if e.is_none() || none => {
                         self.dirty |= m.bad.is_some();
                         m.clear.pop();
@@ -1197,11 +1208,12 @@ impl Saver {
         if to.is_empty() {
             return ask(self, REMOVE, 0, &from, go);
         }
+        if !m.there && (m.dir || m.first.is_some()) {
+            // Only a folder can be listed.
+            let (op, then) = (if m.dir { LIST } else { STAT }, then(m, Step::Look));
+            return ask(self, op, 0, &from, then);
+        }
         if let Some(now) = m.first.clone() {
-            if !m.there {
-                let then = then(m, Step::Look);
-                return ask(self, STAT, 0, &from, then);
-            }
             v.set_changed(&now, false);
             match v.contents(&now) {
                 Some(data) if v.stored(&now) != Some(data) && !v.away(&now) => {
