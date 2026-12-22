@@ -40,7 +40,6 @@ impl Runtime {
             if key.op != OK {
                 return;
             }
-            self.shell.volume.power(key.value & 1 != 0);
             match self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep) {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),
                 // (9 Dec, the owner: "to close the agent you should just need to press the button again

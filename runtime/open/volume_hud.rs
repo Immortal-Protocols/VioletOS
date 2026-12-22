@@ -35,7 +35,7 @@ const STAGGER: u64 = 20_500_000; // 20.5 ms between droplets on the first reveal
 const FOLLOW: tokens::Spring = preset(0.192, 0.84);
 // Moto G Play, in 720 × 1600 screen coordinates. Move the key hit
 // regions, liquid rim, guide dots and drag endpoints as a unit.
-const MID: f32 = 419.;
+const MID: f32 = 253.;
 const UP_KEY: f32 = MID - 72.;
 const DOWN_KEY: f32 = MID + 73.;
 const BAR_HEIGHT: f32 = 246.;
@@ -44,12 +44,11 @@ const BOTTOM: f32 = MID + BAR_HEIGHT * 0.5;
 const INSET: f32 = 17.;
 const BAR_WIDTH: f32 = 14.;
 const RADIUS: f32 = 6.28;
-// Moto G Play (2024) has a right-hand rocker with power below it.
-// Use the same geometry on the emulator, in 720-wide display coordinates.
 const WIDTH: u32 = 720;
-// Includes the 55 px shoulder of the traveling rim at either stretched end.
-pub const METER: [u32; 4] = [WIDTH - 52, MID as u32 - 230, WIDTH, MID as u32 + 230];
-pub const POWER: [u32; 4] = [WIDTH - 14, 680, WIDTH, 900];
+// The status band ends at row 72. The Agent liquid is centred at row 595.
+// Its upper shoulder rests at 462 and reaches 438 on an answer pulse.
+// Leave it 12 px of clear space even at the lower end stop.
+pub const METER: [u32; 4] = [WIDTH - 52, 80, WIDTH, 426];
 
 #[derive(Default, Copy, Clone, Debug, PartialEq)]
 struct Spring {
@@ -82,12 +81,9 @@ pub struct Frame {
     follow_y: Option<f32>,
     up: f32,
     down: f32,
-    power: f32,
 }
 impl Frame {
-    pub fn meter(&self) -> bool { self.reveal > 0. || self.up > 0. || self.down > 0. }
-    pub fn power(&self) -> bool { self.power > 0. }
-    pub fn visible(&self) -> bool { self.meter() || self.power() }
+    pub fn visible(&self) -> bool { self.reveal > 0. || self.up > 0. || self.down > 0. }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,7 +106,6 @@ pub struct Hud {
     virtual_dir: i8,
     repeat: u64,
     watchdog: u64,
-    power: bool,
     contact: Option<Contact>,
     pressure: f32,
     held_since: u64,
@@ -128,7 +123,7 @@ pub struct Hud {
     drops: [Spring; STEPS],
     shown_at: u64,
     pull: [Spring; 2],
-    edges: [Spring; 3],
+    edges: [Spring; 2],
     travel: [Spring; 2],
     pub frame: Frame,
 }
@@ -141,12 +136,6 @@ impl Hud {
         if self.physical != 0 { 6 * MS } else { 16 * MS }
     }
     fn held(&self) -> bool { self.physical != 0 || self.virtual_dir != 0 || self.captured() }
-    pub fn power(&mut self, down: bool) {
-        if self.power != down {
-            self.power = down;
-            self.next_frame = 0;
-        }
-    }
     fn pulse(&mut self, dir: i8, now: u64) {
         self.pulse_until[usize::from(dir < 0)] = now + 92 * MS;
         if !self.frame.visible() { self.next_frame = 0; }
@@ -266,7 +255,7 @@ impl Hud {
             _ => 0,
         };
         if step && (first || held == 0) { self.pulse(dir, now); }
-        if !self.frame.meter() && now >= self.hide_at {
+        if !self.frame.visible() && now >= self.hide_at {
             self.shown_at = now;
             // Start a fresh press at the previous confirmed step, never
             // at the opposite end or a stale position from the last drag.
@@ -289,7 +278,7 @@ impl Hud {
     }
 
     pub fn starting(&self, now: u64) -> bool {
-        self.power || self.held() || now < self.hide_at
+        self.held() || now < self.hide_at
     }
 
     #[cfg(test)]
@@ -312,7 +301,7 @@ impl Hud {
         // A press after an idle display can be many seconds after the last paint.
         // Limit the entrance to time since the first confirmed step, with at
         // least one fresh frame for a press sampled during this exact poll.
-        let dt = if show && !self.frame.meter() {
+        let dt = if show && !self.frame.visible() {
             dt.min(now.saturating_sub(self.shown_at).max(period))
         } else { dt };
         let level = self.level.unwrap_or(0) as usize;
@@ -334,7 +323,6 @@ impl Hud {
         let buttons = [
             self.physical == 1 || self.virtual_dir > 0 || now < self.pulse_until[0],
             self.physical == 2 || self.virtual_dir < 0 || now < self.pulse_until[1],
-            self.power,
         ];
         if self.reduce {
             self.reveal = Spring { x: target, v: 0. };
@@ -377,8 +365,8 @@ impl Hud {
         if tracking {
             self.position.advance(level as f32, dt, &FOLLOW);
         }
-        for (i, (s, active)) in self.edges.iter_mut().zip(buttons).enumerate() {
-            let active = active || (tracking && sliding && i < 2);
+        for (s, active) in self.edges.iter_mut().zip(buttons) {
+            let active = active || (tracking && sliding);
             if self.reduce { *s = Spring::default(); }
             else { s.advance(if active { 1. } else { 0. }, dt, if active { &PRESS } else { &SNAP }); }
         }
@@ -388,17 +376,16 @@ impl Hud {
             drops: self.drops.map(|d| d.x),
             pull: self.pull.map(|s| s.x.clamp(-5., PULL + 2.)),
             travel: self.travel.map(|s| s.x.clamp(0., 40.)),
-            // One continuous contour follows the fill boundary. Use the
-            // stretched endpoints too, so the rim stays with the last dot.
+            // Follow every step. At a limit the dots stretch farther than
+            // the finger pad so its shoulder can round off before the Agent.
             follow_y: if tracking {
-                let top = TOP - self.pull[0].x.clamp(-5., PULL + 2.);
-                let bottom = BOTTOM + self.pull[1].x.clamp(-5., PULL + 2.);
+                let top = TOP - 0.35 * self.pull[0].x.clamp(-5., PULL + 2.);
+                let bottom = BOTTOM + 0.35 * self.pull[1].x.clamp(-5., PULL + 2.);
                 let cy = (self.edges[1].x - self.edges[0].x) * 7.;
                 Some(bottom + cy - (bottom - top) * (self.position.x / MAX).clamp(0., 1.))
             } else { None },
             up: self.edges[0].x.max(0.),
             down: self.edges[1].x.max(0.),
-            power: self.edges[2].x.max(0.),
         };
         self.frame
     }
@@ -446,7 +433,11 @@ impl Frame {
     // the flat part keeps the original rocker close to the physical key.
     fn rocker(&self, y: f32) -> f32 {
         if let Some(center) = self.follow_y {
-            return bulge(y, center, 15.) * (self.up + self.down).min(1.);
+            // Ease the outer shoulder back into the bezel at an end stop.
+            // Keep the dots and drag endpoints on their original scale.
+            let room = (y - METER[1] as f32).min(METER[3] as f32 - y);
+            let t = (room / 16.).clamp(0., 1.);
+            return bulge(y, center, 15.) * (self.up + self.down).min(1.) * t * t * (3. - 2. * t);
         }
         let [up, down] = self.travel;
         (bulge(y, UP_KEY - up, 40. - 0.375 * up) * self.up)
@@ -463,7 +454,7 @@ impl Frame {
         }
         // The compressed bezel occludes the meter as it slides into view.
         // This keeps the outer contour continuous even on a fast reversal.
-        let extent = self.rocker(y).max(bulge(y, 790., 70.) * self.power);
+        let extent = self.rocker(y);
         if extent > 0. {
             for x in x0.max(WIDTH - 14)..x1.min(WIDTH) {
                 let px = &mut row[(x - x0) as usize];
@@ -555,7 +546,7 @@ const fn pixels(r: [u32; 4]) -> usize {
     ((r[2] - r[0]) * (r[3] - r[1])) as usize
 }
 
-/// The two narrow strips beneath the system controls. Keep a single copy
+/// The narrow strip beneath the volume control. Keep a single copy
 /// of the latest scene across flips, including GPU-only apps and Home motion
 /// where there may be no app buffer to copy back from on release.
 pub struct Layer {
@@ -579,37 +570,33 @@ impl Layer {
     /// frames never accumulate alpha and the final frame erases the ink.
     pub fn compose(&mut self, screen: &mut [u32], fresh: [u32; 4], change: Option<Frame>,
                    mut written: impl FnMut([u32; 4])) {
-        // Allocate once on first use. The strips stay out of the boot
-        // package and never grow while a gesture is in progress.
+        // Allocate once on first use. The strip stays out of the boot
+        // package and never grows while a gesture is in progress.
         if self.scene.is_empty() {
-            self.scene.resize(pixels(METER) + pixels(POWER), 0);
+            self.scene.resize(pixels(METER), 0);
         }
-        let old = self.current.unwrap_or_default();
-        let next = change.unwrap_or(old);
+        let was_visible = self.visible();
+        if let Some(frame) = change {
+            self.current = frame.visible().then_some(frame);
+        }
+        if !was_visible && !self.visible() { return; }
         let [x0, y0, x1, y1] = fresh;
-        for (area, base, was, active) in [
-            (METER, 0, old.meter(), next.meter()),
-            (POWER, pixels(METER), old.power(), next.power()),
-        ] {
-            if !was && !active { continue; }
-            let [l, t, r, b] = area;
-            let (left, top, right, bottom) = (x0.max(l), y0.max(t), x1.min(r), y1.min(b));
-            if left >= right || top >= bottom { continue; }
-            for y in top..bottom {
-                let len = (right - left) as usize;
-                let at = (y * WIDTH + left) as usize;
-                let row = &mut screen[at..at + len];
-                let offset = base + ((y - t) * (r - l) + left - l) as usize;
-                let saved = &mut self.scene[offset..offset + len];
-                if change.is_some() && was {
-                    row.copy_from_slice(saved);
-                } else {
-                    saved.copy_from_slice(row);
-                }
-                if active { next.paint(row, left, y); }
+        let [l, t, r, b] = METER;
+        let (left, top, right, bottom) = (x0.max(l), y0.max(t), x1.min(r), y1.min(b));
+        if left >= right || top >= bottom { return; }
+        for y in top..bottom {
+            let len = (right - left) as usize;
+            let at = (y * WIDTH + left) as usize;
+            let row = &mut screen[at..at + len];
+            let offset = ((y - t) * (r - l) + left - l) as usize;
+            let saved = &mut self.scene[offset..offset + len];
+            if change.is_some() && was_visible {
+                row.copy_from_slice(saved);
+            } else {
+                saved.copy_from_slice(row);
             }
-            written([left, top, right, bottom]);
+            if let Some(frame) = &self.current { frame.paint(row, left, y); }
         }
-        self.current = next.visible().then_some(next);
+        written([left, top, right, bottom]);
     }
 }
