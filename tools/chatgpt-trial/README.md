@@ -16,9 +16,15 @@ JOBS=10 tools/chatgpt-trial/build-browser.sh "$port"
 bundle="$port/out/violet-auth.vbdl"
 export VIOLET_AUTH_BROWSER_SHA256="$(python3 tools/chatgpt-trial/pin.py "$bundle")"
 export VIOLET_CHATGPT_TRIAL=1 VIOLET_OPEN_LDSO=1
-make qemu-image
+# Emulator only. Keep this patch out of both phone builds and the regular test images.
+git apply tools/chatgpt-trial/preview.patch
+umask 077
+export VIOLET_EMULATOR_DISK="$PWD/build/violet-chat.disk"
 VIOLET_EMULATOR_BUNDLE="violet-auth:Violet Sign In=$bundle" make emulator
+git apply -R tools/chatgpt-trial/preview.patch
 ```
+
+The default emulator exhausted its 384 MiB pool on the sign-in page. The optional AArch64 preview patch allocates another 512 MiB and increases the process manager’s capability table. It is for a private emulator checkout only. Restore the original files after closing Preview. The ChatGPT login page and keyboard worked with this larger pool. Account verification and live replies still require a user sign-in.
 
 For the Moto G Play 2024 build in the same shell, supply the board guide's Wi-Fi archive.
 
