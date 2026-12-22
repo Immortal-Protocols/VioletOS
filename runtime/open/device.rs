@@ -2184,11 +2184,7 @@ impl Runtime {
                 };
                 // Keep dirty strips >= 64 rows full-width so Display uses GPU A2D blit + `clean_back()`
                 // on `fogona_beam`; `Flip::begin` already carried any stale side strips into `back`.
-                if my1 >= my0 + 64 {
-                    super::scanout::mark_dirty(0, my0, W as u32, my1);
-                } else {
-                    super::scanout::mark_dirty(mx0, my0, mx1, my1);
-                }
+                super::scanout::mark_motion(mx0, my0, mx1, my1);
                 self.shell.motion_dirty = can_dirty.then_some(MotionDirty {
                     rect: curr_rect,
                     home_pid: home_id,
@@ -2820,27 +2816,7 @@ impl Runtime {
                     dst += n;
                 }
             }
-            // Composite over the app copy, never in its shared buffers. Even a
-            // one-row partial present gets the same ink as a full redraw.
-            let hud = self.shell.volume.frame;
-            if hud.visible() {
-                for [l, t, r, b] in [volume_hud::METER, volume_hud::POWER] {
-                    let (left, right) = (l.max(x0), r.min(x1));
-                    if right <= left { continue; }
-                    for y in t.max(y0)..b.min(y1) {
-                        // SAFETY: target() granted this clipped, freshly copied
-                        // part of the back surface until scanout::show().
-                        let row = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                (fb + y as usize * STRIDE + left as usize * 4) as *mut u32,
-                                (right - left) as usize,
-                            )
-                        };
-                        hud.paint(row, left, y);
-                    }
-                }
-            }
-            // The edit menu handles touches first, so keep it above the meter.
+            // The system volume layer is composited last by scanout::wrote.
             self.clipboard.draw([x0, y0, x1, y1], sys::now_ns(), |x, y, tone, alpha| {
                 // Clipped to the area we just copied, in the back surface.
                 let dst = (fb + y * STRIDE + x * 4) as *mut u32;
@@ -2849,7 +2825,7 @@ impl Runtime {
                 unsafe { dst.write(0xff00_0000 | component(16) << 16 | component(8) << 8 | component(0)); }
             });
             super::scanout::wrote(x0, y0, x1, y1);
-            if !hud.visible() && !self.clipboard.showing() && self.clipboard.deadline().is_none()
+            if !self.clipboard.showing() && self.clipboard.deadline().is_none()
                 && x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32
             {
                 super::scanout::mark_clean_current(pid, s.presents, s.shown);
@@ -2933,6 +2909,7 @@ impl Runtime {
                 self.shell.held = false;
             }
             self.shell.volume = Default::default();
+            super::scanout::set_volume(self.shell.volume.frame);
             return;
         }
         if let Some(cmd) = self.shell.volume.repeating(now) {
@@ -2944,32 +2921,19 @@ impl Runtime {
             self.shell.volume.next_poll = now + self.shell.volume.poll_interval();
             self.volume_reply(request(GET, VOLUME, 0), None, now);
         }
-        if now < self.shell.volume.next_frame { return; }
+        if now < self.shell.volume.next_frame {
+            // Retry if Display still owned the back surface on the last tick.
+            super::scanout::set_volume(self.shell.volume.frame);
+            return;
+        }
         let old = self.shell.volume.frame;
         if !old.visible() && self.shell.volume.starting(now) {
             self.shell.volume.reduce = self.setting("fp.reduce").as_deref() == Some("on");
-            self.shell.volume.follow = self.setting("fp.volumeFollow").as_deref() == Some("on");
+            self.shell.volume.at_keys = self.setting("fp.volumeFollow").as_deref() == Some("off");
         }
         let period = (u64::from(self.beam.period_us()) * 1000).clamp(5_000_000, 33_333_333);
         let new = self.shell.volume.advance_panel(now, period);
-        if new == old || (!old.visible() && !new.visible()) || !self.app_shown() { return; }
-        let Some(i) = self.foreground else { return; };
-        let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return; };
-        if !s.has_frame { return; }
-        // Include the former bounds on exit to restore the underlying pixels.
-        // Queue damage without claiming the app submitted a new frame.
-        for (dirty, r) in [
-            (old.meter() || new.meter(), volume_hud::METER),
-            (old.power() || new.power(), volume_hud::POWER),
-        ] {
-            if !dirty { continue; }
-            let union = |p: [u32; 4]| [p[0].min(r[0]), p[1].min(r[1]), p[2].max(r[2]), p[3].max(r[3])];
-            s.copy = Some(s.copy.map_or(r, union));
-            s.pending = Some(match s.pending {
-                Some((p, since, took)) => (union(p), since, took),
-                None => (r, now, 0),
-            });
-        }
+        super::scanout::set_volume(new);
     }
 
     /// Presents waiting for the panel to move on.

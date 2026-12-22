@@ -39,6 +39,7 @@
 //! a SHOW then need not wait for the beam, but the next frame waits until
 //! the old front is the runtime's again (`ready`).
 use super::flip::{Area, Flip};
+use super::volume_hud::{Frame as VolumeFrame, Layer as VolumeLayer};
 use super::sys;
 use crate::protocol::*;
 
@@ -589,6 +590,8 @@ pub fn target_gpu(y0: u32, y1: u32) -> Option<usize> {
 
 /// Record that `flip().back` holds the complete frame of `(pid, presents, shown)`.
 pub fn mark_clean_current(pid: u32, presents: u32, shown: u32) {
+    // Never stage a system control into a moving app texture.
+    if volume().visible() { return; }
     let b = flip().back & 1;
     unsafe {
         (*core::ptr::addr_of_mut!(OPEN_CLEAN))[b] = Some((pid, presents, shown));
@@ -642,6 +645,15 @@ pub fn fallback_cpu_target(buf: usize) -> usize {
 /// x0..x1 of rows y0..y1 of the back surface were written (after `target`;
 /// or by the GPU, after `target_gpu`: those rows are in memory).
 pub fn wrote(x0: u32, y0: u32, x1: u32, y1: u32) {
+    // All app writes, including raw GPU blits and app transitions, finish
+    // here. Composite only the pixels actually replaced by the producer.
+    if volume().visible() {
+        compose_volume([x0, y0, x1, y1], None);
+    }
+    record(x0, y0, x1, y1);
+}
+
+fn record(x0: u32, y0: u32, x1: u32, y1: u32) {
     let f = flip();
     let b = f.back & 1;
     let gpu = unsafe { (*core::ptr::addr_of!(GPU_OWNED))[b] };
@@ -661,16 +673,80 @@ pub fn drawn() -> Option<[u32; 4]> {
     (!a.is_empty()).then_some([a.x0, a.y0, a.x1, a.y1])
 }
 
+// Single writer, owned by the Open Runtime event loop just like FLIP.
+static mut VOLUME_LAYER: VolumeLayer = VolumeLayer::new();
+
+fn volume() -> &'static mut VolumeLayer {
+    unsafe { &mut *core::ptr::addr_of_mut!(VOLUME_LAYER) }
+}
+
+fn compose_volume(rect: [u32; 4], change: Option<VolumeFrame>) {
+    let buf = flip().back;
+    let gpu = unsafe { (*core::ptr::addr_of!(GPU_OWNED))[buf & 1] };
+    // SAFETY: the back surface was acquired by target/target_gpu_rect.
+    // The CPU writer has finished or the synchronous GPU blit has returned.
+    // Display does not receive this surface until show().
+    let screen = unsafe {
+        core::slice::from_raw_parts_mut(surface(buf) as *mut u32, 720 * LINES as usize)
+    };
+    volume().compose(screen, rect, change, |[l, t, r, b]| {
+        // GPU frames bypass Display's CPU clean. Publish just the HUD lines
+        // before handing the buffer back to the GPU or Display.
+        if gpu { publish_strip(buf, l, t, r, b); }
+        if change.is_some() { record(l, t, r, b); }
+    });
+}
+
+#[cfg(target_arch = "aarch64")]
+fn publish_strip(buf: usize, l: u32, t: u32, r: u32, b: u32) {
+    unsafe {
+        let ctr: u64;
+        core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
+        let line = 4usize << ((ctr >> 16) & 0xf);
+        for y in t..b {
+            let row = surface(buf) + y as usize * 720 * 4;
+            let mut at = (row + l as usize * 4) & !(line - 1);
+            while at < row + r as usize * 4 {
+                core::arch::asm!("dc civac, {0}", in(reg) at);
+                at += line;
+            }
+        }
+        core::arch::asm!("dsb sy");
+    }
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn publish_strip(_: usize, _: u32, _: u32, _: u32, _: u32) {}
+
+/// A level change can arrive between app frames, even when the last frame
+/// was GPU-only. Carry the entire scene if we have no open frame yet.
+pub fn set_volume(frame: VolumeFrame) {
+    if !volume().changed(frame) { return; }
+    if drawn().is_none() && target(0, 0, 0, 0).is_none() { return; }
+    compose_volume([0, 0, 720, LINES], Some(frame));
+    queue_drawn();
+}
+
+pub fn mark_motion(x0: u32, y0: u32, x1: u32, y1: u32) {
+    mark_dirty(x0, y0, x1, y1);
+    // Display can blit a full-width band. Its carried side strips already
+    // contain the HUD and must never be sampled as fresh app pixels.
+    if y1 >= y0 + 64 { record(0, y0, 720, y1); }
+}
+
 /// The runtime drew rows itself: show them on the next `show_drawn`.
 pub fn mark_dirty(x0: u32, y0: u32, x1: u32, y1: u32) {
     if y0 < y1 {
         wrote(x0, y0, x1, y1);
-        unsafe {
-            let d = &mut *core::ptr::addr_of_mut!(DRAWN);
-            if !*d {
-                *d = true;
-                *core::ptr::addr_of_mut!(DRAWN_SINCE) = sys::now_ns();
-            }
+        queue_drawn();
+    }
+}
+
+fn queue_drawn() {
+    unsafe {
+        let d = &mut *core::ptr::addr_of_mut!(DRAWN);
+        if !*d {
+            *d = true;
+            *core::ptr::addr_of_mut!(DRAWN_SINCE) = sys::now_ns();
         }
     }
 }

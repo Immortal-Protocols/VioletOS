@@ -67,7 +67,7 @@ fn real_key_changes_once_at_limit_and_release_keeps_the_meter_alive() {
     let mut tail=[1,0,0,0,1,1,0,0];
     assert_eq!(h.observe(15,tail,None,10*MS),Some("commit"));
     let f=h.advance(100*MS);
-    assert_eq!(row(f,347)[716],0xff000000);
+    assert!(moving_center(f) < 345., "the physical rocker should follow the level up");
     assert_ne!(row(f,492)[716],0xff000000);
     tail[0]+=1;
     assert_eq!(h.observe(15,tail,None,320*MS),None);
@@ -139,7 +139,7 @@ fn each_level_has_one_separate_drop_per_step_and_guides_for_unused_steps() {
             let mut dark = [0xff121212];
             f.paint(&mut dark, 703, y);
             assert_eq!(row(f, y)[703] == 0xff000000, i < level);
-            assert_eq!(dark[0] == 0xffffffff, i < level);
+            assert_eq!(dark[0] == 0xff000000, i < level);
         }
     }
 }
@@ -315,6 +315,7 @@ fn release_mid_ramp_stops_the_level_and_regrab_keeps_the_tip_continuous() {
 fn the_right_bezel_occludes_the_entering_meter_on_both_buttons() {
     for (dir, y, new_level) in [(1, 347, 9), (-1, 492, 7)] {
         let mut h = ready();
+        h.at_keys = true;
         let press = h.key(dir, 1, 10 * MS);
         h.observe(new_level, [0; 8], press, 10 * MS);
         for t in (16..180).step_by(4) {
@@ -375,6 +376,7 @@ fn rim_center(f: Frame, key: u32) -> f32 {
 fn rocker_follows_confirmed_repeats_and_the_endpoint_pull_in_both_directions() {
     for (dir, key, start) in [(1, 347, 0), (-1, 492, 15)] {
         let mut h = Hud::default();
+        h.at_keys = true;
         h.observe(start, [0; 8], None, 1);
         h.advance(1);
         let mut level = start as i32;
@@ -407,6 +409,7 @@ fn rocker_follows_confirmed_repeats_and_the_endpoint_pull_in_both_directions() {
 fn short_physical_press_leans_the_rim_without_moving_the_power_key() {
     for (dir, key, level) in [(1, 347, 9), (2, 492, 7)] {
         let mut h = ready();
+        h.at_keys = true;
         h.power(true);
         h.observe(level, [1, 0, 0, 0, dir, dir, 0, 0], None, 10 * MS);
         let f = h.advance(100 * MS);
@@ -442,7 +445,6 @@ fn moving_center(f: Frame) -> f32 {
 fn follow_volume_travels_the_entire_meter_and_reverses_without_a_jump() {
     for dir in [1i8, -1] {
         let mut h = Hud::default();
-        h.follow = true;
         let mut level = if dir > 0 { 0 } else { 15 };
         h.observe(level, [0;8], None, 1);
         h.advance(1);
@@ -474,7 +476,6 @@ fn follow_volume_travels_the_entire_meter_and_reverses_without_a_jump() {
 #[test]
 fn each_following_tap_starts_near_the_last_level_and_reduce_motion_wins() {
     let mut h = ready();
-    h.follow = true;
     let mut prior = 419.;
     for step in 1..=5 {
         let now = (3000 + step * 190) * MS;
@@ -489,4 +490,62 @@ fn each_following_tap_starts_near_the_last_level_and_reduce_motion_wins() {
     let f = h.advance(4060 * MS);
     assert_eq!(shapes(f, 90).len(), 13);
     assert!((185..655).all(|y| row(f, y)[719] == 0xffe0dfd7));
+}
+
+#[test]
+fn volume_stays_above_replaced_app_rows_and_restores_latest_pixels() {
+    let mut h = ready();
+    h.reduce = true;
+    tap(&mut h);
+    let f = h.advance(20 * MS);
+    let mut layer = volume_hud::Layer::new();
+    let full = [0, 0, 720, 1600];
+    let mut scene = vec![0xfffafafa; 720 * 1600];
+    let mut screen = scene.clone();
+    layer.compose(&mut screen, full, Some(f), |r| assert_eq!(r, volume_hud::METER));
+    // A transition, a direct GPU band, then menu and single-pixel writes.
+    for (i, rect) in [full, [0, 401, 720, 543], [660, 300, 707, 550], [703, 419, 704, 420],
+                      [0, 0, 80, 1600]].into_iter().enumerate() {
+        let [l, t, r, b] = rect;
+        for y in t..b {
+            for x in l..r {
+                let at = (y * 720 + x) as usize;
+                let color = if (x + y + i as u32) % 2 == 0 { 0xff121212 } else { 0xfffcfbfa };
+                screen[at] = color;
+                scene[at] = color;
+            }
+        }
+        layer.compose(&mut screen, rect, None, |_| {});
+        let mut expected = scene.clone();
+        for (y, row) in expected.chunks_exact_mut(720).enumerate() {
+            f.paint(row, 0, y as u32);
+        }
+        assert_eq!(screen[419 * 720 + 703], 0xff000000);
+        assert!(screen == expected, "compositing changed outside {rect:?} or left a gap");
+    }
+    for t in [40, 57, 95, 115] {
+        h.reduce = false;
+        h.power(true);
+        layer.compose(&mut screen, full, Some(h.advance(t * MS)), |_| {});
+    }
+    layer.compose(&mut screen, full, Some(Frame::default()), |_| {});
+    assert!(screen == scene, "old scene or volume trails on release");
+    assert!(!layer.visible());
+}
+
+#[test]
+fn default_physical_rocker_tracks_confirmed_steps_up_and_down() {
+    for (dir, sign) in [(1u8, 1.), (2, -1.)] {
+        let mut h = ready();
+        let mut last = 411.;
+        for n in 1..=6u8 {
+            let now = (10 + (n - 1) as u64 * 100) * MS;
+            let level = (8. + n as f32 * sign) as u32;
+            h.observe(level, [n, 0, 0, 0, dir, dir, 0, 0], None, now);
+            h.advance(now);
+            let center = moving_center(h.advance(now + 90 * MS));
+            assert!((last - center) * sign > 9., "dir={dir} step={n}: {last} to {center}");
+            last = center;
+        }
+    }
 }

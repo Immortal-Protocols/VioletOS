@@ -1,6 +1,8 @@
 //! Compact system volume control. Time is monotonic nanoseconds. The only input to
 //! the meter is a level confirmed by Audio. A spring can move ink past an end,
 //! but cannot send an out-of-range level to the speaker.
+extern crate alloc;
+use alloc::vec::Vec;
 use crate::protocol::{volume_repeat_ms, VOLUME_DELAY_MS, VOLUME_MAX};
 use super::app_motion::{math, spring_at, tokens};
 use tokens::spring::{PRESS, SNAP};
@@ -120,7 +122,7 @@ pub struct Hud {
     pub next_poll: u64,
     pub next_frame: u64,
     pub reduce: bool,
-    pub follow: bool,
+    pub at_keys: bool,
     position: Spring,
     reveal: Spring,
     drops: [Spring; STEPS],
@@ -363,7 +365,7 @@ impl Hud {
 
                 // The rim leans into a tap, travels with confirmed repeats,
                 // then follows the last stretch. Audio still owns the level.
-                let shift = if buttons[end] && !self.follow {
+                let shift = if buttons[end] && self.at_keys {
                     let steps = if held { level.abs_diff(self.press_from as usize) } else { 1 };
                     let repeat = steps.saturating_sub(1).min(10) as f32;
                     14. + 1.6 * repeat + 9. * (s.x / PULL).clamp(0., 1.)
@@ -371,7 +373,7 @@ impl Hud {
                 self.travel[end].advance(shift, dt, &SNAP);
             }
         }
-        let tracking = self.follow && !self.reduce;
+        let tracking = !self.at_keys && !self.reduce;
         if tracking {
             self.position.advance(level as f32, dt, &FOLLOW);
         }
@@ -429,11 +431,14 @@ fn distance(x: f32, y: f32) -> f32 {
     math::sqrtf(x * x + y * y)
 }
 
-// Black ink on Studio, light ink on a dark app. Read only the destination
-// pixel, so clipped redraws and full frames always choose the same contrast.
-fn ink(bg: u32) -> u32 {
-    let light = ((bg >> 16) & 255) + 2 * ((bg >> 8) & 255) + (bg & 255);
-    if light < 440 { 0xffffff } else { 0 }
+// A narrow outside keyline keeps black drops legible on black content.
+// The app never supplies the fill color, even under a moving drop.
+#[inline]
+fn drop_pixel(bg: u32, coverage: f32, opacity: f32) -> u32 {
+    let fill = coverage.clamp(0., 1.);
+    if fill == 1. && opacity == 1. { return 0xff000000; }
+    let rim = (coverage + 1.).clamp(0., 1.) * 0.62 * opacity;
+    over(over(bg, 0xffffff, rim), 0, fill * opacity)
 }
 
 impl Frame {
@@ -497,7 +502,7 @@ impl Frame {
                     if (u - guide).abs() >= 2. { continue; }
                     let a = (0.5 + 1.32 * opacity - distance(u - guide, dy)).clamp(0., 1.);
                     let px = &mut row[(x - x0) as usize];
-                    *px = over(*px, ink(*px), a * 0.27 * opacity * (1. - t));
+                    *px = over(*px, 0, a * 0.27 * opacity * (1. - t));
                 }
             }
             if travel <= 0.008 { continue; }
@@ -506,14 +511,14 @@ impl Frame {
             // Handle the frequent, detached circle without evaluating any
             // liquid geometry or touching the surrounding app pixels.
             if t >= 0.958 {
-                if dy.abs() >= radius + 0.5 { continue; }
-                let left = (WIDTH as f32 - cx - radius - 1.) as u32;
-                let right = (WIDTH as f32 - cx + radius + 1.) as u32;
+                if dy.abs() >= radius + 1.5 { continue; }
+                let left = (WIDTH as f32 - cx - radius - 1.5) as u32;
+                let right = (WIDTH as f32 - cx + radius + 1.5) as u32;
                 for x in x0.max(left)..x1.min(right).min(WIDTH) {
                     let dx = (WIDTH - x) as f32 - 0.5 - cx;
-                    let a = (0.5 + radius - distance(dx, dy)).clamp(0., 1.);
+                    let a = 0.5 + radius - distance(dx, dy);
                     let px = &mut row[(x - x0) as usize];
-                    *px = over(*px, ink(*px), a * opacity);
+                    *px = drop_pixel(*px, a, opacity);
                 }
                 continue;
             }
@@ -540,8 +545,71 @@ impl Frame {
                     d = join(d, bridge, 1.6 * neck);
                 }
                 let px = &mut row[(x - x0) as usize];
-                *px = over(*px, ink(*px), (0.5 - d).clamp(0., 1.) * opacity);
+                *px = drop_pixel(*px, 0.5 - d, opacity);
             }
         }
+    }
+}
+
+const fn pixels(r: [u32; 4]) -> usize {
+    ((r[2] - r[0]) * (r[3] - r[1])) as usize
+}
+
+/// The two narrow strips beneath the system controls. Keep a single copy
+/// of the latest scene across flips, including GPU-only apps and Home motion
+/// where there may be no app buffer to copy back from on release.
+pub struct Layer {
+    current: Option<Frame>,
+    scene: Vec<u32>,
+}
+
+impl Layer {
+    pub const fn new() -> Self {
+        Self { current: None, scene: Vec::new() }
+    }
+
+    pub fn visible(&self) -> bool { self.current.is_some() }
+
+    pub fn changed(&self, next: Frame) -> bool {
+        self.current != next.visible().then_some(next)
+    }
+
+    /// A fresh scene write replaces only the corresponding saved pixels.
+    /// A control animation restores the scene before blending, so repeated
+    /// frames never accumulate alpha and the final frame erases the ink.
+    pub fn compose(&mut self, screen: &mut [u32], fresh: [u32; 4], change: Option<Frame>,
+                   mut written: impl FnMut([u32; 4])) {
+        // Allocate once on first use. The strips stay out of the boot
+        // package and never grow while a gesture is in progress.
+        if self.scene.is_empty() {
+            self.scene.resize(pixels(METER) + pixels(POWER), 0);
+        }
+        let old = self.current.unwrap_or_default();
+        let next = change.unwrap_or(old);
+        let [x0, y0, x1, y1] = fresh;
+        for (area, base, was, active) in [
+            (METER, 0, old.meter(), next.meter()),
+            (POWER, pixels(METER), old.power(), next.power()),
+        ] {
+            if !was && !active { continue; }
+            let [l, t, r, b] = area;
+            let (left, top, right, bottom) = (x0.max(l), y0.max(t), x1.min(r), y1.min(b));
+            if left >= right || top >= bottom { continue; }
+            for y in top..bottom {
+                let len = (right - left) as usize;
+                let at = (y * WIDTH + left) as usize;
+                let row = &mut screen[at..at + len];
+                let offset = base + ((y - t) * (r - l) + left - l) as usize;
+                let saved = &mut self.scene[offset..offset + len];
+                if change.is_some() && was {
+                    row.copy_from_slice(saved);
+                } else {
+                    saved.copy_from_slice(row);
+                }
+                if active { next.paint(row, left, y); }
+            }
+            written([left, top, right, bottom]);
+        }
+        self.current = next.visible().then_some(next);
     }
 }

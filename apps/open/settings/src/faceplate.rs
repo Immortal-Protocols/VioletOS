@@ -3688,7 +3688,7 @@ mod tests {
         let Part::Rows { rows, .. } = &sound[1] else { panic!() };
         assert_eq!(rows[0].0.trail, Trail::Switch(1.0), "touch signals on by default");
         assert_eq!(rows[1].0.trail, Trail::Switch(0.0), "motion not reduced by default");
-        assert_eq!(rows[2].0.trail, Trail::Switch(0.0), "edge starts at the rocker");
+        assert_eq!(rows[2].0.trail, Trail::Switch(1.0), "edge follows volume by default");
         assert_eq!(rows[2].1, Act::Switch { key: "volumeFollow", on: "on", off: "off" });
         assert_eq!(rows[0].0.caption.as_deref(), Some("The handset answers a press with a tap"));
         let display = page(Page::Display, &st);
