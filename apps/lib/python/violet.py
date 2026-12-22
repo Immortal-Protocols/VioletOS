@@ -428,6 +428,18 @@ def _fake_events(timeout):
 
 # ---- The system ----
 
+def activity(route: int, text: str, *, playback: bool = False) -> bool:
+    """Refresh a background activity every two seconds. Use the same route to update it."""
+    # A playback Pause returns a notification event with code 2.
+    verb = "playback" if playback else "activity"
+    return sys_command(f"{verb} {int(route)} {' '.join(text.split())}").strip() == "ok"
+
+
+def end_activity() -> bool:
+    """Withdraw this app's activity without posting a notification."""
+    return sys_command("activity-end").strip() == "ok"
+
+
 def notify(route, text):
     """Foreground posts go to history. A background alert tap returns route via Event.notification."""
     return sys_command(f"notify-at {int(route)} {' '.join(text.split())}").strip() == "ok"

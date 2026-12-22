@@ -206,6 +206,37 @@ pub fn notify(route: u64, text: &str) -> bool {
     let clean = text.replace(['\r', '\n', '\t'], " ");
     sys(&format!("notify-at {route} {clean}")).trim() == "ok"
 }
+/// A single background activity for this app. Call update in the event
+/// loop while work is live and pass None on completion. Refreshes are
+/// coalesced here. If the app stalls or exits its lease expires in 6s.
+#[derive(Default)]
+pub struct LiveActivity {
+    last: Option<(u64, String, std::time::Instant, bool)>,
+}
+
+impl LiveActivity {
+    pub fn update(&mut self, content: Option<(u64, &str)>) {
+        self.publish(content, false);
+    }
+    /// Adds a Pause key. Handle event.playback_pause() without taking focus.
+    pub fn playback(&mut self, content: Option<(u64, &str)>) {
+        self.publish(content, true);
+    }
+    fn publish(&mut self, content: Option<(u64, &str)>, playback: bool) {
+        let Some((route, text)) = content else {
+            if self.last.take().is_some() { sys("activity-end"); }
+            return;
+        };
+        if self.last.as_ref().is_some_and(|(id, old, at, play)| *play == playback && *id == route && old == text && at.elapsed().as_secs() < 2) {
+            return;
+        }
+        let clean = text.replace(['\r', '\n', '\t'], " ");
+        let verb = if playback { "playback" } else { "activity" };
+        sys(&format!("{verb} {route} {clean}"));
+        self.last = Some((route, text.into(), std::time::Instant::now(), playback));
+    }
+}
+
 /// KEY_DOWN codes of a Bluetooth keyboard: KEY_HID | its HID usage.
 pub const KEY_HID: u16 = 0x100;
 pub const KEY_ENTER: u16 = KEY_HID | 0x28;
@@ -235,6 +266,10 @@ pub struct Event {
 impl Event {
     pub fn notification(&self) -> Option<u64> {
         (self.kind == NOTIFICATION).then_some(self.x as u32 as u64 | (self.y as u32 as u64) << 32)
+    }
+
+    pub fn playback_pause(&self) -> Option<u64> {
+        self.notification().filter(|_| self.code == 2)
     }
 
     pub fn focus_gained(&self) -> bool {

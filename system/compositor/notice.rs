@@ -27,12 +27,17 @@ struct Note {
     large: bool,
     count: u8,
     posted: u64,
+    kind: u32,
 }
 
 #[derive(Default)]
 pub struct Notices {
     active: Option<Note>,
     waiting: [Option<Note>; 7],
+    // Only one live presentation. A foreground visit, expiry or end
+    // withdraws it. A transient alert borrows its place and then returns it.
+    live: Option<Note>,
+    hidden: bool,
     motion: Motion,
     layout: Layout,
     pub frame: Frame,
@@ -69,10 +74,12 @@ pub fn store() -> Store {
 
 impl Notices {
     pub fn clear(&mut self) {
-        if self.active.is_none() && self.staged.is_none() && self.events() == 0 && self.printed.rect.is_empty() {
+        if self.active.is_none() && self.live.is_none() && self.staged.is_none() && self.events() == 0 && self.printed.rect.is_empty() {
             return;
         }
         self.active = None;
+        self.live = None;
+        self.hidden = false;
         self.waiting.fill(None);
         self.staged = None;
         self.feedback = 0;
@@ -115,8 +122,15 @@ impl Notices {
                     has_mark: m.arg & 5 == 4,
                     count: 1,
                     posted: now,
+                    kind: m.arg & (NOTICE_LIVE | NOTICE_AGENT | NOTICE_OFFER | NOTICE_END | NOTICE_PLAYBACK),
                 };
-                self.push(note, now);
+                if note.kind == 0 {
+                    self.push(note, now);
+                } else if !note.installed || matches!(note.kind, NOTICE_LIVE | NOTICE_PLAYBACK | NOTICE_END) {
+                    self.update_live(note, now);
+                } else {
+                    return Message::error(INVALID);
+                }
                 return Message::result(0);
             }
         }
@@ -128,8 +142,53 @@ impl Notices {
         self.layout = Layout::new(&note);
         self.active = Some(note);
         self.motion = Motion::enter(now, self.layout.compact());
+        self.motion.expanded = note.kind == NOTICE_OFFER;
         self.clock = now;
-        self.remaining = TIMEOUT;
+        self.remaining = if self.motion.expanded { READING } else { TIMEOUT };
+    }
+
+    fn update_live(&mut self, note: Note, now: u64) {
+        let same = self.live.is_some_and(|l| l.pid == note.pid);
+        if note.kind == NOTICE_END {
+            if same { self.end_live(); }
+            return;
+        }
+        // Voice and builds displace playback. A choice outranks both.
+        if !same && self.live.is_some_and(|l| l.kind == NOTICE_OFFER ||
+            (l.kind == NOTICE_AGENT && note.kind != NOTICE_OFFER)) { return; }
+        let continuing = self.live.is_some_and(|l|
+            l.pid == note.pid && l.route == note.route && l.kind == note.kind);
+        self.live = Some(note);
+        if !continuing { self.hidden = false; }
+        if self.hidden { return; }
+        let Some(current) = self.active else { return self.show(note, now) };
+        if self.motion.leaving { return; }
+        if current.kind == 0 {
+            if note.kind == NOTICE_OFFER && !self.motion.captured() { self.motion.leave(); }
+        } else if same && current.kind == NOTICE_AGENT && !self.motion.captured() && !self.motion.expanded {
+            // A build becomes a choice in place. Keep the same surface
+            // through listening, thinking and speaking as well.
+            let next = Layout::new(&note);
+            self.motion.retarget(self.layout.margin as i32 - next.margin as i32);
+            self.layout = next;
+            self.active = Some(note);
+            if note.kind == NOTICE_OFFER {
+                self.motion.expanded = true;
+                self.remaining = READING;
+            }
+        } else if !continuing {
+            // An old offer can never be confirmed by lifting on a newer one.
+            self.motion.retire();
+        } else if current.text != note.text && !self.motion.captured() {
+            self.layout = Layout::new(&note);
+            self.active = Some(note);
+        }
+    }
+
+    fn end_live(&mut self) {
+        self.live = None;
+        self.hidden = false;
+        if self.active.is_some_and(|n| n.kind != 0) { self.motion.retire(); }
     }
 
     fn push(&mut self, mut note: Note, now: u64) {
@@ -140,7 +199,10 @@ impl Notices {
             return;
         }
         // Never retarget a press or change the contents someone is reading.
-        if front.pid == note.pid
+        if front.kind != 0 && front.kind != NOTICE_OFFER && !self.motion.captured() && !self.motion.expanded {
+            self.motion.leave();
+        }
+        if front.kind == 0 && front.pid == note.pid
             && !self.motion.captured()
             && !self.motion.expanded
             && !self.motion.leaving
@@ -170,7 +232,8 @@ impl Notices {
     // surface and any queued group. Keep ownership through the final lift.
     pub fn foreground(&mut self, pid: u32) {
         if pid == 0 { return; }
-        if self.active.is_some_and(|n| n.pid == pid) {
+        if self.live.is_some_and(|n| n.pid == pid && n.kind != NOTICE_OFFER) { self.end_live(); }
+        if self.active.is_some_and(|n| n.pid == pid && n.kind == 0) {
             self.motion.retire();
         }
         if let Some(i) = self.waiting.iter().position(|e| e.is_some_and(|n| n.pid == pid)) {
@@ -181,6 +244,18 @@ impl Notices {
 
     pub fn active(&self) -> bool {
         self.active.is_some()
+    }
+    // A stationary live activity can stay for minutes. Wake for expiry
+    // or the next input/update, without polling at animation frequency.
+    pub fn wake_ms(&self, now: u64, frame_ms: u32) -> u32 {
+        if self.active.is_none() || !self.motion.settled() || self.printed != self.frame {
+            return frame_ms;
+        }
+        let deadline = if self.motion.expanded || self.active.is_some_and(|n| n.kind == 0) {
+            self.clock.saturating_add(self.remaining)
+        } else { u64::MAX };
+        let lease = self.live.map_or(u64::MAX, |n| n.posted.saturating_add(6_000_000_000));
+        deadline.min(lease).saturating_sub(now).div_ceil(1_000_000).clamp(1, 6000) as u32
     }
     pub fn bounds(&self) -> Rect {
         self.frame.rect.bound(&self.printed.rect)
@@ -196,11 +271,21 @@ impl Notices {
                 self.remaining = TIMEOUT;
                 self.feedback = EV_NOTICE_HOLD;
             }
-            Action::Open | Action::Dismiss => {
-                if a == Action::Open {
+            Action::Primary | Action::Open | Action::Dismiss => {
+                if a != Action::Dismiss {
                     self.open = self.active.map(|n| (n.pid, n.route));
                 }
+                if let Some(n) = self.active {
+                    if n.kind != 0 { self.hidden = true; }
+                }
                 self.feedback = EV_NOTICE_COMMIT;
+                if a == Action::Primary {
+                    self.feedback |= match self.active.map(|n| n.kind) {
+                        Some(NOTICE_OFFER) => EV_NOTICE_INSTALL,
+                        Some(NOTICE_PLAYBACK) => EV_NOTICE_PAUSE,
+                        _ => 0,
+                    };
+                }
                 self.motion.leave();
             }
             Action::None => {}
@@ -221,7 +306,7 @@ impl Notices {
     }
 
     fn account(&mut self, now: u64) {
-        if !self.motion.captured() {
+        if !self.motion.captured() && (self.motion.expanded || self.active.is_some_and(|n| n.kind == 0)) {
             self.remaining = self.remaining.saturating_sub(now.saturating_sub(self.clock));
         }
         self.clock = now;
@@ -249,9 +334,19 @@ impl Notices {
     }
 
     pub fn advance(&mut self, now: u64, reduce: bool) -> bool {
+        if self.live.is_some_and(|n| now.saturating_sub(n.posted) >= 6_000_000_000) {
+            self.end_live();
+        }
         if self.active() {
             self.account(now);
             if self.remaining == 0 && !self.motion.captured() {
+                if self.active.is_some_and(|n| n.kind != 0) {
+                    self.motion.expanded = false;
+                    self.remaining = TIMEOUT;
+                } else { self.motion.leave(); }
+            }
+            if !self.motion.captured() && !self.motion.expanded && self.waiting[0].is_some()
+                && self.active.is_some_and(|n| matches!(n.kind, NOTICE_LIVE | NOTICE_PLAYBACK | NOTICE_AGENT)) {
                 self.motion.leave();
             }
             let h = self.layout.compact() + self.motion.extra() + 8;
@@ -259,7 +354,11 @@ impl Notices {
             self.act(a);
             if self.motion.gone(h) {
                 self.active = None;
-                while let Some(next) = self.waiting[0].take() {
+                if let Some(offer) = self.live.filter(|n| !self.hidden && n.kind == NOTICE_OFFER) {
+                    self.show(offer, now);
+                }
+                while self.active.is_none() {
+                    let Some(next) = self.waiting[0].take() else { break };
                     self.waiting.rotate_left(1);
                     // After a long read, old events belong in history.
                     if now.saturating_sub(next.posted) > READING { continue; }
@@ -268,6 +367,9 @@ impl Notices {
                     break;
                 }
             }
+        }
+        if self.active.is_none() && !self.hidden {
+            if let Some(live) = self.live { self.show(live, now); }
         }
         let frame = if self.active() {
             Frame::new(self.layout, &self.motion)

@@ -781,6 +781,15 @@ pub const EV_SCREEN_REVOKED: u32 = 4096;
 pub const EV_NOTICE_OPEN: u32 = 8192;
 pub const EV_NOTICE_HOLD: u32 = 16384;
 pub const EV_NOTICE_COMMIT: u32 = 32768;
+/// Only the primary key of an authenticated, staged app offer can set this.
+pub const EV_NOTICE_INSTALL: u32 = 65536;
+pub const EV_NOTICE_PAUSE: u32 = 131072;
+pub const NOTICE_PLAYBACK: u32 = 128;
+/// SCREEN_NOTICE header bits above installed / large / has mark.
+pub const NOTICE_LIVE: u32 = 8;
+pub const NOTICE_OFFER: u32 = 16;
+pub const NOTICE_END: u32 = 32;
+pub const NOTICE_AGENT: u32 = 64;
 /// Voice glow state flags in SCREEN_SYNC request tail[4].
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;

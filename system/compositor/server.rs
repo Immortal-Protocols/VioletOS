@@ -1434,7 +1434,7 @@ impl Display {
             at(self.snapshot.until.saturating_sub(now).div_ceil(1_000_000).max(1) as u32);
         }
         if self.notices.active() || !self.notices.printed.rect.is_empty() {
-            at(ISLAND_ANIM_MS);
+            at(self.notices.wake_ms(now, ISLAND_ANIM_MS));
         }
         if self.comp.pending.is_some() {
             at(super::display::FLIP_LATE_MS);

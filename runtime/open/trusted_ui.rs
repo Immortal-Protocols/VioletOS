@@ -1169,6 +1169,31 @@ impl Runtime {
         notice_wire::send(pid, &app.path, &title, installed, route, text, large, call);
     }
 
+    // A short renewable lease, independent of history. Only the actual Agent
+    // may ask Display to show a choice. Names supplied by a bundle never
+    // convey that authority. Home already has the full staged offer.
+    fn activity(&mut self, i: usize, route: u64, text: &str, verb: &str) -> bool {
+        let (title, installed) = self.app_title(i);
+        let agent = !installed && self.started_from(i, "/apps/agent");
+        let offer = verb == "agent-offer";
+        if offer && (!agent || route == 0 || text.is_empty()) { return false; }
+        let Some(app) = self.apps[i].as_ref() else { return false };
+        let visible = self.foreground == Some(i) || self.bundle_of(i).is_some_and(|id|
+            self.foreground.and_then(|f| self.bundle_of(f)) == Some(id));
+        let flags = if text.is_empty() || (if offer { self.home == self.foreground } else { visible }) {
+            NOTICE_END
+        } else if offer { NOTICE_OFFER } else if verb == "playback" {
+            NOTICE_PLAYBACK
+        } else if agent { NOTICE_AGENT } else { NOTICE_LIVE };
+        if !self.focused || covers() || locked() || st().asleep { return false; }
+        let large = self.setting("fp.largeAlerts").is_some_and(|v| v.trim() == "on");
+        notice_wire::send(app.pid, &app.path, &title, installed, route, text, large, |mut m| {
+            if m.key == SCREEN_NOTICE { m.arg |= flags; }
+            call(m)
+        });
+        true
+    }
+
     fn notice_events(&mut self, reply: &Message, now: u64) {
         let events = reply.arg;
         if events & (EV_NOTICE_OPEN | EV_NOTICE_HOLD | EV_NOTICE_COMMIT) == 0
@@ -1180,13 +1205,18 @@ impl Runtime {
         // The sender cannot nominate an executable, command or another app.
         let pid = u32::from_le_bytes(reply.data[16..20].try_into().unwrap());
         let Some(n) = self.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.pid == pid && a.exit_code.is_none())) else { return };
-        if self.foreground != Some(n) {
+        let install = events & EV_NOTICE_INSTALL != 0;
+        let pause = events & EV_NOTICE_PAUSE != 0;
+        if install {
+            if !self.started_from(n, "/apps/agent") || self.app_title(n).1
+                || self.ui_may(n, "set agent.cmd island:offer_accept").is_err() { return; }
+        } else if !pause && self.foreground != Some(n) {
             self.set_foreground(Some(n));
             self.refresh(n);
             self.lifecycle(n, super::abi::LIFECYCLE_FOCUS_GAINED);
         }
         self.event(n, super::abi::InputEvent {
-            timestamp_us: now / 1000, kind: super::abi::EVENT_NOTIFICATION,
+            timestamp_us: now / 1000, kind: super::abi::EVENT_NOTIFICATION, code: if pause { 2 } else { install as u16 },
             x: i32::from_le_bytes(reply.tail[..4].try_into().unwrap()),
             y: i32::from_le_bytes(reply.tail[4..].try_into().unwrap()), ..Default::default()
         });
@@ -1381,6 +1411,12 @@ impl Runtime {
                 let text = line.trim_start().strip_prefix("notify").unwrap_or("").trim();
                 self.deliver_notice(i, 0, text);
                 ok(true)
+            }
+            ("activity-end", None) => ok(self.activity(i, 0, "", verb)),
+            ("activity" | "playback" | "agent-offer", Some(token)) => {
+                let Ok(route) = token.parse::<u64>() else { return ok(false) };
+                let text = line.trim_start()[verb.len()..].trim_start()[token.len()..].trim();
+                ok(!text.is_empty() && self.activity(i, route, text, verb))
             }
             ("notify-at", Some(token)) => {
                 let Ok(route) = token.parse::<u64>() else { return ok(false) };

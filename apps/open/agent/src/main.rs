@@ -2531,6 +2531,8 @@ fn draw_lines(c: &mut Canvas, fonts: &Fonts, a: &Agent) {
     }
 }
 
+mod island;
+
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let ui = violet::events().expect("no events");
@@ -2744,6 +2746,7 @@ fn main() {
     let mut last_isle = String::new();
     let mut last_home_build: Option<String> = None;
     let mut last_offer_pub: Option<String> = None;
+    let mut island = island::Publisher::default();
     let mut last_line_pub = String::new();
     // How long the loop may wait for news: 20 ms, or less when a frame is due sooner on the
     // panel's grid (violet::frame::due); and a finger's news, drawn on the next frame of the
@@ -2760,6 +2763,9 @@ fn main() {
         while let Some(msg) = first.take().or_else(|| if handled < 64 { rx.try_recv().ok() } else { None }) {
             handled += 1;
             match msg {
+                Msg::Ui(e) if e.notification().is_some() && e.code == 1 => {
+                    island.choose(&mut a, e.notification().unwrap());
+                }
                 Msg::Ui(e) if e.notification().is_some() => {
                     a.reveal_latest_reply();
                 }
@@ -3015,6 +3021,7 @@ fn main() {
                 let _ = violet::sys(&format!("set {OFFER_KEY} {value}"));
             }
         }
+        island.publish(&a);
         // Push live audio levels to Display's edge and band (every 33 ms while a voice is live, as
         // os/agent.js feeds its edge: at 80 ms the light running out along the edge went in
         // stair-steps of 26 px, display-agent-18; Display's 40 ms attack follows each).

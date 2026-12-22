@@ -200,6 +200,9 @@ fn main() {
     let mut vinyl_angle = 0.0f32;
     let mut eq_phase = 0u32;
     let mut focused = true;
+    let mut activity = violet::LiveActivity::default();
+    let mut published_track = None;
+    let mut playback_route = 0u64;
     // the name this application is installed under (music, or locomo), and whether it has
     // told the system a sound level that it must take back
     let own_name = std::env::args().next().and_then(|p| p.rsplit('/').next().map(String::from)).filter(|n| !n.is_empty()).unwrap_or_else(|| "music".into());
@@ -708,6 +711,13 @@ fn main() {
 
         // 4. Event wait (16ms when animating/scrolling, 80ms when playing, 250ms idle)
         let is_playing = player.as_ref().is_some_and(|p| p.is_playing());
+        let playing = current_id.as_ref().filter(|_| is_playing && !focused)
+            .and_then(|id| tracks.iter().find(|t| &t.id == id));
+        if playing.map(|t| &t.id) != published_track.as_ref() {
+            playback_route = playback_route.wrapping_add(1);
+            published_track = playing.map(|t| t.id.clone());
+        }
+        activity.playback(playing.map(|track| (playback_route, track.title.as_str())));
         // (a frame said due here is drawn this pass: `due` says "now" once a frame)
         let mut grid_due = false;
         let wait = if !focused {
@@ -748,6 +758,21 @@ fn main() {
         };
         while let Some(e) = first_ev.take().or_else(|| events.try_recv().ok()) {
             touched = true;
+            if let Some(route) = e.playback_pause() {
+                if playback_route == route && !focused && published_track.is_some() && published_track == current_id {
+                    if let Some(p) = &player { p.paused.store(true, Relaxed); }
+                    dirty = true;
+                }
+                continue;
+            }
+            if e.notification() == Some(playback_route) && current_id.is_some() {
+                if view != View::NowPlaying {
+                    prev_view = view.clone();
+                    view = View::NowPlaying;
+                }
+                dirty = true;
+                continue;
+            }
             if e.focus_gained() {
                 focused = true;
                 volume = read_volume();

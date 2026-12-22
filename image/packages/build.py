@@ -431,7 +431,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
             # Both QEMU layouts now draw Studio notification previews. Match
             # the Play display's size profile to stay in the catalog window.
-            or (target == "qemu" and name == "display")
+            or (target == "qemu" and name in ("display", "storage", "touch", "power", "audio", "camera", "radio"))
             or (arch == "aarch64" and target == "moto")
             or (arch == "aarch32" and name in ("runtime", "display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
             or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",

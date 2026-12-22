@@ -10,7 +10,7 @@ const TRACK: i32 = 7;
 const SLOP: i32 = 20;
 // A pull should take the same travel regardless of how many lines the
 // current text size needs. The reveal spring runs in finger coordinates.
-const PULL: f32 = 134.;
+const PULL: f32 = 184.;
 const RUBBER: f32 = 62.;
 const STALE: u64 = 75_000_000;
 
@@ -28,6 +28,7 @@ pub enum Action {
     None,
     Expand,
     Collapse,
+    Primary,
     Open,
     Dismiss,
 }
@@ -53,6 +54,26 @@ impl Spring {
     }
 }
 
+// Apple’s edited island expansion settles just beyond its destination.
+// Integrate the underdamped spring analytically, including velocity on
+// release. A frame dropped during a busy build costs no extra simulation.
+impl Spring {
+    fn resize(&mut self, expanded: bool, dt: f32, reduce: bool) {
+        let target = if expanded { PULL } else { 0. };
+        let dx = self.x - target;
+        if reduce || dt >= 0.9 || (dx.abs() < 0.4 && self.v.abs() < 8.) {
+            self.x = target;
+            self.v = 0.;
+            return;
+        }
+        let s = super::ui::sinf(7. * dt) / 7.;
+        let c = super::ui::sinf(7. * dt + core::f32::consts::FRAC_PI_2);
+        let e = expf(-8.6 * dt);
+        self.x = target + e * (dx * c + (self.v + 8.6 * dx) * s);
+        self.v = e * (self.v * c - (8.6 * self.v + 122.96 * dx) * s);
+    }
+}
+
 struct Finger {
     x: i32,
     y: i32,
@@ -71,6 +92,7 @@ struct Finger {
 #[derive(Default)]
 pub struct Motion {
     press: Spring,
+    resize: Spring,
     offset: Spring,
     reveal: Spring,
     extent: u32,
@@ -92,6 +114,14 @@ impl Motion {
         }
     }
 
+    /// Preserve the drawn width while a live label or its controls change.
+    pub fn retarget(&mut self, delta: i32) {
+        self.resize.x += delta as f32;
+    }
+    pub fn adjustment(&self) -> i32 {
+        self.resize.x as i32
+    }
+
     pub fn captured(&self) -> bool {
         self.finger.is_some()
     }
@@ -101,6 +131,10 @@ impl Motion {
             .filter(|f| !f.dragged && !f.held && !f.cancelled)
             .map_or(Target::Outside, |f| f.target)
     }
+    pub fn settled(&self) -> bool {
+        !self.leaving && !self.captured() && self.press.x == 0. && self.offset.x == 0.
+            && self.resize.x == 0. && self.reveal.x == if self.expanded { PULL } else { 0. }
+    }
     pub fn press(&self) -> u32 {
         (self.press.x + 0.5) as u32
     }
@@ -108,7 +142,7 @@ impl Motion {
         self.offset.x as i32
     }
     pub fn extra(&self) -> u32 {
-        (self.reveal.x.clamp(0., PULL) * self.extent as f32 / PULL + 0.5) as u32
+        (self.reveal.x.clamp(0., PULL * 1.04) * self.extent as f32 / PULL + 0.5) as u32
     }
     pub fn gone(&self, height: u32) -> bool {
         self.leaving && self.offset.x <= -(height as f32)
@@ -225,7 +259,8 @@ impl Motion {
             return hold;
         }
         match f.target {
-            Target::Open | Target::Body => Action::Open,
+            Target::Open => Action::Primary,
+            Target::Body => Action::Open,
             Target::Toggle => {
                 self.expanded = !self.expanded;
                 if self.expanded { Action::Expand } else { Action::Collapse }
@@ -245,9 +280,10 @@ impl Motion {
             let goal = if self.leaving { -(height as f32) - 12. } else { 0. };
             self.offset.advance(goal, dt, if self.leaving { 28. } else { 17. }, reduce);
         }
+        self.resize.advance(0., dt, 18., reduce);
         self.extent = extra;
         if self.finger.as_ref().is_none_or(|f| f.held) {
-            self.reveal.advance(if self.expanded { PULL } else { 0. }, dt, 21., reduce);
+            self.reveal.resize(self.expanded, dt, reduce);
         }
         action
     }
@@ -264,9 +300,11 @@ mod tests {
         m.advance(50_000_000, 140, 134, false);
         assert!((1..256).contains(&m.press()));
         m.touch(341, 162, true, Target::Body, 80_000_000);
-        assert_eq!(m.extra(), 5);
+        assert_eq!(m.extra(), 4);
         assert_eq!(m.advance(501_000_000, 140, 134, false), Action::Expand);
         assert_eq!(m.touch(341, 162, false, Target::Body, 520_000_000), Action::None);
+        assert!((134..=139).contains(&m.extra()));
+        m.advance(1_600_000_000, 140, 134, false);
         assert_eq!(m.extra(), 134);
     }
 
