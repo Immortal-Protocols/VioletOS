@@ -1,0 +1,18 @@
+{
+  "version": "21",
+  "date": "22 December",
+  "features": [
+    {
+      "title": "Violet 3D",
+      "line": "Drag to orbit the ring and compare GPU and CPU speeds.",
+      "phones": "play",
+      "mark": "orbit"
+    },
+    {
+      "title": "Keyboard shortcuts",
+      "line": "Double-tap Space after a word to end a sentence with a period.",
+      "phones": "both",
+      "mark": "notes"
+    }
+  ]
+}
