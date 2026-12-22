@@ -590,6 +590,48 @@ fn one_sync_sends_a_bounded_number_of_requests() {
     assert_eq!(l.charge(3, 1), REFILL_NS);
 }
 
+/// More names that cannot be saved than one sync may send requests: it says
+/// why, not `Later`. Who asks again on that (data.rs `sync`) would never be done.
+#[test]
+fn a_sync_says_what_failed_when_that_took_all_its_requests() {
+    let dev = disk(4096);
+    let (mut s, mut f, mut w) = start(&dev);
+    let names = SYNC as usize + 1;
+    for k in 0..names {
+        f.write(&format!("/data/{}.{k:03}", ["a", "b", "c"][k % 3]), &[k as u8]);
+    }
+    let both = |s: &mut Saver, f: &mut Files, w: &mut Wire| {
+        let now = s.sync(f, w, None).0;
+        assert!(s.want(f, 1, None).is_none());
+        let later = (0..2 * SYNC).find_map(|_| {
+            s.pass(f, w);
+            s.take_answer(1)
+        });
+        (now, later.map(|a| a.0))
+    };
+    for (code, why) in [(EDQUOT, Why::Quota), (ENOSPC, Why::Full), (EIO, Why::Io)] {
+        (w.fail, w.code) = (Some((PUT, usize::MAX, false)), code);
+        assert_eq!(both(&mut s, &mut f, &mut w), (Err(why), Some(Err(why))));
+    }
+    // Storage is well again: it is only a matter of asking on.
+    w.fail = None;
+    assert_eq!([(); 2].map(|_| s.sync(&mut f, &mut w, None).0), [Err(Why::Later), Ok(())]);
+    // Renames that fail, of three apps that each may have so many waiting.
+    for k in 0..names {
+        let old = format!("/data/{}.{k:03}", ["a", "b", "c"][k % 3]);
+        s.rename(&mut f, &mut w, &old, &format!("{old}.old")).unwrap();
+    }
+    w.fail = Some((RENAME, usize::MAX, false));
+    assert_eq!(both(&mut s, &mut f, &mut w), (Err(Why::Io), Some(Err(Why::Io))));
+    w.fail = None;
+    assert_eq!([(); 2].map(|_| s.sync(&mut f, &mut w, None).0), [Err(Why::Later), Ok(())]);
+    // What failed before, and only takes more than one sync now, has not failed.
+    f.write("/data/.big", &bytes(9, SYNC as usize * PIECE + 1));
+    w.fail = Some((PUT, 1, false));
+    assert_eq!([(); 3].map(|_| s.sync(&mut f, &mut w, Some("/data/.big")).0), [Err(Why::Io), Err(Why::Later), Ok(())]);
+    assert_eq!(w.tree(), f.kept());
+}
+
 #[test]
 fn folders_and_files_take_each_other_s_place() {
     let dev = disk(512);

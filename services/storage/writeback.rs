@@ -49,7 +49,8 @@
 //!     file is read into memory sized once (no regrowth); one the runtime
 //!     has no memory for is left on the volume unseen if it is an app's,
 //!     and fails the load if it is the system's (a dot name).
-//!   - `sync` says what happened: an error for a file that is not stored.
+//!   - `sync` says what happened: an error for a file that is not stored, even
+//!     if there is more to send (`why_not_all`).
 //!   - The background pass never waits for Storage when the port can send a
 //!     request and hear its answer later (`Port::send`, `answer`): it sends
 //!     one request and returns, and the pass that finds the answer finishes
@@ -105,7 +106,8 @@ pub enum Why {
     Quota = -122,
     /// Storage or its disk failed; the save is tried again. EIO.
     Io = -5,
-    /// Not written yet: the call's allowance ran out. Call again. EINTR.
+    /// Not written yet: the call's allowance ran out, and nothing failed. Call
+    /// again. EINTR.
     Later = -4,
 }
 
@@ -475,7 +477,7 @@ impl Saver {
                 _ if !self.ready => Some(Err(Why::Io)),
                 false if self.flight.is_none() && !self.dirty => Some(Ok(())),
                 true if self.stage.is_none() && self.pick(v, scope).is_none() => Some(Err(self.why(scope))),
-                _ if self.wants[at].used >= SYNC => Some(Err(Why::Later)),
+                _ if self.wants[at].used >= SYNC => Some(Err(self.why_not_all(scope))),
                 _ => None,
             };
             match r {
@@ -1007,7 +1009,7 @@ impl Saver {
         let r = match self.pending(v, scope) {
             _ if !self.ready => Err(Why::Io),
             true if self.stage.is_none() && self.pick(v, scope).is_none() => Err(self.why(scope)),
-            true => Err(Why::Later),
+            true => Err(self.why_not_all(scope)),
             false if self.dirty && !self.commit(v, port, false, &mut used) => Err(Why::Io),
             false => Ok(()),
         };
@@ -1021,12 +1023,20 @@ impl Saver {
     fn bad(&self, path: &str) -> Option<Bad> {
         self.bad.iter().find(|b| b.0 == path).map(|b| b.1)
     }
+    /// What `scope` waits for that has failed.
+    fn failed<'a>(&'a self, scope: Option<&'a str>) -> impl Iterator<Item = Bad> + 'a {
+        let moves = self.moves.iter().zip(self.needed(scope)).filter(|m| m.1).filter_map(|m| m.0.bad);
+        self.bad.iter().filter(move |b| within(&b.0, scope)).map(|b| b.1).chain(moves)
+    }
     /// Why `scope` is not on the volume, when nothing can be sent for it.
     fn why(&self, scope: Option<&str>) -> Why {
-        let need = self.needed(scope);
-        let moves = self.moves.iter().zip(need).filter(|m| m.1).filter_map(|m| m.0.bad);
-        let names = self.bad.iter().filter(|b| within(&b.0, scope)).map(|b| b.1);
-        names.chain(moves).next().map_or(Why::Io, |b| b.why)
+        self.failed(scope).next().map_or(Why::Io, |b| b.why)
+    }
+    /// The same when there is more to send and the call's requests are used up.
+    /// If some of them failed it is that, not `Later`: the next call would try
+    /// those names again first, and with enough of them never come to an end.
+    fn why_not_all(&self, scope: Option<&str>) -> Why {
+        self.failed(scope).find(|b| b.wait > 0).map_or(Why::Later, |b| b.why)
     }
     /// Somebody waits for `scope`: what failed in it is tried without a wait.
     fn try_now(&mut self, scope: Option<&str>) {

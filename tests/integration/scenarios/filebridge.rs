@@ -712,6 +712,31 @@ fn an_app_over_its_quota_holds_back_no_other_app() {
     assert_eq!((at(&mut rt, 1, "/data/weather.old"), at(&mut rt, 1, "/data/weather.big")), ("cloudy".to_string(), String::new()));
 }
 
+/// An app with more names over its share than one sync sends requests: a sync
+/// says so, the app's and the runtime's own (which power off waits for), and
+/// another app's fsync is answered as ever.
+#[test]
+fn a_sync_ends_with_any_number_of_names_over_the_quota() {
+    let (mut rt, b) = fb::phone_with(32_768, vec![notes(), weather()]);
+    let me = rt.who(0, "/data/notes");
+    assert_eq!(rt.fs.mkdir_as(&me, "/data/notes"), Ok(()));
+    // The app may have 69 files and folders.
+    let names: Vec<String> = (0..250).map(|k| format!("/data/notes/{k:03}")).collect();
+    for name in &names {
+        put(&mut rt, 0, name, b"x");
+    }
+    put(&mut rt, 1, "/data/weather.now", b"cloudy");
+    assert_eq!(synced(&mut rt, 0, None), Some(-122));
+    assert!(!fb::data::sync(&mut rt.fs));
+    assert_eq!(synced(&mut rt, 1, Some("/data/weather.now")), Some(0));
+    for name in &names[60..] {
+        assert_eq!(rt.fs.unlink_as(&me, name, false), Ok(()));
+    }
+    assert!(fb::data::sync(&mut rt.fs), "there is room for the rest");
+    fb::restart(&b, &mut rt);
+    assert_eq!((rt.fs.list_as(&me, "/data/notes").len(), at(&mut rt, 1, "/data/weather.now")), (60, "cloudy".to_string()));
+}
+
 /// A file moved and removed, or a folder in its place, and then the same bytes
 /// under that name again: fsync and sync say 0 only when they are stored.
 #[test]

@@ -438,7 +438,8 @@ pub fn rename(fs: &mut Fs, from: &str, to: &str) -> Result<(), i32> {
 
 /// Write back every changed file now, however long it takes (the runtime's
 /// own saves: settings, grants). True if all of them are on the volume and
-/// committed when it returns.
+/// committed when it returns; false once a save fails, and then `flush` goes
+/// on with what was not sent yet.
 pub fn sync(fs: &mut Fs) -> bool {
     loop {
         match saver().sync(fs, &mut Storage(0), None).0 {
