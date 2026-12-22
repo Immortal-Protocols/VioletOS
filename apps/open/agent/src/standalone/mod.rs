@@ -136,7 +136,7 @@ impl Page {
             center(
                 self.account
                     .as_deref()
-                    .unwrap_or("Use ChatGPT directly over Wi-Fi"),
+                    .unwrap_or("Use ChatGPT directly on this phone"),
                 530,
                 32.,
                 INK,
@@ -377,6 +377,9 @@ impl Page {
             }
             Update::Login(r) => {
                 self.account = auth::account();
+                if r.is_ok() && self.account.is_some() {
+                    self.settings = false;
+                }
                 self.notice = r
                     .err()
                     .unwrap_or("Connected. ChatGPT plan usage is enabled.");
@@ -505,6 +508,7 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool) {
                 }
                 cancel = Arc::new(AtomicBool::new(false));
                 let stop = cancel.clone();
+                page.notice = "";
                 page.busy = Busy::Login;
                 let tx = tx.clone();
                 std::thread::spawn(move || {

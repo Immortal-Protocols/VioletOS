@@ -20,6 +20,7 @@ const CALLBACK: &str = "http://127.0.0.1:1001/auth/callback";
 const HOST_ID: &str = "/data/agent.openai-host";
 const SESSION: &str = "/data/agent.openai-session";
 const INVALID: &str = "Couldn’t verify your OpenAI sign-in.";
+const CLOCK: &str = "Couldn’t confirm the sign-in time. Connect to Wi-Fi and retry.";
 const STORAGE: &str = "Couldn’t save the connection on this phone.";
 const NETWORK: &str = "Can’t reach OpenAI. Check Wi-Fi and the clock.";
 const PLAN: &str = "Allow ChatGPT plan usage to chat here.";
@@ -190,24 +191,55 @@ fn verify_id(jwt: &str, jwks: &Value, client: &str, nonce: &str, now: i64) -> Re
     )
     .map_err(|_| INVALID)?;
     let c: Value = serde_json::from_slice(&decode(claims)?).map_err(|_| INVALID)?;
-    if c["iss"] != ISSUER
-        || c["nonce"] != nonce
-        || c["exp"].as_i64().unwrap_or(0) <= now
-        || c["nbf"].as_i64().is_some_and(|t| t > now)
-        || c["iat"].as_i64().is_none_or(|t| t > now + 60)
-        || !(c["aud"] == client
-            || c["aud"].as_array().is_some_and(|a| {
-                a.iter().any(|s| s == client) && (a.len() == 1 || c["azp"] == client)
-            }))
-        || (!c["azp"].is_null() && c["azp"] != client)
-    {
-        return Err(INVALID);
-    }
-    field(&c, "sub")?;
+    check_claims(&c, client, nonce, now)?;
     Ok(c)
 }
 
-fn get_token(fields: &[(&str, &str)]) -> Result<Value> {
+fn check_claims(c: &Value, client: &str, nonce: &str, now: i64) -> Result<()> {
+    if c["exp"].as_i64().unwrap_or(0) <= now
+        || c["nbf"].as_i64().is_some_and(|t| t > now)
+        || c["iat"].as_i64().is_none_or(|t| t > now + 60)
+    {
+        return Err("Sign-in time is invalid or expired. Try again.");
+    }
+    if c["iss"] != ISSUER || c["nonce"] != nonce {
+        return Err("OpenAI’s response didn’t match this sign-in.");
+    }
+    if !(c["aud"] == client
+        || c["aud"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s == client) && (a.len() == 1 || c["azp"] == client)))
+        || (!c["azp"].is_null() && c["azp"] != client)
+    {
+        return Err("OpenAI returned a different agent ID.");
+    }
+    field(c, "sub")?;
+    Ok(())
+}
+
+// Only use the fresh HTTPS token POST response for this time sample. The
+// device may still be counting from the build timestamp, and JWKS can be cached.
+fn issuer_clock(response: &http::Response) -> Option<(i64, Instant)> {
+    let mut dates = response
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("date"));
+    let date = httpdate::parse_http_date(&dates.next()?.1).ok()?;
+    if dates.next().is_some() {
+        return None;
+    }
+    let seconds = date.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some((seconds.try_into().ok()?, Instant::now()))
+}
+
+fn verification_time(sample: Option<(i64, Instant)>, synced: Option<i64>) -> Result<i64> {
+    match sample {
+        Some((utc, received)) => Ok(utc + received.elapsed().as_secs() as i64),
+        None => synced.ok_or(CLOCK),
+    }
+}
+
+fn get_token(fields: &[(&str, &str)]) -> Result<(Value, Option<(i64, Instant)>)> {
     let r = http::request_with_limit(
         "POST",
         TOKEN,
@@ -222,7 +254,10 @@ fn get_token(fields: &[(&str, &str)]) -> Result<Value> {
             _ => NETWORK,
         });
     }
-    serde_json::from_slice(&r.body).map_err(|_| INVALID)
+    Ok((
+        serde_json::from_slice(&r.body).map_err(|_| INVALID)?,
+        issuer_clock(&r),
+    ))
 }
 fn granted(token: &Value) -> bool {
     let mut scopes = token["scope"]
@@ -269,7 +304,7 @@ pub fn access() -> Result<String> {
     if v["expires"].as_i64().unwrap_or(0) > now_utc() + 120 {
         return Ok(field(&v, "access")?.to_owned());
     }
-    let mut token = get_token(&[
+    let (mut token, _) = get_token(&[
         ("grant_type", "refresh_token"),
         ("client_id", field(&v, "client")?),
         ("refresh_token", field(&v, "refresh")?),
@@ -401,11 +436,17 @@ pub fn login(cancel: &AtomicBool) -> Result<()> {
     if path == "/cancel" {
         return Err("Sign-in cancelled.");
     }
-    let (id, code) = a.callback(&path, client)?;
+    let (id, code) = a.callback(&path, client).map_err(|e| {
+        if e == INVALID {
+            "OpenAI didn’t return a matching sign-in code."
+        } else {
+            e
+        }
+    })?;
     if cancel.load(Ordering::Acquire) {
         return Err("Sign-in cancelled.");
     }
-    let token = get_token(&[
+    let (token, sample) = get_token(&[
         ("grant_type", "authorization_code"),
         ("client_id", &id),
         ("code", &code),
@@ -425,11 +466,11 @@ pub fn login(cancel: &AtomicBool) -> Result<()> {
         return Err(NETWORK);
     }
     let claims = verify_id(
-        field(&token, "id_token")?,
+        field(&token, "id_token").map_err(|_| "OpenAI didn’t return an ID token.")?,
         &serde_json::from_slice(&keys.body).map_err(|_| INVALID)?,
         &id,
         &a.nonce,
-        now_utc(),
+        verification_time(sample, violet::time::network_time().map(|_| now_utc()))?,
     )?;
     if old.as_ref().is_some_and(|v| v["sub"] != claims["sub"]) {
         return Err(INVALID);
@@ -464,6 +505,31 @@ mod tests {
         let again = b.url("urn:uuid:example", Some("registered"));
         assert!(!again.contains("agent_name_hint"));
         assert!(again.contains("client_id=registered&ext_agent_host_id=urn%3Auuid%3Aexample"));
+    }
+
+    #[test]
+    fn unsynced_handset_checks_time_against_fresh_token_response() {
+        let mut response = http::Response {
+            status: 200,
+            headers: vec![("Date".into(), "Tue, 22 Dec 2026 06:10:14 GMT".into())],
+            body: vec![],
+        };
+        let now = verification_time(issuer_clock(&response), None).unwrap();
+        let claims = json!({"iss": ISSUER, "sub":"subject", "nonce":"abc", "aud":"client",
+                            "iat":1797919814_i64, "exp":1797920114_i64});
+        assert!(check_claims(&claims, "client", "abc", now - 5400).is_err());
+        assert!(check_claims(&claims, "client", "abc", now).is_ok());
+        assert!(check_claims(&claims, "client", "abc", now + 300).is_err());
+        assert!(check_claims(&claims, "client", "wrong", now).is_err());
+        assert!(check_claims(&claims, "other", "abc", now).is_err());
+        response.headers.push(response.headers[0].clone());
+        assert_eq!(verification_time(issuer_clock(&response), None), Err(CLOCK));
+        response.headers.clear();
+        assert_eq!(
+            verification_time(issuer_clock(&response), Some(now)),
+            Ok(now)
+        );
+        assert_eq!(verification_time(issuer_clock(&response), None), Err(CLOCK));
     }
 
     #[test]

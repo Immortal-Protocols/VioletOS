@@ -40,6 +40,12 @@ build/sel4/fogona/fogona-host --location "$LOCATION" "bundle-push=violet-auth:Vi
 
 No credentials belong in the build, browser arguments, USB transfers or logs. Never copy a Mac token to the handset. The browser has only network access. Its digest covers the chunk hashes. Changing the bundle requires a new digest and OS build. Only the built-in Agent can bind the trial's port 1001 on loopback and only the pinned browser can connect. The Agent verifies the returned state, PKCE exchange, signed ID token, account binding and plan scopes. It keeps the registration and rotating credentials in Agent-owned storage under /data. Developer images and prototype browser builds need security review before use with sensitive accounts. Keep this trial out of releases.
 
+## Clock and sign-in on the Moto G Play
+
+The handset starts from the source commit time until it receives matching network time samples. LTE can load the login page while network time is still unavailable. When Wi-Fi joins, an unsynced phone now retries after the link settles, subject to the existing one-minute limit between queries. Check the time in Settings or the `time: synced=` line in the selected handset’s USB status. The counters are cumulative. A previous rejection can still appear after a good round.
+
+The Agent checks ID-token times against the Date header of the fresh HTTPS token response, advancing it by elapsed monotonic time during verification. If the header is unavailable it requires a synced system clock. This does not change the system clock or the TLS certificate checks. Start sign-in from the Agent. The separate Violet Sign In tile needs an active login attempt. Avoid taking screenshots while anyone is entering credentials.
+
 ## Verification
 
 ```sh
