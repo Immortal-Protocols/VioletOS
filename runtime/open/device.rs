@@ -3365,6 +3365,17 @@ impl Runtime {
 
     /// A command written to /dev/violet/sys. Answers are read back from it.
     pub fn system(&mut self, i: usize, line: &str) -> String {
+        // A retained locked-background app may manage its existing session
+        // and report generic activity only, even if a stale front flag would
+        // otherwise accept a system command.
+        if self.background_restricted(i) {
+            if !super::background_session::hidden_command(line) {
+                return String::from("error background restricted\n");
+            }
+            if line.split_whitespace().next() == Some("notify") {
+                return self.ui_sys(i, "notify", "notify New activity");
+            }
+        }
         // The capability each command needs (policy.rs `sys_cap`).
         if let Some(refused) = self.sys_refused(i, line) {
             return refused;
@@ -3375,6 +3386,7 @@ impl Runtime {
         }
         let mut words = line.split_whitespace();
         match words.next() {
+            Some("background-session") => self.background_command(i, words),
             // Back to the Home app (or, without one, the classic launcher).
             Some("home") => {
                 // set_foreground: the app leaving hears FOCUS_LOST and its grace counts from now.

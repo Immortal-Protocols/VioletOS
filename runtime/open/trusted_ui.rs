@@ -868,12 +868,14 @@ impl Runtime {
                 fp_unlock_set(false);
             }
         }
+        let background_answer = events & (EV_ANSWER | EV_BACKGROUND_ANSWER)
+            == (EV_ANSWER | EV_BACKGROUND_ANSWER);
         // A Bluetooth pairing prompt's answer goes to the host (bluetooth.rs
         // `PairPrompt`; AArch32: on AArch64 it is the Bluetooth service's).
         #[cfg(not(target_arch = "aarch64"))]
         let bt_answered = {
             let bt = super::btlink::service();
-            let up = events & EV_ANSWER != 0 && bt.prompt.up(answered);
+            let up = !background_answer && events & EV_ANSWER != 0 && bt.prompt.up(answered);
             if up {
                 let allow = events & EV_ALLOW != 0;
                 bt.prompt.answer(&mut bt.host, answered, allow);
@@ -888,7 +890,18 @@ impl Runtime {
             let _ = self.fs.unlink("/tmp/.agent-screen", false);
             note("screen share revoked");
         }
-        if bt_answered {
+        if background_answer {
+            // A background grant can only arise from its own trusted prompt,
+            // never an unrelated app consent answer for the same process.
+            if self.background.pending_for(answered) {
+                let scope = if events & EV_BACKGROUND_LOCKED_ANSWER != 0 {
+                    super::background_session::Scope::Locked
+                } else {
+                    super::background_session::Scope::Unlocked
+                };
+                self.background.answer(answered, scope, events & EV_ALLOW != 0 && st().front == answered, now);
+            }
+        } else if bt_answered {
         } else if events & EV_ANSWER != 0 && answered == sysui::SystemAsk::PID {
             let allow = events & EV_ALLOW != 0;
             st().system.closed(allow);
@@ -1344,4 +1357,39 @@ impl Runtime {
             _ => ok(false),
         }
     }
+}
+
+/// Fresh Display gate; the PID is obtained from the trapped app by Runtime.
+pub fn credential_display_ready(pid:u32)->bool {
+    pid!=0 && call(Message::new(EXECUTE, SCREEN_VAULT_QUERY, VAULT_QUERY_FOREGROUND).with_arg(pid)).op==OK
+}
+pub fn credential_cable()->bool { st().usb || cable_touched(sys::now_ns()) }
+
+/// Awake, unlocked Display with authenticated Storage. No process is granted
+/// a vault unwrap by this activity query.
+pub fn credential_activity_ready()->bool {
+    call(Message::new(EXECUTE, SCREEN_VAULT_QUERY, VAULT_QUERY_ACTIVITY)).op==OK
+}
+/// A separate read-only Display gate for a warm, already-approved
+/// locked-background session. The ordinary credential ioctl gate is unchanged.
+pub fn retained_activity_ready()->bool {
+    call(Message::new(EXECUTE, SCREEN_VAULT_QUERY, VAULT_QUERY_RETAINED_ACTIVITY)).op==OK
+}
+impl Runtime {
+    pub(super) fn request_background_prompt(&mut self, i:usize, pid:u32, scope:super::background_session::Scope)->bool {
+        if st().consent.prompt.is_some() || st().asked.is_some()
+            || st().screen_prompt.is_some() || st().enroll_prompt.is_some() { return false; }
+        let (title, installed) = self.app_title(i);
+        let cap = match scope {
+            super::background_session::Scope::Unlocked => sysui::CAP_BACKGROUND_SESSION,
+            super::background_session::Scope::Locked => sysui::CAP_BACKGROUND_LOCKED_SESSION,
+        };
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
+        put_title(&mut m, &title);
+        m.tail[0] = installed as u8;
+        call(m).op == OK
+    }
+}
+pub(super) fn withdraw_background_prompt(pid:u32) {
+    call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
 }
