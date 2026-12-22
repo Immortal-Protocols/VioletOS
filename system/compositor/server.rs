@@ -503,6 +503,9 @@ struct VoiceState {
     reduced: bool,
     connecting: bool,
     thinking: bool,
+    presence: f32,
+    listening: f32,
+    thought: f32,
     history_ms: f32,
     out_history: [u8; 12],
     in_history: [u8; 12],
@@ -537,17 +540,22 @@ impl VoiceState {
         let muted = flags & VOICE_MUTED != 0;
         if active != self.active || muted != self.muted {
             self.dirty = true;
-            if !active {
+            if !active && (!self.style.liquid() || self.reduced) {
                 self.out_env = 0.0;
                 self.in_env = 0.0;
                 if self.flash_env <= 0.01 {
                     self.last_ns = 0;
                 }
-            } else if muted {
+            } else if muted && active {
                 self.in_env = 0.0;
             }
         }
-        if !active || self.connecting {
+        if !self.style.liquid() || self.reduced {
+            self.presence = active as u8 as f32;
+            self.listening = (active && !muted) as u8 as f32;
+            self.thought = self.thinking as u8 as f32;
+        }
+        if (!active && (!self.style.liquid() || self.reduced)) || self.connecting {
             self.out_history.fill(0);
             self.in_history.fill(0);
             self.out_env = 0.;
@@ -564,7 +572,7 @@ impl VoiceState {
     }
 
     fn animating(&self) -> bool {
-        self.active || self.out_env > 0.002 || self.in_env > 0.002 || self.flash_env > 0.01
+        self.active || self.presence > 0. || self.out_env > 0.002 || self.in_env > 0.002 || self.flash_env > 0.01
     }
 
     /// Animation is timed by Display, independent of app refresh and SYNC frequency.
@@ -593,6 +601,18 @@ impl VoiceState {
             }
             self.dirty = true;
         }
+        if self.style.liquid() && !self.reduced {
+            // Keep the surface alive long enough for the last wave to drain.
+            let follow = |x: &mut f32, on: bool, tau: f32| {
+                let target = on as u8 as f32;
+                *x += (target - *x) * (1. - ui::expf(-dt_ms / tau));
+                if (*x - target).abs() < 0.003 { *x = target; }
+            };
+            follow(&mut self.presence, self.active, if self.active { 84. } else { 92. });
+            follow(&mut self.listening, self.active && !self.muted, 75.);
+            follow(&mut self.thought, self.thinking || self.connecting, 120.);
+            self.dirty = true;
+        }
         let glow = self.style == ui::VoiceStyle::Glow;
         let step_env = |env: &mut f32, level: f32| {
             let target = ui::sqrtf(level.clamp(0.0, 1.0));
@@ -602,17 +622,18 @@ impl VoiceState {
             };
             *env += (target - *env) * (1.0 - ui::expf(-dt_ms / tau));
         };
-        if self.active {
+        let drain = self.style.liquid() && self.presence > 0. && !self.active;
+        if self.active || drain {
             step_env(&mut self.out_env, self.out_target);
         } else {
             self.out_env = 0.0;
         }
-        if self.active && !self.muted {
+        if (self.active || drain) && !self.muted {
             step_env(&mut self.in_env, self.in_target);
         } else {
             self.in_env = 0.0;
         }
-        if self.active {
+        if self.active || drain {
             self.history_ms += dt_ms;
             while self.history_ms >= 1000. / 30. {
                 self.history_ms -= 1000. / 30.;
@@ -626,7 +647,8 @@ impl VoiceState {
     }
 
     fn render(&self) -> ui::VoiceRender {
-        ui::VoiceRender {
+        let mut view = ui::VoiceRender {
+            crests: [[0; 45]; 2],
             agent_mic_only: self.agent_mic_only,
             style: self.style,
             connecting: self.connecting,
@@ -635,14 +657,18 @@ impl VoiceState {
             thinking: self.thinking,
             out_history: self.out_history,
             in_history: self.in_history,
-            active: self.active,
-            muted: self.muted,
+            active: self.active || self.presence > 0.,
+            muted: self.active && self.muted,
             out_env: self.out_env,
             in_env: self.in_env,
             clock_s: self.clock_s,
             flash_ear: self.flash_ear,
             flash_env: self.flash_env,
+        };
+        if view.active && view.style.liquid() {
+            view.liquid_profile(self.presence, self.listening, self.thought, self.history_ms * 0.03);
         }
+        view
     }
 }
 
@@ -1448,7 +1474,7 @@ impl Display {
                 at((next.saturating_sub(now).div_ceil(1_000_000) as u32).clamp(1, ISLAND_ANIM_MS));
             }
         } else if self.focused && !self.off && self.voice.animating() {
-            at(VOICE_ANIM_MS);
+            at(if self.voice.style.liquid() { ISLAND_ANIM_MS } else { VOICE_ANIM_MS });
         }
         // over the app what moves on its own (the edge, the liquid) moves and is printed once a
         // panel frame: back at the next frame's start, or when the beam will have left the rows
@@ -2486,7 +2512,7 @@ impl Display {
         // movement into the edge)
         // (9 Dec: not on Home while the agent's key stands at its foot, Faceplate os/agentkey.js:
         // the key says what the agent does there, and a tap on it opens the agent)
-        let want = self.over_app && self.focused && !self.off && mode == Mode::App && (self.voice.active || self.edge.draining()) && !agent_front && !self.key_home;
+        let want = self.over_app && self.focused && !self.off && mode == Mode::App && ((self.voice.active && !self.voice.style.liquid()) || self.edge.draining()) && !agent_front && !self.key_home;
         let before = (self.droplet.phase, self.droplet.visible(), self.droplet.waiting());
         self.droplet.set_top(self.drop_top);
         // the agent's page has left (its key, or the power key pressed twice): it runs back into

@@ -44,6 +44,10 @@ pub struct Notices {
     pub printed: Frame,
     remaining: u64,
     clock: u64,
+    reduced: bool,
+    // Keep a confirmed offer on screen until Agent responds or the
+    // bounded handoff elapses. No further action can be sent meanwhile.
+    confirmation: u64,
     staged: Option<(u32, [u8; 160], u32)>,
     open: Option<(u32, [u8; 8])>,
     feedback: u32,
@@ -82,6 +86,7 @@ impl Notices {
         self.hidden = false;
         self.waiting.fill(None);
         self.staged = None;
+        self.confirmation = 0;
         self.feedback = 0;
         self.open = None;
         self.motion = Motion::default();
@@ -139,6 +144,7 @@ impl Notices {
     }
 
     fn show(&mut self, note: Note, now: u64) {
+        self.confirmation = 0;
         self.layout = Layout::new(&note);
         self.active = Some(note);
         self.motion = Motion::enter(now, self.layout.compact());
@@ -162,14 +168,25 @@ impl Notices {
         if !continuing { self.hidden = false; }
         if self.hidden { return; }
         let Some(current) = self.active else { return self.show(note, now) };
+        if same && current.kind == NOTICE_OFFER && note.kind == NOTICE_AGENT && !self.motion.captured()
+            && !self.motion.leaving {
+            // Retain the exact expanded geometry while it closes. The
+            // controls are inert from the moment the choice goes away.
+            self.layout.fold(&note);
+            self.active = Some(note);
+            self.motion.fold(now);
+            self.confirmation = 0;
+            self.remaining = TIMEOUT;
+            return;
+        }
         if self.motion.leaving { return; }
         if current.kind == 0 {
             if note.kind == NOTICE_OFFER && !self.motion.captured() { self.motion.leave(); }
         } else if same && current.kind == NOTICE_AGENT && !self.motion.captured() && !self.motion.expanded {
-            // A build becomes a choice in place. Keep the same surface
-            // through listening, thinking and speaking as well.
-            let next = Layout::new(&note);
-            self.motion.retarget(self.layout.margin as i32 - next.margin as i32);
+            if continuing && current.text == note.text { return; }
+            // Morph directly from the last drawn job to the decision.
+            let mut next = Layout::new(&note);
+            next.from_job(&self.layout, now);
             self.layout = next;
             self.active = Some(note);
             if note.kind == NOTICE_OFFER {
@@ -248,6 +265,7 @@ impl Notices {
     // A stationary live activity can stay for minutes. Wake for expiry
     // or the next input/update, without polling at animation frequency.
     pub fn wake_ms(&self, now: u64, frame_ms: u32) -> u32 {
+        if self.confirmation != 0 || (self.layout.working() && !self.reduced) { return frame_ms; }
         if self.active.is_none() || !self.motion.settled() || self.printed != self.frame {
             return frame_ms;
         }
@@ -286,7 +304,11 @@ impl Notices {
                         _ => 0,
                     };
                 }
-                self.motion.leave();
+                if self.feedback & EV_NOTICE_INSTALL != 0 {
+                    self.confirmation = self.clock + 320_000_000;
+                } else {
+                    self.motion.leave();
+                }
             }
             Action::None => {}
         }
@@ -315,6 +337,7 @@ impl Notices {
     pub fn touch(&mut self, fresh: bool, x: i32, y: i32, down: bool, now: u64) -> bool {
         let hit = self.printed.hit(x, y);
         if fresh && self.printed.rect.contains(x, y) {
+            if self.confirmation != 0 || self.layout.folding { return true; }
             self.account(now);
             if self.active() && self.open.is_none() && !self.printed.rect.is_empty() {
                 if self.remaining == 0 {
@@ -337,6 +360,10 @@ impl Notices {
         if self.live.is_some_and(|n| now.saturating_sub(n.posted) >= 6_000_000_000) {
             self.end_live();
         }
+        if self.confirmation != 0 && now >= self.confirmation {
+            self.confirmation = 0;
+            self.motion.leave();
+        }
         if self.active() {
             self.account(now);
             if self.remaining == 0 && !self.motion.captured() {
@@ -352,6 +379,9 @@ impl Notices {
             let h = self.layout.compact() + self.motion.extra() + 8;
             let a = self.motion.advance(now, h, self.layout.extra(), reduce);
             self.act(a);
+            if self.layout.folding && self.motion.settled() {
+                if let Some(note) = self.active { self.layout = Layout::new(&note); }
+            }
             if self.motion.gone(h) {
                 self.active = None;
                 if let Some(offer) = self.live.filter(|n| !self.hidden && n.kind == NOTICE_OFFER) {
@@ -371,8 +401,9 @@ impl Notices {
         if self.active.is_none() && !self.hidden {
             if let Some(live) = self.live { self.show(live, now); }
         }
+        self.reduced = reduce;
         let frame = if self.active() {
-            Frame::new(self.layout, &self.motion)
+            Frame::new(self.layout, &self.motion, now, reduce)
         } else {
             Frame::default()
         };

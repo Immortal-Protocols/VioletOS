@@ -90,7 +90,7 @@ struct State {
     /// the prompts in Studio (`fp.form` studio). Read once, and again whenever look settings change.
     pub(super) drop_top: Option<u8>,
     /// Cached voice style and reduced motion in SCREEN_SYNC tail[7].
-    header_options: Option<u8>,
+    header_options: Option<(u8, bool)>,
     /// Actual pairing, seeded from disk once and updated by Agent's state publications.
     agent_paired: Option<bool>,
     /// True when the stored look settings deviate from untouched classic Ivory defaults.
@@ -748,7 +748,7 @@ impl Runtime {
         let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
         let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 };
         let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent, words);
-        let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
+        let mut island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         let (drop_top, non_classic, active_ground) = self.sync_band_look();
         // tail[7]: bit 0, the agent's liquid at the top edge (round 34); bit 1, Studio's prompts;
         // bit 2 (9 Dec), the agent's key stands at the foot of Home and Home is in front: the
@@ -759,10 +759,17 @@ impl Runtime {
         if st().header_options.is_none() {
             let style = self.setting("fp.agentLook").unwrap_or_default();
             let reduce = self.setting("fp.reduce").is_some_and(|v| v.trim() == "on");
-            st().header_options = Some(voice_header::options(0, &style, reduce, false));
+            let style = style.trim();
+            st().header_options = Some((voice_header::options(0, style, reduce, false), style == "drop"));
         }
-        let drop = voice_header::options(layout, "", false, st().voice.active && st().voice.connecting && !st().voice.demo(host_demo))
-            | st().header_options.unwrap_or(0);
+        let (options, drop_shape) = st().header_options.unwrap_or_default();
+        // Edge uses bit 7 for its extra row. Liquid uses the same bit
+        // for its single-drop profile. Neither changes the other's preference.
+        if options >> 3 & 7 == 6 {
+            island = (island & !128) | ((drop_shape as u32) << 7);
+        }
+        let drop = voice_header::options(layout, "edge", false, st().voice.active && st().voice.connecting && !st().voice.demo(host_demo))
+            | options;
         if let Some(rgb) = sysui::select_sync_ground(home_front, non_classic, active_ground) {
             flags |= sync_ground_bits(rgb);
         }

@@ -1640,7 +1640,7 @@ fn studio_voice_follows_both_channels_and_clears_the_edges() {
     };
     let side = |p: &Phone, right: bool| (0..128).flat_map(|y| (0..180).map(move |x|
         p.pixel(if right { W-1-x } else { x }, y))).collect::<Vec<_>>();
-    for style in 0..6 {
+    for style in 0..8 {
         send(&mut d, &mut p, 0, 0, 0, 0);
         let opt = style << 3 | 64;
         for _ in 0..16 { send(&mut d, &mut p, VOICE_ACTIVE, opt, 0, 0); }
@@ -5039,4 +5039,106 @@ fn notice_offer_later_never_confirms_and_cannot_be_renewed_into_view() {
     activity(&mut d, &mut p, 9, 8, "Install Radio?", NOTICE_OFFER);
     advance_notice(&mut d, &mut p, 800);
     assert!(d.comp.scene.notice.is_empty());
+}
+
+#[test]
+fn agent_offer_grows_once_and_folds_into_the_confirmed_job_without_a_gap() {
+    let (mut d, mut p) = phone(None);
+    activity(&mut d, &mut p, 9, 2, "Building", NOTICE_AGENT);
+    advance_notice(&mut d, &mut p, 800);
+    let small = d.comp.scene.notice;
+    activity(&mut d, &mut p, 9, 8, "Install Field Notes?", NOTICE_OFFER);
+    let mut last = small;
+    for _ in 0..60 {
+        advance_notice(&mut d, &mut p, 17);
+        let r = d.comp.scene.notice;
+        assert!(r.y1 >= last.y1 && r.x0 <= last.x0 && r.y0 == small.y0);
+        last = r;
+    }
+    assert_eq!((last.x0, last.x1, last.y1), (40, 680, 384));
+    assert!(tap(&mut d, &mut p, 182, 290).is_empty());
+    let e = sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    assert_ne!(e.arg & EV_NOTICE_INSTALL, 0);
+    activity(&mut d, &mut p, 9, 2, "Installing", NOTICE_AGENT);
+    for i in 0..54 {
+        advance_notice(&mut d, &mut p, 17);
+        let r = d.comp.scene.notice;
+        assert!(r.y1 <= last.y1 && r.y1 >= small.y1 && r.x0 >= last.x0 && r.x0 <= small.x0);
+        if i == 1 {
+            assert!(tap(&mut d, &mut p, 182, 290).is_empty());
+            let e = sync(&mut d, &mut p, SYNC_FOCUSED, "");
+            assert_eq!(e.arg & (EV_NOTICE_INSTALL | EV_NOTICE_OPEN), 0);
+        }
+        last = r;
+    }
+    assert_eq!(last, small);
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn liquid_tail_drains_inside_the_ears_and_never_paints_on_the_camera() {
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xffffffff);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for (style, shape) in [(6, 0), (7, 0), (6, 128)] {
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | SYNC_MIC);
+        m.tail[7] = 2 | (style << 3);
+        m.tail[4] = VOICE_ACTIVE;
+        m.tail[5] = 235;
+        m.data[31] = shape;
+        for _ in 0..38 {
+            p.now += 16_666_667;
+            call(&mut d, &mut p, m);
+        }
+        let area = |p: &Phone| (0..72).flat_map(|y| (0..180).map(move |x| p.pixel(x, y)))
+            .filter(|px| px & 255 < 100).count();
+        let talking = area(&p);
+        assert!(talking > 1800);
+        m.tail[4] = 0;
+        p.now += 16_666_667;
+        call(&mut d, &mut p, m);
+        assert!(area(&p) > talking / 2);
+        for _ in 0..42 {
+            advance_notice(&mut d, &mut p, 17);
+            assert!((0..72).all(|y| (288..432).all(|x| p.pixel(x, y) == 0xffffffff)));
+        }
+        assert_eq!(area(&p), 0);
+    }
+}
+
+#[test]
+fn agent_large_install_keys_keep_their_inset_and_lock_cancels_a_press() {
+    for lock in [false, true] {
+        let (mut d, mut p) = phone(None);
+        if lock {
+            let mut set = Message::new(EXECUTE, SCREEN_PASSCODE, 1);
+            set.put_text(&core::array::from_fn::<u8, 32, _>(|i| i as u8 + 1));
+            assert_eq!(call(&mut d, &mut p, set).op, OK);
+            enter(&mut d, &mut p, "4826");
+            enter(&mut d, &mut p, "4826");
+        }
+        notice_wire::send(9, "/apps/agent", "Agent", false, 18,
+            "Install Field Notes for the Sunday afternoon hike?", true, |mut msg| {
+                if msg.key == SCREEN_NOTICE { msg.arg |= NOTICE_OFFER; }
+                call(&mut d, &mut p, msg)
+            });
+        advance_notice(&mut d, &mut p, 1100);
+        let r = d.comp.scene.notice;
+        assert!(r.y1 > 402, "the large title wraps above the controls");
+        let mid = r.y1 - 36 - 63;
+        assert_eq!(p.pixel(214, r.y1 - 18) & 255, 17);
+        assert!(p.pixel(214, r.y1 - 38) & 255 > 225);
+        assert!(p.pixel(83, mid) & 255 > 225);
+        assert_eq!(p.pixel(57, mid) & 255, 17);
+        assert!(finger(&mut d, &mut p, 212, mid as i32, true).is_empty());
+        if lock {
+            call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0));
+            assert!(d.comp.scene.notice.is_empty());
+        }
+        assert!(finger(&mut d, &mut p, 212, mid as i32, false).is_empty());
+        if lock { enter(&mut d, &mut p, "4826"); }
+        let reply = sync(&mut d, &mut p, SYNC_FOCUSED, "");
+        assert_eq!(reply.arg & EV_NOTICE_INSTALL != 0, !lock);
+        if lock { assert!(d.comp.scene.notice.is_empty()); }
+    }
 }

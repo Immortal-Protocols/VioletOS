@@ -224,10 +224,26 @@ impl Builds {
         Some(if job.live() && self.waiting(now) { building::WAITING } else { job.stage.label() })
     }
 
+    fn foremost(&self) -> Option<&Job> {
+        self.jobs.iter().rev().filter(|j| j.live()).max_by_key(|j| j.stage.rank())
+    }
+
+    /// Share Home's ordering. A ready offer needs a decision rather than
+    /// a progress label, and stale jobs cannot claim work is still running.
+    pub(crate) fn activity(&self, now: Instant) -> Option<&'static str> {
+        if self.waiting(now) { return None; }
+        match self.foremost()?.stage {
+            Stage::Queued => Some("Queued"),
+            Stage::Building => Some("Building"),
+            Stage::Installing => Some("Installing"),
+            _ => None,
+        }
+    }
+
     /// What Home is told (the setting `agent.build`): the one live build furthest along, or that one was installed.
     pub(crate) fn home(&self, now: Instant) -> String {
         // The first of those equally far along: they go in this order.
-        let first = self.jobs.iter().rev().filter(|j| j.live()).max_by_key(|j| j.stage.rank());
+        let first = self.foremost();
         if let Some((job, stage)) = first.and_then(|j| Some((j, j.stage.home()?))) {
             let stage = if self.waiting(now) { building::Stage::Waiting } else { stage };
             return Build { title: job.title.clone(), stage }.wire();
@@ -280,6 +296,10 @@ mod tests {
             let n = n as u64 + 1;
             assert_eq!(b.take(&list(n, &[(178, "Focus Timer", stage)])), Some(n));
             assert_eq!(b.home(t), home, "{stage}");
+            assert_eq!(b.activity(t), match stage {
+                "queued" => Some("Queued"), "building" => Some("Building"),
+                "installing" => Some("Installing"), _ => None,
+            });
         }
         assert_eq!(b.label(178, t), Some("Installed on this phone"));
     }

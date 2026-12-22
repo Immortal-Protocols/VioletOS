@@ -46,8 +46,10 @@ const VOICE_CELL: u32 = 4;
 const VOICE_GRID_COLS: usize = (VOICE_EAR_W as usize / VOICE_CELL as usize) + 1;
 
 /// Voice glow parameters passed from Display to `band_app`.
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct VoiceRender {
+    /// Four-pixel samples of the two liquid edges, in quarter pixels.
+    pub crests: [[u8; 45]; 2],
     pub agent_mic_only: bool,
     pub style: VoiceStyle,
     pub three: bool,
@@ -64,11 +66,14 @@ pub struct VoiceRender {
     /// Brief tactile tap-confirmation flash (ear 1 = left, 2 = right, env 0..1).
     pub flash_ear: u8,
     pub flash_env: f32,
+
 }
+
+impl Default for VoiceRender { fn default() -> Self { Self::ZERO } }
 
 impl VoiceRender {
     /// No voice.
-    pub const ZERO: VoiceRender = VoiceRender { agent_mic_only: false, style: VoiceStyle::Edge, three: false, reduced: false, connecting: false, thinking: false, out_history: [0; 12], in_history: [0; 12], active: false, muted: false, out_env: 0.0, in_env: 0.0, clock_s: 0.0, flash_ear: 0, flash_env: 0.0 };
+    pub const ZERO: VoiceRender = VoiceRender { crests: [[0; 45]; 2], agent_mic_only: false, style: VoiceStyle::Edge, three: false, reduced: false, connecting: false, thinking: false, out_history: [0; 12], in_history: [0; 12], active: false, muted: false, out_env: 0.0, in_env: 0.0, clock_s: 0.0, flash_ear: 0, flash_env: 0.0 };
 }
 
 /// Whether a touch in the trusted band hits the active screen-share indicator (tap to revoke).

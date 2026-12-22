@@ -419,7 +419,7 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
     let adapt = |ink| if studio && ink == colors::INK_1 { STUDIO_INK } else { ink };
     let ink = adapt(palette.right);
     if voice.active {
-        voice_corners::paint(p, voice, ink, palette.left, palette.accent);
+        voice_corners::paint(p, voice, ink, adapt(palette.left), palette.accent);
     } else if status & (1 << 31) != 0 {
         time(p, (status & 0xffff).min(1439), adapt(palette.left));
         // each thing 8 left of the one after it (the band's gap), from the battery's left end

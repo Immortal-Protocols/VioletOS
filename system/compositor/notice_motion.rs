@@ -54,23 +54,15 @@ impl Spring {
     }
 }
 
-// Apple’s edited island expansion settles just beyond its destination.
-// Integrate the underdamped spring analytically, including velocity on
-// release. A frame dropped during a busy build costs no extra simulation.
+// A stationary launch approaches its destination monotonically. On
+// release, keep the finger velocity but limit it to the available travel.
 impl Spring {
     fn resize(&mut self, expanded: bool, dt: f32, reduce: bool) {
         let target = if expanded { PULL } else { 0. };
-        let dx = self.x - target;
-        if reduce || dt >= 0.9 || (dx.abs() < 0.4 && self.v.abs() < 8.) {
-            self.x = target;
-            self.v = 0.;
-            return;
-        }
-        let s = super::ui::sinf(7. * dt) / 7.;
-        let c = super::ui::sinf(7. * dt + core::f32::consts::FRAC_PI_2);
-        let e = expf(-8.6 * dt);
-        self.x = target + e * (dx * c + (self.v + 8.6 * dx) * s);
-        self.v = e * (self.v * c - (8.6 * self.v + 122.96 * dx) * s);
+        let rate = if expanded { 17.7 } else { 18.5 };
+        let limit = (target - self.x) * rate;
+        self.v = if expanded { self.v.min(limit) } else { self.v.max(limit) };
+        self.advance(target, dt, rate, reduce);
     }
 }
 
@@ -92,7 +84,6 @@ struct Finger {
 #[derive(Default)]
 pub struct Motion {
     press: Spring,
-    resize: Spring,
     offset: Spring,
     reveal: Spring,
     extent: u32,
@@ -114,12 +105,9 @@ impl Motion {
         }
     }
 
-    /// Preserve the drawn width while a live label or its controls change.
-    pub fn retarget(&mut self, delta: i32) {
-        self.resize.x += delta as f32;
-    }
-    pub fn adjustment(&self) -> i32 {
-        self.resize.x as i32
+    pub fn fold(&mut self, now: u64) {
+        self.expanded = false;
+        self.at = now;
     }
 
     pub fn captured(&self) -> bool {
@@ -133,7 +121,7 @@ impl Motion {
     }
     pub fn settled(&self) -> bool {
         !self.leaving && !self.captured() && self.press.x == 0. && self.offset.x == 0.
-            && self.resize.x == 0. && self.reveal.x == if self.expanded { PULL } else { 0. }
+            && self.reveal.x == if self.expanded { PULL } else { 0. }
     }
     pub fn press(&self) -> u32 {
         (self.press.x + 0.5) as u32
@@ -141,6 +129,8 @@ impl Motion {
     pub fn offset(&self) -> i32 {
         self.offset.x as i32
     }
+    pub fn progress(&self) -> f32 { (self.reveal.x / PULL).clamp(0., 1.) }
+    pub fn translation(&self) -> f32 { self.offset.x }
     pub fn extra(&self) -> u32 {
         (self.reveal.x.clamp(0., PULL * 1.04) * self.extent as f32 / PULL + 0.5) as u32
     }
@@ -278,9 +268,8 @@ impl Motion {
         self.press.advance(if pressing { 256. } else { 0. }, dt, 38., reduce);
         if !self.captured() {
             let goal = if self.leaving { -(height as f32) - 12. } else { 0. };
-            self.offset.advance(goal, dt, if self.leaving { 28. } else { 17. }, reduce);
+            self.offset.advance(goal, dt, if self.leaving { 20. } else { 17. }, reduce);
         }
-        self.resize.advance(0., dt, 18., reduce);
         self.extent = extra;
         if self.finger.as_ref().is_none_or(|f| f.held) {
             self.reveal.resize(self.expanded, dt, reduce);

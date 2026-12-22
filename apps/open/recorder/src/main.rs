@@ -146,7 +146,6 @@ struct Recorder {
     stand_in: Option<StandIn>,
     simulated: Option<Option<f32>>,
     finishing: bool,
-    stopped_on_blur: bool,
     paused: bool,
     samples: usize,
     levels: Vec<f32>,
@@ -382,7 +381,6 @@ impl Recorder {
             stand_in: None,
             simulated,
             finishing: false,
-            stopped_on_blur: false,
             paused: false,
             samples: 0,
             levels: vec![],
@@ -584,7 +582,6 @@ impl Recorder {
         self.wave_t = 0.0;
         self.paused = false;
         self.finishing = false;
-        self.stopped_on_blur = false;
         self.page = Page::Live;
         // recording begins
         fp::feel::haptic("commit");
@@ -604,25 +601,16 @@ impl Recorder {
             Some(n) if n >= RATE * 3 / 10 || (interrupted && n > 0) => {
                 let mut clip = Clip::new(id, n, violet::time::now_utc());
                 clip.seed = seed;
-                let duration = short(clip.duration());
+                let said = format!("{} · {}", clip.title, short(clip.duration()));
                 self.book.clips.insert(0, clip);
                 self.book.next = id + 1;
-                if self.book.save().is_err() {
-                    self.say("Nothing was saved", "The library could not be written");
-                    return;
-                }
+                self.save();
                 // a recording kept
                 fp::feel::haptic("success");
-                // A deliberate stop already shows the new library row. Leaving
-                // a live recording stops it automatically, away from that row.
-                self.notice = None;
-                if !self.active && (self.stopped_on_blur || interrupted) {
-                    let status = if interrupted { "Interrupted" } else { "Recording stopped" };
-                    if !violet::notify(id, &format!("{status} · {duration}")) {
-                        self.say(status, "What was heard is kept")
-                    }
-                } else if interrupted {
+                if interrupted {
                     self.say("Recording interrupted", "What was heard is kept")
+                } else {
+                    self.say("Saved", &said)
                 }
             }
             Some(_) if !interrupted => {
@@ -2250,17 +2238,6 @@ impl Recorder {
 
     /// One event from the system. True when something on the screen may have changed.
     fn event(&mut self, k: &Kit, event: &violet::Event) -> bool {
-        if let Some(id) = event.notification() {
-            if self.page != Page::Live {
-                if let Some(i) = self.book.clips.iter().position(|c| c.source == id && !c.deleted) {
-                    self.let_go();
-                    self.player = None;
-                    self.open(i);
-                    return true;
-                }
-            }
-            return false;
-        }
         if event.kind == device::LIFECYCLE {
             if event.focus_gained() {
                 self.active = true;
@@ -2269,10 +2246,7 @@ impl Recorder {
             } else if event.value == device::FOCUS_LOST {
                 self.active = false;
                 self.player = None;
-                if self.page == Page::Live && !self.finishing {
-                    self.stopped_on_blur = true;
-                    self.finish();
-                }
+                self.finish();
             }
             self.let_go();
             return true;

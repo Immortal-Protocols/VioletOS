@@ -519,7 +519,11 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             + f'\nASSERT(SIZEOF(.bss) <= {(0x100000 if fogona_radio else 0x30000):#x}, "Radio private RAM exceeded")\n'
         ) if moto_radio else ld_text
         pub_hex = package_signer.keys[package_signer.key_id].hex()
+        # Fold only functions whose addresses are insignificant. Leave
+        # the boot window and the on-disk catalog format unchanged.
+        fold = ["--icf=safe"] if target == "qemu" and arch == "aarch64" else []
         comp_digest = hashlib.sha256(json.dumps({
+            "fold": fold,
             "v": 1,
             "name": name,
             "id": item["id"],
@@ -642,7 +646,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             run([
                 ld_path,
                 "--gc-sections",
-                *link_flags(arch),
+                *link_flags(arch), *fold,
                 "-T",
                 link_script,
                 "--start-group",

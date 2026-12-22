@@ -26,12 +26,10 @@ fn status(a: &Agent) -> Option<(u64, &'static str)> {
             _ => {}
         }
     }
-    if a.header_voice_active() {
-        if a.session.is_none() { return Some((1, "Connecting")); }
-        if a.speaking || a.activity == Activity::Speaking { return Some((1, "Speaking")); }
-        if a.activity == Activity::Thinking { return Some((1, "Thinking")); }
-        if !a.muted { return Some((1, "Listening")); }
-    }
+    if let Some(stage) = a.builds.activity(Instant::now()) { return Some((2, stage)); }
+    // Both speakers and the thinking interval already have a continuous
+    // presence in the trusted band. Never overlay a second voice label.
+    if a.header_voice_active() { return None; }
     if a.session.is_some() && (a.activity == Activity::Thinking || !a.chat.pending.is_empty()) {
         return Some((1, "Thinking"));
     }
@@ -84,9 +82,9 @@ mod tests {
         let (mut a, ..) = crate::tests::connected_agent();
         a.home_session = true;
         a.muted = false;
-        for (phase, label) in [(Activity::Listening, "Listening"), (Activity::Thinking, "Thinking"), (Activity::Speaking, "Speaking")] {
+        for phase in [Activity::Listening, Activity::Thinking, Activity::Speaking] {
             a.activity = phase;
-            assert_eq!(status(&a), Some((1, label)));
+            assert_eq!(status(&a), None);
         }
         a.staged_offer = StagedOffer::from_json(&json!({"offer_id":"build", "kind":"app", "state":"building"}), "");
         assert_eq!(status(&a), Some((2, "Building")));

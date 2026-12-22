@@ -97,7 +97,8 @@ impl VoiceUi {
 /// SCREEN_SYNC tail[7], leaving the existing bottom three layout bits intact.
 pub fn options(layout: u8, style: &str, reduce: bool, connecting: bool) -> u8 {
     let style = match style.trim() {
-        "bars" => 1, "wave" => 2, "gauge" => 3, "lamp" => 4, "glow" => 5, _ => 0,
+        "bars" => 1, "wave" => 2, "gauge" => 3, "lamp" => 4, "glow" => 5,
+        "edge" => 0, "ripple" => 7, _ => 6, // Liquid, Drop or an unset preference
     };
     layout & 7 | style << 3 | (reduce as u8) << 6 | (connecting as u8) << 7
 }
