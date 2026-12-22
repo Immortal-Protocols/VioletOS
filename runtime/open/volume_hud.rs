@@ -46,6 +46,9 @@ const BAR_WIDTH: f32 = 14.;
 const RADIUS: f32 = 6.28;
 const WIDTH: u32 = 720;
 const ROOM: u32 = 173;
+/// The drag target is wider than the ink. The edit menu reserves this
+/// strip for the full height the moving meter can occupy.
+pub const TOUCH_LEFT: i32 = WIDTH as i32 - 78;
 pub const METER: [u32; 4] = [WIDTH - 52, MID as u32 - ROOM, WIDTH, MID as u32 + ROOM];
 
 #[derive(Default, Copy, Clone, Debug, PartialEq)]
@@ -221,7 +224,7 @@ impl Hud {
                 self.contact = Some(Contact::Button(y));
                 return (true, self.key(if y < MID as i32 { 1 } else { -1 }, 1, now));
             }
-            None if self.frame.reveal > 0.15 && (0..78).contains(&x)
+            None if self.frame.reveal > 0.15 && (0..WIDTH as i32 - TOUCH_LEFT).contains(&x)
                 && (TOP as i32 - 24..BOTTOM as i32 + 24).contains(&y) => {}
             None => return (false, None),
             Some(Contact::Button(start) | Contact::Grab(start, _)) if y.abs_diff(start) < 12 => return (true, None),

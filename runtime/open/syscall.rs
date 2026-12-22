@@ -860,7 +860,18 @@ impl Runtime {
                     }
                 }
                 let fd = a[0] as i32;
-                let (base, len) = match super::iov::run(&mut Io { rt: self, i, fd, write: n == 146, vec: v[1] }, a[2], super::device::RW_SLICE) {
+                let mut io = Io { rt: self, i, fd, write: n == 146, vec: v[1] };
+                // A clipboard transaction has a single, indivisible buffer.
+                // Never commit a prefix or leave a grant behind on a bad iovec.
+                if io.rt.file(i, fd).is_some_and(|f| matches!(f.borrow().kind, Kind::Clipboard)) {
+                    use super::iov::Vectored;
+                    if let Some((base, len)) = (a[2] == 1).then(|| io.entry(0)).flatten() {
+                        return Done(io.io(base, len));
+                    }
+                    self.clipboard.reject_transfer(self.edit_pid(i));
+                    return Done(if a[2] == 1 { EFAULT } else { EINVAL });
+                }
+                let (base, len) = match super::iov::run(&mut io, a[2], super::device::RW_SLICE) {
                     super::iov::Outcome::Done(r) => return Done(r),
                     super::iov::Outcome::Wait { base, len } => (base, len),
                 };
@@ -1728,6 +1739,15 @@ impl Runtime {
             return self.socket_send(i, fd, buf, len, None);
         }
         if matches!(f.borrow().kind, Kind::Hci { .. } | Kind::Bluetooth { .. }) && self.quarantined(i) { return EACCES; }
+        // Spend a foreground clipboard grant before any failure, including
+        // an oversized write, wrong descriptor mode or unreadable user pages.
+        let clipboard = if matches!(f.borrow().kind, Kind::Clipboard) {
+            let permit = self.clipboard.begin_write(self.edit_pid(i), sys::now_ns(),
+                super::shield::fd_writes(f.borrow().flags), len as usize);
+            if len as usize > super::clipboard::MAX { return EINVAL; }
+            if permit.is_none() { return EACCES; }
+            permit
+        } else { None };
         // A pipe keeps what its reader has not taken on the runtime heap:
         // bounded per pipe and per writer (lifecycle.rs `pipe_room`), and
         // only what fits is copied. No reader left: EPIPE.
@@ -1745,7 +1765,6 @@ impl Runtime {
             // Commands are lines: a batch longer than RW_SLICE is refused
             // whole, never cut inside a line and run as two commands.
             Kind::Sys { .. } | Kind::Bio { .. } if len > super::device::RW_SLICE => return EINVAL,
-            Kind::Clipboard if len as usize > super::clipboard::MAX => return EINVAL,
             Kind::UsbSerial(_) => len.min(64),
             Kind::Vpn { .. } if len > 1473 => return -90,
             // One call moves at most RW_SLICE: the count comes back short and
@@ -1766,8 +1785,7 @@ impl Runtime {
             }
             Kind::Null | Kind::Random => len as i32,
             Kind::Clipboard => {
-                let front = self.edit_pid(i);
-                if flags & 3 == 0 || !self.clipboard.write(front, &data, sys::now_ns()) {
+                if !clipboard.is_some_and(|permit| self.clipboard.commit(permit, &data)) {
                     return EACCES;
                 }
                 self.edit_feedback("commit");

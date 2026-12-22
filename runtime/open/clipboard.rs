@@ -35,30 +35,43 @@ pub struct Clipboard {
     grant: Option<(u32, u16, u64)>,
     mods: u8,
     menu: Option<Menu>,
+    // A contact belongs to the system until lift, even if its menu closes
+    // or its app loses focus. Some controllers omit the primary slot ID.
+    primary: Option<u8>,
+    hidden_slots: u16,
     dirty: Option<[u32; 4]>,
 }
+
+/// Removed from the clipboard before looking at the caller's buffer.
+/// A bad address drops this permit, and commit takes it by value.
+pub struct WritePermit(usize);
 
 impl Clipboard {
     pub fn issue(&mut self, pid: u32, code: u16, now: u64) {
         self.grant = matches!(code, COPY | ALL | CUT | PASTE).then_some((pid, code, now));
         self.close(now);
     }
-    fn consume(&mut self, front: Option<u32>, paste: bool, now: u64) -> bool {
-        let Some((pid, code, at)) = self.grant else {
-            return false;
-        };
-        if front != Some(pid) {
-            return false;
-        }
+    /// A failed transfer by the intended recipient spends its authorization.
+    /// Another process cannot spend it by probing an inherited descriptor.
+    fn take_grant(&mut self, front: Option<u32>) -> Option<(u16, u64)> {
+        let (pid, code, at) = self.grant?;
+        if front != Some(pid) { return None; }
         self.grant = None;
-        (code == PASTE) == paste && now.wrapping_sub(at) < 1_000_000_000
+        Some((code, at))
     }
-    pub fn write(&mut self, front: Option<u32>, data: &[u8], now: u64) -> bool {
-        if !self.consume(front, false, now)
-            || data.is_empty()
-            || data.len() > MAX
-            || core::str::from_utf8(data).is_err()
-        {
+    pub fn reject_transfer(&mut self, front: Option<u32>) {
+        let _ = self.take_grant(front);
+    }
+    fn consume(&mut self, front: Option<u32>, paste: bool, now: u64) -> bool {
+        self.take_grant(front).is_some_and(|(code, at)| {
+            (code == PASTE) == paste && now.wrapping_sub(at) < 1_000_000_000
+        })
+    }
+    pub fn begin_write(&mut self, front: Option<u32>, now: u64, writable: bool, len: usize) -> Option<WritePermit> {
+        (self.consume(front, false, now) && writable && (1..=MAX).contains(&len)).then_some(WritePermit(len))
+    }
+    pub fn commit(&mut self, permit: WritePermit, data: &[u8]) -> bool {
+        if data.len() != permit.0 || core::str::from_utf8(data).is_err() {
             return false;
         }
         self.text.fill(0);
@@ -66,8 +79,8 @@ impl Clipboard {
         self.text.extend_from_slice(data);
         true
     }
-    pub fn read(&mut self, front: Option<u32>, len: usize, now: u64) -> Option<&[u8]> {
-        if !self.consume(front, true, now) || len < self.text.len() {
+    pub fn read(&mut self, front: Option<u32>, len: usize, now: u64, readable: bool) -> Option<&[u8]> {
+        if !self.consume(front, true, now) || !readable || len < self.text.len() {
             return None;
         }
         Some(&self.text)
@@ -77,6 +90,8 @@ impl Clipboard {
     pub fn blur(&mut self) {
         *self = Self {
             text: core::mem::take(&mut self.text),
+            primary: self.primary,
+            hidden_slots: self.hidden_slots,
             ..Self::default()
         };
     }
@@ -112,7 +127,7 @@ impl Clipboard {
         }
     }
     pub fn open(&mut self, mask: u16, anchor: [i32; 4], reduced: bool, now: u64) -> bool {
-        if self.menu.as_ref().is_some_and(|m| m.held.is_some()) {
+        if self.primary.is_some() {
             return false;
         }
         let [l, t, r, b] = anchor;
@@ -163,6 +178,7 @@ impl Clipboard {
         }
     }
     pub fn cancel_contact(&mut self) {
+        self.primary = None;
         let Some(m) = &mut self.menu else { return };
         if m.held.take().is_some() {
             let b = m.bounds();
@@ -171,7 +187,45 @@ impl Clipboard {
     }
     /// Only Display's reports. A gesture, app event, lost lift or benchmark
     /// injection must never substitute for a tap. Some(0) consumes a press.
-    pub fn touch(&mut self, x: i32, y: i32, down: bool, held_by_app: bool, now: u64) -> Option<u16> {
+    pub fn touch(&mut self, x: i32, y: i32, down: bool, slot: Option<u8>, held_by_app: bool, now: u64) -> Option<u16> {
+        let captured = self.primary.is_some();
+        if !captured && down && !held_by_app {
+            // A fresh primary down can reuse an ID from an earlier snapshot.
+            if let Some(id) = slot.filter(|&id| id < 16) {
+                self.hidden_slots &= !(1 << id);
+            }
+        }
+        let action = self.menu_touch(x, y, down, held_by_app, now);
+        if !captured && action.is_none() {
+            return None;
+        }
+        if down {
+            let id = *self.primary.get_or_insert(slot.unwrap_or(u8::MAX));
+            if id < 16 { self.hidden_slots |= 1 << id; }
+        } else {
+            self.primary = None;
+        }
+        Some(action.unwrap_or(0))
+    }
+
+    /// Filter the independent slot snapshot before counting contacts. A
+    /// secondary finger on the menu cannot authorize an edit, or start an
+    /// app gesture by sliding off the menu. Existing app drags keep ownership.
+    pub fn filter_slots(&mut self, slots: impl Iterator<Item = (u8, i32, i32, bool)>) -> u16 {
+        let mut hidden = 0;
+        for (id, x, y, app_held) in slots {
+            if id >= 16 { continue; }
+            let owned = self.primary == Some(id) || self.hidden_slots & (1 << id) != 0;
+            let on_menu = self.menu.as_ref().is_some_and(|m| !m.closing && m.hit(x, y).is_some());
+            if owned || (!app_held && (self.primary == Some(u8::MAX) || on_menu)) {
+                hidden |= 1 << id;
+            }
+        }
+        self.hidden_slots = hidden;
+        hidden
+    }
+
+    fn menu_touch(&mut self, x: i32, y: i32, down: bool, held_by_app: bool, now: u64) -> Option<u16> {
         if held_by_app {
             return None;
         } // lift of the initial long press
@@ -323,13 +377,19 @@ impl Menu {
         // Paste leads only when a transfer is possible. Keep the other
         // actions in place relative to one another as the range changes.
         let total = mask.count_ones() as usize;
+        // Keep the same layout when a hardware key raises the slider mid-tap.
+        // Its ink is composited last, and its entire drag area stays reachable.
+        use super::volume_hud::{METER, TOUCH_LEFT};
+        let beside = top < METER[3] as i32 && top + HEIGHT > METER[1] as i32;
+        let right = if beside { TOUCH_LEFT - 8 } else { 696 };
+        let padding = if beside && total == 5 { 46 } else { 52 };
         for code in [PASTE, COPY, SELECT, CUT, MORE] {
             if mask & (1 << code) == 0 {
                 continue;
             }
-            // Studio text advances with 13 pt of space on each side.
+            // Only the five-action menu needs tighter spacing beside the rail.
             let ink = INK[code as usize - 1] as i32;
-            width += ink + 52;
+            width += ink + padding;
             if count == 0 { width += 12; }
             if count + 1 == total { width += 12; }
             cells[count] = (code, width);
@@ -337,7 +397,7 @@ impl Menu {
         }
         // Even all five actions (including link options) fit between
         // the Studio margins. Short menus stay centred on the word.
-        let left = (origin - width / 2).clamp(24, 696 - width);
+        let left = (origin - width / 2).clamp(24, right - width);
         Self {
             cells,
             count,

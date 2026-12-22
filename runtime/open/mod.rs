@@ -2614,7 +2614,7 @@ impl Runtime {
                 app_motion::report_time(prev, now, k, n).max(last_t)
             };
             last_t = t_ns;
-            if !self.edit_touch(x, y, down, t_ns) {
+            if !self.edit_touch(x, y, down, slot, t_ns) {
                 self.touch_with_slot(x, y, down, slot, mt.is_none(), t_ns);
             }
         }

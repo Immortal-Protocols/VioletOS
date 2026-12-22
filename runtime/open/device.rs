@@ -2382,7 +2382,11 @@ impl Runtime {
     /// Deliver multi-touch slot changes (`EVENT_TOUCH_SLOT_*`) to an opted-in foreground app.
     pub fn touch_slots(&mut self, slots: &[super::touch::MultiSlot], now: u64) {
         if self.shell.volume.captured() { return; }
-        let active_count = slots.iter().filter(|s| s.down).count() as i32;
+        let hidden = self.clipboard.filter_slots(slots.iter().filter(|s| s.down).map(|s| {
+            (s.id, s.x, s.y, self.shell.mt_slots.get(s.id as usize).is_some_and(Option::is_some))
+        }));
+        let visible = |s: &super::touch::MultiSlot| s.id < 16 && hidden & (1 << s.id) == 0;
+        let active_count = slots.iter().filter(|s| s.down && visible(s)).count() as i32;
         if active_count > 0 {
             self.last_touch_ns = now;
         }
@@ -2409,7 +2413,7 @@ impl Runtime {
         let mut seen = [false; 16];
         for s in slots {
             let idx = s.id as usize;
-            if idx >= 16 {
+            if !visible(s) {
                 continue;
             }
             seen[idx] = true;
@@ -3239,8 +3243,9 @@ impl Runtime {
         let data: Vec<u8> = match &mut f.kind {
             Kind::Clipboard => {
                 let front = self.edit_pid(i);
+                let bytes = self.clipboard.read(front, len as usize, sys::now_ns(), !write_only);
                 if write_only { return EBADF; }
-                let Some(bytes) = self.clipboard.read(front, len as usize, sys::now_ns()) else { return EACCES };
+                let Some(bytes) = bytes else { return EACCES };
                 let result = bytes.to_vec();
                 if !result.is_empty() { self.edit_feedback("press"); }
                 result
@@ -4797,11 +4802,12 @@ impl Runtime {
         app.events.push_back(InputEvent { timestamp_us: now / 1000, kind: EVENT_EDIT, code, ..InputEvent::default() });
     }
 
-    pub(super) fn edit_touch(&mut self, x: i32, y: i32, down: bool, now: u64) -> bool {
-        let Some(i) = self.foreground else { return false };
-        if !self.shell.armed || self.shell.swallow || self.edit_pid(i).is_none() { return false; }
-        let Some(code) = self.clipboard.touch(x, y, down, self.shell.held, now) else { return false };
-        if code != 0 { self.edit_action(i, code); }
+    pub(super) fn edit_touch(&mut self, x: i32, y: i32, down: bool, slot: Option<u8>, now: u64) -> bool {
+        let front = self.foreground.filter(|&i| self.shell.armed && !self.shell.swallow && self.edit_pid(i).is_some());
+        if front.is_none() { self.clipboard.blur(); }
+        let Some(code) = self.clipboard.touch(x, y, down, slot, self.shell.held, now) else { return false };
+        if down { self.last_touch_ns = now; }
+        if let Some(i) = front.filter(|_| code != 0) { self.edit_action(i, code); }
         true
     }
 
