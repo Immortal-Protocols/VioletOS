@@ -317,6 +317,16 @@ fn apps_signal_only_themselves_and_their_descendants() {
 }
 
 #[test]
+fn a_process_has_one_name_for_its_own_program() {
+    for path in ["/proc/self/exe", "/proc/42/exe"] {
+        assert!(names_exe(path, 42), "{path}");
+    }
+    for path in ["/proc/43/exe", "/proc/exe", "/proc/self/exe/x", "/proc/self/task/42/exe", "/tmp/self/exe"] {
+        assert!(!names_exe(path, 42), "{path}");
+    }
+}
+
+#[test]
 fn shebang_lines() {
     assert_eq!(shebang(b"\x7fELF"), None);
     assert_eq!(shebang(b"#!/bin/python3\nprint(1)"), Some(Ok(("/bin/python3", None))));

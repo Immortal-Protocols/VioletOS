@@ -132,7 +132,7 @@ impl Runtime {
     /// app starts while the generator is unseeded.
     pub fn launch(&mut self, path: &str, caller: Option<usize>) -> Result<usize, String> {
         // An installed bundle's folder runs its entrypoint, and runs as it
-        // (App::path: /proc/self/exe, musl's $ORIGIN); its files' bytes are
+        // (App::path, App::exe: musl's $ORIGIN); its files' bytes are
         // read from Storage (`Store::bundled` here).
         let program = String::from(self.fs.resolve_app_entry(path).unwrap_or(path));
         let bundled = self.fs.bundle_file(&program).and_then(|_| self.store.bundled.iter().find(|(p, _)| *p == program)).map(|(_, b)| b.clone());

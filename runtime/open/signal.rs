@@ -702,6 +702,12 @@ pub fn stat_line(p: &Process, name: &str, state: char, threads: usize) -> alloc:
 pub const ARG_STRINGS: usize = 4096;
 pub const ARG_BYTES: usize = 256 * 1024;
 
+/// Whether `path` is the name /proc has for the program process `pid` runs.
+pub fn names_exe(path: &str, pid: u32) -> bool {
+    let who = path.strip_prefix("/proc/").and_then(|rest| rest.strip_suffix("/exe"));
+    who.is_some_and(|who| who == "self" || who.parse() == Ok(pid))
+}
+
 /// The program line Violet Shield sees for an execve: the program that
 /// runs (for a script, its interpreter, then the script), then the
 /// arguments after argv[0], which is the caller's to choose and never

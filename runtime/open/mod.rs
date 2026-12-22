@@ -304,7 +304,10 @@ pub struct App {
     pub warm: bool,
     pub pid: u32,
     pub name: String,
+    /// What was started: a program, a script or an app's folder.
     pub path: String,
+    /// The program that runs (/proc/self/exe): for a script its interpreter.
+    pub exe: String,
     pub space: Space,
     pub cnode: u32,
     pub threads: Vec<Thread>,
@@ -944,7 +947,7 @@ impl Runtime {
         })?;
         let mut program = String::from(path);
         let mut argv: Vec<String> = Vec::new();
-        // What the app runs as (App::path: /proc/self/exe, so musl's $ORIGIN):
+        // What the app runs as (App::path):
         // an installed bundle's entrypoint, /apps/NAME/bin/..., not its folder.
         let mut app_path = String::from(path);
         if st.mode & fs::S_IFMT == fs::S_IFDIR {
@@ -1094,6 +1097,8 @@ impl Runtime {
             pid,
             name,
             path: app_path,
+            // The loader that maps a bundle's program is not what runs (musl's $ORIGIN).
+            exe: if via.is_some() { measured } else { program.clone() },
             space,
             cnode,
             threads: Vec::new(),

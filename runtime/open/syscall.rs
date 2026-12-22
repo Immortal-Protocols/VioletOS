@@ -449,8 +449,7 @@ impl Runtime {
     fn file_at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<String, i32> {
         let path = self.at(i, dirfd, path_ptr)?;
         let app = self.apps[i].as_ref().unwrap();
-        let own = path.strip_prefix("/proc/").and_then(|rest| rest.strip_suffix("/exe"));
-        Ok(if own.is_some_and(|who| who == "self" || who.parse() == Ok(app.pid)) { app.path.clone() } else { path })
+        Ok(if signal::names_exe(&path, app.pid) { app.exe.clone() } else { path })
     }
     fn timespec(&mut self, i: usize, ptr: Va, time64: bool) -> Option<u64> {
         if time64 {
@@ -1154,8 +1153,9 @@ impl Runtime {
             85 | 332 => {
                 let (dirfd, ptr, buf, len) = if n == 85 { (AT_FDCWD, v[0], v[1], a[2]) } else { (a[0] as i32, v[1], v[2], a[3]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
-                let link = if p == "/proc/self/exe" {
-                    Some(self.apps[i].as_ref().unwrap().path.clone())
+                let app = self.apps[i].as_ref().unwrap();
+                let link = if signal::names_exe(&p, app.pid) {
+                    Some(app.exe.clone())
                 } else if let Some(fd) = p.strip_prefix("/proc/self/fd/") {
                     // How programs ask for the path of a file they opened (realpath, Zig's Dir.realPath).
                     match fd.parse().ok().and_then(|fd: i32| Some((fd, self.file(i, fd)?))) {
@@ -4036,6 +4036,7 @@ impl Runtime {
             pid,
             name: p.name.clone(),
             path: p.path.clone(),
+            exe: p.exe.clone(),
             space,
             cnode,
             threads: Vec::new(),
@@ -4546,6 +4547,8 @@ impl Runtime {
         }
         let _lowered = sys::Lowered::new();
         let name = String::from(path.rsplit('/').next().unwrap_or(&path));
+        // The loader that maps a bundle's program is not what runs.
+        let exe = if via.is_some() { path.clone() } else { program.clone() };
         let vfork = self.apps[i].as_ref().unwrap().threads[slot].sig.vfork.is_some();
         if vfork {
             // A slot of its own. Only an app that may start apps (as
@@ -4587,7 +4590,7 @@ impl Runtime {
             (sig.kin, sig.actions, sig.children, sig.pending) = (v.kin, v.actions, v.children, v.pending);
             sig.exec_reset();
             let mut app = self.child_app(i, v.pid, space, cnode, sig);
-            (app.name, app.path, app.fds, app.cwd, app.digest, app.new_hash, app.owner) = (name, path, fds, v.cwd, digest, new_hash, owner);
+            (app.name, app.path, app.exe, app.fds, app.cwd, app.digest, app.new_hash, app.owner) = (name, path, exe, fds, v.cwd, digest, new_hash, owner);
             self.apps[j] = Some(app);
             self.exec_start(j, v.pid, loaded, blocked, pending, &program);
             return Gone;
@@ -4613,7 +4616,7 @@ impl Runtime {
                 (app.space, app.cnode, app.threads) = (space, cnode, Vec::new());
                 Self::close_on_exec(&mut app.fds, &app.sig.cloexec);
                 app.sig.exec_reset();
-                (app.name, app.path, app.digest, app.new_hash, app.owner, app.exit_code) = (name, path, digest, new_hash, owner, None);
+                (app.name, app.path, app.exe, app.digest, app.new_hash, app.owner, app.exit_code) = (name, path, exe, digest, new_hash, owner, None);
                 self.apps[i] = Some(app);
                 self.exec_start(i, pid, loaded, blocked, pending, &program);
             }
