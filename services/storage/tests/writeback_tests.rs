@@ -1118,3 +1118,116 @@ fn syncs_of_several_apps_are_all_answered() {
     assert!(!s.wanted() && p.calls == 0);
     assert_eq!(p.w.tree(), f.kept());
 }
+
+/// The same bytes under a name again, when the volume no longer has them
+/// there: they are sent. (A file is skipped only while what `stored` says of
+/// its name is so.)
+#[test]
+fn the_same_bytes_are_stored_again_once_the_volume_has_them_no_more() {
+    type Do = fn(&mut Saver, &mut Files, &mut Wire);
+    // Each leaves "same" under a name of which the volume had "same" once.
+    let ways: [(&str, Do); 10] = [
+        ("mv f g; rm g; echo same > g", |s, f, w| {
+            s.rename(f, w, "/data/n.f", "/data/n.g").unwrap();
+            f.unlink("/data/n.g");
+            f.write("/data/n.g", b"same");
+        }),
+        ("mv f g; mv g h; rm h; echo same > h", |s, f, w| {
+            s.rename(f, w, "/data/n.f", "/data/n.g").unwrap();
+            s.rename(f, w, "/data/n.g", "/data/n.h").unwrap();
+            f.unlink("/data/n.h");
+            f.write("/data/n.h", b"same");
+        }),
+        ("mv d e; rm -r e; mkdir e; echo same > e/f", |s, f, w| {
+            s.rename(f, w, "/data/n.d", "/data/n.e").unwrap();
+            f.unlink("/data/n.e/f");
+            f.unlink("/data/n.e");
+            f.mkdir("/data/n.e");
+            f.write("/data/n.e/f", b"same");
+        }),
+        ("rm f; mkdir f; sync; rmdir f; echo same > f", |s, f, w| {
+            f.unlink("/data/n.f");
+            f.mkdir("/data/n.f");
+            assert_eq!(s.sync(f, w, None).0, Ok(()));
+            f.unlink("/data/n.f");
+            f.write("/data/n.f", b"same");
+        }),
+        // The folder is made by a request for what is in it.
+        ("rm f; mkdir f; echo > f/x; fsync f/x; rm -r f; echo same > f", |s, f, w| {
+            f.unlink("/data/n.f");
+            f.mkdir("/data/n.f");
+            f.write("/data/n.f/x", b"x");
+            assert_eq!(s.sync(f, w, Some("/data/n.f/x")).0, Ok(()));
+            f.unlink("/data/n.f/x");
+            f.unlink("/data/n.f");
+            f.write("/data/n.f", b"same");
+        }),
+        ("rm f; mkdir f f/x; fsync f/x; rm -r f; echo same > f", |s, f, w| {
+            f.unlink("/data/n.f");
+            f.mkdir("/data/n.f");
+            f.mkdir("/data/n.f/x");
+            assert_eq!(s.sync(f, w, Some("/data/n.f/x")).0, Ok(()));
+            f.unlink("/data/n.f/x");
+            f.unlink("/data/n.f");
+            f.write("/data/n.f", b"same");
+        }),
+        ("rm f; mkdir f; mv o f/o; fsync f/o; rm -r f; echo same > f", |s, f, w| {
+            f.unlink("/data/n.f");
+            f.mkdir("/data/n.f");
+            s.rename(f, w, "/data/n.o", "/data/n.f/o").unwrap();
+            assert_eq!(s.sync(f, w, Some("/data/n.f/o")).0, Ok(()));
+            f.unlink("/data/n.f/o");
+            f.unlink("/data/n.f");
+            f.write("/data/n.f", b"same");
+        }),
+        ("rm -r d; echo > d; mv d g; rm g; mkdir g; echo same > g/f", |s, f, w| {
+            f.unlink("/data/n.d/f");
+            f.unlink("/data/n.d");
+            f.write("/data/n.d", b"file");
+            s.rename(f, w, "/data/n.d", "/data/n.g").unwrap();
+            f.unlink("/data/n.g");
+            f.mkdir("/data/n.g");
+            f.write("/data/n.g/f", b"same");
+        }),
+        // Storage took the file away, and then had no room for the folder.
+        ("rm f; mkdir f: no room; rmdir f; echo same > f", |s, f, w| {
+            f.unlink("/data/n.f");
+            f.mkdir("/data/n.f");
+            assert_eq!(w.c.call(REMOVE, 0, 0, 0, "n.f", "", "", &[]).map(|_| ()), Ok(()));
+            w.c.commit().unwrap();
+            (w.fail, w.code) = (Some((MKDIR, 1, false)), EDQUOT);
+            s.pass(f, w);
+            f.unlink("/data/n.f");
+            f.write("/data/n.f", b"same");
+        }),
+        // Storage set the file aside, damaged, before its rename.
+        ("mv f g, with no f on the volume", |s, f, w| {
+            assert_eq!(w.c.call(REMOVE, 0, 0, 0, "n.f", "", "", &[]).map(|_| ()), Ok(()));
+            w.c.commit().unwrap();
+            s.rename(f, w, "/data/n.f", "/data/n.g").unwrap();
+        }),
+    ];
+    let mut lost = vec![];
+    for (what, act) in ways {
+        for sync in [true, false] {
+            let dev = disk(512);
+            let (mut s, mut f, mut w) = start(&dev);
+            f.write("/data/n.f", b"same");
+            f.write("/data/n.o", b"other");
+            f.mkdir("/data/n.d");
+            f.write("/data/n.d/f", b"same");
+            settle(&mut s, &mut f, &mut w);
+            act(&mut s, &mut f, &mut w);
+            if sync {
+                assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()), "{what}");
+            } else {
+                settle(&mut s, &mut f, &mut w);
+            }
+            let t = Client::open(&TestDisk::from_image(dev.image())).unwrap().tree();
+            if t != f.kept() || f.stored.iter().any(|(p, d)| t.get(&p[6..]) != Some(&Some(d.clone()))) {
+                lost.push(format!("{what}: a cut leaves {:?}, {:?} said to be stored", t.keys(), f.stored.keys()));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+}

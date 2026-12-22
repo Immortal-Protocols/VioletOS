@@ -670,6 +670,18 @@ fn a_folder_of_any_size_is_renamed_within_the_quota() {
     }
 }
 
+/// What app `i`'s fsync of `path` says, or its sync (None).
+fn synced(rt: &mut fb::Runtime, i: usize, path: Option<&str>) -> Option<i32> {
+    let who = rt.who(i, path.unwrap_or("/data"));
+    match fb::data::fsync(&mut rt.fs, &who, path, i, 10_000_000_000) {
+        fb::data::Sync::Now(r) => Some(r),
+        fb::data::Sync::Later(id) => (0..1000).find_map(|_| {
+            fb::data::flush(&mut rt.fs);
+            fb::data::answer(id, i)
+        }),
+    }
+}
+
 /// An app over its share, whose own saves fail: another app's renames, and
 /// the files it writes under the old names, are stored as ever.
 #[test]
@@ -688,24 +700,65 @@ fn an_app_over_its_quota_holds_back_no_other_app() {
     for _ in 0..200 {
         fb::data::flush(&mut rt.fs);
     }
-    let mut fsync = |rt: &mut fb::Runtime, i: usize, path: &str| {
-        let who = rt.who(i, path);
-        match fb::data::fsync(&mut rt.fs, &who, Some(path), 0, 10_000_000_000) {
-            fb::data::Sync::Now(r) => Some(r),
-            fb::data::Sync::Later(id) => (0..200).find_map(|_| {
-                fb::data::flush(&mut rt.fs);
-                fb::data::answer(id, 0)
-            }),
-        }
-    };
     assert_eq!(rt.fs.rename_as(&me, "/data/notes/d", "/data/notes/e"), Ok(()));
     put(&mut rt, 0, "/data/notes/d", b"new");
-    assert_eq!(fsync(&mut rt, 0, "/data/notes/d"), Some(0));
-    assert_eq!(fsync(&mut rt, 1, "/data/weather.big"), Some(-122));
+    assert_eq!(synced(&mut rt, 0, Some("/data/notes/d")), Some(0));
+    assert_eq!(synced(&mut rt, 1, Some("/data/weather.big")), Some(-122));
     // The bridge starts anew, with nothing more stored first.
     fb::bridge::data::after_fault();
     b.borrow_mut().server = fb::bridge::server::Server::new(2);
     assert!(fb::data::load(&mut rt.fs));
     assert_eq!((at(&mut rt, 0, "/data/notes/d"), at(&mut rt, 0, "/data/notes/e/a")), ("new".to_string(), "old".to_string()));
     assert_eq!((at(&mut rt, 1, "/data/weather.old"), at(&mut rt, 1, "/data/weather.big")), ("cloudy".to_string(), String::new()));
+}
+
+/// A file moved and removed, or a folder in its place, and then the same bytes
+/// under that name again: fsync and sync say 0 only when they are stored.
+#[test]
+fn the_same_bytes_under_a_name_again_are_stored() {
+    for what in ["mv f g; rm g", "mv d e; rm -r e; mkdir e", "rm f; mkdir f; sync; rmdir f"] {
+        for fsync in [false, true] {
+            let (mut rt, b) = fb::phone(vec![notes()]);
+            let me = rt.who(0, "/data/notes");
+            for d in ["/data/notes", "/data/notes/d"] {
+                assert_eq!(rt.fs.mkdir_as(&me, d), Ok(()));
+            }
+            put(&mut rt, 0, "/data/notes/f", b"same");
+            put(&mut rt, 0, "/data/notes/d/f", b"same");
+            assert!(fb::data::sync(&mut rt.fs));
+            let last = match &what[..4] {
+                "mv f" => {
+                    assert_eq!(rt.fs.rename_as(&me, "/data/notes/f", "/data/notes/g"), Ok(()));
+                    assert_eq!(rt.fs.unlink_as(&me, "/data/notes/g", false), Ok(()));
+                    "/data/notes/g"
+                }
+                "mv d" => {
+                    assert_eq!(rt.fs.rename_as(&me, "/data/notes/d", "/data/notes/e"), Ok(()));
+                    assert_eq!(rt.fs.unlink_as(&me, "/data/notes/e/f", false), Ok(()));
+                    assert_eq!(rt.fs.unlink_as(&me, "/data/notes/e", true), Ok(()));
+                    assert_eq!(rt.fs.mkdir_as(&me, "/data/notes/e"), Ok(()));
+                    "/data/notes/e/f"
+                }
+                _ => {
+                    assert_eq!(rt.fs.unlink_as(&me, "/data/notes/f", false), Ok(()));
+                    assert_eq!(rt.fs.mkdir_as(&me, "/data/notes/f"), Ok(()));
+                    assert!(fb::data::sync(&mut rt.fs));
+                    assert_eq!(rt.fs.unlink_as(&me, "/data/notes/f", true), Ok(()));
+                    "/data/notes/f"
+                }
+            };
+            put(&mut rt, 0, last, b"same");
+            if fsync {
+                assert_eq!(synced(&mut rt, 0, Some(last)), Some(0), "{what}");
+            } else {
+                assert!(fb::data::sync(&mut rt.fs), "{what}");
+            }
+            // The bridge starts anew, with nothing more stored first.
+            fb::bridge::data::after_fault();
+            b.borrow_mut().server = fb::bridge::server::Server::new(2);
+            assert!(fb::data::load(&mut rt.fs));
+            assert_eq!(at(&mut rt, 0, last), "same", "{what}, fsync {fsync}");
+            fb::bridge::data::after_fault();
+        }
+    }
 }

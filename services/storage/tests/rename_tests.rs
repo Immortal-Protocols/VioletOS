@@ -8,7 +8,11 @@
 //!   - so is what an earlier cut would have left;
 //!   - a name that was stored and never went away is there: a file saved by a
 //!     rename over the old one is the old one or the new one.
-//! And a sync fails for an app only when that app is over its share.
+//! And a sync fails for an app only when that app is over its share, and after
+//! one that did not, `stored` says of no name what the volume does not have
+//! there. In half of the runs files have the same few contents again and again
+//! (`Model::alike`): then a file is any that has its bytes, and only a sync says
+//! what is on the volume.
 use crate::fs::Fs;
 use crate::testdisk::*;
 use crate::vfs_tests::{disk, Client};
@@ -144,7 +148,9 @@ impl File {
 struct Model {
     files: Vec<File>,
     /// What is in every version of every file.
-    known: HashMap<Vec<u8>, At>,
+    known: HashMap<Vec<u8>, Vec<At>>,
+    /// Files may have the same bytes.
+    alike: bool,
     /// The names now (as the volume has them): a file, or a folder.
     now: BTreeMap<String, Option<usize>>,
     /// Names of files that were stored and never went away since.
@@ -168,7 +174,7 @@ impl Model {
                 self.files.len() - 1
             }
         };
-        self.known.insert(data.clone(), (f, self.files[f].versions.len()));
+        self.known.entry(data.clone()).or_default().push((f, self.files[f].versions.len()));
         self.files[f].versions.push(data);
     }
     fn remove(&mut self, path: &str) {
@@ -211,13 +217,20 @@ impl Model {
         let mut there: BTreeMap<usize, Vec<(&String, usize)>> = BTreeMap::new();
         for (p, data) in t {
             let Some(data) = data else { continue };
-            let &(f, version) = self.known.get(data).ok_or_else(|| format!("{p} holds {} bytes that were no file", data.len()))?;
-            let (file, failing) = (&self.files[f], self.failing[p.starts_with(APPS[1]) as usize]);
-            let had = file.names.iter().zip(&file.first).any(|(n, first)| n == p && version >= *first);
-            if !had && !((file.gone || failing) && file.passed.contains(p)) {
-                return Err(format!("{p} holds version {version} of the file of {:?}, {:?}", file.names, file.first));
+            let known = self.known.get(data).ok_or_else(|| format!("{p} holds {} bytes that were no file", data.len()))?;
+            let failing = self.failing[p.starts_with(APPS[1]) as usize];
+            let may = |&(f, version): &At| {
+                let file = &self.files[f];
+                let had = file.names.iter().zip(&file.first).any(|(n, first)| n == p && version >= *first);
+                had || ((file.gone || failing) && file.passed.contains(p))
+            };
+            if !known.iter().any(may) {
+                let (f, version) = known[0];
+                return Err(format!("{p} holds version {version} of the file of {:?}, {:?}", self.files[f].names, self.files[f].first));
             }
-            there.entry(f).or_default().push((p, version));
+            for &(f, version) in known.iter().filter(|at| may(at)) {
+                there.entry(f).or_default().push((p, version));
+            }
         }
         for (k, f) in self.files.iter_mut().enumerate().filter(|f| !f.1.gone) {
             let had = if cut { &mut f.kept } else { &mut f.live };
@@ -228,7 +241,9 @@ impl Model {
             if had.is_some() && found.is_none() {
                 return Err(format!("the file of {:?} was there as {had:?} and is {:?}", f.names, there.get(&k)));
             }
-            *had = found.map(|(version, name)| (name, version));
+            if !self.alike {
+                *had = found.map(|(version, name)| (name, version));
+            }
         }
         if let Some(p) = self.steady.iter().find(|p| cut && !matches!(t.get(*p), Some(Some(_)))) {
             return Err(format!("{p} went away for a moment"));
@@ -246,7 +261,6 @@ struct World {
     m: Model,
     /// The blocks each app may have.
     share: usize,
-    /// Storage failed at least once.
     /// An app's fsync that is not answered yet, and its scope now.
     want: Option<(u32, Option<String>)>,
     done: Vec<String>,
@@ -258,7 +272,7 @@ fn blocks(t: &Tree, app: usize) -> usize {
     mine.map(|(_, d)| d.as_ref().map_or(1, |d| d.len().div_ceil(4096) + (d.len() > 40_000) as usize)).sum()
 }
 impl World {
-    fn new(seed: u64) -> World {
+    fn new(seed: u64, alike: bool) -> World {
         let dev = disk(512);
         let (mut s, mut fs, w) = (Saver::new(), Bridge(Fs::new(&[])), Wire::new(&dev));
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -267,7 +281,7 @@ impl World {
         s.load_lazy(&mut fs, &mut p).unwrap();
         let share = p.p.w.c.call(STATFS, 0, 0, 0, "", "", APPS[0], &[]).unwrap().1;
         let share = le32(&share, 20) as usize;
-        World { rng, s, fs, p, m: Model::default(), share, want: None, done: vec![], serial: 0 }
+        World { rng, s, fs, p, m: Model { alike, ..Model::default() }, share, want: None, done: vec![], serial: 0 }
     }
     fn fail(&self, why: &str) -> ! {
         panic!("{why}\n{}", self.done.join("\n"));
@@ -278,7 +292,7 @@ impl World {
             self.done.push(format!("        {what}"));
             for (t, cut) in [(live.as_ref(), false), (left.as_ref(), true)] {
                 if let Some(Err(e)) = t.map(|t| self.m.check(t, cut)) {
-                    let show = |t: &Tree| t.iter().map(|(p, d)| (p.clone(), d.as_ref().map(|d| (self.m.known.get(d), d.len())))).collect::<Vec<_>>();
+                    let show = |t: &Tree| t.iter().map(|(p, d)| (p.clone(), d.as_ref().map(|d| (self.m.known.get(d).and_then(|k| k.last()), d.len())))).collect::<Vec<_>>();
                     self.fail(&format!("{} {e}\nvolume {:?}\nfiles {:?}", if cut { "after a cut:" } else { "on the volume:" }, show(t.unwrap()), show(&self.m.tree(None))));
                 }
             }
@@ -304,9 +318,14 @@ impl World {
             let names = |t: &Tree| t.iter().map(|(p, d)| format!("{p} {:?}", d.as_ref().map(Vec::len))).collect::<Vec<_>>();
             self.fail(&format!("synced {scope:?}: a cut leaves {:?} of {:?}", names(&left), names(&now)));
         }
+        let known = |(p, d): (&String, &Vec<u8>)| left.get(&p[6..]) == Some(&Some(d.clone()));
+        if let Some((p, _)) = self.fs.0.stored.iter().find(|s| scope.is_none() && !known(*s)) {
+            self.fail(&format!("{p} is said to be stored as it is not"));
+        }
         for (p, f) in self.m.now.iter().filter(|(p, _)| scope.is_none_or(|s| inside(p, s))) {
             if let Some(f) = *f {
-                self.m.files[f].kept = Some(self.m.files[f].now());
+                let f = &mut self.m.files[f];
+                (f.kept, f.live) = (Some(f.now()), Some(f.now()));
                 self.m.steady.insert(p.clone());
             }
         }
@@ -338,8 +357,13 @@ impl World {
         let all: Vec<_> = self.m.now.keys().filter(|p| p.starts_with(APPS[app]) && *p != APPS[app]).cloned().collect();
         (!all.is_empty()).then(|| all[self.rng.below(all.len() as u64) as usize].clone())
     }
-    /// `size` bytes that are in no other file, and in no other place of one.
+    /// `size` bytes that are in no other file, and in no other place of one; or
+    /// one of a few contents.
     fn fresh(&mut self, size: usize) -> Vec<u8> {
+        if self.m.alike {
+            let of = [&[40, 3000][..], &[70_000]][(size > 40_000) as usize];
+            return vec![b'A' + self.rng.below(2) as u8; if size > 80_000 { size } else { of[self.rng.below(of.len() as u64) as usize] }];
+        }
         self.serial += 1;
         let mut out = Vec::with_capacity(size + 16);
         while out.len() < size {
@@ -348,8 +372,11 @@ impl World {
         out
     }
     fn write(&mut self, path: &str, size: usize, append: bool) {
+        let data = self.fresh(size);
+        self.put(path, data, append);
+    }
+    fn put(&mut self, path: &str, mut data: Vec<u8>, append: bool) {
         let full = format!("/data/{path}");
-        let mut data = self.fresh(size);
         if append {
             // As data.rs `materialize`: what is on the volume only comes in first.
             if let Some(size) = self.fs.0.remote_size(&full) {
@@ -413,6 +440,26 @@ impl World {
             self.m.remove(&p);
         }
     }
+    /// What was there, removed since, is made again: the same names, and
+    /// the same bytes if files may have those.
+    fn again(&mut self, was: Tree) {
+        for (p, data) in was {
+            match data {
+                None => self.mkdir(&p),
+                Some(d) if self.m.alike => self.put(&p, d, false),
+                Some(d) => self.write(&p, d.len(), false),
+            }
+        }
+    }
+    /// Nothing, some passes, or a sync.
+    fn meanwhile(&mut self, scope: &str) {
+        match self.rng.below(4) {
+            0 => {}
+            1 => self.sync(None),
+            2 => self.sync(Some(scope.into())),
+            _ => (0..1 + self.rng.below(4)).for_each(|_| self.pass()),
+        }
+    }
     fn sync(&mut self, scope: Option<String>) {
         let full = scope.as_ref().map(|p| format!("/data/{p}"));
         if self.want.is_none() && self.rng.below(2) == 0 {
@@ -434,7 +481,7 @@ impl World {
         let app = self.rng.below(2) as usize;
         let (a, b) = (self.path(app), self.path(app));
         let one = self.some(app);
-        match (self.rng.below(24), one) {
+        match (self.rng.below(28), one) {
             (0..=1, _) => self.mkdir(&a),
             (2..=6, _) => {
                 let size = match self.rng.below(12) {
@@ -472,6 +519,40 @@ impl World {
             (17, Some(p)) => {
                 if let Some(size) = self.fs.0.remote_size(&format!("/data/{p}")) {
                     self.read(&p, size as usize);
+                }
+            }
+            // Moved, removed, and made again.
+            (20..=21, Some(p)) => {
+                self.rename(&p, &a);
+                if self.rng.below(2) == 0 {
+                    self.meanwhile(&a);
+                }
+                let was = self.m.tree(Some(&a));
+                self.remove(&a);
+                self.again(was);
+                self.sync(Some(a).filter(|a| self.m.now.contains_key(a)));
+            }
+            // A folder in the place of a file or the other way round, and back.
+            (22..=23, Some(p)) => {
+                let was = self.m.tree(Some(&p));
+                self.remove(&p);
+                if was[&p].is_some() {
+                    self.mkdir(&p);
+                    let inside = format!("{p}/a");
+                    match self.rng.below(3) {
+                        0 => self.mkdir(&inside),
+                        1 => self.write(&inside, 30, false),
+                        _ => {}
+                    }
+                    self.meanwhile(&inside);
+                } else {
+                    self.write(&p, 40, false);
+                    self.meanwhile(&p);
+                }
+                if self.rng.below(3) > 0 {
+                    self.remove(&p);
+                    self.again(was);
+                    self.sync(Some(p));
                 }
             }
             (18, scope) => self.sync(scope),
@@ -527,13 +608,13 @@ fn whatever_two_apps_do_a_cut_leaves_each_stored_file_whole_under_a_name_it_had(
     let seeds: u64 = std::env::var("STORAGE_RENAME_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
     let next = std::sync::atomic::AtomicU64::new(0);
     std::thread::scope(|t| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(4) {
             t.spawn(|| loop {
                 let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if seed >= seeds {
                     return;
                 }
-                let r = std::panic::catch_unwind(|| World::new(seed + 1).run(if seed % 8 == 7 { 300 } else { 50 }, seed % 3 == 2));
+                let r = std::panic::catch_unwind(|| World::new(seed + 1, seed % 2 == 1).run(if seed % 8 > 5 { 300 } else { 50 }, seed % 3 == 2));
                 assert!(r.is_ok(), "seed {seed}");
             });
         }

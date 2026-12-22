@@ -150,7 +150,10 @@ pub trait View {
     fn is_dir(&self, path: &str) -> bool;
     /// When the file was last written, in seconds (kept with it).
     fn mtime(&self, path: &str) -> u32;
-    /// What the volume was last known to hold for the path.
+    /// What the volume is known to hold for the path, once the renames so far
+    /// are done. None: nothing, a folder, a large file, or it is not known.
+    /// (A file that is what this says is not sent, so it is never kept longer
+    /// than it is so.)
     fn stored(&self, path: &str) -> Option<&[u8]>;
     fn set_stored(&mut self, path: &str, data: Option<Vec<u8>>);
     /// The names under /data whose file or folder was removed since this was
@@ -391,6 +394,18 @@ fn moved(path: &str, from: &str, to: &str) -> String {
 }
 fn there(v: &dyn View, path: &str) -> bool {
     v.is_dir(path) || v.contents(path).is_some()
+}
+/// A request is about to put something under `path` (`FORCE`): Storage makes
+/// the folders above it that are missing, and removes a file where one belongs.
+/// (`mkdir`: `path` is a folder too.) It may do that and then fail, so what was
+/// stored under those names is unknown whatever it answers.
+fn makes_folders(v: &mut dyn View, path: &str, mkdir: bool) {
+    for (at, _) in path.match_indices('/').filter(|s| s.0 > DIR.len()) {
+        v.set_stored(&path[..at], None);
+    }
+    if mkdir {
+        v.set_stored(path, None);
+    }
 }
 /// What the volume has under `path` is to be removed, if nothing has that name.
 /// (What has it came by a rename that is still to be sent, or is `changed`.)
@@ -647,6 +662,12 @@ impl Saver {
             names.push(String::from(from));
         }
         let stored = v.stored(from).is_some();
+        if left {
+            // What is still to be removed of a folder that had the file's name does not move with it.
+            for p in left_in(v, from).cloned().collect::<Vec<_>>() {
+                v.set_stored(&p, None);
+            }
+        }
         v.rename(from, to);
         for p in &names {
             v.set_changed(p, false);
@@ -772,6 +793,10 @@ impl Saver {
             }
             // What was removed of a folder is still in it where it is.
             let below: Vec<String> = left_in(v, name).cloned().collect();
+            // So nothing of it comes to `name`: the same bytes there are new.
+            for p in below.iter().map(String::as_str).chain([name]) {
+                v.set_stored(p, None);
+            }
             let m = &mut self.moves[i];
             for p in take(&mut m.clear) {
                 goes(v, &p);
@@ -802,6 +827,7 @@ impl Saver {
             (m.from, m.bad) = (take(&mut m.to), None);
         } else {
             let m = self.moves.remove(i);
+            v.set_stored(&m.to, None);
             for p in m.clear.iter().chain([&m.to]) {
                 v.set_changed(p, true);
             }
@@ -1137,6 +1163,7 @@ impl Saver {
                     return None; // never kept: nothing to send, nothing to remove
                 }
                 if v.is_dir(&path) {
+                    makes_folders(v, &path, true);
                     return ask(self, MKDIR, FORCE, &path, Then::Dir(path.clone()));
                 }
                 let Some(data) = v.contents(&path) else { return ask(self, REMOVE, 0, &path, Then::Gone(path.clone())) };
@@ -1144,6 +1171,7 @@ impl Saver {
                     self.forget(&path); // opened for writing, not changed
                 } else {
                     self.evict_on_commit.retain(|p| *p != path);
+                    makes_folders(v, &path, false);
                     self.stage = Some(Stage { time: v.mtime(&path), to: path.clone(), path, at: 0 });
                 }
                 return None;
@@ -1168,12 +1196,15 @@ impl Saver {
             match v.contents(&now) {
                 Some(data) if v.stored(&now) != Some(data) && !v.away(&now) => {
                     self.evict_on_commit.retain(|p| *p != now);
-                    self.stage = Some(Stage { time: v.mtime(&now), to: if m.over { to } else { from }, path: now, at: 0 });
+                    let to = if m.over { to } else { from };
+                    makes_folders(v, &to, false);
+                    self.stage = Some(Stage { time: v.mtime(&now), to, path: now, at: 0 });
                 }
                 _ => m.first = None, // as it was stored
             }
             return None;
         }
+        makes_folders(v, &to, false);
         Some((self.req(RENAME, FORCE, 0, 0), from, rel(&to).to_vec(), go))
     }
     /// A request for the changed name `path` was answered `e`. A failure
