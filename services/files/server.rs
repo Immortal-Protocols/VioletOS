@@ -17,6 +17,11 @@ use super::proto::*;
 use super::Message;
 use alloc::string::String;
 
+/// Bytes a folder's rename may bring in from the volume at once: a third of
+/// the smallest heap this service has (runtime/open/pages.rs FILES_HEAP_PAGES).
+const FOLDER_MAX: u64 = 4 << 20;
+const EXDEV: i32 = -18;
+
 pub struct Server {
     pub fs: Fs,
     /// This thread's starts (process.rs): in every answer's `arg`.
@@ -212,8 +217,17 @@ impl Server {
             MKDIR => answer(self.fs.mkdir(&path).map(|()| 0)),
             UNLINK => answer(self.fs.unlink(&path, m.value == 1).map(|()| 0)),
             RENAME => {
-                if let Err(e) = super::data::materialize(&mut self.fs, &path) {
-                    return answer(Err(e));
+                // Its bytes, or a folder's, come in first (fs.rs `rename`).
+                let mut names = if self.fs.is_dir(&path) { self.fs.below(&path) } else { alloc::vec::Vec::new() };
+                names.push(path.clone());
+                names.retain(|p| self.fs.remote_size(p).is_some());
+                if names.len() > 1 && names.iter().filter_map(|p| self.fs.remote_size(p)).sum::<u64>() > FOLDER_MAX {
+                    return answer(Err(EXDEV)); // a program copies the folder then, file by file
+                }
+                for p in &names {
+                    if let Err(e) = super::data::materialize(&mut self.fs, p) {
+                        return answer(Err(e));
+                    }
                 }
                 answer(self.fs.rename(&path, &to).map(|()| 0))
             }

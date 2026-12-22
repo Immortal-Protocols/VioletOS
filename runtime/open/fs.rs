@@ -85,6 +85,8 @@ fn hex(b: &[u8]) -> Option<u32> {
     Some(v)
 }
 const ENAMETOOLONG: i32 = -36;
+const EXDEV: i32 = -18;
+const EINVAL: i32 = -22;
 /// Can Storage's filesystem hold the name? Under /data a part of a path is
 /// at most 255 bytes and the path below /data at most 1024; a new name that
 /// is not is refused when it is made, so that every file in /data is kept.
@@ -386,6 +388,9 @@ impl Fs {
     }
 
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        if self.is_dir(from) {
+            return self.rename_dir(from, to);
+        }
         if self.contents(from).is_none() {
             return Err(super::syscall::ENOENT);
         }
@@ -416,6 +421,61 @@ impl Fs {
         note(&mut self.changed, to);
         note(&mut self.moved, from);
         Ok(())
+    }
+    /// A folder and everything in it, to a name that is free or an empty
+    /// folder's. Storage gets it as files do: the new names first, then the
+    /// old ones go. A power cut between the two leaves both.
+    fn rename_dir(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        if from == to {
+            return Ok(());
+        }
+        if Self::renamed_path(to, from, to).is_some() {
+            return Err(EINVAL); // into itself
+        }
+        if !self.is_dir(parent(to)) {
+            return Err(super::syscall::ENOENT);
+        }
+        match self.stat(to) {
+            Some(st) if st.mode & S_IFMT != S_IFDIR => return Err(super::syscall::ENOTDIR),
+            Some(_) if !self.list(to).is_empty() => return Err(super::syscall::ENOTEMPTY),
+            _ => {}
+        }
+        let mut names = self.below(from);
+        names.push(String::from(from));
+        for old in &names {
+            // What the image or a bundle holds stays where it is, and bytes on
+            // the volume only are brought in first (services/files/server.rs):
+            // a program copies the folder then, as between two file systems.
+            let here = self.layer.get(old).map_or(self.dirs.contains(old), |l| l.remote_size.is_none());
+            if !here {
+                return Err(EXDEV);
+            }
+            if !Self::renamed_path(old, from, to).is_some_and(|new| keepable(&new)) {
+                return Err(ENAMETOOLONG);
+            }
+        }
+        for old in names {
+            let Some(new) = Self::renamed_path(&old, from, to) else { continue };
+            self.hidden.remove(&new);
+            if let Some(l) = self.layer.remove(&old) {
+                self.layer.insert(new.clone(), l);
+            }
+            if self.dirs.remove(&old) {
+                self.dirs.insert(new.clone());
+            }
+            note(&mut self.changed, &old);
+            note(&mut self.changed, &new);
+            note(&mut self.moved, &old);
+            self.hidden.insert(old);
+        }
+        Ok(())
+    }
+    /// Every file and folder in a folder, at any depth.
+    pub fn below(&self, dir: &str) -> Vec<String> {
+        let bundled = self.bundles.iter().map(|(p, _)| p);
+        let all = self.dirs.iter().chain(self.layer.keys()).chain(self.image.keys()).chain(bundled);
+        let inside = |p: &&String| p.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')) && !self.hidden.contains(*p);
+        all.filter(inside).cloned().collect::<BTreeSet<_>>().into_iter().collect()
     }
     /// Names directly inside a directory, with whether each is a directory.
     pub fn list(&self, dir: &str) -> Vec<(String, bool)> {

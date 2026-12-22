@@ -420,3 +420,68 @@ fn twin_storage_boundary_tracks_home_layout_and_settings() {
     assert!(!rt.fs.take_twin_dirty());
     assert!(!rt.fs.take_settings_dirty());
 }
+
+/// Programs put a folder together under a passing name and then move it into
+/// place (a session of fx, a checkout of git), and `mv` moves folders.
+#[test]
+fn a_folder_moves_with_all_that_is_in_it() {
+    // 32 MiB: what moves is on the volume twice for a moment.
+    let (mut rt, b) = fb::phone_with(65_536, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    // Over 64 KiB: once saved, its bytes are on the volume only.
+    let big: Vec<u8> = (0..66_000usize).map(|i| (i * 7 & 0xff) as u8).collect();
+    let put = |rt: &mut fb::Runtime, path: &str, bytes: &[u8]| {
+        let me = rt.who(0, path);
+        assert!(rt.fs.create_as(&me, path, true, true, 1), "{path}");
+        for (k, part) in bytes.chunks(32 * 1024).enumerate() {
+            assert!(rt.fs.write_as(&me, path, k as u64 * 32 * 1024, false, part, 1).is_ok(), "{path}");
+        }
+    };
+    let all = |rt: &mut fb::Runtime, path: &str| {
+        let me = rt.who(0, path);
+        let mut out = Vec::new();
+        while let Some(part) = rt.fs.read_at_as(&me, path, out.len() as u64, 40_000).filter(|p| !p.is_empty()) {
+            out.extend_from_slice(&part);
+        }
+        out
+    };
+    for d in ["/data/notes", "/data/notes/tmp", "/data/notes/tmp/id", "/data/notes/tmp/id/blobs"] {
+        assert_eq!(rt.fs.mkdir_as(&me, d), Ok(()), "{d}");
+    }
+    put(&mut rt, "/data/notes/tmp/id/log", b"line\n");
+    put(&mut rt, "/data/notes/tmp/id/blobs/big", &big);
+    assert!(fb::data::sync(&mut rt.fs));
+    assert_eq!(b.borrow().server.fs.remote_size("/data/notes/tmp/id/blobs/big"), Some(big.len() as u64));
+
+    // What Linux refuses.
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/tmp/none", "/data/notes/x"), Err(ENOENT));
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/tmp/id", "/data/notes/none/id"), Err(ENOENT));
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/tmp/id", "/data/notes/tmp/id/id"), Err(-22), "into itself");
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/tmp/id", "/data/notes/tmp"), Err(-39), "onto a folder with something in it");
+    assert_eq!(rt.fs.mkdir_as(&me, "/data/notes/empty"), Ok(()));
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/empty", "/data/notes/tmp/id/log"), Err(-20), "onto a file");
+    assert_eq!(rt.fs.unlink_as(&me, "/data/notes/empty", true), Ok(()));
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/tmp/id", "/data/weather"), Err(ENOENT), "into another app's");
+
+    // To a free name, then onto an empty folder; each time as it is now and after a restart.
+    for (from, to) in [("/data/notes/tmp/id", "/data/notes/final"), ("/data/notes/final", "/data/notes/empty")] {
+        if to.ends_with("empty") {
+            assert_eq!(rt.fs.mkdir_as(&me, to), Ok(()));
+        }
+        assert_eq!(rt.fs.rename_as(&me, from, to), Ok(()), "{from}");
+        for restarted in [false, true] {
+            if restarted {
+                assert!(fb::data::sync(&mut rt.fs));
+                fb::restart(&b, &mut rt);
+            }
+            assert!(rt.fs.stat_as(&me, from).is_none(), "{from} is gone");
+            assert!(rt.fs.list_as(&me, from).is_empty());
+            assert_eq!(rt.fs.list_as(&me, to), [("blobs".to_string(), true), ("log".to_string(), false)]);
+            assert_eq!(all(&mut rt, &format!("{to}/log")), b"line\n");
+            assert_eq!(all(&mut rt, &format!("{to}/blobs/big")), big);
+        }
+        // The old name can be used again.
+        assert_eq!(rt.fs.mkdir_as(&me, from), Ok(()));
+        assert_eq!(rt.fs.unlink_as(&me, from, true), Ok(()));
+    }
+}
