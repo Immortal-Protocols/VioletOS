@@ -51,6 +51,7 @@ mod syscall {
     pub const ENOTEMPTY: i32 = -39;
 }
 mod fs_tests;
+mod rename_tests;
 // The package catalog banks Storage commits on the handset.
 mod catalog_tests;
 

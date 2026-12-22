@@ -1143,6 +1143,7 @@ impl Saver {
                 if v.stored(&path) == Some(data) || v.away(&path) {
                     self.forget(&path); // opened for writing, not changed
                 } else {
+                    self.evict_on_commit.retain(|p| *p != path);
                     self.stage = Some(Stage { time: v.mtime(&path), to: path.clone(), path, at: 0 });
                 }
                 return None;
@@ -1166,6 +1167,7 @@ impl Saver {
             v.set_changed(&now, false);
             match v.contents(&now) {
                 Some(data) if v.stored(&now) != Some(data) && !v.away(&now) => {
+                    self.evict_on_commit.retain(|p| *p != now);
                     self.stage = Some(Stage { time: v.mtime(&now), to: if m.over { to } else { from }, path: now, at: 0 });
                 }
                 _ => m.first = None, // as it was stored

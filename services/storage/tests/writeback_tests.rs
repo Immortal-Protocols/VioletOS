@@ -96,7 +96,7 @@ pub struct Wire {
     sent: Vec<(u32, String)>,
     /// Synced the next `n` requests with this op with EIO; `lost`: after
     /// Storage has done them (only the reply is lost).
-    fail: Option<(u32, usize, bool)>,
+    pub fail: Option<(u32, usize, bool)>,
     /// The status those failures answer.
     code: i32,
     len: usize,
@@ -917,14 +917,19 @@ fn a_file_too_large_for_memory_is_left_unseen_or_fails_the_load() {
 /// background pass: a request is handed over at once (`send`) and its answer
 /// heard `delay` polls later (`answer`); meanwhile the runtime's loop goes on.
 /// Storage does the work when it gets the request, as the real one does.
-struct Late {
-    w: Wire,
-    delay: usize,
+pub struct Late {
+    pub w: Wire,
+    pub delay: usize,
     held: Option<(Reply, usize)>,
     sends: usize,
     polls: usize,
     /// Requests the client waited for (`call`).
     calls: usize,
+}
+impl Late {
+    pub fn new(w: Wire, delay: usize) -> Late {
+        Late { w, delay, held: None, sends: 0, polls: 0, calls: 0 }
+    }
 }
 impl Port for Late {
     fn call(&mut self, r: &Req, path: &[u8], data: &[u8]) -> Reply {
@@ -957,7 +962,7 @@ impl Port for Late {
 }
 fn late(dev: &TestDisk, delay: usize) -> (Saver, Files, Late) {
     let (s, f, w) = start(dev);
-    (s, f, Late { w, delay, held: None, sends: 0, polls: 0, calls: 0 })
+    (s, f, Late::new(w, delay))
 }
 
 #[test]
