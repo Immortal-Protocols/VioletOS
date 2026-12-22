@@ -546,10 +546,14 @@ impl Runtime {
             }),
             66 => Done(self.setsid(i)),
             57 => Done(self.setpgid(i, a[0], a[1])),
-            // prctl: only PR_SET_CHILD_SUBREAPER does anything.
+            // prctl: only PR_SET_CHILD_SUBREAPER does anything, and PR_GET_CHILD_SUBREAPER reads it.
             172 if a[0] == 36 => {
                 self.apps[i].as_mut().unwrap().sig.kin.reaper = a[1] != 0;
                 Done(0)
+            }
+            172 if a[0] == 37 => {
+                let reaper = self.apps[i].as_ref().unwrap().sig.kin.reaper;
+                Done(if self.wr32(i, v[1], reaper.into()) { 0 } else { EFAULT })
             }
             24 | 47 | 49 | 50 | 199 | 200 | 201 | 202 => Done(0),
             205 | 80 => Done(0),

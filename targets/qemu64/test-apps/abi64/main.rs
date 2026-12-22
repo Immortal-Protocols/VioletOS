@@ -265,7 +265,8 @@ fn waiter() {
 /// /proc to find what the command started, and one kill for the group.
 fn supervise() -> ! {
     let me = std::process::id() as i32;
-    let own = unsafe { setsid() == me && getsid(0) == me && getpgid(0) == me && prctl(36, 1usize) == 0 };
+    let mut keeps = 0i32;
+    let own = unsafe { setsid() == me && getsid(0) == me && getpgid(0) == me && prctl(36, 1usize) == 0 && prctl(37, &mut keeps as *mut i32) == 0 && keeps == 1 };
     let left = Command::new("/proc/self/exe").arg("leave").output();
     let orphan: i32 = left.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or(0);
     // pid (name) state ppid group session
