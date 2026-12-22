@@ -2932,6 +2932,7 @@ impl Runtime {
             self.shell.volume.at_keys = self.setting("fp.volumeFollow").as_deref() == Some("off");
         }
         let period = (u64::from(self.beam.period_us()) * 1000).clamp(5_000_000, 33_333_333);
+        self.shell.volume.side_agent(self.side_agent_active());
         let new = self.shell.volume.advance_panel(now, period);
         super::scanout::set_volume(new);
     }
