@@ -57,3 +57,14 @@ The compiler expands relative asset paths to the public Violet email asset direc
 | (no file) | The 2px step bars on Shipped and Delivered (#ffffff, #c9d0ce, #6b7674) | Drawn as CSS gradients, not borders or images: the Gmail app inverts written colours in dark mode but not gradients, and gradients still show with images off. |
 
 Light text is wrapped by `../gmail_dark.py` (blend-mode method) so it stays light in the Gmail app's dark mode. Run it after editing any email; running it again is safe. The slate behind the paper is a gradient for the same reason, so images-off Gmail dark stays slate.
+
+
+## Purchase email artwork
+
+The ink series uses the Tell Violet home page's hand-drawn letters and frame paths from /violet-site/assets/home-133…js. The paper uses lower contrast from paper-portrait.jpg. The Mac preview uses mac-west-dusk.jpg in the site's drawn frame. See ../artwork for the source and generator.
+
+## Series artwork
+
+The transit and delivery illustrations are original parcel, truck and house drawings. Their three centers align with the dates in the live table. The other headings and outlines use the purchase email’s letter paths, with additional paths for the uppercase J, question mark and right arrow. The framed Mac previews use the original four Mac screenshots. Shipped and Welcome use ink-mac.png from the order confirmation. Their image descriptions match the new artwork. The parcel, truck and house use slightly irregular pen strokes. An open white ring and bold label mark the active step. The tracking frame is a transparent background so the tracking number remains selectable when images are blocked.
+
+Delivered uses phone-order-build.png, a transparent still from the [Tell Violet order hero](https://tellviolet.com/violet-site/three-ph/hero2/violet-hero-64ba2ba9f2d4.js). The reduced-motion view combines 7117ff4fd36efeff.webp with the dotted ring and “What do you want to build?” prompt. The seasonal overlay is omitted. The image displays at 236px on desktop and 224px on mobile.
