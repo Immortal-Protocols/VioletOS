@@ -443,6 +443,15 @@ impl Runtime {
         }
         Ok(path)
     }
+    /// `at` for a file that is opened, run or looked at: the caller's own
+    /// program has a name in /proc too, by which programs start themselves
+    /// again.
+    fn file_at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<String, i32> {
+        let path = self.at(i, dirfd, path_ptr)?;
+        let app = self.apps[i].as_ref().unwrap();
+        let own = path.strip_prefix("/proc/").and_then(|rest| rest.strip_suffix("/exe"));
+        Ok(if own.is_some_and(|who| who == "self" || who.parse() == Ok(app.pid)) { app.path.clone() } else { path })
+    }
     fn timespec(&mut self, i: usize, ptr: Va, time64: bool) -> Option<u64> {
         if time64 {
             let b = self.rd(i, ptr, 12)?;
@@ -509,7 +518,7 @@ impl Runtime {
                         _ => return Done(EBADF),
                     }
                 } else {
-                    match self.at(i, dirfd, path) { Ok(p) => p, Err(e) => return Done(e) }
+                    match self.file_at(i, dirfd, path) { Ok(p) => p, Err(e) => return Done(e) }
                 };
                 self.execve(i, slot, p, argv, envp)
             }
@@ -1008,7 +1017,7 @@ impl Runtime {
             55 | 221 => self.fcntl(i, a[0] as i32, a[1], a[2], v[2]),
             54 => self.ioctl(i, a[0] as i32, a[1], a[2], v[2]),
             195 | 196 => {
-                let p = match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) };
+                let p = match self.file_at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) };
                 Done(self.stat_path(i, &p, v[1]))
             }
             197 => Done(self.fstat(i, a[0] as i32, v[1])),
@@ -1016,7 +1025,7 @@ impl Runtime {
                 if a[3] & 0x1000 != 0 && self.rstr(i, v[1]).map_or(false, |s| s.is_empty()) {
                     return Done(self.fstat(i, a[0] as i32, v[2]));
                 }
-                let p = match self.at(i, a[0] as i32, v[1]) { Ok(p) => p, Err(e) => return Done(e) };
+                let p = match self.file_at(i, a[0] as i32, v[1]) { Ok(p) => p, Err(e) => return Done(e) };
                 Done(self.stat_path(i, &p, v[2]))
             }
             397 => {
@@ -1025,7 +1034,7 @@ impl Runtime {
                 let st = if a[2] & 0x1000 != 0 && self.rstr(i, v[1]).map_or(false, |s| s.is_empty()) {
                     self.stat_of_fd(i, a[0] as i32)
                 } else {
-                    self.at(i, a[0] as i32, v[1]).and_then(|p| self.stat_of_path(i, &p))
+                    self.file_at(i, a[0] as i32, v[1]).and_then(|p| self.stat_of_path(i, &p))
                 };
                 Done(match st {
                     Ok(st) => if self.wr(i, v[4], &compat::stat_to_statx(&stat64(st))) { 0 } else { EFAULT },
@@ -1042,7 +1051,7 @@ impl Runtime {
             }
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
-                let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
+                let p = match self.file_at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
                 if matches!(p.as_str(), "/dev/dri/renderD128" | "/dev/violet/gpu") {
                     return Done(if super::gpu::present() { 0 } else { ENOENT });
@@ -1519,7 +1528,7 @@ impl Runtime {
     }
 
     fn open(&mut self, i: usize, dirfd: i32, path_ptr: Va, flags: u32) -> Outcome {
-        let path = match self.at(i, dirfd, path_ptr) {
+        let path = match self.file_at(i, dirfd, path_ptr) {
             Ok(p) => p,
             Err(e) => return Done(e),
         };
