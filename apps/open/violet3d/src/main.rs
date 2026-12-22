@@ -919,6 +919,32 @@ fn build_frame_pass(
     (cam_right, cam_up, draws)
 }
 
+// A busy scanout buffer is transient. Keep the rendered target and use
+// this frame's normal vsync wait for a single retry, without resubmitting
+// the scene or stalling input indefinitely if Display stays busy.
+fn present_hardware(
+    mut present: impl FnMut() -> io::Result<()>,
+    wait: impl FnOnce() -> bool,
+) -> io::Result<()> {
+    match present() {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock && wait() => present(),
+        result => result,
+    }
+}
+
+#[derive(Default)]
+struct FrameCounts {
+    accepted: u32,
+    busy: u32,
+    failed: u32,
+}
+
+impl FrameCounts {
+    fn fps(&self, elapsed: Duration) -> f32 {
+        self.accepted as f32 / elapsed.as_secs_f32().max(0.001)
+    }
+}
+
 fn main() {
     let mut screen = match Screen::open() {
         Ok(s) => s,
@@ -1013,7 +1039,7 @@ fn main() {
     let mut last_hud_update = Instant::now() - Duration::from_secs(1);
     let mut last_log = Instant::now();
     let mut hud_dirty = false;
-    let mut frames_since_log = 0u32;
+    let mut frames = FrameCounts::default();
     let mut ema_frame_ms = 16.6f32;
     let mut ema_pass_us = 0.0f32;
 
@@ -1054,6 +1080,8 @@ fn main() {
                             }
                         }
                         last_frame = Instant::now();
+                        last_log = last_frame;
+                        frames = FrameCounts::default();
                         hud_dirty = true;
                     }
                 }
@@ -1184,15 +1212,26 @@ fn main() {
             }
         };
 
-        let present_err = if active_res.gpu.is_hardware() {
-            active_res.gpu.present(target, 0, SCREEN_H)
+        let mut waited = false;
+        let presented = if active_res.gpu.is_hardware() {
+            present_hardware(
+                || active_res.gpu.present(target, 0, SCREEN_H),
+                || {
+                    frames.busy += 1;
+                    waited = true;
+                    screen.wait_vsync().is_some()
+                },
+            )
         } else {
             active_res
                 .gpu
                 .present_with_screen(target, Some(&mut screen), Some(&mut screen_canvas), 0, SCREEN_H)
         };
-        if let Err(e) = present_err {
+        if let Err(e) = presented {
+            frames.failed += 1;
             eprintln!("violet3d: present error ({e})");
+        } else {
+            frames.accepted += 1;
         }
 
         let frame_us = frame_start.elapsed().as_micros() as f32;
@@ -1214,32 +1253,31 @@ fn main() {
         }
 
         // Wait for panel VSync on hardware or fast frames so we stay tear-free at 60 Hz.
-        if active_res.gpu.is_hardware() || frame_ms < 15.0 {
+        if !waited && (active_res.gpu.is_hardware() || frame_ms < 15.0) {
             let _ = screen.wait_vsync();
         }
 
-        let total_dt_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-        let instant_fps = if total_dt_ms > 0.1 { 1000.0 / total_dt_ms } else { 60.0 };
-        metrics.fps = if metrics.fps <= 0.05 {
-            instant_fps
-        } else {
-            metrics.fps * 0.85 + instant_fps * 0.15
-        };
-
-        frames_since_log += 1;
-        if frames_since_log >= 60 || now.duration_since(last_log) >= Duration::from_secs(1) {
+        // Include input, HUD rendering and waits. A rejected frame is
+        // never counted, and a successful retry counts only once.
+        let end = Instant::now();
+        let elapsed = end.duration_since(last_log);
+        if elapsed >= Duration::from_secs(1) {
+            metrics.fps = frames.fps(elapsed);
             println!(
-                "violet3d: mode={} detail={} tris={} fps={:.1} frame_ms={:.2} pass_us={} draws={}",
+                "violet3d: mode={} detail={} tris={} fps={:.1} frame_ms={:.2} pass_us={} draws={} accepted={} busy={} failed={}",
                 mode.short(),
                 PRESETS[preset_idx].name,
                 meshes.total_tris,
                 metrics.fps,
                 metrics.frame_ms,
                 metrics.pass_us,
-                draws
+                draws,
+                frames.accepted,
+                frames.busy,
+                frames.failed,
             );
-            frames_since_log = 0;
-            last_log = now;
+            frames = FrameCounts::default();
+            last_log = end;
         }
     }
 }
@@ -1247,6 +1285,48 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_frame_reuses_one_refresh_and_one_target() {
+        let mut results = [Err(io::ErrorKind::WouldBlock.into()), Ok(())].into_iter();
+        let mut waited = false;
+        present_hardware(|| results.next().unwrap(), || { waited = true; true }).unwrap();
+        assert!(waited);
+        assert!(results.next().is_none());
+    }
+
+    #[test]
+    fn normal_and_fatal_results_do_not_retry() {
+        present_hardware(|| Ok(()), || panic!("unexpected wait")).unwrap();
+        let err = present_hardware(
+            || Err(io::ErrorKind::InvalidInput.into()),
+            || panic!("unexpected wait"),
+        ).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn unavailable_refresh_or_persistent_busy_returns_control() {
+        for refresh in [false, true] {
+            let mut attempts = 0;
+            let err = present_hardware(
+                || {
+                    attempts += 1;
+                    assert!(attempts <= 2);
+                    Err(io::ErrorKind::WouldBlock.into())
+                },
+                || refresh,
+            ).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(attempts, if refresh { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn fps_counts_only_successful_frames_over_elapsed_time() {
+        let frames = FrameCounts { accepted: 90, busy: 10, failed: 3 };
+        assert_eq!(frames.fps(Duration::from_millis(1500)), 60.0);
+    }
 
     #[test]
     fn scene_fog_preserves_the_far_side_of_the_ring() {
