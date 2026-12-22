@@ -139,6 +139,17 @@ pub fn normalize(cwd: &str, path: &str) -> String {
     out
 }
 
+/// The absolute path a system call names with `path`, relative to the folder
+/// `base` gives. An empty path names nothing, as on Linux: taken as the folder
+/// itself, `rm -r ""` would remove all that is in it.
+pub fn resolve(path: &str, base: impl FnOnce() -> Result<String, i32>) -> Result<String, i32> {
+    match path.as_bytes().first() {
+        None => Err(super::syscall::ENOENT),
+        Some(b'/') => Ok(normalize("", path)),
+        Some(_) => Ok(normalize(&base()?, path)),
+    }
+}
+
 impl Fs {
     pub fn new(image: &'static [u8]) -> Fs {
         let mut fs = Fs {

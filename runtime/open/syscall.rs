@@ -429,23 +429,25 @@ impl Runtime {
     /// An absolute path for `path` relative to `dirfd` (or the working directory).
     fn at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<String, i32> {
         let path = self.rstr(i, path_ptr).ok_or(EFAULT)?;
-        let base = if path.starts_with('/') || dirfd == AT_FDCWD {
-            self.apps[i].as_ref().unwrap().cwd.clone()
-        } else {
-            let f = self.file(i, dirfd).ok_or(EBADF)?;
-            let f = f.borrow();
-            match &f.kind {
-                Kind::Dir { path, .. } | Kind::File { path } => path.clone(),
-                _ => return Err(ENOTDIR),
+        let path = fs::resolve(&path, || {
+            if dirfd == AT_FDCWD {
+                return Ok(self.apps[i].as_ref().unwrap().cwd.clone());
             }
-        };
-        let path = fs::normalize(&base, &path);
+            match &self.file(i, dirfd).ok_or(EBADF)?.borrow().kind {
+                Kind::Dir { path, .. } | Kind::File { path } => Ok(path.clone()),
+                _ => Err(ENOTDIR),
+            }
+        })?;
         trace_path(&path);
         // The passcode record is the runtime's alone (trusted_ui.rs).
         if super::trusted_ui::private_path(&path) {
             return Err(ENOENT);
         }
         Ok(path)
+    }
+    /// AT_EMPTY_PATH with an empty path: the call is about its descriptor.
+    fn on_fd(&mut self, i: usize, flags: u32, path_ptr: Va) -> bool {
+        flags & 0x1000 != 0 && self.rstr(i, path_ptr).is_some_and(|s| s.is_empty())
     }
     /// `at` for a file that is opened, run or looked at: the caller's own
     /// program has a name in /proc too, by which programs start themselves
@@ -515,7 +517,7 @@ impl Runtime {
             11 | 387 => {
                 let (dirfd, path, argv, envp) = if n == 11 { (AT_FDCWD, v[0], v[1], v[2]) } else { (a[0] as i32, v[1], v[2], v[3]) };
                 // execveat(fd, "", ..., AT_EMPTY_PATH) runs the open file itself.
-                let p = if n == 387 && a[4] & 0x1000 != 0 && self.rstr(i, path).is_some_and(|s| s.is_empty()) {
+                let p = if n == 387 && self.on_fd(i, a[4], path) {
                     match self.file(i, dirfd).map(|f| match &f.borrow().kind { Kind::File { path } => Some(path.clone()), _ => None }) {
                         Some(Some(p)) => p,
                         _ => return Done(EBADF),
@@ -1034,7 +1036,7 @@ impl Runtime {
             }
             197 => Done(self.fstat(i, a[0] as i32, v[1])),
             327 => {
-                if a[3] & 0x1000 != 0 && self.rstr(i, v[1]).map_or(false, |s| s.is_empty()) {
+                if self.on_fd(i, a[3], v[1]) {
                     return Done(self.fstat(i, a[0] as i32, v[2]));
                 }
                 let p = match self.file_at(i, a[0] as i32, v[1]) { Ok(p) => p, Err(e) => return Done(e) };
@@ -1043,7 +1045,7 @@ impl Runtime {
             397 => {
                 // statx(dirfd, path, flags, mask, buf). A C library falls back to fstatat64
                 // without it; Go, Rust's rustix and Zig's library do not all.
-                let st = if a[2] & 0x1000 != 0 && self.rstr(i, v[1]).map_or(false, |s| s.is_empty()) {
+                let st = if self.on_fd(i, a[2], v[1]) {
                     self.stat_of_fd(i, a[0] as i32)
                 } else {
                     self.file_at(i, a[0] as i32, v[1]).and_then(|p| self.stat_of_path(i, &p))
@@ -1055,12 +1057,14 @@ impl Runtime {
             }
             266 | 267 => {
                 // statfs64: report a small in-memory file system.
+                if n == 266 { if let Err(e) = self.at(i, AT_FDCWD, v[0]) { return Done(e); } }
                 let mut b = [0u8; 84];
                 b[..4].copy_from_slice(&0x01021994u32.to_le_bytes());
                 b[4..8].copy_from_slice(&4096u32.to_le_bytes());
                 self.wr(i, v[2], &b);
                 Done(0)
             }
+            439 if self.on_fd(i, a[3], v[1]) => Done(self.stat_of_fd(i, a[0] as i32).err().unwrap_or(0)),
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
                 let p = match self.file_at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
@@ -1235,7 +1239,21 @@ impl Runtime {
                     super::data::Sync::Later(id) => Block(Wait::Sync { id }, None),
                 }
             }
-            373 | 15 | 94 | 333 | 325 | 95 | 207 | 212 | 269 | 348 | 412 | 143 | 352 => Done(0),
+            // Modes, owners and times are not kept: nothing to do, and the file is not
+            // looked for. An empty path names none here either; utimensat's null
+            // pointer is its descriptor.
+            15 | 212 | 269 | 333 | 325 | 348 | 412 => {
+                let (ptr, flags) = match n {
+                    15 | 212 | 269 => (v[0], 0),
+                    333 => (v[1], 0),
+                    325 => (v[1], a[4]),
+                    _ if v[1] == 0 => return Done(0),
+                    _ => (v[1], a[3]),
+                };
+                if self.on_fd(i, flags, ptr) { return Done(0); }
+                Done(self.rstr(i, ptr).map_or(EFAULT, |s| if s.is_empty() { ENOENT } else { 0 }))
+            }
+            373 | 94 | 95 | 207 | 143 | 352 => Done(0),
             60 => Done(0o022),
             122 => {
                 let mut u = [0u8; 390];

@@ -67,16 +67,13 @@ impl Runtime {
     /// syscall.rs `at`.
     fn at(&mut self, i: usize, dirfd: i32, path_ptr: u32) -> Result<String, i32> {
         let path = self.rstr(i, path_ptr).ok_or(EFAULT)?;
-        let base = if path.starts_with('/') || dirfd == AT_FDCWD {
-            self.apps[i].as_ref().unwrap().cwd.clone()
-        } else {
-            match self.apps[i].as_ref().unwrap().fds.get(dirfd as usize).and_then(|f| f.as_ref()) {
-                Some(File::Dir { path, .. }) | Some(File::Regular { path, .. }) => path.clone(),
-                Some(_) => return Err(ENOTDIR),
-                None => return Err(EBADF),
-            }
-        };
-        let path = super::fs::normalize(&base, &path);
+        let app = self.apps[i].as_ref().unwrap();
+        let path = super::fs::resolve(&path, || match app.fds.get(dirfd as usize).and_then(|f| f.as_ref()) {
+            _ if dirfd == AT_FDCWD => Ok(app.cwd.clone()),
+            Some(File::Dir { path, .. }) | Some(File::Regular { path, .. }) => Ok(path.clone()),
+            Some(_) => Err(ENOTDIR),
+            None => Err(EBADF),
+        })?;
         if path == trusted_ui::LOCK_FILE {
             return Err(ENOENT);
         }

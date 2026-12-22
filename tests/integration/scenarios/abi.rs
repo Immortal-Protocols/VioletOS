@@ -106,6 +106,51 @@ fn renameat2_replaces_nothing_when_told_so() {
 }
 
 #[test]
+fn an_empty_path_names_nothing() {
+    // `rm -r ""` of a static program removed the folder it stood in: it looks
+    // at "", lists it and removes it with unlinkat, whatever the call's number.
+    let (mut w, i) = phone();
+    let mut p = w.app(i);
+    assert_eq!((p.mkdir("/data/csig"), p.mkdir("/data/csig/in")), (Ok(0), Ok(0)));
+    assert_eq!((p.write_file("/data/csig/in/x", b"x"), p.mkdir("/data/csig/in/empty")), (Ok(()), Ok(0)));
+    for folder in ["/data/csig/in", "/data/csig/in/empty"] {
+        let (cd, name, none) = (p.string(0, folder), p.string(0x400, "new"), p.string(0x800, ""));
+        assert_eq!(p.syscall(12, [cd, 0, 0, 0, 0, 0]), 0);
+        let fd = p.open(".", O_RDONLY).unwrap() as u32;
+        // AArch32: stat64, lstat64, access, open, creat's flags, chdir, mkdir, unlink, rmdir, rename, truncate, truncate64.
+        for (n, args) in [
+            (195, [none, 0, 0, 0]), (196, [none, 0, 0, 0]), (33, [none, 0, 0, 0]), (5, [none, O_RDONLY, 0, 0]),
+            (5, [none, O_WRONLY | O_CREAT | O_TRUNC, 0o644, 0]), (12, [none, 0, 0, 0]), (39, [none, 0o755, 0, 0]),
+            (10, [none, 0, 0, 0]), (40, [none, 0, 0, 0]), (38, [none, name, 0, 0]), (38, [cd, none, 0, 0]),
+            (92, [none, 0, 0, 0]), (193, [none, 0, 0, 0]),
+        ] {
+            assert_eq!(p.syscall(n, [args[0], args[1], args[2], args[3], 0, 0]), ENOENT, "{n}");
+        }
+        // The *at calls by both numbers (openat, mkdirat, unlinkat, fstatat64, faccessat, renameat2), from the
+        // working directory, an open one and a descriptor nobody has: Linux looks at the path first.
+        for dir in [AT_FDCWD as u32, fd, 999] {
+            let (d, e, new) = (dir as i32 as i64 as u64, u64::from(none), u64::from(name));
+            for (n32, n64, args) in [
+                (322, 56, [d, e, u64::from(O_RDONLY), 0, 0]), (323, 34, [d, e, 0o755, 0, 0]), (328, 35, [d, e, 0, 0, 0]),
+                (328, 35, [d, e, 0x200, 0, 0]), (327, 0, [d, e, 0, 0, 0]), (334, 48, [d, e, 0, 0, 0]),
+                (382, 276, [d, e, d, new, 0]), (382, 276, [AT_FDCWD as i64 as u64, u64::from(cd), d, e, 0]),
+            ] {
+                assert_eq!(p.syscall(n32, [args[0] as u32, args[1] as u32, args[2] as u32, args[3] as u32, args[4] as u32, 0]), ENOENT, "{n32} {dir}");
+                if n64 == 0 { continue; } // newfstatat converts its answer, which this stand-in does not
+                assert_eq!(p.syscall64(n64, [args[0], args[1], args[2], args[3], args[4], 0]), i64::from(ENOENT), "{n64} {dir}");
+            }
+        }
+        // AArch64's own chdir and truncate.
+        for n in [49, 45] {
+            assert_eq!(p.syscall64(n, [u64::from(none), 0, 0, 0, 0, 0]), i64::from(ENOENT), "{n}");
+        }
+        assert_eq!(p.stat("."), Ok(0), "still in {folder}");
+        assert_eq!(p.stat(folder), Ok(0));
+    }
+    assert_eq!(p.read_file("/data/csig/in/x"), Ok(b"x".to_vec()));
+}
+
+#[test]
 fn a_working_directory_follows_its_folder_when_that_is_renamed() {
     // mkdir a; cd a/in; mv a b; touch x; mkdir a: x is in b/in.
     let (mut w, i) = phone();
