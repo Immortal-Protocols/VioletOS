@@ -9,7 +9,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
-#include "../violet/include/violet_gpu.h"
+#include "violet_gpu.h"
 
 static PyObject *py_open(PyObject *self, PyObject *args) {
     (void)self;
@@ -110,9 +110,9 @@ static PyObject *py_upload_tex(PyObject *self, PyObject *args) {
     unsigned int handle, y, rows, src_stride;
     Py_buffer view;
     if (!PyArg_ParseTuple(args, "iIIIIy*:upload_tex", &fd, &handle, &y, &rows, &src_stride, &view)) return NULL;
-    if ((uint64_t)rows * (uint64_t)src_stride > (uint64_t)view.len) {
+    if (!src_stride || (uint64_t)rows * (uint64_t)src_stride > (uint64_t)view.len) {
         PyBuffer_Release(&view);
-        PyErr_SetString(PyExc_ValueError, "texture upload buffer smaller than rows * src_stride");
+        PyErr_SetString(PyExc_ValueError, "texture upload needs a positive stride and rows * src_stride bytes");
         return NULL;
     }
     int rc;

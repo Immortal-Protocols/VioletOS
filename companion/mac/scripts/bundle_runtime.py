@@ -89,6 +89,9 @@ REQUIRED_FILES = (
     "docs/missions.json",
     "docs/leaderboard.json",
     "apps/lib/python/violet.py",
+    "apps/lib/python/violet_gpu.py",
+    "apps/lib/python/_violet_gpu.c",
+    "apps/lib/python/_violet_https.c",
     "apps/Cargo.toml",
     "apps/Cargo.lock",
 )

@@ -4407,7 +4407,7 @@ final class AgentModel: ObservableObject {
     private var pythonArch: String { phoneArch ?? ProcessInfo.processInfo.environment["VIOLET_ARCH"] ?? "aarch64" }
     private var pythonPackage: URL {
         let arch = pythonArch
-        return repo.appendingPathComponent("build/python-package-https-v1-\(arch).vgz")
+        return repo.appendingPathComponent("build/python-package-gpu-v1-\(arch).vgz")
     }
 
     /// Which Python package (its SHA-256) this Mac last installed on each phone, by the phone's key.

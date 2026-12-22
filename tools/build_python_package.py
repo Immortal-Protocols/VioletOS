@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Python for the phone as one installable package (runtime/open/appstore.rs).
 
-    python3 tools/build_python_package.py [OUT]   # default build/python-package-https-v1-aarch64.vgz
+    python3 tools/build_python_package.py [OUT]   # default build/python-package-gpu-v1-aarch64.vgz
 
-VIOLET_ARCH=aarch32 packs the 32-bit Python instead (build/python-package-https-v1-aarch32.vgz).
+VIOLET_ARCH=aarch32 packs the 32-bit Python instead (build/python-package-gpu-v1-aarch32.vgz).
 
 The Moto G Play image bundles these runtime files. On images that omit
 Python, the agent can install the same files as a package. Its format is
@@ -59,8 +59,8 @@ def _find_host_python():
 HOST_PYTHON = _find_host_python()
 # Parts of the standard library that need what the phone lacks (a terminal,
 # Tk, a compiler, pip) or that only test CPython.
-# violet.py is shipped alongside its font atlas and should resolve there.
-LEAVE_OUT = {"violet.py", "idlelib", "tkinter", "turtledemo", "test", "ensurepip", "lib2to3", "venv", "site-packages",
+# The two Violet modules ship as source next to the font atlas, outside the zip.
+LEAVE_OUT = {"violet.py", "violet_gpu.py", "idlelib", "tkinter", "turtledemo", "test", "ensurepip", "lib2to3", "venv", "site-packages",
              "pydoc_data", "curses", "dbm", "sqlite3", "__phello__", "turtle.py", "idle.py",
              # No processes, consoles, mail or debuggers on the phone.
              "multiprocessing", "concurrent", "unittest", "doctest.py", "pdb.py", "pydoc.py", "bdb.py", "profile.py",
@@ -90,9 +90,9 @@ def font():
 
 
 def default_out(arch):
-    """Where the package for `arch` goes: one file per architecture, so a Mac that
-    built for one phone never sends the other phone's Python."""
-    return ROOT / f"build/python-package-https-v1-{arch}.vgz"
+    """Keep older cached interpreters without _violet_gpu out of new installs.
+    The Mac companion uses the same versioned filename for each architecture."""
+    return ROOT / f"build/python-package-gpu-v1-{arch}.vgz"
 
 
 def stdlib_zip(python_root):
@@ -153,6 +153,7 @@ def runtime_files(arch):
         "lib/python3.12/os.py": (b"", 0o100644),
         "lib/python3.12/lib-dynload/.keep": (b"", 0o100644),
         "lib/python3.12/violet.py": ((ROOT / "apps/lib/python/violet.py").read_bytes(), 0o100644),
+        "lib/python3.12/violet_gpu.py": ((ROOT / "apps/lib/python/violet_gpu.py").read_bytes(), 0o100644),
         "lib/python3.12/violet_font.bin": (font(), 0o100644),
     }
 

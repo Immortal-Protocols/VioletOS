@@ -1,12 +1,40 @@
 """Host unit tests for violet_gpu.py (ABI v1 wire layout, math, and Pass TLV encoding)."""
+import errno
 import math
 import struct
 import unittest
+from unittest.mock import Mock, call, patch
 
 import violet_gpu as gpu
 
 
 class VioletGpuTests(unittest.TestCase):
+    def test_present_waits_for_display_then_reuses_the_frame(self):
+        native = Mock()
+        native.open.return_value = 42
+        native.get_caps.return_value = {"abi_ver": gpu.ABI_VERSION}
+        busy = BlockingIOError(errno.EAGAIN, "busy")
+        native.present.side_effect = [None, busy, None, busy, busy, OSError(errno.EIO, "fault")]
+        with patch.object(gpu, "_native", native), patch.dict(gpu.os.environ, VIOLET_FAKE="0"), \
+                patch("fcntl.ioctl") as wait, patch("os.open", return_value=43) as screen, patch("os.close") as close:
+            g = gpu.Gpu(require_hardware=True)
+            g.present(7)
+            screen.assert_not_called()
+            g.present(8, 72, 1528)
+            self.assertEqual(native.present.call_args_list[-2:], [call(42, 8, 72, 1528)] * 2)
+            wait.assert_called_once_with(43, 0x5604, 0)
+            with self.assertRaises(BlockingIOError):
+                g.present(9)
+            with self.assertRaises(OSError) as error:
+                g.present(10)
+            self.assertEqual(error.exception.errno, errno.EIO)
+            self.assertEqual(wait.call_count, 2)
+            screen.assert_called_once()
+            g.close()
+            g.close()
+            native.close.assert_called_once_with(42)
+            close.assert_called_once_with(43)
+
     def test_struct_sizes_match_abi_v1(self):
         self.assertEqual(gpu._PASS_HDR.size, 32)
         self.assertEqual(gpu._CMD_RECT.size, 20)

@@ -24,6 +24,7 @@ Quick start:
 """
 from __future__ import annotations
 
+import errno
 import math
 import os
 import struct
@@ -327,13 +328,18 @@ class Gpu:
 
     def __init__(self, require_hardware: bool = False):
         self._fd = None
+        self._screen_fd = None
         self.is_hardware = False
         self._next_handle = 1
         self._passes = 0
         if _native is not None and os.environ.get("VIOLET_FAKE") != "1":
             try:
                 fd = _native.open()
-                caps = _native.get_caps(fd)
+                try:
+                    caps = _native.get_caps(fd)
+                except OSError:
+                    _native.close(fd)
+                    raise
                 if caps.get("abi_ver") == ABI_VERSION:
                     self._fd = fd
                     self.is_hardware = True
@@ -356,6 +362,9 @@ class Gpu:
         }
 
     def close(self):
+        if self._screen_fd is not None:
+            os.close(self._screen_fd)
+            self._screen_fd = None
         fd = getattr(self, "_fd", None)
         if fd is not None and _native is not None:
             _native.close(fd)
@@ -404,8 +413,21 @@ class Gpu:
         return (self._passes, dt_us)
 
     def present(self, target: int, y: int = 0, h: int = 0):
-        if self.is_hardware:
+        if not self.is_hardware:
+            return
+        # The previous frame can still own the back buffer. Wait for the
+        # panel once, then present the already rendered target again.
+        try:
             _native.present(self._fd, target, y, h)
+            return
+        except BlockingIOError as exc:
+            if exc.errno != errno.EAGAIN:
+                raise
+        import fcntl
+        if self._screen_fd is None:
+            self._screen_fd = os.open("/dev/violet/screen", os.O_RDWR)
+        fcntl.ioctl(self._screen_fd, 0x5604, 0)  # SCREEN_IOC_WAIT_VSYNC
+        _native.present(self._fd, target, y, h)
 
     def destroy(self, handle: int):
         if self.is_hardware:

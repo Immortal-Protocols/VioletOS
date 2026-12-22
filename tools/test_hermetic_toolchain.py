@@ -328,6 +328,14 @@ class ReadOnlyCasAndMuslCloneTests(unittest.TestCase):
             stamp = t.python_build / ".installed-runtime"
             stamp.write_text(build_python.runtime_stamp(t))
             self.assertTrue(build_python.runtime_current(t))
+            gpu_header = Path(tmp) / "violet_gpu.h"
+            header = build_python.ROOT / "apps/lib/violet/include/violet_gpu.h"
+            gpu_header.write_bytes(header.read_bytes())
+            inputs = tuple(gpu_header if path == header else path for path in build_python.NATIVE_INPUTS)
+            with patch.object(build_python, "NATIVE_INPUTS", inputs):
+                self.assertTrue(build_python.runtime_current(t))
+                gpu_header.write_text("changed GPU ABI")
+                self.assertFalse(build_python.runtime_current(t))
             binary.write_bytes(b"old interpreter")
             self.assertFalse(build_python.runtime_current(t))
             binary.write_bytes(b"interpreter")
@@ -379,6 +387,7 @@ class AgentBuildAndEmuTests(unittest.TestCase):
             shutil.copytree(ROOT / "tools/agent-workspace", repo / "tools/agent-workspace")
             (repo / "apps/lib/python").mkdir(parents=True)
             (repo / "apps/lib/python/violet.py").write_text("# stub\n")
+            (repo / "apps/lib/python/violet_gpu.py").write_text("# GPU stub\n")
             (repo / "apps/lib/violet").mkdir(parents=True)
             (repo / "apps/Cargo.lock").write_text("# lock\n")
             (repo / "tools/agent-example/stopwatch/src").mkdir(parents=True)
@@ -396,6 +405,14 @@ class AgentBuildAndEmuTests(unittest.TestCase):
                     patch.object(agent_build, "build", return_value=0):
                 rc = agent_build.setup(work)
                 self.assertEqual(rc, 0)
+                for dest in (work, work / "pylib"):
+                    self.assertEqual((dest / "violet_gpu.py").read_text(), "# GPU stub\n")
+                existing = base / "existing"
+                existing.mkdir()
+                (existing / "violet_gpu.py").write_text("# stale")
+                agent_build.refresh_sdk(work, existing)
+                for dest in (existing, existing / "pylib"):
+                    self.assertEqual((dest / "violet_gpu.py").read_text(), "# GPU stub\n")
                 cargo, env, arch = agent_build.environment(work, target_flags=False)
 
             self.assertEqual(arch, "aarch64")
