@@ -338,6 +338,55 @@ fn folders_and_files_take_each_other_s_place() {
     w.c.fsck();
 }
 
+/// A folder's files moved out of it (one by one, or with it) and a file made
+/// under its name before the removals were sent: the folder's names go
+/// first, but only once what they held is on the volume elsewhere.
+#[test]
+fn a_file_takes_the_place_of_a_folder_whose_files_were_moved() {
+    for (files, scope) in [(1, None), (1, Some("/data/d")), (100, None), (100, Some("/data/d"))] {
+        let dev = disk(2048);
+        let (mut s, mut f, mut w) = start(&dev);
+        f.mkdir("/data/d");
+        f.mkdir("/data/e");
+        for k in 0..files {
+            f.write(&format!("/data/d/{k}"), &bytes(k, 5000));
+        }
+        settle(&mut s, &mut f, &mut w);
+        w.sent.clear();
+        for k in 0..files {
+            f.rename(&format!("/data/d/{k}"), &format!("/data/e/{k}"));
+        }
+        f.unlink("/data/d");
+        f.write("/data/d", b"now a file");
+        if scope.is_none() {
+            // While the moved files cannot be stored their old names stay.
+            w.fail = Some((PUT, usize::MAX, false));
+            for _ in 0..300 {
+                s.pass(&mut f, &mut w);
+            }
+            assert_eq!(w.count(REMOVE), 0, "{files}");
+            w.fail = None;
+        }
+        // One sync sends only so much (as fsync's EINTR says).
+        let r = (0..10).map(|_| s.sync(&mut f, &mut w, scope).0).find(|r| *r != Err(Why::Later));
+        assert_eq!((r, s.failure("/data/d")), (Some(Ok(())), None), "{files} {scope:?}");
+        assert_eq!(w.tree()["d"], Some(b"now a file".to_vec()));
+        settle(&mut s, &mut f, &mut w);
+        assert_eq!(w.tree(), f.kept(), "{files} {scope:?}");
+        assert!(f.moved.is_empty());
+        // A folder the volume never had there, only the file before it.
+        f.unlink("/data/d");
+        f.mkdir("/data/d");
+        f.write("/data/d/x", b"x");
+        f.rename("/data/d/x", "/data/e/x");
+        f.unlink("/data/d");
+        f.write("/data/d", b"a file again");
+        assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+        assert_eq!(w.tree(), f.kept(), "{files} {scope:?}");
+        w.c.fsck();
+    }
+}
+
 #[test]
 fn after_storage_lost_what_was_sent_nothing_more_is_written() {
     let dev = disk(512);

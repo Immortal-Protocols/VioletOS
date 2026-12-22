@@ -485,3 +485,59 @@ fn a_folder_moves_with_all_that_is_in_it() {
         assert_eq!(rt.fs.unlink_as(&me, from, true), Ok(()));
     }
 }
+
+fn put(rt: &mut fb::Runtime, i: usize, path: &str, bytes: &[u8]) {
+    let me = rt.who(i, path);
+    assert!(rt.fs.create_as(&me, path, true, true, 1), "{path}");
+    for (k, part) in bytes.chunks(32 * 1024).enumerate() {
+        assert!(rt.fs.write_as(&me, path, k as u64 * 32 * 1024, false, part, 1).is_ok(), "{path}");
+    }
+}
+/// A short file's text, or a folder's names; nothing where neither is.
+fn at(rt: &mut fb::Runtime, i: usize, path: &str) -> String {
+    let me = rt.who(i, path);
+    match rt.fs.stat_as(&me, path) {
+        None => String::new(),
+        Some(st) if st.mode & 0o170000 == 0o040000 => rt.fs.list_as(&me, path).iter().map(|(n, _)| format!("{n} ")).collect(),
+        Some(_) => String::from_utf8(rt.fs.read_at_as(&me, path, 0, 40).unwrap()).unwrap(),
+    }
+}
+
+/// `mv d e; echo new > d`, and the swap of two versions in which a folder of
+/// the one is a file in the other: the file needs the place on the volume
+/// that the old folder's names still hold there.
+#[test]
+fn a_file_takes_the_name_of_a_folder_that_was_moved() {
+    let (mut rt, b) = fb::phone_with(65_536, vec![notes(), weather()]);
+    let me = rt.who(0, "/data/notes");
+    for d in ["", "/d", "/cur", "/cur/x", "/cur/x/y", "/new"] {
+        assert_eq!(rt.fs.mkdir_as(&me, &format!("/data/notes{d}")), Ok(()), "{d}");
+    }
+    put(&mut rt, 0, "/data/notes/d/a", b"old");
+    put(&mut rt, 0, "/data/notes/cur/x/y/z", b"one");
+    put(&mut rt, 0, "/data/notes/new/x", b"two");
+    put(&mut rt, 1, "/data/weather.tmp", b"cloudy");
+    assert!(fb::data::sync(&mut rt.fs));
+    let (d, e) = ("/data/notes/d", "/data/notes/e");
+    assert_eq!(rt.fs.rename_as(&me, d, e), Ok(()));
+    put(&mut rt, 0, d, b"new");
+    // The program's own fsync hears that it is stored.
+    let answer = match fb::data::fsync(&mut rt.fs, &me, Some(d), 0, 10_000_000_000) {
+        fb::data::Sync::Now(r) => Some(r),
+        fb::data::Sync::Later(id) => (0..200).find_map(|_| {
+            fb::data::flush(&mut rt.fs);
+            fb::data::answer(id, 0)
+        }),
+    };
+    assert_eq!(answer, Some(0));
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/cur", "/data/notes/old"), Ok(()));
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/new", "/data/notes/cur"), Ok(()));
+    // Another app's rename is not held up by any of it.
+    let other = rt.who(1, "/data/weather.tmp");
+    assert_eq!(rt.fs.rename_as(&other, "/data/weather.tmp", "/data/weather.now"), Ok(()));
+    fb::restart(&b, &mut rt);
+    for (path, now) in [("", "cur d e old "), ("/d", "new"), ("/e/a", "old"), ("/cur", "x "), ("/cur/x", "two"), ("/old/x/y/z", "one")] {
+        assert_eq!(at(&mut rt, 0, &format!("/data/notes{path}")), now, "{path}");
+    }
+    assert_eq!((at(&mut rt, 1, "/data/weather.tmp"), at(&mut rt, 1, "/data/weather.now")), (String::new(), "cloudy".to_string()));
+}

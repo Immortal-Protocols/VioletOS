@@ -16,7 +16,9 @@
 //!     took a file from is not removed while any save is failing, for
 //!     whatever reason (it may be the other half); other removals are held
 //!     back only while a failed save is being tried again (they may be what
-//!     makes room for it).
+//!     makes room for it). A file that took a folder's name is written after
+//!     that folder's names are removed (Storage replaces no folder that has
+//!     something in it), and these after all that can be written before it.
 //!   - A file is not copied to be sent: its pieces are read from the view
 //!     as they go, and a file written to meanwhile starts over.
 //!   - What was sent survives a power cut once it is committed: when a pass
@@ -51,6 +53,7 @@
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 #[path = "vfsproto.rs"]
 pub mod proto;
@@ -254,6 +257,12 @@ fn within(path: &str, scope: Option<&str>) -> bool {
         None => true,
         Some(s) => path == s || (path.starts_with(s) && path.as_bytes().get(s.len()) == Some(&b'/')),
     }
+}
+/// The changed names in `path`: when that is a file now, what is still to be
+/// removed of the folder that had its name.
+fn left_in<'a>(v: &'a dyn View, path: &'a str) -> impl Iterator<Item = &'a String> {
+    let after = v.changed().range::<str, _>((Bound::Excluded(path), Bound::Unbounded));
+    after.take_while(move |p| p.starts_with(path)).filter(move |p| within(p, Some(path)))
 }
 
 impl Saver {
@@ -514,7 +523,7 @@ impl Saver {
         match f.then {
             Then::Dir(path) => self.done(v, path, r.err()),
             Then::Gone(path) => {
-                let e = r.err().filter(|&e| e != ENOENT);
+                let e = r.err().filter(|&e| !matches!(e, ENOENT | ENOTDIR));
                 if e.is_none() {
                     self.gone(v, &path);
                 }
@@ -691,8 +700,9 @@ impl Saver {
                     if self.sent(port, sending, REMOVE, 0, 0, 0, &path, &[], Then::Gone(path.clone()), &mut used) {
                         break;
                     }
-                    // ENOENT: the volume has no such name, which is what was wanted.
-                    let r = self.ask(port, REMOVE, 0, 0, 0, &path, &[], &mut used).err().filter(|&e| e != ENOENT);
+                    // The volume has no such name (or a file where its folder
+                    // was to be), which is what was wanted.
+                    let r = self.ask(port, REMOVE, 0, 0, 0, &path, &[], &mut used).err().filter(|&e| !matches!(e, ENOENT | ENOTDIR));
                     if r.is_none() {
                         self.gone(v, &path);
                     }
@@ -767,26 +777,36 @@ impl Saver {
     /// to remove (the last in order: what is in a folder before the
     /// folder). While any save is failing the names a rename left are held
     /// back; other removals do not wait (they may be what makes room).
+    /// A file whose name a folder had waits for the names in that folder to
+    /// go, and they go before any other.
     fn pick(&self, v: &dyn View, scope: Option<&str>) -> Option<String> {
         let (mut write, mut gone, mut free): (Option<&String>, Option<&String>, Option<&String>) = (None, None, None);
-        let mut failing = false;
+        let (mut failing, mut over, mut way) = (false, false, None);
+        let bad = |p: &str| self.bad.iter().find(|b| b.path == p);
+        let waiting = |p: &str| bad(p).is_some_and(|b| b.wait > 0 && (b.why == Why::Io || Some(b.size) == v.contents(p).map(<[u8]>::len)));
         for p in v.changed() {
-            let bad = self.bad.iter().find(|b| b.path == *p);
-            let waiting = bad.is_some_and(|b| b.wait > 0 && (b.why == Why::Io || Some(b.size) == v.contents(p).map(<[u8]>::len)));
-            let wanted = scope.is_some() && within(p, scope);
             if v.is_dir(p) || v.contents(p).is_some() {
-                failing |= bad.is_some();
-                if !waiting && (write.is_none() || (wanted && !write.is_some_and(|w| within(w, scope)))) {
+                if write.is_some_and(|w| within(w, scope) || !within(p, scope)) {
+                    continue;
+                }
+                let mut left = left_in(v, p).peekable();
+                if !v.is_dir(p) && left.peek().is_some() {
+                    over = true;
+                    way = way.or_else(|| left.filter(|q| !waiting(q)).last());
+                    continue;
+                }
+                failing |= bad(p).is_some();
+                if !waiting(p) {
                     write = Some(p);
                 }
-            } else if !waiting {
+            } else if !waiting(p) {
                 gone = Some(p);
                 if !v.renamed(p) {
                     free = Some(p);
                 }
             }
         }
-        write.or(if failing { free } else { gone }).cloned()
+        write.or(if failing { free } else if over { way.or(free) } else { gone }).cloned()
     }
     fn forget(&mut self, path: &str) {
         // There is at most one (`done` forgets before it adds).
