@@ -47,9 +47,9 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("searchMove", &["recede", "drop", "cut"]),
     ("home", &["bento", "index"]),
     ("status", &["on", "off"]),
-    // The live voice header uses this choice everywhere. Missing values take Liquid, while
+    // The live voice header uses this choice everywhere. Missing values take Studio, while
     // explicit choices retain their original names.
-    ("agentLook", &["liquid", "ripple", "drop", "edge", "glow", "bars", "wave", "gauge", "lamp"]),
+    ("agentLook", &["studio", "edge", "glow", "bars", "wave", "gauge", "lamp"]),
     // Retained for the agent page's older drawings and saved settings. The header's only
     // style selector is agentLook in Settings > Agent.
     ("agentForm", &["edge", "voices", "line", "orb", "ring", "grain"]),
@@ -1015,12 +1015,12 @@ mod round26_tests {
     }
 
     #[test]
-    fn the_voice_header_defaults_to_liquid_and_accepts_every_style() {
+    fn the_voice_header_defaults_to_studio_and_accepts_every_style() {
         let mut s = Settings::default();
-        assert_eq!(s.get("agentLook"), "liquid");
+        assert_eq!(s.get("agentLook"), "studio");
         assert_eq!(s.get("edgeRows"), "two");
         assert!(s.put("edgeRows", "ramp"));
-        for style in ["liquid", "ripple", "drop", "edge", "glow", "bars", "wave", "gauge", "lamp"] {
+        for style in ["studio", "edge", "glow", "bars", "wave", "gauge", "lamp"] {
             assert!(s.put("agentLook", style));
             assert_eq!(s.get("agentLook"), style);
             assert_eq!(s.get("edgeRows"), "ramp");
@@ -1131,7 +1131,7 @@ mod bulk_read_tests {
     #[test]
     fn voice_header_reads_preserve_explicit_choices_and_default_missing_or_invalid_values() {
         for bulk in [false, true] {
-            for saved in [None, Some(""), Some("unknown"), Some("liquid"), Some("ripple"), Some("drop"), Some("edge"), Some("glow"), Some("bars"), Some("wave"), Some("gauge"), Some("lamp")] {
+            for saved in [None, Some(""), Some("unknown"), Some("studio"), Some("liquid"), Some("ripple"), Some("drop"), Some("edge"), Some("glow"), Some("bars"), Some("wave"), Some("gauge"), Some("lamp")] {
                 let mut kv = sample_kv();
                 // An older agentForm value remains independent of the system header.
                 kv.insert("fp.agentForm".into(), "orb".into());
@@ -1149,8 +1149,8 @@ mod bulk_read_tests {
                     }
                 });
                 let expected = match saved {
-                    Some("liquid" | "ripple" | "drop" | "edge" | "glow" | "bars" | "wave" | "gauge" | "lamp") => saved.unwrap(),
-                    _ => "liquid",
+                    Some("studio" | "edge" | "glow" | "bars" | "wave" | "gauge" | "lamp") => saved.unwrap(),
+                    _ => "studio",
                 };
                 assert_eq!(s.get("agentLook"), expected, "{saved:?}, bulk={bulk}");
                 assert_eq!(s.get("edgeRows"), "ramp", "the legacy three-row choice survives");

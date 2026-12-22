@@ -458,6 +458,7 @@ struct BandPress {
     down_ns: u64,
     sx: i32,
     sy: i32,
+    meter: bool,
     moved: bool,
 }
 
@@ -504,7 +505,8 @@ struct VoiceState {
     connecting: bool,
     thinking: bool,
     presence: f32,
-    listening: f32,
+    working: bool,
+    in_agent: bool,
     thought: f32,
     history_ms: f32,
     out_history: [u8; 12],
@@ -540,7 +542,7 @@ impl VoiceState {
         let muted = flags & VOICE_MUTED != 0;
         if active != self.active || muted != self.muted {
             self.dirty = true;
-            if !active && (!self.style.liquid() || self.reduced) {
+            if !active && (!self.style.inline() || self.reduced) {
                 self.out_env = 0.0;
                 self.in_env = 0.0;
                 if self.flash_env <= 0.01 {
@@ -550,12 +552,11 @@ impl VoiceState {
                 self.in_env = 0.0;
             }
         }
-        if !self.style.liquid() || self.reduced {
+        if !self.style.inline() || self.reduced {
             self.presence = active as u8 as f32;
-            self.listening = (active && !muted) as u8 as f32;
             self.thought = self.thinking as u8 as f32;
         }
-        if (!active && (!self.style.liquid() || self.reduced)) || self.connecting {
+        if (!active && (!self.style.inline() || self.reduced)) || self.connecting {
             self.out_history.fill(0);
             self.in_history.fill(0);
             self.out_env = 0.;
@@ -569,6 +570,16 @@ impl VoiceState {
         self.muted = muted;
         self.out_target = if active && !self.connecting { out_u8 as f32 * (1.0 / 255.0) } else { 0.0 };
         self.in_target = if active && !muted && !self.connecting { in_u8 as f32 * (1.0 / 255.0) } else { 0.0 };
+    }
+
+    // Studio already has its return gesture in the band. Close the full page
+    // directly into the edge without pausing at a second voice control.
+    fn needs_handle(&self) -> bool {
+        self.active && !self.style.inline()
+    }
+
+    fn meter_visible(&self) -> bool {
+        self.style.inline() && !self.in_agent && self.active
     }
 
     fn animating(&self) -> bool {
@@ -601,7 +612,7 @@ impl VoiceState {
             }
             self.dirty = true;
         }
-        if self.style.liquid() && !self.reduced {
+        if self.style.inline() && !self.reduced {
             // Keep the surface alive long enough for the last wave to drain.
             let follow = |x: &mut f32, on: bool, tau: f32| {
                 let target = on as u8 as f32;
@@ -609,7 +620,6 @@ impl VoiceState {
                 if (*x - target).abs() < 0.003 { *x = target; }
             };
             follow(&mut self.presence, self.active, if self.active { 84. } else { 92. });
-            follow(&mut self.listening, self.active && !self.muted, 75.);
             follow(&mut self.thought, self.thinking || self.connecting, 120.);
             self.dirty = true;
         }
@@ -622,7 +632,7 @@ impl VoiceState {
             };
             *env += (target - *env) * (1.0 - ui::expf(-dt_ms / tau));
         };
-        let drain = self.style.liquid() && self.presence > 0. && !self.active;
+        let drain = self.style.inline() && self.presence > 0. && !self.active;
         if self.active || drain {
             step_env(&mut self.out_env, self.out_target);
         } else {
@@ -648,7 +658,7 @@ impl VoiceState {
 
     fn render(&self) -> ui::VoiceRender {
         let mut view = ui::VoiceRender {
-            crests: [[0; 45]; 2],
+            trace: [0; 69], presence: self.presence, emphasis: 0., working: self.working,
             agent_mic_only: self.agent_mic_only,
             style: self.style,
             connecting: self.connecting,
@@ -657,7 +667,7 @@ impl VoiceState {
             thinking: self.thinking,
             out_history: self.out_history,
             in_history: self.in_history,
-            active: self.active || self.presence > 0.,
+            active: (self.active || self.presence > 0.) && !(self.style.inline() && self.in_agent),
             muted: self.active && self.muted,
             out_env: self.out_env,
             in_env: self.in_env,
@@ -665,8 +675,8 @@ impl VoiceState {
             flash_ear: self.flash_ear,
             flash_env: self.flash_env,
         };
-        if view.active && view.style.liquid() {
-            view.liquid_profile(self.presence, self.listening, self.thought, self.history_ms * 0.03);
+        if view.active && view.style.inline() {
+            view.meter(self.history_ms * 0.03, self.thought);
         }
         view
     }
@@ -1438,6 +1448,11 @@ impl Display {
     /// When Display's next pass is due, in milliseconds from `now` (None:
     /// only when called). `ring`: touches arrive by Touch's signal.
     #[cfg(test)]
+    pub fn agent_working(&self) -> bool {
+        self.notices.working()
+    }
+
+    #[cfg(test)]
     pub fn edge_visible(&self) -> bool {
         self.edge.visible()
     }
@@ -1459,7 +1474,7 @@ impl Display {
         if self.snapshot.state != SnapshotState::Idle {
             at(self.snapshot.until.saturating_sub(now).div_ceil(1_000_000).max(1) as u32);
         }
-        if self.notices.active() || !self.notices.printed.rect.is_empty() {
+        if self.notices.working() || self.notices.active() || !self.notices.printed.rect.is_empty() {
             at(self.notices.wake_ms(now, ISLAND_ANIM_MS));
         }
         if self.comp.pending.is_some() {
@@ -1474,7 +1489,7 @@ impl Display {
                 at((next.saturating_sub(now).div_ceil(1_000_000) as u32).clamp(1, ISLAND_ANIM_MS));
             }
         } else if self.focused && !self.off && self.voice.animating() {
-            at(if self.voice.style.liquid() { ISLAND_ANIM_MS } else { VOICE_ANIM_MS });
+            at(if self.voice.style.inline() { ISLAND_ANIM_MS } else { VOICE_ANIM_MS });
         }
         // over the app what moves on its own (the edge, the liquid) moves and is printed once a
         // panel frame: back at the next frame's start, or when the beam will have left the rows
@@ -1639,6 +1654,9 @@ impl Display {
             self.front_pid = front;
             self.notices.foreground(front);
         }
+        let in_agent = !band.installed && &band.title[..band.len] == b"AGENT";
+        self.voice.dirty |= self.voice.in_agent != in_agent;
+        self.voice.in_agent = in_agent;
         self.voice.update(m.tail[4], m.tail[5], m.tail[6], m.tail[7], m.data[31]);
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
         self.drop_top = m.tail[7] & 1 != 0;
@@ -1925,7 +1943,7 @@ impl Display {
         if let Some(p) = self.band_press.filter(|_| down && cfg!(band_over_app) && self.focused && self.ui.mode() == Mode::App) {
             let (dx, dy) = (x - p.sx, y - p.sy);
             // (decided by the first way it goes: one that went sideways first stays the band's)
-            if !p.moved && dy >= BAND_HANDOFF && dy > dx.abs() {
+            if !p.meter && !p.moved && dy >= BAND_HANDOFF && dy > dx.abs() {
                 self.band_press = None;
                 self.band_handed = true;
                 self.band_down = Some((p.sx, p.sy));
@@ -1979,7 +1997,8 @@ impl Display {
         if down {
             match &mut self.band_press {
                 None if (y as u32) < BAND_H => {
-                    self.band_press = Some(BandPress { down_ns: now, sx: x, sy: y, moved: false });
+                    let meter = self.voice.meter_visible() && x < 176;
+                    self.band_press = Some(BandPress { down_ns: now, sx: x, sy: y, meter, moved: false });
                 }
                 Some(p) => {
                     let dx = x - p.sx;
@@ -1992,6 +2011,17 @@ impl Display {
             }
         } else if let Some(p) = self.band_press.take() {
             let dt = now.saturating_sub(p.down_ns);
+            // The meter is read-only. A deliberate vertical stroke
+            // returns to the conversation or ends it, without a tap zone.
+            if p.meter {
+                if !self.voice.meter_visible() { return; }
+                let dy = y - p.sy;
+                if dy.abs() > (x - p.sx).abs() {
+                    if dy >= 72 { self.events |= EV_AGENT_OPEN; }
+                    if dy <= -38 { self.events |= EV_AGENT_AWAY; }
+                }
+                return;
+            }
             if dt >= HOLD_NS {
                 self.events |= EV_HOME;
             } else if dt <= VOICE_TAP_MAX_NS && !p.moved && (p.sy as u32) < BAND_H {
@@ -2001,6 +2031,7 @@ impl Display {
                     self.revoke_screen_share(true);
                     return;
                 }
+                if self.voice.style.inline() { return; }
                 let debounced = self.last_voice_tap_ns == 0 || now.saturating_sub(self.last_voice_tap_ns) >= VOICE_TAP_DEBOUNCE_NS;
                 if dx * dx + dy * dy <= VOICE_TAP_SLOP_SQ && debounced {
                     match ui::voice_ear_target(p.sx) {
@@ -2453,6 +2484,11 @@ impl Display {
             self.drop_dirty |= self.over_app && changed;
             self.comp.overlay = self.comp.overlay.bound(&self.notices.bounds());
         }
+        if self.voice.working != self.notices.working() {
+            self.voice.working = self.notices.working();
+            self.band_dirty = true;
+            self.voice.dirty = true;
+        }
         self.tell_usb(hw, now);
         // The hardware layer (planes.rs) off before system UI is drawn under
         // it, and while the Open Runtime is not in front or the screen is
@@ -2471,7 +2507,7 @@ impl Display {
     #[inline(never)]
     fn settle_edge(&mut self, mode: Mode, now: u64, fresh: bool) {
         let shown = self.over_app && self.focused && !self.off && mode == Mode::App;
-        if self.edge_on && shown && self.voice.active && matches!(self.droplet.phase, ui::droplet::SHOWN | ui::droplet::HELD) && &self.band.title[..self.band.len] != b"AGENT" {
+        if self.edge_on && shown && self.voice.needs_handle() && matches!(self.droplet.phase, ui::droplet::SHOWN | ui::droplet::HELD) && &self.band.title[..self.band.len] != b"AGENT" {
             if !self.edge.visible() {
                 self.edge_ns = now;
             }
@@ -2512,7 +2548,7 @@ impl Display {
         // movement into the edge)
         // (9 Dec: not on Home while the agent's key stands at its foot, Faceplate os/agentkey.js:
         // the key says what the agent does there, and a tap on it opens the agent)
-        let want = self.over_app && self.focused && !self.off && mode == Mode::App && ((self.voice.active && !self.voice.style.liquid()) || self.edge.draining()) && !agent_front && !self.key_home;
+        let want = self.over_app && self.focused && !self.off && mode == Mode::App && (self.voice.needs_handle() || self.edge.draining()) && !agent_front && !self.key_home;
         let before = (self.droplet.phase, self.droplet.visible(), self.droplet.waiting());
         self.droplet.set_top(self.drop_top);
         // the agent's page has left (its key, or the power key pressed twice): it runs back into
@@ -2523,8 +2559,8 @@ impl Display {
         let lip_closing = self.droplet.phase == ui::droplet::CLOSING;
         if self.agent_was_front && !agent_front && !lip_closing && self.over_app && self.focused && !self.off && mode == Mode::App {
             match self.droplet.tracked() {
-                Some((p, v)) => self.droplet.close_from(!self.voice.active, p, v),
-                None => self.droplet.close(!self.voice.active),
+                Some((p, v)) => self.droplet.close_from(!self.voice.needs_handle(), p, v),
+                None => self.droplet.close(!self.voice.needs_handle()),
             }
             // held until the app now in front has handed over a frame (what is given back around
             // the liquid comes from its surface, which until then holds the agent's last frame),
@@ -2546,7 +2582,7 @@ impl Display {
         }
         self.agent_was_front = agent_front;
         self.droplet.set_answered(self.island.answered);
-        if !self.voice.active {
+        if !self.voice.needs_handle() {
             self.droplet.go_too();
         }
         // (the liquid edge its form: calm from its first frame out, os/agent.js `show`; Studio's
@@ -2684,7 +2720,7 @@ impl Display {
         match m.value {
             LIP_HOLD if able && (agent_front || held) => {
                 now_print |= self.droplet.phase != ui::droplet::TRACK;
-                let _ = self.droplet.track(x.clamp(-2.0, 2.0), !self.voice.active);
+                let _ = self.droplet.track(x.clamp(-2.0, 2.0), !self.voice.needs_handle());
             }
             LIP_BACK if held => self.droplet.track_back(x, m.data[0] != 0),
             LIP_CLOSE if held => {

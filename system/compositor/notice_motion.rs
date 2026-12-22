@@ -105,9 +105,10 @@ impl Motion {
         }
     }
 
-    pub fn fold(&mut self, now: u64) {
-        self.expanded = false;
-        self.at = now;
+    // A decision arrives at its natural height. Only its opacity changes.
+    pub fn decision(&mut self) {
+        self.expanded = true;
+        self.reveal.x = PULL;
     }
 
     pub fn captured(&self) -> bool {
@@ -129,7 +130,6 @@ impl Motion {
     pub fn offset(&self) -> i32 {
         self.offset.x as i32
     }
-    pub fn progress(&self) -> f32 { (self.reveal.x / PULL).clamp(0., 1.) }
     pub fn translation(&self) -> f32 { self.offset.x }
     pub fn extra(&self) -> u32 {
         (self.reveal.x.clamp(0., PULL * 1.04) * self.extent as f32 / PULL + 0.5) as u32

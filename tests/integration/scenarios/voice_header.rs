@@ -112,7 +112,7 @@ fn a_failed_start_has_a_bounded_connecting_state() {
 
 #[test]
 fn style_motion_and_connecting_bits_do_not_overwrite_layout_or_island_bits() {
-    for (style, code) in [("edge", 0), ("", 6), ("unknown", 6), ("bars", 1), ("wave", 2), ("gauge", 3), ("lamp", 4), ("glow", 5), ("liquid", 6), ("ripple", 7), ("drop", 6)] {
+    for (style, code) in [("edge", 0), ("", 6), ("unknown", 6), ("bars", 1), ("wave", 2), ("gauge", 3), ("lamp", 4), ("glow", 5), ("studio", 6), ("liquid", 6), ("ripple", 6), ("drop", 6)] {
         for layout in 0..8 {
             for reduce in [false, true] {
                 for connecting in [false, true] {

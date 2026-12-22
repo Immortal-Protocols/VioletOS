@@ -44,10 +44,9 @@ pub struct Notices {
     pub printed: Frame,
     remaining: u64,
     clock: u64,
-    reduced: bool,
-    // Keep a confirmed offer on screen until Agent responds or the
-    // bounded handoff elapses. No further action can be sent meanwhile.
-    confirmation: u64,
+    // Passive work has no presentation, hit rectangle or place in the alert queue.
+    // A background Agent renews this lease every two seconds.
+    worker: Option<(u32, u64)>,
     staged: Option<(u32, [u8; 160], u32)>,
     open: Option<(u32, [u8; 8])>,
     feedback: u32,
@@ -78,7 +77,7 @@ pub fn store() -> Store {
 
 impl Notices {
     pub fn clear(&mut self) {
-        if self.active.is_none() && self.live.is_none() && self.staged.is_none() && self.events() == 0 && self.printed.rect.is_empty() {
+        if self.worker.is_none() && self.active.is_none() && self.live.is_none() && self.staged.is_none() && self.events() == 0 && self.printed.rect.is_empty() {
             return;
         }
         self.active = None;
@@ -86,7 +85,7 @@ impl Notices {
         self.hidden = false;
         self.waiting.fill(None);
         self.staged = None;
-        self.confirmation = 0;
+        self.worker = None;
         self.feedback = 0;
         self.open = None;
         self.motion = Motion::default();
@@ -144,11 +143,10 @@ impl Notices {
     }
 
     fn show(&mut self, note: Note, now: u64) {
-        self.confirmation = 0;
         self.layout = Layout::new(&note);
         self.active = Some(note);
         self.motion = Motion::enter(now, self.layout.compact());
-        self.motion.expanded = note.kind == NOTICE_OFFER;
+        if note.kind == NOTICE_OFFER { self.motion.decision(); }
         self.clock = now;
         self.remaining = if self.motion.expanded { READING } else { TIMEOUT };
     }
@@ -156,43 +154,26 @@ impl Notices {
     fn update_live(&mut self, note: Note, now: u64) {
         let same = self.live.is_some_and(|l| l.pid == note.pid);
         if note.kind == NOTICE_END {
+            self.stop_work(note.pid);
             if same { self.end_live(); }
             return;
         }
-        // Voice and builds displace playback. A choice outranks both.
-        if !same && self.live.is_some_and(|l| l.kind == NOTICE_OFFER ||
-            (l.kind == NOTICE_AGENT && note.kind != NOTICE_OFFER)) { return; }
+        if note.kind == NOTICE_AGENT {
+            if same { self.end_live(); }
+            self.worker = Some((note.pid, now + 6_000_000_000));
+            return;
+        }
+        if note.kind == NOTICE_OFFER { self.worker = None; }
+        if !same && self.live.is_some_and(|l| l.kind == NOTICE_OFFER) { return; }
         let continuing = self.live.is_some_and(|l|
             l.pid == note.pid && l.route == note.route && l.kind == note.kind);
         self.live = Some(note);
         if !continuing { self.hidden = false; }
         if self.hidden { return; }
         let Some(current) = self.active else { return self.show(note, now) };
-        if same && current.kind == NOTICE_OFFER && note.kind == NOTICE_AGENT && !self.motion.captured()
-            && !self.motion.leaving {
-            // Retain the exact expanded geometry while it closes. The
-            // controls are inert from the moment the choice goes away.
-            self.layout.fold(&note);
-            self.active = Some(note);
-            self.motion.fold(now);
-            self.confirmation = 0;
-            self.remaining = TIMEOUT;
-            return;
-        }
         if self.motion.leaving { return; }
         if current.kind == 0 {
             if note.kind == NOTICE_OFFER && !self.motion.captured() { self.motion.leave(); }
-        } else if same && current.kind == NOTICE_AGENT && !self.motion.captured() && !self.motion.expanded {
-            if continuing && current.text == note.text { return; }
-            // Morph directly from the last drawn job to the decision.
-            let mut next = Layout::new(&note);
-            next.from_job(&self.layout, now);
-            self.layout = next;
-            self.active = Some(note);
-            if note.kind == NOTICE_OFFER {
-                self.motion.expanded = true;
-                self.remaining = READING;
-            }
         } else if !continuing {
             // An old offer can never be confirmed by lifting on a newer one.
             self.motion.retire();
@@ -249,6 +230,7 @@ impl Notices {
     // surface and any queued group. Keep ownership through the final lift.
     pub fn foreground(&mut self, pid: u32) {
         if pid == 0 { return; }
+        self.stop_work(pid);
         if self.live.is_some_and(|n| n.pid == pid && n.kind != NOTICE_OFFER) { self.end_live(); }
         if self.active.is_some_and(|n| n.pid == pid && n.kind == 0) {
             self.motion.retire();
@@ -259,13 +241,22 @@ impl Notices {
         }
     }
 
+    fn stop_work(&mut self, pid: u32) {
+        if self.worker.is_some_and(|(id, _)| id == pid) { self.worker = None; }
+    }
+
+    pub fn working(&self) -> bool { self.worker.is_some() }
+
     pub fn active(&self) -> bool {
         self.active.is_some()
     }
     // A stationary live activity can stay for minutes. Wake for expiry
     // or the next input/update, without polling at animation frequency.
     pub fn wake_ms(&self, now: u64, frame_ms: u32) -> u32 {
-        if self.confirmation != 0 || (self.layout.working() && !self.reduced) { return frame_ms; }
+        let work = self.worker.map_or(u64::MAX, |(_, end)| end);
+        if self.active.is_none() && self.printed.rect.is_empty() {
+            return work.saturating_sub(now).div_ceil(1_000_000).clamp(1, 6000) as u32;
+        }
         if self.active.is_none() || !self.motion.settled() || self.printed != self.frame {
             return frame_ms;
         }
@@ -273,7 +264,7 @@ impl Notices {
             self.clock.saturating_add(self.remaining)
         } else { u64::MAX };
         let lease = self.live.map_or(u64::MAX, |n| n.posted.saturating_add(6_000_000_000));
-        deadline.min(lease).saturating_sub(now).div_ceil(1_000_000).clamp(1, 6000) as u32
+        work.min(deadline.min(lease)).saturating_sub(now).div_ceil(1_000_000).clamp(1, 6000) as u32
     }
     pub fn bounds(&self) -> Rect {
         self.frame.rect.bound(&self.printed.rect)
@@ -304,11 +295,7 @@ impl Notices {
                         _ => 0,
                     };
                 }
-                if self.feedback & EV_NOTICE_INSTALL != 0 {
-                    self.confirmation = self.clock + 320_000_000;
-                } else {
-                    self.motion.leave();
-                }
+                self.motion.leave();
             }
             Action::None => {}
         }
@@ -337,7 +324,9 @@ impl Notices {
     pub fn touch(&mut self, fresh: bool, x: i32, y: i32, down: bool, now: u64) -> bool {
         let hit = self.printed.hit(x, y);
         if fresh && self.printed.rect.contains(x, y) {
-            if self.confirmation != 0 || self.layout.folding { return true; }
+            // During a decision's fade, consume the contact through lift.
+            // Neither a new offer nor a fading key can inherit that press.
+            if self.layout.offer && (self.motion.leaving || !self.printed.ready()) { return true; }
             self.account(now);
             if self.active() && self.open.is_none() && !self.printed.rect.is_empty() {
                 if self.remaining == 0 {
@@ -360,28 +349,25 @@ impl Notices {
         if self.live.is_some_and(|n| now.saturating_sub(n.posted) >= 6_000_000_000) {
             self.end_live();
         }
-        if self.confirmation != 0 && now >= self.confirmation {
-            self.confirmation = 0;
-            self.motion.leave();
-        }
+        if self.worker.is_some_and(|(_, end)| now >= end) { self.worker = None; }
         if self.active() {
             self.account(now);
             if self.remaining == 0 && !self.motion.captured() {
-                if self.active.is_some_and(|n| n.kind != 0) {
+                if self.layout.offer {
+                    self.hidden = true;
+                    self.motion.leave();
+                } else if self.active.is_some_and(|n| n.kind != 0) {
                     self.motion.expanded = false;
                     self.remaining = TIMEOUT;
                 } else { self.motion.leave(); }
             }
             if !self.motion.captured() && !self.motion.expanded && self.waiting[0].is_some()
-                && self.active.is_some_and(|n| matches!(n.kind, NOTICE_LIVE | NOTICE_PLAYBACK | NOTICE_AGENT)) {
+                && self.active.is_some_and(|n| matches!(n.kind, NOTICE_LIVE | NOTICE_PLAYBACK)) {
                 self.motion.leave();
             }
             let h = self.layout.compact() + self.motion.extra() + 8;
             let a = self.motion.advance(now, h, self.layout.extra(), reduce);
             self.act(a);
-            if self.layout.folding && self.motion.settled() {
-                if let Some(note) = self.active { self.layout = Layout::new(&note); }
-            }
             if self.motion.gone(h) {
                 self.active = None;
                 if let Some(offer) = self.live.filter(|n| !self.hidden && n.kind == NOTICE_OFFER) {
@@ -401,9 +387,8 @@ impl Notices {
         if self.active.is_none() && !self.hidden {
             if let Some(live) = self.live { self.show(live, now); }
         }
-        self.reduced = reduce;
         let frame = if self.active() {
-            Frame::new(self.layout, &self.motion, now, reduce)
+            Frame::new(self.layout, &self.motion)
         } else {
             Frame::default()
         };

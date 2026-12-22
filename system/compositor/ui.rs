@@ -25,7 +25,7 @@ mod status_band;
 #[cfg(any(band_over_app, target_pointer_width = "64"))]
 pub(crate) mod prompt_type;
 pub(crate) use status_band::mix;
-pub use status_band::{paint_header, header_colors, HeaderColors, VoiceStyle, CORNER_ROWS};
+pub use status_band::{agent_mark, paint_header, header_colors, HeaderColors, VoiceStyle, CORNER_ROWS};
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
 pub use status_band::{paint_droplet, side_mask, DOTS_ACCENT};
@@ -48,8 +48,10 @@ const VOICE_GRID_COLS: usize = (VOICE_EAR_W as usize / VOICE_CELL as usize) + 1;
 /// Voice glow parameters passed from Display to `band_app`.
 #[derive(Clone, Copy, PartialEq)]
 pub struct VoiceRender {
-    /// Four-pixel samples of the two liquid edges, in quarter pixels.
-    pub crests: [[u8; 45]; 2],
+    pub trace: [i8; 69],
+    pub presence: f32,
+    pub emphasis: f32,
+    pub working: bool,
     pub agent_mic_only: bool,
     pub style: VoiceStyle,
     pub three: bool,
@@ -73,7 +75,7 @@ impl Default for VoiceRender { fn default() -> Self { Self::ZERO } }
 
 impl VoiceRender {
     /// No voice.
-    pub const ZERO: VoiceRender = VoiceRender { crests: [[0; 45]; 2], agent_mic_only: false, style: VoiceStyle::Edge, three: false, reduced: false, connecting: false, thinking: false, out_history: [0; 12], in_history: [0; 12], active: false, muted: false, out_env: 0.0, in_env: 0.0, clock_s: 0.0, flash_ear: 0, flash_env: 0.0 };
+    pub const ZERO: VoiceRender = VoiceRender { trace: [0; 69], presence: 0., emphasis: 0., working: false, agent_mic_only: false, style: VoiceStyle::Edge, three: false, reduced: false, connecting: false, thinking: false, out_history: [0; 12], in_history: [0; 12], active: false, muted: false, out_env: 0.0, in_env: 0.0, clock_s: 0.0, flash_ear: 0, flash_env: 0.0 };
 }
 
 /// Whether a touch in the trusted band hits the active screen-share indicator (tap to revoke).

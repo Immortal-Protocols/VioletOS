@@ -1640,7 +1640,7 @@ fn studio_voice_follows_both_channels_and_clears_the_edges() {
     };
     let side = |p: &Phone, right: bool| (0..128).flat_map(|y| (0..180).map(move |x|
         p.pixel(if right { W-1-x } else { x }, y))).collect::<Vec<_>>();
-    for style in 0..8 {
+    for style in 0..6 {
         send(&mut d, &mut p, 0, 0, 0, 0);
         let opt = style << 3 | 64;
         for _ in 0..16 { send(&mut d, &mut p, VOICE_ACTIVE, opt, 0, 0); }
@@ -4948,18 +4948,18 @@ fn activity(d: &mut Display, p: &mut Phone, pid: u32, route: u64, text: &str, ki
 #[test]
 fn notice_live_activity_yields_to_alerts_then_resumes_and_expires() {
     let (mut d, mut p) = phone(None);
-    activity(&mut d, &mut p, 9, 1, "Listening", NOTICE_AGENT);
+    activity(&mut d, &mut p, 18, 1, "Playing music", NOTICE_LIVE);
     advance_notice(&mut d, &mut p, 850);
     let compact = d.comp.scene.notice;
     assert!(compact.x0 > 180);
     activity(&mut d, &mut p, 9, 1, "Thinking", NOTICE_AGENT);
-    activity(&mut d, &mut p, 18, 1, "Playing music", NOTICE_LIVE);
     advance_notice(&mut d, &mut p, 550);
-    assert!(d.comp.scene.notice.x0 > 180);
+    assert_eq!(d.comp.scene.notice, compact);
+    assert!(d.agent_working());
     notify(&mut d, &mut p, 21, 5, "New message", false);
     for _ in 0..3 { advance_notice(&mut d, &mut p, 600); }
     assert!(d.comp.scene.notice.x0 < 180);
-    activity(&mut d, &mut p, 9, 1, "Listening", NOTICE_AGENT);
+    activity(&mut d, &mut p, 18, 1, "Playing music", NOTICE_LIVE);
     for _ in 0..9 { advance_notice(&mut d, &mut p, 600); }
     assert_eq!(d.comp.scene.notice, compact);
     advance_notice(&mut d, &mut p, 1000);
@@ -4984,20 +4984,24 @@ fn notice_install_requires_the_same_offer_and_a_dedicated_key() {
 }
 
 #[test]
-fn notice_hide_remains_quiet_across_refreshes_until_the_next_activity() {
+fn agent_work_never_owns_a_touch_or_displaces_an_alert() {
     let (mut d, mut p) = phone(None);
+    for phase in ["Queued", "Building", "Installing"] {
+        activity(&mut d, &mut p, 9, 1, phase, NOTICE_AGENT);
+        advance_notice(&mut d, &mut p, 1000);
+        assert!(d.agent_working());
+        assert!(d.comp.scene.notice.is_empty());
+        assert!(!finger(&mut d, &mut p, 350, 138, true).is_empty());
+        assert!(!finger(&mut d, &mut p, 350, 138, false).is_empty());
+        assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_NOTICE_OPEN, 0);
+    }
+    activity(&mut d, &mut p, 8, 0, "", NOTICE_END);
+    assert!(d.agent_working());
+    advance_notice(&mut d, &mut p, 6000);
+    assert!(!d.agent_working());
     activity(&mut d, &mut p, 9, 1, "Building", NOTICE_AGENT);
-    advance_notice(&mut d, &mut p, 1000);
-    assert!(finger(&mut d, &mut p, 350, 138, true).is_empty());
-    assert!(finger(&mut d, &mut p, 350, 20, false).is_empty());
-    advance_notice(&mut d, &mut p, 1000);
-    activity(&mut d, &mut p, 9, 1, "Installing", NOTICE_AGENT);
-    advance_notice(&mut d, &mut p, 1000);
-    assert!(d.comp.scene.notice.is_empty());
     activity(&mut d, &mut p, 9, 0, "", NOTICE_END);
-    activity(&mut d, &mut p, 9, 1, "Building", NOTICE_AGENT);
-    advance_notice(&mut d, &mut p, 1000);
-    assert!(!d.comp.scene.notice.is_empty());
+    assert!(!d.agent_working());
 }
 
 #[test]
@@ -5030,7 +5034,7 @@ fn notice_offer_later_never_confirms_and_cannot_be_renewed_into_view() {
     let compact = d.comp.scene.notice;
     activity(&mut d, &mut p, 9, 8, "Install Radio?", NOTICE_OFFER);
     advance_notice(&mut d, &mut p, 132);
-    assert!(d.comp.scene.notice.x0 < compact.x0 && d.comp.scene.notice.y1 > compact.y1);
+    assert!(compact.is_empty() && !d.comp.scene.notice.is_empty());
     advance_notice(&mut d, &mut p, 1000);
     assert!(tap(&mut d, &mut p, 515, 277).is_empty());
     let e = sync(&mut d, &mut p, SYNC_FOCUSED, "");
@@ -5042,68 +5046,83 @@ fn notice_offer_later_never_confirms_and_cannot_be_renewed_into_view() {
 }
 
 #[test]
-fn agent_offer_grows_once_and_folds_into_the_confirmed_job_without_a_gap() {
+fn agent_decision_has_no_moving_keys_or_action_during_a_fade() {
     let (mut d, mut p) = phone(None);
     activity(&mut d, &mut p, 9, 2, "Building", NOTICE_AGENT);
     advance_notice(&mut d, &mut p, 800);
-    let small = d.comp.scene.notice;
+    assert!(d.comp.scene.notice.is_empty());
     activity(&mut d, &mut p, 9, 8, "Install Field Notes?", NOTICE_OFFER);
-    let mut last = small;
+    advance_notice(&mut d, &mut p, 68);
+    let r = d.comp.scene.notice;
+    assert_eq!((r.x0, r.x1, r.y1), (40, 680, 352));
+    assert!(finger(&mut d, &mut p, 182, 262, true).is_empty());
     for _ in 0..60 {
         advance_notice(&mut d, &mut p, 17);
-        let r = d.comp.scene.notice;
-        assert!(r.y1 >= last.y1 && r.x0 <= last.x0 && r.y0 == small.y0);
-        last = r;
+        assert_eq!(d.comp.scene.notice, r);
     }
-    assert_eq!((last.x0, last.x1, last.y1), (40, 680, 384));
-    assert!(tap(&mut d, &mut p, 182, 290).is_empty());
+    assert!(finger(&mut d, &mut p, 182, 262, false).is_empty());
+    assert!(tap(&mut d, &mut p, 182, 146).is_empty());
+    assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & (EV_NOTICE_INSTALL | EV_NOTICE_OPEN), 0);
+    assert!(tap(&mut d, &mut p, 182, 262).is_empty());
     let e = sync(&mut d, &mut p, SYNC_FOCUSED, "");
     assert_ne!(e.arg & EV_NOTICE_INSTALL, 0);
     activity(&mut d, &mut p, 9, 2, "Installing", NOTICE_AGENT);
-    for i in 0..54 {
-        advance_notice(&mut d, &mut p, 17);
-        let r = d.comp.scene.notice;
-        assert!(r.y1 <= last.y1 && r.y1 >= small.y1 && r.x0 >= last.x0 && r.x0 <= small.x0);
-        if i == 1 {
-            assert!(tap(&mut d, &mut p, 182, 290).is_empty());
-            let e = sync(&mut d, &mut p, SYNC_FOCUSED, "");
-            assert_eq!(e.arg & (EV_NOTICE_INSTALL | EV_NOTICE_OPEN), 0);
-        }
-        last = r;
-    }
-    assert_eq!(last, small);
+    advance_notice(&mut d, &mut p, 45);
+    assert!(tap(&mut d, &mut p, 182, 262).is_empty());
+    assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & (EV_NOTICE_INSTALL | EV_NOTICE_OPEN), 0);
+    advance_notice(&mut d, &mut p, 550);
+    assert!(d.comp.scene.notice.is_empty() && d.agent_working());
 }
 
 #[cfg(band_over_app)]
 #[test]
-fn liquid_tail_drains_inside_the_ears_and_never_paints_on_the_camera() {
+fn studio_meter_preserves_the_camera_and_status_and_taps_do_nothing() {
     let (mut d, mut p) = phone(None);
     p.surface.fill(0xffffffff);
     show(&mut d, &mut p, Rect::new(0, 0, W, H));
-    for (style, shape) in [(6, 0), (7, 0), (6, 128)] {
-        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | SYNC_MIC);
-        m.tail[7] = 2 | (style << 3);
-        m.tail[4] = VOICE_ACTIVE;
-        m.tail[5] = 235;
-        m.data[31] = shape;
-        for _ in 0..38 {
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | SYNC_MIC);
+    m.tail[7] = 2 | (6 << 3);
+    m.data[24..28].copy_from_slice(&(0x8003_0111u32 | 82 << 18).to_le_bytes());
+    let picture = |p: &Phone, x0, x1| (0..72).flat_map(|y| (x0..x1).map(move |x| p.pixel(x, y))).collect::<Vec<_>>();
+    call(&mut d, &mut p, m);
+    advance_notice(&mut d, &mut p, 100);
+    let status = picture(&p, 176, W);
+    let idle = picture(&p, 0, 176);
+    m.tail[4] = VOICE_ACTIVE;
+    let mut states = Vec::new();
+    for (out, mic) in [(0, 0), (0, 251), (244, 0)] {
+        m.tail[5] = out;
+        m.tail[6] = mic;
+        for _ in 0..60 {
             p.now += 16_666_667;
             call(&mut d, &mut p, m);
         }
-        let area = |p: &Phone| (0..72).flat_map(|y| (0..180).map(move |x| p.pixel(x, y)))
-            .filter(|px| px & 255 < 100).count();
-        let talking = area(&p);
-        assert!(talking > 1800);
-        m.tail[4] = 0;
-        p.now += 16_666_667;
-        call(&mut d, &mut p, m);
-        assert!(area(&p) > talking / 2);
-        for _ in 0..42 {
-            advance_notice(&mut d, &mut p, 17);
-            assert!((0..72).all(|y| (288..432).all(|x| p.pixel(x, y) == 0xffffffff)));
-        }
-        assert_eq!(area(&p), 0);
+        assert!(picture(&p, 176, W) == status);
+        states.push(picture(&p, 0, 176));
     }
+    assert!(states[0] != states[1]);
+    assert!(states[1] != states[2]);
+    for x in [64, 150, 620] {
+        assert!(tap(&mut d, &mut p, x, 32).is_empty());
+        assert_eq!(call(&mut d, &mut p, m).arg & (EV_VOICE_LEFT | EV_VOICE_RIGHT | EV_AGENT_OPEN | EV_AGENT_AWAY), 0);
+    }
+    assert!(finger(&mut d, &mut p, 70, 30, true).is_empty());
+    assert!(finger(&mut d, &mut p, 70, 143, true).is_empty());
+    assert!(finger(&mut d, &mut p, 70, 159, false).is_empty());
+    assert_ne!(call(&mut d, &mut p, m).arg & EV_AGENT_OPEN, 0);
+    assert!(finger(&mut d, &mut p, 82, 61, true).is_empty());
+    assert!(finger(&mut d, &mut p, 82, 2, true).is_empty());
+    assert!(finger(&mut d, &mut p, 82, 2, false).is_empty());
+    assert_ne!(call(&mut d, &mut p, m).arg & EV_AGENT_AWAY, 0);
+    // Losing the session mid-stroke must never hand a partial drag to the app.
+    assert!(finger(&mut d, &mut p, 70, 30, true).is_empty());
+    m.tail[4] = 0;
+    call(&mut d, &mut p, m);
+    assert!(finger(&mut d, &mut p, 70, 144, true).is_empty());
+    assert!(finger(&mut d, &mut p, 70, 159, false).is_empty());
+    assert_eq!(call(&mut d, &mut p, m).arg & (EV_AGENT_AWAY | EV_AGENT_OPEN), 0);
+    for _ in 0..44 { advance_notice(&mut d, &mut p, 17); }
+    assert!(picture(&p, 0, 176) == idle);
 }
 
 #[test]

@@ -15,12 +15,11 @@ pub enum VoiceStyle {
     Gauge,
     Lamp,
     Glow,
-    Liquid,
-    Ripple,
+    Studio,
 }
 
 impl VoiceStyle {
-    pub fn liquid(self) -> bool { matches!(self, Self::Liquid | Self::Ripple) }
+    pub fn inline(self) -> bool { self == Self::Studio }
 
     pub fn decode(flags: u8) -> Self {
         match (flags >> 3) & 7 {
@@ -29,8 +28,7 @@ impl VoiceStyle {
             3 => Self::Gauge,
             4 => Self::Lamp,
             5 => Self::Glow,
-            6 => Self::Liquid,
-            7 => Self::Ripple,
+            6 => Self::Studio,
             _ => Self::Edge,
         }
     }
@@ -177,9 +175,8 @@ fn wave(p: &mut Pen<impl Hardware>, mirror: bool, level: f32, t: f32, color: u32
 
 // A capsule in a U-shaped cradle. Leave a gap on either side of the
 // diagonal so the slash stays visible on both light and dark surfaces.
-fn microphone_off(p: &mut Pen<impl Hardware>, ink: u32) {
+fn microphone_off(p: &mut Pen<impl Hardware>, ink: u32, x0: i32) {
     use super::super::sqrtf;
-    let x0 = W as i32 - 76;
     for y in 11.max(p.clip.y0)..54.min(p.clip.y1) {
         let dy = y as f32 + 0.5 - 32.;
         for x in -20..20 {
@@ -199,10 +196,7 @@ fn microphone_off(p: &mut Pen<impl Hardware>, ink: u32) {
 
 pub(super) fn paint(p: &mut Pen<impl Hardware>, v: &VoiceRender, ink: u32, left_ink: u32, accent: u32) {
     if v.muted {
-        microphone_off(p, ink);
-    }
-    if v.style.liquid() {
-        return liquid(p, v, left_ink, ink);
+        microphone_off(p, ink, W as i32 - 76);
     }
     if v.connecting {
         // A pending connection carries no microphone or playback levels.
@@ -288,79 +282,67 @@ pub(super) fn paint(p: &mut Pen<impl Hardware>, v: &VoiceRender, ink: u32, left_
                 );
             }
             VoiceStyle::Lamp => disc_rows(p, x + 58., 32., 5. + 12. * level, color, 1., 72),
-            VoiceStyle::Edge | VoiceStyle::Glow | VoiceStyle::Ripple | VoiceStyle::Liquid => {}
+            VoiceStyle::Edge | VoiceStyle::Glow | VoiceStyle::Studio => {}
         }
     }
 }
 
-// Sample once per frame. Display can ask for the same header a scanline
-// at a time. Trigonometry, phase and audio interpolation stay off that path.
+// One fine trace in the time slot. The source is the 30 Hz envelope,
+// interpolated on Display's clock. Only real sound can raise a crest.
+// At silence both ends settle into the same straight hairline.
 impl VoiceRender {
-    pub fn liquid_profile(&mut self, presence: f32, mic: f32, thought: f32, fraction: f32) {
-        let ease = |s: f32| smooth(s.clamp(0., 1.));
-        let bell = |x: f32| { let t = (1. - x * x).max(0.); t * t * t };
-        let t = if self.reduced { 0. } else { self.clock_s };
-        for side in 0..2 {
-            let history = if side == 0 { self.out_history } else { self.in_history };
-            let now = if side == 0 { self.out_env } else { self.in_env };
-            let opening = ease(if side == 0 { presence } else { mic.min(presence) });
-            let tap = if self.flash_ear as usize == side + 1 && !self.reduced { self.flash_env } else { 0. };
-            let phase = t * 5.6 + side as f32 * 0.87;
-            for (i, depth) in self.crests[side].iter_mut().enumerate() {
-                let x = i as f32 * 4.;
-                // Interpolate across the 30 Hz history clock. The syllable
-                // moves in from the corner even when reports arrive in bursts.
-                let lag = (x * 0.044 + 1. - fraction).clamp(0., 10.999);
-                let j = lag as usize;
-                let a = history[11 - j] as f32;
-                let b = history[10 - j] as f32;
-                let sample = (a + (b - a) * (lag - j as f32)) / 255.;
-                let mut power = (0.68 * sample + 0.32 * now).clamp(0., 1.);
-                if side == 0 {
-                    power = power.max(thought * (0.36 + 0.15 * sinf(t * 3.8 - x * 0.031)));
-                }
-                if self.reduced { power = if power > 0.12 { 0.6 } else { 0. }; }
-                let wave = sinf(phase - x * 0.055);
-                let drift = sinf(phase * 0.57 - x * 0.031);
-                let h = if self.style == VoiceStyle::Ripple {
-                    let mask = bell((x - 85.) / 85.);
-                    mask * (10. + power * (29. + 13. * wave + 5. * drift))
-                        + 10. * power * bell((x - 135.) / 43.)
-                } else if self.three {
-                    // A single rounded drop hanging from the glass.
-                    let c = 94. + (6. * drift + 4. * wave) * power;
-                    (12. + (36. + 6. * drift) * power) * bell((x - c) / (48. + 22. * power))
-                        + 4. * bell((x - 94.) / 83.)
-                } else {
-                    // A continuous meniscus around the outside corner.
-                    let foot = (1. - x / 58.).max(0.);
-                    let lip = (1. - x / 176.).max(0.);
-                    51. * foot * foot * foot + (9. + 6. * power) * lip * lip
-                        + (5. + power * (28. + 7. * wave + 4. * drift)) *
-                            bell((x - 70. - 14. * power * drift) / (70. + 12. * power))
-                        + 7. * power * bell((x - 124.) / 49.)
-                };
-                *depth = (4. * opening * (h * (1. - 0.15 * tap)).min(63.) + 0.5) as u8;
-            }
+    pub fn meter(&mut self, fraction: f32, thinking: f32) {
+        let phase = self.clock_s * 7.2;
+        for (i, dy) in self.trace.iter_mut().enumerate() {
+            let u = i as f32 / 68.;
+            let x = 2. * u - 1.;
+            let kernel = 1. - x * x;
+            let sample = |h: &[u8; 12], distance: f32| {
+                let lag = (distance * 6. + 1. - fraction).max(0.);
+                let n = lag as usize;
+                let a = h[11 - n] as f32;
+                let b = h[10 - n] as f32;
+                (a + (b - a) * (lag - n as f32)) / 255.
+            };
+            let y = if self.reduced {
+                if self.in_env.max(self.out_env) > 0.15 { 0.65 * sinf(x * 5.) } else { 0. }
+            } else {
+                let mic = sample(&self.in_history, u);
+                let reply = sample(&self.out_history, 1. - u);
+                (mic * sinf(x * 6.5 - phase) + reply * sinf(x * 6.5 + phase)) / (mic + reply).max(1.)
+            };
+            *dy = (y * kernel * kernel * 68.) as i8;
         }
+        self.emphasis = if self.reduced { 1. } else {
+            0.5 + 0.5 * thinking.max((self.out_env * 2.).min(1.))
+        };
     }
 }
 
-fn liquid(p: &mut Pen<impl Hardware>, v: &VoiceRender, left: u32, right: u32) {
-    for (side, ink) in [left, right].into_iter().enumerate() {
-        let crest = &v.crests[side];
-        for i in 0..crest.len() - 1 {
-            let y0 = crest[i] as f32 * 0.25;
-            let y1 = crest[i + 1] as f32 * 0.25;
-            if y0.max(y1) <= p.clip.y0 as f32 { continue; }
-            for k in 0..4 {
-                let x = (i * 4 + k) as i32;
-                let x = if side == 0 { x } else { W as i32 - x - 1 };
-                let height = y0 + (y1 - y0) * (k as f32 + 0.5) * 0.25;
-                for y in p.clip.y0..p.clip.y1.min(height as u32 + 1) {
-                    over(p, x, y as i32, ink, (height - y as f32).min(1.));
+pub(super) fn studio(p: &mut Pen<impl Hardware>, v: &VoiceRender, ink: u32) {
+    if p.clip.y0 >= 56 { return; }
+    if v.muted {
+        microphone_off(p, ink, 80);
+    } else {
+        // Signed distance to the nearest segment. Composite each pixel
+        // once, including on the steep edges of a syllable.
+        for i in 0..=68 {
+            let mid = 32. + v.trace[i] as f32 * 0.25;
+            let top = (mid as u32).saturating_sub(9).max(p.clip.y0);
+            let end = (mid as u32 + 10).min(p.clip.y1);
+            for y in top..end {
+                let mut best = 9.0f32;
+                for j in i.saturating_sub(3)..(i + 3).min(68) {
+                    let dx = i as f32 - j as f32;
+                    let dy = y as f32 - 31.5 - v.trace[j] as f32 * 0.25;
+                    let rise = (v.trace[j+1] - v.trace[j]) as f32 * 0.25;
+                    let t = ((dx + rise * dy) / (1. + rise * rise)).clamp(0., 1.);
+                    best = best.min((dx - t) * (dx - t) + (dy - rise * t) * (dy - rise * t));
                 }
+                let a = (2.28 - super::super::sqrtf(best)).clamp(0., 1.);
+                if a > 0. { over(p, 48 + i as i32, y as i32, ink, a * v.presence); }
             }
         }
     }
+    super::agent_mark(p, 128, 10, ink, (v.presence * v.emphasis * 256.) as u32);
 }

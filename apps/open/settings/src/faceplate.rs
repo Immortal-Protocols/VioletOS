@@ -577,7 +577,11 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                     }).collect(),
                     lamps: Vec::new(),
                 },
-                Part::Note("The left corner follows the agent’s voice. The right follows yours. Tap the right corner to mute or unmute, and the left to end. Privacy indicators stay visible."),
+                Part::Note(if s.is("agentLook", "studio") {
+                    "During a call, pull down from the voice meter to return to Agent. Swipe up from it to end the call."
+                } else {
+                    "The left corner follows Agent’s voice. The right follows yours. Tap right to mute or unmute, left to end."
+                }),
                 seg("edgeRows", "Edge rows", Some("Used by Edge. Two rows of dots, or a ramp of three that thin out toward the screen.")),
             ]
         }
@@ -3812,16 +3816,16 @@ mod tests {
         let _held = look::hold_worn();
         let st = Status::default();
         for form in ["faceplate", "studio"] {
-            for chosen in ["liquid", "ripple", "drop", "edge", "glow", "bars", "wave", "gauge", "lamp"] {
+            for chosen in ["studio", "edge", "glow", "bars", "wave", "gauge", "lamp"] {
                 look::wear(look::settings_from(&[("form", form), ("agentLook", chosen), ("edgeRows", "ramp")]));
                 assert!(page(Page::Root, &st).iter().any(|p| matches!(p,
                     Part::Rows { rows, .. } if rows.iter().any(|(_, a)| *a == Act::Open(Page::Agent))
                 )), "Agent is reachable in {form}");
                 let parts = page(Page::Agent, &st);
                 let Part::Rows { rows, .. } = parts.iter().find(|p| matches!(p, Part::Rows { label: Some("Voice animation"), .. })).unwrap() else { unreachable!() };
-                assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Liquid", "Ripple", "Drop", "Edge", "Glow", "Bars", "Wave", "Gauge", "Lamp"]);
+                assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Studio", "Edge", "Glow", "Bars", "Wave", "Gauge", "Lamp"]);
                 assert_eq!(rows.iter().filter(|(r, _)| r.trail == Trail::Check(true)).count(), 1);
-                for ((row, act), style) in rows.iter().zip(["liquid", "ripple", "drop", "edge", "glow", "bars", "wave", "gauge", "lamp"]) {
+                for ((row, act), style) in rows.iter().zip(["studio", "edge", "glow", "bars", "wave", "gauge", "lamp"]) {
                     assert_eq!(*act, Act::Set("agentLook", style.into()));
                     assert_eq!(row.trail, Trail::Check(style == chosen));
                 }

@@ -98,7 +98,7 @@ impl VoiceUi {
 pub fn options(layout: u8, style: &str, reduce: bool, connecting: bool) -> u8 {
     let style = match style.trim() {
         "bars" => 1, "wave" => 2, "gauge" => 3, "lamp" => 4, "glow" => 5,
-        "edge" => 0, "ripple" => 7, _ => 6, // Liquid, Drop or an unset preference
+        "edge" => 0, _ => 6, // Studio, including unset and retired preferences
     };
     layout & 7 | style << 3 | (reduce as u8) << 6 | (connecting as u8) << 7
 }

@@ -195,6 +195,20 @@ fn glyph_over(p: &mut Pen<impl Hardware>, at: usize, w: usize, h: usize, x: u32,
     }
 }
 
+// One still pose rendered by the same engine as the Agent page. This
+// belongs to the trusted atlas, never to an app-supplied pixel buffer.
+pub fn agent_mark(p: &mut Pen<impl Hardware>, x: u32, y: u32, ink: u32, share: u32) {
+    const MARK: &[u8; 44 * 44] = include_bytes!("agent-ring.alpha");
+    for sy in y.max(p.clip.y0)..(y + 44).min(p.clip.y1) {
+        let Some((first, row)) = p.span(sy, x, x + 44) else { continue };
+        let start = ((sy - y) * 44 + first - x) as usize;
+        for (dst, &a) in row.iter_mut().zip(&MARK[start..]) {
+            let alpha = a as u32 * share >> 8;
+            if alpha > 0 { *dst = blend(*dst, ink, alpha); }
+        }
+    }
+}
+
 #[path = "voice_corners.rs"]
 mod voice_corners;
 pub use voice_corners::{VoiceStyle, CORNER_ROWS};
@@ -301,12 +315,12 @@ pub fn number_ink(ink: u32) -> u32 {
 
 /// The time, h:mm without a leading nought, from the band's inset: tabular figures, each at
 /// the whole device px nearest its place (the reference's text lands within half a px of it).
-fn time(p: &mut Pen<impl Hardware>, minute: u32, ink: u32) {
+fn time(p: &mut Pen<impl Hardware>, minute: u32, ink: u32, share: u32) {
     let (hour, minute) = (minute / 60, minute % 60);
     let chars = [(hour / 10) as u8, (hour % 10) as u8, 10, (minute / 10) as u8, (minute % 10) as u8];
     let mut pen = INSET * 16;
     for &c in &chars[if hour >= 10 { 0 } else { 1 }..] {
-        glyph_over(p, TIME_AT + c as usize * TIME_W * TIME_H, TIME_W, TIME_H, (pen + 8) / 16, GAP, ink, 256);
+        glyph_over(p, TIME_AT + c as usize * TIME_W * TIME_H, TIME_W, TIME_H, (pen + 8) / 16, GAP, ink, share);
         pen += if c == 10 { COLON_ADV } else { TIME_ADV };
     }
 }
@@ -418,10 +432,20 @@ pub fn paint_over_on(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, v
 pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, palette: HeaderColors, studio: bool, ground: Option<u32>) {
     let adapt = |ink| if studio && ink == colors::INK_1 { STUDIO_INK } else { ink };
     let ink = adapt(palette.right);
-    if voice.active {
-        voice_corners::paint(p, voice, ink, adapt(palette.left), palette.accent);
-    } else if status & (1 << 31) != 0 {
-        time(p, (status & 0xffff).min(1439), adapt(palette.left));
+    let left = adapt(palette.left);
+    let inline = voice.active && voice.style.inline();
+    let valid = status & (1 << 31) != 0;
+    if inline {
+        let alpha = (voice.presence * 256.) as u32;
+        if valid && alpha < 128 { time(p, (status & 0xffff).min(1439), left, 256 - 2 * alpha); }
+        voice_corners::studio(p, voice, left);
+    } else if voice.active {
+        voice_corners::paint(p, voice, ink, left, palette.accent);
+    } else {
+        if valid { time(p, (status & 0xffff).min(1439), left, 256); }
+        if voice.working { agent_mark(p, 128, 10, left, 256); }
+    }
+    if valid && (!voice.active || inline) {
         // each thing 8 left of the one after it (the band's gap), from the battery's left end
         // (as wide as its figure)
         let (bat_x, ..) = battery_box_in((status >> 18) & 0x7f, status & ST_CHARGING != 0, studio);

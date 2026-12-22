@@ -93,18 +93,12 @@ fn string(bytes: &[u8]) -> &[u8] {
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Layout {
-    // The Agent header is fixed. Use this slot for its outgoing phase.
-    title_or_prior: Line,
+    title: Line,
     summary: Line,
     same_line: bool,
     pub(super) margin: u32,
     playback: bool,
-    offer: bool,
-    agent: bool,
-    pub folding: bool,
-    mark: u32,
-    prior_mark: u32,
-    changed: u64,
+    pub(super) offer: bool,
     live: bool,
     count: Line,
     // Text has an 80-byte budget across all lines. Keep offsets into a
@@ -122,8 +116,7 @@ impl Layout {
         let large = note.large;
         let offer = note.kind == super::NOTICE_OFFER;
         let live = note.kind != 0 && !offer;
-        let agent = offer || note.kind == super::NOTICE_AGENT;
-        let mut out = Self { large, offer, agent, live, playback: note.kind == super::NOTICE_PLAYBACK, ..Self::default() };
+        let mut out = Self { large, offer, live, playback: note.kind == super::NOTICE_PLAYBACK, ..Self::default() };
         let mut name = [0; 30];
         let prefix: &[u8] = if note.installed { b"Installed " } else { b"" };
         name[..prefix.len()].copy_from_slice(prefix);
@@ -141,28 +134,25 @@ impl Layout {
             out.count = Line::fit(string(&count), 180, large, true);
         }
         let room = RIGHT - TEXT - DISCLOSURE - 20 - width(out.count.text(), large);
-        if !agent { out.title_or_prior = Line::fit(string(&name), room, true, true); }
+        if !offer { out.title = Line::fit(string(&name), room, true, true); }
         let mut body = string(&note.text);
         // One readable line at rest. A downloaded app always keeps its
         // origin, even if it supplies a misleading activity label.
-        let brief = if note.installed { string(&name) } else if offer { b"App ready" } else { body };
-        let chrome = if live || agent { 128 } else { 194 };
+        let brief = if note.installed { string(&name) } else { body };
+        let chrome = if live || offer { 128 } else { 194 };
         out.summary = Line::fit(brief, RIGHT - LEFT - chrome, large, true);
         let text_width = width(out.summary.text(), large);
         let w = (text_width + chrome).clamp(246, RIGHT - LEFT);
-        // Centre the complete group (40px mark, 22px space, label).
-        out.mark = (W - text_width - 62) / 2 + 20;
-        // One consistent compact width for all short Agent phases.
-        out.margin = (W - if agent { w.max(if large { 350 } else { 302 }) } else { w }) / 2;
+        out.margin = (W - w) / 2;
         let mut end = 0;
         for i in 0..out.lines.len() {
             if body.is_empty() {
                 break;
             }
             // Reserve an ellipsis on line one. Its words never reflow during a hold.
-            let room = RIGHT - TEXT - if i == 0 { DISCLOSURE } else { 36 };
-            let ellipsis = if i == 0 && width(body, large) > room { width(b"...", large) } else { 0 };
-            let line = Line::fit(body, room - ellipsis, large, i == out.lines.len() - 1);
+            let room = if offer { 500 } else { RIGHT - TEXT - if i == 0 { DISCLOSURE } else { 36 } };
+            let ellipsis = if !offer && i == 0 && width(body, large) > room { width(b"...", large) } else { 0 };
+            let line = Line::fit(body, room - ellipsis, large || offer, i == out.lines.len() - 1);
             let start = end;
             end += line.len;
             out.body.as_flattened_mut()[start..end].copy_from_slice(line.text());
@@ -184,32 +174,19 @@ impl Layout {
         }
     }
     pub fn compact(&self) -> u32 {
-        if self.agent { return if self.large { 104 } else { 88 }; }
+        if self.offer { return self.buttons() + self.key() + self.pad(); }
         if self.large { 104 } else if self.live { 88 } else { 96 }
     }
     fn header(&self) -> u32 {
-        if self.large { 152 } else { 140 }
+        if self.offer { if self.large { 126 } else { 116 } } else if self.large { 152 } else { 140 }
     }
     fn buttons(&self) -> u32 {
         self.header() + self.leading() * self.n.saturating_sub(1)
     }
     fn key(&self) -> u32 {
-        if self.large { 126 } else if self.agent { 120 } else { KEY }
+        if self.large { 126 } else if self.offer { 112 } else { KEY }
     }
-    fn pad(&self) -> u32 { if self.agent { 36 } else { PAD } }
-    pub fn from_job(&mut self, old: &Self, now: u64) {
-        self.title_or_prior = old.summary;
-        self.prior_mark = old.mark;
-        self.changed = now;
-    }
-    pub(super) fn fold(&mut self, job: &super::Note) {
-        self.folding = true;
-        let next = Self::new(job);
-        self.summary = next.summary;
-        self.mark = next.mark;
-        self.changed = 0;
-    }
-    pub fn working(&self) -> bool { self.agent && !self.offer }
+    fn pad(&self) -> u32 { if self.offer { 36 } else { PAD } }
     pub fn extra(&self) -> u32 {
         self.buttons() + self.key() + self.pad() - self.compact()
     }
@@ -222,12 +199,6 @@ pub struct Frame {
     inset: u32,
     reveal: u32,
     pub layout: Layout,
-    // Continuous contour, independent of the enclosing damage rectangle.
-    side: f32,
-    bottom: f32,
-    phase: f32,
-    content: u32,
-    change: u32,
     pressed: Target,
 }
 
@@ -238,45 +209,30 @@ impl Default for Frame {
             opacity: 0,
             inset: 0,
             reveal: 0,
-            layout: Layout::default(), side: 0., bottom: 0., phase: 0., content: 0, change: 0,
+            layout: Layout::default(),
             pressed: Target::Outside,
         }
     }
 }
 
 impl Frame {
-    pub fn new(layout: Layout, motion: &super::motion::Motion, now: u64, reduce: bool) -> Self {
-        if layout.agent {
-            let compact = layout.compact() as f32;
-            let t = motion.progress();
-            let dy = motion.translation();
-            let away = (-dy / (compact + t * layout.extra() as f32 + 8.)).clamp(0., 1.);
-            let amount = 1. - away;
-            let reveal = t * smooth(amount);
-            // Expand out from the middle. Keep the baseline fixed on entry
-            // and withdrawal so the type never chases the last pixel.
-            let u = 1. - reveal;
-            let width = 1. - u * u * u;
-            let rest = layout.margin as f32;
-            let edge = rest - (rest - 40.) * width;
-            let side = edge + (W as f32 * 0.5 - 72. - edge) * away * away;
-            let top = TOP + (dy.max(0.) + 0.5) as u32;
-            let bottom = top as f32 + compact * (1. - 0.65 * away) + layout.extra() as f32 * reveal;
-            let opacity = (smooth(amount * 2.2) * 256.) as u32;
-            let content = (smooth(1. - away * 2.6) * 256.) as u32;
-            let change = if reduce || layout.changed == 0 { 256 } else {
-                (now.saturating_sub(layout.changed) / 860_000).min(256) as u32
-            };
-            let x = side as u32;
-            let rect = if opacity == 0 { Rect::default() } else {
-                Rect::new(x, top, W - x, (bottom + 0.999) as u32)
-            };
+    pub(super) fn ready(&self) -> bool { self.reveal == 256 && !self.rect.is_empty() }
+
+    pub fn new(layout: Layout, motion: &super::motion::Motion) -> Self {
+        if layout.offer {
+            let h = layout.compact();
+            let offset = motion.translation();
+            let distance = (-offset / (h + 8) as f32).clamp(0., 1.);
+            // Draw a single, full-size prompt, never a button morph. A
+            // deliberate upward swipe fades it in place clear of the band.
+            // Cover the app title before ink appears over it. Reverse the
+            // same sequence on release, with no reflow or rescaling.
+            let opacity = (smooth((1. - distance) / 0.64) * 256.) as u32;
+            let reveal = (smooth((0.40 - distance) / 0.36) * 256.) as u32;
+            let top = TOP + offset.max(0.) as u32;
             return Self {
-                layout, rect, side, bottom, opacity, content, change, inset: 0, reveal: (reveal * 256. + 0.5) as u32,
-                pressed: motion.pressed(),
-                phase: if reduce || reveal >= 1. || (layout.offer && !layout.folding && layout.changed == 0) { 0. } else {
-                    (now % 2_400_000_000) as f32 * (core::f32::consts::TAU / 2_400_000_000.)
-                },
+                rect: if opacity == 0 { Rect::default() } else { Rect::new(40, top, W - 40, top + h) },
+                layout, opacity, reveal, pressed: motion.pressed(), inset: 0,
             };
         }
         let extra = motion.extra();
@@ -299,7 +255,7 @@ impl Frame {
             rect: if opacity == 0 { Rect::default() } else {
                 Rect::new(x, top, W - x, top + height - inset)
             },
-            opacity, side: 0., bottom: 0., phase: 0., content: 0, change: 0,
+            opacity,
             inset,
             reveal,
             layout,
@@ -315,14 +271,10 @@ impl Frame {
         let y = self.rect.y0 + self.layout.buttons() - self.inset;
         let pad = self.layout.pad();
         let room = self.rect.y1.saturating_sub(y + pad).min(key);
-        if self.layout.agent {
-            // Both keys have one stable position. Reveal their ink as a pair
-            // once there is enough room, without stretching the labels.
-            let share = (smooth((room as f32 - 62.) / (key - 62) as f32) * 256.) as u32;
+        if self.layout.offer {
             let left = if first { 40 + pad } else { W / 2 + GAP / 2 };
             let right = if first { W / 2 - GAP / 2 } else { W - 40 - pad };
-            let d = (key - room) / 2;
-            return (Rect::new(left, y + d, right, y + key - d), share);
+            return (Rect::new(left, y, right, y + key), self.reveal);
         }
         let share = (room.saturating_sub(54) * 256) / (key - 54);
         let inset = (256 - share) * 4 / 256 + if self.pressed == target { 4 } else { 0 };
@@ -335,7 +287,7 @@ impl Frame {
         if !self.rect.contains(x, y) {
             return Target::Outside;
         }
-        if (self.layout.offer || (!self.layout.live && x >= (self.rect.x1 - DISCLOSURE) as i32))
+        if !self.layout.offer && !self.layout.live && x >= (self.rect.x1 - DISCLOSURE) as i32
             && y < (self.rect.y0 + self.layout.header().min(self.rect.y1 - self.rect.y0) - self.inset) as i32 {
             return Target::Toggle;
         }
@@ -345,9 +297,9 @@ impl Frame {
                 return t;
             }
         }
-        if y >= (self.rect.y0 + self.layout.buttons() - self.inset) as i32 {
+        if self.layout.offer || y >= (self.rect.y0 + self.layout.buttons() - self.inset) as i32 {
             Target::Outside
-        } else if self.layout.offer { Target::Toggle } else { Target::Body }
+        } else { Target::Body }
     }
 
     pub fn row<B: Hardware>(&self, p: &mut Pen<B>, y: u32) {
@@ -356,57 +308,24 @@ impl Frame {
         let height = self.rect.y1 - self.rect.y0;
         let radius = (height / 2).min(ROW_RADIUS);
         let tile = if self.pressed == Target::Body { DOWN } else { TILE };
-        if l.agent {
-            contour(p, y, self.side, self.rect.y0 as f32, W as f32 - self.side, self.bottom,
-                56., self.opacity, tile);
-        } else {
-            contour(p, y, self.rect.x0 as f32, self.rect.y0 as f32, self.rect.x1 as f32,
-                self.rect.y1 as f32, radius as f32, self.opacity, tile);
-        }
+        contour(p, y, self.rect.x0 as f32, self.rect.y0 as f32, self.rect.x1 as f32,
+            self.rect.y1 as f32, if l.offer { 52. } else { radius as f32 }, self.opacity, tile);
         let progress = self.reveal.min(256);
-        let header = (l.compact() + (l.header() - l.compact()) * progress / 256) - self.inset;
+        let header = if l.offer { l.header() } else { (l.compact() + (l.header() - l.compact()) * progress / 256) - self.inset };
         let mid = self.rect.y0 + header / 2;
         let top = mid as i32 - 42;
         let iy = y as i32 - mid as i32;
         let icon_mid = self.rect.x0 + 48 + 16 * progress / 256;
         let expanded = (progress.saturating_sub(140) * 256 / 82).min(256);
-        let opacity = self.opacity * (self.opacity.saturating_sub(152) * 256 / 104) / 256;
+        let opacity = if l.offer { self.reveal } else { self.opacity * (self.opacity.saturating_sub(152) * 256 / 104) / 256 };
         let detail = expanded * opacity / 256;
         if opacity == 0 { return; }
-        if l.agent {
-            let q = progress as f32 / 256.;
-            let at = smooth(q * 1.28);
-            let base = self.rect.y0 as f32;
-            let alpha = self.content;
-            // Use the same curve as the left edge. The mark keeps its
-            // breathing room even if a drag stops halfway through.
-            let f = smooth(self.change as f32 / 256.);
-            let centre = l.prior_mark as f32 * (1. - f) + l.mark as f32 * f;
-            let u = 1. - q;
-            let cx = 102. + (centre - 102.) * u * u * u;
-            let cy = base + (l.compact() as f32 + (l.header() - l.compact()) as f32 * at) * 0.5;
-            let short = smooth(1. - q * 1.76);
-            let long = smooth((125. - cx) / 18.);
-            let fade = (long * alpha as f32) as u32;
-            // Keep type pinned to each endpoint. Only the mark travels.
-            if short > 0. && alpha > 0 {
-                let pending = self.change < 128;
-                let text = if pending { l.title_or_prior.text() } else { l.summary.text() };
-                let weight = if l.offer { 1. } else { smooth((self.change as f32 - 128.).abs() / 128.) };
-                let x = (if pending { l.prior_mark } else { l.mark }) + 42;
-                let y = self.rect.y0 as i32 + l.compact() as i32 / 2 - 20;
-                if x + width(text, l.large) <= self.rect.x1 - 6 {
-                    label(p, (short * weight * alpha as f32) as u32, x, y, text, l.large, INK);
-                }
-            }
-            dust(p, y, cx, cy, self.phase, u, alpha);
-            if fade == 0 { return; }
-            let top = (self.rect.y0 + l.header() / 2) as i32 - 42;
-            label(p, fade, 148, top, b"Agent", true, INK);
+        if l.offer {
+            let top = mid - 22;
+            ui::agent_mark(p, 76, top, INK, opacity);
             for (i, &(a, b)) in l.lines[..l.n as usize].iter().enumerate() {
-                let at = top + 44 + (i as u32 * l.leading()) as i32;
-                let f = smooth((self.bottom - at as f32 - 43.) / 28.);
-                label(p, (f * fade as f32) as u32, 148, at, &l.body.as_flattened()[a as usize..b as usize], l.large, SUBTITLE);
+                let at = top + i as u32 * l.leading();
+                label(p, opacity, 140, at as i32, &l.body.as_flattened()[a as usize..b as usize], true, INK);
             }
         } else {
             if let Some(rows) = &l.icon {
@@ -449,9 +368,9 @@ impl Frame {
                 }
             }
             if detail > 0 {
-                label(p, detail, TEXT, top, l.title_or_prior.text(), true, INK);
+                label(p, detail, TEXT, top, l.title.text(), true, INK);
                 if l.count.len > 0 {
-                    label(p, detail, TEXT + width(l.title_or_prior.text(), true) + 16, top + 2, l.count.text(), l.large, SOFT);
+                    label(p, detail, TEXT + width(l.title.text(), true) + 16, top + 2, l.count.text(), l.large, SOFT);
                 }
             }
             // The chevron rotates through a horizontal line with the live reveal.
@@ -552,27 +471,6 @@ fn contour<B: Hardware>(p: &mut Pen<B>, y: u32, x0: f32, top: f32, x1: f32, bott
         let coverage: f32 = cuts[..inside].iter().map(|cut| (dx - cut).clamp(0., 1.)).sum();
         if let Some(pixel) = p.px(x as i32, y as i32) {
             *pixel = ui::mix(*pixel, ink, coverage * opacity as f32 / 1024.);
-        }
-    }
-}
-
-// Studio Agent's dust at header scale. Hold the points on their own
-// centres and move only their luminance, so a slow turn cannot alias.
-fn dust<B: Hardware>(p: &mut Pen<B>, y: u32, cx: f32, cy: f32, phase: f32, amount: f32, opacity: u32) {
-    let dy = y as f32 + 0.5 - cy;
-    if dy.abs() > 21. || opacity == 0 { return; }
-    for i in 0..20 {
-        let theta = (core::f32::consts::TAU / 20.) * i as f32;
-        let d = dy - ui::sinf(theta) * 18.;
-        if d.abs() >= 2.2 { continue; }
-        let x = cx + ui::sinf(theta + core::f32::consts::FRAC_PI_2) * 18.;
-        let strength = 0.72 + 0.28 * amount * ui::sinf(theta - phase);
-        for px in x as i32 - 2..=x as i32 + 2 {
-            let dx = px as f32 + 0.5 - x;
-            let a = (2.05 - ui::sqrtf(dx * dx + d * d)).clamp(0., 1.);
-            if let Some(pixel) = p.px(px, y as i32) {
-                *pixel = ui::mix(*pixel, INK, a * strength * opacity as f32 / 256.);
-            }
         }
     }
 }

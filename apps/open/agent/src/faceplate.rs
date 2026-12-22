@@ -2642,10 +2642,9 @@ impl Agent {
                 } else if key == Some(Press::Send) && (!edit.draft.trim().is_empty() || !edit.attachments.is_empty()) {
                     self.send_draft()
                 } else if key == Some(Press::Send) && edit.dictation.is_none() {
+                    // Keep the conversation and the same Stop key under the
+                    // finger. Only leaving Agent puts voice in the status bar.
                     self.toggle_voice();
-                    if self.home_session {
-                        violet::home();
-                    }
                 } else if key == Some(Press::Mic) {
                     self.dictate()
                 } else if key == Some(Press::Plus) {
