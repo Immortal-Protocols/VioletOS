@@ -351,8 +351,8 @@ fn names_that_swap_keep_both_contents_at_every_request() {
     }
 }
 
-/// check-1: two files that each wait for a folder's old names to go.
-/// check-2: a name written again after what it held was renamed.
+/// Two files that each wait for a folder's old names to go; a name written
+/// again after what it held was renamed.
 #[test]
 fn what_was_renamed_is_on_the_volume_before_anything_takes_its_place() {
     // mv live prev; mv in live; echo marker > in; fsync in
@@ -414,7 +414,7 @@ fn what_is_left_of_a_folder_goes_before_the_next_file_with_its_name() {
     assert_eq!(w.tree(), f.kept());
 }
 
-/// check-4: a save that fails holds back its own old name and who wants it,
+/// A save that fails holds back its own old name and who wants it,
 /// nothing else: not another file, and not the folder it is in.
 #[test]
 fn a_failing_save_holds_back_nothing_but_its_own_old_name() {
@@ -462,7 +462,7 @@ fn a_failing_save_holds_back_nothing_but_its_own_old_name() {
     w.c.fsck();
 }
 
-/// check-3 and check-5: a rename takes no room, in the quota or anywhere.
+/// A rename takes no room, in the quota or anywhere.
 #[test]
 fn a_rename_needs_no_room() {
     let dev = disk(1024);
