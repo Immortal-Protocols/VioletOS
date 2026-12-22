@@ -976,6 +976,55 @@ fn a_save_that_found_no_room_is_not_sent_again_until_something_changes() {
     assert_eq!(s.failure("/data/big"), None);
 }
 
+/// A rename makes no room and is about its own names: it is no reason to try
+/// another file again, neither one without room nor one whose wait is not over.
+#[test]
+fn a_rename_lets_no_other_file_s_failed_save_go_early() {
+    for code in [EDQUOT, EIO] {
+        let dev = disk(512);
+        let (mut s, mut f, mut w) = start(&dev);
+        f.write("/data/w.a", b"a");
+        settle(&mut s, &mut f, &mut w);
+        f.write("/data/n.x", b"x");
+        (w.fail, w.code) = (Some((PUT, usize::MAX, false)), code);
+        for _ in 0..3000 {
+            s.pass(&mut f, &mut w);
+        }
+        w.sent.clear();
+        for k in 0..20 {
+            let (from, to) = if k % 2 == 0 { ("/data/w.a", "/data/w.b") } else { ("/data/w.b", "/data/w.a") };
+            s.rename(&mut f, &mut w, from, to).unwrap();
+            for _ in 0..4 {
+                s.pass(&mut f, &mut w);
+            }
+        }
+        assert_eq!(w.count(RENAME), 20);
+        assert!(w.count(PUT) <= (code == EIO) as usize, "{code}: sent {} times", w.count(PUT));
+        // Its own rename is one: it is another request now.
+        w.sent.clear();
+        s.rename(&mut f, &mut w, "/data/n.x", "/data/n.y").unwrap();
+        for _ in 0..2 {
+            s.pass(&mut f, &mut w);
+        }
+        assert_eq!(w.sent, [(STAT, "n.x".to_string()), (PUT, "n.y".to_string())]);
+        w.fail = None;
+        assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+        // What is still to go of a folder is not in the file that has its name now.
+        f.mkdir("/data/n.d");
+        f.write("/data/n.d/a", b"a");
+        settle(&mut s, &mut f, &mut w);
+        f.unlink("/data/n.d/a");
+        f.unlink("/data/n.d");
+        f.write("/data/n.d", b"file");
+        w.fail = Some((REMOVE, 1, false));
+        s.pass(&mut f, &mut w);
+        s.rename(&mut f, &mut w, "/data/n.d", "/data/n.e").unwrap();
+        assert!(s.failure("/data/n.d/a").is_some() && s.failure("/data/n.e/a").is_none());
+        assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+        assert_eq!(w.tree(), f.kept());
+    }
+}
+
 #[test]
 fn a_file_written_to_while_it_is_being_sent_starts_over() {
     let dev = disk(512);

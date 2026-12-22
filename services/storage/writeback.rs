@@ -680,7 +680,7 @@ impl Saver {
             v.set_changed(p, false);
             v.set_changed(&moved(p, from, to), true);
         }
-        self.follow(from, to);
+        self.follow(from, to, dir);
         if new || key(to).is_none() {
             for p in &clear {
                 v.set_changed(p, true);
@@ -772,18 +772,21 @@ impl Saver {
         }
         false
     }
-    /// What is kept by present names, after `from` became `to`.
-    fn follow(&mut self, from: &str, to: &str) {
+    /// What is kept by present names, after `from` became `to`. In a folder
+    /// (`dir`) all moves along; below a file's name is only what is still to be
+    /// removed of a folder that had it, and that stays.
+    fn follow(&mut self, from: &str, to: &str, dir: bool) {
+        let along = |p: &str| if dir { within(p, Some(from)) } else { p == from };
         self.bad.retain(|b| !within(&b.0, Some(to)));
         self.evict_on_commit.retain(|p| !within(p, Some(to)));
         let first = self.moves.iter_mut().filter_map(|m| m.first.as_mut());
-        let bad = self.bad.iter_mut().map(|b| {
+        let bad = self.bad.iter_mut().filter(|b| along(&b.0)).map(|b| {
             b.1.wait = 0; // another request now: it may well go
             &mut b.0
         });
         let scopes = self.wants.iter_mut().filter_map(|w| w.scope.as_mut());
         for p in first.chain(bad).chain(scopes).chain(&mut self.evict_on_commit) {
-            if within(p, Some(from)) {
+            if along(p) {
                 *p = moved(p, from, to);
             }
         }
@@ -973,7 +976,9 @@ impl Saver {
                     (Step::Go, _) if e.is_none() || none => {
                         self.dirty |= m.bad.is_some();
                         self.moves.remove(i);
-                        self.room();
+                        if to.is_empty() {
+                            self.room(); // a rename makes none
+                        }
                     }
                     (_, e) => {
                         let len = m.first.as_ref().map_or(0, |p| size(v, p));

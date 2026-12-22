@@ -265,6 +265,8 @@ struct World {
     m: Model,
     /// The blocks each app may have.
     share: usize,
+    /// The most app 0 had on the volume since a sync was asked for.
+    most: usize,
     /// An app's fsync that is not answered yet, and its scope now.
     want: Option<(u32, Option<String>)>,
     done: Vec<String>,
@@ -285,7 +287,7 @@ impl World {
         s.load_lazy(&mut fs, &mut p).unwrap();
         let share = p.p.w.c.call(STATFS, 0, 0, 0, "", "", APPS[0], &[]).unwrap().1;
         let share = le32(&share, 20) as usize;
-        World { rng, s, fs, p, m: Model { alike, ..Model::default() }, share, want: None, done: vec![], serial: 0 }
+        World { rng, s, fs, p, m: Model { alike, ..Model::default() }, share, most: 0, want: None, done: vec![], serial: 0 }
     }
     fn fail(&self, why: &str) -> ! {
         panic!("{why}\n{}", self.done.join("\n"));
@@ -294,6 +296,7 @@ impl World {
     fn look(&mut self) {
         for (what, live, left) in std::mem::take(&mut self.p.seen) {
             self.done.push(format!("        {what}"));
+            self.most = self.most.max(live.as_ref().map_or(0, |t| blocks(t, 0)));
             for (t, cut) in [(live.as_ref(), false), (left.as_ref(), true)] {
                 if let Some(Err(e)) = t.map(|t| self.m.check(t, cut)) {
                     let show = |t: &Tree| t.iter().map(|(p, d)| (p.clone(), d.as_ref().map(|d| (self.m.known.get(d).and_then(|k| k.last()), d.len())))).collect::<Vec<_>>();
@@ -307,9 +310,10 @@ impl World {
         self.look();
         self.done.push(format!("    sync {scope:?} {r:?}"));
         if r.is_err() {
-            // Room for all there is, and beside it for all there was.
+            // Room for all there is, and beside it for all there was. (A smaller
+            // file in the place of a larger one makes room for the next sync.)
             let app = scope.map_or(0, |s| s.starts_with(APPS[1]) as usize);
-            let need = blocks(&self.m.tree(None), app) + blocks(&self.p.live, app) + 4;
+            let need = blocks(&self.m.tree(None), 0) + self.most + 4;
             if r == Err(Why::Later) || (self.m.failing[app] && r == Err(Why::Io)) || (r == Err(Why::Quota) && need > self.share && (app == 0)) {
                 return;
             }
@@ -466,6 +470,9 @@ impl World {
     }
     fn sync(&mut self, scope: Option<String>) {
         let full = scope.as_ref().map(|p| format!("/data/{p}"));
+        if self.want.is_none() {
+            self.most = blocks(&self.p.live, 0);
+        }
         if self.want.is_none() && self.rng.below(2) == 0 {
             self.serial += 1;
             let id = self.serial as u32;
