@@ -810,6 +810,9 @@ fn canvas_to_hud_rgba(cv: &Canvas, cards: &[(Rect, f32, u8)], out: &mut Vec<u8>)
 
 // ---- Pass Construction (shared 1:1 between Adreno 610 Hardware & CPU Software) ----
 
+// Both renderers expect the inverse fade distance in the second component.
+const SCENE_FOG: [f32; 4] = [14.0, 1.0 / (42.0 - 14.0), 0.0, 0.0];
+
 fn build_frame_pass(
     pass: &mut PassBuilder,
     res: &BackendResources,
@@ -840,7 +843,7 @@ fn build_frame_pass(
         light_color: [1.0, 0.94, 0.98, 0.0],
         ambient_color: [0.22, 0.20, 0.34, 1.0],
         fog_color: [0.04, 0.03, 0.09, 0.0],
-        fog_params: [14.0, 42.0, 1.0, 0.0],
+        fog_params: SCENE_FOG,
     };
 
     let lit_state = STATE_DEPTH_TEST | STATE_DEPTH_WRITE | STATE_CULL_BACK;
@@ -1244,6 +1247,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_fog_preserves_the_far_side_of_the_ring() {
+        let [start, inverse_range, _, _] = SCENE_FOG;
+        let fog = |depth: f32| ((depth - start) * inverse_range).clamp(0.0, 1.0);
+        assert_eq!(fog(14.0), 0.0);
+        assert!(fog(18.0) < 0.2, "the far arc should remain visible");
+        assert!((fog(28.0) - 0.5).abs() < 1e-5);
+        assert_eq!(fog(42.0), 1.0);
+    }
 
     #[test]
     fn default_scene_exceeds_ten_thousand_triangles_and_valid_indices() {
