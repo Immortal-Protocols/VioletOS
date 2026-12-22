@@ -213,6 +213,27 @@ fn round_key(cv: &mut Canvas, x: f32, y: f32, fill: u32, icon: &str, ink: u32, p
     fp::icon(cv, icon, cx - side / 2., cy - side / 2., side, ink);
 }
 
+/// Use the same connection state as the protected band. The voice key
+/// becomes Stop immediately, including while the Mac is still waking up.
+fn voice_label(a: &Agent) -> Option<&'static str> {
+    if !talking(a) { return None; }
+    Some(if a.session.is_none() && a.pending_mic_since.is_some() {
+        "Connecting…"
+    } else if a.activity == Activity::Thinking {
+        "Thinking"
+    } else if a.speaking || a.activity == Activity::Speaking {
+        "Speaking"
+    } else {
+        "Listening"
+    })
+}
+
+fn composer_message(a: &Agent) -> &str {
+    // A previous send error belongs to the chat. Keep it in the chat
+    // history, out of the current voice turn.
+    if talking(a) && a.composer.message == a.chat.error { "" } else { &a.composer.message }
+}
+
 /// The agent's screen in Studio (see the module's head).
 pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
     cv.fill(cv.bounds(), BLACK);
@@ -238,7 +259,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
         edit.first_drawn.set(Some(RingDrawn { x, y: h.ring, side: FIRST_SIDE, window, corners: false, word: false }));
         drop(ring);
         edit.pending_ring.borrow_mut().hide();
-        let words = if talking(a) { "Listening" } else { "What should we make?" };
+        let words = voice_label(a).unwrap_or("What should we make?");
         f.label_mid(cv, greet_style(), words, 0., tokens::device::HANDSET.width, h.greet, INK);
         let along = edit.tips_at(now);
         for (i, (one, two)) in TIP2.iter().enumerate() {
@@ -283,7 +304,8 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
         };
         f.label(cv, body(), heard, FIELD_X + 38., field_y, if d.heard.is_empty() { DIM } else { INK });
     } else if edit.draft.is_empty() {
-        f.label(cv, body(), "Ask Violet", FIELD_X, field_y, HINT);
+        let hint = if has_talk(a) { voice_label(a).unwrap_or("Ask Violet") } else { "Ask Violet" };
+        f.label(cv, body(), hint, FIELD_X, field_y, HINT);
     } else {
         for (i, row) in rows.iter().enumerate() {
             f.label(cv, body(), row, FIELD_X, field_y + 24. * i as f32, INK);
@@ -308,13 +330,16 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     };
     let (was, _) = edit.key_pop.get();
     if was != glyph {
-        edit.key_pop.set((glyph, if was.is_empty() { None } else { Some(now) }));
+        // Keep the control under the thumb as the voice glyph changes.
+        let typing = was == "arrow-up" || glyph == "arrow-up";
+        edit.key_pop.set((glyph, (typing && !was.is_empty() && !fp::look().is("reduce", "on")).then_some(now)));
     }
     let pop = edit.key_pop.get().1.map_or(1., |at| motion::key_pop(now.saturating_duration_since(at).as_secs_f32()));
     round_key(cv, SEND_X, tools_y, if send { WHITE_PRESSED } else { WHITE }, glyph, BLACK, send, pop);
     edit.grain_drawn.set(fp::parts::grain_step());
-    if !edit.message.is_empty() {
-        f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., DIM)
+    let message = composer_message(a);
+    if !message.is_empty() {
+        f.label(cv, fp::t().caption, &f.fit(fp::t().caption, message, 312.), 24., top - 22., DIM)
     }
     a.models.draw(cv,f,tools_y,true);
     // the system's keyboard in its own (Studio) dress; under the agent's screen nothing of the
@@ -540,7 +565,9 @@ thread_local! {
 /// The ring over the question: thinking and speaking with the agent, listening while you talk
 /// here (its words then say Listening), else at rest (round 42: "talking: the ring listening").
 pub(super) fn first_state(a: &Agent) -> (dust::Mode, f32) {
-    if a.activity == Activity::Thinking {
+    if talking(a) && a.session.is_none() && a.pending_mic_since.is_some() {
+        (dust::Mode::Idle, 0.)
+    } else if a.activity == Activity::Thinking {
         (dust::Mode::Think, 0.)
     } else if a.speaking || a.activity == Activity::Speaking {
         (dust::Mode::Speak, a.out_level)
@@ -696,6 +723,28 @@ pub(super) fn pair_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_waits_for_the_mac_and_keeps_previous_chat_errors_out_of_the_turn() {
+        let (mut a, _rx, ..) = crate::tests::connected_agent();
+        let session = a.session.take();
+        a.chat.error = "Earlier message failed".into();
+        a.composer.message = a.chat.error.clone();
+        a.toggle_voice();
+        assert_eq!(voice_label(&a), Some("Connecting…"));
+        assert!(matches!(first_state(&a), (dust::Mode::Idle, 0.)));
+        assert_eq!(composer_message(&a), "");
+        a.toggle_voice();
+        assert_eq!(voice_label(&a), None);
+        assert_eq!(composer_message(&a), "Earlier message failed");
+        a.session = session;
+        a.toggle_voice();
+        assert_eq!(voice_label(&a), Some("Listening"));
+        a.activity = Activity::Thinking;
+        assert_eq!(voice_label(&a), Some("Thinking"));
+        a.activity = Activity::Speaking;
+        assert_eq!(voice_label(&a), Some("Speaking"));
+    }
 
     fn near(port: f32, design: f32, what: &str) {
         assert!((port - design).abs() < 0.6, "{what}: {port} against the design's {design}");
