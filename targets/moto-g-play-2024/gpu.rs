@@ -7,8 +7,11 @@
 //! validates IB1 bounds against allocated BOs, submits PM4 indirect buffers
 //! through RB0, and synchronizes fences via `CACHE_FLUSH_TS` + GIC SPI 209.
 
+#[path = "ir3_enc.rs"]
+pub mod ir3_enc;
+
 use crate::process::proto;
-use crate::protocol::{ticks, ticks_per_ms, BUSY, INVALID, OFFLINE};
+use crate::protocol::{ticks, ticks_per_ms, BUSY, DENIED, INVALID, OFFLINE};
 
 extern "C" {
     fn irq_ack(cap: u32) -> i32;
@@ -28,10 +31,33 @@ const DRAM_SIZE: u32 = 0x0300_0000; // 48 MiB (0xf100_0000..0xf400_0000), less F
 const RB_PA: u32 = 0xf102_0000;
 const RB_DWORDS: u32 = 8192;
 const RB_MASK: u32 = RB_DWORDS - 1;
+const SQE_PA: u32 = 0xf101_0000;
+const RPTR_PA: u32 = 0xf102_8000;
 const FENCE_TS_PA: u32 = 0xf102_8040;
 const CCU_TS_PA: u32 = 0xf102_8048;
+const CCU_DEPTH_TS_PA: u32 = 0xf102_8050;
 const HANDOFF_PA: u32 = 0xf103_f000;
 const HANDOFF_MAGIC: u32 = 0x4750_5531; // "GPU1"
+
+/// Built-in verified 3D ABI v1 shaders, 1x1 white fallback texture, 4 samplers,
+/// and zero border color inside CB0 `RO+X` (`0xf106_0000..0xf106_1fff`).
+const SH3D_LIT_VS_PA: u32 = 0xf106_0000;    // 512 B (<= 4 units)
+const SH3D_LIT_FS_PA: u32 = 0xf106_0200;    // 512 B (<= 4 units)
+const SH3D_UNLIT_VS_PA: u32 = 0xf106_0400;  // 256 B (<= 2 units)
+const SH3D_UNLIT_FS_PA: u32 = 0xf106_0500;  // 256 B (<= 2 units)
+const SH3D_HUD_VS_PA: u32 = 0xf106_0600;    // 256 B (<= 2 units)
+const SH3D_HUD_FS_PA: u32 = 0xf106_0700;    // 256 B (<= 2 units)
+const SH3D_WHITE_TEX_PA: u32 = 0xf106_1000; // 64 B (1x1 RGBA8888 white)
+const SH3D_SAMPLERS_PA: u32 = 0xf106_1100;  // 4 x 64 B aligned samplers (256 B)
+const SH3D_BORDER_PA: u32 = 0xf106_1200;    // 128 B zero border color
+
+/// Service-private 3D pass scratch in CB0 `RW` (`0xf1f6_0000..0xf1ff_ffff`, 640 KiB),
+/// strictly above the compositor scratch (`0xf1f5_0000..0xf1f5_73ff`) and below
+/// Fingerprint (`0xf200_0000`) and client pool (`0xf2c0_0000`).
+const PASS3D_TEXDESC_PA: u32 = 0xf1f6_0000;   // 64 KiB = 1024 x 64 B TPL1 descriptors
+const PASS3D_TEXDESC_MAX: u32 = 1024;
+const PASS3D_IB1_PA: u32 = 0xf1f7_0000;       // 576 KiB = 147,456 dwords per-pass IB1
+const PASS3D_IB1_MAX_DWORDS: u32 = 147_456;
 
 /// Immutable compositor IR3 shaders live inside CB0 `RO+X` (`0xf104_0000..0xf11f_ffff`),
 /// while per-frame mutable descriptors/VBs/IB1 sit above the 3 staging slots in CB0 `RW`
@@ -61,20 +87,79 @@ const STAGE_SLOT_STRIDE: u32 = 0x0047_0000; // >= 720*1600*4 (0x465000), 64 KiB 
 /// TA and SHMBridge (fogona_supervisor.h): neither this service nor CB0 maps it.
 const GEM_POOL_PA: u32 = 0xf2c0_0000;
 const GEM_POOL_END: u32 = 0xf400_0000;
+const _: () = assert!(GEM_POOL_END == DRAM_PA_BASE + DRAM_SIZE);
 const PAGE_SIZE: u32 = 4096;
 const MAX_BOS: usize = 64;
 
 /// Adreno 610 MMIO register dword offsets (from `0x0590_0000`).
+const A6XX_RBBM_GBIF_CLIENT_QOS_CNTL: usize = 0x00011;
+const A6XX_RBBM_GBIF_HALT: usize = 0x00016;
+const A6XX_RBBM_GBIF_HALT_ACK: usize = 0x00017;
+const A6XX_RBBM_INTERFACE_HANG_INT_CTL: usize = 0x0001f;
 const A6XX_RBBM_INT_CLEAR_CMD: usize = 0x00037;
 const A6XX_RBBM_INT_0_MASK: usize = 0x00038;
+const A6XX_RBBM_SW_RESET_CMD: usize = 0x00043;
+const A6XX_RBBM_CLOCK_CNTL: usize = 0x000ae;
 const A6XX_RBBM_INT_0_STATUS: usize = 0x00201;
 const A6XX_RBBM_STATUS: usize = 0x00210;
 const A6XX_RBBM_STATUS_BUSY_MASK: u32 = 0x00ff_ffff;
+const A6XX_RBBM_PERFCTR_CNTL: usize = 0x00500;
+const A6XX_RBBM_PERFCTR_GPU_BUSY_MASK: usize = 0x0050b;
+const A6XX_CP_RB_BASE: usize = 0x00800;
+const A6XX_CP_RB_CNTL: usize = 0x00802;
+const A6XX_CP_RB_RPTR_ADDR: usize = 0x00804;
 const A6XX_CP_RB_RPTR: usize = 0x00806;
 const A6XX_CP_RB_WPTR: usize = 0x00807;
+const A6XX_CP_SQE_CNTL: usize = 0x00808;
 const A6XX_CP_HW_FAULT: usize = 0x00821;
 const A6XX_CP_INTERRUPT_STATUS: usize = 0x00823;
+const A6XX_CP_SQE_INSTR_BASE: usize = 0x00830;
+const A6XX_CP_ADDR_MODE_CNTL: usize = 0x00842;
+const A6XX_CP_ROQ_THRESHOLDS_1: usize = 0x008c1;
+const A6XX_CP_ROQ_THRESHOLDS_2: usize = 0x008c2;
+const A6XX_CP_MEM_POOL_SIZE: usize = 0x008c3;
+const A6XX_CP_PERFCTR_CP_SEL_0: usize = 0x008d0;
+const A6XX_CP_MEM_POOL_DBG_ADDR: usize = 0x0090e;
 const A6XX_CP_IB1_REM_SIZE: usize = 0x0092a;
+const A6XX_CP_AHB_CNTL: usize = 0x0098d;
+const A6XX_VSC_ADDR_MODE_CNTL: usize = 0x00c01;
+const A6XX_UCHE_ADDR_MODE_CNTL: usize = 0x00e00;
+const A6XX_UCHE_WRITE_RANGE_MAX: usize = 0x00e05;
+const A6XX_UCHE_WRITE_THRU_BASE: usize = 0x00e07;
+const A6XX_UCHE_TRAP_BASE: usize = 0x00e09;
+const A6XX_UCHE_GMEM_RANGE_MIN: usize = 0x00e0b;
+const A6XX_UCHE_GMEM_RANGE_MAX: usize = 0x00e0d;
+const A6XX_UCHE_UNKNOWN_0E12: u32 = 0x00e12;
+const A6XX_UCHE_CACHE_WAYS: usize = 0x00e17;
+const A6XX_UCHE_FILTER_CNTL: usize = 0x00e18;
+const A6XX_UCHE_CLIENT_PF: usize = 0x00e19;
+const A6XX_GBIF_QSB_SIDE0: usize = 0x03c03;
+const A6XX_GBIF_QSB_SIDE1: usize = 0x03c04;
+const A6XX_GBIF_QSB_SIDE2: usize = 0x03c05;
+const A6XX_GBIF_QSB_SIDE3: usize = 0x03c06;
+const A6XX_GBIF_HALT: usize = 0x03c45;
+const A6XX_GBIF_HALT_ACK: usize = 0x03c46;
+const A6XX_GRAS_ADDR_MODE_CNTL: usize = 0x08601;
+const A6XX_RB_A2D_CLEAR_COLOR_DW0: u32 = 0x08c2c;
+const A6XX_RB_RBP_CNTL: u32 = 0x08e01;
+const A6XX_RB_DBG_ECO_CNTL: u32 = 0x08e04;
+const A6XX_RB_ADDR_MODE_CNTL: usize = 0x08e05;
+const A6XX_RB_NC_MODE_CNTL: usize = 0x08e08;
+const A6XX_VPC_ADDR_MODE_CNTL: usize = 0x09601;
+const A6XX_PC_MODE_CNTL: u32 = 0x09804;
+const A6XX_PC_DBG_ECO_CNTL: usize = 0x09e00;
+const A6XX_PC_ADDR_MODE_CNTL: usize = 0x09e01;
+const A6XX_VFD_POWER_CNTL: u32 = 0x0a0f8;
+const A6XX_VFD_ADDR_MODE_CNTL: usize = 0x0a601;
+const A6XX_SP_ADDR_MODE_CNTL: usize = 0x0ae01;
+const A6XX_SP_NC_MODE_CNTL: usize = 0x0ae02;
+const A6XX_TPL1_ADDR_MODE_CNTL: usize = 0x0b601;
+const A6XX_TPL1_NC_MODE_CNTL: usize = 0x0b604;
+const A6XX_HLSQ_ADDR_MODE_CNTL: usize = 0x0be05;
+const A6XX_RBBM_SECVID_TSB_TRUSTED_BASE: usize = 0x0f800;
+const A6XX_RBBM_SECVID_TSB_TRUSTED_SIZE: usize = 0x0f802;
+const A6XX_RBBM_SECVID_TSB_CNTL: usize = 0x0f803;
+const A6XX_RBBM_SECVID_TSB_ADDR_MODE: usize = 0x0f810;
 const A6XX_GMU_AO_COUNTER_L: usize = 0x1f888;
 const A6XX_GMU_AO_COUNTER_H: usize = 0x1f889;
 
@@ -104,10 +189,12 @@ const CP_DRAW_INDX_OFFSET: u32 = 0x38;
 const CP_INDIRECT_BUFFER: u32 = 0x3f;
 const CP_SET_DRAW_STATE: u32 = 0x43;
 const CP_EVENT_WRITE: u32 = 0x46;
+const CP_ME_INIT: u32 = 0x48;
 const CP_SET_AMBLE: u32 = 0x55;
 const CP_SET_MODE: u32 = 0x63;
 const CP_SET_VISIBILITY_OVERRIDE: u32 = 0x64;
 const CP_SET_MARKER: u32 = 0x65;
+const CP_SET_SECURE_MODE: u32 = 0x66;
 
 /// Verified Adreno 610 IR3 shader binaries (encoded against Mesa `ir3-*.xml` rules).
 const IR3_VS: [u32; 2] = [0x0000_0000, 0x0300_0000]; // end
@@ -403,10 +490,51 @@ fn mmio_w32(reg_dw: usize, val: u32) {
 }
 
 #[inline(always)]
+fn mmio_w64(reg_dw: usize, val: u64) {
+    mmio_w32(reg_dw, val as u32);
+    mmio_w32(reg_dw + 1, (val >> 32) as u32);
+}
+
+#[inline(always)]
 fn mmio_byte_r32(byte_off: usize) -> u32 {
     let v = unsafe { ((MMIO_BASE + byte_off) as *const u32).read_volatile() };
     dsb_sy();
     v
+}
+
+#[inline(always)]
+fn mmio_byte_w32(byte_off: usize, val: u32) {
+    dsb_sy();
+    unsafe { ((MMIO_BASE + byte_off) as *mut u32).write_volatile(val) };
+    dsb_sy();
+}
+
+#[inline]
+fn delay_us(us: u32) {
+    let tpm = unsafe { ticks_per_ms }.max(1) as u64;
+    let wait = ((tpm * (us as u64) + 999) / 1000).max(1) as u32;
+    let start = unsafe { ticks() };
+    while unsafe { ticks() }.wrapping_sub(start) < wait {
+        core::hint::spin_loop();
+    }
+}
+
+#[inline]
+const fn align_up(v: u32, a: u32) -> Option<u32> {
+    match v.checked_add(a - 1) {
+        Some(x) => Some(x & !(a - 1)),
+        None => None,
+    }
+}
+
+/// Adreno A6xx `DEPTH6_32` (`RB_DEPTH_BUFFER_INFO = 4`) is ALWAYS macro-tiled (`TILE6_3`),
+/// never linear (`Mesa fdl/fd6_layout.c:81,164,215`): pitch alignment = 256 B (64 px),
+/// height alignment = 16 px, base alignment = 4096 B.
+#[inline]
+const fn depth_tiled_dims(w: u32, h: u32) -> (u32, u32, u32) {
+    let dw = (w + 63) & !63;
+    let dh = (h + 15) & !15;
+    (dw, dh, dw * 4)
 }
 
 #[inline(always)]
@@ -525,13 +653,83 @@ fn zero_device_words(dst_va: usize, bytes: u32) {
 
 #[derive(Clone, Copy)]
 struct BoSlot {
-    in_use: bool,
     pa: u32,
     size: u32,
 }
 
 impl BoSlot {
-    const EMPTY: Self = Self { in_use: false, pa: 0, size: 0 };
+    const EMPTY: Self = Self { pa: 0, size: 0 };
+
+    #[inline]
+    fn in_use(&self) -> bool {
+        self.pa != 0
+    }
+}
+
+const RES_EMPTY: u8 = 0;
+const RES_BUF: u8 = 1;
+const RES_TEX: u8 = 2;
+const RES_TARGET: u8 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ResSlot {
+    owner: u32,
+    pa: u32,
+    size: u32,
+    last_fence: u32,
+    w_or_usage: u16,
+    h: u16,
+    pitch_u64: u16,
+    kind: u8,
+    has_depth: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<ResSlot>() == 24);
+
+impl ResSlot {
+    const EMPTY: Self = Self {
+        owner: 0,
+        pa: 0,
+        size: 0,
+        last_fence: 0,
+        w_or_usage: 0,
+        h: 0,
+        pitch_u64: 0,
+        kind: RES_EMPTY,
+        has_depth: 0,
+    };
+
+    #[inline]
+    fn in_use(&self) -> bool {
+        self.owner != 0 && self.kind != RES_EMPTY
+    }
+
+    #[inline]
+    fn pitch(&self) -> u32 {
+        (self.pitch_u64 as u32) << 6
+    }
+
+    #[inline]
+    fn depth_pa(&self) -> u32 {
+        if self.has_depth != 0 {
+            let color_bytes = (self.pitch() * (self.h as u32) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            self.pa + color_bytes
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Assets3d {
+    ready: bool,
+    lit_vs_units: u32,
+    lit_fs_units: u32,
+    unlit_vs_units: u32,
+    unlit_fs_units: u32,
+    hud_vs_units: u32,
+    hud_fs_units: u32,
 }
 
 pub struct Gpu {
@@ -550,28 +748,26 @@ pub struct Gpu {
     comp_us_max: u32,
     comp_assets_ready: bool,
     comp_3d_static_ready: bool,
+    assets_3d: Assets3d,
+    passes_3d: u64,
+    draws_3d: u64,
+    resets: u32,
+    last_3d_us: u32,
+    max_3d_us: u32,
+    pool_used: u32,
+    clients: [u32; proto::MAX_3D_CLIENTS],
+    res: [ResSlot; proto::MAX_3D_HANDLES],
     bos: [BoSlot; MAX_BOS],
 }
 
+static mut SHADER_SCRATCH: ir3_enc::Ir3Builder = ir3_enc::Ir3Builder::new();
+static mut UNIFORMS_3D: [f32; 64] = [0.0; 64];
+
 impl Gpu {
-    pub fn init() -> Self {
-        let magic = dram_r32(HANDOFF_PA);
-        let sqe_ok = dram_r32(HANDOFF_PA + 12);
-        let ready = magic == HANDOFF_MAGIC && sqe_ok == 1;
-        let mut wptr = 0u32;
-        if ready {
-            wptr = mmio_r32(A6XX_CP_RB_WPTR) & RB_MASK;
-            dram_w32(FENCE_TS_PA, 0);
-            dram_w32(CCU_TS_PA, 0);
-            mmio_w32(A6XX_RBBM_INT_CLEAR_CMD, 0xffff_ffff);
-            let _ = mmio_r32(A6XX_RBBM_INT_0_STATUS);
-            // Enable SPI 209 fence completion (`CP_CACHE_FLUSH_TS`) + error/hang interrupts.
-            mmio_w32(A6XX_RBBM_INT_0_MASK, RBBM_INT_ENABLE_MASK);
-            unsafe { irq_ack(GPU_SLOT_IRQ) };
-        }
+    pub const fn uninit_const() -> Self {
         Self {
-            ready,
-            wptr,
+            ready: false,
+            wptr: 0,
             next_seqno: 0,
             faults: 0,
             irq_count: 0,
@@ -585,7 +781,43 @@ impl Gpu {
             comp_us_max: 0,
             comp_assets_ready: false,
             comp_3d_static_ready: false,
+            assets_3d: Assets3d {
+                ready: false,
+                lit_vs_units: 0,
+                lit_fs_units: 0,
+                unlit_vs_units: 0,
+                unlit_fs_units: 0,
+                hud_vs_units: 0,
+                hud_fs_units: 0,
+            },
+            passes_3d: 0,
+            draws_3d: 0,
+            resets: 0,
+            last_3d_us: 0,
+            max_3d_us: 0,
+            pool_used: 0,
+            clients: [0; proto::MAX_3D_CLIENTS],
+            res: [ResSlot::EMPTY; proto::MAX_3D_HANDLES],
             bos: [BoSlot::EMPTY; MAX_BOS],
+        }
+    }
+
+    #[inline(never)]
+    pub fn init_in_place(&mut self) {
+        let magic = dram_r32(HANDOFF_PA);
+        let sqe_ok = dram_r32(HANDOFF_PA + 12);
+        self.ready = magic == HANDOFF_MAGIC && sqe_ok == 1;
+        self.wptr = 0;
+        if self.ready {
+            self.wptr = mmio_r32(A6XX_CP_RB_WPTR) & RB_MASK;
+            dram_w32(FENCE_TS_PA, 0);
+            dram_w32(CCU_TS_PA, 0);
+            dram_w32(CCU_DEPTH_TS_PA, 0);
+            mmio_w32(A6XX_RBBM_INT_CLEAR_CMD, 0xffff_ffff);
+            let _ = mmio_r32(A6XX_RBBM_INT_0_STATUS);
+            // Enable SPI 209 fence completion (`CP_CACHE_FLUSH_TS`) + error/hang interrupts.
+            mmio_w32(A6XX_RBBM_INT_0_MASK, RBBM_INT_ENABLE_MASK);
+            unsafe { irq_ack(GPU_SLOT_IRQ) };
         }
     }
 
@@ -605,6 +837,191 @@ impl Gpu {
     fn is_wedged(&mut self) -> bool {
         self.rearm_err_irqs_if_idle();
         self.err_masked != 0
+    }
+
+    fn poll_rb_idle_ms(&self, timeout_ms: u32) -> bool {
+        let tpm = unsafe { ticks_per_ms }.max(1);
+        let wait = timeout_ms.saturating_mul(tpm);
+        let start = unsafe { ticks() };
+        loop {
+            let rptr = mmio_r32(A6XX_CP_RB_RPTR) & RB_MASK;
+            let st = mmio_r32(A6XX_RBBM_STATUS);
+            if rptr == self.wptr && (st & !1u32) == 0 {
+                return true;
+            }
+            if unsafe { ticks() }.wrapping_sub(start) >= wait {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Bounded Adreno 610 soft-reset recovery after a hang, CP fault, or SMMU fault.
+    /// SQE microcode remains intact in CB0 `RO+X` (`0xf101_0000`), and clocks/GDSCs/SMMU
+    /// stay live, so `services/gpu` can recover cleanly without rebooting or touching TZ.
+    #[inline(never)]
+    pub fn soft_reset(&mut self) -> bool {
+        if !self.ready {
+            return false;
+        }
+        mmio_w32(A6XX_RBBM_INT_0_MASK, 0);
+
+        // 1. Halt GBIF + RBBM GBIF with bounded 10 ms waits.
+        mmio_w32(A6XX_GBIF_HALT, 1);
+        let tpm = unsafe { ticks_per_ms }.max(1);
+        let halt_wait = 10u32.saturating_mul(tpm);
+        let t0 = unsafe { ticks() };
+        while (mmio_r32(A6XX_GBIF_HALT_ACK) & 1) == 0
+            && unsafe { ticks() }.wrapping_sub(t0) < halt_wait
+        {
+            core::hint::spin_loop();
+        }
+        mmio_w32(A6XX_RBBM_GBIF_HALT, 1);
+        let t1 = unsafe { ticks() };
+        while (mmio_r32(A6XX_RBBM_GBIF_HALT_ACK) & 1) == 0
+            && unsafe { ticks() }.wrapping_sub(t1) < halt_wait
+        {
+            core::hint::spin_loop();
+        }
+
+        // 2. Pulse RBBM_SW_RESET_CMD (mirrors loader/gpu.c).
+        mmio_w32(A6XX_RBBM_SW_RESET_CMD, 1);
+        let _ = mmio_r32(A6XX_RBBM_SW_RESET_CMD);
+        delay_us(100);
+        mmio_w32(A6XX_RBBM_SW_RESET_CMD, 0);
+        let _ = mmio_r32(A6XX_RBBM_SW_RESET_CMD);
+        delay_us(10);
+
+        mmio_w32(A6XX_GBIF_HALT, 0);
+        let _ = mmio_r32(A6XX_GBIF_HALT);
+        mmio_w32(A6XX_RBBM_GBIF_HALT, 0);
+        let _ = mmio_r32(A6XX_RBBM_GBIF_HALT);
+
+        // Clear any latched SMMU CB0 fault bits (write-1-to-clear).
+        let fsr = mmio_byte_r32(SMMU_CB0_FSR_OFF);
+        if fsr != 0 {
+            mmio_byte_w32(SMMU_CB0_FSR_OFF, fsr);
+        }
+
+        // 3. Re-program static A610 block configuration (identical to loader/gpu.c).
+        mmio_w32(A6XX_RBBM_SECVID_TSB_CNTL, 0);
+        mmio_w64(A6XX_RBBM_SECVID_TSB_TRUSTED_BASE, 0);
+        mmio_w32(A6XX_RBBM_SECVID_TSB_TRUSTED_SIZE, 0);
+
+        const ADDR_MODE_REGS: [usize; 12] = [
+            A6XX_CP_ADDR_MODE_CNTL, A6XX_VSC_ADDR_MODE_CNTL, A6XX_GRAS_ADDR_MODE_CNTL,
+            A6XX_RB_ADDR_MODE_CNTL, A6XX_PC_ADDR_MODE_CNTL, A6XX_HLSQ_ADDR_MODE_CNTL,
+            A6XX_VFD_ADDR_MODE_CNTL, A6XX_VPC_ADDR_MODE_CNTL, A6XX_UCHE_ADDR_MODE_CNTL,
+            A6XX_SP_ADDR_MODE_CNTL, A6XX_TPL1_ADDR_MODE_CNTL, A6XX_RBBM_SECVID_TSB_ADDR_MODE,
+        ];
+        for &reg in &ADDR_MODE_REGS {
+            mmio_w32(reg, 1);
+        }
+        mmio_w32(A6XX_RBBM_CLOCK_CNTL, 0);
+        mmio_w32(A6XX_GBIF_QSB_SIDE0, 0x0007_1620);
+        mmio_w32(A6XX_GBIF_QSB_SIDE1, 0x0007_1620);
+        mmio_w32(A6XX_GBIF_QSB_SIDE2, 0x0007_1620);
+        mmio_w32(A6XX_GBIF_QSB_SIDE3, 0x0007_1620);
+        mmio_w32(A6XX_RBBM_GBIF_CLIENT_QOS_CNTL, 3);
+
+        mmio_w64(A6XX_UCHE_WRITE_RANGE_MAX, 0x0001_ffff_ffff_ffc0);
+        mmio_w64(A6XX_UCHE_WRITE_THRU_BASE, 0x0001_ffff_ffff_f000);
+        mmio_w64(A6XX_UCHE_TRAP_BASE, 0x0001_ffff_ffff_f000);
+        mmio_w64(A6XX_UCHE_GMEM_RANGE_MIN, 0x0000_0000_0010_0000);
+        mmio_w64(A6XX_UCHE_GMEM_RANGE_MAX, 0x0000_0000_0012_0fff);
+        mmio_w32(A6XX_UCHE_FILTER_CNTL, 0x0000_0804);
+        mmio_w32(A6XX_UCHE_CACHE_WAYS, 4);
+        mmio_w32(A6XX_UCHE_CLIENT_PF, 0x0000_0081);
+
+        mmio_w32(A6XX_CP_ROQ_THRESHOLDS_2, 0x0080_0060);
+        mmio_w32(A6XX_CP_ROQ_THRESHOLDS_1, 0x4020_1b16);
+        mmio_w32(A6XX_CP_MEM_POOL_SIZE, 48);
+        mmio_w32(A6XX_CP_MEM_POOL_DBG_ADDR, 47);
+        mmio_w32(A6XX_PC_DBG_ECO_CNTL, 0x0008_0000);
+        mmio_w32(A6XX_CP_AHB_CNTL, 1);
+
+        mmio_w32(A6XX_RB_NC_MODE_CNTL, 0x0b);
+        mmio_w32(A6XX_TPL1_NC_MODE_CNTL, 0x0b);
+        mmio_w32(A6XX_SP_NC_MODE_CNTL, 0x0b);
+
+        mmio_w32(A6XX_RBBM_PERFCTR_CNTL, 1);
+        mmio_w32(A6XX_RBBM_PERFCTR_GPU_BUSY_MASK, 0xffff_ffff);
+        mmio_w32(A6XX_CP_PERFCTR_CP_SEL_0, 0);
+        mmio_w32(A6XX_RBBM_INTERFACE_HANG_INT_CTL, 0x401f_ffff);
+        mmio_w32(A6XX_RBBM_INT_0_MASK, 0);
+
+        // 4. Reset RB0 and re-boot SQE from intact RO+X SQE microcode.
+        zero_device_words(pa_to_va(RB_PA), RB_DWORDS * 4);
+        dram_w32(RPTR_PA, 0);
+        self.wptr = 0;
+
+        mmio_w64(A6XX_CP_SQE_INSTR_BASE, SQE_PA as u64);
+        mmio_w64(A6XX_CP_RB_BASE, RB_PA as u64);
+        mmio_w32(A6XX_CP_RB_CNTL, 0x0800_020c);
+        mmio_w64(A6XX_CP_RB_RPTR_ADDR, RPTR_PA as u64);
+        mmio_w32(A6XX_CP_RB_RPTR, 0);
+        mmio_w32(A6XX_CP_RB_WPTR, 0);
+        mmio_w32(A6XX_CP_SQE_CNTL, 1);
+
+        // 5. CP_ME_INIT -> CP_SET_SECURE_MODE(0) -> A610 A2D/sysmem preamble.
+        self.rb_emit(pm4_pkt7(CP_ME_INIT, 8));
+        self.rb_emit(0x0000_002f);
+        self.rb_emit(0x0000_0003);
+        self.rb_emit(0x2000_0000);
+        self.rb_emit(0);
+        self.rb_emit(0);
+        self.rb_emit(0);
+        self.rb_emit(0);
+        self.rb_emit(0);
+        dsb_sy();
+        mmio_w32(A6XX_CP_RB_WPTR, self.wptr);
+        let mut ok = self.poll_rb_idle_ms(100);
+
+        if ok {
+            self.rb_emit(pm4_pkt7(CP_SET_SECURE_MODE, 1));
+            self.rb_emit(0);
+            dsb_sy();
+            mmio_w32(A6XX_CP_RB_WPTR, self.wptr);
+            ok = self.poll_rb_idle_ms(100);
+        }
+
+        if ok {
+            self.rb_emit(pm4_pkt4(A6XX_UCHE_UNKNOWN_0E12, 1));
+            self.rb_emit(0x1000_0000);
+            self.rb_emit(pm4_pkt4(A6XX_RB_RBP_CNTL, 1));
+            self.rb_emit(1);
+            self.rb_emit(pm4_pkt4(A6XX_RB_DBG_ECO_CNTL, 1));
+            self.rb_emit(0x0410_0000);
+            self.rb_emit(pm4_pkt4(A6XX_PC_MODE_CNTL, 2));
+            self.rb_emit(0x0000_000f);
+            self.rb_emit(0);
+            self.rb_emit(pm4_pkt4(A6XX_VFD_POWER_CNTL, 1));
+            self.rb_emit(0);
+            self.rb_emit(pm4_pkt7(CP_SET_MODE, 1));
+            self.rb_emit(0);
+            self.rb_emit(pm4_pkt7(CP_SET_MARKER, 1));
+            self.rb_emit(12);
+            self.rb_emit(pm4_pkt7(CP_WAIT_FOR_IDLE, 0));
+            self.rb_emit(pm4_pkt4(A6XX_RB_CCU_CNTL, 1));
+            self.rb_emit(0x0100_0001);
+            dsb_sy();
+            mmio_w32(A6XX_CP_RB_WPTR, self.wptr);
+            ok = self.poll_rb_idle_ms(100);
+        }
+
+        // Advance DRAM timestamps past already-issued fences so subsequent waits stay monotonic.
+        dram_w32(FENCE_TS_PA, self.next_seqno);
+        dram_w32(CCU_TS_PA, self.next_seqno);
+        dram_w32(CCU_DEPTH_TS_PA, self.next_seqno);
+
+        mmio_w32(A6XX_RBBM_INT_CLEAR_CMD, 0xffff_ffff);
+        let _ = mmio_r32(A6XX_RBBM_INT_0_STATUS);
+        self.err_masked = 0;
+        self.comp_3d_static_ready = false;
+        self.resets = self.resets.saturating_add(1);
+        mmio_w32(A6XX_RBBM_INT_0_MASK, RBBM_INT_ENABLE_MASK);
+        unsafe { irq_ack(GPU_SLOT_IRQ) };
+        ok
     }
 
     pub fn on_irq(&mut self) -> u32 {
@@ -679,17 +1096,8 @@ impl Gpu {
         }
     }
 
-    pub fn gem_new(&mut self, req_size: u32, _flags: u32) -> Option<(u32, u64, u32)> {
-        if !self.ready || req_size == 0 || req_size > proto::MAX_BO_BYTES {
-            return None;
-        }
-        let size = req_size.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
-        if size == 0 || size > proto::MAX_BO_BYTES {
-            return None;
-        }
-        let slot_idx = self.bos.iter().position(|b| !b.in_use)?;
-
-        // First-fit interval search in [GEM_POOL_PA, GEM_POOL_END).
+    /// First-fit 4 KiB-aligned interval allocator across BOTH legacy GEM BOs and 3D handles.
+    fn alloc_pool_range(&self, size: u32) -> Option<u32> {
         let mut cand = GEM_POOL_PA;
         loop {
             let end = cand.checked_add(size)?;
@@ -698,7 +1106,7 @@ impl Gpu {
             }
             let mut bumped = false;
             for b in &self.bos {
-                if !b.in_use {
+                if !b.in_use() {
                     continue;
                 }
                 let b_end = b.pa + b.size;
@@ -708,13 +1116,40 @@ impl Gpu {
                     break;
                 }
             }
+            if bumped {
+                continue;
+            }
+            for r in &self.res {
+                if !r.in_use() {
+                    continue;
+                }
+                let r_end = r.pa + r.size;
+                if cand < r_end && end > r.pa {
+                    cand = r_end;
+                    bumped = true;
+                    break;
+                }
+            }
             if !bumped {
-                break;
+                return Some(cand);
             }
         }
+    }
+
+    pub fn gem_new(&mut self, req_size: u32, _flags: u32) -> Option<(u32, u64, u32)> {
+        if !self.ready || req_size == 0 || req_size > proto::MAX_BO_BYTES {
+            return None;
+        }
+        let size = align_up(req_size, PAGE_SIZE)?;
+        if size == 0 || size > proto::MAX_BO_BYTES {
+            return None;
+        }
+        let slot_idx = self.bos.iter().position(|b| !b.in_use())?;
+        let cand = self.alloc_pool_range(size)?;
 
         zero_device_words(pa_to_va(cand), size);
-        self.bos[slot_idx] = BoSlot { in_use: true, pa: cand, size };
+        self.bos[slot_idx] = BoSlot { pa: cand, size };
+        self.pool_used = self.pool_used.saturating_add(size);
         let handle = (slot_idx as u32) + 1;
         Some((handle, cand as u64, size))
     }
@@ -724,7 +1159,7 @@ impl Gpu {
             return None;
         }
         let b = self.bos[(handle - 1) as usize];
-        if b.in_use { Some(b) } else { None }
+        if b.in_use() { Some(b) } else { None }
     }
 
     pub fn gem_close(&mut self, handle: u32) -> bool {
@@ -732,9 +1167,10 @@ impl Gpu {
             return false;
         }
         let slot = &mut self.bos[(handle - 1) as usize];
-        if !slot.in_use {
+        if !slot.in_use() {
             return false;
         }
+        self.pool_used = self.pool_used.saturating_sub(slot.size);
         *slot = BoSlot::EMPTY;
         true
     }
@@ -770,10 +1206,10 @@ impl Gpu {
         if iova < GEM_POOL_PA || end > GEM_POOL_END {
             return false;
         }
-        self.bos.iter().any(|b| b.in_use && iova >= b.pa && end <= b.pa + b.size)
+        self.bos.iter().any(|b| b.in_use() && iova >= b.pa && end <= b.pa + b.size)
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn rb_emit(&mut self, word: u32) {
         let va = pa_to_va(RB_PA) + (self.wptr as usize) * 4;
         unsafe { (va as *mut u32).write_volatile(word) };
@@ -877,8 +1313,15 @@ impl Gpu {
         if !self.ready {
             return (false, 0, 0, 0);
         }
-        if !self.is_fence_submitted(seqno) || self.is_wedged() {
+        if !self.is_fence_submitted(seqno) {
             return (false, dram_r32(FENCE_TS_PA), mmio_r32(A6XX_RBBM_STATUS), self.smmu_fsr());
+        }
+        if self.is_wedged() {
+            let fsr = self.smmu_fsr();
+            let st = mmio_r32(A6XX_RBBM_STATUS);
+            let done = dram_r32(FENCE_TS_PA);
+            let _ = self.soft_reset();
+            return (false, done, st, fsr);
         }
         let clamp_ms = timeout_ms.clamp(1, 5000);
         let tpm = unsafe { ticks_per_ms }.max(1);
@@ -911,10 +1354,14 @@ impl Gpu {
             }
             let fsr = self.smmu_fsr();
             if (st & RBBM_INT_ERR_MASK) != 0 || self.err_masked != 0 || fsr != 0 {
-                return (false, done, mmio_r32(A6XX_RBBM_STATUS), fsr);
+                let rbbm = mmio_r32(A6XX_RBBM_STATUS);
+                let _ = self.soft_reset();
+                return (false, done, rbbm, fsr);
             }
             if unsafe { ticks() }.wrapping_sub(start) >= max_ticks {
-                return (false, done, mmio_r32(A6XX_RBBM_STATUS), fsr);
+                let rbbm = mmio_r32(A6XX_RBBM_STATUS);
+                let _ = self.soft_reset();
+                return (false, done, rbbm, fsr);
             }
         }
     }
@@ -1159,6 +1606,7 @@ impl Gpu {
     }
 
     /// Composite one full-res motion frame directly onto `OPEN_SURF_PA[cmd.dst_surf]` on Adreno 610.
+    #[inline(never)]
     pub fn motion_composite(&mut self, cmd: &proto::MotionGpuCmd) -> Result<u32, u32> {
         if !self.ready {
             return Err(OFFLINE);
@@ -1474,6 +1922,7 @@ impl Gpu {
             ib.zeros(0x080af, 1);
             ib.emit(pm4_pkt4(0x08110, 1));
             ib.emit(0x0000_0002);
+            ib.zeros(0x08114, 1); // GRAS_SU_DEPTH_CNTL = 0 (clean after 3D passes)
 
             ib.emit(pm4_pkt4(0x08800, 4));
             ib.emit(0x00c0_0000);
@@ -1497,6 +1946,9 @@ impl Gpu {
             ib.zeros(0x08870, 2);
             ib.zeros(0x08890, 1);
             ib.zeros(0x08898, 1);
+            ib.emit(pm4_pkt4(0x088c0, 2)); // RB_VIEWPORT_ZCLAMP_MIN/MAX
+            ib.emit(0);
+            ib.emit(1.0f32.to_bits());
             ib.zeros(0x088f0, 1);
         }
 
@@ -2161,6 +2613,1542 @@ impl Gpu {
             Err(BUSY)
         }
     }
+
+    // =========================================================================
+    // VioletOS 3D GPU ABI v1 (Structured, Hardened Direct-Render Engine)
+    // =========================================================================
+
+    #[inline(never)]
+    fn ensure_3d_assets(&mut self) {
+        if self.assets_3d.ready {
+            return;
+        }
+        let scratch = unsafe { &mut *core::ptr::addr_of_mut!(SHADER_SCRATCH) };
+        let mut upload_one = |pa: u32, bytes: u32, build_fn: fn(&mut ir3_enc::Ir3Builder)| -> u32 {
+            build_fn(scratch);
+            zero_device_words_raw(pa_to_va(pa), bytes);
+            for (i, &w) in scratch.as_slice().iter().enumerate() {
+                dram_w32_raw(pa + (i as u32) * 4, w);
+            }
+            scratch.instr_units()
+        };
+
+        let lit_vs_units = upload_one(SH3D_LIT_VS_PA, 512, ir3_enc::build_lit_mesh_vs_into);
+        let lit_fs_units = upload_one(SH3D_LIT_FS_PA, 512, ir3_enc::build_lit_mesh_fs_into);
+        let unlit_vs_units = upload_one(SH3D_UNLIT_VS_PA, 256, ir3_enc::build_unlit_color_vs_into);
+        let unlit_fs_units = upload_one(SH3D_UNLIT_FS_PA, 256, ir3_enc::build_unlit_color_fs_into);
+        let hud_vs_units = upload_one(SH3D_HUD_VS_PA, 256, ir3_enc::build_hud_2d_vs_into);
+        let hud_fs_units = upload_one(SH3D_HUD_FS_PA, 256, ir3_enc::build_hud_2d_fs_into);
+
+        // 1x1 RGBA8888 white fallback texture (64-byte row pitch).
+        zero_device_words_raw(pa_to_va(SH3D_WHITE_TEX_PA), 64);
+        dram_w32_raw(SH3D_WHITE_TEX_PA, 0xffff_ffff);
+
+        // 4 x 64B-aligned TPL1 samplers:
+        //   0: NEAREST + CLAMP  (0x920)
+        //   1: LINEAR  + CLAMP  (0x92a)
+        //   2: NEAREST + REPEAT (0x800)
+        //   3: LINEAR  + REPEAT (0x80a)
+        let samp_w0 = [0x0000_0920u32, 0x0000_092au32, 0x0000_0800u32, 0x0000_080au32];
+        for (i, &w0) in samp_w0.iter().enumerate() {
+            let base = SH3D_SAMPLERS_PA + (i as u32) * 64;
+            zero_device_words_raw(pa_to_va(base), 64);
+            dram_w32_raw(base, w0);
+            dram_w32_raw(base + 4, 0x0000_0010);
+        }
+
+        zero_device_words_raw(pa_to_va(SH3D_BORDER_PA), 128);
+        dsb_sy();
+
+        self.assets_3d = Assets3d {
+            ready: true,
+            lit_vs_units,
+            lit_fs_units,
+            unlit_vs_units,
+            unlit_fs_units,
+            hud_vs_units,
+            hud_fs_units,
+        };
+    }
+
+    fn ensure_client(&mut self, client_id: u32) -> Result<(), u32> {
+        if client_id == 0 {
+            return Err(INVALID);
+        }
+        if self.clients.iter().any(|&c| c == client_id) {
+            return Ok(());
+        }
+        for c in &mut self.clients {
+            if *c == 0 {
+                *c = client_id;
+                return Ok(());
+            }
+        }
+        Err(BUSY)
+    }
+
+    fn get_res(&self, client_id: u32, handle: u32) -> Result<ResSlot, u32> {
+        if client_id == 0 || handle == 0 || (handle as usize) > proto::MAX_3D_HANDLES {
+            return Err(INVALID);
+        }
+        let slot = self.res[(handle - 1) as usize];
+        if !slot.in_use() {
+            return Err(INVALID);
+        }
+        if slot.owner != client_id {
+            return Err(DENIED);
+        }
+        Ok(slot)
+    }
+
+    fn alloc_res(&mut self, client_id: u32, size: u32, mut proto_slot: ResSlot) -> Result<(u32, u32), u32> {
+        if !self.ready {
+            return Err(OFFLINE);
+        }
+        self.ensure_client(client_id)?;
+        let Some(slot_idx) = self.res.iter().position(|r| !r.in_use()) else {
+            return Err(BUSY);
+        };
+        let Some(pa) = self.alloc_pool_range(size) else {
+            return Err(BUSY);
+        };
+        zero_device_words(pa_to_va(pa), size);
+        proto_slot.owner = client_id;
+        proto_slot.pa = pa;
+        proto_slot.size = size;
+        proto_slot.last_fence = 0;
+        self.res[slot_idx] = proto_slot;
+        self.pool_used = self.pool_used.saturating_add(size);
+        Ok(((slot_idx as u32) + 1, pa))
+    }
+
+    pub fn get_3d_caps(&self) -> Result<proto::Gpu3dCaps, u32> {
+        if !self.ready {
+            return Err(OFFLINE);
+        }
+        Ok(proto::Gpu3dCaps {
+            abi_ver: proto::GPU3D_ABI_VERSION,
+            chip_id: A610_CHIP_ID as u32,
+            max_tex_dim: proto::MAX_3D_TEX_DIM,
+            max_buf_bytes: proto::MAX_3D_BUF_BYTES,
+            pool_total_bytes: GEM_POOL_END - GEM_POOL_PA,
+            max_draws_per_pass: proto::MAX_3D_DRAWS_PER_PASS,
+            features: proto::GPU3D_FEAT_ALL,
+            _pad: 0,
+        })
+    }
+
+    pub fn get_3d_stats(&self) -> Result<proto::Gpu3dStats, u32> {
+        if !self.ready {
+            return Err(OFFLINE);
+        }
+        Ok(proto::Gpu3dStats {
+            passes: self.passes_3d,
+            draws: self.draws_3d,
+            resets: self.resets,
+            faults: self.faults.min(u32::MAX as u64) as u32,
+            last_us: self.last_3d_us,
+            max_us: self.max_3d_us,
+            pool_used: self.pool_used,
+            pool_total: GEM_POOL_END - GEM_POOL_PA,
+            _pad: [0; 2],
+        })
+    }
+
+    pub fn create_buf(&mut self, client_id: u32, size: u32, usage: u32) -> Result<(u32, u32), u32> {
+        if client_id == 0 || size == 0 || size > proto::MAX_3D_BUF_BYTES {
+            return Err(INVALID);
+        }
+        if usage == 0 || (usage & !proto::BUF_USAGE_VALID_MASK) != 0 {
+            return Err(INVALID);
+        }
+        let Some(aligned) = align_up(size, PAGE_SIZE) else {
+            return Err(INVALID);
+        };
+        if aligned == 0 || aligned > proto::MAX_3D_BUF_BYTES {
+            return Err(INVALID);
+        }
+        let (handle, _pa) = self.alloc_res(
+            client_id,
+            aligned,
+            ResSlot { w_or_usage: usage as u16, kind: RES_BUF, ..ResSlot::EMPTY },
+        )?;
+        Ok((handle, aligned))
+    }
+
+    pub fn upload_buf(&self, client_id: u32, handle: u32, dst_off: u32, data: &[u8]) -> Result<(), u32> {
+        if !self.ready {
+            return Err(OFFLINE);
+        }
+        let slot = self.get_res(client_id, handle)?;
+        if slot.kind != RES_BUF {
+            return Err(INVALID);
+        }
+        let Some(end) = dst_off.checked_add(data.len() as u32) else {
+            return Err(INVALID);
+        };
+        if end > slot.size {
+            return Err(INVALID);
+        }
+        if !data.is_empty() {
+            copy_to_device(pa_to_va(slot.pa + dst_off), data);
+        }
+        Ok(())
+    }
+
+    pub fn create_tex(&mut self, client_id: u32, w: u32, h: u32, flags: u32) -> Result<(u32, u32), u32> {
+        if client_id == 0 || w == 0 || w > proto::MAX_3D_TEX_DIM || h == 0 || h > proto::MAX_3D_TEX_DIM {
+            return Err(INVALID);
+        }
+        let fmt = flags & 0xff;
+        let tex_flags = flags >> 8;
+        if fmt != proto::TEX_FMT_RGBA8888 || tex_flags != 0 {
+            return Err(INVALID);
+        }
+        let Some(pitch) = align_up(w * 4, 64) else {
+            return Err(INVALID);
+        };
+        let Some(raw_bytes) = pitch.checked_mul(h) else {
+            return Err(INVALID);
+        };
+        let Some(size) = align_up(raw_bytes, PAGE_SIZE) else {
+            return Err(INVALID);
+        };
+        let (handle, _pa) = self.alloc_res(
+            client_id,
+            size,
+            ResSlot {
+                w_or_usage: w as u16,
+                h: h as u16,
+                pitch_u64: (pitch >> 6) as u16,
+                kind: RES_TEX,
+                ..ResSlot::EMPTY
+            },
+        )?;
+        Ok((handle, pitch))
+    }
+
+    pub fn upload_tex(
+        &self,
+        client_id: u32,
+        handle: u32,
+        y0: u32,
+        rows: u32,
+        data: &[u8],
+    ) -> Result<(), u32> {
+        if !self.ready {
+            return Err(OFFLINE);
+        }
+        let slot = self.get_res(client_id, handle)?;
+        if slot.kind != RES_TEX {
+            return Err(INVALID);
+        }
+        let (w, h, pitch) = (slot.w_or_usage as u32, slot.h as u32, slot.pitch());
+        if rows == 0 || y0 >= h || y0.checked_add(rows).map_or(true, |e| e > h) {
+            return Err(INVALID);
+        }
+        let row_bytes = (w * 4) as usize;
+        let Some(expected) = row_bytes.checked_mul(rows as usize) else {
+            return Err(INVALID);
+        };
+        if data.len() != expected {
+            return Err(INVALID);
+        }
+        if pitch as usize == row_bytes {
+            copy_to_device(pa_to_va(slot.pa + y0 * pitch), data);
+        } else {
+            for r in 0..rows {
+                let src_off = (r as usize) * row_bytes;
+                let dst_pa = slot.pa + (y0 + r) * pitch;
+                copy_to_device(pa_to_va(dst_pa), &data[src_off..src_off + row_bytes]);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn create_target(&mut self, client_id: u32, w: u32, h: u32, flags: u32) -> Result<u32, u32> {
+        if client_id == 0
+            || w < 16
+            || w > proto::MAX_3D_TARGET_W
+            || h < 16
+            || h > proto::MAX_3D_TARGET_H
+            || (flags & !proto::TARGET_FLAG_DEPTH) != 0
+        {
+            return Err(INVALID);
+        }
+        let Some(pitch) = align_up(w * 4, 64) else {
+            return Err(INVALID);
+        };
+        let Some(color_raw) = pitch.checked_mul(h) else {
+            return Err(INVALID);
+        };
+        let Some(color_bytes) = align_up(color_raw, PAGE_SIZE) else {
+            return Err(INVALID);
+        };
+        let has_depth = (flags & proto::TARGET_FLAG_DEPTH) != 0;
+        let total = if has_depth {
+            let (_dw, dh, depth_pitch) = depth_tiled_dims(w, h);
+            let Some(depth_raw) = depth_pitch.checked_mul(dh) else {
+                return Err(INVALID);
+            };
+            let Some(depth_bytes) = align_up(depth_raw, PAGE_SIZE) else {
+                return Err(INVALID);
+            };
+            let Some(t) = color_bytes.checked_add(depth_bytes) else {
+                return Err(INVALID);
+            };
+            t
+        } else {
+            color_bytes
+        };
+        let (handle, _pa) = self.alloc_res(
+            client_id,
+            total,
+            ResSlot {
+                w_or_usage: w as u16,
+                h: h as u16,
+                pitch_u64: (pitch >> 6) as u16,
+                kind: RES_TARGET,
+                has_depth: u8::from(has_depth),
+                ..ResSlot::EMPTY
+            },
+        )?;
+        Ok(handle)
+    }
+
+    pub fn destroy_handle(&mut self, client_id: u32, handle: u32) -> Result<(), u32> {
+        let slot = self.get_res(client_id, handle)?;
+        if slot.last_fence != 0 && dram_r32(FENCE_TS_PA) < slot.last_fence {
+            let _ = self.wait_fence(slot.last_fence, 500);
+        }
+        self.pool_used = self.pool_used.saturating_sub(slot.size);
+        self.res[(handle - 1) as usize] = ResSlot::EMPTY;
+        Ok(())
+    }
+
+    pub fn destroy_client(&mut self, client_id: u32) -> Result<(), u32> {
+        if client_id == 0 {
+            return Err(INVALID);
+        }
+        let mut max_fence = 0u32;
+        for r in &self.res {
+            if r.in_use() && r.owner == client_id && r.last_fence > max_fence {
+                max_fence = r.last_fence;
+            }
+        }
+        if max_fence != 0 && dram_r32(FENCE_TS_PA) < max_fence {
+            let _ = self.wait_fence(max_fence, 500);
+        }
+        for r in &mut self.res {
+            if r.in_use() && r.owner == client_id {
+                self.pool_used = self.pool_used.saturating_sub(r.size);
+                *r = ResSlot::EMPTY;
+            }
+        }
+        for c in &mut self.clients {
+            if *c == client_id {
+                *c = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Emit A2D solid fill writing exact 32-bit pattern `bits` (`0xAARRGGBB` / IEEE-754 f32)
+    /// into linear surface `(dst_pa, w, h, pitch)`. Caller must already be in `RM6_BLIT2DSCALE`.
+    fn rb_emit_a2d_solid_fill(&mut self, dst_pa: u32, w: u32, h: u32, pitch: u32, bits: u32) {
+        self.rb_emit(pm4_pkt4(A6XX_GRAS_A2D_BLT_CNTL, 7));
+        self.rb_emit(0x00f0_3080); // solid_color=1, fmt=0x30, mask=0xf
+        self.rb_emit(0);
+        self.rb_emit(w - 1);
+        self.rb_emit(0);
+        self.rb_emit(h - 1);
+        self.rb_emit(0);
+        self.rb_emit(((h - 1) << 16) | (w - 1));
+
+        self.rb_emit(pm4_pkt4(A6XX_RB_A2D_BLT_CNTL, 2));
+        self.rb_emit(0x00f0_3080);
+        self.rb_emit(0);
+
+        self.rb_emit(pm4_pkt4(A6XX_SP_A2D_OUTPUT_INFO, 1));
+        self.rb_emit(0x0000_f180);
+
+        self.rb_emit(pm4_pkt4(A6XX_RB_A2D_CLEAR_COLOR_DW0, 4));
+        self.rb_emit((bits >> 16) & 0xff); // R (byte 2 under WXYZ)
+        self.rb_emit((bits >> 8) & 0xff);  // G (byte 1 under WXYZ)
+        self.rb_emit(bits & 0xff);         // B (byte 0 under WXYZ)
+        self.rb_emit((bits >> 24) & 0xff); // A (byte 3 under WXYZ)
+
+        self.rb_emit(pm4_pkt4(A6XX_RB_A2D_DEST_BUFFER_INFO, 4));
+        self.rb_emit(0x0000_0430); // WXYZ | FMT6_8_8_8_8_UNORM | LINEAR
+        self.rb_emit(dst_pa);
+        self.rb_emit(0);
+        self.rb_emit(pitch >> 6);
+
+        self.rb_emit(pm4_pkt7(CP_BLIT, 1));
+        self.rb_emit(3); // BLIT_OP_SCALE
+    }
+
+    /// Execute one validated structured 3D render pass into `target_handle` and wait for completion.
+    #[inline(never)]
+    pub fn submit_pass(
+        &mut self,
+        client_id: u32,
+        target_handle: u32,
+        stream: &[u8],
+    ) -> Result<(u32, u32), u32> {
+        if !self.ready {
+            return Err(OFFLINE);
+        }
+        if self.is_wedged() && !self.soft_reset() {
+            return Err(BUSY);
+        }
+        let target = self.get_res(client_id, target_handle)?;
+        if target.kind != RES_TARGET {
+            return Err(INVALID);
+        }
+        let (tw, th, pitch, depth_pa) =
+            (target.w_or_usage as u32, target.h as u32, target.pitch(), target.depth_pa());
+        let has_depth = depth_pa != 0;
+
+        let hdr_size = core::mem::size_of::<proto::PassHeader>();
+        if stream.len() < hdr_size || stream.len() > proto::MAX_3D_PASS_STREAM {
+            return Err(INVALID);
+        }
+        let hdr = unsafe { core::ptr::read_unaligned(stream.as_ptr() as *const proto::PassHeader) };
+        if hdr.magic != proto::PASS_MAGIC
+            || (hdr.clear_flags & !(proto::CLEAR_COLOR | proto::CLEAR_DEPTH)) != 0
+        {
+            return Err(INVALID);
+        }
+        let do_clear_color = (hdr.clear_flags & proto::CLEAR_COLOR) != 0;
+        let do_clear_depth = has_depth && (hdr.clear_flags & proto::CLEAR_DEPTH) != 0;
+        if do_clear_depth && !hdr.clear_depth.is_finite() {
+            return Err(INVALID);
+        }
+
+        self.ensure_3d_assets();
+        let assets = self.assets_3d;
+
+        // Parse & validate entire TLV stream into private PASS3D_IB1_PA BEFORE touching RB0.
+        let mut ib = Pass3dIb::new(PASS3D_IB1_PA);
+        let mut static_emitted = false;
+
+        let mut vp = [0u32, 0, tw, th];
+        let mut sc = [0u32, 0, tw, th];
+        let mut dirty_vp = true;
+        let mut dirty_sc = true;
+
+        let mut cur_pipe: Option<u32> = None;
+        let mut cur_state: u32 = 0;
+        let mut dirty_pipe = false;
+        let mut dirty_state = true;
+
+        // Default uniforms in .bss (zero stack footprint): identity MVP/model, white light/ambient, alpha_mul=1, fog off, c13 helper.
+        let uniforms = unsafe { &mut *core::ptr::addr_of_mut!(UNIFORMS_3D) };
+        uniforms.fill(0.0);
+        uniforms[0] = 1.0; uniforms[5] = 1.0; uniforms[10] = 1.0; uniforms[15] = 1.0; // mvp = I
+        uniforms[16] = 1.0; uniforms[21] = 1.0; uniforms[26] = 1.0; uniforms[31] = 1.0; // model = I
+        uniforms[33] = 1.0; // light_dir = (0, 1, 0, 0)
+        uniforms[36] = 1.0; uniforms[37] = 1.0; uniforms[38] = 1.0; // light_color = white
+        uniforms[40] = 0.25; uniforms[41] = 0.25; uniforms[42] = 0.25; uniforms[43] = 1.0; // ambient + alpha_mul=1
+        uniforms[52] = 1.0; uniforms[53] = 0.0; uniforms[54] = 1e-6; uniforms[55] = 0.0; // c13 helper
+        let mut dirty_uniforms = true;
+
+        let mut cur_tex = (SH3D_WHITE_TEX_PA, 1u32, 1u32, 64u32);
+        let mut cur_sampler: u32 = 0;
+        let mut dirty_tex = true;
+        let mut dirty_sampler = true;
+
+        let mut bound_vb: Option<(u32, u32, u32, u32)> = None; // (pa, buf_size, offset, stride)
+        let mut dirty_vb = false;
+        let mut bound_ib: Option<(u32, u32, u32, u32)> = None; // (pa, buf_size, offset, index_type)
+
+        let mut draws: u32 = 0;
+        let mut off = hdr_size;
+
+        for _ in 0..hdr.cmd_count {
+            if off + 4 > stream.len() {
+                return Err(INVALID);
+            }
+            let ch = unsafe {
+                core::ptr::read_unaligned(stream.as_ptr().add(off) as *const proto::CmdHeader)
+            };
+            let sz = ch.size_bytes as usize;
+            if sz < 4 || (sz & 3) != 0 || off + sz > stream.len() {
+                return Err(INVALID);
+            }
+            let ptr = unsafe { stream.as_ptr().add(off) };
+            match ch.tag {
+                proto::CMD_VIEWPORT => {
+                    if sz != core::mem::size_of::<proto::CmdViewport>() {
+                        return Err(INVALID);
+                    }
+                    let c = unsafe { core::ptr::read_unaligned(ptr as *const proto::CmdViewport) };
+                    if c.w == 0
+                        || c.h == 0
+                        || c.x.checked_add(c.w).map_or(true, |e| e > tw)
+                        || c.y.checked_add(c.h).map_or(true, |e| e > th)
+                    {
+                        return Err(INVALID);
+                    }
+                    let next = [c.x, c.y, c.w, c.h];
+                    if next != vp {
+                        vp = next;
+                        dirty_vp = true;
+                    }
+                }
+                proto::CMD_SCISSOR => {
+                    if sz != core::mem::size_of::<proto::CmdScissor>() {
+                        return Err(INVALID);
+                    }
+                    let c = unsafe { core::ptr::read_unaligned(ptr as *const proto::CmdScissor) };
+                    if c.w == 0
+                        || c.h == 0
+                        || c.x.checked_add(c.w).map_or(true, |e| e > tw)
+                        || c.y.checked_add(c.h).map_or(true, |e| e > th)
+                    {
+                        return Err(INVALID);
+                    }
+                    let next = [c.x, c.y, c.w, c.h];
+                    if next != sc {
+                        sc = next;
+                        dirty_sc = true;
+                    }
+                }
+                proto::CMD_PIPELINE => {
+                    if sz != core::mem::size_of::<proto::CmdPipeline>() {
+                        return Err(INVALID);
+                    }
+                    let c = unsafe { core::ptr::read_unaligned(ptr as *const proto::CmdPipeline) };
+                    if c.pipeline_id > proto::PIPE_HUD_2D || (c.state_flags & !0x7f) != 0 {
+                        return Err(INVALID);
+                    }
+                    if (c.state_flags & proto::STATE_BLEND_ALPHA) != 0
+                        && (c.state_flags & proto::STATE_BLEND_ADD) != 0
+                    {
+                        return Err(INVALID);
+                    }
+                    if cur_pipe != Some(c.pipeline_id) {
+                        cur_pipe = Some(c.pipeline_id);
+                        dirty_pipe = true;
+                        dirty_uniforms = true;
+                    }
+                    if cur_state != c.state_flags || !static_emitted {
+                        cur_state = c.state_flags;
+                        dirty_state = true;
+                    }
+                }
+                proto::CMD_UNIFORMS => {
+                    if sz != core::mem::size_of::<proto::CmdUniforms>() {
+                        return Err(INVALID);
+                    }
+                    // Copy 52 floats straight from stream into .bss `uniforms` (no 212 B stack copy).
+                    let fptr = unsafe { ptr.add(4) };
+                    for k in 0..52 {
+                        let bits = unsafe {
+                            core::ptr::read_unaligned(fptr.add(k * 4) as *const u32)
+                        };
+                        uniforms[k] = f32::from_bits(bits);
+                    }
+                    // c13 helper stays pinned to [1.0, 0.0, 1e-6, 0.0].
+                    uniforms[52] = 1.0;
+                    uniforms[53] = 0.0;
+                    uniforms[54] = 1e-6;
+                    uniforms[55] = 0.0;
+                    dirty_uniforms = true;
+                }
+                proto::CMD_BIND_TEX => {
+                    if sz != core::mem::size_of::<proto::CmdBindTex>() {
+                        return Err(INVALID);
+                    }
+                    let c = unsafe { core::ptr::read_unaligned(ptr as *const proto::CmdBindTex) };
+                    if (c.sampler_flags & !(proto::SAMPLER_LINEAR | proto::SAMPLER_REPEAT)) != 0 {
+                        return Err(INVALID);
+                    }
+                    let next_tex = if c.tex_handle == 0 {
+                        (SH3D_WHITE_TEX_PA, 1u32, 1u32, 64u32)
+                    } else {
+                        let ts = self.get_res(client_id, c.tex_handle)?;
+                        if ts.kind != RES_TEX {
+                            return Err(INVALID);
+                        }
+                        (ts.pa, ts.w_or_usage as u32, ts.h as u32, ts.pitch())
+                    };
+                    if next_tex != cur_tex {
+                        cur_tex = next_tex;
+                        dirty_tex = true;
+                    }
+                    let samp_idx = (c.sampler_flags & 1) | ((c.sampler_flags & 2));
+                    if samp_idx != cur_sampler {
+                        cur_sampler = samp_idx;
+                        dirty_sampler = true;
+                    }
+                }
+                proto::CMD_BIND_VB => {
+                    if sz != core::mem::size_of::<proto::CmdBindVb>() {
+                        return Err(INVALID);
+                    }
+                    let c = unsafe { core::ptr::read_unaligned(ptr as *const proto::CmdBindVb) };
+                    let bs = self.get_res(client_id, c.buf_handle)?;
+                    if bs.kind != RES_BUF {
+                        return Err(INVALID);
+                    }
+                    let usage = bs.w_or_usage as u32;
+                    if (usage & proto::BUF_USAGE_VERTEX) == 0
+                        || (c.offset_bytes & 3) != 0
+                        || c.offset_bytes >= bs.size
+                        || c.stride_bytes < 16
+                        || c.stride_bytes > 256
+                        || (c.stride_bytes & 3) != 0
+                    {
+                        return Err(INVALID);
+                    }
+                    let next_vb = Some((bs.pa, bs.size, c.offset_bytes, c.stride_bytes));
+                    if next_vb != bound_vb {
+                        bound_vb = next_vb;
+                        dirty_vb = true;
+                    }
+                }
+                proto::CMD_BIND_IB => {
+                    if sz != core::mem::size_of::<proto::CmdBindIb>() {
+                        return Err(INVALID);
+                    }
+                    let c = unsafe { core::ptr::read_unaligned(ptr as *const proto::CmdBindIb) };
+                    let bs = self.get_res(client_id, c.buf_handle)?;
+                    if bs.kind != RES_BUF {
+                        return Err(INVALID);
+                    }
+                    let usage = bs.w_or_usage as u32;
+                    if (usage & proto::BUF_USAGE_INDEX) == 0
+                        || c.index_type > proto::INDEX_U32
+                        || (c.offset_bytes & 3) != 0
+                        || c.offset_bytes >= bs.size
+                    {
+                        return Err(INVALID);
+                    }
+                    bound_ib = Some((bs.pa, bs.size, c.offset_bytes, c.index_type));
+                }
+                proto::CMD_DRAW => {
+                    if sz != core::mem::size_of::<proto::CmdDraw>() {
+                        return Err(INVALID);
+                    }
+                    let c = unsafe { core::ptr::read_unaligned(ptr as *const proto::CmdDraw) };
+                    if draws >= proto::MAX_3D_DRAWS_PER_PASS
+                        || c.vertex_count == 0
+                        || c.vertex_count > proto::MAX_3D_VERTS_PER_DRAW
+                        || (c.vertex_count % 3) != 0
+                    {
+                        return Err(INVALID);
+                    }
+                    let Some(pid) = cur_pipe else {
+                        return Err(INVALID);
+                    };
+                    let Some((vb_pa, vb_size, vb_off, vb_stride)) = bound_vb else {
+                        return Err(INVALID);
+                    };
+                    if proto::pipeline_stride(pid) != Some(vb_stride) {
+                        return Err(INVALID);
+                    }
+                    let end_v = (c.first_vertex as u64) + (c.vertex_count as u64);
+                    let needed = end_v.saturating_mul(vb_stride as u64);
+                    if needed > (vb_size - vb_off) as u64 {
+                        return Err(INVALID);
+                    }
+
+                    if !static_emitted {
+                        ib.emit_static_init(tw, th, target.pa, pitch, depth_pa);
+                        static_emitted = true;
+                    }
+                    if dirty_vp {
+                        ib.emit_viewport(vp[0], vp[1], vp[2], vp[3]);
+                        dirty_vp = false;
+                    }
+                    if dirty_sc {
+                        ib.emit_scissor(sc[0], sc[1], sc[2], sc[3]);
+                        dirty_sc = false;
+                    }
+                    if dirty_pipe {
+                        ib.emit_pipeline(pid, &assets);
+                        dirty_pipe = false;
+                    }
+                    if dirty_state {
+                        ib.emit_state(cur_state, has_depth);
+                        dirty_state = false;
+                    }
+                    if dirty_sampler {
+                        ib.emit_sampler(cur_sampler);
+                        dirty_sampler = false;
+                    }
+                    if dirty_tex {
+                        ib.emit_texture(cur_tex.0, cur_tex.1, cur_tex.2, cur_tex.3)?;
+                        dirty_tex = false;
+                    }
+                    if dirty_uniforms {
+                        ib.emit_uniforms(&uniforms);
+                        dirty_uniforms = false;
+                    }
+                    if dirty_vb {
+                        ib.emit_vb(vb_pa + vb_off, vb_size - vb_off, vb_stride);
+                        dirty_vb = false;
+                    }
+                    ib.emit_draw(c.first_vertex, c.vertex_count);
+                    draws += 1;
+                }
+                proto::CMD_DRAW_INDEXED => {
+                    if sz != core::mem::size_of::<proto::CmdDrawIndexed>() {
+                        return Err(INVALID);
+                    }
+                    let c = unsafe { core::ptr::read_unaligned(ptr as *const proto::CmdDrawIndexed) };
+                    if draws >= proto::MAX_3D_DRAWS_PER_PASS
+                        || c.index_count == 0
+                        || c.index_count > proto::MAX_3D_VERTS_PER_DRAW
+                        || (c.index_count % 3) != 0
+                    {
+                        return Err(INVALID);
+                    }
+                    let Some(pid) = cur_pipe else {
+                        return Err(INVALID);
+                    };
+                    let Some((vb_pa, vb_size, vb_off, vb_stride)) = bound_vb else {
+                        return Err(INVALID);
+                    };
+                    if proto::pipeline_stride(pid) != Some(vb_stride) {
+                        return Err(INVALID);
+                    }
+                    let Some((ib_pa, ib_size, ib_off, ib_type)) = bound_ib else {
+                        return Err(INVALID);
+                    };
+                    let elem_bytes = if ib_type == proto::INDEX_U16 { 2u64 } else { 4u64 };
+                    let avail_ib = (ib_size - ib_off) as u64;
+                    let end_i = (c.first_index as u64) + (c.index_count as u64);
+                    if end_i.saturating_mul(elem_bytes) > avail_ib {
+                        return Err(INVALID);
+                    }
+                    let max_indices = (avail_ib / elem_bytes) as u32;
+
+                    if !static_emitted {
+                        ib.emit_static_init(tw, th, target.pa, pitch, depth_pa);
+                        static_emitted = true;
+                    }
+                    if dirty_vp {
+                        ib.emit_viewport(vp[0], vp[1], vp[2], vp[3]);
+                        dirty_vp = false;
+                    }
+                    if dirty_sc {
+                        ib.emit_scissor(sc[0], sc[1], sc[2], sc[3]);
+                        dirty_sc = false;
+                    }
+                    if dirty_pipe {
+                        ib.emit_pipeline(pid, &assets);
+                        dirty_pipe = false;
+                    }
+                    if dirty_state {
+                        ib.emit_state(cur_state, has_depth);
+                        dirty_state = false;
+                    }
+                    if dirty_sampler {
+                        ib.emit_sampler(cur_sampler);
+                        dirty_sampler = false;
+                    }
+                    if dirty_tex {
+                        ib.emit_texture(cur_tex.0, cur_tex.1, cur_tex.2, cur_tex.3)?;
+                        dirty_tex = false;
+                    }
+                    if dirty_uniforms {
+                        ib.emit_uniforms(&uniforms);
+                        dirty_uniforms = false;
+                    }
+                    if dirty_vb {
+                        ib.emit_vb(vb_pa + vb_off, vb_size - vb_off, vb_stride);
+                        dirty_vb = false;
+                    }
+                    ib.emit_draw_indexed(
+                        ib_pa + ib_off,
+                        ib_type,
+                        c.index_count,
+                        c.first_index,
+                        c.base_vertex,
+                        max_indices,
+                    );
+                    draws += 1;
+                }
+                _ => return Err(INVALID),
+            }
+            off += sz;
+        }
+        if off != stream.len() || ib.overflowed {
+            return Err(INVALID);
+        }
+
+        if !do_clear_color && !do_clear_depth && draws == 0 {
+            return Ok((0, 0));
+        }
+
+        dsb_sy();
+        let t0 = unsafe { ticks() };
+
+        let wait_ticks = 200u32.saturating_mul(unsafe { ticks_per_ms }.max(1));
+        while self.rb_free_dwords() < 192 {
+            if unsafe { ticks() }.wrapping_sub(t0) >= wait_ticks {
+                return Err(BUSY);
+            }
+            unsafe { yield_cpu() };
+        }
+
+        self.comp_3d_static_ready = false;
+        self.next_seqno = self.next_seqno.wrapping_add(1).max(1);
+        let seqno = self.next_seqno;
+
+        // 1. Hardware A2D clears (color and/or D32F depth) before 3D draws.
+        if do_clear_color || do_clear_depth {
+            self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));
+            self.rb_emit(0x31); // CACHE_INVALIDATE
+            self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));
+            self.rb_emit(0x19); // PC_CCU_INVALIDATE_COLOR
+            self.rb_emit(pm4_pkt7(CP_SET_MODE, 1));
+            self.rb_emit(0);
+            self.rb_emit(pm4_pkt7(CP_SET_MARKER, 1));
+            self.rb_emit(12); // RM6_BLIT2DSCALE
+            self.rb_emit(pm4_pkt7(CP_WAIT_FOR_IDLE, 0));
+            self.rb_emit(pm4_pkt4(A6XX_RB_CCU_CNTL, 1));
+            self.rb_emit(0x0100_0001);
+
+            if do_clear_color {
+                self.rb_emit_a2d_solid_fill(target.pa, tw, th, pitch, hdr.clear_color);
+            }
+            if do_clear_depth {
+                let (dw, dh, depth_pitch) = depth_tiled_dims(tw, th);
+                let z_bits = hdr.clear_depth.clamp(0.0, 1.0).to_bits();
+                self.rb_emit_a2d_solid_fill(depth_pa, dw, dh, depth_pitch, z_bits);
+            }
+            if draws > 0 {
+                // Flush A2D color-path clear writes to DRAM before 3D reads color/depth.
+                self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 4));
+                self.rb_emit(0x1d); // PC_CCU_FLUSH_COLOR_TS
+                self.rb_emit(CCU_TS_PA);
+                self.rb_emit(0);
+                self.rb_emit(seqno);
+                self.rb_emit(pm4_pkt7(CP_WAIT_FOR_IDLE, 0));
+            }
+        }
+
+        // 2. Direct-render 3D IB1 execution.
+        if draws > 0 {
+            self.rb_emit(pm4_pkt7(CP_SET_MODE, 1));
+            self.rb_emit(0);
+            self.rb_emit(pm4_pkt7(CP_SET_MARKER, 1));
+            self.rb_emit(1); // RM6_DIRECT_RENDER (USES_GMEM = 0)
+            self.rb_emit(pm4_pkt4(0x0bb08, 1)); // SP_UPDATE_CNTL
+            self.rb_emit(0x000f_ffff);
+            self.rb_emit(pm4_pkt4(A6XX_RB_CCU_CNTL, 1));
+            self.rb_emit(0x0100_0001);
+            self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));
+            self.rb_emit(0x31); // CACHE_INVALIDATE
+            self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));
+            self.rb_emit(0x19); // PC_CCU_INVALIDATE_COLOR
+            self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));
+            self.rb_emit(0x18); // PC_CCU_INVALIDATE_DEPTH
+            self.rb_emit(pm4_pkt7(CP_WAIT_FOR_IDLE, 0));
+            self.rb_emit(pm4_pkt7(CP_INDIRECT_BUFFER, 3));
+            self.rb_emit(PASS3D_IB1_PA);
+            self.rb_emit(0);
+            self.rb_emit(ib.len);
+
+            if has_depth {
+                self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 4));
+                self.rb_emit(0x1c); // PC_CCU_FLUSH_DEPTH_TS
+                self.rb_emit(CCU_DEPTH_TS_PA);
+                self.rb_emit(0);
+                self.rb_emit(seqno);
+            }
+        }
+
+        self.emit_fence_and_kick(seqno);
+        self.res[(target_handle - 1) as usize].last_fence = seqno;
+
+        let (ok, ..) = self.wait_fence(seqno, 1000);
+        if !ok {
+            return Err(BUSY);
+        }
+
+        let dt_ticks = unsafe { ticks() }.wrapping_sub(t0) as u64;
+        let tpm = unsafe { ticks_per_ms }.max(1) as u64;
+        let gpu_us = ((dt_ticks * 1000) / tpm) as u32;
+        self.passes_3d = self.passes_3d.wrapping_add(1);
+        self.draws_3d = self.draws_3d.wrapping_add(draws as u64);
+        self.last_3d_us = gpu_us;
+        if gpu_us > self.max_3d_us {
+            self.max_3d_us = gpu_us;
+        }
+        Ok((seqno, gpu_us))
+    }
+
+    /// Hardware A2D copy or bilinear upscale from `target_handle` -> `OPEN_SURF_PA[surf_idx]`
+    /// rows `[y0, y0 + h)` (Display overlays the trusted top band in hardware over `OPEN_SURF_PA`).
+    #[inline(never)]
+    pub fn present_target(
+        &mut self,
+        client_id: u32,
+        target_handle: u32,
+        surf_idx: u32,
+        y0: u32,
+        h: u32,
+    ) -> Result<u32, u32> {
+        if !self.ready {
+            return Err(OFFLINE);
+        }
+        if self.is_wedged() && !self.soft_reset() {
+            return Err(BUSY);
+        }
+        if surf_idx > 1 || y0 >= SCREEN_H || h == 0 || y0.saturating_add(h) > SCREEN_H {
+            return Err(INVALID);
+        }
+        let target = self.get_res(client_id, target_handle)?;
+        if target.kind != RES_TARGET {
+            return Err(INVALID);
+        }
+        let (tw, th, pitch) = (target.w_or_usage as u32, target.h as u32, target.pitch());
+
+        let start = unsafe { ticks() };
+        let wait_ticks = 200u32.saturating_mul(unsafe { ticks_per_ms }.max(1));
+        while self.rb_free_dwords() < 64 {
+            if unsafe { ticks() }.wrapping_sub(start) >= wait_ticks {
+                return Err(BUSY);
+            }
+            unsafe { yield_cpu() };
+        }
+
+        self.comp_3d_static_ready = false;
+        self.next_seqno = self.next_seqno.wrapping_add(1).max(1);
+        let seqno = self.next_seqno;
+
+        let dst_pa = OPEN_SURF_PA[surf_idx as usize] + y0 * SCREEN_STRIDE;
+        let scaled = tw != SCREEN_W || th != h;
+        let src_info0 = if scaled { 0x0051_0430u32 } else { 0x0050_0430u32 };
+
+        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));
+        self.rb_emit(0x31); // CACHE_INVALIDATE
+        self.rb_emit(pm4_pkt7(CP_EVENT_WRITE, 1));
+        self.rb_emit(0x19); // PC_CCU_INVALIDATE_COLOR
+        self.rb_emit(pm4_pkt7(CP_SET_MODE, 1));
+        self.rb_emit(0);
+        self.rb_emit(pm4_pkt7(CP_SET_MARKER, 1));
+        self.rb_emit(12); // RM6_BLIT2DSCALE
+        self.rb_emit(pm4_pkt7(CP_WAIT_FOR_IDLE, 0));
+        self.rb_emit(pm4_pkt4(A6XX_RB_CCU_CNTL, 1));
+        self.rb_emit(0x0100_0001);
+
+        self.rb_emit(pm4_pkt4(A6XX_GRAS_A2D_BLT_CNTL, 7));
+        self.rb_emit(0x00f0_3000);
+        self.rb_emit(0);
+        self.rb_emit((tw - 1) << 8);
+        self.rb_emit(0);
+        self.rb_emit((th - 1) << 8);
+        self.rb_emit(0);
+        self.rb_emit(((h - 1) << 16) | (SCREEN_W - 1));
+
+        self.rb_emit(pm4_pkt4(A6XX_RB_A2D_BLT_CNTL, 2));
+        self.rb_emit(0x00f0_3000);
+        self.rb_emit(0);
+        self.rb_emit(pm4_pkt4(A6XX_SP_A2D_OUTPUT_INFO, 1));
+        self.rb_emit(0x0000_f180);
+
+        self.rb_emit(pm4_pkt4(A6XX_RB_A2D_DEST_BUFFER_INFO, 4));
+        self.rb_emit(0x0000_0430); // WXYZ | FMT6_8_8_8_8_UNORM | LINEAR
+        self.rb_emit(dst_pa);
+        self.rb_emit(0);
+        self.rb_emit(SCREEN_STRIDE >> 6);
+
+        self.rb_emit(pm4_pkt4(A6XX_TPL1_A2D_SRC_TEXTURE_INFO, 5));
+        self.rb_emit(src_info0);
+        self.rb_emit((th << 15) | tw);
+        self.rb_emit(target.pa);
+        self.rb_emit(0);
+        self.rb_emit((pitch >> 6) << 9);
+
+        self.rb_emit(pm4_pkt4(A6XX_TPL1_A2D_SRC_FLAG_BASE, 3));
+        self.rb_emit(0);
+        self.rb_emit(0);
+        self.rb_emit(0);
+
+        self.rb_emit(pm4_pkt7(CP_BLIT, 1));
+        self.rb_emit(3); // BLIT_OP_SCALE
+
+        self.emit_fence_and_kick(seqno);
+        self.res[(target_handle - 1) as usize].last_fence = seqno;
+
+        let (ok, ..) = self.wait_fence(seqno, 500);
+        if ok { Ok(seqno) } else { Err(BUSY) }
+    }
+}
+
+struct Pass3dIb {
+    base_pa: u32,
+    len: u32,
+    tex_desc_idx: u32,
+    overflowed: bool,
+}
+
+impl Pass3dIb {
+    fn new(base_pa: u32) -> Self {
+        Self { base_pa, len: 0, tex_desc_idx: 0, overflowed: false }
+    }
+
+    #[inline(never)]
+    fn emit(&mut self, w: u32) {
+        if self.len < PASS3D_IB1_MAX_DWORDS {
+            dram_w32_raw(self.base_pa + self.len * 4, w);
+            self.len += 1;
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    #[inline(never)]
+    fn zeros(&mut self, reg: u32, cnt: u32) {
+        self.emit(pm4_pkt4(reg, cnt));
+        for _ in 0..cnt {
+            self.emit(0);
+        }
+    }
+
+    fn emit_static_init(&mut self, tw: u32, th: u32, color_pa: u32, pitch: u32, depth_pa: u32) {
+        self.emit(pm4_pkt7(CP_SET_DRAW_STATE, 3));
+        self.emit(0x0004_0000); // DISABLE_ALL_GROUPS
+        self.emit(0);
+        self.emit(0);
+        for amble_type in 0..3u32 {
+            self.emit(pm4_pkt7(CP_SET_AMBLE, 3));
+            self.emit(0);
+            self.emit(0);
+            self.emit(amble_type << 20);
+        }
+        self.emit(pm4_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, 1));
+        self.emit(0);
+        self.emit(pm4_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, 1));
+        self.emit(1);
+        self.emit(pm4_pkt7(CP_SET_VISIBILITY_OVERRIDE, 1));
+        self.emit(1);
+
+        // Static non-context regs + WFI (matches silicon-verified A610 init).
+        self.zeros(0x08600, 1);
+        self.zeros(0x09600, 1);
+        self.zeros(0x09602, 1);
+        self.zeros(0x09e72, 1);
+        self.zeros(0x0ae00, 1);
+        self.zeros(0x0ae03, 2);
+        self.emit(pm4_pkt4(0x0ae0f, 1));
+        self.emit(0x0000_003f);
+        self.zeros(0x0b600, 1);
+        self.emit(pm4_pkt4(0x0b605, 1));
+        self.emit(0x0000_0044);
+        self.emit(pm4_pkt4(0x0be00, 2));
+        self.emit(0x0000_0080);
+        self.emit(0);
+        self.zeros(0x0be04, 1);
+        self.emit(pm4_pkt7(CP_WAIT_FOR_IDLE, 0));
+
+        // Depth/Stencil/LRZ/Flag setup (`DEPTH6_32 = 4`, always TILE6_3 64x16 aligned per Mesa fd6_layout.c).
+        self.zeros(0x08094, 1); // GRAS_SU_DEPTH_PLANE_CNTL = EARLY_Z
+        self.emit(pm4_pkt4(0x08098, 1)); // GRAS_SU_DEPTH_BUFFER_INFO
+        self.emit(if depth_pa != 0 { 4 } else { 0 });
+        self.emit(pm4_pkt4(0x08872, 6)); // RB_DEPTH_BUFFER_INFO..GMEM
+        if depth_pa != 0 {
+            let (_dw, dh, depth_pitch) = depth_tiled_dims(tw, th);
+            self.emit(4); // DEPTH6_32 (TILE6_3)
+            self.emit(depth_pitch >> 6);
+            self.emit((depth_pitch * dh) >> 6);
+            self.emit(depth_pa);
+            self.emit(0);
+            self.emit(0);
+        } else {
+            for _ in 0..6 {
+                self.emit(0);
+            }
+        }
+        self.zeros(0x08880, 7); // Stencil off
+        self.zeros(0x088d5, 1);
+        self.zeros(0x08900, 6); // Flag buffers off
+        self.zeros(0x08100, 2); // LRZ off
+        self.zeros(0x08103, 5);
+        self.zeros(0x08109, 2);
+
+        // Unused shader stages & TPL1 border color.
+        self.zeros(0x0a83b, 1);
+        self.zeros(0x0a863, 1);
+        self.zeros(0x0a894, 1);
+        self.zeros(0x0a9bb, 1);
+        self.zeros(0x0b801, 3);
+        self.zeros(0x0a801, 1);
+        self.zeros(0x0a81e, 4);
+        self.zeros(0x0a825, 1);
+        self.zeros(0x0a981, 1);
+        self.zeros(0x0a985, 4);
+        self.zeros(0x0a9a8, 2);
+        self.emit(pm4_pkt4(0x0ab00, 1));
+        self.emit(0x0000_0005); // SP_MODE_CNTL
+        self.zeros(0x0ab20, 1);
+        self.zeros(0x0b982, 1);
+        self.zeros(0x0bb11, 1);
+        self.zeros(0x0b180, 4);
+        self.emit(pm4_pkt4(0x0b300, 4));
+        self.emit(0);
+        self.emit(0x0000_0004);
+        self.emit(SH3D_BORDER_PA);
+        self.emit(0);
+        self.emit(pm4_pkt4(0x0b309, 1));
+        self.emit(0x0000_00a2);
+
+        // Constant buffer size = 16 vec4s (`0x0104`) for both VS and FS.
+        self.emit(pm4_pkt4(0x0b800, 1)); // SP_VS_CONST_CONFIG
+        self.emit(0x0000_0104);
+        self.emit(pm4_pkt4(0x0bb10, 1)); // SP_PS_CONST_CONFIG
+        self.emit(0x0000_0104);
+
+        // Fixed PS output state (`r1.xyzw` -> MRT0 BGRA8888).
+        self.emit(pm4_pkt4(0x0a989, 6));
+        self.emit(0);           // SP_BLEND_CNTL
+        self.emit(0);           // SP_SRGB_CNTL
+        self.emit(0x0000_000f); // SP_PS_OUTPUT_MASK
+        self.emit(0xfcfc_fc00); // SP_PS_OUTPUT_CNTL
+        self.emit(0x0000_0001); // SP_PS_MRT_CNTL
+        self.emit(0x0000_0004); // SP_PS_OUTPUT[0] = r1.x full
+        self.emit(pm4_pkt4(0x0a996, 1));
+        self.emit(0x0000_0030); // SP_PS_MRT[0]
+        self.emit(pm4_pkt4(0x0a99e, 1));
+        self.emit(0);
+        self.emit(pm4_pkt4(0x0b980, 1));
+        self.emit(0x0000_0003); // SP_PS_WAVE_CNTL: THREAD128 | VARYINGS
+        self.emit(pm4_pkt4(0x0b983, 4));
+        self.emit(0xfcfc_fcfc);
+        self.emit(0xfcfc_fc00);
+        self.emit(0xfcfc_fcfc);
+        self.emit(0xfcfc_fcfc);
+
+        // VFD static setup (all 3 vec4 attributes pre-programmed; pipeline switches VFD_CNTL_0).
+        self.emit(pm4_pkt4(0x0a001, 9));
+        self.emit(0xfcfc_fcfc);
+        self.emit(0xfcfc_fcfc);
+        self.emit(0xfcfc_fcfc);
+        self.emit(0xfcfc_fcfc);
+        self.emit(0xfcfc_fcfc);
+        self.emit(0);
+        self.emit(0);
+        self.emit(0);
+        self.emit(0x0000_0003); // VFD_MODE_CNTL: VERTEX | INSTANCE
+        self.emit(pm4_pkt4(0x0a00e, 2)); // INDEX_OFFSET, INSTANCE_START
+        self.emit(0);
+        self.emit(0);
+        for vb in 1..32u32 {
+            self.zeros(0x0a010 + vb * 4, 4);
+        }
+        self.emit(pm4_pkt4(0x0a090, 6)); // VFD_DECODE_INSTR[0..2]: 3x FMT6_32_32_32_32_FLOAT
+        self.emit(0x8820_0000); // attr 0 @ +0
+        self.emit(0);
+        self.emit(0x8820_0200); // attr 1 @ +16
+        self.emit(0);
+        self.emit(0x8820_0400); // attr 2 @ +32
+        self.emit(0);
+        self.emit(pm4_pkt4(0x0a0d0, 3)); // VFD_DEST_CNTL[0..2]: r0, r1, r2
+        self.emit(0x0000_000f);
+        self.emit(0x0000_004f);
+        self.emit(0x0000_008f);
+
+        // VPC / PC static state.
+        self.emit(pm4_pkt4(0x09101, 1));
+        self.emit(0x00ff_ff00);
+        self.emit(pm4_pkt4(0x09104, 1));
+        self.emit(0x00ff_ffff);
+        self.zeros(0x09107, 2);
+        self.zeros(0x09200, 16); // smooth perspective-correct interpolation for all varyings
+        self.zeros(0x09210, 2);
+        self.emit(pm4_pkt4(0x09213, 3)); // VPC_VARYING_LM_TRANSFER_CNTL[1..3]
+        self.emit(0xffff_ffff);
+        self.emit(0xffff_ffff);
+        self.emit(0xffff_ffff);
+        self.zeros(0x09236, 1);
+        self.zeros(0x09300, 1);
+        self.emit(pm4_pkt4(0x09311, 1));
+        self.emit(0x00ff_ff00);
+        self.emit(pm4_pkt4(0x09314, 1));
+        self.emit(0x00ff_ffff);
+        self.zeros(0x09806, 1);
+        self.zeros(0x09808, 1);
+        self.zeros(0x0980a, 1);
+        self.zeros(0x09980, 2);
+        self.zeros(0x09b00, 1);
+        self.zeros(0x09b02, 3);
+        self.zeros(0x09b06, 2);
+
+        // GRAS static state (OpenGL NDC Z [-1, 1]: GRAS_CL_CNTL = 0, ZCLAMP = [0.0, 1.0]).
+        self.zeros(0x08000, 2);
+        self.emit(pm4_pkt4(0x08005, 1));
+        self.emit(0x0000_0001); // GRAS_CL_INTERP_CNTL: IJ_PERSP_PIXEL
+        self.emit(pm4_pkt4(0x08070, 2)); // GRAS_CL_VIEWPORT_ZCLAMP[0]
+        self.emit(0.0f32.to_bits());
+        self.emit(1.0f32.to_bits());
+        self.emit(pm4_pkt4(0x080f0, 2)); // GRAS_SC_WINDOW_SCISSOR_TL/BR (full target bounds)
+        self.emit(0);
+        self.emit(((th - 1) << 16) | (tw - 1));
+        self.zeros(0x08099, 1);
+        self.zeros(0x0809b, 1);
+        self.emit(pm4_pkt4(0x080a0, 4));
+        self.emit(0x0000_0002);
+        self.emit(0x00c0_0000);
+        self.emit(0);
+        self.emit(0x0000_0004);
+        self.zeros(0x080af, 1);
+        self.emit(pm4_pkt4(0x08110, 1));
+        self.emit(0x0000_0002);
+
+        // RB static state + MRT[0] render target (linear BGRA8888, WXYZ).
+        self.emit(pm4_pkt4(0x08800, 4));
+        self.emit(0x00c0_0000);
+        self.emit(0x0000_0010);
+        self.emit(0);
+        self.emit(0x0000_0004);
+        self.emit(pm4_pkt4(0x08809, 9));
+        self.emit(0x0000_0401);
+        self.emit(0);
+        self.emit(0);
+        self.emit(0x0000_0001);
+        self.emit(0x0000_000f);
+        self.emit(0);
+        self.emit(0);
+        self.emit(0);
+        self.emit(0x0000_0010);
+        self.zeros(0x08818, 7);
+        self.emit(pm4_pkt4(0x08864, 1));
+        self.emit(0);
+        self.zeros(0x08870, 1); // RB_DEPTH_PLANE_CNTL = EARLY_Z
+        self.zeros(0x08890, 1);
+        self.zeros(0x08898, 1);
+        self.emit(pm4_pkt4(0x088c0, 2)); // RB_VIEWPORT_ZCLAMP_MIN/MAX
+        self.emit(0.0f32.to_bits());
+        self.emit(1.0f32.to_bits());
+        self.zeros(0x088f0, 1);
+
+        self.emit(pm4_pkt4(0x08822, 6)); // RB_MRT[0].BUF_INFO..GMEM
+        self.emit(0x0000_2030); // FMT6_8_8_8_8_UNORM | WXYZ
+        self.emit(pitch >> 6);
+        self.emit((pitch * th) >> 6);
+        self.emit(color_pa);
+        self.emit(0);
+        self.emit(0);
+    }
+
+    fn emit_viewport(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        let xs = (w as f32) * 0.5;
+        let xo = (x as f32) + xs;
+        let ys = (h as f32) * 0.5;
+        let yo = (y as f32) + ys;
+        // GRAS_CL_VIEWPORT[0] order per Mesa a6xx.xml: XOFFSET, XSCALE, YOFFSET, YSCALE, ZOFFSET, ZSCALE.
+        self.emit(pm4_pkt4(0x08010, 6));
+        self.emit(xo.to_bits());
+        self.emit(xs.to_bits());
+        self.emit(yo.to_bits());
+        self.emit(ys.to_bits());
+        self.emit(0.5f32.to_bits()); // OpenGL NDC [-1, 1] -> [0, 1]
+        self.emit(0.5f32.to_bits());
+        // Program A6xx guardband (Mesa freedreno_guardband.h) so off-screen triangles up to
+        // +-32767 px bypass the XY clipper and clip cleanly via GRAS_SC_*_SCISSOR.
+        let gb_h = calc_guardband(xo, xs);
+        let gb_v = calc_guardband(yo, ys);
+        self.emit(pm4_pkt4(0x08006, 1)); // GRAS_CL_GUARDBAND_CLIP_ADJ
+        self.emit(gb_h | (gb_v << 10));
+        // Restrict GRAS_SC_VIEWPORT_SCISSOR[0] to the active viewport rectangle.
+        self.emit(pm4_pkt4(0x080d0, 2));
+        self.emit((y << 16) | x);
+        self.emit(((y + h - 1) << 16) | (x + w - 1));
+    }
+
+    fn emit_scissor(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        self.emit(pm4_pkt4(0x080b0, 2)); // GRAS_SC_SCREEN_SCISSOR[0]
+        self.emit((y << 16) | x);
+        self.emit(((y + h - 1) << 16) | (x + w - 1));
+    }
+
+    fn emit_pipeline(&mut self, pid: u32, assets: &Assets3d) {
+        match pid {
+            proto::PIPE_LIT_MESH => {
+                self.emit(pm4_pkt4(0x0a000, 1)); // VFD_CNTL_0: 3 attrs
+                self.emit(0x0000_0303);
+                self.emit(pm4_pkt4(0x0a800, 1)); // SP_VS_CNTL_0: footprint=7
+                self.emit(0x0010_0000 | (7 << 7));
+                self.emit(pm4_pkt4(0x0a802, 3)); // OUTPUT_CNTL=4, OUTPUT[0]=(r2,r4), OUTPUT[1]=(r5,r3)
+                self.emit(4);
+                self.emit(0x0f10_0f08);
+                self.emit(0x0f0c_0f14);
+                self.emit(pm4_pkt4(0x0a813, 1)); // SP_VS_VPC_DEST[0]: 0,4,8,12
+                self.emit(0x0c08_0400);
+                self.emit(pm4_pkt4(0x0a81b, 3));
+                self.emit(0);
+                self.emit(SH3D_LIT_VS_PA);
+                self.emit(0);
+                self.emit(pm4_pkt4(0x0a823, 2));
+                self.emit(0x0000_0100);
+                self.emit(assets.lit_vs_units);
+                self.emit(pm4_pkt7(CP_LOAD_STATE6_GEOM, 3));
+                self.emit((assets.lit_vs_units << 22) | (8 << 18) | (2 << 16));
+                self.emit(SH3D_LIT_VS_PA);
+                self.emit(0);
+
+                self.emit(pm4_pkt4(0x09212, 1)); // VPC_VARYING_LM_TRANSFER_CNTL[0]
+                self.emit(0xffff_f000);
+                self.emit(pm4_pkt4(0x09301, 7)); // VPC_VS=16/pos12, VPC_PS=12
+                self.emit(0x00ff_0c10);
+                self.emit(0);
+                self.emit(0);
+                self.emit(0xff01_ff0c);
+                self.emit(0);
+                self.emit(0);
+                self.emit(0);
+                self.emit(pm4_pkt4(0x09b01, 1)); // PC_VS_CNTL=16
+                self.emit(16);
+
+                self.emit(pm4_pkt4(0x0a980, 1)); // SP_PS_CNTL_0: footprint=7
+                self.emit(0x8150_0000 | (7 << 7));
+                self.emit(pm4_pkt4(0x0a982, 3));
+                self.emit(0);
+                self.emit(SH3D_LIT_FS_PA);
+                self.emit(0);
+                self.emit(pm4_pkt4(0x0ab04, 2)); // ENABLED | NTEX=1 | NSAMP=1
+                self.emit((1 << 8) | (1 << 9) | (1 << 17));
+                self.emit(assets.lit_fs_units);
+                self.emit(pm4_pkt7(CP_LOAD_STATE6_FRAG, 3));
+                self.emit((assets.lit_fs_units << 22) | (12 << 18) | (2 << 16));
+                self.emit(SH3D_LIT_FS_PA);
+                self.emit(0);
+            }
+            _ => {
+                let (vs_pa, vs_units, fs_pa, fs_units, ps_cfg) = if pid == proto::PIPE_UNLIT_COLOR {
+                    (SH3D_UNLIT_VS_PA, assets.unlit_vs_units, SH3D_UNLIT_FS_PA, assets.unlit_fs_units, 1u32 << 8)
+                } else {
+                    (SH3D_HUD_VS_PA, assets.hud_vs_units, SH3D_HUD_FS_PA, assets.hud_fs_units, (1u32 << 8) | (1 << 9) | (1 << 17))
+                };
+                self.emit(pm4_pkt4(0x0a000, 1)); // VFD_CNTL_0: 2 attrs
+                self.emit(0x0000_0202);
+                self.emit(pm4_pkt4(0x0a800, 1)); // SP_VS_CNTL_0: footprint=4
+                self.emit(0x0010_0000 | (4 << 7));
+                self.emit(pm4_pkt4(0x0a802, 3)); // OUTPUT_CNTL=3, OUTPUT[0]=(r1,r3), OUTPUT[1]=(r2)
+                self.emit(3);
+                self.emit(0x0f0c_0f04);
+                self.emit(0x0000_0f08);
+                self.emit(pm4_pkt4(0x0a813, 1)); // SP_VS_VPC_DEST[0]: 0,4,8
+                self.emit(0x0008_0400);
+                self.emit(pm4_pkt4(0x0a81b, 3));
+                self.emit(0);
+                self.emit(vs_pa);
+                self.emit(0);
+                self.emit(pm4_pkt4(0x0a823, 2));
+                self.emit(0x0000_0100);
+                self.emit(vs_units);
+                self.emit(pm4_pkt7(CP_LOAD_STATE6_GEOM, 3));
+                self.emit((vs_units << 22) | (8 << 18) | (2 << 16));
+                self.emit(vs_pa);
+                self.emit(0);
+
+                self.emit(pm4_pkt4(0x09212, 1)); // VPC_VARYING_LM_TRANSFER_CNTL[0]
+                self.emit(0xffff_ff00);
+                self.emit(pm4_pkt4(0x09301, 7)); // VPC_VS=12/pos8, VPC_PS=8
+                self.emit(0x00ff_080c);
+                self.emit(0);
+                self.emit(0);
+                self.emit(0xff01_ff08);
+                self.emit(0);
+                self.emit(0);
+                self.emit(0);
+                self.emit(pm4_pkt4(0x09b01, 1)); // PC_VS_CNTL=12
+                self.emit(12);
+
+                self.emit(pm4_pkt4(0x0a980, 1)); // SP_PS_CNTL_0: footprint=4
+                self.emit(0x8150_0000 | (4 << 7));
+                self.emit(pm4_pkt4(0x0a982, 3));
+                self.emit(0);
+                self.emit(fs_pa);
+                self.emit(0);
+                self.emit(pm4_pkt4(0x0ab04, 2));
+                self.emit(ps_cfg);
+                self.emit(fs_units);
+                self.emit(pm4_pkt7(CP_LOAD_STATE6_FRAG, 3));
+                self.emit((fs_units << 22) | (12 << 18) | (2 << 16));
+                self.emit(fs_pa);
+                self.emit(0);
+            }
+        }
+    }
+
+    fn emit_state(&mut self, flags: u32, has_depth: bool) {
+        // Culling (`GRAS_SU_CNTL`: FRONT_CW=0 -> CCW front face; bit0=CULL_FRONT, bit1=CULL_BACK).
+        let cull = u32::from((flags & proto::STATE_CULL_FRONT) != 0)
+            | (u32::from((flags & proto::STATE_CULL_BACK) != 0) << 1);
+        self.emit(pm4_pkt4(0x08090, 1));
+        self.emit(cull);
+
+        // Depth (`GRAS_SU_DEPTH_CNTL = 0x8114`, `RB_DEPTH_CNTL = 0x8871`).
+        let z_test = has_depth && (flags & proto::STATE_DEPTH_TEST) != 0;
+        let z_write = has_depth && (flags & proto::STATE_DEPTH_WRITE) != 0;
+        let z_active = z_test || z_write;
+        let rb_depth = if z_active {
+            let zfunc = if z_test {
+                if (flags & proto::STATE_DEPTH_LEQUAL) != 0 { 3u32 } else { 1u32 }
+            } else {
+                7u32 // FUNC_ALWAYS when writing depth without test
+            };
+            1u32 // Z_TEST_ENABLE (bit 0)
+                | (u32::from(z_write) << 1) // Z_WRITE_ENABLE (bit 1)
+                | (zfunc << 2)              // ZFUNC (bits [4:2])
+                | (1 << 5)                  // Z_CLAMP_ENABLE (bit 5)
+                | (u32::from(z_test) << 6)  // Z_READ_ENABLE (bit 6, set for LESS/LEQUAL)
+        } else {
+            0u32
+        };
+        self.emit(pm4_pkt4(0x08114, 1)); // GRAS_SU_DEPTH_CNTL
+        self.emit(u32::from(z_active));
+        self.emit(pm4_pkt4(0x08871, 1)); // RB_DEPTH_CNTL
+        self.emit(rb_depth);
+
+        // Blending.
+        let alpha_blend = (flags & proto::STATE_BLEND_ALPHA) != 0;
+        let add_blend = (flags & proto::STATE_BLEND_ADD) != 0;
+        let blend_en = alpha_blend || add_blend;
+        self.emit(pm4_pkt4(0x0a989, 1)); // SP_BLEND_CNTL
+        self.emit(u32::from(blend_en));
+        self.emit(pm4_pkt4(0x08865, 1)); // RB_BLEND_CNTL
+        self.emit(if blend_en { 0xffff_0001 } else { 0xffff_0000 });
+        self.emit(pm4_pkt4(0x08820, 2)); // RB_MRT[0].CONTROL, BLEND_CONTROL
+        if alpha_blend {
+            self.emit(0x0000_0783);
+            self.emit(0x0100_0706); // SRC_ALPHA, 1-SRC_ALPHA; alpha: 0*SRC + 1*DST
+        } else if add_blend {
+            self.emit(0x0000_0783);
+            self.emit(0x0100_0106); // SRC_ALPHA, ONE; alpha: 0*SRC + 1*DST
+        } else {
+            self.emit(0x0000_0780);
+            self.emit(0);
+        }
+    }
+
+    fn emit_sampler(&mut self, samp_idx: u32) {
+        let pa = SH3D_SAMPLERS_PA + (samp_idx & 3) * 64;
+        self.emit(pm4_pkt4(0x0a9e0, 2)); // SP_PS_SAMPLER_BASE
+        self.emit(pa);
+        self.emit(0);
+        self.emit(pm4_pkt7(CP_LOAD_STATE6_FRAG, 3));
+        self.emit((1 << 22) | (4 << 18) | (2 << 16)); // 1 sampler, SB6_FS_TEX, SS6_INDIRECT
+        self.emit(pa);
+        self.emit(0);
+    }
+
+    fn emit_texture(&mut self, tex_pa: u32, w: u32, h: u32, pitch: u32) -> Result<(), u32> {
+        if self.tex_desc_idx >= PASS3D_TEXDESC_MAX {
+            return Err(INVALID);
+        }
+        let desc_pa = PASS3D_TEXDESC_PA + self.tex_desc_idx * 64;
+        self.tex_desc_idx += 1;
+
+        zero_device_words_raw(pa_to_va(desc_pa), 64);
+        // TILE_LINEAR | SWIZ(X,Y,Z,W) | FMT6_8_8_8_8_UNORM(0x30) | SWAP=WZYX(0) -> RGBA8888
+        dram_w32_raw(desc_pa, 0x0c00_6880);
+        dram_w32_raw(desc_pa + 4, w | (h << 15));
+        dram_w32_raw(desc_pa + 8, (pitch << 7) | (1 << 29)); // PITCH | A6XX_TEX_2D
+        dram_w32_raw(desc_pa + 12, (pitch * h + 4095) >> 12);
+        dram_w32_raw(desc_pa + 16, tex_pa);
+        dram_w32_raw(desc_pa + 20, 1 << 17); // DEPTH = 1
+
+        self.emit(pm4_pkt4(0x0a9e4, 2)); // SP_PS_TEXMEMOBJ_BASE
+        self.emit(desc_pa);
+        self.emit(0);
+        self.emit(pm4_pkt4(0x0a9a7, 1)); // SP_PS_TSIZE
+        self.emit(1);
+        self.emit(pm4_pkt7(CP_LOAD_STATE6_FRAG, 3));
+        self.emit((1 << 22) | (4 << 18) | (2 << 16) | (1 << 14)); // 1 tex, SB6_FS_TEX, SS6_INDIRECT, ST6_CONSTANTS
+        self.emit(desc_pa);
+        self.emit(0);
+        Ok(())
+    }
+
+    fn emit_uniforms(&mut self, data: &[f32; 64]) {
+        // Load 16 vec4s (64 dwords) into BOTH VS (`SB6_VS_SHADER=8`) and FS (`SB6_FS_SHADER=12`).
+        self.emit(pm4_pkt7(CP_LOAD_STATE6_GEOM, 3 + 64));
+        self.emit((16 << 22) | (8 << 18) | (0 << 16) | (1 << 14));
+        self.emit(0);
+        self.emit(0);
+        for &f in data {
+            self.emit(f.to_bits());
+        }
+
+        self.emit(pm4_pkt7(CP_LOAD_STATE6_FRAG, 3 + 64));
+        self.emit((16 << 22) | (12 << 18) | (0 << 16) | (1 << 14));
+        self.emit(0);
+        self.emit(0);
+        for &f in data {
+            self.emit(f.to_bits());
+        }
+    }
+
+    fn emit_vb(&mut self, base_pa: u32, size_bytes: u32, stride_bytes: u32) {
+        self.emit(pm4_pkt4(0x0a010, 4)); // VFD_VERTEX_BUFFER[0].BASE, SIZE, STRIDE
+        self.emit(base_pa);
+        self.emit(0);
+        self.emit(size_bytes);
+        self.emit(stride_bytes);
+    }
+
+    fn emit_draw(&mut self, first_vertex: u32, vertex_count: u32) {
+        self.emit(pm4_pkt4(0x0a00e, 1)); // VFD_INDEX_OFFSET
+        self.emit(first_vertex);
+        self.emit(pm4_pkt7(CP_DRAW_INDX_OFFSET, 3));
+        self.emit(0x0000_0084); // DI_PT_TRILIST | DI_SRC_SEL_AUTO_INDEX
+        self.emit(1);
+        self.emit(vertex_count);
+    }
+
+    fn emit_draw_indexed(
+        &mut self,
+        ib_pa: u32,
+        index_type: u32,
+        index_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        max_indices: u32,
+    ) {
+        let idx_size = if index_type == proto::INDEX_U16 { 1u32 } else { 2u32 };
+        self.emit(pm4_pkt4(0x0a00e, 1)); // VFD_INDEX_OFFSET = base_vertex
+        self.emit(base_vertex as u32);
+        self.emit(pm4_pkt7(CP_DRAW_INDX_OFFSET, 7));
+        self.emit(0x0000_0004 | (idx_size << 10)); // DI_PT_TRILIST | DI_SRC_SEL_DMA | INDEX4_SIZE_*
+        self.emit(1);
+        self.emit(index_count);
+        self.emit(first_index);
+        self.emit(ib_pa);
+        self.emit(0);
+        self.emit(max_indices);
+    }
+}
+
+/// Compute Adreno A4xx-A7xx 3.6 unsigned floating-point guardband adjustment
+/// (bit-exact `no_std` port of Mesa `freedreno_guardband.h:fd_calc_guardband`).
+fn calc_guardband(offset: f32, scale: f32) -> u32 {
+    const MAX_GB: u32 = 0x1ff;
+    let abs_scale = if scale < 0.0 { -scale } else { scale };
+    if abs_scale == 0.0 {
+        return MAX_GB;
+    }
+    let gb_min_ndc = (-32768.0f32 - offset) / abs_scale;
+    let gb_max_ndc = (32767.0f32 - offset) / abs_scale;
+    let neg_min = -gb_min_ndc;
+    let gb_adj = if neg_min < gb_max_ndc { neg_min } else { gb_max_ndc };
+    if gb_adj < 1.0 || !gb_adj.is_finite() {
+        return MAX_GB;
+    }
+    let bits = gb_adj.to_bits();
+    let e = ((bits >> 23) & 0xff) as i32 - 127;
+    if e < 0 || e > 7 {
+        return MAX_GB;
+    }
+    let frac6 = (bits >> 17) & 0x3f;
+    ((e as u32) << 6) | frac6
 }
 
 type RectI = [i32; 4];
@@ -2284,7 +4272,7 @@ impl IbWriter {
         Self { base_pa, len: 0, cur_fs_pa: 0, cur_tex_pa: 0 }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn emit(&mut self, w: u32) {
         if (self.len as usize) < COMP_IB1_MAX_DWORDS {
             dram_w32_raw(self.base_pa + self.len * 4, w);
@@ -2292,6 +4280,7 @@ impl IbWriter {
         }
     }
 
+    #[inline(never)]
     fn zeros(&mut self, reg: u32, cnt: u32) {
         self.emit(pm4_pkt4(reg, cnt));
         for _ in 0..cnt {

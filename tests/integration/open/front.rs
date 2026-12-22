@@ -216,6 +216,9 @@ impl Runtime {
                 let (dirfd, ptr) = if matches!(n, 334 | 327) { (a[0] as i32, a[1]) } else { (AT_FDCWD, a[0]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return e };
                 if let Err(e) = self.path_allowed(i, &p, false) { return e; }
+                if p == "/dev/violet/gpu" {
+                    return if super::gpu::present() { 0 } else { ENOENT };
+                }
                 if self.fs.stat(&p).is_some() { 0 } else { ENOENT }
             }
             12 => {
@@ -346,6 +349,8 @@ impl Runtime {
                 let app = self.apps[i].as_mut().unwrap();
                 if app.space.write(&mut self.k, &mut self.pool, a[0].into(), &b) { len as i32 } else { EFAULT }
             }
+            // ioctl (syscall.rs `ioctl`)
+            54 => self.ioctl(i, a[0] as i32, a[1], a[2]),
             // exit, exit_group
             1 | 248 => {
                 self.end(i, a[0] as i32);
@@ -434,6 +439,19 @@ impl Runtime {
         0
     }
 
+    /// syscall.rs `ioctl`.
+    fn ioctl(&mut self, i: usize, fd: i32, cmd: u32, arg: u32) -> i32 {
+        let gpu_client = match self.apps[i].as_ref().unwrap().fds.get(fd as usize).and_then(|f| f.as_ref()) {
+            Some(File::Gpu(c)) => Some(c.clone()),
+            Some(_) => None,
+            None => return EBADF,
+        };
+        if let Some(client) = gpu_client {
+            return client.borrow_mut().ioctl(self, i, cmd, u64::from(arg));
+        }
+        ENOTTY
+    }
+
     /// syscall.rs `open`.
     fn open(&mut self, i: usize, dirfd: i32, path_ptr: u32, flags: u32) -> i32 {
         let path = match self.at(i, dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
@@ -446,6 +464,12 @@ impl Runtime {
         if let Err(e) = self.open_allowed(i, &path, mode == AccessMode::Write) {
             let asking = super::policy::device_cap(&path).ok().flatten().is_some_and(|c| trusted_ui::pending(self.apps[i].as_ref().unwrap().pid, c));
             return if asking { EAGAIN } else { e };
+        }
+        if path == "/dev/violet/gpu" {
+            if !super::gpu::present() {
+                return ENOENT;
+            }
+            return self.new_fd(i, File::Gpu(alloc::rc::Rc::new(core::cell::RefCell::new(super::gpu::GpuClient::new(i)))));
         }
         if let Some(node) = path.strip_prefix("/dev/violet/") {
             if matches!(node, "mic" | "camera" | "hci" | "bluetooth" | "audio") {
@@ -571,8 +595,14 @@ impl Runtime {
         if flags & MAP_ANONYMOUS == 0 {
             let (path, fflags) = match app.fds.get(fd as usize).and_then(|f| f.as_ref()) {
                 Some(File::Regular { path, flags, .. }) => (path.clone(), *flags),
-                Some(_) => return ENODEV,
-                None => return EBADF,
+                Some(_) => {
+                    app.space.remove(&mut self.k, &mut self.pool, start, start + len);
+                    return ENODEV;
+                }
+                None => {
+                    app.space.remove(&mut self.k, &mut self.pool, start, start + len);
+                    return EBADF;
+                }
             };
             if !shield::fd_reads(fflags) {
                 return EACCES;

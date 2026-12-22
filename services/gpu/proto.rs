@@ -16,6 +16,19 @@ pub const OP_BLIT_2D: u32 = 0x10;
 pub const OP_STAGE_SURFACE: u32 = 0x11;
 pub const OP_MOTION_COMPOSIT: u32 = 0x12;
 
+/// Structured 3D GPU ABI v1 opcodes (`client_id >= 1`; `0` rejected as `INVALID`).
+pub const OP_3D_GET_CAPS: u32 = 0x20;
+pub const OP_3D_CREATE_BUF: u32 = 0x21;
+pub const OP_3D_UPLOAD_BUF: u32 = 0x22;
+pub const OP_3D_CREATE_TEX: u32 = 0x23;
+pub const OP_3D_UPLOAD_TEX: u32 = 0x24;
+pub const OP_3D_CREATE_TARGET: u32 = 0x25;
+pub const OP_3D_SUBMIT_PASS: u32 = 0x26;
+pub const OP_3D_PRESENT_TARGET: u32 = 0x27;
+pub const OP_3D_DESTROY_HANDLE: u32 = 0x28;
+pub const OP_3D_DESTROY_CLIENT: u32 = 0x29;
+pub const OP_3D_GET_STATS: u32 = 0x2a;
+
 /// Compositor staging slots inside `services/gpu` private GPU DRAM (`0xf120_0000..0xf1ff_ffff`).
 pub const STAGE_SLOTS: usize = 3;
 pub const STAGE_HOME: u32 = 0;
@@ -138,3 +151,367 @@ pub struct MotionGpuCmd {
 
 const _: () = assert!(core::mem::size_of::<MotionGpuCmd>() <= WINDOW_BYTES);
 const _: () = assert!(core::mem::align_of::<MotionGpuCmd>() == 4);
+
+// =============================================================================
+// VioletOS 3D GPU ABI v1 (`/dev/violet/gpu` C-ABI + `OP_3D_*` IPC structures)
+// =============================================================================
+
+pub const GPU3D_ABI_VERSION: u32 = 1;
+pub const PASS_MAGIC: u32 = 0x5633_4431; // "V3D1"
+
+/// User-space `/dev/violet/gpu` ioctl magic `'V'` (`0x56`) & numbers `0x80..=0x89`.
+pub const VIOLET_GPU_IOC_MAGIC: u32 = b'V' as u32;
+pub const VIOLET_GPU_IOC_NR_GET_CAPS: u32 = 0x80;
+pub const VIOLET_GPU_IOC_NR_CREATE_BUF: u32 = 0x81;
+pub const VIOLET_GPU_IOC_NR_UPLOAD_BUF: u32 = 0x82;
+pub const VIOLET_GPU_IOC_NR_CREATE_TEX: u32 = 0x83;
+pub const VIOLET_GPU_IOC_NR_UPLOAD_TEX: u32 = 0x84;
+pub const VIOLET_GPU_IOC_NR_CREATE_TARGET: u32 = 0x85;
+pub const VIOLET_GPU_IOC_NR_SUBMIT_PASS: u32 = 0x86;
+pub const VIOLET_GPU_IOC_NR_PRESENT: u32 = 0x87;
+pub const VIOLET_GPU_IOC_NR_DESTROY: u32 = 0x88;
+pub const VIOLET_GPU_IOC_NR_GET_STATS: u32 = 0x89;
+
+/// Hard security & resource bounds enforced by `services/gpu` and Open Runtime.
+pub const MAX_3D_CLIENTS: usize = 8;
+pub const MAX_3D_HANDLES: usize = 128;
+pub const MAX_3D_BUF_BYTES: u32 = 8 * 1024 * 1024;
+pub const MAX_3D_TEX_DIM: u32 = 1024;
+pub const MAX_3D_TARGET_W: u32 = 720;
+pub const MAX_3D_TARGET_H: u32 = 1600;
+pub const MAX_3D_DRAWS_PER_PASS: u32 = 512;
+pub const MAX_3D_VERTS_PER_DRAW: u32 = 196_605;
+pub const MAX_3D_PASS_STREAM: usize = WINDOW_BYTES;
+
+/// `Gpu3dCaps.features` bits.
+pub const GPU3D_FEAT_DEPTH: u32 = 1 << 0;
+pub const GPU3D_FEAT_TEX2D: u32 = 1 << 1;
+pub const GPU3D_FEAT_INDEXED: u32 = 1 << 2;
+pub const GPU3D_FEAT_BLEND: u32 = 1 << 3;
+pub const GPU3D_FEAT_A2D_SCALE_PRESENT: u32 = 1 << 4;
+pub const GPU3D_FEAT_ALL: u32 =
+    GPU3D_FEAT_DEPTH | GPU3D_FEAT_TEX2D | GPU3D_FEAT_INDEXED | GPU3D_FEAT_BLEND | GPU3D_FEAT_A2D_SCALE_PRESENT;
+
+/// Buffer usage flags (`Gpu3dCreateBuf.usage`).
+pub const BUF_USAGE_VERTEX: u32 = 1 << 0;
+pub const BUF_USAGE_INDEX: u32 = 1 << 1;
+pub const BUF_USAGE_DYNAMIC: u32 = 1 << 2;
+pub const BUF_USAGE_VALID_MASK: u32 = BUF_USAGE_VERTEX | BUF_USAGE_INDEX | BUF_USAGE_DYNAMIC;
+
+/// Texture formats (`Gpu3dCreateTex.format`).
+pub const TEX_FMT_RGBA8888: u32 = 0;
+
+/// Render target flags (`Gpu3dCreateTarget.flags`).
+pub const TARGET_FLAG_DEPTH: u32 = 1 << 0;
+
+/// Pass clear flags (`PassHeader.clear_flags`).
+pub const CLEAR_COLOR: u32 = 1 << 0;
+pub const CLEAR_DEPTH: u32 = 1 << 1;
+
+/// Built-in verified shader pipelines (`CmdPipeline.pipeline_id`).
+pub const PIPE_LIT_MESH: u32 = 0;
+pub const PIPE_UNLIT_COLOR: u32 = 1;
+pub const PIPE_HUD_2D: u32 = 2;
+
+/// Pipeline state flags (`CmdPipeline.state_flags`).
+pub const STATE_DEPTH_TEST: u32 = 1 << 0;
+pub const STATE_DEPTH_WRITE: u32 = 1 << 1;
+pub const STATE_CULL_BACK: u32 = 1 << 2;
+pub const STATE_CULL_FRONT: u32 = 1 << 3;
+pub const STATE_BLEND_ALPHA: u32 = 1 << 4;
+pub const STATE_BLEND_ADD: u32 = 1 << 5;
+pub const STATE_DEPTH_LEQUAL: u32 = 1 << 6;
+
+/// Texture sampler flags (`CmdBindTex.sampler_flags`).
+pub const SAMPLER_LINEAR: u32 = 1 << 0;
+pub const SAMPLER_REPEAT: u32 = 1 << 1;
+
+/// Index buffer element type (`CmdBindIb.index_type`).
+pub const INDEX_U16: u32 = 0;
+pub const INDEX_U32: u32 = 1;
+
+/// Pass command stream TLV tags (`CmdHeader.tag`).
+pub const CMD_VIEWPORT: u16 = 1;
+pub const CMD_SCISSOR: u16 = 2;
+pub const CMD_PIPELINE: u16 = 3;
+pub const CMD_UNIFORMS: u16 = 4;
+pub const CMD_BIND_TEX: u16 = 5;
+pub const CMD_BIND_VB: u16 = 6;
+pub const CMD_BIND_IB: u16 = 7;
+pub const CMD_DRAW: u16 = 8;
+pub const CMD_DRAW_INDEXED: u16 = 9;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Gpu3dCaps {
+    pub abi_ver: u32,
+    pub chip_id: u32,
+    pub max_tex_dim: u32,
+    pub max_buf_bytes: u32,
+    pub pool_total_bytes: u32,
+    pub max_draws_per_pass: u32,
+    pub features: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Gpu3dCreateBuf {
+    pub size: u32,
+    pub usage: u32,
+    pub handle_out: u32,
+    pub aligned_size_out: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Gpu3dUploadBuf {
+    pub handle: u32,
+    pub dst_off: u32,
+    pub len: u32,
+    pub _pad: u32,
+    pub src_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Gpu3dCreateTex {
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub flags: u32,
+    pub handle_out: u32,
+    pub pitch_out: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Gpu3dUploadTex {
+    pub handle: u32,
+    pub y: u32,
+    pub rows: u32,
+    pub src_stride: u32,
+    pub src_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Gpu3dCreateTarget {
+    pub width: u32,
+    pub height: u32,
+    pub flags: u32,
+    pub handle_out: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Gpu3dSubmitPass {
+    pub target: u32,
+    pub stream_len: u32,
+    pub flags: u32,
+    pub fence_out: u32,
+    pub gpu_us_out: u32,
+    pub _pad: u32,
+    pub stream_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Gpu3dPresent {
+    pub target: u32,
+    pub y: u32,
+    pub h: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Gpu3dDestroy {
+    pub handle: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Gpu3dStats {
+    pub passes: u64,
+    pub draws: u64,
+    pub resets: u32,
+    pub faults: u32,
+    pub last_us: u32,
+    pub max_us: u32,
+    pub pool_used: u32,
+    pub pool_total: u32,
+    pub _pad: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PassHeader {
+    pub magic: u32,
+    pub clear_flags: u32,
+    pub clear_color: u32,
+    pub clear_depth: f32,
+    pub cmd_count: u32,
+    pub _reserved: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CmdHeader {
+    pub tag: u16,
+    pub size_bytes: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CmdViewport {
+    pub hdr: CmdHeader,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CmdScissor {
+    pub hdr: CmdHeader,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CmdPipeline {
+    pub hdr: CmdHeader,
+    pub pipeline_id: u32,
+    pub state_flags: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Gpu3dUniforms {
+    pub mvp: [[f32; 4]; 4],
+    pub model: [[f32; 4]; 4],
+    pub light_dir: [f32; 4],
+    pub light_color: [f32; 4],
+    pub ambient_color: [f32; 4],
+    pub fog_color: [f32; 4],
+    pub fog_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CmdUniforms {
+    pub hdr: CmdHeader,
+    pub u: Gpu3dUniforms,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CmdBindTex {
+    pub hdr: CmdHeader,
+    pub tex_handle: u32,
+    pub sampler_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CmdBindVb {
+    pub hdr: CmdHeader,
+    pub buf_handle: u32,
+    pub offset_bytes: u32,
+    pub stride_bytes: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CmdBindIb {
+    pub hdr: CmdHeader,
+    pub buf_handle: u32,
+    pub offset_bytes: u32,
+    pub index_type: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CmdDraw {
+    pub hdr: CmdHeader,
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CmdDrawIndexed {
+    pub hdr: CmdHeader,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub base_vertex: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LitVertex {
+    pub pos: [f32; 3],
+    pub norm: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ColorVertex {
+    pub pos: [f32; 3],
+    pub _pad: f32,
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct HudVertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+/// Expected vertex stride in bytes for a given built-in pipeline ID.
+#[inline]
+pub const fn pipeline_stride(pipeline_id: u32) -> Option<u32> {
+    match pipeline_id {
+        PIPE_LIT_MESH => Some(core::mem::size_of::<LitVertex>() as u32),
+        PIPE_UNLIT_COLOR => Some(core::mem::size_of::<ColorVertex>() as u32),
+        PIPE_HUD_2D => Some(core::mem::size_of::<HudVertex>() as u32),
+        _ => None,
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Gpu3dCaps>() == 32);
+const _: () = assert!(core::mem::size_of::<Gpu3dCreateBuf>() == 16);
+const _: () = assert!(core::mem::size_of::<Gpu3dUploadBuf>() == 24);
+const _: () = assert!(core::mem::size_of::<Gpu3dCreateTex>() == 24);
+const _: () = assert!(core::mem::size_of::<Gpu3dUploadTex>() == 24);
+const _: () = assert!(core::mem::size_of::<Gpu3dCreateTarget>() == 16);
+const _: () = assert!(core::mem::size_of::<Gpu3dSubmitPass>() == 32);
+const _: () = assert!(core::mem::size_of::<Gpu3dPresent>() == 16);
+const _: () = assert!(core::mem::size_of::<Gpu3dDestroy>() == 8);
+const _: () = assert!(core::mem::size_of::<Gpu3dStats>() == 48);
+const _: () = assert!(core::mem::size_of::<PassHeader>() == 32);
+const _: () = assert!(core::mem::size_of::<CmdHeader>() == 4);
+const _: () = assert!(core::mem::size_of::<CmdViewport>() == 20);
+const _: () = assert!(core::mem::size_of::<CmdScissor>() == 20);
+const _: () = assert!(core::mem::size_of::<CmdPipeline>() == 16);
+const _: () = assert!(core::mem::size_of::<Gpu3dUniforms>() == 208);
+const _: () = assert!(core::mem::size_of::<CmdUniforms>() == 212);
+const _: () = assert!(core::mem::size_of::<CmdBindTex>() == 12);
+const _: () = assert!(core::mem::size_of::<CmdBindVb>() == 16);
+const _: () = assert!(core::mem::size_of::<CmdBindIb>() == 16);
+const _: () = assert!(core::mem::size_of::<CmdDraw>() == 12);
+const _: () = assert!(core::mem::size_of::<CmdDrawIndexed>() == 16);
+const _: () = assert!(core::mem::size_of::<LitVertex>() == 48);
+const _: () = assert!(core::mem::size_of::<ColorVertex>() == 32);
+const _: () = assert!(core::mem::size_of::<HudVertex>() == 32);

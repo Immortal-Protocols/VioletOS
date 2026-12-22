@@ -312,6 +312,8 @@ pub struct App {
     pub cwd: String,
     pub events: alloc::collections::VecDeque<abi::InputEvent>,
     pub surface: Option<device::Surface>,
+    /// True once the app has presented a 3D frame via `/dev/violet/gpu`.
+    pub gpu_has_frame: bool,
     pub exit_code: Option<i32>,
     /// SHA-256 of the program file (the script, for interpreted programs).
     pub digest: [u8; 32],
@@ -1098,6 +1100,7 @@ impl Runtime {
             cwd,
             events: Default::default(),
             surface: None,
+            gpu_has_frame: false,
             exit_code: None,
             digest,
             new_hash,

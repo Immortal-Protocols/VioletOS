@@ -29,6 +29,15 @@ An app is either **Rust** (native, fastest) or **Python** (a single script, no c
 - Colours in `violet::colors` (`BACKGROUND`, `PANEL`, `INK`, `MUTED`, `ACCENT`); `violet::rgb(r, g, b)` for others.
 - Text: `let fonts = Fonts::load(); let face = fonts.bold(40.0);` then `face.draw(c, text, x, baseline_y, color)`, `face.centered(c, text, x0, x1, baseline_y, color)`, `face.width(text)`.
 - Shapes: `c.fill(Rect::new(x0, y0, x1, y1), color)`, `c.round_rect(rect, radius, color)`, `c.circle(cx, cy, r, color)`, `c.line(x0, y0, x1, y1, width, color)`. Buttons: `violet::button(c, &face, rect, label, bg, ink)`.
+- **Hardware 3D GPU (`violet::gpu`, Adreno 610 on Moto G Play 2024 with automatic software fallback on QEMU/Moto G Pure):**
+  - Use `violet::gpu` for ALL 3D games (never software-rasterize 3D triangles onto `Canvas`!). No manifest cap needed.
+  - `let mut gpu = violet::gpu::Gpu::open();` (`gpu.is_hardware()` tells whether Adreno 610 is active), `let target = gpu.create_target(720, 1600, true)?;`.
+  - Upload static meshes & RGBA8 textures **once** at startup: `gpu.create_buffer_with(&lit_verts, violet::gpu::BUF_VERTEX)?`, `gpu.create_buffer_with(&indices_u16, violet::gpu::BUF_INDEX)?`, `gpu.create_texture_rgba(w, h, &rgba)?`.
+  - Vertex layouts: `LitVertex` (48 B: `pos`, `norm`, `uv`, `color`), `ColorVertex` (32 B: `pos`, `_pad`, `color`), `HudVertex` (32 B: `pos`, `uv`, `color`).
+  - Built-in pipelines: `PIPE_LIT_MESH` (directional+ambient lighting, optional RGBA8 texture, fog), `PIPE_UNLIT_COLOR` (particles/effects), `PIPE_HUD_2D` (textured/colored 2D HUD overlay with `Mat4::ortho_2d(0.0, 720.0, 1600.0, 0.0)`).
+  - Math helpers built in (no extra crates): `Vec3`, `Mat4::{identity, perspective, look_at, ortho_2d, translate, rotate_x, rotate_y, rotate_z, scale, mul}`.
+  - Per frame: build a `PassBuilder::new(Some(clear_bgra), Some(1.0))` -> `.viewport(0, 0, 720, 1600).scissor(0, 0, 720, 1600).pipeline(PIPE_LIT_MESH, STATE_DEPTH_TEST | STATE_DEPTH_WRITE | STATE_CULL_BACK).uniforms(&u).bind_texture(tex, SAMPLER_LINEAR | SAMPLER_REPEAT).bind_vertex_buffer(vb, 0, 48).bind_index_buffer(ib, 0, INDEX_U16).draw_indexed(0, n, 0)` -> `gpu.submit_pass(target, &mut pass)?` -> `gpu.present_with_screen(target, Some(&mut screen), Some(&mut cv), 0, 1600)?` -> `screen.wait_vsync()`.
+  - GPU pool hygiene: destroy your 720×1600 render target (`gpu.destroy_target(target)`) on `FOCUS_LOST` / `LOW_MEMORY` and recreate it on `FOCUS_GAINED` so multiple 3D games cleanly share the 20 MiB GPU pool.
 - State that should survive a restart goes in a small file directly in `/data` named after the app: `/data/NAME` or `/data/NAME.something` (NAME is the app's name; up to 16 characters in all, up to 4 KiB): `std::fs::write("/data/NAME", …)`. An app cannot see or write any other name in `/data`; `std::env::args().next()` is `/apps/NAME`.
 
 ## What the app may use (both recipes)

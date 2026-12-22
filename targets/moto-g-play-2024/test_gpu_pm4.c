@@ -31,7 +31,10 @@ static void test_pkt7_headers(void) {
     assert(fg_pm4_pkt7(CP_LOAD_STATE6_FRAG, 3u)        == 0x70348003u);
     assert(fg_pm4_pkt7(CP_LOAD_STATE6_FRAG, 19u)       == 0x70340013u);
     assert(fg_pm4_pkt7(CP_LOAD_STATE6_FRAG, 35u)       == 0x70340023u);
+    assert(fg_pm4_pkt7(CP_LOAD_STATE6_GEOM, 67u)       == 0x70320043u);
+    assert(fg_pm4_pkt7(CP_LOAD_STATE6_FRAG, 67u)       == 0x70340043u);
     assert(fg_pm4_pkt7(CP_DRAW_INDX_OFFSET, 3u)        == 0x70388003u);
+    assert(fg_pm4_pkt7(CP_DRAW_INDX_OFFSET, 7u)        == 0x70380007u);
     assert(fg_pm4_pkt7(CP_SET_DRAW_STATE, 3u)          == 0x70438003u);
     assert(fg_pm4_pkt7(CP_SET_AMBLE, 3u)               == 0x70d58003u);
 }
@@ -47,14 +50,27 @@ static void test_pkt4_headers(void) {
         { A6XX_RB_A2D_DEST_BUFFER_INFO,   4u },
         { A6XX_TPL1_A2D_SRC_TEXTURE_INFO, 5u },
         { A6XX_TPL1_A2D_SRC_FLAG_BASE,    3u },
-        /* 3D sysmem motion compositor registers used by gpu.rs */
+        /* 3D sysmem motion compositor + ABI v1 3D engine registers used by gpu.rs */
         { 0x0a980u, 1u }, /* SP_PS_CNTL_0 */
         { 0x0a982u, 3u }, /* SP_PS_BASE */
         { 0x0ab04u, 2u }, /* SP_PS_CONFIG, INSTR_SIZE */
+        { 0x0b800u, 1u }, /* SP_VS_CONST_CONFIG */
         { 0x0bb10u, 1u }, /* SP_PS_CONST_CONFIG */
+        { 0x08006u, 1u }, /* GRAS_CL_GUARDBAND_CLIP_ADJ */
+        { 0x08010u, 6u }, /* GRAS_CL_VIEWPORT[0] */
+        { 0x08090u, 1u }, /* GRAS_SU_CNTL */
+        { 0x08094u, 1u }, /* GRAS_SU_DEPTH_PLANE_CNTL */
+        { 0x08098u, 1u }, /* GRAS_SU_DEPTH_BUFFER_INFO */
+        { 0x08114u, 1u }, /* GRAS_SU_DEPTH_CNTL */
         { 0x08820u, 8u }, /* RB_MRT[0] */
+        { 0x08870u, 2u }, /* RB_DEPTH_PLANE_CNTL, RB_DEPTH_CNTL */
+        { 0x08872u, 6u }, /* RB_DEPTH_BUFFER_INFO..GMEM */
+        { 0x088c0u, 2u }, /* RB_VIEWPORT_ZCLAMP_MIN/MAX */
         { 0x080b0u, 2u }, /* GRAS_SC_SCREEN_SCISSOR[0] */
-        { 0x0a010u, 2u }, /* VFD_VERTEX_BUFFER[0].BASE */
+        { 0x0a00eu, 1u }, /* VFD_INDEX_OFFSET */
+        { 0x0a010u, 4u }, /* VFD_VERTEX_BUFFER[0].BASE/SIZE/STRIDE */
+        { 0x0a090u, 6u }, /* VFD_DECODE_INSTR[0..2] */
+        { 0x0a0d0u, 3u }, /* VFD_DEST_CNTL[0..2] */
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         uint32_t h = fg_pm4_pkt4(cases[i].reg, cases[i].cnt);
@@ -141,7 +157,61 @@ int main(void) {
     }
     /* RW CB0 VB + IB1 fit strictly inside [0xf1f5_0400, 0xf200_0000) above staging slots. */
     assert(0xf1f50400u + 64u * 192u == 0xf1f53400u);
-    assert(0xf1f53400u + 4096u * 4u <= 0xf2000000u);
+    assert(0xf1f53400u + 4096u * 4u <= 0xf1f60000u);
+
+    /* Built-in 3D ABI v1 RO+X shaders & assets fit cleanly in [0xf106_0000, 0xf120_0000). */
+    const unsigned sh3d_assets[][2] = {
+        {0xf1060000u, 512u}, /* LIT_VS */
+        {0xf1060200u, 512u}, /* LIT_FS */
+        {0xf1060400u, 256u}, /* UNLIT_VS */
+        {0xf1060500u, 256u}, /* UNLIT_FS */
+        {0xf1060600u, 256u}, /* HUD_VS */
+        {0xf1060700u, 256u}, /* HUD_FS */
+        {0xf1061000u,  64u}, /* WHITE_TEX */
+        {0xf1061100u, 256u}, /* 4 x 64B SAMPLERS */
+        {0xf1061200u, 128u}, /* BORDER */
+    };
+    for (size_t i = 0; i < sizeof(sh3d_assets) / sizeof(sh3d_assets[0]); i++) {
+        assert(sh3d_assets[i][0] >= 0xf1060000u);
+        assert(sh3d_assets[i][0] + sh3d_assets[i][1] <= 0xf1200000u);
+        if (i > 0) {
+            assert(sh3d_assets[i - 1][0] + sh3d_assets[i - 1][1] <= sh3d_assets[i][0]);
+        }
+    }
+    /* 3D pass scratch (64 KiB tex descriptors + 576 KiB IB1) fits inside [0xf1f6_0000, 0xf200_0000). */
+    assert(0xf1f60000u + 1024u * 64u == 0xf1f70000u);
+    assert(0xf1f70000u + 147456u * 4u == 0xf2000000u);
+
+    /* Hardening invariants: CB0 PT unmap below 0xf101_0000, DEPTH6_32 == 4, RB_DEPTH_CNTL bits. */
+    assert((0xf1010000u - 0xf1000000u) == 16u * 4096u);
+    assert((1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6)) == 0x67u); /* Z_TEST+Z_WRITE+LESS+CLAMP+READ */
+    assert((1u | (0u << 1) | (3u << 2) | (1u << 5) | (1u << 6)) == 0x6du); /* Z_TEST+LEQUAL+CLAMP+READ */
+    assert((1u | (1u << 1) | (7u << 2) | (1u << 5) | (0u << 6)) == 0x3fu); /* Z_WRITE+ALWAYS+CLAMP */
+    assert((0x00000004u | (1u << 10)) == 0x0404u); /* TRILIST | DMA | U16 */
+    assert((0x00000004u | (2u << 10)) == 0x0804u); /* TRILIST | DMA | U32 */
+
+    /* Verify A6xx GRAS_CL_GUARDBAND_CLIP_ADJ 3.6 float packing (Mesa freedreno_guardband.h). */
+    {
+        /* 720x1528 viewport (xoff=360,xscale=360 -> 90.019 -> 0x19a; yoff=764,yscale=764 -> 41.888 -> 0x153). */
+        uint32_t gb_x = (6u << 6) | 26u;
+        uint32_t gb_y = (5u << 6) | 19u;
+        uint32_t adj = gb_x | (gb_y << 10);
+        assert(gb_x == 0x19au && gb_y == 0x153u);
+        assert((adj & 0x1ffu) == 0x19au);
+        assert(((adj >> 10) & 0x1ffu) == 0x153u);
+        assert((adj & (1u << 9)) == 0u);
+    }
+
+    /* Verify A6xx TILE6_3 DEPTH6_32 alignment (Mesa fd6_layout.c: 64px/256B pitch, 16px height). */
+    {
+        unsigned dw = (720u + 63u) & ~63u;
+        unsigned dh = (1528u + 15u) & ~15u;
+        unsigned dpitch = dw * 4u;
+        assert(dw == 768u && dh == 1536u && dpitch == 3072u);
+        assert((dpitch & 255u) == 0u);
+        assert(((dpitch >> 6) & 3u) == 0u); /* 48 = 12 * 4 */
+        assert((dpitch * dh) == 4718592u);
+    }
 
     puts("fogona gpu_pm4 tests passed");
     return 0;

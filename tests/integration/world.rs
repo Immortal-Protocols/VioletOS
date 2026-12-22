@@ -178,6 +178,7 @@ impl World {
     }
     fn boot_keyed(image: Image, kept: Persisted, boot_seed: u64, keyed: bool) -> World {
         kernel::reset();
+        open::gpu::host::clear();
         // procmgr.rs's frame ledger is per thread on the host and outlives a
         // World: a new boot starts with no page claimed by any address space,
         // as the phone's does (the old boot's spaces are gone with it).
@@ -242,6 +243,8 @@ impl World {
             names: names::Names::new(),
             screen_access: open::snapshot::ScreenAccess::default(),
             pipes: open::loopback::Budget::new(),
+            app_shown: true,
+            motion: None,
         };
         let mut w = World { rt, screen: Screen, touch: Touch::default(), image, installed: kept.installed, root: kept.root };
         // guard.rs `shield_tick`'s first turn: the saved Mac link.
@@ -562,6 +565,21 @@ impl AppHandle<'_> {
     }
     pub fn close(&mut self, fd: i32) -> Result<i32, i32> {
         result(self.syscall(6, [fd as u32, 0, 0, 0, 0, 0]))
+    }
+    pub fn ioctl(&mut self, fd: i32, cmd: u32, arg: u32) -> Result<i32, i32> {
+        result(self.syscall(54, [fd as u32, cmd, arg, 0, 0, 0]))
+    }
+    pub fn write_mem(&mut self, va: u32, data: &[u8]) {
+        let rt = &mut self.w.rt;
+        let app = rt.apps[self.i].as_mut().unwrap();
+        assert!(app.space.write(&mut rt.k, &mut rt.pool, va.into(), data), "write_mem at {va:#x} ({} B)", data.len());
+    }
+    pub fn read_mem(&mut self, va: u32, len: usize) -> Vec<u8> {
+        let rt = &mut self.w.rt;
+        let app = rt.apps[self.i].as_mut().unwrap();
+        let mut out = vec![0u8; len];
+        assert!(app.space.read(&mut rt.k, &mut rt.pool, va.into(), &mut out), "read_mem at {va:#x} ({len} B)");
+        out
     }
     pub fn stat(&mut self, path: &str) -> Result<i32, i32> {
         let p = self.string(0, path);

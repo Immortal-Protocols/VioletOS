@@ -252,8 +252,13 @@ pub fn path_rule(owner: &str, profile: &Profile, path: &str, write: bool) -> Res
     }
     let under = |root: &str| path.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/'));
     if let Some(r) = under("/dev") {
+        // Raw DRM render nodes (`/dev/dri`, `/dev/dri/renderD128`) are closed
+        // to open apps: apps use the hardened structured `/dev/violet/gpu`.
+        if r == "/dri" || r.starts_with("/dri/") {
+            return Err(EACCES);
+        }
         // Device nodes (which need `device_cap`); nothing new can be made here.
-        let node = matches!(r, "/null" | "/urandom" | "/random" | "/tty" | "/stdout" | "/stderr" | "/console" | "/dri/renderD128") || r.starts_with("/violet/");
+        let node = matches!(r, "/null" | "/urandom" | "/random" | "/tty" | "/stdout" | "/stderr" | "/console") || r.starts_with("/violet/");
         return if write && !node { refuse(true) } else { Ok(()) };
     }
     for root in ["/tmp", "/data"] {

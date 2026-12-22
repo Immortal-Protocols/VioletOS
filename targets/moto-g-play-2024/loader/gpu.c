@@ -379,9 +379,11 @@ static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err
     }
     const uint32_t gpu_l2_idx = (0xf1000000u >> 21) & 511u; /* 0x188 */
     l2_gpu[gpu_l2_idx] = (uint64_t)GPU_PT_L3_GPU0_PA | 3ull;
-    for (uint32_t p = 0; p < 512u; ++p) {
+    /* Leave p = 0..15 (0xf1000000..0xf100ffff, CB0's own SMMU L1/L2/L3 page tables!)
+     * UNMAPPED (0) so GPU DMA can never modify SMMU translation tables. */
+    for (uint32_t p = 16u; p < 512u; ++p) {
         uint64_t pa = 0xf1000000ull + ((uint64_t)p << 12);
-        /* 0xf1010000..0xf101ffff (SQE) and 0xf1040000..0xf11fffff (shaders) are RO+X. */
+        /* 0xf1010000..0xf101ffff (SQE) and 0xf1040000..0xf11fffff (shaders + built-in RO tex) are RO+X. */
         uint64_t attr = ((p >= 16u && p < 32u) || p >= 64u) ? page_rx : page_rw;
         l3_gpu0[p] = pa | attr;
     }
@@ -390,7 +392,10 @@ static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err
          * (fogona_supervisor.h FG_PA_FP_TA, FG_PA_FP_SHM): the GPU has no mapping of it. */
         if (b >= 8u && b < 14u) continue;
         uint64_t pa = 0xf1000000ull + ((uint64_t)b << 21);
-        l2_gpu[gpu_l2_idx + b] = pa | blk_rw;
+        /* Client 3D pool (0xf2c00000..0xf3ffffff, b >= 14) is strictly non-executable (UXN|PXN):
+         * all shaders live in immutable RO+X 0xf1040000..0xf11fffff. */
+        uint64_t xn = (b >= 14u) ? (3ull << 53) : 0ull;
+        l2_gpu[gpu_l2_idx + b] = pa | xn | blk_rw;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 
@@ -634,11 +639,11 @@ void fogona_gpu_init(void (*logx)(const char *, uint64_t)) {
     gpu_w32(A6XX_TPL1_NC_MODE_CNTL,    0x0000000bu);
     gpu_w32(A6XX_SP_NC_MODE_CNTL,      0x0000000bu);
 
-    /* Perf counters + hang detector + masked IRQs (polling in loader). */
+    /* Perf counters + hang detector (0x401fffff Linux A6xx std) + masked IRQs (polling in loader). */
     gpu_w32(A6XX_RBBM_PERFCTR_CNTL,          0x1u);
     gpu_w32(A6XX_RBBM_PERFCTR_GPU_BUSY_MASK, 0xffffffffu);
     gpu_w32(A6XX_CP_PERFCTR_CP_SEL_0,        0x0u);
-    gpu_w32(A6XX_RBBM_INTERFACE_HANG_INT_CTL, 0x4003ffffu);
+    gpu_w32(A6XX_RBBM_INTERFACE_HANG_INT_CTL, 0x401fffffu);
     gpu_w32(A6XX_RBBM_INT_0_MASK,            0x0u);
 
     /* 6. Stage SQE microcode (strip 4-byte file header -> 32,500 B) and initialize RB0. */

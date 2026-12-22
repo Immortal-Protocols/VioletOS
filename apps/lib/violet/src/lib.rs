@@ -8,6 +8,7 @@ pub mod compositor;
 pub mod device;
 pub mod faceplate;
 pub mod frame;
+pub mod gpu;
 pub mod haptic;
 #[cfg(feature = "net")]
 pub mod http;

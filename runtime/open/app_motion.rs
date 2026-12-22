@@ -1425,6 +1425,12 @@ impl Motion {
         matches!(self.mode, Mode::Path) && self.p >= 1.0 && self.goal == 1.0 && !self.dragging() && !self.face_only && self.reveal.is_none()
     }
 
+    /// An opening motion that has reached full size (`p >= 1.0`) and is waiting
+    /// solely for the app's first frame (`face_only`, no active finger contact).
+    pub fn waiting_for_frame(&self) -> bool {
+        matches!(self.mode, Mode::Path) && self.goal == 1.0 && self.p >= 1.0 && self.face_only && !self.has_contact()
+    }
+
     pub fn has_contact(&self) -> bool {
         self.contact.is_some()
     }

@@ -72,6 +72,7 @@ Violet Rust SDK (crate `violet` is in Cargo.toml):
   - `ui.card_stat("Label", &status_str);`
   - `ui.status(&status_str);`
   - `ui.canvas(260, |c, r| { c.circle((r.x0 + 120) as f32, (r.y0 + 120) as f32, 40.0, violet::colors::ACCENT); });` (note: `c.circle` takes `f32` coords and radius; `c.fill(Rect::new(...), color)` takes `i32`).
+- Hardware 3D GPU (Adreno 610 + automatic software fallback): `use violet::gpu::{self, Gpu, PassBuilder, LitVertex, ColorVertex, HudVertex, Mat4, Vec3, Uniforms};` — create target once (`Gpu::open().create_target(720, 1600, true)`), upload static vertex/index/texture buffers once, submit `PassBuilder` (`PIPE_LIT_MESH`, `PIPE_UNLIT_COLOR`, `PIPE_HUD_2D`), and call `gpu.present_with_screen(...)` + `screen.wait_vsync()`.
   - `if ui.primary_button("Add") { ... }`
   - `if ui.button("Reset") { ... }`
   - `if let Some(i) = ui.button_row(&[("A", true), ("B", false)]) { ... }`

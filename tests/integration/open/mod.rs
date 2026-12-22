@@ -94,6 +94,8 @@ shipped! {
     cmsg = "../../../runtime/open/cmsg.rs";
     // runtime/open/mod.rs includes it the same way: the AArch64 call translation.
     arch = "../../../runtime/arch/mod.rs";
+    // Structured 3D GPU ABI (/dev/violet/gpu) over the narrow `gpu::Link` edge.
+    gpu = "../../../runtime/open/gpu.rs";
 }
 
 /// The files the shipped code names (runtime/open/vfs.rs): here the
@@ -168,6 +170,7 @@ pub enum File {
     Regular { path: String, flags: u32, pos: usize },
     Dir { path: String, entries: Vec<(String, bool)> },
     Device { node: String, answer: Vec<u8>, revoked: bool },
+    Gpu(alloc::rc::Rc<core::cell::RefCell<gpu::GpuClient>>),
     Socket { kind: front::Sock },
 }
 
@@ -204,6 +207,8 @@ pub struct App {
     pub sp: u32,
     /// Last color this app presented into its own Surface (World::present).
     pub frame_color: Option<u32>,
+    /// True once the app has presented a 3D frame via `/dev/violet/gpu`.
+    pub gpu_has_frame: bool,
 }
 
 /// The stand-in for runtime/open/mod.rs `Runtime`.
@@ -229,6 +234,10 @@ pub struct Runtime {
     pub names: names::Names,
     pub screen_access: snapshot::ScreenAccess,
     pub pipes: loopback::Budget,
+    /// Whether the foreground app is shown as-is (no Home motion/lip gesture).
+    pub app_shown: bool,
+    /// Optional active Home/app motion (real shipped `app_motion::Motion`).
+    pub motion: Option<app_motion::Motion>,
 }
 
 impl Runtime {
@@ -282,5 +291,40 @@ impl Runtime {
     }
     pub fn now(&self) -> u64 {
         clock::now_ns()
+    }
+    /// runtime/open/device.rs `app_shown`.
+    pub fn app_shown(&self) -> bool {
+        self.app_shown && self.motion.is_none_or(|m| m.shows_app())
+    }
+    /// runtime/open/device.rs `gpu_present_ready`.
+    pub fn gpu_present_ready(&mut self, i: usize) -> bool {
+        if !(self.focused && self.foreground == Some(i)) {
+            return false;
+        }
+        let Some(pid) = self.apps[i].as_mut().map(|a| {
+            a.gpu_has_frame = true;
+            a.pid
+        }) else {
+            return false;
+        };
+        if self.app_shown() {
+            return true;
+        }
+        if self.app_shown && self.motion.is_some_and(|m| m.owner == pid && m.waiting_for_frame()) {
+            self.motion = None;
+            return true;
+        }
+        false
+    }
+    /// runtime/open/syscall.rs `rd`.
+    pub(crate) fn rd(&mut self, i: usize, va: vma::Va, len: usize) -> Option<Vec<u8>> {
+        let app = self.apps[i].as_mut()?;
+        let mut v = vma::buffer(&app.space.vmas, va, len)?;
+        app.space.read(&mut self.k, &mut self.pool, va, &mut v).then_some(v)
+    }
+    /// runtime/open/syscall.rs `wr`.
+    pub(crate) fn wr(&mut self, i: usize, va: vma::Va, data: &[u8]) -> bool {
+        let Some(app) = self.apps[i].as_mut() else { return false };
+        app.space.write(&mut self.k, &mut self.pool, va, data)
     }
 }

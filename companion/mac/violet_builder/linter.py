@@ -124,12 +124,16 @@ def lint_and_fix_rust(code: str, caps: list[str]) -> tuple[str, list[str], str |
 
 
 def route_language(request: str) -> str:
-    """Choose Python (fastest) by default, or Rust when requested / needed for 60fps games/BLE/camera."""
+    """Choose Python (fastest) by default, or Rust when requested / needed for 3D/60fps games/BLE/camera."""
     low = request.lower()
     if re.search(r"\brust\b", low):
         return "rust"
     if re.search(r"\bpython\b", low):
         return "python"
-    if any(k in low for k in ("60fps", "60 fps", "bluetooth", "ble ", "camera", "snake", "pong", "breakout", "arcade")):
+    if any(k in low for k in (
+        "3d", "60fps", "60 fps", "bluetooth", "ble ", "camera",
+        "snake", "pong", "breakout", "arcade", "shooter", "racer",
+        "voxel", "shader", "mesh", "cube", "game",
+    )):
         return "rust"
     return "python"

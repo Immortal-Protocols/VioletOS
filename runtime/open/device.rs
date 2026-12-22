@@ -1920,6 +1920,41 @@ impl Runtime {
         self.shell.motion.is_none_or(|m| m.shows_app()) && self.shell.lip.is_none() && self.shell.lip_back.is_none()
     }
 
+    /// Record that foreground app `i` presented a GPU 3D frame and return whether
+    /// the present may land on screen now.
+    ///
+    /// A GPU-only app never writes to `/dev/violet/screen`, so a cold launch's
+    /// `Motion::opening()` stays in `face_only` once `p >= 1.0`. Finish that
+    /// waiting opening motion here without `refresh(i)` (which would paint
+    /// `launch_ground()` over the GPU frame) so the first GPU frame lands cleanly.
+    pub fn gpu_present_ready(&mut self, i: usize) -> bool {
+        if !(self.focused && self.foreground == Some(i)) {
+            return false;
+        }
+        let Some(pid) = self.apps[i].as_mut().map(|a| {
+            a.gpu_has_frame = true;
+            a.pid
+        }) else {
+            return false;
+        };
+        if self.app_shown() {
+            return true;
+        }
+        if self.shell.lip.is_none()
+            && self.shell.lip_back.is_none()
+            && self.shell.motion.is_some_and(|m| m.owner == pid && m.waiting_for_frame())
+        {
+            self.shell.motion = None;
+            self.shell.closing = None;
+            self.shell.motion_dirty = None;
+            super::scanout::clear_drawn();
+            self.shell.meter.report("open");
+            self.shell.meter = MotionMeter::default();
+            return true;
+        }
+        false
+    }
+
     /// Whether a deferred cold `open` is ready to launch (frame 0 has been drawn and shown).
     pub(super) fn pending_open_ready(&self) -> bool {
         self.shell.pending_open.is_some()
@@ -2037,6 +2072,7 @@ impl Runtime {
         let at = motion.frame_at(now, period, least, vsync);
         let drawn = |pid: u32| self.apps.iter().flatten().find(|a| a.pid == pid).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let app = owner.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
+        let gpu_drawn = owner.is_some_and(|a| a.gpu_has_frame);
         let home_surface = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         // round it: Home, or the app that opened it while that one is still there to draw
         let (home_id, home) = match motion.under.and_then(|pid| drawn(pid).map(|s| (pid, s))) {
@@ -2053,9 +2089,16 @@ impl Runtime {
         // tile's face grows alone, and the app shows through once it has drawn.
         motion.surface(app.is_some());
         if motion.goal == 1.0 {
-            self.shell.meter.app_drawn(app.is_some(), now);
+            self.shell.meter.app_drawn(app.is_some() || gpu_drawn, now);
         }
-        let done = motion.advance(at) && !pending_owner;
+        let mut done = motion.advance(at) && !pending_owner;
+        // A GPU-only app has no CPU surface (`app.is_none()`), so `motion.face_only`
+        // stays true until the opening spring reaches full size (`p >= 1.0`). Once
+        // it reaches full size and the app has already presented via `/dev/violet/gpu`,
+        // complete opening so its next GPU present lands on screen directly.
+        if !done && !pending_owner && gpu_drawn && app.is_none() && motion.waiting_for_frame() {
+            done = true;
+        }
         // An app still closing under this one goes on into its tile, read at the same refresh
         // (in place: read twice at one refresh, as after a retry, it does not move).
         let closing_app = self.shell.closing.as_ref().and_then(|c| drawn(c.owner));
@@ -2232,7 +2275,14 @@ impl Runtime {
                     (Some(f), Some(h)) if f == h => self.refresh(h),
                     _ => self.show_home(),
                 }
-            } else if let Some(i) = self.foreground { self.refresh(i); }
+            } else if let Some(i) = self.foreground {
+                let gpu_only = self.apps[i]
+                    .as_ref()
+                    .is_some_and(|a| a.gpu_has_frame && !a.surface.as_ref().is_some_and(|s| s.has_frame));
+                if !gpu_only {
+                    self.refresh(i);
+                }
+            }
         } else { self.shell.motion = Some(motion); }
     }
 
