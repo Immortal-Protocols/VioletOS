@@ -679,6 +679,26 @@ fn render_top_hud_rgba(fonts: &Fonts, m: &HudMetrics, cv: &mut Canvas, out: &mut
     fonts.medium(21.0).draw(cv, &tri_tag, 548, 37, INK_MUTED);
 
     paper::slab(cv, stats_rect, 22.0, GLASS_PANEL);
+    draw_stats(fonts, m, cv);
+
+    canvas_to_hud_rgba(
+        cv,
+        &[
+            (home_local, 20.0, 214),
+            (badge_rect, 20.0, 218),
+            (stats_rect, 22.0, STATS_ALPHA),
+        ],
+        out,
+    );
+}
+
+// Only this flat interior of the stats card changes during steady play.
+// Keep the shadow, rounded edges, title and bottom buttons in their textures.
+const STATS_TEXT: Rect = Rect::new(50, 78, 670, 184);
+const STATS_ALPHA: u8 = 212;
+
+fn draw_stats(fonts: &Fonts, m: &HudMetrics, cv: &mut Canvas) {
+    let mode_accent = if m.mode == RenderMode::Hardware { ACCENT_GPU } else { ACCENT_CPU };
     // Row 1: FPS | Frame ms | Pass us
     let fps_str = if m.fps > 0.05 { format!("{:.1} FPS", m.fps) } else { "-- FPS".to_string() };
     let ms_str = if m.frame_ms > 0.01 { format!("{:.1} ms", m.frame_ms) } else { "-- ms".to_string() };
@@ -711,16 +731,21 @@ fn render_top_hud_rgba(fonts: &Fonts, m: &HudMetrics, cv: &mut Canvas, out: &mut
         _ => "Drag scene to orbit · Lit + textured + Z-buffered V3D1 pass".to_string(),
     };
     fonts.regular(20.0).draw(cv, &subline, 52, 168, ACCENT_MINT);
+}
 
-    canvas_to_hud_rgba(
-        cv,
-        &[
-            (home_local, 20.0, 214),
-            (badge_rect, 20.0, 218),
-            (stats_rect, 22.0, 212),
-        ],
-        out,
-    );
+fn update_stats(fonts: &Fonts, m: &HudMetrics, cv: &mut Canvas, out: &mut [u8]) {
+    let clip = cv.clip();
+    cv.set_clip(STATS_TEXT);
+    cv.fill(STATS_TEXT, GLASS_PANEL);
+    draw_stats(fonts, m, cv);
+    cv.set_clip(clip);
+    for y in STATS_TEXT.y0 as usize..STATS_TEXT.y1 as usize {
+        let start = y * cv.w + STATS_TEXT.x0 as usize;
+        let end = y * cv.w + STATS_TEXT.x1 as usize;
+        for (&px, dst) in cv.px[start..end].iter().zip(out[4 * start..4 * end].chunks_exact_mut(4)) {
+            dst.copy_from_slice(&hud_pixel(px, STATS_ALPHA));
+        }
+    }
 }
 
 fn render_bot_hud_rgba(fonts: &Fonts, m: &HudMetrics, cv: &mut Canvas, out: &mut Vec<u8>) {
@@ -788,24 +813,18 @@ fn canvas_to_hud_rgba(cv: &Canvas, cards: &[(Rect, f32, u8)], out: &mut Vec<u8>)
                     }
                 }
             }
-            let r_ch = ((px >> 16) & 0xff) as u8;
-            let g_ch = ((px >> 8) & 0xff) as u8;
-            let b_ch = (px & 0xff) as u8;
-            // Text / bright highlights stay opaque for maximum legibility over 3D geometry.
-            let luma = (r_ch as u32 * 3 + g_ch as u32 * 6 + b_ch as u32) / 10;
-            let final_a = if card_alpha == 0 {
-                0
-            } else if luma > 96 {
-                255
-            } else {
-                card_alpha
-            };
-            out[idx] = r_ch;
-            out[idx + 1] = g_ch;
-            out[idx + 2] = b_ch;
-            out[idx + 3] = final_a;
+            out[idx..idx + 4].copy_from_slice(&hud_pixel(px, card_alpha));
         }
     }
+}
+
+#[inline]
+fn hud_pixel(px: Color, card_alpha: u8) -> [u8; 4] {
+    let [b, g, r, _] = px.to_le_bytes();
+    // Keep bright text opaque for legibility over the scene.
+    let luma = (r as u32 * 3 + g as u32 * 6 + b as u32) / 10;
+    let alpha = if card_alpha != 0 && luma > 96 { 255 } else { card_alpha };
+    [r, g, b, alpha]
 }
 
 // ---- Pass Construction (shared 1:1 between Adreno 610 Hardware & CPU Software) ----
@@ -1168,14 +1187,29 @@ fn main() {
         if hud_dirty || now.duration_since(last_hud_update) >= Duration::from_millis(250) {
             metrics.mode = mode;
             metrics.hw_available = hw_res.is_some();
-            render_top_hud_rgba(&fonts, &metrics, &mut top_cv, &mut top_rgba);
-            render_bot_hud_rgba(&fonts, &metrics, &mut bot_cv, &mut bot_rgba);
-            if let Some(ref mut hr) = hw_res {
-                let _ = hr.upload_hud(&top_rgba, &bot_rgba);
+            let active = match (mode, hw_res.as_mut()) {
+                (RenderMode::Hardware, Some(hr)) => hr,
+                _ => &mut sw_res,
+            };
+            let uploaded = if hud_dirty {
+                render_top_hud_rgba(&fonts, &metrics, &mut top_cv, &mut top_rgba);
+                render_bot_hud_rgba(&fonts, &metrics, &mut bot_cv, &mut bot_rgba);
+                active.upload_hud(&top_rgba, &bot_rgba)
+            } else {
+                update_stats(&fonts, &metrics, &mut top_cv, &mut top_rgba);
+                let stride = SCREEN_W * 4;
+                let y = STATS_TEXT.y0 as u32;
+                let end = STATS_TEXT.y1 as u32;
+                active.gpu.upload_texture(
+                    active.tex_top_hud, y, end - y, stride,
+                    &top_rgba[(y * stride) as usize..(end * stride) as usize],
+                )
+            };
+            if let Err(ref e) = uploaded {
+                eprintln!("violet3d: HUD upload error ({e})");
             }
-            let _ = sw_res.upload_hud(&top_rgba, &bot_rgba);
             last_hud_update = now;
-            hud_dirty = false;
+            hud_dirty = uploaded.is_err();
         }
 
         let frame_start = Instant::now();
@@ -1359,6 +1393,33 @@ mod tests {
                     let nl = Vec3(v.norm[0], v.norm[1], v.norm[2]).len();
                     assert!((nl - 1.0).abs() < 1e-3, "non-unit normal len={nl}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn stats_updates_match_full_hud_even_when_text_shrinks() {
+        let fonts = Fonts::load();
+        let canvas = || Canvas::new(SCREEN_W as usize, TOP_HUD_H as usize);
+        let (mut cached, mut reference) = (canvas(), canvas());
+        let (mut actual, mut expected) = (Vec::new(), Vec::new());
+        for mode in [RenderMode::Hardware, RenderMode::Software] {
+            let mut m = HudMetrics {
+                mode, hw_available: true, preset_idx: 2, tris: 53224,
+                fps: 0.0, frame_ms: 0.0, pass_us: 0, gpu_pass_us: None,
+                cpu_pass_us: None, draws: 9,
+            };
+            render_top_hud_rgba(&fonts, &m, &mut cached, &mut actual);
+            for fps in [60.0, 4.5, 59.9] {
+                m.fps = fps;
+                m.frame_ms = 1000.0 / fps;
+                m.pass_us = (m.frame_ms * 850.0) as u32;
+                m.cpu_pass_us = (fps < 60.0).then_some(226000.0);
+                m.gpu_pass_us = Some(9800.0);
+                update_stats(&fonts, &m, &mut cached, &mut actual);
+                render_top_hud_rgba(&fonts, &m, &mut reference, &mut expected);
+                let diff = actual.iter().zip(&expected).position(|(a,b)| a != b);
+                assert_eq!(diff.map(|i| (i / 4 % cached.w, i / 4 / cached.w)), None);
             }
         }
     }
