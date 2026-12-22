@@ -528,6 +528,27 @@ fn renames_that_cannot_be_stored_are_refused_at_last_for_that_app_only() {
     assert_eq!(w.tree(), f.kept());
 }
 
+/// With `MOVES` renames waiting the next one sends a request first, which may be
+/// for a file that the app has just removed.
+#[test]
+fn a_file_removed_while_its_rename_waits_does_not_come_back() {
+    let dev = disk(1024);
+    let (mut s, mut f, mut w) = start(&dev);
+    let name = |c: &str, k: usize| format!("/data/n.{c}{k}");
+    for k in 0..=MOVES {
+        f.write(&name("f", k), b"old");
+    }
+    settle(&mut s, &mut f, &mut w);
+    f.write(&name("f", MOVES - 1), b"new");
+    for k in 0..MOVES {
+        s.rename(&mut f, &mut w, &name("f", k), &name("g", k)).unwrap();
+    }
+    f.unlink(&name("g", MOVES - 1));
+    s.rename(&mut f, &mut w, &name("f", MOVES), &name("g", MOVES)).unwrap();
+    assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+    assert_eq!(w.tree(), f.kept());
+}
+
 #[test]
 fn sync_says_what_is_not_on_the_volume() {
     let dev = disk(512);

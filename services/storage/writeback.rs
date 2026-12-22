@@ -848,6 +848,8 @@ impl Saver {
             return Ok(false);
         }
         self.settle(v, port);
+        let gone = v.unlinked();
+        self.unlinked(v, gone);
         let names: Vec<String> = self.moves.iter().filter(mine).map(|m| m.from.clone()).collect();
         for from in names {
             self.make_way(v, Some(&from));
