@@ -1652,10 +1652,11 @@ impl Display {
         let shown = self.comp.present_open_with(hw, OPEN, r, buf, B::scan_line);
         // the agent's page handed over: its own ground, the colour its screen pours out in
         let agent = &self.band.title[..self.band.len] == b"AGENT";
-        if shown.is_ok() && self.droplet.set_volume_edge(u16::from_le_bytes([m.data[2], m.data[3]]), self.voice.reduced) {
+        let kept = Compositor::kept_open_frame(&shown);
+        if kept && self.droplet.set_volume_edge(u16::from_le_bytes([m.data[2], m.data[3]]), self.voice.reduced || shown.is_err()) {
             self.drop_dirty = true;
         }
-        if (agent || self.agent_asked) && !matches!(shown, Err(Refusal::NotFront) | Err(Refusal::Invalid)) {
+        if (agent || self.agent_asked) && kept {
             self.page_handed = true;
             // (not while it is held from the bottom edge or runs back: the runtime puts the app
             // under it in the surface then, its title still the agent's)

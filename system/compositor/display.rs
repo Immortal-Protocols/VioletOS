@@ -614,7 +614,14 @@ impl Compositor {
         self.present_open_with(hw, client, r, buf, no_beam::<H>)
     }
 
-    /// The same, its rows written in the order of the panel's beam (`beam_write`).
+    /// A valid Open frame still becomes the source for the next uncover
+    /// when the panel is off or trusted UI prevents immediate scanout.
+    /// Surface metadata must follow this handoff, not just successful draws.
+    pub fn kept_open_frame(result: &Result<Rect, Refusal>) -> bool {
+        matches!(result, Ok(_) | Err(Refusal::Covered | Refusal::Off | Refusal::SystemRows))
+    }
+
+    /// Like `present_open`, with rows written in panel beam order (`beam_write`).
     pub fn present_open_with<H: Hardware>(&mut self, hw: &mut H, client: u32, r: Rect, buf: usize, beam: Beam<H>) -> Result<Rect, Refusal> {
         if buf > 1 {
             return Err(Refusal::Invalid);
