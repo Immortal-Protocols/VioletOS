@@ -338,8 +338,7 @@ fn large_files_are_evicted_after_commit_and_streamed_from_storage() {
 /// evicted from the bridge's memory after a commit. That open used to mark
 /// the file changed with its empty in-memory buffer, so the write-back
 /// replaced it on the volume with nothing, while the bridge still gave its
-/// old size: reads past 0 came back short (SQLite's 522) and a rename found
-/// no bytes to bring in (EIO).
+/// old size: reads past 0 came back short (SQLite's 522).
 #[test]
 fn opening_a_large_stored_file_keeps_its_bytes() {
     let (mut rt, b) = fb::phone(vec![notes()]);
@@ -425,7 +424,6 @@ fn twin_storage_boundary_tracks_home_layout_and_settings() {
 /// place (a session of fx, a checkout of git), and `mv` moves folders.
 #[test]
 fn a_folder_moves_with_all_that_is_in_it() {
-    // 32 MiB: what moves is on the volume twice for a moment.
     let (mut rt, b) = fb::phone_with(65_536, vec![notes()]);
     let me = rt.who(0, "/data/notes");
     // Over 64 KiB: once saved, its bytes are on the volume only.
@@ -563,18 +561,19 @@ fn a_file_does_not_replace_a_folder() {
     assert_eq!(rt.fs.rename_as(&me, "/tmp/x", "/tmp/dir"), Err(-21));
 }
 
-/// A rename brings a large file's bytes, or a folder's, into the bridge's
-/// memory; one that is refused leaves none there.
+/// A rename moves no bytes: a large file, or a folder of them, is not brought
+/// into the bridge's memory, and is read and written under its new name
+/// whether or not the volume has that yet.
 #[test]
-fn a_refused_rename_keeps_no_bytes_in_memory() {
+fn a_rename_brings_no_bytes_into_memory() {
     let (mut rt, b) = fb::phone_with(2_097_152, vec![notes()]);
     let me = rt.who(0, "/data/notes");
     for d in ["", "/d", "/full"] {
         assert_eq!(rt.fs.mkdir_as(&me, &format!("/data/notes{d}")), Ok(()), "{d}");
     }
-    let files = ["/data/notes/d/a", "/data/notes/d/b", "/data/notes/f"];
-    for f in files {
-        put(&mut rt, 0, f, &[7; 300_000]);
+    let mut files = ["/data/notes/d/a".to_string(), "/data/notes/d/b".to_string(), "/data/notes/f".to_string()];
+    for (k, f) in files.iter().enumerate() {
+        put(&mut rt, 0, f, &[b'0' + k as u8; 300_000]);
     }
     put(&mut rt, 0, "/data/notes/full/x", b"inside");
     assert!(fb::data::sync(&mut rt.fs));
@@ -590,71 +589,123 @@ fn a_refused_rename_keeps_no_bytes_in_memory() {
         ("f", "/data/notes/full", -21),
     ] {
         assert_eq!(rt.fs.rename_as(&me, &format!("/data/notes/{from}"), to), Err(why), "{from} {to}");
-        assert!(files.iter().all(|f| on_volume(f)), "{from} {to}");
     }
-    // Nor one that ends half way: Storage has less of the second file than the bridge expects.
-    b.borrow_mut().server.fs.loaded_remote("/data/notes/d/b", 300_001, 1);
-    assert_eq!(rt.fs.rename_as(&me, "/data/notes/d", "/data/notes/e"), Err(-5));
-    assert!(on_volume("/data/notes/d/a"));
+    // Names that swap, with nothing sent yet, and one more time each.
+    for (from, to) in [("f", "g"), ("d", "f"), ("g", "d"), ("d", "f/c"), ("f", "e")] {
+        let (from, to) = (format!("/data/notes/{from}"), format!("/data/notes/{to}"));
+        assert_eq!(rt.fs.rename_as(&me, &from, &to), Ok(()), "{from}");
+        for f in &mut files {
+            if let Some(new) = crate::open::fs::Fs::renamed_path(f, &from, &to) {
+                *f = new;
+            }
+        }
+        for (k, f) in files.iter().enumerate() {
+            assert!(on_volume(f), "{f}");
+            assert_eq!(rt.fs.read_at_as(&me, f, 299_990, 64).as_deref(), Some(&[b'0' + k as u8; 10][..]), "{f}");
+        }
+    }
+    // Written to in part before the volume heard of it: the rest is found.
+    assert!(rt.fs.write_as(&me, &files[1], 100_000, false, b"here", 2).is_ok());
+    assert!(fb::data::sync(&mut rt.fs));
+    for restarted in [false, true] {
+        if restarted {
+            fb::restart(&b, &mut rt);
+        }
+        for (k, f) in files.iter().enumerate() {
+            assert!(on_volume(f), "{f}");
+            let part = rt.fs.read_at_as(&me, f, 99_998, 8).unwrap();
+            assert_eq!(part, if k == 1 { b"11here11".to_vec() } else { vec![b'0' + k as u8; 8] }, "{f}");
+        }
+        assert_eq!(at(&mut rt, 0, "/data/notes"), "e full ");
+    }
 }
 
-/// Until its new names are stored a folder is on the volume twice, and in
-/// the bridge's memory once more. One the app's quota (its blocks, its
-/// number of files) or that memory cannot hold so is refused with nothing
-/// changed, and `mv` copies it file by file.
+/// A rename takes no room, so it is done whatever is in the folder and
+/// however full the app's share is, and what is written next is stored too.
 #[test]
-fn a_folder_that_cannot_be_held_twice_is_refused() {
+fn a_folder_of_any_size_is_renamed_within_the_quota() {
     let (d, e) = ("/data/notes/d", "/data/notes/e");
     // The app may have 116 blocks of the first disk, and 69 files and folders.
-    for (sectors, files, size, unsaved, moved) in [
-        (32_768, 33, 1, 0, true),
-        (32_768, 34, 1, 0, false),
-        (32_768, 3, 60_000, 0, true),
-        (32_768, 4, 60_000, 0, false),
-        (32_768, 2, 60_000, 180_000, true),
-        (32_768, 2, 60_000, 200_000, false),
-        (2_097_152, 69, 60_000, 0, true),
-        (2_097_152, 70, 60_000, 0, false),
-    ] {
-        let what = format!("{files} files of {size}, {unsaved} unsaved");
-        let (mut rt, b) = fb::phone_with(sectors, vec![notes(), weather()]);
-        let me = rt.who(0, d);
-        for dir in ["/data/notes", d] {
-            assert_eq!(rt.fs.mkdir_as(&me, dir), Ok(()));
-        }
-        for k in 0..files {
-            put(&mut rt, 0, &format!("{d}/{k}"), &vec![b'0' + (k % 10) as u8; size]);
-        }
-        put(&mut rt, 1, "/data/weather.tmp", b"cloudy");
-        assert!(fb::data::sync(&mut rt.fs), "{what}");
-        if unsaved > 0 {
-            put(&mut rt, 0, "/data/notes/x", &vec![1; unsaved]);
-        }
-        let names = at(&mut rt, 0, d);
-        assert_eq!(rt.fs.rename_as(&me, d, e), if moved { Ok(()) } else { Err(-18) }, "{what}");
-        if !moved {
-            assert_eq!((at(&mut rt, 0, d), rt.fs.stat_as(&me, e).is_none()), (names.clone(), true), "{what}");
-            assert!(fb::data::sync(&mut rt.fs), "{what}");
-            assert_eq!(rt.fs.mkdir_as(&me, e), Ok(()));
-            for k in 0..files {
-                put(&mut rt, 0, &format!("{e}/{k}"), &vec![b'0' + (k % 10) as u8; size]);
+    for (sectors, files, size, next) in [(32_768, 66, 1, 1), (32_768, 7, 60_000, 1), (32_768, 3, 50_000, 180_000), (2_097_152, 90, 60_000, 0)] {
+        for removed in [false, true] {
+            let what = format!("{files} files of {size}, then {next}, {removed}");
+            let (mut rt, b) = fb::phone_with(sectors, vec![notes(), weather()]);
+            let me = rt.who(0, d);
+            for dir in ["/data/notes", d] {
+                assert_eq!(rt.fs.mkdir_as(&me, dir), Ok(()));
+            }
+            // rm -r e && mv d e: not both fit, and the removed one goes first.
+            if removed && files < 60 {
+                assert_eq!(rt.fs.rename_as(&me, d, e), Ok(()));
+                put(&mut rt, 0, "/data/notes/e/old", &vec![b'-'; 200_000]);
+                assert!(fb::data::sync(&mut rt.fs), "{what}");
+                assert_eq!(rt.fs.unlink_as(&me, "/data/notes/e/old", false), Ok(()));
+                assert_eq!(rt.fs.unlink_as(&me, e, true), Ok(()));
+                assert_eq!(rt.fs.mkdir_as(&me, d), Ok(()));
             }
             for k in 0..files {
-                assert_eq!(rt.fs.unlink_as(&me, &format!("{d}/{k}"), false), Ok(()));
+                put(&mut rt, 0, &format!("{d}/{k}"), &vec![b'0' + (k % 10) as u8; size]);
             }
-            assert_eq!(rt.fs.unlink_as(&me, d, true), Ok(()));
+            put(&mut rt, 1, "/data/weather.tmp", b"cloudy");
+            if !removed {
+                assert!((0..100).any(|_| fb::data::sync(&mut rt.fs)), "{what}");
+            }
+            let names = at(&mut rt, 0, d);
+            assert_eq!(rt.fs.rename_as(&me, d, e), Ok(()), "{what}");
+            put(&mut rt, 0, "/data/notes/z", &vec![1; next]);
+            let other = rt.who(1, "/data/weather.tmp");
+            assert_eq!(rt.fs.rename_as(&other, "/data/weather.tmp", "/data/weather.now"), Ok(()));
+            assert!((0..100).any(|_| fb::data::sync(&mut rt.fs)), "{what}");
+            fb::restart(&b, &mut rt);
+            assert_eq!((at(&mut rt, 0, e), rt.fs.stat_as(&me, d).is_none()), (names, true), "{what}");
+            for k in 0..files {
+                assert_eq!(rt.fs.stat_as(&me, &format!("{e}/{k}")).map(|s| s.size), Some(size as u64), "{what}");
+                assert!(at(&mut rt, 0, &format!("{e}/{k}")).starts_with((b'0' + (k % 10) as u8) as char), "{what}");
+            }
+            assert_eq!(rt.fs.stat_as(&me, "/data/notes/z").map(|s| s.size), Some(next as u64), "{what}");
+            assert_eq!((at(&mut rt, 1, "/data/weather.tmp"), at(&mut rt, 1, "/data/weather.now")), (String::new(), "cloudy".to_string()));
+            // The next phone's bridge, in this thread.
+            fb::bridge::data::after_fault();
         }
-        let other = rt.who(1, "/data/weather.tmp");
-        assert_eq!(rt.fs.rename_as(&other, "/data/weather.tmp", "/data/weather.now"), Ok(()));
-        assert!((0..100).any(|_| fb::data::sync(&mut rt.fs)), "{what}");
-        fb::restart(&b, &mut rt);
-        assert_eq!((at(&mut rt, 0, e), rt.fs.stat_as(&me, d).is_none()), (names, true), "{what}");
-        for k in 0..files {
-            assert_eq!(rt.fs.stat_as(&me, &format!("{e}/{k}")).map(|s| s.size), Some(size as u64), "{what}");
-            assert!(at(&mut rt, 0, &format!("{e}/{k}")).starts_with((b'0' + (k % 10) as u8) as char), "{what}");
-        }
-        assert_eq!((at(&mut rt, 1, "/data/weather.tmp"), at(&mut rt, 1, "/data/weather.now")), (String::new(), "cloudy".to_string()));
-        // The next phone's bridge, in this thread.
-        fb::bridge::data::after_fault();
     }
+}
+
+/// An app over its share, whose own saves fail: another app's renames, and
+/// the files it writes under the old names, are stored as ever.
+#[test]
+fn an_app_over_its_quota_holds_back_no_other_app() {
+    let (mut rt, b) = fb::phone_with(32_768, vec![notes(), weather()]);
+    let me = rt.who(0, "/data/notes");
+    for d in ["", "/d"] {
+        assert_eq!(rt.fs.mkdir_as(&me, &format!("/data/notes{d}")), Ok(()));
+    }
+    put(&mut rt, 0, "/data/notes/d/a", b"old");
+    put(&mut rt, 1, "/data/weather.old", b"cloudy");
+    assert!(fb::data::sync(&mut rt.fs));
+    put(&mut rt, 1, "/data/weather.old", &vec![b'1'; 600_000]);
+    let other = rt.who(1, "/data/weather.old");
+    assert_eq!(rt.fs.rename_as(&other, "/data/weather.old", "/data/weather.big"), Ok(()));
+    for _ in 0..200 {
+        fb::data::flush(&mut rt.fs);
+    }
+    let mut fsync = |rt: &mut fb::Runtime, i: usize, path: &str| {
+        let who = rt.who(i, path);
+        match fb::data::fsync(&mut rt.fs, &who, Some(path), 0, 10_000_000_000) {
+            fb::data::Sync::Now(r) => Some(r),
+            fb::data::Sync::Later(id) => (0..200).find_map(|_| {
+                fb::data::flush(&mut rt.fs);
+                fb::data::answer(id, 0)
+            }),
+        }
+    };
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/d", "/data/notes/e"), Ok(()));
+    put(&mut rt, 0, "/data/notes/d", b"new");
+    assert_eq!(fsync(&mut rt, 0, "/data/notes/d"), Some(0));
+    assert_eq!(fsync(&mut rt, 1, "/data/weather.big"), Some(-122));
+    // The bridge starts anew, with nothing more stored first.
+    fb::bridge::data::after_fault();
+    b.borrow_mut().server = fb::bridge::server::Server::new(2);
+    assert!(fb::data::load(&mut rt.fs));
+    assert_eq!((at(&mut rt, 0, "/data/notes/d"), at(&mut rt, 0, "/data/notes/e/a")), ("new".to_string(), "old".to_string()));
+    assert_eq!((at(&mut rt, 1, "/data/weather.old"), at(&mut rt, 1, "/data/weather.big")), ("cloudy".to_string(), String::new()));
 }

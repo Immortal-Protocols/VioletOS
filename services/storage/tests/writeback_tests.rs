@@ -15,7 +15,7 @@ struct Files {
     now: BTreeMap<String, Option<Vec<u8>>>,
     changed: BTreeSet<String>,
     stored: BTreeMap<String, Vec<u8>>,
-    moved: BTreeSet<String>,
+    unlinked: BTreeSet<String>,
 }
 impl Files {
     fn write(&mut self, path: &str, data: &[u8]) {
@@ -29,13 +29,7 @@ impl Files {
     fn unlink(&mut self, path: &str) {
         self.now.remove(path).unwrap();
         self.changed.insert(path.into());
-    }
-    fn rename(&mut self, from: &str, to: &str) {
-        let data = self.now.remove(from).unwrap();
-        self.now.insert(to.into(), data);
-        self.changed.insert(from.into());
-        self.changed.insert(to.into());
-        self.moved.insert(from.into());
+        self.unlinked.insert(path.into());
     }
     /// The files as a restart should find them (paths as the volume has them).
     fn kept(&self) -> BTreeMap<String, Option<Vec<u8>>> {
@@ -65,11 +59,24 @@ impl View for Files {
     fn stored(&self, path: &str) -> Option<&[u8]> {
         self.stored.get(path).map(|d| &d[..])
     }
-    fn renamed(&self, path: &str) -> bool {
-        self.moved.contains(path)
+    fn unlinked(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.unlinked)
     }
-    fn removed(&mut self, path: &str) {
-        self.moved.remove(path);
+    fn may_rename(&self, from: &str, _to: &str) -> Result<(), i32> {
+        self.now.get(from).map(|_| ()).ok_or(ENOENT)
+    }
+    fn rename(&mut self, from: &str, to: &str) {
+        fn all<T>(of: &mut BTreeMap<String, T>, from: &str, to: &str) {
+            for (p, v) in std::mem::take(of) {
+                match p.strip_prefix(from).filter(|rest| rest.is_empty() || rest.starts_with('/')) {
+                    Some(rest) => drop(of.insert(format!("{to}{rest}"), v)),
+                    None if p != to => drop(of.insert(p, v)),
+                    None => {}
+                }
+            }
+        }
+        all(&mut self.now, from, to);
+        all(&mut self.stored, from, to);
     }
     fn set_stored(&mut self, path: &str, data: Option<Vec<u8>>) {
         match data {
@@ -122,7 +129,8 @@ impl Port for Wire {
         // As data.rs writes and reads the window, checked against the other way.
         let n = unsafe { encode_raw(self.c.win.as_mut_ptr(), r, path, data) };
         let mut same = vec![0u8; n];
-        assert_eq!(encode(&mut same, r, path, b"", b"", data), Some(n));
+        let (path2, rest) = second(r.op, data);
+        assert_eq!(encode(&mut same, r, path, path2, b"", rest), Some(n));
         assert_eq!(self.c.win[..n], same[..]);
         self.c.v.serve(&mut self.c.win, n);
         let (a, b) = (answer(&self.c.win), unsafe { answer_raw(self.c.win.as_ptr()) });
@@ -202,39 +210,63 @@ fn a_save_is_a_request_a_pass_and_shows_nothing_until_it_is_whole() {
     assert_eq!((w.count(PUT), w.count(COMMIT)), (2, 1));
 }
 
-#[test]
-fn a_rename_keeps_one_of_the_names_at_every_request() {
-    let dev = disk(512);
-    let (mut s, mut f, mut w) = start(&dev);
-    f.write("/data/notes.draft", &bytes(1, 5000));
-    settle(&mut s, &mut f, &mut w);
-    f.rename("/data/notes.draft", "/data/notes.final");
-    let mut seen = BTreeSet::new();
+/// What is on the volume after every request until nothing is left to save.
+fn states(s: &mut Saver, f: &mut Files, w: &mut Wire) -> Vec<BTreeMap<String, Option<Vec<u8>>>> {
+    let mut seen = vec![w.tree()];
     while !f.changed.is_empty() || s.busy() {
-        s.pass(&mut f, &mut w);
-        let names: Vec<String> = w.tree().into_keys().collect();
-        assert!(!names.is_empty(), "neither name is stored");
-        seen.insert(names);
+        s.pass(f, w);
+        let t = w.tree();
+        if seen.last() != Some(&t) {
+            seen.push(t);
+        }
+        assert!(seen.len() < 1000);
     }
-    assert_eq!(seen.len(), 2, "both names for a moment, then the new one: {seen:?}");
-    assert_eq!(w.tree(), f.kept());
+    assert_eq!(seen.last(), Some(&f.kept()));
+    seen
+}
+fn tree(files: &[(&str, &[u8])]) -> BTreeMap<String, Option<Vec<u8>>> {
+    files.iter().map(|(p, d)| (p.to_string(), Some(d.to_vec()))).collect()
 }
 
 #[test]
-fn a_failed_save_holds_the_removal_back_and_is_tried_again() {
+fn a_rename_is_one_request_and_a_file_written_since_is_stored_first() {
+    let dev = disk(512);
+    let (mut s, mut f, mut w) = start(&dev);
+    f.write("/data/n.draft", b"one");
+    f.write("/data/n", b"published");
+    settle(&mut s, &mut f, &mut w);
+    w.sent.clear();
+    s.rename(&mut f, &mut w, "/data/n.draft", "/data/n").unwrap();
+    assert_eq!(states(&mut s, &mut f, &mut w), [tree(&[("n", b"published"), ("n.draft", b"one")]), tree(&[("n", b"one")])]);
+    assert_eq!(w.sent, [(RENAME, "n.draft".to_string()), (COMMIT, "".to_string())]);
+    // Written to: the new version is stored in the place of the old one, and moves.
+    f.write("/data/n", b"two");
+    s.rename(&mut f, &mut w, "/data/n", "/data/n.last").unwrap();
+    assert_eq!(states(&mut s, &mut f, &mut w), [tree(&[("n", b"one")]), tree(&[("n", b"two")]), tree(&[("n.last", b"two")])]);
+    // Never stored (a file written beside the real one and renamed over it):
+    // nothing of it was there to move, and it is sent once.
+    w.sent.clear();
+    f.write("/data/n.tmp", b"three");
+    s.rename(&mut f, &mut w, "/data/n.tmp", "/data/n.last").unwrap();
+    assert_eq!(states(&mut s, &mut f, &mut w), [tree(&[("n.last", b"two")]), tree(&[("n.last", b"three")])]);
+    assert_eq!(w.sent, [(STAT, "n.tmp".to_string()), (PUT, "n.last".to_string()), (COMMIT, "".to_string())]);
+}
+
+#[test]
+fn a_failed_save_holds_the_rename_back_and_is_tried_again() {
     for lost in [false, true] {
         let dev = disk(512);
         let (mut s, mut f, mut w) = start(&dev);
-        let data = bytes(4, 2000);
-        f.write("/data/old", &data);
+        f.write("/data/old", &bytes(4, 2000));
         settle(&mut s, &mut f, &mut w);
         w.sent.clear();
-        f.rename("/data/old", "/data/new");
+        f.write("/data/old", &bytes(5, 3000));
+        s.rename(&mut f, &mut w, "/data/old", "/data/new").unwrap();
         w.fail = Some((PUT, 3, lost));
         for _ in 0..20 {
             s.pass(&mut f, &mut w);
         }
-        assert_eq!(w.count(REMOVE), 0, "the old name stays while the new one is not known to be stored");
+        assert_eq!(w.count(REMOVE) + w.count(RENAME), 0, "the old name stays while the file is not known to be stored");
         assert_eq!(s.failure("/data/new"), Some(Why::Io));
         assert_eq!(s.sync(&mut f, &mut w, Some("/data/new")).0, Err(Why::Io), "sync tries at once and says it failed");
         let passes = settle(&mut s, &mut f, &mut w);
@@ -242,6 +274,258 @@ fn a_failed_save_holds_the_removal_back_and_is_tried_again() {
         assert_eq!(w.tree(), f.kept(), "lost reply: {lost}");
         assert_eq!(s.failure("/data/new"), None);
     }
+}
+
+#[test]
+fn a_rename_that_storage_fails_is_tried_again_and_then_what_follows_it() {
+    for lost in [false, true] {
+        let dev = disk(512);
+        let (mut s, mut f, mut w) = start(&dev);
+        for (p, d) in [("/data/n.a", b"A"), ("/data/n.b", b"B")] {
+            f.write(p, d);
+        }
+        f.mkdir("/data/n.d");
+        f.write("/data/n.d/x", b"X");
+        settle(&mut s, &mut f, &mut w);
+        w.fail = Some((RENAME, 2, lost));
+        // The names used again meanwhile, by files, by the folder and by a new one.
+        s.rename(&mut f, &mut w, "/data/n.a", "/data/n.c").unwrap();
+        s.pass(&mut f, &mut w);
+        assert_eq!(s.failure("/data/n.c"), Some(Why::Io));
+        s.rename(&mut f, &mut w, "/data/n.c", "/data/n.d/a").unwrap();
+        s.rename(&mut f, &mut w, "/data/n.b", "/data/n.c").unwrap();
+        s.rename(&mut f, &mut w, "/data/n.d", "/data/n.a").unwrap();
+        f.write("/data/n.b", b"new");
+        assert_eq!(s.sync(&mut f, &mut w, Some("/data/n.a/a")).0, Err(Why::Io), "{lost}");
+        for t in states(&mut s, &mut f, &mut w) {
+            for data in [b"A", b"B", b"X"] {
+                assert_eq!(t.values().filter(|d| d.as_deref() == Some(data)).count(), 1, "{lost}: {t:?}");
+            }
+        }
+        assert_eq!(f.kept(), w.tree());
+    }
+}
+
+/// Two files, or two folders, that swap names: by the name the program used
+/// in passing, with nothing on no name and no name of ours, whether or not
+/// one of them was written to since it was stored.
+#[test]
+fn names_that_swap_keep_both_contents_at_every_request() {
+    for dirty in [&[][..], &["a"], &["b"], &["a", "b"]] {
+        for folder in [false, true] {
+            let dev = disk(512);
+            let (mut s, mut f, mut w) = start(&dev);
+            let name = |n: &str| format!("/data/n.{n}{}", if folder { "/in" } else { "" });
+            for n in ["a", "b"] {
+                if folder {
+                    f.mkdir(&format!("/data/n.{n}"));
+                }
+                f.write(&name(n), n.as_bytes());
+            }
+            settle(&mut s, &mut f, &mut w);
+            for n in dirty {
+                f.write(&name(n), format!("{n}2").as_bytes());
+            }
+            for (from, to) in [("/data/n.a", "/data/n.t"), ("/data/n.b", "/data/n.a"), ("/data/n.t", "/data/n.b")] {
+                s.rename(&mut f, &mut w, from, to).unwrap();
+            }
+            w.sent.clear();
+            let seen = states(&mut s, &mut f, &mut w);
+            for t in &seen {
+                for n in ["a", "b"] {
+                    let held = t.values().flatten().filter(|d| d.starts_with(n.as_bytes())).count();
+                    assert_eq!(held, 1, "{dirty:?} {folder} {t:?}");
+                }
+            }
+            assert_eq!(w.count(RENAME), 3, "{dirty:?} {folder}");
+            // Back again before the volume saw any of it: nothing to do.
+            w.sent.clear();
+            for (from, to) in [("/data/n.a", "/data/n.t"), ("/data/n.t", "/data/n.a")] {
+                s.rename(&mut f, &mut w, from, to).unwrap();
+            }
+            settle(&mut s, &mut f, &mut w);
+            assert_eq!((w.count(RENAME), w.count(PUT)), (0, 0));
+            assert_eq!(w.tree(), f.kept());
+            w.c.fsck();
+        }
+    }
+}
+
+/// check-1: two files that each wait for a folder's old names to go.
+/// check-2: a name written again after what it held was renamed.
+#[test]
+fn what_was_renamed_is_on_the_volume_before_anything_takes_its_place() {
+    // mv live prev; mv in live; echo marker > in; fsync in
+    let dev = disk(2048);
+    let (mut s, mut f, mut w) = start(&dev);
+    f.mkdir("/data/n.in");
+    f.write("/data/n.in/x", b"precious");
+    f.mkdir("/data/n.live");
+    f.mkdir("/data/n.live/x");
+    for k in 0..100 {
+        f.write(&format!("/data/n.live/x/{k:03}"), b"old version");
+    }
+    settle(&mut s, &mut f, &mut w);
+    s.rename(&mut f, &mut w, "/data/n.live", "/data/n.prev").unwrap();
+    s.rename(&mut f, &mut w, "/data/n.in", "/data/n.live").unwrap();
+    f.write("/data/n.in", b"marker");
+    let precious = |t: &BTreeMap<String, Option<Vec<u8>>>| t.values().flatten().filter(|d| *d == b"precious").count();
+    assert_eq!(s.sync(&mut f, &mut w, Some("/data/n.in")).0, Ok(()));
+    let (_, cut, _) = start(&TestDisk::from_image(dev.image()));
+    assert_eq!((precious(&cut.kept()), cut.contents("/data/n.in"), cut.contents("/data/n.live/x")), (1, Some(&b"marker"[..]), Some(&b"precious"[..])));
+    assert_eq!(cut.kept(), f.kept(), "a folder of any size is one request");
+    // cp f f~ by renaming: mv f f~; echo new > f; fsync f
+    f.write("/data/f", b"old");
+    settle(&mut s, &mut f, &mut w);
+    s.rename(&mut f, &mut w, "/data/f", "/data/f~").unwrap();
+    f.write("/data/f", b"new");
+    assert_eq!(s.sync(&mut f, &mut w, Some("/data/f")).0, Ok(()));
+    let (_, cut, _) = start(&TestDisk::from_image(dev.image()));
+    assert_eq!((cut.contents("/data/f"), cut.contents("/data/f~")), (Some(&b"new"[..]), Some(&b"old"[..])));
+    // The version swap: mv live old; mv new live.
+    f.mkdir("/data/n.new");
+    f.write("/data/n.new/x", b"precious too");
+    settle(&mut s, &mut f, &mut w);
+    s.rename(&mut f, &mut w, "/data/n.live", "/data/n.old").unwrap();
+    s.rename(&mut f, &mut w, "/data/n.new", "/data/n.live").unwrap();
+    assert!(states(&mut s, &mut f, &mut w).iter().all(|t| precious(t) == 1 && t.values().flatten().any(|d| *d == b"precious too")));
+}
+
+/// The old names of a removed folder go before the first file that is to have
+/// its name, also when the one that had it first has moved on.
+#[test]
+fn what_is_left_of_a_folder_goes_before_the_next_file_with_its_name() {
+    let dev = disk(512);
+    let (mut s, mut f, mut w) = start(&dev);
+    f.mkdir("/data/n.b");
+    for n in ["n.b/x", "n.b/y", "n.a", "n.c"] {
+        f.write(&format!("/data/{n}"), n.as_bytes());
+    }
+    settle(&mut s, &mut f, &mut w);
+    for n in ["n.b/y", "n.b/x", "n.b"] {
+        f.unlink(&format!("/data/{n}"));
+    }
+    for (from, to) in [("c", "b"), ("a", "c"), ("b", "a"), ("c", "b"), ("a", "d")] {
+        s.rename(&mut f, &mut w, &format!("/data/n.{from}"), &format!("/data/n.{to}")).unwrap();
+    }
+    assert_eq!(s.sync(&mut f, &mut w, Some("/data/n.b")).0, Ok(()));
+    assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+    assert_eq!(w.tree(), tree(&[("n.b", b"n.a"), ("n.d", b"n.c")]));
+    assert_eq!(w.tree(), f.kept());
+}
+
+/// check-4: a save that fails holds back its own old name and who wants it,
+/// nothing else: not another file, and not the folder it is in.
+#[test]
+fn a_failing_save_holds_back_nothing_but_its_own_old_name() {
+    let dev = disk(1024);
+    let (mut s, mut f, mut w) = start(&dev);
+    let share = w.c.call(STATFS, 0, 0, 0, "", "", "app", &[]).map(|r| le32(&r.1, 20)).unwrap() as usize * 4096;
+    f.mkdir("/data/app");
+    for (p, d) in [("/data/app/log", "l1"), ("/data/app/other", "o"), ("/data/n", "n"), ("/data/n.b", "b")] {
+        f.write(p, d.as_bytes());
+    }
+    f.mkdir("/data/d");
+    f.write("/data/d/a", b"a");
+    settle(&mut s, &mut f, &mut w);
+    // log is over the app's share when it is renamed, and a new one is made.
+    f.write("/data/app/log", &bytes(1, share + 4096));
+    s.rename(&mut f, &mut w, "/data/app/log", "/data/app/log.1").unwrap();
+    f.write("/data/app/log", b"l2");
+    assert_eq!(s.sync(&mut f, &mut w, Some("/data/app/log.1")).0, Err(Why::Quota));
+    assert_eq!(s.sync(&mut f, &mut w, Some("/data/app/log")).0, Err(Why::Quota), "the volume has l1 there, and nowhere else");
+    // Another app: a folder moved, a file under its name; one file over another.
+    s.rename(&mut f, &mut w, "/data/d", "/data/d.e").unwrap();
+    f.write("/data/d", b"new");
+    assert_eq!(s.sync(&mut f, &mut w, Some("/data/d")).0, Ok(()));
+    s.rename(&mut f, &mut w, "/data/n.b", "/data/n").unwrap();
+    for _ in 0..50 {
+        s.pass(&mut f, &mut w);
+    }
+    let mut t = w.tree();
+    assert_eq!((t["d"].as_deref(), t["d.e/a"].as_deref(), t["n"].as_deref(), t.get("n.b")), (Some(&b"new"[..]), Some(&b"a"[..]), Some(&b"b"[..]), None));
+    // The folder it is in, with what else is in there.
+    s.rename(&mut f, &mut w, "/data/app", "/data/app.2").unwrap();
+    f.mkdir("/data/app");
+    f.write("/data/app/log", b"l3");
+    f.write("/data/app.2/more", b"m");
+    for p in ["/data/app/log", "/data/app.2/other", "/data/app.2/more"] {
+        assert_eq!(s.sync(&mut f, &mut w, Some(p)).0, Ok(()), "{p}");
+    }
+    t = w.tree();
+    assert_eq!((t["app.2/log"].as_deref(), t.get("app.2/log.1"), t["app/log"].as_deref()), (Some(&b"l1"[..]), None, Some(&b"l3"[..])));
+    // Removed, nobody wants l1 any more, and its name is free.
+    f.unlink("/data/app.2/log.1");
+    assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+    assert_eq!(w.tree(), f.kept());
+    assert_eq!(w.tree()["app.2/log"], Some(b"l2".to_vec()));
+    w.c.fsck();
+}
+
+/// check-3 and check-5: a rename takes no room, in the quota or anywhere.
+#[test]
+fn a_rename_needs_no_room() {
+    let dev = disk(1024);
+    let (mut s, mut f, mut w) = start(&dev);
+    let share = w.c.call(STATFS, 0, 0, 0, "", "", "app", &[]).map(|r| le32(&r.1, 20)).unwrap() as usize * 4096;
+    f.mkdir("/data/app");
+    f.write("/data/app/big", &bytes(1, share * 3 / 4));
+    settle(&mut s, &mut f, &mut w);
+    // Renamed, and the rest of the share written to before that is stored.
+    s.rename(&mut f, &mut w, "/data/app", "/data/app.e").unwrap();
+    f.write("/data/app.z", &bytes(2, share / 6));
+    assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+    // Rewritten and renamed: the new version goes in the place of the old one.
+    f.write("/data/app.e/big", &bytes(3, share * 3 / 4));
+    s.rename(&mut f, &mut w, "/data/app.e/big", "/data/app.e/big.2").unwrap();
+    assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+    // A small one stored beside it grows to its size and replaces it: there
+    // is only room for it in the place of the one it replaces.
+    f.write("/data/app.tmp", b"half");
+    settle(&mut s, &mut f, &mut w);
+    f.write("/data/app.tmp", &bytes(4, share * 3 / 4));
+    assert_eq!(s.sync(&mut f, &mut w, None).0, Err(Why::Quota), "both do not fit");
+    s.rename(&mut f, &mut w, "/data/app.tmp", "/data/app.e/big.2").unwrap();
+    assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+    assert_eq!(w.tree(), f.kept());
+    w.c.fsck();
+}
+
+#[test]
+fn renames_that_cannot_be_stored_are_refused_at_last_for_that_app_only() {
+    let dev = disk(1024);
+    let (mut s, mut f, mut w) = start(&dev);
+    let name = |k: usize, c: &str| format!("/data/{}.{c}{k}", ["n", "m"][k % 2]);
+    for k in 0..4 * MOVES {
+        f.write(&name(k, "f"), &[k as u8; 9]);
+    }
+    settle(&mut s, &mut f, &mut w);
+    // With Storage well, any number: the one too many waits for a request.
+    for k in 0..4 * MOVES {
+        s.rename(&mut f, &mut w, &name(k, "f"), &name(k, "g")).unwrap_or_else(|e| panic!("{k}: {e}"));
+    }
+    settle(&mut s, &mut f, &mut w);
+    assert_eq!(w.tree(), f.kept());
+    // Each written to and over the app's share: none can be stored.
+    w.fail = Some((PUT, usize::MAX, false));
+    w.code = EDQUOT;
+    for k in (0..2 * MOVES).step_by(2) {
+        f.write(&name(k, "g"), b"longer than before");
+        s.rename(&mut f, &mut w, &name(k, "g"), &name(k, "h")).unwrap();
+    }
+    let next = 2 * MOVES;
+    assert_eq!(s.rename(&mut f, &mut w, &name(next, "g"), &name(next, "h")), Err(EDQUOT));
+    assert!(f.now.contains_key(&name(next, "g")) && !f.now.contains_key(&name(next, "h")), "and nothing changed");
+    // Another app's renames go on.
+    for k in (1..4 * MOVES).step_by(2) {
+        s.rename(&mut f, &mut w, &name(k, "g"), &name(k, "h")).unwrap();
+        assert_eq!(s.sync(&mut f, &mut w, Some(&name(k, "h"))).0, Ok(()));
+    }
+    w.fail = None;
+    assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+    s.rename(&mut f, &mut w, &name(next, "g"), &name(next, "h")).unwrap();
+    settle(&mut s, &mut f, &mut w);
+    assert_eq!(w.tree(), f.kept());
 }
 
 #[test]
@@ -339,11 +623,11 @@ fn folders_and_files_take_each_other_s_place() {
 }
 
 /// A folder's files moved out of it (one by one, or with it) and a file made
-/// under its name before the removals were sent: the folder's names go
-/// first, but only once what they held is on the volume elsewhere.
+/// under its name before that was sent: the folder's names go first, each
+/// once the file it held is stored and has its new name.
 #[test]
 fn a_file_takes_the_place_of_a_folder_whose_files_were_moved() {
-    for (files, scope) in [(1, None), (1, Some("/data/d")), (100, None), (100, Some("/data/d"))] {
+    for (files, scope) in [(1, None), (1, Some("/data/d")), (60, None), (100, Some("/data/d"))] {
         let dev = disk(2048);
         let (mut s, mut f, mut w) = start(&dev);
         f.mkdir("/data/d");
@@ -354,7 +638,10 @@ fn a_file_takes_the_place_of_a_folder_whose_files_were_moved() {
         settle(&mut s, &mut f, &mut w);
         w.sent.clear();
         for k in 0..files {
-            f.rename(&format!("/data/d/{k}"), &format!("/data/e/{k}"));
+            if scope.is_none() {
+                f.write(&format!("/data/d/{k}"), &bytes(k + 200, 6000));
+            }
+            s.rename(&mut f, &mut w, &format!("/data/d/{k}"), &format!("/data/e/{k}")).unwrap();
         }
         f.unlink("/data/d");
         f.write("/data/d", b"now a file");
@@ -364,7 +651,7 @@ fn a_file_takes_the_place_of_a_folder_whose_files_were_moved() {
             for _ in 0..300 {
                 s.pass(&mut f, &mut w);
             }
-            assert_eq!(w.count(REMOVE), 0, "{files}");
+            assert!((0..files).all(|k| w.tree()[&format!("d/{k}")] == Some(bytes(k, 5000))), "{files}");
             w.fail = None;
         }
         // One sync sends only so much (as fsync's EINTR says).
@@ -373,12 +660,11 @@ fn a_file_takes_the_place_of_a_folder_whose_files_were_moved() {
         assert_eq!(w.tree()["d"], Some(b"now a file".to_vec()));
         settle(&mut s, &mut f, &mut w);
         assert_eq!(w.tree(), f.kept(), "{files} {scope:?}");
-        assert!(f.moved.is_empty());
         // A folder the volume never had there, only the file before it.
         f.unlink("/data/d");
         f.mkdir("/data/d");
         f.write("/data/d/x", b"x");
-        f.rename("/data/d/x", "/data/e/x");
+        s.rename(&mut f, &mut w, "/data/d/x", "/data/e/x").unwrap();
         f.unlink("/data/d");
         f.write("/data/d", b"a file again");
         assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
@@ -484,7 +770,7 @@ fn power_cut_during_the_runtime_s_saves_and_renames() {
     settle(&mut s, &mut f, &mut w);
     dev.record();
     f.write("/data/.a", &v2);
-    f.rename("/data/b.old", "/data/b.new");
+    s.rename(&mut f, &mut w, "/data/b.old", "/data/b.new").unwrap();
     f.unlink("/data/doomed");
     f.mkdir("/data/dir");
     f.write("/data/dir/in", &bytes(6, 4097));
@@ -533,7 +819,7 @@ fn update_pieces_are_never_sent_to_the_volume() {
 }
 
 #[test]
-fn a_rename_s_old_name_stays_while_the_new_one_fails_for_any_reason() {
+fn a_rename_s_old_name_stays_while_the_file_cannot_be_stored_for_any_reason() {
     for code in [EDQUOT, ENOSPC, EIO] {
         let dev = disk(512);
         let (mut s, mut f, mut w) = start(&dev);
@@ -541,13 +827,14 @@ fn a_rename_s_old_name_stays_while_the_new_one_fails_for_any_reason() {
         f.write("/data/other", b"to delete");
         settle(&mut s, &mut f, &mut w);
         w.sent.clear();
-        f.rename("/data/notes.tmp", "/data/notes");
+        f.write("/data/notes.tmp", &bytes(5, 3 * PIECE));
+        s.rename(&mut f, &mut w, "/data/notes.tmp", "/data/notes").unwrap();
         w.fail = Some((PUT, usize::MAX, false));
         w.code = code;
         for _ in 0..3000 {
             s.pass(&mut f, &mut w);
         }
-        assert_eq!(w.count(REMOVE), 0, "{code}: the old name stays while the new one is not stored");
+        assert_eq!(w.count(REMOVE) + w.count(RENAME), 0, "{code}: the old name stays while the file is not stored");
         assert_eq!(w.tree().get("notes.tmp"), Some(&Some(bytes(4, 3 * PIECE))), "{code}");
         // Deleting something else to make room is not held back by it.
         f.unlink("/data/other");
@@ -556,11 +843,10 @@ fn a_rename_s_old_name_stays_while_the_new_one_fails_for_any_reason() {
         }
         assert_eq!(w.tree().get("other"), None, "{code}: a plain removal goes");
         assert!(w.tree().contains_key("notes.tmp"), "{code}");
-        // Once the new name is stored the old one goes.
+        // Once it can be stored the old name goes.
         w.fail = None;
         assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()), "{code}");
         assert_eq!(w.tree(), f.kept(), "{code}");
-        assert!(f.moved.is_empty(), "{code}");
     }
 }
 

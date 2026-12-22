@@ -36,11 +36,14 @@ impl View for Fs {
     fn stored(&self, path: &str) -> Option<&[u8]> {
         self.stored.get(path).map(|d| &d[..])
     }
-    fn renamed(&self, path: &str) -> bool {
-        self.moved.contains(path)
+    fn unlinked(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.unlinked)
     }
-    fn removed(&mut self, path: &str) {
-        self.moved.remove(path);
+    fn may_rename(&self, from: &str, to: &str) -> Result<(), i32> {
+        Fs::may_rename(self, from, to)
+    }
+    fn rename(&mut self, from: &str, to: &str) {
+        self.rename_here(from, to).unwrap();
     }
     fn set_stored(&mut self, path: &str, data: Option<Vec<u8>>) {
         match data {
@@ -126,7 +129,7 @@ fn an_app_s_folders_and_files_survive_a_restart_with_their_times() {
     assert_eq!(fs.stat("/data/notes/2026/november.md").unwrap().mtime, 1_795_000_000);
     assert!(fs.is_dir("/data/notes/2026") && !fs.is_dir("/data/notes.index"));
     // Rename, remove, rmdir and truncate are kept too.
-    fs.rename("/data/notes.index", "/data/notes/index").unwrap();
+    s.rename(&mut fs, &mut w, "/data/notes.index", "/data/notes/index").unwrap();
     fs.unlink("/data/notes/2026/november.md", false).unwrap();
     fs.unlink("/data/notes/2026", true).unwrap();
     fs.writable("/data/.settings", false, false, 9).unwrap().truncate(4);
@@ -149,7 +152,7 @@ fn a_name_the_volume_cannot_hold_is_refused_when_it_is_made() {
     write(&mut fs, &format!("/data/{fits}"), b"kept", 1);
     assert!(fs.writable(&format!("/data/{long}"), true, true, 1).is_none());
     assert_eq!(fs.mkdir(&format!("/data/{long}")), Err(-36));
-    assert_eq!(fs.rename(&format!("/data/{fits}"), &format!("/data/{long}")), Err(-36));
+    assert_eq!(s.rename(&mut fs, &mut w, &format!("/data/{fits}"), &format!("/data/{long}")), Err(-36));
     // A path of more than 1024 bytes below /data, each part short enough.
     let mut deep = String::from("/data");
     for _ in 0..5 {
@@ -189,11 +192,9 @@ fn a_file_saved_by_rename_keeps_its_time() {
     let dev = disk(256);
     let (mut s, mut fs, mut w) = boot(&dev);
     write(&mut fs, "/data/notes.tmp", b"draft", 1_795_000_123);
-    fs.rename("/data/notes.tmp", "/data/notes").unwrap();
+    s.rename(&mut fs, &mut w, "/data/notes.tmp", "/data/notes").unwrap();
     assert_eq!(fs.stat("/data/notes").unwrap().mtime, 1_795_000_123);
-    assert!(fs.moved.contains("/data/notes.tmp"));
     settle(&mut s, &mut fs, &mut w);
-    assert!(fs.moved.is_empty(), "the removal is on the volume");
     let (_, fs, _) = boot(&TestDisk::from_image(dev.image()));
     assert_eq!(fs.stat("/data/notes").unwrap().mtime, 1_795_000_123);
     assert!(fs.stat("/data/notes.tmp").is_none());

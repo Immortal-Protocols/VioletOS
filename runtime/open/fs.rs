@@ -58,13 +58,14 @@ pub struct Fs {
     /// Maps `/apps/<name>` to `/apps/<name>/<entrypoint>` for installed bundles.
     bundle_entries: Vec<(String, String)>,
     hidden: BTreeSet<String>,
-    /// Paths under /data written, made, removed or renamed since the last save.
+    /// Paths under /data written, made or removed since the last save.
     pub changed: BTreeSet<String>,
-    /// What Storage holds for each small file in /data, to write only what differs.
+    /// What Storage holds for each small file in /data (once the renames so
+    /// far are sent), to write only what differs.
     pub stored: BTreeMap<String, Vec<u8>>,
-    /// Names under /data a rename took a file from, until their removal is
-    /// saved: it waits for the new name (services/storage/writeback.rs).
-    pub moved: BTreeSet<String>,
+    /// Names under /data whose file or folder was removed since the write-back
+    /// last asked: what it was to store for them is not wanted any more.
+    pub unlinked: BTreeSet<String>,
     /// Every directory, from the image, the layer and the parents of files.
     dirs: BTreeSet<String>,
 }
@@ -160,7 +161,7 @@ impl Fs {
             hidden: BTreeSet::new(),
             changed: BTreeSet::new(),
             stored: BTreeMap::new(),
-            moved: BTreeSet::new(),
+            unlinked: BTreeSet::new(),
             dirs: BTreeSet::new(),
         };
         for d in ["/", "/apps", "/bin", "/lib", "/tmp", "/data", "/dev", "/dev/dri", "/dev/violet", "/proc", "/proc/self", "/proc/self/fd", "/proc/self/task"] {
@@ -377,6 +378,7 @@ impl Fs {
         }
         self.layer.remove(path);
         note(&mut self.changed, path);
+        note(&mut self.unlinked, path);
         if dir {
             self.dirs.remove(path);
         }
@@ -416,9 +418,10 @@ impl Fs {
             _ => Err(EINVAL),
         }
     }
-    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
+    /// Can `from` take the name `to`? The errors of rename(), with nothing changed.
+    pub fn may_rename(&self, from: &str, to: &str) -> Result<(), i32> {
         if self.is_dir(from) {
-            return self.rename_dir(from, to);
+            return if from == to { Ok(()) } else { self.may_move(from, to) };
         }
         if self.contents(from).is_none() {
             return Err(super::syscall::ENOENT);
@@ -432,30 +435,10 @@ impl Fs {
         if !keepable(to) {
             return Err(ENAMETOOLONG);
         }
-        // Move a file from the layer without copying it (installs are
-        // megabytes), with its mode and time.
-        // Bytes on the volume only are brought in first (data.rs
-        // `materialize`): the new name is sent whole.
-        if self.layer.get(from).is_some_and(|l| l.remote_size.is_some()) {
-            return Err(-5);
-        }
-        let (data, mode, mtime, remote_size) = match self.layer.remove(from) {
-            Some(l) => (l.data, l.mode, l.mtime, l.remote_size),
-            None => match self.image.get(from) {
-                Some(e) => (e.data.to_vec(), e.mode, e.mtime, None),
-                None => return Err(super::syscall::ENOENT),
-            },
-        };
-        self.hidden.insert(String::from(from));
-        self.hidden.remove(to);
-        self.layer.insert(String::from(to), Layer { data, mode, mtime, remote_size });
-        note(&mut self.changed, from);
-        note(&mut self.changed, to);
-        note(&mut self.moved, from);
         Ok(())
     }
-    /// May the folder `from` become `to`, a name that is free or an empty folder's?
-    pub fn may_move(&self, from: &str, to: &str) -> Result<(), i32> {
+    /// The same for a folder: `to` is a name that is free or an empty folder's.
+    fn may_move(&self, from: &str, to: &str) -> Result<(), i32> {
         if Self::renamed_path(to, from, to).is_some() {
             return Err(EINVAL); // into itself
         }
@@ -463,48 +446,80 @@ impl Fs {
             return Err(super::syscall::ENOENT);
         }
         match self.stat(to) {
-            Some(st) if st.mode & S_IFMT != S_IFDIR => Err(super::syscall::ENOTDIR),
-            Some(_) if !self.list(to).is_empty() => Err(super::syscall::ENOTEMPTY),
-            _ => Ok(()),
+            Some(st) if st.mode & S_IFMT != S_IFDIR => return Err(super::syscall::ENOTDIR),
+            Some(_) if !self.list(to).is_empty() => return Err(super::syscall::ENOTEMPTY),
+            _ => {}
         }
-    }
-    /// A folder and everything in it. Storage gets it as files do: the new
-    /// names first, then the old ones go. A power cut between the two leaves
-    /// both.
-    fn rename_dir(&mut self, from: &str, to: &str) -> Result<(), i32> {
-        if from == to {
-            return Ok(());
-        }
-        self.may_move(from, to)?;
-        let mut names = self.below(from);
-        names.push(String::from(from));
-        for old in &names {
-            // What the image or a bundle holds stays where it is, and bytes on
-            // the volume only are brought in first (services/files/server.rs):
-            // a program copies the folder then, as between two file systems.
-            let here = self.layer.get(old).map_or(self.dirs.contains(old), |l| l.remote_size.is_none());
-            if !here {
+        for old in self.below(from).iter().map(String::as_str).chain([from]) {
+            // What the image or a bundle holds stays where it is: a program
+            // copies the folder then, as between two file systems.
+            if !self.layer.contains_key(old) && !self.dirs.contains(old) {
                 return Err(EXDEV);
             }
             if !Self::renamed_path(old, from, to).is_some_and(|new| keepable(&new)) {
                 return Err(ENAMETOOLONG);
             }
         }
+        Ok(())
+    }
+    /// rename() on these files alone: /data's go through data.rs `rename`,
+    /// which the write-back hears of (this has only to tell it of a name that
+    /// comes to /data or leaves it).
+    pub fn rename_here(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        self.may_rename(from, to)?;
+        if from == to {
+            return Ok(());
+        }
+        if [from, to].iter().all(|p| p.starts_with("/data/")) {
+            // What Storage holds moves along; under `to` it will hold only that.
+            let inside = |p: &String, of: &str| Self::renamed_path(p, of, "").is_some();
+            self.stored.retain(|p, _| !inside(p, to));
+            let old: Vec<String> = self.stored.keys().filter(|p| inside(p, from)).cloned().collect();
+            for p in old {
+                if let (Some(new), Some(data)) = (Self::renamed_path(&p, from, to), self.stored.remove(&p)) {
+                    self.stored.insert(new, data);
+                }
+            }
+        } else {
+            note(&mut self.unlinked, to);
+        }
+        if !self.is_dir(from) {
+            // Move a file from the layer without copying it (installs are
+            // megabytes), with its mode and time.
+            let l = match self.layer.remove(from) {
+                Some(l) => l,
+                None => match self.image.get(from) {
+                    Some(e) => Layer { data: e.data.to_vec(), mode: e.mode, mtime: e.mtime, remote_size: None },
+                    None => return Err(super::syscall::ENOENT),
+                },
+            };
+            self.layer.insert(String::from(to), l);
+            self.renamed(from, to);
+            return Ok(());
+        }
+        let mut names = self.below(from);
+        names.push(String::from(from));
         for old in names {
             let Some(new) = Self::renamed_path(&old, from, to) else { continue };
-            self.hidden.remove(&new);
             if let Some(l) = self.layer.remove(&old) {
                 self.layer.insert(new.clone(), l);
             }
             if self.dirs.remove(&old) {
                 self.dirs.insert(new.clone());
             }
-            note(&mut self.changed, &old);
-            note(&mut self.changed, &new);
-            note(&mut self.moved, &old);
-            self.hidden.insert(old);
+            self.renamed(&old, &new);
         }
         Ok(())
+    }
+    /// `old` is `new` now: what is seen, and what the write-back has to know.
+    fn renamed(&mut self, old: &str, new: &str) {
+        self.hidden.remove(new);
+        self.hidden.insert(String::from(old));
+        if !(old.starts_with("/data/") && new.starts_with("/data/")) {
+            note(&mut self.changed, old);
+            note(&mut self.changed, new);
+            note(&mut self.unlinked, old);
+        }
     }
     /// Every file and folder in a folder, at any depth.
     pub fn below(&self, dir: &str) -> Vec<String> {
@@ -557,7 +572,7 @@ impl Fs {
             Layer { data: Vec::new(), mode: S_IFREG | 0o644, mtime, remote_size: Some(size) },
         );
     }
-    /// Materialize a disk-backed file's bytes into RAM (for in-place writes/resize/rename).
+    /// Materialize a disk-backed file's bytes into RAM (for in-place writes/resize).
     pub fn set_resident(&mut self, path: &str, data: Vec<u8>) {
         if let Some(l) = self.layer.get_mut(path) {
             l.data = data;

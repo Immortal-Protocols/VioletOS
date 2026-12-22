@@ -11,14 +11,25 @@
 //!     runtime's loop (`PASS`), so a save never holds the runtime for long.
 //!     The volume shows none of it before the last piece; then it is the new
 //!     file. A folder is made, a removed name removed.
-//!   - Files and folders to write go before names to remove, so a rename
-//!     leaves both names for a moment, never neither. The name a rename
-//!     took a file from is not removed while any save is failing, for
-//!     whatever reason (it may be the other half); other removals are held
-//!     back only while a failed save is being tried again (they may be what
-//!     makes room for it). A file that took a folder's name is written after
-//!     that folder's names are removed (Storage replaces no folder that has
-//!     something in it), and these after all that can be written before it.
+//!   - A rename is Storage's own `RENAME`: one step, with no second copy of
+//!     anything (on the volume, in the quota or in memory). What was renamed
+//!     and is not on the volume yet is a list in the order the app made it
+//!     (`Move`), so the volume's names go through the states the app's went
+//!     through: content is always under a name it had, or its present one, and
+//!     what a name held is moved away before anything else is written there.
+//!     A swap needs no name of ours for that: it goes by the name the app
+//!     used in passing. A file written to since it was stored is stored
+//!     first, under its old name (or under the new one, if there is only room
+//!     for it there), and moves then.
+//!   - What waits for what follows from the names alone: a request waits for
+//!     the renames before it that are about the same name, or a folder above
+//!     it or a name below it, and for nothing else. So a save that fails holds
+//!     back only its own file's old name and who wants that name; the folder
+//!     it is in goes on without it (`overtake`).
+//!   - Files and folders to write go before renames, and these before names
+//!     to remove, so that a copy is stored before what it was made of goes. A
+//!     file that took a folder's name is written after that folder's names are
+//!     removed (Storage replaces no folder that has something in it).
 //!   - A file is not copied to be sent: its pieces are read from the view
 //!     as they go, and a file written to meanwhile starts over.
 //!   - What was sent survives a power cut once it is committed: when a pass
@@ -53,6 +64,7 @@
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::mem::take;
 use core::ops::Bound;
 
 #[path = "vfsproto.rs"]
@@ -72,6 +84,9 @@ pub const KEEP: usize = 65536;
 const WAIT: u16 = 32;
 /// Passes a change may wait for its commit while more keep coming.
 const LINGER: u16 = 64;
+/// Renames of one owner that may wait to be sent; with more, its next rename
+/// waits for one of them.
+pub const MOVES: usize = 64;
 /// In a reply's status: Storage has no data volume at all (data.rs's
 /// translation of an OFFLINE answer). Nothing can have been kept.
 pub const ENXIO: i32 = -6;
@@ -104,7 +119,7 @@ pub struct Reply {
 /// Storage, as the client reaches it.
 pub trait Port {
     /// One request (`path` relative to /data) and its answer. A request
-    /// that got no answer at all is `EIO`.
+    /// that got no answer at all is `EIO`. `RENAME`'s new name is its `data`.
     fn call(&mut self, r: &Req, path: &[u8], data: &[u8]) -> Reply;
     /// The data of the last answer.
     fn data(&self) -> &[u8];
@@ -137,15 +152,25 @@ pub trait View {
     fn mtime(&self, path: &str) -> u32;
     /// What the volume was last known to hold for the path.
     fn stored(&self, path: &str) -> Option<&[u8]>;
-    /// A rename took a file away from this name, which is to be removed.
-    fn renamed(&self, path: &str) -> bool;
-    /// The removal of that name is on the volume.
-    fn removed(&mut self, path: &str);
     fn set_stored(&mut self, path: &str, data: Option<Vec<u8>>);
+    /// The names under /data whose file or folder was removed since this was
+    /// last asked. (Another may have been made there meanwhile.)
+    fn unlinked(&mut self) -> BTreeSet<String>;
+    /// May `from` take the name `to`? If not, what the program is told.
+    fn may_rename(&self, from: &str, to: &str) -> Result<(), i32>;
+    /// Do so, a folder with all that is in it. Between two names under /data
+    /// what is `stored` moves along, and `changed` is left to the caller; a
+    /// name that comes to /data or leaves it is put into `changed` here.
+    fn rename(&mut self, from: &str, to: &str);
     /// At start: a folder or a file as the volume has it.
     fn loaded(&mut self, path: &str, file: Option<Vec<u8>>, mtime: u32);
     /// At start (lazy load): a large app file whose bytes stay on Storage until read.
     fn loaded_remote(&mut self, _path: &str, _size: u64, _mtime: u32) {}
+    /// Are the file's bytes on the volume only? Then `contents` is not what is
+    /// in it, and it is never sent.
+    fn away(&self, _path: &str) -> bool {
+        false
+    }
     /// After commit: release a cleanly saved large file's RAM buffer back to the heap.
     fn evict_clean(&mut self, _path: &str) {}
 }
@@ -179,11 +204,6 @@ fn rel(path: &str) -> &[u8] {
     path.as_bytes().get(DIR.len() + 1..).unwrap_or(&[])
 }
 
-/// The app a path's room is counted for (as vfs.rs `owner_key`).
-fn owner(path: &str) -> &[u8] {
-    rel(path).split(|&c| c == b'/' || c == b'.').next().unwrap_or(&[])
-}
-
 /// An empty buffer that holds `size` bytes, if there is the memory: sized
 /// once, so that loading a file never needs two copies of it at a time.
 fn room(size: u64) -> Option<Vec<u8>> {
@@ -197,21 +217,97 @@ fn room(size: u64) -> Option<Vec<u8>> {
 }
 
 struct Stage {
+    /// The file, by its present name.
     path: String,
+    /// The name it is stored under (a file whose rename is still to be sent: `Move::first`).
+    to: String,
     at: usize,
     time: u32,
 }
-/// What to do with the answer to a request on its way (`Port::send`).
+impl Stage {
+    fn touches(&self, path: &str) -> bool {
+        related(&self.path, path) || related(&self.to, path)
+    }
+}
+/// A rename the volume has not seen yet (`Saver::moves`).
+struct Move {
+    from: String,
+    /// Empty: nobody wants what is under `from` any more, it is removed.
+    to: String,
+    /// Names to remove first, the last one first: what the volume still has
+    /// of a removed folder under `to` (or under `from`, if that is to go).
+    clear: Vec<String>,
+    /// The file was written to since it was stored: its present name. It is
+    /// stored before it moves.
+    first: Option<String>,
+    /// The volume has an older version of that file under `from` (it is asked).
+    there: bool,
+    /// Store it under `to`: there was no room for it beside what is there.
+    over: bool,
+    /// It is a folder.
+    dir: bool,
+    bad: Option<Bad>,
+}
+impl Move {
+    /// Is the rename about `path`, a folder above it or a name below it?
+    fn touches(&self, path: &str) -> bool {
+        related(&self.from, path) || related(&self.to, path)
+    }
+    fn meets(&self, other: &Move) -> bool {
+        self.touches(&other.from) || self.touches(&other.to)
+    }
+    /// Did it fail, and is it not time yet to try again?
+    fn waits(&self, v: &dyn View) -> bool {
+        self.bad.is_some_and(|b| b.waits(self.first.as_ref().map_or(0, |p| size(v, p))))
+    }
+    /// It may be done: only its answer said that it failed.
+    fn unsure(&self) -> bool {
+        self.first.is_none() && self.bad.is_some_and(|b| b.why == Why::Io)
+    }
+}
+/// The parts of a `Move`.
+#[derive(Clone, Copy)]
+enum Step {
+    /// Is there an older version of the file?
+    Look,
+    /// The last name of `clear`.
+    Clear,
+    /// The rename, or the removal of `from`.
+    Go,
+}
+/// What to send next.
+enum Next {
+    /// A changed name: a folder or a file to write, or a name to remove.
+    Name(String),
+    Move(usize),
+}
+/// What to do with the answer to a request (`Saver::land`).
 enum Then {
     Dir(String),
     Gone(String),
     /// A piece of `stage` up to `end`; `keep`: what the file is once it is the last.
     Piece { st: Stage, end: usize, last: bool, keep: Option<Vec<u8>> },
+    /// A step of the first `Move` with these names.
+    Moved { from: String, to: String, step: Step },
     Commit,
 }
 struct Flight {
     op: u32,
     then: Then,
+}
+impl Flight {
+    /// Is the request about `path`, a folder above it or a name below it?
+    fn touches(&self, path: &str) -> bool {
+        match &self.then {
+            Then::Dir(p) | Then::Gone(p) => related(p, path),
+            Then::Piece { st, .. } => st.touches(path),
+            Then::Moved { from, to, .. } => related(from, path) || related(to, path),
+            Then::Commit => false,
+        }
+    }
+    fn moves(&self, m: &Move) -> bool {
+        matches!(&self.then, Then::Moved { from, to, .. } if *from == m.from && *to == m.to)
+    }
 }
 /// An fsync, fdatasync or sync waiting for its scope (`want`).
 struct Want {
@@ -225,8 +321,9 @@ pub type Synced = (Result<(), Why>, u32);
 /// Answers kept for the runtime to take (one per waiting call; a call
 /// whose thread is gone leaves one, and the oldest go first).
 const ANSWERS: usize = 32;
+/// A request that failed and will be tried again.
+#[derive(Clone, Copy)]
 struct Bad {
-    path: String,
     why: Why,
     tries: u8,
     /// Passes left before the next try.
@@ -234,12 +331,31 @@ struct Bad {
     /// The file's size then (a full volume or quota: tried again when it changes).
     size: usize,
 }
+impl Bad {
+    fn new(e: i32, before: Option<Bad>, size: usize) -> Bad {
+        let tries = before.map_or(0, |b| b.tries);
+        let (why, wait) = match e {
+            ENOSPC | ENOTEMPTY => (Why::Full, u16::MAX),
+            EDQUOT => (Why::Quota, u16::MAX),
+            _ => (Why::Io, WAIT << tries.min(4)),
+        };
+        Bad { why, tries: tries.saturating_add(1), wait, size }
+    }
+    fn waits(&self, size: usize) -> bool {
+        self.wait > 0 && (self.why == Why::Io || self.size == size)
+    }
+}
 
 pub struct Saver {
     /// The replacement in progress: Storage has the first `at` bytes.
     stage: Option<Stage>,
-    /// Files that are not stored as they are now, and why.
-    bad: Vec<Bad>,
+    /// Renames still to be sent, in the order they were made. The volume
+    /// with these done, and then `changed`, is what the files are now.
+    moves: Vec<Move>,
+    /// One was made since a pass found nothing to send.
+    renamed: bool,
+    /// Names that are not stored as they are now, and why.
+    bad: Vec<(String, Bad)>,
     epoch: u32,
     /// /data was loaded whole and Storage has not lost what was sent: only
     /// then is anything sent.
@@ -263,6 +379,29 @@ fn within(path: &str, scope: Option<&str>) -> bool {
         Some(s) => path == s || (path.starts_with(s) && path.as_bytes().get(s.len()) == Some(&b'/')),
     }
 }
+/// Is one of them the other, or a folder it is in? (Nothing is related to "".)
+fn related(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && (within(a, Some(b)) || within(b, Some(a)))
+}
+/// `path` after `from`, which it is or is in, got the name `to`.
+fn moved(path: &str, from: &str, to: &str) -> String {
+    let mut s = String::from(to);
+    s.push_str(&path[from.len()..]);
+    s
+}
+fn there(v: &dyn View, path: &str) -> bool {
+    v.is_dir(path) || v.contents(path).is_some()
+}
+/// What the volume has under `path` is to be removed, if nothing has that name.
+/// (What has it came by a rename that is still to be sent, or is `changed`.)
+fn goes(v: &mut dyn View, path: &str) {
+    if !there(v, path) {
+        v.set_changed(path, true);
+    }
+}
+fn size(v: &dyn View, path: &str) -> usize {
+    v.contents(path).map_or(0, <[u8]>::len)
+}
 /// The changed names in `path`: when that is a file now, what is still to be
 /// removed of the folder that had its name.
 fn left_in<'a>(v: &'a dyn View, path: &'a str) -> impl Iterator<Item = &'a String> {
@@ -272,11 +411,11 @@ fn left_in<'a>(v: &'a dyn View, path: &'a str) -> impl Iterator<Item = &'a Strin
 
 impl Saver {
     pub const fn new() -> Self {
-        Saver { stage: None, bad: Vec::new(), epoch: 0, ready: false, dirty: false, age: 0, flight: None, wants: Vec::new(), answers: Vec::new(), evict_on_commit: Vec::new() }
+        Saver { stage: None, moves: Vec::new(), renamed: false, bad: Vec::new(), epoch: 0, ready: false, dirty: false, age: 0, flight: None, wants: Vec::new(), answers: Vec::new(), evict_on_commit: Vec::new() }
     }
     /// Is something on its way to Storage? (The loop should come round soon.)
     pub fn busy(&self) -> bool {
-        self.flight.is_some() || !self.wants.is_empty() || (self.ready && (self.stage.is_some() || self.dirty))
+        self.flight.is_some() || !self.wants.is_empty() || (self.ready && (self.stage.is_some() || self.dirty || self.renamed))
     }
     /// A sync waits for its answer (`want`): every pass should run now.
     pub fn wanted(&self) -> bool {
@@ -291,14 +430,7 @@ impl Saver {
         if !self.ready {
             return Some((Err(Why::Io), 0));
         }
-        if let Some(why) = self.bad.iter().find(|b| within(&b.path, scope) && !v.changed().contains(b.path.as_str())).map(|b| b.why) {
-            return Some((Err(why), 0)); // not queued: nothing will try it again
-        }
-        for b in &mut self.bad {
-            if within(&b.path, scope) {
-                b.wait = 0;
-            }
-        }
+        self.try_now(scope);
         if self.flight.is_none() && !self.dirty && !self.pending(v, scope) {
             return Some((Ok(()), 0));
         }
@@ -318,20 +450,18 @@ impl Saver {
         self.answers.push((w.id, (r, w.used)));
     }
     /// Synced every want whose scope is on the volume and committed, or
-    /// that cannot be: a save in scope failed since it asked, or /data is
-    /// no longer written back.
+    /// that cannot be: nothing more can be sent for it now, or /data is no
+    /// longer written back.
     fn settle_wants(&mut self, v: &dyn View) {
         let mut at = 0;
         while at < self.wants.len() {
-            let scope = self.wants[at].scope.clone();
-            let scope = scope.as_deref();
-            let failed = self.bad.iter().find(|b| within(&b.path, scope) && b.wait > 0).map(|b| b.why);
-            let r = match failed {
+            let scope = self.wants[at].scope.as_deref();
+            let r = match self.pending(v, scope) {
                 _ if !self.ready => Some(Err(Why::Io)),
-                Some(why) => Some(Err(why)),
-                None if self.flight.is_none() && !self.dirty && !self.pending(v, scope) => Some(Ok(())),
-                None if self.wants[at].used >= SYNC => Some(Err(Why::Later)),
-                None => None,
+                false if self.flight.is_none() && !self.dirty => Some(Ok(())),
+                true if self.stage.is_none() && self.pick(v, scope).is_none() => Some(Err(self.why(scope))),
+                _ if self.wants[at].used >= SYNC => Some(Err(Why::Later)),
+                _ => None,
             };
             match r {
                 Some(r) => self.give(at, r),
@@ -343,47 +473,18 @@ impl Saver {
     /// then the commit, without waiting for Storage when the port can send.
     fn pass_wanted(&mut self, v: &mut dyn View, port: &mut dyn Port) -> u32 {
         let scope = self.wants[0].scope.clone();
-        let scope = scope.as_deref();
-        // A replacement of a file nobody waits for starts over later (as `sync`).
-        if let Some(st) = &self.stage {
-            if !within(&st.path, scope) && self.pending(v, scope) {
-                v.set_changed(&st.path, true);
-                self.stage = None;
-            }
-        }
-        let mut used = self.run_sending(v, port, PASS, scope, true);
+        self.make_way(v, scope.as_deref());
+        let mut used = self.run_sending(v, port, PASS, scope.as_deref(), true);
         self.wants[0].used += used;
         if self.flight.is_some() {
             return used;
         }
         self.settle_wants(v);
-        if self.wants.is_empty() {
-            return used;
-        }
-        let scope = self.wants[0].scope.clone();
-        let scope = scope.as_deref();
-        if self.pending(v, scope) {
-            // Nothing could be sent: a removal held back by a save that failed.
-            if used == 0 {
-                self.give(0, Err(Why::Io));
-            }
-            return used;
-        }
-        // Its scope is all sent: the commit.
-        if self.dirty {
-            let before = used;
-            if !self.sent(port, true, COMMIT, 0, 0, 0, DIR, &[], Then::Commit, &mut used) && !self.commit(port, &mut used) {
-                // Storage would not commit: what was sent may not survive a cut.
-                self.wants[0].used += used - before;
-                while !self.wants.is_empty() {
-                    self.give(0, Err(Why::Io));
-                }
-                return used;
-            }
-            self.wants[0].used += used - before;
-        }
-        if self.flight.is_none() {
-            self.settle_wants(v);
+        // Its scope is all sent: the commit. (If Storage will not commit, what
+        // was sent may not survive a cut, and `land` says so.)
+        if self.dirty && self.wants.first().is_some_and(|w| !self.pending(v, w.scope.as_deref())) {
+            self.wants[0].used += 1;
+            self.commit(v, port, true, &mut used);
         }
         used
     }
@@ -414,6 +515,7 @@ impl Saver {
         self.ready = false;
         self.epoch = 0;
         self.evict_on_commit.clear();
+        self.moves.clear();
         self.ask(port, HELLO, 0, 0, 0, DIR, &[], &mut 0)?;
         let mut dirs = alloc::vec![String::from(DIR)];
         let mut files = 0;
@@ -478,34 +580,249 @@ impl Saver {
         if !self.ready {
             return Err(EIO);
         }
+        // The name the volume has it under, while renames are still to be sent,
+        // or the next one if that rename may be done.
+        let mut names = alloc::vec![(String::from(path), false)];
+        for m in self.moves.iter().rev() {
+            let name = &names[names.len() - 1].0;
+            if !m.to.is_empty() && within(name, Some(&m.to)) {
+                names.push((moved(name, &m.to, &m.from), m.unsure()));
+            }
+        }
         let want = max_len.min(DATA_MAX) as u32;
-        self.ask(port, READ, 0, offset, want, path, &[], &mut 0)?;
-        Ok(port.data().to_vec())
+        while let Some((name, unsure)) = names.pop() {
+            match self.ask(port, READ, 0, offset, want, &name, &[], &mut 0) {
+                Err(ENOENT | ENOTDIR) if unsure => {}
+                r => return r.map(|_| port.data().to_vec()),
+            }
+        }
+        Err(EIO)
     }
 
-    /// Has the volume room for files of these sizes (a folder: 4096) under
-    /// `to`, beside what the same app has changed outside `from` and is not
-    /// stored yet? Yes, too, when nothing is written back or Storage does not
-    /// say: a save finds out then, as for a file.
-    pub fn fits(&mut self, v: &mut dyn View, port: &mut dyn Port, from: &str, to: &str, sizes: &[u64]) -> bool {
-        self.settle(v, port);
-        if !self.ready || self.ask(port, STATFS, 0, 0, 0, to, &[], &mut 0).is_err() {
+    /// `from` takes the name `to`: at once in the files, and in its turn on the
+    /// volume. Refused with nothing changed: what the files refuse, a folder
+    /// that would change its owner (EXDEV, as Storage's `RENAME` has it), and
+    /// one more than `MOVES` renames while none of the owner's can be done.
+    pub fn rename(&mut self, v: &mut dyn View, port: &mut dyn Port, from: &str, to: &str) -> Result<(), i32> {
+        v.may_rename(from, to)?;
+        if from == to {
+            return Ok(());
+        }
+        let ours = |p: &str| within(p, Some(DIR)) && p != DIR;
+        if !self.ready || !ours(from) || !ours(to) {
+            v.rename(from, to);
+            return Ok(());
+        }
+        let dir = v.is_dir(from);
+        if dir && (key(from).is_none() || key(to).is_none() || owner_key(rel(from)) != owner_key(rel(to))) {
+            return Err(EXDEV);
+        }
+        while self.ready && self.push(v, port, from)? {}
+        // What is on its way for these names is heard first, or starts over.
+        let gone = v.unlinked();
+        if self.flight.as_ref().is_some_and(|f| !gone.is_empty() || f.touches(from) || f.touches(to)) {
+            self.settle(v, port);
+        }
+        if self.stage.as_ref().is_some_and(|st| st.touches(from) || st.touches(to)) {
+            self.unstage(v);
+        }
+        self.unlinked(v, gone);
+        // What had the name `to` is replaced, and below it there is nothing now.
+        self.dead(v, to);
+        let clear: Vec<String> = left_in(v, to).cloned().collect();
+        for p in clear.iter().map(String::as_str).chain([to]) {
+            v.set_changed(p, false);
+        }
+        let dirty = v.changed().contains(from);
+        let first = self.moves.iter().any(|m| m.first.as_deref() == Some(from));
+        // Has the volume (once the renames so far are done) nothing of it
+        // under `from`? Then there is nothing to move: it is only written.
+        let left = !dir && left_in(v, from).next().is_some();
+        let new = key(from).is_none() || (dirty && !first && (left || self.vacated(from)));
+        if key(to).is_none() {
+            self.dead(v, from);
+        }
+        let mut names: Vec<String> = if dir { left_in(v, from).cloned().collect() } else { Vec::new() };
+        if dirty {
+            names.push(String::from(from));
+        }
+        let stored = v.stored(from).is_some();
+        v.rename(from, to);
+        for p in &names {
+            v.set_changed(p, false);
+            v.set_changed(&moved(p, from, to), true);
+        }
+        self.follow(from, to);
+        if new || key(to).is_none() {
+            for p in &clear {
+                v.set_changed(p, true);
+            }
+            if left || key(to).is_none() {
+                v.set_changed(from, true);
+            }
+            if !dir {
+                v.set_changed(to, true);
+                v.set_stored(to, None);
+            }
+            return Ok(());
+        }
+        let first = (dirty && !dir && !first).then(|| String::from(to));
+        self.log(v, Move { from: String::from(from), to: String::from(to), clear, first, there: stored, over: false, dir, bad: None });
+        Ok(())
+    }
+    /// Has the volume nothing under `path` once the renames so far are done?
+    fn vacated(&self, path: &str) -> bool {
+        let mut gone = false;
+        for m in &self.moves {
+            gone = (gone || within(path, Some(&m.from))) && !related(path, &m.to);
+        }
+        gone
+    }
+    /// Put a rename into the list, before all that it has nothing to do with.
+    /// What is moved again before the volume saw the first rename moves once:
+    /// the name between is nobody's.
+    fn log(&mut self, v: &mut dyn View, mut new: Move) {
+        let mut at = self.moves.len();
+        while at > 0 {
+            at -= 1;
+            let m = &self.moves[at];
+            let sent = self.flight.as_ref().is_some_and(|f| f.moves(m));
+            if m.to == new.from && !sent && !m.unsure() && (m.from == new.to || !related(&m.from, &new.to)) {
+                let m = self.moves.remove(at);
+                // What the volume has there still goes: before the next one
+                // that is to be there, or when it can.
+                goes(v, &m.to);
+                for p in m.clear {
+                    match self.moves[at..].iter_mut().find(|m| !m.to.is_empty() && within(&p, Some(&m.to))) {
+                        Some(m) => m.clear.insert(m.clear.partition_point(|q| *q < p), p),
+                        None => goes(v, &p),
+                    }
+                }
+                if m.from == new.to {
+                    return; // back under its first name
+                }
+                new.there = m.first.is_none() || m.there;
+                new.first = m.first.or(new.first);
+                new.from = m.from;
+                continue;
+            }
+            if m.meets(&new) {
+                at += 1;
+                break;
+            }
+        }
+        self.moves.insert(at, new);
+        self.renamed = true;
+    }
+    /// A file in a folder that cannot be stored does not hold the folder back
+    /// (nor who wants its name): the folder's rename goes before that file's,
+    /// which is then about names in the folder's new name. Did one go before
+    /// others now?
+    fn overtake(&mut self, v: &dyn View) -> bool {
+        // Those that cannot go now, and those that wait for them.
+        let mut stuck: Vec<bool> = Vec::new();
+        for i in 0..self.moves.len() {
+            let m = &self.moves[i];
+            let inside = |p: &str| p != m.from && within(p, Some(&m.from));
+            let apart = |p: &str| inside(p) || !(related(p, &m.from) || related(p, &m.to));
+            let mut met = (0..i).filter(|&k| self.moves[k].meets(m));
+            let first = met.next();
+            let past = |k: usize| stuck[k] && apart(&self.moves[k].from) && apart(&self.moves[k].to);
+            let goes = m.dir && !m.to.is_empty() && first.is_some_and(past) && met.all(past);
+            stuck.push(!goes && (m.waits(v) || (0..i).any(|k| stuck[k] && self.moves[k].meets(m))));
+            let Some(at) = first.filter(|_| goes) else { continue };
+            let m = self.moves.remove(i);
+            for e in &mut self.moves[at..i] {
+                for p in [&mut e.from, &mut e.to].into_iter().chain(&mut e.clear) {
+                    if p.len() > m.from.len() && within(p, Some(&m.from)) {
+                        *p = moved(p, &m.from, &m.to);
+                    }
+                }
+            }
+            self.moves.insert(at, m);
             return true;
         }
-        let Some(free) = port.data().get(..16).map(|d| (le32(d, 4) as u64, le32(d, 12) as u64)) else { return true };
-        let staged = self.stage.iter().map(|st| &st.path);
-        let unsaved = v.changed().iter().chain(staged).filter(|p| owner(p) == owner(to) && !within(p, Some(from)));
-        let unsaved = unsaved.filter_map(|p| if v.is_dir(p) { Some(4096) } else { v.contents(p).map(|d| d.len() as u64) });
-        // Three to spare: the folder `to` is in may grow, and Storage keeps two.
-        let (mut blocks, mut names) = (3, 0);
-        for size in sizes.iter().copied().chain(unsaved) {
-            // Past a file's first 12 blocks, more say where they are.
-            let data = size.div_ceil(4096);
-            blocks += data + if data > 12 { 1 + data / 500 } else { 0 };
-            names += 1;
+        false
+    }
+    /// What is kept by present names, after `from` became `to`.
+    fn follow(&mut self, from: &str, to: &str) {
+        self.bad.retain(|b| !within(&b.0, Some(to)));
+        self.evict_on_commit.retain(|p| !within(p, Some(to)));
+        let first = self.moves.iter_mut().filter_map(|m| m.first.as_mut());
+        let bad = self.bad.iter_mut().map(|b| {
+            b.1.wait = 0; // another request now: it may well go
+            &mut b.0
+        });
+        let scopes = self.wants.iter_mut().filter_map(|w| w.scope.as_mut());
+        for p in first.chain(bad).chain(scopes).chain(&mut self.evict_on_commit) {
+            if within(p, Some(from)) {
+                *p = moved(p, from, to);
+            }
         }
-        // A folder's block has room for 15 names or more.
-        blocks + names / 15 <= free.0 && names <= free.1
+    }
+    /// The file or folder `name` was removed or replaced: nothing of it has to
+    /// be stored, and if a rename was only to bring it there, it goes where it is.
+    fn dead(&mut self, v: &mut dyn View, name: &str) {
+        for i in (0..self.moves.len()).rev() {
+            if self.moves[i].first.as_deref() == Some(name) {
+                (self.moves[i].first, self.moves[i].bad) = (None, None);
+            }
+            if self.moves[i].to != name || self.moves[i].unsure() || self.moves[i + 1..].iter().any(|m| m.touches(name)) {
+                continue;
+            }
+            // What was removed of a folder is still in it where it is.
+            let below: Vec<String> = left_in(v, name).cloned().collect();
+            let m = &mut self.moves[i];
+            for p in take(&mut m.clear) {
+                goes(v, &p);
+            }
+            for p in below {
+                m.clear.push(moved(&p, name, &m.from));
+            }
+            m.to.clear();
+            v.set_changed(name, true);
+        }
+    }
+    /// The files removed since the last look (the last first: what was in a
+    /// folder before the folder). Only with nothing on its way.
+    fn unlinked(&mut self, v: &mut dyn View, names: BTreeSet<String>) {
+        for name in names.iter().rev() {
+            self.dead(v, name);
+        }
+    }
+    /// The volume never had what `moves[i]` was to move: a file or a folder
+    /// that is only written, where it is now.
+    fn never_stored(&mut self, v: &mut dyn View, i: usize) {
+        if let Some(now) = self.moves[i].first.take() {
+            v.set_stored(&now, None);
+        }
+        // So nothing comes to `to`, and what is there goes.
+        if self.moves[i + 1..].iter().any(|m| m.touches(&self.moves[i].to)) {
+            let m = &mut self.moves[i];
+            (m.from, m.bad) = (take(&mut m.to), None);
+        } else {
+            let m = self.moves.remove(i);
+            for p in m.clear.iter().chain([&m.to]) {
+                v.set_changed(p, true);
+            }
+        }
+    }
+    /// Has the owner of `path` as many renames waiting as it may? Then one
+    /// request for them, waited for.
+    fn push(&mut self, v: &mut dyn View, port: &mut dyn Port, path: &str) -> Result<bool, i32> {
+        let mine = |m: &&Move| owner_key(rel(&m.from)) == owner_key(rel(path));
+        if self.moves.iter().filter(mine).count() < MOVES {
+            return Ok(false);
+        }
+        self.settle(v, port);
+        let names: Vec<String> = self.moves.iter().filter(mine).map(|m| m.from.clone()).collect();
+        for from in names {
+            self.make_way(v, Some(&from));
+            if self.run(v, port, 1, Some(&from)) > 0 {
+                return Ok(true);
+            }
+        }
+        Err(self.moves.iter().filter(mine).find_map(|m| m.bad).map_or(EIO, |b| b.why as i32))
     }
 
     /// One pass of the runtime's loop: at most `PASS` requests, and a commit
@@ -521,72 +838,121 @@ impl Saver {
                 Some(r) => self.land(v, f, r),
             }
         }
-        for b in &mut self.bad {
+        for b in self.bad.iter_mut().map(|b| &mut b.1).chain(self.moves.iter_mut().filter_map(|m| m.bad.as_mut())) {
             b.wait = b.wait.saturating_sub(1);
         }
+        let gone = v.unlinked();
+        self.unlinked(v, gone);
         if !self.wants.is_empty() {
             return self.pass_wanted(v, port);
         }
         let mut used = self.run_sending(v, port, PASS, None, true);
+        self.renamed &= used > 0;
         if self.flight.is_some() {
             return used;
         }
         self.age = if self.dirty { self.age.saturating_add(1) } else { 0 };
         // Between files, not in the middle of one: when nothing is left to
         // send, or `LINGER` passes after the first change not committed.
-        if self.dirty && self.ready && self.stage.is_none() && (self.age >= LINGER || v.changed().is_empty()) {
-            if self.sent(port, true, COMMIT, 0, 0, 0, DIR, &[], Then::Commit, &mut used) {
-                return used;
-            }
-            if self.commit(port, &mut used) {
-                for p in self.evict_on_commit.drain(..) {
-                    v.evict_clean(&p);
-                }
-            }
+        if self.dirty && self.ready && self.stage.is_none() && (self.age >= LINGER || (v.changed().is_empty() && self.moves.is_empty())) {
+            self.commit(v, port, true, &mut used);
         }
         used
     }
-    /// The answer to the request that was on its way, as `run` would have
-    /// taken it had it waited.
+    /// The answer to a request, given at once or passes later.
     fn land(&mut self, v: &mut dyn View, f: Flight, r: Reply) {
-        let r = self.answered(f.op, r);
+        let e = self.answered(f.op, r).err();
+        // Nothing under that name (or a file where its folder was to be).
+        let none = matches!(e, Some(ENOENT | ENOTDIR));
         match f.then {
-            Then::Dir(path) => self.done(v, path, r.err()),
+            Then::Dir(path) => self.done(v, path, e),
             Then::Gone(path) => {
-                let e = r.err().filter(|&e| !matches!(e, ENOENT | ENOTDIR));
-                if e.is_none() {
-                    self.gone(v, &path);
+                if e.is_none() || none {
+                    // Not there, after an error: that one did it.
+                    self.dirty |= e.is_some() && self.bad(&path).is_some();
+                    v.set_stored(&path, None);
+                    self.room();
+                    self.done(v, path, None);
+                } else {
+                    self.done(v, path, e);
                 }
-                self.done(v, path, e)
             }
             Then::Piece { mut st, end, last, keep } => {
-                let e = r.err();
                 if e.is_none() && !last {
                     st.at = end;
                     self.stage = Some(st);
                     return;
                 }
                 if e.is_none() {
-                    if keep.is_none() && end > KEEP {
+                    if keep.is_none() {
                         self.evict_on_commit.push(st.path.clone());
                     }
                     v.set_stored(&st.path, keep);
+                    self.forget(&st.path);
                 }
-                self.done(v, st.path, e)
+                let Some(m) = self.moves.iter_mut().find(|m| m.first.as_ref() == Some(&st.path)) else {
+                    return self.done(v, st.path, e);
+                };
+                match e {
+                    None => {
+                        (m.first, m.bad) = (None, None);
+                        if m.over {
+                            m.to.clear(); // it is there: the older version goes
+                        }
+                    }
+                    Some(ESTALE) => v.set_changed(&st.path, true),
+                    Some(e) => {
+                        v.set_changed(&st.path, true);
+                        let bad = Bad::new(e, m.bad, size(v, &st.path));
+                        if bad.why == Why::Io {
+                            v.set_stored(&st.path, None);
+                        }
+                        // No room under its old name: there may be under the new one.
+                        m.bad = (bad.why == Why::Io || m.over).then_some(bad);
+                        m.over = bad.why != Why::Io && !m.over;
+                    }
+                }
+            }
+            Then::Moved { from, to, step } => {
+                let Some(i) = self.moves.iter().position(|m| m.from == from && m.to == to) else { return };
+                let m = &mut self.moves[i];
+                match (step, e) {
+                    (_, Some(ESTALE)) => {}
+                    (Step::Look, None) => (m.there, m.bad) = (true, None),
+                    (Step::Look, _) if none => self.never_stored(v, i),
+                    (Step::Clear, _) if e.is_none() || none => {
+                        self.dirty |= m.bad.is_some();
+                        m.clear.pop();
+                        m.bad = None;
+                        self.room();
+                    }
+                    // Nothing to move: the volume never had it (a new folder),
+                    // or did it move, and only the answer was lost?
+                    (Step::Go, _) if none && !to.is_empty() && m.bad.is_none() => self.never_stored(v, i),
+                    (Step::Go, _) if e.is_none() || none => {
+                        self.dirty |= m.bad.is_some();
+                        self.moves.remove(i);
+                        self.room();
+                    }
+                    (_, e) => {
+                        let len = m.first.as_ref().map_or(0, |p| size(v, p));
+                        m.bad = Some(Bad::new(e.unwrap_or(EIO), m.bad, len));
+                    }
+                }
+            }
+            Then::Commit if e.is_none() => {
+                self.dirty = false;
+                for p in self.evict_on_commit.drain(..) {
+                    v.evict_clean(&p);
+                }
+                self.settle_wants(v);
             }
             Then::Commit => {
-                self.dirty = r.is_err();
-                if r.is_err() {
-                    // A sync waiting on it is not durable: EIO, as `sync` says.
-                    let waiting: Vec<usize> = (0..self.wants.len()).filter(|&i| !self.pending(v, self.wants[i].scope.as_deref())).collect();
-                    for i in waiting.into_iter().rev() {
+                // A sync waiting on it is not durable: EIO, as `sync` says.
+                for i in (0..self.wants.len()).rev() {
+                    if !self.pending(v, self.wants[i].scope.as_deref()) {
                         self.give(i, Err(Why::Io));
                     }
-                } else {
-                    for p in self.evict_on_commit.drain(..) {
-                        v.evict_clean(&p);
-                    }
-                    self.settle_wants(v);
                 }
             }
         }
@@ -606,46 +972,50 @@ impl Saver {
     /// from it, if it was removed) and would survive a power cut.
     pub fn sync(&mut self, v: &mut dyn View, port: &mut dyn Port, scope: Option<&str>) -> (Result<(), Why>, u32) {
         self.settle(v, port);
+        let gone = v.unlinked();
+        self.unlinked(v, gone);
         // What the caller waits for is tried now, however long it had to wait.
-        for b in &mut self.bad {
-            if within(&b.path, scope) {
-                b.wait = 0;
-            }
-        }
-        // A replacement of a file nobody is waiting for while there is one
-        // somebody is starts over later (one written to since does anyway).
-        if let Some(st) = &self.stage {
-            if !within(&st.path, scope) && self.pending(v, scope) {
-                // Nothing of it shows on the volume: the file there is as it was.
-                v.set_changed(&st.path, true);
-                self.stage = None;
-            }
-        }
+        self.try_now(scope);
+        self.make_way(v, scope);
         let mut used = self.run(v, port, SYNC, scope);
-        let bad = self.bad.iter().find(|b| within(&b.path, scope)).map(|b| b.why);
-        let r = match bad {
+        let r = match self.pending(v, scope) {
             _ if !self.ready => Err(Why::Io),
-            Some(why) => Err(why),
-            // Nothing could be sent: a removal held back by a save that failed.
-            None if self.pending(v, scope) && used == 0 => Err(Why::Io),
-            None if self.pending(v, scope) => Err(Why::Later),
-            None if self.dirty && !self.commit(port, &mut used) => Err(Why::Io),
-            None => Ok(()),
+            true if self.stage.is_none() && self.pick(v, scope).is_none() => Err(self.why(scope)),
+            true => Err(Why::Later),
+            false if self.dirty && !self.commit(v, port, false, &mut used) => Err(Why::Io),
+            false => Ok(()),
         };
-        if r.is_ok() {
-            for p in self.evict_on_commit.drain(..) {
-                v.evict_clean(&p);
-            }
-        }
-        // What this committed answers the syncs waiting for it too.
-        if r.is_ok() && scope.is_none() {
-            self.settle_wants(v);
-        }
         (r, used)
     }
     /// Why the path is not stored as it is now, if a save found that out.
     pub fn failure(&self, path: &str) -> Option<Why> {
-        self.bad.iter().find(|b| b.path == path).map(|b| b.why)
+        let moves = self.moves.iter().filter(|m| m.to == path || m.first.as_deref() == Some(path));
+        self.bad(path).or(moves.filter_map(|m| m.bad).next()).map(|b| b.why)
+    }
+    fn bad(&self, path: &str) -> Option<Bad> {
+        self.bad.iter().find(|b| b.0 == path).map(|b| b.1)
+    }
+    /// Why `scope` is not on the volume, when nothing can be sent for it.
+    fn why(&self, scope: Option<&str>) -> Why {
+        let need = self.needed(scope);
+        let moves = self.moves.iter().zip(need).filter(|m| m.1).filter_map(|m| m.0.bad);
+        let names = self.bad.iter().filter(|b| within(&b.0, scope)).map(|b| b.1);
+        names.chain(moves).next().map_or(Why::Io, |b| b.why)
+    }
+    /// Somebody waits for `scope`: what failed in it is tried without a wait.
+    fn try_now(&mut self, scope: Option<&str>) {
+        let need = self.needed(scope);
+        let moves = self.moves.iter_mut().zip(need).filter(|m| m.1).filter_map(|m| m.0.bad.as_mut());
+        for b in self.bad.iter_mut().filter(|b| within(&b.0, scope)).map(|b| &mut b.1).chain(moves) {
+            b.wait = 0;
+        }
+    }
+    /// There is room again: saves that found none need not wait.
+    fn room(&mut self) {
+        let moves = self.moves.iter_mut().filter_map(|m| m.bad.as_mut());
+        for b in self.bad.iter_mut().map(|b| &mut b.1).chain(moves).filter(|b| b.why != Why::Io) {
+            b.wait = 0;
+        }
     }
 
     /// One request. `Err`: its status, when that is not 0.
@@ -663,15 +1033,16 @@ impl Saver {
         };
         Req { op, flags, offset, len: 0, mode, time, epoch: self.epoch }
     }
-    /// The request `op` was sent with `send`, if `sending` and the port can:
-    /// the pass ends there, and `then` takes the answer (`land`).
-    fn sent(&mut self, port: &mut dyn Port, sending: bool, op: u32, flags: u32, offset: u64, time: u32, path: &str, data: &[u8], then: Then, used: &mut u32) -> bool {
-        if !sending || !port.send(&self.req(op, flags, offset, time), rel(path), data) {
-            return false;
-        }
+    /// A request, handed over if `sending` and the port can: the pass ends there,
+    /// and a later one hears its answer. Else the answer, for `land`.
+    fn request(&mut self, port: &mut dyn Port, sending: bool, r: Req, path: &str, data: &[u8], then: Then, used: &mut u32) -> Option<(Flight, Reply)> {
         *used += 1;
-        self.flight = Some(Flight { op, then });
-        true
+        let f = Flight { op: r.op, then };
+        if sending && port.send(&r, rel(path), data) {
+            self.flight = Some(f);
+            return None;
+        }
+        Some((f, port.call(&r, rel(path), data)))
     }
     /// An answer to request `op`: `Err` its status, when that is not 0.
     fn answered(&mut self, op: u32, r: Reply) -> Result<Reply, i32> {
@@ -680,7 +1051,7 @@ impl Saver {
         }
         match r.status {
             0 => {
-                self.dirty |= op >= PUT && !matches!(op, COMMIT | STATFS);
+                self.dirty |= op >= PUT && !matches!(op, COMMIT | STAT);
                 Ok(r)
             }
             e => {
@@ -691,14 +1062,33 @@ impl Saver {
             }
         }
     }
-    fn commit(&mut self, port: &mut dyn Port, used: &mut u32) -> bool {
-        let ok = self.ask(port, COMMIT, 0, 0, 0, DIR, &[], used).is_ok();
-        self.dirty = !ok;
-        ok
+    /// Make what was sent survive a power cut. True if it does now.
+    fn commit(&mut self, v: &mut dyn View, port: &mut dyn Port, sending: bool, used: &mut u32) -> bool {
+        let Some((f, r)) = self.request(port, sending, self.req(COMMIT, 0, 0, 0), DIR, &[], Then::Commit, used) else { return false };
+        self.land(v, f, r);
+        !self.dirty
     }
 
     fn pending(&self, v: &dyn View, scope: Option<&str>) -> bool {
-        self.stage.as_ref().is_some_and(|st| within(&st.path, scope)) || v.changed().iter().any(|p| within(p, scope))
+        let staged = self.stage.iter().any(|st| within(&st.path, scope));
+        staged || v.changed().iter().any(|p| within(p, scope)) || self.moves.iter().any(|m| scope.is_none_or(|s| m.touches(s)))
+    }
+    /// The replacement in progress starts over later: nothing of it shows on
+    /// the volume, the file there is as it was.
+    fn unstage(&mut self, v: &mut dyn View) {
+        if let Some(st) = self.stage.take() {
+            v.set_changed(&st.path, true);
+        }
+    }
+    /// The same if nobody waits for that file while there is one somebody
+    /// waits for. (One written to since starts over anyway.)
+    fn make_way(&mut self, v: &mut dyn View, scope: Option<&str>) {
+        let Some(st) = &self.stage else { return };
+        let need = self.needed(scope);
+        let wanted = self.moves.iter().zip(&need).any(|(m, n)| *n && m.first.as_ref() == Some(&st.path));
+        if !wanted && !within(&st.path, scope) && self.pick_first(v, scope, &need).is_some() {
+            self.unstage(v);
+        }
     }
     fn run(&mut self, v: &mut dyn View, port: &mut dyn Port, budget: u32, scope: Option<&str>) -> u32 {
         self.run_sending(v, port, budget, scope, false)
@@ -707,140 +1097,162 @@ impl Saver {
     /// waiting ends the run, its answer due on a later pass.
     fn run_sending(&mut self, v: &mut dyn View, port: &mut dyn Port, budget: u32, scope: Option<&str>, sending: bool) -> u32 {
         let mut used = 0;
-        while self.ready && used < budget && self.pending(v, scope) && self.flight.is_none() {
-            let Some(mut st) = self.stage.take() else {
-                let Some(path) = self.pick(v, scope) else { break };
-                v.set_changed(&path, false);
-                if key(&path).is_none() {
-                    continue; // never kept: nothing to send, nothing to remove
+        while self.ready && used < budget && self.flight.is_none() && self.pending(v, scope) {
+            if self.stage.is_none() {
+                while self.overtake(v) {}
+                let Some(next) = self.pick(v, scope) else { break };
+                if let Some((r, path, data, then)) = self.start(v, next) {
+                    if let Some((f, r)) = self.request(port, sending, r, &path, &data, then, &mut used) {
+                        self.land(v, f, r);
+                    }
                 }
-                let r = if v.is_dir(&path) {
-                    if self.sent(port, sending, MKDIR, FORCE, 0, 0, &path, &[], Then::Dir(path.clone()), &mut used) {
-                        break;
-                    }
-                    self.ask(port, MKDIR, FORCE, 0, 0, &path, &[], &mut used).err()
-                } else if let Some(data) = v.contents(&path) {
-                    if v.stored(&path) == Some(data) {
-                        self.forget(&path); // opened for writing, not changed
-                    } else {
-                        self.stage = Some(Stage { time: v.mtime(&path), path, at: 0 });
-                    }
-                    continue;
-                } else {
-                    if self.sent(port, sending, REMOVE, 0, 0, 0, &path, &[], Then::Gone(path.clone()), &mut used) {
-                        break;
-                    }
-                    // The volume has no such name (or a file where its folder
-                    // was to be), which is what was wanted.
-                    let r = self.ask(port, REMOVE, 0, 0, 0, &path, &[], &mut used).err().filter(|&e| !matches!(e, ENOENT | ENOTDIR));
-                    if r.is_none() {
-                        self.gone(v, &path);
-                    }
-                    r
-                };
-                self.done(v, path, r);
                 continue;
-            };
+            }
+            let Some(st) = self.stage.take() else { continue };
             // Written to (or removed) since it was staged: it is queued
             // again, and what was sent of it shows nowhere.
             let Some(data) = v.contents(&st.path).filter(|_| !v.changed().contains(st.path.as_str())) else { continue };
             let end = (st.at + PIECE).min(data.len());
             let last = end == data.len();
             let flags = FORCE | if st.at == 0 { FIRST } else { 0 } | if last { LAST } else { 0 };
-            if sending && port.send(&self.req(PUT, flags, st.at as u64, st.time), rel(&st.path), &data[st.at..end]) {
-                // What the volume holds once this is the last piece: the file as it was sent.
-                let keep = (last && data.len() <= KEEP).then(|| data.to_vec());
-                used += 1;
-                self.flight = Some(Flight { op: PUT, then: Then::Piece { st, end, last, keep } });
-                break;
+            let (r, to, piece) = (self.req(PUT, flags, st.at as u64, st.time), st.to.clone(), &data[st.at..end]);
+            // What the volume holds once this is the last piece: the file as it was sent.
+            let keep = (last && data.len() <= KEEP).then(|| data.to_vec());
+            if let Some((f, r)) = self.request(port, sending, r, &to, piece, Then::Piece { st, end, last, keep }, &mut used) {
+                self.land(v, f, r);
             }
-            let r = self.ask(port, PUT, flags, st.at as u64, st.time, &st.path, &data[st.at..end], &mut used).err();
-            if r.is_none() && !last {
-                st.at = end;
-                self.stage = Some(st);
-                continue;
-            }
-            if r.is_none() {
-                let keep = (data.len() <= KEEP).then(|| data.to_vec());
-                if keep.is_none() && data.len() > KEEP {
-                    self.evict_on_commit.push(st.path.clone());
-                }
-                v.set_stored(&st.path, keep);
-            }
-            self.done(v, st.path, r);
         }
         used
     }
-    /// `path`'s removal is on the volume.
-    fn gone(&mut self, v: &mut dyn View, path: &str) {
-        v.set_stored(path, None);
-        v.removed(path);
-        // There is room again: saves that found none need not wait.
-        for b in &mut self.bad {
-            if b.why != Why::Io {
-                b.wait = 0;
-            }
-        }
-    }
-    /// A request for `path` was answered `r`. A failure keeps the path
-    /// queued: nothing of a replacement shows on the volume.
-    fn done(&mut self, v: &mut dyn View, path: String, r: Option<i32>) {
-        let tries = self.bad.iter().find(|b| b.path == path).map_or(0, |b| b.tries);
-        self.forget(&path);
-        let Some(r) = r else { return };
-        v.set_changed(&path, true);
-        let (why, wait) = match r {
-            ESTALE => return,
-            ENOSPC | ENOTEMPTY => (Why::Full, u16::MAX),
-            EDQUOT => (Why::Quota, u16::MAX),
-            _ => {
-                // The old file, or the new one if only the reply was lost.
-                v.set_stored(&path, None);
-                (Why::Io, WAIT << tries.min(4))
+    /// The request `next` begins with, its path, its data (`RENAME`: the new
+    /// name) and what to do with its answer. None: nothing to ask, or a file
+    /// that is in `stage` now.
+    fn start(&mut self, v: &mut dyn View, next: Next) -> Option<(Req, String, Vec<u8>, Then)> {
+        let ask = |s: &Self, op, flags, path: &str, then| Some((s.req(op, flags, 0, 0), String::from(path), Vec::new(), then));
+        let i = match next {
+            Next::Move(i) => i,
+            Next::Name(path) => {
+                v.set_changed(&path, false);
+                if key(&path).is_none() {
+                    return None; // never kept: nothing to send, nothing to remove
+                }
+                if v.is_dir(&path) {
+                    return ask(self, MKDIR, FORCE, &path, Then::Dir(path.clone()));
+                }
+                let Some(data) = v.contents(&path) else { return ask(self, REMOVE, 0, &path, Then::Gone(path.clone())) };
+                if v.stored(&path) == Some(data) || v.away(&path) {
+                    self.forget(&path); // opened for writing, not changed
+                } else {
+                    self.stage = Some(Stage { time: v.mtime(&path), to: path.clone(), path, at: 0 });
+                }
+                return None;
             }
         };
-        let size = v.contents(&path).map_or(0, |d| d.len());
-        self.bad.push(Bad { path, why, tries: tries.saturating_add(1), wait, size });
-    }
-    /// The next path to work on: a file or folder to write (one the caller
-    /// waits for first; a folder sorts before what is in it), else a name
-    /// to remove (the last in order: what is in a folder before the
-    /// folder). While any save is failing the names a rename left are held
-    /// back; other removals do not wait (they may be what makes room).
-    /// A file whose name a folder had waits for the names in that folder to
-    /// go, and they go before any other.
-    fn pick(&self, v: &dyn View, scope: Option<&str>) -> Option<String> {
-        let (mut write, mut gone, mut free): (Option<&String>, Option<&String>, Option<&String>) = (None, None, None);
-        let (mut failing, mut over, mut way) = (false, false, None);
-        let bad = |p: &str| self.bad.iter().find(|b| b.path == p);
-        let waiting = |p: &str| bad(p).is_some_and(|b| b.wait > 0 && (b.why == Why::Io || Some(b.size) == v.contents(p).map(<[u8]>::len)));
-        for p in v.changed() {
-            if v.is_dir(p) || v.contents(p).is_some() {
-                if write.is_some_and(|w| within(w, scope) || !within(p, scope)) {
-                    continue;
-                }
-                let mut left = left_in(v, p).peekable();
-                if !v.is_dir(p) && left.peek().is_some() {
-                    over = true;
-                    way = way.or_else(|| left.filter(|q| !waiting(q)).last());
-                    continue;
-                }
-                failing |= bad(p).is_some();
-                if !waiting(p) {
-                    write = Some(p);
-                }
-            } else if !waiting(p) {
-                gone = Some(p);
-                if !v.renamed(p) {
-                    free = Some(p);
-                }
-            }
+        let m = &mut self.moves[i];
+        let then = |m: &Move, step| Then::Moved { from: m.from.clone(), to: m.to.clone(), step };
+        if let Some(p) = m.clear.last().cloned() {
+            let then = then(m, Step::Clear);
+            return ask(self, REMOVE, 0, &p, then);
         }
-        write.or(if failing { free } else if over { way.or(free) } else { gone }).cloned()
+        let (from, to, go) = (m.from.clone(), m.to.clone(), then(m, Step::Go));
+        if to.is_empty() {
+            return ask(self, REMOVE, 0, &from, go);
+        }
+        if let Some(now) = m.first.clone() {
+            if !m.there {
+                let then = then(m, Step::Look);
+                return ask(self, STAT, 0, &from, then);
+            }
+            v.set_changed(&now, false);
+            match v.contents(&now) {
+                Some(data) if v.stored(&now) != Some(data) && !v.away(&now) => {
+                    self.stage = Some(Stage { time: v.mtime(&now), to: if m.over { to } else { from }, path: now, at: 0 });
+                }
+                _ => m.first = None, // as it was stored
+            }
+            return None;
+        }
+        Some((self.req(RENAME, FORCE, 0, 0), from, rel(&to).to_vec(), go))
+    }
+    /// A request for the changed name `path` was answered `e`. A failure
+    /// keeps it queued: nothing of a replacement shows on the volume.
+    fn done(&mut self, v: &mut dyn View, path: String, e: Option<i32>) {
+        let before = self.bad(&path);
+        self.forget(&path);
+        let Some(e) = e else { return };
+        v.set_changed(&path, true);
+        if e == ESTALE {
+            return;
+        }
+        let bad = Bad::new(e, before, size(v, &path));
+        if bad.why == Why::Io {
+            // The old file, or the new one if only the reply was lost.
+            v.set_stored(&path, None);
+        }
+        self.bad.push((path, bad));
+    }
+
+    // ---- what goes next ----
+
+    /// The renames `scope` waits for: those about it, and what comes before them.
+    fn needed(&self, scope: Option<&str>) -> Vec<bool> {
+        let mut need = alloc::vec![scope.is_none(); self.moves.len()];
+        for i in (0..self.moves.len()).rev() {
+            let m = &self.moves[i];
+            need[i] |= scope.is_some_and(|s| m.touches(s)) || (i + 1..self.moves.len()).any(|k| need[k] && m.meets(&self.moves[k]));
+        }
+        need
+    }
+    /// Can `moves[i]` go now?
+    fn free(&self, v: &dyn View, i: usize) -> bool {
+        let m = &self.moves[i];
+        !m.waits(v) && !self.moves[..i].iter().any(|e| e.meets(m))
+    }
+    /// Can the changed name `p` be written (or, `gone`, removed) now? A file
+    /// after what is left of a folder of its name, a folder's removal after
+    /// that of what was in it.
+    fn ready_for(&self, v: &dyn View, p: &str, gone: bool) -> bool {
+        there(v, p) != gone
+            && (v.is_dir(p) || left_in(v, p).next().is_none())
+            && !self.bad(p).is_some_and(|b| b.waits(size(v, p)))
+            && !self.moves.iter().any(|m| m.touches(p))
+    }
+    /// The next thing to send for `scope`: what is to be written, else a
+    /// rename, else what is to go.
+    fn pick(&self, v: &dyn View, scope: Option<&str>) -> Option<Next> {
+        let need = self.needed(scope);
+        if let Some(next) = self.pick_first(v, scope, &need) {
+            return Some(next);
+        }
+        let name = |p: &String| Next::Name(p.clone());
+        let goes = |scope: Option<&str>| v.changed().iter().rev().find(|p| within(p, scope) && self.ready_for(v, p, true));
+        let i = (0..need.len()).find(|&i| need[i] && self.free(v, i));
+        let old = goes(scope);
+        if let Some(p) = i.map(|i| &self.moves[i].from).or(old) {
+            // Something else its app wrote may be a copy of it: that goes first.
+            let copy = |q: &&String| owner_key(rel(q)) == owner_key(rel(p)) && self.ready_for(v, q, false);
+            return v.changed().iter().find(copy).map(name).or(i.map(Next::Move)).or(old.map(name));
+        }
+        // A save in scope found no room: whatever goes may make some.
+        let short = |b: &Bad| b.why != Why::Io;
+        let mut moves = self.moves.iter().zip(&need).filter_map(|(m, n)| m.bad.filter(|_| *n));
+        if self.bad.iter().any(|b| within(&b.0, scope) && short(&b.1)) || moves.any(|b| short(&b)) {
+            return goes(None).map(name).or_else(|| (0..need.len()).find(|&i| self.free(v, i)).map(Next::Move));
+        }
+        None
+    }
+    /// What `scope` waits for that takes nothing away: a file or a folder to
+    /// write (a folder sorts before what is in it), or a rename.
+    fn pick_first(&self, v: &dyn View, scope: Option<&str>, need: &[bool]) -> Option<Next> {
+        if let Some(p) = v.changed().iter().find(|p| within(p, scope) && self.ready_for(v, p, false)) {
+            return Some(Next::Name(p.clone()));
+        }
+        let plain = |i: &usize| need[*i] && self.moves[*i].clear.is_empty() && !self.moves[*i].to.is_empty();
+        (0..need.len()).filter(plain).find(|&i| self.free(v, i)).map(Next::Move)
     }
     fn forget(&mut self, path: &str) {
         // There is at most one (`done` forgets before it adds).
-        if let Some(i) = self.bad.iter().position(|b| b.path == path) {
+        if let Some(i) = self.bad.iter().position(|b| b.0 == path) {
             self.bad.swap_remove(i);
         }
     }

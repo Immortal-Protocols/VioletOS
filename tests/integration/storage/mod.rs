@@ -77,7 +77,10 @@ impl writeback::Port for Port {
         STORAGE.with(|s| {
             let mut s = s.borrow_mut();
             let Some(st) = s.as_mut() else { return writeback::Reply { status: writeback::ENXIO, epoch: 0, value: 0, more: false } };
-            let n = writeback::proto::encode(&mut st.win, r, path, b"", b"", data).unwrap();
+            let n = {
+                let (path2, data) = writeback::proto::second(r.op, data);
+                writeback::proto::encode(&mut st.win, r, path, path2, b"", data).unwrap()
+            };
             let now = clock::now_ns() / 1_000_000_000;
             // storage.rs: the Open Runtime's requests come with Runtime's
             // badge, and mount.rs refuses it the passcode's (DENIED).

@@ -53,8 +53,11 @@ impl Fs {
     }
     #[inline]
     pub fn rename_as(&mut self, _: &Who, from: &str, to: &str) -> Result<(), i32> {
-        super::data::may_move(self, from, to)?;
-        self.rename(from, to)
+        super::data::rename(self, from, to)
+    }
+    /// The runtime's own.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        super::data::rename(self, from, to)
     }
     #[inline]
     pub fn create_as(&mut self, _: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
@@ -273,7 +276,7 @@ mod bridged {
         pub fn rename_as(&mut self, who: &Who, from: &str, to: &str) -> Result<(), i32> {
             let res = match (bridged(from), bridged(to)) {
                 (true, true) => data::rename(who, from, to),
-                (false, false) => self.local.rename(from, to),
+                (false, false) => self.local.rename_here(from, to),
                 (true, false) => {
                     let st = data::stat(who, from).ok_or(ENOENT)?;
                     if st.mode & S_IFMT == S_IFDIR {

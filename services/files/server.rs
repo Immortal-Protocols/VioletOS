@@ -17,13 +17,6 @@ use super::proto::*;
 use super::Message;
 use alloc::string::String;
 
-/// Bytes in a folder that may be renamed. They are in memory once more until
-/// the old names are gone from the volume: the large files', brought in from
-/// there, and the copies kept of the small ones as they are stored. A third of
-/// the smallest heap this service has (runtime/open/pages.rs FILES_HEAP_PAGES).
-const FOLDER_MAX: u64 = 4 << 20;
-const EXDEV: i32 = -18;
-
 pub struct Server {
     pub fs: Fs,
     /// This thread's starts (process.rs): in every answer's `arg`.
@@ -218,24 +211,7 @@ impl Server {
             }
             MKDIR => answer(self.fs.mkdir(&path).map(|()| 0)),
             UNLINK => answer(self.fs.unlink(&path, m.value == 1).map(|()| 0)),
-            RENAME => {
-                match super::data::may_move(&mut self.fs, &path, &to) {
-                    Ok(bytes) if bytes <= FOLDER_MAX => {}
-                    Ok(_) => return answer(Err(EXDEV)), // a program copies the folder then, file by file
-                    Err(e) => return answer(Err(e)),
-                }
-                // Its bytes, or a folder's, come in first (fs.rs `rename`),
-                // and go again if it is not renamed.
-                let mut names = if self.fs.is_dir(&path) { self.fs.below(&path) } else { alloc::vec::Vec::new() };
-                names.push(path.clone());
-                names.retain(|p| self.fs.remote_size(p).is_some());
-                let here = names.iter().try_for_each(|p| super::data::materialize(&mut self.fs, p));
-                let r = here.and_then(|()| self.fs.rename(&path, &to));
-                if r.is_err() {
-                    names.iter().for_each(|p| self.fs.evict_clean(p));
-                }
-                answer(r.map(|()| 0))
-            }
+            RENAME => answer(super::data::rename(&mut self.fs, &path, &to).map(|()| 0)),
             LIST => {
                 // A listing of /data shows an app only what it may reach.
                 let mine = |name: &str| path != "/data" || allowed(&a, &alloc::format!("/data/{}", name), false).is_ok();

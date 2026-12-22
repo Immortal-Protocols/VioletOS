@@ -100,6 +100,12 @@ shipped! {
 /// in-memory file system itself, /data included (the AArch32 form; the
 /// file bridge's is tested in tests/integration/filebridge).
 pub type Files = fs::Fs;
+impl fs::Fs {
+    /// vfs.rs `rename`, with no volume to tell of it.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        self.rename_here(from, to)
+    }
+}
 
 /// What server.rs and proto.rs name beside them.
 pub use arch::signal64;
