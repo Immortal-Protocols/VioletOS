@@ -1111,7 +1111,7 @@ fn the_load_follows_linux() {
     let mut load = 0;
     let after = |load: &mut u32, times: usize, running: u32| {
         for _ in 0..times {
-            *load = procfs::next_load(*load, 1884, running);
+            *load = procfs::next_load(*load, 1884, running * 2048);
         }
         f64::from(*load) / 2048.0
     };
@@ -1122,10 +1122,30 @@ fn the_load_follows_linux() {
     assert_eq!(after(&mut load, 200, 0), 0.0);
     let mut cores = procfs::Cores::default();
     cores.start(&mut Time { core: 1, ..Time::default() }, 0);
-    for now in 0..60 {
+    for now in 0..=60 {
         cores.count_load(now * 1000 * MS);
     }
     assert!((f64::from(cores.load[0]) / 2048.0 - 0.632).abs() < 0.01, "every 5 s, however often it is asked");
+    let (mut slept, now) = (procfs::Cores::default(), 60_000 * MS);
+    slept.load = cores.load;
+    slept.count_load(now);
+    assert!((f64::from(slept.load[0]) / 2048.0 - 0.632 * 0.368).abs() < 0.01, "a minute in which nobody asked");
+}
+
+#[test]
+fn the_load_of_an_idle_phone_is_low_although_a_call_wakes_it() {
+    // Every 100 ms a thread runs for 9 ms and calls, which takes 1 ms, and
+    // the loop looks at the load just after it answered.
+    let (mut cores, mut t) = (procfs::Cores::default(), Time { core: 1, ..Time::default() });
+    for n in 0..6000 {
+        let now = n * 100 * MS;
+        cores.serve(&mut t, MS);
+        cores.start(&mut t, now);
+        cores.count_load(now);
+        cores.stop(&mut t, now + 9 * MS);
+    }
+    assert!((f64::from(cores.load[0]) / 2048.0 - 0.1).abs() < 0.01, "{}", f64::from(cores.load[0]) / 2048.0);
+    assert_eq!(t.ran, [6000 * 9 * MS, 6000 * MS]);
 }
 
 #[test]

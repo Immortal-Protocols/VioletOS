@@ -61,7 +61,7 @@ impl Runtime {
     pub(super) fn served(&mut self, at: Option<(usize, usize)>, since: u64, now: u64) {
         let Some((i, s)) = at else { return };
         if let Some(t) = self.apps.get_mut(i).and_then(|a| a.as_mut()?.threads.get_mut(s)) {
-            t.sig.time.ran[1] += now.wrapping_sub(since);
+            self.cores.serve(&mut t.sig.time, now.saturating_sub(since));
             self.runs_again(i, s, now);
         }
     }

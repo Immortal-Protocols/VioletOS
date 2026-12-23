@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 pub const CORES: usize = 8;
 /// A tick, the unit of times in /proc: 100 a second.
 pub const TICK: u64 = 10_000_000;
+const LOAD_EVERY: u64 = 5_000_000_000;
 /// /proc counts memory in pages of 4 KiB, as AT_PAGESZ says.
 const PAGE: u64 = 4096;
 
@@ -53,16 +54,26 @@ pub struct Cores {
     /// The core this process runs on, and how long it has slept there (ns).
     pub own: usize,
     pub slept: u64,
-    /// The load over 1, 5 and 15 minutes, in 2048ths, and when it is looked at again.
+    /// The load over 1, 5 and 15 minutes, in 2048ths, and when it was counted.
     pub load: [u32; 3],
-    load_due: u64,
+    counted: u64,
+    /// The time each thread wanted to run or was served since then, added up,
+    /// and until when it is.
+    wanted: u64,
+    until: u64,
 }
 impl Cores {
     fn clock(&self, core: usize, now: u64) -> u64 {
         if core == self.own { self.slept } else { now }
     }
+    fn want(&mut self, now: u64) {
+        let ready: u32 = self.each.iter().map(|c| c.ready).sum();
+        self.wanted += now.saturating_sub(self.until) * u64::from(ready);
+        self.until = now;
+    }
     /// The thread of `t` wants to run from now on.
     pub fn start(&mut self, t: &mut Time, now: u64) {
+        self.want(now);
         let clock = self.clock(t.core, now);
         let core = &mut self.each[t.core % CORES];
         core.to(clock);
@@ -73,6 +84,7 @@ impl Cores {
     }
     /// It wants to run no longer: it made a call.
     pub fn stop(&mut self, t: &mut Time, now: u64) {
+        self.want(now);
         let clock = self.clock(t.core, now);
         let core = &mut self.each[t.core % CORES];
         core.to(clock);
@@ -81,10 +93,16 @@ impl Cores {
             t.ran[0] += core.share.saturating_sub(since);
         }
     }
+    /// Its call took that long to serve.
+    pub fn serve(&mut self, t: &mut Time, took: u64) {
+        t.ran[1] += took;
+        self.wanted += took;
+    }
     /// Every core up to `now`, with no thread in the book: `anew` for each
     /// thread then puts back those that want to run. For what is not a call:
     /// threads made, stopped, ended or moved to another core.
     pub fn close(&mut self, now: u64) {
+        self.want(now);
         for c in 0..CORES {
             let clock = self.clock(c, now);
             self.each[c].to(clock);
@@ -107,21 +125,28 @@ impl Cores {
         let (busy, system) = (self.each[core % CORES].busy, now.saturating_sub(self.clock(core, now)));
         [busy, system, now.saturating_sub(busy + system)]
     }
-    /// The load, every 5 seconds as Linux counts it: threads that want to run, and those of before less and less.
+    /// The load, every 5 seconds as on Linux: threads that want to run, and those of before less and less.
+    /// Linux counts them at that moment. Here it is the mean of the 5 seconds: this is asked when a call was
+    /// answered, so at that moment there is nearly always one.
     pub fn count_load(&mut self, now: u64) {
-        if now < self.load_due {
+        let took = now.saturating_sub(self.counted);
+        if took < LOAD_EVERY {
             return;
         }
-        self.load_due = now + 5_000_000_000;
-        let running: u32 = self.each.iter().map(|c| c.ready).sum();
-        for (load, keep) in self.load.iter_mut().zip([1884, 2014, 2037]) {
-            *load = next_load(*load, keep, running);
+        self.want(now);
+        let running = (self.wanted / (took / 2048)) as u32;
+        (self.wanted, self.counted) = (0, now);
+        // (More than once if nothing woke the loop for so long.)
+        for _ in 0..(took / LOAD_EVERY).min(1000) {
+            for (load, keep) in self.load.iter_mut().zip([1884, 2014, 2037]) {
+                *load = next_load(*load, keep, running);
+            }
         }
     }
 }
-/// `keep`: how many 2048ths of the old load stay after 5 seconds.
+/// Both loads in 2048ths; `keep`: how many 2048ths of the old one stay after 5 seconds.
 pub fn next_load(load: u32, keep: u64, running: u32) -> u32 {
-    let (load, now) = (u64::from(load), u64::from(running) * 2048);
+    let (load, now) = (u64::from(load), u64::from(running));
     ((load * keep + now * (2048 - keep) + if now >= load { 2047 } else { 0 }) / 2048) as u32
 }
 
