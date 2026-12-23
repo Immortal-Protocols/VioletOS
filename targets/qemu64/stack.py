@@ -51,12 +51,11 @@ def module(name, path):
     return loaded
 
 ARCH = "aarch64"
-# The root task's stack, reserved after its image (root.ld below). The window
-# the kernel maps is the image, with its built-in catalog, and then this, so
-# the catalog growing (every system package is in it) never takes stack; the
-# limit on the image is the board's root region (targets/board/qemu64.json).
-# Package signatures are checked on this stack (SHA-256 and P-256: a few KiB).
-ROOT_STACK = 0x10000
+# The root task's window from its link base: image, built-in catalog, stack.
+# The same size as on AArch32 (platform/sel4/loader/build.py), in the board's
+# 4 MiB root region; 64-bit code is larger, and the build says when it no
+# longer leaves the stack its 8 KiB.
+ROOT_BYTES = 0x180000
 
 
 def rust_flags(rustc, board, out=None):
@@ -113,7 +112,7 @@ def build(out):
         platform_include = REPO / "platform/sel4/include"
         loader = REPO / "platform/sel4/loader"
         # Match kernel/sel4/aarch64/build.py `cores("qemu")` = board["cores"] (4) unless VIOLET_CORES overrides.
-        defines = ["-DNDEBUG", "-DVIOLET_CORES=" + str(image.cores(board)),
+        defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=" + str(image.cores(board)),
                    "-DVIOLET_QEMU"]
 
         def run(command, **kwargs):
@@ -183,7 +182,7 @@ def build(out):
                                   REPO / "system/package-manager/verify.rs", "package-verify.o", ("VIOLET_PACKAGE_KEYS_RS",))
             f_vol = pool.submit(_cas_rust_step, "volume", ["--crate-type=staticlib", "--cfg", "package_volume", "--cfg", "large_catalog"],
                                 REPO / "system/package-manager/volume.rs", "volume.a", ("VIOLET_CATALOG_VOLUME_RS",))
-            f_entry = pool.submit(run, common + ["-c", loader / "root64.S", "-o", "supervisor-entry.o"])
+            f_entry = pool.submit(run, common + [f"-DROOT_BYTES={ROOT_BYTES:#x}", "-c", loader / "root64.S", "-o", "supervisor-entry.o"])
             f_strings = pool.submit(run, common + incs + defines + ["-I", out, "-I", platform_include, "-std=gnu11", "-c", loader / "strings.c", "-o", "strings.o"])
             f_sup = pool.submit(run, common + incs + defines + ["-I", out, "-I", platform_include, "-std=gnu11", "-c", REPO / "system/supervisor/supervisor.c", "-o", "supervisor.o"])
             f_loader_v = pool.submit(_cas_rust_step, "loader-verified", ["--crate-type=staticlib"],
@@ -196,22 +195,14 @@ def build(out):
             sys.exit(f"the supervisor's AArch64 entry (platform/sel4/loader/root64.S) puts its stack above 0x100000, not {root_va:#x}")
         (out / "root.ld").write_text(f"ENTRY(_start)\nSECTIONS {{ . = {root_va:#x}; .image : {{ KEEP(*(.entry)) *(.text*) *(.rodata*) "
                                      ". = ALIGN(4096); writable_start = .; *(.data*) *(.got*) *(.bss*) *(COMMON) image_end = .; } "
-                                     f". = ALIGN(4096); . += {ROOT_STACK:#x}; root_stack_top = .; "
                                      "/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }")
         run([ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld", "supervisor-entry.o", "supervisor.o", "strings.o",
              "volume.a", "catalog.o", "package-verify.o", "verify-crypto.o", bearssl_objs[1], "-o", "root.elf"])
         run([objcopy, "-O", "binary", "root.elf", "root.bin"])
         root = (out / "root.bin").read_bytes()
-        root_symbols = image.symbols(image._llvm_sibling(cc, "llvm-nm"), out / "root.elf")
-        # The window: the image, zeroes to the page boundary, the zeroed stack.
-        root_window = root_symbols["root_stack_top"] - root_va
-        root_region = boards.number(board["memory"]["regions"]["root"]["size"], "root size")
-        print(f"root.bin: {len(root)} bytes and a {ROOT_STACK}-byte stack, {root_region - root_window} left of the root region")
-        if len(root) > root_symbols["image_end"] - root_va or root_window % 4096:
-            sys.exit(f"root.bin is {len(root)} bytes, past its image_end, or its window ({root_window:#x}) is not whole pages")
-        if root_window > root_region:
-            sys.exit(f"root.bin is {len(root)} bytes: with its {ROOT_STACK}-byte stack it needs {root_window:#x} bytes, over the "
-                     f"board's {root_region:#x}-byte root region (targets/board/qemu64.json)")
+        print(f"root.bin: {len(root)} bytes, {ROOT_BYTES - len(root)} left for the root stack (at least 8192 required)")
+        if len(root) > ROOT_BYTES - 8192:
+            sys.exit(f"root.bin is {len(root)} bytes: under 8192 bytes would be left for the root task's stack")
         print(sign_summary(signer))
     except BaseException:
         if initfs_proc.poll() is None:
@@ -235,8 +226,8 @@ def build(out):
         check_boot_manifest(signed, signer.keys, "qemu", kernel_image, root_window, apps, require_apps=signer.release)
         return signed, ["loader-verified.a", "verify-crypto.o", bearssl_objs[1], "strings.o"]
 
-    entry = root_symbols["_start"]
-    kernel_bytes = image.boot_image(out, board, kernel, root.ljust(root_window, b"\0"), entry, image.c_flags(cc, board), run, verify)
+    entry = image.symbols(image._llvm_sibling(cc, "llvm-nm"), out / "root.elf")["_start"]
+    kernel_bytes = image.boot_image(out, board, kernel, root.ljust(ROOT_BYTES, b"\0"), entry, image.c_flags(cc, board), run, verify)
     print("Verified boot: the entry stub checks the kernel and the root task" +
           (" and the /apps image." if bind_apps else "; the /apps image is NOT bound (developer image)."))
 
