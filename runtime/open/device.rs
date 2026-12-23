@@ -26,10 +26,11 @@ pub const RW_SLICE: u32 = 1 << 20;
 
 pub enum Kind {
     File { path: String },
-    /// A text of /proc (proc.rs): made when it is opened, and anew when a
-    /// later read starts at its beginning.
-    Text { path: String, data: Vec<u8>, read: bool },
-    Dir { path: String, entries: Vec<(String, bool)>, pos: usize },
+    /// A text of /proc (proc.rs): made when it is read at its start.
+    Text { path: String, data: Vec<u8> },
+    /// A folder, listed when it is read at its start (`listing`); the offset
+    /// is the number of the next entry.
+    Dir { path: String, entries: Vec<(String, bool)> },
     Screen,
     /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
     /// `at` the stream's place in the ring, where its next frame is mixed in
@@ -3176,8 +3177,8 @@ impl Runtime {
                 let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
                 c
             }
-            Kind::Text { path, data, read } => {
-                if offset == 0 && core::mem::replace(read, true) {
+            Kind::Text { path, data } => {
+                if offset == 0 || data.is_empty() {
                     let Some(super::proc::Node::Text(text)) = self.proc_node(i, path) else { return ESRCH };
                     *data = text.into_bytes();
                 }

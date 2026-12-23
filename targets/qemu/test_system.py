@@ -614,6 +614,7 @@ AARCH64_ABI = [
     "abi64: select waited for its time true, then saw the byte true",
     "abi64: a pipe has a name true",
     "abi64: modes made true, set true, a time true, a missing file refused true",
+    "abi64: a folder read again shows a new file true, an open text of /proc is as of now true",
     "abi64: a supervisor leads its session true, found the orphan true, ended the group true",
     "abi64: a job ran true, stopped true, stood still true, went on true, ended while stopped true",
     "abi64: /proc gave the job time true, none while it was stopped true",

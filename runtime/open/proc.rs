@@ -170,10 +170,10 @@ impl Runtime {
             _ => None,
         }
     }
-    /// The path of a /proc text for later reads, which another process may make: with the caller's number for `self`.
+    /// The path of a /proc text or folder for its reads, which another process may make: with the caller's number for `self`.
     fn proc_name(&self, i: usize, path: String) -> String {
-        match path.strip_prefix("/proc/self/") {
-            Some(rest) => alloc::format!("/proc/{}/{rest}", self.apps[i].as_ref().map_or(0, |a| a.pid)),
+        match path.strip_prefix("/proc/self").filter(|rest| rest.is_empty() || rest.starts_with('/')) {
+            Some(rest) => alloc::format!("/proc/{}{rest}", self.apps[i].as_ref().map_or(0, |a| a.pid)),
             None => path,
         }
     }
@@ -286,9 +286,9 @@ impl Runtime {
         let write = flags & O_ACCMODE != 0;
         Some(match node {
             Node::Dir(_) if write => Err(EISDIR),
-            Node::Dir(entries) => Ok(Kind::Dir { path: String::from(path), entries, pos: 0 }),
+            Node::Dir(_) => Ok(Kind::Dir { path: self.proc_name(i, String::from(path)), entries: Vec::new() }),
             _ if flags & O_DIRECTORY != 0 => Err(ENOTDIR),
-            Node::Text(text) if !write => Ok(Kind::Text { path: self.proc_name(i, String::from(path)), data: text.into_bytes(), read: false }),
+            Node::Text(_) if !write => Ok(Kind::Text { path: self.proc_name(i, String::from(path)), data: Vec::new() }),
             _ => Err(EACCES),
         })
     }

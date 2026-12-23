@@ -17,7 +17,8 @@
 //! through /proc and ends the group. A child with one thread spinning and one
 //! writing stops, goes on and ends while it is stopped, as a shell's job does;
 //! /proc says how long it ran. A program that stops its own group stops who
-//! started it. select waits for a pipe and for its time limit.
+//! started it. select waits for a pipe and for its time limit. A folder read from
+//! its start again shows what is new, and a text of /proc is as of its read.
 //! A program in a terminal of its own reads what is typed there and hears of its
 //! ^C; a shell there has a job that stops when it reads from behind, and by ^Z.
 use std::io::{Read, Write};
@@ -52,6 +53,9 @@ extern "C" {
     fn poll(fds: *mut i32, n: u64, timeout: i32) -> i32;
     fn write(fd: i32, buf: *const std::ffi::c_void, len: usize) -> isize;
     fn select(n: i32, read: *mut u64, write: *mut u64, except: *mut u64, limit: *mut i64) -> i32;
+    fn opendir(path: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn readdir(dir: *mut std::ffi::c_void) -> *const u8;
+    fn rewinddir(dir: *mut std::ffi::c_void);
     fn kill(pid: i32, sig: i32) -> i32;
     fn setsid() -> i32;
     fn umask(mask: u32) -> u32;
@@ -229,6 +233,7 @@ fn main() {
     end_of_output();
     selects();
     files();
+    read_late();
     let out = Command::new("/proc/self/exe").arg("supervise").output();
     println!("abi64: {}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
     stops();
@@ -328,6 +333,35 @@ fn files() {
     let time = then.is_ok() && std::fs::metadata("/tmp/abi64.mode").is_ok_and(|m| m.mtime() == 1000);
     let none = std::fs::set_permissions("/tmp/abi64.none", std::fs::Permissions::from_mode(0o600)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     println!("abi64: modes made {made}, set {set}, a time {time}, a missing file refused {none}");
+}
+
+/// An open folder and an open text of /proc, read a while after the open.
+fn read_late() {
+    let _ = std::fs::remove_file("/tmp/abi64.new");
+    let folder = unsafe { opendir(c"/tmp".as_ptr()) };
+    let found = || loop {
+        let entry = unsafe { readdir(folder) };
+        if entry.is_null() {
+            return false;
+        }
+        // struct dirent: d_name at 19.
+        if unsafe { std::ffi::CStr::from_ptr(entry.add(19).cast()) } == c"abi64.new" {
+            return true;
+        }
+    };
+    let before = found();
+    let _ = std::fs::write("/tmp/abi64.new", b"x");
+    unsafe { rewinddir(folder) };
+    let after = found();
+    let seconds = |file: std::io::Result<std::fs::File>| -> f64 {
+        let mut text = String::new();
+        let _ = file.and_then(|mut f| f.read_to_string(&mut text));
+        text.split(' ').next().and_then(|s| s.parse().ok()).unwrap_or(0.0)
+    };
+    let early = std::fs::File::open("/proc/uptime");
+    std::thread::sleep(Duration::from_millis(300));
+    let (late, now) = (seconds(early), seconds(std::fs::File::open("/proc/uptime")));
+    println!("abi64: a folder read again shows a new file {}, an open text of /proc is as of now {}", !before && after, late > 0.0 && now - late < 0.2);
 }
 
 /// A thread waiting in a read that nothing will answer takes a signal sent to

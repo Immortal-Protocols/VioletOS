@@ -1149,7 +1149,7 @@ impl Runtime {
                     match &f.kind { Kind::Dir { path, .. } => path.clone(), _ => return Done(ENOTDIR) }
                 };
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                match self.fs.stat_as(&self.who(i, &p), &p) {
+                match self.proc_stat(i, &p).or_else(|| self.fs.stat_as(&self.who(i, &p), &p)) {
                     Some(s) if s.mode & S_IFMT == S_IFDIR => {
                         self.apps[i].as_mut().unwrap().cwd = p;
                         Done(0)
@@ -1769,11 +1769,7 @@ impl Runtime {
                 if flags & O_ACCMODE != 0 {
                     return Done(EISDIR);
                 }
-                let mut entries = Vec::new();
-                if super::gpu::present() {
-                    entries.push((String::from("renderD128"), false));
-                }
-                Kind::Dir { path, entries, pos: 0 }
+                Kind::Dir { path, entries: Vec::new() }
             }
             _ => {
                 let now = (self.clock(0) / 1_000_000_000) as u32;
@@ -1786,8 +1782,7 @@ impl Runtime {
                         if flags & O_ACCMODE != 0 {
                             return Done(EISDIR);
                         }
-                        let who = self.who(i, &path);
-                        Kind::Dir { entries: self.visible(i, &path, self.fs.list_as(&who, &path)), path, pos: 0 }
+                        Kind::Dir { path, entries: Vec::new() }
                     }
                     Some(_) if flags & O_DIRECTORY != 0 => return Done(ENOTDIR),
                     Some(s) if s.mode & S_IFMT == S_IFCHR => Kind::Null,
@@ -2527,17 +2522,42 @@ impl Runtime {
         st.ok_or(ENOENT)
     }
 
+    /// What app `i` finds in folder `path` now. None: it is gone.
+    fn listing(&mut self, i: usize, path: &str) -> Option<Vec<(String, bool)>> {
+        use super::proc::Node;
+        match (path, self.proc_node(i, path)) {
+            (_, Some(Node::Dir(entries))) => Some(entries),
+            ("/dev/pts", _) => Some(self.tty_list(i)),
+            ("/dev/dri", _) => Some(super::gpu::present().then(|| (String::from("renderD128"), false)).into_iter().collect()),
+            _ => {
+                let who = self.who(i, path);
+                self.fs.stat_as(&who, path).filter(|s| s.mode & S_IFMT == S_IFDIR)?;
+                Some(self.visible(i, path, self.fs.list_as(&who, path)))
+            }
+        }
+    }
     fn getdents(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> Outcome {
         let Some(f) = self.file(i, fd) else { return Done(EBADF) };
+        let start = match &f.borrow().kind {
+            Kind::Dir { path, .. } if f.borrow().offset == 0 => Some(path.clone()),
+            _ => None,
+        };
+        if let Some(path) = start {
+            let Some(now) = self.listing(i, &path) else { return Done(ENOENT) };
+            if let Kind::Dir { entries, .. } = &mut f.borrow_mut().kind {
+                *entries = now;
+            }
+        }
         let mut out = Vec::new();
         {
             let mut f = f.borrow_mut();
-            let Kind::Dir { entries, pos, path } = &mut f.kind else { return Done(ENOTDIR) };
+            let mut pos = usize::try_from(f.offset).unwrap_or(usize::MAX);
+            let Kind::Dir { entries, path } = &f.kind else { return Done(ENOTDIR) };
             // What is in /dev and is no folder is a device; a descriptor's name is a link.
             let other = if path.starts_with("/dev") { 2 } else if path.starts_with("/proc") && path.ends_with("/fd") { 10 } else { 8 };
             // "." and ".." first, then the entries.
-            while *pos < entries.len() + 2 {
-                let (name, dir) = match *pos {
+            while pos < entries.len() + 2 {
+                let (name, dir) = match pos {
                     0 => (String::from("."), true),
                     1 => (String::from(".."), true),
                     k => entries[k - 2].clone(),
@@ -2548,17 +2568,18 @@ impl Runtime {
                 }
                 let start = out.len();
                 out.resize(start + reclen, 0);
-                let ino = (*pos as u64) + 1;
+                let ino = (pos as u64) + 1;
                 out[start..start + 8].copy_from_slice(&ino.to_le_bytes());
-                out[start + 8..start + 16].copy_from_slice(&((*pos as u64) + 1).to_le_bytes());
+                out[start + 8..start + 16].copy_from_slice(&((pos as u64) + 1).to_le_bytes());
                 out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
                 out[start + 18] = if dir { 4 } else { other };
                 out[start + 19..start + 19 + name.len()].copy_from_slice(name.as_bytes());
-                *pos += 1;
+                pos += 1;
             }
-            if out.is_empty() && *pos < entries.len() + 2 {
+            if out.is_empty() && pos < entries.len() + 2 {
                 return Done(EINVAL);
             }
+            f.offset = pos as u64;
         }
         let n = out.len() as i32;
         Done(if self.wr(i, buf, &out) { n } else { EFAULT })

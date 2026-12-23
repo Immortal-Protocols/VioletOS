@@ -82,6 +82,11 @@ impl Runtime {
         self.ptys.seen(n as usize, self.tty_tree(me.pid), &me).filter(|_| alloc::format!("{n}") == name)
     }
 
+    /// The terminals that app `i` finds in /dev/pts.
+    pub(super) fn tty_list(&self, i: usize) -> Vec<(String, bool)> {
+        let me = self.tty_me(i);
+        self.ptys.list(self.tty_tree(me.pid), &me).into_iter().map(|n| (alloc::format!("{n}"), false)).collect()
+    }
     /// Open a terminal's node. None: `path` is no such node, or it is
     /// /dev/tty of a process that has no terminal (then it is the log).
     pub(super) fn tty_open(&mut self, i: usize, path: &str, flags: u32) -> Option<Result<Kind, i32>> {
@@ -91,10 +96,7 @@ impl Runtime {
         let me = self.tty_me(i);
         let (pair, end) = match path {
             "/dev/pts" if flags & O_ACCMODE != 0 => return Some(Err(EISDIR)),
-            "/dev/pts" => {
-                let entries = self.ptys.list(self.tty_tree(me.pid), &me).into_iter().map(|n| (alloc::format!("{n}"), false)).collect();
-                return Some(Ok(Kind::Dir { path: String::from(path), entries, pos: 0 }));
-            }
+            "/dev/pts" => return Some(Ok(Kind::Dir { path: String::from(path), entries: Vec::new() })),
             "/dev/ptmx" => {
                 let (tree, app) = (self.tty_tree(me.pid), self.apps[i].as_ref()?.payer);
                 let mut made = self.ptys.make(tree, app);
