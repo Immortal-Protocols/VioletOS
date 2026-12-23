@@ -890,7 +890,8 @@ fn table() -> Vec<Process> {
 #[test]
 fn a_signal_to_a_group_reaches_its_members_the_sender_may_signal() {
     let t = table();
-    let pids = |sender, pid| group_targets(&t, sender, pid).map(|k| k.into_iter().map(|k| t[k].pid).collect::<Vec<_>>());
+    let sent = |sender, pid, sig| group_targets(&t, sender, pid, sig).map(|k| k.into_iter().map(|k| t[k].pid).collect::<Vec<_>>());
+    let pids = |sender, pid| sent(sender, pid, 15);
     assert_eq!(pids(10, 0), Ok(vec![10, 60]), "0: the caller's group, not a job's or another session's");
     assert_eq!(pids(10, -20), Ok(vec![20, 30, 40]));
     assert_eq!(pids(10, -50), Ok(vec![50]));
@@ -900,6 +901,16 @@ fn a_signal_to_a_group_reaches_its_members_the_sender_may_signal() {
     assert_eq!(pids(10, -90), Err(-1), "another app's group: EPERM");
     assert_eq!(pids(10, -77), Err(-3), "nobody's group: ESRCH");
     assert_eq!(pids(50, -1), Err(-3));
+    // A stop signal (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) to its own group reaches who started it too, by 0 and by the group's number.
+    for sig in SIGSTOP..=22 {
+        assert_eq!((sent(60, 0, sig), sent(60, -10, sig), sent(30, 0, sig)), (Ok(vec![10, 60]), Ok(vec![10, 60]), Ok(vec![20, 30, 40])));
+        assert_eq!(sent(60, -20, sig), Err(-1), "another group of its tree");
+        assert_eq!(sent(60, -90, sig), Err(-1), "another app's");
+        assert_eq!(sent(30, -1, sig), Ok(vec![40]), "-1 is as for any signal");
+    }
+    for sig in [0, 1, SIGKILL, SIGCONT] {
+        assert_eq!(sent(60, 0, sig), Ok(vec![60]), "only what stops");
+    }
 }
 
 #[test]

@@ -766,11 +766,16 @@ fn ancestry(table: &[Process], pid: u32) -> Vec<u32> {
 }
 /// Whom kill with `pid` below 1 reaches, as places in `table`: everything the
 /// sender may signal but itself (-1), its process group (0), or group -pid. Of
-/// a group only those it may signal.
-pub fn group_targets(table: &[Process], sender: u32, pid: i32) -> Result<Vec<usize>, i32> {
+/// a group only those it may signal, with one exception: a signal that stops
+/// goes to all of the sender's own group in its session, as the terminal's ^Z
+/// does. An editor in raw mode stops its job so, and what started it waits for
+/// it in that job. (Group and session come with fork: they are all of its tree.)
+pub fn group_targets(table: &[Process], sender: u32, pid: i32, sig: u32) -> Result<Vec<usize>, i32> {
+    let me = process(table, sender).filter(|_| pid != -1 && undoes(sig) == bit(SIGCONT));
+    let its_job = |p: &Process| me.is_some_and(|me| (me.kin.group, me.kin.session) == (p.kin.group, p.kin.session));
     let group = if pid == 0 { process(table, sender).map_or(0, |p| p.kin.group) } else { pid.unsigned_abs() };
     let named: Vec<usize> = (0..table.len()).filter(|&k| if pid == -1 { table[k].pid != sender } else { table[k].kin.group == group }).collect();
-    let reached: Vec<usize> = named.iter().copied().filter(|&k| may_signal(sender, table[k].pid, &ancestry(table, table[k].pid))).collect();
+    let reached: Vec<usize> = named.iter().copied().filter(|&k| its_job(&table[k]) || may_signal(sender, table[k].pid, &ancestry(table, table[k].pid))).collect();
     match (reached.is_empty(), pid == -1 || named.is_empty()) {
         (false, _) => Ok(reached),
         (true, true) => Err(-3), // ESRCH

@@ -617,6 +617,7 @@ AARCH64_ABI = [
     "abi64: a supervisor leads its session true, found the orphan true, ended the group true",
     "abi64: a job ran true, stopped true, stood still true, went on true, ended while stopped true",
     "abi64: /proc gave the job time true, none while it was stopped true",
+    "abi64: an editor stopped its job true, and it went on true",
     # (hellp, erased to hello; what it read; a ^C while it reads again.)
     r'abi64: a program in a terminal said "24x80> hellp\u{8} \u{8}o\r\n\"hello\\n\"> ^C-1 Interrupted 1\r\n"',
     # (Stopped by SIGTTIN and by ^Z's SIGTSTP; then the job reads its line and ends with 5.)

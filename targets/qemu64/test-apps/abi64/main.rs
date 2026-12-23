@@ -16,7 +16,8 @@
 //! /proc/self/exe, in a session of its own) finds what its command started
 //! through /proc and ends the group. A child with one thread spinning and one
 //! writing stops, goes on and ends while it is stopped, as a shell's job does;
-//! /proc says how long it ran. select waits for a pipe and for its time limit.
+//! /proc says how long it ran. A program that stops its own group stops who
+//! started it. select waits for a pipe and for its time limit.
 //! A program in a terminal of its own reads what is typed there and hears of its
 //! ^C; a shell there has a job that stops when it reads from behind, and by ^Z.
 use std::io::{Read, Write};
@@ -152,6 +153,14 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("wait") {
         std::thread::sleep(Duration::from_secs(20));
         std::process::exit(0);
+    }
+    if std::env::args().nth(1).as_deref() == Some("starts-editor") {
+        let ended = Command::new("/proc/self/exe").arg("editor").status();
+        std::process::exit(ended.ok().and_then(|s| s.code()).map_or(1, |c| c + 1));
+    }
+    if std::env::args().nth(1).as_deref() == Some("editor") {
+        unsafe { kill(0, 20) };
+        std::process::exit(5);
     }
     if std::env::args().nth(1).as_deref() == Some("soon") {
         std::thread::sleep(Duration::from_millis(100));
@@ -433,6 +442,16 @@ fn stops() {
     let ended = wait(WUNTRACED | WCONTINUED) == Some(9);
     println!("abi64: a job ran {ran}, stopped {stopped}, stood still {still}, went on {went_on}, ended while stopped {}", again && ended);
     println!("abi64: /proc gave the job time {}, none while it was stopped {stood}", used > 0);
+    // An editor stops its job by kill(0, SIGTSTP), and with it the program that waits for it there.
+    let Ok(job) = Command::new("/proc/self/exe").arg("starts-editor").process_group(0).spawn() else { return };
+    let pid = job.id() as i32;
+    let wait = |options: i32| {
+        let mut status = -1;
+        (unsafe { waitpid(pid, &mut status, options) } == pid).then_some(status)
+    };
+    let stopped = wait(WUNTRACED) == Some(20 << 8 | 0x7f);
+    unsafe { kill(-pid, 18) };
+    println!("abi64: an editor stopped its job {stopped}, and it went on {}", wait(0) == Some(6 << 8));
 }
 
 /// A terminal (runtime/open/pty.rs) and this program started in it as `what`:

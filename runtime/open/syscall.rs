@@ -3198,7 +3198,8 @@ impl Runtime {
     }
 
     /// kill, tkill, tgkill, rt_(tg)sigqueueinfo. An app may signal itself
-    /// and its descendants (pid 0 and -1 are both), nothing else.
+    /// and its descendants (pid 0 and -1 are both), and stop its own group
+    /// (signal.rs `group_targets`), nothing else.
     fn kill(&mut self, i: usize, pid: i32, tid: Option<u32>, sig: u32, info: Option<Info>) -> Outcome {
         if sig > signal::NSIG {
             return Done(EINVAL);
@@ -3220,7 +3221,7 @@ impl Runtime {
             targets.extend(self.find_pid(pid as u32));
         } else {
             let all = self.processes();
-            match signal::group_targets(&self.process_table(), me, pid) {
+            match signal::group_targets(&self.process_table(), me, pid, sig) {
                 Ok(reached) => targets.extend(reached.into_iter().map(|k| all[k])),
                 Err(e) => return Done(e),
             }
@@ -3229,7 +3230,8 @@ impl Runtime {
             return Done(ESRCH);
         }
         let pid_of = |rt: &Runtime, (k, s): (usize, Option<usize>)| rt.ident(k, s).0;
-        if targets.iter().any(|&t| !self.descends(pid_of(self, t), me)) {
+        let group = tid.is_none() && pid <= 0;
+        if !group && targets.iter().any(|&t| !self.descends(pid_of(self, t), me)) {
             return Done(EPERM);
         }
         if let Some(info) = info {
@@ -3243,8 +3245,14 @@ impl Runtime {
         }
         let code = if tid.is_some() { signal::SI_TKILL } else { signal::SI_USER };
         let info = info.unwrap_or(Info { signo: sig, code, a: me, b: 0, c: 0 });
-        for (k, s) in targets {
-            self.raise(k, s, Info { signo: sig, ..info });
+        if group {
+            // (Each by its pid: the parent of a vfork child that calls may be one of them.)
+            let pids: Vec<u32> = targets.iter().map(|&t| pid_of(self, t)).collect();
+            pids.into_iter().for_each(|pid| self.raise_for(pid, Info { signo: sig, ..info }));
+        } else {
+            for (k, s) in targets {
+                self.raise(k, s, Info { signo: sig, ..info });
+            }
         }
         if self.apps[i].as_ref().map_or(true, |a| !a.threads.iter().any(|t| t.alive)) {
             return Gone;
