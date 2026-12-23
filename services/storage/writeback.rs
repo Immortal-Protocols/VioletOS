@@ -103,6 +103,11 @@ pub trait Port {
     /// One request (`path` relative to /data) and its answer. A request
     /// that got no answer at all is `EIO`.
     fn call(&mut self, r: &Req, path: &[u8], data: &[u8]) -> Reply;
+    /// A request with a second path (RENAME's new name, relative to /data)
+    /// and its answer. A port that cannot carry one answers EINVAL.
+    fn call2(&mut self, _r: &Req, _path: &[u8], _path2: &[u8], _data: &[u8]) -> Reply {
+        Reply { status: EINVAL, epoch: 0, value: 0, more: false }
+    }
     /// The data of the last answer.
     fn data(&self) -> &[u8];
     /// Send a request and return at once: its answer comes from `answer`
@@ -145,6 +150,33 @@ pub trait View {
     fn loaded_remote(&mut self, _path: &str, _size: u64, _mtime: u32) {}
     /// After commit: release a cleanly saved large file's RAM buffer back to the heap.
     fn evict_clean(&mut self, _path: &str) {}
+    /// A file whose bytes are on the volume only (a streamed file, or one
+    /// loaded or evicted as such): its size. The write-back never sends it:
+    /// Storage already has it as it is (`write_through`).
+    fn remote_size(&self, _path: &str) -> Option<u64> {
+        None
+    }
+    /// The file's bytes are on the volume only from now on, `size` of them,
+    /// last written at `mtime`: whatever the view held of it is dropped.
+    fn set_remote(&mut self, _path: &str, _size: u64, _mtime: u32) {}
+    /// A streamed file was renamed on the volume (`rename_through`): the
+    /// view moves it, with nothing to send for either name.
+    fn moved_remote(&mut self, _from: &str, _to: &str) {}
+}
+
+/// Is `path` a file that is written straight to the volume once it is
+/// larger than `KEEP` (`write_through`)? An app's files: what the first
+/// part of the path names (/data/NAME/..., /data/NAME.KEY). Never the
+/// system's (dot names, the Settings names Storage keeps as the system's,
+/// update pieces, which are not kept at all): they stay whole replacements.
+pub fn streams(path: &str) -> bool {
+    let Some(name) = key(path) else { return false };
+    let top = name.split('/').next().unwrap_or("");
+    !top.is_empty() && !top.starts_with('.') && !matches!(top, "networks" | "relay")
+}
+/// The folder a path is in ("/data" for a name at the top).
+fn parent(path: &str) -> &str {
+    path.rfind('/').map_or(DIR, |i| &path[..i])
 }
 
 /// The volume key (vfsproto.rs UNLOCK, SETPIN; mount.rs answers): the
@@ -469,6 +501,138 @@ impl Saver {
         Ok(port.data().to_vec())
     }
 
+    // ---- streamed files: written straight to the volume ----
+    //
+    // An app's file larger than KEEP (`streams`) is not held by the view
+    // and not sent whole: each write, truncation and rename is made on the
+    // volume at once, in place (vfs.rs WRITE, TRUNCATE, RENAME), and the
+    // view keeps its size only (`remote_size`). So its size is bounded by
+    // the app's quota and the volume, not by memory, and a full volume or
+    // quota is the write's own answer (ENOSPC, EDQUOT). What was written
+    // survives a power cut once committed: VioletFS writes file data to
+    // free blocks and commits it with the metadata, so a cut leaves the
+    // file as the last commit had it (a write over `atomic_write` bytes may
+    // leave a prefix). The commit is the next one due (`pass`, or a sync
+    // asking): these requests leave the client `dirty`.
+
+    /// Before a request of its own: the request on its way is answered, a
+    /// replacement of one of `paths` in progress is dropped (nothing of it
+    /// shows on the volume; the file is no longer the view's to send), and
+    /// nothing is done unless /data is written back.
+    fn direct(&mut self, v: &mut dyn View, port: &mut dyn Port, paths: &[&str]) -> Result<(), i32> {
+        self.settle(v, port);
+        if self.stage.as_ref().is_some_and(|st| paths.contains(&st.path.as_str())) {
+            self.stage = None;
+        }
+        if self.ready { Ok(()) } else { Err(EIO) }
+    }
+    /// The folder `dir` and those above it on the volume, if it is not /data
+    /// itself: the view may have made them since they were last sent.
+    fn folders(&mut self, port: &mut dyn Port, dir: &str) -> Result<(), i32> {
+        if dir == DIR {
+            return Ok(());
+        }
+        self.ask(port, MKDIR, FORCE, 0, 0, dir, &[], &mut 0).map(|_| ())
+    }
+    /// `data` written at `at` in pieces; the offset after what was written.
+    /// A piece Storage takes only part of is followed by the rest, which
+    /// then gets the error (EDQUOT, ENOSPC): what fitted stays written.
+    fn put_at(&mut self, port: &mut dyn Port, path: &str, flags: u32, at: u64, data: &[u8], time: u32) -> Result<u64, i32> {
+        let (mut done, mut flags) = (0usize, flags);
+        loop {
+            let end = (done + PIECE).min(data.len());
+            let r = self.ask(port, WRITE, flags, at + done as u64, time, path, &data[done..end], &mut 0)?;
+            flags = 0;
+            let n = (r.value as usize).min(end - done);
+            if n == 0 && end > done {
+                return Err(EIO); // Storage answers an error rather than nothing
+            }
+            done += n;
+            if done >= data.len() {
+                return Ok(at + done as u64);
+            }
+        }
+    }
+    /// The file the view holds becomes a streamed one: its bytes are the new
+    /// file on the volume (made in its folder, or emptied first), the view's
+    /// copy is dropped. Failed, it stays the view's, queued to be sent whole.
+    fn spill(&mut self, v: &mut dyn View, port: &mut dyn Port, path: &str, time: u32) -> Result<u64, i32> {
+        let Some(data) = v.contents(path).map(<[u8]>::to_vec) else { return Err(ENOENT) };
+        let r = self.folders(port, parent(path)).and_then(|()| self.put_at(port, path, CREATE | TRUNC, 0, &data, time));
+        match r {
+            Ok(size) => {
+                v.set_remote(path, size, time);
+                v.set_changed(path, false);
+                v.set_stored(path, None);
+                self.forget(path);
+                Ok(size)
+            }
+            Err(e) => {
+                v.set_changed(path, true);
+                Err(e)
+            }
+        }
+    }
+    /// write() of a streamed file (or one that becomes one: the view's copy
+    /// goes to the volume first): `data` at `at`, or at the end (`append`).
+    /// The offset after it, once Storage has it.
+    pub fn write_through(&mut self, v: &mut dyn View, port: &mut dyn Port, path: &str, at: u64, append: bool, data: &[u8], time: u32) -> Result<u64, i32> {
+        self.direct(v, port, &[path])?;
+        let size = match v.remote_size(path) {
+            Some(s) => s,
+            None => self.spill(v, port, path, time)?,
+        };
+        let at = if append { size } else { at };
+        let r = self.put_at(port, path, 0, at, data, time);
+        // What was written counts, whether or not all of it was.
+        let end = match &r {
+            Ok(end) => *end,
+            Err(_) => self.ask(port, STAT, 0, 0, 0, path, &[], &mut 0).map_or(size, |a| a.value),
+        };
+        v.set_remote(path, size.max(end), time);
+        r
+    }
+    /// truncate() and ftruncate() of a streamed file (or one that becomes one).
+    pub fn truncate_through(&mut self, v: &mut dyn View, port: &mut dyn Port, path: &str, len: u64, time: u32) -> Result<(), i32> {
+        self.direct(v, port, &[path])?;
+        if v.remote_size(path).is_none() {
+            self.spill(v, port, path, time)?;
+        }
+        self.ask(port, TRUNCATE, 0, len, time, path, &[], &mut 0)?;
+        v.set_remote(path, len, time);
+        Ok(())
+    }
+    /// rename() of a streamed file within /data: made on the volume (the
+    /// new name's folders first), then in the view. Whatever had the new
+    /// name is replaced, on the volume and in the view.
+    pub fn rename_through(&mut self, v: &mut dyn View, port: &mut dyn Port, from: &str, to: &str) -> Result<(), i32> {
+        self.direct(v, port, &[from, to])?;
+        if v.remote_size(from).is_none() {
+            return Err(ENOENT);
+        }
+        self.folders(port, parent(to))?;
+        let r = port.call2(&self.req(RENAME, 0, 0, 0), rel(from), rel(to), &[]);
+        self.answered(RENAME, r)?;
+        v.moved_remote(from, to);
+        v.set_stored(to, None);
+        self.forget(from);
+        self.forget(to);
+        Ok(())
+    }
+    /// What the owner of `path` (an app's name under /data) may still
+    /// store: vfs.rs STATFS's eight words (the volume's blocks, the blocks
+    /// it may still use, the volume's files, the files it may still make,
+    /// then its blocks, block limit, files and file limit), in 4 KiB blocks.
+    pub fn statfs(&mut self, v: &mut dyn View, port: &mut dyn Port, path: &str) -> Result<[u32; 8], i32> {
+        self.settle(v, port);
+        self.ask(port, STATFS, 0, 0, 0, path, &[], &mut 0)?;
+        let d = port.data();
+        if d.len() < 32 {
+            return Err(EIO);
+        }
+        Ok(core::array::from_fn(|k| u32::from_le_bytes(d[4 * k..4 * k + 4].try_into().unwrap())))
+    }
+
     /// One pass of the runtime's loop: at most `PASS` requests, and a commit
     /// when due.
     pub fn pass(&mut self, v: &mut dyn View, port: &mut dyn Port) -> u32 {
@@ -641,7 +805,7 @@ impl Saver {
         }
         match r.status {
             0 => {
-                self.dirty |= op >= PUT && op != COMMIT;
+                self.dirty |= matches!(op, PUT | MKDIR | REMOVE | WRITE | TRUNCATE | RENAME | CHMOD | QUOTA);
                 Ok(r)
             }
             e => {
@@ -674,6 +838,11 @@ impl Saver {
                 v.set_changed(&path, false);
                 if key(&path).is_none() {
                     continue; // never kept: nothing to send, nothing to remove
+                }
+                if v.remote_size(&path).is_some() {
+                    // Streamed: Storage has it as it is (`write_through`).
+                    self.forget(&path);
+                    continue;
                 }
                 let r = if v.is_dir(&path) {
                     if self.sent(port, sending, MKDIR, FORCE, 0, 0, &path, &[], Then::Dir(path.clone()), &mut used) {
@@ -774,7 +943,7 @@ impl Saver {
             let bad = self.bad.iter().find(|b| b.path == *p);
             let waiting = bad.is_some_and(|b| b.wait > 0 && (b.why == Why::Io || Some(b.size) == v.contents(p).map(<[u8]>::len)));
             let wanted = scope.is_some() && within(p, scope);
-            if v.is_dir(p) || v.contents(p).is_some() {
+            if v.is_dir(p) || v.contents(p).is_some() || v.remote_size(p).is_some() {
                 failing |= bad.is_some();
                 if !waiting && (write.is_none() || (wanted && !write.is_some_and(|w| within(w, scope)))) {
                     write = Some(p);

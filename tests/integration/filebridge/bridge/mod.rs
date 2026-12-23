@@ -53,9 +53,12 @@ pub mod host_storage {
 
     /// The shipped Storage's port (crate::storage, its own build of writeback.rs).
     fn storage(r: &proto::Req, path: &[u8], data: &[u8]) -> Reply {
+        storage2(r, path, b"", data)
+    }
+    fn storage2(r: &proto::Req, path: &[u8], path2: &[u8], data: &[u8]) -> Reply {
         use crate::storage::writeback::{proto::Req, Port};
         let r = Req { op: r.op, flags: r.flags, offset: r.offset, len: r.len, mode: r.mode, time: r.time, epoch: r.epoch };
-        let a = crate::storage::Port.call(&r, path, data);
+        let a = crate::storage::Port.call2(&r, path, path2, data);
         Reply { status: a.status, epoch: a.epoch, value: a.value, more: a.more }
     }
     fn storage_data() -> &'static [u8] {
@@ -69,6 +72,9 @@ pub mod host_storage {
     impl writeback::Port for Storage {
         fn call(&mut self, r: &proto::Req, path: &[u8], data: &[u8]) -> Reply {
             storage(r, path, data)
+        }
+        fn call2(&mut self, r: &proto::Req, path: &[u8], path2: &[u8], data: &[u8]) -> Reply {
+            storage2(r, path, path2, data)
         }
         fn data(&self) -> &[u8] {
             storage_data()

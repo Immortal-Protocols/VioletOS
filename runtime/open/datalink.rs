@@ -273,6 +273,13 @@ pub fn list(who: &Who, path: &str) -> Vec<(String, bool)> {
         from = r.value;
     }
 }
+/// What the app may still store in /data, as Storage counts it for its
+/// quota and the volume (proto.rs STATFS: eight words, in 4 KiB blocks).
+pub fn statfs(_fs: &mut Files, who: &Who, path: &str) -> Result<[u32; 8], i32> {
+    let r = about(STATFS, who, path, "", &[], 0, &[]);
+    result(&r)?;
+    Ok(core::array::from_fn(|k| word(&r, k)))
+}
 /// Does the volume hold exactly `data` for the runtime's own file `path`?
 pub fn stored(path: &str, data: &[u8]) -> bool {
     data.len() <= DATA_MAX && about(STORED, &Who::RUNTIME, path, "", data, 0, &[]).value == 1

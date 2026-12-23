@@ -16,6 +16,8 @@ struct Files {
     changed: BTreeSet<String>,
     stored: BTreeMap<String, Vec<u8>>,
     moved: BTreeSet<String>,
+    /// Streamed files (`write_through`): on the volume only, their sizes.
+    remote: BTreeMap<String, u64>,
 }
 impl Files {
     fn write(&mut self, path: &str, data: &[u8]) {
@@ -80,6 +82,20 @@ impl View for Files {
     fn loaded(&mut self, path: &str, file: Option<Vec<u8>>, _mtime: u32) {
         self.now.insert(path.into(), file);
     }
+    fn remote_size(&self, path: &str) -> Option<u64> {
+        self.remote.get(path).copied()
+    }
+    fn set_remote(&mut self, path: &str, size: u64, _mtime: u32) {
+        self.now.remove(path);
+        self.remote.insert(path.into(), size);
+    }
+    fn moved_remote(&mut self, from: &str, to: &str) {
+        let size = self.remote.remove(from).unwrap();
+        self.now.remove(to);
+        self.changed.remove(from);
+        self.changed.remove(to);
+        self.remote.insert(to.into(), size);
+    }
 }
 
 /// Storage at the other end of the window, with faults to order.
@@ -108,6 +124,9 @@ impl Wire {
 }
 impl Port for Wire {
     fn call(&mut self, r: &Req, path: &[u8], data: &[u8]) -> Reply {
+        self.call2(r, path, b"", data)
+    }
+    fn call2(&mut self, r: &Req, path: &[u8], path2: &[u8], data: &[u8]) -> Reply {
         self.sent.push((r.op, String::from_utf8(path.to_vec()).unwrap()));
         let mut lost = false;
         if let Some((op, n, after)) = &mut self.fail {
@@ -120,9 +139,9 @@ impl Port for Wire {
             }
         }
         // As data.rs writes and reads the window, checked against the other way.
-        let n = unsafe { encode_raw(self.c.win.as_mut_ptr(), r, path, data) };
+        let n = unsafe { encode_raw2(self.c.win.as_mut_ptr(), r, path, path2, data) };
         let mut same = vec![0u8; n];
-        assert_eq!(encode(&mut same, r, path, b"", b"", data), Some(n));
+        assert_eq!(encode(&mut same, r, path, path2, b"", data), Some(n));
         assert_eq!(self.c.win[..n], same[..]);
         self.c.v.serve(&mut self.c.win, n);
         let (a, b) = (answer(&self.c.win), unsafe { answer_raw(self.c.win.as_ptr()) });
@@ -777,4 +796,255 @@ fn syncs_of_several_apps_are_all_answered() {
     assert_eq!((one.map(|a| a.0), two.map(|a| a.0)), (Some(Ok(())), Some(Ok(()))));
     assert!(!s.wanted() && p.calls == 0);
     assert_eq!(p.w.tree(), f.kept());
+}
+
+// ---- streamed files (docs/large-app-files.md) ----
+
+/// An app's file written as the file bridge writes it (data.rs `write_at`):
+/// made empty in the view, then `data` in pieces of 56 KiB, as datalink.rs
+/// sends them; written straight through once it is past KEEP.
+fn download(s: &mut Saver, f: &mut Files, w: &mut Wire, path: &str, data: &[u8]) -> Result<u64, i32> {
+    f.write(path, b"");
+    let mut end = 0u64;
+    for piece in data.chunks(56 * 1024) {
+        end = if f.remote_size(path).is_some() || end as usize + piece.len() > KEEP {
+            s.write_through(f, w, path, end, false, piece, 77)?
+        } else {
+            let mut d = f.contents(path).unwrap().to_vec();
+            d.extend_from_slice(piece);
+            f.write(path, &d);
+            d.len() as u64
+        };
+    }
+    Ok(end)
+}
+
+#[test]
+fn only_an_apps_files_are_streamed() {
+    for p in ["/data/voxture", "/data/voxture/books/a.mp3", "/data/voxture.cache", "/data/notes"] {
+        assert!(streams(p), "{p}");
+    }
+    for p in ["/data", "/data/.settings", "/data/.grants", "/data/networks", "/data/relay", "/data/agent.ota-staging", "/tmp/x", "/datax/y"] {
+        assert!(!streams(p), "{p}");
+    }
+}
+
+#[test]
+fn a_large_apps_file_goes_straight_to_the_volume_and_is_never_held_or_sent_whole() {
+    let dev = disk(1024);
+    let (mut s, mut f, mut w) = start(&dev);
+    let book = bytes(7, 300_000);
+    // The app made its folder (not yet sent: the spill makes it on the volume).
+    f.mkdir("/data/voxture");
+    f.mkdir("/data/voxture/books");
+    let path = "/data/voxture/books/a.mp3.part";
+    assert_eq!(download(&mut s, &mut f, &mut w, path, &book), Ok(book.len() as u64));
+    // The view holds its size only; Storage has every byte already.
+    assert_eq!(f.remote_size(path), Some(book.len() as u64));
+    assert!(f.contents(path).is_none() && !f.changed.contains(path));
+    assert_eq!(w.tree()["voxture/books/a.mp3.part"].as_deref(), Some(&book[..]));
+    // The write-back sends no replacement of it, and commits.
+    settle(&mut s, &mut f, &mut w);
+    assert!(w.sent.iter().all(|m| !(m.0 == PUT && m.1.contains("a.mp3"))), "{:?}", w.sent);
+    assert!(!s.busy());
+    // Overwritten in place, appended to, cut short, renamed: each on the volume at once.
+    assert_eq!(s.write_through(&mut f, &mut w, path, 1000, false, b"VIOLET", 78), Ok(1006));
+    assert_eq!(s.write_through(&mut f, &mut w, path, 0, true, b"END", 78), Ok(book.len() as u64 + 3));
+    assert_eq!(s.truncate_through(&mut f, &mut w, path, 200_000, 79), Ok(()));
+    assert_eq!(s.rename_through(&mut f, &mut w, path, "/data/voxture/books/a.mp3"), Ok(()));
+    let mut want = book[..200_000].to_vec();
+    want[1000..1006].copy_from_slice(b"VIOLET");
+    let t = w.tree();
+    assert_eq!(t["voxture/books/a.mp3"].as_deref(), Some(&want[..]));
+    assert!(!t.contains_key("voxture/books/a.mp3.part"));
+    assert_eq!(f.remote_size("/data/voxture/books/a.mp3"), Some(200_000));
+    // fsync of it waits for the commit and says it is stored.
+    assert_eq!(s.sync(&mut f, &mut w, Some("/data/voxture/books/a.mp3")).0, Ok(()));
+    // A restart finds it, as a file to read from the volume (over KEEP).
+    let mut f2 = Files::default();
+    let mut s2 = Saver::new();
+    let mut w2 = Wire::new(&TestDisk::from_image(dev.image()));
+    s2.load_lazy(&mut f2, &mut w2).unwrap();
+    assert!(f2.contents("/data/voxture/books/a.mp3").is_none());
+    let mut back = Vec::new();
+    while back.len() < want.len() {
+        let part = s2.read_chunk(&mut f2, &mut w2, "/data/voxture/books/a.mp3", back.len() as u64, DATA_MAX).unwrap();
+        assert!(!part.is_empty());
+        back.extend_from_slice(&part);
+    }
+    assert_eq!(back, want);
+}
+
+#[test]
+fn a_streamed_write_says_when_the_quota_or_the_volume_is_full_and_statfs_says_how_much_is_left() {
+    let dev = disk(1024);
+    let (mut s, mut f, mut w) = start(&dev);
+    let before = s.statfs(&mut f, &mut w, "/data/voxture").unwrap();
+    // blocks, free for it, files, files for it, its blocks, block limit, files, file limit.
+    assert!(before[1] > 0 && before[1] <= before[5] && before[4] == 0, "{before:?}");
+    let limit_bytes = before[5] as usize * 4096;
+    // More than its quota (a quarter of this volume): refused with EDQUOT
+    // by the write itself, after what fitted.
+    let path = "/data/voxture/big";
+    f.mkdir("/data/voxture");
+    let r = download(&mut s, &mut f, &mut w, path, &bytes(8, limit_bytes + 200_000));
+    assert_eq!(r, Err(EDQUOT));
+    let held = f.remote_size(path).unwrap();
+    assert!(held > KEEP as u64 && held < limit_bytes as u64, "{held}");
+    assert_eq!(w.tree()["voxture/big"].as_ref().map(Vec::len), Some(held as usize), "the view's size is Storage's");
+    let after = s.statfs(&mut f, &mut w, "/data/voxture").unwrap();
+    assert!(after[1] < 4 && after[4] > before[4], "{after:?}");
+    // Another app is not charged for it, and has its own room.
+    let other = s.statfs(&mut f, &mut w, "/data/notes").unwrap();
+    assert_eq!(other[4], 0);
+    assert!(other[1] > 16, "{other:?}");
+    // Removing the file gives the room back.
+    f.remote.remove(path);
+    f.changed.insert(path.into());
+    settle(&mut s, &mut f, &mut w);
+    let freed = s.statfs(&mut f, &mut w, "/data/voxture").unwrap();
+    assert!(freed[1] + 8 >= before[1], "{freed:?} {before:?}");
+    // The volume itself full: ENOSPC once only the system's reserve is left.
+    // Four apps each fill their quarter, leaving less than the reserve
+    // plus a request for a fifth.
+    let mut full = None;
+    for (k, app) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+        f.mkdir(&format!("/data/{app}"));
+        if let Err(e) = download(&mut s, &mut f, &mut w, &format!("/data/{app}/fill"), &bytes(10 + k as u8, limit_bytes)) {
+            if e == ENOSPC {
+                full = Some(app);
+                break;
+            }
+            assert_eq!(e, EDQUOT, "{app}");
+        }
+    }
+    assert!(full.is_some(), "the volume filled");
+    // The system's own files still save in the reserve.
+    f.write("/data/.settings", b"still saved");
+    settle(&mut s, &mut f, &mut w);
+    assert_eq!(w.tree()[".settings"].as_deref(), Some(&b"still saved"[..]));
+}
+
+#[test]
+fn a_streamed_file_moves_only_within_its_apps_names() {
+    let dev = disk(1024);
+    let (mut s, mut f, mut w) = start(&dev);
+    let path = "/data/voxture.part";
+    assert_eq!(download(&mut s, &mut f, &mut w, path, &bytes(3, 100_000)), Ok(100_000));
+    // Storage refuses a rename onto another owner's names, whatever the caller checked.
+    assert_eq!(s.rename_through(&mut f, &mut w, path, "/data/notes.stolen"), Err(EXDEV));
+    assert_eq!(f.remote_size(path), Some(100_000));
+    // Onto one of its own, replacing what was there (held in the view, not yet sent).
+    f.write("/data/voxture.book", b"old small copy");
+    assert_eq!(s.rename_through(&mut f, &mut w, path, "/data/voxture.book"), Ok(()));
+    settle(&mut s, &mut f, &mut w);
+    let t = w.tree();
+    assert_eq!(t["voxture.book"].as_deref(), Some(&bytes(3, 100_000)[..]));
+    assert!(!t.contains_key("voxture.part"));
+    assert!(w.sent.iter().all(|m| m.0 != PUT), "nothing was sent whole: {:?}", w.sent);
+}
+
+/// Storage that keeps nothing but the size each file reached: the client
+/// streams a file far larger than any memory it has, the way the bridge
+/// with its 12 MiB heap does, and holds no copy of it.
+struct Sizes {
+    size: u64,
+    calls: usize,
+    data: Vec<u8>,
+}
+impl Port for Sizes {
+    fn call(&mut self, r: &Req, _: &[u8], data: &[u8]) -> Reply {
+        self.calls += 1;
+        self.data.clear();
+        let value = match r.op {
+            WRITE => {
+                if r.flags & TRUNC != 0 {
+                    self.size = 0;
+                }
+                self.size = self.size.max(r.offset + data.len() as u64);
+                data.len() as u64
+            }
+            STAT => self.size,
+            _ => 0,
+        };
+        Reply { status: 0, epoch: 1, value, more: false }
+    }
+    fn data(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+#[test]
+fn a_file_of_hundreds_of_megabytes_streams_without_the_client_holding_it() {
+    let mut f = Files::default();
+    let mut s = Saver::new();
+    let mut p = Sizes { size: 0, calls: 0, data: vec![] };
+    // A loaded /data (an empty volume listing).
+    s.load_lazy(&mut f, &mut p).unwrap();
+    let path = "/data/voxture/books/long.mp3";
+    f.write(path, &bytes(1, KEEP));
+    let piece = bytes(2, 56 * 1024);
+    let total: u64 = 300 << 20;
+    let mut end = KEEP as u64;
+    while end < total {
+        end = s.write_through(&mut f, &mut p, path, end, false, &piece, 1).unwrap();
+    }
+    assert_eq!(f.remote_size(path), Some(end));
+    assert_eq!(p.size, end);
+    assert!(f.contents(path).is_none() && f.now.is_empty(), "nothing of it is held");
+    assert!(p.calls > 5000);
+}
+
+#[test]
+fn power_cut_while_a_streamed_file_is_written_leaves_it_as_some_commit_had_it() {
+    let dev = disk(1024);
+    let (mut s, mut f, mut w) = start(&dev);
+    let part = "/data/voxture/book.part";
+    let done = "/data/voxture/book";
+    f.mkdir("/data/voxture");
+    let v1 = bytes(1, 200_000);
+    assert_eq!(download(&mut s, &mut f, &mut w, part, &v1), Ok(v1.len() as u64));
+    assert_eq!(s.sync(&mut f, &mut w, None).0, Ok(()));
+    dev.record();
+    // Overwrite a stretch, append, fsync, then rename to the final name.
+    let patch = bytes(2, 120_000);
+    let tail = bytes(3, 60_000);
+    assert_eq!(s.write_through(&mut f, &mut w, part, 40_000, false, &patch, 78), Ok(160_000));
+    assert_eq!(s.write_through(&mut f, &mut w, part, 0, true, &tail, 78), Ok(260_000));
+    assert_eq!(s.sync(&mut f, &mut w, Some(part)).0, Ok(()));
+    assert_eq!(s.rename_through(&mut f, &mut w, part, done), Ok(()));
+    settle(&mut s, &mut f, &mut w);
+    // Every state the file passes through, piece by piece (56 KiB each).
+    let mut states = vec![v1.clone()];
+    let mut cur = v1.clone();
+    for (at, data) in [(40_000usize, &patch), (200_000, &tail)] {
+        for (k, chunk) in data.chunks(PIECE).enumerate() {
+            let off = at + k * PIECE;
+            if cur.len() < off + chunk.len() {
+                cur.resize(off + chunk.len(), 0);
+            }
+            cur[off..off + chunk.len()].copy_from_slice(chunk);
+            states.push(cur.clone());
+        }
+    }
+    let last = cur.clone();
+    assert_eq!(w.tree()["voxture/book"].as_deref(), Some(&last[..]));
+    let state = dev.0.borrow();
+    let ends = std::sync::Mutex::new(BTreeSet::new());
+    let images = sweep_par(&state.base, &state.log, |cut, image| {
+        let mut c = Client::open(&TestDisk::from_image(image)).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+        let t = c.tree();
+        let names: Vec<_> = ["voxture/book.part", "voxture/book"].into_iter().filter(|n| t.contains_key(*n)).collect();
+        assert_eq!(names.len(), 1, "cut {cut}: one name, never both or neither: {names:?}");
+        let d = t[names[0]].as_ref().unwrap();
+        let at = states.iter().position(|st| st == d).unwrap_or_else(|| panic!("cut {cut}: a state no write left ({} bytes)", d.len()));
+        if names[0] == "voxture/book" {
+            assert_eq!(*d, last, "cut {cut}: renamed only after the fsync'd version");
+        }
+        ends.lock().unwrap().insert((names[0].to_string(), at));
+        c.fsck();
+    });
+    let ends = ends.into_inner().unwrap();
+    assert!(images > 100 && ends.len() > 1, "{images} images, outcomes {ends:?}");
+    assert!(ends.contains(&("voxture/book.part".to_string(), 0)) && ends.contains(&("voxture/book".to_string(), states.len() - 1)), "{ends:?}");
 }
