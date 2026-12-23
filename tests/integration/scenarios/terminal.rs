@@ -81,11 +81,9 @@ impl Window {
         self.table.retain(|p| p.pid != pid);
         self.ptys.ended(pid);
     }
-    /// What /proc/PID/stat says of the terminal and the group in front.
-    fn stat(&self, pid: u32) -> Vec<i64> {
-        let p = self.table.iter().find(|p| p.pid == pid).unwrap();
-        let stat = signal::stat_line(p, "it", 'S', 1, self.ptys.stat(&self.caller(pid)));
-        stat.rsplit(") ").next().unwrap().split(' ').skip(4).take(2).map(|n| n.parse().unwrap()).collect()
+    /// What /proc/PID/stat says of the terminal and the group in front (proc.rs).
+    fn stat(&self, pid: u32) -> (u32, i32) {
+        self.ptys.stat(&self.caller(pid))
     }
 }
 /// tty.rs `key`.
@@ -102,10 +100,10 @@ fn a_shell_runs_a_job_in_front_of_its_terminal() {
     // Two programs of one pipeline, in a group that the shell puts in front.
     w.start(102, 0);
     w.start(103, 102);
-    assert_eq!(w.stat(103), [i64::from(pty::device(0)), i64::from(SHELL)]);
+    assert_eq!(w.stat(103), (pty::device(0), SHELL as i32));
     assert_eq!(w.ioctl(End::Slave, SHELL, TIOCSPGRP, &102u32.to_le_bytes()), Answer::Value(0));
-    assert_eq!(w.stat(SHELL), [i64::from(pty::device(0)), 102]);
-    assert_eq!(w.stat(WINDOW), [0, -1], "the window's own terminal is another matter");
+    assert_eq!(w.stat(SHELL), (pty::device(0), 102));
+    assert_eq!(w.stat(WINDOW), (0, -1), "the window's own terminal is another matter");
     // ^C is for both of them and not for the shell; it ends them.
     w.pair.borrow_mut().type_in(b"\x03", 0);
     let got = w.pass();

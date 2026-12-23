@@ -86,7 +86,7 @@ handler = body(mod, "    fn handle_fault(&mut self")
 check(before(handler, "contain::STATE.serve(index)", "match r.label"),
       "mod.rs handle_fault: serve(index) before the fault is handled")
 calls = [m.end() for m in re.finditer(r"self\.handle_fault\(r\);", mod)]
-check(len(calls) >= 2, "mod.rs: handle_fault call sites not found")
+check(len(calls) == 1, "mod.rs: handle_fault(r) is called in serve() alone")
 for at in calls:
     # The stop of a process the call asked for is still work for the caller.
     after = mod[at:at + 120].lstrip().removeprefix("self.settle_stops(false);").lstrip()

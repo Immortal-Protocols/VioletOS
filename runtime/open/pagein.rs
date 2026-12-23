@@ -264,6 +264,11 @@ pub fn kept() -> (usize, usize, u64) {
     (p.cache.len(), idle.len(), idle.iter().map(|o| o.filled_pages()).sum())
 }
 
+/// The pages of files in memory, and those of them no app maps (/proc/meminfo).
+pub fn held() -> (u64, u64) {
+    (pager().cache.iter().map(|o| o.filled_pages()).sum(), kept().2)
+}
+
 /// Sector span of `len` bytes at `off` of a bundle file: (first sector,
 /// sectors, bytes to skip in the first, bytes wanted).
 fn span(b: &super::super::fs::BundleBacking, off: u64, len: usize) -> (u32, u32, usize, usize) {

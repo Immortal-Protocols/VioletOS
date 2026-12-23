@@ -26,6 +26,9 @@ pub const RW_SLICE: u32 = 1 << 20;
 
 pub enum Kind {
     File { path: String },
+    /// A text of /proc (proc.rs): made when it is opened, and anew when a
+    /// later read starts at its beginning.
+    Text { path: String, data: Vec<u8>, read: bool },
     Dir { path: String, entries: Vec<(String, bool)>, pos: usize },
     Screen,
     /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
@@ -3148,6 +3151,14 @@ impl Runtime {
                 let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
                 c
             }
+            Kind::Text { path, data, read } => {
+                if offset == 0 && core::mem::replace(read, true) {
+                    let Some(super::proc::Node::Text(text)) = self.proc_node(i, path) else { return ESRCH };
+                    *data = text.into_bytes();
+                }
+                let rest = usize::try_from(offset).ok().and_then(|at| data.get(at..)).unwrap_or(&[]);
+                rest[..rest.len().min(len as usize)].to_vec()
+            }
             Kind::MemFd { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
             Kind::Dir { .. } => return EISDIR,
             Kind::Null | Kind::Log => Vec::new(),
@@ -3322,7 +3333,7 @@ impl Runtime {
             }
             _ => return EBADF,
         };
-        if matches!(f.kind, Kind::File { .. }) {
+        if matches!(f.kind, Kind::File { .. } | Kind::Text { .. }) {
             f.offset += data.len() as u64;
         }
         drop(f);

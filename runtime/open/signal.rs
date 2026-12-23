@@ -225,11 +225,27 @@ pub struct Proc<C> {
     pub cloexec: Vec<C>,
     /// The app's own process is stopped (a vfork child's record is its own).
     pub stopped: Option<Stopped>,
+    /// Processor time (`Time::ran`) of its threads that ended, and of the children it waited for.
+    pub ended: [u64; 2],
+    pub children_ran: [u64; 2],
+}
+
+pub fn add(to: &mut [u64; 2], ran: [u64; 2]) {
+    (to[0], to[1]) = (to[0].wrapping_add(ran[0]), to[1].wrapping_add(ran[1]));
+}
+/// The processor time of a thread (procfs.rs `Cores` keeps it).
+#[derive(Default, Clone, Copy)]
+pub struct Time {
+    /// Its own, and that of the runtime in its calls (ns).
+    pub ran: [u64; 2],
+    pub core: usize,
+    /// It wants to run: what its core had given each thread when that began.
+    pub since: Option<u64>,
 }
 
 impl<C: Clone> Proc<C> {
     pub fn new(ppid: u32) -> Self {
-        Proc { actions: Box::new([Action::default(); 64]), pending: Vec::new(), ppid, kin: Kin::default(), children: Vec::new(), timers: Vec::new(), term: 0, cloexec: Vec::new(), stopped: None }
+        Proc { actions: Box::new([Action::default(); 64]), pending: Vec::new(), ppid, kin: Kin::default(), children: Vec::new(), timers: Vec::new(), term: 0, cloexec: Vec::new(), stopped: None, ended: [0; 2], children_ran: [0; 2] }
     }
     pub fn action(&self, sig: u32) -> Action {
         if bit(sig) == 0 { Action::default() } else { self.actions[sig as usize - 1] }
@@ -250,7 +266,11 @@ impl<C: Clone> Proc<C> {
     /// What fork gives the child: the same actions and close-on-exec records,
     /// nothing pending, no children, no timers; it runs.
     pub fn fork_copy(&self, ppid: u32) -> Self {
-        Proc { actions: self.actions.clone(), pending: Vec::new(), ppid, kin: Kin::default(), children: Vec::new(), timers: Vec::new(), term: 0, cloexec: self.cloexec.clone(), stopped: None }
+        Proc { actions: self.actions.clone(), pending: Vec::new(), ppid, kin: Kin::default(), children: Vec::new(), timers: Vec::new(), term: 0, cloexec: self.cloexec.clone(), stopped: None, ended: [0; 2], children_ran: [0; 2] }
+    }
+    /// A thread of the process ended: its time stays the process's.
+    pub fn thread_ended(&mut self, time: &Time) {
+        add(&mut self.ended, time.ran);
     }
     /// What survives exec: caught signals go back to their default action,
     /// ignored ones stay ignored; POSIX timers are deleted (the interval
@@ -302,6 +322,7 @@ pub struct Thread<V> {
     /// Its call waits only because its app is held (parked, or another
     /// process of its owner is frozen): it is made again once released.
     pub held_call: bool,
+    pub time: Time,
 }
 pub const FAULT_LIMIT: u32 = 256;
 /// Whether system call `nr` shows the program got past a fault: any but
@@ -325,7 +346,7 @@ pub fn room_for_child(children: &[Child]) -> bool {
 impl<V> Thread<V> {
     /// A new thread inherits its creator's mask and nothing else.
     pub fn new(blocked: u64) -> Self {
-        Thread { blocked: blocked & !UNBLOCKABLE, pending: Vec::new(), alt: AltStack::default(), waiting: WaitFor::None, suspend_mask: None, faults: 0, vfork: None, forking: None, held_call: false }
+        Thread { blocked: blocked & !UNBLOCKABLE, pending: Vec::new(), alt: AltStack::default(), waiting: WaitFor::None, suspend_mask: None, faults: 0, vfork: None, forking: None, held_call: false, time: Time::default() }
     }
     /// Wait with `mask`, as sigsuspend, ppoll and epoll_pwait are asked to.
     pub fn wait_with(&mut self, mask: u64) {
@@ -850,40 +871,10 @@ pub fn after_stop(nr: u32, timed: bool) -> AfterStop {
     }
 }
 
-/// A process state's letter with its name, as /proc/PID/status has them.
-pub fn state_name(state: char) -> &'static str {
-    match state {
-        'R' => "R (running)",
-        'T' => "T (stopped)",
-        'Z' => "Z (zombie)",
-        _ => "S (sleeping)",
-    }
-}
-/// /proc/PID/stat, as Linux writes it. `tty`: its terminal's device number and
-/// the group in front there. No processor times or memory: they are 0.
-pub fn stat_line(p: &Process, name: &str, state: char, threads: usize, tty: (u32, i32)) -> alloc::string::String {
-    alloc::format!(
-        "{} ({name:.15}) {state} {} {} {} {} {} 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-        p.pid,
-        p.ppid.max(1),
-        p.kin.group,
-        p.kin.session,
-        tty.0,
-        tty.1,
-        p.kin.born / 10_000_000, // ticks, 100 a second
-    )
-}
-
 // ---- execve ----
 
 pub const ARG_STRINGS: usize = 4096;
 pub const ARG_BYTES: usize = 256 * 1024;
-
-/// Whether `path` is the name /proc has for the program process `pid` runs.
-pub fn names_exe(path: &str, pid: u32) -> bool {
-    let who = path.strip_prefix("/proc/").and_then(|rest| rest.strip_suffix("/exe"));
-    who.is_some_and(|who| who == "self" || who.parse() == Ok(pid))
-}
 
 /// The program line Violet Shield sees for an execve: the program that
 /// runs (for a script, its interpreter, then the script), then the

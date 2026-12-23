@@ -37,6 +37,11 @@ pub fn background(app: usize, cores: u32) -> u32 {
 /// core while three A73s idled, and this process answered them from an A53.
 pub const BIG_FIRST: bool = cfg!(fogona_board);
 
+/// This process's own core: 0, or the A73 1 on such a CPU with all eight.
+pub fn own(cores: u32) -> u32 {
+    if BIG_FIRST && cores >= 8 { 1 } else { 0 }
+}
+
 /// The app in front's core: 1, or 4 on a big-first CPU with all eight
 /// cores (this process has the A73 1 there).
 pub fn front(cores: u32) -> u32 {

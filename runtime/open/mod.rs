@@ -55,6 +55,8 @@ pub mod heap;
 pub mod inflate;
 pub mod iov;
 pub mod names;
+pub mod proc;
+pub mod procfs;
 // Open apps' sockets and the resolver: on AArch64 in the network bridge
 // (component 28, services/net), which netlink.rs asks; on AArch32 here.
 #[cfg_attr(target_arch = "aarch64", path = "netlink.rs")]
@@ -139,6 +141,8 @@ pub const QUOTA_APPS: usize = 12;
 /// a browser alone runs eleven to fifteen processes, leaving plenty of room
 /// for Home, Agent, and background apps simultaneously.
 pub const MAX_APPS: usize = memory::proto::SLOTS;
+/// The number of the first process.
+pub const FIRST_PID: u32 = 100;
 // `frozen_seen` packs one bit per app slot into a u32.
 const _: () = assert!(MAX_APPS <= 32);
 /// `wake`'s result for a thread in Wait::Page: an empty answer to its
@@ -310,6 +314,8 @@ pub struct App {
     pub path: String,
     /// The program that runs (/proc/self/exe): for a script its interpreter.
     pub exe: String,
+    /// What it was started with (/proc/self/cmdline; procfs.rs `cmdline`).
+    pub args: String,
     pub space: Space,
     pub cnode: u32,
     pub threads: Vec<Thread>,
@@ -379,6 +385,8 @@ pub struct Runtime {
     pub stats: Stats,
     /// The loop's costs since the last `loop` command (meter.rs).
     pub meter: meter::Meter,
+    /// The processor time the apps' threads had (procfs.rs, proc.rs).
+    pub cores: procfs::Cores,
     /// Which waiting threads a pass looks at (waitset.rs).
     pub waits: waitset::WaitSet,
     /// Pseudo-terminals (pty.rs, tty.rs).
@@ -666,13 +674,14 @@ impl Runtime {
             focused: false,
             foreground: None,
             shell: device::Shell::default(),
-            next_pid: 100,
+            next_pid: FIRST_PID,
             entropy,
             boot_name: String::new(),
             contact: None,
             last_poll: 0,
             stats: Stats::default(),
             meter: meter::Meter { current: meter::OTHER, ..Default::default() },
+            cores: procfs::Cores::default(),
             waits: waitset::WaitSet::default(),
             ptys: pty::Ptys::default(),
             frozen_seen: 0,
@@ -1118,6 +1127,7 @@ impl Runtime {
             path: app_path,
             // The loader that maps a bundle's program is not what runs (musl's $ORIGIN).
             exe: if via.is_some() { measured } else { program.clone() },
+            args: procfs::cmdline(&argv),
             space,
             cnode,
             threads: Vec::new(),
@@ -1198,6 +1208,7 @@ impl Runtime {
             (regs.pc, regs.cpsr) = (stub, 0x10);
             let t = &mut app.threads[s];
             (t.tid, t.wait, t.deadline, t.saved, t.clear_tid, t.alive) = (tid, None, None, [0; 9], 0, true);
+            app.sig.thread_ended(&t.sig.time);
             t.sig = signal::Thread::new(0);
             sys::tcb_write(tcb, true, &regs)?;
             return Ok(slot);
@@ -1261,6 +1272,7 @@ impl Runtime {
             }
             let t = &mut app.threads[s];
             (t.tid, t.wait, t.deadline, t.saved, t.clear_tid, t.alive) = (tid, None, None, [0; 9], 0, true);
+            app.sig.thread_ended(&t.sig.time);
             t.sig = signal::Thread::new(0);
             tcb
         } else {
@@ -1468,7 +1480,8 @@ impl Runtime {
         if result == PAGE_RESUME {
             // A fault (Wait::Page): an empty answer runs the thread again at the access.
             sys::send(reply, &[]);
-            return self.k.reply_done(reply);
+            self.k.reply_done(reply);
+            return self.runs_again(index, slot, sys::now_ns());
         }
         let mut mrs = t.saved;
         if result == trusted_ui::RESTART {
@@ -1480,6 +1493,22 @@ impl Runtime {
         }
         sys::send(reply, &mrs);
         self.k.reply_done(reply);
+        self.runs_again(index, slot, sys::now_ns());
+    }
+
+    /// Serve one message of an app's: the meter and the book of processor
+    /// time (proc.rs) hear how long it took.
+    fn serve(&mut self, r: sys::Received) {
+        let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
+        let from = sender::fault_sender(r.badge);
+        self.called(from, t);
+        memory::new_call();
+        self.handle_fault(r);
+        self.settle_stops(false);
+        contain::STATE.done();
+        let done = sys::now_ns();
+        self.served(from, t, done);
+        self.meter.served(done.wrapping_sub(t), meter::PROCMGR.count() - h);
     }
 
     fn handle_fault(&mut self, r: sys::Received) {
@@ -2748,6 +2777,7 @@ impl Runtime {
 
     fn run(&mut self) -> ! {
         self.shm_init();
+        self.cores.own = cores::own(sys::cores()) as usize;
         // Since when the loop has had calls to serve on every pass (cores.rs).
         let mut busy_since = 0u64;
         loop {
@@ -2777,12 +2807,7 @@ impl Runtime {
                     }
                     continue;
                 }
-                let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
-                memory::new_call();
-                self.handle_fault(r);
-                self.settle_stops(false);
-                contain::STATE.done();
-                self.meter.served(sys::now_ns().wrapping_sub(t), meter::PROCMGR.count() - h);
+                self.serve(r);
                 handled += 1;
             }
             self.meter.passes += 1;
@@ -2888,6 +2913,7 @@ impl Runtime {
             let poll_now = sys::now_ns();
             self.hotswap_poll(poll_now);
             self.overlay_poll(poll_now);
+            self.book_tick(poll_now);
             if handled == 0 {
                 busy_since = 0;
                 self.idle(now);
@@ -2921,13 +2947,17 @@ impl Runtime {
     /// it, yield as before.
     fn idle(&mut self, now: u64) {
         if !sys::timer_ready() {
-            return sys::yield_now();
+            let since = sys::now_ns();
+            sys::yield_now();
+            self.cores.slept += sys::now_ns() - since;
+            return;
         }
         #[cfg(all(qemu_board, target_arch = "aarch64"))]
         if self.hotswap.ready && self.hotswap_has_request() {
             return;
         }
-        let sleep = self.next_wake(now).saturating_sub(sys::now_ns());
+        let since = sys::now_ns();
+        let sleep = self.next_wake(now).saturating_sub(since);
         if sleep < 50_000 {
             return;
         }
@@ -2936,6 +2966,7 @@ impl Runtime {
         sys::timer_disarm();
         let woke = sys::now_ns();
         self.meter.slept_ns += woke - now;
+        self.cores.slept += woke - since;
         self.stats.pass_start = 0; // a pass measures work, not sleep
         if r.badge & sys::TOUCH_BADGE != 0 {
             self.on_wake_badge();
@@ -2944,12 +2975,7 @@ impl Runtime {
             self.on_shm_badge();
         }
         if r.badge != 0 && r.badge & sys::NOTIFY_BADGES == 0 {
-            let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
-            memory::new_call();
-            self.handle_fault(r);
-            self.settle_stops(false);
-            contain::STATE.done();
-            self.meter.served(sys::now_ns().wrapping_sub(t), meter::PROCMGR.count() - h);
+            self.serve(r);
         }
     }
 
@@ -3061,7 +3087,7 @@ fn file_keys(f: &FileRef, out: &mut Vec<waitset::Key>) -> bool {
         Pipe { buffer, .. } => out.push(Rc::as_ptr(buffer) as *const u8 as usize as u64),
         Tty { pair, .. } => out.push(tty::key(pair)),
         Tcp { slot: None, lo: Some(loopback::Lo::Conn(e)), .. } => out.push(e.key()),
-        EventFd { .. } | Epoll { .. } | File { .. } | Dir { .. } | Log | Null | Random | Screen | MemFd { .. } => {
+        EventFd { .. } | Epoll { .. } | File { .. } | Text { .. } | Dir { .. } | Log | Null | Random | Screen | MemFd { .. } => {
             out.push(Rc::as_ptr(f) as *const u8 as usize as u64)
         }
         _ => return false,
@@ -3072,7 +3098,7 @@ fn file_keys(f: &FileRef, out: &mut Vec<waitset::Key>) -> bool {
 fn external(app: &App, fd: i32) -> bool {
     use device::Kind::*;
     app.fds.get(fd as usize).and_then(|f| f.as_ref()).is_some_and(|f| {
-        !matches!(f.borrow().kind, Events | Sys { .. } | EventFd { .. } | Pipe { .. } | Tty { .. } | File { .. } | Dir { .. } | Log | Null | Random | Screen)
+        !matches!(f.borrow().kind, Events | Sys { .. } | EventFd { .. } | Pipe { .. } | Tty { .. } | File { .. } | Text { .. } | Dir { .. } | Log | Null | Random | Screen)
     })
 }
 

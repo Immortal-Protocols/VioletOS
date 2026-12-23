@@ -398,6 +398,7 @@ pub fn cores() -> u32 {
 /// capability in this CSpace) the first time, 0 to change tier later. A
 /// tier's core that does not exist folds onto the ones that do.
 pub fn tcb_schedule(tcb: u32, sc: u32, fault_ep: u32, tier: Tier) -> Result<(), i32> {
+    note_threads();
     let core = tier.core % cores();
     let control = if core == 0 { SLOT_SCHED_CONTROL } else { SLOT_SCHED_CORES + core - 1 };
     check(unsafe { open_tcb_schedule(tcb, SLOT_AUTHORITY, tier.priority, sc, fault_ep, control, tier.budget_us, tier.period_us, core) })
@@ -435,6 +436,7 @@ pub struct Regs {
     pub tpidruro: u32,
 }
 pub fn tcb_write(tcb: u32, resume: bool, regs: &Regs) -> Result<(), i32> {
+    note_threads();
     check(unsafe { open_tcb_write(tcb, resume as i32, regs as *const Regs as *const u32) })
 }
 pub fn tcb_read(tcb: u32) -> Result<Regs, i32> {
@@ -446,10 +448,21 @@ pub fn tcb_set_tls(tcb: u32, base: u64) -> Result<(), i32> {
     check(unsafe { open_tcb_set_tls(tcb, word(base)?) })
 }
 pub fn tcb_suspend(tcb: u32) {
+    note_threads();
     unsafe { open_tcb_suspend(tcb) };
 }
 pub fn tcb_resume(tcb: u32) {
+    note_threads();
     unsafe { open_tcb_resume(tcb) };
+}
+/// A thread was started, stopped or moved by anything but the answer to its
+/// call: the book of processor time is out of date (proc.rs `book_tick`).
+static THREADS_CHANGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn threads_changed() -> bool {
+    THREADS_CHANGED.swap(false, core::sync::atomic::Ordering::Relaxed)
+}
+fn note_threads() {
+    THREADS_CHANGED.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 pub const FAULT_UNKNOWN_SYSCALL: u32 = 2;
@@ -603,13 +616,14 @@ mod wide {
         fn open_send64(cap: u32, mrs: *const u64, length: u32);
     }
     use super::super::arch::{Context, MAX_CONTEXT};
-    use super::{check, mcs, FAULT_TIMEOUT, FAULT_VM, SLOT_FAULT_EP};
+    use super::{check, mcs, note_threads, FAULT_TIMEOUT, FAULT_VM, SLOT_FAULT_EP};
     pub fn tcb_read_context(tcb: u32) -> Result<Context, i32> {
         let mut c = Context { words: [0; MAX_CONTEXT] };
         check(unsafe { open_tcb_read64(tcb, c.words.as_mut_ptr()) })?;
         Ok(c)
     }
     pub fn tcb_write_context(tcb: u32, resume: bool, c: &Context) -> Result<(), i32> {
+        note_threads();
         check(unsafe { open_tcb_write64(tcb, resume as i32, c.words.as_ptr()) })
     }
     /// A fault or message with its words whole: label, length, badge, MRs.

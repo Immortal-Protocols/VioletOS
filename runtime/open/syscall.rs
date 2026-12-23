@@ -48,6 +48,8 @@ pub const ENOSYS: i32 = -38;
 pub const ENOTEMPTY: i32 = -39;
 pub const ETIMEDOUT: i32 = -110;
 pub const ENETDOWN: i32 = -100;
+/// What uname and /proc/version say: system, node, release and version.
+pub const UNAME: [&str; 4] = ["Linux", "violet", "6.1.0-violetos", "#1 VioletOS open runtime"];
 pub const EBUSY: i32 = -16;
 pub const EAFNOSUPPORT: i32 = -97;
 
@@ -470,8 +472,7 @@ impl Runtime {
     /// again.
     fn file_at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<String, i32> {
         let path = self.at(i, dirfd, path_ptr)?;
-        let app = self.apps[i].as_ref().unwrap();
-        Ok(if signal::names_exe(&path, app.pid) { app.exe.clone() } else { path })
+        Ok(if path == "/proc/self" { path } else { self.proc_link(i, &path).unwrap_or(path) })
     }
     fn timespec(&mut self, i: usize, ptr: Va, time64: bool) -> Option<u64> {
         if time64 {
@@ -809,19 +810,34 @@ impl Runtime {
             }
             // sched_yield: after the calls already waiting (mod.rs Wait::Yield).
             158 => Block(Wait::Yield, None),
+            // getrusage: of the process, its children it waited for (-1) or the thread (1).
             77 => {
-                self.wr(i, v[1], &[0u8; 72]);
-                Done(0)
+                let (app, s) = (self.apps[i].as_ref().unwrap(), self.swapped_slot(i));
+                let ran = match a[0] as i32 {
+                    0 => super::proc::ran(app, s, None),
+                    1 => super::proc::ran(app, s, Some(tid)),
+                    -1 => app.sig.children_ran,
+                    _ => return Done(EINVAL),
+                };
+                let mut b = [0u8; 72];
+                for (k, us) in ran.iter().map(|ns| ns / 1000).enumerate() {
+                    b[8 * k..8 * k + 4].copy_from_slice(&((us / 1_000_000) as u32).to_le_bytes());
+                    b[8 * k + 4..8 * k + 8].copy_from_slice(&((us % 1_000_000) as u32).to_le_bytes());
+                }
+                Done(if self.wr(i, v[1], &b) { 0 } else { EFAULT })
             }
             116 => {
                 let mut b = [0u8; 64];
                 let up = (sys::now_ns() / 1_000_000_000) as u32;
                 b[..4].copy_from_slice(&up.to_le_bytes());
+                for (k, load) in self.load_seen(i).into_iter().enumerate() {
+                    b[4 + 4 * k..8 + 4 * k].copy_from_slice(&(load << 5).to_le_bytes());
+                }
                 let total = (self.pool.total * sys::PAGE) as u32;
                 let free = (self.pool.available() * sys::PAGE) as u32;
                 b[16..20].copy_from_slice(&total.to_le_bytes());
                 b[20..24].copy_from_slice(&free.to_le_bytes());
-                b[40..42].copy_from_slice(&1u16.to_le_bytes());
+                b[40..42].copy_from_slice(&(self.threads_seen(i).1 as u16).to_le_bytes());
                 b[52..56].copy_from_slice(&1u32.to_le_bytes());
                 self.wr(i, v[0], &b);
                 Done(0)
@@ -1003,7 +1019,7 @@ impl Runtime {
                     match &f.kind {
                         Kind::File { path } => self.fs.stat_as(&self.who(i, path), path).map_or(0, |s| s.size) as i64,
                         Kind::MemFd { shm, .. } => shm.size() as i64,
-                        Kind::Dir { .. } => 0,
+                        Kind::Dir { .. } | Kind::Text { .. } => 0,
                         _ => return Done(ESPIPE),
                     }
                 };
@@ -1187,14 +1203,13 @@ impl Runtime {
             85 | 332 => {
                 let (dirfd, ptr, buf, len) = if n == 85 { (AT_FDCWD, v[0], v[1], a[2]) } else { (a[0] as i32, v[1], v[2], a[3]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
-                let app = self.apps[i].as_ref().unwrap();
-                let link = if signal::names_exe(&p, app.pid) {
-                    Some(app.exe.clone())
+                let link = if let Some(to) = self.proc_link(i, &p) {
+                    Some(to)
                 } else if let Some(fd) = p.strip_prefix("/proc/self/fd/") {
                     // How programs ask for the path of a file they opened (realpath, Zig's Dir.realPath).
                     match fd.parse().ok().and_then(|fd: i32| Some((fd, self.file(i, fd)?))) {
                         Some((fd, f)) => Some(match &f.borrow().kind {
-                            Kind::File { path } | Kind::Dir { path, .. } => path.clone(),
+                            Kind::File { path } | Kind::Dir { path, .. } | Kind::Text { path, .. } => path.clone(),
                             Kind::Pipe { .. } => alloc::format!("pipe:[{fd}]"),
                             // (ttyname.)
                             Kind::Tty { pair, end } => super::tty::link(pair, *end),
@@ -1286,7 +1301,7 @@ impl Runtime {
             122 => {
                 let mut u = [0u8; 390];
                 let machine = if cfg!(target_arch = "aarch64") { "aarch64" } else { "armv7l" };
-                for (k, field) in ["Linux", "violet", "6.1.0-violetos", "#1 VioletOS open runtime", machine, "(none)"].iter().enumerate() {
+                for (k, field) in UNAME.iter().chain(&[machine, "(none)"]).enumerate() {
                     u[k * 65..k * 65 + field.len()].copy_from_slice(field.as_bytes());
                 }
                 Done(if self.wr(i, v[0], &u) { 0 } else { EFAULT })
@@ -1625,14 +1640,11 @@ impl Runtime {
                 _ => Done(e),
             };
         }
-        // Small read-only /proc texts (`proc_text`), read like a file to its end.
-        if let Some(text) = self.proc_text(i, &path) {
-            if flags & O_ACCMODE != 0 {
-                return Done(EACCES);
-            }
-            let buffer = Rc::new(RefCell::new(text.into_bytes().into_iter().collect::<alloc::collections::VecDeque<u8>>()));
-            let kind = Kind::Pipe { buffer, write: false, peer_open: Rc::new(RefCell::new(0u32)) };
-            return Done(self.install(i, OpenFile::new(kind, flags), 0));
+        if let Some(opened) = self.proc_open(i, &path, flags) {
+            return Done(match opened {
+                Ok(kind) => self.install(i, OpenFile::new(kind, flags), 0),
+                Err(e) => e,
+            });
         }
         let kind = match path.as_str() {
             "/dev/violet/screen" => {
@@ -1745,22 +1757,6 @@ impl Runtime {
                 }
                 Kind::Dir { path, entries, pos: 0 }
             }
-            "/proc/self/fd" => {
-                let entries: Vec<(String, bool)> = self.apps[i]
-                    .as_ref()
-                    .unwrap()
-                    .fds
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, slot)| slot.as_ref().map(|_| (alloc::format!("{}", k), false)))
-                    .collect();
-                Kind::Dir { path, entries, pos: 0 }
-            }
-            _ if self.proc_path(i, &path).is_some_and(|(_, rest)| rest == "task") => {
-                let ((k, s), _) = self.proc_path(i, &path).unwrap();
-                let entries = self.tasks(k, s).into_iter().map(|tid| (alloc::format!("{tid}"), true)).collect();
-                Kind::Dir { path, entries, pos: 0 }
-            }
             _ => {
                 let now = (self.clock(0) / 1_000_000_000) as u32;
                 match self.fs.stat_as(&self.who(i, &path), &path) {
@@ -1796,18 +1792,8 @@ impl Runtime {
         Done(self.install(i, OpenFile::new(kind, flags), 0))
     }
 
-    /// The process a /proc path names, for the caller to look at (itself, as
-    /// `self` or by pid, or one of its own tree), and the rest of the path.
-    fn proc_path<'a>(&self, i: usize, path: &'a str) -> Option<((usize, Option<usize>), &'a str)> {
-        let (who, rest) = path.strip_prefix("/proc/")?.split_once('/')?;
-        if who == "self" {
-            return Some(((i, self.swapped_slot(i)), rest));
-        }
-        let (k, s) = self.find_pid(who.parse().ok()?)?;
-        (self.root_of(k) == self.root_of(i)).then_some(((k, s), rest))
-    }
     /// The threads of process (k, s).
-    fn tasks(&self, k: usize, s: Option<usize>) -> Vec<u32> {
+    pub(super) fn tasks(&self, k: usize, s: Option<usize>) -> Vec<u32> {
         let (Some(app), pid) = (self.apps[k].as_ref(), self.ident(k, s).0) else { return Vec::new() };
         let child = s.filter(|&s| app.threads.get(s).is_some_and(|t| t.sig.vfork.is_some()));
         let mut all: Vec<u32> = match child {
@@ -1820,48 +1806,8 @@ impl Runtime {
         all
     }
 
-    /// The /proc files programs read, as Linux writes them. Of the caller, or
-    /// a process of its own tree: status (Ladybird's
-    /// Core::Process::is_being_debugged reads TracerPid and fails without it),
-    /// cgroup, stat (no processor times: they are not counted) and the
-    /// children of a thread, by which a program finds what its commands
-    /// started. Of the system: vm/overcommit_memory (mimalloc) and the boot's
-    /// random name. None for any other path.
-    fn proc_text(&mut self, i: usize, path: &str) -> Option<String> {
-        match path {
-            "/proc/sys/vm/overcommit_memory" => return Some(String::from("0\n")),
-            "/proc/sys/kernel/random/boot_id" => return self.boot_name(),
-            _ => {}
-        }
-        let ((k, s), rest) = self.proc_path(i, path)?;
-        let app = self.apps[k].as_ref()?;
-        let name = app.path.rsplit('/').next().unwrap_or("");
-        let (pid, ppid) = match self.ident(k, s) { (pid, 0) => (pid, 1), both => both };
-        let tasks = self.tasks(k, s);
-        let state = if app.stop_of(s).is_some() { 'T' } else if k == i { 'R' } else { 'S' };
-        match rest {
-            "status" => Some(alloc::format!(
-                "Name:\t{name:.15}\nUmask:\t0022\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{ppid}\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nFDSize:\t{fds}\nGroups:\t\nThreads:\t{threads}\nSigQ:\t0/0\nCpus_allowed_list:\t0-{cpus}\n",
-                state = signal::state_name(state),
-                threads = tasks.len(),
-                fds = app.fds.len().max(64),
-                cpus = sys::cores().max(1) - 1,
-            )),
-            "cgroup" => Some(String::from("0::/\n")),
-            "stat" => Some(signal::stat_line(&self.process(k, s), name, state, tasks.len(), self.ptys.stat(&self.tty_caller(k, s)))),
-            _ => {
-                let tid: u32 = rest.strip_prefix("task/")?.strip_suffix("/children")?.parse().ok()?;
-                if !tasks.contains(&tid) {
-                    return None;
-                }
-                // All of them under the first thread: whose thread began which is not kept.
-                let mine = self.process_table().into_iter().filter(|p| tid == pid && p.ppid == pid);
-                Some(mine.map(|p| alloc::format!("{} ", p.pid)).collect())
-            }
-        }
-    }
     /// A random name (a version 4 UUID) for the time since this start.
-    fn boot_name(&mut self) -> Option<String> {
+    pub(super) fn boot_name(&mut self) -> Option<String> {
         if self.boot_name.is_empty() {
             let mut b = [0u8; 16];
             if !self.entropy.fill(&mut b) {
@@ -2511,6 +2457,9 @@ impl Runtime {
         if let Some(st) = self.tty_stat(i, path) {
             return st;
         }
+        if let Some(st) = self.proc_stat(i, path) {
+            return Ok(st);
+        }
         self.fs.stat_as(&self.who(i, path), path).map(|st| fs::private(path, st)).ok_or(ENOENT)
     }
     fn fstat(&mut self, i: usize, fd: i32, buf: Va) -> i32 {
@@ -2520,6 +2469,8 @@ impl Runtime {
     fn stat_of_fd(&mut self, i: usize, fd: i32) -> Result<fs::Stat, i32> {
         let f = self.file(i, fd).ok_or(EBADF)?;
         let st = match &f.borrow().kind {
+            Kind::Text { path, .. } => Some(super::proc::node_stat(path, fs::S_IFREG | 0o444)),
+            Kind::Dir { path, .. } if path.starts_with("/proc") || path.starts_with("/sys") => Some(super::proc::node_stat(path, S_IFDIR | 0o555)),
             Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path).map(|st| fs::private(path, st)),
             Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
             // Sockets and pipes say what they are, as on Linux: a helper that
@@ -2833,7 +2784,7 @@ impl Runtime {
     }
     /// The pid and parent pid of process (i, s) (app `i`, or the vfork
     /// child in thread `s`), wherever vfork_swap has put them.
-    fn ident(&self, i: usize, s: Option<usize>) -> (u32, u32) {
+    pub(super) fn ident(&self, i: usize, s: Option<usize>) -> (u32, u32) {
         let Some(app) = self.apps[i].as_ref() else { return (0, 0) };
         let v_at = |s: usize| app.threads.get(s).and_then(|t| t.sig.vfork.as_deref());
         match s.and_then(v_at) {
@@ -2912,7 +2863,7 @@ impl Runtime {
         }
     }
     /// Every process: the apps, and the vfork children running in them.
-    fn processes(&self) -> Vec<(usize, Option<usize>)> {
+    pub(super) fn processes(&self) -> Vec<(usize, Option<usize>)> {
         let mut all = Vec::new();
         for (k, app) in self.apps.iter().enumerate() {
             let Some(app) = app else { continue };
@@ -4310,6 +4261,7 @@ impl Runtime {
             name: p.name.clone(),
             path: p.path.clone(),
             exe: p.exe.clone(),
+            args: p.args.clone(),
             space,
             cnode,
             threads: Vec::new(),
@@ -4417,6 +4369,7 @@ impl Runtime {
             self.k.release(r);
         }
         (t.wait, t.deadline) = (None, None);
+        let ran = core::mem::take(&mut t.sig.time).ran;
         let parent = v.parent_slot;
         // (A held app's parent keeps the answer until it runs: mod.rs `wake`.)
         if matches!(app.threads[parent].sig.waiting, signal::WaitFor::Vfork { child } if child == v.pid) {
@@ -4425,7 +4378,7 @@ impl Runtime {
         }
         if let Some(status) = status {
             self.ptys.ended(v.pid);
-            self.child_ended(i, v.pid, status);
+            self.child_ended(i, v.pid, status, ran);
         }
         Some(v)
     }
@@ -4438,10 +4391,11 @@ impl Runtime {
 
     /// An ended child's wait status reaches its parent `p`: a zombie for
     /// wait4 (none if the parent ignores SIGCHLD), waiting threads wake, and
-    /// the child's exit signal is raised.
-    fn child_ended(&mut self, p: usize, pid: u32, status: u32) {
+    /// the child's exit signal is raised. `ran`: the processor time it had.
+    fn child_ended(&mut self, p: usize, pid: u32, status: u32, ran: [u64; 2]) {
         let Some(app) = self.apps[p].as_mut() else { return };
         let Some(k) = app.sig.children.iter().position(|c| c.pid == pid) else { return };
+        signal::add(&mut app.sig.children_ran, ran);
         (app.sig.children[k].status, app.sig.children[k].change) = (Some(status), None);
         let es = app.sig.children[k].exit_signal;
         let a = app.sig.action(signal::SIGCHLD);
@@ -4498,17 +4452,18 @@ impl Runtime {
                     if signal::room_for_child(kept) {
                         kept.push(signal::Child { status: None, exit_signal: signal::SIGCHLD, ..*c });
                         if let Some(status) = status {
-                            rt.child_ended(r, c.pid, status);
+                            rt.child_ended(r, c.pid, status, [0; 2]);
                         }
                     }
                 });
             }
         }
         if ppid != 0 {
+            let ran = super::proc::ran_with_children(app, None);
             if let Some((p, None)) = self.find_pid(ppid) {
                 // A parent whose vfork child is mid-call gets it in its own fields.
                 let s = self.swapped_slot(p);
-                self.unswapped(p, s, |rt| rt.child_ended(p, pid, status));
+                self.unswapped(p, s, |rt| rt.child_ended(p, pid, status, ran));
             }
         }
         // Its end was all that tied a group to the session: the stopped ones in
@@ -4714,6 +4669,7 @@ impl Runtime {
                 self.k.release(r);
             }
             t.alive = false;
+            app.sig.thread_ended(&t.sig.time);
         }
         // (Its screen pages go back with the slot: release_objects.)
         app.surface = None;
@@ -4888,6 +4844,7 @@ impl Runtime {
             // The point of no return: the child leaves its parent's memory.
             let t = &mut self.apps[i].as_mut().unwrap().threads[slot];
             let (blocked, pending) = (t.sig.blocked, core::mem::take(&mut t.sig.pending));
+            let ran = core::mem::take(&mut t.sig.time);
             self.vfork_swap(i, slot);
             let Some(v) = self.vfork_end(i, slot, None) else { return Gone };
             let mut fds = v.fds;
@@ -4895,7 +4852,9 @@ impl Runtime {
             let mut sig = signal::Proc::new(v.ppid);
             (sig.kin, sig.actions, sig.children, sig.pending) = (v.kin, v.actions, v.children, v.pending);
             sig.exec_reset();
+            sig.thread_ended(&ran);
             let mut app = self.child_app(i, v.pid, space, cnode, sig);
+            app.args = super::procfs::cmdline(&args);
             (app.name, app.path, app.exe, app.fds, app.cwd, app.digest, app.new_hash, app.owner) = (name, path, exe, fds, v.cwd, digest, new_hash, owner);
             self.apps[j] = Some(app);
             self.exec_start(j, v.pid, loaded, blocked, pending, &program);
@@ -4922,6 +4881,7 @@ impl Runtime {
                 (app.space, app.cnode, app.threads) = (space, cnode, Vec::new());
                 Self::close_on_exec(&mut app.fds, &app.sig.cloexec);
                 app.sig.exec_reset();
+                app.args = super::procfs::cmdline(&args);
                 (app.name, app.path, app.exe, app.digest, app.new_hash, app.owner, app.exit_code) = (name, path, exe, digest, new_hash, owner, None);
                 self.apps[i] = Some(app);
                 self.exec_start(i, pid, loaded, blocked, pending, &program);

@@ -1,7 +1,8 @@
 //! Host tests for the Linux ABI pieces of the Open Runtime that have no
 //! kernel calls: signal.rs (dispositions, masks, queues, the rt_sigframe
 //! layout, the signal gate's offsets, timers, wait statuses, the kill rule,
-//! "#!" lines) and elf.rs (the loader's header checks, PT_INTERP). Run by
+//! "#!" lines), procfs.rs (/proc's texts and the book of processor time) and
+//! elf.rs (the loader's header checks, PT_INTERP). Run by
 //! `make test-unit`:
 //!     rustc --edition=2021 --test -O runtime/open/tests/abi_host.rs -o build/tests/abi/host
 #![allow(dead_code)]
@@ -9,6 +10,8 @@ extern crate alloc;
 
 #[path = "../signal.rs"]
 mod signal;
+#[path = "../procfs.rs"]
+mod procfs;
 #[path = "../elf.rs"]
 mod elf;
 #[path = "../vma.rs"]
@@ -409,16 +412,6 @@ fn apps_signal_only_themselves_and_their_descendants() {
     assert!(!may_signal(100, 300, &[200, 1]));
     assert!(!may_signal(300, 100, &[1]), "a child may not signal its parent");
     assert!(!may_signal(100, 101, &[1]), "nor one app another");
-}
-
-#[test]
-fn a_process_has_one_name_for_its_own_program() {
-    for path in ["/proc/self/exe", "/proc/42/exe"] {
-        assert!(names_exe(path, 42), "{path}");
-    }
-    for path in ["/proc/43/exe", "/proc/exe", "/proc/self/exe/x", "/proc/self/task/42/exe", "/tmp/self/exe"] {
-        assert!(!names_exe(path, 42), "{path}");
-    }
 }
 
 #[test]
@@ -950,16 +943,184 @@ fn an_orphan_that_went_with_its_parent_can_be_waited_for() {
     assert_eq!(wait_pick(&[child(status)], -1, 10, WEXITED), Ok(Some((0, signaled(SIGKILL, false)))), "wait4(-1) does not wait for ever");
 }
 
+// ---- procfs.rs ----
+
+const MS: u64 = 1_000_000;
+
+#[test]
+fn a_proc_path_names_a_process_and_one_of_its_threads() {
+    use procfs::split;
+    assert_eq!(split("/proc/self"), Some((None, None, "")));
+    assert_eq!(split("/proc/42"), Some((Some(42), None, "")));
+    assert_eq!(split("/proc/self/exe"), Some((None, None, "exe")));
+    assert_eq!(split("/proc/42/task"), Some((Some(42), None, "task")));
+    assert_eq!(split("/proc/42/task/43"), Some((Some(42), Some(43), "")));
+    assert_eq!(split("/proc/42/task/43/stat"), Some((Some(42), Some(43), "stat")));
+    assert_eq!(split("/proc/self/exe/x"), Some((None, None, "exe/x")), "no such file: files() has none with a /");
+    for path in ["/proc", "/proc/", "/proc/exe", "/proc/stat", "/proc/-1", "/proc/42/task/x", "/tmp/self/exe", "/processes/42"] {
+        assert_eq!(split(path), None, "{path}");
+    }
+}
+
+#[test]
+fn of_a_process_of_another_tree_only_what_a_list_needs_is_there() {
+    let names = |own, thread| procfs::files(own, thread).iter().map(|f| f.0).collect::<Vec<_>>();
+    assert_eq!(names(false, false), ["cmdline", "comm", "stat", "statm", "status", "task"], "no exe, cwd, descriptors or children");
+    assert_eq!(names(false, true), ["comm", "stat", "status"]);
+    assert!(names(false, false).iter().all(|n| names(true, false).contains(n)));
+    assert!(names(false, true).iter().all(|n| names(true, true).contains(n)));
+}
+
+fn task(process: &Process) -> procfs::Task<'_> {
+    let second = 1000 * MS;
+    procfs::Task {
+        process, id: process.pid, name: "a (long) program name", state: 'S', threads: 3, tty: (0x8800, 20),
+        ran: [2 * second, 3 * second + 9 * MS], children: [4 * second, 5 * second], space: 40960, held: 8192, core: 5,
+    }
+}
+
 #[test]
 fn a_stat_line_has_the_fields_where_linux_has_them() {
-    let line = stat_line(&table()[2], "a (long) program name", 'S', 3, (0x8803, 40));
+    let table = table();
+    let line = task(&table[2]).stat();
     let (head, rest) = line.trim_end().rsplit_once(')').unwrap();
     assert_eq!(head, "30 (a (long) progra");
     let fields: Vec<&str> = rest.split_whitespace().collect();
     // proc(5) counts from 1: state is field 3.
     let field = |n: usize| fields[n - 3];
     assert_eq!((field(3), field(4), field(5), field(6)), ("S", "20", "20", "20"));
-    assert_eq!((field(7), field(8)), ("34819", "40"), "the terminal, and the group in front there");
-    assert_eq!((field(20), field(22)), ("3", "123"), "threads, and the start in ticks");
+    assert_eq!((field(7), field(8)), ("34816", "20"), "the terminal and the group in front");
+    assert_eq!((field(14), field(15), field(16), field(17)), ("200", "300", "400", "500"), "user, system, children's");
+    assert_eq!((field(18), field(19), field(20), field(22)), ("20", "0", "3", "123"), "priority, nice, threads, start");
+    assert_eq!((field(23), field(24)), ("40960", "2"), "bytes, and pages of 4 KiB");
+    assert_eq!((field(38), field(39)), ("17", "5"), "SIGCHLD, and the core");
     assert_eq!(fields.len(), 50, "52 fields");
+}
+
+#[test]
+fn status_and_statm_say_the_same_as_stat() {
+    let table = table();
+    let t = procfs::Task { id: 31, ..task(&table[2]) };
+    let status = t.status(3, 4);
+    let line = |key: &str| status.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')).map(str::trim);
+    assert_eq!((line("Name"), line("Tgid"), line("Pid"), line("PPid")), (Some("a (long) progra"), Some("30"), Some("31"), Some("20")));
+    assert_eq!((line("State"), line("Threads"), line("TracerPid")), (Some("S (sleeping)"), Some("3"), Some("0")));
+    assert_eq!((line("VmSize"), line("VmRSS")), (Some("40 kB"), Some("8 kB")));
+    assert_eq!((line("FDSize"), line("Cpus_allowed_list"), line("Uid")), (Some("64"), Some("0-3"), Some("0\t0\t0\t0")), "getuid's answer");
+    assert_eq!(t.statm(), "10 2 0 0 0 0 0\n");
+}
+
+#[test]
+fn threads_that_want_to_run_share_their_core() {
+    let mut cores = procfs::Cores::default();
+    let (mut a, mut b, mut c) = (Time { core: 1, ..Time::default() }, Time { core: 1, ..Time::default() }, Time { core: 2, ..Time::default() });
+    cores.start(&mut a, 0);
+    cores.start(&mut c, 0);
+    cores.start(&mut b, 10 * MS); // a had 10 ms alone
+    cores.stop(&mut a, 30 * MS); // and 10 of the 20 with b
+    assert_eq!((a.ran, a.since), ([20 * MS, 0], None));
+    cores.stop(&mut b, 35 * MS);
+    assert_eq!(b.ran[0], 15 * MS, "10 with a, 5 alone");
+    cores.stop(&mut b, 40 * MS);
+    assert_eq!(b.ran[0], 15 * MS, "it was not running");
+    assert_eq!(cores.times(1, 50 * MS), [35 * MS, 0, 15 * MS]);
+    assert_eq!(cores.times(3, 50 * MS), [0, 0, 50 * MS]);
+    // While nothing calls, the book is brought up to date for who reads it.
+    cores.close(50 * MS);
+    cores.anew(&mut c, 2, true);
+    assert_eq!((c.ran[0], cores.times(2, 50 * MS)), (50 * MS, [50 * MS, 0, 0]));
+    // It moves to another core, and what it had comes along.
+    cores.close(60 * MS);
+    cores.anew(&mut c, 1, true);
+    cores.stop(&mut c, 65 * MS);
+    assert_eq!(c.ran[0], 65 * MS);
+    assert_eq!((cores.times(1, 65 * MS)[0], cores.times(2, 65 * MS)[0]), (40 * MS, 60 * MS));
+}
+
+#[test]
+fn on_the_runtimes_own_core_a_program_runs_while_the_runtime_sleeps() {
+    let mut cores = procfs::Cores::default();
+    let mut t = Time::default();
+    cores.start(&mut t, 0);
+    cores.slept = 30 * MS;
+    cores.stop(&mut t, 100 * MS);
+    assert_eq!(t.ran[0], 30 * MS);
+    assert_eq!(cores.times(0, 100 * MS), [30 * MS, 70 * MS, 0]);
+    cores.slept = 80 * MS;
+    cores.close(150 * MS);
+    assert_eq!(cores.times(0, 150 * MS), [30 * MS, 70 * MS, 50 * MS], "asleep, and nobody wanted to run");
+}
+
+#[test]
+fn a_thread_that_ends_in_its_call_leaves_no_trace_in_the_book() {
+    let mut cores = procfs::Cores::default();
+    let mut gone = Time { core: 1, ..Time::default() };
+    cores.start(&mut gone, 0);
+    // Killed while it ran: the runtime closes the book and puts the living back.
+    let mut left = Time { core: 1, ..Time::default() };
+    cores.close(10 * MS);
+    cores.anew(&mut left, 1, true);
+    cores.stop(&mut left, 30 * MS);
+    assert_eq!(left.ran[0], 20 * MS, "it had the core alone");
+}
+
+#[test]
+fn the_load_follows_linux() {
+    let mut load = 0;
+    let after = |load: &mut u32, times: usize, running: u32| {
+        for _ in 0..times {
+            *load = procfs::next_load(*load, 1884, running);
+        }
+        f64::from(*load) / 2048.0
+    };
+    // One busy thread for a minute: 1 - 1/e; for ten: 1. Then a minute of nothing.
+    assert!((after(&mut load, 12, 1) - 0.632).abs() < 0.01);
+    assert_eq!(after(&mut load, 120, 1), 1.0);
+    assert!((after(&mut load, 12, 0) - 0.368).abs() < 0.01);
+    assert_eq!(after(&mut load, 200, 0), 0.0);
+    let mut cores = procfs::Cores::default();
+    cores.start(&mut Time { core: 1, ..Time::default() }, 0);
+    for now in 0..60 {
+        cores.count_load(now * 1000 * MS);
+    }
+    assert!((f64::from(cores.load[0]) / 2048.0 - 0.632).abs() < 0.01, "every 5 s, however often it is asked");
+}
+
+#[test]
+fn the_texts_of_the_system_are_as_linux_writes_them() {
+    let s = 1000 * MS;
+    let cores = [[s, 2 * s, 7 * s], [3 * s, 0, 7 * s]];
+    let stat = procfs::stat(&cores, 1_700_000_000, 9, 2);
+    let lines: Vec<&str> = stat.lines().collect();
+    assert_eq!(&lines[..3], ["cpu  400 0 200 1400 0 0 0 0 0 0", "cpu0 100 0 200 700 0 0 0 0 0 0", "cpu1 300 0 0 700 0 0 0 0 0 0"]);
+    assert_eq!(&lines[3..], ["intr 0", "ctxt 0", "btime 1700000000", "processes 9", "procs_running 2", "procs_blocked 0"]);
+    assert_eq!(procfs::uptime(10 * s + 50 * MS, &cores), "10.05 14.00\n");
+    assert_eq!(procfs::loadavg([2048, 1024, 0], 1, 30, 117), "1.00 0.50 0.00 1/30 117\n");
+    let memory = procfs::meminfo(1_048_576, 500_000, 3000, 1000);
+    assert!(memory.starts_with("MemTotal:        1048576 kB\nMemFree:          500000 kB\nMemAvailable:     501000 kB\n"), "{memory}");
+    assert!(memory.contains("\nCached:             3000 kB\n") && memory.contains("\nSwapTotal:             0 kB\n"), "{memory}");
+}
+
+#[test]
+fn a_command_line_is_cut_at_4_kib() {
+    let line = |args: &[&str]| procfs::cmdline(&args.iter().map(|a| String::from(*a)).collect::<Vec<_>>());
+    assert_eq!(line(&["ls", "", "-l a"]), "ls\0\0-l a\0");
+    assert_eq!(line(&[]), "");
+    let long = line(&["cat", &"\u{e9}".repeat(3000), "more"]);
+    assert!(long.len() <= 4096 && long.len() > 4090 && long.starts_with("cat\0\u{e9}"));
+}
+
+#[test]
+fn sys_has_the_cores_and_nothing_else() {
+    use procfs::sys;
+    let dir = |path: &str| sys(path, 4).unwrap().unwrap().into_iter().map(|e| e.0).collect::<Vec<_>>();
+    assert_eq!(dir("/sys"), ["devices"]);
+    assert_eq!(dir("/sys/devices/system"), ["cpu"]);
+    assert_eq!(dir("/sys/devices/system/cpu"), ["cpu0", "cpu1", "cpu2", "cpu3", "online", "possible", "present"]);
+    assert!(dir("/sys/devices/system/cpu/cpu3").is_empty());
+    assert_eq!(sys("/sys/devices/system/cpu/online", 4), Some(Err("0-3\n".into())));
+    assert_eq!(sys("/sys/devices/system/cpu/online", 1), Some(Err("0\n".into())));
+    for path in ["/system", "/sys/block", "/sys/devices/system/cpu/cpu4", "/sys/devices/system/cpu/cpu03", "/sys/devices/system/cpu/"] {
+        assert_eq!(sys(path, 4), None, "{path}");
+    }
 }
