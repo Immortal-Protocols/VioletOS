@@ -139,6 +139,12 @@ fn sort_networks(nets: &mut [Network], state: &wifi::State) {
     nets.sort_by_cached_key(|n| (!state.is_joined(n), std::cmp::Reverse(n.bars()), n.name().to_lowercase(), n.id));
 }
 
+/// Whether two entries of the list are one network to a tap: Radio's access point, by its name
+/// and security.
+fn same_network(a: &Network, b: &Network) -> bool {
+    (a.id, &a.ssid, a.security) == (b.id, &b.ssid, b.security)
+}
+
 fn one_tap(security: Security, saved: Option<Secret>) -> Option<Secret> {
     match (security, saved) {
         (Security::Open, _) => Some(Secret::Open),
@@ -196,6 +202,9 @@ struct Touch {
     last: (i32, i32),
     scroll0: i32,
     dragging: bool,
+    /// The network on the row the finger came down on. The list is put in order again, or
+    /// scanned anew, while a finger rests on it: the lift chooses this network or none.
+    net: Option<Network>,
 }
 
 pub struct App {
@@ -566,7 +575,20 @@ impl App {
             }
             changed = true;
         }
+        // The list may have been put in order again, or scanned anew, under a resting finger: a
+        // row pressed for one network is not pressed for the one that has taken its place.
+        if let (Some(Hit::Row(i)), Some(t)) = (self.pressed, &self.touch) {
+            if !self.row_is(i, t.net.as_ref()) {
+                self.pressed = None;
+                changed = true;
+            }
+        }
         changed
+    }
+
+    /// Whether row `i` of the list is still `net`, the network a finger came down on.
+    fn row_is(&self, i: usize, net: Option<&Network>) -> bool {
+        matches!((self.nets.get(i), net), (Some(now), Some(then)) if same_network(now, then))
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<Hit> {
@@ -797,7 +819,7 @@ impl App {
         match kind {
             TOUCH_DOWN => {
                 let scroll0 = if matches!(self.page, Page::Details { .. }) { self.detail_scroll } else { self.scroll };
-                self.touch = Some(Touch { start: (x, y), last: (x, y), scroll0, dragging: false });
+                self.touch = Some(Touch { start: (x, y), last: (x, y), scroll0, dragging: false, net: None });
                 if on_keys {
                     self.keyboard.pressed = self.keyboard.key_at(x, y);
                     // every key of the keyboard is felt as it goes down (keyboard.js)
@@ -810,6 +832,9 @@ impl App {
                     }
                 } else {
                     self.pressed = self.hit(x, y);
+                    if let (Some(Hit::Row(i)), Some(t)) = (self.pressed, &mut self.touch) {
+                        t.net = self.nets.get(i).cloned();
+                    }
                     // the back key (square) and Join (strong) are felt as they go down
                     if matches!(self.pressed, Some(Hit::Home | Hit::Connect)) {
                         violet::faceplate::feel::haptic("press");
@@ -858,7 +883,12 @@ impl App {
                 }
                 let Some(t) = self.touch.take() else { return };
                 if let Some(h) = self.pressed.take() {
-                    if !t.dragging && self.hit(t.last.0, t.last.1) == Some(h) {
+                    // (a row: only for the network it was pressed for, wherever the list has it now)
+                    let stands = match h {
+                        Hit::Row(i) => self.row_is(i, t.net.as_ref()),
+                        _ => true,
+                    };
+                    if !t.dragging && stands && self.hit(t.last.0, t.last.1) == Some(h) {
                         self.activate(h);
                     }
                 }
@@ -995,6 +1025,72 @@ mod tests {
         again.reverse();
         sort_networks(&mut again, &wifi::State { connected: 99, ssid: b"Cafe".to_vec(), ..Default::default() });
         assert_eq!(names(&again), names(&nets));
+    }
+
+    /// The list is put in order again when the joined network changes, and scanned anew when a
+    /// scan ends, and either can happen while a finger rests on a row. The lift chooses the
+    /// network the finger came down on or none: never the one that took its row.
+    #[test]
+    fn a_tap_never_chooses_the_network_that_took_the_pressed_rows_place() {
+        let _l = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("switchStyle", "soft")]));
+        let at = |id: u32, name: &str, rssi: i8| Network { id, channel: 6, rssi: Some(rssi), security: Security::Wpa2, ssid: name.as_bytes().to_vec() };
+        // Home is joined and leads the list, though Cafe is the stronger.
+        let listed = || {
+            let mut app = App { nets: vec![at(1, "Cafe", -40), at(2, "Home", -80), at(3, "Loft", -85)], state: wifi::State { connected: 2, ..Default::default() }, ..App::new() };
+            app.sort();
+            assert_eq!(app.nets.iter().map(|n| n.name()).collect::<Vec<_>>(), ["Home", "Cafe", "Loft"]);
+            app
+        };
+        let middle = |app: &App, i: usize| {
+            let r = ui::row_rect(i, app.scroll);
+            ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+        };
+        // A tap on the joined network's row with the list at rest opens its page.
+        let mut app = listed();
+        let (x, y) = middle(&app, 0);
+        app.touch(TOUCH_DOWN, x, y);
+        assert_eq!(app.pressed, Some(Hit::Row(0)));
+        app.touch(TOUCH_UP, x, y);
+        assert!(matches!(&app.page, Page::Details { net } if net.name() == "Home"));
+        // The same tap with the link lost between the press and the lift (no runtime here: Wi-Fi
+        // reads as not joined): Cafe takes the first row, and is neither pressed nor chosen.
+        let mut app = listed();
+        app.touch(TOUCH_DOWN, x, y);
+        assert!(app.refresh(), "the list changed on screen");
+        assert_eq!(app.nets[0].name(), "Cafe");
+        assert_eq!(app.pressed, None, "the row is another network's now");
+        app.touch(TOUCH_UP, x, y);
+        assert!(matches!(app.page, Page::List), "nothing was chosen: not Cafe's password page");
+        // A scan that ends under the finger and finds other networks: the same.
+        let mut app = listed();
+        app.touch(TOUCH_DOWN, x, y);
+        (app.scanning, app.state.busy) = (true, Some("scanning".into()));
+        app.refresh();
+        assert_eq!((app.pressed, app.nets.len()), (None, 0));
+        app.touch(TOUCH_UP, x, y);
+        assert!(matches!(app.page, Page::List));
+        // The lift checks for itself too, however the list came to change.
+        let mut app = listed();
+        app.touch(TOUCH_DOWN, x, y);
+        app.nets.swap(0, 1);
+        app.touch(TOUCH_UP, x, y);
+        assert!(matches!(app.page, Page::List));
+        // A refresh that leaves the row's network where it was leaves the tap alone: one that
+        // reads the same after a scan (another signal), and one on a list that did not change.
+        let mut app = listed();
+        app.touch(TOUCH_DOWN, x, y);
+        app.nets[0].rssi = Some(-60);
+        app.touch(TOUCH_UP, x, y);
+        assert!(matches!(&app.page, Page::Details { net } if net.name() == "Home"));
+        let mut app = App { state: wifi::State::default(), ..listed() };
+        app.sort();
+        let (x, y) = middle(&app, 1);
+        app.touch(TOUCH_DOWN, x, y);
+        assert!(!app.refresh());
+        assert_eq!(app.pressed, Some(Hit::Row(1)));
+        app.touch(TOUCH_UP, x, y);
+        assert!(matches!(&app.page, Page::Password { net, .. } if net.name() == "Home"), "{:?}", app.nets[1].name());
     }
 
     #[test]
