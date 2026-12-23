@@ -1843,6 +1843,11 @@ impl Runtime {
     }
 
     fn read(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> Outcome {
+        // No bytes asked of a pipe or a socket: 0 at once, whatever there is to read, as Linux answers. A program
+        // that fills a buffer to its end asks so (toybox's wget, for a header), and would wait here for good.
+        if len == 0 && self.file(i, fd).is_some_and(|f| matches!(f.borrow().kind, Kind::Pipe { write: false, .. } | Kind::Tcp { .. } | Kind::Udp { .. })) {
+            return Done(0);
+        }
         let r = self.read_now(i, fd, buf, len);
         if r != EAGAIN {
             return Done(r);

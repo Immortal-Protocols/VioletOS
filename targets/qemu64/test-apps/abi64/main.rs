@@ -14,6 +14,7 @@
 //! call takes its signal too. A supervisor (the program started again through
 //! /proc/self/exe, in a session of its own) finds what its command started
 //! through /proc and ends the group.
+use std::os::fd::AsRawFd;
 use std::os::unix::thread::{JoinHandleExt, RawPthread};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -197,6 +198,9 @@ fn main() {
     let echo = std::net::TcpStream::connect("bridge-echo.test:7").and_then(|mut s| {
         use std::io::{Read, Write};
         s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        if unsafe { read(s.as_raw_fd(), [0u8; 1].as_mut_ptr().cast(), 0) } != 0 {
+            return Err(std::io::Error::other("a read of no bytes waited for some"));
+        }
         s.write_all(b"through the bridge")?;
         let mut back = Vec::new();
         s.read_to_end(&mut back)?;
@@ -237,6 +241,7 @@ fn spinner() {
 
 /// A thread waiting in a read that nothing will answer takes a signal sent to
 /// it: the handler runs and the read ends with EINTR (syscall.rs `interrupt`).
+/// A read of no bytes does not wait at all.
 fn waiter() {
     let mut ends = [0i32; 2];
     let act = SigAction { flags: 0, ..handler(on_usr1 as *const () as usize) };
@@ -245,6 +250,7 @@ fn waiter() {
         pipe(ends.as_mut_ptr());
     }
     let from = ends[0];
+    println!("abi64: a read of no bytes from an empty pipe returned {}", unsafe { read(from, [0u8; 1].as_mut_ptr().cast(), 0) });
     let before = HITS.load(Ordering::SeqCst);
     let t = std::thread::spawn(move || {
         let got = unsafe { read(from, [0u8; 1].as_mut_ptr().cast(), 1) };

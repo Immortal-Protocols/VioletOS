@@ -607,6 +607,7 @@ AARCH64_ABI = [
     "abi64: missing program refused true",
     "abi64: /data marker kept true read back true",
     "abi64: a thread spinning in user code took its signal true",
+    "abi64: a read of no bytes from an empty pipe returned 0",
     "abi64: a thread waiting in a read took its signal 1 time and the read ended true",
     "abi64: a supervisor leads its session true, found the orphan true, ended the group true",
     "abi64: fork while another thread writes: 5 of 5 children saw one instant",
