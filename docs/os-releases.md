@@ -19,12 +19,7 @@ Aim for a candidate every week or two. The release maintainer records the source
 
 ## Before production
 
-Record a pass for **each** supported handset, Moto G Pure (`ellis`) and Moto G Play 2024 (`fogona`). Use test phones with the previous stable build and representative saved data.
-
-- [ ] Install the signed candidate over the previous stable version by OTA. Verify the expected version and slot, successful trial and normal reboot.
-- [ ] Check saved files, settings, Wi-Fi reconnect and lock/unlock after reboot.
-- [ ] Exercise Home, touch, display, audio, networking, sleep and wake. Repeat the checks identified in hardware-sensitive PRs and test fixes for reported regressions.
-- [ ] Record results by board and resolve release blockers. For dedicated G Play handoffs, also complete [dual-slot acceptance](fogona-acceptance.md).
+Run the [on-device test plan](on-device-test-plan.md) on the Moto G Pure and Moto G Play 2024. Copy the result table into the release issue. Hold production until both phones pass, including the signed upgrade from stable, data preservation, a second boot and targeted regression checks. Dedicated G Play handoffs also require [dual-slot acceptance](fogona-acceptance.md).
 
 ## Publishing and hotfixes
 
