@@ -13,8 +13,11 @@
 //! another app's fsync does not hold this app's calls. A thread waiting in a
 //! call takes its signal too. A supervisor (the program started again through
 //! /proc/self/exe, in a session of its own) finds what its command started
-//! through /proc and ends the group.
+//! through /proc and ends the group. A program in a terminal of its own reads
+//! what is typed there and hears of its ^C.
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::thread::{JoinHandleExt, RawPthread};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,6 +48,7 @@ extern "C" {
     fn getsid(pid: i32) -> i32;
     fn getpgid(pid: i32) -> i32;
     fn prctl(option: i32, ...) -> i32;
+    fn ioctl(fd: i32, request: i32, ...) -> i32;
     fn _exit(code: i32) -> !;
 }
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -94,7 +98,6 @@ fn main() {
     // Another process with 192 KiB for /data (within its quota, a quarter
     // of the test volume): whether its fsync worked and how long it took, in µs.
     if std::env::args().nth(1).as_deref() == Some("syncer") {
-        use std::io::Write;
         let mut f = std::fs::File::create("/data/abi64.sync").expect("create");
         f.write_all(&vec![0x5a; 192 * 1024]).expect("write");
         let start = Instant::now();
@@ -131,6 +134,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("wait") {
         std::thread::sleep(Duration::from_secs(20));
         std::process::exit(0);
+    }
+    if std::env::args().nth(1).as_deref() == Some("typed") {
+        typed();
     }
     unsafe {
         signal(10, on_usr1 as *const () as usize);
@@ -173,7 +179,6 @@ fn main() {
     // these bytes on the raw disk, where the encrypted volume must not show them.
     let marker = b"VIOLET-PLAINTEXT-MARKER-abi64-0123456789";
     let kept = std::fs::File::create("/data/abi64").and_then(|mut f| {
-        use std::io::Write;
         f.write_all(marker)?;
         f.sync_all()
     });
@@ -183,6 +188,7 @@ fn main() {
     waiter();
     let out = Command::new("/proc/self/exe").arg("supervise").output();
     println!("abi64: {}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
+    println!("abi64: a program in a terminal said {:?}", in_a_terminal().unwrap_or_else(|e| e.to_string()));
     fork_while_writing();
     sync_beside();
     let refused = |mode: &str, alive: &str| {
@@ -196,7 +202,6 @@ fn main() {
     // it alone maps (the emulator's host relay serves them: test_system.py
     // maps the name to an echo server on the Mac).
     let echo = std::net::TcpStream::connect("bridge-echo.test:7").and_then(|mut s| {
-        use std::io::{Read, Write};
         s.set_read_timeout(Some(Duration::from_secs(10)))?;
         if unsafe { read(s.as_raw_fd(), [0u8; 1].as_mut_ptr().cast(), 0) } != 0 {
             return Err(std::io::Error::other("a read of no bytes waited for some"));
@@ -285,6 +290,56 @@ fn supervise() -> ! {
     let mut status = 0;
     let reaped = unsafe { waitpid(orphan, &mut status, 0) } == orphan;
     println!("a supervisor leads its session {own}, found the orphan {found}, ended the group {}", sent == 0 && reaped && status == 15);
+    std::process::exit(0);
+}
+
+/// A terminal (runtime/open/pty.rs) and this program started in it: what comes
+/// out at the master for a line and a ^C typed there, until it has ended.
+fn in_a_terminal() -> std::io::Result<String> {
+    let mut master = std::fs::File::options().read(true).write(true).open("/dev/ptmx")?;
+    let (unlock, mut number, size) = (0i32, 0i32, [24u16, 80, 0, 0]);
+    unsafe {
+        ioctl(master.as_raw_fd(), 0x4004_5431, &unlock); // TIOCSPTLCK
+        ioctl(master.as_raw_fd(), 0x8004_5430u32 as i32, &mut number); // TIOCGPTN
+        ioctl(master.as_raw_fd(), 0x5414, &size); // TIOCSWINSZ
+    }
+    let mut child = {
+        // (This program's own hold on the slave ends with the block.)
+        let slave = std::fs::File::options().read(true).write(true).custom_flags(0o400).open(format!("/dev/pts/{number}"))?; // O_NOCTTY
+        Command::new("/proc/self/exe").arg("typed").stdin(slave.try_clone()?).stdout(slave.try_clone()?).stderr(slave).spawn()?
+    };
+    let (mut said, mut buf) = (Vec::new(), [0u8; 256]);
+    let mut keys = [&b"hellp\x7fo\r"[..], b"\x03"].into_iter();
+    // (The end of a terminal is EIO.)
+    while let Ok(n) = master.read(&mut buf) {
+        said.extend(&buf[..n]);
+        if said.ends_with(b"> ") {
+            master.write_all(keys.next().unwrap_or(b"\x04"))?;
+        }
+    }
+    child.wait()?;
+    Ok(String::from_utf8_lossy(&said).into_owned())
+}
+/// The program in it, in a session of its own: the terminal's size, the line
+/// it reads, and what ends its next read.
+fn typed() -> ! {
+    let mut size = [0u16; 4];
+    let act = SigAction { flags: 0, ..handler(on_usr1 as *const () as usize) };
+    unsafe {
+        sigaction(2, &act, std::ptr::null_mut());
+        setsid();
+        ioctl(0, 0x540e, 0); // TIOCSCTTY
+        ioctl(0, 0x5413, &mut size); // TIOCGWINSZ
+    }
+    let mut line = String::new();
+    print!("{}x{}> ", size[0], size[1]);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stdin().read_line(&mut line);
+    print!("{line:?}> ");
+    let _ = std::io::stdout().flush();
+    let got = unsafe { read(0, [0u8; 1].as_mut_ptr().cast(), 1) };
+    let why = std::io::Error::last_os_error().kind();
+    println!("{got} {why:?} {}", HITS.load(Ordering::SeqCst));
     std::process::exit(0);
 }
 
