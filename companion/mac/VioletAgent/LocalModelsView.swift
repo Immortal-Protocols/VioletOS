@@ -1002,7 +1002,7 @@ struct AgentModelDetailsView: View {
                 onResumeInstall: model.resumeInstall,
                 onRetryInstall: model.retryInstall,
                 onStartModel: model.startModel,
-                canChooseBuilder: !AppDelegate.shared.isLocalOnlyMode && (model.codexSignIn == .signedIn || model.antigravitySignIn == .signedIn),
+                canChooseBuilder: !AppDelegate.shared.isLocalOnlyMode && (model.codexSignIn == .signedIn || model.claudeSignIn == .signedIn || model.antigravitySignIn == .signedIn),
                 defaultCloudName: AppDelegate.shared.effectiveCloudProvider.displayName,
                 onRefresh: { model.refreshLocalModels(forceProbe: true) }
             )
@@ -1041,7 +1041,7 @@ struct HostLocalModelsView: View {
                 onResumeInstall: host.resumeInstall,
                 onRetryInstall: host.retryInstall,
                 onStartModel: host.startModel,
-                canChooseBuilder: !host.isLocalOnlyMode && (host.codexConnected || host.antigravitySignIn == .signedIn),
+                canChooseBuilder: !host.isLocalOnlyMode && (host.codexConnected || host.claudeSignIn == .signedIn || host.antigravitySignIn == .signedIn),
                 defaultCloudName: host.effectiveCloudProvider.displayName,
                 onRefresh: { host.refreshLocalModels(forceProbe: true) }
             ),

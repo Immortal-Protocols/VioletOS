@@ -317,11 +317,25 @@ struct BroRuntimeSnapshot: Equatable, Sendable {
 
 /// User-selectable default cloud agent for app builds, Mac chat, and phone app Q&A.
 enum CloudProviderDefault: String, Codable, CaseIterable, Equatable, Sendable {
-    case codex, antigravity
+    case codex, claude, antigravity
 
     static let preferenceKey = "models.defaultCloudProvider"
 
-    var displayName: String { self == .antigravity ? "Google Antigravity" : "ChatGPT" }
+    var displayName: String {
+        switch self {
+        case .codex: return "ChatGPT"
+        case .claude: return "Claude Code"
+        case .antigravity: return "Google Antigravity"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .codex: return "ChatGPT"
+        case .claude: return "Claude Code"
+        case .antigravity: return "Antigravity"
+        }
+    }
 
     static func saved(in defaults: UserDefaults = AgentIsolation.defaults) -> Self? {
         defaults.string(forKey: preferenceKey).flatMap(Self.init(rawValue:))
@@ -329,19 +343,22 @@ enum CloudProviderDefault: String, Codable, CaseIterable, Equatable, Sendable {
 
     /// Resolves the active default cloud provider: respects the saved preference when signed in,
     /// otherwise falls back to whichever cloud account IS signed in (never forcing an unconnected ChatGPT).
-    static func effective(preferred: Self?, codexSignedIn: Bool, antigravitySignedIn: Bool) -> Self {
-        if let preferred {
-            if preferred == .antigravity && antigravitySignedIn { return .antigravity }
-            if preferred == .codex && codexSignedIn { return .codex }
+    static func effective(preferred: Self?, codexSignedIn: Bool, antigravitySignedIn: Bool, claudeSignedIn: Bool = false) -> Self {
+        func signedIn(_ p: Self) -> Bool {
+            switch p {
+            case .codex: return codexSignedIn
+            case .claude: return claudeSignedIn
+            case .antigravity: return antigravitySignedIn
+            }
         }
-        if antigravitySignedIn && !codexSignedIn { return .antigravity }
-        if codexSignedIn && !antigravitySignedIn { return .codex }
+        if let preferred, signedIn(preferred) { return preferred }
+        for candidate in [Self.codex, .claude, .antigravity] where signedIn(candidate) { return candidate }
         return preferred ?? .codex
     }
 }
 
 enum AppBuilderChoice {
-    case local, codex, antigravity
+    case local, codex, claude, antigravity
 
     static let preferenceKey = "models.useLocalAppBuilder"
 
@@ -352,15 +369,21 @@ enum AppBuilderChoice {
     static func select(
         codexSignedIn: Bool,
         antigravitySignedIn: Bool,
+        claudeSignedIn: Bool = false,
         defaultCloud: CloudProviderDefault,
         preferLocal: Bool
     ) -> Self {
-        guard !preferLocal, codexSignedIn || antigravitySignedIn else { return .local }
-        return CloudProviderDefault.effective(
+        guard !preferLocal, codexSignedIn || antigravitySignedIn || claudeSignedIn else { return .local }
+        switch CloudProviderDefault.effective(
             preferred: defaultCloud,
             codexSignedIn: codexSignedIn,
-            antigravitySignedIn: antigravitySignedIn
-        ) == .antigravity ? .antigravity : .codex
+            antigravitySignedIn: antigravitySignedIn,
+            claudeSignedIn: claudeSignedIn
+        ) {
+        case .codex: return .codex
+        case .claude: return .claude
+        case .antigravity: return .antigravity
+        }
     }
 }
 
@@ -380,6 +403,7 @@ enum AppModelBackendSnapshot: Equatable, Sendable {
     case none
     case localChat(port: Int)
     case codex
+    case claude
     case antigravity
 }
 
@@ -1153,11 +1177,15 @@ enum LocalModelInventory {
         let activeTask: String?
         let detail: String?
 
-        if b.choice == .codex || b.choice == .antigravity {
+        if b.choice == .codex || b.choice == .claude || b.choice == .antigravity {
             state = .off
             isLoaded = false
             activeTask = nil
-            detail = b.choice == .antigravity ? "Inactive · builds routed to Google Antigravity" : "Inactive · builds routed to ChatGPT"
+            switch b.choice {
+            case .antigravity: detail = "Inactive · builds routed to Google Antigravity"
+            case .claude: detail = "Inactive · builds routed to Claude Code"
+            default: detail = "Inactive · builds routed to ChatGPT"
+            }
         } else if b.building {
             state = .running
             isLoaded = true
@@ -1228,6 +1256,9 @@ enum LocalModelInventory {
         case .codex:
             identifier = m.modelLabel ?? "ChatGPT (Codex)"
             backend = "Codex CLI (cloud)"
+        case .claude:
+            identifier = m.modelLabel ?? "Claude Code"
+            backend = "Claude Code CLI (cloud)"
         case .antigravity:
             identifier = m.modelLabel ?? "Google Antigravity"
             backend = "Antigravity CLI (cloud)"
@@ -1263,6 +1294,11 @@ enum LocalModelInventory {
                 isLoaded = false
                 activeTask = nil
                 detail = "Routed to ChatGPT (Codex)"
+            case .claude:
+                state = .ready
+                isLoaded = false
+                activeTask = nil
+                detail = "Routed to Claude Code"
             case .antigravity:
                 state = .ready
                 isLoaded = false
