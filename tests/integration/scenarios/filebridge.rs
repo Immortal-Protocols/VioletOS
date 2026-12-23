@@ -420,6 +420,58 @@ fn twin_storage_boundary_tracks_home_layout_and_settings() {
     assert!(!rt.fs.take_settings_dirty());
 }
 
+/// chmod, umask and touch: a file's mode and time, and a folder's mode, are
+/// on the volume, whatever was done to their names meanwhile.
+#[test]
+fn modes_and_times_are_kept() {
+    let (mut rt, b) = fb::phone(vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let seen = |rt: &fb::Runtime, p: &str| rt.fs.stat_as(&me, p).map(|s| (s.mode, s.mtime));
+    assert_eq!(rt.fs.mkdir_mode_as(&me, "/data/notes", Some(0o750)), Ok(()));
+    let big = vec![7u8; 66_000];
+    for (p, mode, data) in [("run", 0o755, &b"#!/bin/sh"[..]), ("key", 0o600, b"secret"), ("big", 0o644, &big), ("gone", 0o640, b"old")] {
+        let p = format!("/data/notes/{p}");
+        assert!(rt.fs.create_mode_as(&me, &p, true, true, 5, Some(mode)));
+        for (k, part) in data.chunks(32 * 1024).enumerate() {
+            assert!(rt.fs.write_as(&me, &p, k as u64 * 32 * 1024, false, part, 5).is_ok());
+        }
+    }
+    // A file that is there keeps its mode when it is opened to be made.
+    assert!(rt.fs.create_mode_as(&me, "/data/notes/key", true, true, 5, Some(0o666)) && rt.fs.write_as(&me, "/data/notes/key", 0, false, b"secret", 5).is_ok());
+    assert!(fb::data::sync(&mut rt.fs));
+    // Now they change alone, one after a rename that is not sent yet, one before it, and one whose bytes are on the volume only.
+    assert_eq!(b.borrow().server.fs.remote_size("/data/notes/big"), Some(big.len() as u64));
+    let was = b.borrow().seen.len();
+    assert_eq!(rt.fs.set_attr_as(&me, "/data/notes/big", Some(0o444), Some(9)), Ok(()));
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/run", "/data/notes/ran"), Ok(()));
+    assert_eq!(rt.fs.set_attr_as(&me, "/data/notes/ran", Some(0o711), None), Ok(()));
+    assert_eq!(rt.fs.set_attr_as(&me, "/data/notes/key", Some(0o400), Some(3)), Ok(()));
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/key", "/data/notes/key2"), Ok(()));
+    assert_eq!(rt.fs.unlink_as(&me, "/data/notes/gone", false), Ok(()));
+    assert!(rt.fs.create_mode_as(&me, "/data/notes/gone", true, true, 6, Some(0o666)) && rt.fs.write_as(&me, "/data/notes/gone", 0, false, b"old", 6).is_ok());
+    assert_eq!(rt.fs.mkdir_mode_as(&me, "/data/notes/dir", Some(0o777)), Ok(()));
+    assert_eq!(rt.fs.set_attr_as(&me, "/data/notes", Some(0o700), None), Ok(()));
+    for p in ["/data/notes/none", "/data/weather"] {
+        assert_eq!(rt.fs.set_attr_as(&me, p, Some(0o700), None), Err(ENOENT), "{p}");
+    }
+    assert!(b.borrow().seen.len() > was);
+    let now = |rt: &fb::Runtime| ["", "/ran", "/key2", "/big", "/gone", "/dir"].map(|p| seen(rt, &format!("/data/notes{p}")));
+    let want = [Some((0o040700, 0)), Some((0o100711, 5)), Some((0o100400, 3)), Some((0o100444, 9)), Some((0o100666, 6)), Some((0o040777, 0))];
+    assert_eq!(now(&rt), want);
+    assert!(fb::data::sync(&mut rt.fs));
+    fb::restart(&b, &mut rt);
+    assert_eq!(now(&rt), want);
+    assert_eq!(rt.fs.read_at_as(&me, "/data/notes/big", 65_990, 64).as_deref(), Some(&big[..10]));
+    // Between /data and /tmp a file keeps its mode, as mv has it.
+    assert_eq!(rt.fs.rename_as(&me, "/data/notes/ran", "/tmp/ran"), Ok(()));
+    assert_eq!(rt.fs.stat("/tmp/ran").map(|s| s.mode), Some(0o100711));
+    assert_eq!(rt.fs.rename_as(&me, "/tmp/ran", "/data/notes/back"), Ok(()));
+    assert_eq!(seen(&rt, "/data/notes/back").map(|s| s.0), Some(0o100711));
+    // A volume of before says 0644 of every file: not to be read by others, and to be run as it always could.
+    b.borrow_mut().server.fs.loaded_mode("/data/notes/back", 0o644);
+    assert_eq!(seen(&rt, "/data/notes/back").map(|s| s.0), Some(0o100700));
+}
+
 /// Programs put a folder together under a passing name and then move it into
 /// place (a session of fx, a checkout of git), and `mv` moves folders.
 #[test]

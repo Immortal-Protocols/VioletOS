@@ -883,7 +883,7 @@ fn aarch64_programs_keep_their_whole_addresses() {
 /// Shell 10 with a supervisor 20 (a session of its own, takes orphans) whose
 /// command 30 started 40; job 50 leads its own group; 90 is another app.
 fn table() -> Vec<Process> {
-    let p = |pid, ppid, group, session, reaper| Process { pid, ppid, kin: Kin { group, session, reaper, apart: false, born: 1_230_000_000 } };
+    let p = |pid, ppid, group, session, reaper| Process { pid, ppid, kin: Kin { group, session, reaper, apart: false, born: 1_230_000_000, umask: signal::Umask(0o027) } };
     vec![p(10, 0, 10, 10, false), p(20, 10, 20, 20, true), p(30, 20, 20, 20, false), p(40, 30, 20, 20, false), p(50, 10, 50, 10, false), p(60, 10, 10, 10, false), p(90, 0, 90, 90, false)]
 }
 

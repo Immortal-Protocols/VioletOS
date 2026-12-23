@@ -65,13 +65,15 @@ pub const STAT: u32 = 10;
 /// At most DATA_MAX bytes from words [offset low, high] into the window:
 /// `value` how many.
 pub const READ: u32 = 11;
-/// open()'s part: `value` bit 0 make it, bit 1 empty it; words [now].
+/// open()'s part: `value` bit 0 make it, bit 1 empty it; words [now, the
+/// `bits` of a new file].
 pub const CREATE: u32 = 12;
 /// The data at words [offset low, high, now, append]: `value` and words
 /// [0] the offset after it (low, high).
 pub const WRITE: u32 = 13;
 /// words [length low, high, now].
 pub const RESIZE: u32 = 14;
+/// words [the `bits` of the folder].
 pub const MKDIR: u32 = 15;
 /// `value` 1: a folder.
 pub const UNLINK: u32 = 16;
@@ -84,6 +86,8 @@ pub const LIST: u32 = 18;
 /// Whether the volume holds exactly the data for the path (fileops.rs
 /// `saved`): `value` 1 or 0. The runtime's own files only.
 pub const STORED: u32 = 19;
+/// chmod and utimensat: words [`bits`, 1 for a time, the time].
+pub const ATTR: u32 = 20;
 
 // ---- Storage itself, for what is still the Open Runtime's ----
 
@@ -166,6 +170,13 @@ pub fn with_words(mut m: Message, w: &[u32]) -> Message {
         m.data[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
     }
     m
+}
+/// Permission bits in a word; none given is 0, and the file gets its usual ones.
+pub fn bits(mode: Option<u32>) -> u32 {
+    mode.map_or(0, |m| m & 0o7777 | 1 << 31)
+}
+pub fn mode(m: &Message, i: usize) -> Option<u32> {
+    Some(word(m, i)).filter(|w| w >> 31 != 0).map(|w| w & 0o7777)
 }
 pub fn request(op: u32, value: u32, arg: u32, w: &[u32]) -> Message {
     with_words(Message::new(op, 0, value).with_arg(arg), w)

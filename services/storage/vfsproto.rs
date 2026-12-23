@@ -41,6 +41,7 @@ pub const READ: u32 = 2;
 /// the last) collect unseen; the last one puts the file under its name in
 /// one step. After a power cut the old file or the new one is there.
 pub const PUT: u32 = 3;
+/// Make a folder with the permission bits `mode`. (`FORCE`: one that is there gets them.)
 pub const MKDIR: u32 = 4;
 /// Remove a file or an empty directory.
 pub const REMOVE: u32 = 5;
@@ -56,6 +57,7 @@ pub const TRUNCATE: u32 = 9;
 /// follows its path to another owner only for the runtime itself (`FORCE`),
 /// a folder never does (EXDEV).
 pub const RENAME: u32 = 10;
+/// Set the permission bits `mode`, and the time of the last change if `time` is not 0.
 pub const CHMOD: u32 = 11;
 /// blocks, free, inodes, free inodes of the volume (as `who` may use them),
 /// then `who`'s (or the path's owner's) blocks, block limit, files, file limit.
@@ -250,6 +252,12 @@ pub struct Req {
     pub mode: u32,
     pub time: u32,
     pub epoch: u32,
+}
+impl Req {
+    pub fn of_mode(mut self, mode: u32) -> Self {
+        self.mode = mode;
+        self
+    }
 }
 
 fn le16(b: &[u8], at: usize) -> usize {

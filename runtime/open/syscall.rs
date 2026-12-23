@@ -56,8 +56,8 @@ pub const EAFNOSUPPORT: i32 = -97;
 /// Descriptors a process may have, numbered below this (RLIMIT_NOFILE).
 pub const MAX_FDS: usize = 1024;
 
-const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
-const AT_FDCWD: i32 = -100;
+pub(super) const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+pub(super) const AT_FDCWD: i32 = -100;
 pub(super) const O_ACCMODE: u32 = 3;
 pub(super) const O_CREAT: u32 = 0o100;
 const O_EXCL: u32 = 0o200;
@@ -208,6 +208,10 @@ fn address_answer(va: Va) -> Outcome {
     #[cfg(target_arch = "aarch64")]
     sys::set_result(va as u32, va);
     Done(va as u32 as i32)
+}
+/// May a file with this mode be run? (Root may what anybody may.)
+fn runs(mode: u32) -> bool {
+    mode & S_IFMT != fs::S_IFREG || mode & 0o111 != 0
 }
 /// AArch32's `struct stat64`, which the AArch64 `struct stat` and `struct statx` are made from (compat.rs).
 fn stat64(st: fs::Stat) -> [u8; compat::STAT32] {
@@ -409,7 +413,7 @@ impl Runtime {
         let app = self.apps[i].as_mut().unwrap();
         app.space.write(&mut self.k, &mut self.pool, va, data)
     }
-    fn rd32(&mut self, i: usize, va: Va) -> Option<u32> {
+    pub(super) fn rd32(&mut self, i: usize, va: Va) -> Option<u32> {
         let app = self.apps[i].as_mut()?;
         app.space.read_u32(&mut self.k, &mut self.pool, va)
     }
@@ -465,7 +469,7 @@ impl Runtime {
         }
     }
     /// AT_EMPTY_PATH with an empty path: the call is about its descriptor.
-    fn on_fd(&mut self, i: usize, flags: u32, path_ptr: Va) -> bool {
+    pub(super) fn on_fd(&mut self, i: usize, flags: u32, path_ptr: Va) -> bool {
         flags & 0x1000 != 0 && self.rstr(i, path_ptr).is_some_and(|s| s.is_empty())
     }
     fn timespec(&mut self, i: usize, ptr: Va, time64: bool) -> Option<u64> {
@@ -844,12 +848,14 @@ impl Runtime {
             // ---- futexes ----
             240 | 422 => self.futex(i, a, v, n == 422),
             // ---- files ----
-            5 => self.open(i, AT_FDCWD, v[0], a[1]),
-            322 | 437 => {
-                let flags = if n == 437 { self.rd32(i, v[2]).unwrap_or(0) } else { a[2] };
-                self.open(i, a[0] as i32, v[1], flags)
+            5 => self.open(i, AT_FDCWD, v[0], a[1], a[2]),
+            322 => self.open(i, a[0] as i32, v[1], a[2], a[3]),
+            // openat2: struct open_how { flags, mode, resolve }, 64 bits each.
+            437 => {
+                let (flags, mode) = (self.rd32(i, v[2]).unwrap_or(0), self.rd32(i, v[2] + 8).unwrap_or(0));
+                self.open(i, a[0] as i32, v[1], flags, mode)
             }
-            8 => self.open(i, AT_FDCWD, v[0], O_CREAT | O_TRUNC | 1),
+            8 => self.open(i, AT_FDCWD, v[0], O_CREAT | O_TRUNC | 1, a[1]),
             6 => {
                 let closed_mic = {
                     let app = self.apps[i].as_mut().unwrap();
@@ -1119,7 +1125,11 @@ impl Runtime {
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
-                Done(self.stat_of_path(i, &p).err().unwrap_or(0))
+                let run = a[if n == 33 { 1 } else { 2 }] & 1 != 0; // X_OK
+                Done(match self.stat_of_path(i, &p) {
+                    Ok(st) if run && !runs(st.mode) => EACCES,
+                    r => r.err().unwrap_or(0),
+                })
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
             183 => {
@@ -1150,7 +1160,7 @@ impl Runtime {
                 }
             }
             39 | 323 => {
-                let (dirfd, ptr) = if n == 39 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
+                let (dirfd, ptr, mode) = if n == 39 { (AT_FDCWD, v[0], a[1]) } else { (a[0] as i32, v[1], a[2]) };
                 let p = match self.name_at(i, dirfd, ptr, false) { Ok(p) => p, Err(e) => return Done(e) };
                 // Violet Shield. A folder that exists changes nothing and keeps its EEXIST.
                 if self.fs.stat(&p).is_none() { if let Some(o) = self.gate_change(i, &p) { return o; } }
@@ -1163,7 +1173,8 @@ impl Runtime {
                 if seen { return Done(EEXIST); }
                 if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); }
                 let who = self.who(i, &p);
-                Done(self.filed(&p, |_| true, |fs| fs.mkdir_as(&who, &p)).err().unwrap_or(0))
+                let mode = self.masked(i, mode & 0o1777);
+                Done(self.filed(&p, |_| true, |fs| fs.mkdir_mode_as(&who, &p, Some(mode))).err().unwrap_or(0))
             }
             40 | 10 | 328 => {
                 let (dirfd, ptr, dir) = match n {
@@ -1270,22 +1281,12 @@ impl Runtime {
                     super::data::Sync::Later(id) => Block(Wait::Sync { id }, None),
                 }
             }
-            // Modes, owners and times are not kept: nothing to do, and the file is not
-            // looked for. An empty path names none here either; utimensat's null
-            // pointer is its descriptor.
-            15 | 212 | 269 | 333 | 325 | 348 | 412 => {
-                let (ptr, flags) = match n {
-                    15 | 212 | 269 => (v[0], 0),
-                    333 => (v[1], 0),
-                    325 => (v[1], a[4]),
-                    _ if v[1] == 0 => return Done(0),
-                    _ => (v[1], a[3]),
-                };
-                if self.on_fd(i, flags, ptr) { return Done(0); }
-                Done(self.rstr(i, ptr).map_or(EFAULT, |s| if s.is_empty() { ENOENT } else { 0 }))
+            15 | 16 | 94 | 95 | 198 | 207 | 212 | 269 | 325 | 333 | 348 | 412 => Done(self.set_attr(i, n, &a, &v).err().unwrap_or(0)),
+            373 | 143 | 352 => Done(0),
+            60 => {
+                let app = self.apps[i].as_mut().unwrap();
+                Done(core::mem::replace(&mut app.sig.kin.umask.0, a[0] & 0o777) as i32)
             }
-            373 | 94 | 95 | 207 | 143 | 352 => Done(0),
-            60 => Done(0o022),
             122 => {
                 let mut u = [0u8; 390];
                 let machine = if cfg!(target_arch = "aarch64") { "aarch64" } else { "armv7l" };
@@ -1614,7 +1615,7 @@ impl Runtime {
         t
     }
 
-    fn open(&mut self, i: usize, dirfd: i32, path_ptr: Va, flags: u32) -> Outcome {
+    fn open(&mut self, i: usize, dirfd: i32, path_ptr: Va, flags: u32, mode: u32) -> Outcome {
         // A new name (O_EXCL) and O_NOFOLLOW are about the name itself, which a link may not be.
         let new = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
         let whole = !new && flags & O_NOFOLLOW == 0;
@@ -1628,7 +1629,7 @@ impl Runtime {
         if let Some(fd) = self.descriptor(i, &path) {
             return Done(self.open_again(i, fd, flags));
         }
-        let mode: AccessMode = super::shield::open_mode(flags, self.fs.stat(&path).is_some());
+        let access: AccessMode = super::shield::open_mode(flags, self.fs.stat(&path).is_some());
         // Violet Shield sees the same private copy of the path that is opened below,
         // and judges the open by what it does (O_TRUNC and O_CREAT write; O_RDWR also reads).
         match self.gate_open(i, &path, flags) {
@@ -1649,7 +1650,7 @@ impl Runtime {
         }
         // The capability policy (manifest.rs): after the Shield, so its
         // telemetry still sees the attempt; files by namespace, devices by capability.
-        if let Err(e) = self.open_allowed(i, &path, mode == AccessMode::Write) {
+        if let Err(e) = self.open_allowed(i, &path, access == AccessMode::Write) {
             // The user is being asked (trusted_ui.rs): wait for the answer, then open again.
             let asking = super::policy::device_cap(&path).ok().flatten().and_then(|c| self.consent_wait(i, c));
             return match asking {
@@ -1798,7 +1799,8 @@ impl Runtime {
                         }
                         if wants_write || existing.is_none() {
                             let who = self.who(i, &path);
-                            let made = |fs: &mut super::vfs::Files| if fs.create_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now) { Ok(()) } else { Err(ENOENT) };
+                            let mode = Some(self.masked(i, mode & 0o7777));
+                            let made = |fs: &mut super::vfs::Files| if fs.create_mode_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now, mode) { Ok(()) } else { Err(ENOENT) };
                             if let Err(e) = self.filed(&path, |_| existing.is_none(), made) {
                                 return Done(e);
                             }
@@ -2498,7 +2500,7 @@ impl Runtime {
         if let Some(st) = self.proc_stat(i, path) {
             return Ok(st);
         }
-        self.fs.stat_as(&self.who(i, path), path).map(|st| fs::private(path, st)).ok_or(ENOENT)
+        self.fs.stat_as(&self.who(i, path), path).ok_or(ENOENT)
     }
     fn fstat(&mut self, i: usize, fd: i32, buf: Va) -> i32 {
         let st = self.stat_of_fd(i, fd);
@@ -2509,7 +2511,7 @@ impl Runtime {
         let st = match &f.borrow().kind {
             Kind::Text { path, .. } => Some(super::proc::node_stat(path, fs::S_IFREG | 0o444)),
             Kind::Dir { path, .. } if path.starts_with("/proc") || path.starts_with("/sys") => Some(super::proc::node_stat(path, S_IFDIR | 0o555)),
-            Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path).map(|st| fs::private(path, st)),
+            Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
             Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
             // Sockets and pipes say what they are, as on Linux: a helper that
             // takes over a descriptor (Ladybird's take_over_socket_from_system_server)
@@ -4791,7 +4793,7 @@ impl Runtime {
         }
         match self.fs.stat(&path) {
             None => return Done(ENOENT),
-            Some(st) if st.mode & S_IFMT == S_IFDIR => return Done(EACCES),
+            Some(st) if st.mode & S_IFMT == S_IFDIR || !runs(st.mode) && self.fs.from_layer(&path) => return Done(EACCES),
             _ => {}
         }
         // A bundle's dynamic program: the loader maps it (bundle_via_loader).

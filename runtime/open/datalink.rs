@@ -226,8 +226,8 @@ pub fn read(who: &Who, path: &str) -> Option<Vec<u8>> {
     let size = stat(who, path).filter(|s| s.mode & S_IFMT != S_IFDIR)?.size;
     read_at(who, path, 0, usize::try_from(size).ok()?)
 }
-pub fn create(who: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
-    about(CREATE, who, path, "", &[], create as u32 | (truncate as u32) << 1, &[now]).op == 0
+pub fn create(who: &Who, path: &str, create: bool, truncate: bool, now: u32, mode: Option<u32>) -> bool {
+    about(CREATE, who, path, "", &[], create as u32 | (truncate as u32) << 1, &[now, bits(mode)]).op == 0
 }
 pub fn write_at(who: &Who, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<u64, i32> {
     let mut end = at;
@@ -248,8 +248,11 @@ pub fn write_at(who: &Who, path: &str, at: u64, append: bool, data: &[u8], now: 
 pub fn resize(who: &Who, path: &str, len: u64, now: u32) -> Result<(), i32> {
     result(&about(RESIZE, who, path, "", &[], 0, &[lo(len), hi(len), now])).map(|_| ())
 }
-pub fn mkdir(who: &Who, path: &str) -> Result<(), i32> {
-    result(&about(MKDIR, who, path, "", &[], 0, &[])).map(|_| ())
+pub fn mkdir(who: &Who, path: &str, mode: Option<u32>) -> Result<(), i32> {
+    result(&about(MKDIR, who, path, "", &[], 0, &[bits(mode)])).map(|_| ())
+}
+pub fn set_attr(who: &Who, path: &str, mode: Option<u32>, mtime: Option<u32>) -> Result<(), i32> {
+    result(&about(ATTR, who, path, "", &[], 0, &[bits(mode), mtime.is_some() as u32, mtime.unwrap_or(0)])).map(|_| ())
 }
 pub fn unlink(who: &Who, path: &str, dir: bool) -> Result<(), i32> {
     result(&about(UNLINK, who, path, "", &[], dir as u32, &[])).map(|_| ())

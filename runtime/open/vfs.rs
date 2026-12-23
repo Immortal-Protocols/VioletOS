@@ -49,8 +49,12 @@ impl Fs {
         self.list(path)
     }
     #[inline]
-    pub fn mkdir_as(&mut self, _: &Who, path: &str) -> Result<(), i32> {
-        self.mkdir(path)
+    pub fn mkdir_mode_as(&mut self, _: &Who, path: &str, mode: Option<u32>) -> Result<(), i32> {
+        self.mkdir_mode(path, mode)
+    }
+    #[inline]
+    pub fn set_attr_as(&mut self, _: &Who, path: &str, mode: Option<u32>, mtime: Option<u32>) -> Result<(), i32> {
+        self.set_attr(path, mode, mtime)
     }
     #[inline]
     pub fn unlink_as(&mut self, _: &Who, path: &str, dir: bool) -> Result<(), i32> {
@@ -67,6 +71,10 @@ impl Fs {
     #[inline]
     pub fn create_as(&mut self, _: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
         self.create(path, create, truncate, now)
+    }
+    #[inline]
+    pub fn create_mode_as(&mut self, _: &Who, path: &str, create: bool, truncate: bool, now: u32, mode: Option<u32>) -> bool {
+        self.create_mode(path, create, truncate, now, mode)
     }
     #[inline]
     pub fn write_as(&mut self, _: &Who, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<u64, i32> {
@@ -237,7 +245,7 @@ mod bridged {
             let ok = if !bridged(path) {
                 self.local.replace(path, bytes, now)
             } else {
-                data::create(&Who::RUNTIME, path, true, true, now) && data::write_at(&Who::RUNTIME, path, 0, false, bytes, now).is_ok()
+                data::create(&Who::RUNTIME, path, true, true, now, None) && data::write_at(&Who::RUNTIME, path, 0, false, bytes, now).is_ok()
             };
             if ok {
                 self.note_mutation(path);
@@ -271,7 +279,15 @@ mod bridged {
             if bridged(path) { data::list(who, path) } else { self.local.list(path) }
         }
         pub fn mkdir_as(&mut self, who: &Who, path: &str) -> Result<(), i32> {
-            if bridged(path) { data::mkdir(who, path) } else { self.local.mkdir(path) }
+            self.mkdir_mode_as(who, path, None)
+        }
+        /// `mode`: the permission bits it is to have (None: its usual ones).
+        pub fn mkdir_mode_as(&mut self, who: &Who, path: &str, mode: Option<u32>) -> Result<(), i32> {
+            if bridged(path) { data::mkdir(who, path, mode) } else { self.local.mkdir_mode(path, mode) }
+        }
+        /// chmod and utimensat (fs.rs `set_attr`).
+        pub fn set_attr_as(&mut self, who: &Who, path: &str, mode: Option<u32>, mtime: Option<u32>) -> Result<(), i32> {
+            if bridged(path) { data::set_attr(who, path, mode, mtime) } else { self.local.set_attr(path, mode, mtime) }
         }
         pub fn unlink_as(&mut self, who: &Who, path: &str, dir: bool) -> Result<(), i32> {
             let res = if bridged(path) { data::unlink(who, path, dir) } else { self.local.unlink(path, dir) };
@@ -296,6 +312,7 @@ mod bridged {
                     if !self.local.replace(to, &bytes, st.mtime) {
                         return Err(ENOENT);
                     }
+                    self.local.set_attr(to, Some(st.mode), None)?;
                     data::unlink(who, from, false)
                 }
                 (false, true) => {
@@ -304,10 +321,11 @@ mod bridged {
                         return Err(EXDEV);
                     }
                     let bytes = self.local.contents(from).ok_or(ENOENT)?.to_vec();
-                    if !data::create(who, to, true, true, st.mtime) {
+                    if !data::create(who, to, true, true, st.mtime, None) {
                         return Err(ENOENT);
                     }
                     data::write_at(who, to, 0, false, &bytes, st.mtime)?;
+                    data::set_attr(who, to, Some(st.mode), None)?;
                     self.local.unlink(from, false)
                 }
             };
@@ -318,7 +336,10 @@ mod bridged {
             res
         }
         pub fn create_as(&mut self, who: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
-            let ok = if bridged(path) { data::create(who, path, create, truncate, now) } else { self.local.create(path, create, truncate, now) };
+            self.create_mode_as(who, path, create, truncate, now, None)
+        }
+        pub fn create_mode_as(&mut self, who: &Who, path: &str, create: bool, truncate: bool, now: u32, mode: Option<u32>) -> bool {
+            let ok = if bridged(path) { data::create(who, path, create, truncate, now, mode) } else { self.local.create_mode(path, create, truncate, now, mode) };
             if ok && truncate {
                 self.note_mutation(path);
             }

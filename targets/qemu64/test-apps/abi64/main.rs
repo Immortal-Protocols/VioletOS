@@ -21,7 +21,7 @@
 //! ^C; a shell there has a job that stops when it reads from behind, and by ^Z.
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::os::unix::thread::{JoinHandleExt, RawPthread};
 use std::process::{Command, Stdio};
@@ -53,6 +53,7 @@ extern "C" {
     fn select(n: i32, read: *mut u64, write: *mut u64, except: *mut u64, limit: *mut i64) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn setsid() -> i32;
+    fn umask(mask: u32) -> u32;
     fn getsid(pid: i32) -> i32;
     fn getpgid(pid: i32) -> i32;
     fn prctl(option: i32, ...) -> i32;
@@ -308,6 +309,16 @@ fn files() {
     let read = std::fs::File::open(name(ends[0])).and_then(|mut f| f.read_exact(&mut got));
     let says = std::fs::read_link(name(ends[0])).is_ok_and(|l| l.to_string_lossy().starts_with("pipe:["));
     println!("abi64: a pipe has a name {}", wrote.is_ok() && read.is_ok() && says && &got == b"through its name");
+    // The umask counts, a mode and a time are kept, and nothing is said of a file that is not there.
+    let mode = |p: &str| std::fs::metadata(p).map_or(0, |m| m.mode() & 0o7777);
+    let old = unsafe { umask(0o077) };
+    let made = std::fs::write("/tmp/abi64.mode", "").is_ok() && mode("/tmp/abi64.mode") == 0o600;
+    unsafe { umask(old) };
+    let then = std::fs::File::options().write(true).open("/tmp/abi64.mode").and_then(|f| f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1000)));
+    let set = std::fs::set_permissions("/tmp/abi64.mode", std::fs::Permissions::from_mode(0o741)).is_ok() && mode("/tmp/abi64.mode") == 0o741;
+    let time = then.is_ok() && std::fs::metadata("/tmp/abi64.mode").is_ok_and(|m| m.mtime() == 1000);
+    let none = std::fs::set_permissions("/tmp/abi64.none", std::fs::Permissions::from_mode(0o600)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    println!("abi64: modes made {made}, set {set}, a time {time}, a missing file refused {none}");
 }
 
 /// A thread waiting in a read that nothing will answer takes a signal sent to

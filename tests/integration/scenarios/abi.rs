@@ -341,14 +341,3 @@ fn an_aarch64_program_meets_the_same_policy_through_its_own_numbers() {
     assert_eq!(p.syscall64(63, [0xffff_fff7, u64::from(mic), 4, 0, 0, 0]), i64::from(crate::open::syscall::EBADF));
     assert!(w.running(i));
 }
-
-#[test]
-fn a_file_of_the_apps_own_looks_private_to_it() {
-    // Programs that keep keys (ssh, gpg, fx) refuse a folder that group or others can read.
-    let st = |mode| fs::Stat { mode, size: 0, mtime: 0, inode: 1, rdev: 0 };
-    assert_eq!(fs::private("/data/notes/key", st(0o100644)).mode, 0o100600);
-    assert_eq!(fs::private("/data/notes/.fx", st(0o040755)).mode, 0o040700);
-    for shared in ["/apps/notes/main", "/data", "/etc/hosts"] {
-        assert_eq!(fs::private(shared, st(0o100644)).mode, 0o100644, "{shared}");
-    }
-}

@@ -30,6 +30,8 @@
 //!     to remove, so that a copy is stored before what it was made of goes. A
 //!     file that took a folder's name is written after that folder's names are
 //!     removed (Storage replaces no folder that has something in it).
+//!   - A file's mode and time go with it (a folder's mode too); when only
+//!     they changed, they go alone (`CHMOD`).
 //!   - A file is not copied to be sent: its pieces are read from the view
 //!     as they go, and a file written to meanwhile starts over.
 //!   - What was sent survives a power cut once it is committed: when a pass
@@ -152,6 +154,18 @@ pub trait View {
     fn is_dir(&self, path: &str) -> bool;
     /// When the file was last written, in seconds (kept with it).
     fn mtime(&self, path: &str) -> u32;
+    /// The mode the volume is to keep for a file or a folder, and what it
+    /// kept, told at start after `loaded`.
+    fn mode(&self, path: &str) -> u32 {
+        if self.is_dir(path) { 0o755 } else { 0o644 }
+    }
+    fn loaded_mode(&mut self, _path: &str, _mode: u32) {}
+    /// Has the file a mode or a time that the volume has not? (Asked of a file
+    /// whose bytes it has: of any other they go along.)
+    fn touched(&self, _path: &str) -> bool {
+        false
+    }
+    fn set_touched(&mut self, _path: &str, _on: bool) {}
     /// What the volume is known to hold for the path, once the renames so far
     /// are done. None: nothing, a folder, a large file, or it is not known.
     /// (A file that is what this says is not sent, so it is never kept longer
@@ -295,6 +309,8 @@ enum Next {
 /// What to do with the answer to a request (`Saver::land`).
 enum Then {
     Dir(String),
+    /// The mode and the time of a file.
+    Attr(String),
     Gone(String),
     /// A piece of `stage` up to `end`; `keep`: what the file is once it is the last.
     Piece { st: Stage, end: usize, last: bool, keep: Option<Vec<u8>> },
@@ -310,7 +326,7 @@ impl Flight {
     /// Is the request about `path`, a folder above it or a name below it?
     fn touches(&self, path: &str) -> bool {
         match &self.then {
-            Then::Dir(p) | Then::Gone(p) => related(p, path),
+            Then::Dir(p) | Then::Attr(p) | Then::Gone(p) => related(p, path),
             Then::Piece { st, .. } => st.touches(path),
             Then::Moved { from, to, .. } => related(from, path) || related(to, path),
             Then::Commit => false,
@@ -420,6 +436,13 @@ fn makes_folders(v: &mut dyn View, path: &str, mkdir: bool) {
 fn goes(v: &mut dyn View, path: &str) {
     if !there(v, path) {
         v.set_changed(path, true);
+    }
+}
+/// The volume has the file's mode and time as they were sent, unless they
+/// changed again since, or it refused them.
+fn sent_attr(v: &mut dyn View, path: &str, ok: bool) {
+    if ok && !v.changed().contains(path) {
+        v.set_touched(path, false);
     }
 }
 fn size(v: &dyn View, path: &str) -> usize {
@@ -569,12 +592,14 @@ impl Saver {
                     path.push_str(name);
                     if e.mode & 0xf000 == 0x4000 {
                         v.loaded(&path, None, e.mtime);
+                        v.loaded_mode(&path, e.mode & 0xfff);
                         dirs.push(path);
                         continue;
                     }
                     let is_sys = dir == DIR && name.starts_with('.');
                     if lazy && !is_sys && e.size > KEEP as u64 {
                         v.loaded_remote(&path, e.size, e.mtime);
+                        v.loaded_mode(&path, e.mode & 0xfff);
                         files += 1;
                         continue;
                     }
@@ -595,6 +620,7 @@ impl Saver {
                         v.set_stored(&path, Some(data.clone()));
                     }
                     v.loaded(&path, Some(data), e.mtime);
+                    v.loaded_mode(&path, e.mode & 0xfff);
                     files += 1;
                 }
                 if !r.more {
@@ -928,6 +954,10 @@ impl Saver {
         let none = matches!(e, Some(ENOENT | ENOTDIR));
         match f.then {
             Then::Dir(path) => self.done(v, path, e),
+            Then::Attr(path) => {
+                sent_attr(v, &path, e.is_none());
+                self.done(v, path, e);
+            }
             Then::Gone(path) => {
                 if e.is_none() || none {
                     // Not there, after an error: that one did it.
@@ -950,6 +980,7 @@ impl Saver {
                         self.evict_on_commit.push(st.path.clone());
                     }
                     v.set_stored(&st.path, keep);
+                    sent_attr(v, &st.path, true);
                     self.forget(&st.path);
                 }
                 let Some(m) = self.moves.iter_mut().find(|m| m.first.as_ref() == Some(&st.path)) else {
@@ -1103,7 +1134,7 @@ impl Saver {
         self.answered(op, r)
     }
     fn req(&self, op: u32, flags: u32, offset: u64, time: u32) -> Req {
-        // `mode`: a file's or folder's permission bits; for READ, how much.
+        // `mode`: a file's or folder's permission bits (`of_mode`); for READ, how much.
         let mode = match op {
             READ => if time != 0 { time.min(DATA_MAX as u32) } else { DATA_MAX as u32 },
             MKDIR => 0o755,
@@ -1193,7 +1224,7 @@ impl Saver {
             let end = (st.at + PIECE).min(data.len());
             let last = end == data.len();
             let flags = FORCE | if st.at == 0 { FIRST } else { 0 } | if last { LAST } else { 0 };
-            let (r, to, piece) = (self.req(PUT, flags, st.at as u64, st.time), st.to.clone(), &data[st.at..end]);
+            let (r, to, piece) = (self.req(PUT, flags, st.at as u64, st.time).of_mode(v.mode(&st.path)), st.to.clone(), &data[st.at..end]);
             // What the volume holds once this is the last piece: the file as it was sent.
             let keep = (last && data.len() <= KEEP).then(|| data.to_vec());
             if let Some((f, r)) = self.request(port, sending, r, &to, piece, Then::Piece { st, end, last, keep }, &mut used) {
@@ -1216,10 +1247,15 @@ impl Saver {
                 }
                 if v.is_dir(&path) {
                     makes_folders(v, &path, true);
-                    return ask(self, MKDIR, FORCE, &path, Then::Dir(path.clone()));
+                    let r = self.req(MKDIR, FORCE, 0, 0).of_mode(v.mode(&path));
+                    return Some((r, path.clone(), Vec::new(), Then::Dir(path)));
                 }
                 let Some(data) = v.contents(&path) else { return ask(self, REMOVE, 0, &path, Then::Gone(path.clone())) };
                 if v.stored(&path) == Some(data) || v.away(&path) {
+                    if v.touched(&path) {
+                        let r = self.req(CHMOD, 0, 0, v.mtime(&path)).of_mode(v.mode(&path));
+                        return Some((r, path.clone(), Vec::new(), Then::Attr(path)));
+                    }
                     self.forget(&path); // opened for writing, not changed
                 } else {
                     self.evict_on_commit.retain(|p| *p != path);
@@ -1253,7 +1289,12 @@ impl Saver {
                     makes_folders(v, &to, false);
                     self.stage = Some(Stage { time: v.mtime(&now), to, path: now, at: 0 });
                 }
-                _ => m.first = None, // as it was stored
+                _ => {
+                    m.first = None; // as it was stored
+                    if v.touched(&now) {
+                        v.set_changed(&now, true); // (but for its mode, which goes after the rename)
+                    }
+                }
             }
             return None;
         }

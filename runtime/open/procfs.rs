@@ -244,8 +244,8 @@ impl Task<'_> {
             _ => "S (sleeping)",
         };
         format!(
-            "Name:\t{:.15}\nUmask:\t0022\nState:\t{state}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t{}\nGroups:\t\nVmSize:\t{:>8} kB\nVmRSS:\t{:>8} kB\nThreads:\t{}\nSigQ:\t0/0\nCpus_allowed_list:\t0-{}\n",
-            self.name, self.process.pid, self.id, self.process.ppid.max(1), fds.max(64),
+            "Name:\t{:.15}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t{}\nGroups:\t\nVmSize:\t{:>8} kB\nVmRSS:\t{:>8} kB\nThreads:\t{}\nSigQ:\t0/0\nCpus_allowed_list:\t0-{}\n",
+            self.name, self.process.kin.umask.0, self.process.pid, self.id, self.process.ppid.max(1), fds.max(64),
             self.space / 1024, self.held / 1024, self.threads, cores.max(1) - 1,
         )
     }

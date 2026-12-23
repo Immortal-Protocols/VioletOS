@@ -314,6 +314,18 @@ impl View for Fs {
     fn mtime(&self, path: &str) -> u32 {
         self.stat(path).map_or(0, |s| s.mtime)
     }
+    fn mode(&self, path: &str) -> u32 {
+        self.kept_mode(path)
+    }
+    fn loaded_mode(&mut self, path: &str, mode: u32) {
+        Fs::loaded_mode(self, path, mode);
+    }
+    fn touched(&self, path: &str) -> bool {
+        Fs::touched(self, path)
+    }
+    fn set_touched(&mut self, path: &str, on: bool) {
+        Fs::set_touched(self, path, on);
+    }
     fn stored(&self, path: &str) -> Option<&[u8]> {
         self.stored.get(path).map(|d| &d[..])
     }

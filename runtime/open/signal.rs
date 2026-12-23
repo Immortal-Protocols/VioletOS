@@ -208,6 +208,15 @@ pub struct Kin {
     pub apart: bool,
     /// When it started (ns).
     pub born: u64,
+    pub umask: Umask,
+}
+/// The permission bits that files it makes do not get.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Umask(pub u32);
+impl Default for Umask {
+    fn default() -> Self {
+        Umask(0o022)
+    }
 }
 
 /// Per process: actions, process-directed pending signals, the parent,

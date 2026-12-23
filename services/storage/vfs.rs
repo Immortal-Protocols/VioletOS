@@ -732,7 +732,11 @@ impl<D: BlockDev + Clone> Vfs<D> {
                     if !force || parent == 0 {
                         return Err(EEXIST);
                     }
-                    if fs!(self.stat(ino)).mode & S_IFMT == S_DIR {
+                    let (mode, bits) = (fs!(self.stat(ino)).mode, r.mode as u16 & 0o7777);
+                    if mode & S_IFMT == S_DIR {
+                        if mode & 0o7777 != bits {
+                            fs!(self.chmod(ino, bits));
+                        }
                         return done(0);
                     }
                     fs!(self.unlink(parent, name));
@@ -857,6 +861,9 @@ impl<D: BlockDev + Clone> Vfs<D> {
                 }
                 let (_, ino, _) = self.find(path)?;
                 fs!(self.chmod(ino, r.mode as u16 & 0o7777));
+                if r.time != 0 {
+                    fs!(self.utime(ino, r.time as u64));
+                }
                 done(0)
             }
             QUOTA => {
