@@ -238,6 +238,7 @@ impl Runtime {
         saved[8] = mrs[MR_FAULT_IP].wrapping_add(4);
         let number = mrs[7];
         self.meter.current = number;
+        let life = self.ended[i];
         // Apply any pending VM snapshot resume entropy + wall clock before any
         // syscall (getrandom, clock_gettime, /dev/urandom) executes.
         self.poll_resume_info();
@@ -316,6 +317,9 @@ impl Runtime {
         // new window size) or by the end of a process: its own end it too (`finish`).
         self.tty_pass();
         self.orphans_pass();
+        if self.ended[i] != life {
+            return;
+        }
         self.finish(i, slot, mrs, saved, outcome);
         if swapped {
             self.vfork_swap(i, slot);
@@ -2389,7 +2393,11 @@ impl Runtime {
                     app.space.poke(&mut self.k, &mut self.pool, start, &data)
                 };
                 // Out of pages: close a background app and try again.
+                let life = self.ended[i];
                 while !ok && self.foreground == Some(i) && self.pool.available() == 0 && self.reclaim(None) {
+                    if self.ended[i] != life {
+                        return Gone;
+                    }
                     let app = self.apps[i].as_mut().unwrap();
                     ok = if ro_exec_file {
                         app.space.poke_code(&mut self.k, &mut self.pool, start, &data)
@@ -4174,6 +4182,7 @@ impl Runtime {
             return Done(EAGAIN);
         }
         let limit = self.app_limit.min(self.untypeds.len());
+        let life = self.ended[i];
         if self.apps[..limit].iter().all(Option::is_some) {
             self.reclaim_warm(i);
         }
@@ -4183,6 +4192,9 @@ impl Runtime {
         // refused, the page showed "unable to connect".
         if self.apps[..limit].iter().all(Option::is_some) && self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner)) {
             self.reclaim_slot(i);
+        }
+        if self.ended[i] != life {
+            return Gone;
         }
         let Some(j) = self.apps[..limit].iter().position(|a| a.is_none()) else {
             self.no_slot(i, limit);
@@ -4918,6 +4930,7 @@ impl Runtime {
             // gets EAGAIN, as fork does, and cannot end other apps but one
             // that nobody opened yet (`reclaim_warm`).
             let limit = self.app_limit.min(self.untypeds.len());
+            let life = self.ended[i];
             if self.apps[..limit].iter().all(Option::is_some) {
                 self.unswapped(i, Some(slot), |rt| rt.reclaim_warm(i));
             }
@@ -4928,6 +4941,9 @@ impl Runtime {
             // starts a process for a new site's network and images.
             if self.apps[..limit].iter().all(Option::is_some) && self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner)) {
                 self.reclaim_slot(i);
+            }
+            if self.ended[i] != life {
+                return Gone;
             }
             let Some(j) = self.apps[..limit].iter().position(|a| a.is_none()) else {
                 self.no_slot(i, limit);
@@ -4964,13 +4980,17 @@ impl Runtime {
         // thread runs loses the memory it runs in: it ends, killed, and
         // stays a zombie for the new program's wait.
         let others: Vec<usize> = self.apps[i].as_ref().unwrap().threads.iter().enumerate().filter(|(_, t)| t.alive && t.sig.vfork.is_some()).map(|(s, _)| s).collect();
+        let life = self.ended[i];
         for s in others {
             if let Some(p) = self.apps[i].as_ref().and_then(|a| a.threads[s].sig.vfork.as_ref()).map(|v| v.parent_slot) {
                 self.apps[i].as_mut().unwrap().threads[p].sig.waiting = signal::WaitFor::None; // retired below
             }
             self.vfork_end(i, s, Some(signal::signaled(signal::SIGKILL, false)));
+            if self.ended[i] != life {
+                return Gone;
+            }
         }
-        let Some(app) = self.apps[i].as_mut() else { return Gone };
+        let app = self.apps[i].as_mut().unwrap();
         let t = &mut app.threads[slot];
         let (blocked, pending) = (t.sig.blocked, core::mem::take(&mut t.sig.pending));
         let mut app = self.retire(i);

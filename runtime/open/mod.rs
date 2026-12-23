@@ -413,6 +413,11 @@ pub struct Runtime {
     pub waits: waitset::WaitSet,
     /// Pseudo-terminals (pty.rs, tty.rs).
     pub ptys: pty::Ptys,
+    /// How many apps have ended in each slot. Whatever serves a call compares it
+    /// after it has made room: that may have ended the caller too (the signal by
+    /// which a child tells its end, a program that ends with its bundle's main
+    /// one), and another app may have its slot already.
+    ended: [u32; MAX_APPS],
     /// Descriptors on their way over AF_UNIX sockets.
     rights: rights::Queues<core::cell::RefCell<device::OpenFile>>,
     /// Process groups that an end left orphaned, to be told (syscall.rs `orphans_pass`).
@@ -710,6 +715,7 @@ impl Runtime {
             cores: procfs::Cores::default(),
             waits: waitset::WaitSet::default(),
             ptys: pty::Ptys::default(),
+            ended: [0; MAX_APPS],
             rights: Default::default(),
             orphans: Vec::new(),
             frozen_seen: 0,
@@ -1412,6 +1418,7 @@ impl Runtime {
             )
         });
         let Some(mut app) = self.apps[index].take() else { return };
+        self.ended[index] = self.ended[index].wrapping_add(1);
         // Its descriptors close with it: their peers' waits may end.
         self.waits.full();
         let began = sys::now_ns();
@@ -1552,13 +1559,13 @@ impl Runtime {
         let from = sender::fault_sender(r.badge);
         self.called(from, t);
         memory::new_call();
-        let caller = |rt: &Runtime| Some(rt.apps.get(from?.0)?.as_ref()?.pid);
-        let pid = caller(self);
+        let caller = |rt: &Runtime| Some(*rt.ended.get(from?.0)?);
+        let life = caller(self);
         if heap::HEAP.free() < heap::LOW_BYTES {
             self.heap_short(false);
         }
         // (It may be the caller that was closed for it, and its slot another's now.)
-        if caller(self) == pid {
+        if caller(self) == life {
             self.handle_fault(r);
             self.settle_stops(false);
         }
@@ -1651,7 +1658,13 @@ impl Runtime {
                 }
                 while !resolved && valid && self.pool.available() == 0 {
                     match self.fault_victim_for(index) {
-                        Some(v) if v != index => self.close_for_memory(v, "low memory"),
+                        Some(v) if v != index => {
+                            let life = self.ended[index];
+                            self.close_for_memory(v, "low memory");
+                            if self.ended[index] != life {
+                                return;
+                            }
+                        }
                         _ => break,
                     }
                     resolved = self.apps[index].as_mut().unwrap().space.fault(&mut self.k, &mut self.pool, addr, access);

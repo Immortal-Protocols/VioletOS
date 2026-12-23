@@ -2878,7 +2878,11 @@ impl Runtime {
         // Pool pages the process manager shows this process at their pool
         // addresses, and the app may map: the only app pages this process sees.
         let n = 2 * BUFFER_BYTES / PAGE;
+        let life = self.ended[i];
         while self.pool.available() < n && self.foreground == Some(i) && self.reclaim(None) {}
+        if self.ended[i] != life {
+            return Err(super::syscall::ENOMEM); // (nobody hears it)
+        }
         let pages = super::memory::surface(i, n).map_err(|_| super::syscall::ENOMEM)?;
         let pid = self.apps[i].as_ref().unwrap().pid;
         super::gpu::invalidate_pid(pid);
