@@ -1143,6 +1143,13 @@ impl Ptys {
     }
     /// Open /dev/ptmx: a new pair, locked, with the lowest free number.
     pub fn make(&mut self, tree: u32) -> Result<PairRef, i32> {
+        // (One that is closed at both ends and has nothing to tell is free before `settle` sees it.)
+        for slot in self.pairs.iter_mut() {
+            slot.take_if(|p| {
+                let p = p.borrow();
+                p.hung && p.slaves == 0 && p.signals.is_empty() && p.left.is_none()
+            });
+        }
         let held = self.pairs.iter().flatten().filter(|p| p.borrow().tree == tree).count();
         let n = self.pairs.iter().position(|p| p.is_none()).unwrap_or(self.pairs.len());
         if n >= MAX_PAIRS || held >= MAX_OF_TREE {

@@ -96,7 +96,10 @@ impl Runtime {
                 return Some(Ok(Kind::Dir { path: String::from(path), entries, pos: 0 }));
             }
             "/dev/ptmx" => {
-                let made = self.ptys.make(self.tty_tree(me.pid));
+                let mut made = self.ptys.make(self.tty_tree(me.pid));
+                if made.is_err() && self.close_lost() {
+                    made = self.ptys.make(self.tty_tree(me.pid));
+                }
                 return Some(made.map(|pair| Kind::Tty { pair, end: End::Master }));
             }
             "/dev/tty" => (self.ptys.terminal(&me)?, End::Current),

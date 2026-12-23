@@ -585,6 +585,8 @@ fn pairs_are_bounded() {
     held[3].borrow_mut().close(End::Master);
     all.settle();
     assert_eq!(all.make(99).unwrap().borrow().number, 3);
+    held[7].borrow_mut().close(End::Master);
+    assert_eq!(all.make(99).unwrap().borrow().number, 7, "also before anything is settled");
     for p in held.iter().chain(&more) {
         p.borrow_mut().close(End::Master);
     }

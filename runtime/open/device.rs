@@ -6,7 +6,7 @@ use super::abi::*;
 use super::policy::Cap;
 use super::sys::{self, PAGE};
 use super::vma::Va;
-use super::{request, Runtime, Wait, MAX_APPS};
+use super::{request, rights, Runtime, Wait, MAX_APPS};
 use crate::protocol::*;
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
@@ -79,7 +79,11 @@ pub enum Kind {
 }
 
 /// Ancillary FD queue for AF_UNIX `SCM_RIGHTS` passing (`tx`, `rx`).
-pub type FdQueue = Rc<RefCell<VecDeque<Vec<Rc<RefCell<OpenFile>>>>>>;
+pub type FdQueue = rights::Queue<RefCell<OpenFile>>;
+/// The one of them that `file` takes descriptors from (rights.rs).
+pub fn reads_rights(file: &super::FileRef) -> Option<FdQueue> {
+    file.try_borrow().ok()?.unix_fds.as_ref().map(|(_, rx)| rx.clone())
+}
 
 impl Kind {
     /// The path of a file descriptor's file, for the log.
@@ -132,6 +136,9 @@ pub fn unborrow(file: &super::FileRef) {
 }
 impl Drop for OpenFile {
     fn drop(&mut self) {
+        if let Some((_, rx)) = self.unix_fds.take() {
+            rights::close(&rx, reads_rights);
+        }
         if let Kind::Pipe { write: true, peer_open, .. } = &self.kind {
             *peer_open.borrow_mut() = 0;
         }

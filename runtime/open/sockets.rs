@@ -317,7 +317,10 @@ impl Runtime {
     /// refusal is said in the log, once a second at most.
     fn open_pipe(&mut self, i: usize) -> Result<(loopback::End, loopback::End), i32> {
         let front = self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner));
-        let r = self.net.pipes.open_for(self.owner_of(i), front);
+        let mut r = self.net.pipes.open_for(self.owner_of(i), front);
+        if r.is_err() && self.close_lost() {
+            r = self.net.pipes.open_for(self.owner_of(i), front);
+        }
         if let Err(e) = &r {
             static TOLD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
             let now = super::sys::now_ns();
@@ -332,6 +335,19 @@ impl Runtime {
             }
         }
         r
+    }
+
+    /// Close the descriptors on their way that nobody can take any more
+    /// (rights.rs): once a second, when an app ends, and before one is refused
+    /// for what they take up. Whether there were any.
+    pub(super) fn close_lost(&mut self) -> bool {
+        let lost = self.rights.lost(super::device::reads_rights);
+        let any = !lost.is_empty();
+        if any {
+            drop(lost);
+            self.waits.full();
+        }
+        any
     }
 
     /// socketpair(2): AF_UNIX stream sockets, as a loopback connection with SCM_RIGHTS queues.
@@ -1083,23 +1099,16 @@ impl Runtime {
                     Ok(v) => v,
                     Err(e) => return Done(e),
                 };
-                // The connection the descriptors travel on: its two queues.
-                let carrier = self.socket_file(i, fd).and_then(|s| s.borrow().unix_fds.clone());
+                // (An AF_UNIX socket may travel too: Ladybird hands every new
+                // IPC connection to the other process this way.)
                 for raw_fd in fds {
                     let Some(f) = self.file(i, raw_fd) else { return Done(EBADF) };
-                    // An AF_UNIX socket may travel (Ladybird hands every new IPC
-                    // connection to the other process this way), but not into
-                    // its own connection: queued there, it would keep itself
-                    // alive (an Rc cycle Linux's garbage collector would find).
-                    if let (Some((tx, rx)), Some((ctx, crx))) = (f.borrow().unix_fds.as_ref(), carrier.as_ref()) {
-                        let same = |a: &super::device::FdQueue, b: &super::device::FdQueue| alloc::rc::Rc::ptr_eq(a, b);
-                        if same(tx, ctx) || same(tx, crx) || same(rx, ctx) || same(rx, crx) {
-                            return Done(EOPNOTSUPP);
-                        }
-                    }
                     rights.push(f);
                 }
-                if super::heap::full() {
+                // As many as a process may have open can be on their way, as on Linux.
+                let payer = self.apps[i].as_ref().map_or(0, |a| a.payer);
+                let many = |rt: &Runtime| super::heap::full() || rt.rights.count(payer) >= super::syscall::MAX_FDS;
+                if many(self) && !(self.close_lost() && !many(self)) {
                     return Done(ETOOMANYREFS);
                 }
             }
@@ -1115,10 +1124,9 @@ impl Runtime {
             if !rights.is_empty() {
                 if let Done(n) = r {
                     if n >= 0 {
-                        if let Some(sock) = self.socket_file(i, fd) {
-                            if let Some((ref tx, _)) = sock.borrow().unix_fds {
-                                tx.borrow_mut().push_back(rights);
-                            }
+                        let tx = self.socket_file(i, fd).and_then(|s| s.borrow().unix_fds.as_ref().map(|(tx, _)| tx.clone()));
+                        if let (Some(tx), Some(app)) = (tx, self.apps[i].as_ref()) {
+                            self.rights.send(&tx, rights, app.payer);
                         }
                     }
                 }
@@ -1150,20 +1158,20 @@ impl Runtime {
                         let mut rx = rx.borrow_mut();
                         let mut files: Vec<super::FileRef> = Vec::new();
                         while let Some(mut batch) = rx.pop_front() {
-                            if files.len() + batch.len() > room && !files.is_empty() {
+                            if files.len() + batch.files.len() > room && !files.is_empty() {
                                 rx.push_front(batch);
                                 break;
                             }
-                            if files.len() + batch.len() > room {
+                            if files.len() + batch.files.len() > room {
                                 // A batch larger than the room: what fits now, the rest next time.
-                                let rest = batch.split_off(room - files.len());
-                                files.append(&mut batch);
+                                let rest = batch.files.split_off(room - files.len());
+                                files.append(&mut batch.files);
                                 if !rest.is_empty() {
-                                    rx.push_front(rest);
+                                    rx.push_front(super::rights::Batch { files: rest, ..batch });
                                 }
                                 break;
                             }
-                            files.append(&mut batch);
+                            files.append(&mut batch.files);
                         }
                         (!files.is_empty()).then_some(files)
                     });

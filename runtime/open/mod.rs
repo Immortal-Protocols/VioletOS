@@ -70,6 +70,7 @@ pub mod slots;
 pub mod scanout;
 pub mod select;
 pub mod epoll;
+pub mod rights;
 pub mod sender;
 pub mod sockets;
 pub mod sort;
@@ -408,6 +409,8 @@ pub struct Runtime {
     pub waits: waitset::WaitSet,
     /// Pseudo-terminals (pty.rs, tty.rs).
     pub ptys: pty::Ptys,
+    /// Descriptors on their way over AF_UNIX sockets.
+    rights: rights::Queues<core::cell::RefCell<device::OpenFile>>,
     /// Process groups that an end left orphaned, to be told (syscall.rs `orphans_pass`).
     orphans: Vec<u32>,
     /// The apps frozen when the waits were last looked at (a change looks at all of them).
@@ -703,6 +706,7 @@ impl Runtime {
             cores: procfs::Cores::default(),
             waits: waitset::WaitSet::default(),
             ptys: pty::Ptys::default(),
+            rights: Default::default(),
             orphans: Vec::new(),
             frozen_seen: 0,
             stops: false,
@@ -1411,6 +1415,7 @@ impl Runtime {
         // active, so an exiting background listener cannot leave MIC_KEEP_ASLEEP set.
         let had_mic = app.fds.iter().flatten().any(|f| matches!(f.borrow().kind, device::Kind::Mic { .. }));
         app.fds.clear();
+        self.close_lost();
         // Its parent learns its wait status (syscall.rs, processes), after the end of its output.
         self.proc_ended(&app);
         net::vpn_release(app.pid);
@@ -1882,6 +1887,7 @@ impl Runtime {
         }
         let vforks = self.apps.iter().flatten().flat_map(|a| &a.threads).filter_map(|t| t.sig.vfork.as_ref());
         self.ptys.pairs().for_each(contain::unborrow);
+        self.rights.iter().for_each(|q| contain::unborrow(&q));
         self.apps.iter().flatten().map(|a| &a.fds).chain(vforks.map(|v| &v.fds)).flatten().flatten().for_each(device::unborrow);
         let n = contain::STATE.recovered();
         if contain::recover(self, served) == contain::Verdict::Nothing {
@@ -3393,6 +3399,7 @@ impl Runtime {
             memory::pagein::release_all();
         }
         memory::pagein::trim();
+        self.close_lost();
         let p = self.update_pressure(now);
         for i in 0..MAX_APPS {
             let Some(app) = self.apps[i].as_ref() else { continue };

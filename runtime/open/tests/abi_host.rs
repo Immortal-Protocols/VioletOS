@@ -2,7 +2,8 @@
 //! kernel calls: signal.rs (dispositions, masks, queues, the rt_sigframe
 //! layout, the signal gate's offsets, timers, wait statuses, the kill rule,
 //! "#!" lines), procfs.rs (/proc's texts and the book of processor time),
-//! select.rs (select's sets), epoll.rs (what epoll says when) and elf.rs (the loader's header checks,
+//! select.rs (select's sets), epoll.rs (what epoll says when), rights.rs
+//! (descriptors on their way) and elf.rs (the loader's header checks,
 //! PT_INTERP). Run by
 //! `make test-unit`:
 //!     rustc --edition=2021 --test -O runtime/open/tests/abi_host.rs -o build/tests/abi/host
@@ -17,6 +18,8 @@ mod procfs;
 mod select;
 #[path = "../epoll.rs"]
 mod epoll;
+#[path = "../rights.rs"]
+mod rights;
 #[path = "../elf.rs"]
 mod elf;
 #[path = "../vma.rs"]
@@ -1267,4 +1270,93 @@ fn an_entry_of_epoll_is_a_number_and_its_file() {
     assert_eq!(add(&mut set, 1, 6, &c, 6), Ok(()));
     let turns: Vec<_> = (0..4).flat_map(|_| data(set.collect(1, |f| f.get()))).collect();
     assert_eq!(turns, [4, 6, 4, 6]);
+}
+
+/// A file that may be the end of a connection, and tells when it is closed.
+struct End {
+    reads: Option<rights::Queue<End>>,
+    closed: std::rc::Rc<std::cell::Cell<usize>>,
+}
+impl Drop for End {
+    fn drop(&mut self) {
+        self.closed.set(self.closed.get() + 1);
+        if let Some(q) = self.reads.take() {
+            rights::close(&q, |f| f.reads.clone());
+        }
+    }
+}
+struct Connections {
+    all: rights::Queues<End>,
+    closed: std::rc::Rc<std::cell::Cell<usize>>,
+}
+type Held = std::rc::Rc<End>;
+impl Connections {
+    fn new() -> Connections {
+        Connections { all: Default::default(), closed: Default::default() }
+    }
+    fn file(&self, reads: Option<rights::Queue<End>>) -> Held {
+        std::rc::Rc::new(End { reads, closed: self.closed.clone() })
+    }
+    fn pair(&self) -> (Held, Held) {
+        (self.file(Some(Default::default())), self.file(Some(Default::default())))
+    }
+    /// `file` goes to whoever reads at `to`.
+    fn send(&mut self, to: &Held, file: &Held) {
+        self.all.send(to.reads.as_ref().unwrap(), vec![file.clone()], 5);
+    }
+    /// Descriptors that were lost, closed now, and how many files have closed in all.
+    fn collect(&mut self) -> (usize, usize) {
+        let lost = self.all.lost(|f| f.reads.clone());
+        let n = lost.iter().map(|b| b.files.len()).sum();
+        drop(lost);
+        (n, self.closed.get())
+    }
+}
+
+#[test]
+fn descriptors_nobody_can_take_any_more_are_closed() {
+    // In its own connection, and two in each other, with a file beside them.
+    let mut c = Connections::new();
+    let ((_a, b), (_c, d), (_e, f), file) = (c.pair(), c.pair(), c.pair(), c.file(None));
+    c.send(&b, &b);
+    c.send(&b, &file);
+    c.send(&d, &f);
+    c.send(&f, &d);
+    c.send(&f, &file);
+    drop(file);
+    assert_eq!((c.collect(), c.all.count(5), c.all.count(6)), ((0, 0), 5, 0), "programs hold them");
+    drop(b);
+    assert_eq!(c.collect(), (2, 1), "b; the file is in the other one still");
+    let again = d.clone();
+    drop((d, f));
+    assert_eq!(c.collect(), (0, 1), "one of the two is held twice, and once is enough");
+    drop(again);
+    assert_eq!((c.collect(), c.all.count(5)), ((3, 4), 0));
+    // On its way to somebody who can take it: with all that is in it.
+    let ((_g, h), (_i, j), file) = (c.pair(), c.pair(), c.file(None));
+    c.send(&h, &j);
+    c.send(&j, &file);
+    c.send(&j, &h);
+    drop((j, file));
+    assert_eq!(c.collect(), (0, 4));
+    drop(h);
+    assert_eq!(c.collect(), (3, 7));
+}
+
+#[test]
+fn a_socket_that_closes_closes_what_it_held() {
+    // Each connection holds the one before, more of them than a small stack has room for.
+    let chain = || {
+        let mut c = Connections::new();
+        let mut last = c.file(None);
+        for _ in 0..4000 {
+            let next = c.file(Some(Default::default()));
+            c.send(&next, &last);
+            last = next;
+        }
+        assert_eq!((c.all.count(5), c.closed.get()), (4000, 0));
+        drop(last);
+        assert_eq!(c.closed.get(), 4001);
+    };
+    std::thread::Builder::new().stack_size(128 << 10).spawn(chain).unwrap().join().unwrap();
 }
