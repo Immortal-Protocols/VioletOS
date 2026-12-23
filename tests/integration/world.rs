@@ -313,7 +313,7 @@ impl World {
         let i = self.rt.launch(&path, Some(parent)).expect("fork");
         let child = self.rt.apps[i].as_mut().unwrap();
         (child.sig.ppid, child.sig.kin.group, child.sig.kin.session) = (ppid, kin.group, kin.session);
-        let entry = signal::Child { pid: child.pid, status: None, exit_signal: signal::SIGCHLD, group: kin.group, session: kin.session, change: None };
+        let entry = signal::Child { pid: child.pid, status: None, exit_signal: signal::SIGCHLD, group: kin.group, session: kin.session, change: None, ran: [0; 2] };
         self.rt.apps[parent].as_mut().unwrap().sig.children.push(entry);
         i
     }

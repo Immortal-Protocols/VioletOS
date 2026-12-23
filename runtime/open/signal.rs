@@ -281,6 +281,33 @@ impl<C: Clone> Proc<C> {
     pub fn thread_ended(&mut self, time: &Time) {
         add(&mut self.ended, time.ran);
     }
+    /// Child `k` has ended, after `ran` of processor time: a zombie until a
+    /// wait takes it, or nothing at all if SIGCHLD is ignored. The signal that
+    /// its end sends (0: none).
+    pub fn child_ended(&mut self, k: usize, status: u32, ran: [u64; 2]) -> u32 {
+        let a = self.action(SIGCHLD);
+        let c = &mut self.children[k];
+        let signo = c.exit_signal;
+        (c.status, c.change, c.ran) = (Some(status), None, ran);
+        if signo == SIGCHLD && (a.handler == SIG_IGN || a.flags & SA_NOCLDWAIT != 0) {
+            self.children.remove(k);
+        }
+        signo
+    }
+    /// A wait with `options` heard the news of child `k`, which nobody hears
+    /// again unless it was only a look: a zombie goes, and its processor time
+    /// is its parent's from here on.
+    pub fn waited(&mut self, k: usize, options: u32) -> Child {
+        let c = self.children[k];
+        if options & WNOWAIT == 0 {
+            self.children[k].change = None;
+            if c.status.is_some() {
+                add(&mut self.children_ran, c.ran);
+                self.children.remove(k);
+            }
+        }
+        c
+    }
     /// What survives exec: caught signals go back to their default action,
     /// ignored ones stay ignored; POSIX timers are deleted (the interval
     /// timer stays); pending signals and children stay.
@@ -656,6 +683,8 @@ pub struct Child {
     /// The wait status of its last stop or SIGCONT, until a wait takes it
     /// (`wait_pick`) or the next change does.
     pub change: Option<u32>,
+    /// The processor time (`Time::ran`) it had, once it has ended.
+    pub ran: [u64; 2],
 }
 
 pub fn exited(code: i32) -> u32 {

@@ -695,6 +695,8 @@ fn a_sign_extended_address_is_no_app_address() {
     // Int arguments keep their sign: fd -1 and AT_FDCWD, pid -1, ioctl's request.
     assert_eq!(translate(260, [(-1i64) as u64, 0x100, 0, 0, 0, 0]), Entry::Call { number: 114, args: [u32::MAX, 0x100, 0, 0, 0, 0], wide: [0; 6], after: After::None });
     assert_eq!(translate(56, [(-100i64) as u64, 0x1000, 0, 0, 0, 0]), call(322, [(-100i32) as u32, 0x1000, 0, 0, 0, 0]));
+    // The runtime fills in wait4's rusage itself, now or when the child has ended.
+    assert_eq!(translate(260, [7, 0x100, 0, 0x200, 0, 0]), call(114, [7, 0x100, 0, 0x200, 0, 0]));
     // Every argument the table names exists in the call.
     for c in arch::linux::CALLS {
         assert!(memory_args(u64::from(c.aarch64)) < 1 << 6, "{}", c.name);

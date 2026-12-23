@@ -76,10 +76,10 @@ pub enum Entry {
 /// readv, writev, preadv, pwritev, sigaltstack, rt_sigaction, rt_sigreturn (the AArch64
 /// frame, runtime/open/abi64.rs), sendmsg, recvmsg (the address and first
 /// buffer, as runtime/open/sockets.rs reads them), clone, execve. And those
-/// whose structures are only longs or have a layout of their own: waitid
-/// (siginfo and rusage), getitimer and setitimer, pselect6 (its sets and the
+/// whose structures are only longs or have a layout of their own: wait4 and
+/// waitid (siginfo and rusage, also when they had to wait), getitimer and setitimer, pselect6 (its sets and the
 /// place of its mask).
-pub const WIDE_IN_DISPATCH: &[Word] = &[65, 66, 69, 70, 72, 95, 102, 103, 132, 134, 139, 211, 212, 220, 221];
+pub const WIDE_IN_DISPATCH: &[Word] = &[65, 66, 69, 70, 72, 95, 102, 103, 132, 134, 139, 211, 212, 220, 221, 260];
 
 /// A 64-bit argument as a 32-bit word: a value below 4 GiB, or a
 /// sign-extended negative int (AT_FDCWD, -1, an ioctl request with bit 31).
@@ -284,7 +284,6 @@ pub fn translate(number: Word, a: [Word; 6]) -> Entry {
         80 => same(n32, w, After::Stat(a[1])),
         179 => same(n32, w, After::Sysinfo(a[0])),
         165 => same(n32, w, After::Rusage(a[1])),
-        260 => same(n32, w, if a[3] != 0 { After::Rusage(a[3]) } else { After::None }),
         153 => same(n32, w, if a[0] != 0 { After::Tms(a[0]) } else { After::None }),
         // statfs(path, buf), fstatfs(fd, buf): statfs64's size argument.
         43 | 44 => call(n32, [w[0], 84, w[1], 0, 0, 0], [a[0], 84, a[1], 0, 0, 0], After::Statfs(a[1])),

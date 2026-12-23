@@ -826,12 +826,7 @@ impl Runtime {
                     -1 => app.sig.children_ran,
                     _ => return Done(EINVAL),
                 };
-                let mut b = [0u8; 72];
-                for (k, us) in ran.iter().map(|ns| ns / 1000).enumerate() {
-                    b[8 * k..8 * k + 4].copy_from_slice(&((us / 1_000_000) as u32).to_le_bytes());
-                    b[8 * k + 4..8 * k + 8].copy_from_slice(&((us % 1_000_000) as u32).to_le_bytes());
-                }
-                Done(if self.wr(i, v[1], &b) { 0 } else { EFAULT })
+                Done(if self.wr(i, v[1], &rusage(ran)) { 0 } else { EFAULT })
             }
             116 => {
                 let mut b = [0u8; 64];
@@ -4309,7 +4304,7 @@ impl Runtime {
         if flags & CLONE_PARENT_SETTID != 0 {
             self.wr32(i, ptid, pid);
         }
-        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session, change: None });
+        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session, change: None, ran: [0; 2] });
         Done(pid as i32)
     }
 
@@ -4451,7 +4446,7 @@ impl Runtime {
         let app = self.apps[i].as_mut().unwrap();
         app.threads[s].sig.blocked = blocked;
         app.threads[s].sig.vfork = Some(alloc::boxed::Box::new(v));
-        app.sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session, change: None });
+        app.sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session, change: None, ran: [0; 2] });
         app.threads[slot].sig.waiting = signal::WaitFor::Vfork { child: pid };
         Block(Wait::Signal, None)
     }
@@ -4496,17 +4491,12 @@ impl Runtime {
 
     /// An ended child's wait status reaches its parent `p`: a zombie for
     /// wait4 (none if the parent ignores SIGCHLD), waiting threads wake, and
-    /// the child's exit signal is raised. `ran`: the processor time it had.
+    /// the child's exit signal is raised. `ran`: the processor time it had,
+    /// with that of its own children.
     fn child_ended(&mut self, p: usize, pid: u32, status: u32, ran: [u64; 2]) {
         let Some(app) = self.apps[p].as_mut() else { return };
         let Some(k) = app.sig.children.iter().position(|c| c.pid == pid) else { return };
-        signal::add(&mut app.sig.children_ran, ran);
-        (app.sig.children[k].status, app.sig.children[k].change) = (Some(status), None);
-        let es = app.sig.children[k].exit_signal;
-        let a = app.sig.action(signal::SIGCHLD);
-        if es == signal::SIGCHLD && (a.handler == signal::SIG_IGN || a.flags & signal::SA_NOCLDWAIT != 0) {
-            app.sig.children.remove(k);
-        }
+        let es = app.sig.child_ended(k, status, ran);
         self.children_looked(p);
         if es != 0 {
             let (code, st) = signal::child_code(status);
@@ -4557,7 +4547,7 @@ impl Runtime {
                     if signal::room_for_child(kept) {
                         kept.push(signal::Child { status: None, exit_signal: signal::SIGCHLD, ..*c });
                         if let Some(status) = status {
-                            rt.child_ended(r, c.pid, status, [0; 2]);
+                            rt.child_ended(r, c.pid, status, c.ran);
                         }
                     }
                 });
@@ -4623,22 +4613,18 @@ impl Runtime {
     }
 
     /// Finish a child wait with the news `wait_pick` found: child `k`'s wait
-    /// status `st`, which nobody hears again (the zombie goes) unless WNOWAIT
-    /// was asked for, and the call's result.
-    fn wait_result(&mut self, i: usize, (k, st): (usize, u32), status: Va, options: u32, rusage: Va, infop: Option<Va>) -> i32 {
-        let app = self.apps[i].as_mut().unwrap();
-        let c = app.sig.children[k];
-        if options & signal::WNOWAIT == 0 {
-            if c.status.is_some() {
-                app.sig.children.remove(k);
-            } else {
-                app.sig.children[k].change = None;
-            }
-        }
-        // The app ABI's struct rusage, all zero: a wait that blocked ends
-        // here, past abi64's conversion of the call.
-        if rusage != 0 {
-            self.wr(i, rusage, &[0u8; super::arch::compat::RUSAGE64][..rusage_bytes()]);
+    /// status `st` and processor time, and the call's result.
+    fn wait_result(&mut self, i: usize, (k, st): (usize, u32), status: Va, options: u32, usage: Va, infop: Option<Va>) -> i32 {
+        let c = self.apps[i].as_mut().unwrap().sig.waited(k, options);
+        // In the app ABI's struct rusage: a wait that blocked ends here, past
+        // abi64's conversion of the call. (Of a child that only stopped, what it had so far.)
+        if usage != 0 {
+            let ran = match self.find_pid(c.pid) {
+                Some((k, s)) if c.status.is_none() => super::proc::ran_with_children(self.apps[k].as_ref().unwrap(), s),
+                _ => c.ran,
+            };
+            let b = rusage(ran);
+            if super::vma::WIDE { self.wr(i, usage, &super::arch::compat::rusage_to_aarch64(&b)) } else { self.wr(i, usage, &b) };
         }
         match infop {
             Some(ptr) => {
@@ -5068,7 +5054,12 @@ fn app_digest(rt: &Runtime, j: usize) -> [u8; 32] {
     rt.apps[j].as_ref().map_or([0; 32], |a| a.digest)
 }
 
-/// Bytes of the app ABI's struct rusage (AArch32 72, AArch64 144).
-pub fn rusage_bytes() -> usize {
-    if super::vma::WIDE { super::arch::compat::RUSAGE64 } else { super::arch::compat::RUSAGE32 }
+/// The processor time `ran` (`Time::ran`) as AArch32's struct rusage. (Nothing else in it is known.)
+fn rusage(ran: [u64; 2]) -> [u8; super::arch::compat::RUSAGE32] {
+    let mut b = [0u8; super::arch::compat::RUSAGE32];
+    for (k, us) in ran.iter().map(|ns| ns / 1000).enumerate() {
+        b[8 * k..8 * k + 4].copy_from_slice(&((us / 1_000_000) as u32).to_le_bytes());
+        b[8 * k + 4..8 * k + 8].copy_from_slice(&((us % 1_000_000) as u32).to_le_bytes());
+    }
+    b
 }

@@ -118,7 +118,7 @@ fn exec_and_fork_keep_what_linux_keeps() {
     p.timers.push(Timer { id: 0, at: 5, ..Default::default() });
     p.timers.push(Timer { id: ITIMER, at: 9, ..Default::default() });
     p.cloexec.push(3);
-    p.children.push(Child { pid: 200, status: None, exit_signal: SIGCHLD, group: 100, session: 100, change: None });
+    p.children.push(Child { pid: 200, status: None, exit_signal: SIGCHLD, group: 100, session: 100, change: None, ran: [0; 2] });
     queue(&mut p.pending, Info { signo: 12, ..Default::default() });
     let child = p.fork_copy(100);
     assert_eq!(child.ppid, 100);
@@ -326,7 +326,7 @@ fn wait_statuses_and_matching() {
     assert_eq!(child_code(exited(3)), (CLD_EXITED, 3));
     assert_eq!(child_code(signaled(9, false)), (CLD_KILLED, 9));
     assert_eq!(child_code(signaled(11, true)), (CLD_DUMPED, 11));
-    let kids = [Child { pid: 201, status: None, exit_signal: SIGCHLD, group: 100, session: 100, change: None }, Child { pid: 202, status: Some(0x100), exit_signal: SIGCHLD, group: 100, session: 100, change: None }];
+    let kids = [Child { pid: 201, status: None, exit_signal: SIGCHLD, group: 100, session: 100, change: None, ran: [0; 2] }, Child { pid: 202, status: Some(0x100), exit_signal: SIGCHLD, group: 100, session: 100, change: None, ran: [0; 2] }];
     let ended = |pid, group| wait_pick(&kids, pid, group, WEXITED);
     assert_eq!(ended(-1, 100), Ok(Some((1, 0x100))));
     assert_eq!(ended(201, 100), Ok(None));
@@ -344,7 +344,7 @@ fn a_wait_hears_of_stops_when_it_asks_for_them() {
     assert_eq!((stopped(SIGSTOP), stopped(20)), (0x137f, 0x147f));
     assert_eq!(child_code(stopped(20)), (CLD_STOPPED, 20));
     assert_eq!(child_code(CONTINUED), (CLD_CONTINUED, SIGCONT));
-    let child = |pid, status, change| Child { pid, status, exit_signal: SIGCHLD, group: pid, session: 100, change };
+    let child = |pid, status, change| Child { pid, status, exit_signal: SIGCHLD, group: pid, session: 100, change, ran: [0; 2] };
     let kids = [child(201, None, None), child(202, None, Some(stopped(20))), child(203, None, Some(CONTINUED)), child(204, Some(exited(1)), None)];
     let pick = |pid, options| wait_pick(&kids, pid, 100, options);
     assert_eq!(pick(-1, WEXITED), Ok(Some((3, exited(1)))), "a plain wait hears only of ends");
@@ -389,7 +389,7 @@ fn a_group_is_orphaned_without_a_parent_in_the_session() {
     assert!(orphaned(&t, 30), "its parent is in another session");
     assert!(orphaned(&t[..3][1..], 20), "the shell has ended");
     // The shell ends: its job is left alone, by the parent it has now (0: none; 5: in another session).
-    let child = |pid, group, session| Child { pid, status: None, exit_signal: SIGCHLD, group, session, change: None };
+    let child = |pid, group, session| Child { pid, status: None, exit_signal: SIGCHLD, group, session, change: None, ran: [0; 2] };
     let kids = [child(20, 20, 10), child(30, 30, 30), child(22, 20, 10), child(11, 10, 10)];
     assert_eq!(left_orphaned(&[line(20, 0, 20, 10), line(21, 20, 20, 10)], &shell, &kids), vec![20], "once, and not 30's: it was alone before");
     assert_eq!(left_orphaned(&[line(5, 0, 5, 5), line(20, 5, 20, 10)], &shell, &kids), vec![20]);
@@ -714,7 +714,7 @@ fn alignment_faults_are_told_apart() {
 fn zombies_and_children_are_capped() {
     let mut kids = Vec::new();
     while room_for_child(&kids) {
-        kids.push(Child { pid: 100 + kids.len() as u32, status: Some(0), exit_signal: SIGCHLD, group: 100, session: 100, change: None });
+        kids.push(Child { pid: 100 + kids.len() as u32, status: Some(0), exit_signal: SIGCHLD, group: 100, session: 100, change: None, ran: [0; 2] });
         assert!(kids.len() <= 1000, "children are never capped");
     }
     assert_eq!(kids.len(), MAX_CHILDREN);
@@ -930,7 +930,7 @@ fn a_process_moves_itself_and_its_children_between_groups_of_its_session() {
 #[test]
 fn an_ended_child_keeps_its_group_until_it_is_waited_for() {
     // `true | sleep 1` under job control: 41 leads the job and may end before 60 joins it.
-    let child = |pid, status, session| Child { pid, status, exit_signal: SIGCHLD, group: pid, session, change: None };
+    let child = |pid, status, session| Child { pid, status, exit_signal: SIGCHLD, group: pid, session, change: None, ran: [0; 2] };
     let mut t = table();
     assert_eq!(regroup(&t, 10, 60, 41), Err(-1));
     t.extend(ended(10, &[child(41, Some(exited(0)), 10), child(42, Some(exited(0)), 42), child(50, None, 10)]));
@@ -953,7 +953,7 @@ fn orphans_go_to_the_nearest_ancestor_that_takes_them() {
 
 #[test]
 fn an_orphan_that_went_with_its_parent_can_be_waited_for() {
-    let child = |status| Child { pid: 41, status, exit_signal: SIGCHLD, group: 20, session: 20, change: None };
+    let child = |status| Child { pid: 41, status, exit_signal: SIGCHLD, group: 20, session: 20, change: None, ran: [0; 2] };
     assert_eq!(orphan_status(&child(None), true), None, "it runs on");
     assert_eq!(orphan_status(&child(Some(exited(3))), false), Some(exited(3)), "a zombie, as it ended");
     // The parent was killed between vfork and its child's execve.
@@ -962,9 +962,32 @@ fn an_orphan_that_went_with_its_parent_can_be_waited_for() {
     assert_eq!(wait_pick(&[child(status)], -1, 10, WEXITED), Ok(Some((0, signaled(SIGKILL, false)))), "wait4(-1) does not wait for ever");
 }
 
-// ---- procfs.rs ----
-
 const MS: u64 = 1_000_000;
+
+#[test]
+fn a_childs_processor_time_is_its_parents_once_it_was_waited_for() {
+    let child = |pid, exit_signal| Child { pid, status: None, exit_signal, group: 10, session: 10, change: None, ran: [0; 2] };
+    let mut p = Proc::<()>::new(1);
+    p.children = vec![child(41, SIGCHLD), child(42, SIGCHLD), child(43, 0)];
+    p.children[1].change = Some(stopped(19));
+    assert_eq!(p.waited(1, WUNTRACED | WNOWAIT).change, Some(stopped(19)));
+    assert_eq!(p.waited(1, WUNTRACED).change, Some(stopped(19)), "a look before left the news");
+    assert_eq!((p.children.len(), p.children[1].change), (3, None), "it runs on");
+    assert_eq!(p.child_ended(0, exited(0), [300 * MS, 40 * MS]), SIGCHLD);
+    assert_eq!(p.children_ran, [0; 2], "not yet");
+    assert_eq!(p.waited(0, WEXITED | WNOWAIT).ran, [300 * MS, 40 * MS]);
+    assert_eq!((p.children.len(), p.children_ran), (3, [0; 2]), "a look takes nothing");
+    assert_eq!(p.waited(0, WEXITED).ran, [300 * MS, 40 * MS]);
+    assert_eq!((p.children.len(), p.children_ran), (2, [300 * MS, 40 * MS]));
+    // Nobody waits for a child when SIGCHLD is ignored, and its time is nobody's.
+    p.actions[SIGCHLD as usize - 1].handler = SIG_IGN;
+    assert_eq!(p.child_ended(0, exited(0), [500 * MS, 0]), SIGCHLD);
+    assert_eq!((p.children.len(), p.children_ran), (1, [300 * MS, 40 * MS]));
+    assert_eq!(p.child_ended(0, exited(0), [MS, 0]), 0, "it was to end without a signal");
+    assert_eq!(p.children.len(), 1, "so it is waited for all the same");
+}
+
+// ---- procfs.rs ----
 
 #[test]
 fn a_proc_path_names_a_process_and_one_of_its_threads() {

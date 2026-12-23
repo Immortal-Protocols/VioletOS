@@ -195,7 +195,7 @@ fn a_shell_that_ends_leaves_no_job_stopped() {
     assert_eq!(w.ioctl(End::Slave, SHELL, TIOCSPGRP, &103u32.to_le_bytes()), Answer::Value(0));
     assert!(![102, 103].iter().any(|&g| signal::orphaned(&w.table, g)));
     let shell = *w.table.iter().find(|p| p.pid == SHELL).unwrap();
-    let child = |pid: u32| Child { pid, status: None, exit_signal: signal::SIGCHLD, group: pid, session: SHELL, change: None };
+    let child = |pid: u32| Child { pid, status: None, exit_signal: signal::SIGCHLD, group: pid, session: SHELL, change: None, ran: [0; 2] };
     w.end(SHELL);
     // The window has them now, which is of another session: nobody would say SIGCONT.
     for p in w.table.iter_mut().filter(|p| p.ppid == SHELL) {
