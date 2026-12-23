@@ -83,8 +83,9 @@ check(run.rstrip().endswith("rt.run()\n}"), "mod.rs run(): ends in the event loo
 
 # 3. Work for an app is marked, and the mark is cleared after every fault handled.
 handler = body(mod, "    fn handle_fault(&mut self")
-check(before(handler, "contain::STATE.serve(index)", "match r.label"),
-      "mod.rs handle_fault: serve(index) before the fault is handled")
+check(before(handler, "self.work_for(index)", "match r.label"),
+      "mod.rs handle_fault: work_for(index) before the fault is handled")
+check("contain::STATE.serve(i);" in body(mod, "    fn work_for(&self"), "mod.rs work_for(): marks the app")
 calls = [m.end() for m in re.finditer(r"self\.handle_fault\(r\);", mod)]
 check(len(calls) == 1, "mod.rs: handle_fault(r) is called in serve() alone")
 for at in calls:
