@@ -2,7 +2,7 @@ import Foundation
 
 /// Google Antigravity CLI (`agy`) discovery, status check, and sign-in lifecycle.
 struct AntigravityLogin: Equatable {
-    static let installURL = URL(string: "https://antigravity.google/docs/getting-started/#cli")!
+    static let installURL = URL(string: "https://antigravity.google/docs/getting-started/?tab=cli")!
     let binary: String
     private static let searchPaths = [NSHomeDirectory() + "/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
     private static let extraPath = NSHomeDirectory() + "/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"

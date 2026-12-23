@@ -25,7 +25,7 @@ enum AntigravityHost {
 
     private static func testLoginParsingAndDiscovery() {
         expect(
-            AntigravityLogin.installURL.absoluteString == "https://antigravity.google/docs/getting-started/#cli",
+            AntigravityLogin.installURL.absoluteString == "https://antigravity.google/docs/getting-started/?tab=cli",
             "installURL links directly to the Antigravity CLI installation instructions"
         )
         let parsed = AntigravityLogin.parseStatus("Signed in as alice@example.com (Google OAuth).\n", exitCode: 0)
