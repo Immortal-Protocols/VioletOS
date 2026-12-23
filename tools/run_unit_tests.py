@@ -1602,6 +1602,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("tcb_host", "runtime/open/tests/tcb_host.rs", "build/tests/tcbsplit/tcb_host", [], [], None, 12),
         ("broker_host", "runtime/open/tests/broker_host.rs", "build/tests/tcbsplit/broker_host", ["-A", "non_upper_case_globals"], [], None, 12),
         ("abi_host", "runtime/open/tests/abi_host.rs", "build/tests/abi/host", [], [], None, 15),
+        ("pty_host", "runtime/open/tests/pty_host.rs", "build/tests/abi/pty", [], [], None, 15),
         ("wifi_pmf", "targets/moto-g-pure/test_pmf.rs", "build/tests/wifi-pmf", [], [], None, 15),
         ("hci_host", "runtime/open/tests/hci_host.rs", "build/tests/bt-wifi/hci_host", [], [], None, 15),
         ("sae", "targets/moto-g-pure/test_sae.rs", "build/tests/bt-wifi/sae", [], [], None, 15),
