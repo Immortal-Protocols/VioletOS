@@ -38,7 +38,7 @@ TRAILER = 80
 
 
 # Services whose stack is outside their image (supervisor.c own_stack) may
-# fill 0x80000 bytes, the Open Runtime (24) 0xB0000 (supervisor.c
+# fill 0x80000 bytes, the Open Runtime (24) 0xC0000 (supervisor.c
 # OPEN_WINDOW); Runtime (3) 0x38000; the rest 0x3E000.
 # supervisor.c TOTAL - 1: the most records a catalog may hold (parse).
 MAX_RECORDS = 31
@@ -49,7 +49,7 @@ def package_window(identity):
     if identity == 3:
         return 0x38000
     if identity == 24:
-        return 0xB0000
+        return 0xC0000
     return 0x80000 if identity in OWN_STACK else 0x3E000
 
 

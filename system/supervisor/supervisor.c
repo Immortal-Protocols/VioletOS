@@ -203,12 +203,12 @@ enum { GPU = FINGERPRINT + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
        GPU_OPEN_PAGES = 16, GPU_MMIO_VA = 0x0a000000, GPU_DRAM_VA = 0x10000000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
-// its image may run on up to 0x1b0000 (704 KiB), still below its IPC buffer
+// its image may run on up to 0x1c0000 (768 KiB), still below its IPC buffer
 // at 0x200000; nothing else of it is mapped there. The services (own_stack)
 // keep their stacks out of the image too, and get 512 KiB (SERVICE_WINDOW,
 // also the most a USB upload may be: only Radio and USB Diagnostics are
 // uploaded, never the Open Runtime).
-enum { OPEN_WINDOW = 0xb0000, SERVICE_WINDOW = 0x80000 };
+enum { OPEN_WINDOW = 0xc0000, SERVICE_WINDOW = 0x80000 };
 // Display's capabilities beside its endpoint (services/display/process.rs),
 // and the badge Touch's signal reaches it with (handset). Display's thread
 // has a notification of its own bound to it: the timekeeper's deadlines and
