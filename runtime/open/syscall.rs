@@ -13,7 +13,7 @@ use super::fs::{self, S_IFCHR, S_IFDIR, S_IFMT};
 use super::policy::{AccessMode, Action};
 use super::sys::{self, MR_CPSR, MR_FAULT_IP};
 use super::vma::Va;
-use super::{account, heap, select, FileRef, Log, Runtime, Wait};
+use super::{account, heap, pipe, select, FileRef, Log, Runtime, Wait};
 use super::signal::{self, Info};
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -46,6 +46,7 @@ pub const EPIPE: i32 = -32;
 pub const ERANGE: i32 = -34;
 pub const ENOSYS: i32 = -38;
 pub const ENOTEMPTY: i32 = -39;
+pub const ELOOP: i32 = -40;
 pub const ETIMEDOUT: i32 = -110;
 pub const ENETDOWN: i32 = -100;
 /// What uname and /proc/version say: system, node, release and version.
@@ -55,14 +56,16 @@ pub const EAFNOSUPPORT: i32 = -97;
 /// Descriptors a process may have, numbered below this (RLIMIT_NOFILE).
 pub const MAX_FDS: usize = 1024;
 
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 const AT_FDCWD: i32 = -100;
 pub(super) const O_ACCMODE: u32 = 3;
-const O_CREAT: u32 = 0o100;
+pub(super) const O_CREAT: u32 = 0o100;
 const O_EXCL: u32 = 0o200;
-const O_TRUNC: u32 = 0o1000;
+pub(super) const O_TRUNC: u32 = 0o1000;
 const O_APPEND: u32 = 0o2000;
 pub(super) const O_NONBLOCK: u32 = 0o4000;
 pub(super) const O_DIRECTORY: u32 = 0o40000; // ARM's value.
+const O_NOFOLLOW: u32 = 0o100000; // ARM's value.
 const CLONE_VM: u32 = 0x100;
 const CLONE_VFORK: u32 = 0x4000;
 pub(super) const O_CLOEXEC: u32 = 0o2000000;
@@ -422,7 +425,7 @@ impl Runtime {
     fn wr32(&mut self, i: usize, va: Va, v: u32) -> bool {
         self.wr(i, va, &v.to_le_bytes())
     }
-    fn rstr(&mut self, i: usize, va: Va) -> Option<String> {
+    pub(super) fn rstr(&mut self, i: usize, va: Va) -> Option<String> {
         let app = self.apps[i].as_mut()?;
         app.space.read_string(&mut self.k, &mut self.pool, va, 4096)
     }
@@ -441,35 +444,29 @@ impl Runtime {
         }
         heap::paid_by(account::FILES, || if heap::full() && grows(&self.fs) { Err(super::vma::ENOSPC) } else { f(&mut self.fs) })
     }
-    /// An absolute path for `path` relative to `dirfd` (or the working directory).
+    /// The absolute path a call names, where its links lead (paths.rs).
     fn at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<String, i32> {
-        let path = self.rstr(i, path_ptr).ok_or(EFAULT)?;
-        let path = fs::resolve(&path, || {
-            if dirfd == AT_FDCWD {
-                return Ok(self.apps[i].as_ref().unwrap().cwd.clone());
-            }
-            match &self.file(i, dirfd).ok_or(EBADF)?.borrow().kind {
-                Kind::Dir { path, .. } | Kind::File { path } => Ok(path.clone()),
-                _ => Err(ENOTDIR),
-            }
-        })?;
+        self.name_at(i, dirfd, path_ptr, true)
+    }
+    /// `at`; without `whole`, a link that is the last part is the thing meant (lstat, unlink, rename).
+    fn name_at(&mut self, i: usize, dirfd: i32, path_ptr: Va, whole: bool) -> Result<String, i32> {
+        let path = self.named(i, dirfd, path_ptr, whole)?;
         trace_path(&path);
-        // The passcode record is the runtime's alone (trusted_ui.rs).
-        if super::trusted_ui::private_path(&path) {
-            return Err(ENOENT);
-        }
         Ok(path)
+    }
+    /// The folder that paths from `dirfd` begin at.
+    pub(super) fn folder(&self, i: usize, dirfd: i32) -> Result<String, i32> {
+        if dirfd == AT_FDCWD {
+            return Ok(self.apps[i].as_ref().unwrap().cwd.clone());
+        }
+        match &self.file(i, dirfd).ok_or(EBADF)?.borrow().kind {
+            Kind::Dir { path, .. } | Kind::File { path } => Ok(path.clone()),
+            _ => Err(ENOTDIR),
+        }
     }
     /// AT_EMPTY_PATH with an empty path: the call is about its descriptor.
     fn on_fd(&mut self, i: usize, flags: u32, path_ptr: Va) -> bool {
         flags & 0x1000 != 0 && self.rstr(i, path_ptr).is_some_and(|s| s.is_empty())
-    }
-    /// `at` for a file that is opened, run or looked at: the caller's own
-    /// program has a name in /proc too, by which programs start themselves
-    /// again.
-    fn file_at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<String, i32> {
-        let path = self.at(i, dirfd, path_ptr)?;
-        Ok(if path == "/proc/self" { path } else { self.proc_link(i, &path).unwrap_or(path) })
     }
     fn timespec(&mut self, i: usize, ptr: Va, time64: bool) -> Option<u64> {
         if time64 {
@@ -542,7 +539,7 @@ impl Runtime {
                         _ => return Done(EBADF),
                     }
                 } else {
-                    match self.file_at(i, dirfd, path) { Ok(p) => p, Err(e) => return Done(e) }
+                    match self.at(i, dirfd, path) { Ok(p) => p, Err(e) => return Done(e) }
                 };
                 self.execve(i, slot, p, argv, envp)
             }
@@ -904,7 +901,7 @@ impl Runtime {
                 }
                 let blocking_socket = r == EAGAIN && self.file(i, a[0] as i32).map_or(false, |f| {
                     let f = f.borrow();
-                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::UsbSerial(_) | Kind::Pipe { write: true, .. } | Kind::Tty { .. }) && f.flags & O_NONBLOCK == 0
+                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::UsbSerial(_) | Kind::Pipe(_) | Kind::Tty { .. }) && f.flags & O_NONBLOCK == 0
                 });
                 if blocking_socket {
                     return Block(Wait::Send { fd: a[0] as i32, buf: v[1], len: a[2] }, None);
@@ -987,7 +984,7 @@ impl Runtime {
                     }
                     if n == 146 && matches!(f.kind, Kind::Audio { .. }) {
                         VectoredWait::Audio
-                    } else if matches!(f.kind, Kind::Tcp { .. } | Kind::Pipe { .. } | Kind::Tty { .. }) {
+                    } else if matches!(f.kind, Kind::Tcp { .. } | Kind::Pipe(_) | Kind::Tty { .. }) {
                         if n == 146 { VectoredWait::Send } else { VectoredWait::Read }
                     } else {
                         VectoredWait::None
@@ -1079,17 +1076,21 @@ impl Runtime {
             }
             55 | 221 => self.fcntl(i, a[0] as i32, a[1], a[2], v[2]),
             54 => self.ioctl(i, a[0] as i32, a[1], a[2], v[2]),
+            // stat64, and lstat64: of a link itself.
             195 | 196 => {
-                let p = match self.file_at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) };
-                Done(self.stat_path(i, &p, v[1]))
+                let p = match self.name_at(i, AT_FDCWD, v[0], n == 195) { Ok(p) => p, Err(e) => return Done(e) };
+                let st = self.stat_named(i, &p, n == 195);
+                Done(self.put_stat(i, st, v[1]))
             }
             197 => Done(self.fstat(i, a[0] as i32, v[1])),
             327 => {
                 if self.on_fd(i, a[3], v[1]) {
                     return Done(self.fstat(i, a[0] as i32, v[2]));
                 }
-                let p = match self.file_at(i, a[0] as i32, v[1]) { Ok(p) => p, Err(e) => return Done(e) };
-                Done(self.stat_path(i, &p, v[2]))
+                let whole = a[3] & AT_SYMLINK_NOFOLLOW == 0;
+                let p = match self.name_at(i, a[0] as i32, v[1], whole) { Ok(p) => p, Err(e) => return Done(e) };
+                let st = self.stat_named(i, &p, whole);
+                Done(self.put_stat(i, st, v[2]))
             }
             397 => {
                 // statx(dirfd, path, flags, mask, buf). A C library falls back to fstatat64
@@ -1097,7 +1098,8 @@ impl Runtime {
                 let st = if self.on_fd(i, a[2], v[1]) {
                     self.stat_of_fd(i, a[0] as i32)
                 } else {
-                    self.file_at(i, a[0] as i32, v[1]).and_then(|p| self.stat_of_path(i, &p))
+                    let whole = a[2] & AT_SYMLINK_NOFOLLOW == 0;
+                    self.name_at(i, a[0] as i32, v[1], whole).and_then(|p| self.stat_named(i, &p, whole))
                 };
                 Done(match st {
                     Ok(st) => if self.wr(i, v[4], &compat::stat_to_statx(&stat64(st))) { 0 } else { EFAULT },
@@ -1116,7 +1118,7 @@ impl Runtime {
             439 if self.on_fd(i, a[3], v[1]) => Done(self.stat_of_fd(i, a[0] as i32).err().unwrap_or(0)),
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
-                let p = match self.file_at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
+                let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
                 Done(self.stat_of_path(i, &p).err().unwrap_or(0))
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
@@ -1149,7 +1151,7 @@ impl Runtime {
             }
             39 | 323 => {
                 let (dirfd, ptr) = if n == 39 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
-                let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
+                let p = match self.name_at(i, dirfd, ptr, false) { Ok(p) => p, Err(e) => return Done(e) };
                 // Violet Shield. A folder that exists changes nothing and keeps its EEXIST.
                 if self.fs.stat(&p).is_none() { if let Some(o) = self.gate_change(i, &p) { return o; } }
                 // Policy (manifest.rs): a folder the app can see keeps its EEXIST.
@@ -1169,7 +1171,7 @@ impl Runtime {
                     10 => (AT_FDCWD, v[0], false),
                     _ => (a[0] as i32, v[1], a[2] & 0x200 != 0),
                 };
-                let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
+                let p = match self.name_at(i, dirfd, ptr, false) { Ok(p) => p, Err(e) => return Done(e) };
                 if let Some(o) = self.gate_change(i, &p) { return o; } // Violet Shield
                 if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); } // policy (manifest.rs)
                 let who = self.who(i, &p);
@@ -1184,8 +1186,8 @@ impl Runtime {
             }
             38 | 329 | 382 => {
                 let (fa, fp, ta, tp) = if n == 38 { (AT_FDCWD, v[0], AT_FDCWD, v[1]) } else { (a[0] as i32, v[1], a[2] as i32, v[3]) };
-                let from = match self.at(i, fa, fp) { Ok(p) => p, Err(e) => return Done(e) };
-                let to = match self.at(i, ta, tp) { Ok(p) => p, Err(e) => return Done(e) };
+                let from = match self.name_at(i, fa, fp, false) { Ok(p) => p, Err(e) => return Done(e) };
+                let to = match self.name_at(i, ta, tp, false) { Ok(p) => p, Err(e) => return Done(e) };
                 // Violet Shield: a rename changes both names and takes the contents along.
                 if let Some(o) = self.gate_rename(i, &from, &to) { return o; }
                 if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return Done(e); } // policy
@@ -1205,26 +1207,8 @@ impl Runtime {
             }
             85 | 332 => {
                 let (dirfd, ptr, buf, len) = if n == 85 { (AT_FDCWD, v[0], v[1], a[2]) } else { (a[0] as i32, v[1], v[2], a[3]) };
-                let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
-                let link = if let Some(to) = self.proc_link(i, &p) {
-                    Some(to)
-                } else if let Some(fd) = p.strip_prefix("/proc/self/fd/") {
-                    // How programs ask for the path of a file they opened (realpath, Zig's Dir.realPath).
-                    match fd.parse().ok().and_then(|fd: i32| Some((fd, self.file(i, fd)?))) {
-                        Some((fd, f)) => Some(match &f.borrow().kind {
-                            Kind::File { path } | Kind::Dir { path, .. } | Kind::Text { path, .. } => path.clone(),
-                            Kind::Pipe { .. } => alloc::format!("pipe:[{fd}]"),
-                            // (ttyname.)
-                            Kind::Tty { pair, end } => super::tty::link(pair, *end),
-                            Kind::Tcp { .. } | Kind::Udp { .. } => alloc::format!("socket:[{fd}]"),
-                            _ => String::from("anon_inode:[violet]"),
-                        }),
-                        None => return Done(ENOENT),
-                    }
-                } else {
-                    None
-                };
-                if let Some(link) = link {
+                let p = match self.name_at(i, dirfd, ptr, false) { Ok(p) => p, Err(e) => return Done(e) };
+                if let Some(link) = self.link_text(i, &p) {
                     let bytes = &link.as_bytes()[..link.len().min(len as usize)];
                     let count = bytes.len() as i32;
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
@@ -1393,14 +1377,14 @@ impl Runtime {
             }
             351 | 356 => Done(self.install(i, OpenFile::new(Kind::EventFd { count: u64::from(a[0]) }, 2 | a[1] & O_NONBLOCK), 0)),
             42 | 359 => {
-                let buffer = Rc::new(RefCell::new(alloc::collections::VecDeque::new()));
-                let open = Rc::new(RefCell::new(1u32));
+                let pipe = pipe::new();
                 let flags = if n == 359 { a[1] } else { 0 };
-                let r = self.install(i, OpenFile::new(Kind::Pipe { buffer: buffer.clone(), write: false, peer_open: open.clone() }, flags & O_NONBLOCK), 0);
+                let end = |mode| OpenFile::new(Kind::Pipe(pipe::End::open(&pipe, mode)), mode | flags & O_NONBLOCK);
+                let (r, end) = (self.install(i, end(0), 0), end(1));
                 if r < 0 {
                     return Done(r);
                 }
-                let w = self.install(i, OpenFile::new(Kind::Pipe { buffer, write: true, peer_open: open }, 1 | flags & O_NONBLOCK), 0);
+                let w = self.install(i, end, 0);
                 let mut b = [0u8; 8];
                 b[..4].copy_from_slice(&r.to_le_bytes());
                 b[4..].copy_from_slice(&w.to_le_bytes());
@@ -1631,10 +1615,19 @@ impl Runtime {
     }
 
     fn open(&mut self, i: usize, dirfd: i32, path_ptr: Va, flags: u32) -> Outcome {
-        let path = match self.file_at(i, dirfd, path_ptr) {
+        // A new name (O_EXCL) and O_NOFOLLOW are about the name itself, which a link may not be.
+        let new = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+        let whole = !new && flags & O_NOFOLLOW == 0;
+        let path = match self.name_at(i, dirfd, path_ptr, whole) {
             Ok(p) => p,
             Err(e) => return Done(e),
         };
+        if !whole && self.link_text(i, &path).is_some() {
+            return Done(if new { EEXIST } else { ELOOP });
+        }
+        if let Some(fd) = self.descriptor(i, &path) {
+            return Done(self.open_again(i, fd, flags));
+        }
         let mode: AccessMode = super::shield::open_mode(flags, self.fs.stat(&path).is_some());
         // Violet Shield sees the same private copy of the path that is opened below,
         // and judges the open by what it does (O_TRUNC and O_CREAT write; O_RDWR also reads).
@@ -1765,7 +1758,7 @@ impl Runtime {
             }
             "/dev/null" => Kind::Null,
             "/dev/urandom" | "/dev/random" => Kind::Random,
-            "/dev/tty" | "/dev/stdout" | "/dev/stderr" | "/dev/console" => Kind::Log,
+            "/dev/tty" | "/dev/console" => Kind::Log,
             "/dev/dri/renderD128" | "/dev/violet/gpu" => {
                 if !super::gpu::present() {
                     return Done(ENOENT);
@@ -1849,7 +1842,7 @@ impl Runtime {
     fn read(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> Outcome {
         // No bytes asked of a pipe or a socket: 0 at once, whatever there is to read, as Linux answers. A program
         // that fills a buffer to its end asks so (toybox's wget, for a header), and would wait here for good.
-        if len == 0 && self.file(i, fd).is_some_and(|f| matches!(f.borrow().kind, Kind::Pipe { write: false, .. } | Kind::Tcp { .. } | Kind::Udp { .. })) {
+        if len == 0 && self.file(i, fd).is_some_and(|f| matches!(&f.borrow().kind, Kind::Pipe(pipe::End { reads: true, .. }) | Kind::Tcp { .. } | Kind::Udp { .. })) {
             return Done(0);
         }
         let r = self.read_now(i, fd, buf, len);
@@ -1893,12 +1886,12 @@ impl Runtime {
         // bounded per pipe and per writer (lifecycle.rs `pipe_room`), and
         // only what fits is copied. No reader left: EPIPE.
         let len = match &f.borrow().kind {
-            Kind::Pipe { buffer, write: true, .. } if len > 0 => {
-                if Rc::strong_count(buffer) < 2 {
+            Kind::Pipe(end) if end.writes && len > 0 => {
+                if end.broken() {
                     return EPIPE;
                 }
                 let total = super::pipe_bytes(self.apps[i].as_ref().unwrap());
-                match super::lifecycle::pipe_room(buffer.borrow().len(), total, len as usize) {
+                match super::lifecycle::pipe_room(end.held(), total, len as usize) {
                     0 => return EAGAIN,
                     n => n as u32,
                 }
@@ -2033,6 +2026,7 @@ impl Runtime {
                 }
                 len as i32
             }
+            Kind::MemFd { .. } if !super::shield::fd_writes(flags) => EBADF,
             Kind::MemFd { shm, seals } => {
                 let (shm, s) = (shm.clone(), *seals.borrow());
                 if s & 8 != 0 {
@@ -2058,8 +2052,8 @@ impl Runtime {
                 *count = count.saturating_add(u64::from_le_bytes(data[..8].try_into().unwrap()));
                 8
             }
-            Kind::Pipe { buffer, write: true, .. } => {
-                if super::lifecycle::pipe_put(&mut buffer.borrow_mut(), &data) { len as i32 } else { ENOMEM }
+            Kind::Pipe(end) if end.writes => {
+                if super::lifecycle::pipe_put(&mut end.pipe.borrow_mut().data, &data) { len as i32 } else { ENOMEM }
             }
             _ => EBADF,
         }
@@ -2185,7 +2179,7 @@ impl Runtime {
             // FIONREAD: LibIPC's transports read it to know when a socket is drained.
             0x541b => {
                 let n = match &f.borrow().kind {
-                    Kind::Pipe { buffer, .. } => buffer.borrow().len() as u32,
+                    Kind::Pipe(end) => end.held() as u32,
                     Kind::Tcp { lo: Some(super::loopback::Lo::Conn(end)), .. } => end.pending() as u32,
                     Kind::Tcp { slot: Some(s), lo: None, .. } => self.net.rx_ready(*s) as u32,
                     _ => 0,
@@ -2486,11 +2480,10 @@ impl Runtime {
             Err(e) => e,
         }
     }
-    fn stat_path(&mut self, i: usize, path: &str, buf: Va) -> i32 {
-        let st = self.stat_of_path(i, path);
-        self.put_stat(i, st, buf)
-    }
-    fn stat_of_path(&mut self, i: usize, path: &str) -> Result<fs::Stat, i32> {
+    pub(super) fn stat_of_path(&mut self, i: usize, path: &str) -> Result<fs::Stat, i32> {
+        if let Some(fd) = self.descriptor(i, path) {
+            return if self.file(i, fd).is_some() { self.stat_of_fd(i, fd) } else { Err(ENOENT) };
+        }
         self.path_allowed(i, path, false)?; // policy (manifest.rs): another app's files do not exist
         if matches!(path, "/dev/dri/renderD128" | "/dev/violet/gpu") {
             return if super::gpu::present() {
@@ -2522,7 +2515,7 @@ impl Runtime {
             // takes over a descriptor (Ladybird's take_over_socket_from_system_server)
             // checks S_ISSOCK.
             Kind::Tcp { .. } | Kind::Udp { .. } => Some(fs::Stat { mode: 0o140000 | 0o777, size: 0, mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
-            Kind::Pipe { .. } => Some(fs::Stat { mode: 0o010000 | 0o600, size: 0, mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
+            Kind::Pipe(end) => Some(fs::Stat { mode: 0o010000 | 0o600, size: 0, mtime: 0, inode: end.pipe.borrow().number.into(), rdev: 0 }),
             Kind::Tty { pair, end } => self.tty_fstat(pair, *end),
             _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
         };
@@ -2535,8 +2528,8 @@ impl Runtime {
         {
             let mut f = f.borrow_mut();
             let Kind::Dir { entries, pos, path } = &mut f.kind else { return Done(ENOTDIR) };
-            // What is in /dev and is no folder is a device.
-            let other = if path.starts_with("/dev") { 2 } else { 8 };
+            // What is in /dev and is no folder is a device; a descriptor's name is a link.
+            let other = if path.starts_with("/dev") { 2 } else if path.starts_with("/proc") && path.ends_with("/fd") { 10 } else { 8 };
             // "." and ".." first, then the entries.
             while *pos < entries.len() + 2 {
                 let (name, dir) = match *pos {

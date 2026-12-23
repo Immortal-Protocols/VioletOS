@@ -50,6 +50,9 @@ shipped! {
     policy = "../../../runtime/open/policy.rs";
     manifest = "../../../runtime/open/manifest.rs";
     fs = "../../../runtime/open/fs.rs";
+    // Links in a path, the names of descriptors, and pipes.
+    links = "../../../runtime/open/links.rs";
+    pipe = "../../../runtime/open/pipe.rs";
     // What the system calls do to a file by path (the file bridge runs it too).
     fileops = "../../../runtime/open/fileops.rs";
     shield = "../../../runtime/open/shield.rs";

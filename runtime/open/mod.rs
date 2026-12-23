@@ -56,6 +56,10 @@ pub mod heap;
 pub mod inflate;
 pub mod iov;
 pub mod names;
+/// What a path names: links, and the names of descriptors in /dev/fd.
+pub mod links;
+pub mod paths;
+pub mod pipe;
 pub mod proc;
 pub mod procfs;
 // Open apps' sockets and the resolver: on AArch64 in the network bridge
@@ -3147,7 +3151,7 @@ fn file_keys(f: &FileRef, out: &mut Vec<waitset::Key>) -> bool {
     use device::Kind::*;
     let Ok(b) = f.try_borrow() else { return false };
     match &b.kind {
-        Pipe { buffer, .. } => out.push(Rc::as_ptr(buffer) as *const u8 as usize as u64),
+        Pipe(end) => out.push(Rc::as_ptr(&end.pipe) as *const u8 as usize as u64),
         Tty { pair, .. } => out.push(tty::key(pair)),
         Tcp { slot: None, lo: Some(loopback::Lo::Conn(e)), .. } => out.push(e.key()),
         EventFd { .. } | Epoll(_) | File { .. } | Text { .. } | Dir { .. } | Log | Null | Random | Screen | MemFd { .. } => {
@@ -3163,7 +3167,7 @@ fn external(app: &App, fd: i32) -> bool {
 }
 fn external_file(f: &FileRef) -> bool {
     use device::Kind::*;
-    !matches!(f.borrow().kind, Events | Sys { .. } | EventFd { .. } | Pipe { .. } | Tty { .. } | File { .. } | Text { .. } | Dir { .. } | Log | Null | Random | Screen)
+    !matches!(f.borrow().kind, Events | Sys { .. } | EventFd { .. } | Pipe(_) | Tty { .. } | File { .. } | Text { .. } | Dir { .. } | Log | Null | Random | Screen)
 }
 
 const _: () = assert!(abi::LIFECYCLE_LOW_MEMORY == lifecycle::LIFECYCLE_LOW_MEMORY);
@@ -3173,7 +3177,7 @@ const _: () = assert!(abi::LIFECYCLE_LOW_MEMORY == lifecycle::LIFECYCLE_LOW_MEMO
 /// pipe left, in which it can say so.
 pub fn pipe_bytes(app: &App) -> usize {
     let mut ends: Vec<(usize, usize)> = app.fds.iter().flatten().filter_map(|f| match &f.borrow().kind {
-        device::Kind::Pipe { buffer, write: true, .. } => Some((Rc::as_ptr(buffer) as usize, buffer.borrow().len())),
+        device::Kind::Pipe(end) if end.writes => Some((Rc::as_ptr(&end.pipe) as usize, end.held())),
         // (Each of a pair's ends keeps bytes of its own.)
         device::Kind::Tty { pair, end } => Some((Rc::as_ptr(pair) as usize + (*end == pty::End::Master) as usize, pair.borrow().held_by(*end))),
         _ => None,

@@ -265,10 +265,11 @@ impl Runtime {
             "cmdline" => app.args.clone(),
             "cgroup" => String::from("0::/\n"),
             "task" => return Some(Node::Dir(tasks.into_iter().map(|t| (alloc::format!("{t}"), true)).collect())),
-            // The caller's own descriptors only.
+            // The caller's own descriptors only, with the one that this folder is open as.
             "fd" => {
-                let fds = app.fds.iter().enumerate().filter(|(_, f)| k == i && f.is_some());
-                return Some(Node::Dir(fds.map(|(n, _)| (alloc::format!("{n}"), false)).collect()));
+                let free = app.fds.iter().position(|f| f.is_none()).unwrap_or(app.fds.len());
+                let fds = (0..=app.fds.len()).filter(|&n| k == i && (n == free || app.fds.get(n).is_some_and(|f| f.is_some())));
+                return Some(Node::Dir(fds.map(|n| (alloc::format!("{n}"), false)).collect()));
             }
             // All of them under the first thread: whose thread began which is not kept.
             "children" => {
@@ -293,6 +294,7 @@ impl Runtime {
     }
     pub(super) fn proc_stat(&mut self, i: usize, path: &str) -> Option<fs::Stat> {
         let mode = match self.proc_node(i, path)? {
+            Node::Dir(_) if path.ends_with("/fd") => fs::S_IFDIR | 0o500,
             Node::Dir(_) => fs::S_IFDIR | 0o555,
             Node::Text(_) => fs::S_IFREG | 0o444,
             Node::Link(_) => 0o120777,

@@ -218,6 +218,7 @@ fn main() {
     waiter();
     end_of_output();
     selects();
+    files();
     let out = Command::new("/proc/self/exe").arg("supervise").output();
     println!("abi64: {}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
     stops();
@@ -294,6 +295,19 @@ fn selects() {
     unsafe { write(ends[1], [1u8].as_ptr().cast(), 1) };
     let full = ask();
     println!("abi64: select waited for its time {}, then saw the byte {}", empty == (0, 0, true), (full.0, full.1) == (1, 1));
+}
+
+/// What programs expect of files. A pipe opened by the name of its
+/// descriptor is the same pipe (runtime/open/paths.rs).
+fn files() {
+    let mut ends = [0i32; 2];
+    unsafe { pipe(ends.as_mut_ptr()) };
+    let name = |fd: i32| format!("/dev/fd/{fd}");
+    let wrote = std::fs::OpenOptions::new().write(true).open(name(ends[1])).and_then(|mut f| f.write_all(b"through its name"));
+    let mut got = [0u8; 16];
+    let read = std::fs::File::open(name(ends[0])).and_then(|mut f| f.read_exact(&mut got));
+    let says = std::fs::read_link(name(ends[0])).is_ok_and(|l| l.to_string_lossy().starts_with("pipe:["));
+    println!("abi64: a pipe has a name {}", wrote.is_ok() && read.is_ok() && says && &got == b"through its name");
 }
 
 /// A thread waiting in a read that nothing will answer takes a signal sent to

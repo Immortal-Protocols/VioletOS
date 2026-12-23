@@ -64,16 +64,17 @@ impl Runtime {
         let app = self.apps[i].as_mut()?;
         app.space.read_string(&mut self.k, &mut self.pool, ptr.into(), 4096)
     }
-    /// syscall.rs `at`.
+    /// syscall.rs `at` (paths.rs `named`).
     fn at(&mut self, i: usize, dirfd: i32, path_ptr: u32) -> Result<String, i32> {
         let path = self.rstr(i, path_ptr).ok_or(EFAULT)?;
         let app = self.apps[i].as_ref().unwrap();
-        let path = super::fs::resolve(&path, || match app.fds.get(dirfd as usize).and_then(|f| f.as_ref()) {
+        let path = super::links::join(&path, || match app.fds.get(dirfd as usize).and_then(|f| f.as_ref()) {
             _ if dirfd == AT_FDCWD => Ok(app.cwd.clone()),
             Some(File::Dir { path, .. }) | Some(File::Regular { path, .. }) => Ok(path.clone()),
             Some(_) => Err(ENOTDIR),
             None => Err(EBADF),
         })?;
+        let path = super::links::walk(&path, true, |at| super::links::fixed(at).map(String::from))?;
         if path == trusted_ui::LOCK_FILE {
             return Err(ENOENT);
         }

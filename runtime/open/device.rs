@@ -63,7 +63,7 @@ pub enum Kind {
     MemFd { shm: Rc<super::memory::Shm>, seals: Rc<RefCell<u32>> },
     /// Linux `drm/msm` GPU render node (`/dev/dri/renderD128`, `/dev/violet/gpu`).
     Gpu(Rc<RefCell<super::gpu::GpuClient>>),
-    Pipe { buffer: Rc<RefCell<VecDeque<u8>>>, write: bool, peer_open: Rc<RefCell<u32>> },
+    Pipe(super::pipe::End),
     /// One end of a pseudo-terminal (pty.rs, tty.rs).
     Tty { pair: super::pty::PairRef, end: super::pty::End },
     /// A TCP socket: its slot once connect (or a network listen) was called,
@@ -120,10 +120,7 @@ pub fn unborrow(file: &super::FileRef) {
     free(file);
     let f = file.borrow();
     match &f.kind {
-        Kind::Pipe { buffer, peer_open, .. } => {
-            free(buffer);
-            free(peer_open);
-        }
+        Kind::Pipe(end) => free(&end.pipe),
         Kind::Tcp { lo: Some(super::loopback::Lo::Conn(end)), .. } => free(end.cell()),
         Kind::MemFd { seals, .. } => free(seals),
         Kind::Gpu(client) => free(client),
@@ -138,9 +135,6 @@ impl Drop for OpenFile {
     fn drop(&mut self) {
         if let Some((_, rx)) = self.unix_fds.take() {
             rights::close(&rx, reads_rights);
-        }
-        if let Kind::Pipe { write: true, peer_open, .. } = &self.kind {
-            *peer_open.borrow_mut() = 0;
         }
         if let Kind::Tty { pair, end } = &self.kind {
             // (What follows from it, tty.rs `tty_pass` sees to.)
@@ -3036,15 +3030,14 @@ impl Runtime {
                 if app.events.is_empty() { 4 } else { 5 }
             }
             Kind::EventFd { count } => 4 | (*count > 0) as u32,
-            Kind::Pipe { buffer, write: false, peer_open } => {
-                let b = buffer.borrow();
-                (!b.is_empty()) as u32 | if *peer_open.borrow() == 0 { 0x11 } else { 0 }
-            }
-            // Writable while a PIPE_BUF write fits (lifecycle.rs `pipe_room`); POLLERR with no reader.
-            Kind::Pipe { buffer, write: true, .. } if Rc::strong_count(buffer) < 2 => 0xc,
-            Kind::Pipe { buffer, write: true, .. } => {
-                let room = super::lifecycle::pipe_room(buffer.borrow().len(), super::pipe_bytes(app), super::lifecycle::PIPE_BUF);
-                if room > 0 { 4 } else { 0 }
+            Kind::Pipe(end) => {
+                let read = (end.reads && end.held() > 0) as u32 | if end.reads && end.ended() { 0x11 } else { 0 };
+                // Writable while a PIPE_BUF write fits (lifecycle.rs `pipe_room`); POLLERR with no reader.
+                read | match end.writes {
+                    true if end.broken() => 0xc,
+                    true if super::lifecycle::pipe_room(end.held(), super::pipe_bytes(app), super::lifecycle::PIPE_BUF) > 0 => 4,
+                    _ => 0,
+                }
             }
             Kind::Tty { pair, end } => {
                 let room = if *end == super::pty::End::Master { 0 } else { super::tty::room(app, pair) };
@@ -3104,7 +3097,7 @@ impl Runtime {
     /// An open file as a set of epoll sees it (epoll.rs).
     fn look(&self, i: usize, f: &OpenFile) -> super::epoll::Look {
         let there = match &f.kind {
-            Kind::Pipe { buffer, write: false, .. } => buffer.borrow().len() as u64,
+            Kind::Pipe(end) if end.reads => end.held() as u64,
             Kind::EventFd { count } => *count,
             Kind::Events => self.apps[i].as_ref().unwrap().events.len() as u64,
             Kind::Udp { replies, slot, .. } => replies.iter().map(|r| r.1.len() as u64).sum::<u64>() + slot.map_or(0, |s| self.net.rx_ready(s)) as u64,
@@ -3187,6 +3180,7 @@ impl Runtime {
                 let rest = usize::try_from(offset).ok().and_then(|at| data.get(at..)).unwrap_or(&[]);
                 rest[..rest.len().min(len as usize)].to_vec()
             }
+            Kind::MemFd { .. } if write_only => return EBADF,
             Kind::MemFd { shm, .. } => match shm.read(offset, len.min(RW_SLICE) as usize) {
                 Some(v) => v,
                 None => return ENOMEM,
@@ -3280,12 +3274,12 @@ impl Runtime {
                 *count = 0;
                 v
             }
-            Kind::Pipe { buffer, write: false, peer_open } => {
-                let mut b = buffer.borrow_mut();
-                if b.is_empty() {
-                    return if *peer_open.borrow() == 0 { 0 } else { EAGAIN };
+            Kind::Pipe(end) if end.reads => {
+                let held = end.held();
+                if held == 0 {
+                    return if end.ended() { 0 } else { EAGAIN };
                 }
-                super::lifecycle::pipe_take(&mut b, len as usize)
+                super::lifecycle::pipe_take(&mut end.pipe.borrow_mut().data, len as usize)
             }
             Kind::Tty { .. } if write_only => return EBADF,
             Kind::Tty { pair, end } => match super::tty::tty_read(pair, *end, flags, len as usize) {
@@ -3363,7 +3357,7 @@ impl Runtime {
             }
             _ => return EBADF,
         };
-        if matches!(f.kind, Kind::File { .. } | Kind::Text { .. }) {
+        if matches!(f.kind, Kind::File { .. } | Kind::Text { .. } | Kind::MemFd { .. }) {
             f.offset += data.len() as u64;
         }
         let units = match (&f.kind, data.first_chunk()) {

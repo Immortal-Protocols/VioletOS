@@ -612,6 +612,7 @@ AARCH64_ABI = [
     "abi64: a thread waiting in a read took its signal 1 time and the read ended true",
     "abi64: a child's end was the end of its output, and its SIGCHLD ran true",
     "abi64: select waited for its time true, then saw the byte true",
+    "abi64: a pipe has a name true",
     "abi64: a supervisor leads its session true, found the orphan true, ended the group true",
     "abi64: a job ran true, stopped true, stood still true, went on true, ended while stopped true",
     "abi64: /proc gave the job time true, none while it was stopped true",

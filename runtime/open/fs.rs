@@ -14,6 +14,7 @@ pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFREG: u32 = 0o100000;
 pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFLNK: u32 = 0o120000;
 
 pub struct ImageEntry {
     pub mode: u32,
@@ -160,17 +161,6 @@ pub fn normalize(cwd: &str, path: &str) -> String {
         out.push('/');
     }
     out
-}
-
-/// The absolute path a system call names with `path`, relative to the folder
-/// `base` gives. An empty path names nothing, as on Linux: taken as the folder
-/// itself, `rm -r ""` would remove all that is in it.
-pub fn resolve(path: &str, base: impl FnOnce() -> Result<String, i32>) -> Result<String, i32> {
-    match path.as_bytes().first() {
-        None => Err(super::syscall::ENOENT),
-        Some(b'/') => Ok(normalize("", path)),
-        Some(_) => Ok(normalize(&base()?, path)),
-    }
 }
 
 impl Fs {
