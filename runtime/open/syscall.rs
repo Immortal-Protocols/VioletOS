@@ -3221,6 +3221,16 @@ impl Runtime {
             }
         }
     }
+    /// The same, taken from the queue.
+    pub(super) fn take_handled(&mut self, i: usize, slot: usize) -> Option<Info> {
+        let info = self.next_handled(i, slot)?;
+        let app = self.apps[i].as_mut()?;
+        let bit = signal::bit(info.signo);
+        if signal::take(&mut app.threads[slot].sig.pending, bit).is_none() {
+            signal::take(&mut app.sig.pending, bit);
+        }
+        Some(info)
+    }
 
     /// The context of a thread stopped in a system call whose reply would set
     /// r0 to `r0` and resume at `pc`. r8-r12 are not in the fault message:
@@ -3267,15 +3277,8 @@ impl Runtime {
     fn resume_via(&mut self, i: usize, slot: usize, ctx: signal::Context, via: Via, forced: Option<Info>, trap: &signal::Trap) {
         let info = match forced {
             Some(info) => Some(info),
-            None => match self.next_handled(i, slot) {
-                Some(info) => {
-                    let app = self.apps[i].as_mut().unwrap();
-                    let bit = signal::bit(info.signo);
-                    if signal::take(&mut app.threads[slot].sig.pending, bit).is_none() {
-                        signal::take(&mut app.sig.pending, bit);
-                    }
-                    Some(info)
-                }
+            None => match self.take_handled(i, slot) {
+                Some(info) => Some(info),
                 // Ended by a signal, or nothing to run.
                 None if self.apps[i].as_ref().map_or(true, |a| !a.threads[slot].alive) => {
                     if let Via::Saved(r) = via {

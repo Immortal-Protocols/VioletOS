@@ -225,8 +225,6 @@ impl Runtime {
         let read = app.space.read(&mut self.k, &mut self.pool, w[sys::MR_SP], &mut frame);
         let restored = if read { signal64::decode(&frame, user_top, w[sys::MR_CPSR]) } else { None };
         let started = restored.and_then(|r| {
-            let mut c = sys::tcb_read_context(tcb).ok()?;
-            put_regs(&mut c, &r.regs);
             let t = &mut self.apps[i].as_mut()?.threads[slot].sig;
             t.blocked = r.mask & !signal::UNBLOCKABLE;
             // uc_stack, as Linux's restore_altstack: sigaltstack's rules at
@@ -234,6 +232,15 @@ impl Runtime {
             if let Ok(alt) = signal::alt_change(t.alt, w[sys::MR_SP], r.alt.sp, r.alt.flags, r.alt.size) {
                 t.alt = alt;
             }
+            // Another signal that is due (a hangup sends two) runs its handler first.
+            if let Some(info) = self.take_handled(i, slot) {
+                return self.deliver64(i, slot, &r.regs, &info, None);
+            }
+            if self.apps[i].as_ref().map_or(true, |a| !a.threads[slot].alive) {
+                return Some(()); // such a signal ended it
+            }
+            let mut c = sys::tcb_read_context(tcb).ok()?;
+            put_regs(&mut c, &r.regs);
             sys::tcb_write_context(tcb, true, &c).ok()
         });
         if started.is_none() {
