@@ -19,7 +19,7 @@ Instead of verifying a hand-written model that can drift from the C supervisor, 
 - Symbolically executes `wire()` and its Fogona wiring callees (`fogona_wire_devices`, `fogona_map_devices`, `fogona_open_memory`, `fogona_display_map`, `procmgr_setup`, `open_runtime`, `workers`, `timekeeper_*`), deriving framebuffer (`FG_PA_FB`, `FG_PA_FB1`), `/apps` initfs, and GPU DRAM/pool ranges directly from parsed C loop bounds and mapping calls, while recording exact `file:line` provenance and SHA-256 hashes of all parsed C sources.
 - Models dynamic `OPEN_APP` processes explicitly (pages retyped solely from `PROCMGR`'s `fg_pool[]`, kernel objects from `PM_SLOT_KERNEL`, badged `Write|GrantReply` on `fault_ep`).
 
-On `fogona-full`, this extracts **28 components**, **435 kernel/physical objects**, and **650 capability edges**.
+On `fogona-full`, this extracts **28 components**, **437 kernel/physical objects**, and **648 capability edges**.
 
 ### Exact Authority Fixpoint & Theorems
 
@@ -29,14 +29,14 @@ On `fogona-full`, this extracts **28 components**, **435 kernel/physical objects
 | :--- | :--- | :--- |
 | **A** | **Exclusive hardware MMIO ownership:** Every MMIO page in `fg_low_devices[]` (55), `fg_gpu_low_devices[]` (7), and Radio/Supervisor MMIO has at most one non-supervisor owner (with audited RO-only sharing of MDSS `INTF_1` `0x05e6b000`) and zero cross-owner PA overlaps. | **PASS** (96 MMIO regions) |
 | **B** | **Scanout integrity (`FG_PA_FB` & `FG_PA_FB1`):** Only `DISPLAY` and `SUPERVISOR` have `Write` authority to both double-buffered scanout framebuffers (`0x5c000000..0x5c47ffff` and `0x5c600000..0x5ca7ffff`); `OPEN_RT` and `OPEN_APP` have zero direct or transitive `Read`/`Write` authority; `DISPLAY` maps both 8 MiB `open_surface` buffers read-only. | **PASS** (3 FB objects, 2 surfaces) |
-| **C** | **Passcode, root-key & biometric confidentiality:** `OPEN_RT`, `OPEN_APP`, and `PROCMGR` have zero direct or transitive `Read`/`Write`/`Control` authority to `FG_PA_ROOT_KEY` (`0xc5013000`, strictly RO in `STORAGE` + `SENTINEL`), Touch SPI (`FG_PA_QUP_SPI0`) & GPIO80 (`FG_PA_TLMM_GPIO80`), Touch mailbox (`FG_PA_TOUCH_MBOX`), Display↔Storage passcode page (`0x0d320000`/`0x09810000`), UFSHCI (`0x04804000`) & UFS DMA, Sentinel private heap/image, BT sealing key (`STORAGE_BT_KEY`), SMC capabilities (`seL4_CapSMC`), and Fingerprint GPIOs / `FG_PA_FP_TA` / `FG_PA_FP_SHM` / template DB window. | **PASS** (24 sensitive objects across 14 categories) |
+| **C** | **Passcode, root-key & biometric confidentiality:** `OPEN_RT`, `OPEN_APP`, and `PROCMGR` have zero direct or transitive `Read`/`Write`/`Control` authority to `FG_PA_ROOT_KEY` (`0xc5013000`, strictly RO in `STORAGE`), Touch SPI (`FG_PA_QUP_SPI0`) & GPIO80 (`FG_PA_TLMM_GPIO80`), Touch mailbox (`FG_PA_TOUCH_MBOX`), Display↔Storage passcode page (`0x0d320000`/`0x09810000`), UFSHCI (`0x04804000`) & UFS DMA, Sentinel private heap/image, derived Sentinel key (`STORAGE_SENTINEL_KEY`, Storage RW and Sentinel RO), BT sealing key (`STORAGE_BT_KEY`), SMC capabilities (`seL4_CapSMC`), and Fingerprint GPIOs / `FG_PA_FP_TA` / `FG_PA_FP_SHM` / template DB window. | **PASS** (25 sensitive objects across 15 categories) |
 | **D1** | **No `Grant` on trusted-service IPC endpoints:** Zero `grant()`-minted service endpoints held by `OPEN_RT` (`RUNTIME`, `DISPLAY`, `SENTINEL`, `PROCMGR`, `NET`, `BT`, `FILES`, `GPU`, `life`) carry `seL4_CapRights_Grant`. | **PASS** |
 | **D** | **No capability smuggling across untrusted boundary (strict, all endpoints):** Zero IPC endpoints shared between `OPEN_RT`/`OPEN_APP` and any trusted service carry `seL4_CapRights_Grant` in either direction. | **PASS** (56 cross-boundary edges; fixed in `supervisor.c`) |
 | **E** | **Physical region disjointness:** All 219 extracted physical regions (MMIO, DRAM, FB/FB1, pstore log, WLAN/ADSP, Camera, GPU DRAM, FP TA/SHM, `/apps`, surfaces, and 6 `fg_pool[]` pieces totaling 2.0 GiB) are pairwise disjoint. | **PASS** |
 
 ### CapDL Bridge (`tools/cap_verify/fogona.cdl`)
 
-`tools/cap_verify/capdl.py` emits a valid AArch64 CapDL (`.cdl`) specification directly from the extracted graph, with 100% referential integrity (all 435 objects declared, all referenced targets valid, zero unresolved `0x0` VAs, and source SHA-256 provenance recorded in the header).
+`tools/cap_verify/capdl.py` emits a valid AArch64 CapDL (`.cdl`) specification directly from the extracted graph, with 100% referential integrity (all 437 objects declared, all referenced targets valid, zero unresolved `0x0` VAs, and source SHA-256 provenance recorded in the header).
 
 ---
 
@@ -78,7 +78,7 @@ Formal verification uncovered **three concrete, reproducible bugs** on `origin/m
 | **8-core SMP seL4 17.0.0 kernel (`fogona`)** | [seL4 proofs](../tools/cap_verify/README.md#sel4-proof-coverage) check kernel properties for specific configurations. | The patched Fogona SMP build falls outside that coverage and must enforce the modeled capability rules. |
 | **Supervisor root task (`supervisor.c`, `fogona_supervisor.h`)** | Static capability topology extracted & proved by `tools/cap_verify/` | Trusted to execute `wire()` faithfully and not leak root caps at runtime. |
 | **Hardware DMA / SMMU** | Outside CPU-MMU capability graph | Relies on bootloader/TZ SMMU confinement of Adreno GPU (`kgsl-smmu CB0`), Camera (`TFE0 RDI0`), UFSHCI, WLAN/ADSP, and DWC3 USB. |
-| **Multi-hop data declassifiers** | Verified zero direct/transitive authority bypass | `STORAGE` (via `FILES`) and `SENTINEL` (via `SENTINEL_REPLY`) are trusted not to leak raw `FG_PA_ROOT_KEY` bytes in IPC replies; `DISPLAY` is trusted to route touches per `scene.rs` (proved in Layer 2). |
+| **Multi-hop data declassifiers** | Verified zero direct/transitive authority bypass | `STORAGE` (via `FILES`) and `SENTINEL` (via `SENTINEL_REPLY`) are trusted to keep the raw root (Storage) and derived master (Storage and Sentinel) out of IPC replies; `DISPLAY` is trusted to route touches per `scene.rs` (proved in Layer 2). |
 | **Dynamic app memory & W^X** | `PROCMGR` static caps verified in Layer 1; `frames.rs` & `vma.rs` proved in Layer 2 | `procmgr.rs` glue checked by `tools/test_open_contain.py` and `runtime/open/tests/test_page_rights.py`. |
 
 ---

@@ -1123,7 +1123,8 @@ class FogonaExtractor:
         all_raw_defs: Dict[str, str] = {}
         pp_pairs: List[Tuple[str, str]] = []
         for key, path in ordered:
-            raw = path.read_bytes()
+            # As git stores it, so a CRLF checkout records the same hashes.
+            raw = path.read_bytes().replace(b"\r\n", b"\n")
             rel = self._rel_label(path)
             digest = hashlib.sha256(raw).hexdigest()
             self.source_hashes[rel] = digest
@@ -3496,7 +3497,9 @@ class FogonaExtractor:
                 # Tag Sentinel / Storage / BT / Fingerprint / Audio / Camera / Net / Files shared windows semantically
                 ctx = ""
                 if isinstance(st, IfStmt):
-                    if "SENTINEL" in st.cond:
+                    if "STORAGE_SENTINEL_KEY" in str(st.then_branch):
+                        ctx = "storage_sentinel_key"
+                    elif "SENTINEL" in st.cond:
                         ctx = "sentinel_window"
                     elif "NET" in st.cond:
                         ctx = "net_window"

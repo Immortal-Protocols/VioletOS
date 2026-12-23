@@ -12,8 +12,8 @@
 //! it is not older than the one already held (within one start: across
 //! restarts there is nowhere to keep the number, so after a restart an older
 //! store this key sealed is accepted, see README.md). With no key (`unkeyed`:
-//! no device root key where one is required) nothing is sealed, opened or
-//! loaded: answers hold for this start only.
+//! before volume unlock or when no device root key is available) nothing is
+//! sealed, opened or loaded. Transient answers are discarded on key installation.
 #![allow(dead_code)]
 #[path = "common.rs"]
 pub mod common;
@@ -42,8 +42,8 @@ impl Extension for NoExtension {
 /// The label the consent store is sealed under. OP_SEAL and OP_UNSEAL refuse
 /// it: the runtime can neither read the store nor have one made up.
 const GRANTS_LABEL: &str = "grants";
-/// Runtime state OP_SEAL protects: the Shield's saved mode.
-pub const STATE_LABELS: [&str; 1] = ["shield-mode"];
+/// Runtime state OP_SEAL protects: Shield mode and authenticated app update source bindings.
+pub const STATE_LABELS: [&str; 2] = ["shield-mode", "app-update-source"];
 
 pub struct Engine {
     sealer: Option<seal::Sealer>,
@@ -70,6 +70,20 @@ impl Engine {
     /// No sealing key: every seal, open and load is refused.
     pub fn unkeyed() -> Engine {
         Engine { sealer: None, grants: Grants::default(), generation: 0 }
+    }
+
+    pub fn has_key(&self) -> bool {
+        self.sealer.is_some()
+    }
+
+    /// Accept Storage's derived key once. Pre-unlock transient consent is
+    /// discarded before any persistent state can be authenticated.
+    pub fn install_key(&mut self, master: [u8; 32]) -> bool {
+        if self.has_key() || master.iter().all(|b| *b == 0) {
+            return false;
+        }
+        *self = Self::new(master);
+        true
     }
 
     /// Answer the request `frame`, announced with `seq` and `crc`.

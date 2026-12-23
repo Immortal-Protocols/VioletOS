@@ -1330,13 +1330,14 @@ fn read_chunk_exact_or_eof<R: Read>(reader: &mut R, buf: &mut Vec<u8>, cap: usiz
 }
 
 /// Stream a `.vbdl` release archive directly through `APPSTORE` chunk commands, keeping at most
-/// one 64 KiB chunk buffer in memory and verifying the full-stream SHA-256 at `.bundle-end`.
+/// one 64 KiB chunk buffer in memory and verifying the full-stream SHA-256 at `.bundle-end-source`.
 fn stream_vbdl_with_ops<R: Read>(
     reader: &mut R,
     content_length: Option<u64>,
     expected: Option<&ReleaseAsset>,
     pkg_id: &str,
     title: &str,
+    source: &str,
     write_chunk: &mut impl FnMut(&[u8]) -> Result<(), String>,
     sys_cmd: &mut impl FnMut(&str) -> String,
     before_commit: &mut impl FnMut() -> Result<(), String>,
@@ -1425,13 +1426,42 @@ fn stream_vbdl_with_ops<R: Read>(
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
         return Err(error);
     }
-    let reply = sys_cmd(&format!("install-app .bundle-end {pkg_id} {offset} {sha256}"));
+    let reply = sys_cmd(&format!("install-app .bundle-end-source {source} {pkg_id} {offset} {sha256}"));
     if reply.trim() == "ok" {
         Ok((sha256, u64::from(offset)))
     } else {
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
         Err(format_install_error(&reply))
     }
+}
+
+fn repository_update_source(repo: &str, body: &[u8]) -> Option<String> {
+    let root = json::parse(body).ok()?;
+    if !root.get("full_name")?.as_str()?.eq_ignore_ascii_case(repo) {
+        return None;
+    }
+    let id = root.get("id")?.as_u64()?;
+    let owner = root.get("owner")?.get("id")?.as_u64()?;
+    if id == 0 || owner == 0 { return None; }
+    Some(sha256_hex(format!("violet-install-source:github:v1:{owner}:{id}").as_bytes()))
+}
+
+fn github_update_source(repo: &str) -> Result<String, String> {
+    let response = http_get_follow(
+        &format!("https://api.github.com/repos/{repo}"),
+        &[("User-Agent", "VioletOS"), ("Accept", "application/vnd.github+json")],
+    )?;
+    if response.status != 200 {
+        return Err(format!("Could not verify repository identity (HTTP {})", response.status));
+    }
+    repository_update_source(repo, &response.body).ok_or_else(|| "Could not verify repository identity".into())
+}
+
+fn confirm_update_source(repo: &str, expected: &str) -> Result<(), String> {
+    if github_update_source(repo)? != expected {
+        return Err("Repository or publisher identity changed during download".into());
+    }
+    Ok(())
 }
 
 // APPSTORE's staging chunk path is shared by installs, so serialize the actual
@@ -1473,6 +1503,12 @@ fn install_or_update_from_github(
     }
 
     progress(InstallStage::Checking);
+    // The repository and publisher account IDs survive renames but prevent a
+    // repository recreated at the same URL from inheriting old permissions.
+    let source = match github_update_source(&repo) {
+        Ok(source) => source,
+        Err(e) => return failed(e),
+    };
     let release_policy = |asset: &ReleaseAsset, commit: Option<&str>| {
         if asset.policy.is_some() && commit.is_none() {
             return Err("Could not resolve the source for this install policy".into());
@@ -1543,10 +1579,11 @@ fn install_or_update_from_github(
             };
             if status != 200 { return failed(format!("Download returned HTTP {status}")); }
             let result = stream_vbdl_with_ops(
-                &mut stream, content_len, Some(asset), &pkg_id, &title,
+                &mut stream, content_len, Some(asset), &pkg_id, &title, &source,
                 &mut |chunk| fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")),
                 &mut |cmd| violet::sys(cmd),
-                &mut || versions::begin_receipt(&pkg_id),
+                // The identity first: a refusal here keeps the previous receipt.
+                &mut || confirm_update_source(&repo, &source).and_then(|()| versions::begin_receipt(&pkg_id)),
                 &progress,
             );
             let _ = fs::remove_file(BUNDLE_CHUNK_FILE);
@@ -1578,7 +1615,7 @@ fn install_or_update_from_github(
                 },
             };
             progress(InstallStage::Installing);
-            install_payload(&pkg_id, &title, &payload, replace, fresh_only)
+            install_payload(&repo, &source, &pkg_id, &title, &payload, replace, fresh_only)
         }
     };
     match outcome {
@@ -1593,8 +1630,9 @@ fn install_or_update_from_github(
     }
 }
 
-fn install_payload(pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool) -> Result<(String, u64), String> {
+fn install_payload(repo: &str, source: &str, pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool) -> Result<(String, u64), String> {
     ensure_install_consent()?;
+    confirm_update_source(repo, source)?;
     if fresh_only { versions::persist_update_guard(pkg_id)?; }
     let digest = sha256_hex(payload);
     let staged_path = format!("/tmp/get-{digest}");
@@ -1607,9 +1645,9 @@ fn install_payload(pkg_id: &str, title: &str, payload: &[u8], replace: bool, fre
         return Err(error);
     }
     let cmd = if replace {
-        format!("install-app .update {pkg_id} {digest} {title}")
+        format!("install-app .source-update {source} {pkg_id} {digest} {title}")
     } else {
-        format!("install-app {pkg_id} {digest} {title}")
+        format!("install-app .source-install {source} {pkg_id} {digest} {title}")
     };
     let result = violet::sys(&cmd);
     let _ = fs::remove_file(&staged_path);
@@ -1760,6 +1798,20 @@ pub fn spawn_uninstall(tx: Sender<WorkerMsg>, key: String, pkg_id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_source_is_bound_to_the_repository_and_owner_ids() {
+        let original = br#"{"full_name":"sam/notes","id":123,"owner":{"id":456}}"#;
+        let renamed = br#"{"full_name":"sam/new-notes","id":123,"owner":{"id":456}}"#;
+        let recreated = br#"{"full_name":"sam/notes","id":124,"owner":{"id":456}}"#;
+        let transferred = br#"{"full_name":"sam/notes","id":123,"owner":{"id":457}}"#;
+        let source = repository_update_source("sam/notes", original).unwrap();
+        assert_eq!(repository_update_source("sam/new-notes", renamed).unwrap(), source);
+        assert_ne!(repository_update_source("sam/notes", recreated).unwrap(), source);
+        assert_ne!(repository_update_source("sam/notes", transferred).unwrap(), source);
+        assert!(repository_update_source("other/notes", original).is_none());
+        assert!(repository_update_source("sam/notes", br#"{"full_name":"sam/notes","id":123}"#).is_none());
+    }
 
     fn fake_elf(class: u8, machine: u16, extra: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8; 64 + extra.len()];
@@ -2094,6 +2146,7 @@ mod tests {
 
         let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
         let expected_sha = sha256_hex(&bundle);
+        let source = sha256_hex(b"example GitHub source");
         assert!(verify_vbdl_header(&bundle).is_ok());
 
         let mut staged = Vec::new();
@@ -2106,6 +2159,7 @@ mod tests {
             None,
             "ladybird",
             "Browser",
+            &source,
             &mut |chunk| {
                 staged.extend_from_slice(chunk);
                 Ok(())
@@ -2124,7 +2178,7 @@ mod tests {
             vec![
                 "install-app .bundle-chunk ladybird 0 Browser".to_string(),
                 format!("install-app .bundle-chunk ladybird {BUNDLE_CHUNK_BYTES} Browser"),
-                format!("install-app .bundle-end ladybird {} {expected_sha}", bundle.len()),
+                format!("install-app .bundle-end-source {source} ladybird {} {expected_sha}", bundle.len()),
             ]
         );
         assert_eq!(*stages.borrow(), vec![InstallStage::Installing]);
@@ -2138,6 +2192,7 @@ mod tests {
             None,
             "ladybird",
             "Browser",
+            &source,
             &mut |_| Ok(()),
             &mut |cmd| {
                 abort_cmds.push(cmd.to_string());
@@ -2159,6 +2214,7 @@ mod tests {
             None,
             "ladybird",
             "Browser",
+            &source,
             &mut |_| Ok(()),
             &mut |cmd| {
                 bad_cmds.push(cmd.to_string());
@@ -2176,7 +2232,7 @@ mod tests {
         let mut commands = Vec::new();
         let mut reader = std::io::Cursor::new(&bundle);
         let error = stream_vbdl_with_ops(
-            &mut reader, Some(bundle.len() as u64), None, "example", "Example",
+            &mut reader, Some(bundle.len() as u64), None, "example", "Example", &"5".repeat(64),
             &mut |_| Ok(()),
             &mut |cmd| { commands.push(cmd.to_string()); "ok".into() },
             &mut || Err("pending marker could not be stored".into()),
@@ -2200,20 +2256,20 @@ mod tests {
         let commits = std::cell::Cell::new(0);
         let mut reader = std::io::Cursor::new(&bundle);
         let success = stream_vbdl_with_ops(
-            &mut reader, Some(bundle.len() as u64), Some(&asset), "example", "Example",
+            &mut reader, Some(bundle.len() as u64), Some(&asset), "example", "Example", &"5".repeat(64),
             &mut |chunk| { bytes.set(bytes.get() + chunk.len()); Ok(()) },
             &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut || { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         );
         assert_eq!(commits.get(), 1);
         assert_eq!(success.unwrap(), (expected.clone(), bundle.len() as u64));
         assert_eq!(bytes.get(), bundle.len());
-        assert_eq!(cmds.last().unwrap(), &format!("install-app .bundle-end example {} {expected}", bundle.len()));
+        assert_eq!(cmds.last().unwrap(), &format!("install-app .bundle-end-source {} example {} {expected}", "5".repeat(64), bundle.len()));
 
         asset.digest = Some("0".repeat(64));
         let mut reader = std::io::Cursor::new(&bundle);
         cmds.clear();
         let failure = stream_vbdl_with_ops(
-            &mut reader, None, Some(&asset), "example", "Example",
+            &mut reader, None, Some(&asset), "example", "Example", &"5".repeat(64),
             &mut |_| Ok(()), &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut || { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
         ).unwrap_err();
         assert_eq!(commits.get(), 1);
