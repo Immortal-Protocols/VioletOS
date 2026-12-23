@@ -372,6 +372,28 @@ fn a_line_too_long_still_ends() {
     assert_eq!(r.read(9000), Err(EAGAIN));
 }
 
+/// Erasing costs no more on a long line: the runtime serves nobody else meanwhile.
+#[test]
+fn keys_that_erase_do_not_walk_the_line() {
+    for (what, keys) in [(&b"a"[..], &b"\t\x7f"[..]), (b"\x80", b"\x7f\x7f")] {
+        let best = |line: usize| {
+            let time = |_| {
+                let mut r = rig();
+                r.modes(|t| t.iflag |= IUTF8);
+                r.keys(&what.repeat(line));
+                let begin = std::time::Instant::now();
+                for _ in 0..8 {
+                    r.keys(&keys.repeat(2048));
+                }
+                begin.elapsed().as_nanos()
+            };
+            (0..9).map(time).min().unwrap()
+        };
+        let (short, long) = (best(10), best(4000));
+        assert!(long < short * 10, "{short} ns and {long} ns");
+    }
+}
+
 #[test]
 fn a_program_that_does_not_read_stops_the_typist_and_loses_nothing() {
     let mut r = rig();
@@ -845,6 +867,7 @@ fn nothing_an_app_does_ends_the_runtime() {
                 }
             }
             let _ = (r.mask(End::Master), r.mask(End::Slave), r.waiting(), pair.borrow().deadline(next(1 << 40), None));
+            assert!(pair.borrow_mut().measured());
             let p = pair.borrow();
             assert!(p.held_by(End::Slave) <= OUT_CAP + 1 && p.held_by(End::Master) <= 4096 + 8192 + 1);
             drop(p);

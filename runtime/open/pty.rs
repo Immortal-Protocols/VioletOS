@@ -241,6 +241,19 @@ enum Echo {
     Back,
 }
 
+/// What erasing has to know of the line being typed. It is kept as the keys come:
+/// a walk back over the line for each of them would hold up every app, as each
+/// second key of a program that types can be one that erases.
+#[derive(Default, PartialEq)]
+struct Line {
+    /// Characters that begin in it: none, and there is nothing to erase.
+    chars: usize,
+    /// Columns since its last tab, and what that was before each of its tabs
+    /// (three bits of them are used).
+    columns: u8,
+    tabs: Vec<u8>,
+}
+
 pub struct Pair {
     pub number: u32,
     /// The process tree that made it, which alone sees it in /dev/pts.
@@ -252,6 +265,7 @@ pub struct Pair {
     /// Typed and not read; with ICANON, the first `ready` bytes are whole lines.
     input: VecDeque<u8>,
     ready: usize,
+    line: Line,
     /// Where lines end, counted from the first byte ever typed; `taken` of
     /// them are gone from `input`. An end that holds 0 is an end of file: it
     /// is not read itself.
@@ -311,6 +325,7 @@ impl Pair {
             size: [0; 8],
             input: VecDeque::new(),
             ready: 0,
+            line: Line::default(),
             ends: VecDeque::new(),
             taken: 0,
             given: 0,
@@ -616,7 +631,8 @@ impl Pair {
                     break;
                 }
                 if have >= LINE {
-                    self.input.pop_back();
+                    let last = self.input.pop_back();
+                    self.shorter(last.unwrap_or(0));
                 }
             }
             self.key(data[at]);
@@ -680,6 +696,7 @@ impl Pair {
             self.echo_char(c);
         }
         self.input.push_back(c);
+        self.longer(c);
     }
     fn interrupt(&mut self, c: u8, signo: u32) {
         self.signal_front(signo);
@@ -747,7 +764,49 @@ impl Pair {
     fn end_line(&mut self, c: u8) {
         self.ends.push_back(self.taken + self.input.len() as u64);
         self.input.push_back(c);
+        self.new_line();
+    }
+    /// All that is there is whole lines.
+    fn new_line(&mut self) {
         self.ready = self.input.len();
+        self.line = Line::default();
+    }
+    /// Columns of a character that is no tab.
+    fn width(&self, c: u8) -> u8 {
+        match c {
+            c if control(c) => if self.local(ECHOCTL) { 2 } else { 0 },
+            c => u8::from(!self.later(c)),
+        }
+    }
+    /// `c` came to the line being typed.
+    fn longer(&mut self, c: u8) {
+        self.line.chars += usize::from(!self.later(c));
+        if c == b'\t' {
+            self.line.tabs.push(core::mem::take(&mut self.line.columns));
+        } else {
+            self.line.columns = self.line.columns.wrapping_add(self.width(c));
+        }
+    }
+    /// `c`, its last one, went.
+    fn shorter(&mut self, c: u8) {
+        self.line.chars = self.line.chars.saturating_sub(usize::from(!self.later(c)));
+        if c == b'\t' {
+            self.line.columns = self.line.tabs.pop().unwrap_or(0);
+        } else {
+            self.line.columns = self.line.columns.wrapping_sub(self.width(c));
+        }
+    }
+    fn measure(&mut self) {
+        self.line = Line::default();
+        for k in self.ready..self.input.len() {
+            self.longer(self.input[k]);
+        }
+    }
+    #[cfg(test)]
+    pub fn measured(&mut self) -> bool {
+        let was = core::mem::take(&mut self.line);
+        self.measure();
+        !self.local(ICANON) || was == self.line
     }
     /// VERASE, VWERASE and VKILL on the line being typed.
     fn erase(&mut self, key: u8) {
@@ -757,10 +816,12 @@ impl Pair {
         let one = self.is(key, VERASE);
         let kill = !one && !self.is(key, VWERASE);
         if kill && !self.local(ECHO) {
-            return self.input.truncate(self.ready);
+            self.input.truncate(self.ready);
+            return self.new_line();
         }
         if kill && !(self.local(ECHOK) && self.local(ECHOKE) && self.local(ECHOE)) {
             self.input.truncate(self.ready);
+            self.new_line();
             self.erased();
             self.echo_char(self.termios.cc[VKILL]);
             if self.local(ECHOK) {
@@ -769,16 +830,13 @@ impl Pair {
             return;
         }
         let mut seen = false;
-        while self.input.len() > self.ready {
+        while self.line.chars > 0 {
             // One character, of several bytes perhaps, and never half of it.
             let mut at = self.input.len() - 1;
             while self.later(self.input[at]) && at > self.ready {
                 at -= 1;
             }
             let c = self.input[at];
-            if self.later(c) {
-                break;
-            }
             if !one && !kill {
                 if word(c) {
                     seen = true;
@@ -787,6 +845,7 @@ impl Pair {
                 }
             }
             let rest: Vec<u8> = self.input.drain(at..).skip(1).collect();
+            self.shorter(c);
             if self.local(ECHO) {
                 if self.local(ECHOPRT) {
                     if !self.erasing {
@@ -801,8 +860,8 @@ impl Pair {
                 } else if one && !self.local(ECHOE) {
                     self.echo_char(self.termios.cc[VERASE]);
                 } else if c == b'\t' {
-                    let (columns, after) = self.since_tab();
-                    self.echo(Echo::Tab((columns & 7) as u8 | if after { 0x80 } else { 0 }));
+                    let after = !self.line.tabs.is_empty();
+                    self.echo(Echo::Tab(self.line.columns & 7 | if after { 0x80 } else { 0 }));
                 } else {
                     if control(c) && self.local(ECHOCTL) {
                         self.echo_raw(b"\x08 \x08");
@@ -820,27 +879,11 @@ impl Pair {
             self.erased();
         }
     }
-    /// Columns of the line from its last tab on, or from its beginning.
-    fn since_tab(&self) -> (usize, bool) {
-        let mut columns = 0;
-        for k in (self.ready..self.input.len()).rev() {
-            let c = self.input[k];
-            if c == b'\t' {
-                return (columns, true);
-            }
-            if control(c) {
-                columns += if self.local(ECHOCTL) { 2 } else { 0 };
-            } else if !self.later(c) {
-                columns += 1;
-            }
-        }
-        (columns, false)
-    }
     fn forget_input(&mut self) {
         self.taken += self.input.len() as u64;
         self.input.clear();
         self.ends.clear();
-        self.ready = 0;
+        self.new_line();
         self.erasing = false;
     }
 
@@ -974,6 +1017,8 @@ impl Pair {
             }
             (self.erasing, self.literal) = (false, false);
         }
+        // (ECHOCTL and IUTF8 say how wide a character is.)
+        self.measure();
         if old.iflag & IXON != 0 && !self.takes(IXON) {
             self.start();
         }
