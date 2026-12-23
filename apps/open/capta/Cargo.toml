@@ -1,0 +1,8 @@
+[package]
+name = "capta"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+violet.workspace = true

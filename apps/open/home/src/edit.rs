@@ -625,7 +625,7 @@ pub fn on_home(name: &str) -> bool {
             name,
             "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
                 | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
-                | "abi64" | "sounds"
+                | "planiko" | "capta" | "abi64" | "sounds"
         );
     }
     matches!(
@@ -637,6 +637,8 @@ pub fn on_home(name: &str) -> bool {
             | "health" | "store" | "violet-repos" | "settings" | "myviolet"
             // (9 Dec) Messages is built (bitchat in Studio): its real tile, not the page of one not built
             | "bitchat"
+            // the day's plan, and the list it is made from
+            | "planiko" | "capta"
             | "abi64" | "sounds"
     )
 }

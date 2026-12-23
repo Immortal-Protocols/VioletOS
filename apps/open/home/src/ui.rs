@@ -289,7 +289,7 @@ pub fn category_of(name: &str) -> Category {
         | "radio" | "wiki" | "reader" => Category::ListenWatchLearn,
         "hypernova" | "moonlander" | "orbit" | "stack" | "meld" | "bastion" | "skybreak"
         | "violetcity" | "dice" | "scorekeeper" => Category::Play,
-        "agent" | "violet-repos" | "notes" | "calendar" | "mail" | "tasks" | "docs" | "terminal"
+        "agent" | "violet-repos" | "notes" | "calendar" | "planiko" | "capta" | "mail" | "tasks" | "docs" | "terminal"
         | "files" | "calculator" | "tips" | "wifispeed" | "example" | "missions" => Category::Work,
         "buzz" | "phone" | "contacts" | "messages" | "signal" | "social" | "chat" => Category::People,
         _ => Category::Personal,

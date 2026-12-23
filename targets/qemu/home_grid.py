@@ -14,12 +14,12 @@ STEP, LEFT, TOP, SEAM = 170, 24, 80, 8
 ON_HOME = {
     "music", "locomo", "recorder", "calculator", "compass", "notes",
     "faceplate-notes", "maps", "arcade", "health", "pixels", "store",
-    "violet-repos", "settings", "missions", "abi64", "sounds",
+    "violet-repos", "settings", "missions", "planiko", "capta", "abi64", "sounds",
 }
 STUDIO_ON_HOME = {
     "missions", "music", "locomo", "recorder", "calculator", "compass", "notes",
     "faceplate-notes", "arcade", "health", "store", "violet-repos", "settings",
-    "myviolet", "bitchat", "abi64", "sounds",
+    "myviolet", "bitchat", "planiko", "capta", "abi64", "sounds",
 }
 GAMES = {"chess", "meld", "hypernova", "moonlander", "orbit", "stack", "bastion", "skybreak", "violetcity"}
 

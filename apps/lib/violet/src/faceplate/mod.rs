@@ -910,6 +910,8 @@ pub fn picture_name(name: &str) -> String {
         }
         "ladybird" => "browser".to_string(),
         "bitchat" => "messages".to_string(),
+        "planiko" => "calendar".to_string(),
+        "capta" => "notes-pencil".to_string(),
         _ => name.to_string(),
     }
 }
