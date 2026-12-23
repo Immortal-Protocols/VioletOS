@@ -666,6 +666,7 @@ impl Pair {
         if self.takes(IXON) && self.takes(IXANY) {
             self.start();
         }
+        let typed = c;
         let mut c = c;
         if c == b'\r' && self.takes(IGNCR) {
             return;
@@ -679,7 +680,8 @@ impl Pair {
         }
         if self.local(ECHO) {
             self.erased();
-            if c == b'\n' {
+            // A new line shows as one if it is a return's: a typed one is ^J here.
+            if c == b'\n' && typed == b'\r' {
                 self.echo_raw(b"\n");
             } else {
                 self.echo_begin();
