@@ -254,6 +254,10 @@ pub fn detail_rects(here: bool, saved: bool) -> (Option<Rect>, Option<Rect>) {
 thread_local! { static TYPE: Typography = Typography::load(); }
 
 pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
+    let own = !fp::semantics::is_recording() && c.clip() == c.bounds();
+    if own {
+        fp::semantics::begin("settings");
+    }
     parts::ground(c);
     TYPE.with(|t| match v.page {
         Page::List if studio::on() => list_studio(c, t, v),
@@ -263,6 +267,10 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
         Page::Enterprise { net, form, error } => enterprise(c, t, f, v, net, form, error.as_deref()),
         Page::Details { net } => details(c, t, v, net),
     });
+    if own {
+        let editing = matches!(v.page, Page::Password { .. } | Page::Enterprise { .. });
+        fp::semantics::finish_and_publish(v.scroll, editing, false);
+    }
 }
 
 fn head(c: &mut Canvas, f: &Typography, v: &View, title: &str) {
@@ -482,6 +490,9 @@ fn field(c: &mut Canvas, f: &Typography, r: Rect, text: &str, caret: bool) {
         let at = x + space::S16 + f.width(style, &shown);
         c.fill(fp::bounds(at, top - 1.0, size::STROKE_MARK / 2.0 + 0.5, style.line + 2.0), bx.accent);
     }
+    if fp::semantics::is_recording() {
+        fp::semantics::record_logical_clipped(c.clip(), "wifi.password", "text_field", "Password", x, y, w, h, None);
+    }
 }
 
 /// A line under a field, as a part of its own (.hs-note): a box, caption, ink-2, the fault
@@ -535,6 +546,11 @@ fn connect(c: &mut Canvas, f: &Typography, r: Rect, v: &View, ready: bool) {
         let base = fp::look().key_text();
         let style = fp::Style { size: base.size * k, line: base.line * k, ..base };
         f.label_mid(c, style, "Connect", x, x + w, y + (h - style.line) / 2.0, ink);
+    }
+    if fp::semantics::is_recording() {
+        let (x, y, w, h) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
+        let label = if v.joining.is_some() { "Connecting\u{2026}" } else { "Connect" };
+        fp::semantics::record_logical_clipped(c.clip(), "wifi.connect", "button", label, x, y, w, h, None);
     }
 }
 
@@ -648,7 +664,7 @@ fn pw_lock(c: &mut Canvas, x: f32, y: f32) {
 fn password_studio(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &Network, text: &str, show: bool, error: Option<&str>) {
     use violet::faceplate::studio as st;
     let s = fp::SCALE;
-    list_studio(c, f, v);
+    fp::semantics::suppress(|| list_studio(c, f, v));
     let all = c.bounds();
     // (9 Dec) the card rides on the keyboard, 12 over its top, and comes and goes with it on the
     // keyboard's own movement; the scrim darkens with the share of the way they are up (they
@@ -703,6 +719,14 @@ fn password_studio(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &
     }
     let (kx, ky, kw, kh) = pw_key(1, kb_top);
     st::key(c, f, kx, ky, kw, kh, "Cancel", false, v.pressed == Some(Hit::Cancel), 0.0, |_, _, _, _, _| {});
+    if fp::semantics::is_recording() {
+        fp::semantics::record_logical_clipped(c.clip(), "wifi.password", "text_field", "Password", fx, fy, (fw - 76.0).max(1.0), fh, None);
+        fp::semantics::record_logical_clipped(c.clip(), "wifi.show_password", "button", word, fx + fw - 76.0, fy, 76.0, fh, None);
+        let (jx, jy, jw, jh) = pw_key(0, kb_top);
+        let join_label = if v.joining.is_some() { "Joining\u{2026}" } else { "Join" };
+        fp::semantics::record_logical_clipped(c.clip(), "wifi.join", "button", join_label, jx, jy, jw, jh, None);
+        fp::semantics::record_logical_clipped(c.clip(), "wifi.cancel", "button", "Cancel", kx, ky, kw, kh, None);
+    }
     v.keyboard.draw(c, old);
 }
 
@@ -788,6 +812,11 @@ fn enterprise(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &Netwo
         if typed && focused && v.joining.is_none() {
             let at = x + space::S16 + f.width(fp::t().label, &shown);
             c.fill(fp::bounds(at, top + cap.line - 1.0, size::STROKE_MARK / 2.0 + 0.5, fp::t().label.line + 2.0), bx.accent);
+        }
+        if fp::semantics::is_recording() {
+            let role = if typed { "text_field" } else { "row" };
+            let val = if matches!(field, Field::Secret) && !form.tls { None } else { (!text.is_empty()).then_some(text.as_str()) };
+            fp::semantics::record_logical_clipped(c.clip(), "", role, caption, x, y, w, h, val);
         }
     }
     let (hint, fault) = match error {

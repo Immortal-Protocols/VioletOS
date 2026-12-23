@@ -1035,6 +1035,10 @@ impl App {
     }
 
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
+        let own = !fp::semantics::is_recording() && c.clip() == c.bounds();
+        if own {
+            fp::semantics::begin("settings");
+        }
         let f = &self.fonts;
         let phase = self.phase();
         if studio::on() {
@@ -1057,6 +1061,9 @@ impl App {
                 self.born.elapsed().as_secs_f64(),
             );
             fp::home_indicator(c);
+            if own {
+                fp::semantics::finish_and_publish(0, false, false);
+            }
             return;
         }
         parts::ground(c);
@@ -1123,6 +1130,9 @@ impl App {
             parts::key_moving(c, f, kx, ky, w, h, key.word(before), None, Tone::Key, self.mac_pressed == Some(key), 0.0);
         }
         fp::home_indicator(c);
+        if own {
+            fp::semantics::finish_and_publish(0, false, false);
+        }
     }
 }
 
@@ -1445,6 +1455,9 @@ mod build {
         for (i, line) in rows.iter().enumerate() {
             f.label(cv, what_style(), line, tx, words + 20.0 + 20.0 * i as f32, CARD_SOFT);
         }
+        if fp::semantics::is_recording() {
+            fp::semantics::record_logical_clipped(cv.clip(), "updates.action", "button", &first, x, top, w, h, (!second.is_empty()).then_some(second.as_str()));
+        }
         // Separate lower personal Mac build status + revert action (never mixed into Official VioletOS vN)
         let before = custom_build.is_some_and(|b| b.before);
         let heading = custom_build.map(CustomBuild::heading).unwrap_or_default();
@@ -1460,6 +1473,9 @@ mod build {
             let (inset, wy) = (if mac_keys.len() > 1 { 20.0 } else { STEP_IN }, ky + (kh - 40.0) / 2.0);
             fp::parts::one_line(cv, f, name_style(), first, kx + inset, wy, kw - 2.0 * inset, st::INK);
             fp::parts::one_line(cv, f, what_style(), second, kx + inset, wy + 20.0, kw - 2.0 * inset, st::SOFT);
+            if fp::semantics::is_recording() {
+                fp::semantics::record_logical_clipped(cv.clip(), "", "button", first, kx, ky, kw, kh, (!second.is_empty()).then_some(second));
+            }
         }
     }
 

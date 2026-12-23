@@ -1590,6 +1590,10 @@ impl Dialog {
             let base = fp::t().label;
             let style = fp::Style { size: base.size * k, line: base.line * k, ..base };
             f.label_mid(cv, style, word, x, x + FULL, ky + (h - style.line) / 2.0, ink);
+            if fp::semantics::is_recording() {
+                let id = if i == 0 { "dialog.confirm" } else { "dialog.cancel" };
+                fp::semantics::record_logical_clipped(cv.clip(), id, "button", word, x, ky, FULL, h, None);
+            }
         }
     }
 
@@ -1862,7 +1866,7 @@ impl Menu {
     /// (drawn on the touch-down in the strip, before the finger has moved).
     pub fn draw_unpressed(&mut self, cv: &mut Canvas, st: &Status, old: &Fonts) {
         let kept = (self.pressed.take(), self.knob.take(), std::mem::take(&mut self.back_pressed), std::mem::take(&mut self.adding_pressed));
-        self.draw(cv, st, old);
+        fp::semantics::suppress(|| self.draw_inner(cv, st, old));
         (self.pressed, self.knob, self.back_pressed, self.adding_pressed) = kept;
     }
 
@@ -2023,6 +2027,9 @@ impl Menu {
         f.label_mid(cv, st, "Say what it should do; Violet builds it.", 8.0, 352.0, line_top, violet::faceplate::studio::TILE_INK);
         let t = if fp::look().settings.is("reduce", "on") { 0.0 } else { ms / 1000.0 };
         ask::ring_key(cv, f, tops[0], self.pressed == Some((0, 0)), t);
+        if fp::semantics::is_recording() {
+            fp::semantics::record_logical_clipped(cv.clip(), "settings.build_with_violet", "button", "Build with Violet", 8.0, tops[0], 344.0, ask::KEY_H, None);
+        }
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -2280,6 +2287,34 @@ impl Menu {
     }
 
     pub fn draw(&self, cv: &mut Canvas, st: &Status, old: &Fonts) {
+        let own = !fp::semantics::is_recording() && cv.clip() == cv.bounds();
+        if own {
+            fp::semantics::begin("settings");
+        }
+        if self.dialog.is_some() {
+            fp::semantics::suppress(|| self.draw_inner(cv, st, old));
+            if let Some((d, _)) = self.dialog.as_ref() {
+                // Record modal dialog buttons only (visuals were already drawn in draw_inner).
+                if fp::semantics::is_recording() {
+                    let (_, keys) = d.frames(&self.fonts);
+                    let h = size::CONTROL_LG;
+                    fp::semantics::record_logical_clipped(cv.clip(), "dialog.confirm", "button", d.yes, layout::MARGIN, keys[0], FULL, h, None);
+                    fp::semantics::record_logical_clipped(cv.clip(), "dialog.cancel", "button", "Cancel", layout::MARGIN, keys[1], FULL, h, None);
+                }
+            }
+        } else {
+            self.draw_inner(cv, st, old);
+        }
+        if own {
+            fp::semantics::finish_and_publish(
+                fp::px(self.scroll()),
+                self.typing,
+                self.page() == Page::Root && !self.search.trim().is_empty(),
+            );
+        }
+    }
+
+    fn draw_inner(&self, cv: &mut Canvas, st: &Status, old: &Fonts) {
         let f = &self.fonts;
         let look = fp::look();
         let s = &look.settings;
@@ -2318,6 +2353,7 @@ impl Menu {
         // the list stands at its offset on whole device pixels, its words moved with it
         // (diag-look: they stepped a logical pixel at a time against their boxes)
         let off = fp::snap(self.scroll());
+        fp::semantics::with_clip(fp::bounds(x, reach, FULL, (bottom - reach).max(0.0)), || {
         cv.shifted(-fp::px(off), |cv| {
         if studio && root {
             studio::root_head(cv, f, &self.search, self.typing, -off);
@@ -2477,6 +2513,10 @@ impl Menu {
                     if studio {
                         // (9 Dec) Studio's slider: held, it greys and grows; past an end, it stretches
                         violet::faceplate::studio::slider(cv, f, x, y, FULL, shown, &format!("{value}pt"), None, self.held_at(key), shift);
+                        if fp::semantics::is_recording() {
+                            let val = format!("{value}pt");
+                            fp::semantics::record_logical_clipped(cv.clip(), &format!("slider.{key}"), "slider", label, x, y, FULL, SLIDER_H, Some(&val));
+                        }
                     } else {
                         studio::bar(cv, f, x + shift, y, FULL, shown, value, "pt", None);
                     }
@@ -2516,6 +2556,11 @@ impl Menu {
                         if chosen == i.checked_sub(1) {
                             parts::lamp(cv, cx + cell / 2.0, cy + cell - space::S4 - space::S2, space::S4, ink);
                         }
+                        if fp::semantics::is_recording() {
+                            let name = if i == 0 { "auto" } else { RAMP[i - 1] };
+                            let selected = (chosen == i.checked_sub(1)).then_some("selected");
+                            fp::semantics::record_logical_clipped(cv.clip(), &format!("ramp.{key}.{name}"), "option", name, cx, cy, cell, cell, selected);
+                        }
                     }
                 }
                 Part::Presets { label } => {
@@ -2546,6 +2591,9 @@ impl Menu {
                             tx += space::S4 + space::S4;
                         }
                         f.label(cv, parts::caption_style(), &f.fit(parts::caption_style(), &p.name, w - (tx - cx)), tx, ty, ink);
+                        if fp::semantics::is_recording() {
+                            fp::semantics::record_logical_clipped(cv.clip(), "", "option", &p.name, cx, cy, w, h + space::S8 + fp::t().caption.line, on.then_some("selected"));
+                        }
                     }
                 }
                 Part::Themes { label } if studio => {
@@ -2593,6 +2641,15 @@ impl Menu {
                     if studio {
                         // (9 Dec) Studio's slider (fp::studio::slider): the picture in the fill's disc
                         violet::faceplate::studio::slider(cv, f, x, y, FULL, shown, &format!("{value}%"), Some(parts::following(glyph, shown)), self.held_at(key), shift);
+                        if fp::semantics::is_recording() {
+                            let label = match *key {
+                                "brightness" => "Brightness",
+                                "volume" => "Volume",
+                                other => other,
+                            };
+                            let val = format!("{value}%");
+                            fp::semantics::record_logical_clipped(cv.clip(), &format!("slider.{key}"), "slider", label, x, y, FULL, SLIDER_H, Some(&val));
+                        }
                     } else {
                         parts::slider(cv, f, x + shift, y, FULL, shown, &value, "%", glyph);
                     }
@@ -2615,6 +2672,7 @@ impl Menu {
                 }
             }
         }
+        });
         });
         if studio || !list.iter().any(|p| matches!(p, Part::Offer)) {
             self.offer.borrow_mut().track(None);
@@ -2655,8 +2713,10 @@ impl Menu {
         } else {
             fp::home_indicator(cv)
         }
-        if let Some(d) = self.dialog.as_ref().map(|(d, _)| d).or(self.closing.as_ref().map(|(d, _)| d)) {
+        if let Some((d, _)) = self.dialog.as_ref() {
             d.draw(cv, f);
+        } else if let Some((d, _)) = self.closing.as_ref() {
+            fp::semantics::suppress(|| d.draw(cv, f));
         }
         if let Some(n) = &self.notice {
             n.draw(cv, f);
@@ -3428,6 +3488,9 @@ fn draw_choice_segmented(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32
         };
         let text = f.fit(style, option, room);
         f.label_mid(cv, style, &text, left, left + *cw, y + (h - style.line) / 2.0, if i == chosen { ink_on } else { ink_off });
+        if fp::semantics::is_recording() {
+            fp::semantics::record_logical_clipped(cv.clip(), "", "segment", option, left, y, *cw, h, (i == chosen).then_some("selected"));
+        }
     }
 }
 
@@ -4883,5 +4946,125 @@ mod tests {
         }
         assert_eq!(tone(&menu), PRESSED, "held, the finger's grey");
         touch_at(&mut menu, &st, violet::device::TOUCH_UP, 300.0, y);
+    }
+
+    #[test]
+    fn rendering_settings_pages_captures_semantic_ui_tree_in_both_looks() {
+        let _held = look::hold_worn();
+        let fonts = Fonts::faceplate();
+        let st = Status {
+            wifi: "Studio".into(),
+            brightness: 75,
+            volume: 6,
+            ..Status::default()
+        };
+
+        for form in ["faceplate", "studio"] {
+            if form == "studio" {
+                studio_worn();
+            } else {
+                look::wear(Settings::default());
+            }
+
+            // Root page: search field, top rows, and valid JSON schema.
+            let menu = Menu::new();
+            let mut plain = Canvas::new(violet::W, violet::H);
+            fp::semantics::suppress(|| menu.draw(&mut plain, &st, &fonts));
+
+            let mut recorded = Canvas::new(violet::W, violet::H);
+            fp::semantics::begin("settings");
+            menu.draw(&mut recorded, &st, &fonts);
+            let snap = fp::semantics::finish(0, false, false).expect("root snapshot");
+
+            assert!(plain.px[..] == recorded.px[..], "{form}: recording must produce zero pixel diff");
+            let json = fp::semantics::to_json(&snap);
+            assert!(json.contains("\"schema\":\"violet.ui_tree.v1\""), "{form}: {json}");
+            assert!(json.contains("\"app\":\"settings\""), "{form}: {json}");
+            assert!(snap.elements.iter().any(|e| e.label == "Search settings" && e.role == "text_field" && e.visible), "{form}: {:?}", snap.elements);
+            let wifi = snap.elements.iter().find(|e| e.label == "Wi-Fi").expect("Wi-Fi row");
+            assert!(wifi.visible && wifi.rect[2] > 0 && wifi.rect[3] > 0, "{form}: {wifi:?}");
+            assert_eq!(wifi.value.as_deref(), Some("Studio"));
+            let flight = snap.elements.iter().find(|e| e.label == "Flight mode").expect("Flight mode row");
+            assert!(flight.visible, "{form}: {flight:?}");
+            assert!(snap.elements.iter().any(|e| e.label == "Agent" && e.visible), "{form}: {:?}", snap.elements);
+            if form == "studio" {
+                assert_eq!((flight.role.as_str(), flight.value.as_deref()), ("switch", Some("off")));
+                assert!(snap.elements.iter().any(|e| e.label == "Add a setting" && e.role == "button" && e.visible), "{form}: {:?}", snap.elements);
+            } else {
+                assert_eq!((flight.role.as_str(), flight.value.as_deref()), ("row", Some("Unavailable")));
+                assert!(snap.elements.iter().any(|e| e.label == "Display" && e.visible), "{form}: {:?}", snap.elements);
+            }
+            // All element IDs in a frame are unique and non-empty.
+            let mut ids = std::collections::HashSet::new();
+            for el in &snap.elements {
+                assert!(!el.id.is_empty(), "{form}: empty id for {el:?}");
+                assert!(ids.insert(el.id.as_str()), "{form}: duplicate id {}", el.id);
+                if el.visible {
+                    assert!(el.rect[2] > 0 && el.rect[3] > 0, "{form}: invalid rect {el:?}");
+                    assert!(el.rect[0] >= 0 && el.rect[0] + el.rect[2] <= violet::W as i32, "{form}: x out of screen {el:?}");
+                    assert!(el.rect[1] >= 0 && el.rect[1] + el.rect[3] <= violet::H as i32, "{form}: y out of screen {el:?}");
+                }
+            }
+
+            // Display subpage: back button + brightness slider with value.
+            let mut display = Menu::new();
+            display.open("display");
+            let mut cv = Canvas::new(violet::W, violet::H);
+            fp::semantics::begin("settings");
+            display.draw(&mut cv, &st, &fonts);
+            let dsnap = fp::semantics::finish(0, false, false).expect("display snapshot");
+            assert!(dsnap.elements.iter().any(|e| e.id == "nav.back" && e.label == "Back" && e.visible), "{form}: {:?}", dsnap.elements);
+            let bright = dsnap.elements.iter().find(|e| e.role == "slider" && e.label == "Brightness").expect("Brightness slider");
+            assert!(bright.visible && bright.rect[2] > 0 && bright.rect[3] > 0, "{form}: {bright:?}");
+            assert_eq!(bright.value.as_deref(), Some("75%"));
+        }
+
+        // Direct Menu::draw auto-publishes `/tmp/.ui-tree-settings.json` and skips duplicate writes.
+        look::wear(Settings::default());
+        fp::semantics::reset_publish_cache();
+        let path = fp::semantics::path_for("settings");
+        let _ = std::fs::remove_file(&path);
+        let menu = Menu::new();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        menu.draw(&mut cv, &st, &fonts);
+        let published = std::fs::read_to_string(&path).expect("settings ui-tree published");
+        assert!(published.contains("\"schema\":\"violet.ui_tree.v1\""));
+        assert!(published.contains("\"label\":\"Wi-Fi\""));
+
+        // Second identical render skips std::fs::write via publish cache.
+        std::fs::write(&path, "sentinel-settings-cached").unwrap();
+        menu.draw(&mut cv, &st, &fonts);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sentinel-settings-cached");
+
+        let _ = std::fs::remove_file(&path);
+        fp::semantics::reset_publish_cache();
+    }
+
+    #[test]
+    fn closing_dialog_does_not_emit_ghost_buttons_while_active_dialog_isolates_controls() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let fonts = Fonts::faceplate();
+        let st = Status::default();
+        let mut menu = Menu::new();
+        menu.dialog = Some((Dialog::new("Delete app?", "This cannot be undone.", "Delete", Tone::Fault), Action::PowerOff));
+
+        // Active modal dialog: emits only dialog confirm/cancel buttons, suppressing background.
+        let mut cv = Canvas::new(violet::W, violet::H);
+        fp::semantics::begin("settings");
+        menu.draw(&mut cv, &st, &fonts);
+        let active = fp::semantics::finish(0, false, false).expect("active dialog snapshot");
+        let active_ids: Vec<&str> = active.elements.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(active_ids, ["dialog.confirm", "dialog.cancel"]);
+
+        // Dismissed/closing dialog: must NOT emit ghost dialog buttons; underlying page controls return.
+        let (d, _) = menu.dialog.take().unwrap();
+        d.close();
+        menu.closing = Some((d, None));
+        fp::semantics::begin("settings");
+        menu.draw(&mut cv, &st, &fonts);
+        let closing = fp::semantics::finish(0, false, false).expect("closing dialog snapshot");
+        assert!(!closing.elements.iter().any(|e| e.id == "dialog.confirm" || e.id == "dialog.cancel"), "ghost dialog buttons leaked: {:?}", closing.elements);
+        assert!(closing.elements.iter().any(|e| e.label == "Wi-Fi" && e.visible), "{:?}", closing.elements);
     }
 }

@@ -193,6 +193,14 @@ pub fn row(cv: &mut Canvas, f: &Typography, y: f32, r: &Row, pressed: impl Into<
     for (i, line) in lines.iter().enumerate() {
         f.label(cv, fp::t().caption, line, left, top + LINE * (i + 1) as f32, second);
     }
+    if fp::semantics::is_recording() {
+        let (role, value) = match r.trail {
+            Trail::Switch(on) => ("switch", r.value.as_deref().or(Some(if on >= 0.5 { "on" } else { "off" }))),
+            Trail::Check(checked) => ("option", r.value.as_deref().or_else(|| checked.then_some("selected")).or(r.caption.as_deref())),
+            Trail::Chevron | Trail::None => ("row", r.value.as_deref().or(r.caption.as_deref())),
+        };
+        fp::semantics::record_logical_clipped(cv.clip(), "", role, &r.label, X, y, W, h, value);
+    }
     h
 }
 
@@ -228,6 +236,9 @@ pub fn seg(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, options: &[&
     for (i, o) in options.iter().enumerate() {
         let left = x + 4.0 + cell * i as f32;
         f.label_mid(cv, fp::t().label, o, left, left + cell, y + (SEG_H - LINE) / 2.0, if i == chosen { ink() } else { ink_2() });
+        if fp::semantics::is_recording() {
+            fp::semantics::record_logical_clipped(cv.clip(), "", "segment", o, left, y, cell, SEG_H, (i == chosen).then_some("selected"));
+        }
     }
 }
 
@@ -264,6 +275,16 @@ pub fn bar(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f32, 
     if let Some(g) = glyph {
         fp::icon(cv, g, x + w - IN - ICON, y + (BAR_H - ICON) / 2.0, ICON, ink());
     }
+    if fp::semantics::is_recording() {
+        let label = match glyph {
+            Some("sun") => "Brightness",
+            Some("volume") => "Volume",
+            Some(other) => other,
+            None => "Slider",
+        };
+        let val = if unit.is_empty() { value.to_string() } else { format!("{value}{unit}") };
+        fp::semantics::record_logical_clipped(cv.clip(), "", "slider", label, x, y, w, BAR_H, Some(&val));
+    }
 }
 
 /// The head of the first page, scrolled `dy` (os/studio.js `head`): its name, its search field.
@@ -283,6 +304,9 @@ pub fn back(cv: &mut Canvas, pressed: bool, travel: f32) {
     let t = travel;
     cv.round_rect(st::rect(x + t, y + t, side - 2.0 * t, side - 2.0 * t), (st::KEY_RADIUS - t) * fp::SCALE, if pressed { st::PRESSED } else { fp::b().key });
     fp::icon(cv, "chevron-left", x + (side - CHEVRON) / 2.0, y + (side - CHEVRON) / 2.0, CHEVRON, ink());
+    if fp::semantics::is_recording() {
+        fp::semantics::record_logical_clipped(cv.clip(), "nav.back", "button", "Back", x, y, side, side, None);
+    }
 }
 
 /// (9 Dec, night) The back key floating over the rows that run on under it: `over` (0 to 1, the
@@ -298,6 +322,9 @@ pub fn back_over(cv: &mut Canvas, pressed: bool, travel: f32, over: f32) {
     let rest = violet::mix(fp::b().key, st::GROUND, over);
     cv.round_rect(st::rect(x + t, y + t, side - 2.0 * t, side - 2.0 * t), (st::KEY_RADIUS - t) * fp::SCALE, if pressed { st::PRESSED } else { rest });
     fp::icon(cv, "chevron-left", x + (side - CHEVRON) / 2.0, y + (side - CHEVRON) / 2.0, CHEVRON, ink());
+    if fp::semantics::is_recording() {
+        fp::semantics::record_logical_clipped(cv.clip(), "nav.back", "button", "Back", x, y, side, side, None);
+    }
 }
 
 pub fn back_hit(x: f32, y: f32) -> bool {
@@ -338,6 +365,13 @@ pub fn search(cv: &mut Canvas, f: &Typography, text: &str, caret: bool, dy: f32)
         let at = x + 46.0 + if shown.is_empty() { 0.0 } else { f.width(style, &shown) };
         cv.fill(st::rect(at, top - 1.0, 1.5, LINE + 2.0), ink());
     }
+    if fp::semantics::is_recording() {
+        let val = (!text.is_empty()).then_some(text);
+        fp::semantics::record_logical_clipped(cv.clip(), "", "text_field", "Search settings", x, y, W, h, val);
+        if !text.is_empty() {
+            fp::semantics::record_logical_clipped(cv.clip(), "search.clear", "button", "Clear", x + W - 44.0, y + (h - 28.0) / 2.0, 28.0, 28.0, None);
+        }
+    }
 }
 
 /// The bar that hands a search that found nothing to the agent (`os.offer` in Studio): a tile
@@ -358,6 +392,10 @@ pub fn offer(cv: &mut Canvas, f: &Typography, y: f32, words: &str, pressed: bool
     let (cx, cy) = (X + W - 10.0 - 22.0, y + OFFER_H / 2.0);
     cv.circle(cx * s, cy * s, 22.0 * s, st::KEY);
     fp::icon(cv, "arrow-right", cx - 10.0, cy - 10.0, 20.0, st::ON_KEY);
+    if fp::semantics::is_recording() {
+        let label = if words.is_empty() { String::from("Add") } else { format!("Add {words}") };
+        fp::semantics::record_logical_clipped(cv.clip(), "offer.agent", "button", &label, X, y, W, OFFER_H, None);
+    }
 }
 
 pub fn search_hit(y: f32) -> bool {
@@ -412,6 +450,9 @@ pub fn foot_key(cv: &mut Canvas, f: &Typography, y: f32, word: &str, pressed: im
     st::key(cv, f, X, y, W, KEY_H, word, true, pressed, RING, |cv, x, top, side, ink| {
         fp::ring::draw(cv, x + side / 2.0, top + side / 2.0, side, fp::ring::Mode::Hand, t, ink);
     });
+    if fp::semantics::is_recording() {
+        fp::semantics::record_logical_clipped(cv.clip(), "", "button", word, X, y, W, KEY_H, None);
+    }
 }
 
 /// (9 Dec, evening, items 40 and 8; faceplate 3b48da0 interactions.scrollEdge) the scroll edges of

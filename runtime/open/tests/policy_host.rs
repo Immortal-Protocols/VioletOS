@@ -372,6 +372,82 @@ fn reserved_tmp_names() {
 }
 
 #[test]
+fn ui_tree_tmp_path_is_scoped_to_owner() {
+    let settings = image(include_str!("../../../apps/open/settings/manifest.txt"));
+    let plain_image = image("");
+    let inst = installed("");
+    let forged_inst = Profile {
+        origin: Origin::Installed,
+        caps: 0,
+        shared: Vec::new(),
+        tmp: alloc::vec![".ui-tree-other.json".into(), ".ota-chunk".into()],
+    };
+    let other_origin = Profile::minimal(Origin::Other);
+
+    // Both Origin::Image and Origin::Installed (without any `tmp:` manifest entry)
+    // can read and write their own exact `/tmp/.ui-tree-<owner>.json`.
+    for (owner, prof) in [
+        ("settings", &settings),
+        ("notes", &plain_image),
+        ("my-app_2", &inst),
+        ("my-app_2", &forged_inst),
+        ("dev_app-1", &other_origin),
+    ] {
+        let own = std::format!("/tmp/.ui-tree-{owner}.json");
+        for write in [false, true] {
+            assert_eq!(path_rule(owner, prof, &own, write), Ok(()), "{owner} {own} write={write}");
+            // Another app's tree is strictly hidden (ENOENT).
+            assert_eq!(path_rule(owner, prof, "/tmp/.ui-tree-other.json", write), Err(ENOENT), "{owner} other write={write}");
+            assert_eq!(path_rule(owner, prof, "/tmp/.ui-tree-home.json", write), Err(ENOENT), "{owner} home write={write}");
+            // Subpaths and suffix/prefix lookalikes are strictly hidden (ENOENT).
+            for bad in [
+                std::format!("/tmp/.ui-tree-{owner}.json/sub"),
+                std::format!("/tmp/.ui-tree-{owner}.json/a.json"),
+                std::format!("/tmp/.ui-tree-{owner}/x.json"),
+                std::format!("/tmp/.ui-tree-{owner}.json.tmp"),
+                std::format!("/tmp/.ui-tree-{owner}.json.bak"),
+                std::format!("/tmp/.ui-tree-{owner}2.json"),
+                std::format!("/tmp/.ui-tree-{owner}"),
+                String::from("/tmp/.ui-tree-.json"),
+                String::from("/tmp/.secret"),
+            ] {
+                assert_eq!(path_rule(owner, prof, &bad, write), Err(ENOENT), "{owner} {bad} write={write}");
+            }
+            // Normalized traversal cannot escape to another app's UI tree.
+            assert_eq!(
+                reach(owner, prof, "/tmp", &std::format!(".ui-tree-{owner}.json/../.ui-tree-other.json"), write),
+                Err(ENOENT),
+                "{owner} traversal write={write}"
+            );
+        }
+    }
+
+    // Invalid or unowned owner names cannot access `/tmp/.ui-tree-<owner>.json`.
+    for bad_owner in ["", "~1a2b3c4d", "a.b", "a b", "bad$name", "a/b", "..", "../home"] {
+        let p = std::format!("/tmp/.ui-tree-{bad_owner}.json");
+        for prof in [&plain_image, &inst, &other_origin] {
+            for write in [false, true] {
+                assert!(path_rule(bad_owner, prof, &p, write).is_err(), "{bad_owner:?} {p} write={write}");
+            }
+        }
+    }
+    // Normalized invalid owners (without `/`) specifically return ENOENT.
+    for bad_owner in ["", "~1a2b3c4d", "a.b", "a b", "bad$name"] {
+        let p = std::format!("/tmp/.ui-tree-{bad_owner}.json");
+        for prof in [&plain_image, &inst, &other_origin] {
+            for write in [false, true] {
+                assert_eq!(path_rule(bad_owner, prof, &p, write), Err(ENOENT), "{bad_owner:?} {p} write={write}");
+            }
+        }
+    }
+
+    // Existing `image && profile.tmp` rules remain intact, and installed apps never gain them.
+    assert_eq!(path_rule("settings", &settings, "/tmp/.ota-chunk", true), Ok(()));
+    assert_eq!(path_rule("my-app_2", &forged_inst, "/tmp/.ota-chunk", true), Err(ENOENT));
+    assert_eq!(path_rule("my-app_2", &forged_inst, "/tmp/.ota-chunk", false), Err(ENOENT));
+}
+
+#[test]
 fn starting_another_apps_program_is_not_that_app() {
     // A plain app that execve's another app's program keeps its own owner.
     assert!(exec_crosses("scorer", false, "/apps/victim"));

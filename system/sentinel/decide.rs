@@ -236,6 +236,14 @@ pub fn exec_crosses(caller: &str, core: bool, path: &str) -> bool {
     !core && app_folder(path).is_some_and(|n| n != caller)
 }
 
+/// May app `owner` reach `/tmp/<rest>` as its own semantic UI tree
+/// (`/tmp/.ui-tree-<owner>.json`, exact file with no subpath)?
+fn own_ui_tree(owner: &str, rest: &str) -> bool {
+    !owner.is_empty()
+        && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && rest.strip_prefix(".ui-tree-").and_then(|s| s.strip_suffix(".json")) == Some(owner)
+}
+
 /// May app `owner` (with `profile`) reach `path`, for writing or not?
 /// `path` is what the runtime resolved (fs::normalize): absolute, with no
 /// ".", ".." or empty parts, and the file system has no links, so checking
@@ -263,11 +271,12 @@ pub fn path_rule(owner: &str, profile: &Profile, path: &str, write: bool) -> Res
     }
     let image = profile.origin == Origin::Image;
     if let Some(rest) = path.strip_prefix("/tmp/") {
-        // Shared by all apps, except dot names: those only for the image
-        // apps whose manifests name them (Settings' /tmp/.ota-chunk, the
-        // Music and Agent exchange /tmp/.locomo.*).
+        // Shared by all apps, except dot names: those only for an app's own
+        // exact /tmp/.ui-tree-<owner>.json or image apps whose manifests name
+        // them (Settings' /tmp/.ota-chunk, the Music and Agent exchange
+        // /tmp/.locomo.*).
         let name = rest.split('/').next().unwrap_or("");
-        return if !name.starts_with('.') || image && profile.tmp.iter().any(|t| covers(t, name)) { Ok(()) } else { Err(ENOENT) };
+        return if !name.starts_with('.') || own_ui_tree(owner, rest) || image && profile.tmp.iter().any(|t| covers(t, name)) { Ok(()) } else { Err(ENOENT) };
     }
     if matches!(path, "/data/.publish-code" | "/data/.publish-key") {
         return if image && owner == "agent" && !write { Ok(()) } else { Err(ENOENT) };

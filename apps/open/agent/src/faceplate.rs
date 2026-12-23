@@ -1536,6 +1536,18 @@ fn pairing_studio(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> P
     let seen = from.map_or(keyed(step), |(was, k)| keyed(was) + (keyed(step) - keyed(was)) * k);
     let word = if w.swap.is_empty() { from.map_or("", |(was, _)| pairsheet::words(was, &mac, up).swap) } else { w.swap };
     pairsheet::grey_key(cv, f, studio_foot_key(), word, press == Some(Press::Foot), seen);
+    if fp::semantics::is_recording() {
+        let (cx, cy, cw, ch) = studio_close_key();
+        fp::semantics::record_logical_clipped(cv.clip(), "agent.close", "button", "Close", cx, cy, cw, ch, None);
+        if a.emulator && mode == Pairing::Code {
+            let (lx, ly, lw, lh) = local_key(f, a);
+            fp::semantics::record_logical_clipped(cv.clip(), "agent.connect_local", "button", local_word(a), lx, ly, lw, lh, None);
+        }
+        if pairsheet::keyed(step) && !word.is_empty() {
+            let (kx, ky, kw, kh) = studio_foot_key();
+            fp::semantics::record_logical_clipped(cv.clip(), "agent.pair_swap", "button", word, kx, ky, kw, kh, None);
+        }
+    }
     draw_sides(a, cv, &d);
     draw_notice(a, cv, f, &d, !fp::look().dark);
     view.studio_drawn.set(from.is_none().then_some(pairsheet::Drawn { mode: step, relay: up, press: None, ring, big }));
@@ -1693,6 +1705,17 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
         } else {
             large_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot), &d);
         }
+        if fp::semantics::is_recording() {
+            let (kx, ky, kw, kh) = foot_key();
+            fp::semantics::record_logical_clipped(cv.clip(), "agent.pair_swap", "button", word, kx, ky, kw, kh, None);
+        }
+    }
+    if fp::semantics::is_recording() {
+        fp::semantics::record_logical_clipped(cv.clip(), "agent.close", "button", "Close", HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, HEAD_KEY.2, None);
+        if a.emulator && mode == Pairing::Code {
+            let (lx, ly, lw, lh) = local_key(f, a);
+            fp::semantics::record_logical_clipped(cv.clip(), "agent.connect_local", "button", local_word(a), lx, ly, lw, lh, None);
+        }
     }
     draw_sides(a, cv, &d);
     draw_notice(a, cv, f, &d, !fp::look().dark);
@@ -1732,7 +1755,11 @@ fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32)
 /// The conversation as it stands at `now` (the frame's time).
 fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
     if studio::on() {
-        return studio::draw(a, cv, f, fonts, now);
+        studio::draw(a, cv, f, fonts, now);
+        if fp::semantics::is_recording() {
+            record_studio_conversation_semantics(a, cv, f);
+        }
+        return;
     }
     cv.fill(cv.bounds(), fp::look().opposite.chassis);
     let edit = &a.composer;
@@ -1790,6 +1817,9 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
             for (n, line) in fp::parts::wrap(f, fp::t().label, &words, 2. * module + tokens::layout::SEAM - 2. * tokens::layout::PAD_LG).iter().enumerate() {
                 f.label(cv, fp::t().label, line, x + tokens::layout::PAD_LG, sy + tokens::layout::PAD + fp::t().label.line * n as f32, fp::look().opposite.ink_1);
             }
+            if fp::semantics::is_recording() {
+                fp::semantics::record_logical_clipped(cv.clip(), &format!("agent.tip.{i}"), "button", &words, x, sy, 2. * module + tokens::layout::SEAM, module, None);
+            }
         }
         cv.reset_clip();
     } else {
@@ -1808,6 +1838,9 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
             fp::look().opposite.ink_1,
         );
         fp::icon(cv, "close", x + w - 15., top + 14., 10., fp::look().opposite.ink_2);
+        if fp::semantics::is_recording() {
+            fp::semantics::record_logical_clipped(cv.clip(), &format!("agent.chip.{index}"), "chip", ATTACHMENTS[index].1, x, top + 8., w, 24., None);
+        }
     }
     let field_x = Composer::field_x();
     cv.set_clip(fp::bounds(field_x, field_y, FIELD_W, 24. * rows.len() as f32));
@@ -1914,6 +1947,19 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
         fp::icon(cv, glyph, kx + (side - small) / 2., tools_y + (side - small) / 2., small, dress.on_accent);
     };
     popped(edit, cv, &[(key, fp::look().corner.key, fill)], (kx + side / 2., tools_y + side / 2.), pop, 1., orange);
+    if fp::semantics::is_recording() {
+        let draft_val = (!edit.draft.is_empty()).then_some(edit.draft.as_str());
+        fp::semantics::record_logical_clipped(cv.clip(), "agent.input", "text_field", "Ask the agent", field_x, field_y, FIELD_W, 24. * rows.len() as f32, draft_val);
+        fp::semantics::record_logical_clipped(cv.clip(), "agent.plus", "button", "Attach", 20., tools_y, 32., 32., None);
+        let mic_label = if edit.dictation.is_some() { "Finish dictation" } else { "Dictate" };
+        fp::semantics::record_logical_clipped(cv.clip(), "agent.mic", "button", mic_label, 272., tools_y, 32., 32., None);
+        let send_label = match glyph {
+            "arrow-up" => "Send",
+            "stop" => "Stop",
+            _ => "Voice",
+        };
+        fp::semantics::record_logical_clipped(cv.clip(), "agent.send", "button", send_label, kx, tools_y, side, side, None);
+    }
     if !edit.message.is_empty() {
         f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., fp::look().opposite.ink_2)
     }
@@ -1941,6 +1987,9 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
         let frame = fp::bounds(20., start, attach_menu_w(f), ATTACH_MENU_H);
         let dress = &fp::look().opposite;
         popped(edit, cv, &[(frame, fp::look().corner.key, dress.strong)], (20., start + ATTACH_MENU_H), scale, alpha, |cv| draw_attach_menu(cv, f, start));
+        if edit.attachment_menu && fp::semantics::is_recording() {
+            record_attach_menu_semantics(cv.clip(), f, start);
+        }
     }
     edit.attach_pop.set(pop);
     // the conversation's menu opens under the key at the top right, from its corner
@@ -1956,6 +2005,12 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
                 f.label(cv, fp::t().body, label, 108., y + 12., fp::look().opposite.ink_1)
             }
         });
+        if edit.menu && fp::semantics::is_recording() {
+            for (i, label) in labels.iter().enumerate() {
+                let y = 97. + 52. * i as f32;
+                fp::semantics::record_logical_clipped(cv.clip(), &format!("agent.menu.{i}"), "menu_item", label, 92., y, 256., 48., None);
+            }
+        }
     }
     edit.menu_pop.set(pop);
     // over everything: the two sides along the top edge, then a notice
@@ -2009,10 +2064,96 @@ pub fn frame(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
     frame_at(a, cv, f, fonts, Instant::now())
 }
 
+fn record_attach_menu_semantics(clip: violet::Rect, f: &Typography, start: f32) {
+    let row = tokens::size::ROW_SM;
+    let menu_w = attach_menu_w(f);
+    for (i, (name, _, _)) in ATTACHMENTS.iter().enumerate() {
+        let y = start + i as f32 * row;
+        fp::semantics::record_logical_clipped(clip, &format!("agent.attach.{i}"), "menu_item", name, 20., y, menu_w, row, None);
+    }
+}
+
+/// Studio's suggestion tiles as drawn by `studio::draw` (`studio.rs::TIP2`).
+const STUDIO_TIPS: [(&str, &str); 4] = [
+    ("Build a weather app", "for where you are"),
+    ("Make a mixtape", "for the evening"),
+    ("Find water", "the nearest, on the map"),
+    ("Go dark", "when the sun sets"),
+];
+
+fn record_studio_conversation_semantics(a: &Agent, cv: &Canvas, f: &Typography) {
+    let edit = &a.composer;
+    let rows = edit.field_rows(f);
+    let top = edit.plate_y(rows.len());
+    let tools_y = edit.tool_y();
+    let field_y = edit.field_y(rows.len());
+    let clip = cv.clip();
+    if !has_talk(a) {
+        let h = studio::hello(top);
+        let along = edit.tips.get().value;
+        let tip_clip = clip.intersect(fp::bounds(4., 48., 344., (h.foot - 48.).max(0.)));
+        for (i, (one, two)) in STUDIO_TIPS.iter().enumerate() {
+            let x = 12. + i as f32 * (176. + 8.) - along;
+            if x + 176. <= 0. || x >= tokens::device::HANDSET.width {
+                continue;
+            }
+            let words = format!("{one} {two}");
+            fp::semantics::record_logical_clipped(tip_clip, &format!("agent.tip.{i}"), "button", &words, x, h.tips, 176., 90., None);
+        }
+    }
+    for (index, x, w) in edit.chips(f) {
+        fp::semantics::record_logical_clipped(clip, &format!("agent.chip.{index}"), "chip", ATTACHMENTS[index].1, x, top + 10., w, 24., None);
+    }
+    let draft_val = (!edit.draft.is_empty()).then_some(edit.draft.as_str());
+    fp::semantics::record_logical_clipped(clip, "agent.input", "text_field", "Ask Violet", studio::FIELD_X, field_y, studio::FIELD_W, 24. * rows.len() as f32, draft_val);
+    fp::semantics::record_logical_clipped(clip, "agent.plus", "button", "Attach", studio::PLUS_X, tools_y, studio::KEY_SIDE, studio::KEY_SIDE, None);
+    let mic_label = if edit.dictation.is_some() { "Finish dictation" } else { "Dictate" };
+    fp::semantics::record_logical_clipped(clip, "agent.mic", "button", mic_label, studio::MIC_X, tools_y, studio::KEY_SIDE, studio::KEY_SIDE, None);
+    let send_label = if !edit.draft.trim().is_empty() || !edit.attachments.is_empty() {
+        "Send"
+    } else if talking(a) {
+        "Stop"
+    } else {
+        "Voice"
+    };
+    fp::semantics::record_logical_clipped(clip, "agent.send", "button", send_label, studio::SEND_X, tools_y, studio::KEY_SIDE, studio::KEY_SIDE, None);
+    if edit.attachment_menu {
+        record_attach_menu_semantics(clip, f, tools_y - ATTACH_MENU_ABOVE);
+    }
+}
+
+fn record_pairsheet_semantics(a: &Agent, s: &Sheet, clip: violet::Rect) {
+    let m = pairsheet::mode(a, s);
+    if !pairsheet::keyed(m) {
+        return;
+    }
+    let mac = pairsheet::mac_of(a);
+    let w = pairsheet::words(m, &mac, a.relay_shown());
+    let c = pairsheet::card();
+    let pad = fp::interactions::pair_mac::card::PAD[1];
+    let x = 12. + pad;
+    let kw = 336. - 2. * pad;
+    if !w.swap.is_empty() {
+        fp::semantics::record_logical_clipped(clip, "agent.sheet.swap", "button", w.swap, x, c.keys, kw, 63., None);
+    }
+    fp::semantics::record_logical_clipped(clip, "agent.sheet.later", "button", "Not now", x, c.keys + 63. + 4., kw, 63., None);
+}
+
 fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
+    let own = !fp::semantics::is_recording() && cv.clip() == cv.bounds();
     if let Some(s) = a.sheet.as_ref() {
         edit_drawn_clear(a);
-        return pairsheet::draw(a, s, cv, f, now);
+        if own {
+            fp::semantics::begin("agent");
+        }
+        pairsheet::draw(a, s, cv, f, now);
+        if fp::semantics::is_recording() {
+            record_pairsheet_semantics(a, s, cv.clip());
+        }
+        if own {
+            fp::semantics::finish_and_publish(0, false, false);
+        }
+        return;
     }
     let edit = &a.composer;
     let paired = a.paired();
@@ -2045,17 +2186,26 @@ fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Inst
     let mut drawn = None;
     let alone = !pane.moving();
     if alone {
+        if own {
+            fp::semantics::begin("agent");
+        }
         if paired { draw(a, cv, f, fonts, now) } else { drawn = Some(pairing_at(a, cv, f, now)) }
+        if own {
+            let scroll_y = if paired { fp::px(edit.log.borrow().scroll.offset()) } else { 0 };
+            fp::semantics::finish_and_publish(scroll_y, paired && edit.typing, false);
+        }
     } else if paired {
-        draw(a, cv, f, fonts, now);
+        fp::semantics::suppress(|| draw(a, cv, f, fonts, now));
         if let Some(last) = edit.pane_under.borrow().as_ref() {
             motion::lowered(cv, last, 0, down);
         }
     } else {
-        draw(a, cv, f, fonts, now);
-        let mut s = edit.scratch(cv.w, cv.h);
-        pairing_at(a, &mut s, f, now);
-        motion::lowered(cv, &s, 0, down);
+        fp::semantics::suppress(|| {
+            draw(a, cv, f, fonts, now);
+            let mut s = edit.scratch(cv.w, cv.h);
+            pairing_at(a, &mut s, f, now);
+            motion::lowered(cv, &s, 0, down);
+        });
     }
     if drawn.is_none() {
         edit.pair.studio_drawn.set(None);
@@ -3837,5 +3987,60 @@ mod tests {
         assert!(!big.exists());
         assert!(a.pending_send.is_none());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn agent_frames_capture_semantic_ui_tree_without_pixel_diff() {
+        let _look = classic();
+        let f = Typography::load();
+        let fonts = Fonts::load();
+        let now = Instant::now();
+        for form in ["faceplate", "studio"] {
+            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", form)]));
+            // Pairing screen
+            let mut unpaired = crate::test_agent();
+            unpaired.relay_up = true;
+            unpaired.composer.pair.code_shown.set(Some(now - Duration::from_secs(5)));
+            let mut plain = screen();
+            fp::semantics::suppress(|| frame_at(&unpaired, &mut plain, &f, &fonts, now));
+            let mut recorded = screen();
+            fp::semantics::begin("agent");
+            frame_at(&unpaired, &mut recorded, &f, &fonts, now);
+            let psnap = fp::semantics::finish(0, false, false).expect("pairing snapshot");
+            assert_eq!(differ(&plain, &recorded), None, "{form}: pairing pixel diff");
+            assert!(psnap.elements.iter().any(|e| e.id == "agent.close" && e.visible), "{form}: {:?}", psnap.elements);
+            assert!(psnap.elements.iter().any(|e| e.id == "agent.pair_swap" && e.visible), "{form}: {:?}", psnap.elements);
+
+            // Paired conversation screen
+            let mut paired = crate::test_agent();
+            paired.saved.peer = Some([9; 32]);
+            paired.composer.draft = "Check Wi-Fi".into();
+            let mut plain2 = screen();
+            fp::semantics::suppress(|| frame_at(&paired, &mut plain2, &f, &fonts, now));
+            let mut recorded2 = screen();
+            fp::semantics::begin("agent");
+            frame_at(&paired, &mut recorded2, &f, &fonts, now);
+            let csnap = fp::semantics::finish(0, false, false).expect("conversation snapshot");
+            assert_eq!(differ(&plain2, &recorded2), None, "{form}: conversation pixel diff");
+            let input = csnap.elements.iter().find(|e| e.id == "agent.input").expect("agent.input");
+            assert_eq!(input.value.as_deref(), Some("Check Wi-Fi"));
+            assert!(input.visible && input.rect[2] > 0 && input.rect[3] > 0);
+            let send = csnap.elements.iter().find(|e| e.id == "agent.send").expect("agent.send");
+            assert_eq!(send.label, "Send");
+            assert!(send.visible);
+            assert!(csnap.elements.iter().any(|e| e.id == "agent.plus" && e.visible));
+            assert!(csnap.elements.iter().any(|e| e.id == "agent.mic" && e.visible));
+            let tip0 = csnap.elements.iter().find(|e| e.id == "agent.tip.0").expect("agent.tip.0");
+            assert!(tip0.visible);
+            if form == "studio" {
+                assert_eq!(tip0.label, "Build a weather app for where you are");
+                let tip1 = csnap.elements.iter().find(|e| e.id == "agent.tip.1").expect("agent.tip.1");
+                assert_eq!(tip1.label, "Make a mixtape for the evening");
+            } else {
+                assert_eq!(tip0.label, "Build a weather application");
+                let tip2 = csnap.elements.iter().find(|e| e.id == "agent.tip.2").expect("agent.tip.2");
+                assert_eq!(tip2.label, "Where is the nearest water?");
+            }
+        }
     }
 }
