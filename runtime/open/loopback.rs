@@ -68,6 +68,7 @@ const ECONNREFUSED: i32 = -111;
 const POLLIN: u32 = 1;
 const POLLOUT: u32 = 4;
 const POLLHUP: u32 = 0x10;
+const POLLRDHUP: u32 = 0x2000;
 
 pub fn is_loopback(ip: u32) -> bool {
     ip >> 24 == 127
@@ -266,6 +267,9 @@ impl End {
         let mut m = 0;
         if !p.to[self.side].is_empty() || !p.open[o] || p.shut[o] {
             m |= POLLIN;
+        }
+        if !p.open[o] || p.shut[o] {
+            m |= POLLRDHUP;
         }
         if !p.open[o] {
             m |= POLLHUP | POLLOUT;

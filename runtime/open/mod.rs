@@ -69,6 +69,7 @@ pub mod sockaddr;
 pub mod slots;
 pub mod scanout;
 pub mod select;
+pub mod epoll;
 pub mod sender;
 pub mod sockets;
 pub mod sort;
@@ -1834,7 +1835,7 @@ impl Runtime {
                 Some(Some(e)) => {
                     out.push(Rc::as_ptr(e) as *const u8 as usize as u64);
                     match e.try_borrow().as_deref().map(|e| &e.kind) {
-                        Ok(device::Kind::Epoll { interest, .. }) => interest.iter().all(|&(f, _, _)| fd(f, &mut out)),
+                        Ok(device::Kind::Epoll(set)) => set.files().all(|f| file_keys(&f, &mut out)),
                         _ => false,
                     }
                 }
@@ -3143,7 +3144,7 @@ fn file_keys(f: &FileRef, out: &mut Vec<waitset::Key>) -> bool {
         Pipe { buffer, .. } => out.push(Rc::as_ptr(buffer) as *const u8 as usize as u64),
         Tty { pair, .. } => out.push(tty::key(pair)),
         Tcp { slot: None, lo: Some(loopback::Lo::Conn(e)), .. } => out.push(e.key()),
-        EventFd { .. } | Epoll { .. } | File { .. } | Text { .. } | Dir { .. } | Log | Null | Random | Screen | MemFd { .. } => {
+        EventFd { .. } | Epoll(_) | File { .. } | Text { .. } | Dir { .. } | Log | Null | Random | Screen | MemFd { .. } => {
             out.push(Rc::as_ptr(f) as *const u8 as usize as u64)
         }
         _ => return false,
@@ -3152,10 +3153,11 @@ fn file_keys(f: &FileRef, out: &mut Vec<waitset::Key>) -> bool {
 }
 
 fn external(app: &App, fd: i32) -> bool {
+    app.fds.get(fd as usize).and_then(|f| f.as_ref()).is_some_and(external_file)
+}
+fn external_file(f: &FileRef) -> bool {
     use device::Kind::*;
-    app.fds.get(fd as usize).and_then(|f| f.as_ref()).is_some_and(|f| {
-        !matches!(f.borrow().kind, Events | Sys { .. } | EventFd { .. } | Pipe { .. } | Tty { .. } | File { .. } | Text { .. } | Dir { .. } | Log | Null | Random | Screen)
-    })
+    !matches!(f.borrow().kind, Events | Sys { .. } | EventFd { .. } | Pipe { .. } | Tty { .. } | File { .. } | Text { .. } | Dir { .. } | Log | Null | Random | Screen)
 }
 
 const _: () = assert!(abi::LIFECYCLE_LOW_MEMORY == lifecycle::LIFECYCLE_LOW_MEMORY);
@@ -3188,7 +3190,7 @@ fn polled(app: &App, w: &Wait) -> bool {
         Wait::Read { fd, .. } => external(app, *fd),
         Wait::Poll { fds, .. } => fds.iter().any(|&(fd, _)| external(app, fd)),
         Wait::Epoll { epfd, .. } => app.fds.get(*epfd as usize).and_then(|f| f.as_ref()).map_or(true, |f| match &f.borrow().kind {
-            device::Kind::Epoll { interest, .. } => interest.iter().any(|&(fd, _, _)| external(app, fd)),
+            device::Kind::Epoll(set) => set.files().any(|f| external_file(&f)),
             _ => true,
         }),
         _ => true,

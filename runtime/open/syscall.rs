@@ -1376,11 +1376,11 @@ impl Runtime {
                 }
                 self.select(i, slot, a[0] as i32, [v[1], v[2], v[3]], timeout)
             }
-            250 | 357 => Done(self.install(i, OpenFile::new(Kind::Epoll { interest: Vec::new(), reported: Vec::new() }, 2), 0)),
+            250 | 357 => Done(self.install(i, OpenFile::new(Kind::Epoll(Default::default()), 2), 0)),
             251 => self.epoll_ctl(i, a[0] as i32, a[1], a[2] as i32, v[3]),
             252 | 346 => {
                 let max = a[2];
-                if max == 0 {
+                if max as i32 <= 0 {
                     return Done(EINVAL);
                 }
                 if let Err(e) = self.wait_mask(i, slot, if n == 252 { 0 } else { v[4] }, a[5]) { return Done(e); }
@@ -1870,6 +1870,10 @@ impl Runtime {
     }
 
     pub(crate) fn write(&mut self, i: usize, fd: i32, buf: Va, len: u32, at: Option<u64>) -> i32 {
+        let r = self.write_file(i, fd, buf, len, at);
+        self.wrote(i, fd, len, r)
+    }
+    fn write_file(&mut self, i: usize, fd: i32, buf: Va, len: u32, at: Option<u64>) -> i32 {
         let Some(f) = self.file(i, fd) else { return EBADF };
         if let Some(r) = self.tty_write(i, &f, buf, len) {
             return r;
@@ -2653,32 +2657,16 @@ impl Runtime {
             let Some(b) = self.rd(i, event, 16) else { return Done(EFAULT) };
             (u32::from_le_bytes(b[..4].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
         };
-        if self.file(i, fd).is_none() {
-            return Done(EBADF);
+        let (Some(set), Some(f)) = (self.file(i, epfd), self.file(i, fd)) else { return Done(EBADF) };
+        if Rc::ptr_eq(&set, &f) {
+            return Done(EINVAL);
         }
-        let Some(f) = self.file(i, epfd) else { return Done(EBADF) };
-        let mut f = f.borrow_mut();
-        let Kind::Epoll { interest, reported } = &mut f.kind else { return Done(EINVAL) };
-        // Adding, changing or removing an entry re-arms its edge.
-        reported.retain(|r| r.0 != fd);
-        let existing = interest.iter().position(|e| e.0 == fd);
-        match (op, existing) {
-            (1, Some(_)) => Done(EEXIST),
-            (1, None) if heap::full() => Done(ENOMEM),
-            (1, None) => {
-                interest.push((fd, mask, data));
-                Done(0)
-            }
-            (2, Some(k)) => {
-                interest.remove(k);
-                Done(0)
-            }
-            (3, Some(k)) => {
-                interest[k] = (fd, mask, data);
-                Done(0)
-            }
-            _ => Done(ENOENT),
+        // (Files and folders are always ready, and poll alone says so.)
+        if matches!(f.borrow().kind, Kind::File { .. } | Kind::Dir { .. }) {
+            return Done(EPERM);
         }
+        let Kind::Epoll(set) = &mut set.borrow_mut().kind else { return Done(EINVAL) };
+        Done(set.control(op, fd, &f, mask, data, heap::full()).err().unwrap_or(0))
     }
 }
 

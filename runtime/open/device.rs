@@ -55,9 +55,7 @@ pub enum Kind {
     Log,
     Null,
     Random,
-    /// Interest: (fd, events, data). `reported` holds, for edge-triggered
-    /// entries (EPOLLET), the readiness last reported, so only changes wake.
-    Epoll { interest: Vec<(i32, u32, u64)>, reported: Vec<(i32, u32)> },
+    Epoll(super::epoll::Set<RefCell<OpenFile>>),
     EventFd { count: u64 },
     /// Anonymous memory-backed file (`memfd_create`) with Linux seal flags:
     /// a shared memory object of the process manager's (memory.rs `Shm`),
@@ -101,10 +99,14 @@ pub struct OpenFile {
     pub recv_timeout: u64,
     /// `(tx, rx)` ancillary FD queues for AF_UNIX stream socketpairs.
     pub unix_fds: Option<(FdQueue, FdQueue)>,
+    /// What was read of it, and how many reads and writes found it wanting (epoll.rs `Look`).
+    pub taken: u64,
+    pub dry: u32,
+    pub full: u32,
 }
 impl OpenFile {
     pub fn new(kind: Kind, flags: u32) -> Self {
-        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None }
+        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None, taken: 0, dry: 0, full: 0 }
     }
 }
 /// After a fault in the runtime: no borrow of `file` and of what it shares
@@ -3017,10 +3019,11 @@ impl Runtime {
     }
 
     /// poll(2) bits for a descriptor: POLLIN 1, POLLOUT 4, POLLHUP 0x10, POLLNVAL 0x20.
-    pub fn poll_mask(&mut self, i: usize, fd: i32) -> u32 {
+    pub fn poll_mask(&self, i: usize, fd: i32) -> u32 {
+        self.file(i, fd).map_or(0x20, |f| self.poll_file(i, &f.borrow()))
+    }
+    fn poll_file(&self, i: usize, f: &OpenFile) -> u32 {
         let app = self.apps[i].as_ref().unwrap();
-        let Some(Some(f)) = app.fds.get(fd as usize) else { return 0x20 };
-        let f = f.borrow();
         match &f.kind {
             Kind::Events => {
                 if app.events.is_empty() { 4 } else { 5 }
@@ -3085,88 +3088,68 @@ impl Runtime {
                     _ => 1 | 4 | 8 | 0x10,
                 }
             }
-            Kind::Epoll { .. } => 0,
+            Kind::Epoll(_) => 0,
             Kind::Sys { pending } | Kind::Bio { pending } => 4 | (!pending.is_empty()) as u32,
             _ => 5,
         }
     }
 
-    pub fn epoll_collect(&mut self, i: usize, epfd: i32, events: Va, max: u32) -> i32 {
-        let interest = {
-            let app = self.apps[i].as_ref().unwrap();
-            let Some(Some(f)) = app.fds.get(epfd as usize) else { return super::syscall::EBADF };
-            let f = f.borrow();
-            match &f.kind {
-                Kind::Epoll { interest, .. } => interest.clone(),
-                _ => return super::syscall::EINVAL,
-            }
-        };
-        const EPOLLET: u32 = 1 << 31;
-        let mut n = 0u32;
-        let mut edges: Vec<(i32, u32)> = Vec::new();
-        for (fd, mask, data) in interest {
-            if n >= max {
-                break;
-            }
-            let ready = self.poll_mask(i, fd) & (mask | 0x18);
-            let mut rev = ready;
-            if mask & EPOLLET != 0 {
-                // Edge-triggered writability: an idle socket stays writable, and
-                // Go's poller would wake for it forever. EPOLLOUT is reported
-                // once, and again after a write would block (epoll_rearm). Input
-                // stays level-triggered: readers drain until EAGAIN.
-                const EPOLLOUT: u32 = 4;
-                let last = self.epoll_reported(i, epfd, fd);
-                rev = ready & !(last & EPOLLOUT);
-                edges.push((fd, ready & EPOLLOUT));
-            }
-            if rev == 0 {
-                continue;
-            }
-            // struct epoll_event on ARM EABI: u32 events, 4 bytes padding, u64 data.
-            let mut bytes = [0u8; 16];
-            bytes[..4].copy_from_slice(&rev.to_le_bytes());
-            bytes[8..].copy_from_slice(&data.to_le_bytes());
-            let app = self.apps[i].as_mut().unwrap();
-            app.space.write(&mut self.k, &mut self.pool, events + 16 * Va::from(n), &bytes);
-            n += 1;
-        }
-        if !edges.is_empty() {
-            if let Some(Some(f)) = self.apps[i].as_ref().unwrap().fds.get(epfd as usize) {
-                if let Kind::Epoll { reported, .. } = &mut f.borrow_mut().kind {
-                    for (fd, ready) in edges {
-                        match reported.iter_mut().find(|r| r.0 == fd) {
-                            Some(r) => r.1 = ready,
-                            None => reported.push((fd, ready)),
-                        }
-                    }
-                }
-            }
-        }
-        n as i32
-    }
-
-    /// A write to fd would block: report its writability again when it returns.
-    pub fn epoll_rearm(&mut self, i: usize, fd: i32) {
-        for f in self.apps[i].as_ref().unwrap().fds.iter().flatten() {
-            if let Ok(mut f) = f.try_borrow_mut() {
-                if let Kind::Epoll { reported, .. } = &mut f.kind {
-                    reported.retain(|r| r.0 != fd);
-                }
-            }
-        }
-    }
-
-    fn epoll_reported(&self, i: usize, epfd: i32, fd: i32) -> u32 {
-        let Some(Some(f)) = self.apps[i].as_ref().unwrap().fds.get(epfd as usize) else { return 0 };
-        match &f.borrow().kind {
-            Kind::Epoll { reported, .. } => reported.iter().find(|r| r.0 == fd).map_or(0, |r| r.1),
+    /// An open file as a set of epoll sees it (epoll.rs).
+    fn look(&self, i: usize, f: &OpenFile) -> super::epoll::Look {
+        let there = match &f.kind {
+            Kind::Pipe { buffer, write: false, .. } => buffer.borrow().len() as u64,
+            Kind::EventFd { count } => *count,
+            Kind::Events => self.apps[i].as_ref().unwrap().events.len() as u64,
+            Kind::Udp { replies, slot, .. } => replies.iter().map(|r| r.1.len() as u64).sum::<u64>() + slot.map_or(0, |s| self.net.rx_ready(s)) as u64,
+            Kind::Tcp { lo: Some(super::loopback::Lo::Conn(e)), .. } => e.pending() as u64,
+            Kind::Tcp { lo: Some(super::loopback::Lo::Listen(l)), slot, .. } => (l.waiting() + l.accepting.is_some() as usize) as u64 + slot.map_or(0, |s| self.net.waiting(s)) as u64,
+            Kind::Tcp { slot: Some(s), .. } => self.net.rx_ready(*s) as u64,
+            Kind::Camera { .. } => camera::frames() as u64,
+            Kind::Mic { .. } => mic::written() as u64,
             _ => 0,
+        };
+        // (Several open files read one terminal: it counts itself.)
+        let came = if let Kind::Tty { pair, end } = &f.kind { pair.borrow().came(*end) } else { f.taken.wrapping_add(there) };
+        super::epoll::Look { ready: self.poll_file(i, f), came, dry: f.dry, full: f.full }
+    }
+
+    pub fn epoll_collect(&mut self, i: usize, epfd: i32, events: Va, max: u32) -> i32 {
+        let Some(file) = self.file(i, epfd) else { return super::syscall::EBADF };
+        // (Out of its file meanwhile: to look at one file of a process may be to look at all.)
+        let taken = if let Kind::Epoll(set) = &mut file.borrow_mut().kind { Some(core::mem::take(set)) } else { None };
+        let Some(mut set) = taken else { return super::syscall::EINVAL };
+        let mut bytes = Vec::new();
+        for (ready, data) in set.collect(max as usize, |f| self.look(i, &f.borrow())) {
+            // struct epoll_event on ARM EABI: u32 events, 4 bytes padding, u64 data.
+            bytes.extend_from_slice(&u64::from(ready).to_le_bytes());
+            bytes.extend_from_slice(&data.to_le_bytes());
         }
+        file.borrow_mut().kind = Kind::Epoll(set);
+        if bytes.is_empty() || self.wr(i, events, &bytes) { (bytes.len() / 16) as i32 } else { super::syscall::EFAULT }
+    }
+
+    /// A write of `len` bytes to a descriptor took `r`: with no room for all,
+    /// epoll says when there is some (epoll.rs).
+    pub(super) fn wrote(&self, i: usize, fd: i32, len: u32, r: i32) -> i32 {
+        if r == super::syscall::EAGAIN || r >= 0 && (r as u32) < len {
+            if let Some(f) = self.file(i, fd) {
+                f.borrow_mut().full += 1;
+            }
+        }
+        r
     }
 
     /// Read without blocking; EAGAIN when nothing is available yet.
     pub fn read_now(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> i32 {
+        let r = self.read_file(i, fd, buf, len);
+        if r == super::syscall::EAGAIN {
+            if let Some(f) = self.file(i, fd) {
+                f.borrow_mut().dry += 1;
+            }
+        }
+        r
+    }
+    fn read_file(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> i32 {
         use super::syscall::*;
         let f = match self.apps[i].as_ref().unwrap().fds.get(fd as usize) {
             Some(Some(f)) => f.clone(),
@@ -3376,6 +3359,11 @@ impl Runtime {
         if matches!(f.kind, Kind::File { .. } | Kind::Text { .. }) {
             f.offset += data.len() as u64;
         }
+        let units = match (&f.kind, data.first_chunk()) {
+            (Kind::EventFd { .. }, Some(count)) => u64::from_le_bytes(*count),
+            _ => data.len() as u64,
+        };
+        f.taken = f.taken.wrapping_add(units);
         drop(f);
         let app = self.apps[i].as_mut().unwrap();
         if !app.space.write(&mut self.k, &mut self.pool, buf, &data) {

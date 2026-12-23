@@ -257,6 +257,8 @@ pub struct Pair {
     /// is not read itself.
     ends: VecDeque<u64>,
     taken: u64,
+    /// Output that the master read.
+    given: u64,
     /// Typed while `input` was full.
     pending: VecDeque<u8>,
     /// The next byte is text whatever it is (VLNEXT). `erasing`: inside ECHOPRT's \.../.
@@ -311,6 +313,7 @@ impl Pair {
             ready: 0,
             ends: VecDeque::new(),
             taken: 0,
+            given: 0,
             pending: VecDeque::new(),
             literal: false,
             erasing: false,
@@ -464,6 +467,7 @@ impl Pair {
             return Err(if self.orphaned() { EIO } else { EAGAIN });
         }
         let n = len.min(self.output.len());
+        self.given += n as u64;
         let out = self.output.drain(..n).collect();
         self.show_echo();
         self.changed = true;
@@ -930,6 +934,15 @@ impl Pair {
     }
 
     // ---- poll ----
+
+    /// What ever came for an end to read, for epoll (epoll.rs `Look`).
+    pub fn came(&self, end: End) -> u64 {
+        match end {
+            End::Master => self.given + self.output.len() as u64,
+            _ if self.local(ICANON) => self.taken + self.ready as u64,
+            _ => self.taken + self.input.len() as u64,
+        }
+    }
 
     /// poll(2)'s bits. `room`: what a writer of the slave may still keep in the heap.
     pub fn poll(&self, end: End, room: usize) -> u32 {

@@ -542,6 +542,16 @@ impl Runtime {
     /// One accept: a loopback connection waiting, else one Radio has; EAGAIN
     /// when there is none yet (a network one may then be on its way).
     pub fn accept_now(&mut self, i: usize, fd: i32, addr: Va, len: Va, flags: u32) -> i32 {
+        let r = self.accept_one(i, fd, addr, len, flags);
+        if let Some(f) = self.socket_file(i, fd) {
+            // (What epoll's sets go by: epoll.rs `Look`.)
+            let mut f = f.borrow_mut();
+            f.taken += (r >= 0) as u64;
+            f.dry += (r == EAGAIN) as u32;
+        }
+        r
+    }
+    fn accept_one(&mut self, i: usize, fd: i32, addr: Va, len: Va, flags: u32) -> i32 {
         let Some(f) = self.socket_file(i, fd) else { return EBADF };
         let pid = self.pid_of(i);
         let quarantined = self.quarantined(i);
@@ -764,6 +774,7 @@ impl Runtime {
                     Err(e) => return Done(e),
                 }
                 let s = slot.unwrap();
+                file.full += 1; // (epoll says when it is connected)
                 drop(file);
                 self.track_connection(i, s, &host, port);
                 if nonblock {
@@ -816,10 +827,7 @@ impl Runtime {
 
     pub fn socket_send(&mut self, i: usize, fd: i32, buf: Va, len: u32, to: Option<(u32, u16)>) -> i32 {
         let r = self.socket_send_now(i, fd, buf, len, to);
-        if r == EAGAIN {
-            self.epoll_rearm(i, fd);
-        }
-        r
+        self.wrote(i, fd, len, r)
     }
 
     /// A datagram to a loopback port: into the bound socket's queue (none

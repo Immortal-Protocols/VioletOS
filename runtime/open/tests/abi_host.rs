@@ -2,7 +2,7 @@
 //! kernel calls: signal.rs (dispositions, masks, queues, the rt_sigframe
 //! layout, the signal gate's offsets, timers, wait statuses, the kill rule,
 //! "#!" lines), procfs.rs (/proc's texts and the book of processor time),
-//! select.rs (select's sets) and elf.rs (the loader's header checks,
+//! select.rs (select's sets), epoll.rs (what epoll says when) and elf.rs (the loader's header checks,
 //! PT_INTERP). Run by
 //! `make test-unit`:
 //!     rustc --edition=2021 --test -O runtime/open/tests/abi_host.rs -o build/tests/abi/host
@@ -15,6 +15,8 @@ mod signal;
 mod procfs;
 #[path = "../select.rs"]
 mod select;
+#[path = "../epoll.rs"]
+mod epoll;
 #[path = "../elf.rs"]
 mod elf;
 #[path = "../vma.rs"]
@@ -1167,4 +1169,102 @@ fn a_time_limit_of_select_follows_linux() {
         assert_eq!(limit(i64::MAX, 0, micro), Some(u64::MAX));
     }
     assert_eq!(limit(i64::MAX, i64::MAX, true), None);
+}
+
+/// A file as epoll's sets look at it, and what they say of it.
+struct Watched {
+    set: epoll::Set<std::cell::Cell<epoll::Look>>,
+    file: std::rc::Rc<std::cell::Cell<epoll::Look>>,
+}
+impl Watched {
+    fn new(mask: u32) -> Watched {
+        let mut w = Watched { set: Default::default(), file: Default::default() };
+        w.set.control(1, 5, &w.file, mask, 50, false).unwrap();
+        w
+    }
+    fn is(&self, change: impl Fn(&mut epoll::Look)) -> &Watched {
+        let mut look = self.file.get();
+        change(&mut look);
+        self.file.set(look);
+        self
+    }
+    fn says(&mut self) -> u32 {
+        let said = self.set.collect(9, |f| f.get());
+        assert!(said.len() < 2 && said.iter().all(|s| s.1 == 50));
+        said.first().map_or(0, |s| s.0)
+    }
+}
+const EPOLLET: u32 = 1 << 31;
+const IN: u32 = 1;
+const OUT: u32 = 4;
+const HUP: u32 = 0x10;
+const RDHUP: u32 = 0x2000;
+
+#[test]
+fn an_edge_of_epoll_is_told_once_and_again_after_something_happened() {
+    let mut w = Watched::new(IN | OUT | EPOLLET);
+    // Room to write from the start.
+    w.is(|f| f.ready = OUT);
+    assert_eq!((w.says(), w.says()), (OUT, 0));
+    // The writer found no room, and before anyone looked there was some again.
+    w.is(|f| f.full += 1);
+    assert_eq!((w.says(), w.says()), (OUT, 0));
+    // The same, looked at while it was full.
+    w.is(|f| (f.full, f.ready) = (f.full + 1, 0));
+    assert_eq!(w.says(), 0);
+    w.is(|f| f.ready = OUT);
+    assert_eq!((w.says(), w.says()), (OUT, 0));
+    // Bytes came, and with them everything it is ready for is said.
+    w.is(|f| (f.came, f.ready) = (3, IN | OUT));
+    assert_eq!((w.says(), w.says()), (IN | OUT, 0));
+    // More, though the first were not read; reading alone is no news.
+    w.is(|f| f.came = 6);
+    assert_eq!((w.says(), w.says()), (IN | OUT, 0));
+    // All was read (a read found nothing), and as much came again.
+    w.is(|f| f.dry += 1);
+    assert_eq!((w.says(), w.says()), (IN | OUT, 0));
+    // The input ends: who did not ask for EPOLLRDHUP hears of input.
+    w.is(|f| f.ready |= RDHUP);
+    assert_eq!((w.says(), w.says()), (IN | OUT, 0));
+    // A hangup is told unasked, and once, however long it lasts.
+    w.is(|f| f.ready |= HUP);
+    assert_eq!((w.says(), w.says()), (IN | OUT | HUP, 0));
+    // A change begins anew, and level by level all is said each time.
+    w.set.control(3, 5, &w.file.clone(), OUT | EPOLLET, 50, false).unwrap();
+    assert_eq!((w.says(), w.says()), (OUT | HUP, 0));
+    w.set.control(3, 5, &w.file.clone(), IN, 50, false).unwrap();
+    assert_eq!((w.says(), w.says()), (IN | HUP, IN | HUP));
+    // EPOLLONESHOT: once, not even a hangup after that, until it is set again.
+    w.set.control(3, 5, &w.file.clone(), IN | 1 << 30, 50, false).unwrap();
+    assert_eq!((w.says(), w.says()), (IN | HUP, 0));
+    w.set.control(3, 5, &w.file.clone(), IN | 1 << 30, 50, false).unwrap();
+    assert_eq!(w.says(), IN | HUP);
+}
+
+#[test]
+fn an_entry_of_epoll_is_a_number_and_its_file() {
+    use std::{cell::Cell, rc::Rc};
+    let file = |ready| Rc::new(Cell::new(epoll::Look { ready, ..Default::default() }));
+    let (a, b, c) = (file(IN), file(IN), file(IN));
+    let mut set = epoll::Set::default();
+    let add = |set: &mut epoll::Set<_>, op, fd, f: &Rc<_>, data| set.control(op, fd, f, IN, data, false);
+    assert_eq!(add(&mut set, 1, 3, &a, 1), Ok(()));
+    assert_eq!(add(&mut set, 1, 3, &a, 1), Err(-17));
+    // A copy of the descriptor is an entry of its own.
+    assert_eq!(add(&mut set, 1, 4, &a, 2), Ok(()));
+    assert_eq!((add(&mut set, 2, 5, &a, 0), add(&mut set, 3, 3, &b, 0), add(&mut set, 4, 3, &a, 0)), (Err(-2), Err(-2), Err(-22)));
+    // Number 3 is another file's now, and the first is still open as 4.
+    assert_eq!(add(&mut set, 1, 3, &b, 3), Ok(()));
+    let data = |said: Vec<(u32, u64)>| said.into_iter().map(|s| s.1).collect::<Vec<_>>();
+    assert_eq!(data(set.collect(9, |f| f.get())), [1, 2, 3]);
+    // Closed everywhere: gone, without a word to epoll.
+    drop(a);
+    assert_eq!(data(set.collect(9, |f| f.get())), [3]);
+    // No room for more; what is there can be changed.
+    assert_eq!(set.control(1, 6, &c, IN, 6, true), Err(-12));
+    assert_eq!(set.control(3, 3, &b, IN, 4, true), Ok(()));
+    // One at a time, each has its turn.
+    assert_eq!(add(&mut set, 1, 6, &c, 6), Ok(()));
+    let turns: Vec<_> = (0..4).flat_map(|_| data(set.collect(1, |f| f.get()))).collect();
+    assert_eq!(turns, [4, 6, 4, 6]);
 }
