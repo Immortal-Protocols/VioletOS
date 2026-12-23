@@ -616,6 +616,8 @@ AARCH64_ABI = [
     "abi64: /proc gave the job time true, none while it was stopped true",
     # (hellp, erased to hello; what it read; a ^C while it reads again.)
     r'abi64: a program in a terminal said "24x80> hellp\u{8} \u{8}o\r\n\"hello\\n\"> ^C-1 Interrupted 1\r\n"',
+    # (Stopped by SIGTTIN and by ^Z's SIGTSTP; then the job reads its line and ends with 5.)
+    r'abi64: a shell in a terminal said "> ^Z> hello\r\n\"hello\\n\"\r\n0x157f 0x147f 0 0x500\r\n"',
     "abi64: fork while another thread writes: 5 of 5 children saw one instant",
     "re:abi64: another app's fsync took \\d+ ms, this app's slowest call \\d+ ms meanwhile: answered beside it true",
     "abi64: fault endpoint receive refused true",

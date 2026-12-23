@@ -2892,6 +2892,7 @@ impl Runtime {
                 let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
                 (!super::trusted_ui::pending(pid, *cap)).then_some(super::trusted_ui::RESTART)
             }
+            Wait::Again => Some(super::trusted_ui::RESTART),
             Wait::Present { result } => (!self.present_pending(i)).then_some(*result),
             Wait::Sync { id } => super::data::answer(*id, i),
             Wait::Vsync { after, ptr } => {

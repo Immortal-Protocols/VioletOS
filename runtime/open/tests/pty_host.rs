@@ -41,6 +41,7 @@ const ECHOE: u32 = 0x10;
 const ECHOK: u32 = 0x20;
 const ECHONL: u32 = 0x40;
 const NOFLSH: u32 = 0x80;
+const TOSTOP: u32 = 0x100;
 const ECHOCTL: u32 = 0x200;
 const ECHOPRT: u32 = 0x400;
 const ECHOKE: u32 = 0x800;
@@ -642,6 +643,39 @@ fn keys_and_sizes_signal_the_group_in_front() {
     r.modes(|t| t.lflag &= !ISIG);
     r.keys(b"\x03");
     assert!(r.signals().is_empty());
+}
+
+/// What a program behind may do on its terminal, as real Linux (7.2) answered.
+#[test]
+fn a_program_behind_is_told_to_wait() {
+    let mut r = rig();
+    let pair = r.pair.clone();
+    let (me, job) = (leader(200), member(201, 201, 200));
+    r.all.open(&pair, &me, O_RDWR).unwrap();
+    r.groups = vec![(200, 200), (201, 200)];
+    let who = |r: &Rig| [me, job, member(300, 300, 300), leader(TREE), Caller { apart: true, ..job }].map(|c| r.all.is_behind(&r.pair, &c));
+    assert_eq!(who(&r), [false, true, false, false, false], "only the terminal of its own session");
+    assert_eq!(r.slave(&me, TIOCSPGRP, 0, &201u32.to_le_bytes()), Answer::Value(0));
+    assert_eq!(who(&r), [true, false, false, false, false]);
+
+    // (the signal; whether the caller blocks or ignores it; whether its group is orphaned)
+    let all = |signo| [(false, false), (true, false), (false, true), (true, true)].map(|(deaf, orphaned)| behind(signo, deaf, orphaned));
+    assert_eq!(all(SIGTTIN), [Behind::Signal, Behind::Refused, Behind::Refused, Behind::Refused]);
+    assert_eq!(all(SIGTTOU), [Behind::Signal, Behind::GoesOn, Behind::Refused, Behind::GoesOn]);
+    for (request, slave, master) in [
+        (TCGETS, false, false), (TCSETS, true, true), (TCSETSF, true, true), (TCSETS2, true, true), (TIOCSPGRP, true, true),
+        (TIOCGPGRP, false, false), (TIOCSWINSZ, false, false), (FIONREAD, false, false), (TCSBRK, true, false), (TCXONC, true, false), (TCFLSH, true, false),
+    ] {
+        assert_eq!([End::Slave, End::Current, End::Master].map(|end| for_front(request, end)), [slave, slave, master], "{request:#x}");
+    }
+    assert!(!pair.borrow().quiet_behind());
+    r.modes(|t| t.lflag |= TOSTOP);
+    assert!(pair.borrow().quiet_behind());
+
+    // A hangup leaves nobody behind.
+    pair.borrow_mut().close(End::Master);
+    r.all.settle();
+    assert_eq!(who(&r), [false; 5]);
 }
 
 #[test]

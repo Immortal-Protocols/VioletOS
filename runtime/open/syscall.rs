@@ -338,7 +338,7 @@ impl Runtime {
         let vfork_child = app.threads.get(slot).is_some_and(|t| t.sig.vfork.is_some());
         let outcome = match outcome {
             // A vfork child's descriptors are only its own while it calls: it may not wait on one.
-            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. }) => Done(EAGAIN),
+            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Again | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. }) => Done(EAGAIN),
             o => o,
         };
         match outcome {
@@ -516,6 +516,11 @@ impl Runtime {
         let a = [m[0], m[1], m[2], m[3], m[4], m[5], m[6]];
         let v = vargs(m);
         let tid = self.apps[i].as_ref().unwrap().threads[slot].tid;
+        if matches!(n, 3 | 4 | 54) {
+            if let Some(o) = self.tty_behind(i, slot, n, a[0] as i32, a[1]) {
+                return o;
+            }
+        }
         match n {
             // ---- process and threads ----
             1 | 248 if self.apps[i].as_ref().unwrap().threads[slot].sig.vfork.is_some() => {
@@ -950,11 +955,17 @@ impl Runtime {
                     f.borrow_mut().offset = saved;
                     return Done(match o { super::iov::Outcome::Done(r) => r, super::iov::Outcome::Wait { .. } => EAGAIN });
                 }
-                if n == 145 && a[2] <= super::iov::IOV_MAX && self.file(i, fd).is_some_and(|f| matches!(f.borrow().kind, Kind::Tty { .. })) {
+                if a[2] <= super::iov::IOV_MAX && self.file(i, fd).is_some_and(|f| matches!(f.borrow().kind, Kind::Tty { .. })) {
                     use super::iov::Vectored;
                     let mut io = Io { rt: self, i, fd, write: false, vec: v[1] };
                     let Some(buffers) = (0..a[2]).map(|k| io.entry(k)).collect::<Option<Vec<_>>>() else { return Done(EFAULT) };
-                    if let Some(r) = self.tty_readv(i, fd, &buffers) {
+                    // (Unlike read and write, these ask the terminal nothing when they have no room.)
+                    if buffers.iter().any(|b| b.1 != 0) {
+                        if let Some(o) = self.tty_behind(i, slot, n, fd, 0) {
+                            return o;
+                        }
+                    }
+                    if let Some(r) = (n == 145).then(|| self.tty_readv(i, fd, &buffers)).flatten() {
                         return Done(r);
                     }
                 }
@@ -3366,6 +3377,9 @@ impl Runtime {
             let Some(record) = record else { continue };
             record.threads = Some(threads);
             let status = signal::stopped(record.sig);
+            if child.is_none() {
+                self.tty_stopped(i);
+            }
             self.child_changed(i, child, status);
         }
     }
@@ -3392,6 +3406,12 @@ impl Runtime {
         for (s, t) in app.threads.iter_mut().enumerate().filter(|(s, t)| child.map_or(t.sig.vfork.is_none(), |c| c == *s)) {
             // (Only a wait of one of these calls: its number is not kept for a page.)
             if !matches!(t.wait, Some(Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Signal | Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Accept { .. } | Wait::Send { .. })) {
+                continue;
+            }
+            // A read or write that waited for a terminal is made again: another
+            // group may be in front there now, and VTIME counts anew.
+            if matches!(t.wait, Some(Wait::Read { fd, .. } | Wait::Send { fd, .. }) if super::tty::is_terminal(&app.fds, fd)) {
+                (t.wait, t.deadline) = (Some(Wait::Again), Some(sys::now_ns()));
                 continue;
             }
             match signal::after_stop(t.saved[7], t.deadline.is_some()) {
@@ -3630,9 +3650,11 @@ impl Runtime {
         };
         let Some(mut ctx) = ctx else { return };
         // A terminal's hangup ends a read there and sends SIGHUP: EIO is what
-        // the read gives, as on Linux, once the handler has run.
-        if matches!(w, Wait::Read { fd, .. } if self.tty_hung(i, fd)) {
-            (ctx.r[0], ctx.pc) = (EIO as u32, saved[8]);
+        // the read gives, as on Linux, once the handler has run. One that waits
+        // for more bytes than have come gives those.
+        let read = if matches!(w, Wait::Read { fd, .. } if self.tty_hung(i, fd)) { Some(EIO) } else { self.tty_partly(i, &w) };
+        if let Some(r) = read {
+            (ctx.r[0], ctx.pc) = (r as u32, saved[8]);
         }
         // nanosleep and clock_nanosleep (relative) report the time left.
         let nr = saved[7];
@@ -4514,6 +4536,9 @@ impl Runtime {
                 self.unswapped(p, s, |rt| rt.child_ended(p, pid, status, ran));
             }
         }
+        // What its terminal has to say comes first: a stopped program hears that
+        // hangup and the one below as one.
+        self.tty_pass();
         // Its end was all that tied a group to the session: the stopped ones in
         // it would stay so for good.
         let own = |id: u32| if id == 0 { pid } else { id };

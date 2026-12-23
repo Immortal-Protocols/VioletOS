@@ -17,7 +17,7 @@
 //! writing stops, goes on and ends while it is stopped, as a shell's job does;
 //! /proc says how long it ran. select waits for a pipe and for its time limit.
 //! A program in a terminal of its own reads what is typed there and hears of its
-//! ^C.
+//! ^C; a shell there has a job that stops when it reads from behind, and by ^Z.
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -151,6 +151,15 @@ fn main() {
         std::thread::sleep(Duration::from_secs(20));
         std::process::exit(0);
     }
+    if std::env::args().nth(1).as_deref() == Some("shell") {
+        shell();
+    }
+    if std::env::args().nth(1).as_deref() == Some("reader") {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        println!("{line:?}");
+        std::process::exit(5);
+    }
     if std::env::args().nth(1).as_deref() == Some("typed") {
         typed();
     }
@@ -206,7 +215,8 @@ fn main() {
     let out = Command::new("/proc/self/exe").arg("supervise").output();
     println!("abi64: {}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
     stops();
-    println!("abi64: a program in a terminal said {:?}", in_a_terminal().unwrap_or_else(|e| e.to_string()));
+    println!("abi64: a program in a terminal said {:?}", in_a_terminal("typed", [b"hellp\x7fo\r", b"\x03"]).unwrap_or_else(|e| e.to_string()));
+    println!("abi64: a shell in a terminal said {:?}", in_a_terminal("shell", [b"a\x1a", b"hello\r"]).unwrap_or_else(|e| e.to_string()));
     fork_while_writing();
     sync_beside();
     let refused = |mode: &str, alive: &str| {
@@ -378,9 +388,10 @@ fn stops() {
     println!("abi64: /proc gave the job time {}, none while it was stopped {stood}", used > 0);
 }
 
-/// A terminal (runtime/open/pty.rs) and this program started in it: what comes
-/// out at the master for a line and a ^C typed there, until it has ended.
-fn in_a_terminal() -> std::io::Result<String> {
+/// A terminal (runtime/open/pty.rs) and this program started in it as `what`:
+/// what comes out at the master until it has ended. Each "> " there gets the
+/// next `keys`.
+fn in_a_terminal(what: &str, keys: [&[u8]; 2]) -> std::io::Result<String> {
     let mut master = std::fs::File::options().read(true).write(true).open("/dev/ptmx")?;
     let (unlock, mut number, size) = (0i32, 0i32, [24u16, 80, 0, 0]);
     unsafe {
@@ -391,14 +402,15 @@ fn in_a_terminal() -> std::io::Result<String> {
     let mut child = {
         // (This program's own hold on the slave ends with the block.)
         let slave = std::fs::File::options().read(true).write(true).custom_flags(0o400).open(format!("/dev/pts/{number}"))?; // O_NOCTTY
-        Command::new("/proc/self/exe").arg("typed").stdin(slave.try_clone()?).stdout(slave.try_clone()?).stderr(slave).spawn()?
+        Command::new("/proc/self/exe").arg(what).stdin(slave.try_clone()?).stdout(slave.try_clone()?).stderr(slave).spawn()?
     };
     let (mut said, mut buf) = (Vec::new(), [0u8; 256]);
-    let mut keys = [&b"hellp\x7fo\r"[..], b"\x03"].into_iter();
+    let mut keys = keys.into_iter();
     // (The end of a terminal is EIO.)
     while let Ok(n) = master.read(&mut buf) {
         said.extend(&buf[..n]);
         if said.ends_with(b"> ") {
+            std::thread::sleep(Duration::from_millis(100)); // Until it waits in its read.
             master.write_all(keys.next().unwrap_or(b"\x04"))?;
         }
     }
@@ -425,6 +437,35 @@ fn typed() -> ! {
     let got = unsafe { read(0, [0u8; 1].as_mut_ptr().cast(), 1) };
     let why = std::io::Error::last_os_error().kind();
     println!("{got} {why:?} {}", HITS.load(Ordering::SeqCst));
+    std::process::exit(0);
+}
+/// A shell in it, with a job that reads a line: from behind that stops it, and
+/// in front ^Z does. Then it has its line.
+fn shell() -> ! {
+    unsafe {
+        setsid();
+        ioctl(0, 0x540e, 0); // TIOCSCTTY
+        signal(22, 1); // SIGTTOU: SIG_IGN, to take the terminal back
+    }
+    let Ok(job) = Command::new("/proc/self/exe").arg("reader").process_group(0).spawn() else { std::process::exit(1) };
+    let (job, me) = (job.id() as i32, std::process::id() as i32);
+    let wait = || {
+        let mut status = -1;
+        unsafe { waitpid(job, &mut status, 2) }; // WUNTRACED
+        status
+    };
+    let fg = || unsafe {
+        ioctl(0, 0x5410, &job); // TIOCSPGRP
+        kill(-job, 18);
+        print!("> ");
+        let _ = std::io::stdout().flush();
+    };
+    let behind = wait();
+    fg();
+    let typed = wait();
+    let back = unsafe { ioctl(0, 0x5410, &me) };
+    fg();
+    println!("{behind:#x} {typed:#x} {back} {:#x}", wait());
     std::process::exit(0);
 }
 

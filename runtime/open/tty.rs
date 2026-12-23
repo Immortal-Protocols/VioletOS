@@ -4,7 +4,7 @@
 //! pty.rs.
 use super::device::{Kind, OpenFile};
 use super::fs::{self, Stat, S_IFCHR};
-use super::pty::{self, Answer, Caller, End, Over, PairRef, To};
+use super::pty::{self, Answer, Behind, Caller, End, Over, PairRef, To};
 use super::signal::{self, Info};
 use super::syscall::{Outcome, EAGAIN, EBADF, EFAULT, EIO, EISDIR, ENOENT, ENOMEM, ENOTDIR, O_ACCMODE, O_CLOEXEC, O_DIRECTORY, O_NONBLOCK};
 use super::vma::{self, Va};
@@ -14,6 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 const TIOCSPGRP: u32 = 0x5410;
+const ENOTTY: i32 = -25;
 
 /// The terminal a descriptor is of, its end and the flags it was opened with.
 fn terminal(f: &FileRef) -> Option<(PairRef, End, u32)> {
@@ -22,6 +23,10 @@ fn terminal(f: &FileRef) -> Option<(PairRef, End, u32)> {
         Kind::Tty { pair, end } => Some((pair.clone(), *end, f.flags)),
         _ => None,
     }
+}
+/// Whether descriptor `fd` is one.
+pub fn is_terminal(fds: &[Option<FileRef>], fd: i32) -> bool {
+    fds.get(fd as usize).is_some_and(|f| f.as_ref().is_some_and(|f| matches!(f.borrow().kind, Kind::Tty { .. })))
 }
 /// What waits on either end are filed under (waitset.rs).
 pub fn key(pair: &PairRef) -> waitset::Key {
@@ -113,6 +118,37 @@ impl Runtime {
     /// fstat: what stat says of the node, so that ttyname finds the one it is.
     pub(super) fn tty_fstat(&self, pair: &PairRef, end: End) -> Option<Stat> {
         if end == End::Slave { Some(slave_stat(pair)) } else { self.fs.stat(&name(pair, end)) }
+    }
+
+    /// Job control, before call `n` on `fd` does anything (read, write, ioctl
+    /// `request`, and a readv or writev that has a byte to move): of a program
+    /// behind in its terminal a read, a write with TOSTOP and what changes the
+    /// terminal wait until its group has taken SIGTTIN or SIGTTOU, by which it
+    /// stops as a rule, and are then made again. None: the call goes on.
+    pub(super) fn tty_behind(&mut self, i: usize, slot: usize, n: u32, fd: i32, request: u32) -> Option<Outcome> {
+        let (pair, end, flags) = terminal(&self.file(i, fd)?)?;
+        let (slave, mode) = (end != End::Master, flags & O_ACCMODE);
+        let signo = match n {
+            3 | 145 if slave && mode != 1 => pty::SIGTTIN,
+            4 | 146 if slave && mode != 0 && pair.borrow().quiet_behind() => pty::SIGTTOU,
+            54 if pty::for_front(request, end) => pty::SIGTTOU,
+            _ => return None,
+        };
+        let me = self.tty_me(i);
+        if !self.ptys.is_behind(&pair, &me) {
+            return None;
+        }
+        let app = self.apps[i].as_ref()?;
+        let deaf = app.threads.get(slot)?.sig.blocked & signal::bit(signo) != 0 || app.sig.action(signo).handler == signal::SIG_IGN;
+        Some(match pty::behind(signo, deaf, signal::orphaned(&self.process_table(), me.group)) {
+            Behind::GoesOn => return None,
+            Behind::Refused => Outcome::Done(if request == TIOCSPGRP && n == 54 { ENOTTY } else { EIO }),
+            Behind::Signal => {
+                // (`tty_pass` sends it once this call has been looked at.)
+                pair.borrow_mut().signal(To::Group(me.group), signo);
+                Outcome::Block(Wait::Again, Some(sys::now_ns()))
+            }
+        })
     }
 
     /// ioctl on a terminal. None: the descriptor is of something else, or the
@@ -215,6 +251,30 @@ impl Runtime {
     /// Whether `fd` is of a terminal whose master is closed: a read that waited there ends with EIO.
     pub(super) fn tty_hung(&self, i: usize, fd: i32) -> bool {
         self.file(i, fd).and_then(|f| terminal(&f)).is_some_and(|(pair, end, _)| end != End::Master && pair.borrow().hung)
+    }
+    /// What a read that waits for VMIN bytes has already: its answer when a
+    /// signal or a stop interrupts it. None: nothing.
+    pub(super) fn tty_partly(&mut self, i: usize, wait: &Wait) -> Option<i32> {
+        let &Wait::Read { fd, buf, len } = wait else { return None };
+        let (pair, end, _) = terminal(&self.file(i, fd)?)?;
+        if end == End::Master {
+            return None;
+        }
+        let got = pair.borrow_mut().read(len as usize, Some(Over::NonBlocking)).ok().filter(|got| !got.is_empty())?;
+        Some(if self.wr(i, buf, &got) { got.len() as i32 } else { EFAULT })
+    }
+    /// The process of app `i` stops (a vfork child waits for no terminal): a
+    /// read that has some of its bytes is over with those. The others are made
+    /// again when it goes on (syscall.rs `go_on`).
+    pub(super) fn tty_stopped(&mut self, i: usize) {
+        let Some(app) = self.apps[i].as_ref() else { return };
+        let waits: Vec<_> = app.threads.iter().enumerate().filter_map(|(s, t)| Some((s, t.wait.clone()?))).collect();
+        for (slot, wait) in waits {
+            if let Some(result) = self.tty_partly(i, &wait) {
+                let t = &mut self.apps[i].as_mut().unwrap().threads[slot];
+                (t.wait, t.deadline) = (Some(Wait::Held { result }), None);
+            }
+        }
     }
     /// When a read that begins to wait is over by VTIME.
     pub(super) fn tty_deadline(&self, i: usize, fd: i32) -> Option<u64> {

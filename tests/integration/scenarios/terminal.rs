@@ -5,8 +5,8 @@
 //! needs the runtime's system calls; the program abi64 in
 //! targets/qemu/test_system.py runs the real one.
 use crate::open::lifecycle::{self, pipe_room};
-use crate::open::pty::{self, Answer, Caller, End, PairRef, Ptys, To};
-use crate::open::signal::{self, Disposition, Kin, Process};
+use crate::open::pty::{self, Answer, Behind, Caller, End, PairRef, Ptys, To, SIGTTIN, SIGTTOU};
+use crate::open::signal::{self, Child, Disposition, Kin, Process};
 use crate::open::waitset::{Due, WaitSet, Who};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -14,10 +14,12 @@ use alloc::vec::Vec;
 const SIGHUP: u32 = 1;
 const SIGINT: u32 = 2;
 const SIGCONT: u32 = 18;
+const SIGTSTP: u32 = 20;
 const SIGWINCH: u32 = 28;
 const TIOCSPGRP: u32 = 0x5410;
 const TIOCSWINSZ: u32 = 0x5414;
 const TIOCSPTLCK: u32 = 0x4004_5431;
+const TCSETS: u32 = 0x5402;
 const O_RDWR: u32 = 2;
 const EAGAIN: i32 = -11;
 
@@ -81,6 +83,19 @@ impl Window {
         self.table.retain(|p| p.pid != pid);
         self.ptys.ended(pid);
     }
+    /// A read by `pid`, or a call that SIGTTOU is about (tty.rs `tty_behind`).
+    /// None: it goes on.
+    fn asks(&mut self, pid: u32, signo: u32, deaf: bool) -> Option<Behind> {
+        let me = self.caller(pid);
+        if !self.ptys.is_behind(&self.pair, &me) {
+            return None;
+        }
+        let b = pty::behind(signo, deaf, signal::orphaned(&self.table, me.group));
+        if b == Behind::Signal {
+            self.pair.borrow_mut().signal(To::Group(me.group), signo);
+        }
+        (b != Behind::GoesOn).then_some(b)
+    }
     /// What /proc/PID/stat says of the terminal and the group in front (proc.rs).
     fn stat(&self, pid: u32) -> (u32, i32) {
         self.ptys.stat(&self.caller(pid))
@@ -127,6 +142,86 @@ fn a_shell_runs_a_job_in_front_of_its_terminal() {
     assert!(ends(&got[0]));
     w.end(SHELL);
     assert_eq!(w.pass(), [(104, SIGHUP), (104, SIGCONT)]);
+}
+
+fn stops(pid_signal: &(u32, u32)) -> bool {
+    signal::disposition(&Default::default(), pid_signal.1) == Disposition::Stop
+}
+
+#[test]
+fn a_shell_stops_a_job_and_lets_it_go_on() {
+    let mut w = Window::new();
+    let front = |w: &mut Window, by: u32, group: u32| w.ioctl(End::Slave, by, TIOCSPGRP, &group.to_le_bytes());
+    // `sort | less`: ^Z stops both, and what was typed before it is gone.
+    w.start(102, 0);
+    w.start(103, 102);
+    assert_eq!(front(&mut w, SHELL, 102), Answer::Value(0));
+    w.pair.borrow_mut().type_in(b"half\x1a", 0);
+    let got = w.pass();
+    assert_eq!(got, [(102, SIGTSTP), (103, SIGTSTP)]);
+    assert!(got.iter().all(stops) && !signal::orphaned(&w.table, 102));
+    // The shell is behind now. It ignores SIGTTOU, or it could not take its
+    // terminal back: nobody of its session would let it go on.
+    assert_eq!((w.asks(SHELL, SIGTTOU, false), w.pass()), (Some(Behind::Refused), Vec::new()));
+    assert_eq!(w.asks(SHELL, SIGTTOU, true), None);
+    assert_eq!(front(&mut w, SHELL, SHELL), Answer::Value(0));
+    // `bg`: the one that reads stops again, and the other with it. Nothing is read.
+    w.pair.borrow_mut().type_in(b"jobs\r", 0);
+    assert_eq!(w.asks(103, SIGTTIN, false), Some(Behind::Signal));
+    let got = w.pass();
+    assert_eq!(got, [(102, SIGTTIN), (103, SIGTTIN)]);
+    assert!(got.iter().all(stops));
+    assert_eq!((w.asks(103, SIGTTIN, true), w.pass()), (Some(Behind::Refused), Vec::new()), "one that would not hear it has EIO");
+    assert_eq!((w.asks(SHELL, SIGTTIN, false), w.pair.borrow_mut().read(100, None)), (None, Ok(b"jobs\n".to_vec())));
+    // `fg`: it reads, however it was stopped, and the shell is behind.
+    assert_eq!(front(&mut w, SHELL, 102), Answer::Value(0));
+    assert_eq!((w.asks(103, SIGTTIN, false), w.asks(103, SIGTTOU, false)), (None, None));
+    // The window has another terminal: nothing here is asked of it.
+    assert_eq!((w.asks(WINDOW, SIGTTIN, false), w.asks(WINDOW, SIGTTOU, false)), (None, None));
+    // A mode that a program in front sets is set; `stty tostop` is for writes.
+    let mut modes = pty::Termios::default();
+    assert!(!w.pair.borrow().quiet_behind());
+    modes.lflag |= 0o400;
+    assert_eq!(w.ioctl(End::Slave, 103, TCSETS, &modes.bytes()), Answer::Value(0));
+    assert!(w.pair.borrow().quiet_behind());
+}
+
+#[test]
+fn a_shell_that_ends_leaves_no_job_stopped() {
+    let mut w = Window::new();
+    // One job stopped behind, one in front.
+    w.start(102, 0);
+    w.start(103, 0);
+    assert_eq!(w.ioctl(End::Slave, SHELL, TIOCSPGRP, &103u32.to_le_bytes()), Answer::Value(0));
+    assert!(![102, 103].iter().any(|&g| signal::orphaned(&w.table, g)));
+    let shell = *w.table.iter().find(|p| p.pid == SHELL).unwrap();
+    let child = |pid: u32| Child { pid, status: None, exit_signal: signal::SIGCHLD, group: pid, session: SHELL, change: None };
+    w.end(SHELL);
+    // The window has them now, which is of another session: nobody would say SIGCONT.
+    for p in w.table.iter_mut().filter(|p| p.ppid == SHELL) {
+        p.ppid = WINDOW;
+    }
+    // (`proc_ended`: first what the terminal has to say, then this. A stopped
+    // program keeps SIGHUP for SIGCONT, and the two are one.)
+    assert_eq!(w.pass(), [(103, SIGHUP)]);
+    assert_eq!(signal::left_orphaned(&w.table, &shell, &[child(102), child(103)]), [102, 103]);
+    // The terminal is nobody's now: who reads there is not behind.
+    assert_eq!((w.stat(102), w.asks(102, SIGTTIN, false)), ((0, -1), None));
+}
+
+#[test]
+fn a_program_whose_shell_has_gone_is_refused_and_not_stopped() {
+    // `(cat &)` in a shell: the one between has ended, and another process of the session is the parent of nobody.
+    let mut w = Window::new();
+    w.start(102, 0);
+    w.table.iter_mut().find(|p| p.pid == 102).unwrap().ppid = WINDOW;
+    assert!(signal::orphaned(&w.table, 102));
+    assert_eq!((w.asks(102, SIGTTIN, false), w.asks(102, SIGTTOU, false), w.asks(102, SIGTTOU, true)), (Some(Behind::Refused), Some(Behind::Refused), None));
+    assert!(w.pass().is_empty());
+    // Nor does ^Z stop the shell itself, if it does not ignore it.
+    w.pair.borrow_mut().type_in(b"\x1a", 0);
+    assert_eq!(w.pass(), [(SHELL, SIGTSTP)]);
+    assert!(signal::orphaned(&w.table, SHELL));
 }
 
 #[test]

@@ -241,6 +241,10 @@ pub enum Wait {
     /// up for it (trusted_ui.rs `pending`): run again once it is answered
     /// or withdrawn, when policy has the answer.
     Consent { cap: policy::Cap },
+    /// Not a wait but a call that is made again, once a signal or a stop that
+    /// it met is over: one of a program behind on its terminal (tty.rs
+    /// `tty_behind`), or one that waited for a terminal when its process stopped.
+    Again,
     /// sched_yield: answered 0 at the end of this pass of the serve loop,
     /// after every call already waiting for it (at once when there are
     /// none), never interrupted. A thread spinning on it waits its turn
@@ -1751,6 +1755,7 @@ impl Runtime {
                     Wait::Signal => syscall::EAGAIN,
                     Wait::Sync { .. } => syscall::EIO,
                     Wait::Page => PAGE_RESUME,
+                    Wait::Again => trusted_ui::RESTART,
                 };
                 self.wake(index, slot, result);
                 self.waits.forget((index, slot));
@@ -1785,7 +1790,7 @@ impl Runtime {
             _ => true,
         };
         let followed = match w {
-            Wait::Futex { .. } | Wait::Sleep | Wait::Signal | Wait::Frozen => true,
+            Wait::Futex { .. } | Wait::Sleep | Wait::Signal | Wait::Frozen | Wait::Again => true,
             Wait::Read { fd: f, .. } | Wait::RecvFrom { fd: f, .. } | Wait::RecvMsg { fd: f, .. } | Wait::Send { fd: f, .. } | Wait::Connect { fd: f } => fd(*f, &mut out),
             Wait::Poll { fds, .. } => fds.iter().all(|&(f, _)| f < 0 || fd(f, &mut out)),
             Wait::Epoll { epfd, .. } => match app.fds.get(*epfd as usize) {

@@ -9,9 +9,7 @@
 //! send and waits to look at again are left in the pair (`signals`,
 //! `changed`) for tty.rs, which takes them once nothing here is borrowed.
 //!
-//! Not here: stopped processes (this runtime has none: SIGTSTP, SIGTTIN and
-//! SIGTTOU do nothing by default, and a program behind reads and writes as
-//! any other), packet mode (TIOCPKT), PARMRK, ISTRIP, IUCLC, OLCUC.
+//! Not here: packet mode (TIOCPKT), PARMRK, ISTRIP, IUCLC, OLCUC.
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -52,6 +50,8 @@ pub const SIGINT: u32 = 2;
 pub const SIGQUIT: u32 = 3;
 pub const SIGCONT: u32 = 18;
 pub const SIGTSTP: u32 = 20;
+pub const SIGTTIN: u32 = 21;
+pub const SIGTTOU: u32 = 22;
 pub const SIGWINCH: u32 = 28;
 
 const O_WRONLY: u32 = 1;
@@ -83,6 +83,7 @@ const ECHOE: u32 = 0o20;
 const ECHOK: u32 = 0o40;
 const ECHONL: u32 = 0o100;
 const NOFLSH: u32 = 0o200;
+const TOSTOP: u32 = 0o400;
 const ECHOCTL: u32 = 0o1000;
 const ECHOPRT: u32 = 0o2000;
 const ECHOKE: u32 = 0o4000;
@@ -185,6 +186,37 @@ pub enum To {
     Process(u32),
 }
 pub type Signal = (To, u32);
+
+/// What a call comes to that a program behind makes on its terminal: another
+/// group than its own is in front there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Behind {
+    GoesOn,
+    /// EIO: the program would not hear the signal, or nobody would ever let it go on.
+    Refused,
+    /// Its whole group gets the signal, and the call is made again after that.
+    Signal,
+}
+/// Linux's rule (__tty_check_change). `signo`: SIGTTIN for a read, SIGTTOU for
+/// a write with TOSTOP and for what `for_front` names. `deaf`: the caller
+/// blocks or ignores it; `orphaned`: its group is (signal.rs).
+pub fn behind(signo: u32, deaf: bool, orphaned: bool) -> Behind {
+    match (deaf, orphaned) {
+        (true, _) if signo == SIGTTOU => Behind::GoesOn,
+        (false, false) => Behind::Signal,
+        _ => Behind::Refused,
+    }
+}
+/// Whether an ioctl changes the terminal for all its programs, so that one
+/// behind gets SIGTTOU. (By the master too for its slave's modes and group in
+/// front, should a program hold the master of its own terminal.)
+pub fn for_front(request: u32, end: End) -> bool {
+    match request {
+        TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 | TIOCSPGRP => true,
+        TCSBRK | TCSBRKP | TCXONC | TCFLSH => end != End::Master,
+        _ => false,
+    }
+}
 
 /// The process that asks. `apart`: it gave up its session's terminal (TIOCNOTTY).
 #[derive(Clone, Copy, Debug)]
@@ -314,7 +346,11 @@ impl Pair {
     fn later(&self, c: u8) -> bool {
         self.takes(IUTF8) && c & 0xc0 == 0x80
     }
-    fn signal(&mut self, to: To, signo: u32) {
+    /// Programs behind may not write (TOSTOP).
+    pub fn quiet_behind(&self) -> bool {
+        self.local(TOSTOP)
+    }
+    pub fn signal(&mut self, to: To, signo: u32) {
         if !self.signals.contains(&(to, signo)) {
             self.signals.push((to, signo));
         }
@@ -1069,6 +1105,11 @@ impl Ptys {
             return None;
         }
         self.pairs.iter().flatten().find(|p| p.borrow().session == me.session).cloned()
+    }
+    /// Whether `pair` is the caller's terminal and another group is in front there.
+    pub fn is_behind(&self, pair: &PairRef, me: &Caller) -> bool {
+        let front = pair.borrow().group;
+        front != 0 && front != me.group && self.terminal(me).is_some_and(|t| Rc::ptr_eq(&t, pair))
     }
     /// tty_nr and tpgid of /proc/PID/stat.
     pub fn stat(&self, me: &Caller) -> (u32, i32) {
