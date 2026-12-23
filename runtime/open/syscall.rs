@@ -3407,7 +3407,8 @@ impl Runtime {
         };
         let Some(was) = was else { return };
         for s in was.threads.into_iter().flatten() {
-            if app.threads[s].alive && !frozen {
+            // (One that waits in a call would make it twice: `sender::forged`.)
+            if app.threads[s].alive && app.threads[s].reply.is_none() && !frozen {
                 sys::tcb_resume(app.threads[s].tcb);
             }
         }
@@ -4136,7 +4137,9 @@ impl Runtime {
             return Vec::new();
         }
         let app = self.apps[i].as_ref().unwrap();
-        let stopped: Vec<usize> = (0..app.threads.len()).filter(|&s| s != slot && app.threads[s].alive && app.threads[s].reply.is_none()).collect();
+        // (Not a stopped vfork child's: it stands already, and SIGCONT alone lets it go on.)
+        let stands = |s: usize| app.stop_of(Some(s)).is_some_and(|p| p.threads.is_some());
+        let stopped: Vec<usize> = (0..app.threads.len()).filter(|&s| s != slot && app.threads[s].alive && app.threads[s].reply.is_none() && !stands(s)).collect();
         for &s in &stopped {
             sys::tcb_suspend(app.threads[s].tcb);
         }
