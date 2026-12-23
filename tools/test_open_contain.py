@@ -90,7 +90,9 @@ check(len(calls) == 1, "mod.rs: handle_fault(r) is called in serve() alone")
 for at in calls:
     # The stop of a process the call asked for is still work for the caller.
     after = mod[at:at + 120].lstrip().removeprefix("self.settle_stops(false);").lstrip()
-    check(after.startswith("contain::STATE.done();"), "mod.rs: contain::STATE.done() must follow every handle_fault(r)")
+    # (It may also be for a caller that is not there any more: then handle_fault was not called.)
+    check(after.removeprefix("}").lstrip().startswith("work_done();"), "mod.rs: work_done() must follow every handle_fault(r)")
+check(body(mod, "fn work_done() {").split("{", 1)[1].lstrip().startswith("contain::STATE.done();"), "mod.rs work_done(): clears the mark first")
 recover = body(mod, "    fn recover(&mut self")
 check("contain::recover(self, served)" in recover, "mod.rs recover(): runs the shipped contain::recover (what tcb_host.rs tests)")
 nothing = recover[recover.index("contain::Verdict::Nothing"):] if "contain::Verdict::Nothing" in recover else ""
