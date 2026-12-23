@@ -335,6 +335,17 @@ pub struct App {
     pub multitouch: bool,
 }
 
+impl App {
+    /// The stop record of the process thread `slot` belongs to (None: the
+    /// app's own), if it is stopped. A vfork child is a process of its own.
+    pub fn stop_of(&self, slot: Option<usize>) -> Option<&signal::Stopped> {
+        match slot.and_then(|s| self.threads.get(s)).and_then(|t| t.sig.vfork.as_deref()) {
+            Some(child) => child.stopped.as_ref(),
+            None => self.sig.stopped.as_ref(),
+        }
+    }
+}
+
 /// Room the pool keeps for the app in front: a launch closes background apps
 /// until this much is free (32 MiB).
 const RESERVE_PAGES: usize = 32 * sys::MIB_PAGES;
@@ -374,6 +385,8 @@ pub struct Runtime {
     pub ptys: pty::Ptys,
     /// The apps frozen when the waits were last looked at (a change looks at all of them).
     frozen_seen: u32,
+    /// A process was stopped whose threads are still to be suspended (syscall.rs `settle_stops`).
+    stops: bool,
     usb_serial: u32,
     #[cfg(all(qemu_board, target_arch = "aarch64"))]
     resume_gen: u32,
@@ -663,6 +676,7 @@ impl Runtime {
             waits: waitset::WaitSet::default(),
             ptys: pty::Ptys::default(),
             frozen_seen: 0,
+            stops: false,
             #[cfg(all(qemu_board, target_arch = "aarch64"))]
             resume_gen: 0,
             audio: false,
@@ -1435,11 +1449,11 @@ impl Runtime {
     }
 
     /// Answer a waiting thread and let it run again.
-    /// While its app is frozen (lifecycle or Shield) the answer is held
-    /// (Wait::Held) and given when it thaws: a frozen app runs no code.
+    /// While its app is frozen (lifecycle or Shield) or its process stopped the
+    /// answer is held (Wait::Held) and given when it runs again.
     pub fn wake(&mut self, index: usize, slot: usize, result: i32) {
         let Some(app) = self.apps[index].as_mut() else { return };
-        let held = lifecycle::held(app.frozen.is_some(), &app.life);
+        let held = lifecycle::held(app.frozen.is_some(), &app.life) || app.stop_of(Some(slot)).is_some();
         let t = &mut app.threads[slot];
         if held && t.reply.is_some() {
             t.wait = Some(Wait::Held { result });
@@ -1662,8 +1676,8 @@ impl Runtime {
         };
         for (index, slot) in due {
             let Some(app) = self.apps[index].as_ref() else { continue };
-            // Neither a Shield freeze nor a lifecycle freeze serves waits.
-            if app.frozen.is_some() || app.life.state == lifecycle::State::Frozen {
+            // Neither a Shield freeze nor a lifecycle freeze serves waits, nor does a stopped process.
+            if app.frozen.is_some() || app.life.state == lifecycle::State::Frozen || app.stop_of(Some(slot)).is_some() {
                 continue;
             }
             let Some(t) = app.threads.get(slot) else { continue };
@@ -2766,6 +2780,7 @@ impl Runtime {
                 let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
                 memory::new_call();
                 self.handle_fault(r);
+                self.settle_stops(false);
                 contain::STATE.done();
                 self.meter.served(sys::now_ns().wrapping_sub(t), meter::PROCMGR.count() - h);
                 handled += 1;
@@ -2932,6 +2947,7 @@ impl Runtime {
             let (t, h) = (sys::now_ns(), meter::PROCMGR.count());
             memory::new_call();
             self.handle_fault(r);
+            self.settle_stops(false);
             contain::STATE.done();
             self.meter.served(sys::now_ns().wrapping_sub(t), meter::PROCMGR.count() - h);
         }
@@ -2998,7 +3014,7 @@ impl Runtime {
             wake = now; // touches from this pass: look again before sleeping
         }
         for (index, slot) in self.waits.every_pass() {
-            let Some(app) = self.apps[index].as_ref().filter(|a| a.life.state != lifecycle::State::Frozen) else { continue };
+            let Some(app) = self.apps[index].as_ref().filter(|a| a.life.state != lifecycle::State::Frozen && a.stop_of(Some(slot)).is_none()) else { continue };
             let Some(w) = app.threads.get(slot).and_then(|t| t.wait.as_ref()) else { continue };
             match w {
                 Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } | Wait::Page => {}
@@ -3247,13 +3263,14 @@ impl Runtime {
     }
 
     /// Thaw app `i` into `state`. A Shield freeze that began meanwhile owns
-    /// the threads; they stay as the Shield left them.
+    /// the threads; they stay as the Shield left them. So do those of a
+    /// stopped process (syscall.rs, "stops").
     fn unpark(&mut self, i: usize, state: lifecycle::State) {
         let Some(app) = self.apps[i].as_mut() else { return };
         let parked = core::mem::take(&mut app.life.parked);
         if app.frozen.is_none() {
             for s in parked {
-                if app.threads[s].alive {
+                if app.threads[s].alive && app.stop_of(Some(s)).is_none() {
                     sys::tcb_resume(app.threads[s].tcb);
                 }
             }

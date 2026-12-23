@@ -89,7 +89,10 @@ pub struct Life {
 /// Whether an app's threads are held, by a Shield freeze (`shield`) or the
 /// lifecycle: an answer to a call is kept (Wait::Held), no wait is served
 /// and a call that arrives is made again after the thaw (mod.rs `wake`,
-/// `defer_call`, check_waiters; syscall.rs `held`).
+/// `defer_call`, check_waiters; syscall.rs `held`). A stopped process
+/// (mod.rs `stop_of`) is held just so, by itself: any of the three holds,
+/// and the app runs when none does. The later one finds the threads
+/// suspended and lists them too, so the last to end resumes them.
 pub fn held(shield: bool, life: &Life) -> bool {
     shield || life.state == State::Frozen
 }

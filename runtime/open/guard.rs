@@ -278,9 +278,10 @@ impl Runtime {
     pub fn thaw(&mut self, i: usize) {
         let Some(app) = self.apps[i].as_mut() else { return };
         let Some(f) = app.frozen.take() else { return };
-        // Threads the lifecycle parked stay parked until it thaws the app (mod.rs `unpark`).
+        // Threads the lifecycle parked stay parked until it thaws the app
+        // (mod.rs `unpark`), a stopped process's until SIGCONT (syscall.rs `go_on`).
         for slot in f.suspended {
-            if !super::lifecycle::shield_may_resume(&app.life, slot) {
+            if !super::lifecycle::shield_may_resume(&app.life, slot) || app.stop_of(Some(slot)).is_some() {
                 continue;
             }
             if let Some(t) = app.threads.get(slot) {

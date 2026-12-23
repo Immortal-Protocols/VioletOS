@@ -357,6 +357,7 @@ impl Runtime {
             }
             20 => self.apps[i].as_ref().unwrap().pid as i32,
             37 => self.kill(i, a[0] as i32, a[1]),
+            114 => self.wait4(i, a[0] as i32, a[1], a[2]),
             174 => self.sigaction(i, a[0], a[1], a[3]),
             _ => ENOSYS,
         }
@@ -419,16 +420,28 @@ impl Runtime {
             return 0;
         }
         for k in targets {
-            let app = self.apps[k].as_mut().unwrap();
+            // syscall.rs `raise`: what a stop signal and SIGCONT take away, whatever the action says.
+            let gone = signal::undoes(sig);
+            self.apps[k].as_mut().unwrap().sig.pending.retain(|p| signal::bit(p.signo) & gone == 0);
+            if sig == signal::SIGCONT {
+                self.go_on(k);
+            }
+            let Some(app) = self.apps[k].as_mut() else { continue }; // a signal that waited ended it
             let action = app.sig.action(sig);
             match signal::disposition(&action, sig) {
+                // A stopped process keeps every signal but SIGKILL for later.
+                d if app.sig.stopped.is_some() && sig != signal::SIGKILL => {
+                    if !matches!(d, signal::Disposition::Ignore) {
+                        app.sig.pending.push(signal::Info { signo: sig, ..Default::default() });
+                    }
+                }
                 signal::Disposition::Handle => app.delivered.push((sig, action.handler as u32)),
+                signal::Disposition::Stop => self.stop(k, sig),
                 signal::Disposition::Terminate { core } => {
                     crate::log!("{} (pid {}) killed by signal {}", app.name, app.pid, sig);
-                    let (pid, ppid, status) = (app.pid, app.sig.ppid, signal::signaled(sig, core));
                     // The parent finds the wait status (signal.rs `Child`).
-                    if let Some(parent) = self.index_of(ppid).and_then(|p| self.apps[p].as_mut()) {
-                        parent.sig.children.push(signal::Child { pid, status: Some(status), exit_signal: signal::SIGCHLD, group: 0, session: 0 });
+                    if let Some(child) = self.child_of(k) {
+                        (child.status, child.change) = (Some(signal::signaled(sig, core)), None);
                     }
                     self.end(k, 128 + sig as i32);
                 }
@@ -436,6 +449,64 @@ impl Runtime {
             }
         }
         0
+    }
+    /// What its parent knows of process `k` (World::fork made the entry).
+    fn child_of(&mut self, k: usize) -> Option<&mut signal::Child> {
+        let (pid, ppid) = self.apps[k].as_ref().map(|a| (a.pid, a.sig.ppid))?;
+        let parent = self.index_of(ppid)?;
+        self.apps[parent].as_mut()?.sig.children.iter_mut().find(|c| c.pid == pid)
+    }
+    /// syscall.rs `process_table`: groups and sessions as they are.
+    fn process_table(&self) -> Vec<signal::Process> {
+        self.apps.iter().flatten().map(|a| signal::Process { pid: a.pid, ppid: a.sig.ppid, kin: a.kin() }).collect()
+    }
+    /// syscall.rs `stop` and `settle_stops`.
+    fn stop(&mut self, k: usize, sig: u32) {
+        let table = self.process_table();
+        let app = self.apps[k].as_mut().unwrap();
+        if sig != signal::SIGSTOP && signal::orphaned(&table, app.kin().group) {
+            return;
+        }
+        app.sig.stopped = Some(signal::Stopped { sig, since: clock::now_ns(), threads: Some(Vec::new()) });
+        if let Some(child) = self.child_of(k) {
+            child.change = Some(signal::stopped(sig));
+        }
+    }
+    /// syscall.rs `go_on`; the signals that waited are taken then.
+    fn go_on(&mut self, k: usize) {
+        let app = self.apps[k].as_mut().unwrap();
+        if app.sig.stopped.take().is_none() {
+            return;
+        }
+        let waited = core::mem::take(&mut app.sig.pending);
+        if let Some(child) = self.child_of(k) {
+            child.change = Some(signal::CONTINUED);
+        }
+        let pid = self.apps[k].as_ref().unwrap().pid;
+        for info in waited {
+            if self.index_of(pid) == Some(k) {
+                self.kill(k, pid as i32, info.signo);
+            }
+        }
+    }
+    /// syscall.rs `wait4`, as with WNOHANG: a scripted app does not wait.
+    fn wait4(&mut self, i: usize, pid: i32, status_ptr: u32, options: u32) -> i32 {
+        let Some(options) = signal::wait_options(options, false) else { return EINVAL };
+        let app = self.apps[i].as_mut().unwrap();
+        let group = app.kin().group;
+        let (child, status) = match signal::wait_pick(&app.sig.children, pid, group, options) {
+            Err(()) => return ECHILD,
+            Ok(None) => return 0,
+            Ok(Some((k, status))) if app.sig.children[k].status.is_some() => (app.sig.children.remove(k).pid, status),
+            Ok(Some((k, status))) => {
+                app.sig.children[k].change = None;
+                (app.sig.children[k].pid, status)
+            }
+        };
+        if status_ptr != 0 && !app.space.write(&mut self.k, &mut self.pool, status_ptr.into(), &status.to_le_bytes()) {
+            return EFAULT;
+        }
+        child as i32
     }
 
     /// syscall.rs `open`.

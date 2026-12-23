@@ -13,11 +13,14 @@
 //! another app's fsync does not hold this app's calls. A thread waiting in a
 //! call takes its signal too. A supervisor (the program started again through
 //! /proc/self/exe, in a session of its own) finds what its command started
-//! through /proc and ends the group. A program in a terminal of its own reads
-//! what is typed there and hears of its ^C.
+//! through /proc and ends the group. A child with one thread spinning and one
+//! writing stops, goes on and ends while it is stopped, as a shell's job does.
+//! A program in a terminal of its own reads what is typed there and hears of its
+//! ^C.
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::os::unix::thread::{JoinHandleExt, RawPthread};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -43,6 +46,7 @@ extern "C" {
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn pipe(fds: *mut i32) -> i32;
     fn read(fd: i32, buf: *mut std::ffi::c_void, len: usize) -> isize;
+    fn poll(fds: *mut i32, n: u64, timeout: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn setsid() -> i32;
     fn getsid(pid: i32) -> i32;
@@ -131,6 +135,15 @@ fn main() {
         println!("{}", Command::new("/proc/self/exe").arg("wait").stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_or(0, |c| c.id()));
         std::process::exit(0);
     }
+    if std::env::args().nth(1).as_deref() == Some("job") {
+        use std::io::Write;
+        std::thread::spawn(|| loop {
+            std::hint::spin_loop();
+        });
+        while std::io::stdout().write_all(b"\n").is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     if std::env::args().nth(1).as_deref() == Some("wait") {
         std::thread::sleep(Duration::from_secs(20));
         std::process::exit(0);
@@ -188,6 +201,7 @@ fn main() {
     waiter();
     let out = Command::new("/proc/self/exe").arg("supervise").output();
     println!("abi64: {}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
+    stops();
     println!("abi64: a program in a terminal said {:?}", in_a_terminal().unwrap_or_else(|e| e.to_string()));
     fork_while_writing();
     sync_beside();
@@ -291,6 +305,47 @@ fn supervise() -> ! {
     let reaped = unsafe { waitpid(orphan, &mut status, 0) } == orphan;
     println!("a supervisor leads its session {own}, found the orphan {found}, ended the group {}", sent == 0 && reaped && status == 15);
     std::process::exit(0);
+}
+
+/// A job: one thread that never makes a system call, one that writes a byte
+/// every 5 ms. The threads of a stopped one run on no core (syscall.rs
+/// `settle_stops`), and its timed waits are not answered.
+fn stops() {
+    const WUNTRACED: i32 = 2;
+    const WCONTINUED: i32 = 8;
+    let Ok(mut job) = Command::new("/proc/self/exe").arg("job").stdout(Stdio::piped()).process_group(0).spawn() else {
+        return println!("abi64: no job");
+    };
+    let (pid, mut out) = (job.id() as i32, job.stdout.take().unwrap());
+    // How many times the job wrote in the next 100 ms.
+    let mut ticks = || {
+        let mut b = [0u8; 256];
+        let (mut n, end) = (0, Instant::now() + Duration::from_millis(100));
+        while Instant::now() < end {
+            let mut p = [out.as_raw_fd(), 1]; // struct pollfd { fd, events: POLLIN, revents }
+            if unsafe { poll(p.as_mut_ptr(), 1, 10) } == 1 {
+                n += out.read(&mut b).unwrap_or(0);
+            }
+        }
+        n
+    };
+    let wait = |options: i32| {
+        let mut status = -1;
+        (unsafe { waitpid(pid, &mut status, options) } == pid).then_some(status)
+    };
+    let state = || std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| s.rsplit(") ").next()?.chars().next());
+    let ran = ticks() > 0;
+    unsafe { kill(-pid, 20) }; // SIGTSTP, as Ctrl-Z sends it
+    let stopped = wait(WUNTRACED) == Some(20 << 8 | 0x7f) && state() == Some('T');
+    ticks(); // what it wrote before the stop
+    let still = ticks() == 0;
+    unsafe { kill(-pid, 18) }; // SIGCONT, as fg and bg send it
+    let went_on = wait(WCONTINUED) == Some(0xffff) && ticks() > 0;
+    unsafe { kill(pid, 19) }; // SIGSTOP
+    let again = wait(WUNTRACED) == Some(19 << 8 | 0x7f);
+    let _ = job.kill();
+    let ended = wait(WUNTRACED | WCONTINUED) == Some(9);
+    println!("abi64: a job ran {ran}, stopped {stopped}, stood still {still}, went on {went_on}, ended while stopped {}", again && ended);
 }
 
 /// A terminal (runtime/open/pty.rs) and this program started in it: what comes

@@ -107,7 +107,7 @@ fn exec_and_fork_keep_what_linux_keeps() {
     p.timers.push(Timer { id: 0, at: 5, ..Default::default() });
     p.timers.push(Timer { id: ITIMER, at: 9, ..Default::default() });
     p.cloexec.push(3);
-    p.children.push(Child { pid: 200, status: None, exit_signal: SIGCHLD, group: 100, session: 100 });
+    p.children.push(Child { pid: 200, status: None, exit_signal: SIGCHLD, group: 100, session: 100, change: None });
     queue(&mut p.pending, Info { signo: 12, ..Default::default() });
     let child = p.fork_copy(100);
     assert_eq!(child.ppid, 100);
@@ -315,16 +315,91 @@ fn wait_statuses_and_matching() {
     assert_eq!(child_code(exited(3)), (CLD_EXITED, 3));
     assert_eq!(child_code(signaled(9, false)), (CLD_KILLED, 9));
     assert_eq!(child_code(signaled(11, true)), (CLD_DUMPED, 11));
-    let kids = [Child { pid: 201, status: None, exit_signal: SIGCHLD, group: 100, session: 100 }, Child { pid: 202, status: Some(0x100), exit_signal: SIGCHLD, group: 100, session: 100 }];
-    assert_eq!(wait_pick(&kids, -1, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, 201, 100), Ok(None));
-    assert_eq!(wait_pick(&kids, 202, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, 0, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, 0, 7), Err(()), "children in another group");
-    assert_eq!(wait_pick(&kids, -100, 7), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, 300, 100), Err(()));
-    assert_eq!(wait_pick(&kids, -55, 100), Err(()));
-    assert_eq!(wait_pick(&[], -1, 100), Err(()));
+    let kids = [Child { pid: 201, status: None, exit_signal: SIGCHLD, group: 100, session: 100, change: None }, Child { pid: 202, status: Some(0x100), exit_signal: SIGCHLD, group: 100, session: 100, change: None }];
+    let ended = |pid, group| wait_pick(&kids, pid, group, WEXITED);
+    assert_eq!(ended(-1, 100), Ok(Some((1, 0x100))));
+    assert_eq!(ended(201, 100), Ok(None));
+    assert_eq!(ended(202, 100), Ok(Some((1, 0x100))));
+    assert_eq!(ended(0, 100), Ok(Some((1, 0x100))));
+    assert_eq!(ended(0, 7), Err(()), "children in another group");
+    assert_eq!(ended(-100, 7), Ok(Some((1, 0x100))));
+    assert_eq!(ended(300, 100), Err(()));
+    assert_eq!(ended(-55, 100), Err(()));
+    assert_eq!(wait_pick(&[], -1, 100, WEXITED), Err(()));
+}
+
+#[test]
+fn a_wait_hears_of_stops_when_it_asks_for_them() {
+    assert_eq!((stopped(SIGSTOP), stopped(20)), (0x137f, 0x147f));
+    assert_eq!(child_code(stopped(20)), (CLD_STOPPED, 20));
+    assert_eq!(child_code(CONTINUED), (CLD_CONTINUED, SIGCONT));
+    let child = |pid, status, change| Child { pid, status, exit_signal: SIGCHLD, group: pid, session: 100, change };
+    let kids = [child(201, None, None), child(202, None, Some(stopped(20))), child(203, None, Some(CONTINUED)), child(204, Some(exited(1)), None)];
+    let pick = |pid, options| wait_pick(&kids, pid, 100, options);
+    assert_eq!(pick(-1, WEXITED), Ok(Some((3, exited(1)))), "a plain wait hears only of ends");
+    assert_eq!(pick(-1, WEXITED | WUNTRACED), Ok(Some((1, stopped(20)))));
+    assert_eq!(pick(-1, WEXITED | WCONTINUED), Ok(Some((2, CONTINUED))));
+    assert_eq!(pick(202, WEXITED | WCONTINUED), Ok(None), "stopped, and nobody asks");
+    assert_eq!(pick(203, WUNTRACED), Ok(None));
+    assert_eq!(pick(201, WUNTRACED | WCONTINUED), Ok(None), "it runs");
+    assert_eq!(pick(204, WUNTRACED | WCONTINUED), Err(()), "it can never stop again");
+    // wait4 always hears of ends; waitid must say what it wants, and may leave it as it was.
+    assert_eq!(wait_options(0, false), Some(WEXITED));
+    assert_eq!(wait_options(WNOHANG | WUNTRACED | WCONTINUED | 0x4000_0000, false), Some(0x4000_000f));
+    assert_eq!((wait_options(WNOWAIT, false), wait_options(WEXITED, false), wait_options(0x40, false)), (None, None, None));
+    assert_eq!(wait_options(WUNTRACED | WNOWAIT, true), Some(WUNTRACED | WNOWAIT));
+    assert_eq!((wait_options(WNOHANG, true), wait_options(WNOWAIT, true), wait_options(WEXITED | 0x40, true)), (None, None, None));
+}
+
+#[test]
+fn stop_signals_and_sigcont_take_each_other_away() {
+    for sig in [SIGSTOP, 20, 21, 22] {
+        assert_eq!(undoes(sig), bit(SIGCONT));
+        assert!(undoes(SIGCONT) & bit(sig) != 0);
+        assert_eq!(disposition(&Action::default(), sig), Disposition::Stop);
+    }
+    assert_eq!((undoes(SIGKILL), undoes(23), undoes(SIGCHLD), undoes(0)), (0, 0, 0, 0));
+    assert_eq!(undoes(SIGCONT).count_ones(), 4);
+    let handled = Action { handler: 0x1000, ..Default::default() };
+    assert_eq!((disposition(&handled, 20), disposition(&handled, SIGSTOP)), (Disposition::Handle, Disposition::Stop));
+    let mut p: Proc<u32> = Proc::new(7);
+    p.stopped = Some(Stopped { sig: 20, since: 5, threads: Some(vec![0]) });
+    assert_eq!(p.fork_copy(100).stopped, None);
+}
+
+#[test]
+fn a_group_is_orphaned_without_a_parent_in_the_session() {
+    let line = |pid, ppid, group, session| Process { pid, ppid, kin: Kin { group, session, ..Kin::default() } };
+    // A shell (10) with a job (20, 21), and a command (30) in a session of its own.
+    let shell = line(10, 1, 10, 10);
+    let t = [shell, line(20, 10, 20, 10), line(21, 20, 20, 10), line(30, 10, 30, 30)];
+    assert!(!orphaned(&t, 20), "the shell can let it go on");
+    assert!(orphaned(&t, 10), "whoever started the shell is in no session with it");
+    assert!(orphaned(&t, 30), "its parent is in another session");
+    assert!(orphaned(&t[..3][1..], 20), "the shell has ended");
+    // The shell ends: its job is left alone, by the parent it has now (0: none; 5: in another session).
+    let child = |pid, group, session| Child { pid, status: None, exit_signal: SIGCHLD, group, session, change: None };
+    let kids = [child(20, 20, 10), child(30, 30, 30), child(22, 20, 10), child(11, 10, 10)];
+    assert_eq!(left_orphaned(&[line(20, 0, 20, 10), line(21, 20, 20, 10)], &shell, &kids), vec![20], "once, and not 30's: it was alone before");
+    assert_eq!(left_orphaned(&[line(5, 0, 5, 5), line(20, 5, 20, 10)], &shell, &kids), vec![20]);
+    // One that takes orphans and is in the session keeps the tie.
+    assert!(left_orphaned(&[line(9, 0, 9, 10), line(20, 9, 20, 10)], &shell, &kids).is_empty());
+    // 20 ends, the only one with a parent outside the group: 21 is left alone too.
+    assert_eq!(left_orphaned(&[shell, line(21, 0, 20, 10)], &t[1], &[child(21, 20, 10)]), vec![20]);
+    // Another member that the shell started keeps the tie.
+    assert!(left_orphaned(&[shell, line(21, 0, 20, 10), line(22, 10, 20, 10)], &t[1], &[]).is_empty());
+    assert!(left_orphaned(&[], &shell, &[]).is_empty());
+}
+
+#[test]
+fn calls_after_a_stop_do_what_linux_s_do() {
+    // read, futex, nanosleep, poll, pause, sigsuspend, wait4: with a limit or without.
+    for nr in [3, 240, 162, 168, 29, 179, 114, 280] {
+        assert_eq!((after_stop(nr, false), after_stop(nr, true)), (AfterStop::GoesOn, AfterStop::GoesOn), "call {nr}");
+    }
+    assert_eq!((after_stop(346, false), after_stop(177, true)), (AfterStop::Ends, AfterStop::Ends), "epoll_pwait, sigtimedwait");
+    assert_eq!((after_stop(292, false), after_stop(292, true)), (AfterStop::GoesOn, AfterStop::Ends), "recvfrom with SO_RCVTIMEO");
+    assert_eq!((after_stop(414, true), after_stop(414, false)), (AfterStop::TimeStood, AfterStop::GoesOn), "ppoll");
 }
 
 #[test]
@@ -638,12 +713,12 @@ fn alignment_faults_are_told_apart() {
 fn zombies_and_children_are_capped() {
     let mut kids = Vec::new();
     while room_for_child(&kids) {
-        kids.push(Child { pid: 100 + kids.len() as u32, status: Some(0), exit_signal: SIGCHLD, group: 100, session: 100 });
+        kids.push(Child { pid: 100 + kids.len() as u32, status: Some(0), exit_signal: SIGCHLD, group: 100, session: 100, change: None });
         assert!(kids.len() <= 1000, "children are never capped");
     }
     assert_eq!(kids.len(), MAX_CHILDREN);
     // Reaping one makes room again.
-    let k = wait_pick(&kids, -1, 1).unwrap().unwrap();
+    let (k, _) = wait_pick(&kids, -1, 1, WEXITED).unwrap().unwrap();
     kids.remove(k);
     assert!(room_for_child(&kids));
 }
@@ -843,7 +918,7 @@ fn a_process_moves_itself_and_its_children_between_groups_of_its_session() {
 #[test]
 fn an_ended_child_keeps_its_group_until_it_is_waited_for() {
     // `true | sleep 1` under job control: 41 leads the job and may end before 60 joins it.
-    let child = |pid, status, session| Child { pid, status, exit_signal: SIGCHLD, group: pid, session };
+    let child = |pid, status, session| Child { pid, status, exit_signal: SIGCHLD, group: pid, session, change: None };
     let mut t = table();
     assert_eq!(regroup(&t, 10, 60, 41), Err(-1));
     t.extend(ended(10, &[child(41, Some(exited(0)), 10), child(42, Some(exited(0)), 42), child(50, None, 10)]));
@@ -866,13 +941,13 @@ fn orphans_go_to_the_nearest_ancestor_that_takes_them() {
 
 #[test]
 fn an_orphan_that_went_with_its_parent_can_be_waited_for() {
-    let child = |status| Child { pid: 41, status, exit_signal: SIGCHLD, group: 20, session: 20 };
+    let child = |status| Child { pid: 41, status, exit_signal: SIGCHLD, group: 20, session: 20, change: None };
     assert_eq!(orphan_status(&child(None), true), None, "it runs on");
     assert_eq!(orphan_status(&child(Some(exited(3))), false), Some(exited(3)), "a zombie, as it ended");
     // The parent was killed between vfork and its child's execve.
     let status = orphan_status(&child(None), false);
     assert_eq!(status, Some(signaled(SIGKILL, false)));
-    assert_eq!(wait_pick(&[child(status)], -1, 10), Ok(Some(0)), "wait4(-1) does not wait for ever");
+    assert_eq!(wait_pick(&[child(status)], -1, 10, WEXITED), Ok(Some((0, signaled(SIGKILL, false)))), "wait4(-1) does not wait for ever");
 }
 
 #[test]

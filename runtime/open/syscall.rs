@@ -345,6 +345,10 @@ impl Runtime {
                 if let Some(t) = self.apps[i].as_mut().and_then(|a| a.threads.get_mut(slot)) {
                     t.sig.waited();
                 }
+                if self.stops_here(i, slot) {
+                    // The answer waits for SIGCONT with it.
+                    return self.keep_call(i, slot, saved, Wait::Held { result: r }, None);
+                }
                 if !self.deliverable(i, slot) {
                     return sys::reply(&saved);
                 }
@@ -362,23 +366,27 @@ impl Runtime {
                         return;
                     }
                 }
-                let reply = self.k.slot();
-                if sys::save_caller(reply).is_err() || (sys::mcs() && self.k.refill_reply().is_err()) {
-                    self.k.release(reply);
-                    self.apps[i].as_mut().unwrap().threads[slot].sig.waited();
-                    saved[0] = EAGAIN as u32;
-                    sys::reply(&saved);
-                    return;
-                }
-                let t = &mut self.apps[i].as_mut().unwrap().threads[slot];
-                t.saved = saved;
-                t.reply = Some(reply);
-                t.wait = Some(wait);
-                t.deadline = deadline;
-                self.file_wait(i, slot);
+                self.keep_call(i, slot, saved, wait, deadline);
             }
             Gone => {}
         }
+    }
+    /// The call being served waits: its reply is kept until it is answered (mod.rs `wake`).
+    fn keep_call(&mut self, i: usize, slot: usize, mut saved: [u32; 9], wait: Wait, deadline: Option<u64>) {
+        let reply = self.k.slot();
+        if sys::save_caller(reply).is_err() || (sys::mcs() && self.k.refill_reply().is_err()) {
+            self.k.release(reply);
+            self.apps[i].as_mut().unwrap().threads[slot].sig.waited();
+            saved[0] = if let Wait::Held { result } = wait { result } else { EAGAIN } as u32;
+            sys::reply(&saved);
+            return;
+        }
+        let t = &mut self.apps[i].as_mut().unwrap().threads[slot];
+        t.saved = saved;
+        t.reply = Some(reply);
+        t.wait = Some(wait);
+        t.deadline = deadline;
+        self.file_wait(i, slot);
     }
 
     // ---- app memory helpers ----
@@ -535,12 +543,15 @@ impl Runtime {
                 };
                 self.execve(i, slot, p, argv, envp)
             }
-            114 => self.wait4(i, slot, a[0] as i32, v[1], a[2], v[3], None),
+            114 => match signal::wait_options(a[2], false) {
+                Some(options) => self.wait4(i, slot, a[0] as i32, v[1], options, v[3], None),
+                None => Done(EINVAL),
+            },
             280 => {
                 // waitid(idtype, id, infop, options, rusage): P_ALL, P_PID, P_PGID.
                 let pid = match a[0] { 0 => -1, 1 => a[1] as i32, 2 => -(a[1] as i32), _ => return Done(EINVAL) };
-                if a[3] & 4 == 0 { return Done(EINVAL); } // only WEXITED is reported
-                self.wait4(i, slot, pid, 0, a[3], v[4], Some(v[2]))
+                let Some(options) = signal::wait_options(a[3], true) else { return Done(EINVAL) };
+                self.wait4(i, slot, pid, 0, options, v[4], Some(v[2]))
             }
             120 => self.clone(i, slot, a, v, m),
             435 => Done(ENOSYS), // clone3: callers fall back to clone
@@ -1827,16 +1838,17 @@ impl Runtime {
         let name = app.path.rsplit('/').next().unwrap_or("");
         let (pid, ppid) = match self.ident(k, s) { (pid, 0) => (pid, 1), both => both };
         let tasks = self.tasks(k, s);
+        let state = if app.stop_of(s).is_some() { 'T' } else if k == i { 'R' } else { 'S' };
         match rest {
             "status" => Some(alloc::format!(
                 "Name:\t{name:.15}\nUmask:\t0022\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{ppid}\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nFDSize:\t{fds}\nGroups:\t\nThreads:\t{threads}\nSigQ:\t0/0\nCpus_allowed_list:\t0-{cpus}\n",
-                state = if k == i { "R (running)" } else { "S (sleeping)" },
+                state = signal::state_name(state),
                 threads = tasks.len(),
                 fds = app.fds.len().max(64),
                 cpus = sys::cores().max(1) - 1,
             )),
             "cgroup" => Some(String::from("0::/\n")),
-            "stat" => Some(signal::stat_line(&self.process(k, s), name, if k == i { 'R' } else { 'S' }, tasks.len(), self.ptys.stat(&self.tty_caller(k, s)))),
+            "stat" => Some(signal::stat_line(&self.process(k, s), name, state, tasks.len(), self.ptys.stat(&self.tty_caller(k, s)))),
             _ => {
                 let tid: u32 = rest.strip_prefix("task/")?.strip_suffix("/children")?.parse().ok()?;
                 if !tasks.contains(&tid) {
@@ -2675,6 +2687,8 @@ pub struct Vfork {
     pub parent_slot: usize,
     /// Its fields are in the App now (during one of its calls), the App's here.
     pub swapped: bool,
+    /// It is stopped, and its parent runs on (never swapped).
+    pub stopped: Option<signal::Stopped>,
 }
 
 /// How a stopped thread gets its new registers.
@@ -3061,9 +3075,10 @@ impl Runtime {
     /// that is ignored is dropped. A thread waiting in sigtimedwait for it
     /// takes it; one blocked in a call is interrupted at once.
     pub fn raise(&mut self, i: usize, slot: Option<usize>, info: Info) {
-        // A held app (Shield-frozen, lifecycle-parked) keeps its signals
-        // pending, SIGKILL apart: nothing of it runs or ends until it is released.
-        let held = info.signo != signal::SIGKILL && self.held(i);
+        self.undo(i, slot, info.signo);
+        // A held app (Shield-frozen, lifecycle-parked) or a stopped process keeps
+        // its signals pending, SIGKILL apart: nothing of it runs or ends until it is released.
+        let held = info.signo != signal::SIGKILL && (self.held(i) || self.apps[i].as_ref().is_some_and(|a| a.stop_of(slot).is_some()));
         let Some(app) = self.apps[i].as_mut() else { return };
         let sig = info.signo;
         if let Some(s) = slot {
@@ -3106,7 +3121,8 @@ impl Runtime {
             return self.wake(i, s, sig as i32);
         }
         match signal::disposition(&app.sig.action(sig), sig) {
-            signal::Disposition::Ignore | signal::Disposition::Stop if open => return,
+            signal::Disposition::Ignore if open => return,
+            signal::Disposition::Stop if open => return self.stop(i, None, sig),
             signal::Disposition::Terminate { core } if open || sig == signal::SIGKILL => {
                 return self.kill_app(i, sig, core);
             }
@@ -3223,15 +3239,15 @@ impl Runtime {
     fn held(&self, i: usize) -> bool {
         self.apps[i].as_ref().map_or(true, |a| a.frozen.is_some() || a.life.state == super::lifecycle::State::Frozen)
     }
-    /// Whether thread `slot` has a signal it does not block.
+    /// Whether thread `slot` has a signal it does not block, and may take one (not in a stopped process).
     fn deliverable(&self, i: usize, slot: usize) -> bool {
         let Some(app) = self.apps[i].as_ref() else { return false };
         let Some(t) = app.threads.get(slot) else { return false };
-        t.alive && (signal::set_of(&t.sig.pending) | signal::set_of(&app.sig.pending)) & !t.sig.blocked != 0
+        t.alive && app.stop_of(Some(slot)).is_none() && (signal::set_of(&t.sig.pending) | signal::set_of(&app.sig.pending)) & !t.sig.blocked != 0
     }
     /// The next signal the thread takes that runs a handler, left queued.
     /// Ignored ones are dropped on the way; one whose action ends the
-    /// process ends it (None, and the thread is gone).
+    /// process ends it (None, and the thread is gone), one that stops it does (None).
     fn next_handled(&mut self, i: usize, slot: usize) -> Option<Info> {
         loop {
             let app = self.apps[i].as_mut()?;
@@ -3247,10 +3263,16 @@ impl Runtime {
                     self.terminate(i, slot, info.signo, core);
                     return None;
                 }
-                _ => {
+                stop => {
                     let t = &mut app.threads[slot].sig;
                     if signal::take(&mut t.pending, signal::bit(info.signo)).is_none() {
                         signal::take(&mut app.sig.pending, signal::bit(info.signo));
+                    }
+                    if stop == signal::Disposition::Stop {
+                        self.stop(i, Some(slot), info.signo);
+                        if self.apps[i].as_ref()?.stop_of(Some(slot)).is_some() {
+                            return None;
+                        }
                     }
                 }
             }
@@ -3265,6 +3287,146 @@ impl Runtime {
             signal::take(&mut app.sig.pending, bit);
         }
         Some(info)
+    }
+
+    // ---- stops (the rules: signal.rs, "stopped processes") ----
+
+    /// What sending `sig` to the process of thread `slot` (None: the app's own)
+    /// does whatever the process does with it: a stop signal and SIGCONT take
+    /// each other out of the pending ones, and SIGCONT lets a stopped one go on.
+    fn undo(&mut self, i: usize, slot: Option<usize>, sig: u32) {
+        let gone = signal::undoes(sig);
+        let Some(app) = self.apps[i].as_mut().filter(|_| gone != 0) else { return };
+        let child = slot.filter(|&s| app.threads.get(s).is_some_and(|t| t.sig.vfork.is_some()));
+        if child.is_none() {
+            app.sig.pending.retain(|p| signal::bit(p.signo) & gone == 0);
+        }
+        for (s, t) in app.threads.iter_mut().enumerate() {
+            if child.map_or(t.sig.vfork.is_none(), |c| c == s) {
+                t.sig.pending.retain(|p| signal::bit(p.signo) & gone == 0);
+            }
+        }
+        if sig == signal::SIGCONT {
+            self.go_on(i, child);
+        }
+    }
+
+    /// Stop signal `sig` does what it does by default to the process of thread
+    /// `slot`: from now on nothing of it is served; `settle_stops` suspends it.
+    /// (A vfork child is a process of its own: it stops, its parent does not.)
+    fn stop(&mut self, i: usize, slot: Option<usize>, sig: u32) {
+        let child = slot.filter(|&s| self.apps[i].as_ref().is_some_and(|a| a.threads[s].sig.vfork.is_some()));
+        if sig != signal::SIGSTOP && signal::orphaned(&self.process_table(), self.kin(i, child).group) {
+            return;
+        }
+        let Some(app) = self.apps[i].as_mut() else { return };
+        let record = match child {
+            Some(s) => app.threads[s].sig.vfork.as_mut().map(|v| &mut v.stopped),
+            None => Some(&mut app.sig.stopped),
+        };
+        if let Some(record) = record {
+            *record = Some(signal::Stopped { sig, since: sys::now_ns(), threads: None });
+            self.stops = true;
+        }
+    }
+
+    /// Whether thread `slot`, whose call is about to be answered, must not go
+    /// on: its process is stopped (its own kill, perhaps) or the signal it
+    /// takes next stops it. (An ended one has nothing to be answered either.)
+    fn stops_here(&mut self, i: usize, slot: usize) -> bool {
+        if self.deliverable(i, slot) {
+            let _ = self.next_handled(i, slot);
+        }
+        self.apps[i].as_ref().is_some_and(|a| a.threads.get(slot).is_some_and(|t| t.alive) && a.stop_of(Some(slot)).is_some())
+    }
+
+    /// Suspend the threads of each process that a call or a pass of the loop
+    /// stopped, and tell its parent. After the call, so that the thread that
+    /// made it has its answer or waits with it. With one core (`drained`, as
+    /// for a signal to a running thread) once no fault waits in the queue: the
+    /// suspend would lose it, and nothing of an app runs before.
+    pub fn settle_stops(&mut self, drained: bool) {
+        if !self.stops || !(drained || super::vma::WIDE) {
+            return;
+        }
+        self.stops = false;
+        for (i, child) in self.processes() {
+            let Some(app) = self.apps[i].as_mut() else { continue };
+            if !app.stop_of(child).is_some_and(|s| s.threads.is_none()) {
+                continue;
+            }
+            let ran = |(s, t): &(usize, &super::Thread)| t.alive && t.reply.is_none() && child.map_or(t.sig.vfork.is_none(), |c| c == *s);
+            let threads: Vec<usize> = app.threads.iter().enumerate().filter(ran).map(|(s, _)| s).collect();
+            for &s in &threads {
+                sys::tcb_suspend(app.threads[s].tcb);
+            }
+            let record = match child {
+                Some(s) => app.threads[s].sig.vfork.as_mut().and_then(|v| v.stopped.as_mut()),
+                None => app.sig.stopped.as_mut(),
+            };
+            let Some(record) = record else { continue };
+            record.threads = Some(threads);
+            let status = signal::stopped(record.sig);
+            self.child_changed(i, child, status);
+        }
+    }
+
+    /// SIGCONT came for the app's own process or its vfork child `child`: if
+    /// it is stopped it runs again (unless a freeze holds the app too, whose
+    /// end resumes the same threads), its calls do what Linux's do
+    /// (signal.rs `after_stop`), and its parent hears.
+    fn go_on(&mut self, i: usize, child: Option<usize>) {
+        let frozen = self.held(i);
+        let Some(app) = self.apps[i].as_mut() else { return };
+        let was = match child {
+            Some(s) => app.threads[s].sig.vfork.as_mut().and_then(|v| v.stopped.take()),
+            None => app.sig.stopped.take(),
+        };
+        let Some(was) = was else { return };
+        for s in was.threads.into_iter().flatten() {
+            if app.threads[s].alive && !frozen {
+                sys::tcb_resume(app.threads[s].tcb);
+            }
+        }
+        let stood = sys::now_ns().saturating_sub(was.since);
+        let mut ends = Vec::new();
+        for (s, t) in app.threads.iter_mut().enumerate().filter(|(s, t)| child.map_or(t.sig.vfork.is_none(), |c| c == *s)) {
+            // (Only a wait of one of these calls: its number is not kept for a page.)
+            if !matches!(t.wait, Some(Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Signal | Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Accept { .. } | Wait::Send { .. })) {
+                continue;
+            }
+            match signal::after_stop(t.saved[7], t.deadline.is_some()) {
+                signal::AfterStop::GoesOn => {}
+                signal::AfterStop::TimeStood => t.deadline = t.deadline.map(|d| d.saturating_add(stood)),
+                signal::AfterStop::Ends => ends.push(s),
+            }
+        }
+        // Its waits were not followed meanwhile: look at every one (waitset.rs).
+        self.waits.full();
+        for s in ends {
+            self.wake(i, s, EINTR);
+        }
+        self.child_changed(i, child, signal::CONTINUED);
+    }
+
+    /// The app's own process or its vfork child `child` stopped or went on
+    /// (`status`, as a wait reports it): waits of its parent look again, and
+    /// the parent hears SIGCHLD unless it said SA_NOCLDSTOP.
+    fn child_changed(&mut self, i: usize, child: Option<usize>, status: u32) {
+        let (pid, ppid) = self.ident(i, child);
+        let Some((p, None)) = self.find_pid(ppid) else { return };
+        let s = self.swapped_slot(p);
+        self.unswapped(p, s, |rt| {
+            let Some(app) = rt.apps[p].as_mut() else { return };
+            let Some(c) = app.sig.children.iter_mut().find(|c| c.pid == pid) else { return };
+            c.change = Some(status);
+            let quiet = app.sig.action(signal::SIGCHLD).flags & signal::SA_NOCLDSTOP != 0;
+            rt.children_looked(p);
+            if !quiet {
+                let (code, st) = signal::child_code(status);
+                rt.raise(p, None, Info { signo: signal::SIGCHLD, code, a: pid, b: 0, c: st });
+            }
+        });
     }
 
     /// The context of a thread stopped in a system call whose reply would set
@@ -3298,10 +3460,12 @@ impl Runtime {
 
     /// Whether a thread waiting in `w` may be interrupted (not one whose work
     /// is done or that must not run yet: a present, a Shield freeze, a
-    /// connect under way, a vfork parent).
+    /// connect under way, a vfork parent). One whose answer waited for its app
+    /// to run again (Held) takes the handler with it.
     fn interruptible(&self, i: usize, slot: usize, w: &Wait) -> bool {
         let vfork_parent = self.apps[i].as_ref().is_some_and(|a| matches!(a.threads[slot].sig.waiting, signal::WaitFor::Vfork { .. }));
-        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::Page | Wait::Yield)
+        // (PAGE_RESUME and trusted_ui.rs's RESTART, one number, answer no call.)
+        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { result: super::PAGE_RESUME } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::Page | Wait::Yield)
     }
 
     /// Resume a stopped thread at `ctx`, through the handler of the next
@@ -3454,7 +3618,18 @@ impl Runtime {
         };
         ctx.r[..8].copy_from_slice(&saved[..8]);
         ctx.pc = saved[8];
-        let Some(mut ctx) = self.interrupted(i, slot, ctx) else { return };
+        let ctx = if let Wait::Held { result } = w {
+            // The call is over: the handler runs, then it returns its answer.
+            self.apps[i].as_mut().unwrap().threads[slot].sig.waited();
+            if !self.deliverable(i, slot) || self.next_handled(i, slot).is_none() {
+                return;
+            }
+            ctx.r[0] = result as u32;
+            Some(ctx)
+        } else {
+            self.interrupted(i, slot, ctx)
+        };
+        let Some(mut ctx) = ctx else { return };
         // A terminal's hangup ends a read there and sends SIGHUP: EIO is what
         // the read gives, as on Linux, once the handler has run.
         if matches!(w, Wait::Read { fd, .. } if self.tty_hung(i, fd)) {
@@ -3508,7 +3683,7 @@ impl Runtime {
                 return sys::tcb_resume(tcb);
             }
             let Some(info) = self.next_handled(i, slot) else {
-                if self.apps[i].as_ref().is_some_and(|a| a.threads[slot].alive) {
+                if self.apps[i].as_ref().is_some_and(|a| a.threads[slot].alive && a.stop_of(Some(slot)).is_none()) {
                     sys::tcb_resume(tcb);
                 }
                 return;
@@ -3530,7 +3705,7 @@ impl Runtime {
             _ => return sys::tcb_resume(tcb),
         };
         if self.next_handled(i, slot).is_none() {
-            if self.apps[i].as_ref().is_some_and(|a| a.threads[slot].alive) {
+            if self.apps[i].as_ref().is_some_and(|a| a.threads[slot].alive && a.stop_of(Some(slot)).is_none()) {
                 sys::tcb_resume(tcb);
             }
             return;
@@ -3574,7 +3749,7 @@ impl Runtime {
                 }
                 // A call stopped while another process of its owner was
                 // Shield-frozen: made again now none is.
-                if !family && t.sig.held_call && matches!(t.wait, Some(Wait::Frozen)) {
+                if !family && t.sig.held_call && matches!(t.wait, Some(Wait::Frozen)) && self.apps[i].as_ref().is_some_and(|a| a.stop_of(Some(slot)).is_none()) {
                     self.call_again(i, slot);
                     continue;
                 }
@@ -3593,6 +3768,7 @@ impl Runtime {
                 }
             }
         }
+        self.settle_stops(drained);
     }
 
     /// Answer thread `slot`'s call back onto its svc instruction, so it
@@ -4081,7 +4257,7 @@ impl Runtime {
         if flags & CLONE_PARENT_SETTID != 0 {
             self.wr32(i, ptid, pid);
         }
-        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session });
+        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session, change: None });
         Done(pid as i32)
     }
 
@@ -4208,6 +4384,7 @@ impl Runtime {
             timers: Vec::new(),
             parent_slot: slot,
             swapped: false,
+            stopped: None,
         };
         if !signal::room_for_child(&app.sig.children) {
             return Done(EAGAIN);
@@ -4220,7 +4397,7 @@ impl Runtime {
         let app = self.apps[i].as_mut().unwrap();
         app.threads[s].sig.blocked = blocked;
         app.threads[s].sig.vfork = Some(alloc::boxed::Box::new(v));
-        app.sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session });
+        app.sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session, change: None });
         app.threads[slot].sig.waiting = signal::WaitFor::Vfork { child: pid };
         Block(Wait::Signal, None)
     }
@@ -4265,21 +4442,26 @@ impl Runtime {
     fn child_ended(&mut self, p: usize, pid: u32, status: u32) {
         let Some(app) = self.apps[p].as_mut() else { return };
         let Some(k) = app.sig.children.iter().position(|c| c.pid == pid) else { return };
-        app.sig.children[k].status = Some(status);
+        (app.sig.children[k].status, app.sig.children[k].change) = (Some(status), None);
         let es = app.sig.children[k].exit_signal;
         let a = app.sig.action(signal::SIGCHLD);
         if es == signal::SIGCHLD && (a.handler == signal::SIG_IGN || a.flags & signal::SA_NOCLDWAIT != 0) {
             app.sig.children.remove(k);
         }
+        self.children_looked(p);
+        if es != 0 {
+            let (code, st) = signal::child_code(status);
+            self.raise(p, None, Info { signo: es, code, a: pid, b: 0, c: st });
+        }
+    }
+    /// A child of app `p` has news: its threads that wait for one look again.
+    fn children_looked(&mut self, p: usize) {
+        let Some(app) = self.apps[p].as_ref() else { return };
         let waiting: Vec<usize> = (0..app.threads.len())
             .filter(|&s| matches!(app.threads[s].wait, Some(Wait::Signal)) && matches!(app.threads[s].sig.waiting, signal::WaitFor::Child { .. }))
             .collect();
         for s in waiting {
             self.wait_again(p, s);
-        }
-        if es != 0 {
-            let (code, st) = signal::child_code(status);
-            self.raise(p, None, Info { signo: es, code, a: pid, b: 0, c: st });
         }
     }
 
@@ -4297,9 +4479,9 @@ impl Runtime {
             (t, _) => t,
         };
         // Ended during a call of its vfork child: its own identity is in the child's record.
-        let (pid, ppid, children) = match app.threads.iter().find_map(|t| t.sig.vfork.as_deref().filter(|v| v.swapped)) {
-            Some(v) => (v.pid, v.ppid, &v.children),
-            None => (app.pid, app.sig.ppid, &app.sig.children),
+        let (pid, ppid, kin, children) = match app.threads.iter().find_map(|t| t.sig.vfork.as_deref().filter(|v| v.swapped)) {
+            Some(v) => (v.pid, v.ppid, v.kin, &v.children),
+            None => (app.pid, app.sig.ppid, app.sig.kin, &app.sig.children),
         };
         let reaper = signal::adopter(&self.process_table(), ppid);
         for c in children {
@@ -4329,6 +4511,24 @@ impl Runtime {
                 self.unswapped(p, s, |rt| rt.child_ended(p, pid, status));
             }
         }
+        // Its end was all that tied a group to the session: the stopped ones in
+        // it would stay so for good.
+        let own = |id: u32| if id == 0 { pid } else { id };
+        let gone = signal::Process { pid, ppid, kin: signal::Kin { group: own(kin.group), session: own(kin.session), ..kin } };
+        for group in signal::left_orphaned(&self.process_table(), &gone, children) {
+            let members: Vec<_> = self.processes().into_iter().filter(|&(k, s)| self.kin(k, s).group == group).collect();
+            if !members.iter().any(|&(k, s)| self.apps[k].as_ref().is_some_and(|a| a.stop_of(s).is_some())) {
+                continue;
+            }
+            let pids: Vec<u32> = members.into_iter().map(|(k, s)| self.ident(k, s).0).collect();
+            for signo in [signal::SIGHUP, signal::SIGCONT] {
+                for &pid in &pids {
+                    if let Some((k, s)) = self.find_pid(pid) {
+                        self.raise(k, s, Info { signo, code: signal::SI_KERNEL, a: 0, b: 0, c: 0 });
+                    }
+                }
+            }
+        }
     }
     /// Run `f` with app `i`'s own identity in place (undoing vfork child
     /// `s`'s swap meanwhile, if it still runs after).
@@ -4344,15 +4544,19 @@ impl Runtime {
         }
     }
 
-    /// Finish a child wait if a child it matches has ended: the status, the
-    /// zombie gone (unless WNOWAIT), and the call's result.
-    fn wait_result(&mut self, i: usize, k: usize, status: Va, options: u32, rusage: Va, infop: Option<Va>) -> i32 {
+    /// Finish a child wait with the news `wait_pick` found: child `k`'s wait
+    /// status `st`, which nobody hears again (the zombie goes) unless WNOWAIT
+    /// was asked for, and the call's result.
+    fn wait_result(&mut self, i: usize, (k, st): (usize, u32), status: Va, options: u32, rusage: Va, infop: Option<Va>) -> i32 {
         let app = self.apps[i].as_mut().unwrap();
         let c = app.sig.children[k];
-        if infop.is_none() || options & 0x0100_0000 == 0 {
-            app.sig.children.remove(k);
+        if options & signal::WNOWAIT == 0 {
+            if c.status.is_some() {
+                app.sig.children.remove(k);
+            } else {
+                app.sig.children[k].change = None;
+            }
         }
-        let st = c.status.unwrap_or(0);
         // The app ABI's struct rusage, all zero: a wait that blocked ends
         // here, past abi64's conversion of the call.
         if rusage != 0 {
@@ -4377,7 +4581,7 @@ impl Runtime {
         let Some(app) = self.apps[i].as_ref() else { return };
         let signal::WaitFor::Child { pid, status, options, waitid, rusage } = app.threads[s].sig.waiting else { return };
         let infop = waitid.then_some(status);
-        match signal::wait_pick(&app.sig.children, pid, self.kin(i, self.swapped_slot(i)).group) {
+        match signal::wait_pick(&app.sig.children, pid, self.kin(i, self.swapped_slot(i)).group, options) {
             Err(()) => self.wake(i, s, ECHILD),
             Ok(None) => {}
             Ok(Some(k)) => {
@@ -4387,13 +4591,13 @@ impl Runtime {
         }
     }
 
-    /// wait4(pid, status, options, rusage), and waitid with `infop`.
+    /// wait4(pid, status, options, rusage), and waitid with `infop` (`options` as signal.rs `wait_options` gives them).
     fn wait4(&mut self, i: usize, slot: usize, pid: i32, status: Va, options: u32, rusage: Va, infop: Option<Va>) -> Outcome {
         let app = self.apps[i].as_ref().unwrap();
-        match signal::wait_pick(&app.sig.children, pid, self.kin(i, self.swapped_slot(i)).group) {
+        match signal::wait_pick(&app.sig.children, pid, self.kin(i, self.swapped_slot(i)).group, options) {
             Err(()) => Done(ECHILD),
             Ok(Some(k)) => Done(self.wait_result(i, k, status, options, rusage, infop)),
-            Ok(None) if options & 1 != 0 => {
+            Ok(None) if options & signal::WNOHANG != 0 => {
                 // WNOHANG; waitid then reports si_pid 0.
                 if let Some(ptr) = infop.filter(|&p| p != 0) {
                     self.wr(i, ptr, &[0u8; 128]);

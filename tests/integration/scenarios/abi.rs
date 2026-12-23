@@ -6,12 +6,14 @@
 //! and Go programs for those.
 use crate::open::front::Touched;
 use crate::open::fs;
-use crate::open::signal::{self, SEGV_ACCERR, SEGV_MAPERR, SIGKILL, SIGSEGV, SIGSTOP};
+use crate::open::lifecycle::State;
+use crate::open::signal::{self, SEGV_ACCERR, SEGV_MAPERR, SIGCONT, SIGKILL, SIGSEGV, SIGSTOP};
 use crate::open::vma::Access::{Read, Write};
 use crate::world::*;
 
 const CODE: u32 = 0x20d90;
 const HANDLER: u32 = 0x21000;
+const SIGTSTP: u32 = 20;
 
 fn phone() -> (World, usize) {
     let mut w = World::boot(Image::new().app("csig", "").app("cproc", ""));
@@ -198,13 +200,61 @@ fn an_app_signals_itself_and_its_descendants_only() {
     let zombies = w.rt.apps[child].as_ref().unwrap().sig.children.clone();
     assert_eq!(zombies.len(), 1);
     assert_eq!(signal::child_code(zombies[0].status.unwrap()), (signal::CLD_KILLED, 15));
-    assert_eq!(signal::wait_pick(&zombies, -1, child_pid), Ok(Some(0)));
-    assert_eq!(signal::wait_pick(&[], -1, child_pid), Err(()), "ECHILD");
+    assert_eq!(signal::wait_pick(&zombies, -1, child_pid, signal::WEXITED), Ok(Some((0, 15))));
+    assert_eq!(signal::wait_pick(&[], -1, child_pid, signal::WEXITED), Err(()), "ECHILD");
     // SIGKILL ends a child whatever it handles.
     assert_eq!(w.app(child).sigaction(15, HANDLER, 0), Ok(0));
     assert_eq!(w.app(parent).kill(child_pid as i32, SIGKILL), Ok(0));
     assert!(!w.running(child));
     assert_eq!(w.logged(&format!("csig (pid {child_pid}) killed by signal 9")), 1);
+}
+
+#[test]
+fn a_stopped_child_waits_for_sigcont_and_its_parent_hears_each_change_once() {
+    // What a shell does with a job (jobtest against real Linux has the calls
+    // that waited and SIGCHLD; targets/qemu64/test-apps/abi64 the threads).
+    let (mut w, shell) = phone();
+    let job = w.fork(shell);
+    let pid = w.app(job).pid();
+    w.rt.apps[job].as_mut().unwrap().sig.kin.group = pid; // setpgid, as a shell makes a job
+    let any = signal::WUNTRACED | signal::WCONTINUED;
+    assert_eq!(w.app(shell).wait4(-1, any), Ok((0, 0)));
+    assert_eq!(w.app(shell).kill(pid as i32, SIGTSTP), Ok(0));
+    assert_eq!(w.app(shell).wait4(-1, 0), Ok((0, 0)), "not asked for");
+    assert_eq!(w.app(shell).wait4(pid as i32, any), Ok((pid, SIGTSTP << 8 | 0x7f)));
+    assert_eq!(w.app(shell).wait4(pid as i32, any), Ok((0, 0)), "once");
+    // Its signals wait for it, and neither the front nor a thaw lets it go on.
+    assert_eq!(w.app(job).sigaction(10, HANDLER, 0), Ok(0));
+    assert_eq!(w.app(shell).kill(pid as i32, 10), Ok(0));
+    w.front(None);
+    w.advance_secs(20);
+    assert_eq!(w.state(job), State::Frozen);
+    w.front(Some(shell));
+    w.advance_secs(1);
+    assert_eq!(w.state(job), State::Visible);
+    assert_eq!((w.app(job).delivered(), w.running(job)), (vec![], true));
+    assert_eq!(w.app(shell).kill(pid as i32, SIGCONT), Ok(0));
+    assert_eq!(w.app(job).delivered(), [(10, HANDLER)]);
+    assert_eq!(w.app(shell).wait4(-1, any), Ok((pid, 0xffff)));
+    // A group without a shell above it: only SIGSTOP stops its members.
+    let (top, alone) = (w.app(shell).pid(), w.fork(job));
+    let alone_pid = w.app(alone).pid();
+    w.rt.apps[alone].as_mut().unwrap().sig.kin = signal::Kin { group: alone_pid, session: alone_pid, ..Default::default() }; // setsid
+    assert_eq!(w.app(shell).kill(alone_pid as i32, SIGTSTP), Ok(0));
+    assert_eq!(w.app(job).wait4(-1, any), Ok((0, 0)));
+    assert_eq!(w.app(shell).kill(top as i32, SIGTSTP), Ok(0), "the shell itself, too");
+    assert!(w.rt.apps[shell].as_ref().unwrap().sig.stopped.is_none());
+    assert_eq!(w.app(shell).kill(alone_pid as i32, SIGSTOP), Ok(0));
+    assert_eq!(w.app(job).wait4(-1, any), Ok((alone_pid, SIGSTOP << 8 | 0x7f)));
+    // SIGTERM ends a stopped one when it goes on, SIGKILL at once.
+    assert_eq!(w.app(shell).kill(alone_pid as i32, 15), Ok(0));
+    assert!(w.running(alone));
+    assert_eq!(w.app(shell).kill(alone_pid as i32, SIGCONT), Ok(0));
+    assert_eq!(w.app(job).wait4(-1, any), Ok((alone_pid, 15)));
+    assert_eq!(w.app(shell).kill(pid as i32, SIGSTOP), Ok(0));
+    assert_eq!(w.app(shell).kill(pid as i32, SIGKILL), Ok(0));
+    assert_eq!(w.app(shell).wait4(-1, any), Ok((pid, SIGKILL)));
+    assert_eq!(w.app(shell).wait4(-1, any), Err(ECHILD));
 }
 
 #[test]
@@ -229,7 +279,7 @@ fn limits_from_signal_rs_hold_where_the_runtime_applies_them() {
     // most; a "#!" line that names nothing is refused.
     assert_eq!(signal::timer_ns(1_000), signal::TIMER_MIN);
     assert_eq!(signal::timer_ns(5_000_000), 5_000_000);
-    let kids: Vec<signal::Child> = (0..signal::MAX_CHILDREN as u32).map(|pid| signal::Child { pid, status: Some(0), exit_signal: 17, group: 0, session: 0 }).collect();
+    let kids: Vec<signal::Child> = (0..signal::MAX_CHILDREN as u32).map(|pid| signal::Child { pid, status: Some(0), exit_signal: 17, group: 0, session: 0, change: None }).collect();
     assert!(!signal::room_for_child(&kids) && signal::room_for_child(&kids[1..]));
     assert_eq!(signal::shebang(b"#!/bin/python3 -u\nprint(1)\n"), Some(Ok(("/bin/python3", Some("-u")))));
     assert_eq!(signal::shebang(b"#! \n"), Some(Err(())));

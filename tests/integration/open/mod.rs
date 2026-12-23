@@ -214,6 +214,14 @@ pub struct App {
     pub frame_color: Option<u32>,
 }
 
+impl App {
+    /// syscall.rs `kin`: its group and session as they are (0 is its own pid).
+    pub fn kin(&self) -> signal::Kin {
+        let or_own = |id: u32| if id == 0 { self.pid } else { id };
+        signal::Kin { group: or_own(self.sig.kin.group), session: or_own(self.sig.kin.session), ..self.sig.kin }
+    }
+}
+
 /// The stand-in for runtime/open/mod.rs `Runtime`.
 pub struct Runtime {
     pub k: pool::Kernel,

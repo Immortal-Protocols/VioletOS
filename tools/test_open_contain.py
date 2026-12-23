@@ -88,7 +88,9 @@ check(before(handler, "contain::STATE.serve(index)", "match r.label"),
 calls = [m.end() for m in re.finditer(r"self\.handle_fault\(r\);", mod)]
 check(len(calls) >= 2, "mod.rs: handle_fault call sites not found")
 for at in calls:
-    check(mod[at:at + 80].lstrip().startswith("contain::STATE.done();"), "mod.rs: contain::STATE.done() must follow every handle_fault(r)")
+    # The stop of a process the call asked for is still work for the caller.
+    after = mod[at:at + 120].lstrip().removeprefix("self.settle_stops(false);").lstrip()
+    check(after.startswith("contain::STATE.done();"), "mod.rs: contain::STATE.done() must follow every handle_fault(r)")
 recover = body(mod, "    fn recover(&mut self")
 check("contain::recover(self, served)" in recover, "mod.rs recover(): runs the shipped contain::recover (what tcb_host.rs tests)")
 nothing = recover[recover.index("contain::Verdict::Nothing"):] if "contain::Verdict::Nothing" in recover else ""
