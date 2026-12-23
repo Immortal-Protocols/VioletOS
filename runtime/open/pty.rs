@@ -15,10 +15,10 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-/// Pairs there may be, and that one process tree may hold: each may keep
-/// OUT_CAP of the runtime's heap.
+/// Pairs there may be, and that one app may hold with all its processes: each
+/// may keep OUT_CAP of the runtime's heap.
 pub const MAX_PAIRS: usize = 64;
-pub const MAX_OF_TREE: usize = 32;
+pub const MAX_OF_APP: usize = 32;
 /// The longest line, and all a program finds typed ahead (N_TTY_BUF_SIZE).
 const LINE: usize = 4096;
 /// What was typed past that waits here, not looked at yet, as in Linux's
@@ -258,6 +258,9 @@ pub struct Pair {
     pub number: u32,
     /// The process tree that made it, which alone sees it in /dev/pts.
     tree: u32,
+    /// The account of its app (account.rs): the limit counts by that, for a
+    /// process whose parent has ended is a tree of its own.
+    app: u32,
     locked: bool,
     pub termios: Termios,
     size: [u8; 8],
@@ -316,10 +319,11 @@ fn word(c: u8) -> bool {
 }
 
 impl Pair {
-    fn new(number: u32, tree: u32) -> Pair {
+    fn new(number: u32, tree: u32, app: u32) -> Pair {
         Pair {
             number,
             tree,
+            app,
             locked: true,
             termios: Termios::default(),
             size: [0; 8],
@@ -1142,7 +1146,7 @@ impl Ptys {
         self.pairs.iter().flatten()
     }
     /// Open /dev/ptmx: a new pair, locked, with the lowest free number.
-    pub fn make(&mut self, tree: u32) -> Result<PairRef, i32> {
+    pub fn make(&mut self, tree: u32, app: u32) -> Result<PairRef, i32> {
         // (One that is closed at both ends and has nothing to tell is free before `settle` sees it.)
         for slot in self.pairs.iter_mut() {
             slot.take_if(|p| {
@@ -1150,12 +1154,12 @@ impl Ptys {
                 p.hung && p.slaves == 0 && p.signals.is_empty() && p.left.is_none()
             });
         }
-        let held = self.pairs.iter().flatten().filter(|p| p.borrow().tree == tree).count();
+        let held = self.pairs.iter().flatten().filter(|p| p.borrow().app == app).count();
         let n = self.pairs.iter().position(|p| p.is_none()).unwrap_or(self.pairs.len());
-        if n >= MAX_PAIRS || held >= MAX_OF_TREE {
+        if n >= MAX_PAIRS || held >= MAX_OF_APP {
             return Err(ENOSPC);
         }
-        let pair = Rc::new(RefCell::new(Pair::new(n as u32, tree)));
+        let pair = Rc::new(RefCell::new(Pair::new(n as u32, tree, app)));
         if n == self.pairs.len() {
             self.pairs.push(None);
         }

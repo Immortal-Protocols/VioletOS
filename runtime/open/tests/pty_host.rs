@@ -95,7 +95,7 @@ struct Rig {
 }
 fn rig() -> Rig {
     let mut all = Ptys::default();
-    let pair = all.make(TREE).unwrap();
+    let pair = all.make(TREE, 1).unwrap();
     let mut r = Rig { all, pair, groups: Vec::new() };
     let me = leader(TREE);
     assert_eq!(r.master(&me, TIOCSPTLCK, 0, &0u32.to_le_bytes()), Answer::Value(0));
@@ -551,13 +551,13 @@ fn a_new_pair_is_locked_and_seen_by_its_own_tree() {
     let (me, other) = (leader(TREE), leader(7));
     let mut all = Ptys::default();
     assert!(all.idle());
-    let pair = all.make(TREE).unwrap();
+    let pair = all.make(TREE, 1).unwrap();
     assert_eq!(all.open(&pair, &me, O_RDWR), Err(EIO));
     let mut r = Rig { all, pair, groups: Vec::new() };
     assert_eq!((number(r.master(&me, TIOCGPTLCK, 0, &[])), number(r.master(&me, TIOCGPTN, 0, &[]))), (1, 0));
     r.master(&me, TIOCSPTLCK, 0, &[0; 4]);
     assert_eq!(number(r.master(&me, TIOCGPTLCK, 0, &[])), 0);
-    let second = r.all.make(7).unwrap();
+    let second = r.all.make(7, 2).unwrap();
     assert_eq!((r.all.list(TREE, &me), r.all.list(7, &other)), (vec![0], vec![1]));
     assert!(r.all.seen(0, 7, &other).is_none() && r.all.seen(5, TREE, &me).is_none());
     // Its own terminal is seen wherever the process stands.
@@ -568,25 +568,26 @@ fn a_new_pair_is_locked_and_seen_by_its_own_tree() {
     pair.borrow_mut().close(End::Master);
     r.all.settle();
     assert!(r.all.seen(0, TREE, &me).is_none());
-    assert_eq!(r.all.make(TREE).unwrap().borrow().number, 2, "its slave is still open");
+    assert_eq!(r.all.make(TREE, 1).unwrap().borrow().number, 2, "its slave is still open");
     pair.borrow_mut().close(End::Slave);
     r.all.settle();
-    assert_eq!(r.all.make(TREE).unwrap().borrow().number, 0);
+    assert_eq!(r.all.make(TREE, 1).unwrap().borrow().number, 0);
     second.borrow_mut().close(End::Master);
 }
 
 #[test]
 fn pairs_are_bounded() {
     let mut all = Ptys::default();
-    let held: Vec<_> = (0..MAX_OF_TREE).map(|_| all.make(1).unwrap()).collect();
-    assert_eq!(all.make(1).err(), Some(ENOSPC));
-    let more: Vec<_> = (0..MAX_PAIRS - MAX_OF_TREE).map(|k| all.make(2 + k as u32 / 9).unwrap()).collect();
-    assert_eq!(all.make(99).err(), Some(ENOSPC));
+    // (An app's processes whose parents have ended are trees of their own.)
+    let held: Vec<_> = (0..MAX_OF_APP as u32).map(|k| all.make(100 + k / 5, 1).unwrap()).collect();
+    assert_eq!(all.make(200, 1).err(), Some(ENOSPC));
+    let more: Vec<_> = (0..(MAX_PAIRS - MAX_OF_APP) as u32).map(|k| all.make(2, 2 + k / 9).unwrap()).collect();
+    assert_eq!(all.make(99, 9).err(), Some(ENOSPC));
     held[3].borrow_mut().close(End::Master);
     all.settle();
-    assert_eq!(all.make(99).unwrap().borrow().number, 3);
+    assert_eq!(all.make(99, 9).unwrap().borrow().number, 3);
     held[7].borrow_mut().close(End::Master);
-    assert_eq!(all.make(99).unwrap().borrow().number, 7, "also before anything is settled");
+    assert_eq!(all.make(99, 9).unwrap().borrow().number, 7, "also before anything is settled");
     for p in held.iter().chain(&more) {
         p.borrow_mut().close(End::Master);
     }
@@ -626,7 +627,7 @@ fn a_sessions_leader_gets_the_terminal_it_opens() {
     assert!(r.all.terminal(&stranger).is_none());
     assert_eq!(r.slave(&stranger, TIOCSCTTY, 0, &[]), Answer::Value(EPERM));
     assert_eq!((r.slave(&me, TIOCSCTTY, 0, &[]), r.slave(&child, TIOCSCTTY, 0, &[])), (Answer::Value(0), Answer::Value(EPERM)));
-    let other = r.all.make(TREE).unwrap();
+    let other = r.all.make(TREE, 1).unwrap();
     assert_eq!(r.all.ioctl(&other, End::Slave, &me, true, TIOCSCTTY, 0, None, &|_| None), Answer::Value(EPERM));
     // A child that gives it up is alone in that; the leader gives it up for all.
     assert_eq!(r.slave(&child, TIOCNOTTY, 0, &[]), Answer::Apart);
@@ -768,7 +769,7 @@ fn a_leader_that_ends_leaves_the_terminal() {
 fn the_slaves_end_and_open_again() {
     let me = leader(TREE);
     let mut all = Ptys::default();
-    let pair = all.make(TREE).unwrap();
+    let pair = all.make(TREE, 1).unwrap();
     let mut r = Rig { all, pair: pair.clone(), groups: Vec::new() };
     r.master(&me, TIOCSPTLCK, 0, &[0; 4]);
     // Before anybody opened it nothing is over, and what is typed waits.

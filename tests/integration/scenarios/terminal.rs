@@ -40,7 +40,7 @@ impl Window {
     /// The window and a shell in a session of its own, which opened the slave.
     fn new() -> Window {
         let mut ptys = Ptys::default();
-        let pair = ptys.make(WINDOW).unwrap();
+        let pair = ptys.make(WINDOW, 1).unwrap();
         let table = alloc::vec![line(WINDOW, 0, WINDOW, WINDOW), line(SHELL, WINDOW, SHELL, SHELL)];
         let mut w = Window { ptys, pair, table, waits: WaitSet::default() };
         assert_eq!(w.ioctl(End::Master, WINDOW, TIOCSPTLCK, &0u32.to_le_bytes()), Answer::Value(0));
@@ -258,7 +258,7 @@ fn a_program_that_fills_terminals_holds_no_more_than_pipes_let_it() {
     // tty.rs `room`: what nobody reads counts as an app's pipes do.
     let mut ptys = Ptys::default();
     let me = Caller { pid: SHELL, group: SHELL, session: SHELL, apart: false };
-    let pairs: Vec<PairRef> = (0..pty::MAX_OF_TREE).map(|_| ptys.make(SHELL).unwrap()).collect();
+    let pairs: Vec<PairRef> = (0..pty::MAX_OF_APP).map(|_| ptys.make(SHELL, 1).unwrap()).collect();
     let held = |pairs: &[PairRef]| pairs.iter().map(|p| p.borrow().held_by(End::Slave)).sum::<usize>();
     for pair in &pairs {
         ptys.ioctl(pair, End::Master, &me, true, TIOCSPTLCK, 0, Some(&[0; 4]), &|_| None);
