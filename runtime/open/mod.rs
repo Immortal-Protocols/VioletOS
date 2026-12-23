@@ -1407,12 +1407,12 @@ impl Runtime {
         // Its descriptors close with it: their peers' waits may end.
         self.waits.full();
         let began = sys::now_ns();
-        // Its parent learns its wait status (syscall.rs, processes).
-        self.proc_ended(&app);
         // Close its descriptors before checking whether another mic reader stays
         // active, so an exiting background listener cannot leave MIC_KEEP_ASLEEP set.
         let had_mic = app.fds.iter().flatten().any(|f| matches!(f.borrow().kind, device::Kind::Mic { .. }));
         app.fds.clear();
+        // Its parent learns its wait status (syscall.rs, processes), after the end of its output.
+        self.proc_ended(&app);
         net::vpn_release(app.pid);
         if had_mic {
             self.sync_mic_keep_asleep();

@@ -3644,11 +3644,20 @@ impl Runtime {
         };
         ctx.r[..8].copy_from_slice(&saved[..8]);
         ctx.pc = saved[8];
-        let ctx = if let Wait::Held { result } = w {
+        let over = match w {
+            Wait::Held { result } => Some(result),
+            // What it waits for may be there too: a terminal's hangup comes with
+            // SIGHUP, the end of a child's output with SIGCHLD. The call has seen
+            // that first, as on Linux. (Not while a vfork child calls in its place.)
+            Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Accept { .. } | Wait::Send { .. }
+                if self.deliverable(i, slot) && self.swapped_slot(i).is_none_or(|s| s == slot) => self.ready(i, &w),
+            _ => None,
+        };
+        let ctx = if let Some(result) = over {
             // The call is over: the handler runs, then it returns its answer.
             self.apps[i].as_mut().unwrap().threads[slot].sig.waited();
             if !self.deliverable(i, slot) || self.next_handled(i, slot).is_none() {
-                return;
+                return self.wake(i, slot, result);
             }
             ctx.r[0] = result as u32;
             Some(ctx)
@@ -3656,11 +3665,8 @@ impl Runtime {
             self.interrupted(i, slot, ctx)
         };
         let Some(mut ctx) = ctx else { return };
-        // A terminal's hangup ends a read there and sends SIGHUP: EIO is what
-        // the read gives, as on Linux, once the handler has run. One that waits
-        // for more bytes than have come gives those.
-        let read = if matches!(w, Wait::Read { fd, .. } if self.tty_hung(i, fd)) { Some(EIO) } else { self.tty_partly(i, &w) };
-        if let Some(r) = read {
+        // A terminal's read that waits for more bytes than have come gives those.
+        if let Some(r) = if over.is_none() { self.tty_partly(i, &w) } else { None } {
             (ctx.r[0], ctx.pc) = (r as u32, saved[8]);
         }
         // nanosleep and clock_nanosleep (relative) report the time left.
@@ -4438,7 +4444,7 @@ impl Runtime {
     fn vfork_end(&mut self, i: usize, slot: usize, status: Option<u32>) -> Option<Vfork> {
         let app = self.apps[i].as_mut()?;
         let t = &mut app.threads[slot];
-        let v = *t.sig.vfork.take()?;
+        let mut v = *t.sig.vfork.take()?;
         sys::tcb_suspend(t.tcb);
         t.alive = false;
         // Ended while blocked in a call (a signal): that call is never answered.
@@ -4455,6 +4461,9 @@ impl Runtime {
             self.wake(i, parent, v.pid as i32);
         }
         if let Some(status) = status {
+            // (As `reap`: its descriptors close before its parent hears of it.)
+            v.fds.clear();
+            self.waits.full();
             self.ptys.ended(v.pid);
             self.child_ended(i, v.pid, status, ran);
         }

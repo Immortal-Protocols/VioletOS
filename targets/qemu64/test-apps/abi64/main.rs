@@ -11,7 +11,8 @@
 //! On more than one core: a thread spinning in user code takes a signal sent
 //! to it, fork copies while another thread writes as from one instant, and
 //! another app's fsync does not hold this app's calls. A thread waiting in a
-//! call takes its signal too. A supervisor (the program started again through
+//! call takes its signal too, and one that comes with what the call waits for does
+//! not hide that. A supervisor (the program started again through
 //! /proc/self/exe, in a session of its own) finds what its command started
 //! through /proc and ends the group. A child with one thread spinning and one
 //! writing stops, goes on and ends while it is stopped, as a shell's job does;
@@ -19,7 +20,7 @@
 //! A program in a terminal of its own reads what is typed there and hears of its
 //! ^C; a shell there has a job that stops when it reads from behind, and by ^Z.
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::os::unix::thread::{JoinHandleExt, RawPthread};
@@ -151,6 +152,10 @@ fn main() {
         std::thread::sleep(Duration::from_secs(20));
         std::process::exit(0);
     }
+    if std::env::args().nth(1).as_deref() == Some("soon") {
+        std::thread::sleep(Duration::from_millis(100));
+        std::process::exit(0);
+    }
     if std::env::args().nth(1).as_deref() == Some("shell") {
         shell();
     }
@@ -211,6 +216,7 @@ fn main() {
     println!("abi64: /data marker kept {} read back {}", kept.is_ok(), back.as_deref() == Some(&marker[..]));
     spinner();
     waiter();
+    end_of_output();
     selects();
     let out = Command::new("/proc/self/exe").arg("supervise").output();
     println!("abi64: {}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
@@ -315,6 +321,22 @@ fn waiter() {
     }
     let ended = t.is_finished() && t.join().is_ok_and(|r| r == (-1, std::io::ErrorKind::Interrupted));
     println!("abi64: a thread waiting in a read took its signal {} time and the read ended {}", HITS.load(Ordering::SeqCst) - before, ended);
+}
+
+/// The end of a child ends the read that waits for its output, and sends
+/// SIGCHLD: the read has seen that end, and the handler has run.
+fn end_of_output() {
+    let act = SigAction { flags: 0, ..handler(on_usr1 as *const () as usize) };
+    let before = HITS.load(Ordering::SeqCst);
+    unsafe { sigaction(17, &act, std::ptr::null_mut()) };
+    let child = Command::new("/proc/self/exe").arg("soon").stdout(Stdio::piped()).spawn();
+    let got = child.map(|mut c| {
+        let from = c.stdout.take().map_or(-1, |o| o.into_raw_fd());
+        let got = unsafe { read(from, [0u8; 1].as_mut_ptr().cast(), 1) };
+        (got, HITS.load(Ordering::SeqCst) - before, c.wait().is_ok())
+    });
+    unsafe { signal(17, 0) };
+    println!("abi64: a child's end was the end of its output, and its SIGCHLD ran {}", got.is_ok_and(|g| g == (0, 1, true)));
 }
 
 /// What fx (github.com/vercel-labs/fx) does around a shell command, and
