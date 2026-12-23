@@ -95,6 +95,7 @@ final class HostModel: ObservableObject {
     @Published private(set) var claudeSignInProblem: String?
     @Published private(set) var defaultCloudProvider: CloudProviderDefault = CloudProviderDefault.saved() ?? .codex
     private var chatGPTAccountConnected = false
+    private(set) var cloudAccountGenerations = CloudAccountGenerations()
     private var antigravitySignInAttempt: AntigravitySignIn?
     private var claudeSignInAttempt: ClaudeCodeSignIn?
 
@@ -665,10 +666,27 @@ final class HostModel: ObservableObject {
 
     // MARK: model choices
 
+    /// Retires cached builders and phone app-model sessions bound to `provider` whenever its
+    /// account signs out or changes, across all tenants.
+    func retireCloudSessions(for provider: CloudProviderDefault, invalidateGeneration: Bool = false) {
+        if invalidateGeneration { cloudAccountGenerations.invalidate(provider) }
+        for tenant in tenants.values { tenant.invalidateCloudBuilder(for: provider) }
+        appModel.retireModel(where: { backend in
+            switch (provider, backend) {
+            case (.codex, .codex), (.claude, .claude), (.antigravity, .antigravity): return true
+            default: return false
+            }
+        })
+    }
+
     /// A sign-in check reported ready (the voice worker was started first): whose account it is, then its models.
     func chatGPTConnected(_ account: ChatGPTAccount, client: String?) {
         chatGPTAccountConnected = true
+        let generationChanged = cloudAccountGenerations.update(provider: .codex, signedIn: true, accountKey: account.key)
         modelChoices.signedIn(account, client: client)
+        if generationChanged || modelChoices.accountChanged {
+            retireCloudSessions(for: .codex, invalidateGeneration: !generationChanged)
+        }
         // nothing was said yet, so there is no chat to keep from the new account
         if modelChoices.accountChanged, MacChat.shared.lines.isEmpty, !tenants.values.contains(where: \.hasConversation) {
             modelChoices.newChat()
@@ -683,6 +701,7 @@ final class HostModel: ObservableObject {
     /// Signed out from one chat is signed out for every phone of this profile. Nothing local stops.
     func chatGPTDidSignOut() {
         chatGPTAccountConnected = false
+        retireCloudSessions(for: .codex, invalidateGeneration: true)
         for tenant in tenants.values { tenant.chatGPTSignedOut() }
         if MacChat.shared.status != .signIn { MacChat.shared.signedOut() }
         refreshLocalModels()
@@ -778,7 +797,11 @@ final class HostModel: ObservableObject {
     func antigravityDidSignOut() { applyAntigravity(status: .required, email: nil, notifySignOut: true) }
 
     func antigravityConnected(_ account: ChatGPTAccount, client: String?) {
+        let generationChanged = cloudAccountGenerations.update(provider: .antigravity, signedIn: true, accountKey: account.key)
         modelChoices.antigravitySignedIn(account, client: client)
+        if generationChanged || modelChoices.antigravityAccountChanged {
+            retireCloudSessions(for: .antigravity, invalidateGeneration: !generationChanged)
+        }
         if modelChoices.antigravityAccountChanged {
             if MacChat.shared.lines.isEmpty, !tenants.values.contains(where: \.hasConversation) { modelChoices.newChat() }
             else { tenants.values.forEach { $0.markAntigravityAccountChangedIfRunning() } }
@@ -815,8 +838,11 @@ final class HostModel: ObservableObject {
                 antigravityConnected(ChatGPTAccount(email: email, workspace: nil), client: nil)
                 if !wasSignedIn && MacChat.shared.cloudProvider == .antigravity { MacChat.shared.signedInElsewhere() }
             }
-        } else if notifySignOut, MacChat.shared.cloudProvider == .antigravity, MacChat.shared.status != .signIn {
-            MacChat.shared.signedOut()
+        } else if notifySignOut || wasSignedIn {
+            retireCloudSessions(for: .antigravity, invalidateGeneration: true)
+            if notifySignOut, MacChat.shared.cloudProvider == .antigravity, MacChat.shared.status != .signIn {
+                MacChat.shared.signedOut()
+            }
         }
         let tenantLogin = isLocalOnlyMode ? nil : login
         for tenant in tenants.values {
@@ -913,7 +939,11 @@ final class HostModel: ObservableObject {
     func claudeDidSignOut() { applyClaude(status: .required, email: nil, notifySignOut: true) }
 
     func claudeConnected(_ account: ChatGPTAccount, client: String?) {
+        let generationChanged = cloudAccountGenerations.update(provider: .claude, signedIn: true, accountKey: account.key)
         modelChoices.claudeSignedIn(account, client: client)
+        if generationChanged || modelChoices.claudeAccountChanged {
+            retireCloudSessions(for: .claude, invalidateGeneration: !generationChanged)
+        }
         if modelChoices.claudeAccountChanged {
             if MacChat.shared.lines.isEmpty, !tenants.values.contains(where: \.hasConversation) { modelChoices.newChat() }
             else { tenants.values.forEach { $0.markClaudeAccountChangedIfRunning() } }
@@ -950,8 +980,11 @@ final class HostModel: ObservableObject {
                 claudeConnected(ChatGPTAccount(email: email, workspace: nil), client: nil)
                 if !wasSignedIn && MacChat.shared.cloudProvider == .claude { MacChat.shared.signedInElsewhere() }
             }
-        } else if notifySignOut, MacChat.shared.cloudProvider == .claude, MacChat.shared.status != .signIn {
-            MacChat.shared.signedOut()
+        } else if notifySignOut || wasSignedIn {
+            retireCloudSessions(for: .claude, invalidateGeneration: true)
+            if notifySignOut, MacChat.shared.cloudProvider == .claude, MacChat.shared.status != .signIn {
+                MacChat.shared.signedOut()
+            }
         }
         let tenantLogin = isLocalOnlyMode ? nil : login
         for tenant in tenants.values {

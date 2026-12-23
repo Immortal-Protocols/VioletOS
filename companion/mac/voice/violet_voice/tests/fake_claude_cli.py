@@ -40,6 +40,7 @@ def main():
     except Exception:
         mcp_servers = {}
     violet_mcp = mcp_servers.get("violet")
+    turn_count = 0
 
     for line in sys.stdin:
         line = line.strip()
@@ -74,6 +75,17 @@ def main():
                         },
                     },
                 })
+            elif sub == "mcp_set_servers":
+                servers = req.get("servers") or {}
+                violet_mcp = servers.get("violet")
+                emit({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": req_id,
+                        "response": {"added": list(servers.keys()), "removed": [], "errors": {}},
+                    },
+                })
             elif sub == "set_model":
                 current_model = req.get("model") or current_model
                 emit({"type": "control_response", "response": {"subtype": "success", "request_id": req_id, "response": {"model": current_model}}})
@@ -87,10 +99,51 @@ def main():
             else:
                 emit({"type": "control_response", "response": {"subtype": "error", "request_id": req_id, "error": f"Unknown subtype {sub}"}})
         elif mtype == "user":
+            turn_count += 1
             content = ((msg.get("message") or {}).get("content")) or []
             text = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
             if "TRIGGER_EXIT" in text:
                 sys.exit(1)
+            if "TRIGGER_ARGV_CHECK" in text:
+                leaked = any("bearer" in a.lower() or "authorization" in a.lower() for a in sys.argv[1:])
+                reply = f"ARGV_CLEAN:{'false' if leaked else 'true'}"
+                emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": reply}}})
+                emit({"type": "result", "subtype": "success", "is_error": False, "result": reply})
+                continue
+            if "TRIGGER_PID" in text:
+                reply = f"PID:{os.getpid()} TURNS:{turn_count} TEXT:{text}"
+                emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": reply}}})
+                emit({"type": "result", "subtype": "success", "is_error": False, "result": reply})
+                continue
+            if "TRIGGER_SLOW_REPLY" in text:
+                marker = os.environ.get("FAKE_CLAUDE_SLOW_MARKER")
+                if marker:
+                    with open(marker, "w") as f:
+                        f.write(str(os.getpid()))
+                __import__("time").sleep(0.5)
+                reply = "LATE_CANCELLED_REPLY"
+                emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": reply}}})
+                emit({"type": "result", "subtype": "success", "is_error": False, "result": reply})
+                continue
+            if "TRIGGER_DENIED_TOOLS" in text:
+                results = []
+                for idx, (tname, tinput) in enumerate([
+                    ("mcp__violet__unregistered_tool", {}),
+                    ("Read", {"file_path": "/etc/passwd"}),
+                ]):
+                    emit({
+                        "type": "control_request",
+                        "request_id": f"deny-{idx}",
+                        "request": {"subtype": "can_use_tool", "tool_name": tname, "input": tinput},
+                    })
+                    perm_line = sys.stdin.readline()
+                    perm = json.loads(perm_line) if perm_line else {}
+                    behavior = (((perm.get("response") or {}).get("response")) or {}).get("behavior")
+                    results.append(f"{tname}={behavior}")
+                reply = "DENY_CHECK:" + ",".join(results)
+                emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": reply}}})
+                emit({"type": "result", "subtype": "success", "is_error": False, "result": reply})
+                continue
             if "TRIGGER_UNAUTHORIZED_MCP" in text and violet_mcp:
                 req = urllib.request.Request(
                     violet_mcp["url"],

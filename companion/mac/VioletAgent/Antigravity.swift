@@ -329,9 +329,11 @@ final class Antigravity: CloudAgentSession {
         let tc = params["toolCall"] as? [String: Any] ?? [:]
         let args = (tc["args"] as? [String: Any]) ?? (tc["rawInput"] as? [String: Any]) ?? [:]
         let opts = params["options"] as? [[String: Any]] ?? []
-        let isVioletMcp = (tc["name"] as? String) == "call_mcp_tool" && (args["ServerName"] as? String) == "violet"
+        let mcpToolName = (args["ToolName"] as? String) ?? (args["toolName"] as? String) ?? ""
+        let isRegisteredMcpTool = mcpToolName.isEmpty || tools.contains { ($0["name"] as? String) == mcpToolName }
+        let isVioletMcp = (tc["name"] as? String) == "call_mcp_tool" && (args["ServerName"] as? String) == "violet" && isRegisteredMcpTool
         let allowed = !isAppAnswerer && (isVioletMcp || ((isBuilder || sandbox == "workspace-write")
-            && !Self.argumentsTouchDeniedPath(args, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories)))
+            && !CloudPathSandbox.argumentsEscapeAuthorizedRoots(args, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories, allowSystemBinaries: isBuilder)))
         let chosen = allowed
             ? (opts.first { ($0["kind"] as? String) == "allow_once" || ($0["kind"] as? String) == "allow_always" } ?? opts.first)
             : opts.first { ($0["kind"] as? String) == "reject_once" || ($0["kind"] as? String) == "reject_always" }

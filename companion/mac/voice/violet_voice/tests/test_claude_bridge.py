@@ -158,6 +158,27 @@ class ClaudeBridgeTests(unittest.TestCase):
         deltas = "".join(e["delta"] for e in seen if e.get("event") == "delta")
         self.assertIn('TOOL:{"apps":["chess"]}', deltas)
 
+    def test_mcp_auth_not_in_cli_args_and_unregistered_tools_denied(self):
+        client = self._spawn()
+        tools = [{
+            "name": "find_apps",
+            "description": "Search apps",
+            "inputSchema": {"type": "object", "properties": {}},
+        }]
+        client.request("open", "conversation", cwd=self.tmpdir.name, model="sonnet", modelPerTurn=True, instructions="", tools=tools)
+
+        client.request("submit", "conversation", text="TRIGGER_ARGV_CHECK", route={"model": "sonnet", "effort": "low"})
+        done, seen = self._wait_event("done")
+        self.assertEqual(done["turn"]["status"], "completed")
+        deltas = "".join(e["delta"] for e in seen if e.get("event") == "delta")
+        self.assertEqual(deltas, "ARGV_CLEAN:true")
+
+        client.request("submit", "conversation", text="TRIGGER_DENIED_TOOLS", route={"model": "sonnet", "effort": "low"})
+        done2, seen2 = self._wait_event("done")
+        self.assertEqual(done2["turn"]["status"], "completed")
+        deltas2 = "".join(e["delta"] for e in seen2 if e.get("event") == "delta")
+        self.assertEqual(deltas2, "DENY_CHECK:mcp__violet__unregistered_tool=deny,Read=deny")
+
     def test_voice_server_wires_claude_assistant(self):
         stub = types.ModuleType("violet_voice.transport")
         stub.PhoneTransport = type("PhoneTransport", (), {"__init__": lambda self, *a, **kw: None})

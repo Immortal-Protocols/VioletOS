@@ -357,10 +357,19 @@ enum CloudProviderDefault: String, Codable, CaseIterable, Equatable, Sendable {
     }
 }
 
-enum AppBuilderChoice {
+enum AppBuilderChoice: Equatable, Sendable {
     case local, codex, claude, antigravity
 
     static let preferenceKey = "models.useLocalAppBuilder"
+
+    var cloudProvider: CloudProviderDefault? {
+        switch self {
+        case .codex: return .codex
+        case .claude: return .claude
+        case .antigravity: return .antigravity
+        case .local: return nil
+        }
+    }
 
     static func select(signedIn: Bool, preferLocal: Bool) -> Self {
         signedIn && !preferLocal ? .codex : .local
@@ -384,6 +393,74 @@ enum AppBuilderChoice {
         case .claude: return .claude
         case .antigravity: return .antigravity
         }
+    }
+}
+
+/// Tracks per-provider account generations so cached cloud sessions (app builders and phone
+/// app-question answerers) are invalidated on sign-out or account switches across all providers.
+struct CloudAccountGenerations: Equatable, Sendable {
+    private var generations: [CloudProviderDefault: UInt64] = [:]
+    private var accounts: [CloudProviderDefault: String] = [:]
+
+    func generation(for provider: CloudProviderDefault) -> UInt64 {
+        generations[provider] ?? 0
+    }
+
+    /// Records the current signed-in identity for `provider`.
+    /// Returns `true` if the generation advanced (caller must retire cached sessions for `provider`).
+    @discardableResult
+    mutating func update(provider: CloudProviderDefault, signedIn: Bool, accountKey: String?) -> Bool {
+        let normalized: String? = signedIn
+            ? {
+                let trimmed = accountKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return trimmed.isEmpty ? "__signed_in__" : trimmed
+            }()
+            : nil
+        let previous = accounts[provider]
+        guard previous != normalized else { return false }
+        if let normalized {
+            accounts[provider] = normalized
+        } else {
+            accounts.removeValue(forKey: provider)
+        }
+        if previous != nil || !signedIn {
+            generations[provider, default: 0] &+= 1
+            return true
+        }
+        return false
+    }
+
+    /// Unconditionally invalidates `provider` (e.g. explicit sign-out or `account_changed` refusal).
+    mutating func invalidate(_ provider: CloudProviderDefault) {
+        accounts.removeValue(forKey: provider)
+        generations[provider, default: 0] &+= 1
+    }
+}
+
+/// Pure lifecycle policy tying a cached cloud builder session to its provider, target arch,
+/// and account generation so stale builders are never reused across sign-out or account changes.
+struct BuilderSessionReusePolicy: Equatable, Sendable {
+    let provider: AppBuilderChoice
+    let architecture: String
+    let accountGeneration: UInt64
+
+    func canReuse(
+        requestedChoice: AppBuilderChoice,
+        requestedArchitecture: String,
+        currentGeneration: UInt64,
+        hasLiveThread: Bool,
+        isSignedIn: Bool
+    ) -> Bool {
+        guard requestedChoice != .local else { return false }
+        return requestedChoice == provider
+            && requestedArchitecture == architecture
+            && currentGeneration == accountGeneration
+            && hasLiveThread
+            && isSignedIn
+    }
+
+    func shouldRetireAfterBuild(currentGeneration: UInt64, forced: Bool) -> Bool {
+        forced || currentGeneration != accountGeneration
     }
 }
 

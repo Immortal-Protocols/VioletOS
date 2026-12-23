@@ -220,9 +220,11 @@ final class AgentModel: ObservableObject {
             if runMissions { runQueuedMission() }
         } else if signedOut {
             workerSignedOut = true
+            invalidateCloudBuilder(for: .claude)
             syncPreferredAppBackend()
             if typedChat.cloudProvider == .claude, typedChat.status != .signIn { typedChat.signedOut() }
         } else {
+            if activeClaudeLogin == nil { invalidateCloudBuilder(for: .claude) }
             syncPreferredAppBackend()
         }
         sendChatModels()
@@ -245,9 +247,11 @@ final class AgentModel: ObservableObject {
             if runMissions { runQueuedMission() }
         } else if signedOut {
             workerSignedOut = true
+            invalidateCloudBuilder(for: .antigravity)
             syncPreferredAppBackend()
             if typedChat.cloudProvider == .antigravity, typedChat.status != .signIn { typedChat.signedOut() }
         } else {
+            if activeAntigravityLogin == nil { invalidateCloudBuilder(for: .antigravity) }
             syncPreferredAppBackend()
         }
         sendChatModels()
@@ -307,6 +311,7 @@ final class AgentModel: ObservableObject {
         activeLogin = nil
         appCodex = nil
         workerSignedOut = true
+        invalidateCloudBuilder(for: .codex)
         if typedChat.status != .signIn { typedChat.signedOut() }
         sendChatModels()
     }
@@ -349,6 +354,11 @@ final class AgentModel: ObservableObject {
             if why == .loginRequired {
                 codexSignIn = .required
                 workerSignedOut = true
+                host.retireCloudSessions(for: .codex, invalidateGeneration: true)
+            }
+            if why == .accountChanged {
+                workerAccountChanged = true
+                host.retireCloudSessions(for: .codex, invalidateGeneration: true)
             }
             if why.holdsQueue { holdQueues() }
         } else if backendKind == .antigravity, !failure.phoneTask {
@@ -357,10 +367,12 @@ final class AgentModel: ObservableObject {
                 antigravitySignIn = .required
                 activeAntigravityLogin = nil
                 workerSignedOut = true
+                host.retireCloudSessions(for: .antigravity, invalidateGeneration: true)
                 sendChatModels()
             }
             if why == .accountChanged {
                 workerAccountChanged = true
+                host.retireCloudSessions(for: .antigravity, invalidateGeneration: true)
             }
             if why.holdsQueue { holdQueues() }
         } else if backendKind == .claude, !failure.phoneTask {
@@ -369,10 +381,12 @@ final class AgentModel: ObservableObject {
                 claudeSignIn = .required
                 activeClaudeLogin = nil
                 workerSignedOut = true
+                host.retireCloudSessions(for: .claude, invalidateGeneration: true)
                 sendChatModels()
             }
             if why == .accountChanged {
                 workerAccountChanged = true
+                host.retireCloudSessions(for: .claude, invalidateGeneration: true)
             }
             if why.holdsQueue { holdQueues() }
         }
@@ -600,9 +614,11 @@ final class AgentModel: ObservableObject {
     /// the ChatGPT sign-in open in the browser
     private var browserLogin: ChatGPTSignIn?
     private var refreshBuilderAfterBuild = false
-    /// Optional cloud app builder (`Codex` or `Antigravity`).
+    private var retireBuilderAfterBuild = false
+    /// Optional cloud app builder (`Codex`, `ClaudeCode`, or `Antigravity`).
     private var builder: (any CloudAgentSession)?
     private var builderProvider: AppBuilderChoice?
+    private var builderLease: BuilderSessionReusePolicy?
     private var activeAntigravityLogin: AntigravityLogin?
     private var activeClaudeLogin: ClaudeCodeLogin?
     private var accountCheck: Codex?
@@ -1516,7 +1532,7 @@ final class AgentModel: ObservableObject {
         modelNotice = nil
         handsetHeld = false
         // a worker on an older client, or signed in as someone else, cannot open this chat: the new one brings its own
-        let replace = (backendKind == .codex || backendKind == .antigravity) && agent is VoiceAgent && (needsNewChatFor != nil || workerAccountChanged)
+        let replace = (backendKind == .codex || backendKind == .claude || backendKind == .antigravity) && agent is VoiceAgent && (needsNewChatFor != nil || workerAccountChanged)
         needsNewChatFor = nil
         workerAccountChanged = false
         if replace, !handsetTypedPeer { restartForNewChat = true }
@@ -1897,22 +1913,52 @@ final class AgentModel: ObservableObject {
         )
     }
 
+    private func builderAccountGeneration(for choice: AppBuilderChoice) -> UInt64 {
+        choice.cloudProvider.map { host.cloudAccountGenerations.generation(for: $0) } ?? 0
+    }
+
+    private func isBuilderSignedIn(for choice: AppBuilderChoice) -> Bool {
+        switch choice {
+        case .codex: return activeLogin != nil
+        case .claude: return activeClaudeLogin != nil
+        case .antigravity: return activeAntigravityLogin != nil
+        case .local: return false
+        }
+    }
+
+    /// Retires a cached cloud builder when its provider signs out or switches accounts.
+    /// An idle builder is stopped immediately; an active build retires its builder as soon as it finishes.
+    func invalidateCloudBuilder(for provider: CloudProviderDefault) {
+        guard builderLease?.provider.cloudProvider == provider || builderProvider?.cloudProvider == provider else { return }
+        if building == nil {
+            reapBuilder()
+        } else {
+            retireBuilderAfterBuild = true
+        }
+    }
+
     private var useCloudBuilder: Bool {
-        guard let choice = building?.choice, choice == builderProvider, builder?.thread != nil else { return false }
-        return (choice == .codex && activeLogin != nil)
-            || (choice == .claude && activeClaudeLogin != nil)
-            || (choice == .antigravity && activeAntigravityLogin != nil)
+        guard let choice = building?.choice, let lease = builderLease else { return false }
+        return lease.canReuse(
+            requestedChoice: choice,
+            requestedArchitecture: pythonArch,
+            currentGeneration: builderAccountGeneration(for: choice),
+            hasLiveThread: builder?.thread != nil,
+            isSignedIn: isBuilderSignedIn(for: choice)
+        )
     }
 
     private func reapBuilder() {
         idleBuilder?.cancel()
         idleBuilder = nil
+        retireBuilderAfterBuild = false
         builder?.stop()
         localBuilder?.stop()
         builderServer?.stop()
         builderServer = nil
         builder = nil
         builderProvider = nil
+        builderLease = nil
         localBuilder = nil
         builderArch = nil
         localCompletion = nil
@@ -2055,10 +2101,16 @@ final class AgentModel: ObservableObject {
             guard let self, let builder, self.builder === builder else { return }
             self.builder = nil
             self.builderProvider = nil
+            self.builderLease = nil
             if self.building?.running == true { self.buildEnded(false) }
         }
         self.builder = builder
         self.builderProvider = providerChoice
+        self.builderLease = BuilderSessionReusePolicy(
+            provider: providerChoice,
+            architecture: architecture,
+            accountGeneration: builderAccountGeneration(for: providerChoice)
+        )
         builder.onLog = { [weak self] s in self?.log(s) }
         builder.onMessage = { [weak self, weak builder] _, text in
             guard let self, let builder, self.builder === builder else { return }
@@ -2958,8 +3010,15 @@ final class AgentModel: ObservableObject {
     private func runBuild(_ id: UUID) {
         let arch = pythonArch
         guard let choice = building?.choice else { return }
+        let canReuseCloud = choice != .local && (builderLease?.canReuse(
+            requestedChoice: choice,
+            requestedArchitecture: arch,
+            currentGeneration: builderAccountGeneration(for: choice),
+            hasLiveThread: builder?.thread != nil,
+            isSignedIn: isBuilderSignedIn(for: choice)
+        ) ?? false)
         let switchingBuilder = (choice == .local && builder != nil)
-            || (choice != .local && (builderServer != nil || (builder != nil && builderProvider != choice)))
+            || (choice != .local && (builderServer != nil || (builder != nil && !canReuseCloud)))
         if builderArch != arch || switchingBuilder || (localBuilder != nil && builderServer?.ready != true) {
             reapBuilder()
         }
@@ -2973,9 +3032,18 @@ final class AgentModel: ObservableObject {
             }
             if let mission = current.mission { self.log("building app mission #\(mission)") }
             else { self.log("build \(current.task): \(current.request)") }
-            if self.useCloudBuilder { self.builder?.say(current.request, refused: nil) }
-            else if current.choice == .local, let local = self.localBuilder, local.ready { local.build(current.request) }
-            else { self.buildEnded(false) }
+            if current.choice != .local {
+                guard self.useCloudBuilder else {
+                    self.builderReply = "The cloud account changed before the build started."
+                    self.reapBuilder()
+                    return self.buildEnded(false)
+                }
+                self.builder?.say(current.request, refused: nil)
+            } else if let local = self.localBuilder, local.ready {
+                local.build(current.request)
+            } else {
+                self.buildEnded(false)
+            }
         }
         if choice == .codex {
             guard let login = activeLogin else { return ready("Sign in to ChatGPT to build this app.") }
@@ -3059,11 +3127,18 @@ final class AgentModel: ObservableObject {
             return
         }
         defer { runQueuedMission() }
-        let idle = DispatchWorkItem { [weak self] in
-            if self?.building == nil { self?.reapBuilder() }
+        let staleBuilder = builderLease.map {
+            $0.shouldRetireAfterBuild(currentGeneration: builderAccountGeneration(for: $0.provider), forced: retireBuilderAfterBuild)
+        } ?? retireBuilderAfterBuild
+        if staleBuilder {
+            reapBuilder()
+        } else {
+            let idle = DispatchWorkItem { [weak self] in
+                if self?.building == nil { self?.reapBuilder() }
+            }
+            idleBuilder = idle
+            DispatchQueue.main.asyncAfter(deadline: .now() + 600, execute: idle)
         }
-        idleBuilder = idle
-        DispatchQueue.main.asyncAfter(deadline: .now() + 600, execute: idle)
         let reply = builderReply.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanReply = Self.stripURLs(reply)
         let installed = b.install?.ok == true

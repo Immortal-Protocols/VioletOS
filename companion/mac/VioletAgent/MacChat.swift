@@ -262,15 +262,22 @@ final class MacChat: ObservableObject {
         let s: any CloudAgentSession
         let startSession: (@escaping (Bool) -> Void, @escaping (String?) -> Void) -> Void
         let onConnected: () -> Void
+        let chatDeniedDirectories: [URL] = [
+            codexHome,
+            AppDelegate.shared.support.deletingLastPathComponent(),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot"),
+        ]
         if isAntigravity {
             let login = AntigravityLogin(binary: binary)
             let a = Antigravity("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: tools, sandbox: chatSandbox, effort: first.effort)
+            a.deniedDirectories = chatDeniedDirectories
             s = a
             startSession = { acct, ready in a.start(login: login, account: acct, ready: ready) }
             onConnected = { AppDelegate.shared.antigravityConnected(ChatGPTAccount(email: a.accountEmail, workspace: nil), client: a.clientVersion) }
         } else if isClaude {
             let login = ClaudeCodeLogin(binary: binary)
             let c = ClaudeCode("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: tools, sandbox: chatSandbox, effort: first.effort)
+            c.deniedDirectories = chatDeniedDirectories
             s = c
             startSession = { acct, ready in c.start(login: login, account: acct, ready: ready) }
             onConnected = { AppDelegate.shared.claudeConnected(ChatGPTAccount(email: c.accountEmail, workspace: nil), client: c.clientVersion) }

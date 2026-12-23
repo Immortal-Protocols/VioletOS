@@ -7,8 +7,9 @@ import Security
 /// Authenticated loopback-only HTTP MCP server exposing Violet's dynamic tools to CLI cloud agents.
 final class LoopbackMCPServer {
     private let queue = DispatchQueue(label: "violet.cloud.mcp", qos: .userInitiated)
+    private let tokenLock = NSLock()
     private let tools: [[String: Any]]
-    private let token: String
+    private var token: String?
     private let onTool: (String, [String: Any], @escaping ([String: Any]) -> Void) -> Void
     private var listener: NWListener?
     private(set) var port: UInt16 = 0
@@ -21,22 +22,28 @@ final class LoopbackMCPServer {
         token = bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// ACP-style MCP server config (`headers` array) for `agy acp`.
+    private var activeToken: String? {
+        tokenLock.lock(); defer { tokenLock.unlock() }
+        return token
+    }
+
+    /// Retires the session bearer credential immediately so no further requests can authenticate.
+    func retireToken() {
+        tokenLock.lock(); token = nil; tokenLock.unlock()
+    }
+
+    /// ACP-style MCP server config (`headers` array) for `agy acp` over private stdin.
     var acpConfig: [String: Any]? {
-        guard port > 0 else { return nil }
+        guard port > 0, let token = activeToken else { return nil }
         return ["type": "http", "name": "violet", "url": "http://127.0.0.1:\(port)/mcp",
                 "headers": [["name": "Authorization", "value": "Bearer \(token)"]]]
     }
 
-    /// Claude Code `--mcp-config` JSON string (`headers` dictionary).
-    var claudeConfigJSON: String {
-        let servers: [String: Any] = port > 0
-            ? ["violet": ["type": "http", "url": "http://127.0.0.1:\(port)/mcp",
-                          "headers": ["Authorization": "Bearer \(token)"]]]
-            : [:]
-        guard let data = try? JSONSerialization.data(withJSONObject: ["mcpServers": servers]),
-              let text = String(data: data, encoding: .utf8) else { return #"{"mcpServers":{}}"# }
-        return text
+    /// Claude Code `mcp_set_servers` server map delivered over private stdin (never CLI arguments).
+    var claudeServersConfig: [String: Any]? {
+        guard port > 0, let token = activeToken else { return nil }
+        return ["violet": ["type": "http", "url": "http://127.0.0.1:\(port)/mcp",
+                           "headers": ["Authorization": "Bearer \(token)"]]]
     }
 
     func start(ready: @escaping (Bool) -> Void) {
@@ -63,7 +70,7 @@ final class LoopbackMCPServer {
         } catch { ready(false) }
     }
 
-    func stop() { listener?.cancel(); listener = nil; port = 0 }
+    func stop() { retireToken(); listener?.cancel(); listener = nil; port = 0 }
 
     private func accept(_ conn: NWConnection) {
         conn.start(queue: queue)
@@ -120,7 +127,7 @@ final class LoopbackMCPServer {
 
     private func handleHTTP(_ conn: NWConnection, _ header: String, _ body: Data) {
         guard (header.split(separator: "\r\n").first ?? "").hasPrefix("POST /mcp ") else { return sendHTTP(conn, 404) }
-        guard let auth = Self.header(header, "authorization"), Self.safeEqual(auth, "Bearer \(token)") else { return sendHTTP(conn, 401) }
+        guard let expected = activeToken, let auth = Self.header(header, "authorization"), Self.safeEqual(auth, "Bearer \(expected)") else { return sendHTTP(conn, 401) }
         guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any], let method = json["method"] as? String else { return sendHTTP(conn, 400) }
         if method.hasPrefix("notifications/") { return sendHTTP(conn, 202) }
         let id = json["id"] ?? NSNull(), params = json["params"] as? [String: Any] ?? [:]
@@ -166,41 +173,136 @@ final class LoopbackMCPServer {
     }
 }
 
-/// Symlink-aware path sandbox blocking tool calls that reference denied directories (credentials, sibling workspaces, etc.).
+/// Symlink-aware authorized-root confinement and default-deny tool authorization for CLI cloud providers.
 enum CloudPathSandbox {
-    static func argumentsTouchDeniedPath(_ value: Any, workspace: URL, additionalWriteRoots: [URL], deniedDirectories: [URL]) -> Bool {
-        guard !deniedDirectories.isEmpty else { return false }
-        let allowed = ([workspace] + additionalWriteRoots).flatMap { [$0.standardizedFileURL.path, $0.resolvingSymlinksInPath().standardizedFileURL.path] }
-        let denied = deniedDirectories.flatMap { [$0.standardizedFileURL.path, $0.resolvingSymlinksInPath().standardizedFileURL.path] }
-        func under(_ p: String, _ root: String) -> Bool { p == root || p.hasPrefix(root + "/") }
-        func resolveAncestors(_ url: URL) -> String {
-            var cur = url.standardizedFileURL, tail: [String] = []
-            while !FileManager.default.fileExists(atPath: cur.path) {
-                let parent = cur.deletingLastPathComponent(); if parent.path == cur.path { break }
-                tail.append(cur.lastPathComponent); cur = parent
+    enum ClaudeToolMode: Equatable {
+        case appAnswerer
+        case readOnly
+        case macChatWorkspace
+        case builder
+    }
+
+    static let requiredPathTools: Set<String> = ["Read", "Edit", "Write", "MultiEdit"]
+    static let optionalPathTools: Set<String> = ["Glob", "Grep", "LS"]
+    private static let allowedSystemBinaryPrefixes = ["/usr/bin/", "/bin/", "/opt/homebrew/bin/", "/usr/local/bin/"]
+    private static let allowedSystemFiles: Set<String> = ["/dev/null"]
+
+    static func effectiveDeniedDirectories(_ deniedDirectories: [URL]) -> [URL] {
+        var out = deniedDirectories
+        out.append(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot"))
+        return out
+    }
+
+    static func normalizedAuthorizedRoots(workspace: URL, additionalWriteRoots: [URL]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for url in [workspace] + additionalWriteRoots {
+            for p in [url.standardizedFileURL.path, resolveAncestors(url)] where seen.insert(p).inserted {
+                out.append(p)
             }
-            var res = cur.resolvingSymlinksInPath().standardizedFileURL
-            for part in tail.reversed() { res.appendPathComponent(part) }
-            return res.standardizedFileURL.path
         }
-        func isDenied(_ raw: String) -> Bool {
-            let exp = (raw as NSString).expandingTildeInPath
-            let url: URL
-            if exp.hasPrefix("/") { url = URL(fileURLWithPath: exp) }
-            else if raw.contains("/") || raw == ".." { url = workspace.appendingPathComponent(exp) }
-            else { return false }
-            return [url.standardizedFileURL.path, resolveAncestors(url)].contains { c in
-                !allowed.contains { under(c, $0) } && denied.contains { under(c, $0) }
+        return out
+    }
+
+    static func normalizedDeniedRoots(deniedDirectories: [URL]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for url in effectiveDeniedDirectories(deniedDirectories) {
+            for p in [url.standardizedFileURL.path, resolveAncestors(url)] where seen.insert(p).inserted {
+                out.append(p)
             }
         }
+        return out
+    }
+
+    private static func under(_ path: String, _ root: String) -> Bool {
+        if root == "/" { return path.hasPrefix("/") }
+        return path == root || path.hasPrefix(root + "/")
+    }
+
+    private static func resolveAncestors(_ url: URL) -> String {
+        var cur = url.standardizedFileURL, tail: [String] = []
+        while !FileManager.default.fileExists(atPath: cur.path) {
+            let parent = cur.deletingLastPathComponent()
+            if parent.path == cur.path { break }
+            tail.append(cur.lastPathComponent)
+            cur = parent
+        }
+        var res = cur.resolvingSymlinksInPath().standardizedFileURL
+        for part in tail.reversed() { res.appendPathComponent(part) }
+        return res.standardizedFileURL.path
+    }
+
+    /// Returns true iff `rawPath` (both standardized and symlink-resolved) stays strictly within
+    /// `workspace` or `additionalWriteRoots` and is not inside any narrower `deniedDirectories` (or `~/.chariot`).
+    static func isPathAuthorized(_ rawPath: String, workspace: URL, additionalWriteRoots: [URL], deniedDirectories: [URL]) -> Bool {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0"), !trimmed.contains("://") else { return false }
+        let exp = (trimmed as NSString).expandingTildeInPath
+        let url = exp.hasPrefix("/") ? URL(fileURLWithPath: exp) : workspace.appendingPathComponent(exp)
+        let allowed = normalizedAuthorizedRoots(workspace: workspace, additionalWriteRoots: additionalWriteRoots)
+        let denied = normalizedDeniedRoots(deniedDirectories: deniedDirectories)
+        func permitted(_ candidate: String) -> Bool {
+            guard let bestAllowed = allowed.filter({ under(candidate, $0) }).map(\.count).max() else { return false }
+            if let bestDenied = denied.filter({ under(candidate, $0) }).map(\.count).max(), bestDenied >= bestAllowed {
+                return false
+            }
+            return true
+        }
+        return permitted(url.standardizedFileURL.path) && permitted(resolveAncestors(url))
+    }
+
+    private static func isAllowedSystemBinary(_ token: String, denied: [String]) -> Bool {
+        guard token.hasPrefix("/"), !token.contains(".."), !token.contains("\0") else { return false }
+        if allowedSystemFiles.contains(token) { return true }
+        guard allowedSystemBinaryPrefixes.contains(where: { token.hasPrefix($0) }) else { return false }
+        let resolved = resolveAncestors(URL(fileURLWithPath: token))
+        return !denied.contains { under(resolved, $0) }
+    }
+
+    /// Returns true if any path-like value inside `value` escapes the authorized roots or touches a denied directory.
+    static func argumentsEscapeAuthorizedRoots(
+        _ value: Any,
+        workspace: URL,
+        additionalWriteRoots: [URL],
+        deniedDirectories: [URL],
+        allowSystemBinaries: Bool = false
+    ) -> Bool {
+        let denied = normalizedDeniedRoots(deniedDirectories: deniedDirectories)
+        let trim = CharacterSet(charactersIn: "\"'`;,()[]{}")
+        let redirPrefix = CharacterSet(charactersIn: "<>&0123456789")
+
+        func tokenEscapes(_ rawToken: String) -> Bool {
+            var c = rawToken.trimmingCharacters(in: trim)
+            if c.isEmpty || c.contains("://") { return false }
+            if c.hasPrefix(">") || c.hasPrefix("<") || c.hasPrefix("1>") || c.hasPrefix("2>") || c.hasPrefix("&>") {
+                c = String(c.drop(while: { ch in ch.unicodeScalars.allSatisfy { redirPrefix.contains($0) } })).trimmingCharacters(in: trim)
+            }
+            guard !c.isEmpty else { return false }
+            if c.hasPrefix("/") || c.hasPrefix("~") || c == ".." || c.contains("../") || c.contains("/..") || c.contains("/") {
+                if allowSystemBinaries && isAllowedSystemBinary(c, denied: denied) { return false }
+                return !isPathAuthorized(c, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories)
+            }
+            // Catch a bare filename inside workspace that is a symlink pointing outside authorized roots.
+            let candidate = workspace.appendingPathComponent(c)
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
+               attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                return !isPathAuthorized(c, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories)
+            }
+            return false
+        }
+
         func inspect(_ node: Any) -> Bool {
             if let s = node as? String {
-                if isDenied(s) { return true }
-                let trim = CharacterSet(charactersIn: "\"'`;,()[]{}")
+                if s.contains("\0") { return true }
+                if !s.contains(where: \.isWhitespace) && tokenEscapes(s) { return true }
                 for tok in s.split(whereSeparator: \.isWhitespace) {
-                    let c = String(tok).trimmingCharacters(in: trim)
-                    if isDenied(c) { return true }
-                    if let eq = c.firstIndex(of: "="), isDenied(String(c[c.index(after: eq)...]).trimmingCharacters(in: trim)) { return true }
+                    let raw = String(tok)
+                    if tokenEscapes(raw) { return true }
+                    if let eq = raw.firstIndex(of: "=") {
+                        let rhs = String(raw[raw.index(after: eq)...])
+                        if tokenEscapes(rhs) { return true }
+                    }
                 }
                 return false
             }
@@ -209,5 +311,63 @@ enum CloudPathSandbox {
             return false
         }
         return inspect(value)
+    }
+
+    static func argumentsTouchDeniedPath(_ value: Any, workspace: URL, additionalWriteRoots: [URL], deniedDirectories: [URL]) -> Bool {
+        argumentsEscapeAuthorizedRoots(value, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories)
+    }
+
+    /// Default-deny tool gate for Claude Code `can_use_tool` permission callbacks.
+    static func authorizeClaudeTool(
+        name: String,
+        input: [String: Any],
+        mode: ClaudeToolMode,
+        registeredMCPTools: Set<String>,
+        workspace: URL,
+        additionalWriteRoots: [URL],
+        deniedDirectories: [URL]
+    ) -> Bool {
+        guard mode != .appAnswerer else { return false }
+        if name.hasPrefix("mcp__violet__") {
+            let tool = String(name.dropFirst("mcp__violet__".count))
+            return registeredMCPTools.contains(tool)
+        }
+        guard mode == .macChatWorkspace || mode == .builder else { return false }
+        if requiredPathTools.contains(name) {
+            guard let path = (input["file_path"] as? String) ?? (input["path"] as? String),
+                  isPathAuthorized(path, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories) else {
+                return false
+            }
+            return true
+        }
+        if optionalPathTools.contains(name) {
+            if let path = (input["path"] as? String) ?? (input["directory"] as? String), !path.isEmpty {
+                guard isPathAuthorized(path, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories) else {
+                    return false
+                }
+            } else if !isPathAuthorized(workspace.path, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories) {
+                return false
+            }
+            if let pattern = input["pattern"] as? String, !pattern.isEmpty {
+                if pattern.hasPrefix("/") || pattern.hasPrefix("~") || pattern == ".." || pattern.contains("../") || pattern.contains("/..") {
+                    return false
+                }
+            }
+            return true
+        }
+        if name == "Bash" {
+            guard mode == .builder else { return false }
+            if (input["dangerouslyDisableSandbox"] as? Bool) == true { return false }
+            guard let cmd = input["command"] as? String,
+                  !cmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            return !argumentsEscapeAuthorizedRoots(
+                cmd,
+                workspace: workspace,
+                additionalWriteRoots: additionalWriteRoots,
+                deniedDirectories: deniedDirectories,
+                allowSystemBinaries: true
+            )
+        }
+        return false
     }
 }

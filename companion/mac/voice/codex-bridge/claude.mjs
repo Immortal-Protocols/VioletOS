@@ -49,6 +49,7 @@ export class Claude extends EventEmitter {
       identity: null, clientVersion: null, authMode: 'claude', selectedModel: runtime.model || 'sonnet',
       currentModel: null, currentEffort: null, serviceTier: 'default', actualServiceTier: 'default',
       catalog: new Map(), mcpServer: null, mcpToken: randomBytes(24).toString('hex'),
+      registeredTools: new Set((runtime.dynamicTools || []).map(t => t?.name).filter(Boolean)),
       turnText: '', sawDelta: false, turnTimer: null,
     });
   }
@@ -92,11 +93,11 @@ export class Claude extends EventEmitter {
 
   async startMcpServer() {
     const tools = this.runtime.dynamicTools || [];
-    if (!tools.length) return JSON.stringify({ mcpServers: {} });
+    if (!tools.length) return null;
     const registered = new Map(tools.map(t => [t.name, t]));
     const server = http.createServer((req, res) => {
       if (req.method !== 'POST' || req.url !== '/mcp') return (res.writeHead(404), res.end());
-      if (!safeEqual(req.headers.authorization, `Bearer ${this.mcpToken}`)) return (res.writeHead(401), res.end());
+      if (!this.mcpToken || !safeEqual(req.headers.authorization, `Bearer ${this.mcpToken}`)) return (res.writeHead(401), res.end());
       const chunks = [];
       let bytes = 0, overflow = false;
       req.on('data', chunk => {
@@ -135,20 +136,18 @@ export class Claude extends EventEmitter {
     server.requestTimeout = 65000;
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
     this.mcpServer = server;
-    return JSON.stringify({
-      mcpServers: {
-        violet: {
-          type: 'http',
-          url: `http://127.0.0.1:${server.address().port}/mcp`,
-          headers: { Authorization: `Bearer ${this.mcpToken}` },
-        },
+    return {
+      violet: {
+        type: 'http',
+        url: `http://127.0.0.1:${server.address().port}/mcp`,
+        headers: { Authorization: `Bearer ${this.mcpToken}` },
       },
-    });
+    };
   }
 
   async init() {
     this.verifyAccount();
-    const mcpConfig = await this.startMcpServer();
+    const mcpServers = await this.startMcpServer();
     const args = [
       '-p',
       '--input-format', 'stream-json',
@@ -159,8 +158,9 @@ export class Claude extends EventEmitter {
       '--setting-sources', '',
       '--disable-slash-commands',
       '--strict-mcp-config',
-      '--mcp-config', mcpConfig,
+      '--mcp-config', JSON.stringify({ mcpServers: {} }),
       '--permission-prompts', 'host',
+      '--permission-mode', 'manual',
       '--tools', '',
       '--model', this.selectedModel,
     ];
@@ -174,6 +174,9 @@ export class Claude extends EventEmitter {
     this.child.on('error', () => this.emit('failure', 'Claude Code process failed to start'));
     this.child.on('exit', () => {
       this.ended = true;
+      this.mcpToken = null;
+      try { this.mcpServer?.close(); } catch {}
+      this.mcpServer = null;
       if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
       for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error('Claude Code process stopped')); }
       this.pending.clear();
@@ -211,6 +214,12 @@ export class Claude extends EventEmitter {
       if (!m?.value || m.value === 'default') continue;
       this.catalog.set(m.value, { id: m.value, efforts: new Set(m.supportedEffortLevels || []) });
     }
+    if (mcpServers) {
+      const mcpResp = await this.control({ subtype: 'mcp_set_servers', servers: mcpServers });
+      if (mcpResp?.errors && Object.keys(mcpResp.errors).length > 0) {
+        throw refuse('turn_failed', 'Could not attach Violet tools to Claude Code');
+      }
+    }
   }
 
   handleControlRequest(requestId, request) {
@@ -219,7 +228,7 @@ export class Claude extends EventEmitter {
     }
     const name = request.tool_name || request.toolName || '';
     const input = request.input || {};
-    const allow = name.startsWith('mcp__violet__');
+    const allow = name.startsWith('mcp__violet__') && this.registeredTools.has(name.slice('mcp__violet__'.length));
     const decision = allow
       ? { behavior: 'allow', updatedInput: input }
       : { behavior: 'deny', message: 'Only registered Violet tools are allowed in voice sessions.' };
@@ -324,6 +333,7 @@ export class Claude extends EventEmitter {
 
   close() {
     this.closing = true;
+    this.mcpToken = null;
     if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
     try { this.mcpServer?.close(); } catch {}
     this.mcpServer = null;

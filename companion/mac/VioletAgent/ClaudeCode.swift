@@ -29,9 +29,39 @@ final class ClaudeCode: CloudAgentSession {
     var promptTimeout: TimeInterval = 300
     let label: String
 
+    private final class AppQuestionRun {
+        let id = UUID()
+        var process: Process?
+        var stdin: FileHandle?
+        var outPipe: Pipe?
+        var buffer = Data()
+        var turnBuffer = ""
+        var sawStreamDelta = false
+        var timer: DispatchWorkItem?
+        var cancelled = false
+        var finished = false
+        let done: (String?, String?) -> Void
+
+        init(done: @escaping (String?, String?) -> Void) { self.done = done }
+
+        func retireProcess() {
+            timer?.cancel(); timer = nil
+            outPipe?.fileHandleForReading.readabilityHandler = nil
+            outPipe = nil
+            stdin = nil
+            if let p = process {
+                process = nil
+                p.terminationHandler = nil
+                AntigravityLogin.terminateProcess(p)
+            }
+        }
+    }
+
     private var process: Process?
     private var stdin: FileHandle?
     private var mcpServer: LoopbackMCPServer?
+    private var appLogin: ClaudeCodeLogin?
+    private var activeQuestion: AppQuestionRun?
     private var buffer = Data()
     private var nextReqID = 1
     private var pendingControls: [String: (done: ([String: Any]?, String?) -> Void, timer: DispatchWorkItem)] = [:]
@@ -44,11 +74,17 @@ final class ClaudeCode: CloudAgentSession {
     private let workspace: URL
     private let instructions: String
     private let tools: [[String: Any]]
+    private let registeredMCPTools: Set<String>
     private let sandbox: String
-    private var asking: (id: UUID, reply: String?, done: (String?, String?) -> Void)?
     private var stopped = false
     private var isAppAnswerer: Bool { label == "apps" }
     private var isBuilder: Bool { label == "builder" }
+
+    var toolMode: CloudPathSandbox.ClaudeToolMode {
+        if isAppAnswerer { return .appAnswerer }
+        if isBuilder { return .builder }
+        return sandbox == "workspace-write" ? .macChatWorkspace : .readOnly
+    }
 
     private static let launchQueue = DispatchQueue(label: "violet.claude.launch", qos: .userInitiated)
     private static let effortOrder = ["low", "medium", "high", "xhigh", "max"]
@@ -61,7 +97,9 @@ final class ClaudeCode: CloudAgentSession {
     }
 
     init(_ label: String, workspace: URL, instructions: String, tools: [[String: Any]], sandbox: String = "workspace-write", effort: String? = "low") {
-        self.label = label; self.workspace = workspace; self.instructions = instructions; self.tools = tools; self.sandbox = sandbox; self.effort = effort
+        self.label = label; self.workspace = workspace; self.instructions = instructions; self.tools = tools
+        self.registeredMCPTools = Set(tools.compactMap { $0["name"] as? String })
+        self.sandbox = sandbox; self.effort = effort
         Self.liveLock.lock(); Self.liveInstances.add(self); Self.liveLock.unlock()
     }
 
@@ -92,14 +130,80 @@ final class ClaudeCode: CloudAgentSession {
         }
     }
 
+    /// Builds CLI arguments for a Claude Code session. Never embeds MCP bearer credentials in argv.
+    func launchArguments(forAppQuestion: Bool = false) -> [String] {
+        var args = [
+            "-p",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--no-session-persistence",
+            "--setting-sources", "",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--mcp-config", #"{"mcpServers":{}}"#,
+        ]
+        if !instructions.isEmpty { args += ["--system-prompt", instructions] }
+        if !model.isEmpty { args += ["--model", model] }
+        if let effort, !effort.isEmpty { args += ["--effort", effort] }
+
+        if forAppQuestion || toolMode == .appAnswerer {
+            args += ["--permission-prompts", "none", "--tools", ""]
+            return args
+        }
+
+        args += ["--permission-prompts", "host", "--permission-mode", "manual"]
+        switch toolMode {
+        case .appAnswerer, .readOnly:
+            args += ["--tools", ""]
+        case .macChatWorkspace:
+            args += ["--tools", "Read,Edit,Write,Glob,Grep"]
+            for root in additionalWriteRoots { args += ["--add-dir", root.path] }
+            if let settings = sandboxSettingsJSON() { args += ["--settings", settings] }
+        case .builder:
+            args += ["--tools", "Read,Edit,Write,Glob,Grep,Bash"]
+            for root in additionalWriteRoots { args += ["--add-dir", root.path] }
+            if let settings = sandboxSettingsJSON() { args += ["--settings", settings] }
+        }
+        return args
+    }
+
+    private func sandboxSettingsJSON() -> String? {
+        guard toolMode == .builder || toolMode == .macChatWorkspace else { return nil }
+        let roots = CloudPathSandbox.normalizedAuthorizedRoots(workspace: workspace, additionalWriteRoots: additionalWriteRoots)
+        let denied = CloudPathSandbox.normalizedDeniedRoots(deniedDirectories: deniedDirectories)
+        let settings: [String: Any] = [
+            "sandbox": [
+                "enabled": true,
+                "autoAllowBashIfSandboxed": false,
+                "allowUnsandboxedCommands": false,
+                "filesystem": [
+                    "allowWrite": roots,
+                    "denyRead": denied,
+                    "allowRead": roots,
+                ],
+                "network": [
+                    "allowedDomains": [String](),
+                ],
+            ]
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return text
+    }
+
     func start(login: ClaudeCodeLogin, accountOnly: Bool = false, listOnly: Bool = false, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
         stopped = false
+        appLogin = login
         login.checkStatus { [weak self] st in
             guard let self, !self.stopped else { return }
             self.accountEmail = st.signedIn ? st.email : nil
             account(st.signedIn)
             if accountOnly { return ready(nil) }
             guard st.signedIn else { return ready("Waiting for Claude Code sign-in") }
+            // Phone app questions run in a fresh request-scoped process per `ask(...)` call.
+            if self.isAppAnswerer { return ready(nil) }
             self.launchProcess(login: login, listOnly: listOnly, ready: ready)
         }
     }
@@ -113,29 +217,7 @@ final class ClaudeCode: CloudAgentSession {
             if server != nil && !mcpOk { return ready("Could not start the local tool bridge for Claude Code.") }
             let p = Process()
             p.executableURL = URL(fileURLWithPath: login.binary)
-            var args = [
-                "-p",
-                "--input-format", "stream-json",
-                "--output-format", "stream-json",
-                "--verbose",
-                "--include-partial-messages",
-                "--no-session-persistence",
-                "--setting-sources", "",
-                "--disable-slash-commands",
-                "--strict-mcp-config",
-                "--mcp-config", server?.claudeConfigJSON ?? #"{"mcpServers":{}}"#,
-                "--permission-prompts", "host",
-            ]
-            if !self.instructions.isEmpty { args += ["--system-prompt", self.instructions] }
-            if !self.model.isEmpty { args += ["--model", self.model] }
-            if let effort = self.effort, !effort.isEmpty { args += ["--effort", effort] }
-            if self.isAppAnswerer || (!self.isBuilder && self.sandbox == "read-only") {
-                args += ["--tools", ""]
-            } else {
-                args += ["--permission-mode", "acceptEdits"]
-                for root in self.additionalWriteRoots { args += ["--add-dir", root.path] }
-            }
-            p.arguments = args
+            p.arguments = self.launchArguments(forAppQuestion: false)
             p.currentDirectoryURL = self.workspace
             var env = login.environment
             if let architecture = self.architecture { env["VIOLET_ARCH"] = architecture }
@@ -156,7 +238,6 @@ final class ClaudeCode: CloudAgentSession {
                     let wasTurn = self.activeTurn != nil; self.activeTurn = nil
                     let pend = self.pendingControls; self.pendingControls.removeAll()
                     pend.values.forEach { $0.timer.cancel(); $0.done(nil, "Claude Code stopped") }
-                    let asked = self.asking; self.asking = nil; asked?.done(nil, "Claude Code stopped")
                     if wasTurn && !self.stopped {
                         self.turnFailure = ("turn_failed", "Claude Code stopped")
                         self.onActivity("idle")
@@ -190,6 +271,21 @@ final class ClaudeCode: CloudAgentSession {
             self.available = Self.normalizeModels(from: resp ?? [:])
             self.thread = UUID().uuidString
             self.onModels(self.available)
+            if let server = self.mcpServer {
+                guard let servers = server.claudeServersConfig else {
+                    return ready("Could not configure the private tool bridge for Claude Code.")
+                }
+                self.sendControl(["subtype": "mcp_set_servers", "servers": servers]) { [weak self] mcpResp, mcpErr in
+                    guard let self else { return }
+                    if let mcpErr { return ready("Could not attach Violet tools to Claude Code: \(mcpErr)") }
+                    if let errors = mcpResp?["errors"] as? [String: Any], !errors.isEmpty {
+                        return ready("Could not attach Violet tools to Claude Code.")
+                    }
+                    self.onLog("Claude Code \(self.label): \(self.model) (\(self.available.count) models)")
+                    ready(nil)
+                }
+                return
+            }
             self.onLog("Claude Code \(self.label): \(self.model) (\(self.available.count) models)")
             ready(nil)
         }
@@ -231,9 +327,17 @@ final class ClaudeCode: CloudAgentSession {
         } else { applyEffortThenSend() }
     }
 
+    /// Runs one isolated phone-app question in a dedicated request-scoped `claude -p` process
+    /// with `--tools ""`, `--permission-prompts none`, and `--no-session-persistence`.
+    /// Cancelling or completing retires the process immediately so no state or late result can leak across requests.
     func ask(_ input: [[String: Any]], schema: [String: Any]?, done: @escaping (String?, String?) -> Void) -> () -> Void {
-        let req = UUID(); asking = (req, nil, done); turnBuffer = ""; sawStreamDelta = false
-        activeTurn = req.uuidString; activeMessageID = req.uuidString
+        retireActiveQuestion(error: nil)
+        guard !stopped, let login = appLogin else {
+            done(nil, "Claude Code is not ready.")
+            return {}
+        }
+        let run = AppQuestionRun(done: done)
+        activeQuestion = run
         let blocks: [[String: Any]] = input.compactMap { item in
             if item["type"] as? String == "text", let t = item["text"] as? String { return ["type": "text", "text": t] }
             if item["type"] as? String == "image", let u = item["url"] as? String, u.hasPrefix("data:"), let c = u.firstIndex(of: ",") {
@@ -242,13 +346,147 @@ final class ClaudeCode: CloudAgentSession {
             }
             return nil
         }
-        armTurnTimeout(turnID: req.uuidString)
-        write(["type": "user", "message": ["role": "user", "content": blocks]])
-        return { [weak self] in
-            guard let self, self.asking?.id == req else { return }
-            self.turnTimer?.cancel(); self.turnTimer = nil
-            self.interrupt(); self.asking = nil; self.activeTurn = nil
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: login.binary)
+        p.arguments = launchArguments(forAppQuestion: true)
+        p.currentDirectoryURL = workspace
+        var env = login.environment
+        if let architecture { env["VIOLET_ARCH"] = architecture }
+        p.environment = env
+        let inPipe = Pipe(), outPipe = Pipe()
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = FileHandle.nullDevice
+        run.outPipe = outPipe
+
+        let finish: (String?, String?) -> Void = { [weak self, weak run] text, error in
+            guard let run, !run.finished else { return }
+            run.finished = true
+            let wasCancelled = run.cancelled
+            run.retireProcess()
+            if let self, self.activeQuestion === run { self.activeQuestion = nil }
+            guard !wasCancelled else { return }
+            run.done(text, error)
         }
+
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self, weak run] h in
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            DispatchQueue.main.async {
+                guard let self, let run, !run.cancelled, !run.finished, self.activeQuestion === run else { return }
+                self.receivedQuestionData(d, for: run, finish: finish)
+            }
+        }
+        p.terminationHandler = { [weak self, weak run] _ in
+            DispatchQueue.main.async {
+                guard let self, let run, !run.cancelled, !run.finished, self.activeQuestion === run else { return }
+                finish(nil, "Claude Code stopped")
+            }
+        }
+
+        let timer = DispatchWorkItem { [weak self, weak run] in
+            guard let self, let run, !run.cancelled, !run.finished, self.activeQuestion === run else { return }
+            finish(nil, "Claude Code request timed out")
+        }
+        run.timer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + promptTimeout, execute: timer)
+
+        Self.launchQueue.async { [weak self, weak run] in
+            do { try p.run() } catch {
+                DispatchQueue.main.async {
+                    guard let run, !run.cancelled, !run.finished else { return }
+                    finish(nil, "Could not start Claude Code: \(error.localizedDescription)")
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                guard let self, let run, !self.stopped, !run.cancelled, !run.finished, self.activeQuestion === run else {
+                    p.terminationHandler = nil
+                    outPipe.fileHandleForReading.readabilityHandler = nil
+                    AntigravityLogin.terminateProcess(p)
+                    return
+                }
+                run.process = p
+                run.stdin = inPipe.fileHandleForWriting
+                let initReq: [String: Any] = ["type": "control_request", "request_id": "app-init", "request": ["subtype": "initialize"]]
+                let userMsg: [String: Any] = ["type": "user", "message": ["role": "user", "content": blocks]]
+                for payload in [initReq, userMsg] {
+                    if let d = try? JSONSerialization.data(withJSONObject: payload) {
+                        try? run.stdin?.write(contentsOf: d + Data("\n".utf8))
+                    }
+                }
+            }
+        }
+
+        return { [weak self, weak run] in
+            guard let run else { return }
+            run.cancelled = true
+            run.finished = true
+            run.retireProcess()
+            if let self, self.activeQuestion === run { self.activeQuestion = nil }
+        }
+    }
+
+    private func receivedQuestionData(_ d: Data, for run: AppQuestionRun, finish: @escaping (String?, String?) -> Void) {
+        run.buffer.append(d)
+        while let nl = run.buffer.firstIndex(of: 0x0a) {
+            let line = run.buffer[run.buffer.startIndex ..< nl]
+            run.buffer.removeSubrange(run.buffer.startIndex ... nl)
+            guard !run.cancelled, !run.finished, activeQuestion === run else { return }
+            guard let e = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  let type = e["type"] as? String else { continue }
+            switch type {
+            case "control_request":
+                // App questions have zero tools; explicitly deny any unexpected tool/control callback.
+                if let id = e["request_id"] as? String {
+                    let req = e["request"] as? [String: Any] ?? [:]
+                    let payload: [String: Any] = (req["subtype"] as? String) == "can_use_tool"
+                        ? ["type": "control_response", "response": ["subtype": "success", "request_id": id,
+                                                                    "response": ["behavior": "deny", "message": "Denied by Violet app-question sandbox."]]]
+                        : ["type": "control_response", "response": ["subtype": "error", "request_id": id, "error": "Unsupported control request"]]
+                    if let data = try? JSONSerialization.data(withJSONObject: payload) {
+                        try? run.stdin?.write(contentsOf: data + Data("\n".utf8))
+                    }
+                }
+            case "stream_event":
+                if let event = e["event"] as? [String: Any],
+                   event["type"] as? String == "content_block_delta",
+                   let delta = event["delta"] as? [String: Any],
+                   delta["type"] as? String == "text_delta",
+                   let text = delta["text"] as? String, !text.isEmpty {
+                    run.sawStreamDelta = true
+                    run.turnBuffer += text
+                }
+            case "assistant":
+                if !run.sawStreamDelta, let message = e["message"] as? [String: Any],
+                   let blocks = message["content"] as? [[String: Any]] {
+                    let text = blocks.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }.joined()
+                    if !text.isEmpty { run.turnBuffer = text }
+                }
+            case "result":
+                let isError = (e["is_error"] as? Bool) == true || ((e["subtype"] as? String)?.hasPrefix("error") == true)
+                let resultText = e["result"] as? String
+                if isError {
+                    let errorMsg = (e["errors"] as? [String])?.first ?? resultText ?? "Claude Code turn failed"
+                    finish(nil, errorMsg)
+                } else {
+                    finish(run.turnBuffer.isEmpty ? (resultText ?? "") : run.turnBuffer, nil)
+                }
+                return
+            default:
+                break
+            }
+        }
+    }
+
+    private func retireActiveQuestion(error: String?) {
+        guard let run = activeQuestion else { return }
+        activeQuestion = nil
+        let shouldNotify = !run.cancelled && !run.finished && error != nil
+        run.cancelled = (error == nil)
+        run.finished = true
+        run.retireProcess()
+        if shouldNotify { run.done(nil, error) }
     }
 
     private func armTurnTimeout(turnID: String) {
@@ -257,10 +495,6 @@ final class ClaudeCode: CloudAgentSession {
             guard let self, self.activeTurn == turnID else { return }
             self.turnTimer = nil
             self.interrupt()
-            if self.asking != nil {
-                self.finishQuestion(error: "Claude Code request timed out")
-                return
-            }
             self.activeTurn = nil
             self.turnFailure = ("turn_failed", "Claude Code request timed out")
             self.onActivity("idle")
@@ -268,13 +502,6 @@ final class ClaudeCode: CloudAgentSession {
         }
         turnTimer = timer
         DispatchQueue.main.asyncAfter(deadline: .now() + promptTimeout, execute: timer)
-    }
-
-    private func finishQuestion(error: String?) {
-        turnTimer?.cancel(); turnTimer = nil
-        guard let asked = asking else { return }
-        asking = nil; activeTurn = nil
-        asked.done(error == nil ? asked.reply : nil, error)
     }
 
     func interrupt() {
@@ -288,7 +515,7 @@ final class ClaudeCode: CloudAgentSession {
         mcpServer?.stop(); mcpServer = nil; stdin = nil
         let orphaned = pendingControls; pendingControls.removeAll()
         orphaned.values.forEach { $0.timer.cancel(); $0.done(nil, "Claude Code stopped") }
-        let asked = asking; asking = nil; asked?.done(nil, "Claude Code stopped")
+        retireActiveQuestion(error: "Claude Code stopped")
         if let p = process { process = nil; AntigravityLogin.terminateProcess(p) }
         thread = nil; activeTurn = nil
     }
@@ -371,9 +598,15 @@ final class ClaudeCode: CloudAgentSession {
         }
         let toolName = (request["tool_name"] as? String) ?? (request["toolName"] as? String) ?? ""
         let input = request["input"] as? [String: Any] ?? [:]
-        let isVioletMcp = toolName.hasPrefix("mcp__violet__")
-        let allowed = !isAppAnswerer && (isVioletMcp || ((isBuilder || sandbox == "workspace-write")
-            && !CloudPathSandbox.argumentsTouchDeniedPath(input, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories)))
+        let allowed = CloudPathSandbox.authorizeClaudeTool(
+            name: toolName,
+            input: input,
+            mode: toolMode,
+            registeredMCPTools: registeredMCPTools,
+            workspace: workspace,
+            additionalWriteRoots: additionalWriteRoots,
+            deniedDirectories: deniedDirectories
+        )
         let decision: [String: Any] = allowed
             ? ["behavior": "allow", "updatedInput": input]
             : ["behavior": "deny", "message": "Denied by Violet sandbox."]
@@ -407,11 +640,6 @@ final class ClaudeCode: CloudAgentSession {
         let isError = (e["is_error"] as? Bool) == true || ((e["subtype"] as? String)?.hasPrefix("error") == true)
         let resultText = e["result"] as? String
         let errorMsg = (e["errors"] as? [String])?.first ?? (isError ? resultText : nil) ?? "Claude Code turn failed"
-        if asking != nil {
-            if isError { return finishQuestion(error: errorMsg) }
-            asking?.reply = turnBuffer.isEmpty ? (resultText ?? "") : turnBuffer
-            return finishQuestion(error: nil)
-        }
         guard activeTurn != nil else { return }
         activeTurn = nil; onActivity("idle")
         if isError {
