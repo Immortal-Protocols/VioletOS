@@ -63,6 +63,8 @@ pub enum Kind {
     /// Linux `drm/msm` GPU render node (`/dev/dri/renderD128`, `/dev/violet/gpu`).
     Gpu(Rc<RefCell<super::gpu::GpuClient>>),
     Pipe { buffer: Rc<RefCell<VecDeque<u8>>>, write: bool, peer_open: Rc<RefCell<u32>> },
+    /// One end of a pseudo-terminal (pty.rs, tty.rs).
+    Tty { pair: super::pty::PairRef, end: super::pty::End },
     /// A TCP socket: its slot once connect (or a network listen) was called,
     /// the peer, the address it is bound to, whether it is AF_INET6, and, for
     /// a listener or a loopback connection, its loopback.rs side (sockets.rs).
@@ -106,6 +108,12 @@ impl Drop for OpenFile {
     fn drop(&mut self) {
         if let Kind::Pipe { write: true, peer_open, .. } = &self.kind {
             *peer_open.borrow_mut() = 0;
+        }
+        if let Kind::Tty { pair, end } = &self.kind {
+            // (What follows from it, tty.rs `tty_pass` sees to.)
+            if let Ok(mut pair) = pair.try_borrow_mut() {
+                pair.close(*end);
+            }
         }
         if let Kind::Camera { .. } = self.kind {
             camera::want(false);
@@ -2905,6 +2913,8 @@ impl Runtime {
             }
             Wait::Read { fd, buf, len } => {
                 let r = self.read_now(i, *fd, *buf, *len);
+                // (A read after the hangup finds the end of the file; one that waited does not.)
+                let r = if r == 0 && self.tty_hung(i, *fd) { super::syscall::EIO } else { r };
                 (r != super::syscall::EAGAIN).then_some(r)
             }
             Wait::RecvFrom { fd, buf, len, name, name_len } => {
@@ -2984,6 +2994,10 @@ impl Runtime {
             Kind::Pipe { buffer, write: true, .. } => {
                 let room = super::lifecycle::pipe_room(buffer.borrow().len(), super::pipe_bytes(app), super::lifecycle::PIPE_BUF);
                 if room > 0 { 4 } else { 0 }
+            }
+            Kind::Tty { pair, end } => {
+                let room = if *end == super::pty::End::Master { 0 } else { super::tty::room(app, pair) };
+                pair.borrow().poll(*end, room)
             }
             Kind::Audio { at, .. } => if pcm_room(*at) > 0 { 4 } else { 0 },
             Kind::Camera { seen } => (camera::frames() != *seen && self.focused && self.foreground == Some(i) && !super::trusted_ui::covers()) as u32,
@@ -3118,7 +3132,7 @@ impl Runtime {
             _ => return EBADF,
         };
         let mut f = f.borrow_mut();
-        let offset = f.offset;
+        let (offset, flags) = (f.offset, f.flags);
         // Violet Shield judged a write-only open as a write only: it cannot read.
         let write_only = !super::shield::fd_reads(f.flags);
         let data: Vec<u8> = match &mut f.kind {
@@ -3232,6 +3246,11 @@ impl Runtime {
                 let n = b.len().min(len as usize);
                 b.drain(..n).collect()
             }
+            Kind::Tty { .. } if write_only => return EBADF,
+            Kind::Tty { pair, end } => match super::tty::tty_read(pair, *end, flags, len as usize) {
+                Ok(v) => v,
+                Err(e) => return e,
+            },
             Kind::Hci { client } => {
                 if !super::hci::up() {
                     return ENETDOWN;

@@ -197,7 +197,7 @@ pub fn absent(who: &Who, path: &str) -> bool {
 }
 pub fn stat(who: &Who, path: &str) -> Option<Stat> {
     let r = about(STAT, who, path, "", &[], 0, &[]);
-    (r.op == 0).then(|| Stat { mode: word(&r, 0), size: wide(&r, 1), mtime: word(&r, 3), inode: wide(&r, 4) })
+    (r.op == 0).then(|| Stat { mode: word(&r, 0), size: wide(&r, 1), mtime: word(&r, 3), inode: wide(&r, 4), rdev: 0 })
 }
 /// At most `len` bytes from `offset`: None if it is not a file the app may read.
 pub fn read_at(who: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {

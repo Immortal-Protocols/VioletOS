@@ -60,6 +60,8 @@ pub mod names;
 #[cfg_attr(target_arch = "aarch64", path = "netlink.rs")]
 pub mod net;
 pub mod loopback;
+pub mod pty;
+pub mod tty;
 pub mod sockaddr;
 pub mod slots;
 pub mod scanout;
@@ -368,6 +370,8 @@ pub struct Runtime {
     pub meter: meter::Meter,
     /// Which waiting threads a pass looks at (waitset.rs).
     pub waits: waitset::WaitSet,
+    /// Pseudo-terminals (pty.rs, tty.rs).
+    pub ptys: pty::Ptys,
     /// The apps frozen when the waits were last looked at (a change looks at all of them).
     frozen_seen: u32,
     usb_serial: u32,
@@ -657,6 +661,7 @@ impl Runtime {
             stats: Stats::default(),
             meter: meter::Meter { current: meter::OTHER, ..Default::default() },
             waits: waitset::WaitSet::default(),
+            ptys: pty::Ptys::default(),
             frozen_seen: 0,
             #[cfg(all(qemu_board, target_arch = "aarch64"))]
             resume_gen: 0,
@@ -1666,12 +1671,13 @@ impl Runtime {
                 self.waits.forget((index, slot));
                 continue;
             };
-            let deadline = t.deadline;
             contain::STATE.serve(index); // finishing this app's waits is work for it
             self.meter.rechecks += 1;
             memory::new_call();
             let keys = self.wait_keys(index, &wait);
-            if let Some(result) = self.ready(index, &wait) {
+            let result = self.ready(index, &wait).or_else(|| self.tty_timed(index, slot, &wait, now));
+            let deadline = self.apps[index].as_ref().and_then(|a| a.threads.get(slot)?.deadline);
+            if let Some(result) = result {
                 self.meter.woken += 1;
                 self.wake(index, slot, result);
                 self.waits.forget((index, slot));
@@ -2857,6 +2863,7 @@ impl Runtime {
             self.page_ins();
             let t = sys::now_ns();
             self.meter.rest_ns += t.wrapping_sub(rest);
+            self.tty_pass();
             self.check_waiters();
             self.meter.wait_ns += sys::now_ns().wrapping_sub(t);
             if now.wrapping_sub(self.last_sentinel) >= 100_000_000 {
@@ -2987,7 +2994,7 @@ impl Runtime {
         if let Some(d) = self.waits.next_deadline() {
             wake = wake.min(d);
         }
-        if self.waits.pending() {
+        if self.waits.pending() || self.ptys.unsettled() {
             wake = now; // touches from this pass: look again before sleeping
         }
         for (index, slot) in self.waits.every_pass() {
@@ -3036,6 +3043,7 @@ fn file_keys(f: &FileRef, out: &mut Vec<waitset::Key>) -> bool {
     let Ok(b) = f.try_borrow() else { return false };
     match &b.kind {
         Pipe { buffer, .. } => out.push(Rc::as_ptr(buffer) as *const u8 as usize as u64),
+        Tty { pair, .. } => out.push(tty::key(pair)),
         Tcp { slot: None, lo: Some(loopback::Lo::Conn(e)), .. } => out.push(e.key()),
         EventFd { .. } | Epoll { .. } | File { .. } | Dir { .. } | Log | Null | Random | Screen | MemFd { .. } => {
             out.push(Rc::as_ptr(f) as *const u8 as usize as u64)
@@ -3048,17 +3056,19 @@ fn file_keys(f: &FileRef, out: &mut Vec<waitset::Key>) -> bool {
 fn external(app: &App, fd: i32) -> bool {
     use device::Kind::*;
     app.fds.get(fd as usize).and_then(|f| f.as_ref()).is_some_and(|f| {
-        !matches!(f.borrow().kind, Events | Sys { .. } | EventFd { .. } | Pipe { .. } | File { .. } | Dir { .. } | Log | Null | Random | Screen)
+        !matches!(f.borrow().kind, Events | Sys { .. } | EventFd { .. } | Pipe { .. } | Tty { .. } | File { .. } | Dir { .. } | Log | Null | Random | Screen)
     })
 }
 
 const _: () = assert!(abi::LIFECYCLE_LOW_MEMORY == lifecycle::LIFECYCLE_LOW_MEMORY);
 
-/// Bytes waiting in the pipes `app` writes to, each pipe once: runtime heap
+/// Bytes waiting in the pipes and terminals `app` writes to, each once: runtime heap
 /// it holds (lifecycle.rs `pipe_room`, `heap_victim`).
 pub fn pipe_bytes(app: &App) -> usize {
     let mut ends: Vec<(usize, usize)> = app.fds.iter().flatten().filter_map(|f| match &f.borrow().kind {
         device::Kind::Pipe { buffer, write: true, .. } => Some((Rc::as_ptr(buffer) as usize, buffer.borrow().len())),
+        // (Each of a pair's ends keeps bytes of its own.)
+        device::Kind::Tty { pair, end } => Some((Rc::as_ptr(pair) as usize + (*end == pty::End::Master) as usize, pair.borrow().held_by(*end))),
         _ => None,
     }).collect();
     sort::small(&mut ends);

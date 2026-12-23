@@ -37,6 +37,7 @@ pub const SS_DISABLE: u32 = 2;
 pub const MINSIGSTKSZ: u32 = 2048;
 
 pub const SI_USER: i32 = 0;
+pub const SI_KERNEL: i32 = 0x80;
 pub const SI_TIMER: i32 = -2;
 pub const SI_TKILL: i32 = -6;
 pub const SEGV_MAPERR: i32 = 1;
@@ -198,6 +199,8 @@ pub struct Kin {
     /// Descendants that lose their parent become its children
     /// (PR_SET_CHILD_SUBREAPER).
     pub reaper: bool,
+    /// It gave up its session's terminal (TIOCNOTTY), and so have those it starts from then on.
+    pub apart: bool,
     /// When it started (ns).
     pub born: u64,
 }
@@ -706,14 +709,17 @@ pub fn regroup(table: &[Process], caller: u32, pid: u32, group: u32) -> Result<(
 pub fn adopter(table: &[Process], ppid: u32) -> u32 {
     core::iter::once(ppid).chain(ancestry(table, ppid)).find(|&p| process(table, p).is_some_and(|p| p.kin.reaper)).unwrap_or(0)
 }
-/// /proc/PID/stat, as Linux writes it. No processor times or memory: they are 0.
-pub fn stat_line(p: &Process, name: &str, state: char, threads: usize) -> alloc::string::String {
+/// /proc/PID/stat, as Linux writes it. `tty`: its terminal's device number and
+/// the group in front there. No processor times or memory: they are 0.
+pub fn stat_line(p: &Process, name: &str, state: char, threads: usize, tty: (u32, i32)) -> alloc::string::String {
     alloc::format!(
-        "{} ({name:.15}) {state} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+        "{} ({name:.15}) {state} {} {} {} {} {} 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
         p.pid,
         p.ppid.max(1),
         p.kin.group,
         p.kin.session,
+        tty.0,
+        tty.1,
         p.kin.born / 10_000_000, // ticks, 100 a second
     )
 }

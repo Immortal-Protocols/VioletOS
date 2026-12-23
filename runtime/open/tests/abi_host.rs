@@ -787,7 +787,7 @@ fn aarch64_programs_keep_their_whole_addresses() {
 /// Shell 10 with a supervisor 20 (a session of its own, takes orphans) whose
 /// command 30 started 40; job 50 leads its own group; 90 is another app.
 fn table() -> Vec<Process> {
-    let p = |pid, ppid, group, session, reaper| Process { pid, ppid, kin: Kin { group, session, reaper, born: 1_230_000_000 } };
+    let p = |pid, ppid, group, session, reaper| Process { pid, ppid, kin: Kin { group, session, reaper, apart: false, born: 1_230_000_000 } };
     vec![p(10, 0, 10, 10, false), p(20, 10, 20, 20, true), p(30, 20, 20, 20, false), p(40, 30, 20, 20, false), p(50, 10, 50, 10, false), p(60, 10, 10, 10, false), p(90, 0, 90, 90, false)]
 }
 
@@ -857,13 +857,14 @@ fn an_orphan_that_went_with_its_parent_can_be_waited_for() {
 
 #[test]
 fn a_stat_line_has_the_fields_where_linux_has_them() {
-    let line = stat_line(&table()[2], "a (long) program name", 'S', 3);
+    let line = stat_line(&table()[2], "a (long) program name", 'S', 3, (0x8803, 40));
     let (head, rest) = line.trim_end().rsplit_once(')').unwrap();
     assert_eq!(head, "30 (a (long) progra");
     let fields: Vec<&str> = rest.split_whitespace().collect();
     // proc(5) counts from 1: state is field 3.
     let field = |n: usize| fields[n - 3];
     assert_eq!((field(3), field(4), field(5), field(6)), ("S", "20", "20", "20"));
+    assert_eq!((field(7), field(8)), ("34819", "40"), "the terminal, and the group in front there");
     assert_eq!((field(20), field(22)), ("3", "123"), "threads, and the start in ticks");
     assert_eq!(fields.len(), 50, "52 fields");
 }

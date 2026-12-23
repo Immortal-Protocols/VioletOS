@@ -43,6 +43,8 @@ shipped! {
     meter = "../../../runtime/open/meter.rs";
     // Which waiting threads a pass looks at.
     waitset = "../../../runtime/open/waitset.rs";
+    // Pseudo-terminals (scenarios/terminal.rs).
+    pty = "../../../runtime/open/pty.rs";
     // Sorting the short lists.
     sort = "../../../runtime/open/sort.rs";
     policy = "../../../runtime/open/policy.rs";

@@ -52,16 +52,16 @@ pub const EBUSY: i32 = -16;
 pub const EAFNOSUPPORT: i32 = -97;
 
 const AT_FDCWD: i32 = -100;
-const O_ACCMODE: u32 = 3;
+pub(super) const O_ACCMODE: u32 = 3;
 const O_CREAT: u32 = 0o100;
 const O_EXCL: u32 = 0o200;
 const O_TRUNC: u32 = 0o1000;
 const O_APPEND: u32 = 0o2000;
-const O_NONBLOCK: u32 = 0o4000;
-const O_DIRECTORY: u32 = 0o40000; // ARM's value.
+pub(super) const O_NONBLOCK: u32 = 0o4000;
+pub(super) const O_DIRECTORY: u32 = 0o40000; // ARM's value.
 const CLONE_VM: u32 = 0x100;
 const CLONE_VFORK: u32 = 0x4000;
-const O_CLOEXEC: u32 = 0o2000000;
+pub(super) const O_CLOEXEC: u32 = 0o2000000;
 const CLONE_SETTLS: u32 = 0x80000;
 const CLONE_PARENT_SETTID: u32 = 0x100000;
 const CLONE_CHILD_CLEARTID: u32 = 0x200000;
@@ -209,6 +209,7 @@ fn stat64(st: fs::Stat) -> [u8; compat::STAT32] {
     b[12..16].copy_from_slice(&(st.inode as u32).to_le_bytes());
     b[16..20].copy_from_slice(&st.mode.to_le_bytes());
     b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[32..36].copy_from_slice(&st.rdev.to_le_bytes());
     b[48..56].copy_from_slice(&st.size.to_le_bytes());
     b[56..60].copy_from_slice(&4096u32.to_le_bytes());
     b[64..72].copy_from_slice(&((st.size + 511) / 512).to_le_bytes());
@@ -300,6 +301,9 @@ impl Runtime {
             if let Done(r) = o { self.shield_after(i, number, mrs[0] as i32, r); }
             self.note_cloexec(i, number, mrs, o)
         };
+        // The signals this call sent by a terminal (^C typed at its master, a
+        // new window size): its own end it too (`finish`).
+        self.tty_pass();
         self.finish(i, slot, mrs, saved, outcome);
         if swapped {
             self.vfork_swap(i, slot);
@@ -314,6 +318,10 @@ impl Runtime {
         }
         TOLD.store(now, core::sync::atomic::Ordering::Relaxed);
         let Some(a) = self.apps[i].as_ref() else { return };
+        // (A terminal's end is an EIO that programs wait for.)
+        if self.file(i, fd).is_some_and(|f| matches!(f.borrow().kind, Kind::Tty { .. })) {
+            return;
+        }
         let path = match self.file(i, fd).map(|f| f.borrow().kind.clone_path()) {
             Some(Some(p)) => p,
             _ => String::new(),
@@ -408,7 +416,7 @@ impl Runtime {
     pub(super) fn file(&self, i: usize, fd: i32) -> Option<FileRef> {
         self.apps[i].as_ref()?.fds.get(fd as usize)?.clone()
     }
-    fn install(&mut self, i: usize, f: OpenFile, from: usize) -> i32 {
+    pub(super) fn install(&mut self, i: usize, f: OpenFile, from: usize) -> i32 {
         let app = self.apps[i].as_mut().unwrap();
         let file = Rc::new(RefCell::new(f));
         for (n, slot) in app.fds.iter_mut().enumerate().skip(from) {
@@ -867,7 +875,7 @@ impl Runtime {
                 }
                 let blocking_socket = r == EAGAIN && self.file(i, a[0] as i32).map_or(false, |f| {
                     let f = f.borrow();
-                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::UsbSerial(_) | Kind::Pipe { write: true, .. }) && f.flags & O_NONBLOCK == 0
+                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::UsbSerial(_) | Kind::Pipe { write: true, .. } | Kind::Tty { .. }) && f.flags & O_NONBLOCK == 0
                 });
                 if blocking_socket {
                     return Block(Wait::Send { fd: a[0] as i32, buf: v[1], len: a[2] }, None);
@@ -915,6 +923,14 @@ impl Runtime {
                     f.borrow_mut().offset = saved;
                     return Done(match o { super::iov::Outcome::Done(r) => r, super::iov::Outcome::Wait { .. } => EAGAIN });
                 }
+                if n == 145 && a[2] <= super::iov::IOV_MAX && self.file(i, fd).is_some_and(|f| matches!(f.borrow().kind, Kind::Tty { .. })) {
+                    use super::iov::Vectored;
+                    let mut io = Io { rt: self, i, fd, write: false, vec: v[1] };
+                    let Some(buffers) = (0..a[2]).map(|k| io.entry(k)).collect::<Option<Vec<_>>>() else { return Done(EFAULT) };
+                    if let Some(r) = self.tty_readv(i, fd, &buffers) {
+                        return Done(r);
+                    }
+                }
                 let (base, len) = match super::iov::run(&mut Io { rt: self, i, fd, write: n == 146, vec: v[1] }, a[2], super::device::RW_SLICE) {
                     super::iov::Outcome::Done(r) => return Done(r),
                     super::iov::Outcome::Wait { base, len } => (base, len),
@@ -936,7 +952,7 @@ impl Runtime {
                     }
                     if n == 146 && matches!(f.kind, Kind::Audio { .. }) {
                         VectoredWait::Audio
-                    } else if matches!(f.kind, Kind::Tcp { .. } | Kind::Pipe { .. }) {
+                    } else if matches!(f.kind, Kind::Tcp { .. } | Kind::Pipe { .. } | Kind::Tty { .. }) {
                         if n == 146 { VectoredWait::Send } else { VectoredWait::Read }
                     } else {
                         VectoredWait::None
@@ -953,7 +969,7 @@ impl Runtime {
                 let offset = u64::from(a[4]) | u64::from(a[5]) << 32;
                 let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                 // A socket has no offset, as on Linux (and pwrite is not a way around send).
-                if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. }) { return Done(ESPIPE); }
+                if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. } | Kind::Tty { .. }) { return Done(ESPIPE); }
                 let saved = f.borrow().offset;
                 f.borrow_mut().offset = offset;
                 let r = if n == 180 {
@@ -1072,11 +1088,7 @@ impl Runtime {
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
                 let p = match self.file_at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
-                if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                if matches!(p.as_str(), "/dev/dri/renderD128" | "/dev/violet/gpu") {
-                    return Done(if super::gpu::present() { 0 } else { ENOENT });
-                }
-                Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { 0 } else { ENOENT })
+                Done(self.stat_of_path(i, &p).err().unwrap_or(0))
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
             183 => {
@@ -1173,6 +1185,8 @@ impl Runtime {
                         Some((fd, f)) => Some(match &f.borrow().kind {
                             Kind::File { path } | Kind::Dir { path, .. } => path.clone(),
                             Kind::Pipe { .. } => alloc::format!("pipe:[{fd}]"),
+                            // (ttyname.)
+                            Kind::Tty { pair, end } => super::tty::link(pair, *end),
                             Kind::Tcp { .. } | Kind::Udp { .. } => alloc::format!("socket:[{fd}]"),
                             _ => String::from("anon_inode:[violet]"),
                         }),
@@ -1186,8 +1200,7 @@ impl Runtime {
                     let count = bytes.len() as i32;
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
                 }
-                if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { EINVAL } else { ENOENT })
+                Done(self.stat_of_path(i, &p).err().unwrap_or(EINVAL))
             }
             92 | 93 | 193 | 194 => {
                 let len = match n {
@@ -1583,6 +1596,13 @@ impl Runtime {
         if path == "/dev/violet/usb-serial" && !super::usb_serial::present() {
             return Done(ENODEV);
         }
+        // Terminals, which only the processes that made them see (pty.rs).
+        if let Some(opened) = self.tty_open(i, &path, flags) {
+            return Done(match opened {
+                Ok(kind) => self.install(i, OpenFile::new(kind, flags), 0),
+                Err(e) => e,
+            });
+        }
         // The capability policy (manifest.rs): after the Shield, so its
         // telemetry still sees the attempt; files by namespace, devices by capability.
         if let Err(e) = self.open_allowed(i, &path, mode == AccessMode::Write) {
@@ -1816,7 +1836,7 @@ impl Runtime {
                 cpus = sys::cores().max(1) - 1,
             )),
             "cgroup" => Some(String::from("0::/\n")),
-            "stat" => Some(signal::stat_line(&self.process(k, s), name, if k == i { 'R' } else { 'S' }, tasks.len())),
+            "stat" => Some(signal::stat_line(&self.process(k, s), name, if k == i { 'R' } else { 'S' }, tasks.len(), self.ptys.stat(&self.tty_caller(k, s)))),
             _ => {
                 let tid: u32 = rest.strip_prefix("task/")?.strip_suffix("/children")?.parse().ok()?;
                 if !tasks.contains(&tid) {
@@ -1859,14 +1879,17 @@ impl Runtime {
         Block(Wait::Read { fd, buf, len }, self.recv_deadline(i, fd))
     }
 
-    /// When a blocking read of fd gives up (its SO_RCVTIMEO), if ever.
+    /// When a blocking read of fd gives up (its SO_RCVTIMEO, a terminal's VTIME), if ever.
     pub fn recv_deadline(&self, i: usize, fd: i32) -> Option<u64> {
         let t = self.file(i, fd)?.borrow().recv_timeout;
-        (t > 0).then(|| sys::now_ns() + t)
+        if t > 0 { Some(sys::now_ns() + t) } else { self.tty_deadline(i, fd) }
     }
 
     pub(crate) fn write(&mut self, i: usize, fd: i32, buf: Va, len: u32, at: Option<u64>) -> i32 {
         let Some(f) = self.file(i, fd) else { return EBADF };
+        if let Some(r) = self.tty_write(i, &f, buf, len) {
+            return r;
+        }
         if matches!(f.borrow().kind, Kind::Audio { .. }) {
             let r = self.write_audio(i, fd, buf, len);
             return if r == 0 { EAGAIN } else { r };
@@ -2106,7 +2129,6 @@ impl Runtime {
 
     /// `arg` is the third argument as a 32-bit word, `ptr` as an address.
     fn ioctl(&mut self, i: usize, fd: i32, cmd: u32, arg: u32, ptr: Va) -> Outcome {
-        let _ = arg;
         let Some(f) = self.file(i, fd) else { return Done(EBADF) };
         let gpu_client = match &f.borrow().kind {
             Kind::Gpu(client) => Some(client.clone()),
@@ -2114,6 +2136,9 @@ impl Runtime {
         };
         if let Some(client) = gpu_client {
             return Done(client.borrow_mut().ioctl(self, i, cmd, ptr));
+        }
+        if let Some(o) = self.tty_ioctl(i, &f, cmd, arg, ptr) {
+            return o;
         }
         let is_screen = matches!(f.borrow().kind, Kind::Screen);
         match cmd {
@@ -2466,10 +2491,13 @@ impl Runtime {
         self.path_allowed(i, path, false)?; // policy (manifest.rs): another app's files do not exist
         if matches!(path, "/dev/dri/renderD128" | "/dev/violet/gpu") {
             return if super::gpu::present() {
-                Ok(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: 0x6472_6980 })
+                Ok(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: 0x6472_6980, rdev: 0 })
             } else {
                 Err(ENOENT)
             };
+        }
+        if let Some(st) = self.tty_stat(i, path) {
+            return st;
         }
         self.fs.stat_as(&self.who(i, path), path).map(|st| fs::private(path, st)).ok_or(ENOENT)
     }
@@ -2481,13 +2509,14 @@ impl Runtime {
         let f = self.file(i, fd).ok_or(EBADF)?;
         let st = match &f.borrow().kind {
             Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path).map(|st| fs::private(path, st)),
-            Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
+            Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
             // Sockets and pipes say what they are, as on Linux: a helper that
             // takes over a descriptor (Ladybird's take_over_socket_from_system_server)
             // checks S_ISSOCK.
-            Kind::Tcp { .. } | Kind::Udp { .. } => Some(fs::Stat { mode: 0o140000 | 0o777, size: 0, mtime: 0, inode: fd as u64 + 1 }),
-            Kind::Pipe { .. } => Some(fs::Stat { mode: 0o010000 | 0o600, size: 0, mtime: 0, inode: fd as u64 + 1 }),
-            _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1 }),
+            Kind::Tcp { .. } | Kind::Udp { .. } => Some(fs::Stat { mode: 0o140000 | 0o777, size: 0, mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
+            Kind::Pipe { .. } => Some(fs::Stat { mode: 0o010000 | 0o600, size: 0, mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
+            Kind::Tty { pair, end } => self.tty_fstat(pair, *end),
+            _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
         };
         st.ok_or(ENOENT)
     }
@@ -2497,7 +2526,9 @@ impl Runtime {
         let mut out = Vec::new();
         {
             let mut f = f.borrow_mut();
-            let Kind::Dir { entries, pos, .. } = &mut f.kind else { return Done(ENOTDIR) };
+            let Kind::Dir { entries, pos, path } = &mut f.kind else { return Done(ENOTDIR) };
+            // What is in /dev and is no folder is a device.
+            let other = if path.starts_with("/dev") { 2 } else { 8 };
             // "." and ".." first, then the entries.
             while *pos < entries.len() + 2 {
                 let (name, dir) = match *pos {
@@ -2515,7 +2546,7 @@ impl Runtime {
                 out[start..start + 8].copy_from_slice(&ino.to_le_bytes());
                 out[start + 8..start + 16].copy_from_slice(&((*pos as u64) + 1).to_le_bytes());
                 out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-                out[start + 18] = if dir { 4 } else { 8 };
+                out[start + 18] = if dir { 4 } else { other };
                 out[start + 19..start + 19 + name.len()].copy_from_slice(name.as_bytes());
                 *pos += 1;
             }
@@ -2783,7 +2814,7 @@ impl Runtime {
         }
     }
     /// The vfork child of app `i` whose identity is swapped in now, if any.
-    fn swapped_slot(&self, i: usize) -> Option<usize> {
+    pub(super) fn swapped_slot(&self, i: usize) -> Option<usize> {
         self.apps[i].as_ref()?.threads.iter().position(|t| t.sig.vfork.as_ref().is_some_and(|v| v.swapped))
     }
     /// The pid and parent pid of process (i, s) (app `i`, or the vfork
@@ -2828,7 +2859,7 @@ impl Runtime {
                 if at == pid {
                     kin.group = group;
                     if leads {
-                        kin.session = group;
+                        (kin.session, kin.apart) = (group, false);
                     }
                 }
                 for c in children.iter_mut().filter(|c| c.pid == pid) {
@@ -2858,12 +2889,7 @@ impl Runtime {
     /// ended before the next one joins its group, so ended children count.
     fn setpgid(&mut self, i: usize, pid: u32, group: u32) -> i32 {
         let me = self.apps[i].as_ref().unwrap().pid;
-        let mut table = self.process_table();
-        for app in self.apps.iter().flatten() {
-            let vforks = app.threads.iter().filter_map(|t| t.sig.vfork.as_deref()).map(|v| (v.pid, &v.children));
-            table.extend(core::iter::once((app.pid, &app.sig.children)).chain(vforks).flat_map(|(parent, c)| signal::ended(parent, c)));
-        }
-        match signal::regroup(&table, me, pid, group) {
+        match signal::regroup(&self.table_with_ended(), me, pid, group) {
             Ok((pid, group)) => {
                 self.regroup(pid, group, false);
                 0
@@ -2881,10 +2907,19 @@ impl Runtime {
         }
         all
     }
-    fn process_table(&self) -> Vec<signal::Process> {
+    pub(super) fn process_table(&self) -> Vec<signal::Process> {
         self.processes().into_iter().map(|(k, s)| self.process(k, s)).collect()
     }
-    fn process(&self, k: usize, s: Option<usize>) -> signal::Process {
+    /// The same, and those that ended and were not waited for yet.
+    pub(super) fn table_with_ended(&self) -> Vec<signal::Process> {
+        let mut table = self.process_table();
+        for app in self.apps.iter().flatten() {
+            let vforks = app.threads.iter().filter_map(|t| t.sig.vfork.as_deref()).map(|v| (v.pid, &v.children));
+            table.extend(core::iter::once((app.pid, &app.sig.children)).chain(vforks).flat_map(|(parent, c)| signal::ended(parent, c)));
+        }
+        table
+    }
+    pub(super) fn process(&self, k: usize, s: Option<usize>) -> signal::Process {
         let (pid, ppid) = self.ident(k, s);
         signal::Process { pid, ppid, kin: self.kin(k, s) }
     }
@@ -2984,7 +3019,7 @@ impl Runtime {
 
     /// The app and, for a vfork child, the thread that is process `pid`
     /// (looking through a swap in place: `ident`).
-    fn find_pid(&self, pid: u32) -> Option<(usize, Option<usize>)> {
+    pub(super) fn find_pid(&self, pid: u32) -> Option<(usize, Option<usize>)> {
         for (i, app) in self.apps.iter().enumerate() {
             let Some(app) = app else { continue };
             if let Some(s) = (0..app.threads.len()).find(|&s| app.threads[s].alive && app.threads[s].sig.vfork.is_some() && self.ident(i, Some(s)).0 == pid) {
@@ -2996,7 +3031,7 @@ impl Runtime {
         }
         None
     }
-    fn ppid_of(&self, pid: u32) -> u32 {
+    pub(super) fn ppid_of(&self, pid: u32) -> u32 {
         self.find_pid(pid).map_or(0, |(i, s)| self.ident(i, s).1)
     }
     /// Whether `pid` is `ancestor` or one of its descendants.
@@ -3419,7 +3454,12 @@ impl Runtime {
         };
         ctx.r[..8].copy_from_slice(&saved[..8]);
         ctx.pc = saved[8];
-        let Some(ctx) = self.interrupted(i, slot, ctx) else { return };
+        let Some(mut ctx) = self.interrupted(i, slot, ctx) else { return };
+        // A terminal's hangup ends a read there and sends SIGHUP: EIO is what
+        // the read gives, as on Linux, once the handler has run.
+        if matches!(w, Wait::Read { fd, .. } if self.tty_hung(i, fd)) {
+            (ctx.r[0], ctx.pc) = (EIO as u32, saved[8]);
+        }
         // nanosleep and clock_nanosleep (relative) report the time left.
         let nr = saved[7];
         if ctx.r[0] == EINTR as u32 && matches!(nr, 162 | 265 | 407) && (nr == 162 || saved[1] & 1 == 0) {
@@ -4213,6 +4253,7 @@ impl Runtime {
             self.wake(i, parent, v.pid as i32);
         }
         if let Some(status) = status {
+            self.ptys.ended(v.pid);
             self.child_ended(i, v.pid, status);
         }
         Some(v)
@@ -4252,6 +4293,10 @@ impl Runtime {
     /// its own children go to the nearest ancestor that takes orphans
     /// (PR_SET_CHILD_SUBREAPER), or have no parent any more.
     pub fn proc_ended(&mut self, app: &super::App) {
+        // Its vfork children, threads of it, end too.
+        for pid in core::iter::once(app.pid).chain(app.threads.iter().filter_map(|t| t.sig.vfork.as_deref()).map(|v| v.pid)) {
+            self.ptys.ended(pid);
+        }
         let status = match (app.sig.term, app.exit_code) {
             (0, Some(c)) => signal::exited(c),
             (0, None) => signal::signaled(signal::SIGKILL, false),
@@ -4293,7 +4338,7 @@ impl Runtime {
     }
     /// Run `f` with app `i`'s own identity in place (undoing vfork child
     /// `s`'s swap meanwhile, if it still runs after).
-    fn unswapped(&mut self, i: usize, s: Option<usize>, f: impl FnOnce(&mut Self)) {
+    pub(super) fn unswapped(&mut self, i: usize, s: Option<usize>, f: impl FnOnce(&mut Self)) {
         if let Some(s) = s {
             self.vfork_swap(i, s);
         }

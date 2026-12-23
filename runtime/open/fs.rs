@@ -76,6 +76,8 @@ pub struct Stat {
     pub size: u64,
     pub mtime: u32,
     pub inode: u64,
+    /// The numbers programs know a device by (st_rdev); 0: none.
+    pub rdev: u32,
 }
 
 fn hex(b: &[u8]) -> Option<u32> {
@@ -110,7 +112,19 @@ fn parent(path: &str) -> &str {
         Some(i) => &path[..i],
     }
 }
-fn inode(path: &str) -> u64 {
+/// The device number of a node that is always there: Linux's, or 0 for the phone's own. None: no such node.
+fn device(path: &str) -> Option<u32> {
+    let (major, minor) = match path {
+        "/dev/null" => (1, 3),
+        "/dev/random" => (1, 8),
+        "/dev/urandom" => (1, 9),
+        "/dev/tty" => (5, 0),
+        "/dev/ptmx" => (5, 2),
+        _ => return path.starts_with("/dev/violet/").then_some(0),
+    };
+    Some(major << 8 | minor)
+}
+pub fn inode(path: &str) -> u64 {
     // FNV-1a: stable, so tools that compare inodes see one file per path.
     let mut h = 0xcbf29ce484222325u64;
     for b in path.bytes() {
@@ -164,7 +178,7 @@ impl Fs {
             unlinked: BTreeSet::new(),
             dirs: BTreeSet::new(),
         };
-        for d in ["/", "/apps", "/bin", "/lib", "/tmp", "/data", "/dev", "/dev/dri", "/dev/violet", "/proc", "/proc/self", "/proc/self/fd", "/proc/self/task"] {
+        for d in ["/", "/apps", "/bin", "/lib", "/tmp", "/data", "/dev", "/dev/dri", "/dev/pts", "/dev/violet", "/proc", "/proc/self", "/proc/self/fd", "/proc/self/task"] {
             fs.dirs.insert(String::from(d));
         }
         fs.add_archive(image, |_| true);
@@ -284,24 +298,24 @@ impl Fs {
     }
 
     pub fn stat(&self, path: &str) -> Option<Stat> {
-        if path.starts_with("/dev/violet/") || matches!(path, "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty") {
-            return Some(Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: inode(path) });
+        if let Some(rdev) = device(path) {
+            return Some(Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: inode(path), rdev });
         }
         if self.hidden.contains(path) {
             return None;
         }
         if let Some(l) = self.layer.get(path) {
             let size = l.remote_size.unwrap_or(l.data.len() as u64);
-            return Some(Stat { mode: l.mode, size, mtime: l.mtime, inode: inode(path) });
+            return Some(Stat { mode: l.mode, size, mtime: l.mtime, inode: inode(path), rdev: 0 });
         }
         if let Some(e) = self.image.get(path) {
-            return Some(Stat { mode: e.mode, size: e.data.len() as u64, mtime: e.mtime, inode: inode(path) });
+            return Some(Stat { mode: e.mode, size: e.data.len() as u64, mtime: e.mtime, inode: inode(path), rdev: 0 });
         }
         if let Some(b) = self.bundle_backing(path) {
-            return Some(Stat { mode: b.mode, size: u64::from(b.len), mtime: 0, inode: inode(path) });
+            return Some(Stat { mode: b.mode, size: u64::from(b.len), mtime: 0, inode: inode(path), rdev: 0 });
         }
         if self.dirs.contains(path) {
-            return Some(Stat { mode: S_IFDIR | 0o755, size: 4096, mtime: 0, inode: inode(path) });
+            return Some(Stat { mode: S_IFDIR | 0o755, size: 4096, mtime: 0, inode: inode(path), rdev: 0 });
         }
         None
     }

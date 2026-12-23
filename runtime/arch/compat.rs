@@ -81,10 +81,12 @@ pub fn stat_to_statx(s: &[u8; STAT32]) -> [u8; STATX] {
         put(&mut d, to, 8, g(from, 4) as u32 as i32 as i64 as u64);
         put(&mut d, to + 8, 4, g(from + 4, 4));
     }
-    // stat's st_dev as Linux packs a small one: twelve bits of major above eight of minor.
-    let dev = g(0, 8);
-    put(&mut d, 136, 4, dev >> 8 & 0xfff);
-    put(&mut d, 140, 4, dev & 0xff);
+    // stat's st_rdev and st_dev as Linux packs them: eight bits of minor, twelve of major, the rest of minor.
+    for (from, to) in [(32, 128), (0, 136)] {
+        let dev = g(from, 8);
+        put(&mut d, to, 4, dev >> 8 & 0xfff);
+        put(&mut d, to + 4, 4, dev & 0xff | dev >> 12 & 0xf_ff00);
+    }
     d
 }
 
