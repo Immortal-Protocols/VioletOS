@@ -358,11 +358,12 @@ class Format(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds boot window"):
             pack(big + [self.keys.dev.sign(unsigned(3, size=0x38000), 1)])
         # The handset's banks take 1.4375 MiB (catalog_volume.rs, supervisor.c
-        # CATALOG_LIMIT); both QEMU architectures use the same bound.
-        # The generic unpack default remains one MiB.
+        # CATALOG_LIMIT), both QEMU architectures' 1.75 MiB, twice in the
+        # package disk of tools/run.py. The generic unpack default remains one MiB.
         self.assertEqual((package_format.catalog_limit("moto"), package_format.catalog_limit("qemu", "aarch32"),
                           package_format.catalog_limit("qemu", "aarch64")),
-                         (package_format.HANDSET_LIMIT,) * 3)
+                         (package_format.HANDSET_LIMIT, package_format.QEMU_LIMIT, package_format.QEMU_LIMIT))
+        self.assertLessEqual(2 * (512 + package_format.QEMU_LIMIT), 4 << 20)
         handset = pack(big + [self.keys.dev.sign(unsigned(3), 1)], limit=package_format.HANDSET_LIMIT)
         self.assertGreater(len(handset), package_format.LIMIT)
         self.assertEqual(sorted(unpack(handset, package_format.HANDSET_LIMIT)), [1, 3, 4, 5, 6, 7])

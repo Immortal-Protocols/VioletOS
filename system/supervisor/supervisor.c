@@ -1211,11 +1211,14 @@ extern bool volume_commit(const void *data, unsigned length, unsigned active);
 extern bool volume_reject(unsigned active);
 static unsigned volume_bank;
 // The largest catalog this supervisor boots or composes: 1.4375 MiB on the
-// handset (image/packages/package_format.py HANDSET_LIMIT, catalog_volume.rs)
-// and QEMU (its staged and installed windows are 2 MiB, below);
-// Fogona has its own catalog bound and mapping in fogona_supervisor.h.
-#if defined(VIOLET_MOTO) || (defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA))
+// handset, 1.75 MiB on QEMU, whose staged and installed windows are 2 MiB,
+// below (image/packages/package_format.py HANDSET_LIMIT and QEMU_LIMIT,
+// catalog_volume.rs); Fogona has its own catalog bound and mapping in
+// fogona_supervisor.h.
+#if defined(VIOLET_MOTO)
 enum { CATALOG_LIMIT = 0x170000 };
+#elif defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA)
+enum { CATALOG_LIMIT = 0x1c0000 };
 #else
 enum { CATALOG_LIMIT = 1 << 20 };
 #endif
@@ -2231,9 +2234,9 @@ static void wire(void) {
 #endif
   report = device(0, 0x49300000, 0x09100000, 12);
 #if VM_AARCH64
-  // 2 MiB windows, so a catalog may be as large as the handset's
-  // (CATALOG_LIMIT); tools/run.py loads the staged and previous catalogs
-  // and the inbox at these addresses. The inbox holds one package.
+  // 2 MiB windows, for a catalog up to CATALOG_LIMIT; tools/run.py loads the
+  // staged and previous catalogs and the inbox at these addresses. The inbox
+  // holds one package.
   const struct archive *staged = device(0, 0x49400000, 0x09400000, 21);
   const struct archive *previous = device(0, 0x49600000, 0x09600000, 21);
   inbox = device(0, 0x49800000, 0x09800000, 20);

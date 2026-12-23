@@ -698,7 +698,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         list(pool.map(_build_component, selected_items))
     if only:
         return
-    from package_format import HANDSET_LIMIT, catalog_limit, pack
+    from package_format import catalog_limit, pack
 
     factory_limit = 0x1d0000 if target == "fogona" else catalog_limit(target, arch)
     (out / "catalog.bin").write_bytes(

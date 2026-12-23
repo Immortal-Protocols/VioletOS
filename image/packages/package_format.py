@@ -1,5 +1,5 @@
-"""Wire formats shared with the supervisor. One MiB per boot catalog on QEMU,
-1.4375 MiB on the handset (HANDSET_LIMIT).
+"""Wire formats shared with the supervisor. A boot catalog holds 1.4375 MiB on
+the handset (HANDSET_LIMIT), 1.75 MiB on QEMU (QEMU_LIMIT).
 
 A package is a VPK2 record: header[24] | image[size] | signature trailer[80]
 (sign.py). inspect() checks a record's shape; given the pinned keys it also
@@ -22,16 +22,16 @@ import sys
 LIMIT = 1 << 20
 # The handset's built-in and installed catalogs: its catalog banks
 # (system/package-manager/catalog_volume.rs LIMIT under package_catalog) and
-# the supervisor's CATALOG_LIMIT. Both QEMU architectures reserve
-# 2 MiB catalog windows (supervisor.c, tools/run.py), so they take as much.
+# the supervisor's CATALOG_LIMIT.
 HANDSET_LIMIT = 0x170000
+# Both QEMU architectures reserve 2 MiB catalog windows (supervisor.c,
+# tools/run.py), and their package disk is 4 MiB: two banks of this fit.
+QEMU_LIMIT = 0x1C0000
 
 
 def catalog_limit(target, arch=None):
     """The largest catalog the supervisor of `target` (built for `arch`) boots."""
-    if target in ("moto", "qemu"):
-        return HANDSET_LIMIT
-    return LIMIT
+    return {"moto": HANDSET_LIMIT, "qemu": QEMU_LIMIT}.get(target, LIMIT)
 HEADER = 24
 # "VSG1", key ID, security version, target tag, then the raw P-256 signature.
 TRAILER = 80
