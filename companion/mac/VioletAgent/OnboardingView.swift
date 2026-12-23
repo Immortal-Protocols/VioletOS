@@ -101,13 +101,13 @@ final class Onboarding: ObservableObject {
     /// the Violet tab. No path (nil) is "set up later" with nothing to choose from.
     func complete(_ path: ModelPath?, cloudProvider chosenCloud: CloudProviderDefault? = nil) {
         let provider = chosenCloud ?? cloudProvider
-        selectConversationAssistant(path, provider)
         change {
             $0.path = path
             if path?.wantsCloud == true { $0.cloudProvider = provider }
             $0.done = true
         }
         needed = false
+        selectConversationAssistant(path, provider)
         ShellRouter.shared.pending = .violetTab
         if path?.wantsLocal == true { startLocalInstall() }
     }
@@ -210,8 +210,8 @@ struct OnboardingView: View {
                 ForEach(ModelPath.allCases, id: \.self) { tile($0, screen) }
             }
             .padding(.top, 32)
-            // a sign-in that ended for a reason this Mac can name says so (another sign-in open, no browser)
-            message(screen.cloudProvider == .antigravity && screen.antigravity == .didNotFinish
+            // a sign-in or CLI install open that ended for a reason this Mac can name says so
+            message(screen.cloudProvider == .antigravity && (screen.antigravity == .didNotFinish || screen.primary == .install)
                     ? host.antigravitySignInProblem.map { .init(text: $0, problem: true) } ?? screen.message
                     : (screen.cloudProvider == .codex && screen.chatGPT == .didNotFinish
                        ? chat.signInProblem.map { .init(text: $0, problem: true) } ?? screen.message : screen.message))

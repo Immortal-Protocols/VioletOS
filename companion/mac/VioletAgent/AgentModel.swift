@@ -192,8 +192,8 @@ final class AgentModel: ObservableObject {
 
     func syncAntigravity(status: CodexSignIn, login: AntigravityLogin?, signedOut: Bool = false, runMissions: Bool = false) {
         antigravitySignIn = status
-        activeAntigravityLogin = status == .signedIn ? login : nil
-        if status == .signedIn, let login {
+        activeAntigravityLogin = (status == .signedIn && !host.isLocalOnlyMode) ? login : nil
+        if status == .signedIn, let login, !host.isLocalOnlyMode {
             if typedChat.cloudProvider == .antigravity { typedChat.signedInElsewhere() }
             syncPreferredAppBackend()
             if backendKind == .antigravity {
@@ -208,12 +208,22 @@ final class AgentModel: ObservableObject {
             workerSignedOut = true
             syncPreferredAppBackend()
             if typedChat.cloudProvider == .antigravity, typedChat.status != .signIn { typedChat.signedOut() }
+        } else {
+            syncPreferredAppBackend()
         }
         sendChatModels()
         refreshLocalModels()
     }
 
     func syncPreferredAppBackend() {
+        if host.isLocalOnlyMode {
+            if let port = nanoServer?.port {
+                setAppBackend(.chat(port: port), label: "Inkling 2 Mini (local)")
+            } else {
+                setAppBackend(nil, label: "")
+            }
+            return
+        }
         let preferred = host.effectiveCloudProvider
         if preferred == .antigravity, let agy = activeAntigravityLogin {
             setAppBackend(.antigravity(binary: agy.binary), label: "Google Antigravity")
@@ -1815,7 +1825,7 @@ final class AgentModel: ObservableObject {
             codexSignedIn: activeLogin != nil,
             antigravitySignedIn: activeAntigravityLogin != nil,
             defaultCloud: host.effectiveCloudProvider,
-            preferLocal: forceLocalInkling || AgentIsolation.defaults.bool(forKey: AppBuilderChoice.preferenceKey)
+            preferLocal: forceLocalInkling || host.isLocalOnlyMode || AgentIsolation.defaults.bool(forKey: AppBuilderChoice.preferenceKey)
         )
     }
 

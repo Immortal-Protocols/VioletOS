@@ -37,6 +37,8 @@ final class HostModel: ObservableObject {
     /// first-run setup: what was chosen, and what follows from it
     private var setup: Onboarding!
     var onboarding: Onboarding { setup }
+    /// True when the user explicitly chose Local-only mode; passive cloud logins must not override it.
+    var isLocalOnlyMode: Bool { setup?.record.path == .local }
 
     let support: URL
     let whatsNew: WhatsNewController
@@ -352,11 +354,30 @@ final class HostModel: ObservableObject {
             case .chatGPT:
                 selected = cloudProvider == .antigravity ? .antigravity : .codex
                 self.setDefaultCloudProvider(cloudProvider)
+                if cloudProvider == .antigravity && self.antigravitySignIn == .signedIn {
+                    let login = Antigravity.cloudBinary().map(AntigravityLogin.init(binary:))
+                    self.antigravityConnected(ChatGPTAccount(email: self.antigravityAccount, workspace: nil), client: nil)
+                    for tenant in self.tenants.values {
+                        tenant.syncAntigravity(status: .signedIn, login: login)
+                    }
+                }
             case .both:
                 selected = .local
                 self.setDefaultCloudProvider(cloudProvider)
+                if cloudProvider == .antigravity && self.antigravitySignIn == .signedIn {
+                    let login = Antigravity.cloudBinary().map(AntigravityLogin.init(binary:))
+                    self.antigravityConnected(ChatGPTAccount(email: self.antigravityAccount, workspace: nil), client: nil)
+                    for tenant in self.tenants.values {
+                        tenant.syncAntigravity(status: .signedIn, login: login)
+                    }
+                }
             case .local:
                 selected = .local
+                for tenant in self.tenants.values {
+                    tenant.syncAntigravity(status: self.antigravitySignIn, login: nil)
+                }
+                self.refreshAppBackendSelection()
+                self.refreshLocalModels()
             }
             self.saved.preferredConversationBackend = selected.rawValue
             Store.save(self.saved)
@@ -639,7 +660,11 @@ final class HostModel: ObservableObject {
     // MARK: Google Antigravity
 
     func installAntigravity() {
-        _ = ChatGPTBrowser.open(AntigravityLogin.installURL)
+        if ChatGPTBrowser.open(AntigravityLogin.installURL) {
+            antigravitySignInProblem = nil
+        } else {
+            antigravitySignInProblem = "Couldn’t open your browser. Install the Antigravity CLI (agy) from \(AntigravityLogin.installURL.absoluteString)"
+        }
     }
 
     /// Re-verifies `agy login --status` on app activation or Mac wake so external sign-in,
@@ -647,7 +672,10 @@ final class HostModel: ObservableObject {
     func recheckAntigravityAccountIfNeeded(force: Bool) {
         let nowInstalled = Antigravity.cloudBinary() != nil
         let installChanged = nowInstalled != antigravityInstalled
-        if installChanged { antigravityInstalled = nowInstalled }
+        if installChanged {
+            antigravityInstalled = nowInstalled
+            if nowInstalled { antigravitySignInProblem = nil }
+        }
         guard antigravitySignInAttempt == nil, nowInstalled,
               force || installChanged || Date().timeIntervalSince(lastAntigravityCheckAt) >= 30 else { return }
         checkAntigravityAccount(notifySignOutIfPreviouslySignedIn: antigravitySignIn == .signedIn)
@@ -666,7 +694,7 @@ final class HostModel: ObservableObject {
             guard let self else { return }
             let wasSignedIn = notifySignOutIfPreviouslySignedIn || self.antigravitySignIn == .signedIn
             self.applyAntigravity(status: st.signedIn ? .signedIn : .required, email: st.signedIn ? st.email : nil,
-                                  notifySignOut: wasSignedIn && !st.signedIn)
+                                  notifySignOut: wasSignedIn && !st.signedIn, explicitUserAction: false)
         }
     }
 
@@ -688,7 +716,7 @@ final class HostModel: ObservableObject {
             case .signedIn(let already, let email):
                 if !already { ChatGPTBrowser.comeBack() }
                 self.antigravitySignInProblem = nil
-                self.applyAntigravity(status: .signedIn, email: email, runMissions: true)
+                self.applyAntigravity(status: .signedIn, email: email, runMissions: true, explicitUserAction: true)
             case .canceled:
                 self.antigravitySignInProblem = nil
                 self.applyAntigravity(status: .required, email: nil)
@@ -712,7 +740,9 @@ final class HostModel: ObservableObject {
         if let binary = Antigravity.cloudBinary() { AntigravityLogin(binary: binary).logout() }
     }
 
-    func antigravityDidSignIn() { applyAntigravity(status: .signedIn, email: antigravityAccount, runMissions: true) }
+    func antigravityDidSignIn() {
+        applyAntigravity(status: .signedIn, email: antigravityAccount, runMissions: true, explicitUserAction: true)
+    }
     func antigravityDidSignOut() { applyAntigravity(status: .required, email: nil, notifySignOut: true) }
 
     func antigravityConnected(_ account: ChatGPTAccount, client: String?) {
@@ -727,27 +757,38 @@ final class HostModel: ObservableObject {
         }
     }
 
-    private func applyAntigravity(status: CodexSignIn, email: String?, notifySignOut: Bool = false, runMissions: Bool = false) {
+    private func applyAntigravity(status: CodexSignIn, email: String?, notifySignOut: Bool = false,
+                                  runMissions: Bool = false, explicitUserAction: Bool = false) {
         let wasSignedIn = antigravitySignIn == .signedIn
         antigravitySignIn = status
         antigravityAccount = status == .signedIn ? email : nil
         let login = status == .signedIn ? Antigravity.cloudBinary().map(AntigravityLogin.init(binary:)) : nil
         if status == .signedIn {
             antigravitySignInProblem = nil
-            onboarding.connectedChatGPT()
-            antigravityConnected(ChatGPTAccount(email: email, workspace: nil), client: nil)
-            if !codexConnected && CloudProviderDefault.saved() == nil {
+            if let setup, CloudDiscoveryPolicy.shouldLeaveLocalMode(record: setup.record, explicitUserAction: explicitUserAction) {
+                setup.connectedChatGPT()
+            }
+            if CloudDiscoveryPolicy.shouldAutoSelectProvider(
+                explicitUserAction: explicitUserAction,
+                codexConnected: codexConnected,
+                savedDefault: CloudProviderDefault.saved()
+            ) {
                 defaultCloudProvider = .antigravity
                 if !MacChat.shared.inTurn && MacChat.shared.cloudProvider != .antigravity {
                     MacChat.shared.setCloudProvider(.antigravity)
                 }
             }
-            if !wasSignedIn && MacChat.shared.cloudProvider == .antigravity { MacChat.shared.signedInElsewhere() }
+            let canActivate = setup.map { CloudDiscoveryPolicy.shouldActivateCloud(record: $0.record, onboardingNeeded: $0.needed) } ?? true
+            if canActivate {
+                antigravityConnected(ChatGPTAccount(email: email, workspace: nil), client: nil)
+                if !wasSignedIn && MacChat.shared.cloudProvider == .antigravity { MacChat.shared.signedInElsewhere() }
+            }
         } else if notifySignOut, MacChat.shared.cloudProvider == .antigravity, MacChat.shared.status != .signIn {
             MacChat.shared.signedOut()
         }
+        let tenantLogin = isLocalOnlyMode ? nil : login
         for tenant in tenants.values {
-            tenant.syncAntigravity(status: status, login: login, signedOut: notifySignOut, runMissions: runMissions)
+            tenant.syncAntigravity(status: status, login: tenantLogin, signedOut: notifySignOut, runMissions: runMissions)
         }
         refreshLocalModels()
         objectWillChange.send()
@@ -1252,7 +1293,7 @@ final class HostModel: ObservableObject {
                         codexSignedIn: codexConnected,
                         antigravitySignedIn: antigravitySignIn == .signedIn,
                         defaultCloud: effectiveCloudProvider,
-                        preferLocal: AgentIsolation.defaults.bool(forKey: AppBuilderChoice.preferenceKey)
+                        preferLocal: isLocalOnlyMode || AgentIsolation.defaults.bool(forKey: AppBuilderChoice.preferenceKey)
                     ),
                     port: inklingSnap.port,
                     modelID: inklingSnap.configuredModelID,
@@ -1744,8 +1785,17 @@ final class HostModel: ObservableObject {
     }
 
     private func refreshAppBackendSelection() {
-        // Prefer the user's effective default cloud account, then any other signed-in cloud account, then local.
         let ready = saved.phones.compactMap { appBackends[$0.key] }
+        if isLocalOnlyMode {
+            let localOnly = ready.first { entry in
+                if case .chat = entry.0 { return true }
+                return false
+            }
+            appModel.setBackend(localOnly?.0)
+            for tenant in tenants.values { tenant.appModelChanged(label: localOnly?.1 ?? "") }
+            return
+        }
+        // Prefer the user's effective default cloud account, then any other signed-in cloud account, then local.
         let preferAgy = effectiveCloudProvider == .antigravity
         let preferred = ready.first { entry in
             switch entry.0 {

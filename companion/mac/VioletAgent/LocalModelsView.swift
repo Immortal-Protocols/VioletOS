@@ -182,10 +182,13 @@ struct ModelsStateWord: View {
 struct ModelsAccountRow: View {
     var title: String = "ChatGPT"
     var subtitle: String = "Harder questions and app builds, on your ChatGPT plan"
+    var subtitleIsProblem: Bool = false
     let connected: Bool
     var isDefault: Bool = false
     var makeDefault: (() -> Void)? = nil
     let connect: (() -> Void)?
+    var installTitle: String = "Install"
+    var installHint: String? = nil
     var install: (() -> Void)? = nil
     var signOut: (() -> Void)? = nil
 
@@ -197,7 +200,7 @@ struct ModelsAccountRow: View {
                     .foregroundStyle(Violet.ink)
                 Text(subtitle)
                     .font(Violet.text(13))
-                    .foregroundStyle(Violet.inkSoft)
+                    .foregroundStyle(subtitleIsProblem ? Violet.problemInk : Violet.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -221,11 +224,11 @@ struct ModelsAccountRow: View {
                         .accessibilityLabel("Sign out of \(title)")
                 }
             } else if connect == nil, let install {
-                Button("Install", action: install)
+                Button(installTitle, action: install)
                     .buttonStyle(Pill(kind: .dark, height: 28))
                     .fixedSize()
-                    .accessibilityLabel("Install \(title)")
-                    .accessibilityHint("Opens the \(title) download page in your browser")
+                    .accessibilityLabel("\(installTitle) \(title)")
+                    .accessibilityHint(installHint ?? "Opens the \(title) installation instructions in your browser")
             } else {
                 Button("Connect") { connect?() }
                     .buttonStyle(Pill(kind: .dark, height: 28))
@@ -999,7 +1002,7 @@ struct AgentModelDetailsView: View {
                 onResumeInstall: model.resumeInstall,
                 onRetryInstall: model.retryInstall,
                 onStartModel: model.startModel,
-                canChooseBuilder: model.codexSignIn == .signedIn || model.antigravitySignIn == .signedIn,
+                canChooseBuilder: !AppDelegate.shared.isLocalOnlyMode && (model.codexSignIn == .signedIn || model.antigravitySignIn == .signedIn),
                 defaultCloudName: AppDelegate.shared.effectiveCloudProvider.displayName,
                 onRefresh: { model.refreshLocalModels(forceProbe: true) }
             )
@@ -1038,7 +1041,7 @@ struct HostLocalModelsView: View {
                 onResumeInstall: host.resumeInstall,
                 onRetryInstall: host.retryInstall,
                 onStartModel: host.startModel,
-                canChooseBuilder: host.codexConnected || host.antigravitySignIn == .signedIn,
+                canChooseBuilder: !host.isLocalOnlyMode && (host.codexConnected || host.antigravitySignIn == .signedIn),
                 defaultCloudName: host.effectiveCloudProvider.displayName,
                 onRefresh: { host.refreshLocalModels(forceProbe: true) }
             ),

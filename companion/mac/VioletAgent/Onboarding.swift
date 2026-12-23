@@ -128,6 +128,23 @@ enum OnboardingLaunch: Equatable {
     }
 }
 
+/// Whether discovering an existing cloud CLI login may change the user's mode or default provider.
+/// Passive discovery on disk never leaves an explicit Local choice or switches providers;
+/// only an explicit user connect action does.
+enum CloudDiscoveryPolicy {
+    static func shouldLeaveLocalMode(record: OnboardingRecord, explicitUserAction: Bool) -> Bool {
+        explicitUserAction && record.done && record.path == .local
+    }
+
+    static func shouldAutoSelectProvider(explicitUserAction: Bool, codexConnected: Bool, savedDefault: CloudProviderDefault?) -> Bool {
+        explicitUserAction && !codexConnected && savedDefault == nil
+    }
+
+    static func shouldActivateCloud(record: OnboardingRecord, onboardingNeeded: Bool) -> Bool {
+        !onboardingNeeded && record.path != .local
+    }
+}
+
 // MARK: can this Mac run the local models
 
 /// What is known about this Mac for the local models.
@@ -309,7 +326,7 @@ struct OnboardingScreen: Equatable {
         switch primary {
         case .go: return "Continue"
         case .connect: return "Connect \(cloudProvider.displayName)"
-        case .install: return "Install \(cloudProvider.displayName)"
+        case .install: return "Install Antigravity CLI"
         case .cancel: return "Cancel"
         }
     }
@@ -333,7 +350,7 @@ struct OnboardingScreen: Equatable {
             case .didNotFinish: return Message(text: "Sign-in didn’t finish. Try again.", problem: true)
             case .unavailable:
                 if cloudProvider == .antigravity && anyCloudAvailable {
-                    return Message(text: "Install Google Antigravity on this Mac, then come back here to connect.")
+                    return Message(text: "Requires the Antigravity CLI (agy), separate from the desktop app. Install it, then come back here to connect.")
                 }
                 if !anyCloudAvailable {
                     let local = support.limitation.map { " " + $0 } ?? ""
