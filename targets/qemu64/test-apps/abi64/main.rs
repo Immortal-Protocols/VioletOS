@@ -14,7 +14,8 @@
 //! call takes its signal too. A supervisor (the program started again through
 //! /proc/self/exe, in a session of its own) finds what its command started
 //! through /proc and ends the group. A child with one thread spinning and one
-//! writing stops, goes on and ends while it is stopped, as a shell's job does.
+//! writing stops, goes on and ends while it is stopped, as a shell's job does;
+//! /proc says how long it ran. select waits for a pipe and for its time limit.
 //! A program in a terminal of its own reads what is typed there and hears of its
 //! ^C.
 use std::io::{Read, Write};
@@ -47,6 +48,8 @@ extern "C" {
     fn pipe(fds: *mut i32) -> i32;
     fn read(fd: i32, buf: *mut std::ffi::c_void, len: usize) -> isize;
     fn poll(fds: *mut i32, n: u64, timeout: i32) -> i32;
+    fn write(fd: i32, buf: *const std::ffi::c_void, len: usize) -> isize;
+    fn select(n: i32, read: *mut u64, write: *mut u64, except: *mut u64, limit: *mut i64) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn setsid() -> i32;
     fn getsid(pid: i32) -> i32;
@@ -199,6 +202,7 @@ fn main() {
     println!("abi64: /data marker kept {} read back {}", kept.is_ok(), back.as_deref() == Some(&marker[..]));
     spinner();
     waiter();
+    selects();
     let out = Command::new("/proc/self/exe").arg("supervise").output();
     println!("abi64: {}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
     stops();
@@ -256,6 +260,24 @@ fn spinner() {
     }
     let took = start.elapsed().as_millis();
     println!("abi64: a thread spinning in user code took its signal {} ({} ms)", t.is_finished(), took);
+}
+
+/// select on an empty pipe ends with its time and leaves no descriptor in the
+/// set; with a byte in the pipe it answers at once (runtime/open/select.rs).
+fn selects() {
+    let mut ends = [0i32; 2];
+    unsafe { pipe(ends.as_mut_ptr()) };
+    let ask = || {
+        let (mut set, mut limit) = ([0u64; 16], [0i64, 50_000]); // fd_set, struct timeval
+        set[ends[0] as usize / 64] = 1 << (ends[0] % 64);
+        let start = Instant::now();
+        let n = unsafe { select(ends[0] + 1, set.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), limit.as_mut_ptr()) };
+        (n, set.iter().map(|w| w.count_ones()).sum::<u32>(), start.elapsed() >= Duration::from_millis(50))
+    };
+    let empty = ask();
+    unsafe { write(ends[1], [1u8].as_ptr().cast(), 1) };
+    let full = ask();
+    println!("abi64: select waited for its time {}, then saw the byte {}", empty == (0, 0, true), (full.0, full.1) == (1, 1));
 }
 
 /// A thread waiting in a read that nothing will answer takes a signal sent to
@@ -334,11 +356,18 @@ fn stops() {
         (unsafe { waitpid(pid, &mut status, options) } == pid).then_some(status)
     };
     let state = || std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| s.rsplit(") ").next()?.chars().next());
+    // Its time in user code, in ticks (/proc/PID/stat's 14th field).
+    let time = || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        stat.rsplit(") ").next().and_then(|s| s.split(' ').nth(11)?.parse::<u64>().ok()).unwrap_or(0)
+    };
     let ran = ticks() > 0;
     unsafe { kill(-pid, 20) }; // SIGTSTP, as Ctrl-Z sends it
     let stopped = wait(WUNTRACED) == Some(20 << 8 | 0x7f) && state() == Some('T');
     ticks(); // what it wrote before the stop
+    let used = time();
     let still = ticks() == 0;
+    let stood = time() == used;
     unsafe { kill(-pid, 18) }; // SIGCONT, as fg and bg send it
     let went_on = wait(WCONTINUED) == Some(0xffff) && ticks() > 0;
     unsafe { kill(pid, 19) }; // SIGSTOP
@@ -346,6 +375,7 @@ fn stops() {
     let _ = job.kill();
     let ended = wait(WUNTRACED | WCONTINUED) == Some(9);
     println!("abi64: a job ran {ran}, stopped {stopped}, stood still {still}, went on {went_on}, ended while stopped {}", again && ended);
+    println!("abi64: /proc gave the job time {}, none while it was stopped {stood}", used > 0);
 }
 
 /// A terminal (runtime/open/pty.rs) and this program started in it: what comes
