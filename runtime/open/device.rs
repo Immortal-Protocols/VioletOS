@@ -2903,13 +2903,16 @@ impl Runtime {
                 let r = self.write(i, *fd, *buf, *len, None);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
-            Wait::SendMsg { fd, buf, len, rights } => {
+            Wait::SendMsg { fd, carrier, buf, len, rights } => {
+                let Some(sock) = self.matching_carrier(i, *fd, carrier) else {
+                    return Some(super::syscall::EBADF);
+                };
                 let r = self.write(i, *fd, *buf, *len, None);
                 if r == super::syscall::EAGAIN {
                     return None;
                 }
                 if r >= 0 {
-                    self.push_unix_fds(i, *fd, rights.clone());
+                    Self::push_unix_fds(&sock, rights.clone());
                 }
                 Some(r)
             }

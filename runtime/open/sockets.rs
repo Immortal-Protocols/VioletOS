@@ -1057,11 +1057,19 @@ impl Runtime {
         r
     }
 
-    pub(super) fn push_unix_fds(&mut self, i: usize, fd: i32, rights: Vec<super::FileRef>) {
-        if let Some(sock) = self.socket_file(i, fd) {
-            if let Some((ref tx, _)) = sock.borrow().unix_fds {
-                tx.borrow_mut().push_back(rights);
-            }
+    pub(super) fn matching_carrier(
+        &self,
+        i: usize,
+        fd: i32,
+        carrier: &alloc::rc::Weak<core::cell::RefCell<super::device::OpenFile>>,
+    ) -> Option<super::FileRef> {
+        let current = self.file(i, fd)?;
+        super::cmsg::same_carrier(Some(&current), carrier).then_some(current)
+    }
+
+    pub(super) fn push_unix_fds(sock: &super::FileRef, rights: Vec<super::FileRef>) {
+        if let Some((ref tx, _)) = sock.borrow().unix_fds {
+            tx.borrow_mut().push_back(rights);
         }
     }
 
@@ -1084,6 +1092,7 @@ impl Runtime {
         let w = abi.word_bytes() as Va;
         if send {
             let mut rights: Vec<super::FileRef> = Vec::new();
+            let carrier = self.socket_file(i, fd);
             if h.controllen > 0 {
                 if h.control == 0 || h.controllen > (super::cmsg::SCM_MAX_FD * 24) as u64 {
                     return Done(EINVAL);
@@ -1097,10 +1106,10 @@ impl Runtime {
                     Err(e) => return Done(e),
                 };
                 // The connection the descriptors travel on: its two queues.
-                let carrier = self.socket_file(i, fd).and_then(|s| s.borrow().unix_fds.clone());
+                let queues = carrier.as_ref().and_then(|s| s.borrow().unix_fds.clone());
                 for raw_fd in fds {
                     let Some(f) = self.file(i, raw_fd) else { return Done(EBADF) };
-                    if let Some((ctx, crx)) = carrier.as_ref() {
+                    if let Some((ctx, crx)) = queues.as_ref() {
                         // An AF_UNIX socket may travel (Ladybird hands every new IPC
                         // connection to the other process this way), but not into
                         // its own connection: queued there, it would keep itself
@@ -1125,12 +1134,23 @@ impl Runtime {
             };
             let r = self.send_call(i, fd, base, len, flags, to);
             if !rights.is_empty() {
-                match r {
-                    Block(Wait::Send { fd, buf, len }, deadline) => {
-                        return Block(Wait::SendMsg { fd, buf, len, rights }, deadline);
+                if let Some(sock) = carrier {
+                    match r {
+                        Block(Wait::Send { fd, buf, len }, deadline) => {
+                            return Block(
+                                Wait::SendMsg {
+                                    fd,
+                                    carrier: alloc::rc::Rc::downgrade(&sock),
+                                    buf,
+                                    len,
+                                    rights,
+                                },
+                                deadline,
+                            );
+                        }
+                        Done(n) if n >= 0 => Self::push_unix_fds(&sock, rights),
+                        _ => {}
                     }
-                    Done(n) if n >= 0 => self.push_unix_fds(i, fd, rights),
-                    _ => {}
                 }
             }
             r

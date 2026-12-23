@@ -64,6 +64,15 @@ pub fn max_fds(word_bytes: usize, capacity: usize) -> usize {
     capacity.saturating_sub(hdr) / 4
 }
 
+/// Whether `current` still refers to the same open file `carrier` named when a
+/// blocking `sendmsg` queued its attached descriptors.
+pub fn same_carrier<T>(current: Option<&alloc::rc::Rc<T>>, carrier: &alloc::rc::Weak<T>) -> bool {
+    match (current, carrier.upgrade()) {
+        (Some(current), Some(original)) => alloc::rc::Rc::ptr_eq(current, &original),
+        _ => false,
+    }
+}
+
 /// Encode `fds` as a single `SOL_SOCKET` / `SCM_RIGHTS` control message.
 /// Returns the encoded bytes (empty if `fds` is empty).
 pub fn encode_rights(word_bytes: usize, fds: &[i32]) -> Vec<u8> {
@@ -122,5 +131,25 @@ mod tests {
                 assert_eq!(decode_rights(word, &encoded[..len]), Ok(fds));
             }
         }
+    }
+
+    #[test]
+    fn carrier_identity_tracks_unchanged_dup_close_and_replace() {
+        let original = alloc::rc::Rc::new(1u8);
+        let carrier = alloc::rc::Rc::downgrade(&original);
+        assert!(same_carrier(Some(&original), &carrier));
+
+        let dup = alloc::rc::Rc::clone(&original);
+        assert!(same_carrier(Some(&dup), &carrier));
+        drop(dup);
+        assert!(same_carrier(Some(&original), &carrier));
+
+        let replacement = alloc::rc::Rc::new(1u8);
+        assert!(!same_carrier(Some(&replacement), &carrier));
+        assert!(!same_carrier(None, &carrier));
+
+        drop(original);
+        assert!(!same_carrier(Some(&replacement), &carrier));
+        assert!(!same_carrier(None, &carrier));
     }
 }
