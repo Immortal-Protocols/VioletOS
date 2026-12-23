@@ -666,6 +666,7 @@ fn aarch64_calls_enter_the_one_dispatcher_as_their_aarch32_meaning() {
     for n in WIDE_IN_DISPATCH {
         assert!(matches!(translate(*n, [0; 6]), Entry::Call { .. }), "{n}");
     }
+    assert_eq!(translate(103, [0, 0x100, 0x200, 0, 0, 0]), call(104, [0, 0x100, 0x200, 0, 0, 0]), "setitimer");
     assert!(unconverted(243), "recvmmsg");
     assert!(!unconverted(80) && !unconverted(63));
     // Every AArch64 call either reaches the dispatcher or is answered.

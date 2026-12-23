@@ -75,8 +75,9 @@ pub enum Entry {
 /// that the dispatcher reads and writes in the app's own layout itself:
 /// readv, writev, preadv, pwritev, sigaltstack, rt_sigaction, rt_sigreturn (the AArch64
 /// frame, runtime/open/abi64.rs), sendmsg, recvmsg (the address and first
-/// buffer, as runtime/open/sockets.rs reads them), clone, execve.
-pub const WIDE_IN_DISPATCH: &[Word] = &[65, 66, 69, 70, 132, 134, 139, 211, 212, 220, 221];
+/// buffer, as runtime/open/sockets.rs reads them), clone, execve. And those
+/// whose structures are only longs: getitimer and setitimer.
+pub const WIDE_IN_DISPATCH: &[Word] = &[65, 66, 69, 70, 102, 103, 132, 134, 139, 211, 212, 220, 221];
 
 /// A 64-bit argument as a 32-bit word: a value below 4 GiB, or a
 /// sign-extended negative int (AT_FDCWD, -1, an ioctl request with bit 31).

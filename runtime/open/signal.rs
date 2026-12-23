@@ -533,6 +533,28 @@ pub fn timer_ns(v: u64) -> u64 {
     if v == 0 { 0 } else { v.max(TIMER_MIN) }
 }
 
+/// A struct itimerval of an app whose long has `word` bytes, in ns: the
+/// interval, then the time left. None: Linux's EINVAL.
+pub fn itimerval(b: &[u8], word: usize) -> Option<(u64, u64)> {
+    let long = |k: usize| -> Option<i64> {
+        let b = b.get(k * word..(k + 1) * word)?;
+        Some(if word == 8 { i64::from_le_bytes(b.try_into().ok()?) } else { i32::from_le_bytes(b.try_into().ok()?).into() })
+    };
+    let time = |k: usize| -> Option<u64> {
+        let (s, us) = (u64::try_from(long(k)?).ok()?, u64::try_from(long(k + 1)?).ok()?);
+        (us < 1_000_000).then(|| s.saturating_mul(1_000_000_000).saturating_add(us * 1000))
+    };
+    Some((time(0)?, time(2)?))
+}
+/// The same the other way; its first 4 * `word` bytes are the struct.
+pub fn put_itimerval(every: u64, left: u64, word: usize) -> [u8; 32] {
+    let mut b = [0; 32];
+    for (k, v) in [every / 1_000_000_000, every % 1_000_000_000 / 1000, left / 1_000_000_000, left % 1_000_000_000 / 1000].into_iter().enumerate() {
+        b[k * word..(k + 1) * word].copy_from_slice(&v.to_le_bytes()[..word]);
+    }
+    b
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Timer {
     pub id: u32,

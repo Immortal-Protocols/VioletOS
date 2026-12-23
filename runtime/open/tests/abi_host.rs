@@ -556,6 +556,26 @@ fn the_dry_run_finds_what_the_loader_refuses() {
 /// shorter one still moves on by TIMER_MIN, and the run loop is never asked
 /// to look again sooner than TIMER_MIN from now.
 #[test]
+fn an_itimerval_has_longs_of_the_app() {
+    for word in [4, 8] {
+        let b = put_itimerval(2_500_000_000, 1_000_001_999, word);
+        assert_eq!(b[..word], 2u64.to_le_bytes()[..word]);
+        assert_eq!(b[3 * word..4 * word], 1u64.to_le_bytes()[..word]);
+        assert_eq!(itimerval(&b, word), Some((2_500_000_000, 1_000_001_000)), "whole microseconds");
+        assert_eq!(itimerval(&b[..4 * word - 1], word), None);
+        // Linux: EINVAL for a second of microseconds and for a negative time.
+        for (field, v) in [(1, 1_000_000i64), (3, 1_000_000), (0, -1), (2, -1), (3, -1)] {
+            let mut b = [0u8; 32];
+            b[field * word..(field + 1) * word].copy_from_slice(&v.to_le_bytes()[..word]);
+            assert_eq!(itimerval(&b, word), None, "{field} {v}");
+        }
+    }
+    let mut far = [0u8; 32];
+    far[16..24].copy_from_slice(&i64::MAX.to_le_bytes());
+    assert_eq!(itimerval(&far, 8), Some((0, u64::MAX)));
+}
+
+#[test]
 fn timers_have_a_floor() {
     assert_eq!(timer_ns(0), 0);
     assert_eq!(timer_ns(1), TIMER_MIN);

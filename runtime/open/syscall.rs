@@ -3820,30 +3820,24 @@ impl Runtime {
         if which != 0 {
             return Done(EINVAL); // ITIMER_VIRTUAL and ITIMER_PROF need CPU-time accounting
         }
-        let now = sys::now_ns();
+        let (now, word) = (sys::now_ns(), super::arch::NATIVE.word_bytes());
         let (out, value) = if set { (old, new) } else { (new, 0) };
         let cur = self.apps[i].as_ref().unwrap().sig.timers.iter().find(|t| t.id == signal::ITIMER).copied().unwrap_or_default();
         let next = if set && value != 0 {
-            let Some(b) = self.rd(i, value, 16) else { return Done(EFAULT) };
-            let w = |k: usize| u64::from(u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap()));
-            Some((w(0) * 1_000_000_000 + w(1).min(999_999) * 1000, w(2) * 1_000_000_000 + w(3).min(999_999) * 1000))
+            let Some(b) = self.rd(i, value, 4 * word) else { return Done(EFAULT) };
+            let Some(next) = signal::itimerval(&b, word) else { return Done(EINVAL) };
+            Some(next)
         } else {
             None
         };
-        // struct itimerval: the interval, then the time left, as timevals.
-        let mut b = [0u8; 16];
-        for (k, ns) in [cur.every, cur.left(now)].iter().enumerate() {
-            b[8 * k..8 * k + 4].copy_from_slice(&((ns / 1_000_000_000) as u32).to_le_bytes());
-            b[8 * k + 4..8 * k + 8].copy_from_slice(&(((ns % 1_000_000_000) / 1000) as u32).to_le_bytes());
-        }
-        if out != 0 && !self.wr(i, out, &b) {
+        if out != 0 && !self.wr(i, out, &signal::put_itimerval(cur.every, cur.left(now), word)[..4 * word]) {
             return Done(EFAULT);
         }
         if let Some((every, after)) = next {
             let timers = &mut self.apps[i].as_mut().unwrap().sig.timers;
             timers.retain(|t| t.id != signal::ITIMER);
             if after != 0 {
-                let (at, every) = (now + signal::timer_ns(after), signal::timer_ns(every));
+                let (at, every) = (now.saturating_add(signal::timer_ns(after)), signal::timer_ns(every));
                 timers.push(signal::Timer { id: signal::ITIMER, at, every, sig: signal::SIGALRM, ..Default::default() });
             }
         }
