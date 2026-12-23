@@ -55,12 +55,14 @@ def main():
             req = msg.get("request") or {}
             sub = req.get("subtype")
             if sub == "initialize":
+                emit({"type": "system", "subtype": "init", "session_id": "fake-claude-session-1"})
                 emit({
                     "type": "control_response",
                     "response": {
                         "subtype": "success",
                         "request_id": req_id,
                         "response": {
+                            "session_id": "fake-claude-session-1",
                             "claude_code_version": "2.1.351-fake",
                             "models": [
                                 {"value": "default", "displayName": "Default", "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
@@ -72,7 +74,6 @@ def main():
                         },
                     },
                 })
-                emit({"type": "system", "subtype": "init", "session_id": "fake-claude-session-1"})
             elif sub == "set_model":
                 current_model = req.get("model") or current_model
                 emit({"type": "control_response", "response": {"subtype": "success", "request_id": req_id, "response": {"model": current_model}}})

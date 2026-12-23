@@ -205,7 +205,7 @@ export class Claude extends EventEmitter {
 
     const hello = await this.control({ subtype: 'initialize' });
     this.clientVersion = hello?.claude_code_version ? `claude-code ${hello.claude_code_version}` : 'claude-code';
-    this.thread = this.thread || `claude-${randomBytes(8).toString('hex')}`;
+    this.thread = this.thread || hello?.session_id || `claude-${randomBytes(8).toString('hex')}`;
     this.currentModel = this.selectedModel;
     for (const m of Array.isArray(hello?.models) ? hello.models : []) {
       if (!m?.value || m.value === 'default') continue;
