@@ -2932,11 +2932,17 @@ impl Runtime {
                 let r = self.accept_now(i, *fd, *addr, *len, *flags);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
-            Wait::Poll { fds, ptr, time64: _ } => {
+            Wait::Poll { fds, sets: Some(sets), .. } => {
+                let bits: Vec<u32> = fds.iter().map(|&(fd, _)| self.poll_mask(i, fd)).collect();
+                let (out, n) = super::select::answer(fds, &bits, sets.len);
+                (n > 0).then(|| self.put_sets(i, sets, &out, n))
+            }
+            Wait::Poll { fds, ptr, sets: None } => {
                 let mut n = 0;
                 let mut out = Vec::new();
                 for &(fd, events) in fds {
-                    let rev = self.poll_mask(i, fd) & (events as u32 | 0x18);
+                    // A closed one is POLLNVAL; one below 0 is left out.
+                    let rev = if fd < 0 { 0 } else { self.poll_mask(i, fd) & (events as u32 | 0x38) };
                     if rev != 0 {
                         n += 1;
                     }
@@ -2956,6 +2962,16 @@ impl Runtime {
                 (n > 0).then_some(n)
             }
         }
+    }
+
+    /// Write select's sets: the answer is `n` then, or EFAULT.
+    fn put_sets(&mut self, i: usize, sets: &super::Sets, out: &[Vec<u8>; 3], n: i32) -> i32 {
+        let ok = (0..3).all(|k| sets.at[k] == 0 || out[k].is_empty() || self.wr(i, sets.at[k], &out[k]));
+        if ok { n } else { super::syscall::EFAULT }
+    }
+    /// The same when its time is over: nothing is in them.
+    pub(super) fn empty_sets(&mut self, i: usize, sets: &super::Sets) -> i32 {
+        self.put_sets(i, sets, &super::select::answer(&[], &[], sets.len).0, 0)
     }
 
     /// VsyncInfo for SCREEN_IOC_WAIT_VSYNC / SCREEN_IOC_VSYNC_INFO: sequence,

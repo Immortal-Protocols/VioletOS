@@ -1,8 +1,9 @@
 //! Host tests for the Linux ABI pieces of the Open Runtime that have no
 //! kernel calls: signal.rs (dispositions, masks, queues, the rt_sigframe
 //! layout, the signal gate's offsets, timers, wait statuses, the kill rule,
-//! "#!" lines), procfs.rs (/proc's texts and the book of processor time) and
-//! elf.rs (the loader's header checks, PT_INTERP). Run by
+//! "#!" lines), procfs.rs (/proc's texts and the book of processor time),
+//! select.rs (select's sets) and elf.rs (the loader's header checks,
+//! PT_INTERP). Run by
 //! `make test-unit`:
 //!     rustc --edition=2021 --test -O runtime/open/tests/abi_host.rs -o build/tests/abi/host
 #![allow(dead_code)]
@@ -12,6 +13,8 @@ extern crate alloc;
 mod signal;
 #[path = "../procfs.rs"]
 mod procfs;
+#[path = "../select.rs"]
+mod select;
 #[path = "../elf.rs"]
 mod elf;
 #[path = "../vma.rs"]
@@ -1123,4 +1126,45 @@ fn sys_has_the_cores_and_nothing_else() {
     for path in ["/system", "/sys/block", "/sys/devices/system/cpu/cpu4", "/sys/devices/system/cpu/cpu03", "/sys/devices/system/cpu/"] {
         assert_eq!(sys(path, 4), None, "{path}");
     }
+}
+
+#[test]
+fn select_asks_poll_and_puts_the_answer_in_its_sets() {
+    use select::*;
+    // Whole longs of the program.
+    assert_eq!([0, 1, 32, 33, 64, 65].map(|n| bytes(n, false)), [0, 4, 4, 8, 8, 12]);
+    assert_eq!([0, 1, 64, 65].map(|n| bytes(n, true)), [0, 8, 8, 16]);
+    // Descriptors 0 and 9 for reading, 9 for writing, 3 for exceptions; 12 is not below n; the sets may be missing.
+    let given = [vec![1, 0x12, 0, 0], vec![0, 2, 0, 0], vec![8, 0, 0, 0]];
+    let fds = asked(&given, 12);
+    assert_eq!(fds, [(0, 1), (3, 2), (9, 1 | 4)]);
+    assert_eq!(asked(&[vec![], vec![], vec![4]], 1000), [(2, 2)]);
+    assert!(asked(&[vec![], vec![], vec![]], 64).is_empty());
+    // 0: the other end is gone (POLLHUP); 9: only writable; the bits are counted, not the descriptors.
+    assert_eq!(answer(&fds, &[0x10, 0, 4], 4), ([vec![1, 0, 0, 0], vec![0, 2, 0, 0], vec![0; 4]], 2));
+    assert_eq!(answer(&fds, &[0, 0, 5], 4).1, 2);
+    // An error is for reading and writing, not for exceptions; one closed meanwhile is in all it was asked for.
+    assert_eq!(answer(&fds, &[0, 8, 8], 4), ([vec![0, 2, 0, 0], vec![0, 2, 0, 0], vec![0; 4]], 2));
+    assert_eq!(answer(&fds, &[0x20, 0x20, 0x20], 4).1, 4);
+    // Time is over: empty sets, whatever was asked.
+    assert_eq!(answer(&[], &[], 8), ([vec![0; 8], vec![0; 8], vec![0; 8]], 0));
+    // A set too short for its descriptor is left as it is.
+    assert_eq!(answer(&[(900, 1)], &[1], 8).1, 0);
+}
+
+#[test]
+fn a_time_limit_of_select_follows_linux() {
+    use select::limit;
+    assert_eq!(limit(1, 5, false), Some(1_000_000_005));
+    assert_eq!(limit(1, 5, true), Some(1_000_005_000));
+    assert_eq!(limit(0, 0, true), Some(0));
+    // Microseconds carry into the seconds, nanoseconds do not.
+    assert_eq!(limit(1, 2_500_000, true), Some(3_500_000_000));
+    assert_eq!(limit(0, 1_000_000_000, false), None);
+    for micro in [false, true] {
+        assert_eq!(limit(-1, 0, micro), None);
+        assert_eq!(limit(0, -1, micro), None);
+        assert_eq!(limit(i64::MAX, 0, micro), Some(u64::MAX));
+    }
+    assert_eq!(limit(i64::MAX, i64::MAX, true), None);
 }

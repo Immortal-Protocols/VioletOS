@@ -67,6 +67,7 @@ pub mod tty;
 pub mod sockaddr;
 pub mod slots;
 pub mod scanout;
+pub mod select;
 pub mod sender;
 pub mod sockets;
 pub mod sort;
@@ -205,7 +206,8 @@ macro_rules! log {
 pub enum Wait {
     Futex { app: usize, addr: vma::Va },
     Sleep,
-    Poll { fds: Vec<(i32, i16)>, ptr: vma::Va, time64: bool },
+    /// The answer goes to the pollfds at `ptr`, or for select to its `sets`.
+    Poll { fds: Vec<(i32, i16)>, ptr: vma::Va, sets: Option<Sets> },
     Epoll { epfd: i32, events: vma::Va, max: u32 },
     Read { fd: i32, buf: vma::Va, len: u32 },
     /// recvfrom/recvmsg: a read whose source address goes to `name`
@@ -253,6 +255,13 @@ pub enum Wait {
     /// sigsuspend, sigtimedwait, wait4, a vfork parent); only syscall.rs
     /// wakes it. A timeout (sigtimedwait) answers EAGAIN.
     Signal,
+}
+
+/// Where select's three sets are (0: not given), and the bytes of each (select.rs).
+#[derive(Clone, Copy)]
+pub struct Sets {
+    pub at: [vma::Va; 3],
+    pub len: usize,
 }
 
 /// The outcome of the Shield check at the choke point.
@@ -1731,6 +1740,7 @@ impl Runtime {
             } else if deadline.map_or(false, |d| now >= d) {
                 let result = match wait {
                     Wait::Futex { .. } => syscall::ETIMEDOUT,
+                    Wait::Poll { sets: Some(sets), .. } => self.empty_sets(index, &sets),
                     Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Sleep | Wait::Yield => 0,
                     Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Audio { .. } | Wait::Send { .. } => syscall::EAGAIN,
                     Wait::Accept { .. } => syscall::EAGAIN,

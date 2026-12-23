@@ -13,7 +13,7 @@ use super::fs::{self, S_IFCHR, S_IFDIR, S_IFMT};
 use super::policy::{AccessMode, Action};
 use super::sys::{self, MR_CPSR, MR_FAULT_IP};
 use super::vma::Va;
-use super::{FileRef, Log, Runtime, Wait};
+use super::{select, FileRef, Log, Runtime, Wait};
 use super::signal::{self, Info};
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -1362,7 +1362,16 @@ impl Runtime {
                 if let Err(e) = self.wait_mask(i, slot, if n == 168 { 0 } else { v[3] }, a[4]) { return Done(e); }
                 self.poll(i, slot, v[0], a[1], timeout)
             }
-            142 | 335 | 413 => Done(ENOSYS),
+            142 | 335 | 413 => {
+                let timeout = match self.select_limit(i, v[4], n) { Ok(t) => t, Err(e) => return Done(e) };
+                // pselect6's sixth argument: where its mask's address and size are.
+                if n != 142 && v[5] != 0 {
+                    let long: Va = if super::vma::WIDE { 8 } else { 4 };
+                    let (Some(mask), Some(size)) = (self.rdword(i, v[5]), self.rdword(i, v[5].wrapping_add(long))) else { return Done(EFAULT) };
+                    if let Err(e) = self.wait_mask(i, slot, mask, size as u32) { return Done(e); }
+                }
+                self.select(i, slot, a[0] as i32, [v[1], v[2], v[3]], timeout)
+            }
             250 | 357 => Done(self.install(i, OpenFile::new(Kind::Epoll { interest: Vec::new(), reported: Vec::new() }, 2), 0)),
             251 => self.epoll_ctl(i, a[0] as i32, a[1], a[2] as i32, v[3]),
             252 | 346 => {
@@ -2521,7 +2530,7 @@ impl Runtime {
         Done(if self.wr(i, buf, &out) { n } else { EFAULT })
     }
 
-    /// The signal mask that ppoll and epoll_pwait wait with, if the caller
+    /// The signal mask that ppoll, pselect6 and epoll_pwait wait with, if the caller
     /// gave one: the signals it lets in end the wait (`finish`).
     fn wait_mask(&mut self, i: usize, slot: usize, ptr: Va, size: u32) -> Result<(), i32> {
         if ptr == 0 {
@@ -2549,7 +2558,7 @@ impl Runtime {
             let events = i16::from_le_bytes(b[4..6].try_into().unwrap());
             fds.push((fd, events));
         }
-        let wait = Wait::Poll { fds, ptr, time64: false };
+        let wait = Wait::Poll { fds, ptr, sets: None };
         if let Some(n) = self.ready(i, &wait) {
             return Done(n);
         }
@@ -2563,6 +2572,45 @@ impl Runtime {
             Some(0) if !self.let_in(i, slot) => Done(0),
             Some(t) => Block(wait, Some(sys::now_ns() + t)),
             None => Block(wait, None),
+        }
+    }
+    /// The time limit at `at` of select (142: seconds and microseconds, which
+    /// carry) or pselect6 (335, 413: nanoseconds); None: none is given.
+    fn select_limit(&mut self, i: usize, at: Va, n: u32) -> Result<Option<u64>, i32> {
+        if at == 0 {
+            return Ok(None);
+        }
+        let b = self.rd(i, at, if n == 413 { 16 } else { 8 }).ok_or(EFAULT)?;
+        let int = |k: usize| i64::from(i32::from_le_bytes(b[k..k + 4].try_into().unwrap()));
+        let long = |k: usize| i64::from_le_bytes(b[k..k + 8].try_into().unwrap());
+        let (sec, part) = match n {
+            413 if super::vma::WIDE => (long(0), long(8)),
+            // The upper half of a 32-bit program's nanoseconds is padding.
+            413 => (long(0), int(8)),
+            _ => (int(0), int(4)),
+        };
+        select::limit(sec, part, n == 142).map(Some).ok_or(EINVAL)
+    }
+    fn select(&mut self, i: usize, slot: usize, n: i32, at: [Va; 3], timeout: Option<u64>) -> Outcome {
+        let Ok(n) = usize::try_from(n) else { return Done(EINVAL) };
+        // Linux looks no further than its table of descriptors, which has 64 at least.
+        let n = n.min(self.apps[i].as_ref().unwrap().fds.len().max(64));
+        let len = select::bytes(n, super::vma::WIDE);
+        let mut given = [(); 3].map(|_| Vec::new());
+        for (set, &at) in given.iter_mut().zip(&at).filter(|(_, &at)| at != 0 && len > 0) {
+            let Some(b) = self.rd(i, at, len) else { return Done(EFAULT) };
+            *set = b;
+        }
+        let fds = select::asked(&given, n);
+        if fds.iter().any(|&(fd, _)| self.file(i, fd).is_none()) {
+            return Done(EBADF);
+        }
+        let sets = super::Sets { at, len };
+        let wait = Wait::Poll { fds, ptr: 0, sets: Some(sets) };
+        match (self.ready(i, &wait), timeout) {
+            (Some(n), _) => Done(n),
+            (None, Some(0)) if !self.let_in(i, slot) => Done(self.empty_sets(i, &sets)),
+            (None, t) => Block(wait, t.map(|t| sys::now_ns().saturating_add(t))),
         }
     }
 

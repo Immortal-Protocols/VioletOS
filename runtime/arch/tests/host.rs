@@ -667,6 +667,7 @@ fn aarch64_calls_enter_the_one_dispatcher_as_their_aarch32_meaning() {
         assert!(matches!(translate(*n, [0; 6]), Entry::Call { .. }), "{n}");
     }
     assert_eq!(translate(95, [1, 7, 0x100, 6, 0, 0]), call(280, [1, 7, 0x100, 6, 0, 0]), "waitid");
+    assert_eq!(translate(72, [9, 0x100, 0, 0x200, 0x300, 0x400]), call(413, [9, 0x100, 0, 0x200, 0x300, 0x400]), "pselect6");
     assert_eq!(translate(103, [0, 0x100, 0x200, 0, 0, 0]), call(104, [0, 0x100, 0x200, 0, 0, 0]), "setitimer");
     assert!(unconverted(243), "recvmmsg");
     assert!(!unconverted(80) && !unconverted(63));
