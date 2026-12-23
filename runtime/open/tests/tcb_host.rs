@@ -1,6 +1,7 @@
-//! Host tests for the Open Runtime's fault containment (contain.rs) and the
-//! process manager's frame ledger (system/procmgr/frames.rs); part of
-//! `make test-unit`. Both are plain data with no kernel calls. The ledger
+//! Host tests for the Open Runtime's fault containment (contain.rs), the
+//! accounts of its heap (account.rs) and the process manager's frame ledger
+//! (system/procmgr/frames.rs); part of `make test-unit`. All are plain data
+//! with no kernel calls. The ledger
 //! inside the real process manager, against stand-in hardware, is tested in
 //! memprot_host.rs ("the frame ledger"); the supervisor's side of containment
 //! (how often it restarts the runtime) in system/supervisor/test_open_recover.c.
@@ -9,6 +10,8 @@
 #![allow(dead_code)]
 extern crate alloc;
 
+#[path = "../account.rs"]
+mod account;
 #[path = "../contain.rs"]
 mod contain;
 #[path = "../../../system/procmgr/frames.rs"]
@@ -217,6 +220,64 @@ fn a_second_fault_while_closing_does_not_close_again() {
     assert_eq!(served, Some(3));
     assert_eq!(m.state.enter(), Entry::Warm { runtime: RUNTIME, served: None });
     assert_eq!(m.state.recovered(), 2);
+}
+
+#[test]
+fn what_the_lost_stack_had_borrowed_can_be_used_again() {
+    use std::{cell::RefCell, rc::Rc};
+    // A pipe's buffer: the fault came while a write held it, and so for good.
+    let pipe = Rc::new(RefCell::new(vec![1, 2]));
+    let other_end = pipe.clone();
+    std::mem::forget(pipe.borrow_mut());
+    assert!(pipe.try_borrow().is_err());
+    contain::unborrow(&pipe);
+    other_end.borrow_mut().push(3);
+    assert_eq!((pipe.borrow().as_slice(), Rc::strong_count(&pipe)), (&[1, 2, 3][..], 2));
+    // The same for a reader. A cell in no use is left alone.
+    std::mem::forget(pipe.borrow());
+    contain::unborrow(&pipe);
+    contain::unborrow(&pipe);
+    assert_eq!(*pipe.borrow_mut(), [1, 2, 3]);
+}
+
+// ---- account.rs ----
+
+#[test]
+fn an_app_pays_for_what_is_kept_for_it_until_it_is_freed() {
+    use account::{Accounts, APPS, FILES, PHONE};
+    const HEAP: usize = 64 << 20;
+    let a = Accounts::new();
+    let (one, two) = (APPS, APPS + 37);
+    a.charge(HEAP);
+    assert!(!a.full(HEAP), "the phone's own work is never refused");
+    // Full from a quarter of the heap on, whatever the other apps hold.
+    assert_eq!(a.pay(one), PHONE);
+    let kept: Vec<usize> = (0..4).map(|_| a.charge(4 << 20)).collect();
+    assert_eq!((a.held(one), a.full(HEAP)), (16 << 20, false));
+    let last = a.charge(24);
+    assert!(a.full(HEAP));
+    assert_eq!(a.pay(two), one);
+    assert!(!a.full(HEAP));
+    // Who frees a block does not matter: it was `one` who paid.
+    assert_eq!((a.credit(last), a.credit(kept[0])), (24, 4 << 20));
+    assert_eq!((a.held(one), a.held(two)), (12 << 20, 0));
+    // The app ended and another has its account: it does not pay for what was
+    // left, and the count never goes below nothing when that is freed.
+    a.open(one);
+    a.pay(one);
+    assert_eq!(a.held(one), 0);
+    let own = a.charge(8 << 20);
+    assert_eq!(a.held(one), 8 << 20);
+    for word in [own, kept[1], kept[2], kept[3]] {
+        a.credit(word);
+        assert_eq!(a.held(one), 0);
+    }
+    // The files may have half.
+    a.pay(FILES);
+    a.charge(HEAP / 2);
+    assert!(!a.full(HEAP));
+    a.charge(8);
+    assert!(a.full(HEAP));
 }
 
 #[test]

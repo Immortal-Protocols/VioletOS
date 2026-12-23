@@ -51,6 +51,7 @@ pub mod btlink;
 pub mod btremote;
 #[cfg(target_arch = "aarch64")]
 pub use btremote::{btlink, hci};
+pub mod account;
 pub mod heap;
 pub mod inflate;
 pub mod iov;
@@ -343,6 +344,8 @@ pub struct App {
     pub new_hash: bool,
     /// Violet Shield: the app this program belongs to (shield.rs `owner_of`).
     pub owner: String,
+    /// The account that pays for what the runtime keeps for it: the app's (account.rs).
+    pub payer: u32,
     pub frozen: Option<Frozen>,
     /// When it was last in front (ns), to close the least recently used first.
     pub used_ns: u64,
@@ -1137,6 +1140,7 @@ impl Runtime {
             self.next_pid += 1;
             p
         });
+        let payer = self.payer(&owner);
         let mut app = App {
             pid,
             name,
@@ -1155,6 +1159,7 @@ impl Runtime {
             digest,
             new_hash,
             owner,
+            payer,
             frozen: None,
             used_ns: sys::now_ns(),
             life: Default::default(),
@@ -1476,6 +1481,24 @@ impl Runtime {
         }
     }
 
+    /// What follows is work for app `i`: a fault in it closes that app (contain.rs),
+    /// and what is kept of it counts against that app (account.rs).
+    fn work_for(&self, i: usize) {
+        contain::STATE.serve(i);
+        heap::ACCOUNTS.pay(self.apps[i].as_ref().map_or(account::PHONE, |a| a.payer));
+    }
+    /// The account of app `owner`: the one its other processes have, or a free one.
+    fn payer(&self, owner: &str) -> u32 {
+        let mut apps = self.apps.iter().flatten();
+        if let Some(a) = apps.find(|a| !owner.is_empty() && a.owner == owner) {
+            return a.payer;
+        }
+        let taken = |p: &u32| self.apps.iter().flatten().any(|a| a.payer == *p);
+        let free = (account::APPS..).find(|p| !taken(p)).unwrap_or(account::APPS);
+        heap::ACCOUNTS.open(free);
+        free
+    }
+
     /// Answer a waiting thread and let it run again.
     /// While its app is frozen (lifecycle or Shield) or its process stopped the
     /// answer is held (Wait::Held) and given when it runs again.
@@ -1519,9 +1542,17 @@ impl Runtime {
         let from = sender::fault_sender(r.badge);
         self.called(from, t);
         memory::new_call();
-        self.handle_fault(r);
-        self.settle_stops(false);
-        contain::STATE.done();
+        let caller = |rt: &Runtime| Some(rt.apps.get(from?.0)?.as_ref()?.pid);
+        let pid = caller(self);
+        if heap::HEAP.free() < heap::LOW_BYTES {
+            self.heap_short(false);
+        }
+        // (It may be the caller that was closed for it, and its slot another's now.)
+        if caller(self) == pid {
+            self.handle_fault(r);
+            self.settle_stops(false);
+        }
+        work_done();
         let done = sys::now_ns();
         self.served(from, t, done);
         self.meter.served(done.wrapping_sub(t), meter::PROCMGR.count() - h);
@@ -1534,7 +1565,7 @@ impl Runtime {
         }
         // A fault in the runtime from here on closes this app only (contain.rs);
         // the callers say when the work is over.
-        contain::STATE.serve(index);
+        self.work_for(index);
         // A message the kernel cannot have sent (sender.rs): the app sent it
         // itself, naming a thread that ended or waits in a saved call.
         let t = &self.apps[index].as_ref().unwrap().threads[slot];
@@ -1546,10 +1577,13 @@ impl Runtime {
         }
         // Test images only (built with VIOLET_TEST_FAULT=1, never a release):
         // system call 0xffa17 makes the runtime fault while it serves the
-        // caller, by a panic (r0 = 0) or a write to the unmapped page at 0.
+        // caller, by a panic with its descriptor 1 borrowed (r0 = 0) or a write
+        // to the unmapped page at 0.
         #[cfg(open_fault_probe)]
         if r.label == sys::FAULT_UNKNOWN_SYSCALL && r.mrs[7] == 0xf_fa17 {
             if r.mrs[0] == 0 {
+                let file = self.file(index, 1);
+                let _held = file.as_ref().map(|f| f.borrow_mut());
                 panic!("fault probe");
             }
             unsafe { ((r.mrs[0] & 0xffc) as usize as *mut u32).write_volatile(0) };
@@ -1670,9 +1704,9 @@ impl Runtime {
         for w in memory::pagein::poll() {
             let waiting = self.apps[w.app].as_ref().is_some_and(|a| a.pid == w.pid && a.threads.get(w.slot).is_some_and(|t| matches!(t.wait, Some(Wait::Page))));
             if waiting {
-                contain::STATE.serve(w.app);
+                self.work_for(w.app);
                 self.wake(w.app, w.slot, PAGE_RESUME);
-                contain::STATE.done();
+                work_done();
             }
         }
         // The check of a large bundle found at start (appstore.rs): a window
@@ -1730,7 +1764,7 @@ impl Runtime {
                 self.waits.forget((index, slot));
                 continue;
             };
-            contain::STATE.serve(index); // finishing this app's waits is work for it
+            self.work_for(index); // finishing this app's waits is work for it
             self.meter.rechecks += 1;
             memory::new_call();
             let keys = self.wait_keys(index, &wait);
@@ -1766,7 +1800,7 @@ impl Runtime {
                 self.waits.refile((index, slot), keys.as_deref());
             }
         }
-        contain::STATE.done();
+        work_done();
     }
 
     /// File a waiting thread in the wait set: under the objects its wait
@@ -1845,6 +1879,9 @@ impl Runtime {
             let from = if self.k.replies != 0 { self.k.replies } else { sys::SLOT_KERNEL };
             let _ = sys::retype(from, Object::Reply, 0, sys::SLOT_REPLY);
         }
+        let vforks = self.apps.iter().flatten().flat_map(|a| &a.threads).filter_map(|t| t.sig.vfork.as_ref());
+        self.ptys.pairs().for_each(contain::unborrow);
+        self.apps.iter().flatten().map(|a| &a.fds).chain(vforks.map(|v| &v.fds)).flatten().flatten().for_each(device::unborrow);
         let n = contain::STATE.recovered();
         if contain::recover(self, served) == contain::Verdict::Nothing {
             log!("runtime fault {} in no app's call: stopped", n);
@@ -3123,8 +3160,9 @@ fn external(app: &App, fd: i32) -> bool {
 
 const _: () = assert!(abi::LIFECYCLE_LOW_MEMORY == lifecycle::LIFECYCLE_LOW_MEMORY);
 
-/// Bytes waiting in the pipes and terminals `app` writes to, each once: runtime heap
-/// it holds (lifecycle.rs `pipe_room`, `heap_victim`).
+/// Bytes waiting in the pipes and terminals `app`, which is served, writes to,
+/// each once (lifecycle.rs `pipe_room`). One that holds all it may has a page a
+/// pipe left, in which it can say so.
 pub fn pipe_bytes(app: &App) -> usize {
     let mut ends: Vec<(usize, usize)> = app.fds.iter().flatten().filter_map(|f| match &f.borrow().kind {
         device::Kind::Pipe { buffer, write: true, .. } => Some((Rc::as_ptr(buffer) as usize, buffer.borrow().len())),
@@ -3134,7 +3172,14 @@ pub fn pipe_bytes(app: &App) -> usize {
     }).collect();
     sort::small(&mut ends);
     ends.dedup_by_key(|e| e.0);
-    ends.iter().map(|e| e.1).sum()
+    let waiting = ends.iter().map(|e| e.1).sum();
+    if heap::full() { lifecycle::APP_PIPE_SOFT.max(waiting) } else { waiting }
+}
+
+/// The work for an app is over (`work_for`).
+fn work_done() {
+    contain::STATE.done();
+    heap::ACCOUNTS.pay(account::PHONE);
 }
 
 /// Whether a wait needs the loop's short polling interval.
@@ -3222,7 +3267,8 @@ impl Runtime {
                     core: app.path == wifi::SETTINGS_APP,
                     audio: app.fds.iter().flatten().any(|fd| matches!(fd.borrow().kind, device::Kind::Audio { .. })),
                     used_ns: app.used_ns,
-                    heap: pipe_bytes(app),
+                    heap: heap::ACCOUNTS.held(app.payer),
+                    pid: app.pid,
                 })
             })
             .collect()
@@ -3341,7 +3387,7 @@ impl Runtime {
         self.life.last_ns = now;
         // The page cache kept for apps that ran: within its bound, and none
         // while the process manager's heap (or this one's) runs low.
-        if (memory::manager_heap_free() as usize) < sys::MANAGER_HEAP_PAGES * sys::PAGE_KIB / 8 || heap::HEAP.stats().1 < heap::LOW_BYTES {
+        if (memory::manager_heap_free() as usize) < sys::MANAGER_HEAP_PAGES * sys::PAGE_KIB / 8 || heap::HEAP.free() < heap::LOW_BYTES {
             memory::pagein::release_all();
         }
         memory::pagein::trim();
@@ -3361,15 +3407,23 @@ impl Runtime {
             }
         }
         // The pool: a frozen or cached app. The heap: whoever holds the most
-        // of it (its pipes) first, in any state but protected (lifecycle::heap_victim).
+        // of it first (lifecycle::heap_victim).
         if p == Pressure::Critical {
             if let Some(v) = self.victim(None, 1) {
                 self.close_for_memory(v, "memory pressure");
             }
-        } else if heap::HEAP.stats().1 < heap::LOW_BYTES {
-            if let Some(v) = lifecycle::heap_victim(&self.candidates(None)) {
-                self.close_for_memory(v, "runtime heap");
-            }
+        } else if heap::HEAP.free() < heap::LOW_BYTES {
+            self.heap_short(true);
+        }
+    }
+
+    /// The heap is nearly gone: the app that holds the most of it is closed,
+    /// before an allocation fails. `cached`: or else one that nobody sees.
+    fn heap_short(&mut self, cached: bool) {
+        let all = self.candidates(None);
+        let v = lifecycle::heap_victim(&all).or_else(|| lifecycle::pick_victim(&all, 1).filter(|_| cached));
+        if let Some(v) = v {
+            self.close_for_memory(v, "runtime heap");
         }
     }
 
@@ -3500,6 +3554,7 @@ pub fn run() -> ! {
         contain::Entry::Warm { runtime, served } => {
             // Set by `settle` below: the runtime, which is never freed or moved.
             let rt = unsafe { &mut *(runtime as *mut Runtime) };
+            work_done();
             rt.recover(served);
             rt.hotswap_on_warm_restart();
             rt.overlay_on_warm_restart();

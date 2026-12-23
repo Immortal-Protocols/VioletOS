@@ -217,6 +217,7 @@ fn about_read(r: Message, want: usize, out: &mut Vec<u8>) -> Option<usize> {
         return None;
     }
     let n = (r.value as usize).min(want).min(DATA_MAX);
+    out.try_reserve(n).ok()?;
     window(|win| out.extend_from_slice(&win[..n]));
     Some(n)
 }

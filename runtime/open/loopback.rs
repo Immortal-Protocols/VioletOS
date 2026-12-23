@@ -203,6 +203,10 @@ pub struct End {
     side: usize,
 }
 impl End {
+    /// What both sides hold (contain.rs `unborrow`).
+    pub fn cell(&self) -> &Rc<RefCell<impl Sized>> {
+        &self.pipe
+    }
     /// Up to `max` bytes; empty at the end of the stream (the other side
     /// closed or shut down sending), EAGAIN when nothing has come yet.
     pub fn read(&self, max: usize) -> Result<Vec<u8>, i32> {
@@ -214,7 +218,11 @@ impl End {
             return if ended || max == 0 { Ok(Vec::new()) } else { Err(EAGAIN) };
         }
         let n = q.len().min(max);
-        Ok(q.drain(..n).collect())
+        let out = q.drain(..n).collect();
+        if q.is_empty() {
+            *q = VecDeque::new(); // (one that is empty keeps no memory)
+        }
+        Ok(out)
     }
     /// What of `data` fits; EPIPE once this side shut down or the other
     /// closed. `now` (ns) is when, for `wakes`.

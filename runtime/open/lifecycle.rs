@@ -38,10 +38,12 @@
 //! frozen or cached ones (`fault_victim`), so an app cannot rank itself
 //! Visible and evict the user's. Runtime heap short (pipe buffers and the
 //! like): the app holding the most of it, whatever its state, else a cached
-//! one (`heap_victim`); pipes are capped per pipe and per app (`pipe_room`).
+//! one (`heap_victim`); what one app may hold of it is bounded (account.rs),
+//! and so are its pipes (`pipe_room`).
 //! Closing is exit status 137, logged with the reason, remembered for
 //! `memory`; the app starts again from scratch when opened.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -189,8 +191,9 @@ pub struct Candidate {
     pub core: bool,
     pub audio: bool,
     pub used_ns: u64,
-    /// Runtime heap it holds (bytes in its pipes), for `heap_victim`.
+    /// Runtime heap its app holds (account.rs), for `heap_victim`.
     pub heap: usize,
+    pub pid: u32,
 }
 
 /// The order apps are closed in: 0 Frozen, 1 Cached, 2 a core app in the
@@ -233,18 +236,16 @@ pub fn fault_victim(apps: &[Option<Candidate>], privileged: bool) -> Option<usiz
     pick_victim(apps, if privileged { 3 } else { 1 })
 }
 
-/// Heap an app must hold to be closed for it before cached apps are.
-pub const HEAP_HOG: usize = 256 << 10;
+/// Heap an app must hold for its end to help.
+pub const HEAP_HOG: usize = 1 << 20;
 
-/// The runtime heap is short: the unprotected app holding the most of it
-/// (at least HEAP_HOG, in any class), else the usual frozen or cached one.
+/// The runtime heap is short: a process of the app that holds the most of it
+/// (at least HEAP_HOG), even of the one in front, of Home or of the agent, for
+/// without heap no app goes on. Of its processes one that may be closed for
+/// memory goes first, then the youngest: what a shell started before the shell.
 pub fn heap_victim(apps: &[Option<Candidate>]) -> Option<usize> {
-    apps.iter()
-        .enumerate()
-        .filter_map(|(i, c)| c.as_ref().filter(|c| c.heap >= HEAP_HOG && class(c).is_some()).map(|c| (i, c.heap)))
-        .max_by_key(|&(_, h)| h)
-        .map(|(i, _)| i)
-        .or_else(|| pick_victim(apps, 1))
+    let hogs = apps.iter().enumerate().filter_map(|(i, c)| Some((i, c.as_ref().filter(|c| c.heap >= HEAP_HOG)?)));
+    hogs.max_by_key(|(_, c)| (c.heap, class(c).is_some(), c.pid)).map(|(i, _)| i)
 }
 
 /// Bytes one pipe holds at most (Linux's default capacity).
@@ -267,6 +268,23 @@ pub fn pipe_room(in_pipe: usize, app_total: usize, want: usize) -> usize {
     } else {
         room.min(want)
     }
+}
+/// `data` goes into a pipe's buffer; false: the heap cannot hold it.
+pub fn pipe_put(q: &mut VecDeque<u8>, data: &[u8]) -> bool {
+    let room = q.try_reserve(data.len()).is_ok();
+    if room {
+        q.extend(data);
+    }
+    room
+}
+/// At most `max` bytes out of it. A buffer that is empty keeps no memory: an
+/// app may have a thousand pipes, and each may once have been full.
+pub fn pipe_take(q: &mut VecDeque<u8>, max: usize) -> Vec<u8> {
+    let out = q.drain(..q.len().min(max)).collect();
+    if q.is_empty() {
+        *q = VecDeque::new();
+    }
+    out
 }
 
 /// An app's name as `memory` prints it: letters, digits, '.', '-' and '_'
@@ -533,17 +551,25 @@ mod tests {
     #[test]
     fn the_heap_hog_goes_first() {
         let hog = |state, heap| Some(Candidate { heap, ..c(state, 50).unwrap() });
-        // A Visible app holding megabytes of pipe data, before an innocent cached one.
+        // A Visible app holding megabytes, before an innocent cached one.
         let apps = [c(State::Cached, 1), hog(State::Visible, 3 << 20), hog(State::Visible, 1 << 20), c(State::Frozen, 2)];
         assert_eq!(heap_victim(&apps), Some(1));
-        // Below HEAP_HOG nobody is a hog: the usual frozen-then-cached order.
-        assert_eq!(heap_victim(&[c(State::Cached, 1), hog(State::Visible, HEAP_HOG - 1), c(State::Frozen, 2)]), Some(2));
-        assert_eq!(heap_victim(&[hog(State::Visible, HEAP_HOG - 1)]), None);
-        // Never the app in front, Home or a protected app, however much it holds.
+        // Below HEAP_HOG nobody is a hog, and to close one would not help.
+        assert_eq!(heap_victim(&[c(State::Cached, 1), hog(State::Visible, HEAP_HOG - 1), c(State::Frozen, 2)]), None);
+        // The app in front, Home and a protected app are no exception.
         let fg = hog(State::Foreground, 8 << 20);
-        let home = Some(Candidate { protected: true, ..hog(State::Visible, 8 << 20).unwrap() });
-        assert_eq!(heap_victim(&[fg, home]), None);
-        assert_eq!(heap_victim(&[fg, home, c(State::Cached, 1)]), Some(2));
+        let home = Some(Candidate { protected: true, ..hog(State::Visible, 9 << 20).unwrap() });
+        assert_eq!(heap_victim(&[fg, c(State::Cached, 1)]), Some(0));
+        assert_eq!(heap_victim(&[fg, home, c(State::Cached, 1)]), Some(1));
+        // The processes of one app hold what the app holds: first those that may
+        // go anyway, then the youngest, the shell in front last.
+        let of = |state, protected, pid| Some(Candidate { protected, pid, ..hog(state, 8 << 20).unwrap() });
+        let mut shell = [of(State::Foreground, true, 100), of(State::Visible, true, 104), of(State::Cached, false, 101), of(State::Visible, true, 103)];
+        let mut gone = Vec::new();
+        while let Some(i) = heap_victim(&shell) {
+            gone.push(shell[i].take().unwrap().pid);
+        }
+        assert_eq!(gone, [101, 104, 103, 100]);
     }
 
     #[test]
@@ -569,6 +595,11 @@ mod tests {
             pipes += 1;
         }
         assert!(total <= APP_PIPE_HARD, "{}", total);
+        // What is taken comes in order, and an empty pipe keeps no memory.
+        let mut q = VecDeque::new();
+        assert!(pipe_put(&mut q, b"hello") && pipe_put(&mut q, &[1; 5000]));
+        assert_eq!(pipe_take(&mut q, 7), b"hello\x01\x01");
+        assert!(q.capacity() >= 5000 && pipe_take(&mut q, 9999).len() == 4998 && q.capacity() == 0);
     }
 
     #[test]

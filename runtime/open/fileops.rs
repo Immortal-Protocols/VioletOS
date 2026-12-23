@@ -22,7 +22,7 @@ impl Fs {
         let c = self.contents(path)?;
         let start = usize::try_from(offset).unwrap_or(usize::MAX).min(c.len());
         let end = start.saturating_add(len).min(c.len());
-        Some(c[start..end].to_vec())
+        super::fs::copied(&c[start..end])
     }
     /// open(): the file is there afterwards (made if `create`, emptied if
     /// `truncate`); false if it is not and cannot be. Opening a file that is

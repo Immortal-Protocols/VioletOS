@@ -20,13 +20,15 @@
 //!   closing an app) is not contained: the thread suspends itself.
 //!
 //! What this does not do: nothing is unwound, so whatever the lost stack was
-//! in the middle of stays half done (memory it held is leaked, a file it had
-//! borrowed stays borrowed and ends the next app to touch it). A fault that
+//! in the middle of stays half done (memory it held is leaked; what it had
+//! borrowed of an app's files is given back, `unborrow`). A fault that
 //! follows memory corruption restarts into corrupted state; the supervisor's
 //! limit turns a fault loop into the old suspension. It is a way to keep one
 //! bad call from taking every app down, not a security boundary between apps.
 //!
 //! Plain data and functions with no kernel calls: tests/tcb_host.rs.
+use alloc::rc::Rc;
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 /// `home` while the runtime boots (never a heap address).
@@ -168,6 +170,19 @@ pub fn recover(h: &mut impl Host, served: Option<usize>) -> Verdict {
         h.start_home();
     }
     v
+}
+
+/// The lost stack may hold a borrow of `cell`, which now never ends, and the
+/// next to touch what is in it would fault again: the end of the app that was
+/// served, which looks at each of its files, first of all. The cell is made
+/// anew around its value.
+pub fn unborrow<T>(cell: &Rc<RefCell<T>>) {
+    if cell.try_borrow_mut().is_err() {
+        let at = Rc::as_ptr(cell).cast_mut();
+        // SAFETY: there is one thread, and the stack with the borrow is gone:
+        // nothing refers to the value, which is moved out and back.
+        unsafe { at.write(RefCell::new((*at).as_ptr().read())) }
+    }
 }
 
 /// The Open Runtime's own record (one process, one thread).

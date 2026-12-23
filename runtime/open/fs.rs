@@ -90,6 +90,14 @@ fn hex(b: &[u8]) -> Option<u32> {
 const ENAMETOOLONG: i32 = -36;
 const EXDEV: i32 = -18;
 const EINVAL: i32 = -22;
+const ENOSPC: i32 = -28;
+/// A copy of `data`; None if the heap has no room for it.
+pub fn copied(data: &[u8]) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(data.len()).ok()?;
+    v.extend_from_slice(data);
+    Some(v)
+}
 /// Can Storage's filesystem hold the name? Under /data a part of a path is
 /// at most 255 bytes and the path below /data at most 1024; a new name that
 /// is not is refused when it is made, so that every file in /data is kept.
@@ -334,7 +342,7 @@ impl Fs {
         if !self.layer.contains_key(path) {
             let existing = if self.hidden.contains(path) { None } else { self.image.get(path) };
             let (data, mode) = match existing {
-                Some(e) => (if truncate { Vec::new() } else { e.data.to_vec() }, e.mode),
+                Some(e) => (if truncate { Vec::new() } else { copied(e.data)? }, e.mode),
                 None if create && self.dirs.contains(parent(path)) && !self.is_dir(path) && keepable(path) => (Vec::new(), S_IFREG | 0o644),
                 None => return None,
             };
@@ -396,8 +404,16 @@ impl Fs {
         if dir {
             self.dirs.remove(path);
         }
-        self.hidden.insert(String::from(path));
+        self.hide(path);
         Ok(())
+    }
+    /// `path` is removed. Only a name that the image or a bundle still has is
+    /// kept: a program that makes and removes files would fill the heap with
+    /// the others.
+    fn hide(&mut self, path: &str) {
+        if self.stat(path).is_some() {
+            self.hidden.insert(String::from(path));
+        }
     }
     /// Where an open file named `path` is after `from` was renamed to `to`:
     /// the new name for `from` itself or anything under it (a directory),
@@ -503,7 +519,7 @@ impl Fs {
             let l = match self.layer.remove(from) {
                 Some(l) => l,
                 None => match self.image.get(from) {
-                    Some(e) => Layer { data: e.data.to_vec(), mode: e.mode, mtime: e.mtime, remote_size: None },
+                    Some(e) => Layer { data: copied(e.data).ok_or(ENOSPC)?, mode: e.mode, mtime: e.mtime, remote_size: None },
                     None => return Err(super::syscall::ENOENT),
                 },
             };
@@ -528,7 +544,7 @@ impl Fs {
     /// `old` is `new` now: what is seen, and what the write-back has to know.
     fn renamed(&mut self, old: &str, new: &str) {
         self.hidden.remove(new);
-        self.hidden.insert(String::from(old));
+        self.hide(old);
         if !(old.starts_with("/data/") && new.starts_with("/data/")) {
             note(&mut self.changed, old);
             note(&mut self.changed, new);
@@ -698,4 +714,28 @@ fn slash_join(a: &str, b: &str) -> String {
     s.push('/');
     s.push_str(b);
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_name_is_kept_only_if_the_image_or_a_bundle_has_it() {
+        let mut fs = Fs::new(&[]);
+        fs.mount_bundle("x", 0, "main", &[("main", 0, 4, S_IFREG | 0o755)]);
+        for n in 0..100 {
+            let (a, b) = (alloc::format!("/tmp/{n}"), alloc::format!("/tmp/{n}b"));
+            fs.writable(&a, true, false, 0).unwrap().push(1);
+            fs.rename_here(&a, &b).unwrap();
+            fs.unlink(&b, false).unwrap();
+            fs.mkdir(&a).unwrap();
+            fs.unlink(&a, true).unwrap();
+            assert!(fs.stat(&a).is_none() && fs.stat(&b).is_none());
+        }
+        assert_eq!(fs.hidden.len(), 0);
+        assert!(fs.stat("/apps/x/main").is_some());
+        fs.unlink("/apps/x/main", false).unwrap();
+        assert!(fs.stat("/apps/x/main").is_none() && fs.hidden.len() == 1);
+    }
 }

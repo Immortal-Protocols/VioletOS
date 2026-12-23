@@ -51,6 +51,7 @@ const EISCONN: i32 = -106;
 const EINPROGRESS: i32 = -115;
 const EALREADY: i32 = -114;
 const ENETUNREACH: i32 = -101;
+const ETOOMANYREFS: i32 = -109;
 const ECONNREFUSED: i32 = -111;
 /// How long listen and bind wait for Radio to take a port on the network.
 const OFFER_NS: u64 = 5_000_000_000;
@@ -257,20 +258,6 @@ impl Runtime {
             app.space.write_u32(&mut self.k, &mut self.pool, len_ptr, n as u32);
         }
     }
-    /// A new descriptor for `file` (at most 1024, as `install` keeps).
-    fn add_fd(&mut self, i: usize, file: OpenFile) -> i32 {
-        let app = self.apps[i].as_mut().unwrap();
-        let pos = app.fds.iter().position(|f| f.is_none()).unwrap_or(app.fds.len());
-        if pos >= 1024 {
-            return EMFILE;
-        }
-        if pos == app.fds.len() {
-            app.fds.push(None);
-        }
-        app.fds[pos] = Some(alloc::rc::Rc::new(core::cell::RefCell::new(file)));
-        pos as i32
-    }
-
     fn socket(&mut self, i: usize, domain: u32, kind: u32) -> i32 {
         if domain != AF_INET && domain != AF_INET6 {
             return EAFNOSUPPORT;
@@ -282,7 +269,7 @@ impl Runtime {
             SOCK_DGRAM => OpenFile::new(Kind::Udp { peer: None, replies: VecDeque::new(), slot: None, allowed: Vec::new(), local: (0, 0), v6 }, flags),
             _ => return EPROTONOSUPPORT,
         };
-        self.add_fd(i, file)
+        self.install(i, file, 0)
     }
 
     /// The app in front has no socket slot left (slots.rs): close the
@@ -362,13 +349,13 @@ impl Runtime {
         let q_ba = alloc::rc::Rc::new(core::cell::RefCell::new(VecDeque::new()));
         let mut fa = OpenFile::new(tcp((0, 0), false, None, (0, 0), Some(Lo::Conn(a))), flags);
         fa.unix_fds = Some((q_ab.clone(), q_ba.clone()));
-        let x = self.add_fd(i, fa);
+        let x = self.install(i, fa, 0);
         if x < 0 {
             return x;
         }
         let mut fb = OpenFile::new(tcp((0, 0), false, None, (0, 0), Some(Lo::Conn(b))), flags);
         fb.unix_fds = Some((q_ba, q_ab));
-        let y = self.add_fd(i, fb);
+        let y = self.install(i, fb, 0);
         if y >= 0 && cloexec {
             self.set_cloexec(i, x, true);
             self.set_cloexec(i, y, true);
@@ -621,7 +608,7 @@ impl Runtime {
             Kind::Tcp { peer, .. } => *peer,
             _ => (0, 0),
         };
-        let new = self.add_fd(i, OpenFile::new(kind, 2 | if flags & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 }));
+        let new = self.install(i, OpenFile::new(kind, 2 | if flags & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 }), 0);
         if new >= 0 && addr != 0 {
             self.put_sockaddr(i, addr, len, peer, v6);
         }
@@ -871,7 +858,7 @@ impl Runtime {
         }
         if let Kind::Udp { replies, .. } = &mut g.borrow_mut().kind {
             // A full queue drops the datagram, as a full socket buffer would.
-            if queued < LOOP_DATAGRAMS && replies.len() < MAX_REPLIES && replies.try_reserve(1).is_ok() {
+            if queued < LOOP_DATAGRAMS && !super::heap::full() && replies.len() < MAX_REPLIES && replies.try_reserve(1).is_ok() {
                 replies.push_back((from, data.to_vec()));
             }
         }
@@ -1103,6 +1090,9 @@ impl Runtime {
                         }
                     }
                     rights.push(f);
+                }
+                if super::heap::full() {
+                    return Done(ETOOMANYREFS);
                 }
             }
             let to = if name != 0 {

@@ -13,7 +13,7 @@ use super::fs::{self, S_IFCHR, S_IFDIR, S_IFMT};
 use super::policy::{AccessMode, Action};
 use super::sys::{self, MR_CPSR, MR_FAULT_IP};
 use super::vma::Va;
-use super::{select, FileRef, Log, Runtime, Wait};
+use super::{account, heap, select, FileRef, Log, Runtime, Wait};
 use super::signal::{self, Info};
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -52,6 +52,8 @@ pub const ENETDOWN: i32 = -100;
 pub const UNAME: [&str; 4] = ["Linux", "violet", "6.1.0-violetos", "#1 VioletOS open runtime"];
 pub const EBUSY: i32 = -16;
 pub const EAFNOSUPPORT: i32 = -97;
+/// Descriptors a process may have, numbered below this (RLIMIT_NOFILE).
+pub const MAX_FDS: usize = 1024;
 
 const AT_FDCWD: i32 = -100;
 pub(super) const O_ACCMODE: u32 = 3;
@@ -428,22 +430,16 @@ impl Runtime {
         self.apps[i].as_ref()?.fds.get(fd as usize)?.clone()
     }
     pub(super) fn install(&mut self, i: usize, f: OpenFile, from: usize) -> i32 {
-        let app = self.apps[i].as_mut().unwrap();
-        let file = Rc::new(RefCell::new(f));
-        for (n, slot) in app.fds.iter_mut().enumerate().skip(from) {
-            if slot.is_none() {
-                *slot = Some(file);
-                return n as i32;
-            }
+        self.install_ref(i, Rc::new(RefCell::new(f)), from)
+    }
+    /// `f` makes or fills the file `path`. One that is kept here stays when the
+    /// app has ended, so the files pay for it (account.rs), and what `grows` is
+    /// ENOSPC once they hold all they may.
+    fn filed<R>(&mut self, path: &str, grows: impl FnOnce(&super::vfs::Files) -> bool, f: impl FnOnce(&mut super::vfs::Files) -> Result<R, i32>) -> Result<R, i32> {
+        if !super::vfs::here(path) {
+            return f(&mut self.fs);
         }
-        if app.fds.len() >= 1024 {
-            return EMFILE;
-        }
-        while app.fds.len() < from {
-            app.fds.push(None);
-        }
-        app.fds.push(Some(file));
-        app.fds.len() as i32 - 1
+        heap::paid_by(account::FILES, || if heap::full() && grows(&self.fs) { Err(super::vma::ENOSPC) } else { f(&mut self.fs) })
     }
     /// An absolute path for `path` relative to `dirfd` (or the working directory).
     fn at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<String, i32> {
@@ -1061,22 +1057,16 @@ impl Runtime {
             41 | 63 | 358 => {
                 let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                 if n == 41 {
-                    let app = self.apps[i].as_mut().unwrap();
-                    let pos = app.fds.iter().position(|s| s.is_none()).unwrap_or(app.fds.len());
-                    if pos == app.fds.len() {
-                        app.fds.push(None);
-                    }
-                    app.fds[pos] = Some(f);
-                    return Done(pos as i32);
+                    return Done(self.install_ref(i, f, 0));
                 }
                 let target = a[1] as usize;
-                if target >= 1024 {
+                if target >= MAX_FDS {
                     return Done(EBADF);
                 }
                 let replaced_mic = {
                     let app = self.apps[i].as_mut().unwrap();
-                    while app.fds.len() <= target {
-                        app.fds.push(None);
+                    if app.fds.len() <= target {
+                        app.fds.resize(target + 1, None);
                     }
                     let was_mic = app.fds[target].as_ref().is_some_and(|old| matches!(old.borrow().kind, Kind::Mic { .. }));
                     app.fds[target] = Some(f);
@@ -1171,7 +1161,7 @@ impl Runtime {
                 if seen { return Done(EEXIST); }
                 if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); }
                 let who = self.who(i, &p);
-                Done(match self.fs.mkdir_as(&who, &p) { Ok(()) => 0, Err(e) => e })
+                Done(self.filed(&p, |_| true, |fs| fs.mkdir_as(&who, &p)).err().unwrap_or(0))
             }
             40 | 10 | 328 => {
                 let (dirfd, ptr, dir) = match n {
@@ -1203,7 +1193,8 @@ impl Runtime {
                 if let Err(e) = fs::Fs::rename_flags(if n == 382 { a[4] } else { 0 }, || there(&from) && there(&to)) { return Done(e); }
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
                 let kept = if from == to { None } else { self.keep_open(i, &to) };
-                Done(match self.fs.rename_as(&who, &from, &to) {
+                // (A move from /data to here is a copy; the bytes of any other are here.)
+                Done(match self.filed(&to, |_| !super::vfs::here(&from), |fs| fs.rename_as(&who, &from, &to)) {
                     Ok(()) => {
                         if let Some(k) = kept { self.detach(k); }
                         self.retarget(&from, &to);
@@ -1274,7 +1265,8 @@ impl Runtime {
                 }
                 let now = (self.clock(0) / 1_000_000_000) as u32;
                 let who = self.who(i, &path);
-                Done(self.fs.resize_as(&who, &path, len, now).err().unwrap_or(0))
+                let grows = |fs: &super::vfs::Files| fs.stat(&path).is_some_and(|s| len > s.size);
+                Done(self.filed(&path, grows, |fs| fs.resize_as(&who, &path, len, now)).err().unwrap_or(0))
             }
             // fsync, fdatasync, sync: /data is written back before they return
             // 0, and they say so when it could not be (data::fsync). fsync
@@ -1289,7 +1281,7 @@ impl Runtime {
                 };
                 // The write-back carries it on while other calls are served (Wait::Sync).
                 let who = self.who(i, scope.as_deref().unwrap_or(super::data::DIR));
-                match super::data::fsync(&mut self.fs, &who, scope.as_deref(), i, sys::now_ns()) {
+                match heap::paid_by(account::FILES, || super::data::fsync(&mut self.fs, &who, scope.as_deref(), i, sys::now_ns())) {
                     super::data::Sync::Now(r) => Done(r),
                     super::data::Sync::Later(id) => Block(Wait::Sync { id }, None),
                 }
@@ -1323,7 +1315,7 @@ impl Runtime {
                 if old != 0 {
                     let (cur, max): (u64, u64) = match resource {
                         3 => (8 << 20, u64::MAX),
-                        7 => (1024, 4096),
+                        7 => (MAX_FDS as u64, 4096),
                         _ => (u64::MAX, u64::MAX),
                     };
                     if n == 191 {
@@ -1405,11 +1397,23 @@ impl Runtime {
                 let open = Rc::new(RefCell::new(1u32));
                 let flags = if n == 359 { a[1] } else { 0 };
                 let r = self.install(i, OpenFile::new(Kind::Pipe { buffer: buffer.clone(), write: false, peer_open: open.clone() }, flags & O_NONBLOCK), 0);
+                if r < 0 {
+                    return Done(r);
+                }
                 let w = self.install(i, OpenFile::new(Kind::Pipe { buffer, write: true, peer_open: open }, 1 | flags & O_NONBLOCK), 0);
                 let mut b = [0u8; 8];
                 b[..4].copy_from_slice(&r.to_le_bytes());
                 b[4..].copy_from_slice(&w.to_le_bytes());
-                Done(if self.wr(i, v[0], &b) { 0 } else { EFAULT })
+                if w >= 0 && self.wr(i, v[0], &b) {
+                    return Done(0);
+                }
+                // Both ends or none.
+                let fds = &mut self.apps[i].as_mut().unwrap().fds;
+                fds[r as usize] = None;
+                if w >= 0 {
+                    fds[w as usize] = None;
+                }
+                Done(w.min(0) + if w < 0 { 0 } else { EFAULT })
             }
             350 | 355 | 360 => Done(ENOSYS),
             // seccomp(op, flags, args): VioletOS enforces isolation at the seL4/policy boundary.
@@ -1801,8 +1805,9 @@ impl Runtime {
                         }
                         if wants_write || existing.is_none() {
                             let who = self.who(i, &path);
-                            if !self.fs.create_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now) {
-                                return Done(ENOENT);
+                            let made = |fs: &mut super::vfs::Files| if fs.create_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now) { Ok(()) } else { Err(ENOENT) };
+                            if let Err(e) = self.filed(&path, |_| existing.is_none(), made) {
+                                return Done(e);
                             }
                         }
                         Kind::File { path }
@@ -1894,6 +1899,8 @@ impl Runtime {
                     n => n as u32,
                 }
             }
+            // Answers nobody reads would be kept.
+            Kind::Sys { pending } | Kind::Bio { pending } if heap::full() && !pending.is_empty() => return ENOMEM,
             // Commands are lines: a batch longer than RW_SLICE is refused
             // whole, never cut inside a line and run as two commands.
             Kind::Sys { .. } | Kind::Bio { .. } if len > super::device::RW_SLICE => return EINVAL,
@@ -1968,7 +1975,9 @@ impl Runtime {
                 let who = self.who(i, &path);
                 // The offset is the app's: bounded and fallible (vma.rs
                 // `resize_file`), never a wrap or an abort.
-                let end = match self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now) {
+                let (start, append) = (at.unwrap_or(f.offset), flags & O_APPEND != 0);
+                let grows = |fs: &super::vfs::Files| append || fs.stat(&path).is_some_and(|s| start.saturating_add(data.len() as u64) > s.size);
+                let end = match self.filed(&path, grows, |fs| fs.write_as(&who, &path, start, append, &data, now)) {
                     Ok(end) => end,
                     Err(e) => return e,
                 };
@@ -1992,7 +2001,12 @@ impl Runtime {
                 drop(f);
                 let mut answer = String::new();
                 for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                    answer.push_str(&self.system(i, line));
+                    // What a command sets up is the phone's (an installed app); its answer is the caller's.
+                    let said = heap::paid_by(account::PHONE, || self.system(i, line));
+                    if answer.try_reserve(said.len()).is_err() || answer.len() > super::device::RW_SLICE as usize {
+                        return ENOMEM;
+                    }
+                    answer.push_str(&said);
                 }
                 if let Some(f) = self.file(i, fd) {
                     if let Kind::Sys { pending } = &mut f.borrow_mut().kind {
@@ -2041,8 +2055,7 @@ impl Runtime {
                 8
             }
             Kind::Pipe { buffer, write: true, .. } => {
-                buffer.borrow_mut().extend(data.iter().copied());
-                len as i32
+                if super::lifecycle::pipe_put(&mut buffer.borrow_mut(), &data) { len as i32 } else { ENOMEM }
             }
             _ => EBADF,
         }
@@ -2051,6 +2064,7 @@ impl Runtime {
     fn fcntl(&mut self, i: usize, fd: i32, cmd: u32, arg: u32, ptr: Va) -> Outcome {
         let Some(f) = self.file(i, fd) else { return Done(EBADF) };
         match cmd {
+            0 | 1030 if arg as usize >= MAX_FDS => Done(EINVAL),
             0 | 1030 => Done(self.install_ref(i, f, arg as usize)),
             // F_GETFD, F_SETFD: FD_CLOEXEC (closed at execve).
             1 => Done(self.cloexec(i, fd) as i32),
@@ -2094,13 +2108,15 @@ impl Runtime {
         }
     }
     pub(super) fn install_ref(&mut self, i: usize, f: FileRef, from: usize) -> i32 {
-        let app = self.apps[i].as_mut().unwrap();
-        while app.fds.len() <= from {
-            app.fds.push(None);
+        // (A descriptor keeps things of all kinds alive: one that holds too much gets no more.)
+        if heap::full() {
+            return ENOMEM;
         }
-        let pos = (from..app.fds.len()).find(|&k| app.fds[k].is_none()).unwrap_or(app.fds.len());
-        if pos == app.fds.len() {
-            app.fds.push(None);
+        let app = self.apps[i].as_mut().unwrap();
+        let pos = (from..MAX_FDS).find(|&k| app.fds.get(k).is_none_or(Option::is_none));
+        let Some(pos) = pos else { return EMFILE };
+        if pos >= app.fds.len() {
+            app.fds.resize(pos + 1, None);
         }
         app.fds[pos] = Some(f);
         pos as i32
@@ -2356,9 +2372,13 @@ impl Runtime {
                     let who = self.who(i, &path);
                     self.fs.read_at_as(&who, &path, offset as u64, usize::try_from(len).unwrap_or(usize::MAX))
                 }
-                Kind::MemFd { shm, .. } => Some(shm.read(u64::from(offset), usize::try_from(len).unwrap_or(usize::MAX))),
+                Kind::MemFd { shm, .. } => shm.read(u64::from(offset), usize::try_from(len).unwrap_or(usize::MAX)),
                 _ => return Done(ENODEV),
             };
+            if data.is_none() {
+                self.apps[i].as_mut().unwrap().space.remove(&mut self.k, &mut self.pool, start, start + len);
+                return Done(ENOMEM);
+            }
             // Shared mappings of other files are not written back.
             if let Some(data) = data {
                 let app = self.apps[i].as_mut().unwrap();
@@ -2644,6 +2664,7 @@ impl Runtime {
         let existing = interest.iter().position(|e| e.0 == fd);
         match (op, existing) {
             (1, Some(_)) => Done(EEXIST),
+            (1, None) if heap::full() => Done(ENOMEM),
             (1, None) => {
                 interest.push((fd, mask, data));
                 Done(0)
@@ -2741,7 +2762,7 @@ fn ctx_of(r: &sys::Regs) -> signal::Context {
 /// they hold (`Runtime::keep_open`).
 pub(super) struct Kept {
     files: Vec<FileRef>,
-    data: Vec<u8>,
+    shm: super::memory::Shm,
 }
 
 impl Runtime {
@@ -2769,26 +2790,23 @@ impl Runtime {
         }
         let who = self.who(i, path);
         let size = self.fs.stat_as(&who, path)?.size.min(super::vma::FILE_MAX);
-        let mut data = Vec::new();
-        while (data.len() as u64) < size {
-            let c = self.fs.read_at_as(&who, path, data.len() as u64, (size - data.len() as u64).min(u64::from(super::device::RW_SLICE)) as usize)?;
+        // (A piece at a time: the heap has no room for every file a second time.)
+        let shm = super::memory::Shm::new().ok()?;
+        while shm.size() < size {
+            let c = self.fs.read_at_as(&who, path, shm.size(), (size - shm.size()).min(u64::from(super::device::RW_SLICE)) as usize)?;
             if c.is_empty() {
                 break;
             }
-            data.extend_from_slice(&c);
+            shm.write(shm.size(), &c).ok()?;
         }
-        Some(Kept { files, data })
+        Some(Kept { files, shm })
     }
 
     /// The name is gone: the open files become anonymous ones (memfd) with
     /// the contents they had, so reads, writes and fstat go on working. If
     /// no memory is left for that, they stay as they were (EIO later).
     fn detach(&mut self, k: Kept) {
-        let Ok(shm) = super::memory::Shm::new() else { return };
-        if !k.data.is_empty() && shm.write(0, &k.data).is_err() {
-            return;
-        }
-        let shm = Rc::new(shm);
+        let shm = Rc::new(k.shm);
         for f in k.files {
             f.borrow_mut().kind = Kind::MemFd { shm: shm.clone(), seals: Rc::new(RefCell::new(0)) };
         }
@@ -4163,7 +4181,7 @@ impl Runtime {
             return Done(EAGAIN); // a vfork child has no memory of its own to copy
         }
         // Zombies cost the runtime's heap: reap some first.
-        if !signal::room_for_child(&self.apps[i].as_ref().unwrap().sig.children) {
+        if heap::full() || !signal::room_for_child(&self.apps[i].as_ref().unwrap().sig.children) {
             return Done(EAGAIN);
         }
         let limit = self.app_limit.min(self.untypeds.len());
@@ -4344,6 +4362,7 @@ impl Runtime {
             digest: p.digest,
             new_hash: p.new_hash,
             owner: p.owner.clone(),
+            payer: p.payer,
             frozen: None,
             used_ns: sys::now_ns(),
             life: Default::default(),

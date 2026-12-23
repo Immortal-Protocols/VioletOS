@@ -25,6 +25,11 @@ use alloc::{string::String, vec::Vec};
 pub type Files = Fs;
 #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
 pub type Who = ();
+/// Whether the runtime itself keeps the files at `path`, on its heap.
+#[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
+pub fn here(_: &str) -> bool {
+    true
+}
 
 /// AArch32: the app named in a call changes nothing (the runtime holds /data).
 #[cfg(all(target_os = "none", not(target_arch = "aarch64")))]
@@ -126,6 +131,11 @@ mod bridged {
     /// Paths the file bridge holds.
     pub fn bridged(path: &str) -> bool {
         path == data::DIR || path.strip_prefix(data::DIR).is_some_and(|r| r.starts_with('/'))
+    }
+
+    /// Whether the runtime itself keeps the files at `path`, on its heap.
+    pub fn here(path: &str) -> bool {
+        !bridged(path)
     }
 
     pub struct Files {

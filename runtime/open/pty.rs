@@ -425,6 +425,9 @@ impl Pair {
     pub fn write(&mut self, data: &[u8], room: usize, whole: bool) -> usize {
         self.show_echo();
         let mut space = room.min(self.room());
+        if self.output.try_reserve(space).is_err() {
+            return 0;
+        }
         let before = (self.output.len(), self.column, self.begin);
         let mut at = 0;
         if self.termios.oflag & OPOST == 0 {
@@ -1075,6 +1078,9 @@ pub struct Ptys {
 }
 
 impl Ptys {
+    pub fn pairs(&self) -> impl Iterator<Item = &PairRef> {
+        self.pairs.iter().flatten()
+    }
     /// Open /dev/ptmx: a new pair, locked, with the lowest free number.
     pub fn make(&mut self, tree: u32) -> Result<PairRef, i32> {
         let held = self.pairs.iter().flatten().filter(|p| p.borrow().tree == tree).count();

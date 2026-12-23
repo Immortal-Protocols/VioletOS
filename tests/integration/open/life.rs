@@ -47,6 +47,7 @@ impl Runtime {
                     audio: app.fds.iter().flatten().any(|f| matches!(f, super::File::Device { node, .. } if node == "audio")),
                     used_ns: app.used_ns,
                     heap: 0,
+                    pid: app.pid,
                 })
             })
             .collect()

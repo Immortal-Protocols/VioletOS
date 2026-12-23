@@ -107,6 +107,27 @@ impl OpenFile {
         Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None }
     }
 }
+/// After a fault in the runtime: no borrow of `file` and of what it shares
+/// with other files is left (contain.rs `unborrow`).
+pub fn unborrow(file: &super::FileRef) {
+    use super::contain::unborrow as free;
+    free(file);
+    let f = file.borrow();
+    match &f.kind {
+        Kind::Pipe { buffer, peer_open, .. } => {
+            free(buffer);
+            free(peer_open);
+        }
+        Kind::Tcp { lo: Some(super::loopback::Lo::Conn(end)), .. } => free(end.cell()),
+        Kind::MemFd { seals, .. } => free(seals),
+        Kind::Gpu(client) => free(client),
+        _ => {}
+    }
+    if let Some((tx, rx)) = &f.unix_fds {
+        free(tx);
+        free(rx);
+    }
+}
 impl Drop for OpenFile {
     fn drop(&mut self) {
         if let Kind::Pipe { write: true, peer_open, .. } = &self.kind {
@@ -3176,7 +3197,10 @@ impl Runtime {
                 let rest = usize::try_from(offset).ok().and_then(|at| data.get(at..)).unwrap_or(&[]);
                 rest[..rest.len().min(len as usize)].to_vec()
             }
-            Kind::MemFd { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
+            Kind::MemFd { shm, .. } => match shm.read(offset, len.min(RW_SLICE) as usize) {
+                Some(v) => v,
+                None => return ENOMEM,
+            },
             Kind::Dir { .. } => return EISDIR,
             Kind::Null | Kind::Log => Vec::new(),
             Kind::Random => {
@@ -3271,8 +3295,7 @@ impl Runtime {
                 if b.is_empty() {
                     return if *peer_open.borrow() == 0 { 0 } else { EAGAIN };
                 }
-                let n = b.len().min(len as usize);
-                b.drain(..n).collect()
+                super::lifecycle::pipe_take(&mut b, len as usize)
             }
             Kind::Tty { .. } if write_only => return EBADF,
             Kind::Tty { pair, end } => match super::tty::tty_read(pair, *end, flags, len as usize) {
@@ -4323,6 +4346,10 @@ impl Runtime {
             return String::from("error use agent-unpair\n");
         }
         if is_ephemeral_setting(key) {
+            // (Whoever may set one may make up names.)
+            if self.ephemeral_settings.len() >= 256 && !self.ephemeral_settings.contains_key(key) {
+                return String::from("error\n");
+            }
             self.ephemeral_settings.insert(String::from(key), String::from(value));
             if key == "agent.cmd" {
                 super::trusted_ui::on_voice_cmd(value, sys::now_ns());
