@@ -404,6 +404,8 @@ pub struct Runtime {
     pub waits: waitset::WaitSet,
     /// Pseudo-terminals (pty.rs, tty.rs).
     pub ptys: pty::Ptys,
+    /// Process groups that an end left orphaned, to be told (syscall.rs `orphans_pass`).
+    orphans: Vec<u32>,
     /// The apps frozen when the waits were last looked at (a change looks at all of them).
     frozen_seen: u32,
     /// A process was stopped whose threads are still to be suspended (syscall.rs `settle_stops`).
@@ -697,6 +699,7 @@ impl Runtime {
             cores: procfs::Cores::default(),
             waits: waitset::WaitSet::default(),
             ptys: pty::Ptys::default(),
+            orphans: Vec::new(),
             frozen_seen: 0,
             stops: false,
             #[cfg(all(qemu_board, target_arch = "aarch64"))]
@@ -2919,6 +2922,7 @@ impl Runtime {
             let t = sys::now_ns();
             self.meter.rest_ns += t.wrapping_sub(rest);
             self.tty_pass();
+            self.orphans_pass();
             self.check_waiters();
             self.meter.wait_ns += sys::now_ns().wrapping_sub(t);
             if now.wrapping_sub(self.last_sentinel) >= 100_000_000 {
@@ -3051,7 +3055,7 @@ impl Runtime {
         if let Some(d) = self.waits.next_deadline() {
             wake = wake.min(d);
         }
-        if self.waits.pending() || self.ptys.unsettled() {
+        if self.waits.pending() || self.ptys.unsettled() || !self.orphans.is_empty() {
             wake = now; // touches from this pass: look again before sleeping
         }
         for (index, slot) in self.waits.every_pass() {

@@ -327,15 +327,7 @@ impl Runtime {
             });
             let info = Info { signo, code: signal::SI_KERNEL, a: 0, b: 0, c: 0 };
             for pid in meant.map(|p| p.pid) {
-                // (Looked up again each time: the one before may have ended it.)
-                match self.find_pid(pid) {
-                    Some((k, None)) => {
-                        let child = self.swapped_slot(k);
-                        self.unswapped(k, child, |rt| rt.raise(k, None, info));
-                    }
-                    Some((k, s)) => self.raise(k, s, info),
-                    None => {}
-                }
+                self.raise_for(pid, info);
             }
         }
     }

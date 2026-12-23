@@ -304,8 +304,9 @@ impl Runtime {
             self.note_cloexec(i, number, mrs, o)
         };
         // The signals this call sent by a terminal (^C typed at its master, a
-        // new window size): its own end it too (`finish`).
+        // new window size) or by the end of a process: its own end it too (`finish`).
         self.tty_pass();
+        self.orphans_pass();
         self.finish(i, slot, mrs, saved, outcome);
         if swapped {
             self.vfork_swap(i, slot);
@@ -4536,14 +4537,19 @@ impl Runtime {
                 self.unswapped(p, s, |rt| rt.child_ended(p, pid, status, ran));
             }
         }
-        // What its terminal has to say comes first: a stopped program hears that
-        // hangup and the one below as one.
-        self.tty_pass();
         // Its end was all that tied a group to the session: the stopped ones in
-        // it would stay so for good.
+        // it would stay so for good. (`orphans_pass` tells them, not this: it
+        // may end an app, and this one ends inside a call of another.)
         let own = |id: u32| if id == 0 { pid } else { id };
         let gone = signal::Process { pid, ppid, kin: signal::Kin { group: own(kin.group), session: own(kin.session), ..kin } };
-        for group in signal::left_orphaned(&self.process_table(), &gone, children) {
+        let left = signal::left_orphaned(&self.process_table(), &gone, children);
+        self.orphans.extend(left);
+    }
+    /// SIGHUP and SIGCONT for the groups that `proc_ended` found orphaned, if
+    /// one of their members is stopped. After `tty_pass`, so that a stopped
+    /// program hears its terminal's hangup and this as one.
+    pub(super) fn orphans_pass(&mut self) {
+        for group in core::mem::take(&mut self.orphans) {
             let members: Vec<_> = self.processes().into_iter().filter(|&(k, s)| self.kin(k, s).group == group).collect();
             if !members.iter().any(|&(k, s)| self.apps[k].as_ref().is_some_and(|a| a.stop_of(s).is_some())) {
                 continue;
@@ -4551,11 +4557,21 @@ impl Runtime {
             let pids: Vec<u32> = members.into_iter().map(|(k, s)| self.ident(k, s).0).collect();
             for signo in [signal::SIGHUP, signal::SIGCONT] {
                 for &pid in &pids {
-                    if let Some((k, s)) = self.find_pid(pid) {
-                        self.raise(k, s, Info { signo, code: signal::SI_KERNEL, a: 0, b: 0, c: 0 });
-                    }
+                    self.raise_for(pid, Info { signo, code: signal::SI_KERNEL, a: 0, b: 0, c: 0 });
                 }
             }
+        }
+    }
+    /// A signal for process `pid`, if it is still there (the one before may
+    /// have ended it), also while its vfork child calls in its place.
+    pub(super) fn raise_for(&mut self, pid: u32, info: Info) {
+        match self.find_pid(pid) {
+            Some((k, None)) => {
+                let child = self.swapped_slot(k);
+                self.unswapped(k, child, |rt| rt.raise(k, None, info));
+            }
+            Some((k, s)) => self.raise(k, s, info),
+            None => {}
         }
     }
     /// Run `f` with app `i`'s own identity in place (undoing vfork child
