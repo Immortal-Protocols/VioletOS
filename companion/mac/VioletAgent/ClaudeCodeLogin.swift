@@ -2,7 +2,7 @@ import Foundation
 
 /// Claude Code CLI (`claude`) discovery, status check, and sign-in lifecycle.
 struct ClaudeCodeLogin: Equatable {
-    static let installURL = URL(string: "https://code.claude.com/docs/en/setup")!
+    static let installURL = URL(string: "https://code.claude.com/docs/en/setup#install-claude-code")!
     let binary: String
     private static let searchPaths = [NSHomeDirectory() + "/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
     private static let extraPath = NSHomeDirectory() + "/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"

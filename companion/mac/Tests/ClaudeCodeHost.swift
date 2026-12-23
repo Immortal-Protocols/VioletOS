@@ -24,7 +24,7 @@ enum ClaudeCodeHost {
 
     private static func testLoginParsingAndDiscovery() {
         expect(
-            ClaudeCodeLogin.installURL.absoluteString == "https://code.claude.com/docs/en/setup",
+            ClaudeCodeLogin.installURL.absoluteString == "https://code.claude.com/docs/en/setup#install-claude-code",
             "installURL links directly to the Claude Code CLI setup instructions"
         )
         let signedIn = ClaudeCodeLogin.parseStatus(#"{"loggedIn":true,"email":"alice@example.com","authMethod":"claude.ai"}"#, exitCode: 0)
