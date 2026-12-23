@@ -8,4 +8,5 @@
 
 ## How you checked it
 
-<!-- What you ran and saw (your fork's CI, `make test-unit`, a screenshot or recording for anything visible), and what you did not check. -->
+<!-- What you ran and saw (your fork's CI, `make test-unit`, a screenshot or recording for anything visible), and what you did not check. No phone needed for ordinary PRs. -->
+<!-- For hardware risks, name the board, what could break and a focused check a maintainer can run. -->

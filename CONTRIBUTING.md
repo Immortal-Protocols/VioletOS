@@ -1,6 +1,8 @@
 # Contributing
 
-Find out whether your change passes before you open a pull request. Both ways below are free.
+**You do not need a supported phone to contribute.** Target `main`. Ordinary PRs can merge after maintainer review and both CI checks pass. We test the combined [release candidate](docs/os-releases.md) on both phones before it reaches customers.
+
+For changes to boot, storage migrations, power management or drivers, describe the risk and how to check it on the affected board. A reviewer may request a focused check before merging. A maintainer with the phone can run it.
 
 ## Check it on your fork
 
