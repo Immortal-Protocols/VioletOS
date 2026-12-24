@@ -56,6 +56,9 @@ TRAMPOLINE = 0x43000000
 TABLES_PA = 0x43004000          # five pages of boot page tables, after up to 16 KiB of trampoline
 ROOT_PA = 0x42800000            # kernel RAM 0x42700000-0x43c00000, clear of the loader image
 ROOT_BYTES = 0x300000           # the supervisor with its built-in catalog, then its stack
+# The boot image (header, compressed kernel image, apps image, device tree) ends before the
+# storage marker at 16 MiB of boot_b (tools/phone_image.py handset_storage).
+BOOT_PAYLOAD_LIMIT = 16 * 1024 ** 2
 # The handset's packages (platform/sel4/loader/build.py).
 SELECTED = {"launcher", "runtime", "touch", "display", "storage", "power", "radio", "usb-diagnostics", "audio",
             "open", "camera", "sentinel", "procmgr", "net", "bluetooth", "files"}
@@ -329,7 +332,15 @@ def build(out, stock_path, probe_stage=None):
     # The boot image: header for LK's AArch64 path, then the handset's storage layout.
     from phone_image import aarch64_v2, handset_storage
     import package_format
-    boot = handset_storage(aarch64_v2(stock, (out / "initfs.cpio").read_bytes(), image), package_format.HANDSET_LIMIT)
+    ramdisk = (out / "initfs.cpio").read_bytes()
+    payload = aarch64_v2(stock, ramdisk, image)
+    # Over the room it has, say by how much and what it is made of (handset_storage only refuses it).
+    if len(payload) > BOOT_PAYLOAD_LIMIT:
+        sys.exit(f"moto64: the boot payload is {len(payload)} bytes, {len(payload) - BOOT_PAYLOAD_LIMIT} over the "
+                 f"{BOOT_PAYLOAD_LIMIT} that boot_b has before the storage marker. The apps image is {len(ramdisk)} of them; "
+                 f"the header, the compressed kernel image and the device tree are {len(payload) - len(ramdisk)}. "
+                 "Leave apps out of the image with VIOLET_OPEN_SKIP or VIOLET_OPEN_NO_PYTHON=1.")
+    boot = handset_storage(payload, package_format.HANDSET_LIMIT)
     (out / "boot.img").write_bytes(boot)
     record = {"arch": ARCH, "probe_stage": probe_stage, "boot.img": hashlib.sha256(boot).hexdigest(),
               "Image": hashlib.sha256(image).hexdigest(), "image_bytes": len(image), "root_bytes": len(root),

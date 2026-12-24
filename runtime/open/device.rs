@@ -3490,6 +3490,10 @@ impl Runtime {
                     (" open=", super::hci::is_open() as u64),
                     (" host=", ready as u64),
                     (" bonds=", bonds as u64),
+                    // Whether this phone has a Bluetooth controller at all (the Moto G Pure's, in
+                    // its Wi-Fi chip: targets/moto-g-pure/bt.rs) and a service to run it: Settings
+                    // shows its Bluetooth page only then.
+                    (" here=", cfg!(all(moto_board, not(no_bluetooth))) as u64),
                 ]);
                 s.push('\n');
                 s
