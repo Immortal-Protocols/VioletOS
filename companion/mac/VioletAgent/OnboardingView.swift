@@ -238,6 +238,11 @@ struct OnboardingView: View {
             // a sign-in or CLI install open that ended for a reason this Mac can name says so
             message(problemMessage(for: screen))
                 .padding(.top, 18)
+            if screen.cloudProvider == .claude && screen.claude == .waiting && host.claudeSignInAcceptsCode {
+                ClaudeAuthCodeEntry { code in host.submitClaudeSignInCode(code) }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+            }
             HStack(spacing: 10) {
                 if screen.offersLater {
                     Button("Set up later") { onboarding.complete(screen.laterPath, cloudProvider: screen.cloudProvider) }

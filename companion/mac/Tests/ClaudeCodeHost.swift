@@ -14,6 +14,7 @@ enum ClaudeCodeHost {
 
     static func main() {
         testLoginParsingAndDiscovery()
+        testBrowserCallbackCaptureAndManualCodeFallback()
         testModelNormalizationAndSelection()
         testCrossAccountBoundaryIsolation()
         testHandsetPickerAndBuilderChoice()
@@ -46,6 +47,100 @@ enum ClaudeCodeHost {
             isExecutable: { $0 == "/custom/bin/claude" }
         )
         expect(found == "/custom/bin/claude", "VIOLET_CLAUDE_BIN override wins")
+    }
+
+    private static func testBrowserCallbackCaptureAndManualCodeFallback() {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("violet-claude-signin-\(UUID().uuidString)")
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let stateFile = root.appendingPathComponent("signed-in-email.txt")
+        let fakeLogin = root.appendingPathComponent("fake-claude-login.py")
+        let script = """
+        #!/usr/bin/env python3
+        import json, os, pathlib, subprocess, sys, time
+        state = pathlib.Path(\(String(reflecting: stateFile.path)))
+        if sys.argv[1:3] == ["auth", "status"]:
+            if state.exists():
+                print(json.dumps({"loggedIn": True, "email": state.read_text().strip(), "authMethod": "claude.ai"}))
+                sys.exit(0)
+            print(json.dumps({"loggedIn": False, "authMethod": "none"}))
+            sys.exit(1)
+        if sys.argv[1:3] == ["auth", "login"]:
+            mode = os.environ.get("FAKE_LOGIN_MODE", "auto")
+            auto_url = "https://claude.ai/oauth/authorize?code=true&redirect_uri=http%3A%2F%2Flocalhost%3A61234%2Fcallback&state=auto123"
+            browser = os.environ.get("BROWSER")
+            if browser:
+                subprocess.run([browser, auto_url], check=False)
+            print("Opening browser to sign in…", flush=True)
+            print("If the browser didn't open, visit:", flush=True)
+            print("https://claude.ai/oauth/authorize?z-manual-fallback", flush=True)
+            print("Paste code here if prompted > ", end="", flush=True)
+            if mode == "auto":
+                time.sleep(0.2)
+                state.write_text("auto-callback@example.com")
+                sys.exit(0)
+            line = sys.stdin.readline().strip()
+            if line == "valid-code#state123":
+                state.write_text("manual-code@example.com")
+                sys.exit(0)
+            print("Couldn't log in: That code wasn't accepted.", flush=True)
+            sys.exit(1)
+        """
+        try! Data(script.utf8).write(to: fakeLogin)
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeLogin.path)
+
+        // 1. Automatic browser callback: must open the BROWSER localhost callback URL, NOT the manual stdout fallback URL.
+        setenv("FAKE_LOGIN_MODE", "auto", 1)
+        defer { unsetenv("FAKE_LOGIN_MODE") }
+        var openedURLs: [URL] = []
+        var autoOutcome: ClaudeCodeSignIn.Outcome?
+        let autoAttempt = ClaudeCodeSignIn(login: ClaudeCodeLogin(binary: fakeLogin.path)) { url in
+            openedURLs.append(url)
+            return true
+        }
+        autoAttempt.start { autoOutcome = $0 }
+        let d1 = Date().addingTimeInterval(6)
+        while autoOutcome == nil && Date() < d1 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        expect(openedURLs.count == 1, "opened exactly one browser URL")
+        expect(openedURLs.first?.absoluteString.contains("localhost%3A61234%2Fcallback") == true, "opened automatic localhost callback URL: \(openedURLs.first?.absoluteString ?? "nil")")
+        expect(openedURLs.first?.absoluteString.contains("z-manual-fallback") == false, "did not open manual stdout fallback URL")
+        expect(autoOutcome == .signedIn(already: false, email: "auto-callback@example.com"), "automatic browser callback completed sign-in: \(String(describing: autoOutcome))")
+
+        // 2. Manual authentication-code fallback on the same login attempt.
+        try? fm.removeItem(at: stateFile)
+        setenv("FAKE_LOGIN_MODE", "manual", 1)
+        var manualOffered = false
+        var manualOutcome: ClaudeCodeSignIn.Outcome?
+        let manualAttempt = ClaudeCodeSignIn(login: ClaudeCodeLogin(binary: fakeLogin.path)) { _ in true }
+        manualAttempt.onManualCodeAvailable = { available in
+            if available { manualOffered = true }
+        }
+        manualAttempt.start { manualOutcome = $0 }
+        let d2 = Date().addingTimeInterval(6)
+        while !manualOffered && Date() < d2 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        expect(manualOffered, "advertised manual code entry once CLI prompted")
+        expect(!manualAttempt.submitCode("   "), "rejects empty code")
+        expect(!manualAttempt.submitCode("line1\nline2"), "rejects multiline code")
+        expect(manualAttempt.submitCode("  valid-code#state123  "), "submits trimmed one-time code to active stdin pipe")
+        let d3 = Date().addingTimeInterval(6)
+        while manualOutcome == nil && Date() < d3 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        expect(manualOutcome == .signedIn(already: false, email: "manual-code@example.com"), "manual code completed sign-in on same attempt: \(String(describing: manualOutcome))")
+
+        // 3. Invalid manual code fails cleanly with invalidCode message (never echoing the secret code).
+        try? fm.removeItem(at: stateFile)
+        var badOffered = false
+        var badOutcome: ClaudeCodeSignIn.Outcome?
+        let badAttempt = ClaudeCodeSignIn(login: ClaudeCodeLogin(binary: fakeLogin.path)) { _ in true }
+        badAttempt.onManualCodeAvailable = { if $0 { badOffered = true } }
+        badAttempt.start { badOutcome = $0 }
+        let d4 = Date().addingTimeInterval(6)
+        while !badOffered && Date() < d4 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        expect(badAttempt.submitCode("secret-wrong-code"), "submits wrong code to CLI")
+        let d5 = Date().addingTimeInterval(6)
+        while badOutcome == nil && Date() < d5 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        expect(badOutcome == .failed(ClaudeCodeSignIn.Failure.invalidCode), "bad code reports invalidCode failure without leaking code: \(String(describing: badOutcome))")
     }
 
     private static func testModelNormalizationAndSelection() {

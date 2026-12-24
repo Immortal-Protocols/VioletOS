@@ -93,6 +93,7 @@ final class HostModel: ObservableObject {
     @Published private(set) var claudeSignIn: CodexSignIn = .checking
     @Published private(set) var claudeAccount: String?
     @Published private(set) var claudeSignInProblem: String?
+    @Published private(set) var claudeSignInAcceptsCode = false
     @Published private(set) var defaultCloudProvider: CloudProviderDefault = CloudProviderDefault.saved() ?? .codex
     private var chatGPTAccountConnected = false
     private(set) var cloudAccountGenerations = CloudAccountGenerations()
@@ -895,16 +896,22 @@ final class HostModel: ObservableObject {
         claudeSignInAttempt?.cancel()
         claudeSignInAttempt = nil
         claudeSignInProblem = nil
+        claudeSignInAcceptsCode = false
         guard let binary = ClaudeCode.cloudBinary() else {
             claudeSignInProblem = ClaudeCodeSignIn.Failure.start
             return
         }
         let attempt = ClaudeCodeSignIn(login: ClaudeCodeLogin(binary: binary), openBrowser: ChatGPTBrowser.open)
+        attempt.onManualCodeAvailable = { [weak self, weak attempt] available in
+            guard let self, let attempt, self.claudeSignInAttempt === attempt else { return }
+            self.claudeSignInAcceptsCode = available
+        }
         claudeSignInAttempt = attempt
         applyClaude(status: .inBrowser, email: claudeAccount)
         attempt.start { [weak self, weak attempt] outcome in
             guard let self, let attempt, self.claudeSignInAttempt === attempt else { return }
             self.claudeSignInAttempt = nil
+            self.claudeSignInAcceptsCode = false
             switch outcome {
             case .signedIn(let already, let email):
                 if !already { ChatGPTBrowser.comeBack() }
@@ -920,15 +927,26 @@ final class HostModel: ObservableObject {
         }
     }
 
+    /// Submits a one-time authentication code to the active Claude Code login attempt without logging or storing it.
+    @discardableResult
+    func submitClaudeSignInCode(_ code: String) -> Bool {
+        let attempt = claudeSignInAttempt ?? MacChat.shared.activeClaudeSignInAttempt
+        guard let attempt, attempt.submitCode(code) else { return false }
+        claudeSignInAcceptsCode = false
+        return true
+    }
+
     func cancelClaudeSignIn() {
         claudeSignInAttempt?.cancel()
         claudeSignInAttempt = nil
+        claudeSignInAcceptsCode = false
         if claudeSignIn == .inBrowser { applyClaude(status: .required, email: nil) }
     }
 
     func signOutOfClaude() {
         claudeSignInAttempt?.cancel()
         claudeSignInAttempt = nil
+        claudeSignInAcceptsCode = false
         applyClaude(status: .required, email: nil, notifySignOut: true)
         if let binary = ClaudeCode.cloudBinary() { ClaudeCodeLogin(binary: binary).logout() }
     }

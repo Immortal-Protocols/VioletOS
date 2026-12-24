@@ -1097,11 +1097,14 @@ private struct SettingsPage: View {
         let effective = host.effectiveCloudProvider
         let connectedCount = (cloudConnected ? 1 : 0) + (claudeConnected ? 1 : 0) + (antigravityConnected ? 1 : 0)
         let multipleConnected = connectedCount > 1
+        let claudeSigningIn = !claudeConnected && host.claudeSignIn == .inBrowser
         let claudeProblem = host.claudeSignInProblem
         let claudeSubtitle = claudeProblem
-            ?? (host.claudeInstalled
-                ? "Claude models for chat, voice, and app builds"
-                : "Requires the Claude Code CLI (claude)")
+            ?? (claudeSigningIn
+                ? ClaudeCodeSignIn.handoff
+                : (host.claudeInstalled
+                    ? "Claude models for chat, voice, and app builds"
+                    : "Requires the Claude Code CLI (claude)"))
         let agyProblem = host.antigravitySignInProblem
         let agySubtitle = agyProblem
             ?? (host.antigravityInstalled
@@ -1122,9 +1125,13 @@ private struct SettingsPage: View {
                 subtitle: claudeSubtitle,
                 subtitleIsProblem: claudeProblem != nil,
                 connected: claudeConnected,
+                signingIn: claudeSigningIn,
                 isDefault: claudeConnected && effective == .claude,
                 makeDefault: multipleConnected ? { host.setDefaultCloudProvider(.claude) } : nil,
                 connect: host.claudeInstalled ? connectClaude : nil,
+                cancelSignIn: { host.cancelClaudeSignIn() },
+                acceptsCode: host.claudeSignInAcceptsCode,
+                submitCode: { host.submitClaudeSignInCode($0) },
                 installTitle: "Install CLI",
                 installHint: "Opens the Claude Code CLI (claude) installation instructions in your browser",
                 install: host.claudeInstalled ? nil : { host.installClaude() },

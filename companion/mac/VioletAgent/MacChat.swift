@@ -128,6 +128,8 @@ final class MacChat: ObservableObject {
     private var signingIn: ChatGPTSignIn?
     private var antigravitySigningIn: AntigravitySignIn?
     private var claudeSigningIn: ClaudeCodeSignIn?
+    var activeClaudeSignInAttempt: ClaudeCodeSignIn? { claudeSigningIn }
+    @Published private(set) var claudeSignInAcceptsCode = false
     /// someone else shows the answer (the preview): the words so far, then the whole answer
     private var listener: Listener?
     typealias Listener = (_ partial: String?, _ final: String?, _ failed: Bool) -> Void
@@ -780,11 +782,17 @@ final class MacChat: ObservableObject {
                 return
             }
             let attempt = ClaudeCodeSignIn(login: ClaudeCodeLogin(binary: binary), openBrowser: ChatGPTBrowser.open)
+            attempt.onManualCodeAvailable = { [weak self, weak attempt] available in
+                guard let self, let attempt, self.claudeSigningIn === attempt else { return }
+                self.claudeSignInAcceptsCode = available
+            }
             claudeSigningIn = attempt
+            claudeSignInAcceptsCode = false
             signInPhase = .waiting
             attempt.start { [weak self, weak attempt] outcome in
                 guard let self, let attempt, self.claudeSigningIn === attempt else { return }
                 self.claudeSigningIn = nil
+                self.claudeSignInAcceptsCode = false
                 switch outcome {
                 case .signedIn(let already, _): finishSignIn(already, nil) { AppDelegate.shared.claudeDidSignIn() }
                 case .canceled: self.signInPhase = .idle
@@ -839,8 +847,16 @@ final class MacChat: ObservableObject {
         agyAttempt?.cancel()
         let claudeAttempt = claudeSigningIn
         claudeSigningIn = nil
+        claudeSignInAcceptsCode = false
         claudeAttempt?.cancel()
         signInPhase = .idle
+    }
+
+    @discardableResult
+    func submitClaudeSignInCode(_ code: String) -> Bool {
+        guard let attempt = claudeSigningIn, attempt.submitCode(code) else { return false }
+        claudeSignInAcceptsCode = false
+        return true
     }
 
     // MARK: building without a phone
