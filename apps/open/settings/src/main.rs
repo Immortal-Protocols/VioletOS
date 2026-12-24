@@ -67,6 +67,7 @@ fn status() -> Status {
         wifi: wifi::App::summary(),
         vpn: violet::sys("vpn status").trim().into(),
         bt_on: bt.get("on").is_some_and(|v| v == "1"),
+        bt_here: bt.get("here").is_some_and(|v| v == "1"),
         bt_open: bt.get("open").is_some_and(|v| v == "1"),
         bt_bonds: bt.get("bonds").and_then(|v| v.parse().ok()).unwrap_or(0),
         shield_known: sh.contains_key("linked"),

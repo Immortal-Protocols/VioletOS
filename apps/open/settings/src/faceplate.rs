@@ -435,8 +435,14 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 }
                 rows.extend([
                         nav("Wi-Fi", "wifi", st.wifi.clone(), Act::System(Section::Wifi)),
-                        // (9 Dec) the phone has no Bluetooth yet: its page is what is not built
-                        nav("Bluetooth", "bluetooth", "Off".into(), Act::Open(Page::Bluetooth)),
+                        // (9 Dec) a phone with no Bluetooth yet: its page is what is not built.
+                        // One with a controller (the Moto G Pure) has Bluetooth's own page, which
+                        // says when it is off and why.
+                        if st.bt_here {
+                            nav("Bluetooth", "bluetooth", if st.bt_on { "On" } else { "Off" }.into(), Act::System(Section::Bluetooth))
+                        } else {
+                            nav("Bluetooth", "bluetooth", "Off".into(), Act::Open(Page::Bluetooth))
+                        },
                         // VioletOS has no hotspot and no flight mode yet: Hotspot is off (its page
                         // says why), and Flight mode's switch stays off and says so when touched
                         nav("Hotspot", "link", "Off".into(), Act::Open(Page::Hotspot)),
@@ -1273,6 +1279,10 @@ fn names(st: &Status) -> Vec<(String, Page)> {
     let studio = studio::on();
     for at in PAGES {
         if !studio && matches!(at, Page::Type | Page::Spacing | Page::Hotspot | Page::Bluetooth) {
+            continue;
+        }
+        // (a phone with Bluetooth has its own page for it, not the one of what is not built)
+        if at == Page::Bluetooth && st.bt_here {
             continue;
         }
         if at == Page::Usb && !st.usb_here {
@@ -4846,6 +4856,19 @@ mod tests {
             // the key is black in the middle of its foot
             assert_eq!(cv.px[fp::px(key + 5.0) as usize * violet::W + fp::px(180.0) as usize] & 0xFFFFFF, 0);
         }
+        // A phone with a Bluetooth controller (the Moto G Pure) has Bluetooth's own page in Studio
+        // too, saying whether it is on; the page of what is not built is not found by a search.
+        for on in [false, true] {
+            let here = Status { bt_here: true, bt_on: on, ..Status::default() };
+            let rows: Vec<(Row, Act)> = page(Page::Root, &here).into_iter().flat_map(|p| match p { Part::Rows { rows, .. } => rows, _ => Vec::new() }).collect();
+            let acts: Vec<Act> = rows.iter().map(|(_, a)| a.clone()).collect();
+            assert!(acts.contains(&Act::System(Section::Bluetooth)) && !acts.contains(&Act::Open(Page::Bluetooth)));
+            let row = &rows.iter().find(|(_, a)| *a == Act::System(Section::Bluetooth)).unwrap().0;
+            assert_eq!(row.value.as_deref(), Some(if on { "On" } else { "Off" }));
+            assert!(!names(&here).iter().any(|(_, at)| *at == Page::Bluetooth));
+            assert!(acts.contains(&Act::Open(Page::Hotspot)), "Hotspot is still not built");
+        }
+        assert!(names(&st).iter().any(|(_, at)| *at == Page::Bluetooth));
         // the system's own form keeps them all, and its Bluetooth
         look::wear(Settings::default());
         assert_eq!(heading(Page::Hotspot, &st), "Hotspot");

@@ -13,7 +13,8 @@
 //!
 //! The page is Faceplate's (os/apps/handset.js `bt`, `device`): rows in lists, a
 //! lamp and a word for the state, a spinner while it pairs or scans. Bluetooth has
-//! no switch here: it runs while Wi-Fi is on and cannot be turned off by itself.
+//! no switch here: it runs while Wi-Fi is on and cannot be turned off by itself (the page says
+//! so while it is off: the controller is in the Wi-Fi chip, started for a scan or a join).
 //!
 //! The parsing and the page's state are plain code (`Model`), tested here;
 //! the device is only opened in `App::enter`.
@@ -327,7 +328,8 @@ impl App {
         let (caption, lamp) = if m.ready {
             ("Pair keyboards, mice and other devices below", Lamp::On)
         } else if m.down {
-            ("It runs while Wi-Fi is on: the two share a chip", Lamp::None)
+            // (the controller is in the Wi-Fi chip, which Radio starts for a scan or a join)
+            ("Off. It starts with Wi-Fi: join a network", Lamp::None)
         } else if self.dev.is_none() {
             ("Not available on this phone", Lamp::None)
         } else {
@@ -555,5 +557,13 @@ mod tests {
             let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
             std::fs::write(format!("{dir}/{name}.rgba"), bytes).unwrap();
         }
+        // The page while the controller is off, in the phone's look (Studio).
+        let _l = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("switchStyle", "soft")]));
+        let mut app = App::new();
+        app.model.line("down");
+        app.draw(&mut c, &fonts);
+        let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+        std::fs::write(format!("{dir}/bluetooth-off.rgba"), bytes).unwrap();
     }
 }
