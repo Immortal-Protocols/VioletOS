@@ -37,6 +37,7 @@ extern "C" {
     fn ipc_try_receive(slot: u32, message: *mut Message) -> u32;
     fn open_sockets_poll(base: *mut u8, online: u32);
     fn station_net_begin_join(mac: *const u8) -> i32;
+    fn station_net_hostname(name: *const u8, n: u32);
     fn station_net_join_step() -> i32;
     fn station_net_close();
     fn fg_wifi_counts(rekeys: *mut u32, reason: *mut u32) -> u32;
@@ -888,6 +889,14 @@ impl Radio {
                 Message::result(self.connected)
             }
             (EXECUTE, PROFILE) if self.available && self.enabled => self.join(m.value, &m.data),
+            // The name DHCP gives the networks joined from now on; empty for Radio's own (ip/client.c).
+            (EXECUTE, WIFI_NAME) => match wifi_name(&m) {
+                Some(name) => {
+                    unsafe { station_net_hostname(name.as_ptr(), name.len() as u32) };
+                    Message::result(name.len() as u32)
+                }
+                None => Message::error(INVALID),
+            },
             (GET | EXECUTE, CELLULAR) => self.handle_cellular(m),
             (EXECUTE, RADIO_TEST) if self.connected != 0 || unsafe { cell_netif_is_online() != 0 } => {
                 let mut uuid = [0; 36];

@@ -39,6 +39,11 @@
 //! stays in Radio after the network is left. Radio also uses a credential
 //! only for the join request right after it.
 //!
+//! The name the phone gives a network (DHCP's host name) is Radio's own, the
+//! same on every phone, unless the owner chose one (the shared setting
+//! `wifi.name`, device.rs). A chosen name goes to Radio before every join
+//! (WIFI_NAME), and so does the news that there is none any more, once.
+//!
 //! Saved networks rejoin on their own: the Wi-Fi app keeps them in
 //! /data/networks (most recently joined first), and the auto-connector here
 //! scans and joins the first one in range a few seconds after boot, and again
@@ -83,6 +88,9 @@ enum Step {
     /// Drop the credential Radio holds (WIFI_SECRET, arg 0). Its failure
     /// ends nothing: the join or leave after it goes on.
     Forget,
+    /// The name the phone gives the network (WIFI_NAME), before its join.
+    /// Its failure ends nothing either: the join goes on under Radio's name.
+    Name,
 }
 
 impl Step {
@@ -94,7 +102,7 @@ impl Step {
             Step::Leave => "leave",
             Step::Check => "check",
             Step::Relay => "relay",
-            Step::Secret | Step::PrepareJoin => "join",
+            Step::Secret | Step::PrepareJoin | Step::Name => "join",
             Step::Forget => "forget",
         }
     }
@@ -131,6 +139,15 @@ pub struct Wifi {
     keys: (u8, u8),
     /// The wall clock at the last tick (Unix seconds), for 802.1X joins.
     wall_s: u64,
+    /// The name the owner chose for the phone on a network (the setting
+    /// `wifi.name`); empty for Radio's own.
+    host: Vec<u8>,
+    /// Radio may still hold a name the owner has since dropped: joins tell
+    /// it so until it has answered.
+    host_stale: bool,
+    /// The saved name was read once since boot (and is again at every look
+    /// of the auto-connector).
+    host_read: bool,
     /// Cellular modem, auto-APN, and status snapshot.
     #[cfg(any(test, not(target_arch = "arm")))]
     cell: Cellular,
@@ -371,6 +388,18 @@ const SCAN_ROWS: u32 = 64;
 ///                       credential with the password, in hex
 ///   eap CRED            802.1X: the credential, in hex
 pub const SAVED: &str = "/data/networks";
+/// The shared setting that holds the owner's name for the phone on a network
+/// ("-" for none); only Settings and the developer's cable set it (sysui.rs).
+pub const HOST_SETTING: &str = "wifi.name";
+
+/// The owner's name in the shared settings file ("key=value" lines); empty
+/// when there is none.
+fn saved_host(settings: &[u8]) -> &[u8] {
+    settings
+        .split(|&b| b == b'\n')
+        .find_map(|l| l.strip_prefix(HOST_SETTING.as_bytes()).and_then(|v| v.strip_prefix(b"=")))
+        .unwrap_or(&[])
+}
 /// How long after boot before the first look: Home turns Phone Internet back
 /// on in its first seconds, and that wins over a saved network.
 const FIRST_LOOK_NS: u64 = 8_000_000_000;
@@ -459,13 +488,16 @@ fn forget() -> (Step, Message) {
     (Step::Forget, Message::new(EXECUTE, WIFI_SECRET, 0))
 }
 
-/// What goes to Radio before a join: the credential's pieces, or the drop
-/// of whatever Radio holds.
-fn before_join(credential: Option<&[u8]>) -> Vec<(Step, Message)> {
+/// What goes to Radio before a join: the phone's name if there is one to
+/// tell (`Wifi::name_step`), then the credential's pieces, or the drop of
+/// whatever Radio holds.
+fn before_join(name: Option<(Step, Message)>, credential: Option<&[u8]>) -> Vec<(Step, Message)> {
+    let mut steps: Vec<(Step, Message)> = name.into_iter().collect();
     match credential {
-        Some(c) => pieces(c),
-        None => alloc::vec![forget()],
+        Some(c) => steps.extend(pieces(c)),
+        None => steps.push(forget()),
     }
+    steps
 }
 
 /// The join request for `id`: its PMK (or none) and the wall clock.
@@ -492,6 +524,22 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 
 impl Wifi {
     pub(super) fn linked(&self) -> bool { self.connected != 0 && self.connected != HOSTING }
+
+    /// The owner's name for the phone on a network, from the setting
+    /// `wifi.name` (device.rs); anything that is no name means none.
+    pub fn set_host(&mut self, name: &[u8]) {
+        let name = if wifi_name_ok(name) { name } else { &[] };
+        if self.host != name {
+            self.host = Vec::from(name);
+            self.host_stale = true;
+        }
+    }
+
+    /// The WIFI_NAME request a join starts with: a chosen name every time
+    /// (Radio may have started again since), no name only as news.
+    fn name_step(&self) -> Option<(Step, Message)> {
+        (self.host_stale || !self.host.is_empty()).then(|| (Step::Name, wifi_name_message(&self.host)))
+    }
 
     fn read_scan(&mut self) {
         self.scan_rows.clear();
@@ -532,7 +580,7 @@ impl Wifi {
                 // A credential piece is answered at once unless Radio is busy
                 // (joining or rejoining): wait a little for it, not a loop turn.
                 let mut spins = 0;
-                while p.op == BUSY && matches!(step, Step::Secret | Step::Forget) && spins < 40 {
+                while p.op == BUSY && matches!(step, Step::Secret | Step::Forget | Step::Name) && spins < 40 {
                     sys::pause();
                     spins += 1;
                     p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
@@ -562,6 +610,15 @@ impl Wifi {
                             self.queue.push_front((Step::Leave, Message::new(EXECUTE, PROFILE, 0)));
                         }
                     }
+                }
+                // The name is a courtesy to the network: the join goes on
+                // whatever Radio said (an older Radio does not know the request).
+                if step == Step::Name {
+                    // Radio is back to its own name, and that is still what is wanted.
+                    if p.op == OK && p.value == 0 && self.host.is_empty() {
+                        self.host_stale = false;
+                    }
+                    continue;
                 }
                 // Dropping the credential is housekeeping: go on with the
                 // chain whatever Radio said (none left: say nothing).
@@ -606,7 +663,7 @@ impl Wifi {
             match submit(m) {
                 Ok(ticket) => self.job = Some((step, ticket)),
                 Err(_) if step == Step::Snapshot => return,
-                Err(_) if step == Step::Forget && !self.queue.is_empty() => continue,
+                Err(_) if matches!(step, Step::Forget | Step::Name) && !self.queue.is_empty() => continue,
                 Err(code) => {
                     self.queue.clear();
                     if core::mem::take(&mut self.auto_job) {
@@ -661,7 +718,14 @@ impl Wifi {
             }
         }
         self.tick_cellular(fs, now);
-        if self.job.is_some() || self.auto.paused || now < self.auto.next_ns {
+        // The owner's name, as saved: at the first turn, for a join the app asks for,
+        // and before every join made from here.
+        let look = !(self.job.is_some() || self.auto.paused || now < self.auto.next_ns);
+        if look || !core::mem::replace(&mut self.host_read, true) {
+            let host = fs.with(super::manifest::SETTINGS, |d| Vec::from(saved_host(d))).unwrap_or_default();
+            self.set_host(&host);
+        }
+        if !look {
             return;
         }
         let saved = fs.with(SAVED, |d| String::from(core::str::from_utf8(d).unwrap_or(""))).unwrap_or_default();
@@ -716,7 +780,8 @@ impl Wifi {
             return;
         };
         self.auto.target = (id, String::from(ssid));
-        self.queue.extend(before_join(credential.as_deref()));
+        let name = self.name_step();
+        self.queue.extend(before_join(name, credential.as_deref()));
         self.auto_start(Step::Join, join_message(id, key, self.wall_s).with_arg(RADIO_AUTO_JOIN));
     }
 
@@ -782,7 +847,7 @@ impl Wifi {
                 let state = match visible {
                     None | Some(Step::Check | Step::Snapshot) => "idle",
                     Some(Step::Scan) => "scanning",
-                    Some(Step::Join | Step::Secret | Step::PrepareJoin) => "joining",
+                    Some(Step::Join | Step::Secret | Step::PrepareJoin | Step::Name) => "joining",
                     Some(Step::Forget) if self.queue.iter().any(|q| q.0 == Step::Join) => "joining",
                     Some(Step::Forget) if self.queue.iter().any(|q| q.0 == Step::Leave) => "leaving",
                     Some(Step::Forget) => "idle",
@@ -869,7 +934,7 @@ impl Wifi {
                     Some(_) => return String::from("error the credential is hex, at most 6144 bytes\n"),
                 };
                 let mut join = join_message(id, pmk, self.wall_s);
-                let secret = before_join(credential.as_deref());
+                let secret = before_join(self.name_step(), credential.as_deref());
                 let mut steps = Vec::new();
                 steps.push((Step::PrepareJoin, Message::new(GET, PROFILE, 0)));
                 steps.extend(secret);

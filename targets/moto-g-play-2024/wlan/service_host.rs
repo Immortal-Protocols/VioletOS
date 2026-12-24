@@ -28,6 +28,8 @@ mod hardware {
         pub cell_sync_calls: u32,
         pub cell_route_calls: Vec<i32>,
         pub sockets_online_calls: Vec<u32>,
+        /// What station_net_hostname was last given (ip/client.c keeps it for DHCP).
+        pub hostname: Option<Vec<u8>>,
     }
     impl Default for Fake {
         fn default() -> Self {
@@ -36,7 +38,7 @@ mod hardware {
                 attempts: Vec::new(), stage: 0, signal: (0, 0), gtk_install_seen: false,
                 now: 0, cell_qmi: c_zero_init(), cell_online: false, cell_default: false,
                 cell_clat: false, cell_sync_calls: 0, cell_route_calls: Vec::new(),
-                sockets_online_calls: Vec::new(),
+                sockets_online_calls: Vec::new(), hostname: None,
             }
         }
     }
@@ -76,6 +78,11 @@ mod hardware {
     #[no_mangle]
     extern "C" fn station_net_begin_join(_: *const u8) -> i32 {
         1
+    }
+    #[no_mangle]
+    unsafe extern "C" fn station_net_hostname(name: *const u8, n: u32) {
+        let name = std::slice::from_raw_parts(name, n as usize).to_vec();
+        with(|h| h.hostname = Some(name));
     }
     #[no_mangle]
     extern "C" fn station_net_join_step() -> i32 {
@@ -540,6 +547,25 @@ fn user_disconnect_cancels_a_deferred_rollback_after_target_failure() {
     complete(&mut r, 10_000);
     assert_eq!(r.connected, 0);
     hardware::with(|h| assert_eq!(h.attempts, [1, 2]));
+}
+
+#[test]
+fn the_name_for_dhcp_is_taken_checked_and_given_up() {
+    let _lock = SERIAL.lock().unwrap();
+    let mut r = radio(&[ap(1, 1, 6)]);
+    // The owner's name (from the Open Runtime) reaches the IP client as sent.
+    assert_eq!(r.dispatch(&wifi_name_message(b"Roses-phone")).value, 11);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(b"Roses-phone".to_vec()));
+    // What is no name is refused, and the client keeps what it had.
+    let mut bad = wifi_name_message(b"Roses-phone");
+    bad.data[5] = b' ';
+    assert_eq!(r.dispatch(&bad).op, INVALID);
+    bad.value = 33;
+    assert_eq!(r.dispatch(&bad).op, INVALID);
+    assert_eq!(hardware::with(|h| h.hostname.take()), None);
+    // No name: the client goes back to its own.
+    assert_eq!(r.dispatch(&wifi_name_message(b"")).op, OK);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
 }
 
 #[test]

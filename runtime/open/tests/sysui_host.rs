@@ -522,6 +522,11 @@ fn sys_command_table() {
     assert!(may("set", Some("fp.unlock"), &home).is_err());
     assert!(may("set", Some("fp.unlock"), &Caller { locked: true, ..settings }).is_err());
     assert!(may("set", Some("fp.unlock"), &Caller { front: false, ..settings }).is_err());
+    // The name the phone gives a network: Settings in front while unlocked, or the cable.
+    assert!(may("set", Some("wifi.name"), &settings).is_ok() && may("set", Some("wifi.name"), &usb).is_ok());
+    assert!(may("set", Some("wifi.name"), &front).is_err() && may("set", Some("wifi.name"), &home).is_err());
+    assert!(may("set", Some("wifi.name"), &Caller { locked: true, ..settings }).is_err());
+    assert!(may("set", Some("wifi.name"), &Caller { front: false, ..settings }).is_err());
     // The passcode: anyone may ask whether one is set; only Settings in front changes it.
     assert!(may("passcode", None, &app).is_ok());
     assert!(may("passcode", Some("set"), &front).is_err());

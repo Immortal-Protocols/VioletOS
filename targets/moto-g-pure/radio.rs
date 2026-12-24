@@ -196,6 +196,11 @@ pub fn run() -> ! {
         if (m.op, m.key) == (EXECUTE, WIFI_SECRET) {
             return join::secret(unsafe { &mut *core::ptr::addr_of_mut!(CREDENTIAL) }, &m);
         }
+        if (m.op, m.key) == (EXECUTE, WIFI_NAME) {
+            let Some(name) = wifi_name(&m) else { return Message::error(INVALID) };
+            wpa::host_name(name);
+            return Message::result(name.len() as u32);
+        }
         if (m.op, m.key, m.value) == (EXECUTE, RELAY, 2) {
             let mut bytes = [0u8; RELAY_CODE_LEN / 2];
             if unsafe { wpa::radio_random(bytes.as_mut_ptr(), bytes.len()) } != 0 {

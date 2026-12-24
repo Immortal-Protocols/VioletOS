@@ -21,6 +21,10 @@ static struct netif iface;
 #define HOST_ADDR 0xc0a84d01u  /* 192.168.77.1 */
 #define PHONE_ADDR 0xc0a84d02u /* 192.168.77.2 */
 static int hosting, leased;
+// The name DHCP gives a network the phone joins (option 12): the same for every
+// phone, unless its owner chose one (WIFI_NAME, runtime/protocol.rs).
+#define HOSTNAME_DEFAULT "Violet-Phone"
+static char hostname[33] = HOSTNAME_DEFAULT;
 static unsigned char host_mac[6], relay_password[64];
 static unsigned relay_password_len;
 
@@ -262,6 +266,17 @@ int station_relay_info(unsigned char *password, unsigned *len) {
   *len = relay_password_len;
   return 1;
 }
+// The name for the joins that follow; none (n == 0) goes back to the default.
+// Radio has checked it (protocol.rs `wifi_name`); here only its length.
+void station_net_hostname(const unsigned char *name, unsigned n) {
+  if (n == 0 || n >= sizeof(hostname)) {
+    memcpy(hostname, HOSTNAME_DEFAULT, sizeof(HOSTNAME_DEFAULT));
+    return;
+  }
+  memcpy(hostname, name, n);
+  hostname[n] = 0;
+}
+
 int station_net_begin_join(const unsigned char *mac) {
   station_net_close();
   failed = 0;
@@ -271,6 +286,7 @@ int station_net_begin_join(const unsigned char *mac) {
     return 0;
   attached = 1;
   memcpy(iface.hwaddr, mac, 6);
+  netif_set_hostname(&iface, hostname);
   if (!cell_netif_is_online())
     netif_set_default(&iface);
   netif_set_up(&iface);
