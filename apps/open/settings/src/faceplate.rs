@@ -2498,7 +2498,7 @@ impl Menu {
                         f.label(cv, body, unit, vx + f.width(style, value) + space::S2, unit_top, g.ink_3);
                     }
                     let mut yy = y + style.line + space::S4;
-                    f.label(cv, parts::caption_style(), &caption.to_lowercase(), vx, yy, g.ink_2);
+                    f.label(cv, parts::caption_style(), caption, vx, yy, g.ink_2);
                     yy += parts::caption_style().line;
                     let wide = FULL - 2.0 * layout::PAD;
                     if let Some(share) = bar {
@@ -2509,6 +2509,7 @@ impl Menu {
                         cv.set_clip(c.intersect(fp::bounds(vx, yy, wide * share.clamp(0.0, 1.0), BAR)));
                         fp::inner(cv, trough, fp::b().level);
                         cv.set_clip(c);
+                        yy += BAR;
                     }
                     if let Some((lamp, word)) = tag {
                         yy += space::S12;
