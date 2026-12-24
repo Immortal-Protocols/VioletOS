@@ -81,6 +81,7 @@ pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, co
                 json!({"status": "unavailable", "errorCode": trimmed})
             }
         }
+        "tap_element" => tap_element(args),
         // Inspect the active "From your Mac" staged offer (if any).
         "offer_status" => {
             if let Ok(raw) = std::fs::read_to_string("/tmp/.agent-offer.json") {
@@ -243,6 +244,258 @@ fn gesture(args: &Value) -> Value {
     json!({"status": "gesture_dispatched"})
 }
 
+/// A resolved semantic UI element tap target in display pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedTap {
+    pub id: String,
+    pub role: String,
+    pub label: String,
+    pub point: [i64; 2],
+    pub active_app: String,
+}
+
+/// Parse a `violet.ui_tree.v1` payload from `/dev/violet/sys` (`ui-tree`) and resolve a tap target.
+pub fn resolve_element_tap(ui_tree_json: &str, args: &Value) -> Result<ResolvedTap, Value> {
+    let trimmed = ui_tree_json.trim();
+    if !trimmed.starts_with('{') {
+        let code = trimmed.strip_prefix("error ").unwrap_or(trimmed).trim();
+        let code = if code.is_empty() { "no_ui_tree" } else { code };
+        return Err(json!({
+            "status": "unavailable",
+            "errorCode": code,
+            "reason": format!("UI tree unavailable: {code}"),
+        }));
+    }
+    let root: Value = serde_json::from_str(trimmed).map_err(|_| {
+        json!({
+            "status": "unavailable",
+            "errorCode": "invalid_ui_tree",
+            "reason": "The UI tree response could not be parsed.",
+        })
+    })?;
+    if root.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(json!({
+            "status": "unavailable",
+            "errorCode": "ui_tree_unavailable",
+            "reason": "The UI tree is unavailable.",
+        }));
+    }
+    if root["locked"].as_bool() == Some(true) {
+        return Err(json!({
+            "status": "locked",
+            "errorCode": "locked",
+            "reason": "Unlock the phone before tapping elements.",
+        }));
+    }
+    if root["covers"].as_bool() == Some(true) {
+        return Err(json!({
+            "status": "unavailable",
+            "errorCode": "overlay_active",
+            "reason": "A system overlay is covering the display.",
+        }));
+    }
+    if root["asleep"].as_bool() == Some(true) {
+        return Err(json!({
+            "status": "unavailable",
+            "errorCode": "display_asleep",
+            "reason": "The display is asleep.",
+        }));
+    }
+    if root["focused"].as_bool() != Some(true) {
+        return Err(json!({
+            "status": "unavailable",
+            "errorCode": "not_focused",
+            "reason": "The foreground app is not focused.",
+        }));
+    }
+    let active_app = root["active_app"]
+        .as_str()
+        .or_else(|| root.get("tree").and_then(|t| t["app"].as_str()))
+        .unwrap_or("")
+        .to_string();
+    if let Some(expected_app) = args
+        .get("expectedApp")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if active_app != expected_app {
+            return Err(json!({
+                "status": "stale_screen",
+                "errorCode": "stale_ui_tree",
+                "expectedApp": expected_app,
+                "activeApp": active_app,
+                "reason": format!("Active app changed from '{expected_app}' to '{active_app}'. Refresh the UI tree before tapping."),
+            }));
+        }
+    }
+    let Some(elements) = root
+        .get("tree")
+        .and_then(|t| t.get("elements"))
+        .and_then(Value::as_array)
+    else {
+        return Err(json!({
+            "status": "unavailable",
+            "errorCode": "no_ui_tree",
+            "reason": "The active app did not publish a semantic UI tree.",
+        }));
+    };
+
+    let parse_screen = |v: &Value| -> Option<(i64, i64)> {
+        let arr = v.as_array()?;
+        if arr.len() != 2 {
+            return None;
+        }
+        let sw = arr[0].as_i64()?;
+        let sh = arr[1].as_i64()?;
+        (sw > 0 && sh > 0).then_some((sw, sh))
+    };
+    let Some((sw, sh)) = parse_screen(&root["screen"])
+        .or_else(|| root.get("tree").and_then(|t| parse_screen(&t["screen"])))
+    else {
+        return Err(json!({
+            "status": "unavailable",
+            "errorCode": "invalid_ui_tree",
+            "reason": "The UI tree is missing valid screen dimensions.",
+        }));
+    };
+
+    let want_id = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let want_label = args["label"].as_str().map(str::trim).filter(|s| !s.is_empty());
+
+    let matched = if let Some(id) = want_id {
+        match elements.iter().find(|el| el["id"].as_str() == Some(id)) {
+            Some(el) => el,
+            None => {
+                return Err(json!({
+                    "status": "not_found",
+                    "errorCode": "element_not_found",
+                    "reason": format!("No UI element with id '{id}' was found."),
+                }));
+            }
+        }
+    } else if let Some(label) = want_label {
+        let needle = label.to_lowercase();
+        let matches: Vec<&Value> = elements
+            .iter()
+            .filter(|el| {
+                el["visible"].as_bool() == Some(true)
+                    && el["label"]
+                        .as_str()
+                        .map(|s| s.trim().to_lowercase() == needle)
+                        .unwrap_or(false)
+            })
+            .collect();
+        match matches.as_slice() {
+            [] => {
+                return Err(json!({
+                    "status": "not_found",
+                    "errorCode": "element_not_found",
+                    "reason": format!("No visible UI element with label '{label}' was found."),
+                }));
+            }
+            [only] => *only,
+            many => {
+                let candidates: Vec<&str> = many
+                    .iter()
+                    .filter_map(|el| el["id"].as_str().filter(|s| !s.is_empty()))
+                    .collect();
+                return Err(json!({
+                    "status": "ambiguous",
+                    "errorCode": "ambiguous_element",
+                    "candidates": candidates,
+                    "reason": format!("Multiple visible UI elements match label '{label}'. Specify an exact id."),
+                }));
+            }
+        }
+    } else {
+        return Err(json!({
+            "status": "rejected",
+            "reason": "tap_element requires a non-empty id or label",
+        }));
+    };
+
+    let id = matched["id"].as_str().unwrap_or("").to_string();
+    let role = matched["role"].as_str().unwrap_or("").to_string();
+    let label = matched["label"].as_str().unwrap_or("").to_string();
+
+    if let Some(expected_label) = args.get("expectedLabel").and_then(Value::as_str) {
+        if label.trim() != expected_label.trim() {
+            return Err(json!({
+                "status": "stale_screen",
+                "errorCode": "stale_ui_tree",
+                "id": id,
+                "expectedLabel": expected_label,
+                "actualLabel": label,
+                "reason": format!("Element '{id}' label changed from '{expected_label}' to '{label}'. Refresh the UI tree before tapping."),
+            }));
+        }
+    }
+
+    if matched["visible"].as_bool() != Some(true) {
+        return Err(json!({
+            "status": "not_visible",
+            "errorCode": "element_not_visible",
+            "id": id,
+            "reason": "The matched UI element is not visible.",
+        }));
+    }
+
+    let rect = matched["rect"].as_array().and_then(|a| {
+        if a.len() != 4 {
+            return None;
+        }
+        Some([a[0].as_i64()?, a[1].as_i64()?, a[2].as_i64()?, a[3].as_i64()?])
+    });
+    let Some([x, y, w, h]) = rect else {
+        return Err(json!({
+            "status": "not_visible",
+            "errorCode": "invalid_bounds",
+            "id": id,
+            "reason": "The matched UI element has no valid rect.",
+        }));
+    };
+    if w <= 0 || h <= 0 {
+        return Err(json!({
+            "status": "not_visible",
+            "errorCode": "invalid_bounds",
+            "id": id,
+            "reason": "The matched UI element has empty bounds.",
+        }));
+    }
+
+    let cx = x.saturating_add(w / 2).clamp(0, sw - 1);
+    let cy = y.saturating_add(h / 2).clamp(0, sh - 1);
+
+    Ok(ResolvedTap {
+        id,
+        role,
+        label,
+        point: [cx, cy],
+        active_app,
+    })
+}
+
+/// Resolve a semantic element from live `ui-tree` state and tap its center.
+fn tap_element(args: &Value) -> Value {
+    let raw = violet::sys("ui-tree");
+    let resolved = match resolve_element_tap(&raw, args) {
+        Ok(r) => r,
+        Err(err) => return err,
+    };
+    let g = gesture(&json!({"points": [resolved.point[0], resolved.point[1]]}));
+    if g["status"] != "gesture_dispatched" {
+        return g;
+    }
+    json!({
+        "status": "element_tapped",
+        "id": resolved.id,
+        "role": resolved.role,
+        "label": resolved.label,
+        "point": [resolved.point[0], resolved.point[1]],
+        "activeApp": resolved.active_app,
+    })
+}
+
 /// The apps on Home: the built-in titled apps and the installed ones ("name<TAB>title" in /apps/.home).
 fn apps() -> Vec<Value> {
     let titles = std::fs::read_to_string("/apps/.home").unwrap_or_default();
@@ -336,5 +589,162 @@ mod tests {
         let rgb = vec![10u8; 4 * 6 * 3];
         let (w, h, out) = super::downsample2(4, 6, &rgb);
         assert_eq!((w, h, out.len()), (2, 3, 2 * 3 * 3));
+    }
+
+    fn sample_ui_tree() -> String {
+        serde_json::json!({
+            "ok": true,
+            "schema": "violet.ui_tree.v1",
+            "active_app": "settings",
+            "focused": true,
+            "locked": false,
+            "covers": false,
+            "asleep": false,
+            "frame_seq": 42,
+            "screen": [720, 1600],
+            "tree": {
+                "schema": "violet.ui_tree.v1",
+                "app": "settings",
+                "screen": [720, 1600],
+                "elements": [
+                    {"id": "settings.wifi", "role": "row", "label": "Wi-Fi", "rect": [24, 200, 672, 96], "visible": true},
+                    {"id": "settings.bt", "role": "row", "label": "Bluetooth", "rect": [24, 310, 672, 96], "visible": true},
+                    {"id": "settings.hidden", "role": "button", "label": "Hidden", "rect": [24, 1700, 200, 80], "visible": false},
+                    {"id": "settings.empty_rect", "role": "button", "label": "Zero", "rect": [10, 10, 0, 40], "visible": true},
+                    {"id": "settings.dup_a", "role": "button", "label": "Toggle", "rect": [10, 500, 100, 60], "visible": true},
+                    {"id": "settings.dup_b", "role": "button", "label": "toggle", "rect": [10, 600, 100, 60], "visible": true},
+                    {"id": "settings.dup_hidden", "role": "button", "label": "Wi-Fi", "rect": [10, 1800, 100, 60], "visible": false},
+                    {"id": "settings.edge_left", "role": "button", "label": "Edge Left", "rect": [-100, -50, 80, 40], "visible": true},
+                    {"id": "settings.edge_right", "role": "button", "label": "Edge Right", "rect": [700, 1580, 100, 100], "visible": true}
+                ]
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn resolve_element_tap_by_exact_id_and_case_insensitive_label() {
+        let tree = sample_ui_tree();
+        let by_id = super::resolve_element_tap(&tree, &serde_json::json!({"id": "settings.wifi"})).unwrap();
+        assert_eq!(by_id, super::ResolvedTap {
+            id: "settings.wifi".into(),
+            role: "row".into(),
+            label: "Wi-Fi".into(),
+            point: [360, 248],
+            active_app: "settings".into(),
+        });
+
+        // Case-insensitive unique visible label match ignores invisible duplicate ("settings.dup_hidden").
+        let by_label = super::resolve_element_tap(&tree, &serde_json::json!({"label": "wi-fi"})).unwrap();
+        assert_eq!(by_label.id, "settings.wifi");
+        assert_eq!(by_label.point, [360, 248]);
+
+        // Empty id falls through to label match.
+        let empty_id = super::resolve_element_tap(&tree, &serde_json::json!({"id": "", "label": "BLUETOOTH"})).unwrap();
+        assert_eq!(empty_id.id, "settings.bt");
+        assert_eq!(empty_id.point, [360, 358]);
+    }
+
+    #[test]
+    fn resolve_element_tap_clamps_center_to_screen_bounds() {
+        let tree = sample_ui_tree();
+        let left = super::resolve_element_tap(&tree, &serde_json::json!({"id": "settings.edge_left"})).unwrap();
+        assert_eq!(left.point, [0, 0]);
+
+        let right = super::resolve_element_tap(&tree, &serde_json::json!({"id": "settings.edge_right"})).unwrap();
+        assert_eq!(right.point, [719, 1599]);
+    }
+
+    #[test]
+    fn resolve_element_tap_rejects_locked_covered_asleep_unfocused_and_missing_tree() {
+        let locked = serde_json::json!({"ok": true, "active_app": "home", "focused": true, "locked": true, "covers": false, "asleep": false, "screen": [720, 1600]}).to_string();
+        assert_eq!(super::resolve_element_tap(&locked, &serde_json::json!({"id": "a"})).unwrap_err()["status"], "locked");
+
+        let covered = serde_json::json!({"ok": true, "active_app": "home", "focused": true, "locked": false, "covers": true, "asleep": false, "screen": [720, 1600]}).to_string();
+        assert_eq!(super::resolve_element_tap(&covered, &serde_json::json!({"id": "a"})).unwrap_err()["status"], "unavailable");
+
+        let asleep = serde_json::json!({"ok": true, "active_app": "home", "focused": true, "locked": false, "covers": false, "asleep": true, "screen": [720, 1600]}).to_string();
+        assert_eq!(super::resolve_element_tap(&asleep, &serde_json::json!({"id": "a"})).unwrap_err()["status"], "unavailable");
+
+        let unfocused = serde_json::json!({"ok": true, "active_app": "home", "focused": false, "locked": false, "covers": false, "asleep": false, "screen": [720, 1600]}).to_string();
+        assert_eq!(super::resolve_element_tap(&unfocused, &serde_json::json!({"id": "a"})).unwrap_err()["status"], "unavailable");
+
+        let no_tree = serde_json::json!({"ok": true, "active_app": "game", "focused": true, "locked": false, "covers": false, "asleep": false, "screen": [720, 1600]}).to_string();
+        let err = super::resolve_element_tap(&no_tree, &serde_json::json!({"id": "a"})).unwrap_err();
+        assert_eq!(err["status"], "unavailable");
+        assert_eq!(err["errorCode"], "no_ui_tree");
+
+        let bad_json = "{not json";
+        let err = super::resolve_element_tap(bad_json, &serde_json::json!({"id": "a"})).unwrap_err();
+        assert_eq!(err["status"], "unavailable");
+        assert_eq!(err["errorCode"], "invalid_ui_tree");
+
+        let sys_err = "error only the agent may query ui-tree\n";
+        let err = super::resolve_element_tap(sys_err, &serde_json::json!({"id": "a"})).unwrap_err();
+        assert_eq!(err["status"], "unavailable");
+    }
+
+    #[test]
+    fn resolve_element_tap_handles_ambiguous_not_found_not_visible_and_missing_args() {
+        let tree = sample_ui_tree();
+
+        let ambig = super::resolve_element_tap(&tree, &serde_json::json!({"label": "Toggle"})).unwrap_err();
+        assert_eq!(ambig["status"], "ambiguous");
+        assert_eq!(ambig["candidates"], serde_json::json!(["settings.dup_a", "settings.dup_b"]));
+
+        let missing_id = super::resolve_element_tap(&tree, &serde_json::json!({"id": "settings.nope", "label": "Wi-Fi"})).unwrap_err();
+        assert_eq!(missing_id["status"], "not_found");
+
+        let missing_label = super::resolve_element_tap(&tree, &serde_json::json!({"label": "Hidden"})).unwrap_err();
+        assert_eq!(missing_label["status"], "not_found");
+
+        let invisible_id = super::resolve_element_tap(&tree, &serde_json::json!({"id": "settings.hidden"})).unwrap_err();
+        assert_eq!(invisible_id["status"], "not_visible");
+
+        let zero_rect = super::resolve_element_tap(&tree, &serde_json::json!({"id": "settings.empty_rect"})).unwrap_err();
+        assert_eq!(zero_rect["status"], "not_visible");
+
+        let empty_args = super::resolve_element_tap(&tree, &serde_json::json!({})).unwrap_err();
+        assert_eq!(empty_args["status"], "rejected");
+    }
+
+    #[test]
+    fn resolve_element_tap_rejects_stale_expected_app_or_label() {
+        let tree = sample_ui_tree();
+
+        // Matching expectedApp and expectedLabel succeeds.
+        let ok = super::resolve_element_tap(
+            &tree,
+            &serde_json::json!({"id": "settings.wifi", "expectedApp": "settings", "expectedLabel": "Wi-Fi"}),
+        )
+        .unwrap();
+        assert_eq!(ok.id, "settings.wifi");
+
+        // App transition between get_ui_tree and tap_element fails closed with stale_screen.
+        let wrong_app = super::resolve_element_tap(
+            &tree,
+            &serde_json::json!({"id": "settings.wifi", "expectedApp": "coin-flip", "expectedLabel": "Wi-Fi"}),
+        )
+        .unwrap_err();
+        assert_eq!(wrong_app["status"], "stale_screen");
+        assert_eq!(wrong_app["errorCode"], "stale_ui_tree");
+
+        // Label swap on a reused element ID fails closed with stale_screen.
+        let wrong_label = super::resolve_element_tap(
+            &tree,
+            &serde_json::json!({"id": "settings.wifi", "expectedApp": "settings", "expectedLabel": "Continue"}),
+        )
+        .unwrap_err();
+        assert_eq!(wrong_label["status"], "stale_screen");
+        assert_eq!(wrong_label["errorCode"], "stale_ui_tree");
+
+        // Empty expectedLabel also rejects when live label became non-empty.
+        let empty_to_nonempty = super::resolve_element_tap(
+            &tree,
+            &serde_json::json!({"id": "settings.wifi", "expectedApp": "settings", "expectedLabel": ""}),
+        )
+        .unwrap_err();
+        assert_eq!(empty_to_nonempty["status"], "stale_screen");
+        assert_eq!(empty_to_nonempty["errorCode"], "stale_ui_tree");
     }
 }

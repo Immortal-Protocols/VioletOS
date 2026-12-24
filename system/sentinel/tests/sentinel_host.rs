@@ -34,9 +34,10 @@ const INSTALLED: &str = "caps: net mic camera audio-out bluetooth hci wifi-admin
 const SETTINGS: &str = "caps: wifi-admin system audio-out\ndata: networks relay\ntmp: .ota-chunk\n";
 const CAPS: [Cap; 9] = [Cap::Net, Cap::AudioOut, Cap::Mic, Cap::Bluetooth, Cap::Camera, Cap::Hci, Cap::WifiAdmin, Cap::System, Cap::InstallApps];
 const ORIGINS: [Origin; 3] = [Origin::Image, Origin::Installed, Origin::Other];
-const PATHS: [&str; 22] = [
+const PATHS: [&str; 26] = [
     "/", "/apps", "/apps/notes/main.py", "/apps/.agent-install", "/bin/python3", "/lib/libc.so", "/etc/hosts", "/data", "/data/notes", "/data/notes/a.txt",
     "/data/notes.db", "/data/other/secret", "/data/.grants", "/data/.settings", "/data/networks", "/data/relay", "/tmp", "/tmp/x", "/tmp/.ota-chunk", "/tmp/.locomo.1",
+    "/tmp/.ui-tree-notes.json", "/tmp/.ui-tree-settings.json", "/tmp/.ui-tree-notes.json/sub", "/tmp/.ui-tree-.json",
     "/dev/violet/mic", "/proc/self/maps",
 ];
 
@@ -269,6 +270,33 @@ fn the_stub_answers_exactly_what_the_sentinel_decides() {
     for (caller, core, path) in [("notes", false, "/apps/maps/main"), ("notes", false, "/apps/notes/helper"), ("notes", false, "/bin/python3"), ("home", true, "/apps/maps/main"), ("", false, "/apps/x")] {
         assert_eq!(policy::exec_crosses(caller, core, path), decide::exec_crosses(caller, core, path), "{} {} {}", caller, core, path);
     }
+}
+
+#[test]
+fn sentinel_scopes_ui_tree_tmp_paths_by_owner() {
+    port::restart();
+    let img = policy::Profile::parse(SETTINGS, Origin::Image);
+    let inst = policy::Profile::parse("", Origin::Installed);
+
+    for (owner, prof) in [("settings", &img), ("notes_1-a", &inst)] {
+        let own = format!("/tmp/.ui-tree-{owner}.json");
+        for write in [false, true] {
+            assert_eq!(policy::path_rule(owner, prof, &own, write), Ok(()));
+            assert_eq!(policy::path_rule(owner, prof, "/tmp/.ui-tree-other.json", write), Err(policy::ENOENT));
+            assert_eq!(policy::path_rule(owner, prof, &format!("{own}/sub"), write), Err(policy::ENOENT));
+            assert_eq!(policy::path_rule(owner, prof, &format!("{own}.tmp"), write), Err(policy::ENOENT));
+            assert_eq!(policy::path_rule(owner, prof, "/tmp/.other-dot", write), Err(policy::ENOENT));
+        }
+    }
+    for bad_owner in ["", "~1a2b3c4d", "bad.name"] {
+        let p = format!("/tmp/.ui-tree-{bad_owner}.json");
+        for write in [false, true] {
+            assert_eq!(policy::path_rule(bad_owner, &inst, &p, write), Err(policy::ENOENT));
+        }
+    }
+    // Existing manifest-scoped `/tmp/.ota-chunk` stays image-only.
+    assert_eq!(policy::path_rule("settings", &img, "/tmp/.ota-chunk", true), Ok(()));
+    assert_eq!(policy::path_rule("notes_1-a", &inst, "/tmp/.ota-chunk", true), Err(policy::ENOENT));
 }
 
 /// The edge broken every way hostlink.rs knows: every question is refused,

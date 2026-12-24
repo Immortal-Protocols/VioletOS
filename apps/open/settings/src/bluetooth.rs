@@ -471,40 +471,56 @@ impl App {
     }
 
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
-        let f = &self.fonts;
-        let m = &self.model;
-        parts::ground(c);
-        let back = self.pressed == Some(Hit::Back);
-        let title = m.open.and_then(|i| m.bonds.get(i)).map_or("Bluetooth".to_string(), |b| b.name.clone());
-        super::studio::head(c, f, &title, back, self.presses.travel(0, back));
-        let x = layout::MARGIN;
-        for block in self.plan() {
-            match block {
-                Block::Label(text, y) => super::studio::label_any(c, f, text, x, y),
-                // (9 Dec) in Studio a group with nothing in it says so in one soft line, 28 in (as Wi-Fi's)
-                Block::Empty(text, y) if super::studio::on() => {
-                    super::studio::note(c, f, text, y);
-                }
-                Block::Empty(text, y) => f.label(c, fp::t().readout_sm, text, x + layout::PAD, y, fp::g().ink_1),
-                Block::List { y, rows, hits, lamps, spin } => {
-                    let pressed = self.pressed.and_then(|p| hits.iter().position(|h| *h == Some(p)));
-                    let tops = super::studio::list_any(c, f, x, y, &rows, pressed);
-                    for i in 0..rows.len() {
-                        let h = super::studio::row_span(&tops, i);
-                        fpage::row_lamp(c, x, FULL, tops[i], h, lamps[i]);
-                        if spin[i] {
-                            fpage::row_spinner(c, x, FULL, tops[i], h);
+        let own = !fp::semantics::is_recording() && c.clip() == c.bounds();
+        if own {
+            fp::semantics::begin("settings");
+        }
+        let draw_page = |c: &mut Canvas| {
+            let f = &self.fonts;
+            let m = &self.model;
+            parts::ground(c);
+            let back = self.pressed == Some(Hit::Back);
+            let title = m.open.and_then(|i| m.bonds.get(i)).map_or("Bluetooth".to_string(), |b| b.name.clone());
+            super::studio::head(c, f, &title, back, self.presses.travel(0, back));
+            let x = layout::MARGIN;
+            for block in self.plan() {
+                match block {
+                    Block::Label(text, y) => super::studio::label_any(c, f, text, x, y),
+                    // (9 Dec) in Studio a group with nothing in it says so in one soft line, 28 in (as Wi-Fi's)
+                    Block::Empty(text, y) if super::studio::on() => {
+                        super::studio::note(c, f, text, y);
+                    }
+                    Block::Empty(text, y) => f.label(c, fp::t().readout_sm, text, x + layout::PAD, y, fp::g().ink_1),
+                    Block::List { y, rows, hits, lamps, spin } => {
+                        let pressed = self.pressed.and_then(|p| hits.iter().position(|h| *h == Some(p)));
+                        let tops = super::studio::list_any(c, f, x, y, &rows, pressed);
+                        for i in 0..rows.len() {
+                            let h = super::studio::row_span(&tops, i);
+                            fpage::row_lamp(c, x, FULL, tops[i], h, lamps[i]);
+                            if spin[i] {
+                                fpage::row_spinner(c, x, FULL, tops[i], h);
+                            }
                         }
                     }
                 }
             }
+            fp::home_indicator(c);
+        };
+        if self.dialog.is_some() {
+            fp::semantics::suppress(|| draw_page(c));
+        } else {
+            draw_page(c);
         }
-        fp::home_indicator(c);
-        if let Some(d) = self.dialog.as_ref().or(self.closing.as_ref()) {
-            d.draw(c, f);
+        if let Some(d) = self.dialog.as_ref() {
+            d.draw(c, &self.fonts);
+        } else if let Some(d) = self.closing.as_ref() {
+            fp::semantics::suppress(|| d.draw(c, &self.fonts));
         }
         if let Some(n) = &self.notice {
-            n.draw(c, f);
+            n.draw(c, &self.fonts);
+        }
+        if own {
+            fp::semantics::finish_and_publish(0, false, false);
         }
     }
 }

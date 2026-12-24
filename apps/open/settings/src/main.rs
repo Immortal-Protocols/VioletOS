@@ -443,22 +443,22 @@ impl App {
     /// The page in view, nothing on it pressed.
     fn draw_unpressed(&mut self, cv: &mut Canvas, fonts: &Fonts) {
         let st = self.status.clone();
-        match self.section {
+        violet::faceplate::semantics::suppress(|| match self.section {
             Section::Menu => self.menu.draw_unpressed(cv, &st, fonts),
             Section::Wifi => self.wifi.draw(cv, fonts),
             Section::Bluetooth => self.bt.draw(cv, fonts),
             Section::Updates => self.updates.draw(cv, fonts),
             Section::Fingerprint => self.fp.draw(cv, fonts),
-        }
+        });
     }
 
     /// The page under the one in view, as it stands.
     fn draw_under(&mut self, cv: &mut Canvas, fonts: &Fonts) {
         let st = self.status.clone();
-        match self.section {
+        violet::faceplate::semantics::suppress(|| match self.section {
             Section::Menu => self.menu.draw_under(cv, &st, fonts),
             _ => self.menu.draw_unpressed(cv, &st, fonts),
-        }
+        });
     }
 
     /// The finger that is down now draws the page back: nothing it touched is pressed.

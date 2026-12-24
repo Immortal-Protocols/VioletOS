@@ -4,8 +4,31 @@
 //! the boxes (`b()`); print that stands on the ground although its part is a box (the label
 //! over a list, the note under a choice) is printed in the ground's ink (`g()`).
 use super::tokens::{device::HANDSET, layout, size, space};
-use super::{art, b, bounds, g, icon, look, picture, plate, px, t, Hold, Roles, Style, Typography, SCALE};
+use super::{art, b, bounds, g, icon, look, picture, plate, px, semantics, t, Hold, Roles, Style, Typography, SCALE};
 use crate::{Canvas, Color, Rect};
+
+fn icon_label(name: &str) -> &str {
+    match name {
+        "chevron-left" => "Back",
+        "chevron-down" | "close" => "Close",
+        "plus" => "Add",
+        "trash" | "delete" => "Delete",
+        "more" | "dots" => "More",
+        "search" => "Search",
+        "refresh" => "Refresh",
+        "mic" => "Microphone",
+        "check" => "Done",
+        "settings" => "Settings",
+        "arrow-up" => "Send",
+        "arrow-right" => "Continue",
+        "stop" => "Stop",
+        "play" => "Play",
+        "pause" => "Pause",
+        "sun" => "Brightness",
+        "volume" => "Volume",
+        other => other,
+    }
+}
 
 pub const W: f32 = HANDSET.width;
 pub const H: f32 = HANDSET.height;
@@ -72,12 +95,15 @@ pub fn ground(cv: &mut Canvas) {
 pub const BACK: (f32, f32, f32) = (layout::MARGIN, TOP + space::S8, size::CONTROL_SM);
 
 pub fn back(cv: &mut Canvas, pressed: bool) {
-    square_key(cv, BACK.0, BACK.1, "chevron-left", pressed);
+    back_moving(cv, pressed, if pressed { super::tokens::press::TRAVEL } else { 0.0 });
 }
 
 /// The back key gone down `travel` (from `Presses::travel`: on the spring `press`).
 pub fn back_moving(cv: &mut Canvas, pressed: bool, travel: f32) {
-    square_key_moving(cv, BACK.0, BACK.1, "chevron-left", pressed, travel);
+    draw_square_key(cv, BACK.0, BACK.1, "chevron-left", f32::from(pressed), travel);
+    if semantics::is_recording() {
+        semantics::record_logical_clipped(cv.clip(), "nav.back", "button", "Back", BACK.0, BACK.1, size::CONTROL_SM, size::CONTROL_SM, None);
+    }
 }
 
 /// How far each key that was touched has gone down: it goes down under the finger and comes
@@ -294,6 +320,13 @@ pub fn back_hit(x: f32, y: f32) -> bool {
     x >= BACK.0 - grow && x < BACK.0 + BACK.2 + grow + space::S16 && y >= TOP && y < BACK.1 + BACK.2 + grow
 }
 
+fn draw_square_key(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: f32, travel: f32) {
+    let side = size::CONTROL_SM;
+    super::plate(cv, bounds(x + travel, y + travel, side - 2.0 * travel, side - 2.0 * travel), toned(b().key, b().key_pressed, pressed));
+    let small = size::ICON_XS * (side - 2.0 * travel) / side;
+    icon(cv, name, x + (side - small) / 2.0, y + (side - small) / 2.0, small, b().ink_1);
+}
+
 /// A small square key (32) with a 16 px icon: back, close, delete, more. Pressed it travels
 /// 2 px per edge (fp-button shape="square" travels as every key does) and its icon shrinks
 /// with it round the same middle (as `key`; the owner, 3 December).
@@ -303,10 +336,11 @@ pub fn square_key(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: bool) {
 
 /// The same key gone down `travel` (from `Presses::travel`: on the spring `press`).
 pub fn square_key_moving(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: impl Into<f32>, travel: f32) {
-    let side = size::CONTROL_SM;
-    super::plate(cv, bounds(x + travel, y + travel, side - 2.0 * travel, side - 2.0 * travel), toned(b().key, b().key_pressed, pressed.into()));
-    let small = size::ICON_XS * (side - 2.0 * travel) / side;
-    icon(cv, name, x + (side - small) / 2.0, y + (side - small) / 2.0, small, b().ink_1);
+    draw_square_key(cv, x, y, name, pressed.into(), travel);
+    if semantics::is_recording() {
+        let side = size::CONTROL_SM;
+        semantics::record_logical_clipped(cv.clip(), "", "button", icon_label(name), x, y, side, side, None);
+    }
 }
 
 /// Where the name of a screen stands: on a first screen 16 under the band, on a page 16 under
@@ -537,12 +571,20 @@ pub fn list(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, rows: &[Row
             }
             Trail::Switch(on) => {
                 let (sw, sh) = switch_size();
-                switch(cv, right - sw, top + (h - sh) / 2.0, on, row.held, true);
+                draw_switch(cv, right - sw, top + (h - sh) / 2.0, on, row.held, true);
                 right -= sw + space::S12;
             }
         }
         if let Some(value) = &row.value {
             f.label_end(cv, t().label, value, right, top + (h - t().label.line) / 2.0, if row.disabled { bx.ink_4 } else { bx.ink_2 });
+        }
+        if semantics::is_recording() {
+            let (role, value) = match row.trail {
+                Trail::Switch(on) => ("switch", row.value.as_deref().or(Some(if on >= 0.5 { "on" } else { "off" }))),
+                Trail::Check(checked) => ("option", row.value.as_deref().or_else(|| checked.then_some("selected")).or(row.caption.as_deref())),
+                Trail::Chevron | Trail::None => ("row", row.value.as_deref().or(row.caption.as_deref())),
+            };
+            semantics::record_logical_clipped(cv.clip(), "", role, &row.label, x, top, w, h, value);
         }
         top += h;
         if i + 1 < rows.len() {
@@ -650,12 +692,7 @@ pub fn switch_size() -> (f32, f32) {
     (tw + travel + 2.0 * inset, thumb + 2.0 * inset)
 }
 
-/// A slot that turns black when on, with a light knob in it. `on` runs from 0 to 1 with the
-/// knob; `held` how far the knob is stretched toward its travel, 0 at rest to 1 (switch.js: it
-/// widens by `press::STRETCH` of the travel while a finger holds it, its far end where it
-/// will be, and takes the pressed tone); `on_box` says whether it sits in a box (a row) or on
-/// the ground.
-pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: f32, on_box: bool) {
+fn draw_switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: f32, on_box: bool) {
     let (tw, thumb, inset, travel, share) = switch_cut();
     let (w, h) = switch_size();
     let r = look().corner.key * share;
@@ -666,6 +703,19 @@ pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: f32, on_box: bool)
     let grow = knob_stretch(held, travel);
     let knob = bounds(x + inset + on.clamp(0.0, 1.0) * (travel - grow), y + inset, tw + grow, thumb);
     cv.round_rect(knob, (r - inset).max(size::STROKE_HAIR) * SCALE, if held > 0.5 { bx.key_pressed } else { bx.key });
+}
+
+/// A slot that turns black when on, with a light knob in it. `on` runs from 0 to 1 with the
+/// knob; `held` how far the knob is stretched toward its travel, 0 at rest to 1 (switch.js: it
+/// widens by `press::STRETCH` of the travel while a finger holds it, its far end where it
+/// will be, and takes the pressed tone); `on_box` says whether it sits in a box (a row) or on
+/// the ground.
+pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: f32, on_box: bool) {
+    draw_switch(cv, x, y, on, held, on_box);
+    if semantics::is_recording() {
+        let (w, h) = switch_size();
+        semantics::record_logical_clipped(cv.clip(), "", "switch", "Switch", x, y, w, h, Some(if on >= 0.5 { "on" } else { "off" }));
+    }
 }
 
 /// How much wider a switch's knob is, held `held` (0 to 1, a little over while its spring
@@ -691,6 +741,9 @@ pub fn segmented(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, option
     for (i, option) in options.iter().enumerate() {
         let left = x + inset + i as f32 * cell;
         f.label_mid(cv, t().label, option, left, left + cell, y + (h - t().label.line) / 2.0, if i == chosen { ink_on } else { ink_off });
+        if semantics::is_recording() {
+            semantics::record_logical_clipped(cv.clip(), "", "segment", option, left, y, cell, h, (i == chosen).then_some("selected"));
+        }
     }
 }
 
@@ -738,6 +791,24 @@ pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placehold
     if caret {
         let at = left + if text.is_empty() { 0.0 } else { f.width(t().label, text).min(w - space::S16 - size::CONTROL_MD) };
         cv.fill(bounds(at, y + (h - t().label.line) / 2.0 - 1.0, size::STROKE_MARK / 2.0 + 0.5, t().label.line + 2.0), bx.accent);
+    }
+    if semantics::is_recording() {
+        let label = if placeholder.is_empty() { "Search" } else { placeholder };
+        let value = (!text.is_empty()).then_some(text);
+        semantics::record_logical_clipped(cv.clip(), "", "text_field", label, x, y, w, h, value);
+        if !text.is_empty() {
+            semantics::record_logical_clipped(
+                cv.clip(),
+                "search.clear",
+                "button",
+                "Clear",
+                x + w - space::S8 - size::CONTROL_SM,
+                y + space::S8,
+                size::CONTROL_SM,
+                size::CONTROL_SM,
+                None,
+            );
+        }
     }
 }
 
@@ -858,6 +929,9 @@ pub fn notice(cv: &mut Canvas, f: &Typography, heading: &str, message: &str, act
     if let (Some((kx, ky, kw, kh)), Some(word)) = (key, action) {
         cv.round_rect(bounds(kx, ky, kw, kh), (space::S12 - space::S4) * SCALE, if pressed { bx.level } else { bx.level_soft });
         f.label_mid(cv, style, word, kx, kx + kw, ky + (kh - style.line) / 2.0, bx.ink_1);
+        if semantics::is_recording() {
+            semantics::record_logical_clipped(cv.clip(), "notice.action", "button", word, kx, ky, kw, kh, None);
+        }
     }
     key
 }
@@ -1226,6 +1300,11 @@ pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word
 /// on it shrinking with it.
 #[allow(clippy::too_many_arguments)]
 pub fn key_moving(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, tone: Tone, pressed: impl Into<f32>, travel: f32) {
+    let (rest_x, rest_y, rest_w, rest_h) = (x, y, w, h);
+    if semantics::is_recording() && (!word.is_empty() || glyph.is_some()) {
+        let label = if !word.is_empty() { word } else { icon_label(glyph.unwrap_or_default()) };
+        semantics::record_logical_clipped(cv.clip(), "", "button", label, rest_x, rest_y, rest_w, rest_h, None);
+    }
     let pressed: f32 = pressed.into();
     let ink = key_tones(tone, pressed).1;
     key_plate(cv, bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
@@ -1282,6 +1361,10 @@ pub fn large_key(cv: &mut Canvas, f: &Typography, frame: (f32, f32, f32, f32), w
 /// picture and its word shrinking with it; the tone is the pressed one at once.
 #[allow(clippy::too_many_arguments)]
 pub fn large_key_moving(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32), word: &str, glyph: &str, tone: Tone, pressed: impl Into<f32>, travel: f32) {
+    if semantics::is_recording() && (!word.is_empty() || !glyph.is_empty()) {
+        let label = if !word.is_empty() { word } else { icon_label(glyph) };
+        semantics::record_logical_clipped(cv.clip(), "", "button", label, x, y, w, h, None);
+    }
     let pressed: f32 = pressed.into();
     key_moving(cv, f, x, y, w, h, "", None, tone, pressed, travel);
     let ink = key_tones(tone, pressed).1;
@@ -1382,6 +1465,10 @@ pub fn offer(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, verb: &str
     offer_key(cv, bounds(kx, ky, square, square), pressed);
     let glyph = size::ICON_SM;
     icon(cv, "arrow-right", kx + (square - glyph) / 2.0, ky + (square - glyph) / 2.0, glyph, bx.on_accent);
+    if semantics::is_recording() {
+        let label = if words.is_empty() { verb.to_string() } else { format!("{verb} {words}") };
+        semantics::record_logical_clipped(cv.clip(), "offer.agent", "button", &label, x, y, w, h, None);
+    }
 }
 
 /// The bar's own key, which leads to the agent: in the accent, in every application and every
@@ -1519,6 +1606,10 @@ pub fn slider(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f3
     let unit_top = top + (t().readout_sm.line - t().micro.line) / 2.0 + (t().readout_sm.size - t().micro.size) * 0.36;
     f.label(cv, t().micro, unit, x + layout::PAD + f.width(t().readout_sm, value) + space::S2, unit_top, bx.ink_1);
     icon(cv, following(glyph, share), x + w - layout::PAD_LG - size::ICON_MD, y + (h - size::ICON_MD) / 2.0, size::ICON_MD, bx.ink_1);
+    if semantics::is_recording() {
+        let val = if unit.is_empty() { value.to_string() } else { format!("{value}{unit}") };
+        semantics::record_logical_clipped(cv.clip(), "", "slider", icon_label(glyph), x, y, w, h, Some(&val));
+    }
 }
 
 // ---------------------------------------------------------------- small things
@@ -2042,6 +2133,67 @@ mod tests {
         // what fits is left alone (its spaces made one)
         assert_eq!(one_line_text(&f, style, "Hotspot", 200.0), "Hotspot");
         assert_eq!(one_line_text(&f, style, "Phone\n  Link", 200.0), "Phone Link");
+    }
+
+    #[test]
+    fn interactive_primitives_record_semantics_without_changing_pixels() {
+        let _look = hold_look();
+        wear(settings_from(&[]));
+        let f = Typography::load();
+        let draw_scene = |cv: &mut Canvas| {
+            ground(cv);
+            back(cv, false);
+            square_key(cv, 316.0, TOP + space::S8, "close", false);
+            search(cv, &f, layout::MARGIN, 98.0, FULL, "Search settings", "wifi", false);
+            list(
+                cv,
+                &f,
+                layout::MARGIN,
+                162.0,
+                FULL,
+                &[
+                    Row::new("Wi-Fi").icon("wifi").value("Studio").trail(Trail::Chevron),
+                    Row::new("Flight mode").icon("flight").trail(Trail::Switch(1.0)),
+                    Row::new("Light").trail(Trail::Check(true)),
+                ],
+                None,
+            );
+            segmented(cv, &f, layout::MARGIN, 360.0, FULL, &["Light", "Dark"], 1.0, 1, false);
+            slider(cv, &f, layout::MARGIN, 430.0, FULL, 0.75, "75", "%", "sun");
+            large_key(cv, &f, (layout::MARGIN, 520.0, FULL, 64.0), "Add a setting", "plus", Tone::Accent, false);
+            key(cv, &f, layout::MARGIN, 600.0, 160.0, 48.0, "Save", None, Tone::Strong, false);
+            offer(cv, &f, layout::MARGIN, 660.0, FULL, "Build", "tides", 0, false, false);
+        };
+
+        let mut plain = Canvas::new(720, 1600);
+        assert!(!semantics::is_recording());
+        draw_scene(&mut plain);
+
+        let mut recorded = Canvas::new(720, 1600);
+        semantics::begin("parts_test");
+        draw_scene(&mut recorded);
+        let snap = semantics::finish(0, false, true).expect("snapshot");
+
+        assert!(plain.px[..] == recorded.px[..], "semantic recording must not change a single pixel");
+        let by_label = |label: &str| snap.elements.iter().find(|e| e.label == label).cloned();
+        assert_eq!(by_label("Back").unwrap().id, "nav.back");
+        assert_eq!(by_label("Close").unwrap().role, "button");
+        assert_eq!(by_label("Search settings").unwrap().value.as_deref(), Some("wifi"));
+        assert_eq!(by_label("Clear").unwrap().id, "search.clear");
+        assert_eq!(by_label("Wi-Fi").unwrap().value.as_deref(), Some("Studio"));
+        let flight = by_label("Flight mode").unwrap();
+        assert_eq!((flight.role.as_str(), flight.value.as_deref()), ("switch", Some("on")));
+        // Row with switch must NOT emit a duplicate unlabeled switch element.
+        assert!(by_label("Switch").is_none());
+        assert_eq!(by_label("Light").unwrap().value.as_deref(), Some("selected"));
+        let dark = by_label("Dark").unwrap();
+        assert_eq!((dark.role.as_str(), dark.value.as_deref()), ("segment", Some("selected")));
+        let bright = by_label("Brightness").unwrap();
+        assert_eq!((bright.role.as_str(), bright.value.as_deref()), ("slider", Some("75%")));
+        assert_eq!(by_label("Add a setting").unwrap().role, "button");
+        assert_eq!(by_label("Save").unwrap().role, "button");
+        assert_eq!(by_label("Build tides").unwrap().id, "offer.agent");
+        assert!(snap.elements.iter().all(|e| e.visible && e.rect[2] > 0 && e.rect[3] > 0));
     }
 }
 

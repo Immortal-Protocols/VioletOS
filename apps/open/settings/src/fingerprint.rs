@@ -1027,21 +1027,38 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
     }
 
     pub fn draw(&self, cv: &mut Canvas, fonts: &Fonts) {
-        let f = &self.fonts;
-        parts::ground(cv);
-        match self.screen {
-            Screen::Main => self.draw_main(cv, f),
-            Screen::Enroll => self.draw_enroll(cv, f),
-            Screen::Detail(id) => self.draw_detail(cv, f, id),
-            Screen::Rename(id) => self.draw_rename(cv, f, id, fonts),
+        let own = !fp::semantics::is_recording() && cv.clip() == cv.bounds();
+        if own {
+            fp::semantics::begin("settings");
         }
-        if let Some(d) = self.dialog.as_ref().map(|(d, _)| d).or(self.closing.as_ref().map(|(d, _)| d)) {
-            d.draw(cv, f);
+        let draw_page = |cv: &mut Canvas| {
+            let f = &self.fonts;
+            parts::ground(cv);
+            match self.screen {
+                Screen::Main => self.draw_main(cv, f),
+                Screen::Enroll => self.draw_enroll(cv, f),
+                Screen::Detail(id) => self.draw_detail(cv, f, id),
+                Screen::Rename(id) => self.draw_rename(cv, f, id, fonts),
+            }
+        };
+        if self.dialog.is_some() {
+            fp::semantics::suppress(|| draw_page(cv));
+        } else {
+            draw_page(cv);
+        }
+        if let Some((d, _)) = self.dialog.as_ref() {
+            d.draw(cv, &self.fonts);
+        } else if let Some((d, _)) = self.closing.as_ref() {
+            fp::semantics::suppress(|| d.draw(cv, &self.fonts));
         }
         if let Some(n) = &self.notice {
-            n.draw(cv, f);
+            n.draw(cv, &self.fonts);
         }
         fp::home_indicator(cv);
+        if own {
+            let editing = matches!(self.screen, Screen::Rename(_));
+            fp::semantics::finish_and_publish(fp::px(self.scroll), editing, false);
+        }
     }
 
     fn draw_head(&self, cv: &mut Canvas, f: &Typography, title: &str) {
@@ -1081,6 +1098,9 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
                 let fill = self.row_fill(Hit::PasscodeSetup);
                 Self::tile_rect(cv, rx, ry, rw, rh, fill);
                 draw_two_line_row(cv, f, rx, ry, rw, rh, pad_x, Some("lock"), "Set a passcode first", "Tap to create a passcode", bx.ink_1, bx.ink_2);
+                if fp::semantics::is_recording() {
+                    fp::semantics::record_logical_clipped(cv.clip(), "fingerprint.passcode_setup", "row", "Set a passcode first", rx, ry, rw, rh, None);
+                }
             } else if !self.status.ids.is_empty() {
                 let (title, sub, icon_col) = if let Some((id, score, _)) = &self.matched {
                     (format!("Recognized \u{b7} {}", self.finger_name(*id)), format!("Matched (score {score})"), bx.active)
@@ -1116,6 +1136,9 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             fp::parts::clip(cv, f, fp::t().label, "Unlock with fingerprint", rx + pad_x, top, text_w, t_col);
             fp::parts::clip(cv, f, fp::t().caption, sub, rx + pad_x, top + 20.0, text_w, s_col);
             draw_theme_switch(cv, sw_x, sw_y, self.switch_anim.value, self.pressed == Some(Hit::Unlock));
+            if fp::semantics::is_recording() {
+                fp::semantics::record_logical_clipped(cv.clip(), "fingerprint.unlock", "switch", "Unlock with fingerprint", rx, ry, rw, rh, Some(if self.unlock_enabled { "on" } else { "off" }));
+            }
         }
 
         // 3. Enrolled fingers list
@@ -1140,6 +1163,9 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
                     f.label(cv, fp::t().label, &val, right_edge - vw, ry + 22.0, if is_matched { bx.active } else { bx.ink_2 });
                     let left = rx + pad_x + 36.0;
                     fp::parts::clip(cv, f, fp::t().label, &name, left, ry + 22.0, (right_edge - vw - 12.0 - left).max(40.0), bx.ink_1);
+                    if fp::semantics::is_recording() {
+                        fp::semantics::record_logical_clipped(cv.clip(), &format!("fingerprint.slot.{id}"), "row", &name, rx, ry, rw, rh, Some(&val));
+                    }
                 }
             }
 
@@ -1156,6 +1182,9 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
                 };
                 let (c1, c2) = if can_add { (bx.ink_1, bx.ink_2) } else { (bx.ink_4, bx.ink_4) };
                 draw_two_line_row(cv, f, rx, ry, rw, rh, pad_x, Some("plus"), "Add a fingerprint", sub, c1, c2);
+                if fp::semantics::is_recording() {
+                    fp::semantics::record_logical_clipped(cv.clip(), "fingerprint.add", "row", "Add a fingerprint", rx, ry, rw, rh, None);
+                }
             }
 
             let note = main_note_text(&self.status);
@@ -1234,9 +1263,15 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
 
         Self::tile_rect(cv, x, rename_y, w, 64.0, self.row_fill(Hit::DetailRename));
         draw_one_line_nav(cv, f, x, rename_y, w, 64.0, pad_x, Some("edit"), "Rename", None, bx.ink_1, bx.ink_2);
+        if fp::semantics::is_recording() {
+            fp::semantics::record_logical_clipped(cv.clip(), "fingerprint.rename", "row", "Rename", x, rename_y, w, 64.0, None);
+        }
 
         Self::tile_rect(cv, x, remove_y, w, 64.0, self.row_fill(Hit::DetailDelete));
         draw_one_line_nav(cv, f, x, remove_y, w, 64.0, pad_x, Some("trash"), "Remove fingerprint", None, bx.fault, bx.ink_2);
+        if fp::semantics::is_recording() {
+            fp::semantics::record_logical_clipped(cv.clip(), "fingerprint.remove", "row", "Remove fingerprint", x, remove_y, w, 64.0, None);
+        }
     }
 
     fn draw_rename(&self, cv: &mut Canvas, f: &Typography, _id: u32, old_fonts: &Fonts) {
@@ -1262,6 +1297,10 @@ impl<B: Bio, S: Sys> FingerprintApp<B, S> {
             let d = 3.2;
             cv.line((cx - d) * fp::SCALE, (cy - d) * fp::SCALE, (cx + d) * fp::SCALE, (cy + d) * fp::SCALE, 1.5 * fp::SCALE, bx.key);
             cv.line((cx - d) * fp::SCALE, (cy + d) * fp::SCALE, (cx + d) * fp::SCALE, (cy - d) * fp::SCALE, 1.5 * fp::SCALE, bx.key);
+        }
+        if fp::semantics::is_recording() {
+            let val = (!self.rename_text.is_empty()).then_some(self.rename_text.as_str());
+            fp::semantics::record_logical_clipped(cv.clip(), "fingerprint.name", "text_field", "Finger name", x, fy, w, fh, val);
         }
         let sy = fy + fh + layout::STACK_LG;
         draw_pill_button(cv, f, x, sy, w, studio::KEY_H, "Save", true, self.pressed == Some(Hit::RenameSave), self.key_travel(Hit::RenameSave));
@@ -1362,6 +1401,9 @@ fn draw_pill_button(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: 
     let style = fp::t().title;
     let tw = f.width(style, word);
     f.label(cv, style, word, (x + (w - tw) / 2.0).round(), y + ((h - style.line) / 2.0).round(), ink);
+    if fp::semantics::is_recording() {
+        fp::semantics::record_logical_clipped(cv.clip(), "", "button", word, x, y, w, h, None);
+    }
 }
 
 fn draw_enroll_ring(cv: &mut Canvas, cx: f32, cy: f32, radius: f32, frac: f32, touch_down: bool, done: bool, error: bool) {
