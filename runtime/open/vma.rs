@@ -190,14 +190,17 @@ pub fn permits(vmas: &[Vma], start: Va, len: usize, mask: u32) -> bool {
 /// allocated), and None if the heap cannot hold it (the call fails; the
 /// runtime does not).
 pub fn buffer(vmas: &[Vma], va: Va, len: usize) -> Option<Vec<u8>> {
-    if !permits(vmas, va, len, 7) || len > isize::MAX as usize {
+    if !permits(vmas, va, len, 7) {
         return None;
     }
-    if len == 0 {
-        return Some(Vec::new());
+    zeroed(len)
+}
+/// As `vec![0; len]`, but a heap too small for it is None, not the end of the runtime.
+pub fn zeroed(len: usize) -> Option<Vec<u8>> {
+    if len == 0 || len > isize::MAX as usize {
+        return (len == 0).then(Vec::new);
     }
-    // As `vec![0; len]`, but a heap too small for it is None, not the end of
-    // the runtime. The layout is valid: align 1, and 0 < len <= isize::MAX.
+    // The layout is valid: align 1, and 0 < len <= isize::MAX.
     unsafe {
         let p = alloc::alloc::alloc_zeroed(core::alloc::Layout::from_size_align_unchecked(len, 1));
         (!p.is_null()).then(|| Vec::from_raw_parts(p, len, len))

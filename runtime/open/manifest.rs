@@ -42,8 +42,7 @@ impl Book {
         let table = fs.image_contents(MANIFESTS).and_then(|d| core::str::from_utf8(d).ok()).unwrap_or("");
         let grants = fs.with(GRANTS, |d| core::str::from_utf8(d).ok().map(Grants::parse)).flatten().unwrap_or_default();
         // Once, on the first start with per-app /data: the shared settings
-        // move out of Settings' namespace (a rename is kept as two commits,
-        // the new name first, so a power cut leaves at least one).
+        // move out of Settings' namespace (one step on the volume too).
         if fs.stat(SETTINGS).is_none() && fs.with(OLD_SETTINGS, |_| ()).is_some() {
             match fs.rename(OLD_SETTINGS, SETTINGS) {
                 Ok(()) => log!("policy: shared settings moved to {}", SETTINGS),

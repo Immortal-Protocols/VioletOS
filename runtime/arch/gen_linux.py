@@ -44,7 +44,7 @@ RENAMED = {
 # structures made only of fixed-width fields laid out alike on both ABIs. The
 # AArch32 handler serves these unchanged once pointers are widened.
 SAME = """
-read write close exit exit_group getpid gettid getppid getuid geteuid getgid getegid setsid getpgid setpgid
+read write close exit exit_group getpid gettid getppid getuid geteuid getgid getegid getsid setsid getpgid setpgid
 kill tkill tgkill set_tid_address sched_yield brk munmap mprotect madvise mlock munlock msync
 dup dup3 pipe2 openat unlinkat mkdirat renameat renameat2 symlinkat linkat readlinkat faccessat faccessat2
 fchmod fchmodat fchown fchownat chdir fchdir getcwd umask fsync fdatasync flock sync

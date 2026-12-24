@@ -33,7 +33,7 @@ DEFAULT = "aarch64"
 UNPORTED = []
 APP_ABI_UNPORTED = [
     "runtime/arch/enter64.rs: AArch64 calls whose structures are not converted answer ENOSYS "
-    "(recvmmsg, sendmmsg, timer_create, waitid, itimers, sigqueueinfo, preadv/pwritev, pselect6, execveat, clone3...)",
+    "(recvmmsg, sendmmsg, timer_create, sigqueueinfo, execveat, clone3...)",
 ]
 
 

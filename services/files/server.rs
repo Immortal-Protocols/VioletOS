@@ -121,7 +121,7 @@ impl Server {
                     None => answer(Ok(0)),
                 }
             }
-            STAT | READ | CREATE | WRITE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC => self.file(m, win),
+            STAT | READ | CREATE | WRITE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | ATTR | FSYNC => self.file(m, win),
             RELAY => self.relay(m, win),
             SECTORS => self.sectors(m, win),
             // A page-in's read, made while the Open Runtime serves on: the
@@ -192,7 +192,7 @@ impl Server {
                     }
                 }
             }
-            CREATE => match self.fs.create(&path, m.value & 1 != 0, m.value & 2 != 0, word(m, 0)) {
+            CREATE => match self.fs.create_mode(&path, m.value & 1 != 0, m.value & 2 != 0, word(m, 0), mode(m, 1)) {
                 true => answer(Ok(0)),
                 false => answer(Err(ENOENT)),
             },
@@ -211,14 +211,10 @@ impl Server {
                 }
                 answer(self.fs.resize(&path, wide(m, 0), word(m, 2)).map(|()| 0))
             }
-            MKDIR => answer(self.fs.mkdir(&path).map(|()| 0)),
+            MKDIR => answer(self.fs.mkdir_mode(&path, mode(m, 0)).map(|()| 0)),
+            ATTR => answer(self.fs.set_attr(&path, mode(m, 0), Some(word(m, 2)).filter(|_| word(m, 1) != 0)).map(|()| 0)),
             UNLINK => answer(self.fs.unlink(&path, m.value == 1).map(|()| 0)),
-            RENAME => {
-                if let Err(e) = super::data::materialize(&mut self.fs, &path) {
-                    return answer(Err(e));
-                }
-                answer(self.fs.rename(&path, &to).map(|()| 0))
-            }
+            RENAME => answer(super::data::rename(&mut self.fs, &path, &to).map(|()| 0)),
             LIST => {
                 // A listing of /data shows an app only what it may reach.
                 let mine = |name: &str| path != "/data" || allowed(&a, &alloc::format!("/data/{}", name), false).is_ok();

@@ -51,6 +51,7 @@ const EISCONN: i32 = -106;
 const EINPROGRESS: i32 = -115;
 const EALREADY: i32 = -114;
 const ENETUNREACH: i32 = -101;
+const ETOOMANYREFS: i32 = -109;
 const ECONNREFUSED: i32 = -111;
 /// How long listen and bind wait for Radio to take a port on the network.
 const OFFER_NS: u64 = 5_000_000_000;
@@ -257,20 +258,6 @@ impl Runtime {
             app.space.write_u32(&mut self.k, &mut self.pool, len_ptr, n as u32);
         }
     }
-    /// A new descriptor for `file` (at most 1024, as `install` keeps).
-    fn add_fd(&mut self, i: usize, file: OpenFile) -> i32 {
-        let app = self.apps[i].as_mut().unwrap();
-        let pos = app.fds.iter().position(|f| f.is_none()).unwrap_or(app.fds.len());
-        if pos >= 1024 {
-            return EMFILE;
-        }
-        if pos == app.fds.len() {
-            app.fds.push(None);
-        }
-        app.fds[pos] = Some(alloc::rc::Rc::new(core::cell::RefCell::new(file)));
-        pos as i32
-    }
-
     fn socket(&mut self, i: usize, domain: u32, kind: u32) -> i32 {
         if domain != AF_INET && domain != AF_INET6 {
             return EAFNOSUPPORT;
@@ -282,7 +269,7 @@ impl Runtime {
             SOCK_DGRAM => OpenFile::new(Kind::Udp { peer: None, replies: VecDeque::new(), slot: None, allowed: Vec::new(), local: (0, 0), v6 }, flags),
             _ => return EPROTONOSUPPORT,
         };
-        self.add_fd(i, file)
+        self.install(i, file, 0)
     }
 
     /// The app in front has no socket slot left (slots.rs): close the
@@ -330,7 +317,10 @@ impl Runtime {
     /// refusal is said in the log, once a second at most.
     fn open_pipe(&mut self, i: usize) -> Result<(loopback::End, loopback::End), i32> {
         let front = self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner));
-        let r = self.net.pipes.open_for(self.owner_of(i), front);
+        let mut r = self.net.pipes.open_for(self.owner_of(i), front);
+        if r.is_err() && self.close_lost() {
+            r = self.net.pipes.open_for(self.owner_of(i), front);
+        }
         if let Err(e) = &r {
             static TOLD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
             let now = super::sys::now_ns();
@@ -345,6 +335,19 @@ impl Runtime {
             }
         }
         r
+    }
+
+    /// Close the descriptors on their way that nobody can take any more
+    /// (rights.rs): once a second, when an app ends, and before one is refused
+    /// for what they take up. Whether there were any.
+    pub(super) fn close_lost(&mut self) -> bool {
+        let lost = self.rights.lost(super::device::reads_rights);
+        let any = !lost.is_empty();
+        if any {
+            drop(lost);
+            self.waits.full();
+        }
+        any
     }
 
     /// socketpair(2): AF_UNIX stream sockets, as a loopback connection with SCM_RIGHTS queues.
@@ -362,13 +365,13 @@ impl Runtime {
         let q_ba = alloc::rc::Rc::new(core::cell::RefCell::new(VecDeque::new()));
         let mut fa = OpenFile::new(tcp((0, 0), false, None, (0, 0), Some(Lo::Conn(a))), flags);
         fa.unix_fds = Some((q_ab.clone(), q_ba.clone()));
-        let x = self.add_fd(i, fa);
+        let x = self.install(i, fa, 0);
         if x < 0 {
             return x;
         }
         let mut fb = OpenFile::new(tcp((0, 0), false, None, (0, 0), Some(Lo::Conn(b))), flags);
         fb.unix_fds = Some((q_ba, q_ab));
-        let y = self.add_fd(i, fb);
+        let y = self.install(i, fb, 0);
         if y >= 0 && cloexec {
             self.set_cloexec(i, x, true);
             self.set_cloexec(i, y, true);
@@ -555,6 +558,16 @@ impl Runtime {
     /// One accept: a loopback connection waiting, else one Radio has; EAGAIN
     /// when there is none yet (a network one may then be on its way).
     pub fn accept_now(&mut self, i: usize, fd: i32, addr: Va, len: Va, flags: u32) -> i32 {
+        let r = self.accept_one(i, fd, addr, len, flags);
+        if let Some(f) = self.socket_file(i, fd) {
+            // (What epoll's sets go by: epoll.rs `Look`.)
+            let mut f = f.borrow_mut();
+            f.taken += (r >= 0) as u64;
+            f.dry += (r == EAGAIN) as u32;
+        }
+        r
+    }
+    fn accept_one(&mut self, i: usize, fd: i32, addr: Va, len: Va, flags: u32) -> i32 {
         let Some(f) = self.socket_file(i, fd) else { return EBADF };
         let pid = self.pid_of(i);
         let quarantined = self.quarantined(i);
@@ -621,7 +634,7 @@ impl Runtime {
             Kind::Tcp { peer, .. } => *peer,
             _ => (0, 0),
         };
-        let new = self.add_fd(i, OpenFile::new(kind, 2 | if flags & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 }));
+        let new = self.install(i, OpenFile::new(kind, 2 | if flags & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 }), 0);
         if new >= 0 && addr != 0 {
             self.put_sockaddr(i, addr, len, peer, v6);
         }
@@ -777,6 +790,7 @@ impl Runtime {
                     Err(e) => return Done(e),
                 }
                 let s = slot.unwrap();
+                file.full += 1; // (epoll says when it is connected)
                 drop(file);
                 self.track_connection(i, s, &host, port);
                 if nonblock {
@@ -829,10 +843,7 @@ impl Runtime {
 
     pub fn socket_send(&mut self, i: usize, fd: i32, buf: Va, len: u32, to: Option<(u32, u16)>) -> i32 {
         let r = self.socket_send_now(i, fd, buf, len, to);
-        if r == EAGAIN {
-            self.epoll_rearm(i, fd);
-        }
-        r
+        self.wrote(i, fd, len, r)
     }
 
     /// A datagram to a loopback port: into the bound socket's queue (none
@@ -871,7 +882,7 @@ impl Runtime {
         }
         if let Kind::Udp { replies, .. } = &mut g.borrow_mut().kind {
             // A full queue drops the datagram, as a full socket buffer would.
-            if queued < LOOP_DATAGRAMS && replies.len() < MAX_REPLIES && replies.try_reserve(1).is_ok() {
+            if queued < LOOP_DATAGRAMS && !super::heap::full() && replies.len() < MAX_REPLIES && replies.try_reserve(1).is_ok() {
                 replies.push_back((from, data.to_vec()));
             }
         }
@@ -1088,21 +1099,17 @@ impl Runtime {
                     Ok(v) => v,
                     Err(e) => return Done(e),
                 };
-                // The connection the descriptors travel on: its two queues.
-                let carrier = self.socket_file(i, fd).and_then(|s| s.borrow().unix_fds.clone());
+                // (An AF_UNIX socket may travel too: Ladybird hands every new
+                // IPC connection to the other process this way.)
                 for raw_fd in fds {
                     let Some(f) = self.file(i, raw_fd) else { return Done(EBADF) };
-                    // An AF_UNIX socket may travel (Ladybird hands every new IPC
-                    // connection to the other process this way), but not into
-                    // its own connection: queued there, it would keep itself
-                    // alive (an Rc cycle Linux's garbage collector would find).
-                    if let (Some((tx, rx)), Some((ctx, crx))) = (f.borrow().unix_fds.as_ref(), carrier.as_ref()) {
-                        let same = |a: &super::device::FdQueue, b: &super::device::FdQueue| alloc::rc::Rc::ptr_eq(a, b);
-                        if same(tx, ctx) || same(tx, crx) || same(rx, ctx) || same(rx, crx) {
-                            return Done(EOPNOTSUPP);
-                        }
-                    }
                     rights.push(f);
+                }
+                // As many as a process may have open can be on their way, as on Linux.
+                let payer = self.apps[i].as_ref().map_or(0, |a| a.payer);
+                let many = |rt: &Runtime| super::heap::full() || rt.rights.count(payer) >= super::syscall::MAX_FDS;
+                if many(self) && !(self.close_lost() && !many(self)) {
+                    return Done(ETOOMANYREFS);
                 }
             }
             let to = if name != 0 {
@@ -1117,10 +1124,9 @@ impl Runtime {
             if !rights.is_empty() {
                 if let Done(n) = r {
                     if n >= 0 {
-                        if let Some(sock) = self.socket_file(i, fd) {
-                            if let Some((ref tx, _)) = sock.borrow().unix_fds {
-                                tx.borrow_mut().push_back(rights);
-                            }
+                        let tx = self.socket_file(i, fd).and_then(|s| s.borrow().unix_fds.as_ref().map(|(tx, _)| tx.clone()));
+                        if let (Some(tx), Some(app)) = (tx, self.apps[i].as_ref()) {
+                            self.rights.send(&tx, rights, app.payer);
                         }
                     }
                 }
@@ -1152,20 +1158,20 @@ impl Runtime {
                         let mut rx = rx.borrow_mut();
                         let mut files: Vec<super::FileRef> = Vec::new();
                         while let Some(mut batch) = rx.pop_front() {
-                            if files.len() + batch.len() > room && !files.is_empty() {
+                            if files.len() + batch.files.len() > room && !files.is_empty() {
                                 rx.push_front(batch);
                                 break;
                             }
-                            if files.len() + batch.len() > room {
+                            if files.len() + batch.files.len() > room {
                                 // A batch larger than the room: what fits now, the rest next time.
-                                let rest = batch.split_off(room - files.len());
-                                files.append(&mut batch);
+                                let rest = batch.files.split_off(room - files.len());
+                                files.append(&mut batch.files);
                                 if !rest.is_empty() {
-                                    rx.push_front(rest);
+                                    rx.push_front(super::rights::Batch { files: rest, ..batch });
                                 }
                                 break;
                             }
-                            files.append(&mut batch);
+                            files.append(&mut batch.files);
                         }
                         (!files.is_empty()).then_some(files)
                     });

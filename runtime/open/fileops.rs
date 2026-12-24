@@ -22,7 +22,7 @@ impl Fs {
         let c = self.contents(path)?;
         let start = usize::try_from(offset).unwrap_or(usize::MAX).min(c.len());
         let end = start.saturating_add(len).min(c.len());
-        Some(c[start..end].to_vec())
+        super::fs::copied(&c[start..end])
     }
     /// open(): the file is there afterwards (made if `create`, emptied if
     /// `truncate`); false if it is not and cannot be. Opening a file that is
@@ -36,6 +36,16 @@ impl Fs {
             }
         }
         self.writable(path, create, truncate, now).is_some()
+    }
+    /// The same with the permission bits a new file is to have (none given: its usual ones).
+    pub fn create_mode(&mut self, path: &str, create: bool, truncate: bool, now: u32, mode: Option<u32>) -> bool {
+        let new = mode.is_some() && self.stat(path).is_none();
+        self.create(path, create, truncate, now) && (!new || self.set_attr(path, mode, None).is_ok())
+    }
+    /// mkdir() with the permission bits.
+    pub fn mkdir_mode(&mut self, path: &str, mode: Option<u32>) -> Result<(), i32> {
+        self.mkdir(path)?;
+        if mode.is_some() { self.set_attr(path, mode, None) } else { Ok(()) }
     }
     /// write(): `data` at `at` (or at the end, `append`); the offset after it.
     pub fn write_at(&mut self, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<u64, i32> {

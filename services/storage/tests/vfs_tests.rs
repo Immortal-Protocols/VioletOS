@@ -337,35 +337,82 @@ fn a_replaced_file_is_the_old_one_or_the_new_one_after_any_cut() {
 }
 
 #[test]
-fn a_rename_as_the_runtime_saves_it_never_loses_both_names() {
+fn a_rename_is_one_step_for_a_file_and_for_a_folder() {
     let dev = disk(256);
     let data = bytes(9, 9000);
     let mut c = Client::open(&dev).unwrap();
     c.put("notes.draft", &data).unwrap();
+    c.put("notes.last", b"replaced").unwrap();
+    c.mkdir("notes").unwrap();
+    c.put("notes/a", b"in the folder").unwrap();
     c.commit().unwrap();
+    let old = c.tree();
+    let (mut file_new, mut both_new) = (old.clone(), old.clone());
+    file_new.insert("notes.last".into(), file_new["notes.draft"].clone());
+    file_new.remove("notes.draft");
+    both_new.clone_from(&file_new);
+    for (from, to) in [("notes/a", "notes.2/a"), ("notes", "notes.2")] {
+        let v = both_new.remove(from).unwrap();
+        both_new.insert(to.into(), v);
+    }
     cuts(
         &dev,
         || {
-            // writeback.rs: the new name first, then the old one goes.
-            c.put("notes.final", &data).unwrap();
-            c.remove("notes.draft").unwrap();
+            c.call(RENAME, FORCE, 0, 0, "notes.draft", "notes.last", "", &[]).unwrap();
+            c.call(RENAME, FORCE, 0, 0, "notes", "notes.2", "", &[]).unwrap();
             c.commit().unwrap();
         },
-        |cut, c| {
-            let t = c.tree();
-            assert!(!t.is_empty() && t.values().all(|d| *d == file(&data)), "cut {cut}: {:?}", t.keys());
-        },
+        |cut, c| assert!([&old, &file_new, &both_new].contains(&&c.tree()), "cut {cut}: {:?}", c.tree().keys()),
     );
-    // The server's own rename is one step: exactly one of the names.
+    assert_eq!(c.tree(), both_new);
+}
+
+#[test]
+fn the_runtime_s_rename_clears_its_way_and_takes_a_file_to_its_new_owner() {
+    let dev = disk(256);
     let mut c = Client::open(&dev).unwrap();
-    cuts(
-        &dev,
-        || {
-            c.call(RENAME, 0, 0, 0, "notes.final", "notes.last", "", &[]).unwrap();
-            c.commit().unwrap();
-        },
-        |cut, c| assert_eq!(c.tree().len(), 1, "cut {cut}"),
-    );
+    let mv = |c: &mut Client, flags: u32, from: &str, to: &str| c.call(RENAME, flags, 0, 0, from, to, "", &[]).map(|_| ());
+    for (name, data) in [("notes.a", "a"), ("notes.b", "b"), ("notes.c", "c"), ("notes.d", "d")] {
+        c.put(name, data.as_bytes()).unwrap();
+    }
+    c.mkdir("notes").unwrap();
+    c.mkdir("notes/empty").unwrap();
+    // Without FORCE nothing is made, and a file and a folder do not replace each other.
+    assert_eq!(mv(&mut c, 0, "notes.a", "notes/new/a"), Err(ENOENT));
+    assert_eq!(mv(&mut c, 0, "notes.a", "notes/empty"), Err(EISDIR));
+    assert_eq!(mv(&mut c, 0, "notes/empty", "notes.a"), Err(ENOTDIR));
+    // With it a missing folder is made, a file gives way to one (as the last
+    // name or on the way), and an empty folder to a file; a full one does not.
+    assert_eq!(mv(&mut c, FORCE, "notes.a", "notes/new/a"), Ok(()));
+    assert_eq!(mv(&mut c, FORCE, "notes.b", "notes/empty"), Ok(()));
+    assert_eq!(mv(&mut c, FORCE, "notes.c", "notes"), Err(ENOTEMPTY));
+    assert_eq!(mv(&mut c, FORCE, "notes/new", "notes.c"), Ok(()));
+    assert_eq!(mv(&mut c, FORCE, "notes.d", "notes/empty/d"), Ok(()));
+    let names: Vec<String> = c.tree().into_keys().collect();
+    assert_eq!(names, ["notes", "notes.c", "notes.c/a", "notes/empty", "notes/empty/d"]);
+    c.call(PUT, FIRST | LAST | FORCE, 0, 0o644, "notes/empty/d/e", "", "", b"e").unwrap();
+    assert_eq!(c.read("notes/empty/d/e"), Ok(b"e".to_vec()), "and for a replacement");
+    // Refused, and nothing made or lost: into itself, and what is not there.
+    let before = c.tree();
+    assert_eq!(mv(&mut c, FORCE, "notes", "notes/x/y"), Err(EINVAL));
+    assert_eq!(mv(&mut c, FORCE, "notes.none", "notes/x/y"), Err(ENOENT));
+    assert_eq!(c.tree(), before);
+    // Another owner: a file with FORCE, counted for the new one; never a folder.
+    let used = |c: &mut Client, who: &str| le32(&c.call(STATFS, 0, 0, 0, "", "", who, &[]).unwrap().1, 24);
+    let (n, m) = (used(&mut c, "notes"), used(&mut c, "music"));
+    assert_eq!((mv(&mut c, 0, "notes.c/a", "music"), mv(&mut c, FORCE, "notes.c", "music")), (Err(EXDEV), Err(EXDEV)));
+    assert_eq!(mv(&mut c, FORCE, "notes.c/a", "music"), Ok(()));
+    assert_eq!((used(&mut c, "notes"), used(&mut c, "music")), (n - 1, m + 1));
+    assert_eq!(mv(&mut c, FORCE, "music", ".settings"), Ok(()), "the system's own");
+    assert_eq!((used(&mut c, "music"), c.read(".settings")), (0, Ok(b"a".to_vec())));
+    // Not over the new owner's share, and the file stays the old one's.
+    c.call(QUOTA, 0, 1, 1, "music", "", "", &[]).unwrap();
+    c.put("notes.big", &bytes(3, 9000)).unwrap();
+    let n = used(&mut c, "notes");
+    assert_eq!(mv(&mut c, FORCE, "notes.big", "music"), Err(EDQUOT));
+    assert_eq!((used(&mut c, "notes"), c.read("notes.big")), (n, Ok(bytes(3, 9000))));
+    c.commit().unwrap();
+    c.fsck();
 }
 
 fn old_files(dev: &TestDisk) -> BTreeMap<String, Vec<u8>> {
@@ -765,8 +812,8 @@ fn saved_wi_fi_networks_and_the_relay_choice_are_the_system_s() {
         assert_eq!(le32(&c.call(STAT, 0, 0, 0, name, "", "", &[]).unwrap().1, 4), 0, "{name}");
     }
     // An app's name that only starts the same is still the app's.
-    assert_eq!(crate::vfs::owner_key(b"networks.bak"), Some(&b"networks"[..]));
-    assert_eq!(crate::vfs::owner_key(b"agent"), Some(&b"agent"[..]));
+    assert_eq!(owner_key(b"networks.bak"), Some(&b"networks"[..]));
+    assert_eq!(owner_key(b"agent"), Some(&b"agent"[..]));
     c.fsck();
 }
 

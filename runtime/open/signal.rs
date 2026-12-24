@@ -14,6 +14,7 @@ use super::vma::Va;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+pub const SIGHUP: u32 = 1;
 pub const SIGILL: u32 = 4;
 pub const SIGTRAP: u32 = 5;
 pub const SIGBUS: u32 = 7;
@@ -22,11 +23,13 @@ pub const SIGKILL: u32 = 9;
 pub const SIGSEGV: u32 = 11;
 pub const SIGALRM: u32 = 14;
 pub const SIGCHLD: u32 = 17;
+pub const SIGCONT: u32 = 18;
 pub const SIGSTOP: u32 = 19;
 pub const NSIG: u32 = 64;
 
 pub const SIG_DFL: Va = 0;
 pub const SIG_IGN: Va = 1;
+pub const SA_NOCLDSTOP: u32 = 1;
 pub const SA_NOCLDWAIT: u32 = 2;
 pub const SA_ONSTACK: u32 = 0x0800_0000;
 pub const SA_RESTART: u32 = 0x1000_0000;
@@ -37,6 +40,7 @@ pub const SS_DISABLE: u32 = 2;
 pub const MINSIGSTKSZ: u32 = 2048;
 
 pub const SI_USER: i32 = 0;
+pub const SI_KERNEL: i32 = 0x80;
 pub const SI_TIMER: i32 = -2;
 pub const SI_TKILL: i32 = -6;
 pub const SEGV_MAPERR: i32 = 1;
@@ -47,6 +51,8 @@ pub const ILL_ILLOPC: i32 = 1;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
 pub const CLD_DUMPED: i32 = 3;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
 
 /// The bit of `sig` in a signal set (0 outside 1..=64).
 pub fn bit(sig: u32) -> u64 {
@@ -132,7 +138,7 @@ pub fn alt_change(current: AltStack, sp: Va, ss_sp: u64, flags: u32, size: u64) 
 pub enum Disposition {
     Ignore,
     Terminate { core: bool },
-    /// Job control is not modelled: a stop signal with its default action is discarded.
+    /// The process stops until SIGCONT ("stopped processes", below).
     Stop,
     Handle,
 }
@@ -187,6 +193,32 @@ pub fn discard(q: &mut Vec<Info>, sig: u32) {
     q.retain(|p| p.signo != sig);
 }
 
+/// Where a process stands among the others. `fork` and `execve` keep it, but a
+/// child has a start of its own and is no reaper.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Kin {
+    /// Its process group and session (setpgid, setsid); 0: its own pid, as for
+    /// every app the runtime starts.
+    pub group: u32,
+    pub session: u32,
+    /// Descendants that lose their parent become its children
+    /// (PR_SET_CHILD_SUBREAPER).
+    pub reaper: bool,
+    /// It gave up its session's terminal (TIOCNOTTY), and so have those it starts from then on.
+    pub apart: bool,
+    /// When it started (ns).
+    pub born: u64,
+    pub umask: Umask,
+}
+/// The permission bits that files it makes do not get.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Umask(pub u32);
+impl Default for Umask {
+    fn default() -> Self {
+        Umask(0o022)
+    }
+}
+
 /// Per process: actions, process-directed pending signals, the parent,
 /// children (running or zombie), timers, the signal that ended it, and the
 /// descriptors to close at exec (`C` is the runtime's record of one).
@@ -194,16 +226,35 @@ pub struct Proc<C> {
     pub actions: Box<[Action; 64]>,
     pub pending: Vec<Info>,
     pub ppid: u32,
+    pub kin: Kin,
     pub children: Vec<Child>,
     pub timers: Vec<Timer>,
     /// The wait status of the signal that ended the process (0: none).
     pub term: u32,
     pub cloexec: Vec<C>,
+    /// The app's own process is stopped (a vfork child's record is its own).
+    pub stopped: Option<Stopped>,
+    /// Processor time (`Time::ran`) of its threads that ended, and of the children it waited for.
+    pub ended: [u64; 2],
+    pub children_ran: [u64; 2],
+}
+
+pub fn add(to: &mut [u64; 2], ran: [u64; 2]) {
+    (to[0], to[1]) = (to[0].wrapping_add(ran[0]), to[1].wrapping_add(ran[1]));
+}
+/// The processor time of a thread (procfs.rs `Cores` keeps it).
+#[derive(Default, Clone, Copy)]
+pub struct Time {
+    /// Its own, and that of the runtime in its calls (ns).
+    pub ran: [u64; 2],
+    pub core: usize,
+    /// It wants to run: what its core had given each thread when that began.
+    pub since: Option<u64>,
 }
 
 impl<C: Clone> Proc<C> {
     pub fn new(ppid: u32) -> Self {
-        Proc { actions: Box::new([Action::default(); 64]), pending: Vec::new(), ppid, children: Vec::new(), timers: Vec::new(), term: 0, cloexec: Vec::new() }
+        Proc { actions: Box::new([Action::default(); 64]), pending: Vec::new(), ppid, kin: Kin::default(), children: Vec::new(), timers: Vec::new(), term: 0, cloexec: Vec::new(), stopped: None, ended: [0; 2], children_ran: [0; 2] }
     }
     pub fn action(&self, sig: u32) -> Action {
         if bit(sig) == 0 { Action::default() } else { self.actions[sig as usize - 1] }
@@ -222,9 +273,40 @@ impl<C: Clone> Proc<C> {
         }
     }
     /// What fork gives the child: the same actions and close-on-exec records,
-    /// nothing pending, no children, no timers.
+    /// nothing pending, no children, no timers; it runs.
     pub fn fork_copy(&self, ppid: u32) -> Self {
-        Proc { actions: self.actions.clone(), pending: Vec::new(), ppid, children: Vec::new(), timers: Vec::new(), term: 0, cloexec: self.cloexec.clone() }
+        Proc { actions: self.actions.clone(), pending: Vec::new(), ppid, kin: Kin::default(), children: Vec::new(), timers: Vec::new(), term: 0, cloexec: self.cloexec.clone(), stopped: None, ended: [0; 2], children_ran: [0; 2] }
+    }
+    /// A thread of the process ended: its time stays the process's.
+    pub fn thread_ended(&mut self, time: &Time) {
+        add(&mut self.ended, time.ran);
+    }
+    /// Child `k` has ended, after `ran` of processor time: a zombie until a
+    /// wait takes it, or nothing at all if SIGCHLD is ignored. The signal that
+    /// its end sends (0: none).
+    pub fn child_ended(&mut self, k: usize, status: u32, ran: [u64; 2]) -> u32 {
+        let a = self.action(SIGCHLD);
+        let c = &mut self.children[k];
+        let signo = c.exit_signal;
+        (c.status, c.change, c.ran) = (Some(status), None, ran);
+        if signo == SIGCHLD && (a.handler == SIG_IGN || a.flags & SA_NOCLDWAIT != 0) {
+            self.children.remove(k);
+        }
+        signo
+    }
+    /// A wait with `options` heard the news of child `k`, which nobody hears
+    /// again unless it was only a look: a zombie goes, and its processor time
+    /// is its parent's from here on.
+    pub fn waited(&mut self, k: usize, options: u32) -> Child {
+        let c = self.children[k];
+        if options & WNOWAIT == 0 {
+            self.children[k].change = None;
+            if c.status.is_some() {
+                add(&mut self.children_ran, c.ran);
+                self.children.remove(k);
+            }
+        }
+        c
     }
     /// What survives exec: caught signals go back to their default action,
     /// ignored ones stay ignored; POSIX timers are deleted (the interval
@@ -260,7 +342,8 @@ pub struct Thread<V> {
     pub pending: Vec<Info>,
     pub alt: AltStack,
     pub waiting: WaitFor,
-    /// sigsuspend: the mask to restore once a handler has run.
+    /// The thread's own mask while a call waits with another (`wait_with`),
+    /// to restore once a handler has run or the call ends without one.
     pub suspend_mask: Option<u64>,
     /// Faults delivered to a handler with no system call between: a handler
     /// that returns without fixing the cause is stopped after FAULT_LIMIT.
@@ -275,6 +358,7 @@ pub struct Thread<V> {
     /// Its call waits only because its app is held (parked, or another
     /// process of its owner is frozen): it is made again once released.
     pub held_call: bool,
+    pub time: Time,
 }
 pub const FAULT_LIMIT: u32 = 256;
 /// Whether system call `nr` shows the program got past a fault: any but
@@ -298,7 +382,19 @@ pub fn room_for_child(children: &[Child]) -> bool {
 impl<V> Thread<V> {
     /// A new thread inherits its creator's mask and nothing else.
     pub fn new(blocked: u64) -> Self {
-        Thread { blocked: blocked & !UNBLOCKABLE, pending: Vec::new(), alt: AltStack::default(), waiting: WaitFor::None, suspend_mask: None, faults: 0, vfork: None, forking: None, held_call: false }
+        Thread { blocked: blocked & !UNBLOCKABLE, pending: Vec::new(), alt: AltStack::default(), waiting: WaitFor::None, suspend_mask: None, faults: 0, vfork: None, forking: None, held_call: false, time: Time::default() }
+    }
+    /// Wait with `mask`, as sigsuspend, ppoll and epoll_pwait are asked to.
+    pub fn wait_with(&mut self, mask: u64) {
+        self.suspend_mask = Some(self.blocked);
+        self.blocked = mask & !UNBLOCKABLE;
+    }
+    /// The call is answered, and no handler has taken the mask (its frame
+    /// restores it then).
+    pub fn waited(&mut self) {
+        if let Some(own) = self.suspend_mask.take() {
+            self.blocked = own;
+        }
     }
 }
 
@@ -477,11 +573,15 @@ pub const FORK_NR: u32 = 0xf0000;
 
 // ---- interrupted system calls ----
 
-/// Whether a blocking call interrupted by a handler with SA_RESTART is
-/// started again (the rest return EINTR, as Linux's poll, select, epoll,
-/// sleeps, connect and the signal waits do whatever the flag).
-pub fn restarts(nr: u32, flags: u32) -> bool {
+/// Whether a blocking call (its number and arguments, as in `r`)
+/// interrupted by a handler with SA_RESTART is started again (the rest
+/// return EINTR, as Linux's poll, select, epoll, sleeps, connect and the
+/// signal waits do whatever the flag, and a futex wait with a timeout: it
+/// would get its whole time again).
+pub fn restarts(r: &[u32; 13], flags: u32) -> bool {
+    let (nr, timed) = (r[7], matches!(r[7], 240 | 422) && r[3] != 0);
     flags & SA_RESTART != 0
+        && !timed
         && matches!(nr, 3 | 4 | 145 | 146 | 114 | 280 | 240 | 422 | 54 | 285 | 289..=292 | 296 | 297 | 366)
 }
 
@@ -495,6 +595,27 @@ pub const TIMER_MIN: u64 = 1_000_000;
 /// A requested expiry or period, at least TIMER_MIN (0 stays 0: disarmed, or one-shot).
 pub fn timer_ns(v: u64) -> u64 {
     if v == 0 { 0 } else { v.max(TIMER_MIN) }
+}
+/// A struct itimerval of an app whose long has `word` bytes, in ns: the
+/// interval, then the time left. None: Linux's EINVAL.
+pub fn itimerval(b: &[u8], word: usize) -> Option<(u64, u64)> {
+    let long = |k: usize| -> Option<i64> {
+        let b = b.get(k * word..(k + 1) * word)?;
+        Some(if word == 8 { i64::from_le_bytes(b.try_into().ok()?) } else { i32::from_le_bytes(b.try_into().ok()?).into() })
+    };
+    let time = |k: usize| -> Option<u64> {
+        let (s, us) = (u64::try_from(long(k)?).ok()?, u64::try_from(long(k + 1)?).ok()?);
+        (us < 1_000_000).then(|| s.saturating_mul(1_000_000_000).saturating_add(us * 1000))
+    };
+    Some((time(0)?, time(2)?))
+}
+/// The same the other way; its first 4 * `word` bytes are the struct.
+pub fn put_itimerval(every: u64, left: u64, word: usize) -> [u8; 32] {
+    let mut b = [0; 32];
+    for (k, v) in [every / 1_000_000_000, every % 1_000_000_000 / 1000, left / 1_000_000_000, left % 1_000_000_000 / 1000].into_iter().enumerate() {
+        b[k * word..(k + 1) * word].copy_from_slice(&v.to_le_bytes()[..word]);
+    }
+    b
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -555,6 +676,15 @@ pub struct Child {
     pub status: Option<u32>,
     /// The signal its end sends the parent (clone's low byte; fork: SIGCHLD).
     pub exit_signal: u32,
+    /// Its process group and session, kept here for after it has ended: a
+    /// wait on the group, and `ended`.
+    pub group: u32,
+    pub session: u32,
+    /// The wait status of its last stop or SIGCONT, until a wait takes it
+    /// (`wait_pick`) or the next change does.
+    pub change: Option<u32>,
+    /// The processor time (`Time::ran`) it had, once it has ended.
+    pub ran: [u64; 2],
 }
 
 pub fn exited(code: i32) -> u32 {
@@ -563,31 +693,68 @@ pub fn exited(code: i32) -> u32 {
 pub fn signaled(sig: u32, core: bool) -> u32 {
     (sig & 0x7f) | if core { 0x80 } else { 0 }
 }
+/// The wait status of a child whose parent has ended, for the process that
+/// takes it over; None: it runs on. One that is not `there` any more was a
+/// vfork child before its execve, a thread of that parent, and went with it.
+pub fn orphan_status(c: &Child, there: bool) -> Option<u32> {
+    c.status.or_else(|| (!there).then(|| signaled(SIGKILL, false)))
+}
+/// The wait status of a child that signal `sig` stopped, and of one that went on.
+pub fn stopped(sig: u32) -> u32 {
+    (sig & 0x7f) << 8 | 0x7f
+}
+pub const CONTINUED: u32 = 0xffff;
 /// SIGCHLD's si_code and si_status for a wait status.
 pub fn child_code(status: u32) -> (i32, u32) {
-    if status & 0x7f == 0 {
+    if status == CONTINUED {
+        (CLD_CONTINUED, SIGCONT)
+    } else if status & 0x7f == 0x7f {
+        (CLD_STOPPED, (status >> 8) & 0xff)
+    } else if status & 0x7f == 0 {
         (CLD_EXITED, (status >> 8) & 0xff)
     } else {
         (if status & 0x80 != 0 { CLD_DUMPED } else { CLD_KILLED }, status & 0x7f)
     }
 }
 
-/// wait4's choice among `children` for argument `pid` (process groups are
-/// not modelled: every child is in the caller's group, whose id is its pid).
-/// Err: no child matches (ECHILD). Ok(None): matching children are all running.
-pub fn wait_pick(children: &[Child], pid: i32, me: u32) -> Result<Option<usize>, ()> {
+pub const WNOHANG: u32 = 1;
+/// WUNTRACED; waitid calls it WSTOPPED.
+pub const WUNTRACED: u32 = 2;
+pub const WEXITED: u32 = 4;
+pub const WCONTINUED: u32 = 8;
+pub const WNOWAIT: u32 = 0x0100_0000;
+/// The options of wait4 (which always reports an end) or waitid, as
+/// `wait_pick` takes them; None: EINVAL. (The top three bits, __WALL and its
+/// like, say which kinds of children: there is one kind here.)
+pub fn wait_options(options: u32, waitid: bool) -> Option<u32> {
+    let kinds = WUNTRACED | WCONTINUED;
+    let known = 0xe000_0000 | WNOHANG | kinds | if waitid { WEXITED | WNOWAIT } else { 0 };
+    let options = (options & !known == 0).then_some(if waitid { options } else { options | WEXITED })?;
+    (options & (WEXITED | kinds) != 0).then_some(options)
+}
+
+/// wait4's choice among `children` for argument `pid`: any (-1), the caller's
+/// process group `group` (0), that child, or the process group -pid; of those
+/// the first with news `options` ask for: which one, and its wait status.
+/// Err: no child matches (ECHILD), as for one that ended when only stops are
+/// asked for. Ok(None): there is one, without news.
+pub fn wait_pick(children: &[Child], pid: i32, group: u32, options: u32) -> Result<Option<(usize, u32)>, ()> {
     let matches = |c: &Child| match pid {
-        -1 | 0 => true,
+        -1 => true,
+        0 => c.group == group,
         p if p > 0 => c.pid == p as u32,
-        p => p.unsigned_abs() == me,
+        p => c.group == p.unsigned_abs(),
     };
     let mut any = false;
-    for (k, c) in children.iter().enumerate() {
-        if matches(c) {
-            any = true;
-            if c.status.is_some() {
-                return Ok(Some(k));
-            }
+    for (k, c) in children.iter().enumerate().filter(|(_, c)| matches(c)) {
+        let (news, asked) = match (c.status, c.change) {
+            (Some(ended), _) => (Some(ended), WEXITED),
+            (None, Some(CONTINUED)) => (Some(CONTINUED), WCONTINUED),
+            (None, stop) => (stop, WUNTRACED),
+        };
+        any |= c.status.is_none() || options & WEXITED != 0;
+        if let Some(status) = news.filter(|_| options & asked != 0) {
+            return Ok(Some((k, status)));
         }
     }
     if any { Ok(None) } else { Err(()) }
@@ -597,6 +764,154 @@ pub fn wait_pick(children: &[Child], pid: i32, me: u32) -> Result<Option<usize>,
 /// `chain` is the target's ancestry, parent first.
 pub fn may_signal(sender: u32, target: u32, chain: &[u32]) -> bool {
     target == sender || chain.contains(&sender)
+}
+
+/// A line of the process table, for the rules below.
+#[derive(Clone, Copy, Debug)]
+pub struct Process {
+    pub pid: u32,
+    pub ppid: u32,
+    /// `group` and `session` as they are, never 0.
+    pub kin: Kin,
+}
+fn process(table: &[Process], pid: u32) -> Option<&Process> {
+    table.iter().find(|p| p.pid == pid)
+}
+/// The lines of those of `parent`'s children that have ended: each keeps its
+/// pid and its group until it is waited for.
+pub fn ended(parent: u32, children: &[Child]) -> impl Iterator<Item = Process> + '_ {
+    let line = move |c: &Child| Process { pid: c.pid, ppid: parent, kin: Kin { group: c.group, session: c.session, ..Kin::default() } };
+    children.iter().filter(|c| c.status.is_some()).map(line)
+}
+/// The ancestors of `pid` that still run, parent first.
+fn ancestry(table: &[Process], pid: u32) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut p = pid;
+    while let Some(parent) = process(table, p).and_then(|p| process(table, p.ppid)).filter(|_| chain.len() < table.len()) {
+        p = parent.pid;
+        chain.push(p);
+    }
+    chain
+}
+/// Whom kill with `pid` below 1 reaches, as places in `table`: everything the
+/// sender may signal but itself (-1), its process group (0), or group -pid. Of
+/// a group only those it may signal, with one exception: a signal that stops
+/// goes to all of the sender's own group in its session, as the terminal's ^Z
+/// does. An editor in raw mode stops its job so, and what started it waits for
+/// it in that job. (Group and session come with fork: they are all of its tree.)
+pub fn group_targets(table: &[Process], sender: u32, pid: i32, sig: u32) -> Result<Vec<usize>, i32> {
+    let me = process(table, sender).filter(|_| pid != -1 && undoes(sig) == bit(SIGCONT));
+    let its_job = |p: &Process| me.is_some_and(|me| (me.kin.group, me.kin.session) == (p.kin.group, p.kin.session));
+    let group = if pid == 0 { process(table, sender).map_or(0, |p| p.kin.group) } else { pid.unsigned_abs() };
+    let named: Vec<usize> = (0..table.len()).filter(|&k| if pid == -1 { table[k].pid != sender } else { table[k].kin.group == group }).collect();
+    let reached: Vec<usize> = named.iter().copied().filter(|&k| its_job(&table[k]) || may_signal(sender, table[k].pid, &ancestry(table, table[k].pid))).collect();
+    match (reached.is_empty(), pid == -1 || named.is_empty()) {
+        (false, _) => Ok(reached),
+        (true, true) => Err(-3), // ESRCH
+        (true, false) => Err(-1), // EPERM
+    }
+}
+/// setpgid(pid, group) by `caller`: it, or a child of its, joins a group of
+/// the caller's session or leads one of its own. The process and its new group.
+pub fn regroup(table: &[Process], caller: u32, pid: u32, group: u32) -> Result<(u32, u32), i32> {
+    let pid = if pid == 0 { caller } else { pid };
+    let group = if group == 0 { pid } else { group };
+    if group > i32::MAX as u32 {
+        return Err(-22); // EINVAL
+    }
+    let (Some(me), Some(it)) = (process(table, caller), process(table, pid)) else { return Err(-3) };
+    if pid != caller && it.ppid != caller {
+        return Err(-3); // ESRCH
+    }
+    let known = group == pid || table.iter().any(|p| p.kin.group == group && p.kin.session == me.kin.session);
+    if it.kin.group != group && (it.kin.session != me.kin.session || it.kin.session == pid || !known) {
+        return Err(-1); // EPERM
+    }
+    Ok((pid, group))
+}
+/// Who takes the children of a process whose parent is `ppid`, as it ends: the
+/// nearest ancestor that said so (PR_SET_CHILD_SUBREAPER); 0: nobody.
+pub fn adopter(table: &[Process], ppid: u32) -> u32 {
+    core::iter::once(ppid).chain(ancestry(table, ppid)).find(|&p| process(table, p).is_some_and(|p| p.kin.reaper)).unwrap_or(0)
+}
+
+// ---- stopped processes (job control) ----
+//
+// SIGSTOP, or SIGTSTP, SIGTTIN or SIGTTOU with its default action, stops a
+// process: none of its threads runs, its waits are not served and its signals
+// stay pending until SIGCONT comes. SIGKILL ends it at once. syscall.rs
+// ("stops") suspends the threads; it is one of three reasons to hold an app
+// (lifecycle.rs `held`), and the app runs when there is none.
+
+/// A stopped process.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Stopped {
+    pub sig: u32,
+    /// Since when (ns).
+    pub since: u64,
+    /// The threads that ran then, suspended until SIGCONT; the others wait in
+    /// a call. None: still to be suspended, and its parent to be told.
+    pub threads: Option<Vec<usize>>,
+}
+
+/// SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU.
+pub const STOPS: u64 = 0xf << (SIGSTOP - 1);
+/// What sending `sig` takes from the pending signals of the process, whatever
+/// it does with it: a stop signal SIGCONT, and SIGCONT the stop signals.
+pub fn undoes(sig: u32) -> u64 {
+    if sig == SIGCONT {
+        STOPS
+    } else if bit(sig) & STOPS != 0 {
+        bit(SIGCONT)
+    } else {
+        0
+    }
+}
+
+/// Whether process group `group` is orphaned: none of its members has a parent
+/// in another group of the session, a shell that would let it go on. The
+/// terminal's stop signals do not stop its members (SIGSTOP does).
+pub fn orphaned(table: &[Process], group: u32) -> bool {
+    !table.iter().any(|p| p.kin.group == group && process(table, p.ppid).is_some_and(|parent| parent.kin.group != group && parent.kin.session == p.kin.session))
+}
+/// The groups process `gone` leaves orphaned by its end, among its own and
+/// those of its `children` (group and session): `table` is what is left, with
+/// the children's new parent. Their members get SIGHUP and SIGCONT if one of
+/// them is stopped, or nobody ever would let it go on.
+pub fn left_orphaned(table: &[Process], gone: &Process, children: &[Child]) -> Vec<u32> {
+    let mut groups = Vec::new();
+    let outside = process(table, gone.ppid).is_some_and(|parent| parent.kin.group != gone.kin.group && parent.kin.session == gone.kin.session);
+    let own = outside.then_some(gone.kin.group);
+    for group in own.into_iter().chain(children.iter().filter(|c| c.group != gone.kin.group && c.session == gone.kin.session).map(|c| c.group)) {
+        if !groups.contains(&group) && orphaned(table, group) {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+/// What becomes at SIGCONT of a call its thread waited in when the process stopped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AfterStop {
+    /// It waits on; a deadline that passed meanwhile ends it.
+    GoesOn,
+    /// It waits on for the time that was left when the stop came.
+    TimeStood,
+    /// It returns EINTR, with no handler run.
+    Ends,
+}
+/// The rule of Linux for call `nr` (`timed`: with a time limit; for a socket,
+/// its SO_RCVTIMEO or SO_SNDTIMEO), as signal(7) and its restarts have it:
+/// epoll_wait, sigtimedwait and a socket with a time limit end; ppoll, pselect
+/// and select start again with the time they wrote back; the others go on (so
+/// does a read of a socket with a time limit here; Linux ends it too).
+pub fn after_stop(nr: u32, timed: bool) -> AfterStop {
+    match nr {
+        252 | 346 | 177 | 421 => AfterStop::Ends,
+        285 | 366 | 289..=292 | 296 | 297 if timed => AfterStop::Ends,
+        142 | 335 | 336 | 413 | 414 if timed => AfterStop::TimeStood,
+        _ => AfterStop::GoesOn,
+    }
 }
 
 // ---- execve ----

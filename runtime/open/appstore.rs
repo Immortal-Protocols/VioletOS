@@ -1647,13 +1647,15 @@ pub fn read_bundle_slice(
     if let Some((a, z)) = super::bundle::sealed::widen(backing.first_sector, abs_start, want as u64) {
         use super::bundle::{sealed, CHUNK_SHIFT};
         let size = 1u64 << CHUNK_SHIFT;
-        let mut out = Vec::with_capacity(want);
+        let mut out = Vec::new();
+        out.try_reserve_exact(want).ok()?;
         let mut chunk = Vec::new();
         let mut c = a;
         while c < z {
             // Each chunk read and checked once while it is kept (sealed::KEPT).
             if sealed::kept_chunk(backing.first_sector, c).is_none() {
-                let mut bytes = Vec::with_capacity(size as usize);
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(size as usize).ok()?;
                 let (first, count) = (backing.first_sector + (c / 512) as u32, (size / 512) as u32);
                 let mut at = 0;
                 while at < count {
@@ -1683,7 +1685,8 @@ pub fn read_bundle_slice(
     let skip = (abs_start % 512) as usize;
     let total_read = skip + want;
     let total_secs = total_read.div_ceil(512) as u32;
-    let mut out = Vec::with_capacity(want);
+    let mut out = Vec::new();
+    out.try_reserve_exact(want).ok()?;
     let mut sec_done = 0u32;
     let mut skip_rem = skip;
     let mut chunk = Vec::new();

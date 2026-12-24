@@ -59,6 +59,37 @@ pub fn stat_to_aarch64(s: &[u8; STAT32]) -> [u8; STAT64] {
     d
 }
 
+/// `struct statx`, laid out alike in both ABIs. No birth time: the file
+/// systems here keep none, and the mask says so.
+pub const STATX: usize = 256;
+const STATX_BASIC_STATS: u64 = 0x7ff;
+/// What `stat64` holds (put_stat in syscall.rs) as a `struct statx`.
+pub fn stat_to_statx(s: &[u8; STAT32]) -> [u8; STATX] {
+    let g = |at, n| get(s, at, n).unwrap_or(0);
+    let mut d = [0u8; STATX];
+    put(&mut d, 0, 4, STATX_BASIC_STATS);
+    put(&mut d, 4, 4, g(56, 4)); // stx_blksize
+    put(&mut d, 16, 4, g(20, 4)); // stx_nlink
+    put(&mut d, 20, 4, g(24, 4)); // stx_uid
+    put(&mut d, 24, 4, g(28, 4)); // stx_gid
+    put(&mut d, 28, 2, g(16, 4)); // stx_mode
+    put(&mut d, 32, 8, g(96, 8)); // stx_ino
+    put(&mut d, 40, 8, g(48, 8)); // stx_size
+    put(&mut d, 48, 8, g(64, 8)); // stx_blocks
+    // atime, ctime and mtime: 64-bit seconds, 32-bit nanoseconds.
+    for (from, to) in [(72, 64), (88, 96), (80, 112)] {
+        put(&mut d, to, 8, g(from, 4) as u32 as i32 as i64 as u64);
+        put(&mut d, to + 8, 4, g(from + 4, 4));
+    }
+    // stat's st_rdev and st_dev as Linux packs them: eight bits of minor, twelve of major, the rest of minor.
+    for (from, to) in [(32, 128), (0, 136)] {
+        let dev = g(from, 8);
+        put(&mut d, to, 4, dev >> 8 & 0xfff);
+        put(&mut d, to + 4, 4, dev & 0xff | dev >> 12 & 0xf_ff00);
+    }
+    d
+}
+
 // ---- time and limits ----
 
 /// struct timeval / the old struct timespec with a `long` seconds field.

@@ -5,12 +5,15 @@
 //! need the real kernel: targets/qemu/test_system.py still runs the C, Rust
 //! and Go programs for those.
 use crate::open::front::Touched;
-use crate::open::signal::{self, SEGV_ACCERR, SEGV_MAPERR, SIGKILL, SIGSEGV, SIGSTOP};
+use crate::open::fs;
+use crate::open::lifecycle::State;
+use crate::open::signal::{self, SEGV_ACCERR, SEGV_MAPERR, SIGCONT, SIGKILL, SIGSEGV, SIGSTOP};
 use crate::open::vma::Access::{Read, Write};
 use crate::world::*;
 
 const CODE: u32 = 0x20d90;
 const HANDLER: u32 = 0x21000;
+const SIGTSTP: u32 = 20;
 
 fn phone() -> (World, usize) {
     let mut w = World::boot(Image::new().app("csig", "").app("cproc", ""));
@@ -80,6 +83,94 @@ fn sigkill_and_sigstop_cannot_be_caught() {
 }
 
 #[test]
+fn renameat2_replaces_nothing_when_told_so() {
+    let (mut w, i) = phone();
+    let mut p = w.app(i);
+    let at = i64::from(AT_FDCWD) as u64;
+    let mut rename = |from: &str, to: &str, flags: u64| {
+        assert_eq!((p.write_file("/data/csig.a", b"A"), p.write_file("/data/csig.b", b"B")), (Ok(()), Ok(())));
+        let (f, t) = (p.string(0, from), p.string(0x800, to));
+        let r = p.syscall64(276, [at, u64::from(f), at, u64::from(t), flags, 0]);
+        let kept = [p.read_file("/data/csig.a"), p.read_file("/data/csig.b")].map(|r| r.unwrap_or_default());
+        let _ = p.unlink("/data/csig.c");
+        (r as i32, kept)
+    };
+    let both = [b"A".to_vec(), b"B".to_vec()];
+    // RENAME_NOREPLACE: a taken name stays, a free one is given.
+    assert_eq!(rename("/data/csig.a", "/data/csig.b", 1), (crate::open::syscall::EEXIST, both.clone()));
+    assert_eq!(rename("/data/csig.none", "/data/csig.b", 1), (ENOENT, both.clone()));
+    assert_eq!(rename("/data/csig.a", "/data/csig.c", 1), (0, [vec![], b"B".to_vec()]));
+    // RENAME_EXCHANGE and the rest: not known, and nothing is lost.
+    for flags in [2, 3, 4, 1 << 31] {
+        assert_eq!(rename("/data/csig.a", "/data/csig.b", flags), (EINVAL, both.clone()), "{flags}");
+    }
+    assert_eq!(rename("/data/csig.a", "/data/csig.b", 0), (0, [vec![], b"A".to_vec()]));
+}
+
+#[test]
+fn an_empty_path_names_nothing() {
+    // `rm -r ""` of a static program removed the folder it stood in: it looks
+    // at "", lists it and removes it with unlinkat, whatever the call's number.
+    let (mut w, i) = phone();
+    let mut p = w.app(i);
+    assert_eq!((p.mkdir("/data/csig"), p.mkdir("/data/csig/in")), (Ok(0), Ok(0)));
+    assert_eq!((p.write_file("/data/csig/in/x", b"x"), p.mkdir("/data/csig/in/empty")), (Ok(()), Ok(0)));
+    for folder in ["/data/csig/in", "/data/csig/in/empty"] {
+        let (cd, name, none) = (p.string(0, folder), p.string(0x400, "new"), p.string(0x800, ""));
+        assert_eq!(p.syscall(12, [cd, 0, 0, 0, 0, 0]), 0);
+        let fd = p.open(".", O_RDONLY).unwrap() as u32;
+        // AArch32: stat64, lstat64, access, open, creat's flags, chdir, mkdir, unlink, rmdir, rename, truncate, truncate64.
+        for (n, args) in [
+            (195, [none, 0, 0, 0]), (196, [none, 0, 0, 0]), (33, [none, 0, 0, 0]), (5, [none, O_RDONLY, 0, 0]),
+            (5, [none, O_WRONLY | O_CREAT | O_TRUNC, 0o644, 0]), (12, [none, 0, 0, 0]), (39, [none, 0o755, 0, 0]),
+            (10, [none, 0, 0, 0]), (40, [none, 0, 0, 0]), (38, [none, name, 0, 0]), (38, [cd, none, 0, 0]),
+            (92, [none, 0, 0, 0]), (193, [none, 0, 0, 0]),
+        ] {
+            assert_eq!(p.syscall(n, [args[0], args[1], args[2], args[3], 0, 0]), ENOENT, "{n}");
+        }
+        // The *at calls by both numbers (openat, mkdirat, unlinkat, fstatat64, faccessat, renameat2), from the
+        // working directory, an open one and a descriptor nobody has: Linux looks at the path first.
+        for dir in [AT_FDCWD as u32, fd, 999] {
+            let (d, e, new) = (dir as i32 as i64 as u64, u64::from(none), u64::from(name));
+            for (n32, n64, args) in [
+                (322, 56, [d, e, u64::from(O_RDONLY), 0, 0]), (323, 34, [d, e, 0o755, 0, 0]), (328, 35, [d, e, 0, 0, 0]),
+                (328, 35, [d, e, 0x200, 0, 0]), (327, 0, [d, e, 0, 0, 0]), (334, 48, [d, e, 0, 0, 0]),
+                (382, 276, [d, e, d, new, 0]), (382, 276, [AT_FDCWD as i64 as u64, u64::from(cd), d, e, 0]),
+            ] {
+                assert_eq!(p.syscall(n32, [args[0] as u32, args[1] as u32, args[2] as u32, args[3] as u32, args[4] as u32, 0]), ENOENT, "{n32} {dir}");
+                if n64 == 0 { continue; } // newfstatat converts its answer, which this stand-in does not
+                assert_eq!(p.syscall64(n64, [args[0], args[1], args[2], args[3], args[4], 0]), i64::from(ENOENT), "{n64} {dir}");
+            }
+        }
+        // AArch64's own chdir and truncate.
+        for n in [49, 45] {
+            assert_eq!(p.syscall64(n, [u64::from(none), 0, 0, 0, 0, 0]), i64::from(ENOENT), "{n}");
+        }
+        assert_eq!(p.stat("."), Ok(0), "still in {folder}");
+        assert_eq!(p.stat(folder), Ok(0));
+    }
+    assert_eq!(p.read_file("/data/csig/in/x"), Ok(b"x".to_vec()));
+}
+
+#[test]
+fn a_working_directory_follows_its_folder_when_that_is_renamed() {
+    // mkdir a; cd a/in; mv a b; touch x; mkdir a: x is in b/in.
+    let (mut w, i) = phone();
+    let mut p = w.app(i);
+    for dir in ["/data/csig", "/data/csig/a", "/data/csig/a/in", "/data/csig/ab"] {
+        assert_eq!(p.mkdir(dir), Ok(0), "{dir}");
+    }
+    let cd = p.string(0, "/data/csig/a/in");
+    assert_eq!(p.syscall(12, [cd, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(p.rename("/data/csig/ab", "/data/csig/ac"), Ok(0), "another folder's name");
+    assert_eq!(p.rename("../../a", "../../b"), Ok(0));
+    assert_eq!(p.stat("."), Ok(0));
+    assert_eq!(p.mkdir("/data/csig/a"), Ok(0));
+    assert_eq!(p.write_file("x", b"x"), Ok(()));
+    assert_eq!(p.read_file("/data/csig/b/in/x"), Ok(b"x".to_vec()));
+}
+
+#[test]
 fn an_app_signals_itself_and_its_descendants_only() {
     // cproc: the kill rule, a child killed by a signal and its wait status.
     let (mut w, parent) = phone();
@@ -109,13 +200,61 @@ fn an_app_signals_itself_and_its_descendants_only() {
     let zombies = w.rt.apps[child].as_ref().unwrap().sig.children.clone();
     assert_eq!(zombies.len(), 1);
     assert_eq!(signal::child_code(zombies[0].status.unwrap()), (signal::CLD_KILLED, 15));
-    assert_eq!(signal::wait_pick(&zombies, -1, child_pid), Ok(Some(0)));
-    assert_eq!(signal::wait_pick(&[], -1, child_pid), Err(()), "ECHILD");
+    assert_eq!(signal::wait_pick(&zombies, -1, child_pid, signal::WEXITED), Ok(Some((0, 15))));
+    assert_eq!(signal::wait_pick(&[], -1, child_pid, signal::WEXITED), Err(()), "ECHILD");
     // SIGKILL ends a child whatever it handles.
     assert_eq!(w.app(child).sigaction(15, HANDLER, 0), Ok(0));
     assert_eq!(w.app(parent).kill(child_pid as i32, SIGKILL), Ok(0));
     assert!(!w.running(child));
     assert_eq!(w.logged(&format!("csig (pid {child_pid}) killed by signal 9")), 1);
+}
+
+#[test]
+fn a_stopped_child_waits_for_sigcont_and_its_parent_hears_each_change_once() {
+    // What a shell does with a job (jobtest against real Linux has the calls
+    // that waited and SIGCHLD; targets/qemu64/test-apps/abi64 the threads).
+    let (mut w, shell) = phone();
+    let job = w.fork(shell);
+    let pid = w.app(job).pid();
+    w.rt.apps[job].as_mut().unwrap().sig.kin.group = pid; // setpgid, as a shell makes a job
+    let any = signal::WUNTRACED | signal::WCONTINUED;
+    assert_eq!(w.app(shell).wait4(-1, any), Ok((0, 0)));
+    assert_eq!(w.app(shell).kill(pid as i32, SIGTSTP), Ok(0));
+    assert_eq!(w.app(shell).wait4(-1, 0), Ok((0, 0)), "not asked for");
+    assert_eq!(w.app(shell).wait4(pid as i32, any), Ok((pid, SIGTSTP << 8 | 0x7f)));
+    assert_eq!(w.app(shell).wait4(pid as i32, any), Ok((0, 0)), "once");
+    // Its signals wait for it, and neither the front nor a thaw lets it go on.
+    assert_eq!(w.app(job).sigaction(10, HANDLER, 0), Ok(0));
+    assert_eq!(w.app(shell).kill(pid as i32, 10), Ok(0));
+    w.front(None);
+    w.advance_secs(20);
+    assert_eq!(w.state(job), State::Frozen);
+    w.front(Some(shell));
+    w.advance_secs(1);
+    assert_eq!(w.state(job), State::Visible);
+    assert_eq!((w.app(job).delivered(), w.running(job)), (vec![], true));
+    assert_eq!(w.app(shell).kill(pid as i32, SIGCONT), Ok(0));
+    assert_eq!(w.app(job).delivered(), [(10, HANDLER)]);
+    assert_eq!(w.app(shell).wait4(-1, any), Ok((pid, 0xffff)));
+    // A group without a shell above it: only SIGSTOP stops its members.
+    let (top, alone) = (w.app(shell).pid(), w.fork(job));
+    let alone_pid = w.app(alone).pid();
+    w.rt.apps[alone].as_mut().unwrap().sig.kin = signal::Kin { group: alone_pid, session: alone_pid, ..Default::default() }; // setsid
+    assert_eq!(w.app(shell).kill(alone_pid as i32, SIGTSTP), Ok(0));
+    assert_eq!(w.app(job).wait4(-1, any), Ok((0, 0)));
+    assert_eq!(w.app(shell).kill(top as i32, SIGTSTP), Ok(0), "the shell itself, too");
+    assert!(w.rt.apps[shell].as_ref().unwrap().sig.stopped.is_none());
+    assert_eq!(w.app(shell).kill(alone_pid as i32, SIGSTOP), Ok(0));
+    assert_eq!(w.app(job).wait4(-1, any), Ok((alone_pid, SIGSTOP << 8 | 0x7f)));
+    // SIGTERM ends a stopped one when it goes on, SIGKILL at once.
+    assert_eq!(w.app(shell).kill(alone_pid as i32, 15), Ok(0));
+    assert!(w.running(alone));
+    assert_eq!(w.app(shell).kill(alone_pid as i32, SIGCONT), Ok(0));
+    assert_eq!(w.app(job).wait4(-1, any), Ok((alone_pid, 15)));
+    assert_eq!(w.app(shell).kill(pid as i32, SIGSTOP), Ok(0));
+    assert_eq!(w.app(shell).kill(pid as i32, SIGKILL), Ok(0));
+    assert_eq!(w.app(shell).wait4(-1, any), Ok((pid, SIGKILL)));
+    assert_eq!(w.app(shell).wait4(-1, any), Err(ECHILD));
 }
 
 #[test]
@@ -140,7 +279,7 @@ fn limits_from_signal_rs_hold_where_the_runtime_applies_them() {
     // most; a "#!" line that names nothing is refused.
     assert_eq!(signal::timer_ns(1_000), signal::TIMER_MIN);
     assert_eq!(signal::timer_ns(5_000_000), 5_000_000);
-    let kids: Vec<signal::Child> = (0..signal::MAX_CHILDREN as u32).map(|pid| signal::Child { pid, status: Some(0), exit_signal: 17 }).collect();
+    let kids: Vec<signal::Child> = (0..signal::MAX_CHILDREN as u32).map(|pid| signal::Child { pid, status: Some(0), exit_signal: 17, group: 0, session: 0, change: None, ran: [0; 2] }).collect();
     assert!(!signal::room_for_child(&kids) && signal::room_for_child(&kids[1..]));
     assert_eq!(signal::shebang(b"#!/bin/python3 -u\nprint(1)\n"), Some(Ok(("/bin/python3", Some("-u")))));
     assert_eq!(signal::shebang(b"#! \n"), Some(Err(())));

@@ -197,7 +197,7 @@ pub fn absent(who: &Who, path: &str) -> bool {
 }
 pub fn stat(who: &Who, path: &str) -> Option<Stat> {
     let r = about(STAT, who, path, "", &[], 0, &[]);
-    (r.op == 0).then(|| Stat { mode: word(&r, 0), size: wide(&r, 1), mtime: word(&r, 3), inode: wide(&r, 4) })
+    (r.op == 0).then(|| Stat { mode: word(&r, 0), size: wide(&r, 1), mtime: word(&r, 3), inode: wide(&r, 4), rdev: 0 })
 }
 /// At most `len` bytes from `offset`: None if it is not a file the app may read.
 pub fn read_at(who: &Who, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -217,6 +217,7 @@ fn about_read(r: Message, want: usize, out: &mut Vec<u8>) -> Option<usize> {
         return None;
     }
     let n = (r.value as usize).min(want).min(DATA_MAX);
+    out.try_reserve(n).ok()?;
     window(|win| out.extend_from_slice(&win[..n]));
     Some(n)
 }
@@ -225,8 +226,8 @@ pub fn read(who: &Who, path: &str) -> Option<Vec<u8>> {
     let size = stat(who, path).filter(|s| s.mode & S_IFMT != S_IFDIR)?.size;
     read_at(who, path, 0, usize::try_from(size).ok()?)
 }
-pub fn create(who: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
-    about(CREATE, who, path, "", &[], create as u32 | (truncate as u32) << 1, &[now]).op == 0
+pub fn create(who: &Who, path: &str, create: bool, truncate: bool, now: u32, mode: Option<u32>) -> bool {
+    about(CREATE, who, path, "", &[], create as u32 | (truncate as u32) << 1, &[now, bits(mode)]).op == 0
 }
 pub fn write_at(who: &Who, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<u64, i32> {
     let mut end = at;
@@ -247,8 +248,11 @@ pub fn write_at(who: &Who, path: &str, at: u64, append: bool, data: &[u8], now: 
 pub fn resize(who: &Who, path: &str, len: u64, now: u32) -> Result<(), i32> {
     result(&about(RESIZE, who, path, "", &[], 0, &[lo(len), hi(len), now])).map(|_| ())
 }
-pub fn mkdir(who: &Who, path: &str) -> Result<(), i32> {
-    result(&about(MKDIR, who, path, "", &[], 0, &[])).map(|_| ())
+pub fn mkdir(who: &Who, path: &str, mode: Option<u32>) -> Result<(), i32> {
+    result(&about(MKDIR, who, path, "", &[], 0, &[bits(mode)])).map(|_| ())
+}
+pub fn set_attr(who: &Who, path: &str, mode: Option<u32>, mtime: Option<u32>) -> Result<(), i32> {
+    result(&about(ATTR, who, path, "", &[], 0, &[bits(mode), mtime.is_some() as u32, mtime.unwrap_or(0)])).map(|_| ())
 }
 pub fn unlink(who: &Who, path: &str, dir: bool) -> Result<(), i32> {
     result(&about(UNLINK, who, path, "", &[], dir as u32, &[])).map(|_| ())

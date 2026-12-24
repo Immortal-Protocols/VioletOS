@@ -569,7 +569,8 @@ def main():
 # that the app cannot read or program the supervisor's timer (the EL0
 # physical timer, kernel/sel4/aarch64/ellis-timer.patch) while a sleep still
 # ends on time. On the four cores: a thread spinning in user code takes its
-# signal, fork while another thread writes copies one instant, and another
+# signal, a job with such a thread stops and goes on (SIGTSTP, SIGCONT), fork
+# while another thread writes copies one instant, and another
 # app's fsync with Storage does not hold this app's calls (Wait::Sync). targets/qemu/test_open_apps.py --arch aarch64 then drives Settings, Music
 # and a setting kept across a restart, and test_ladybird.py --arch aarch64 the browser.
 AARCH64_LAYERS = [
@@ -607,6 +608,21 @@ AARCH64_ABI = [
     "abi64: missing program refused true",
     "abi64: /data marker kept true read back true",
     "abi64: a thread spinning in user code took its signal true",
+    "abi64: a read of no bytes from an empty pipe returned 0",
+    "abi64: a thread waiting in a read took its signal 1 time and the read ended true",
+    "abi64: a child's end was the end of its output, and its SIGCHLD ran true",
+    "abi64: select waited for its time true, then saw the byte true",
+    "abi64: a pipe has a name true",
+    "abi64: modes made true, set true, a time true, a missing file refused true",
+    "abi64: a folder read again shows a new file true, an open text of /proc is as of now true",
+    "abi64: a supervisor leads its session true, found the orphan true, ended the group true",
+    "abi64: a job ran true, stopped true, stood still true, went on true, ended while stopped true",
+    "abi64: /proc gave the job time true, none while it was stopped true",
+    "abi64: an editor stopped its job true, and it went on true",
+    # (hellp, erased to hello; what it read; a ^C while it reads again.)
+    r'abi64: a program in a terminal said "24x80> hellp\u{8} \u{8}o\r\n\"hello\\n\"> ^C-1 Interrupted 1\r\n"',
+    # (Stopped by SIGTTIN and by ^Z's SIGTSTP; then the job reads its line and ends with 5.)
+    r'abi64: a shell in a terminal said "> ^Z> hello\r\n\"hello\\n\"\r\n0x157f 0x147f 0 0x500\r\n"',
     "abi64: fork while another thread writes: 5 of 5 children saw one instant",
     "re:abi64: another app's fsync took \\d+ ms, this app's slowest call \\d+ ms meanwhile: answered beside it true",
     "abi64: fault endpoint receive refused true",

@@ -10,7 +10,21 @@
 //! by its handler), and a sleep afterwards must still end on time.
 //! On more than one core: a thread spinning in user code takes a signal sent
 //! to it, fork copies while another thread writes as from one instant, and
-//! another app's fsync does not hold this app's calls.
+//! another app's fsync does not hold this app's calls. A thread waiting in a
+//! call takes its signal too, and one that comes with what the call waits for does
+//! not hide that. A supervisor (the program started again through
+//! /proc/self/exe, in a session of its own) finds what its command started
+//! through /proc and ends the group. A child with one thread spinning and one
+//! writing stops, goes on and ends while it is stopped, as a shell's job does;
+//! /proc says how long it ran. A program that stops its own group stops who
+//! started it. select waits for a pipe and for its time limit. A folder read from
+//! its start again shows what is new, and a text of /proc is as of its read.
+//! A program in a terminal of its own reads what is typed there and hears of its
+//! ^C; a shell there has a job that stops when it reads from behind, and by ^Z.
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::os::unix::thread::{JoinHandleExt, RawPthread};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,6 +48,21 @@ extern "C" {
     fn pthread_kill(t: RawPthread, sig: i32) -> i32;
     fn fork() -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn pipe(fds: *mut i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, len: usize) -> isize;
+    fn poll(fds: *mut i32, n: u64, timeout: i32) -> i32;
+    fn write(fd: i32, buf: *const std::ffi::c_void, len: usize) -> isize;
+    fn select(n: i32, read: *mut u64, write: *mut u64, except: *mut u64, limit: *mut i64) -> i32;
+    fn opendir(path: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn readdir(dir: *mut std::ffi::c_void) -> *const u8;
+    fn rewinddir(dir: *mut std::ffi::c_void);
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn setsid() -> i32;
+    fn umask(mask: u32) -> u32;
+    fn getsid(pid: i32) -> i32;
+    fn getpgid(pid: i32) -> i32;
+    fn prctl(option: i32, ...) -> i32;
+    fn ioctl(fd: i32, request: i32, ...) -> i32;
     fn _exit(code: i32) -> !;
 }
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -83,7 +112,6 @@ fn main() {
     // Another process with 192 KiB for /data (within its quota, a quarter
     // of the test volume): whether its fsync worked and how long it took, in µs.
     if std::env::args().nth(1).as_deref() == Some("syncer") {
-        use std::io::Write;
         let mut f = std::fs::File::create("/data/abi64.sync").expect("create");
         f.write_all(&vec![0x5a; 192 * 1024]).expect("write");
         let start = Instant::now();
@@ -108,6 +136,51 @@ fn main() {
         std::thread::sleep(Duration::from_millis(300));
         println!("survived");
         std::process::exit(0);
+    }
+    if std::env::args().nth(1).as_deref() == Some("supervise") {
+        supervise();
+    }
+    if std::env::args().nth(1).as_deref() == Some("leave") {
+        // Its child outlives it, and is the supervisor's then.
+        println!("{}", Command::new("/proc/self/exe").arg("wait").stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_or(0, |c| c.id()));
+        std::process::exit(0);
+    }
+    if std::env::args().nth(1).as_deref() == Some("job") {
+        use std::io::Write;
+        std::thread::spawn(|| loop {
+            std::hint::spin_loop();
+        });
+        while std::io::stdout().write_all(b"\n").is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if std::env::args().nth(1).as_deref() == Some("wait") {
+        std::thread::sleep(Duration::from_secs(20));
+        std::process::exit(0);
+    }
+    if std::env::args().nth(1).as_deref() == Some("starts-editor") {
+        let ended = Command::new("/proc/self/exe").arg("editor").status();
+        std::process::exit(ended.ok().and_then(|s| s.code()).map_or(1, |c| c + 1));
+    }
+    if std::env::args().nth(1).as_deref() == Some("editor") {
+        unsafe { kill(0, 20) };
+        std::process::exit(5);
+    }
+    if std::env::args().nth(1).as_deref() == Some("soon") {
+        std::thread::sleep(Duration::from_millis(100));
+        std::process::exit(0);
+    }
+    if std::env::args().nth(1).as_deref() == Some("shell") {
+        shell();
+    }
+    if std::env::args().nth(1).as_deref() == Some("reader") {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        println!("{line:?}");
+        std::process::exit(5);
+    }
+    if std::env::args().nth(1).as_deref() == Some("typed") {
+        typed();
     }
     unsafe {
         signal(10, on_usr1 as *const () as usize);
@@ -150,13 +223,22 @@ fn main() {
     // these bytes on the raw disk, where the encrypted volume must not show them.
     let marker = b"VIOLET-PLAINTEXT-MARKER-abi64-0123456789";
     let kept = std::fs::File::create("/data/abi64").and_then(|mut f| {
-        use std::io::Write;
         f.write_all(marker)?;
         f.sync_all()
     });
     let back = std::fs::read("/data/abi64").ok();
     println!("abi64: /data marker kept {} read back {}", kept.is_ok(), back.as_deref() == Some(&marker[..]));
     spinner();
+    waiter();
+    end_of_output();
+    selects();
+    files();
+    read_late();
+    let out = Command::new("/proc/self/exe").arg("supervise").output();
+    println!("abi64: {}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
+    stops();
+    println!("abi64: a program in a terminal said {:?}", in_a_terminal("typed", [b"hellp\x7fo\r", b"\x03"]).unwrap_or_else(|e| e.to_string()));
+    println!("abi64: a shell in a terminal said {:?}", in_a_terminal("shell", [b"a\x1a", b"hello\r"]).unwrap_or_else(|e| e.to_string()));
     fork_while_writing();
     sync_beside();
     let refused = |mode: &str, alive: &str| {
@@ -170,8 +252,10 @@ fn main() {
     // it alone maps (the emulator's host relay serves them: test_system.py
     // maps the name to an echo server on the Mac).
     let echo = std::net::TcpStream::connect("bridge-echo.test:7").and_then(|mut s| {
-        use std::io::{Read, Write};
         s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        if unsafe { read(s.as_raw_fd(), [0u8; 1].as_mut_ptr().cast(), 0) } != 0 {
+            return Err(std::io::Error::other("a read of no bytes waited for some"));
+        }
         s.write_all(b"through the bridge")?;
         let mut back = Vec::new();
         s.read_to_end(&mut back)?;
@@ -208,6 +292,281 @@ fn spinner() {
     }
     let took = start.elapsed().as_millis();
     println!("abi64: a thread spinning in user code took its signal {} ({} ms)", t.is_finished(), took);
+}
+
+/// select on an empty pipe ends with its time and leaves no descriptor in the
+/// set; with a byte in the pipe it answers at once (runtime/open/select.rs).
+fn selects() {
+    let mut ends = [0i32; 2];
+    unsafe { pipe(ends.as_mut_ptr()) };
+    let ask = || {
+        let (mut set, mut limit) = ([0u64; 16], [0i64, 50_000]); // fd_set, struct timeval
+        set[ends[0] as usize / 64] = 1 << (ends[0] % 64);
+        let start = Instant::now();
+        let n = unsafe { select(ends[0] + 1, set.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), limit.as_mut_ptr()) };
+        (n, set.iter().map(|w| w.count_ones()).sum::<u32>(), start.elapsed() >= Duration::from_millis(50))
+    };
+    let empty = ask();
+    unsafe { write(ends[1], [1u8].as_ptr().cast(), 1) };
+    let full = ask();
+    println!("abi64: select waited for its time {}, then saw the byte {}", empty == (0, 0, true), (full.0, full.1) == (1, 1));
+}
+
+/// What programs expect of files. A pipe opened by the name of its
+/// descriptor is the same pipe (runtime/open/paths.rs).
+fn files() {
+    let mut ends = [0i32; 2];
+    unsafe { pipe(ends.as_mut_ptr()) };
+    let name = |fd: i32| format!("/dev/fd/{fd}");
+    let wrote = std::fs::OpenOptions::new().write(true).open(name(ends[1])).and_then(|mut f| f.write_all(b"through its name"));
+    let mut got = [0u8; 16];
+    let read = std::fs::File::open(name(ends[0])).and_then(|mut f| f.read_exact(&mut got));
+    let says = std::fs::read_link(name(ends[0])).is_ok_and(|l| l.to_string_lossy().starts_with("pipe:["));
+    println!("abi64: a pipe has a name {}", wrote.is_ok() && read.is_ok() && says && &got == b"through its name");
+    // The umask counts, a mode and a time are kept, and nothing is said of a file that is not there.
+    let mode = |p: &str| std::fs::metadata(p).map_or(0, |m| m.mode() & 0o7777);
+    let old = unsafe { umask(0o077) };
+    let made = std::fs::write("/tmp/abi64.mode", "").is_ok() && mode("/tmp/abi64.mode") == 0o600;
+    unsafe { umask(old) };
+    let then = std::fs::File::options().write(true).open("/tmp/abi64.mode").and_then(|f| f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1000)));
+    let set = std::fs::set_permissions("/tmp/abi64.mode", std::fs::Permissions::from_mode(0o741)).is_ok() && mode("/tmp/abi64.mode") == 0o741;
+    let time = then.is_ok() && std::fs::metadata("/tmp/abi64.mode").is_ok_and(|m| m.mtime() == 1000);
+    let none = std::fs::set_permissions("/tmp/abi64.none", std::fs::Permissions::from_mode(0o600)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    println!("abi64: modes made {made}, set {set}, a time {time}, a missing file refused {none}");
+}
+
+/// An open folder and an open text of /proc, read a while after the open.
+fn read_late() {
+    let _ = std::fs::remove_file("/tmp/abi64.new");
+    let folder = unsafe { opendir(c"/tmp".as_ptr()) };
+    let found = || loop {
+        let entry = unsafe { readdir(folder) };
+        if entry.is_null() {
+            return false;
+        }
+        // struct dirent: d_name at 19.
+        if unsafe { std::ffi::CStr::from_ptr(entry.add(19).cast()) } == c"abi64.new" {
+            return true;
+        }
+    };
+    let before = found();
+    let _ = std::fs::write("/tmp/abi64.new", b"x");
+    unsafe { rewinddir(folder) };
+    let after = found();
+    let seconds = |file: std::io::Result<std::fs::File>| -> f64 {
+        let mut text = String::new();
+        let _ = file.and_then(|mut f| f.read_to_string(&mut text));
+        text.split(' ').next().and_then(|s| s.parse().ok()).unwrap_or(0.0)
+    };
+    let early = std::fs::File::open("/proc/uptime");
+    std::thread::sleep(Duration::from_millis(300));
+    let (late, now) = (seconds(early), seconds(std::fs::File::open("/proc/uptime")));
+    println!("abi64: a folder read again shows a new file {}, an open text of /proc is as of now {}", !before && after, late > 0.0 && now - late < 0.2);
+}
+
+/// A thread waiting in a read that nothing will answer takes a signal sent to
+/// it: the handler runs and the read ends with EINTR (syscall.rs `interrupt`).
+/// A read of no bytes does not wait at all.
+fn waiter() {
+    let mut ends = [0i32; 2];
+    let act = SigAction { flags: 0, ..handler(on_usr1 as *const () as usize) };
+    unsafe {
+        sigaction(10, &act, std::ptr::null_mut());
+        pipe(ends.as_mut_ptr());
+    }
+    let from = ends[0];
+    println!("abi64: a read of no bytes from an empty pipe returned {}", unsafe { read(from, [0u8; 1].as_mut_ptr().cast(), 0) });
+    let before = HITS.load(Ordering::SeqCst);
+    let t = std::thread::spawn(move || {
+        let got = unsafe { read(from, [0u8; 1].as_mut_ptr().cast(), 1) };
+        (got, std::io::Error::last_os_error().kind())
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    unsafe { pthread_kill(t.as_pthread_t(), 10) };
+    let start = Instant::now();
+    while !t.is_finished() && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ended = t.is_finished() && t.join().is_ok_and(|r| r == (-1, std::io::ErrorKind::Interrupted));
+    println!("abi64: a thread waiting in a read took its signal {} time and the read ended {}", HITS.load(Ordering::SeqCst) - before, ended);
+}
+
+/// The end of a child ends the read that waits for its output, and sends
+/// SIGCHLD: the read has seen that end, and the handler has run.
+fn end_of_output() {
+    let act = SigAction { flags: 0, ..handler(on_usr1 as *const () as usize) };
+    let before = HITS.load(Ordering::SeqCst);
+    unsafe { sigaction(17, &act, std::ptr::null_mut()) };
+    let child = Command::new("/proc/self/exe").arg("soon").stdout(Stdio::piped()).spawn();
+    let got = child.map(|mut c| {
+        let from = c.stdout.take().map_or(-1, |o| o.into_raw_fd());
+        let got = unsafe { read(from, [0u8; 1].as_mut_ptr().cast(), 1) };
+        (got, HITS.load(Ordering::SeqCst) - before, c.wait().is_ok())
+    });
+    unsafe { signal(17, 0) };
+    println!("abi64: a child's end was the end of its output, and its SIGCHLD ran {}", got.is_ok_and(|g| g == (0, 1, true)));
+}
+
+/// What fx (github.com/vercel-labs/fx) does around a shell command, and
+/// others like it: a session of its own, orphans kept (PR_SET_CHILD_SUBREAPER),
+/// /proc to find what the command started, and one kill for the group.
+fn supervise() -> ! {
+    let me = std::process::id() as i32;
+    let mut keeps = 0i32;
+    let own = unsafe { setsid() == me && getsid(0) == me && getpgid(0) == me && prctl(36, 1usize) == 0 && prctl(37, &mut keeps as *mut i32) == 0 && keeps == 1 };
+    let left = Command::new("/proc/self/exe").arg("leave").output();
+    let orphan: i32 = left.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or(0);
+    // pid (name) state ppid group session
+    let stat = std::fs::read_to_string(format!("/proc/{orphan}/stat")).unwrap_or_default();
+    let fields: Vec<i32> = stat.rsplit(") ").next().unwrap_or("").split(' ').skip(1).take(3).filter_map(|f| f.parse().ok()).collect();
+    let children = std::fs::read_to_string(format!("/proc/{me}/task/{me}/children")).unwrap_or_default();
+    let found = fields == [me, me, me] && children.trim() == orphan.to_string();
+    unsafe { signal(15, 1) }; // SIG_IGN: the signal is for the rest of the group
+    let sent = unsafe { kill(-me, 15) };
+    let mut status = 0;
+    let reaped = unsafe { waitpid(orphan, &mut status, 0) } == orphan;
+    println!("a supervisor leads its session {own}, found the orphan {found}, ended the group {}", sent == 0 && reaped && status == 15);
+    std::process::exit(0);
+}
+
+/// A job: one thread that never makes a system call, one that writes a byte
+/// every 5 ms. The threads of a stopped one run on no core (syscall.rs
+/// `settle_stops`), and its timed waits are not answered.
+fn stops() {
+    const WUNTRACED: i32 = 2;
+    const WCONTINUED: i32 = 8;
+    let Ok(mut job) = Command::new("/proc/self/exe").arg("job").stdout(Stdio::piped()).process_group(0).spawn() else {
+        return println!("abi64: no job");
+    };
+    let (pid, mut out) = (job.id() as i32, job.stdout.take().unwrap());
+    // How many times the job wrote in the next 100 ms.
+    let mut ticks = || {
+        let mut b = [0u8; 256];
+        let (mut n, end) = (0, Instant::now() + Duration::from_millis(100));
+        while Instant::now() < end {
+            let mut p = [out.as_raw_fd(), 1]; // struct pollfd { fd, events: POLLIN, revents }
+            if unsafe { poll(p.as_mut_ptr(), 1, 10) } == 1 {
+                n += out.read(&mut b).unwrap_or(0);
+            }
+        }
+        n
+    };
+    let wait = |options: i32| {
+        let mut status = -1;
+        (unsafe { waitpid(pid, &mut status, options) } == pid).then_some(status)
+    };
+    let state = || std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| s.rsplit(") ").next()?.chars().next());
+    // Its time in user code, in ticks (/proc/PID/stat's 14th field).
+    let time = || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        stat.rsplit(") ").next().and_then(|s| s.split(' ').nth(11)?.parse::<u64>().ok()).unwrap_or(0)
+    };
+    let ran = ticks() > 0;
+    unsafe { kill(-pid, 20) }; // SIGTSTP, as Ctrl-Z sends it
+    let stopped = wait(WUNTRACED) == Some(20 << 8 | 0x7f) && state() == Some('T');
+    ticks(); // what it wrote before the stop
+    let used = time();
+    let still = ticks() == 0;
+    let stood = time() == used;
+    unsafe { kill(-pid, 18) }; // SIGCONT, as fg and bg send it
+    let went_on = wait(WCONTINUED) == Some(0xffff) && ticks() > 0;
+    unsafe { kill(pid, 19) }; // SIGSTOP
+    let again = wait(WUNTRACED) == Some(19 << 8 | 0x7f);
+    let _ = job.kill();
+    let ended = wait(WUNTRACED | WCONTINUED) == Some(9);
+    println!("abi64: a job ran {ran}, stopped {stopped}, stood still {still}, went on {went_on}, ended while stopped {}", again && ended);
+    println!("abi64: /proc gave the job time {}, none while it was stopped {stood}", used > 0);
+    // An editor stops its job by kill(0, SIGTSTP), and with it the program that waits for it there.
+    let Ok(job) = Command::new("/proc/self/exe").arg("starts-editor").process_group(0).spawn() else { return };
+    let pid = job.id() as i32;
+    let wait = |options: i32| {
+        let mut status = -1;
+        (unsafe { waitpid(pid, &mut status, options) } == pid).then_some(status)
+    };
+    let stopped = wait(WUNTRACED) == Some(20 << 8 | 0x7f);
+    unsafe { kill(-pid, 18) };
+    println!("abi64: an editor stopped its job {stopped}, and it went on {}", wait(0) == Some(6 << 8));
+}
+
+/// A terminal (runtime/open/pty.rs) and this program started in it as `what`:
+/// what comes out at the master until it has ended. Each "> " there gets the
+/// next `keys`.
+fn in_a_terminal(what: &str, keys: [&[u8]; 2]) -> std::io::Result<String> {
+    let mut master = std::fs::File::options().read(true).write(true).open("/dev/ptmx")?;
+    let (unlock, mut number, size) = (0i32, 0i32, [24u16, 80, 0, 0]);
+    unsafe {
+        ioctl(master.as_raw_fd(), 0x4004_5431, &unlock); // TIOCSPTLCK
+        ioctl(master.as_raw_fd(), 0x8004_5430u32 as i32, &mut number); // TIOCGPTN
+        ioctl(master.as_raw_fd(), 0x5414, &size); // TIOCSWINSZ
+    }
+    let mut child = {
+        // (This program's own hold on the slave ends with the block.)
+        let slave = std::fs::File::options().read(true).write(true).custom_flags(0o400).open(format!("/dev/pts/{number}"))?; // O_NOCTTY
+        Command::new("/proc/self/exe").arg(what).stdin(slave.try_clone()?).stdout(slave.try_clone()?).stderr(slave).spawn()?
+    };
+    let (mut said, mut buf) = (Vec::new(), [0u8; 256]);
+    let mut keys = keys.into_iter();
+    // (The end of a terminal is EIO.)
+    while let Ok(n) = master.read(&mut buf) {
+        said.extend(&buf[..n]);
+        if said.ends_with(b"> ") {
+            std::thread::sleep(Duration::from_millis(100)); // Until it waits in its read.
+            master.write_all(keys.next().unwrap_or(b"\x04"))?;
+        }
+    }
+    child.wait()?;
+    Ok(String::from_utf8_lossy(&said).into_owned())
+}
+/// The program in it, in a session of its own: the terminal's size, the line
+/// it reads, and what ends its next read.
+fn typed() -> ! {
+    let mut size = [0u16; 4];
+    let act = SigAction { flags: 0, ..handler(on_usr1 as *const () as usize) };
+    unsafe {
+        sigaction(2, &act, std::ptr::null_mut());
+        setsid();
+        ioctl(0, 0x540e, 0); // TIOCSCTTY
+        ioctl(0, 0x5413, &mut size); // TIOCGWINSZ
+    }
+    let mut line = String::new();
+    print!("{}x{}> ", size[0], size[1]);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stdin().read_line(&mut line);
+    print!("{line:?}> ");
+    let _ = std::io::stdout().flush();
+    let got = unsafe { read(0, [0u8; 1].as_mut_ptr().cast(), 1) };
+    let why = std::io::Error::last_os_error().kind();
+    println!("{got} {why:?} {}", HITS.load(Ordering::SeqCst));
+    std::process::exit(0);
+}
+/// A shell in it, with a job that reads a line: from behind that stops it, and
+/// in front ^Z does. Then it has its line.
+fn shell() -> ! {
+    unsafe {
+        setsid();
+        ioctl(0, 0x540e, 0); // TIOCSCTTY
+        signal(22, 1); // SIGTTOU: SIG_IGN, to take the terminal back
+    }
+    let Ok(job) = Command::new("/proc/self/exe").arg("reader").process_group(0).spawn() else { std::process::exit(1) };
+    let (job, me) = (job.id() as i32, std::process::id() as i32);
+    let wait = || {
+        let mut status = -1;
+        unsafe { waitpid(job, &mut status, 2) }; // WUNTRACED
+        status
+    };
+    let fg = || unsafe {
+        ioctl(0, 0x5410, &job); // TIOCSPGRP
+        kill(-job, 18);
+        print!("> ");
+        let _ = std::io::stdout().flush();
+    };
+    let behind = wait();
+    fg();
+    let typed = wait();
+    let back = unsafe { ioctl(0, 0x5410, &me) };
+    fg();
+    println!("{behind:#x} {typed:#x} {back} {:#x}", wait());
+    std::process::exit(0);
 }
 
 /// fork while another thread writes two words a megabyte apart, the first

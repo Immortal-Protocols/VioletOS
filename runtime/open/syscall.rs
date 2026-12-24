@@ -7,12 +7,13 @@
 //! the svc address minus 4 in either instruction set, so the reply sets
 //! FaultIP four bytes on: the instruction after the svc.
 use super::abi::*;
+use super::arch::compat;
 use super::device::{Kind, OpenFile, BUFFER_BYTES, HEIGHT, STRIDE, WIDTH};
 use super::fs::{self, S_IFCHR, S_IFDIR, S_IFMT};
 use super::policy::{AccessMode, Action};
 use super::sys::{self, MR_CPSR, MR_FAULT_IP};
 use super::vma::Va;
-use super::{FileRef, Log, Runtime, Wait};
+use super::{account, heap, pipe, select, FileRef, Log, Runtime, Wait};
 use super::signal::{self, Info};
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -45,22 +46,29 @@ pub const EPIPE: i32 = -32;
 pub const ERANGE: i32 = -34;
 pub const ENOSYS: i32 = -38;
 pub const ENOTEMPTY: i32 = -39;
+pub const ELOOP: i32 = -40;
 pub const ETIMEDOUT: i32 = -110;
 pub const ENETDOWN: i32 = -100;
+/// What uname and /proc/version say: system, node, release and version.
+pub const UNAME: [&str; 4] = ["Linux", "violet", "6.1.0-violetos", "#1 VioletOS open runtime"];
 pub const EBUSY: i32 = -16;
 pub const EAFNOSUPPORT: i32 = -97;
+/// Descriptors a process may have, numbered below this (RLIMIT_NOFILE).
+pub const MAX_FDS: usize = 1024;
 
-const AT_FDCWD: i32 = -100;
-const O_ACCMODE: u32 = 3;
-const O_CREAT: u32 = 0o100;
+pub(super) const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+pub(super) const AT_FDCWD: i32 = -100;
+pub(super) const O_ACCMODE: u32 = 3;
+pub(super) const O_CREAT: u32 = 0o100;
 const O_EXCL: u32 = 0o200;
-const O_TRUNC: u32 = 0o1000;
+pub(super) const O_TRUNC: u32 = 0o1000;
 const O_APPEND: u32 = 0o2000;
-const O_NONBLOCK: u32 = 0o4000;
-const O_DIRECTORY: u32 = 0o40000; // ARM's value.
+pub(super) const O_NONBLOCK: u32 = 0o4000;
+pub(super) const O_DIRECTORY: u32 = 0o40000; // ARM's value.
+const O_NOFOLLOW: u32 = 0o100000; // ARM's value.
 const CLONE_VM: u32 = 0x100;
 const CLONE_VFORK: u32 = 0x4000;
-const O_CLOEXEC: u32 = 0o2000000;
+pub(super) const O_CLOEXEC: u32 = 0o2000000;
 const CLONE_SETTLS: u32 = 0x80000;
 const CLONE_PARENT_SETTID: u32 = 0x100000;
 const CLONE_CHILD_CLEARTID: u32 = 0x200000;
@@ -201,6 +209,28 @@ fn address_answer(va: Va) -> Outcome {
     sys::set_result(va as u32, va);
     Done(va as u32 as i32)
 }
+/// May a file with this mode be run? (Root may what anybody may.)
+fn runs(mode: u32) -> bool {
+    mode & S_IFMT != fs::S_IFREG || mode & 0o111 != 0
+}
+/// AArch32's `struct stat64`, which the AArch64 `struct stat` and `struct statx` are made from (compat.rs).
+fn stat64(st: fs::Stat) -> [u8; compat::STAT32] {
+    let mut b = [0u8; compat::STAT32];
+    b[..8].copy_from_slice(&1u64.to_le_bytes());
+    b[12..16].copy_from_slice(&(st.inode as u32).to_le_bytes());
+    b[16..20].copy_from_slice(&st.mode.to_le_bytes());
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[32..36].copy_from_slice(&st.rdev.to_le_bytes());
+    b[48..56].copy_from_slice(&st.size.to_le_bytes());
+    b[56..60].copy_from_slice(&4096u32.to_le_bytes());
+    b[64..72].copy_from_slice(&((st.size + 511) / 512).to_le_bytes());
+    for at in [72usize, 80, 88] {
+        b[at..at + 4].copy_from_slice(&st.mtime.to_le_bytes());
+    }
+    b[96..104].copy_from_slice(&st.inode.to_le_bytes());
+    b
+}
+
 impl Runtime {
     pub fn syscall(&mut self, i: usize, slot: usize, mrs: &[u32; 16]) {
         let mut saved = [0u32; 9];
@@ -208,6 +238,7 @@ impl Runtime {
         saved[8] = mrs[MR_FAULT_IP].wrapping_add(4);
         let number = mrs[7];
         self.meter.current = number;
+        let life = self.ended[i];
         // Apply any pending VM snapshot resume entropy + wall clock before any
         // syscall (getrandom, clock_gettime, /dev/urandom) executes.
         self.poll_resume_info();
@@ -282,6 +313,13 @@ impl Runtime {
             if let Done(r) = o { self.shield_after(i, number, mrs[0] as i32, r); }
             self.note_cloexec(i, number, mrs, o)
         };
+        // The signals this call sent by a terminal (^C typed at its master, a
+        // new window size) or by the end of a process: its own end it too (`finish`).
+        self.tty_pass();
+        self.orphans_pass();
+        if self.ended[i] != life {
+            return;
+        }
         self.finish(i, slot, mrs, saved, outcome);
         if swapped {
             self.vfork_swap(i, slot);
@@ -296,6 +334,10 @@ impl Runtime {
         }
         TOLD.store(now, core::sync::atomic::Ordering::Relaxed);
         let Some(a) = self.apps[i].as_ref() else { return };
+        // (A terminal's end is an EIO that programs wait for.)
+        if self.file(i, fd).is_some_and(|f| matches!(f.borrow().kind, Kind::Tty { .. })) {
+            return;
+        }
         let path = match self.file(i, fd).map(|f| f.borrow().kind.clone_path()) {
             Some(Some(p)) => p,
             _ => String::new(),
@@ -310,12 +352,19 @@ impl Runtime {
         let vfork_child = app.threads.get(slot).is_some_and(|t| t.sig.vfork.is_some());
         let outcome = match outcome {
             // A vfork child's descriptors are only its own while it calls: it may not wait on one.
-            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. }) => Done(EAGAIN),
+            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Again | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. }) => Done(EAGAIN),
             o => o,
         };
         match outcome {
             Done(r) => {
                 saved[0] = r as u32;
+                if let Some(t) = self.apps[i].as_mut().and_then(|a| a.threads.get_mut(slot)) {
+                    t.sig.waited();
+                }
+                if self.stops_here(i, slot) {
+                    // The answer waits for SIGCONT with it.
+                    return self.keep_call(i, slot, saved, Wait::Held { result: r }, None);
+                }
                 if !self.deliverable(i, slot) {
                     return sys::reply(&saved);
                 }
@@ -333,22 +382,27 @@ impl Runtime {
                         return;
                     }
                 }
-                let reply = self.k.slot();
-                if sys::save_caller(reply).is_err() || (sys::mcs() && self.k.refill_reply().is_err()) {
-                    self.k.release(reply);
-                    saved[0] = EAGAIN as u32;
-                    sys::reply(&saved);
-                    return;
-                }
-                let t = &mut self.apps[i].as_mut().unwrap().threads[slot];
-                t.saved = saved;
-                t.reply = Some(reply);
-                t.wait = Some(wait);
-                t.deadline = deadline;
-                self.file_wait(i, slot);
+                self.keep_call(i, slot, saved, wait, deadline);
             }
             Gone => {}
         }
+    }
+    /// The call being served waits: its reply is kept until it is answered (mod.rs `wake`).
+    fn keep_call(&mut self, i: usize, slot: usize, mut saved: [u32; 9], wait: Wait, deadline: Option<u64>) {
+        let reply = self.k.slot();
+        if sys::save_caller(reply).is_err() || (sys::mcs() && self.k.refill_reply().is_err()) {
+            self.k.release(reply);
+            self.apps[i].as_mut().unwrap().threads[slot].sig.waited();
+            saved[0] = if let Wait::Held { result } = wait { result } else { EAGAIN } as u32;
+            sys::reply(&saved);
+            return;
+        }
+        let t = &mut self.apps[i].as_mut().unwrap().threads[slot];
+        t.saved = saved;
+        t.reply = Some(reply);
+        t.wait = Some(wait);
+        t.deadline = deadline;
+        self.file_wait(i, slot);
     }
 
     // ---- app memory helpers ----
@@ -363,7 +417,7 @@ impl Runtime {
         let app = self.apps[i].as_mut().unwrap();
         app.space.write(&mut self.k, &mut self.pool, va, data)
     }
-    fn rd32(&mut self, i: usize, va: Va) -> Option<u32> {
+    pub(super) fn rd32(&mut self, i: usize, va: Va) -> Option<u32> {
         let app = self.apps[i].as_mut()?;
         app.space.read_u32(&mut self.k, &mut self.pool, va)
     }
@@ -379,51 +433,48 @@ impl Runtime {
     fn wr32(&mut self, i: usize, va: Va, v: u32) -> bool {
         self.wr(i, va, &v.to_le_bytes())
     }
-    fn rstr(&mut self, i: usize, va: Va) -> Option<String> {
+    pub(super) fn rstr(&mut self, i: usize, va: Va) -> Option<String> {
         let app = self.apps[i].as_mut()?;
         app.space.read_string(&mut self.k, &mut self.pool, va, 4096)
     }
     pub(super) fn file(&self, i: usize, fd: i32) -> Option<FileRef> {
         self.apps[i].as_ref()?.fds.get(fd as usize)?.clone()
     }
-    fn install(&mut self, i: usize, f: OpenFile, from: usize) -> i32 {
-        let app = self.apps[i].as_mut().unwrap();
-        let file = Rc::new(RefCell::new(f));
-        for (n, slot) in app.fds.iter_mut().enumerate().skip(from) {
-            if slot.is_none() {
-                *slot = Some(file);
-                return n as i32;
-            }
-        }
-        if app.fds.len() >= 1024 {
-            return EMFILE;
-        }
-        while app.fds.len() < from {
-            app.fds.push(None);
-        }
-        app.fds.push(Some(file));
-        app.fds.len() as i32 - 1
+    pub(super) fn install(&mut self, i: usize, f: OpenFile, from: usize) -> i32 {
+        self.install_ref(i, Rc::new(RefCell::new(f)), from)
     }
-    /// An absolute path for `path` relative to `dirfd` (or the working directory).
-    fn at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<String, i32> {
-        let path = self.rstr(i, path_ptr).ok_or(EFAULT)?;
-        let base = if path.starts_with('/') || dirfd == AT_FDCWD {
-            self.apps[i].as_ref().unwrap().cwd.clone()
-        } else {
-            let f = self.file(i, dirfd).ok_or(EBADF)?;
-            let f = f.borrow();
-            match &f.kind {
-                Kind::Dir { path, .. } | Kind::File { path } => path.clone(),
-                _ => return Err(ENOTDIR),
-            }
-        };
-        let path = fs::normalize(&base, &path);
-        trace_path(&path);
-        // The passcode record is the runtime's alone (trusted_ui.rs).
-        if super::trusted_ui::private_path(&path) {
-            return Err(ENOENT);
+    /// `f` makes or fills the file `path`. One that is kept here stays when the
+    /// app has ended, so the files pay for it (account.rs), and what `grows` is
+    /// ENOSPC once they hold all they may.
+    fn filed<R>(&mut self, path: &str, grows: impl FnOnce(&super::vfs::Files) -> bool, f: impl FnOnce(&mut super::vfs::Files) -> Result<R, i32>) -> Result<R, i32> {
+        if !super::vfs::here(path) {
+            return f(&mut self.fs);
         }
+        heap::paid_by(account::FILES, || if heap::full() && grows(&self.fs) { Err(super::vma::ENOSPC) } else { f(&mut self.fs) })
+    }
+    /// The absolute path a call names, where its links lead (paths.rs).
+    fn at(&mut self, i: usize, dirfd: i32, path_ptr: Va) -> Result<String, i32> {
+        self.name_at(i, dirfd, path_ptr, true)
+    }
+    /// `at`; without `whole`, a link that is the last part is the thing meant (lstat, unlink, rename).
+    fn name_at(&mut self, i: usize, dirfd: i32, path_ptr: Va, whole: bool) -> Result<String, i32> {
+        let path = self.named(i, dirfd, path_ptr, whole)?;
+        trace_path(&path);
         Ok(path)
+    }
+    /// The folder that paths from `dirfd` begin at.
+    pub(super) fn folder(&self, i: usize, dirfd: i32) -> Result<String, i32> {
+        if dirfd == AT_FDCWD {
+            return Ok(self.apps[i].as_ref().unwrap().cwd.clone());
+        }
+        match &self.file(i, dirfd).ok_or(EBADF)?.borrow().kind {
+            Kind::Dir { path, .. } | Kind::File { path } => Ok(path.clone()),
+            _ => Err(ENOTDIR),
+        }
+    }
+    /// AT_EMPTY_PATH with an empty path: the call is about its descriptor.
+    pub(super) fn on_fd(&mut self, i: usize, flags: u32, path_ptr: Va) -> bool {
+        flags & 0x1000 != 0 && self.rstr(i, path_ptr).is_some_and(|s| s.is_empty())
     }
     fn timespec(&mut self, i: usize, ptr: Va, time64: bool) -> Option<u64> {
         if time64 {
@@ -467,6 +518,11 @@ impl Runtime {
         let a = [m[0], m[1], m[2], m[3], m[4], m[5], m[6]];
         let v = vargs(m);
         let tid = self.apps[i].as_ref().unwrap().threads[slot].tid;
+        if matches!(n, 3 | 4 | 54) {
+            if let Some(o) = self.tty_behind(i, slot, n, a[0] as i32, a[1]) {
+                return o;
+            }
+        }
         match n {
             // ---- process and threads ----
             1 | 248 if self.apps[i].as_ref().unwrap().threads[slot].sig.vfork.is_some() => {
@@ -485,7 +541,7 @@ impl Runtime {
             11 | 387 => {
                 let (dirfd, path, argv, envp) = if n == 11 { (AT_FDCWD, v[0], v[1], v[2]) } else { (a[0] as i32, v[1], v[2], v[3]) };
                 // execveat(fd, "", ..., AT_EMPTY_PATH) runs the open file itself.
-                let p = if n == 387 && a[4] & 0x1000 != 0 && self.rstr(i, path).is_some_and(|s| s.is_empty()) {
+                let p = if n == 387 && self.on_fd(i, a[4], path) {
                     match self.file(i, dirfd).map(|f| match &f.borrow().kind { Kind::File { path } => Some(path.clone()), _ => None }) {
                         Some(Some(p)) => p,
                         _ => return Done(EBADF),
@@ -495,20 +551,37 @@ impl Runtime {
                 };
                 self.execve(i, slot, p, argv, envp)
             }
-            114 => self.wait4(i, slot, a[0] as i32, v[1], a[2], v[3], None),
+            114 => match signal::wait_options(a[2], false) {
+                Some(options) => self.wait4(i, slot, a[0] as i32, v[1], options, v[3], None),
+                None => Done(EINVAL),
+            },
             280 => {
                 // waitid(idtype, id, infop, options, rusage): P_ALL, P_PID, P_PGID.
                 let pid = match a[0] { 0 => -1, 1 => a[1] as i32, 2 => -(a[1] as i32), _ => return Done(EINVAL) };
-                if a[3] & 4 == 0 { return Done(EINVAL); } // only WEXITED is reported
-                self.wait4(i, slot, pid, 0, a[3], v[4], Some(v[2]))
+                let Some(options) = signal::wait_options(a[3], true) else { return Done(EINVAL) };
+                self.wait4(i, slot, pid, 0, options, v[4], Some(v[2]))
             }
             120 => self.clone(i, slot, a, v, m),
             435 => Done(ENOSYS), // clone3: callers fall back to clone
             224 => Done(tid as i32),
             20 => Done(self.apps[i].as_ref().unwrap().pid as i32),
             64 => Done(match self.apps[i].as_ref().unwrap().sig.ppid { 0 => 1, p => p as i32 }),
-            65 | 132 | 147 | 66 => Done(self.apps[i].as_ref().unwrap().pid as i32),
-            57 => Done(0),
+            65 => Done(self.kin(i, self.swapped_slot(i)).group as i32),
+            132 | 147 => Done(match self.kin_of(i, a[0]) {
+                Some(kin) => (if n == 132 { kin.group } else { kin.session }) as i32,
+                None => ESRCH,
+            }),
+            66 => Done(self.setsid(i)),
+            57 => Done(self.setpgid(i, a[0], a[1])),
+            // prctl: only PR_SET_CHILD_SUBREAPER does anything, and PR_GET_CHILD_SUBREAPER reads it.
+            172 if a[0] == 36 => {
+                self.apps[i].as_mut().unwrap().sig.kin.reaper = a[1] != 0;
+                Done(0)
+            }
+            172 if a[0] == 37 => {
+                let reaper = self.apps[i].as_ref().unwrap().sig.kin.reaper;
+                Done(if self.wr32(i, v[1], reaper.into()) { 0 } else { EFAULT })
+            }
             24 | 47 | 49 | 50 | 199 | 200 | 201 | 202 => Done(0),
             205 | 80 => Done(0),
             256 => {
@@ -599,8 +672,7 @@ impl Runtime {
                 };
                 let t = &mut self.apps[i].as_mut().unwrap().threads[slot].sig;
                 if let Some(mask) = mask {
-                    t.suspend_mask = Some(t.blocked);
-                    t.blocked = mask & !signal::UNBLOCKABLE;
+                    t.wait_with(mask);
                 }
                 t.waiting = signal::WaitFor::Suspend;
                 Block(Wait::Signal, None)
@@ -745,19 +817,29 @@ impl Runtime {
             }
             // sched_yield: after the calls already waiting (mod.rs Wait::Yield).
             158 => Block(Wait::Yield, None),
+            // getrusage: of the process, its children it waited for (-1) or the thread (1).
             77 => {
-                self.wr(i, v[1], &[0u8; 72]);
-                Done(0)
+                let (app, s) = (self.apps[i].as_ref().unwrap(), self.swapped_slot(i));
+                let ran = match a[0] as i32 {
+                    0 => super::proc::ran(app, s, None),
+                    1 => super::proc::ran(app, s, Some(tid)),
+                    -1 => app.sig.children_ran,
+                    _ => return Done(EINVAL),
+                };
+                Done(if self.wr(i, v[1], &rusage(ran)) { 0 } else { EFAULT })
             }
             116 => {
                 let mut b = [0u8; 64];
                 let up = (sys::now_ns() / 1_000_000_000) as u32;
                 b[..4].copy_from_slice(&up.to_le_bytes());
+                for (k, load) in self.load_seen(i).into_iter().enumerate() {
+                    b[4 + 4 * k..8 + 4 * k].copy_from_slice(&(load << 5).to_le_bytes());
+                }
                 let total = (self.pool.total * sys::PAGE) as u32;
                 let free = (self.pool.available() * sys::PAGE) as u32;
                 b[16..20].copy_from_slice(&total.to_le_bytes());
                 b[20..24].copy_from_slice(&free.to_le_bytes());
-                b[40..42].copy_from_slice(&1u16.to_le_bytes());
+                b[40..42].copy_from_slice(&(self.threads_seen(i).1 as u16).to_le_bytes());
                 b[52..56].copy_from_slice(&1u32.to_le_bytes());
                 self.wr(i, v[0], &b);
                 Done(0)
@@ -765,12 +847,14 @@ impl Runtime {
             // ---- futexes ----
             240 | 422 => self.futex(i, a, v, n == 422),
             // ---- files ----
-            5 => self.open(i, AT_FDCWD, v[0], a[1]),
-            322 | 437 => {
-                let flags = if n == 437 { self.rd32(i, v[2]).unwrap_or(0) } else { a[2] };
-                self.open(i, a[0] as i32, v[1], flags)
+            5 => self.open(i, AT_FDCWD, v[0], a[1], a[2]),
+            322 => self.open(i, a[0] as i32, v[1], a[2], a[3]),
+            // openat2: struct open_how { flags, mode, resolve }, 64 bits each.
+            437 => {
+                let (flags, mode) = (self.rd32(i, v[2]).unwrap_or(0), self.rd32(i, v[2] + 8).unwrap_or(0));
+                self.open(i, a[0] as i32, v[1], flags, mode)
             }
-            8 => self.open(i, AT_FDCWD, v[0], O_CREAT | O_TRUNC | 1),
+            8 => self.open(i, AT_FDCWD, v[0], O_CREAT | O_TRUNC | 1, a[1]),
             6 => {
                 let closed_mic = {
                     let app = self.apps[i].as_mut().unwrap();
@@ -822,7 +906,7 @@ impl Runtime {
                 }
                 let blocking_socket = r == EAGAIN && self.file(i, a[0] as i32).map_or(false, |f| {
                     let f = f.borrow();
-                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::UsbSerial(_) | Kind::Pipe { write: true, .. }) && f.flags & O_NONBLOCK == 0
+                    matches!(f.kind, Kind::Tcp { .. } | Kind::Hci { .. } | Kind::Vpn { .. } | Kind::UsbSerial(_) | Kind::Pipe(_) | Kind::Tty { .. }) && f.flags & O_NONBLOCK == 0
                 });
                 if blocking_socket {
                     return Block(Wait::Send { fd: a[0] as i32, buf: v[1], len: a[2] }, None);
@@ -834,7 +918,7 @@ impl Runtime {
                 }
                 Done(r)
             }
-            145 | 146 => {
+            145 | 146 | 361 | 362 => {
                 // The walk over the buffers, with its limits: iov.rs.
                 struct Io<'a> {
                     rt: &'a mut Runtime,
@@ -860,6 +944,30 @@ impl Runtime {
                     }
                 }
                 let fd = a[0] as i32;
+                // preadv, pwritev: at an offset of their own, and the file's stays (as pread64 below).
+                if matches!(n, 361 | 362) {
+                    let Some(f) = self.file(i, fd) else { return Done(EBADF) };
+                    if !matches!(f.borrow().kind, Kind::File { .. } | Kind::MemFd { .. }) { return Done(ESPIPE); }
+                    let offset = u64::from(a[3]) | u64::from(a[4]) << 32;
+                    let saved = core::mem::replace(&mut f.borrow_mut().offset, offset);
+                    let o = super::iov::run(&mut Io { rt: self, i, fd, write: n == 362, vec: v[1] }, a[2], super::device::RW_SLICE);
+                    f.borrow_mut().offset = saved;
+                    return Done(match o { super::iov::Outcome::Done(r) => r, super::iov::Outcome::Wait { .. } => EAGAIN });
+                }
+                if a[2] <= super::iov::IOV_MAX && self.file(i, fd).is_some_and(|f| matches!(f.borrow().kind, Kind::Tty { .. })) {
+                    use super::iov::Vectored;
+                    let mut io = Io { rt: self, i, fd, write: false, vec: v[1] };
+                    let Some(buffers) = (0..a[2]).map(|k| io.entry(k)).collect::<Option<Vec<_>>>() else { return Done(EFAULT) };
+                    // (Unlike read and write, these ask the terminal nothing when they have no room.)
+                    if buffers.iter().any(|b| b.1 != 0) {
+                        if let Some(o) = self.tty_behind(i, slot, n, fd, 0) {
+                            return o;
+                        }
+                    }
+                    if let Some(r) = (n == 145).then(|| self.tty_readv(i, fd, &buffers)).flatten() {
+                        return Done(r);
+                    }
+                }
                 let (base, len) = match super::iov::run(&mut Io { rt: self, i, fd, write: n == 146, vec: v[1] }, a[2], super::device::RW_SLICE) {
                     super::iov::Outcome::Done(r) => return Done(r),
                     super::iov::Outcome::Wait { base, len } => (base, len),
@@ -881,7 +989,7 @@ impl Runtime {
                     }
                     if n == 146 && matches!(f.kind, Kind::Audio { .. }) {
                         VectoredWait::Audio
-                    } else if matches!(f.kind, Kind::Tcp { .. } | Kind::Pipe { .. }) {
+                    } else if matches!(f.kind, Kind::Tcp { .. } | Kind::Pipe(_) | Kind::Tty { .. }) {
                         if n == 146 { VectoredWait::Send } else { VectoredWait::Read }
                     } else {
                         VectoredWait::None
@@ -898,7 +1006,7 @@ impl Runtime {
                 let offset = u64::from(a[4]) | u64::from(a[5]) << 32;
                 let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                 // A socket has no offset, as on Linux (and pwrite is not a way around send).
-                if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. }) { return Done(ESPIPE); }
+                if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. } | Kind::Tty { .. }) { return Done(ESPIPE); }
                 let saved = f.borrow().offset;
                 f.borrow_mut().offset = offset;
                 let r = if n == 180 {
@@ -921,7 +1029,7 @@ impl Runtime {
                     match &f.kind {
                         Kind::File { path } => self.fs.stat_as(&self.who(i, path), path).map_or(0, |s| s.size) as i64,
                         Kind::MemFd { shm, .. } => shm.size() as i64,
-                        Kind::Dir { .. } => 0,
+                        Kind::Dir { .. } | Kind::Text { .. } => 0,
                         _ => return Done(ESPIPE),
                     }
                 };
@@ -951,22 +1059,16 @@ impl Runtime {
             41 | 63 | 358 => {
                 let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                 if n == 41 {
-                    let app = self.apps[i].as_mut().unwrap();
-                    let pos = app.fds.iter().position(|s| s.is_none()).unwrap_or(app.fds.len());
-                    if pos == app.fds.len() {
-                        app.fds.push(None);
-                    }
-                    app.fds[pos] = Some(f);
-                    return Done(pos as i32);
+                    return Done(self.install_ref(i, f, 0));
                 }
                 let target = a[1] as usize;
-                if target >= 1024 {
+                if target >= MAX_FDS {
                     return Done(EBADF);
                 }
                 let replaced_mic = {
                     let app = self.apps[i].as_mut().unwrap();
-                    while app.fds.len() <= target {
-                        app.fds.push(None);
+                    if app.fds.len() <= target {
+                        app.fds.resize(target + 1, None);
                     }
                     let was_mic = app.fds[target].as_ref().is_some_and(|old| matches!(old.borrow().kind, Kind::Mic { .. }));
                     app.fds[target] = Some(f);
@@ -979,35 +1081,54 @@ impl Runtime {
             }
             55 | 221 => self.fcntl(i, a[0] as i32, a[1], a[2], v[2]),
             54 => self.ioctl(i, a[0] as i32, a[1], a[2], v[2]),
+            // stat64, and lstat64: of a link itself.
             195 | 196 => {
-                let p = match self.at(i, AT_FDCWD, v[0]) { Ok(p) => p, Err(e) => return Done(e) };
-                Done(self.stat_path(i, &p, v[1]))
+                let p = match self.name_at(i, AT_FDCWD, v[0], n == 195) { Ok(p) => p, Err(e) => return Done(e) };
+                let st = self.stat_named(i, &p, n == 195);
+                Done(self.put_stat(i, st, v[1]))
             }
             197 => Done(self.fstat(i, a[0] as i32, v[1])),
             327 => {
-                if a[3] & 0x1000 != 0 && self.rstr(i, v[1]).map_or(false, |s| s.is_empty()) {
+                if self.on_fd(i, a[3], v[1]) {
                     return Done(self.fstat(i, a[0] as i32, v[2]));
                 }
-                let p = match self.at(i, a[0] as i32, v[1]) { Ok(p) => p, Err(e) => return Done(e) };
-                Done(self.stat_path(i, &p, v[2]))
+                let whole = a[3] & AT_SYMLINK_NOFOLLOW == 0;
+                let p = match self.name_at(i, a[0] as i32, v[1], whole) { Ok(p) => p, Err(e) => return Done(e) };
+                let st = self.stat_named(i, &p, whole);
+                Done(self.put_stat(i, st, v[2]))
             }
-            397 => Done(ENOSYS), // statx: C libraries fall back to fstatat64
+            397 => {
+                // statx(dirfd, path, flags, mask, buf). A C library falls back to fstatat64
+                // without it; Go, Rust's rustix and Zig's library do not all.
+                let st = if self.on_fd(i, a[2], v[1]) {
+                    self.stat_of_fd(i, a[0] as i32)
+                } else {
+                    let whole = a[2] & AT_SYMLINK_NOFOLLOW == 0;
+                    self.name_at(i, a[0] as i32, v[1], whole).and_then(|p| self.stat_named(i, &p, whole))
+                };
+                Done(match st {
+                    Ok(st) => if self.wr(i, v[4], &compat::stat_to_statx(&stat64(st))) { 0 } else { EFAULT },
+                    Err(e) => e,
+                })
+            }
             266 | 267 => {
                 // statfs64: report a small in-memory file system.
+                if n == 266 { if let Err(e) = self.at(i, AT_FDCWD, v[0]) { return Done(e); } }
                 let mut b = [0u8; 84];
                 b[..4].copy_from_slice(&0x01021994u32.to_le_bytes());
                 b[4..8].copy_from_slice(&4096u32.to_le_bytes());
                 self.wr(i, v[2], &b);
                 Done(0)
             }
+            439 if self.on_fd(i, a[3], v[1]) => Done(self.stat_of_fd(i, a[0] as i32).err().unwrap_or(0)),
             33 | 334 | 439 => {
                 let (dirfd, ptr) = if n == 33 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
-                if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                if matches!(p.as_str(), "/dev/dri/renderD128" | "/dev/violet/gpu") {
-                    return Done(if super::gpu::present() { 0 } else { ENOENT });
-                }
-                Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { 0 } else { ENOENT })
+                let run = a[if n == 33 { 1 } else { 2 }] & 1 != 0; // X_OK
+                Done(match self.stat_of_path(i, &p) {
+                    Ok(st) if run && !runs(st.mode) => EACCES,
+                    r => r.err().unwrap_or(0),
+                })
             }
             217 | 141 => self.getdents(i, a[0] as i32, v[1], a[2]),
             183 => {
@@ -1028,7 +1149,7 @@ impl Runtime {
                     match &f.kind { Kind::Dir { path, .. } => path.clone(), _ => return Done(ENOTDIR) }
                 };
                 if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                match self.fs.stat_as(&self.who(i, &p), &p) {
+                match self.proc_stat(i, &p).or_else(|| self.fs.stat_as(&self.who(i, &p), &p)) {
                     Some(s) if s.mode & S_IFMT == S_IFDIR => {
                         self.apps[i].as_mut().unwrap().cwd = p;
                         Done(0)
@@ -1038,8 +1159,8 @@ impl Runtime {
                 }
             }
             39 | 323 => {
-                let (dirfd, ptr) = if n == 39 { (AT_FDCWD, v[0]) } else { (a[0] as i32, v[1]) };
-                let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
+                let (dirfd, ptr, mode) = if n == 39 { (AT_FDCWD, v[0], a[1]) } else { (a[0] as i32, v[1], a[2]) };
+                let p = match self.name_at(i, dirfd, ptr, false) { Ok(p) => p, Err(e) => return Done(e) };
                 // Violet Shield. A folder that exists changes nothing and keeps its EEXIST.
                 if self.fs.stat(&p).is_none() { if let Some(o) = self.gate_change(i, &p) { return o; } }
                 // Policy (manifest.rs): a folder the app can see keeps its EEXIST.
@@ -1051,7 +1172,8 @@ impl Runtime {
                 if seen { return Done(EEXIST); }
                 if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); }
                 let who = self.who(i, &p);
-                Done(match self.fs.mkdir_as(&who, &p) { Ok(()) => 0, Err(e) => e })
+                let mode = self.masked(i, mode & 0o1777);
+                Done(self.filed(&p, |_| true, |fs| fs.mkdir_mode_as(&who, &p, Some(mode))).err().unwrap_or(0))
             }
             40 | 10 | 328 => {
                 let (dirfd, ptr, dir) = match n {
@@ -1059,7 +1181,7 @@ impl Runtime {
                     10 => (AT_FDCWD, v[0], false),
                     _ => (a[0] as i32, v[1], a[2] & 0x200 != 0),
                 };
-                let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
+                let p = match self.name_at(i, dirfd, ptr, false) { Ok(p) => p, Err(e) => return Done(e) };
                 if let Some(o) = self.gate_change(i, &p) { return o; } // Violet Shield
                 if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); } // policy (manifest.rs)
                 let who = self.who(i, &p);
@@ -1074,14 +1196,17 @@ impl Runtime {
             }
             38 | 329 | 382 => {
                 let (fa, fp, ta, tp) = if n == 38 { (AT_FDCWD, v[0], AT_FDCWD, v[1]) } else { (a[0] as i32, v[1], a[2] as i32, v[3]) };
-                let from = match self.at(i, fa, fp) { Ok(p) => p, Err(e) => return Done(e) };
-                let to = match self.at(i, ta, tp) { Ok(p) => p, Err(e) => return Done(e) };
+                let from = match self.name_at(i, fa, fp, false) { Ok(p) => p, Err(e) => return Done(e) };
+                let to = match self.name_at(i, ta, tp, false) { Ok(p) => p, Err(e) => return Done(e) };
                 // Violet Shield: a rename changes both names and takes the contents along.
                 if let Some(o) = self.gate_rename(i, &from, &to) { return o; }
                 if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return Done(e); } // policy
+                let there = |p: &str| self.fs.stat_as(&self.who(i, p), p).is_some();
+                if let Err(e) = fs::Fs::rename_flags(if n == 382 { a[4] } else { 0 }, || there(&from) && there(&to)) { return Done(e); }
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
                 let kept = if from == to { None } else { self.keep_open(i, &to) };
-                Done(match self.fs.rename_as(&who, &from, &to) {
+                // (A move from /data to here is a copy; the bytes of any other are here.)
+                Done(match self.filed(&to, |_| !super::vfs::here(&from), |fs| fs.rename_as(&who, &from, &to)) {
                     Ok(()) => {
                         if let Some(k) = kept { self.detach(k); }
                         self.retarget(&from, &to);
@@ -1092,15 +1217,13 @@ impl Runtime {
             }
             85 | 332 => {
                 let (dirfd, ptr, buf, len) = if n == 85 { (AT_FDCWD, v[0], v[1], a[2]) } else { (a[0] as i32, v[1], v[2], a[3]) };
-                let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return Done(e) };
-                if p == "/proc/self/exe" {
-                    let exe = self.apps[i].as_ref().unwrap().path.clone();
-                    let bytes = &exe.as_bytes()[..exe.len().min(len as usize)];
+                let p = match self.name_at(i, dirfd, ptr, false) { Ok(p) => p, Err(e) => return Done(e) };
+                if let Some(link) = self.link_text(i, &p) {
+                    let bytes = &link.as_bytes()[..link.len().min(len as usize)];
                     let count = bytes.len() as i32;
                     return Done(if self.wr(i, buf, bytes) { count } else { EFAULT });
                 }
-                if let Err(e) = self.path_allowed(i, &p, false) { return Done(e); } // policy (manifest.rs)
-                Done(if self.fs.stat_as(&self.who(i, &p), &p).is_some() { EINVAL } else { ENOENT })
+                Done(self.stat_of_path(i, &p).err().unwrap_or(EINVAL))
             }
             92 | 93 | 193 | 194 => {
                 let len = match n {
@@ -1136,7 +1259,8 @@ impl Runtime {
                 }
                 let now = (self.clock(0) / 1_000_000_000) as u32;
                 let who = self.who(i, &path);
-                Done(self.fs.resize_as(&who, &path, len, now).err().unwrap_or(0))
+                let grows = |fs: &super::vfs::Files| fs.stat(&path).is_some_and(|s| len > s.size);
+                Done(self.filed(&path, grows, |fs| fs.resize_as(&who, &path, len, now)).err().unwrap_or(0))
             }
             // fsync, fdatasync, sync: /data is written back before they return
             // 0, and they say so when it could not be (data::fsync). fsync
@@ -1151,17 +1275,21 @@ impl Runtime {
                 };
                 // The write-back carries it on while other calls are served (Wait::Sync).
                 let who = self.who(i, scope.as_deref().unwrap_or(super::data::DIR));
-                match super::data::fsync(&mut self.fs, &who, scope.as_deref(), i, sys::now_ns()) {
+                match heap::paid_by(account::FILES, || super::data::fsync(&mut self.fs, &who, scope.as_deref(), i, sys::now_ns())) {
                     super::data::Sync::Now(r) => Done(r),
                     super::data::Sync::Later(id) => Block(Wait::Sync { id }, None),
                 }
             }
-            373 | 15 | 94 | 333 | 325 | 95 | 207 | 212 | 269 | 348 | 412 | 143 | 352 => Done(0),
-            60 => Done(0o022),
+            15 | 16 | 94 | 95 | 198 | 207 | 212 | 269 | 325 | 333 | 348 | 412 => Done(self.set_attr(i, n, &a, &v).err().unwrap_or(0)),
+            373 | 143 | 352 => Done(0),
+            60 => {
+                let app = self.apps[i].as_mut().unwrap();
+                Done(core::mem::replace(&mut app.sig.kin.umask.0, a[0] & 0o777) as i32)
+            }
             122 => {
                 let mut u = [0u8; 390];
                 let machine = if cfg!(target_arch = "aarch64") { "aarch64" } else { "armv7l" };
-                for (k, field) in ["Linux", "violet", "6.1.0-violetos", "#1 VioletOS open runtime", machine, "(none)"].iter().enumerate() {
+                for (k, field) in UNAME.iter().chain(&[machine, "(none)"]).enumerate() {
                     u[k * 65..k * 65 + field.len()].copy_from_slice(field.as_bytes());
                 }
                 Done(if self.wr(i, v[0], &u) { 0 } else { EFAULT })
@@ -1171,7 +1299,7 @@ impl Runtime {
                 if old != 0 {
                     let (cur, max): (u64, u64) = match resource {
                         3 => (8 << 20, u64::MAX),
-                        7 => (1024, 4096),
+                        7 => (MAX_FDS as u64, 4096),
                         _ => (u64::MAX, u64::MAX),
                     };
                     if n == 191 {
@@ -1219,34 +1347,57 @@ impl Runtime {
                     168 => (a[2] as i32 >= 0).then(|| u64::from(a[2]) * 1_000_000),
                     _ => if v[2] == 0 { None } else { self.timespec(i, v[2], n == 414) },
                 };
-                self.poll(i, v[0], a[1], timeout)
+                if let Err(e) = self.wait_mask(i, slot, if n == 168 { 0 } else { v[3] }, a[4]) { return Done(e); }
+                self.poll(i, slot, v[0], a[1], timeout)
             }
-            142 | 335 | 413 => Done(ENOSYS),
-            250 | 357 => Done(self.install(i, OpenFile::new(Kind::Epoll { interest: Vec::new(), reported: Vec::new() }, 2), 0)),
+            142 | 335 | 413 => {
+                let timeout = match self.select_limit(i, v[4], n) { Ok(t) => t, Err(e) => return Done(e) };
+                // pselect6's sixth argument: where its mask's address and size are.
+                if n != 142 && v[5] != 0 {
+                    let long: Va = if super::vma::WIDE { 8 } else { 4 };
+                    let (Some(mask), Some(size)) = (self.rdword(i, v[5]), self.rdword(i, v[5].wrapping_add(long))) else { return Done(EFAULT) };
+                    if let Err(e) = self.wait_mask(i, slot, mask, size as u32) { return Done(e); }
+                }
+                self.select(i, slot, a[0] as i32, [v[1], v[2], v[3]], timeout)
+            }
+            250 | 357 => Done(self.install(i, OpenFile::new(Kind::Epoll(Default::default()), 2), 0)),
             251 => self.epoll_ctl(i, a[0] as i32, a[1], a[2] as i32, v[3]),
             252 | 346 => {
                 let max = a[2];
-                if max == 0 {
+                if max as i32 <= 0 {
                     return Done(EINVAL);
                 }
+                if let Err(e) = self.wait_mask(i, slot, if n == 252 { 0 } else { v[4] }, a[5]) { return Done(e); }
                 let got = self.epoll_collect(i, a[0] as i32, v[1], max);
-                if got != 0 || a[3] == 0 {
+                if got != 0 || (a[3] == 0 && !self.let_in(i, slot)) {
                     return Done(got);
                 }
-                let deadline = (a[3] as i32 > 0).then(|| sys::now_ns() + u64::from(a[3]) * 1_000_000);
+                let deadline = (a[3] as i32 >= 0).then(|| sys::now_ns() + u64::from(a[3]) * 1_000_000);
                 Block(Wait::Epoll { epfd: a[0] as i32, events: v[1], max }, deadline)
             }
             351 | 356 => Done(self.install(i, OpenFile::new(Kind::EventFd { count: u64::from(a[0]) }, 2 | a[1] & O_NONBLOCK), 0)),
             42 | 359 => {
-                let buffer = Rc::new(RefCell::new(alloc::collections::VecDeque::new()));
-                let open = Rc::new(RefCell::new(1u32));
+                let pipe = pipe::new();
                 let flags = if n == 359 { a[1] } else { 0 };
-                let r = self.install(i, OpenFile::new(Kind::Pipe { buffer: buffer.clone(), write: false, peer_open: open.clone() }, flags & O_NONBLOCK), 0);
-                let w = self.install(i, OpenFile::new(Kind::Pipe { buffer, write: true, peer_open: open }, 1 | flags & O_NONBLOCK), 0);
+                let end = |mode| OpenFile::new(Kind::Pipe(pipe::End::open(&pipe, mode)), mode | flags & O_NONBLOCK);
+                let (r, end) = (self.install(i, end(0), 0), end(1));
+                if r < 0 {
+                    return Done(r);
+                }
+                let w = self.install(i, end, 0);
                 let mut b = [0u8; 8];
                 b[..4].copy_from_slice(&r.to_le_bytes());
                 b[4..].copy_from_slice(&w.to_le_bytes());
-                Done(if self.wr(i, v[0], &b) { 0 } else { EFAULT })
+                if w >= 0 && self.wr(i, v[0], &b) {
+                    return Done(0);
+                }
+                // Both ends or none.
+                let fds = &mut self.apps[i].as_mut().unwrap().fds;
+                fds[r as usize] = None;
+                if w >= 0 {
+                    fds[w as usize] = None;
+                }
+                Done(w.min(0) + if w < 0 { 0 } else { EFAULT })
             }
             350 | 355 | 360 => Done(ENOSYS),
             // seccomp(op, flags, args): VioletOS enforces isolation at the seL4/policy boundary.
@@ -1463,12 +1614,21 @@ impl Runtime {
         t
     }
 
-    fn open(&mut self, i: usize, dirfd: i32, path_ptr: Va, flags: u32) -> Outcome {
-        let path = match self.at(i, dirfd, path_ptr) {
+    fn open(&mut self, i: usize, dirfd: i32, path_ptr: Va, flags: u32, mode: u32) -> Outcome {
+        // A new name (O_EXCL) and O_NOFOLLOW are about the name itself, which a link may not be.
+        let new = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+        let whole = !new && flags & O_NOFOLLOW == 0;
+        let path = match self.name_at(i, dirfd, path_ptr, whole) {
             Ok(p) => p,
             Err(e) => return Done(e),
         };
-        let mode: AccessMode = super::shield::open_mode(flags, self.fs.stat(&path).is_some());
+        if !whole && self.link_text(i, &path).is_some() {
+            return Done(if new { EEXIST } else { ELOOP });
+        }
+        if let Some(fd) = self.descriptor(i, &path) {
+            return Done(self.open_again(i, fd, flags));
+        }
+        let access: AccessMode = super::shield::open_mode(flags, self.fs.stat(&path).is_some());
         // Violet Shield sees the same private copy of the path that is opened below,
         // and judges the open by what it does (O_TRUNC and O_CREAT write; O_RDWR also reads).
         match self.gate_open(i, &path, flags) {
@@ -1480,9 +1640,16 @@ impl Runtime {
         if path == "/dev/violet/usb-serial" && !super::usb_serial::present() {
             return Done(ENODEV);
         }
+        // Terminals, which only the processes that made them see (pty.rs).
+        if let Some(opened) = self.tty_open(i, &path, flags) {
+            return Done(match opened {
+                Ok(kind) => self.install(i, OpenFile::new(kind, flags), 0),
+                Err(e) => e,
+            });
+        }
         // The capability policy (manifest.rs): after the Shield, so its
         // telemetry still sees the attempt; files by namespace, devices by capability.
-        if let Err(e) = self.open_allowed(i, &path, mode == AccessMode::Write) {
+        if let Err(e) = self.open_allowed(i, &path, access == AccessMode::Write) {
             // The user is being asked (trusted_ui.rs): wait for the answer, then open again.
             let asking = super::policy::device_cap(&path).ok().flatten().and_then(|c| self.consent_wait(i, c));
             return match asking {
@@ -1491,14 +1658,11 @@ impl Runtime {
                 _ => Done(e),
             };
         }
-        // Small read-only /proc texts (`proc_text`), read like a file to its end.
-        if let Some(text) = self.proc_text(i, &path) {
-            if flags & O_ACCMODE != 0 {
-                return Done(EACCES);
-            }
-            let buffer = Rc::new(RefCell::new(text.into_bytes().into_iter().collect::<alloc::collections::VecDeque<u8>>()));
-            let kind = Kind::Pipe { buffer, write: false, peer_open: Rc::new(RefCell::new(0u32)) };
-            return Done(self.install(i, OpenFile::new(kind, flags), 0));
+        if let Some(opened) = self.proc_open(i, &path, flags) {
+            return Done(match opened {
+                Ok(kind) => self.install(i, OpenFile::new(kind, flags), 0),
+                Err(e) => e,
+            });
         }
         let kind = match path.as_str() {
             "/dev/violet/screen" => {
@@ -1594,7 +1758,7 @@ impl Runtime {
             }
             "/dev/null" => Kind::Null,
             "/dev/urandom" | "/dev/random" => Kind::Random,
-            "/dev/tty" | "/dev/stdout" | "/dev/stderr" | "/dev/console" => Kind::Log,
+            "/dev/tty" | "/dev/console" => Kind::Log,
             "/dev/dri/renderD128" | "/dev/violet/gpu" => {
                 if !super::gpu::present() {
                     return Done(ENOENT);
@@ -1605,34 +1769,7 @@ impl Runtime {
                 if flags & O_ACCMODE != 0 {
                     return Done(EISDIR);
                 }
-                let mut entries = Vec::new();
-                if super::gpu::present() {
-                    entries.push((String::from("renderD128"), false));
-                }
-                Kind::Dir { path, entries, pos: 0 }
-            }
-            "/proc/self/fd" => {
-                let entries: Vec<(String, bool)> = self.apps[i]
-                    .as_ref()
-                    .unwrap()
-                    .fds
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, slot)| slot.as_ref().map(|_| (alloc::format!("{}", k), false)))
-                    .collect();
-                Kind::Dir { path, entries, pos: 0 }
-            }
-            "/proc/self/task" => {
-                let app = self.apps[i].as_ref().unwrap();
-                let mut entries: Vec<(String, bool)> = app
-                    .threads
-                    .iter()
-                    .map(|t| (alloc::format!("{}", t.tid), true))
-                    .collect();
-                if entries.is_empty() {
-                    entries.push((alloc::format!("{}", app.pid), true));
-                }
-                Kind::Dir { path, entries, pos: 0 }
+                Kind::Dir { path, entries: Vec::new() }
             }
             _ => {
                 let now = (self.clock(0) / 1_000_000_000) as u32;
@@ -1645,8 +1782,7 @@ impl Runtime {
                         if flags & O_ACCMODE != 0 {
                             return Done(EISDIR);
                         }
-                        let who = self.who(i, &path);
-                        Kind::Dir { entries: self.visible(i, &path, self.fs.list_as(&who, &path)), path, pos: 0 }
+                        Kind::Dir { path, entries: Vec::new() }
                     }
                     Some(_) if flags & O_DIRECTORY != 0 => return Done(ENOTDIR),
                     Some(s) if s.mode & S_IFMT == S_IFCHR => Kind::Null,
@@ -1657,8 +1793,10 @@ impl Runtime {
                         }
                         if wants_write || existing.is_none() {
                             let who = self.who(i, &path);
-                            if !self.fs.create_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now) {
-                                return Done(ENOENT);
+                            let mode = Some(self.masked(i, mode & 0o7777));
+                            let made = |fs: &mut super::vfs::Files| if fs.create_mode_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now, mode) { Ok(()) } else { Err(ENOENT) };
+                            if let Err(e) = self.filed(&path, |_| existing.is_none(), made) {
+                                return Done(e);
                             }
                         }
                         Kind::File { path }
@@ -1669,34 +1807,40 @@ impl Runtime {
         Done(self.install(i, OpenFile::new(kind, flags), 0))
     }
 
-    /// The /proc files programs read for facts about themselves, as Linux
-    /// writes them: /proc/self/status (and /proc/PID/status of the caller;
-    /// Ladybird's Core::Process::is_being_debugged reads TracerPid and fails
-    /// without it), /proc/self/cgroup, and /proc/sys/vm/overcommit_memory
-    /// (mimalloc). None for any other path.
-    fn proc_text(&self, i: usize, path: &str) -> Option<String> {
-        let app = self.apps[i].as_ref()?;
-        let own = alloc::format!("/proc/{}/", app.pid);
-        let rest = path.strip_prefix("/proc/self/").or_else(|| path.strip_prefix(own.as_str()));
-        match rest {
-            Some("status") => {
-                let name = app.path.rsplit('/').next().unwrap_or("");
-                let threads = app.threads.len().max(1);
-                Some(alloc::format!(
-                    "Name:\t{name:.15}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{ppid}\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nFDSize:\t{fds}\nGroups:\t\nThreads:\t{threads}\nSigQ:\t0/0\nCpus_allowed_list:\t0-{cpus}\n",
-                    pid = app.pid,
-                    ppid = match app.sig.ppid { 0 => 1, p => p },
-                    fds = app.fds.len().max(64),
-                    cpus = sys::cores().max(1) - 1,
-                ))
-            }
-            Some("cgroup") => Some(String::from("0::/\n")),
-            _ if path == "/proc/sys/vm/overcommit_memory" => Some(String::from("0\n")),
-            _ => None,
+    /// The threads of process (k, s).
+    pub(super) fn tasks(&self, k: usize, s: Option<usize>) -> Vec<u32> {
+        let (Some(app), pid) = (self.apps[k].as_ref(), self.ident(k, s).0) else { return Vec::new() };
+        let child = s.filter(|&s| app.threads.get(s).is_some_and(|t| t.sig.vfork.is_some()));
+        let mut all: Vec<u32> = match child {
+            Some(_) => Vec::new(),
+            None => app.threads.iter().filter(|t| t.alive && t.sig.vfork.is_none()).map(|t| t.tid).collect(),
+        };
+        if !all.contains(&pid) {
+            all.insert(0, pid);
         }
+        all
+    }
+
+    /// A random name (a version 4 UUID) for the time since this start.
+    pub(super) fn boot_name(&mut self) -> Option<String> {
+        if self.boot_name.is_empty() {
+            let mut b = [0u8; 16];
+            if !self.entropy.fill(&mut b) {
+                return None;
+            }
+            (b[6], b[8]) = (b[6] & 0x0f | 0x40, b[8] & 0x3f | 0x80);
+            let n = u128::from_be_bytes(b);
+            self.boot_name = alloc::format!("{:08x}-{:04x}-{:04x}-{:04x}-{:012x}\n", n >> 96, n >> 80 & 0xffff, n >> 64 & 0xffff, n >> 48 & 0xffff, n & 0xffff_ffff_ffff);
+        }
+        Some(self.boot_name.clone())
     }
 
     fn read(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> Outcome {
+        // No bytes asked of a pipe or a socket: 0 at once, whatever there is to read, as Linux answers. A program
+        // that fills a buffer to its end asks so (toybox's wget, for a header), and would wait here for good.
+        if len == 0 && self.file(i, fd).is_some_and(|f| matches!(&f.borrow().kind, Kind::Pipe(pipe::End { reads: true, .. }) | Kind::Tcp { .. } | Kind::Udp { .. })) {
+            return Done(0);
+        }
         let r = self.read_now(i, fd, buf, len);
         if r != EAGAIN {
             return Done(r);
@@ -1708,14 +1852,21 @@ impl Runtime {
         Block(Wait::Read { fd, buf, len }, self.recv_deadline(i, fd))
     }
 
-    /// When a blocking read of fd gives up (its SO_RCVTIMEO), if ever.
+    /// When a blocking read of fd gives up (its SO_RCVTIMEO, a terminal's VTIME), if ever.
     pub fn recv_deadline(&self, i: usize, fd: i32) -> Option<u64> {
         let t = self.file(i, fd)?.borrow().recv_timeout;
-        (t > 0).then(|| sys::now_ns() + t)
+        if t > 0 { Some(sys::now_ns() + t) } else { self.tty_deadline(i, fd) }
     }
 
     pub(crate) fn write(&mut self, i: usize, fd: i32, buf: Va, len: u32, at: Option<u64>) -> i32 {
+        let r = self.write_file(i, fd, buf, len, at);
+        self.wrote(i, fd, len, r)
+    }
+    fn write_file(&mut self, i: usize, fd: i32, buf: Va, len: u32, at: Option<u64>) -> i32 {
         let Some(f) = self.file(i, fd) else { return EBADF };
+        if let Some(r) = self.tty_write(i, &f, buf, len) {
+            return r;
+        }
         if matches!(f.borrow().kind, Kind::Audio { .. }) {
             let r = self.write_audio(i, fd, buf, len);
             return if r == 0 { EAGAIN } else { r };
@@ -1731,16 +1882,18 @@ impl Runtime {
         // bounded per pipe and per writer (lifecycle.rs `pipe_room`), and
         // only what fits is copied. No reader left: EPIPE.
         let len = match &f.borrow().kind {
-            Kind::Pipe { buffer, write: true, .. } if len > 0 => {
-                if Rc::strong_count(buffer) < 2 {
+            Kind::Pipe(end) if end.writes && len > 0 => {
+                if end.broken() {
                     return EPIPE;
                 }
                 let total = super::pipe_bytes(self.apps[i].as_ref().unwrap());
-                match super::lifecycle::pipe_room(buffer.borrow().len(), total, len as usize) {
+                match super::lifecycle::pipe_room(end.held(), total, len as usize) {
                     0 => return EAGAIN,
                     n => n as u32,
                 }
             }
+            // Answers nobody reads would be kept.
+            Kind::Sys { pending } | Kind::Bio { pending } if heap::full() && !pending.is_empty() => return ENOMEM,
             // Commands are lines: a batch longer than RW_SLICE is refused
             // whole, never cut inside a line and run as two commands.
             Kind::Sys { .. } | Kind::Bio { .. } if len > super::device::RW_SLICE => return EINVAL,
@@ -1815,7 +1968,9 @@ impl Runtime {
                 let who = self.who(i, &path);
                 // The offset is the app's: bounded and fallible (vma.rs
                 // `resize_file`), never a wrap or an abort.
-                let end = match self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now) {
+                let (start, append) = (at.unwrap_or(f.offset), flags & O_APPEND != 0);
+                let grows = |fs: &super::vfs::Files| append || fs.stat(&path).is_some_and(|s| start.saturating_add(data.len() as u64) > s.size);
+                let end = match self.filed(&path, grows, |fs| fs.write_as(&who, &path, start, append, &data, now)) {
                     Ok(end) => end,
                     Err(e) => return e,
                 };
@@ -1839,7 +1994,12 @@ impl Runtime {
                 drop(f);
                 let mut answer = String::new();
                 for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                    answer.push_str(&self.system(i, line));
+                    // What a command sets up is the phone's (an installed app); its answer is the caller's.
+                    let said = heap::paid_by(account::PHONE, || self.system(i, line));
+                    if answer.try_reserve(said.len()).is_err() || answer.len() > super::device::RW_SLICE as usize {
+                        return ENOMEM;
+                    }
+                    answer.push_str(&said);
                 }
                 if let Some(f) = self.file(i, fd) {
                     if let Kind::Sys { pending } = &mut f.borrow_mut().kind {
@@ -1862,6 +2022,7 @@ impl Runtime {
                 }
                 len as i32
             }
+            Kind::MemFd { .. } if !super::shield::fd_writes(flags) => EBADF,
             Kind::MemFd { shm, seals } => {
                 let (shm, s) = (shm.clone(), *seals.borrow());
                 if s & 8 != 0 {
@@ -1887,9 +2048,8 @@ impl Runtime {
                 *count = count.saturating_add(u64::from_le_bytes(data[..8].try_into().unwrap()));
                 8
             }
-            Kind::Pipe { buffer, write: true, .. } => {
-                buffer.borrow_mut().extend(data.iter().copied());
-                len as i32
+            Kind::Pipe(end) if end.writes => {
+                if super::lifecycle::pipe_put(&mut end.pipe.borrow_mut().data, &data) { len as i32 } else { ENOMEM }
             }
             _ => EBADF,
         }
@@ -1898,6 +2058,7 @@ impl Runtime {
     fn fcntl(&mut self, i: usize, fd: i32, cmd: u32, arg: u32, ptr: Va) -> Outcome {
         let Some(f) = self.file(i, fd) else { return Done(EBADF) };
         match cmd {
+            0 | 1030 if arg as usize >= MAX_FDS => Done(EINVAL),
             0 | 1030 => Done(self.install_ref(i, f, arg as usize)),
             // F_GETFD, F_SETFD: FD_CLOEXEC (closed at execve).
             1 => Done(self.cloexec(i, fd) as i32),
@@ -1941,13 +2102,15 @@ impl Runtime {
         }
     }
     pub(super) fn install_ref(&mut self, i: usize, f: FileRef, from: usize) -> i32 {
-        let app = self.apps[i].as_mut().unwrap();
-        while app.fds.len() <= from {
-            app.fds.push(None);
+        // (A descriptor keeps things of all kinds alive: one that holds too much gets no more.)
+        if heap::full() {
+            return ENOMEM;
         }
-        let pos = (from..app.fds.len()).find(|&k| app.fds[k].is_none()).unwrap_or(app.fds.len());
-        if pos == app.fds.len() {
-            app.fds.push(None);
+        let app = self.apps[i].as_mut().unwrap();
+        let pos = (from..MAX_FDS).find(|&k| app.fds.get(k).is_none_or(Option::is_none));
+        let Some(pos) = pos else { return EMFILE };
+        if pos >= app.fds.len() {
+            app.fds.resize(pos + 1, None);
         }
         app.fds[pos] = Some(f);
         pos as i32
@@ -1955,7 +2118,6 @@ impl Runtime {
 
     /// `arg` is the third argument as a 32-bit word, `ptr` as an address.
     fn ioctl(&mut self, i: usize, fd: i32, cmd: u32, arg: u32, ptr: Va) -> Outcome {
-        let _ = arg;
         let Some(f) = self.file(i, fd) else { return Done(EBADF) };
         let gpu_client = match &f.borrow().kind {
             Kind::Gpu(client) => Some(client.clone()),
@@ -1963,6 +2125,9 @@ impl Runtime {
         };
         if let Some(client) = gpu_client {
             return Done(client.borrow_mut().ioctl(self, i, cmd, ptr));
+        }
+        if let Some(o) = self.tty_ioctl(i, &f, cmd, arg, ptr) {
+            return o;
         }
         #[cfg(target_os = "none")]
         if matches!(cmd, 0x56b0..=0x56b3) {
@@ -2015,7 +2180,7 @@ impl Runtime {
             // FIONREAD: LibIPC's transports read it to know when a socket is drained.
             0x541b => {
                 let n = match &f.borrow().kind {
-                    Kind::Pipe { buffer, .. } => buffer.borrow().len() as u32,
+                    Kind::Pipe(end) => end.held() as u32,
                     Kind::Tcp { lo: Some(super::loopback::Lo::Conn(end)), .. } => end.pending() as u32,
                     Kind::Tcp { slot: Some(s), lo: None, .. } => self.net.rx_ready(*s) as u32,
                     _ => 0,
@@ -2206,9 +2371,13 @@ impl Runtime {
                     let who = self.who(i, &path);
                     self.fs.read_at_as(&who, &path, offset as u64, usize::try_from(len).unwrap_or(usize::MAX))
                 }
-                Kind::MemFd { shm, .. } => Some(shm.read(u64::from(offset), usize::try_from(len).unwrap_or(usize::MAX))),
+                Kind::MemFd { shm, .. } => shm.read(u64::from(offset), usize::try_from(len).unwrap_or(usize::MAX)),
                 _ => return Done(ENODEV),
             };
+            if data.is_none() {
+                self.apps[i].as_mut().unwrap().space.remove(&mut self.k, &mut self.pool, start, start + len);
+                return Done(ENOMEM);
+            }
             // Shared mappings of other files are not written back.
             if let Some(data) = data {
                 let app = self.apps[i].as_mut().unwrap();
@@ -2219,7 +2388,11 @@ impl Runtime {
                     app.space.poke(&mut self.k, &mut self.pool, start, &data)
                 };
                 // Out of pages: close a background app and try again.
+                let life = self.ended[i];
                 while !ok && self.foreground == Some(i) && self.pool.available() == 0 && self.reclaim(None) {
+                    if self.ended[i] != life {
+                        return Gone;
+                    }
                     let app = self.apps[i].as_mut().unwrap();
                     ok = if ro_exec_file {
                         app.space.poke_code(&mut self.k, &mut self.pool, start, &data)
@@ -2306,64 +2479,90 @@ impl Runtime {
         }
     }
 
-    fn put_stat(&mut self, i: usize, st: fs::Stat, buf: Va) -> i32 {
-        let mut b = [0u8; 104];
-        b[..8].copy_from_slice(&1u64.to_le_bytes());
-        b[12..16].copy_from_slice(&(st.inode as u32).to_le_bytes());
-        b[16..20].copy_from_slice(&st.mode.to_le_bytes());
-        b[20..24].copy_from_slice(&1u32.to_le_bytes());
-        b[48..56].copy_from_slice(&st.size.to_le_bytes());
-        b[56..60].copy_from_slice(&4096u32.to_le_bytes());
-        b[64..72].copy_from_slice(&((st.size + 511) / 512).to_le_bytes());
-        for at in [72usize, 80, 88] {
-            b[at..at + 4].copy_from_slice(&st.mtime.to_le_bytes());
+    fn put_stat(&mut self, i: usize, st: Result<fs::Stat, i32>, buf: Va) -> i32 {
+        match st {
+            Ok(st) => if self.wr(i, buf, &stat64(st)) { 0 } else { EFAULT },
+            Err(e) => e,
         }
-        b[96..104].copy_from_slice(&st.inode.to_le_bytes());
-        if self.wr(i, buf, &b) { 0 } else { EFAULT }
     }
-    fn stat_path(&mut self, i: usize, path: &str, buf: Va) -> i32 {
-        if let Err(e) = self.path_allowed(i, path, false) {
-            return e; // policy (manifest.rs): another app's files do not exist
+    pub(super) fn stat_of_path(&mut self, i: usize, path: &str) -> Result<fs::Stat, i32> {
+        if let Some(fd) = self.descriptor(i, path) {
+            return if self.file(i, fd).is_some() { self.stat_of_fd(i, fd) } else { Err(ENOENT) };
         }
+        self.path_allowed(i, path, false)?; // policy (manifest.rs): another app's files do not exist
         if matches!(path, "/dev/dri/renderD128" | "/dev/violet/gpu") {
             return if super::gpu::present() {
-                self.put_stat(i, fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: 0x6472_6980 }, buf)
+                Ok(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: 0x6472_6980, rdev: 0 })
             } else {
-                ENOENT
+                Err(ENOENT)
             };
         }
-        match self.fs.stat_as(&self.who(i, path), path) {
-            Some(st) => self.put_stat(i, st, buf),
-            None => ENOENT,
+        if let Some(st) = self.tty_stat(i, path) {
+            return st;
         }
+        if let Some(st) = self.proc_stat(i, path) {
+            return Ok(st);
+        }
+        self.fs.stat_as(&self.who(i, path), path).ok_or(ENOENT)
     }
     fn fstat(&mut self, i: usize, fd: i32, buf: Va) -> i32 {
-        let Some(f) = self.file(i, fd) else { return EBADF };
+        let st = self.stat_of_fd(i, fd);
+        self.put_stat(i, st, buf)
+    }
+    fn stat_of_fd(&mut self, i: usize, fd: i32) -> Result<fs::Stat, i32> {
+        let f = self.file(i, fd).ok_or(EBADF)?;
         let st = match &f.borrow().kind {
+            Kind::Text { path, .. } => Some(super::proc::node_stat(path, fs::S_IFREG | 0o444)),
+            Kind::Dir { path, .. } if path.starts_with("/proc") || path.starts_with("/sys") => Some(super::proc::node_stat(path, S_IFDIR | 0o555)),
             Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
-            Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
+            Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
             // Sockets and pipes say what they are, as on Linux: a helper that
             // takes over a descriptor (Ladybird's take_over_socket_from_system_server)
             // checks S_ISSOCK.
-            Kind::Tcp { .. } | Kind::Udp { .. } => Some(fs::Stat { mode: 0o140000 | 0o777, size: 0, mtime: 0, inode: fd as u64 + 1 }),
-            Kind::Pipe { .. } => Some(fs::Stat { mode: 0o010000 | 0o600, size: 0, mtime: 0, inode: fd as u64 + 1 }),
-            _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1 }),
+            Kind::Tcp { .. } | Kind::Udp { .. } => Some(fs::Stat { mode: 0o140000 | 0o777, size: 0, mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
+            Kind::Pipe(end) => Some(fs::Stat { mode: 0o010000 | 0o600, size: 0, mtime: 0, inode: end.pipe.borrow().number.into(), rdev: 0 }),
+            Kind::Tty { pair, end } => self.tty_fstat(pair, *end),
+            _ => Some(fs::Stat { mode: S_IFCHR | 0o666, size: 0, mtime: 0, inode: fd as u64 + 1, rdev: 0 }),
         };
-        match st {
-            Some(st) => self.put_stat(i, st, buf),
-            None => ENOENT,
-        }
+        st.ok_or(ENOENT)
     }
 
+    /// What app `i` finds in folder `path` now. None: it is gone.
+    fn listing(&mut self, i: usize, path: &str) -> Option<Vec<(String, bool)>> {
+        use super::proc::Node;
+        match (path, self.proc_node(i, path)) {
+            (_, Some(Node::Dir(entries))) => Some(entries),
+            ("/dev/pts", _) => Some(self.tty_list(i)),
+            ("/dev/dri", _) => Some(super::gpu::present().then(|| (String::from("renderD128"), false)).into_iter().collect()),
+            _ => {
+                let who = self.who(i, path);
+                self.fs.stat_as(&who, path).filter(|s| s.mode & S_IFMT == S_IFDIR)?;
+                Some(self.visible(i, path, self.fs.list_as(&who, path)))
+            }
+        }
+    }
     fn getdents(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> Outcome {
         let Some(f) = self.file(i, fd) else { return Done(EBADF) };
+        let start = match &f.borrow().kind {
+            Kind::Dir { path, .. } if f.borrow().offset == 0 => Some(path.clone()),
+            _ => None,
+        };
+        if let Some(path) = start {
+            let Some(now) = self.listing(i, &path) else { return Done(ENOENT) };
+            if let Kind::Dir { entries, .. } = &mut f.borrow_mut().kind {
+                *entries = now;
+            }
+        }
         let mut out = Vec::new();
         {
             let mut f = f.borrow_mut();
-            let Kind::Dir { entries, pos, .. } = &mut f.kind else { return Done(ENOTDIR) };
+            let mut pos = usize::try_from(f.offset).unwrap_or(usize::MAX);
+            let Kind::Dir { entries, path } = &f.kind else { return Done(ENOTDIR) };
+            // What is in /dev and is no folder is a device; a descriptor's name is a link.
+            let other = if path.starts_with("/dev") { 2 } else if path.starts_with("/proc") && path.ends_with("/fd") { 10 } else { 8 };
             // "." and ".." first, then the entries.
-            while *pos < entries.len() + 2 {
-                let (name, dir) = match *pos {
+            while pos < entries.len() + 2 {
+                let (name, dir) = match pos {
                     0 => (String::from("."), true),
                     1 => (String::from(".."), true),
                     k => entries[k - 2].clone(),
@@ -2374,23 +2573,43 @@ impl Runtime {
                 }
                 let start = out.len();
                 out.resize(start + reclen, 0);
-                let ino = (*pos as u64) + 1;
+                let ino = (pos as u64) + 1;
                 out[start..start + 8].copy_from_slice(&ino.to_le_bytes());
-                out[start + 8..start + 16].copy_from_slice(&((*pos as u64) + 1).to_le_bytes());
+                out[start + 8..start + 16].copy_from_slice(&((pos as u64) + 1).to_le_bytes());
                 out[start + 16..start + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-                out[start + 18] = if dir { 4 } else { 8 };
+                out[start + 18] = if dir { 4 } else { other };
                 out[start + 19..start + 19 + name.len()].copy_from_slice(name.as_bytes());
-                *pos += 1;
+                pos += 1;
             }
-            if out.is_empty() && *pos < entries.len() + 2 {
+            if out.is_empty() && pos < entries.len() + 2 {
                 return Done(EINVAL);
             }
+            f.offset = pos as u64;
         }
         let n = out.len() as i32;
         Done(if self.wr(i, buf, &out) { n } else { EFAULT })
     }
 
-    fn poll(&mut self, i: usize, ptr: Va, nfds: u32, timeout: Option<u64>) -> Outcome {
+    /// The signal mask that ppoll, pselect6 and epoll_pwait wait with, if the caller
+    /// gave one: the signals it lets in end the wait (`finish`).
+    fn wait_mask(&mut self, i: usize, slot: usize, ptr: Va, size: u32) -> Result<(), i32> {
+        if ptr == 0 {
+            return Ok(());
+        }
+        if size != 8 {
+            return Err(EINVAL);
+        }
+        let b = self.rd(i, ptr, 8).ok_or(EFAULT)?;
+        self.apps[i].as_mut().unwrap().threads[slot].sig.wait_with(u64::from_le_bytes(b[..8].try_into().unwrap()));
+        Ok(())
+    }
+    /// Has that mask let in a signal that was pending? It ends a call that
+    /// was not to wait, too.
+    fn let_in(&self, i: usize, slot: usize) -> bool {
+        self.apps[i].as_ref().unwrap().threads[slot].sig.suspend_mask.is_some() && self.deliverable(i, slot)
+    }
+
+    fn poll(&mut self, i: usize, slot: usize, ptr: Va, nfds: u32, timeout: Option<u64>) -> Outcome {
         let mut fds = Vec::new();
         for k in 0..nfds.min(1024) {
             let Some(at) = ptr.checked_add(8 * Va::from(k)) else { return Done(EFAULT) };
@@ -2399,7 +2618,7 @@ impl Runtime {
             let events = i16::from_le_bytes(b[4..6].try_into().unwrap());
             fds.push((fd, events));
         }
-        let wait = Wait::Poll { fds, ptr, time64: false };
+        let wait = Wait::Poll { fds, ptr, sets: None };
         if let Some(n) = self.ready(i, &wait) {
             return Done(n);
         }
@@ -2410,9 +2629,48 @@ impl Runtime {
             }
         }
         match timeout {
-            Some(0) => Done(0),
+            Some(0) if !self.let_in(i, slot) => Done(0),
             Some(t) => Block(wait, Some(sys::now_ns() + t)),
             None => Block(wait, None),
+        }
+    }
+    /// The time limit at `at` of select (142: seconds and microseconds, which
+    /// carry) or pselect6 (335, 413: nanoseconds); None: none is given.
+    fn select_limit(&mut self, i: usize, at: Va, n: u32) -> Result<Option<u64>, i32> {
+        if at == 0 {
+            return Ok(None);
+        }
+        let b = self.rd(i, at, if n == 413 { 16 } else { 8 }).ok_or(EFAULT)?;
+        let int = |k: usize| i64::from(i32::from_le_bytes(b[k..k + 4].try_into().unwrap()));
+        let long = |k: usize| i64::from_le_bytes(b[k..k + 8].try_into().unwrap());
+        let (sec, part) = match n {
+            413 if super::vma::WIDE => (long(0), long(8)),
+            // The upper half of a 32-bit program's nanoseconds is padding.
+            413 => (long(0), int(8)),
+            _ => (int(0), int(4)),
+        };
+        select::limit(sec, part, n == 142).map(Some).ok_or(EINVAL)
+    }
+    fn select(&mut self, i: usize, slot: usize, n: i32, at: [Va; 3], timeout: Option<u64>) -> Outcome {
+        let Ok(n) = usize::try_from(n) else { return Done(EINVAL) };
+        // Linux looks no further than its table of descriptors, which has 64 at least.
+        let n = n.min(self.apps[i].as_ref().unwrap().fds.len().max(64));
+        let len = select::bytes(n, super::vma::WIDE);
+        let mut given = [(); 3].map(|_| Vec::new());
+        for (set, &at) in given.iter_mut().zip(&at).filter(|(_, &at)| at != 0 && len > 0) {
+            let Some(b) = self.rd(i, at, len) else { return Done(EFAULT) };
+            *set = b;
+        }
+        let fds = select::asked(&given, n);
+        if fds.iter().any(|&(fd, _)| self.file(i, fd).is_none()) {
+            return Done(EBADF);
+        }
+        let sets = super::Sets { at, len };
+        let wait = Wait::Poll { fds, ptr: 0, sets: Some(sets) };
+        match (self.ready(i, &wait), timeout) {
+            (Some(n), _) => Done(n),
+            (None, Some(0)) if !self.let_in(i, slot) => Done(self.empty_sets(i, &sets)),
+            (None, t) => Block(wait, t.map(|t| sys::now_ns().saturating_add(t))),
         }
     }
 
@@ -2423,31 +2681,16 @@ impl Runtime {
             let Some(b) = self.rd(i, event, 16) else { return Done(EFAULT) };
             (u32::from_le_bytes(b[..4].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
         };
-        if self.file(i, fd).is_none() {
-            return Done(EBADF);
+        let (Some(set), Some(f)) = (self.file(i, epfd), self.file(i, fd)) else { return Done(EBADF) };
+        if Rc::ptr_eq(&set, &f) {
+            return Done(EINVAL);
         }
-        let Some(f) = self.file(i, epfd) else { return Done(EBADF) };
-        let mut f = f.borrow_mut();
-        let Kind::Epoll { interest, reported } = &mut f.kind else { return Done(EINVAL) };
-        // Adding, changing or removing an entry re-arms its edge.
-        reported.retain(|r| r.0 != fd);
-        let existing = interest.iter().position(|e| e.0 == fd);
-        match (op, existing) {
-            (1, Some(_)) => Done(EEXIST),
-            (1, None) => {
-                interest.push((fd, mask, data));
-                Done(0)
-            }
-            (2, Some(k)) => {
-                interest.remove(k);
-                Done(0)
-            }
-            (3, Some(k)) => {
-                interest[k] = (fd, mask, data);
-                Done(0)
-            }
-            _ => Done(ENOENT),
+        // (Files and folders are always ready, and poll alone says so.)
+        if matches!(f.borrow().kind, Kind::File { .. } | Kind::Dir { .. }) {
+            return Done(EPERM);
         }
+        let Kind::Epoll(set) = &mut set.borrow_mut().kind else { return Done(EINVAL) };
+        Done(set.control(op, fd, &f, mask, data, heap::full()).err().unwrap_or(0))
     }
 }
 
@@ -2480,6 +2723,7 @@ pub struct Vfork {
     pub cloexec: Vec<CloseOnExec>,
     pub children: Vec<signal::Child>,
     pub ppid: u32,
+    pub kin: signal::Kin,
     /// Signals sent to the child's pid, and its timers.
     pub pending: Vec<Info>,
     pub timers: Vec<signal::Timer>,
@@ -2487,6 +2731,8 @@ pub struct Vfork {
     pub parent_slot: usize,
     /// Its fields are in the App now (during one of its calls), the App's here.
     pub swapped: bool,
+    /// It is stopped, and its parent runs on (never swapped).
+    pub stopped: Option<signal::Stopped>,
 }
 
 /// How a stopped thread gets its new registers.
@@ -2528,7 +2774,7 @@ fn ctx_of(r: &sys::Regs) -> signal::Context {
 /// they hold (`Runtime::keep_open`).
 pub(super) struct Kept {
     files: Vec<FileRef>,
-    data: Vec<u8>,
+    shm: super::memory::Shm,
 }
 
 impl Runtime {
@@ -2556,41 +2802,42 @@ impl Runtime {
         }
         let who = self.who(i, path);
         let size = self.fs.stat_as(&who, path)?.size.min(super::vma::FILE_MAX);
-        let mut data = Vec::new();
-        while (data.len() as u64) < size {
-            let c = self.fs.read_at_as(&who, path, data.len() as u64, (size - data.len() as u64).min(u64::from(super::device::RW_SLICE)) as usize)?;
+        // (A piece at a time: the heap has no room for every file a second time.)
+        let shm = super::memory::Shm::new().ok()?;
+        while shm.size() < size {
+            let c = self.fs.read_at_as(&who, path, shm.size(), (size - shm.size()).min(u64::from(super::device::RW_SLICE)) as usize)?;
             if c.is_empty() {
                 break;
             }
-            data.extend_from_slice(&c);
+            shm.write(shm.size(), &c).ok()?;
         }
-        Some(Kept { files, data })
+        Some(Kept { files, shm })
     }
 
     /// The name is gone: the open files become anonymous ones (memfd) with
     /// the contents they had, so reads, writes and fstat go on working. If
     /// no memory is left for that, they stay as they were (EIO later).
     fn detach(&mut self, k: Kept) {
-        let Ok(shm) = super::memory::Shm::new() else { return };
-        if !k.data.is_empty() && shm.write(0, &k.data).is_err() {
-            return;
-        }
-        let shm = Rc::new(shm);
+        let shm = Rc::new(k.shm);
         for f in k.files {
             f.borrow_mut().kind = Kind::MemFd { shm: shm.clone(), seals: Rc::new(RefCell::new(0)) };
         }
     }
 
-    /// After a rename the open files follow their file: `from`, or anything
-    /// under it when it was a directory, is now under `to`.
+    /// After a rename the open files follow their file, and processes their
+    /// working directory: `from`, or anything under it when it was a
+    /// directory, is now under `to`.
     fn retarget(&mut self, from: &str, to: &str) {
-        for app in self.apps.iter().flatten() {
+        for app in self.apps.iter_mut().flatten() {
+            fs::Fs::follow(&mut app.cwd, from, to);
+            // A vfork child's, or its parent's while the child makes a call.
+            for v in app.threads.iter_mut().filter_map(|t| t.sig.vfork.as_mut()) {
+                fs::Fs::follow(&mut v.cwd, from, to);
+            }
             for f in app.fds.iter().flatten() {
                 let mut f = f.borrow_mut();
                 if let Kind::File { path } | Kind::Dir { path, .. } = &mut f.kind {
-                    if let Some(p) = fs::Fs::renamed_path(path, from, to) {
-                        *path = p;
-                    }
+                    fs::Fs::follow(path, from, to);
                 }
             }
         }
@@ -2609,6 +2856,7 @@ impl Runtime {
         core::mem::swap(&mut sig.cloexec, &mut v.cloexec);
         core::mem::swap(&mut sig.children, &mut v.children);
         core::mem::swap(&mut sig.ppid, &mut v.ppid);
+        core::mem::swap(&mut sig.kin, &mut v.kin);
         core::mem::swap(&mut sig.pending, &mut v.pending);
         core::mem::swap(&mut sig.timers, &mut v.timers);
         v.swapped = !v.swapped;
@@ -2621,12 +2869,12 @@ impl Runtime {
         }
     }
     /// The vfork child of app `i` whose identity is swapped in now, if any.
-    fn swapped_slot(&self, i: usize) -> Option<usize> {
+    pub(super) fn swapped_slot(&self, i: usize) -> Option<usize> {
         self.apps[i].as_ref()?.threads.iter().position(|t| t.sig.vfork.as_ref().is_some_and(|v| v.swapped))
     }
     /// The pid and parent pid of process (i, s) (app `i`, or the vfork
     /// child in thread `s`), wherever vfork_swap has put them.
-    fn ident(&self, i: usize, s: Option<usize>) -> (u32, u32) {
+    pub(super) fn ident(&self, i: usize, s: Option<usize>) -> (u32, u32) {
         let Some(app) = self.apps[i].as_ref() else { return (0, 0) };
         let v_at = |s: usize| app.threads.get(s).and_then(|t| t.sig.vfork.as_deref());
         match s.and_then(v_at) {
@@ -2638,6 +2886,97 @@ impl Runtime {
                 None => (app.pid, app.sig.ppid),
             },
         }
+    }
+    /// Process (i, s)'s group, session and start, found as `ident` finds its pid.
+    fn kin(&self, i: usize, s: Option<usize>) -> signal::Kin {
+        let Some(app) = self.apps[i].as_ref() else { return signal::Kin::default() };
+        let v_at = |s: usize| app.threads.get(s).and_then(|t| t.sig.vfork.as_deref());
+        let own = match s.and_then(v_at) {
+            Some(v) if v.swapped => None,
+            Some(v) => Some(v),
+            None => self.swapped_slot(i).and_then(v_at),
+        };
+        let kin = own.map_or(app.sig.kin, |v| v.kin);
+        let or_own = |id: u32| if id == 0 { self.ident(i, s).0 } else { id };
+        signal::Kin { group: or_own(kin.group), session: or_own(kin.session), ..kin }
+    }
+    /// What the caller may learn of process `pid` (0: itself), one of its own tree.
+    fn kin_of(&self, i: usize, pid: u32) -> Option<signal::Kin> {
+        let (k, s) = if pid == 0 { (i, self.swapped_slot(i)) } else { self.find_pid(pid)? };
+        (self.root_of(k) == self.root_of(i)).then(|| self.kin(k, s))
+    }
+    /// Put process `pid` in process group `group` (and in a session of its own).
+    fn regroup(&mut self, pid: u32, group: u32, leads: bool) {
+        for app in self.apps.iter_mut().flatten() {
+            let super::App { pid: own, sig, threads, .. } = app;
+            let vforks = threads.iter_mut().filter_map(|t| t.sig.vfork.as_deref_mut()).map(|v| (v.pid, &mut v.kin, &mut v.children));
+            for (at, kin, children) in core::iter::once((*own, &mut sig.kin, &mut sig.children)).chain(vforks) {
+                if at == pid {
+                    kin.group = group;
+                    if leads {
+                        (kin.session, kin.apart) = (group, false);
+                    }
+                }
+                for c in children.iter_mut().filter(|c| c.pid == pid) {
+                    c.group = group;
+                    if leads {
+                        c.session = group;
+                    }
+                }
+            }
+        }
+    }
+    /// setsid: the caller leads a new session and process group. (A session's
+    /// leader keeps the one it has and gets its id, not EPERM: programs written
+    /// for this system call it from an app's first process.)
+    fn setsid(&mut self, i: usize) -> i32 {
+        let pid = self.apps[i].as_ref().unwrap().pid;
+        let kin = self.kin(i, self.swapped_slot(i));
+        if kin.session != pid {
+            if kin.group == pid {
+                return EPERM;
+            }
+            self.regroup(pid, pid, true);
+        }
+        pid as i32
+    }
+    /// setpgid (signal.rs `regroup`). The first command of a pipeline may have
+    /// ended before the next one joins its group, so ended children count.
+    fn setpgid(&mut self, i: usize, pid: u32, group: u32) -> i32 {
+        let me = self.apps[i].as_ref().unwrap().pid;
+        match signal::regroup(&self.table_with_ended(), me, pid, group) {
+            Ok((pid, group)) => {
+                self.regroup(pid, group, false);
+                0
+            }
+            Err(e) => e,
+        }
+    }
+    /// Every process: the apps, and the vfork children running in them.
+    pub(super) fn processes(&self) -> Vec<(usize, Option<usize>)> {
+        let mut all = Vec::new();
+        for (k, app) in self.apps.iter().enumerate() {
+            let Some(app) = app else { continue };
+            all.push((k, None));
+            all.extend((0..app.threads.len()).filter(|&s| app.threads[s].alive && app.threads[s].sig.vfork.is_some()).map(|s| (k, Some(s))));
+        }
+        all
+    }
+    pub(super) fn process_table(&self) -> Vec<signal::Process> {
+        self.processes().into_iter().map(|(k, s)| self.process(k, s)).collect()
+    }
+    /// The same, and those that ended and were not waited for yet.
+    pub(super) fn table_with_ended(&self) -> Vec<signal::Process> {
+        let mut table = self.process_table();
+        for app in self.apps.iter().flatten() {
+            let vforks = app.threads.iter().filter_map(|t| t.sig.vfork.as_deref()).map(|v| (v.pid, &v.children));
+            table.extend(core::iter::once((app.pid, &app.sig.children)).chain(vforks).flat_map(|(parent, c)| signal::ended(parent, c)));
+        }
+        table
+    }
+    pub(super) fn process(&self, k: usize, s: Option<usize>) -> signal::Process {
+        let (pid, ppid) = self.ident(k, s);
+        signal::Process { pid, ppid, kin: self.kin(k, s) }
     }
     /// Violet Shield froze another process of app `i`'s owner: one that
     /// forked it, or one it forked (freezes are per process; forks share an owner).
@@ -2735,7 +3074,7 @@ impl Runtime {
 
     /// The app and, for a vfork child, the thread that is process `pid`
     /// (looking through a swap in place: `ident`).
-    fn find_pid(&self, pid: u32) -> Option<(usize, Option<usize>)> {
+    pub(super) fn find_pid(&self, pid: u32) -> Option<(usize, Option<usize>)> {
         for (i, app) in self.apps.iter().enumerate() {
             let Some(app) = app else { continue };
             if let Some(s) = (0..app.threads.len()).find(|&s| app.threads[s].alive && app.threads[s].sig.vfork.is_some() && self.ident(i, Some(s)).0 == pid) {
@@ -2747,7 +3086,7 @@ impl Runtime {
         }
         None
     }
-    fn ppid_of(&self, pid: u32) -> u32 {
+    pub(super) fn ppid_of(&self, pid: u32) -> u32 {
         self.find_pid(pid).map_or(0, |(i, s)| self.ident(i, s).1)
     }
     /// Whether `pid` is `ancestor` or one of its descendants.
@@ -2777,9 +3116,10 @@ impl Runtime {
     /// that is ignored is dropped. A thread waiting in sigtimedwait for it
     /// takes it; one blocked in a call is interrupted at once.
     pub fn raise(&mut self, i: usize, slot: Option<usize>, info: Info) {
-        // A held app (Shield-frozen, lifecycle-parked) keeps its signals
-        // pending, SIGKILL apart: nothing of it runs or ends until it is released.
-        let held = info.signo != signal::SIGKILL && self.held(i);
+        self.undo(i, slot, info.signo);
+        // A held app (Shield-frozen, lifecycle-parked) or a stopped process keeps
+        // its signals pending, SIGKILL apart: nothing of it runs or ends until it is released.
+        let held = info.signo != signal::SIGKILL && (self.held(i) || self.apps[i].as_ref().is_some_and(|a| a.stop_of(slot).is_some()));
         let Some(app) = self.apps[i].as_mut() else { return };
         let sig = info.signo;
         if let Some(s) = slot {
@@ -2822,7 +3162,8 @@ impl Runtime {
             return self.wake(i, s, sig as i32);
         }
         match signal::disposition(&app.sig.action(sig), sig) {
-            signal::Disposition::Ignore | signal::Disposition::Stop if open => return,
+            signal::Disposition::Ignore if open => return,
+            signal::Disposition::Stop if open => return self.stop(i, None, sig),
             signal::Disposition::Terminate { core } if open || sig == signal::SIGKILL => {
                 return self.kill_app(i, sig, core);
             }
@@ -2878,7 +3219,8 @@ impl Runtime {
     }
 
     /// kill, tkill, tgkill, rt_(tg)sigqueueinfo. An app may signal itself
-    /// and its descendants (pid 0 and -1 are both), nothing else.
+    /// and its descendants (pid 0 and -1 are both), and stop its own group
+    /// (signal.rs `group_targets`), nothing else.
     fn kill(&mut self, i: usize, pid: i32, tid: Option<u32>, sig: u32, info: Option<Info>) -> Outcome {
         if sig > signal::NSIG {
             return Done(EINVAL);
@@ -2898,26 +3240,19 @@ impl Runtime {
             }
         } else if pid > 0 {
             targets.extend(self.find_pid(pid as u32));
-        } else if pid == 0 || pid == -1 || pid.unsigned_abs() == me {
-            // 0 (and -pgid): the caller and its children, all in its group;
-            // -1: everything it may signal but itself.
-            if pid != -1 {
-                // The caller's own process: a vfork child calling is its thread.
-                targets.push((i, self.swapped_slot(i)));
-            }
-            for (k, app) in self.apps.iter().enumerate() {
-                if let Some(app) = app {
-                    if k != i && self.descends(app.pid, me) {
-                        targets.push((k, None));
-                    }
-                }
+        } else {
+            let all = self.processes();
+            match signal::group_targets(&self.process_table(), me, pid, sig) {
+                Ok(reached) => targets.extend(reached.into_iter().map(|k| all[k])),
+                Err(e) => return Done(e),
             }
         }
         if targets.is_empty() {
             return Done(ESRCH);
         }
         let pid_of = |rt: &Runtime, (k, s): (usize, Option<usize>)| rt.ident(k, s).0;
-        if targets.iter().any(|&t| !self.descends(pid_of(self, t), me)) {
+        let group = tid.is_none() && pid <= 0;
+        if !group && targets.iter().any(|&t| !self.descends(pid_of(self, t), me)) {
             return Done(EPERM);
         }
         if let Some(info) = info {
@@ -2931,8 +3266,14 @@ impl Runtime {
         }
         let code = if tid.is_some() { signal::SI_TKILL } else { signal::SI_USER };
         let info = info.unwrap_or(Info { signo: sig, code, a: me, b: 0, c: 0 });
-        for (k, s) in targets {
-            self.raise(k, s, Info { signo: sig, ..info });
+        if group {
+            // (Each by its pid: the parent of a vfork child that calls may be one of them.)
+            let pids: Vec<u32> = targets.iter().map(|&t| pid_of(self, t)).collect();
+            pids.into_iter().for_each(|pid| self.raise_for(pid, Info { signo: sig, ..info }));
+        } else {
+            for (k, s) in targets {
+                self.raise(k, s, Info { signo: sig, ..info });
+            }
         }
         if self.apps[i].as_ref().map_or(true, |a| !a.threads.iter().any(|t| t.alive)) {
             return Gone;
@@ -2947,15 +3288,15 @@ impl Runtime {
     fn held(&self, i: usize) -> bool {
         self.apps[i].as_ref().map_or(true, |a| a.frozen.is_some() || a.life.state == super::lifecycle::State::Frozen)
     }
-    /// Whether thread `slot` has a signal it does not block.
+    /// Whether thread `slot` has a signal it does not block, and may take one (not in a stopped process).
     fn deliverable(&self, i: usize, slot: usize) -> bool {
         let Some(app) = self.apps[i].as_ref() else { return false };
         let Some(t) = app.threads.get(slot) else { return false };
-        t.alive && (signal::set_of(&t.sig.pending) | signal::set_of(&app.sig.pending)) & !t.sig.blocked != 0
+        t.alive && app.stop_of(Some(slot)).is_none() && (signal::set_of(&t.sig.pending) | signal::set_of(&app.sig.pending)) & !t.sig.blocked != 0
     }
     /// The next signal the thread takes that runs a handler, left queued.
     /// Ignored ones are dropped on the way; one whose action ends the
-    /// process ends it (None, and the thread is gone).
+    /// process ends it (None, and the thread is gone), one that stops it does (None).
     fn next_handled(&mut self, i: usize, slot: usize) -> Option<Info> {
         loop {
             let app = self.apps[i].as_mut()?;
@@ -2971,14 +3312,180 @@ impl Runtime {
                     self.terminate(i, slot, info.signo, core);
                     return None;
                 }
-                _ => {
+                stop => {
                     let t = &mut app.threads[slot].sig;
                     if signal::take(&mut t.pending, signal::bit(info.signo)).is_none() {
                         signal::take(&mut app.sig.pending, signal::bit(info.signo));
                     }
+                    if stop == signal::Disposition::Stop {
+                        self.stop(i, Some(slot), info.signo);
+                        if self.apps[i].as_ref()?.stop_of(Some(slot)).is_some() {
+                            return None;
+                        }
+                    }
                 }
             }
         }
+    }
+    /// The same, taken from the queue.
+    pub(super) fn take_handled(&mut self, i: usize, slot: usize) -> Option<Info> {
+        let info = self.next_handled(i, slot)?;
+        let app = self.apps[i].as_mut()?;
+        let bit = signal::bit(info.signo);
+        if signal::take(&mut app.threads[slot].sig.pending, bit).is_none() {
+            signal::take(&mut app.sig.pending, bit);
+        }
+        Some(info)
+    }
+
+    // ---- stops (the rules: signal.rs, "stopped processes") ----
+
+    /// What sending `sig` to the process of thread `slot` (None: the app's own)
+    /// does whatever the process does with it: a stop signal and SIGCONT take
+    /// each other out of the pending ones, and SIGCONT lets a stopped one go on.
+    fn undo(&mut self, i: usize, slot: Option<usize>, sig: u32) {
+        let gone = signal::undoes(sig);
+        let Some(app) = self.apps[i].as_mut().filter(|_| gone != 0) else { return };
+        let child = slot.filter(|&s| app.threads.get(s).is_some_and(|t| t.sig.vfork.is_some()));
+        if child.is_none() {
+            app.sig.pending.retain(|p| signal::bit(p.signo) & gone == 0);
+        }
+        for (s, t) in app.threads.iter_mut().enumerate() {
+            if child.map_or(t.sig.vfork.is_none(), |c| c == s) {
+                t.sig.pending.retain(|p| signal::bit(p.signo) & gone == 0);
+            }
+        }
+        if sig == signal::SIGCONT {
+            self.go_on(i, child);
+        }
+    }
+
+    /// Stop signal `sig` does what it does by default to the process of thread
+    /// `slot`: from now on nothing of it is served; `settle_stops` suspends it.
+    /// (A vfork child is a process of its own: it stops, its parent does not.)
+    fn stop(&mut self, i: usize, slot: Option<usize>, sig: u32) {
+        let child = slot.filter(|&s| self.apps[i].as_ref().is_some_and(|a| a.threads[s].sig.vfork.is_some()));
+        if sig != signal::SIGSTOP && signal::orphaned(&self.process_table(), self.kin(i, child).group) {
+            return;
+        }
+        let Some(app) = self.apps[i].as_mut() else { return };
+        let record = match child {
+            Some(s) => app.threads[s].sig.vfork.as_mut().map(|v| &mut v.stopped),
+            None => Some(&mut app.sig.stopped),
+        };
+        if let Some(record) = record {
+            *record = Some(signal::Stopped { sig, since: sys::now_ns(), threads: None });
+            self.stops = true;
+        }
+    }
+
+    /// Whether thread `slot`, whose call is about to be answered, must not go
+    /// on: its process is stopped (its own kill, perhaps) or the signal it
+    /// takes next stops it. (An ended one has nothing to be answered either.)
+    fn stops_here(&mut self, i: usize, slot: usize) -> bool {
+        if self.deliverable(i, slot) {
+            let _ = self.next_handled(i, slot);
+        }
+        self.apps[i].as_ref().is_some_and(|a| a.threads.get(slot).is_some_and(|t| t.alive) && a.stop_of(Some(slot)).is_some())
+    }
+
+    /// Suspend the threads of each process that a call or a pass of the loop
+    /// stopped, and tell its parent. After the call, so that the thread that
+    /// made it has its answer or waits with it. With one core (`drained`, as
+    /// for a signal to a running thread) once no fault waits in the queue: the
+    /// suspend would lose it, and nothing of an app runs before.
+    pub fn settle_stops(&mut self, drained: bool) {
+        if !self.stops || !(drained || super::vma::WIDE) {
+            return;
+        }
+        self.stops = false;
+        for (i, child) in self.processes() {
+            let Some(app) = self.apps[i].as_mut() else { continue };
+            if !app.stop_of(child).is_some_and(|s| s.threads.is_none()) {
+                continue;
+            }
+            let ran = |(s, t): &(usize, &super::Thread)| t.alive && t.reply.is_none() && child.map_or(t.sig.vfork.is_none(), |c| c == *s);
+            let threads: Vec<usize> = app.threads.iter().enumerate().filter(ran).map(|(s, _)| s).collect();
+            for &s in &threads {
+                sys::tcb_suspend(app.threads[s].tcb);
+            }
+            let record = match child {
+                Some(s) => app.threads[s].sig.vfork.as_mut().and_then(|v| v.stopped.as_mut()),
+                None => app.sig.stopped.as_mut(),
+            };
+            let Some(record) = record else { continue };
+            record.threads = Some(threads);
+            let status = signal::stopped(record.sig);
+            if child.is_none() {
+                self.tty_stopped(i);
+            }
+            self.child_changed(i, child, status);
+        }
+    }
+
+    /// SIGCONT came for the app's own process or its vfork child `child`: if
+    /// it is stopped it runs again (unless a freeze holds the app too, whose
+    /// end resumes the same threads), its calls do what Linux's do
+    /// (signal.rs `after_stop`), and its parent hears.
+    fn go_on(&mut self, i: usize, child: Option<usize>) {
+        let frozen = self.held(i);
+        let Some(app) = self.apps[i].as_mut() else { return };
+        let was = match child {
+            Some(s) => app.threads[s].sig.vfork.as_mut().and_then(|v| v.stopped.take()),
+            None => app.sig.stopped.take(),
+        };
+        let Some(was) = was else { return };
+        for s in was.threads.into_iter().flatten() {
+            // (One that waits in a call would make it twice: `sender::forged`.)
+            if app.threads[s].alive && app.threads[s].reply.is_none() && !frozen {
+                sys::tcb_resume(app.threads[s].tcb);
+            }
+        }
+        let stood = sys::now_ns().saturating_sub(was.since);
+        let mut ends = Vec::new();
+        for (s, t) in app.threads.iter_mut().enumerate().filter(|(s, t)| child.map_or(t.sig.vfork.is_none(), |c| c == *s)) {
+            // (Only a wait of one of these calls: its number is not kept for a page.)
+            if !matches!(t.wait, Some(Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Signal | Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Accept { .. } | Wait::Send { .. })) {
+                continue;
+            }
+            // A read or write that waited for a terminal is made again: another
+            // group may be in front there now, and VTIME counts anew.
+            if matches!(t.wait, Some(Wait::Read { fd, .. } | Wait::Send { fd, .. }) if super::tty::is_terminal(&app.fds, fd)) {
+                (t.wait, t.deadline) = (Some(Wait::Again), Some(sys::now_ns()));
+                continue;
+            }
+            match signal::after_stop(t.saved[7], t.deadline.is_some()) {
+                signal::AfterStop::GoesOn => {}
+                signal::AfterStop::TimeStood => t.deadline = t.deadline.map(|d| d.saturating_add(stood)),
+                signal::AfterStop::Ends => ends.push(s),
+            }
+        }
+        // Its waits were not followed meanwhile: look at every one (waitset.rs).
+        self.waits.full();
+        for s in ends {
+            self.wake(i, s, EINTR);
+        }
+        self.child_changed(i, child, signal::CONTINUED);
+    }
+
+    /// The app's own process or its vfork child `child` stopped or went on
+    /// (`status`, as a wait reports it): waits of its parent look again, and
+    /// the parent hears SIGCHLD unless it said SA_NOCLDSTOP.
+    fn child_changed(&mut self, i: usize, child: Option<usize>, status: u32) {
+        let (pid, ppid) = self.ident(i, child);
+        let Some((p, None)) = self.find_pid(ppid) else { return };
+        let s = self.swapped_slot(p);
+        self.unswapped(p, s, |rt| {
+            let Some(app) = rt.apps[p].as_mut() else { return };
+            let Some(c) = app.sig.children.iter_mut().find(|c| c.pid == pid) else { return };
+            c.change = Some(status);
+            let quiet = app.sig.action(signal::SIGCHLD).flags & signal::SA_NOCLDSTOP != 0;
+            rt.children_looked(p);
+            if !quiet {
+                let (code, st) = signal::child_code(status);
+                rt.raise(p, None, Info { signo: signal::SIGCHLD, code, a: pid, b: 0, c: st });
+            }
+        });
     }
 
     /// The context of a thread stopped in a system call whose reply would set
@@ -3002,7 +3509,7 @@ impl Runtime {
         // pause, sigsuspend and sigtimedwait end with EINTR whatever SA_RESTART says.
         let waits = matches!(app.threads[slot].sig.waiting, signal::WaitFor::Suspend | signal::WaitFor::Set { .. });
         let flags = app.sig.action(info.signo).flags;
-        if !waits && signal::restarts(ctx.r[7], flags) {
+        if !waits && signal::restarts(&ctx.r, flags) {
             ctx.pc = ctx.pc.wrapping_sub(if signal::thumb(ctx.cpsr) { 2 } else { 4 });
         } else {
             ctx.r[0] = EINTR as u32;
@@ -3012,10 +3519,12 @@ impl Runtime {
 
     /// Whether a thread waiting in `w` may be interrupted (not one whose work
     /// is done or that must not run yet: a present, a Shield freeze, a
-    /// connect under way, a vfork parent).
+    /// connect under way, a vfork parent). One whose answer waited for its app
+    /// to run again (Held) takes the handler with it.
     fn interruptible(&self, i: usize, slot: usize, w: &Wait) -> bool {
         let vfork_parent = self.apps[i].as_ref().is_some_and(|a| matches!(a.threads[slot].sig.waiting, signal::WaitFor::Vfork { .. }));
-        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::Page | Wait::Yield)
+        // (PAGE_RESUME and trusted_ui.rs's RESTART, one number, answer no call.)
+        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { result: super::PAGE_RESUME } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::Page | Wait::Yield)
     }
 
     /// Resume a stopped thread at `ctx`, through the handler of the next
@@ -3026,15 +3535,8 @@ impl Runtime {
     fn resume_via(&mut self, i: usize, slot: usize, ctx: signal::Context, via: Via, forced: Option<Info>, trap: &signal::Trap) {
         let info = match forced {
             Some(info) => Some(info),
-            None => match self.next_handled(i, slot) {
-                Some(info) => {
-                    let app = self.apps[i].as_mut().unwrap();
-                    let bit = signal::bit(info.signo);
-                    if signal::take(&mut app.threads[slot].sig.pending, bit).is_none() {
-                        signal::take(&mut app.sig.pending, bit);
-                    }
-                    Some(info)
-                }
+            None => match self.take_handled(i, slot) {
+                Some(info) => Some(info),
                 // Ended by a signal, or nothing to run.
                 None if self.apps[i].as_ref().map_or(true, |a| !a.threads[slot].alive) => {
                     if let Via::Saved(r) = via {
@@ -3160,11 +3662,46 @@ impl Runtime {
                 return self.wake(i, slot, info.signo as i32);
             }
         }
-        let Ok(regs) = sys::tcb_read(tcb) else { return };
-        let mut ctx = ctx_of(&regs);
+        // AArch64: the parts of its A64 context that the frame's 32-bit form
+        // has (`call_regs64` widens them again), and the call it made.
+        #[cfg(target_arch = "aarch64")]
+        let (mut ctx, number) = {
+            let Ok(c) = sys::tcb_read_context(tcb) else { return };
+            let r = super::abi64::regs_of(&c);
+            (signal::Context { r: [0; 13], sp: r.sp as u32, lr: r.x[30] as u32, pc: 0, cpsr: r.pstate as u32 }, r.x[8])
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let mut ctx = {
+            let Ok(regs) = sys::tcb_read(tcb) else { return };
+            ctx_of(&regs)
+        };
         ctx.r[..8].copy_from_slice(&saved[..8]);
         ctx.pc = saved[8];
-        let Some(ctx) = self.interrupted(i, slot, ctx) else { return };
+        let over = match w {
+            Wait::Held { result } => Some(result),
+            // What it waits for may be there too: a terminal's hangup comes with
+            // SIGHUP, the end of a child's output with SIGCHLD. The call has seen
+            // that first, as on Linux. (Not while a vfork child calls in its place.)
+            Wait::Poll { .. } | Wait::Epoll { .. } | Wait::Read { .. } | Wait::RecvFrom { .. } | Wait::RecvMsg { .. } | Wait::Accept { .. } | Wait::Send { .. }
+                if self.deliverable(i, slot) && self.swapped_slot(i).is_none_or(|s| s == slot) => self.ready(i, &w),
+            _ => None,
+        };
+        let ctx = if let Some(result) = over {
+            // The call is over: the handler runs, then it returns its answer.
+            self.apps[i].as_mut().unwrap().threads[slot].sig.waited();
+            if !self.deliverable(i, slot) || self.next_handled(i, slot).is_none() {
+                return self.wake(i, slot, result);
+            }
+            ctx.r[0] = result as u32;
+            Some(ctx)
+        } else {
+            self.interrupted(i, slot, ctx)
+        };
+        let Some(mut ctx) = ctx else { return };
+        // A terminal's read that waits for more bytes than have come gives those.
+        if let Some(r) = if over.is_none() { self.tty_partly(i, &w) } else { None } {
+            (ctx.r[0], ctx.pc) = (r as u32, saved[8]);
+        }
         // nanosleep and clock_nanosleep (relative) report the time left.
         let nr = saved[7];
         if ctx.r[0] == EINTR as u32 && matches!(nr, 162 | 265 | 407) && (nr == 162 || saved[1] & 1 == 0) {
@@ -3173,7 +3710,7 @@ impl Runtime {
             #[cfg(target_arch = "aarch64")]
             let rem = {
                 let w = sys::widened(Some(cap), &saved);
-                if w[sys::MR_SYSCALL] == 101 { w[1] } else { w[3] }
+                if number == 101 { w[1] } else { w[3] }
             };
             #[cfg(not(target_arch = "aarch64"))]
             let rem = {
@@ -3213,7 +3750,7 @@ impl Runtime {
                 return sys::tcb_resume(tcb);
             }
             let Some(info) = self.next_handled(i, slot) else {
-                if self.apps[i].as_ref().is_some_and(|a| a.threads[slot].alive) {
+                if self.apps[i].as_ref().is_some_and(|a| a.threads[slot].alive && a.stop_of(Some(slot)).is_none()) {
                     sys::tcb_resume(tcb);
                 }
                 return;
@@ -3235,7 +3772,7 @@ impl Runtime {
             _ => return sys::tcb_resume(tcb),
         };
         if self.next_handled(i, slot).is_none() {
-            if self.apps[i].as_ref().is_some_and(|a| a.threads[slot].alive) {
+            if self.apps[i].as_ref().is_some_and(|a| a.threads[slot].alive && a.stop_of(Some(slot)).is_none()) {
                 sys::tcb_resume(tcb);
             }
             return;
@@ -3279,7 +3816,7 @@ impl Runtime {
                 }
                 // A call stopped while another process of its owner was
                 // Shield-frozen: made again now none is.
-                if !family && t.sig.held_call && matches!(t.wait, Some(Wait::Frozen)) {
+                if !family && t.sig.held_call && matches!(t.wait, Some(Wait::Frozen)) && self.apps[i].as_ref().is_some_and(|a| a.stop_of(Some(slot)).is_none()) {
                     self.call_again(i, slot);
                     continue;
                 }
@@ -3298,6 +3835,7 @@ impl Runtime {
                 }
             }
         }
+        self.settle_stops(drained);
     }
 
     /// Answer thread `slot`'s call back onto its svc instruction, so it
@@ -3525,30 +4063,24 @@ impl Runtime {
         if which != 0 {
             return Done(EINVAL); // ITIMER_VIRTUAL and ITIMER_PROF need CPU-time accounting
         }
-        let now = sys::now_ns();
+        let (now, word) = (sys::now_ns(), super::arch::NATIVE.word_bytes());
         let (out, value) = if set { (old, new) } else { (new, 0) };
         let cur = self.apps[i].as_ref().unwrap().sig.timers.iter().find(|t| t.id == signal::ITIMER).copied().unwrap_or_default();
         let next = if set && value != 0 {
-            let Some(b) = self.rd(i, value, 16) else { return Done(EFAULT) };
-            let w = |k: usize| u64::from(u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap()));
-            Some((w(0) * 1_000_000_000 + w(1).min(999_999) * 1000, w(2) * 1_000_000_000 + w(3).min(999_999) * 1000))
+            let Some(b) = self.rd(i, value, 4 * word) else { return Done(EFAULT) };
+            let Some(next) = signal::itimerval(&b, word) else { return Done(EINVAL) };
+            Some(next)
         } else {
             None
         };
-        // struct itimerval: the interval, then the time left, as timevals.
-        let mut b = [0u8; 16];
-        for (k, ns) in [cur.every, cur.left(now)].iter().enumerate() {
-            b[8 * k..8 * k + 4].copy_from_slice(&((ns / 1_000_000_000) as u32).to_le_bytes());
-            b[8 * k + 4..8 * k + 8].copy_from_slice(&(((ns % 1_000_000_000) / 1000) as u32).to_le_bytes());
-        }
-        if out != 0 && !self.wr(i, out, &b) {
+        if out != 0 && !self.wr(i, out, &signal::put_itimerval(cur.every, cur.left(now), word)[..4 * word]) {
             return Done(EFAULT);
         }
         if let Some((every, after)) = next {
             let timers = &mut self.apps[i].as_mut().unwrap().sig.timers;
             timers.retain(|t| t.id != signal::ITIMER);
             if after != 0 {
-                let (at, every) = (now + signal::timer_ns(after), signal::timer_ns(every));
+                let (at, every) = (now.saturating_add(signal::timer_ns(after)), signal::timer_ns(every));
                 timers.push(signal::Timer { id: signal::ITIMER, at, every, sig: signal::SIGALRM, ..Default::default() });
             }
         }
@@ -3634,7 +4166,9 @@ impl Runtime {
             return Vec::new();
         }
         let app = self.apps[i].as_ref().unwrap();
-        let stopped: Vec<usize> = (0..app.threads.len()).filter(|&s| s != slot && app.threads[s].alive && app.threads[s].reply.is_none()).collect();
+        // (Not a stopped vfork child's: it stands already, and SIGCONT alone lets it go on.)
+        let stands = |s: usize| app.stop_of(Some(s)).is_some_and(|p| p.threads.is_some());
+        let stopped: Vec<usize> = (0..app.threads.len()).filter(|&s| s != slot && app.threads[s].alive && app.threads[s].reply.is_none() && !stands(s)).collect();
         for &s in &stopped {
             sys::tcb_suspend(app.threads[s].tcb);
         }
@@ -3666,8 +4200,9 @@ impl Runtime {
     /// fork, and clone without CLONE_VM: a new app slot with a copy of the
     /// caller's memory (procmgr.rs `fork_into`), its descriptors (shared open
     /// files, as on Linux), signal actions and mask, and one thread: the
-    /// caller's, returning 0. It counts against the app limit and never closes
-    /// another app to make room. AArch64: the same, through the A64 fork
+    /// caller's, returning 0. It counts against the app limit; to make room it
+    /// closes an app nobody opened yet (`reclaim_warm`), and for the app in
+    /// front one behind it. AArch64: the same, through the A64 fork
     /// gate (../arch/signal64.rs FORK_HELPER, abi64.rs `fork_gate64`), the
     /// child starting from the caller's whole context.
     fn fork(&mut self, i: usize, slot: usize, exit_signal: u32, flags: u32, ptid: Va, ctid: Va, m: &[u32; 16]) -> Outcome {
@@ -3675,16 +4210,23 @@ impl Runtime {
             return Done(EAGAIN); // a vfork child has no memory of its own to copy
         }
         // Zombies cost the runtime's heap: reap some first.
-        if !signal::room_for_child(&self.apps[i].as_ref().unwrap().sig.children) {
+        if heap::full() || !signal::room_for_child(&self.apps[i].as_ref().unwrap().sig.children) {
             return Done(EAGAIN);
         }
         let limit = self.app_limit.min(self.untypeds.len());
+        let life = self.ended[i];
+        if self.apps[..limit].iter().all(Option::is_some) {
+            self.reclaim_warm(i);
+        }
         // The app in front (and its other processes) may close an app behind
         // it for the slot, as opening an app does; anyone else is refused.
         // A browser starts a process for a new site's network and images:
         // refused, the page showed "unable to connect".
         if self.apps[..limit].iter().all(Option::is_some) && self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner)) {
             self.reclaim_slot(i);
+        }
+        if self.ended[i] != life {
+            return Gone;
         }
         let Some(j) = self.apps[..limit].iter().position(|a| a.is_none()) else {
             self.no_slot(i, limit);
@@ -3764,8 +4306,10 @@ impl Runtime {
             }
         };
         let pid = self.next_pid_bump();
+        let kin = self.child_kin(i);
         let p = self.apps[i].as_ref().unwrap();
-        let sig = p.sig.fork_copy(p.pid);
+        let mut sig = p.sig.fork_copy(p.pid);
+        sig.kin = kin;
         self.apps[j] = Some(self.child_app(i, pid, space, cnode, sig));
         #[cfg(target_arch = "aarch64")]
         let started = self.spawn64(j, pid, start);
@@ -3786,7 +4330,7 @@ impl Runtime {
         if flags & CLONE_PARENT_SETTID != 0 {
             self.wr32(i, ptid, pid);
         }
-        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal });
+        self.apps[i].as_mut().unwrap().sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session, change: None, ran: [0; 2] });
         Done(pid as i32)
     }
 
@@ -3838,6 +4382,8 @@ impl Runtime {
             pid,
             name: p.name.clone(),
             path: p.path.clone(),
+            exe: p.exe.clone(),
+            args: p.args.clone(),
             space,
             cnode,
             threads: Vec::new(),
@@ -3849,6 +4395,7 @@ impl Runtime {
             digest: p.digest,
             new_hash: p.new_hash,
             owner: p.owner.clone(),
+            payer: p.payer,
             frozen: None,
             used_ns: sys::now_ns(),
             life: Default::default(),
@@ -3856,6 +4403,11 @@ impl Runtime {
             sig,
             multitouch: false,
         }
+    }
+
+    /// Where a child the caller starts now stands: in its group and session.
+    fn child_kin(&self, i: usize) -> signal::Kin {
+        signal::Kin { reaper: false, born: sys::now_ns(), ..self.kin(i, self.swapped_slot(i)) }
     }
 
     /// vfork, and clone with CLONE_VM|CLONE_VFORK (posix_spawn): the child is
@@ -3866,6 +4418,7 @@ impl Runtime {
             return Done(EAGAIN);
         }
         let pid = self.next_pid_bump();
+        let kin = self.child_kin(i);
         let app = self.apps[i].as_ref().unwrap();
         let parent = &app.threads[slot];
         let (tcb, blocked) = (parent.tcb, parent.sig.blocked);
@@ -3901,10 +4454,12 @@ impl Runtime {
             cloexec: app.sig.cloexec.clone(),
             children: Vec::new(),
             ppid: app.pid,
+            kin,
             pending: Vec::new(),
             timers: Vec::new(),
             parent_slot: slot,
             swapped: false,
+            stopped: None,
         };
         if !signal::room_for_child(&app.sig.children) {
             return Done(EAGAIN);
@@ -3917,7 +4472,7 @@ impl Runtime {
         let app = self.apps[i].as_mut().unwrap();
         app.threads[s].sig.blocked = blocked;
         app.threads[s].sig.vfork = Some(alloc::boxed::Box::new(v));
-        app.sig.children.push(signal::Child { pid, status: None, exit_signal });
+        app.sig.children.push(signal::Child { pid, status: None, exit_signal, group: kin.group, session: kin.session, change: None, ran: [0; 2] });
         app.threads[slot].sig.waiting = signal::WaitFor::Vfork { child: pid };
         Block(Wait::Signal, None)
     }
@@ -3928,7 +4483,7 @@ impl Runtime {
     fn vfork_end(&mut self, i: usize, slot: usize, status: Option<u32>) -> Option<Vfork> {
         let app = self.apps[i].as_mut()?;
         let t = &mut app.threads[slot];
-        let v = *t.sig.vfork.take()?;
+        let mut v = *t.sig.vfork.take()?;
         sys::tcb_suspend(t.tcb);
         t.alive = false;
         // Ended while blocked in a call (a signal): that call is never answered.
@@ -3937,6 +4492,7 @@ impl Runtime {
             self.k.release(r);
         }
         (t.wait, t.deadline) = (None, None);
+        let ran = core::mem::take(&mut t.sig.time).ran;
         let parent = v.parent_slot;
         // (A held app's parent keeps the answer until it runs: mod.rs `wake`.)
         if matches!(app.threads[parent].sig.waiting, signal::WaitFor::Vfork { child } if child == v.pid) {
@@ -3944,7 +4500,11 @@ impl Runtime {
             self.wake(i, parent, v.pid as i32);
         }
         if let Some(status) = status {
-            self.child_ended(i, v.pid, status);
+            // (As `reap`: its descriptors close before its parent hears of it.)
+            v.fds.clear();
+            self.waits.full();
+            self.ptys.ended(v.pid);
+            self.child_ended(i, v.pid, status, ran);
         }
         Some(v)
     }
@@ -3957,58 +4517,116 @@ impl Runtime {
 
     /// An ended child's wait status reaches its parent `p`: a zombie for
     /// wait4 (none if the parent ignores SIGCHLD), waiting threads wake, and
-    /// the child's exit signal is raised.
-    fn child_ended(&mut self, p: usize, pid: u32, status: u32) {
+    /// the child's exit signal is raised. `ran`: the processor time it had,
+    /// with that of its own children.
+    fn child_ended(&mut self, p: usize, pid: u32, status: u32, ran: [u64; 2]) {
         let Some(app) = self.apps[p].as_mut() else { return };
         let Some(k) = app.sig.children.iter().position(|c| c.pid == pid) else { return };
-        app.sig.children[k].status = Some(status);
-        let es = app.sig.children[k].exit_signal;
-        let a = app.sig.action(signal::SIGCHLD);
-        if es == signal::SIGCHLD && (a.handler == signal::SIG_IGN || a.flags & signal::SA_NOCLDWAIT != 0) {
-            app.sig.children.remove(k);
+        let es = app.sig.child_ended(k, status, ran);
+        self.children_looked(p);
+        if es != 0 {
+            let (code, st) = signal::child_code(status);
+            self.raise(p, None, Info { signo: es, code, a: pid, b: 0, c: st });
         }
+    }
+    /// A child of app `p` has news: its threads that wait for one look again.
+    fn children_looked(&mut self, p: usize) {
+        let Some(app) = self.apps[p].as_ref() else { return };
         let waiting: Vec<usize> = (0..app.threads.len())
             .filter(|&s| matches!(app.threads[s].wait, Some(Wait::Signal)) && matches!(app.threads[s].sig.waiting, signal::WaitFor::Child { .. }))
             .collect();
         for s in waiting {
             self.wait_again(p, s);
         }
-        if es != 0 {
-            let (code, st) = signal::child_code(status);
-            self.raise(p, None, Info { signo: es, code, a: pid, b: 0, c: st });
-        }
     }
 
     /// The reap hook (mod.rs): app `app` has ended. Its parent learns of it;
-    /// its own children have no parent any more.
+    /// its own children go to the nearest ancestor that takes orphans
+    /// (PR_SET_CHILD_SUBREAPER), or have no parent any more.
     pub fn proc_ended(&mut self, app: &super::App) {
+        // Its vfork children, threads of it, end too.
+        for pid in core::iter::once(app.pid).chain(app.threads.iter().filter_map(|t| t.sig.vfork.as_deref()).map(|v| v.pid)) {
+            self.ptys.ended(pid);
+        }
         let status = match (app.sig.term, app.exit_code) {
             (0, Some(c)) => signal::exited(c),
             (0, None) => signal::signaled(signal::SIGKILL, false),
             (t, _) => t,
         };
         // Ended during a call of its vfork child: its own identity is in the child's record.
-        let (pid, ppid, children) = match app.threads.iter().find_map(|t| t.sig.vfork.as_deref().filter(|v| v.swapped)) {
-            Some(v) => (v.pid, v.ppid, &v.children),
-            None => (app.pid, app.sig.ppid, &app.sig.children),
+        let (pid, ppid, kin, children) = match app.threads.iter().find_map(|t| t.sig.vfork.as_deref().filter(|v| v.swapped)) {
+            Some(v) => (v.pid, v.ppid, v.kin, &v.children),
+            None => (app.pid, app.sig.ppid, app.sig.kin, &app.sig.children),
         };
-        for c in children.iter().filter(|c| c.status.is_none()) {
-            if let Some((k, None)) = self.find_pid(c.pid) {
+        let reaper = signal::adopter(&self.process_table(), ppid);
+        for c in children {
+            let at = self.find_pid(c.pid);
+            let status = signal::orphan_status(c, at.is_some());
+            if let Some((k, None)) = at.filter(|_| status.is_none()) {
                 let s = self.swapped_slot(k);
-                self.unswapped(k, s, |rt| rt.apps[k].as_mut().unwrap().sig.ppid = 0);
+                self.unswapped(k, s, |rt| rt.apps[k].as_mut().unwrap().sig.ppid = reaper);
+            }
+            if let Some((r, None)) = self.find_pid(reaper) {
+                let s = self.swapped_slot(r);
+                self.unswapped(r, s, |rt| {
+                    let kept = &mut rt.apps[r].as_mut().unwrap().sig.children;
+                    if signal::room_for_child(kept) {
+                        kept.push(signal::Child { status: None, exit_signal: signal::SIGCHLD, ..*c });
+                        if let Some(status) = status {
+                            rt.child_ended(r, c.pid, status, c.ran);
+                        }
+                    }
+                });
             }
         }
         if ppid != 0 {
+            let ran = super::proc::ran_with_children(app, None);
             if let Some((p, None)) = self.find_pid(ppid) {
                 // A parent whose vfork child is mid-call gets it in its own fields.
                 let s = self.swapped_slot(p);
-                self.unswapped(p, s, |rt| rt.child_ended(p, pid, status));
+                self.unswapped(p, s, |rt| rt.child_ended(p, pid, status, ran));
             }
+        }
+        // Its end was all that tied a group to the session: the stopped ones in
+        // it would stay so for good. (`orphans_pass` tells them, not this: it
+        // may end an app, and this one ends inside a call of another.)
+        let own = |id: u32| if id == 0 { pid } else { id };
+        let gone = signal::Process { pid, ppid, kin: signal::Kin { group: own(kin.group), session: own(kin.session), ..kin } };
+        let left = signal::left_orphaned(&self.process_table(), &gone, children);
+        self.orphans.extend(left);
+    }
+    /// SIGHUP and SIGCONT for the groups that `proc_ended` found orphaned, if
+    /// one of their members is stopped. After `tty_pass`, so that a stopped
+    /// program hears its terminal's hangup and this as one.
+    pub(super) fn orphans_pass(&mut self) {
+        for group in core::mem::take(&mut self.orphans) {
+            let members: Vec<_> = self.processes().into_iter().filter(|&(k, s)| self.kin(k, s).group == group).collect();
+            if !members.iter().any(|&(k, s)| self.apps[k].as_ref().is_some_and(|a| a.stop_of(s).is_some())) {
+                continue;
+            }
+            let pids: Vec<u32> = members.into_iter().map(|(k, s)| self.ident(k, s).0).collect();
+            for signo in [signal::SIGHUP, signal::SIGCONT] {
+                for &pid in &pids {
+                    self.raise_for(pid, Info { signo, code: signal::SI_KERNEL, a: 0, b: 0, c: 0 });
+                }
+            }
+        }
+    }
+    /// A signal for process `pid`, if it is still there (the one before may
+    /// have ended it), also while its vfork child calls in its place.
+    pub(super) fn raise_for(&mut self, pid: u32, info: Info) {
+        match self.find_pid(pid) {
+            Some((k, None)) => {
+                let child = self.swapped_slot(k);
+                self.unswapped(k, child, |rt| rt.raise(k, None, info));
+            }
+            Some((k, s)) => self.raise(k, s, info),
+            None => {}
         }
     }
     /// Run `f` with app `i`'s own identity in place (undoing vfork child
     /// `s`'s swap meanwhile, if it still runs after).
-    fn unswapped(&mut self, i: usize, s: Option<usize>, f: impl FnOnce(&mut Self)) {
+    pub(super) fn unswapped(&mut self, i: usize, s: Option<usize>, f: impl FnOnce(&mut Self)) {
         if let Some(s) = s {
             self.vfork_swap(i, s);
         }
@@ -4020,19 +4638,19 @@ impl Runtime {
         }
     }
 
-    /// Finish a child wait if a child it matches has ended: the status, the
-    /// zombie gone (unless WNOWAIT), and the call's result.
-    fn wait_result(&mut self, i: usize, k: usize, status: Va, options: u32, rusage: Va, infop: Option<Va>) -> i32 {
-        let app = self.apps[i].as_mut().unwrap();
-        let c = app.sig.children[k];
-        if infop.is_none() || options & 0x0100_0000 == 0 {
-            app.sig.children.remove(k);
-        }
-        let st = c.status.unwrap_or(0);
-        // The app ABI's struct rusage, all zero: a wait that blocked ends
-        // here, past abi64's conversion of the call.
-        if rusage != 0 {
-            self.wr(i, rusage, &[0u8; super::arch::compat::RUSAGE64][..rusage_bytes()]);
+    /// Finish a child wait with the news `wait_pick` found: child `k`'s wait
+    /// status `st` and processor time, and the call's result.
+    fn wait_result(&mut self, i: usize, (k, st): (usize, u32), status: Va, options: u32, usage: Va, infop: Option<Va>) -> i32 {
+        let c = self.apps[i].as_mut().unwrap().sig.waited(k, options);
+        // In the app ABI's struct rusage: a wait that blocked ends here, past
+        // abi64's conversion of the call. (Of a child that only stopped, what it had so far.)
+        if usage != 0 {
+            let ran = match self.find_pid(c.pid) {
+                Some((k, s)) if c.status.is_none() => super::proc::ran_with_children(self.apps[k].as_ref().unwrap(), s),
+                _ => c.ran,
+            };
+            let b = rusage(ran);
+            if super::vma::WIDE { self.wr(i, usage, &super::arch::compat::rusage_to_aarch64(&b)) } else { self.wr(i, usage, &b) };
         }
         match infop {
             Some(ptr) => {
@@ -4053,7 +4671,7 @@ impl Runtime {
         let Some(app) = self.apps[i].as_ref() else { return };
         let signal::WaitFor::Child { pid, status, options, waitid, rusage } = app.threads[s].sig.waiting else { return };
         let infop = waitid.then_some(status);
-        match signal::wait_pick(&app.sig.children, pid, app.pid) {
+        match signal::wait_pick(&app.sig.children, pid, self.kin(i, self.swapped_slot(i)).group, options) {
             Err(()) => self.wake(i, s, ECHILD),
             Ok(None) => {}
             Ok(Some(k)) => {
@@ -4063,13 +4681,13 @@ impl Runtime {
         }
     }
 
-    /// wait4(pid, status, options, rusage), and waitid with `infop`.
+    /// wait4(pid, status, options, rusage), and waitid with `infop` (`options` as signal.rs `wait_options` gives them).
     fn wait4(&mut self, i: usize, slot: usize, pid: i32, status: Va, options: u32, rusage: Va, infop: Option<Va>) -> Outcome {
         let app = self.apps[i].as_ref().unwrap();
-        match signal::wait_pick(&app.sig.children, pid, app.pid) {
+        match signal::wait_pick(&app.sig.children, pid, self.kin(i, self.swapped_slot(i)).group, options) {
             Err(()) => Done(ECHILD),
             Ok(Some(k)) => Done(self.wait_result(i, k, status, options, rusage, infop)),
-            Ok(None) if options & 1 != 0 => {
+            Ok(None) if options & signal::WNOHANG != 0 => {
                 // WNOHANG; waitid then reports si_pid 0.
                 if let Some(ptr) = infop.filter(|&p| p != 0) {
                     self.wr(i, ptr, &[0u8; 128]);
@@ -4186,6 +4804,7 @@ impl Runtime {
                 self.k.release(r);
             }
             t.alive = false;
+            app.sig.thread_ended(&t.sig.time);
         }
         // (Its screen pages go back with the slot: release_objects.)
         app.surface = None;
@@ -4209,7 +4828,7 @@ impl Runtime {
         }
         match self.fs.stat(&path) {
             None => return Done(ENOENT),
-            Some(st) if st.mode & S_IFMT == S_IFDIR => return Done(EACCES),
+            Some(st) if st.mode & S_IFMT == S_IFDIR || !runs(st.mode) && self.fs.from_layer(&path) => return Done(EACCES),
             _ => {}
         }
         // A bundle's dynamic program: the loader maps it (bundle_via_loader).
@@ -4325,12 +4944,19 @@ impl Runtime {
         }
         let _lowered = sys::Lowered::new();
         let name = String::from(path.rsplit('/').next().unwrap_or(&path));
+        // The loader that maps a bundle's program is not what runs.
+        let exe = if via.is_some() { path.clone() } else { program.clone() };
         let vfork = self.apps[i].as_ref().unwrap().threads[slot].sig.vfork.is_some();
         if vfork {
             // A slot of its own. Only an app that may start apps (as
             // "launch" needs) closes background apps for it; any other
-            // gets EAGAIN, as fork does, and cannot end other apps.
+            // gets EAGAIN, as fork does, and cannot end other apps but one
+            // that nobody opened yet (`reclaim_warm`).
             let limit = self.app_limit.min(self.untypeds.len());
+            let life = self.ended[i];
+            if self.apps[..limit].iter().all(Option::is_some) {
+                self.unswapped(i, Some(slot), |rt| rt.reclaim_warm(i));
+            }
             let system = self.holds(i, super::policy::Cap::System);
             while system && self.apps[..limit].iter().all(Option::is_some) && self.reclaim_for_slot(Some(i)) {}
             // The app in front (and its other processes) may close one app
@@ -4338,6 +4964,9 @@ impl Runtime {
             // starts a process for a new site's network and images.
             if self.apps[..limit].iter().all(Option::is_some) && self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner)) {
                 self.reclaim_slot(i);
+            }
+            if self.ended[i] != life {
+                return Gone;
             }
             let Some(j) = self.apps[..limit].iter().position(|a| a.is_none()) else {
                 self.no_slot(i, limit);
@@ -4354,15 +4983,18 @@ impl Runtime {
             // The point of no return: the child leaves its parent's memory.
             let t = &mut self.apps[i].as_mut().unwrap().threads[slot];
             let (blocked, pending) = (t.sig.blocked, core::mem::take(&mut t.sig.pending));
+            let ran = core::mem::take(&mut t.sig.time);
             self.vfork_swap(i, slot);
             let Some(v) = self.vfork_end(i, slot, None) else { return Gone };
             let mut fds = v.fds;
             Self::close_on_exec(&mut fds, &v.cloexec);
             let mut sig = signal::Proc::new(v.ppid);
-            (sig.actions, sig.children, sig.pending) = (v.actions, v.children, v.pending);
+            (sig.kin, sig.actions, sig.children, sig.pending) = (v.kin, v.actions, v.children, v.pending);
             sig.exec_reset();
+            sig.thread_ended(&ran);
             let mut app = self.child_app(i, v.pid, space, cnode, sig);
-            (app.name, app.path, app.fds, app.cwd, app.digest, app.new_hash, app.owner) = (name, path, fds, v.cwd, digest, new_hash, owner);
+            app.args = super::procfs::cmdline(&args);
+            (app.name, app.path, app.exe, app.fds, app.cwd, app.digest, app.new_hash, app.owner) = (name, path, exe, fds, v.cwd, digest, new_hash, owner);
             self.apps[j] = Some(app);
             self.exec_start(j, v.pid, loaded, blocked, pending, &program);
             return Gone;
@@ -4371,13 +5003,17 @@ impl Runtime {
         // thread runs loses the memory it runs in: it ends, killed, and
         // stays a zombie for the new program's wait.
         let others: Vec<usize> = self.apps[i].as_ref().unwrap().threads.iter().enumerate().filter(|(_, t)| t.alive && t.sig.vfork.is_some()).map(|(s, _)| s).collect();
+        let life = self.ended[i];
         for s in others {
             if let Some(p) = self.apps[i].as_ref().and_then(|a| a.threads[s].sig.vfork.as_ref()).map(|v| v.parent_slot) {
                 self.apps[i].as_mut().unwrap().threads[p].sig.waiting = signal::WaitFor::None; // retired below
             }
             self.vfork_end(i, s, Some(signal::signaled(signal::SIGKILL, false)));
+            if self.ended[i] != life {
+                return Gone;
+            }
         }
-        let Some(app) = self.apps[i].as_mut() else { return Gone };
+        let app = self.apps[i].as_mut().unwrap();
         let t = &mut app.threads[slot];
         let (blocked, pending) = (t.sig.blocked, core::mem::take(&mut t.sig.pending));
         let mut app = self.retire(i);
@@ -4388,7 +5024,8 @@ impl Runtime {
                 (app.space, app.cnode, app.threads) = (space, cnode, Vec::new());
                 Self::close_on_exec(&mut app.fds, &app.sig.cloexec);
                 app.sig.exec_reset();
-                (app.name, app.path, app.digest, app.new_hash, app.owner, app.exit_code) = (name, path, digest, new_hash, owner, None);
+                app.args = super::procfs::cmdline(&args);
+                (app.name, app.path, app.exe, app.digest, app.new_hash, app.owner, app.exit_code) = (name, path, exe, digest, new_hash, owner, None);
                 self.apps[i] = Some(app);
                 self.exec_start(i, pid, loaded, blocked, pending, &program);
             }
@@ -4443,7 +5080,12 @@ fn app_digest(rt: &Runtime, j: usize) -> [u8; 32] {
     rt.apps[j].as_ref().map_or([0; 32], |a| a.digest)
 }
 
-/// Bytes of the app ABI's struct rusage (AArch32 72, AArch64 144).
-pub fn rusage_bytes() -> usize {
-    if super::vma::WIDE { super::arch::compat::RUSAGE64 } else { super::arch::compat::RUSAGE32 }
+/// The processor time `ran` (`Time::ran`) as AArch32's struct rusage. (Nothing else in it is known.)
+fn rusage(ran: [u64; 2]) -> [u8; super::arch::compat::RUSAGE32] {
+    let mut b = [0u8; super::arch::compat::RUSAGE32];
+    for (k, us) in ran.iter().map(|ns| ns / 1000).enumerate() {
+        b[8 * k..8 * k + 4].copy_from_slice(&((us / 1_000_000) as u32).to_le_bytes());
+        b[8 * k + 4..8 * k + 8].copy_from_slice(&((us % 1_000_000) as u32).to_le_bytes());
+    }
+    b
 }

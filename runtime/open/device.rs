@@ -6,7 +6,7 @@ use super::abi::*;
 use super::policy::Cap;
 use super::sys::{self, PAGE};
 use super::vma::Va;
-use super::{request, Runtime, Wait, MAX_APPS};
+use super::{request, rights, Runtime, Wait, MAX_APPS};
 use crate::protocol::*;
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
@@ -26,7 +26,11 @@ pub const RW_SLICE: u32 = 1 << 20;
 
 pub enum Kind {
     File { path: String },
-    Dir { path: String, entries: Vec<(String, bool)>, pos: usize },
+    /// A text of /proc (proc.rs): made when it is read at its start.
+    Text { path: String, data: Vec<u8> },
+    /// A folder, listed when it is read at its start (`listing`); the offset
+    /// is the number of the next entry.
+    Dir { path: String, entries: Vec<(String, bool)> },
     Screen,
     /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
     /// `at` the stream's place in the ring, where its next frame is mixed in
@@ -52,9 +56,7 @@ pub enum Kind {
     Log,
     Null,
     Random,
-    /// Interest: (fd, events, data). `reported` holds, for edge-triggered
-    /// entries (EPOLLET), the readiness last reported, so only changes wake.
-    Epoll { interest: Vec<(i32, u32, u64)>, reported: Vec<(i32, u32)> },
+    Epoll(super::epoll::Set<RefCell<OpenFile>>),
     EventFd { count: u64 },
     /// Anonymous memory-backed file (`memfd_create`) with Linux seal flags:
     /// a shared memory object of the process manager's (memory.rs `Shm`),
@@ -62,7 +64,9 @@ pub enum Kind {
     MemFd { shm: Rc<super::memory::Shm>, seals: Rc<RefCell<u32>> },
     /// Linux `drm/msm` GPU render node (`/dev/dri/renderD128`, `/dev/violet/gpu`).
     Gpu(Rc<RefCell<super::gpu::GpuClient>>),
-    Pipe { buffer: Rc<RefCell<VecDeque<u8>>>, write: bool, peer_open: Rc<RefCell<u32>> },
+    Pipe(super::pipe::End),
+    /// One end of a pseudo-terminal (pty.rs, tty.rs).
+    Tty { pair: super::pty::PairRef, end: super::pty::End },
     /// A TCP socket: its slot once connect (or a network listen) was called,
     /// the peer, the address it is bound to, whether it is AF_INET6, and, for
     /// a listener or a loopback connection, its loopback.rs side (sockets.rs).
@@ -76,7 +80,11 @@ pub enum Kind {
 }
 
 /// Ancillary FD queue for AF_UNIX `SCM_RIGHTS` passing (`tx`, `rx`).
-pub type FdQueue = Rc<RefCell<VecDeque<Vec<Rc<RefCell<OpenFile>>>>>>;
+pub type FdQueue = rights::Queue<RefCell<OpenFile>>;
+/// The one of them that `file` takes descriptors from (rights.rs).
+pub fn reads_rights(file: &super::FileRef) -> Option<FdQueue> {
+    file.try_borrow().ok()?.unix_fds.as_ref().map(|(_, rx)| rx.clone())
+}
 
 impl Kind {
     /// The path of a file descriptor's file, for the log.
@@ -96,16 +104,44 @@ pub struct OpenFile {
     pub recv_timeout: u64,
     /// `(tx, rx)` ancillary FD queues for AF_UNIX stream socketpairs.
     pub unix_fds: Option<(FdQueue, FdQueue)>,
+    /// What was read of it, and how many reads and writes found it wanting (epoll.rs `Look`).
+    pub taken: u64,
+    pub dry: u32,
+    pub full: u32,
 }
 impl OpenFile {
     pub fn new(kind: Kind, flags: u32) -> Self {
-        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None }
+        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None, taken: 0, dry: 0, full: 0 }
+    }
+}
+/// After a fault in the runtime: no borrow of `file` and of what it shares
+/// with other files is left (contain.rs `unborrow`).
+pub fn unborrow(file: &super::FileRef) {
+    use super::contain::unborrow as free;
+    free(file);
+    let f = file.borrow();
+    match &f.kind {
+        Kind::Pipe(end) => free(&end.pipe),
+        Kind::Tcp { lo: Some(super::loopback::Lo::Conn(end)), .. } => free(end.cell()),
+        Kind::MemFd { seals, .. } => free(seals),
+        Kind::Gpu(client) => free(client),
+        _ => {}
+    }
+    if let Some((tx, rx)) = &f.unix_fds {
+        free(tx);
+        free(rx);
     }
 }
 impl Drop for OpenFile {
     fn drop(&mut self) {
-        if let Kind::Pipe { write: true, peer_open, .. } = &self.kind {
-            *peer_open.borrow_mut() = 0;
+        if let Some((_, rx)) = self.unix_fds.take() {
+            rights::close(&rx, reads_rights);
+        }
+        if let Kind::Tty { pair, end } = &self.kind {
+            // (What follows from it, tty.rs `tty_pass` sees to.)
+            if let Ok(mut pair) = pair.try_borrow_mut() {
+                pair.close(*end);
+            }
         }
         if let Kind::Camera { .. } = self.kind {
             camera::want(false);
@@ -2843,7 +2879,11 @@ impl Runtime {
         // Pool pages the process manager shows this process at their pool
         // addresses, and the app may map: the only app pages this process sees.
         let n = 2 * BUFFER_BYTES / PAGE;
+        let life = self.ended[i];
         while self.pool.available() < n && self.foreground == Some(i) && self.reclaim(None) {}
+        if self.ended[i] != life {
+            return Err(super::syscall::ENOMEM); // (nobody hears it)
+        }
         let pages = super::memory::surface(i, n).map_err(|_| super::syscall::ENOMEM)?;
         let pid = self.apps[i].as_ref().unwrap().pid;
         super::gpu::invalidate_pid(pid);
@@ -2881,6 +2921,7 @@ impl Runtime {
                 let pid = self.apps[i].as_ref().map_or(0, |a| a.pid);
                 (!super::trusted_ui::pending(pid, *cap)).then_some(super::trusted_ui::RESTART)
             }
+            Wait::Again => Some(super::trusted_ui::RESTART),
             Wait::Present { result } => (!self.present_pending(i)).then_some(*result),
             Wait::Sync { id } => super::data::answer(*id, i),
             Wait::Vsync { after, ptr } => {
@@ -2905,6 +2946,8 @@ impl Runtime {
             }
             Wait::Read { fd, buf, len } => {
                 let r = self.read_now(i, *fd, *buf, *len);
+                // (A read after the hangup finds the end of the file; one that waited does not.)
+                let r = if r == 0 && self.tty_hung(i, *fd) { super::syscall::EIO } else { r };
                 (r != super::syscall::EAGAIN).then_some(r)
             }
             Wait::RecvFrom { fd, buf, len, name, name_len } => {
@@ -2919,11 +2962,17 @@ impl Runtime {
                 let r = self.accept_now(i, *fd, *addr, *len, *flags);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
-            Wait::Poll { fds, ptr, time64: _ } => {
+            Wait::Poll { fds, sets: Some(sets), .. } => {
+                let bits: Vec<u32> = fds.iter().map(|&(fd, _)| self.poll_mask(i, fd)).collect();
+                let (out, n) = super::select::answer(fds, &bits, sets.len);
+                (n > 0).then(|| self.put_sets(i, sets, &out, n))
+            }
+            Wait::Poll { fds, ptr, sets: None } => {
                 let mut n = 0;
                 let mut out = Vec::new();
                 for &(fd, events) in fds {
-                    let rev = self.poll_mask(i, fd) & (events as u32 | 0x18);
+                    // A closed one is POLLNVAL; one below 0 is left out.
+                    let rev = if fd < 0 { 0 } else { self.poll_mask(i, fd) & (events as u32 | 0x38) };
                     if rev != 0 {
                         n += 1;
                     }
@@ -2943,6 +2992,16 @@ impl Runtime {
                 (n > 0).then_some(n)
             }
         }
+    }
+
+    /// Write select's sets: the answer is `n` then, or EFAULT.
+    fn put_sets(&mut self, i: usize, sets: &super::Sets, out: &[Vec<u8>; 3], n: i32) -> i32 {
+        let ok = (0..3).all(|k| sets.at[k] == 0 || out[k].is_empty() || self.wr(i, sets.at[k], &out[k]));
+        if ok { n } else { super::syscall::EFAULT }
+    }
+    /// The same when its time is over: nothing is in them.
+    pub(super) fn empty_sets(&mut self, i: usize, sets: &super::Sets) -> i32 {
+        self.put_sets(i, sets, &super::select::answer(&[], &[], sets.len).0, 0)
     }
 
     /// VsyncInfo for SCREEN_IOC_WAIT_VSYNC / SCREEN_IOC_VSYNC_INFO: sequence,
@@ -2966,24 +3025,28 @@ impl Runtime {
     }
 
     /// poll(2) bits for a descriptor: POLLIN 1, POLLOUT 4, POLLHUP 0x10, POLLNVAL 0x20.
-    pub fn poll_mask(&mut self, i: usize, fd: i32) -> u32 {
+    pub fn poll_mask(&self, i: usize, fd: i32) -> u32 {
+        self.file(i, fd).map_or(0x20, |f| self.poll_file(i, &f.borrow()))
+    }
+    fn poll_file(&self, i: usize, f: &OpenFile) -> u32 {
         let app = self.apps[i].as_ref().unwrap();
-        let Some(Some(f)) = app.fds.get(fd as usize) else { return 0x20 };
-        let f = f.borrow();
         match &f.kind {
             Kind::Events => {
                 if app.events.is_empty() { 4 } else { 5 }
             }
             Kind::EventFd { count } => 4 | (*count > 0) as u32,
-            Kind::Pipe { buffer, write: false, peer_open } => {
-                let b = buffer.borrow();
-                (!b.is_empty()) as u32 | if *peer_open.borrow() == 0 { 0x11 } else { 0 }
+            Kind::Pipe(end) => {
+                let read = (end.reads && end.held() > 0) as u32 | if end.reads && end.ended() { 0x11 } else { 0 };
+                // Writable while a PIPE_BUF write fits (lifecycle.rs `pipe_room`); POLLERR with no reader.
+                read | match end.writes {
+                    true if end.broken() => 0xc,
+                    true if super::lifecycle::pipe_room(end.held(), super::pipe_bytes(app), super::lifecycle::PIPE_BUF) > 0 => 4,
+                    _ => 0,
+                }
             }
-            // Writable while a PIPE_BUF write fits (lifecycle.rs `pipe_room`); POLLERR with no reader.
-            Kind::Pipe { buffer, write: true, .. } if Rc::strong_count(buffer) < 2 => 0xc,
-            Kind::Pipe { buffer, write: true, .. } => {
-                let room = super::lifecycle::pipe_room(buffer.borrow().len(), super::pipe_bytes(app), super::lifecycle::PIPE_BUF);
-                if room > 0 { 4 } else { 0 }
+            Kind::Tty { pair, end } => {
+                let room = if *end == super::pty::End::Master { 0 } else { super::tty::room(app, pair) };
+                pair.borrow().poll(*end, room)
             }
             Kind::Audio { at, .. } => if pcm_room(*at) > 0 { 4 } else { 0 },
             Kind::Camera { seen } => (camera::frames() != *seen && self.focused && self.foreground == Some(i) && !super::trusted_ui::covers()) as u32,
@@ -3030,95 +3093,75 @@ impl Runtime {
                     _ => 1 | 4 | 8 | 0x10,
                 }
             }
-            Kind::Epoll { .. } => 0,
+            Kind::Epoll(_) => 0,
             Kind::Sys { pending } | Kind::Bio { pending } => 4 | (!pending.is_empty()) as u32,
             _ => 5,
         }
     }
 
-    pub fn epoll_collect(&mut self, i: usize, epfd: i32, events: Va, max: u32) -> i32 {
-        let interest = {
-            let app = self.apps[i].as_ref().unwrap();
-            let Some(Some(f)) = app.fds.get(epfd as usize) else { return super::syscall::EBADF };
-            let f = f.borrow();
-            match &f.kind {
-                Kind::Epoll { interest, .. } => interest.clone(),
-                _ => return super::syscall::EINVAL,
-            }
-        };
-        const EPOLLET: u32 = 1 << 31;
-        let mut n = 0u32;
-        let mut edges: Vec<(i32, u32)> = Vec::new();
-        for (fd, mask, data) in interest {
-            if n >= max {
-                break;
-            }
-            let ready = self.poll_mask(i, fd) & (mask | 0x18);
-            let mut rev = ready;
-            if mask & EPOLLET != 0 {
-                // Edge-triggered writability: an idle socket stays writable, and
-                // Go's poller would wake for it forever. EPOLLOUT is reported
-                // once, and again after a write would block (epoll_rearm). Input
-                // stays level-triggered: readers drain until EAGAIN.
-                const EPOLLOUT: u32 = 4;
-                let last = self.epoll_reported(i, epfd, fd);
-                rev = ready & !(last & EPOLLOUT);
-                edges.push((fd, ready & EPOLLOUT));
-            }
-            if rev == 0 {
-                continue;
-            }
-            // struct epoll_event on ARM EABI: u32 events, 4 bytes padding, u64 data.
-            let mut bytes = [0u8; 16];
-            bytes[..4].copy_from_slice(&rev.to_le_bytes());
-            bytes[8..].copy_from_slice(&data.to_le_bytes());
-            let app = self.apps[i].as_mut().unwrap();
-            app.space.write(&mut self.k, &mut self.pool, events + 16 * Va::from(n), &bytes);
-            n += 1;
-        }
-        if !edges.is_empty() {
-            if let Some(Some(f)) = self.apps[i].as_ref().unwrap().fds.get(epfd as usize) {
-                if let Kind::Epoll { reported, .. } = &mut f.borrow_mut().kind {
-                    for (fd, ready) in edges {
-                        match reported.iter_mut().find(|r| r.0 == fd) {
-                            Some(r) => r.1 = ready,
-                            None => reported.push((fd, ready)),
-                        }
-                    }
-                }
-            }
-        }
-        n as i32
-    }
-
-    /// A write to fd would block: report its writability again when it returns.
-    pub fn epoll_rearm(&mut self, i: usize, fd: i32) {
-        for f in self.apps[i].as_ref().unwrap().fds.iter().flatten() {
-            if let Ok(mut f) = f.try_borrow_mut() {
-                if let Kind::Epoll { reported, .. } = &mut f.kind {
-                    reported.retain(|r| r.0 != fd);
-                }
-            }
-        }
-    }
-
-    fn epoll_reported(&self, i: usize, epfd: i32, fd: i32) -> u32 {
-        let Some(Some(f)) = self.apps[i].as_ref().unwrap().fds.get(epfd as usize) else { return 0 };
-        match &f.borrow().kind {
-            Kind::Epoll { reported, .. } => reported.iter().find(|r| r.0 == fd).map_or(0, |r| r.1),
+    /// An open file as a set of epoll sees it (epoll.rs).
+    fn look(&self, i: usize, f: &OpenFile) -> super::epoll::Look {
+        let there = match &f.kind {
+            Kind::Pipe(end) if end.reads => end.held() as u64,
+            Kind::EventFd { count } => *count,
+            Kind::Events => self.apps[i].as_ref().unwrap().events.len() as u64,
+            Kind::Udp { replies, slot, .. } => replies.iter().map(|r| r.1.len() as u64).sum::<u64>() + slot.map_or(0, |s| self.net.rx_ready(s)) as u64,
+            Kind::Tcp { lo: Some(super::loopback::Lo::Conn(e)), .. } => e.pending() as u64,
+            Kind::Tcp { lo: Some(super::loopback::Lo::Listen(l)), slot, .. } => (l.waiting() + l.accepting.is_some() as usize) as u64 + slot.map_or(0, |s| self.net.waiting(s)) as u64,
+            Kind::Tcp { slot: Some(s), .. } => self.net.rx_ready(*s) as u64,
+            Kind::Camera { .. } => camera::frames() as u64,
+            Kind::Mic { .. } => mic::written() as u64,
             _ => 0,
+        };
+        // (Several open files read one terminal: it counts itself.)
+        let came = if let Kind::Tty { pair, end } = &f.kind { pair.borrow().came(*end) } else { f.taken.wrapping_add(there) };
+        super::epoll::Look { ready: self.poll_file(i, f), came, dry: f.dry, full: f.full }
+    }
+
+    pub fn epoll_collect(&mut self, i: usize, epfd: i32, events: Va, max: u32) -> i32 {
+        let Some(file) = self.file(i, epfd) else { return super::syscall::EBADF };
+        // (Out of its file meanwhile: to look at one file of a process may be to look at all.)
+        let taken = if let Kind::Epoll(set) = &mut file.borrow_mut().kind { Some(core::mem::take(set)) } else { None };
+        let Some(mut set) = taken else { return super::syscall::EINVAL };
+        let mut bytes = Vec::new();
+        for (ready, data) in set.collect(max as usize, |f| self.look(i, &f.borrow())) {
+            // struct epoll_event on ARM EABI: u32 events, 4 bytes padding, u64 data.
+            bytes.extend_from_slice(&u64::from(ready).to_le_bytes());
+            bytes.extend_from_slice(&data.to_le_bytes());
         }
+        file.borrow_mut().kind = Kind::Epoll(set);
+        if bytes.is_empty() || self.wr(i, events, &bytes) { (bytes.len() / 16) as i32 } else { super::syscall::EFAULT }
+    }
+
+    /// A write of `len` bytes to a descriptor took `r`: with no room for all,
+    /// epoll says when there is some (epoll.rs).
+    pub(super) fn wrote(&self, i: usize, fd: i32, len: u32, r: i32) -> i32 {
+        if r == super::syscall::EAGAIN || r >= 0 && (r as u32) < len {
+            if let Some(f) = self.file(i, fd) {
+                f.borrow_mut().full += 1;
+            }
+        }
+        r
     }
 
     /// Read without blocking; EAGAIN when nothing is available yet.
     pub fn read_now(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> i32 {
+        let r = self.read_file(i, fd, buf, len);
+        if r == super::syscall::EAGAIN {
+            if let Some(f) = self.file(i, fd) {
+                f.borrow_mut().dry += 1;
+            }
+        }
+        r
+    }
+    fn read_file(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> i32 {
         use super::syscall::*;
         let f = match self.apps[i].as_ref().unwrap().fds.get(fd as usize) {
             Some(Some(f)) => f.clone(),
             _ => return EBADF,
         };
         let mut f = f.borrow_mut();
-        let offset = f.offset;
+        let (offset, flags) = (f.offset, f.flags);
         // Violet Shield judged a write-only open as a write only: it cannot read.
         let write_only = !super::shield::fd_reads(f.flags);
         let data: Vec<u8> = match &mut f.kind {
@@ -3134,7 +3177,19 @@ impl Runtime {
                 let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
                 c
             }
-            Kind::MemFd { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
+            Kind::Text { path, data } => {
+                if offset == 0 || data.is_empty() {
+                    let Some(super::proc::Node::Text(text)) = self.proc_node(i, path) else { return ESRCH };
+                    *data = text.into_bytes();
+                }
+                let rest = usize::try_from(offset).ok().and_then(|at| data.get(at..)).unwrap_or(&[]);
+                rest[..rest.len().min(len as usize)].to_vec()
+            }
+            Kind::MemFd { .. } if write_only => return EBADF,
+            Kind::MemFd { shm, .. } => match shm.read(offset, len.min(RW_SLICE) as usize) {
+                Some(v) => v,
+                None => return ENOMEM,
+            },
             Kind::Dir { .. } => return EISDIR,
             Kind::Null | Kind::Log => Vec::new(),
             Kind::Random => {
@@ -3224,14 +3279,18 @@ impl Runtime {
                 *count = 0;
                 v
             }
-            Kind::Pipe { buffer, write: false, peer_open } => {
-                let mut b = buffer.borrow_mut();
-                if b.is_empty() {
-                    return if *peer_open.borrow() == 0 { 0 } else { EAGAIN };
+            Kind::Pipe(end) if end.reads => {
+                let held = end.held();
+                if held == 0 {
+                    return if end.ended() { 0 } else { EAGAIN };
                 }
-                let n = b.len().min(len as usize);
-                b.drain(..n).collect()
+                super::lifecycle::pipe_take(&mut end.pipe.borrow_mut().data, len as usize)
             }
+            Kind::Tty { .. } if write_only => return EBADF,
+            Kind::Tty { pair, end } => match super::tty::tty_read(pair, *end, flags, len as usize) {
+                Ok(v) => v,
+                Err(e) => return e,
+            },
             Kind::Hci { client } => {
                 if !super::hci::up() {
                     return ENETDOWN;
@@ -3303,9 +3362,14 @@ impl Runtime {
             }
             _ => return EBADF,
         };
-        if matches!(f.kind, Kind::File { .. }) {
+        if matches!(f.kind, Kind::File { .. } | Kind::Text { .. } | Kind::MemFd { .. }) {
             f.offset += data.len() as u64;
         }
+        let units = match (&f.kind, data.first_chunk()) {
+            (Kind::EventFd { .. }, Some(count)) => u64::from_le_bytes(*count),
+            _ => data.len() as u64,
+        };
+        f.taken = f.taken.wrapping_add(units);
         drop(f);
         let app = self.apps[i].as_mut().unwrap();
         if !app.space.write(&mut self.k, &mut self.pool, buf, &data) {
@@ -4286,6 +4350,10 @@ impl Runtime {
             return String::from("error use agent-unpair\n");
         }
         if is_ephemeral_setting(key) {
+            // (Whoever may set one may make up names.)
+            if self.ephemeral_settings.len() >= 256 && !self.ephemeral_settings.contains_key(key) {
+                return String::from("error\n");
+            }
             self.ephemeral_settings.insert(String::from(key), String::from(value));
             if key == "agent.cmd" {
                 super::trusted_ui::on_voice_cmd(value, sys::now_ns());

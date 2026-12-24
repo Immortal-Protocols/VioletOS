@@ -4,8 +4,7 @@
 //! them at startup and writes a file back after it changes: whole, so a
 //! power cut leaves the old file or the new one. fsync, fdatasync and sync
 //! write back and commit at once and say whether it worked (`fsync`). A
-//! rename is the new name first, then the old one goes: a cut between them
-//! leaves both names.
+//! rename (`rename`) is one step on the volume too.
 //!
 //! What is sent when, what happens when a save fails and what a sync
 //! reports is decided in services/storage/writeback.rs, which the host tests
@@ -315,14 +314,29 @@ impl View for Fs {
     fn mtime(&self, path: &str) -> u32 {
         self.stat(path).map_or(0, |s| s.mtime)
     }
+    fn mode(&self, path: &str) -> u32 {
+        self.kept_mode(path)
+    }
+    fn loaded_mode(&mut self, path: &str, mode: u32) {
+        Fs::loaded_mode(self, path, mode);
+    }
+    fn touched(&self, path: &str) -> bool {
+        Fs::touched(self, path)
+    }
+    fn set_touched(&mut self, path: &str, on: bool) {
+        Fs::set_touched(self, path, on);
+    }
     fn stored(&self, path: &str) -> Option<&[u8]> {
         self.stored.get(path).map(|d| &d[..])
     }
-    fn renamed(&self, path: &str) -> bool {
-        self.moved.contains(path)
+    fn unlinked(&mut self) -> BTreeSet<String> {
+        core::mem::take(&mut self.unlinked)
     }
-    fn removed(&mut self, path: &str) {
-        self.moved.remove(path);
+    fn may_rename(&self, from: &str, to: &str) -> Result<(), i32> {
+        Fs::may_rename(self, from, to)
+    }
+    fn rename(&mut self, from: &str, to: &str) {
+        let _ = self.rename_here(from, to); // `may_rename` said yes
     }
     fn set_stored(&mut self, path: &str, data: Option<Vec<u8>>) {
         match data {
@@ -342,6 +356,9 @@ impl View for Fs {
     }
     fn loaded_remote(&mut self, path: &str, size: u64, mtime: u32) {
         Fs::loaded_remote(self, path, size, mtime);
+    }
+    fn away(&self, path: &str) -> bool {
+        self.remote_size(path).is_some()
     }
     fn evict_clean(&mut self, path: &str) {
         #[cfg(any(files_bridge, not(target_os = "none")))]
@@ -383,6 +400,7 @@ pub fn load_counted(fs: &mut Fs) -> (usize, i32) {
         super::sys::pause();
     }
     fs.changed.clear();
+    fs.unlinked.clear();
     // Status -6: Storage has no data volume and nothing is kept. Any other
     // but 0: /data could not be read whole and nothing is written back.
     (found.unwrap_or(0), found.err().unwrap_or(0))
@@ -394,7 +412,7 @@ pub fn read_chunk(fs: &mut Fs, path: &str, offset: u64, max_len: usize) -> Resul
     saver().read_chunk(fs, &mut Storage(0), path, offset, max_len)
 }
 
-/// Materialize a disk-backed `/data` file into RAM before an in-place write/resize/rename.
+/// Materialize a disk-backed `/data` file into RAM before an in-place write/resize.
 #[cfg(any(files_bridge, not(target_os = "none")))]
 pub fn materialize(fs: &mut Fs, path: &str) -> Result<(), i32> {
     let Some(size) = fs.remote_size(path) else { return Ok(()) };
@@ -423,9 +441,23 @@ pub fn materialize(fs: &mut Fs, path: &str) -> Result<(), i32> {
     Ok(())
 }
 
+/// rename(): a file or a folder takes the name `to`, and what waits to be
+/// sent of it with it. The bytes stay where they are, in memory or on the
+/// volume, which gets the new name in its turn (writeback.rs `rename`). A name
+/// the volume does not keep has them in memory: they are brought in first.
+pub fn rename(fs: &mut Fs, from: &str, to: &str) -> Result<(), i32> {
+    #[cfg(any(files_bridge, not(target_os = "none")))]
+    if writeback::key(to).is_none() {
+        fs.may_rename(from, to)?;
+        materialize(fs, from)?;
+    }
+    saver().rename(fs, &mut Storage(0), from, to)
+}
+
 /// Write back every changed file now, however long it takes (the runtime's
 /// own saves: settings, grants). True if all of them are on the volume and
-/// committed when it returns.
+/// committed when it returns; false once a save fails, and then `flush` goes
+/// on with what was not sent yet.
 pub fn sync(fs: &mut Fs) -> bool {
     loop {
         match saver().sync(fs, &mut Storage(0), None).0 {

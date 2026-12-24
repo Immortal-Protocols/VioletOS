@@ -21,6 +21,7 @@ mod restart;
 mod screen_share;
 mod shield;
 mod swap;
+mod terminal;
 mod encryption;
 mod filebridge;
 mod hotswap;

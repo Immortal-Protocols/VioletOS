@@ -73,10 +73,13 @@ pub enum Entry {
 
 /// AArch64 calls (their AArch64 numbers) with pointer-holding structures
 /// that the dispatcher reads and writes in the app's own layout itself:
-/// readv, writev, sigaltstack, rt_sigaction, rt_sigreturn (the AArch64
+/// readv, writev, preadv, pwritev, sigaltstack, rt_sigaction, rt_sigreturn (the AArch64
 /// frame, runtime/open/abi64.rs), sendmsg, recvmsg (the address and first
-/// buffer, as runtime/open/sockets.rs reads them), clone, execve.
-pub const WIDE_IN_DISPATCH: &[Word] = &[65, 66, 132, 134, 139, 211, 212, 220, 221];
+/// buffer, as runtime/open/sockets.rs reads them), clone, execve. And those
+/// whose structures are only longs or have a layout of their own: wait4 and
+/// waitid (siginfo and rusage, also when they had to wait), getitimer and setitimer, pselect6 (its sets and the
+/// place of its mask).
+pub const WIDE_IN_DISPATCH: &[Word] = &[65, 66, 69, 70, 72, 95, 102, 103, 132, 134, 139, 211, 212, 220, 221, 260];
 
 /// A 64-bit argument as a 32-bit word: a value below 4 GiB, or a
 /// sign-extended negative int (AT_FDCWD, -1, an ioctl request with bit 31).
@@ -227,7 +230,7 @@ pub fn translate(number: Word, a: [Word; 6]) -> Entry {
     let mut w = [0u32; 6];
     let mut wide_args = 0u8; // bit k: argument k is a 64-bit value, split below
     match number {
-        45 | 46 | 62 | 67 | 68 => wide_args = match number { 45 | 46 => 1 << 1, 62 => 1 << 1, _ => 1 << 3 },
+        45 | 46 | 62 | 67 | 68 | 69 | 70 => wide_args = match number { 45 | 46 => 1 << 1, 62 => 1 << 1, _ => 1 << 3 },
         47 => wide_args = 1 << 2 | 1 << 3,
         223 => wide_args = 1 << 1 | 1 << 2,
         222 => wide_args = 1 << 5,
@@ -256,6 +259,8 @@ pub fn translate(number: Word, a: [Word; 6]) -> Entry {
         },
         // pread64/pwrite64(fd, buf, count, offset): the offset as a pair after a pad.
         67 | 68 => call(n32, [w[0], w[1], w[2], 0, lo(a[3]), hi(a[3])], [a[0], a[1], a[2], 0, lo(a[3]).into(), hi(a[3]).into()], After::None),
+        // preadv/pwritev(fd, iov, count, offset): the offset as a pair, with no pad before it.
+        69 | 70 => call(n32, [w[0], w[1], w[2], lo(a[3]), hi(a[3]), 0], [a[0], a[1], a[2], lo(a[3]).into(), hi(a[3]).into(), 0], After::None),
         // truncate(path, length), ftruncate(fd, length): truncate64's pair.
         45 | 46 => call(n32, [w[0], 0, lo(a[1]), hi(a[1]), 0, 0], [a[0], 0, lo(a[1]).into(), hi(a[1]).into(), 0, 0], After::None),
         // fallocate(fd, mode, offset, length).
@@ -279,7 +284,6 @@ pub fn translate(number: Word, a: [Word; 6]) -> Entry {
         80 => same(n32, w, After::Stat(a[1])),
         179 => same(n32, w, After::Sysinfo(a[0])),
         165 => same(n32, w, After::Rusage(a[1])),
-        260 => same(n32, w, if a[3] != 0 { After::Rusage(a[3]) } else { After::None }),
         153 => same(n32, w, if a[0] != 0 { After::Tms(a[0]) } else { After::None }),
         // statfs(path, buf), fstatfs(fd, buf): statfs64's size argument.
         43 | 44 => call(n32, [w[0], 84, w[1], 0, 0, 0], [a[0], 84, a[1], 0, 0, 0], After::Statfs(a[1])),

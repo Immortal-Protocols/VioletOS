@@ -182,12 +182,14 @@ test-unit:
 	HOST_RUSTC="$(HOST_RUSTC)" HOST_CARGO="$(HOST_CARGO)" PYTHON="$(PYTHON)" CC="$(CC)" $(PYTHON) tools/run_unit_tests.py
 
 # Storage on the host, longer than CI's run (local, about a minute): more
-# power-cut images per cut point and more random operations against the model.
+# power-cut images per cut point and more random operations against the model
+# and by two apps (`make test-storage-long STORAGE_RENAME_SEEDS=N`).
+STORAGE_RENAME_SEEDS ?= 2000
 .PHONY: test-storage-long
 test-storage-long:
 	@mkdir -p build/tests/storage
 	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg fogona_migration services/storage/tests/host.rs -o build/tests/storage/host
-	STORAGE_CRASH_SEEDS=8 VIOLETFS_FUZZ_ITERS=400 build/tests/storage/host
+	STORAGE_CRASH_SEEDS=8 VIOLETFS_FUZZ_ITERS=400 STORAGE_RENAME_SEEDS=$(STORAGE_RENAME_SEEDS) build/tests/storage/host
 
 # Package signatures at boot (local, not in CI): staged catalogs with a
 # patched, unsigned or foreign-signed Radio must not boot.

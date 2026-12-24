@@ -1,7 +1,10 @@
 //! Host tests for the Linux ABI pieces of the Open Runtime that have no
 //! kernel calls: signal.rs (dispositions, masks, queues, the rt_sigframe
 //! layout, the signal gate's offsets, timers, wait statuses, the kill rule,
-//! "#!" lines) and elf.rs (the loader's header checks, PT_INTERP). Run by
+//! "#!" lines), procfs.rs (/proc's texts and the book of processor time),
+//! select.rs (select's sets), epoll.rs (what epoll says when), rights.rs
+//! (descriptors on their way) and elf.rs (the loader's header checks,
+//! PT_INTERP). Run by
 //! `make test-unit`:
 //!     rustc --edition=2021 --test -O runtime/open/tests/abi_host.rs -o build/tests/abi/host
 #![allow(dead_code)]
@@ -9,6 +12,14 @@ extern crate alloc;
 
 #[path = "../signal.rs"]
 mod signal;
+#[path = "../procfs.rs"]
+mod procfs;
+#[path = "../select.rs"]
+mod select;
+#[path = "../epoll.rs"]
+mod epoll;
+#[path = "../rights.rs"]
+mod rights;
 #[path = "../elf.rs"]
 mod elf;
 #[path = "../vma.rs"]
@@ -107,7 +118,7 @@ fn exec_and_fork_keep_what_linux_keeps() {
     p.timers.push(Timer { id: 0, at: 5, ..Default::default() });
     p.timers.push(Timer { id: ITIMER, at: 9, ..Default::default() });
     p.cloexec.push(3);
-    p.children.push(Child { pid: 200, status: None, exit_signal: SIGCHLD });
+    p.children.push(Child { pid: 200, status: None, exit_signal: SIGCHLD, group: 100, session: 100, change: None, ran: [0; 2] });
     queue(&mut p.pending, Info { signo: 12, ..Default::default() });
     let child = p.fork_copy(100);
     assert_eq!(child.ppid, 100);
@@ -249,13 +260,38 @@ fn async_delivery_waits_for_it_and_ge_state() {
 }
 
 #[test]
+fn a_wait_with_its_own_mask_lets_a_blocked_signal_in() {
+    // A server keeps SIGCHLD blocked and opens it for ppoll alone.
+    let own = bit(SIGCHLD) | bit(15);
+    let mut t: Thread<()> = Thread::new(own);
+    queue(&mut t.pending, Info { signo: SIGCHLD, ..Default::default() });
+    assert_eq!(pick(&t.pending, !t.blocked), None);
+    t.wait_with(bit(15) | bit(SIGKILL));
+    assert_eq!(pick(&t.pending, !t.blocked), Some(0), "it ends the wait");
+    assert_eq!(t.blocked & bit(SIGKILL), 0);
+    // A handler's frame has the thread's own mask to restore (syscall.rs `frame`);
+    // with none, the end of the call does.
+    assert_eq!(t.suspend_mask, Some(own));
+    t.waited();
+    assert_eq!((t.blocked, t.suspend_mask), (own, None));
+    // A call that brought no mask changes none.
+    t.waited();
+    assert_eq!(t.blocked, own);
+}
+
+#[test]
 fn restart_rules() {
+    let restarts = |nr, flags| restarts(&[0, 0, 0, 0, 0, 0, 0, nr, 0, 0, 0, 0, 0], flags);
     assert!(restarts(3, SA_RESTART)); // read
     assert!(restarts(114, SA_RESTART)); // wait4
     assert!(restarts(240, SA_RESTART)); // futex
     assert!(!restarts(3, 0), "without SA_RESTART: EINTR");
     for never in [168, 336, 414, 142, 252, 346, 162, 265, 407, 179, 29, 177, 283] {
         assert!(!restarts(never, SA_RESTART), "{never} never restarts");
+    }
+    // sem_timedwait: a timer with a handler would give it its second again and again.
+    for futex in [240, 422] {
+        assert!(!signal::restarts(&[0x1000, 128, 1, 0x7ff0, 0, 0, 0, futex, 0, 0, 0, 0, 0], SA_RESTART), "{futex} with a timeout");
     }
 }
 
@@ -290,15 +326,91 @@ fn wait_statuses_and_matching() {
     assert_eq!(child_code(exited(3)), (CLD_EXITED, 3));
     assert_eq!(child_code(signaled(9, false)), (CLD_KILLED, 9));
     assert_eq!(child_code(signaled(11, true)), (CLD_DUMPED, 11));
-    let kids = [Child { pid: 201, status: None, exit_signal: SIGCHLD }, Child { pid: 202, status: Some(0x100), exit_signal: SIGCHLD }];
-    assert_eq!(wait_pick(&kids, -1, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, 201, 100), Ok(None));
-    assert_eq!(wait_pick(&kids, 202, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, 0, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, -100, 100), Ok(Some(1)));
-    assert_eq!(wait_pick(&kids, 300, 100), Err(()));
-    assert_eq!(wait_pick(&kids, -55, 100), Err(()));
-    assert_eq!(wait_pick(&[], -1, 100), Err(()));
+    let kids = [Child { pid: 201, status: None, exit_signal: SIGCHLD, group: 100, session: 100, change: None, ran: [0; 2] }, Child { pid: 202, status: Some(0x100), exit_signal: SIGCHLD, group: 100, session: 100, change: None, ran: [0; 2] }];
+    let ended = |pid, group| wait_pick(&kids, pid, group, WEXITED);
+    assert_eq!(ended(-1, 100), Ok(Some((1, 0x100))));
+    assert_eq!(ended(201, 100), Ok(None));
+    assert_eq!(ended(202, 100), Ok(Some((1, 0x100))));
+    assert_eq!(ended(0, 100), Ok(Some((1, 0x100))));
+    assert_eq!(ended(0, 7), Err(()), "children in another group");
+    assert_eq!(ended(-100, 7), Ok(Some((1, 0x100))));
+    assert_eq!(ended(300, 100), Err(()));
+    assert_eq!(ended(-55, 100), Err(()));
+    assert_eq!(wait_pick(&[], -1, 100, WEXITED), Err(()));
+}
+
+#[test]
+fn a_wait_hears_of_stops_when_it_asks_for_them() {
+    assert_eq!((stopped(SIGSTOP), stopped(20)), (0x137f, 0x147f));
+    assert_eq!(child_code(stopped(20)), (CLD_STOPPED, 20));
+    assert_eq!(child_code(CONTINUED), (CLD_CONTINUED, SIGCONT));
+    let child = |pid, status, change| Child { pid, status, exit_signal: SIGCHLD, group: pid, session: 100, change, ran: [0; 2] };
+    let kids = [child(201, None, None), child(202, None, Some(stopped(20))), child(203, None, Some(CONTINUED)), child(204, Some(exited(1)), None)];
+    let pick = |pid, options| wait_pick(&kids, pid, 100, options);
+    assert_eq!(pick(-1, WEXITED), Ok(Some((3, exited(1)))), "a plain wait hears only of ends");
+    assert_eq!(pick(-1, WEXITED | WUNTRACED), Ok(Some((1, stopped(20)))));
+    assert_eq!(pick(-1, WEXITED | WCONTINUED), Ok(Some((2, CONTINUED))));
+    assert_eq!(pick(202, WEXITED | WCONTINUED), Ok(None), "stopped, and nobody asks");
+    assert_eq!(pick(203, WUNTRACED), Ok(None));
+    assert_eq!(pick(201, WUNTRACED | WCONTINUED), Ok(None), "it runs");
+    assert_eq!(pick(204, WUNTRACED | WCONTINUED), Err(()), "it can never stop again");
+    // wait4 always hears of ends; waitid must say what it wants, and may leave it as it was.
+    assert_eq!(wait_options(0, false), Some(WEXITED));
+    assert_eq!(wait_options(WNOHANG | WUNTRACED | WCONTINUED | 0x4000_0000, false), Some(0x4000_000f));
+    assert_eq!((wait_options(WNOWAIT, false), wait_options(WEXITED, false), wait_options(0x40, false)), (None, None, None));
+    assert_eq!(wait_options(WUNTRACED | WNOWAIT, true), Some(WUNTRACED | WNOWAIT));
+    assert_eq!((wait_options(WNOHANG, true), wait_options(WNOWAIT, true), wait_options(WEXITED | 0x40, true)), (None, None, None));
+}
+
+#[test]
+fn stop_signals_and_sigcont_take_each_other_away() {
+    for sig in [SIGSTOP, 20, 21, 22] {
+        assert_eq!(undoes(sig), bit(SIGCONT));
+        assert!(undoes(SIGCONT) & bit(sig) != 0);
+        assert_eq!(disposition(&Action::default(), sig), Disposition::Stop);
+    }
+    assert_eq!((undoes(SIGKILL), undoes(23), undoes(SIGCHLD), undoes(0)), (0, 0, 0, 0));
+    assert_eq!(undoes(SIGCONT).count_ones(), 4);
+    let handled = Action { handler: 0x1000, ..Default::default() };
+    assert_eq!((disposition(&handled, 20), disposition(&handled, SIGSTOP)), (Disposition::Handle, Disposition::Stop));
+    let mut p: Proc<u32> = Proc::new(7);
+    p.stopped = Some(Stopped { sig: 20, since: 5, threads: Some(vec![0]) });
+    assert_eq!(p.fork_copy(100).stopped, None);
+}
+
+#[test]
+fn a_group_is_orphaned_without_a_parent_in_the_session() {
+    let line = |pid, ppid, group, session| Process { pid, ppid, kin: Kin { group, session, ..Kin::default() } };
+    // A shell (10) with a job (20, 21), and a command (30) in a session of its own.
+    let shell = line(10, 1, 10, 10);
+    let t = [shell, line(20, 10, 20, 10), line(21, 20, 20, 10), line(30, 10, 30, 30)];
+    assert!(!orphaned(&t, 20), "the shell can let it go on");
+    assert!(orphaned(&t, 10), "whoever started the shell is in no session with it");
+    assert!(orphaned(&t, 30), "its parent is in another session");
+    assert!(orphaned(&t[..3][1..], 20), "the shell has ended");
+    // The shell ends: its job is left alone, by the parent it has now (0: none; 5: in another session).
+    let child = |pid, group, session| Child { pid, status: None, exit_signal: SIGCHLD, group, session, change: None, ran: [0; 2] };
+    let kids = [child(20, 20, 10), child(30, 30, 30), child(22, 20, 10), child(11, 10, 10)];
+    assert_eq!(left_orphaned(&[line(20, 0, 20, 10), line(21, 20, 20, 10)], &shell, &kids), vec![20], "once, and not 30's: it was alone before");
+    assert_eq!(left_orphaned(&[line(5, 0, 5, 5), line(20, 5, 20, 10)], &shell, &kids), vec![20]);
+    // One that takes orphans and is in the session keeps the tie.
+    assert!(left_orphaned(&[line(9, 0, 9, 10), line(20, 9, 20, 10)], &shell, &kids).is_empty());
+    // 20 ends, the only one with a parent outside the group: 21 is left alone too.
+    assert_eq!(left_orphaned(&[shell, line(21, 0, 20, 10)], &t[1], &[child(21, 20, 10)]), vec![20]);
+    // Another member that the shell started keeps the tie.
+    assert!(left_orphaned(&[shell, line(21, 0, 20, 10), line(22, 10, 20, 10)], &t[1], &[]).is_empty());
+    assert!(left_orphaned(&[], &shell, &[]).is_empty());
+}
+
+#[test]
+fn calls_after_a_stop_do_what_linux_s_do() {
+    // read, futex, nanosleep, poll, pause, sigsuspend, wait4: with a limit or without.
+    for nr in [3, 240, 162, 168, 29, 179, 114, 280] {
+        assert_eq!((after_stop(nr, false), after_stop(nr, true)), (AfterStop::GoesOn, AfterStop::GoesOn), "call {nr}");
+    }
+    assert_eq!((after_stop(346, false), after_stop(177, true)), (AfterStop::Ends, AfterStop::Ends), "epoll_pwait, sigtimedwait");
+    assert_eq!((after_stop(292, false), after_stop(292, true)), (AfterStop::GoesOn, AfterStop::Ends), "recvfrom with SO_RCVTIMEO");
+    assert_eq!((after_stop(414, true), after_stop(414, false)), (AfterStop::TimeStood, AfterStop::GoesOn), "ppoll");
 }
 
 #[test]
@@ -520,6 +632,26 @@ fn the_dry_run_finds_what_the_loader_refuses() {
 /// shorter one still moves on by TIMER_MIN, and the run loop is never asked
 /// to look again sooner than TIMER_MIN from now.
 #[test]
+fn an_itimerval_has_longs_of_the_app() {
+    for word in [4, 8] {
+        let b = put_itimerval(2_500_000_000, 1_000_001_999, word);
+        assert_eq!(b[..word], 2u64.to_le_bytes()[..word]);
+        assert_eq!(b[3 * word..4 * word], 1u64.to_le_bytes()[..word]);
+        assert_eq!(itimerval(&b, word), Some((2_500_000_000, 1_000_001_000)), "whole microseconds");
+        assert_eq!(itimerval(&b[..4 * word - 1], word), None);
+        // Linux: EINVAL for a second of microseconds and for a negative time.
+        for (field, v) in [(1, 1_000_000i64), (3, 1_000_000), (0, -1), (2, -1), (3, -1)] {
+            let mut b = [0u8; 32];
+            b[field * word..(field + 1) * word].copy_from_slice(&v.to_le_bytes()[..word]);
+            assert_eq!(itimerval(&b, word), None, "{field} {v}");
+        }
+    }
+    let mut far = [0u8; 32];
+    far[16..24].copy_from_slice(&i64::MAX.to_le_bytes());
+    assert_eq!(itimerval(&far, 8), Some((0, u64::MAX)));
+}
+
+#[test]
 fn timers_have_a_floor() {
     assert_eq!(timer_ns(0), 0);
     assert_eq!(timer_ns(1), TIMER_MIN);
@@ -582,12 +714,12 @@ fn alignment_faults_are_told_apart() {
 fn zombies_and_children_are_capped() {
     let mut kids = Vec::new();
     while room_for_child(&kids) {
-        kids.push(Child { pid: 100 + kids.len() as u32, status: Some(0), exit_signal: SIGCHLD });
+        kids.push(Child { pid: 100 + kids.len() as u32, status: Some(0), exit_signal: SIGCHLD, group: 100, session: 100, change: None, ran: [0; 2] });
         assert!(kids.len() <= 1000, "children are never capped");
     }
     assert_eq!(kids.len(), MAX_CHILDREN);
     // Reaping one makes room again.
-    let k = wait_pick(&kids, -1, 1).unwrap().unwrap();
+    let (k, _) = wait_pick(&kids, -1, 1, WEXITED).unwrap().unwrap();
     kids.remove(k);
     assert!(room_for_child(&kids));
 }
@@ -746,4 +878,539 @@ fn aarch64_programs_keep_their_whole_addresses() {
     assert!(!vma::WIDE);
     assert_eq!(elf::plan(&f).unwrap_err(), "not a 32-bit little-endian ELF file");
     assert_eq!(elf::LOADER, "/lib/ld-musl-armhf.so.1");
+}
+
+/// Shell 10 with a supervisor 20 (a session of its own, takes orphans) whose
+/// command 30 started 40; job 50 leads its own group; 90 is another app.
+fn table() -> Vec<Process> {
+    let p = |pid, ppid, group, session, reaper| Process { pid, ppid, kin: Kin { group, session, reaper, apart: false, born: 1_230_000_000, umask: signal::Umask(0o027) } };
+    vec![p(10, 0, 10, 10, false), p(20, 10, 20, 20, true), p(30, 20, 20, 20, false), p(40, 30, 20, 20, false), p(50, 10, 50, 10, false), p(60, 10, 10, 10, false), p(90, 0, 90, 90, false)]
+}
+
+#[test]
+fn a_signal_to_a_group_reaches_its_members_the_sender_may_signal() {
+    let t = table();
+    let sent = |sender, pid, sig| group_targets(&t, sender, pid, sig).map(|k| k.into_iter().map(|k| t[k].pid).collect::<Vec<_>>());
+    let pids = |sender, pid| sent(sender, pid, 15);
+    assert_eq!(pids(10, 0), Ok(vec![10, 60]), "0: the caller's group, not a job's or another session's");
+    assert_eq!(pids(10, -20), Ok(vec![20, 30, 40]));
+    assert_eq!(pids(10, -50), Ok(vec![50]));
+    assert_eq!(pids(10, -1), Ok(vec![20, 30, 40, 50, 60]), "-1: everything below it, not itself");
+    assert_eq!(pids(60, 0), Ok(vec![60]), "its parent is in its group, but not its to signal");
+    assert_eq!(pids(30, -20), Ok(vec![30, 40]));
+    assert_eq!(pids(10, -90), Err(-1), "another app's group: EPERM");
+    assert_eq!(pids(10, -77), Err(-3), "nobody's group: ESRCH");
+    assert_eq!(pids(50, -1), Err(-3));
+    // A stop signal (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) to its own group reaches who started it too, by 0 and by the group's number.
+    for sig in SIGSTOP..=22 {
+        assert_eq!((sent(60, 0, sig), sent(60, -10, sig), sent(30, 0, sig)), (Ok(vec![10, 60]), Ok(vec![10, 60]), Ok(vec![20, 30, 40])));
+        assert_eq!(sent(60, -20, sig), Err(-1), "another group of its tree");
+        assert_eq!(sent(60, -90, sig), Err(-1), "another app's");
+        assert_eq!(sent(30, -1, sig), Ok(vec![40]), "-1 is as for any signal");
+    }
+    for sig in [0, 1, SIGKILL, SIGCONT] {
+        assert_eq!(sent(60, 0, sig), Ok(vec![60]), "only what stops");
+    }
+}
+
+#[test]
+fn a_process_moves_itself_and_its_children_between_groups_of_its_session() {
+    let t = table();
+    assert_eq!(regroup(&t, 60, 0, 0), Ok((60, 60)), "it leads a group of its own");
+    assert_eq!(regroup(&t, 10, 60, 50), Ok((60, 50)), "a child joins a job");
+    assert_eq!(regroup(&t, 10, 0, 0), Ok((10, 10)), "where it is already");
+    assert_eq!(regroup(&t, 10, 60, 77), Err(-1), "no such group");
+    assert_eq!(regroup(&t, 10, 60, 20), Err(-1), "a group of another session");
+    assert_eq!(regroup(&t, 10, 20, 10), Err(-1), "the leader of another session");
+    assert_eq!(regroup(&t, 60, 50, 50), Err(-3), "not its child");
+    assert_eq!(regroup(&t, 10, 30, 30), Err(-3), "a grandchild");
+    assert_eq!(regroup(&t, 10, 60, u32::MAX), Err(-22));
+}
+
+#[test]
+fn an_ended_child_keeps_its_group_until_it_is_waited_for() {
+    // `true | sleep 1` under job control: 41 leads the job and may end before 60 joins it.
+    let child = |pid, status, session| Child { pid, status, exit_signal: SIGCHLD, group: pid, session, change: None, ran: [0; 2] };
+    let mut t = table();
+    assert_eq!(regroup(&t, 10, 60, 41), Err(-1));
+    t.extend(ended(10, &[child(41, Some(exited(0)), 10), child(42, Some(exited(0)), 42), child(50, None, 10)]));
+    assert_eq!(regroup(&t, 10, 60, 41), Ok((60, 41)), "the shell puts it there");
+    assert_eq!(regroup(&t, 60, 0, 41), Ok((60, 41)), "or it goes there itself");
+    assert_eq!(regroup(&t, 10, 41, 41), Ok((41, 41)), "the shell and 41 both make the group");
+    assert_eq!(regroup(&t, 60, 41, 41), Err(-3), "not its child");
+    assert_eq!(regroup(&t, 10, 60, 42), Err(-1), "42 had a session of its own");
+    assert_eq!(t.iter().filter(|p| p.pid == 50).count(), 1, "one that runs has a line already");
+}
+
+#[test]
+fn orphans_go_to_the_nearest_ancestor_that_takes_them() {
+    let t = table();
+    assert_eq!(adopter(&t, 20), 20, "30 ends: 40 goes to its supervisor");
+    assert_eq!(adopter(&t, 30), 20);
+    assert_eq!(adopter(&t, 10), 0, "20 ends: nobody above it takes them");
+    assert_eq!(adopter(&t, 0), 0);
+}
+
+#[test]
+fn an_orphan_that_went_with_its_parent_can_be_waited_for() {
+    let child = |status| Child { pid: 41, status, exit_signal: SIGCHLD, group: 20, session: 20, change: None, ran: [0; 2] };
+    assert_eq!(orphan_status(&child(None), true), None, "it runs on");
+    assert_eq!(orphan_status(&child(Some(exited(3))), false), Some(exited(3)), "a zombie, as it ended");
+    // The parent was killed between vfork and its child's execve.
+    let status = orphan_status(&child(None), false);
+    assert_eq!(status, Some(signaled(SIGKILL, false)));
+    assert_eq!(wait_pick(&[child(status)], -1, 10, WEXITED), Ok(Some((0, signaled(SIGKILL, false)))), "wait4(-1) does not wait for ever");
+}
+
+const MS: u64 = 1_000_000;
+
+#[test]
+fn a_childs_processor_time_is_its_parents_once_it_was_waited_for() {
+    let child = |pid, exit_signal| Child { pid, status: None, exit_signal, group: 10, session: 10, change: None, ran: [0; 2] };
+    let mut p = Proc::<()>::new(1);
+    p.children = vec![child(41, SIGCHLD), child(42, SIGCHLD), child(43, 0)];
+    p.children[1].change = Some(stopped(19));
+    assert_eq!(p.waited(1, WUNTRACED | WNOWAIT).change, Some(stopped(19)));
+    assert_eq!(p.waited(1, WUNTRACED).change, Some(stopped(19)), "a look before left the news");
+    assert_eq!((p.children.len(), p.children[1].change), (3, None), "it runs on");
+    assert_eq!(p.child_ended(0, exited(0), [300 * MS, 40 * MS]), SIGCHLD);
+    assert_eq!(p.children_ran, [0; 2], "not yet");
+    assert_eq!(p.waited(0, WEXITED | WNOWAIT).ran, [300 * MS, 40 * MS]);
+    assert_eq!((p.children.len(), p.children_ran), (3, [0; 2]), "a look takes nothing");
+    assert_eq!(p.waited(0, WEXITED).ran, [300 * MS, 40 * MS]);
+    assert_eq!((p.children.len(), p.children_ran), (2, [300 * MS, 40 * MS]));
+    // Nobody waits for a child when SIGCHLD is ignored, and its time is nobody's.
+    p.actions[SIGCHLD as usize - 1].handler = SIG_IGN;
+    assert_eq!(p.child_ended(0, exited(0), [500 * MS, 0]), SIGCHLD);
+    assert_eq!((p.children.len(), p.children_ran), (1, [300 * MS, 40 * MS]));
+    assert_eq!(p.child_ended(0, exited(0), [MS, 0]), 0, "it was to end without a signal");
+    assert_eq!(p.children.len(), 1, "so it is waited for all the same");
+}
+
+// ---- procfs.rs ----
+
+#[test]
+fn a_proc_path_names_a_process_and_one_of_its_threads() {
+    use procfs::split;
+    assert_eq!(split("/proc/self"), Some((None, None, "")));
+    assert_eq!(split("/proc/42"), Some((Some(42), None, "")));
+    assert_eq!(split("/proc/self/exe"), Some((None, None, "exe")));
+    assert_eq!(split("/proc/42/task"), Some((Some(42), None, "task")));
+    assert_eq!(split("/proc/42/task/43"), Some((Some(42), Some(43), "")));
+    assert_eq!(split("/proc/42/task/43/stat"), Some((Some(42), Some(43), "stat")));
+    assert_eq!(split("/proc/self/exe/x"), Some((None, None, "exe/x")), "no such file: files() has none with a /");
+    for path in ["/proc", "/proc/", "/proc/exe", "/proc/stat", "/proc/-1", "/proc/42/task/x", "/tmp/self/exe", "/processes/42"] {
+        assert_eq!(split(path), None, "{path}");
+    }
+}
+
+#[test]
+fn of_a_process_of_another_tree_only_what_a_list_needs_is_there() {
+    let names = |own, thread| procfs::files(own, thread).iter().map(|f| f.0).collect::<Vec<_>>();
+    assert_eq!(names(false, false), ["cmdline", "comm", "stat", "statm", "status", "task"], "no exe, cwd, descriptors or children");
+    assert_eq!(names(false, true), ["comm", "stat", "status"]);
+    assert!(names(false, false).iter().all(|n| names(true, false).contains(n)));
+    assert!(names(false, true).iter().all(|n| names(true, true).contains(n)));
+}
+
+fn task(process: &Process) -> procfs::Task<'_> {
+    let second = 1000 * MS;
+    procfs::Task {
+        process, id: process.pid, name: "a (long) program name", state: 'S', threads: 3, tty: (0x8800, 20),
+        ran: [2 * second, 3 * second + 9 * MS], children: [4 * second, 5 * second], space: 40960, held: 8192, core: 5,
+    }
+}
+
+#[test]
+fn a_stat_line_has_the_fields_where_linux_has_them() {
+    let table = table();
+    let line = task(&table[2]).stat();
+    let (head, rest) = line.trim_end().rsplit_once(')').unwrap();
+    assert_eq!(head, "30 (a (long) progra");
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // proc(5) counts from 1: state is field 3.
+    let field = |n: usize| fields[n - 3];
+    assert_eq!((field(3), field(4), field(5), field(6)), ("S", "20", "20", "20"));
+    assert_eq!((field(7), field(8)), ("34816", "20"), "the terminal and the group in front");
+    assert_eq!((field(14), field(15), field(16), field(17)), ("200", "300", "400", "500"), "user, system, children's");
+    assert_eq!((field(18), field(19), field(20), field(22)), ("20", "0", "3", "123"), "priority, nice, threads, start");
+    assert_eq!((field(23), field(24)), ("40960", "2"), "bytes, and pages of 4 KiB");
+    assert_eq!((field(38), field(39)), ("17", "5"), "SIGCHLD, and the core");
+    assert_eq!(fields.len(), 50, "52 fields");
+}
+
+#[test]
+fn status_and_statm_say_the_same_as_stat() {
+    let table = table();
+    let t = procfs::Task { id: 31, ..task(&table[2]) };
+    let status = t.status(3, 4);
+    let line = |key: &str| status.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')).map(str::trim);
+    assert_eq!((line("Name"), line("Tgid"), line("Pid"), line("PPid")), (Some("a (long) progra"), Some("30"), Some("31"), Some("20")));
+    assert_eq!((line("State"), line("Threads"), line("TracerPid")), (Some("S (sleeping)"), Some("3"), Some("0")));
+    assert_eq!((line("VmSize"), line("VmRSS")), (Some("40 kB"), Some("8 kB")));
+    assert_eq!((line("FDSize"), line("Cpus_allowed_list"), line("Uid")), (Some("64"), Some("0-3"), Some("0\t0\t0\t0")), "getuid's answer");
+    assert_eq!(t.statm(), "10 2 0 0 0 0 0\n");
+}
+
+#[test]
+fn threads_that_want_to_run_share_their_core() {
+    let mut cores = procfs::Cores::default();
+    let (mut a, mut b, mut c) = (Time { core: 1, ..Time::default() }, Time { core: 1, ..Time::default() }, Time { core: 2, ..Time::default() });
+    cores.start(&mut a, 0);
+    cores.start(&mut c, 0);
+    cores.start(&mut b, 10 * MS); // a had 10 ms alone
+    cores.stop(&mut a, 30 * MS); // and 10 of the 20 with b
+    assert_eq!((a.ran, a.since), ([20 * MS, 0], None));
+    cores.stop(&mut b, 35 * MS);
+    assert_eq!(b.ran[0], 15 * MS, "10 with a, 5 alone");
+    cores.stop(&mut b, 40 * MS);
+    assert_eq!(b.ran[0], 15 * MS, "it was not running");
+    assert_eq!(cores.times(1, 50 * MS), [35 * MS, 0, 15 * MS]);
+    assert_eq!(cores.times(3, 50 * MS), [0, 0, 50 * MS]);
+    // While nothing calls, the book is brought up to date for who reads it.
+    cores.close(50 * MS);
+    cores.anew(&mut c, 2, true);
+    assert_eq!((c.ran[0], cores.times(2, 50 * MS)), (50 * MS, [50 * MS, 0, 0]));
+    // It moves to another core, and what it had comes along.
+    cores.close(60 * MS);
+    cores.anew(&mut c, 1, true);
+    cores.stop(&mut c, 65 * MS);
+    assert_eq!(c.ran[0], 65 * MS);
+    assert_eq!((cores.times(1, 65 * MS)[0], cores.times(2, 65 * MS)[0]), (40 * MS, 60 * MS));
+}
+
+#[test]
+fn on_the_runtimes_own_core_a_program_runs_while_the_runtime_sleeps() {
+    let mut cores = procfs::Cores::default();
+    let mut t = Time::default();
+    cores.start(&mut t, 0);
+    cores.slept = 30 * MS;
+    cores.stop(&mut t, 100 * MS);
+    assert_eq!(t.ran[0], 30 * MS);
+    assert_eq!(cores.times(0, 100 * MS), [30 * MS, 70 * MS, 0]);
+    cores.slept = 80 * MS;
+    cores.close(150 * MS);
+    assert_eq!(cores.times(0, 150 * MS), [30 * MS, 70 * MS, 50 * MS], "asleep, and nobody wanted to run");
+}
+
+#[test]
+fn a_thread_that_ends_in_its_call_leaves_no_trace_in_the_book() {
+    let mut cores = procfs::Cores::default();
+    let mut gone = Time { core: 1, ..Time::default() };
+    cores.start(&mut gone, 0);
+    // Killed while it ran: the runtime closes the book and puts the living back.
+    let mut left = Time { core: 1, ..Time::default() };
+    cores.close(10 * MS);
+    cores.anew(&mut left, 1, true);
+    cores.stop(&mut left, 30 * MS);
+    assert_eq!(left.ran[0], 20 * MS, "it had the core alone");
+}
+
+#[test]
+fn the_load_follows_linux() {
+    let mut load = 0;
+    let after = |load: &mut u32, times: usize, running: u32| {
+        for _ in 0..times {
+            *load = procfs::next_load(*load, 1884, running * 2048);
+        }
+        f64::from(*load) / 2048.0
+    };
+    // One busy thread for a minute: 1 - 1/e; for ten: 1. Then a minute of nothing.
+    assert!((after(&mut load, 12, 1) - 0.632).abs() < 0.01);
+    assert_eq!(after(&mut load, 120, 1), 1.0);
+    assert!((after(&mut load, 12, 0) - 0.368).abs() < 0.01);
+    assert_eq!(after(&mut load, 200, 0), 0.0);
+    let mut cores = procfs::Cores::default();
+    cores.start(&mut Time { core: 1, ..Time::default() }, 0);
+    for now in 0..=60 {
+        cores.count_load(now * 1000 * MS);
+    }
+    assert!((f64::from(cores.load[0]) / 2048.0 - 0.632).abs() < 0.01, "every 5 s, however often it is asked");
+    let (mut slept, now) = (procfs::Cores::default(), 60_000 * MS);
+    slept.load = cores.load;
+    slept.count_load(now);
+    assert!((f64::from(slept.load[0]) / 2048.0 - 0.632 * 0.368).abs() < 0.01, "a minute in which nobody asked");
+}
+
+#[test]
+fn the_load_of_an_idle_phone_is_low_although_a_call_wakes_it() {
+    // Every 100 ms a thread runs for 9 ms and calls, which takes 1 ms, and
+    // the loop looks at the load just after it answered.
+    let (mut cores, mut t) = (procfs::Cores::default(), Time { core: 1, ..Time::default() });
+    for n in 0..6000 {
+        let now = n * 100 * MS;
+        cores.serve(&mut t, MS);
+        cores.start(&mut t, now);
+        cores.count_load(now);
+        cores.stop(&mut t, now + 9 * MS);
+    }
+    assert!((f64::from(cores.load[0]) / 2048.0 - 0.1).abs() < 0.01, "{}", f64::from(cores.load[0]) / 2048.0);
+    assert_eq!(t.ran, [6000 * 9 * MS, 6000 * MS]);
+}
+
+#[test]
+fn the_texts_of_the_system_are_as_linux_writes_them() {
+    let s = 1000 * MS;
+    let cores = [[s, 2 * s, 7 * s], [3 * s, 0, 7 * s]];
+    let stat = procfs::stat(&cores, 1_700_000_000, 9, 2);
+    let lines: Vec<&str> = stat.lines().collect();
+    assert_eq!(&lines[..3], ["cpu  400 0 200 1400 0 0 0 0 0 0", "cpu0 100 0 200 700 0 0 0 0 0 0", "cpu1 300 0 0 700 0 0 0 0 0 0"]);
+    assert_eq!(&lines[3..], ["intr 0", "ctxt 0", "btime 1700000000", "processes 9", "procs_running 2", "procs_blocked 0"]);
+    assert_eq!(procfs::uptime(10 * s + 50 * MS, &cores), "10.05 14.00\n");
+    assert_eq!(procfs::loadavg([2048, 1024, 0], 1, 30, 117), "1.00 0.50 0.00 1/30 117\n");
+    let memory = procfs::meminfo(1_048_576, 500_000, 3000, 1000);
+    assert!(memory.starts_with("MemTotal:        1048576 kB\nMemFree:          500000 kB\nMemAvailable:     501000 kB\n"), "{memory}");
+    assert!(memory.contains("\nCached:             3000 kB\n") && memory.contains("\nSwapTotal:             0 kB\n"), "{memory}");
+}
+
+#[test]
+fn a_command_line_is_cut_at_4_kib() {
+    let line = |args: &[&str]| procfs::cmdline(&args.iter().map(|a| String::from(*a)).collect::<Vec<_>>());
+    assert_eq!(line(&["ls", "", "-l a"]), "ls\0\0-l a\0");
+    assert_eq!(line(&[]), "");
+    let long = line(&["cat", &"\u{e9}".repeat(3000), "more"]);
+    assert!(long.len() <= 4096 && long.len() > 4090 && long.starts_with("cat\0\u{e9}"));
+}
+
+#[test]
+fn sys_has_the_cores_and_nothing_else() {
+    use procfs::sys;
+    let dir = |path: &str| sys(path, 4).unwrap().unwrap().into_iter().map(|e| e.0).collect::<Vec<_>>();
+    assert_eq!(dir("/sys"), ["devices"]);
+    assert_eq!(dir("/sys/devices/system"), ["cpu"]);
+    assert_eq!(dir("/sys/devices/system/cpu"), ["cpu0", "cpu1", "cpu2", "cpu3", "online", "possible", "present"]);
+    assert!(dir("/sys/devices/system/cpu/cpu3").is_empty());
+    assert_eq!(sys("/sys/devices/system/cpu/online", 4), Some(Err("0-3\n".into())));
+    assert_eq!(sys("/sys/devices/system/cpu/online", 1), Some(Err("0\n".into())));
+    for path in ["/system", "/sys/block", "/sys/devices/system/cpu/cpu4", "/sys/devices/system/cpu/cpu03", "/sys/devices/system/cpu/"] {
+        assert_eq!(sys(path, 4), None, "{path}");
+    }
+}
+
+#[test]
+fn select_asks_poll_and_puts_the_answer_in_its_sets() {
+    use select::*;
+    // Whole longs of the program.
+    assert_eq!([0, 1, 32, 33, 64, 65].map(|n| bytes(n, false)), [0, 4, 4, 8, 8, 12]);
+    assert_eq!([0, 1, 64, 65].map(|n| bytes(n, true)), [0, 8, 8, 16]);
+    // Descriptors 0 and 9 for reading, 9 for writing, 3 for exceptions; 12 is not below n; the sets may be missing.
+    let given = [vec![1, 0x12, 0, 0], vec![0, 2, 0, 0], vec![8, 0, 0, 0]];
+    let fds = asked(&given, 12);
+    assert_eq!(fds, [(0, 1), (3, 2), (9, 1 | 4)]);
+    assert_eq!(asked(&[vec![], vec![], vec![4]], 1000), [(2, 2)]);
+    assert!(asked(&[vec![], vec![], vec![]], 64).is_empty());
+    // 0: the other end is gone (POLLHUP); 9: only writable; the bits are counted, not the descriptors.
+    assert_eq!(answer(&fds, &[0x10, 0, 4], 4), ([vec![1, 0, 0, 0], vec![0, 2, 0, 0], vec![0; 4]], 2));
+    assert_eq!(answer(&fds, &[0, 0, 5], 4).1, 2);
+    // An error is for reading and writing, not for exceptions; one closed meanwhile is in all it was asked for.
+    assert_eq!(answer(&fds, &[0, 8, 8], 4), ([vec![0, 2, 0, 0], vec![0, 2, 0, 0], vec![0; 4]], 2));
+    assert_eq!(answer(&fds, &[0x20, 0x20, 0x20], 4).1, 4);
+    // Time is over: empty sets, whatever was asked.
+    assert_eq!(answer(&[], &[], 8), ([vec![0; 8], vec![0; 8], vec![0; 8]], 0));
+    // A set too short for its descriptor is left as it is.
+    assert_eq!(answer(&[(900, 1)], &[1], 8).1, 0);
+}
+
+#[test]
+fn a_time_limit_of_select_follows_linux() {
+    use select::limit;
+    assert_eq!(limit(1, 5, false), Some(1_000_000_005));
+    assert_eq!(limit(1, 5, true), Some(1_000_005_000));
+    assert_eq!(limit(0, 0, true), Some(0));
+    // Microseconds carry into the seconds, nanoseconds do not.
+    assert_eq!(limit(1, 2_500_000, true), Some(3_500_000_000));
+    assert_eq!(limit(0, 1_000_000_000, false), None);
+    for micro in [false, true] {
+        assert_eq!(limit(-1, 0, micro), None);
+        assert_eq!(limit(0, -1, micro), None);
+        assert_eq!(limit(i64::MAX, 0, micro), Some(u64::MAX));
+    }
+    assert_eq!(limit(i64::MAX, i64::MAX, true), None);
+}
+
+/// A file as epoll's sets look at it, and what they say of it.
+struct Watched {
+    set: epoll::Set<std::cell::Cell<epoll::Look>>,
+    file: std::rc::Rc<std::cell::Cell<epoll::Look>>,
+}
+impl Watched {
+    fn new(mask: u32) -> Watched {
+        let mut w = Watched { set: Default::default(), file: Default::default() };
+        w.set.control(1, 5, &w.file, mask, 50, false).unwrap();
+        w
+    }
+    fn is(&self, change: impl Fn(&mut epoll::Look)) -> &Watched {
+        let mut look = self.file.get();
+        change(&mut look);
+        self.file.set(look);
+        self
+    }
+    fn says(&mut self) -> u32 {
+        let said = self.set.collect(9, |f| f.get());
+        assert!(said.len() < 2 && said.iter().all(|s| s.1 == 50));
+        said.first().map_or(0, |s| s.0)
+    }
+}
+const EPOLLET: u32 = 1 << 31;
+const IN: u32 = 1;
+const OUT: u32 = 4;
+const HUP: u32 = 0x10;
+const RDHUP: u32 = 0x2000;
+
+#[test]
+fn an_edge_of_epoll_is_told_once_and_again_after_something_happened() {
+    let mut w = Watched::new(IN | OUT | EPOLLET);
+    // Room to write from the start.
+    w.is(|f| f.ready = OUT);
+    assert_eq!((w.says(), w.says()), (OUT, 0));
+    // The writer found no room, and before anyone looked there was some again.
+    w.is(|f| f.full += 1);
+    assert_eq!((w.says(), w.says()), (OUT, 0));
+    // The same, looked at while it was full.
+    w.is(|f| (f.full, f.ready) = (f.full + 1, 0));
+    assert_eq!(w.says(), 0);
+    w.is(|f| f.ready = OUT);
+    assert_eq!((w.says(), w.says()), (OUT, 0));
+    // Bytes came, and with them everything it is ready for is said.
+    w.is(|f| (f.came, f.ready) = (3, IN | OUT));
+    assert_eq!((w.says(), w.says()), (IN | OUT, 0));
+    // More, though the first were not read; reading alone is no news.
+    w.is(|f| f.came = 6);
+    assert_eq!((w.says(), w.says()), (IN | OUT, 0));
+    // All was read (a read found nothing), and as much came again.
+    w.is(|f| f.dry += 1);
+    assert_eq!((w.says(), w.says()), (IN | OUT, 0));
+    // The input ends: who did not ask for EPOLLRDHUP hears of input.
+    w.is(|f| f.ready |= RDHUP);
+    assert_eq!((w.says(), w.says()), (IN | OUT, 0));
+    // A hangup is told unasked, and once, however long it lasts.
+    w.is(|f| f.ready |= HUP);
+    assert_eq!((w.says(), w.says()), (IN | OUT | HUP, 0));
+    // A change begins anew, and level by level all is said each time.
+    w.set.control(3, 5, &w.file.clone(), OUT | EPOLLET, 50, false).unwrap();
+    assert_eq!((w.says(), w.says()), (OUT | HUP, 0));
+    w.set.control(3, 5, &w.file.clone(), IN, 50, false).unwrap();
+    assert_eq!((w.says(), w.says()), (IN | HUP, IN | HUP));
+    // EPOLLONESHOT: once, not even a hangup after that, until it is set again.
+    w.set.control(3, 5, &w.file.clone(), IN | 1 << 30, 50, false).unwrap();
+    assert_eq!((w.says(), w.says()), (IN | HUP, 0));
+    w.set.control(3, 5, &w.file.clone(), IN | 1 << 30, 50, false).unwrap();
+    assert_eq!(w.says(), IN | HUP);
+}
+
+#[test]
+fn an_entry_of_epoll_is_a_number_and_its_file() {
+    use std::{cell::Cell, rc::Rc};
+    let file = |ready| Rc::new(Cell::new(epoll::Look { ready, ..Default::default() }));
+    let (a, b, c) = (file(IN), file(IN), file(IN));
+    let mut set = epoll::Set::default();
+    let add = |set: &mut epoll::Set<_>, op, fd, f: &Rc<_>, data| set.control(op, fd, f, IN, data, false);
+    assert_eq!(add(&mut set, 1, 3, &a, 1), Ok(()));
+    assert_eq!(add(&mut set, 1, 3, &a, 1), Err(-17));
+    // A copy of the descriptor is an entry of its own.
+    assert_eq!(add(&mut set, 1, 4, &a, 2), Ok(()));
+    assert_eq!((add(&mut set, 2, 5, &a, 0), add(&mut set, 3, 3, &b, 0), add(&mut set, 4, 3, &a, 0)), (Err(-2), Err(-2), Err(-22)));
+    // Number 3 is another file's now, and the first is still open as 4.
+    assert_eq!(add(&mut set, 1, 3, &b, 3), Ok(()));
+    let data = |said: Vec<(u32, u64)>| said.into_iter().map(|s| s.1).collect::<Vec<_>>();
+    assert_eq!(data(set.collect(9, |f| f.get())), [1, 2, 3]);
+    // Closed everywhere: gone, without a word to epoll.
+    drop(a);
+    assert_eq!(data(set.collect(9, |f| f.get())), [3]);
+    // No room for more; what is there can be changed.
+    assert_eq!(set.control(1, 6, &c, IN, 6, true), Err(-12));
+    assert_eq!(set.control(3, 3, &b, IN, 4, true), Ok(()));
+    // One at a time, each has its turn.
+    assert_eq!(add(&mut set, 1, 6, &c, 6), Ok(()));
+    let turns: Vec<_> = (0..4).flat_map(|_| data(set.collect(1, |f| f.get()))).collect();
+    assert_eq!(turns, [4, 6, 4, 6]);
+}
+
+/// A file that may be the end of a connection, and tells when it is closed.
+struct End {
+    reads: Option<rights::Queue<End>>,
+    closed: std::rc::Rc<std::cell::Cell<usize>>,
+}
+impl Drop for End {
+    fn drop(&mut self) {
+        self.closed.set(self.closed.get() + 1);
+        if let Some(q) = self.reads.take() {
+            rights::close(&q, |f| f.reads.clone());
+        }
+    }
+}
+struct Connections {
+    all: rights::Queues<End>,
+    closed: std::rc::Rc<std::cell::Cell<usize>>,
+}
+type Held = std::rc::Rc<End>;
+impl Connections {
+    fn new() -> Connections {
+        Connections { all: Default::default(), closed: Default::default() }
+    }
+    fn file(&self, reads: Option<rights::Queue<End>>) -> Held {
+        std::rc::Rc::new(End { reads, closed: self.closed.clone() })
+    }
+    fn pair(&self) -> (Held, Held) {
+        (self.file(Some(Default::default())), self.file(Some(Default::default())))
+    }
+    /// `file` goes to whoever reads at `to`.
+    fn send(&mut self, to: &Held, file: &Held) {
+        self.all.send(to.reads.as_ref().unwrap(), vec![file.clone()], 5);
+    }
+    /// Descriptors that were lost, closed now, and how many files have closed in all.
+    fn collect(&mut self) -> (usize, usize) {
+        let lost = self.all.lost(|f| f.reads.clone());
+        let n = lost.iter().map(|b| b.files.len()).sum();
+        drop(lost);
+        (n, self.closed.get())
+    }
+}
+
+#[test]
+fn descriptors_nobody_can_take_any_more_are_closed() {
+    // In its own connection, and two in each other, with a file beside them.
+    let mut c = Connections::new();
+    let ((_a, b), (_c, d), (_e, f), file) = (c.pair(), c.pair(), c.pair(), c.file(None));
+    c.send(&b, &b);
+    c.send(&b, &file);
+    c.send(&d, &f);
+    c.send(&f, &d);
+    c.send(&f, &file);
+    drop(file);
+    assert_eq!((c.collect(), c.all.count(5), c.all.count(6)), ((0, 0), 5, 0), "programs hold them");
+    drop(b);
+    assert_eq!(c.collect(), (2, 1), "b; the file is in the other one still");
+    let again = d.clone();
+    drop((d, f));
+    assert_eq!(c.collect(), (0, 1), "one of the two is held twice, and once is enough");
+    drop(again);
+    assert_eq!((c.collect(), c.all.count(5)), ((3, 4), 0));
+    // On its way to somebody who can take it: with all that is in it.
+    let ((_g, h), (_i, j), file) = (c.pair(), c.pair(), c.file(None));
+    c.send(&h, &j);
+    c.send(&j, &file);
+    c.send(&j, &h);
+    drop((j, file));
+    assert_eq!(c.collect(), (0, 4));
+    drop(h);
+    assert_eq!(c.collect(), (3, 7));
+}
+
+#[test]
+fn a_socket_that_closes_closes_what_it_held() {
+    // Each connection holds the one before, more of them than a small stack has room for.
+    let chain = || {
+        let mut c = Connections::new();
+        let mut last = c.file(None);
+        for _ in 0..4000 {
+            let next = c.file(Some(Default::default()));
+            c.send(&next, &last);
+            last = next;
+        }
+        assert_eq!((c.all.count(5), c.closed.get()), (4000, 0));
+        drop(last);
+        assert_eq!(c.closed.get(), 4001);
+    };
+    std::thread::Builder::new().stack_size(128 << 10).spawn(chain).unwrap().join().unwrap();
 }

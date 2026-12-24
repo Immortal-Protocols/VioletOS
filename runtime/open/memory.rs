@@ -941,9 +941,9 @@ impl Shm {
         if self.write_at(off, data) { Ok(()) } else { Err(ENOMEM) }
     }
     /// pread: at most `max` bytes, none past the end.
-    pub fn read(&self, off: u64, max: usize) -> Vec<u8> {
+    pub fn read(&self, off: u64, max: usize) -> Option<Vec<u8>> {
         let end = off.saturating_add(max as u64).min(self.size.get());
-        let mut out = alloc::vec![0u8; end.saturating_sub(off) as usize];
+        let mut out = super::vma::zeroed(end.saturating_sub(off) as usize)?;
         let mut done = 0;
         while done < out.len() {
             let n = (out.len() - done).min(proto::WINDOW);
@@ -954,7 +954,7 @@ impl Shm {
             with(|l| out[done..done + n].copy_from_slice(&l.window()[..n]));
             done += n;
         }
-        out
+        Some(out)
     }
 }
 impl Drop for Shm {

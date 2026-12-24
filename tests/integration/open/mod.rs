@@ -43,11 +43,16 @@ shipped! {
     meter = "../../../runtime/open/meter.rs";
     // Which waiting threads a pass looks at.
     waitset = "../../../runtime/open/waitset.rs";
+    // Pseudo-terminals (scenarios/terminal.rs).
+    pty = "../../../runtime/open/pty.rs";
     // Sorting the short lists.
     sort = "../../../runtime/open/sort.rs";
     policy = "../../../runtime/open/policy.rs";
     manifest = "../../../runtime/open/manifest.rs";
     fs = "../../../runtime/open/fs.rs";
+    // Links in a path, the names of descriptors, and pipes.
+    links = "../../../runtime/open/links.rs";
+    pipe = "../../../runtime/open/pipe.rs";
     // What the system calls do to a file by path (the file bridge runs it too).
     fileops = "../../../runtime/open/fileops.rs";
     shield = "../../../runtime/open/shield.rs";
@@ -100,6 +105,12 @@ shipped! {
 /// in-memory file system itself, /data included (the AArch32 form; the
 /// file bridge's is tested in tests/integration/filebridge).
 pub type Files = fs::Fs;
+impl fs::Fs {
+    /// vfs.rs `rename`, with no volume to tell of it.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        self.rename_here(from, to)
+    }
+}
 
 /// What server.rs and proto.rs name beside them.
 pub use arch::signal64;
@@ -216,6 +227,14 @@ pub struct App {
     pub sp: u32,
     /// Last color this app presented into its own Surface (World::present).
     pub frame_color: Option<u32>,
+}
+
+impl App {
+    /// syscall.rs `kin`: its group and session as they are (0 is its own pid).
+    pub fn kin(&self) -> signal::Kin {
+        let or_own = |id: u32| if id == 0 { self.pid } else { id };
+        signal::Kin { group: or_own(self.sig.kin.group), session: or_own(self.sig.kin.session), ..self.sig.kin }
+    }
 }
 
 /// The stand-in for runtime/open/mod.rs `Runtime`.

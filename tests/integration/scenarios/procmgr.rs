@@ -581,8 +581,8 @@ fn a_memfd_mapped_shared_is_the_same_memory_in_two_apps() {
     assert!(a.write(&mut k, &mut p, at_a + 2 * page, b"painted by app a"));
     assert!(b.read(&mut k, &mut p, at_b + 2 * page, &mut got));
     assert_eq!(&got, b"painted by app a");
-    assert_eq!(shm.read(2 * page, 16), b"painted by app a");
-    assert_eq!(shm.read(len - 4, 100).len(), 4, "a read stops at the end");
+    assert_eq!(shm.read(2 * page, 16).unwrap(), b"painted by app a");
+    assert_eq!(shm.read(len - 4, 100).unwrap().len(), 4, "a read stops at the end");
     // The runtime's own: nobody's family pays for it, and its pages are no app's to MAP.
     assert_eq!((family(&phone, 0), family(&phone, 1)), (fa, fb));
     let shared = (0..PAGES as u32).find(|&i| procmgr::ledger().owner(i) == frames::SHARED).expect("a shared page");
@@ -664,14 +664,14 @@ fn a_memfd_shrinks_to_zeros_and_shared_memory_is_bounded() {
     shm.write(0, &vec![0xaa; (2 * page) as usize]).unwrap();
     shm.resize(page + 10).unwrap();
     shm.resize(2 * page).unwrap();
-    let back = shm.read(0, (2 * page) as usize);
+    let back = shm.read(0, (2 * page) as usize).unwrap();
     assert!(back[..(page + 10) as usize].iter().all(|&b| b == 0xaa));
     assert!(back[(page + 10) as usize..].iter().all(|&b| b == 0), "cut bytes came back");
     // A big, untouched object holds no memory.
     let big = memory::Shm::new().unwrap();
     big.resize(64 * page).unwrap();
     assert_eq!(phone.borrow().server.pool.available(), free - 2);
-    assert!(big.read(10 * page, 8).iter().all(|&b| b == 0));
+    assert!(big.read(10 * page, 8).unwrap().iter().all(|&b| b == 0));
     // Past the bound on shared memory: EFBIG for the length, ENOMEM for pages.
     let cap = u64::from(phone.borrow().server.shm_cap);
     assert_eq!(big.resize((cap + 1) * page), Err(proto::EFBIG));
@@ -929,7 +929,7 @@ fn dontneed_gives_an_apps_own_pages_back_and_keeps_shared_memory() {
     a.map_shm(at, &shm, 0, 1).unwrap();
     assert!(a.write(&mut k, &mut p, at, b"kept"));
     a.discard(at, at + page);
-    assert_eq!(shm.read(0, 4), b"kept");
+    assert_eq!(shm.read(0, 4).unwrap(), b"kept");
     assert!(a.holds(at));
 }
 

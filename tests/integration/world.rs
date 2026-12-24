@@ -17,7 +17,7 @@ use crate::kernel::{self, clock, serial, Screen, Touch};
 use crate::open::front::Touched;
 use crate::open::policy::Cap;
 use crate::open::vma::Access;
-use crate::open::{self, entropy, fs, lifecycle, manifest, names, pool, shield, slots, trusted_ui, Entry, Runtime, Store, MAX_APPS};
+use crate::open::{self, entropy, fs, lifecycle, manifest, names, pool, shield, signal, slots, trusted_ui, Entry, Runtime, Store, MAX_APPS};
 pub use crate::open::syscall::*;
 
 /// What is in the boot image: programs under /apps with their manifests,
@@ -309,9 +309,12 @@ impl World {
     }
     /// A child process of app `parent` (fork): same program, same owner.
     pub fn fork(&mut self, parent: usize) -> usize {
-        let (path, ppid) = self.rt.apps[parent].as_ref().map(|a| (a.path.clone(), a.pid)).unwrap();
+        let (path, ppid, kin) = self.rt.apps[parent].as_ref().map(|a| (a.path.clone(), a.pid, a.kin())).unwrap();
         let i = self.rt.launch(&path, Some(parent)).expect("fork");
-        self.rt.apps[i].as_mut().unwrap().sig.ppid = ppid;
+        let child = self.rt.apps[i].as_mut().unwrap();
+        (child.sig.ppid, child.sig.kin.group, child.sig.kin.session) = (ppid, kin.group, kin.session);
+        let entry = signal::Child { pid: child.pid, status: None, exit_signal: signal::SIGCHLD, group: kin.group, session: kin.session, change: None, ran: [0; 2] };
+        self.rt.apps[parent].as_mut().unwrap().sig.children.push(entry);
         i
     }
     /// What Violet Agent does: /apps/NAME written since boot, with the
@@ -668,6 +671,18 @@ impl AppHandle<'_> {
     }
     pub fn kill(&mut self, pid: i32, sig: u32) -> Result<i32, i32> {
         result(self.syscall(37, [pid as u32, sig, 0, 0, 0, 0]))
+    }
+    /// wait4(pid, status, options | WNOHANG): the child and its status, (0, 0) without news.
+    pub fn wait4(&mut self, pid: i32, options: u32) -> Result<(u32, u32), i32> {
+        let va = self.w.rt.apps[self.i].as_ref().unwrap().scratch + 0x1800;
+        let child = result(self.syscall(114, [pid as u32, va, options | signal::WNOHANG, 0, 0, 0]))? as u32;
+        if child == 0 {
+            return Ok((0, 0));
+        }
+        let (rt, mut b) = (&mut self.w.rt, [0u8; 4]);
+        let app = rt.apps[self.i].as_mut().unwrap();
+        assert!(app.space.read(&mut rt.k, &mut rt.pool, va.into(), &mut b));
+        Ok((child, u32::from_le_bytes(b)))
     }
     /// Signals delivered to this app's handlers so far: (signal, handler).
     pub fn delivered(&self) -> Vec<(u32, u32)> {

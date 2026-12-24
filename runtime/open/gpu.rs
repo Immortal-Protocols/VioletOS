@@ -152,7 +152,7 @@ impl GpuClient {
         let end = (byte_off as usize).saturating_add(byte_len as usize).min(bo.size as usize);
         while off < end {
             let chunk = (end - off).min(proto::WINDOW_BYTES);
-            let data = bo.shm.read(off as u64, chunk);
+            let data = bo.shm.read(off as u64, chunk).ok_or(super::syscall::ENOMEM)?;
             let win = window_mut();
             if win.len() < chunk {
                 return Err(ENODEV);

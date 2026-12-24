@@ -10,7 +10,7 @@ The **shipped sources**, pulled in by `#[path]` and compiled unchanged for this 
 
 | Shipped, unchanged | From |
 | --- | --- |
-| `policy`, `manifest`, `fs`, `shield`, `scorer`, `sysui`, `lifecycle`, `signal`, `vma`, `elf`, `entropy`, `loopback`, `sockaddr`, `slots`, `names`, `sntp`, `inflate`, `hcimux`, `frames`, `powerctl`, `abi`, `bluetooth` (with the whole Bluetooth host, [services/bluetooth](../../services/bluetooth/README.md), and its BearSSL crypto, `crypto.c`) | [runtime/open](../../runtime/open) (list: [open/mod.rs](open/mod.rs)) |
+| `policy`, `manifest`, `fs`, `shield`, `scorer`, `sysui`, `lifecycle`, `signal`, `vma`, `elf`, `entropy`, `loopback`, `sockaddr`, `slots`, `names`, `sntp`, `inflate`, `hcimux`, `frames`, `powerctl`, `abi`, `pty`, `bluetooth` (with the whole Bluetooth host, [services/bluetooth](../../services/bluetooth/README.md), and its BearSSL crypto, `crypto.c`) | [runtime/open](../../runtime/open) (list: [open/mod.rs](open/mod.rs)) |
 | The classic Bluetooth profiles (L2CAP signalling, AVDTP/A2DP with SBC, RFCOMM, HFP), host-only | [services/bluetooth/classic](../../services/bluetooth/classic/mod.rs) |
 | `procmgr` (address spaces, the ELF loader, copies to and from app memory) | [system/procmgr/procmgr.rs](../../system/procmgr/procmgr.rs) |
 | `server`, `proto` (the process manager's requests) and `memory` (the Open Runtime's side of them), joined by an in-memory link in [scenarios/procmgr.rs](scenarios/procmgr.rs), with `contain` (what a warm start of the Open Runtime closes and gives back) and `sender` (which messages on the fault endpoint the kernel can have sent) | [system/procmgr](../../system/procmgr), [runtime/open/memory.rs](../../runtime/open/memory.rs), [runtime/open/contain.rs](../../runtime/open/contain.rs) |
