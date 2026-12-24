@@ -571,6 +571,10 @@ struct FakeRadio {
     fail: Vec<u32>,
     /// Answer the drop of the credential with an error.
     refuse_forget: bool,
+    /// The names WIFI_NAME brought, in order (empty: back to Radio's own).
+    names: Vec<Vec<u8>>,
+    /// A Radio from before WIFI_NAME: it answers the request with an error.
+    no_names: bool,
 }
 
 fn fake_radio(scan: Vec<(u32, &'static [u8], u32)>) -> Rc<RefCell<FakeRadio>> {
@@ -581,6 +585,8 @@ fn fake_radio(scan: Vec<(u32, &'static [u8], u32)>) -> Rc<RefCell<FakeRadio>> {
         order: Vec::new(),
         fail: Vec::new(),
         refuse_forget: false,
+        names: Vec::new(),
+        no_names: false,
     }));
     let r = radio.clone();
     serve_through_runtime(move |m: Message| {
@@ -591,6 +597,14 @@ fn fake_radio(scan: Vec<(u32, &'static [u8], u32)>) -> Rc<RefCell<FakeRadio>> {
         match (m.op, m.key) {
             (EXECUTE, WIFI_SECRET) if m.arg == 0 && radio.refuse_forget => Message::error(OFFLINE),
             (EXECUTE, WIFI_SECRET) => join::secret(&mut radio.store, &m),
+            // As Radio answers it (radio.rs, wlan/service.rs).
+            (EXECUTE, WIFI_NAME) if !radio.no_names => match wifi_name(&m) {
+                Some(name) => {
+                    radio.names.push(name.to_vec());
+                    Message::result(name.len() as u32)
+                }
+                None => Message::error(INVALID),
+            },
             (EXECUTE, PROFILE) if m.value == 0 => Message::result(0),
             (EXECUTE, PROFILE) => {
                 let fresh = radio.store.take_fresh();
@@ -909,6 +923,83 @@ fn run_for(wifi: &mut Wifi, fs: &Fs, seconds: u64) {
         kernel::clock::advance_ns(50_000_000);
         wifi.tick(fs, kernel::clock::now_ns(), 1_800_000_000);
     }
+}
+
+#[test]
+fn a_name_is_a_host_name_label_of_at_most_32() {
+    for good in [&b"Violet-Phone"[..], b"a", b"7", b"Roses-phone-2", &[b'a'; 32]] {
+        assert!(wifi_name_ok(good), "{good:?}");
+        let m = wifi_name_message(good);
+        assert_eq!((m.op, m.key, wifi_name(&m)), (EXECUTE, WIFI_NAME, Some(good)));
+    }
+    for bad in [&b""[..], b"-", b"-a", b"a-", b"my phone", b"phone.local", b"caf\xc3\xa9", &[b'a'; 33]] {
+        assert!(!wifi_name_ok(bad), "{bad:?}");
+        // Nothing that is no name reaches Radio as one: it is asked for its own.
+        assert_eq!(wifi_name(&wifi_name_message(bad)), Some(&b""[..]));
+    }
+    // What Radio refuses: a length past the data, and bytes that are no name.
+    let mut m = Message::new(EXECUTE, WIFI_NAME, 33);
+    assert_eq!(wifi_name(&m), None);
+    m.value = 3;
+    m.data[..3].copy_from_slice(b"a b");
+    assert_eq!(wifi_name(&m), None);
+}
+
+#[test]
+fn the_owners_name_goes_to_radio_before_each_join_and_its_end_once() {
+    let radio = fake_radio(vec![(41, b"Home", SCAN_OPEN)]);
+    let mut wifi = Wifi::default();
+    let fs = Fs::new(&[]);
+    wifi.tick(&fs, 1_000, 0);
+    let join = |wifi: &mut Wifi, fs: &Fs| {
+        assert_eq!(wifi.command(true, &mut "join 41".split_whitespace()), "ok\n");
+        for _ in 0..50 {
+            wifi.tick(fs, 2_000, 0);
+        }
+        assert!(wifi.command(true, &mut "state".split_whitespace()).contains("last=join result=ok"));
+    };
+    // No name chosen: Radio hears of none and keeps its own.
+    join(&mut wifi, &fs);
+    assert_eq!(radio.borrow().order, [(WIFI_SECRET, 0), (PROFILE, 0)]);
+    // A chosen one comes first in every join (Radio may have started again in between).
+    wifi.set_host(b"Roses-phone");
+    join(&mut wifi, &fs);
+    join(&mut wifi, &fs);
+    assert_eq!(radio.borrow().order[2..], [(WIFI_NAME, 0), (WIFI_SECRET, 0), (PROFILE, 0), (WIFI_NAME, 0), (WIFI_SECRET, 0), (PROFILE, 0)]);
+    assert_eq!(radio.borrow().names, [b"Roses-phone", b"Roses-phone"]);
+    // Dropped ("-", as the setting says it): the next join says so, and no join after it.
+    wifi.set_host(b"-");
+    join(&mut wifi, &fs);
+    join(&mut wifi, &fs);
+    assert_eq!(radio.borrow().names[2..], [b""]);
+    assert_eq!(radio.borrow().order.len(), 8 + 3 + 2);
+    // A Radio from before the request refuses it: the join goes on all the same,
+    // and the end of a name is told again until Radio has heard it.
+    radio.borrow_mut().no_names = true;
+    wifi.set_host(b"Violet-7");
+    join(&mut wifi, &fs);
+    wifi.set_host(b"");
+    join(&mut wifi, &fs);
+    assert_eq!(radio.borrow().joins.len(), 7);
+    radio.borrow_mut().no_names = false;
+    join(&mut wifi, &fs);
+    join(&mut wifi, &fs);
+    assert_eq!(radio.borrow().names[3..], [b""]);
+}
+
+#[test]
+fn the_saved_name_is_read_before_the_phone_joins_by_itself() {
+    let radio = fake_radio(vec![(41, b"Home", SCAN_OPEN)]);
+    let mut wifi = Wifi::default();
+    let mut fs = Fs::new(&[]);
+    // The shared settings as device.rs `sys_set` writes them, and one saved network in range.
+    *fs.writable(crate::open::manifest::SETTINGS, true, true, 0).unwrap() = b"time.city=3\nwifi.name=Violet-9\nfp.look=studio\n".to_vec();
+    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = format!("{} open\n", hexs(b"Home")).into_bytes();
+    run_for(&mut wifi, &fs, 20);
+    let r = radio.borrow();
+    assert_eq!((r.joins.len(), &r.names), (1, &vec![b"Violet-9".to_vec()]));
+    let join = r.order.iter().position(|o| o.0 == PROFILE).unwrap();
+    assert_eq!(r.order[join - 2..join], [(WIFI_NAME, 0), (WIFI_SECRET, 0)]);
 }
 
 #[test]

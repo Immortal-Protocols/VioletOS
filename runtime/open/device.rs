@@ -4941,6 +4941,10 @@ impl Runtime {
         if key == "agent.cmd" && !super::sysui::agent_command_setting_allowed(value) {
             return String::from("error use agent-unpair\n");
         }
+        // The phone's name on a network: a name Radio would take, or "-" for none.
+        if key == super::wifi::HOST_SETTING && value != "-" && !wifi_name_ok(value.as_bytes()) {
+            return String::from("error a name is 1 to 32 letters, digits and hyphens\n");
+        }
         if is_ephemeral_setting(key) {
             self.ephemeral_settings.insert(String::from(key), String::from(value));
             if key == "agent.cmd" {
@@ -4966,6 +4970,9 @@ impl Runtime {
         if text.len() <= super::twin::MAX_PREFS_BYTES && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
             Self::sync_trusted_ui_setting(key, value);
             self.sync_twin_dirty();
+            if key == super::wifi::HOST_SETTING {
+                self.wifi.set_host(value.as_bytes());
+            }
             String::from("ok\n")
         } else {
             String::from("error\n")

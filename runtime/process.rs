@@ -408,7 +408,7 @@ mod tests {
             }
             // Wi-Fi: scanning and profiles through the Open Runtime only;
             // the radio switch for the launcher, and "on" for the Open Runtime.
-            for (op, key) in [(GET, SCAN), (GET, PROFILE), (EXECUTE, PROFILE), (EXECUTE, WIFI_SECRET)] {
+            for (op, key) in [(GET, SCAN), (GET, PROFILE), (EXECUTE, PROFILE), (EXECUTE, WIFI_SECRET), (EXECUTE, WIFI_NAME)] {
                 assert_eq!(lane_of(&mut rt, who, op, key, 0) == Some(7), who == OPEN_APPS, "op {op} key {key} by {who}");
             }
             assert_eq!(lane_of(&mut rt, who, EXECUTE, RADIO, 1) == Some(7), who == LAUNCHER || who == OPEN_APPS);
@@ -423,6 +423,7 @@ mod tests {
             }
             assert!(denied(&mut rt, who, EXECUTE, SCAN, 0));
             assert!(denied(&mut rt, who, GET, WIFI_SECRET, 0));
+            assert!(denied(&mut rt, who, GET, WIFI_NAME, 0));
             assert!(denied(&mut rt, who, GET, NETWORK, 0) && denied(&mut rt, who, EXECUTE, NETWORK, 0));
             assert!(denied(&mut rt, who, GET, RADIO_TEST, 0) && denied(&mut rt, who, EXECUTE, RADIO_TEST, 0));
         }

@@ -17,7 +17,7 @@ radio = repo / "services/radio"
 subprocess.run(["make", "-s", "-C", tls, "build/libbearssl.a"], check=True)
 slirp = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "--libs", "slirp"], text=True))
 exe = build / "moto/test-ip-live"
-subprocess.run(["cc", "-O2", "-I", here / "ip", "-I", src / "include", "-I", tls / "inc",
+subprocess.run(["cc", "-O2", "-I", here / "ip", "-I", src / "include", "-I", src, "-I", tls / "inc",
                 *sources(src, here / "ip"), radio / "tls.c", here / "ip/test_link.c",
                 tls / "build/libbearssl.a", *slirp, "-o", exe], check=True)
 if not args.build_only:
