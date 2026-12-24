@@ -11,6 +11,10 @@ The look is dark layered paper with cream icons pressed into it ([paper.rs](apps
 
 **Rust is the preferred language for new VioletOS code**, including services, drivers and application logic.
 
+## Development and stable releases
+
+[Contribute to `main`](CONTRIBUTING.md) without owning a phone. Ordinary changes need maintainer review and green CI. Development builds can have hardware regressions. We test release candidates on both supported phones before publishing stable updates. See [OS releases](docs/os-releases.md) for the checklist and stable tags for each board.
+
 ## Run it on the Mac
 
 | Command | What you get |
@@ -20,7 +24,7 @@ The look is dark layered paper with cream icons pressed into it ([paper.rs](apps
 | `make test-emulator` | Eight QEMU scenarios covering touch transfer failures, controller recovery and watchdog handling; where touch works, a tap on Home must open Settings. |
 | `make test-isolation` | Boots a diagnostic image and checks that seL4 faults when the UI tries to read touch registers, disk registers or the disk transfer buffer. |
 | `make test-audio` | Holds the virtual volume buttons, plugs in headphones, plays sounds and records a tone from the Sounds test program, then checks the PCM, the recording and the on-screen volume. |
-| `make test-local` | **The loop to run before pushing**: `make test-unit` (host tests, with the integration tests), `make test-system` (the AArch64 end-to-end test), `make test-ci` (the QEMU test CI runs) and `make test-system32` (the 32-bit end-to-end test). See [Testing](#testing). |
+| `make test-local` | **Full release candidate checks on the Mac** (optional for ordinary PRs) — `make test-unit` (host tests, with the integration tests), `make test-system` (the AArch64 end-to-end test), `make test-ci` (the QEMU test CI runs) and `make test-system32` (the 32-bit end-to-end test). See [Testing](#testing). |
 | `make test-integration` | Host only, about 8 seconds: some 360 tests that run the shipped Open Runtime, network and file bridges, Storage, Power and package-manager sources against in-memory fakes of the kernel and hardware, in parallel. The capability policy, memory protection, signals, the app lifecycle and low-memory killer, sockets, the trusted UI and passcode lock, encryption at rest and the integrity of `/data` and the installed apps, Shield enforcement, wake locks and governors, network time and full-system updates. See [tests/integration](tests/integration/README.md). |
 | `make test-system` | The AArch64 end-to-end test: verified boot (the image starts; a changed kernel byte, a changed root task byte and an old version are refused), then one boot through every layer to Home, 64-bit programs' signals, posix_spawn, fork and the 47-bit layout, the timekeeper's timer, which apps cannot touch, an open app's frames composed by Display, a passcode set on Display's pad locking and unlocking the phone, and `/data` encrypted on the raw disk with its metadata's integrity record. See [targets/qemu64](targets/qemu64/README.md#the-violetos-system-on-aarch64). |
 | `make test-system32` | The 32-bit end-to-end test, for what needs the real kernel, MMU or boot path: one image, two boots. The Linux ABI from C, Rust and Go (signals, fork, execve, the dynamic loader), W^X on real page tables, the capability policy and the Shield's side doors through the real system call dispatch, an older and a forged update refused, a signed system update staged in the other slot, booted as a trial and marked successful, and a passcode set in the first boot locking the second, with `/data` closed until it is typed. See [test_system.py](targets/qemu/test_system.py). |
@@ -316,7 +320,7 @@ The [handset README](targets/moto-g-pure/README.md) records the bring-up and eac
 
 ## Testing
 
-`make test-local` is the loop to run before pushing. It has four parts:
+Run `make test-local` for every release candidate and optionally for ordinary PRs. It has four parts.
 
 | Part | What |
 | --- | --- |
