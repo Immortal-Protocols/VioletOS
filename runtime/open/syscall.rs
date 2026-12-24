@@ -2129,6 +2129,11 @@ impl Runtime {
         if let Some(o) = self.tty_ioctl(i, &f, cmd, arg, ptr) {
             return o;
         }
+        #[cfg(target_os = "none")]
+        if matches!(cmd, 0x56b0..=0x56b3) {
+            if !matches!(f.borrow().kind, Kind::Sys { .. }) { return Done(ENOTTY); }
+            return Done(self.credential_ioctl(i, cmd, ptr));
+        }
         let is_screen = matches!(f.borrow().kind, Kind::Screen);
         match cmd {
             0x5601 if is_screen => {

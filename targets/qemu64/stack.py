@@ -52,9 +52,10 @@ def module(name, path):
 
 ARCH = "aarch64"
 # The root task's window from its link base: image, built-in catalog, stack.
-# As on both phones' 64-bit systems, in the board's 4 MiB root region; the
-# build says when the image no longer leaves the stack its 8 KiB.
-ROOT_BYTES = 0x200000
+# The handsets' size (their build64.py and build.py), in the board's 4 MiB root
+# region: a catalog of package_format.py FACTORY_LIMIT leaves over a MiB of it,
+# so the build stops at that limit long before the stack is short.
+ROOT_BYTES = 0x300000
 
 
 def rust_flags(rustc, board, out=None):
