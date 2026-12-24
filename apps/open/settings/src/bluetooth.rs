@@ -110,6 +110,15 @@ impl Model {
                 self.down = true;
                 self.nearby.clear();
             }
+            // The answer to "status", asked as the page opens: a controller that has not been on
+            // since the phone started says nothing by itself (only its going off is announced).
+            ["status", state, ..] => {
+                self.ready = *state == "ready";
+                self.down = *state == "down";
+                if self.down {
+                    self.nearby.clear();
+                }
+            }
             ["adv", addr, rssi, _kind, data] => {
                 let Some(name) = unhex(data).and_then(|d| adv_name(&d)) else { return };
                 let rssi = rssi.parse().unwrap_or(-127);
@@ -194,6 +203,9 @@ pub struct App {
     notice: Option<Notice>,
 }
 
+/// What the page says while the controller is off: why, and what turns it on.
+pub const OFF: &str = "Bluetooth shares the Wi-Fi chip. Connect to Wi-Fi to enable Bluetooth.";
+
 /// One thing on the page: a label over a list, a list, or a line for an empty list.
 enum Block {
     Label(&'static str, f32),
@@ -235,6 +247,8 @@ impl App {
             self.model.note_bad = true;
             return;
         }
+        // (whether the controller is on, starting or off: `Model::line`)
+        self.say("status");
         self.say("bonds");
         self.scan();
     }
@@ -329,14 +343,23 @@ impl App {
             ("Pair keyboards, mice and other devices below", Lamp::On)
         } else if m.down {
             // (the controller is in the Wi-Fi chip, which Radio starts for a scan or a join)
-            ("Off. It starts with Wi-Fi: join a network", Lamp::None)
+            (OFF, Lamp::None)
         } else if self.dev.is_none() {
             ("Not available on this phone", Lamp::None)
         } else {
             ("", Lamp::Busy)
         };
-        let state = if caption.is_empty() { Row::new("Bluetooth") } else { Row::new("Bluetooth").caption(caption) };
+        // Off: the word the Settings menu has on its Bluetooth row, with why and what to do. A
+        // row of Studio keeps its caption to one line, so there the words stand under the row,
+        // wrapped, as a note under a list does.
+        let under = m.down && super::studio::on();
+        let state = if caption.is_empty() || under { Row::new("Bluetooth") } else { Row::new("Bluetooth").caption(caption) };
+        let state = if m.down { state.value("Off") } else { state };
         list(&mut out, &mut y, vec![(state, None, lamp, false)]);
+        if under {
+            y += label_gap;
+            out.push(Block::Empty(OFF, y));
+        }
         if !m.ready {
             return out;
         }
@@ -538,6 +561,15 @@ mod tests {
         assert!(m.bonds.is_empty());
         m.line("down");
         assert!(!m.ready && m.down && m.nearby.is_empty());
+        // What the page asks as it opens: a controller that was never on says "down" only then.
+        let mut m = Model::default();
+        assert!(!m.ready && !m.down, "nothing known yet");
+        m.line("status down 00:00:00:00:00:00/p links=0 bonds=0");
+        assert!(!m.ready && m.down);
+        m.line("status starting 00:00:00:00:00:00/p links=0 bonds=0");
+        assert!(!m.ready && !m.down);
+        m.line("status ready 00:00:46:76:63:01/p links=0 bonds=1");
+        assert!(m.ready && !m.down);
     }
 
     /// SETTINGS_PREVIEW=dir also draws this page (bluetooth-*.rgba).
@@ -561,7 +593,7 @@ mod tests {
         let _l = violet::faceplate::look::hold_worn();
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("switchStyle", "soft")]));
         let mut app = App::new();
-        app.model.line("down");
+        app.model.line("status down 00:00:00:00:00:00/p links=0 bonds=0");
         app.draw(&mut c, &fonts);
         let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
         std::fs::write(format!("{dir}/bluetooth-off.rgba"), bytes).unwrap();
