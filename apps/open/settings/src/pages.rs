@@ -213,6 +213,9 @@ pub struct Status {
     pub screen_save_failed: bool,
     /// The relay the agent reaches its Mac through, as a host name (Settings › Agent › Relay).
     pub relay_at: String,
+    /// The name the owner gave the phone for the networks it joins (the shared setting
+    /// `wifi.name`); empty while it goes by its own, `HOST_OWN`.
+    pub host_name: String,
     pub cell_available: bool,
     pub cell_enabled: bool,
     pub meter_allowed: Option<bool>,
@@ -330,6 +333,36 @@ fn decode_hex_utf8(hex: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// The name every phone gives a network unless its owner chose one (Radio's own:
+/// targets/moto-g-pure/ip/client.c).
+pub const HOST_OWN: &str = "Violet-Phone";
+/// The longest name (runtime/protocol.rs WIFI_NAME_MAX).
+pub const HOST_MAX: usize = 32;
+
+/// What of `text` may stand in the name's field: a host name is letters, digits and hyphens,
+/// so a space, a dot or anything else typed does not stay; no hyphen first; at most `HOST_MAX`.
+pub fn host_typed(text: &str) -> String {
+    text.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').skip_while(|c| *c == '-').take(HOST_MAX).collect()
+}
+
+/// The name as it is saved: what the field may hold, without a hyphen at its end. Empty asks
+/// for the phone's own name.
+pub fn host_saved(text: &str) -> String {
+    host_typed(text).trim_end_matches('-').to_string()
+}
+
+/// The owner's name in the system's answer to "get wifi.name": empty when there is none
+/// ("-", nothing, or an answer that is no name).
+pub fn host_setting(answer: &str) -> String {
+    let name = answer.trim();
+    if !name.is_empty() && host_saved(name) == name { name.to_string() } else { String::new() }
+}
+
+/// The name as About shows it: the owner's, or the phone's own.
+pub fn host_shown(name: &str) -> &str {
+    if name.is_empty() { HOST_OWN } else { name }
+}
+
 pub fn cellular_status_parse(s: &mut Status, text: &str) {
     let f = violet::fields(text);
     s.cell_available = f.get("available").is_some_and(|v| v == "1");
@@ -422,5 +455,24 @@ mod tests {
         assert_eq!(st.cell_bars, 4);
         assert_eq!(st.cell_apn, "fast.t-mobile.com");
         assert_eq!(cellular_summary(&st), "T-Mobile \u{00b7} LTE");
+    }
+
+    /// The name's field keeps what a host name may hold, as it is typed; it is saved without a
+    /// hyphen at its end; and the setting is read back as the owner's name or none.
+    #[test]
+    fn a_name_keeps_letters_digits_and_hyphens() {
+        assert_eq!(host_typed("My Phone"), "MyPhone");
+        assert_eq!(host_typed("rose's phone.local"), "rosesphonelocal");
+        assert_eq!(host_typed("caf\u{e9} \u{1f600} 7"), "caf7");
+        assert_eq!(host_typed("--Roses-phone-"), "Roses-phone-", "none first; one at the end may be on its way to more");
+        assert_eq!(host_typed(&"a".repeat(40)).len(), HOST_MAX);
+        assert_eq!(host_saved("Roses-phone--"), "Roses-phone");
+        assert_eq!((host_saved(" - "), host_saved("")), (String::new(), String::new()));
+        // what the system answers "get wifi.name" with
+        assert_eq!(host_setting("Roses-phone\n"), "Roses-phone");
+        for none in ["", "\n", "-", "error not allowed", "my phone", "a-"] {
+            assert_eq!(host_setting(none), "", "{none:?}");
+        }
+        assert_eq!((host_shown(""), host_shown("Roses-phone")), (HOST_OWN, "Roses-phone"));
     }
 }

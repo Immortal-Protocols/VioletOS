@@ -360,6 +360,28 @@ pub fn offer(cv: &mut Canvas, f: &Typography, y: f32, words: &str, pressed: bool
     fp::icon(cv, "arrow-right", cx - 10.0, cy - 10.0, 20.0, st::ON_KEY);
 }
 
+/// A field on a page (About › Name): the field's grey, 52 high, what is typed 20 in in the
+/// first ink, or what stands when it is left empty in the second; the caret while it is typed in.
+pub const FIELD_H: f32 = st::FIELD_H;
+
+pub fn field(cv: &mut Canvas, f: &Typography, y: f32, placeholder: &str, text: &str, caret: bool) {
+    let (x, h) = (X, FIELD_H);
+    cv.round_rect(st::rect(x, y, W, h), st::KEY_RADIUS * fp::SCALE, st::FIELD);
+    let style = fp::t().label;
+    // (the words stand a point under the middle of the field, as the search field's do)
+    let top = y + (h - LINE) / 2.0 + 1.0;
+    let shown = if text.is_empty() { String::new() } else { f.fit(style, text, W - 40.0) };
+    if text.is_empty() {
+        f.label(cv, style, placeholder, x + 20.0, top, ink_2());
+    } else {
+        f.label(cv, style, &shown, x + 20.0, top, ink());
+    }
+    if caret {
+        let at = x + 20.0 + if shown.is_empty() { 0.0 } else { f.width(style, &shown) };
+        cv.fill(st::rect(at, top - 1.0, 1.5, LINE + 2.0), ink());
+    }
+}
+
 pub fn search_hit(y: f32) -> bool {
     (SEARCH_Y..SEARCH_Y + st::FIELD_H).contains(&y)
 }

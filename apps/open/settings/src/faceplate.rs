@@ -82,6 +82,9 @@ pub enum Action {
     /// (9 Dec) Settings › Privacy: application `name`'s answer for `cap` (a word of
     /// `pages::PRIVACY`) taken back (false), or the application lets ask again (true).
     Consent(String, &'static str, bool),
+    /// (About › Name) The name the phone gives the networks it joins from now on; empty for
+    /// the phone's own.
+    Name(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -121,6 +124,8 @@ pub enum Page {
     Privacy,
     /// Whether a computer on the cable may use the phone.
     Usb,
+    /// (About › Name) The name the phone gives the networks it joins: a field and the keyboard.
+    Name,
 }
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
@@ -208,6 +213,11 @@ enum Act {
     Retest,
     /// (9 Dec) A switch of Privacy: the application, the power, on (it may ask again) or off.
     Grant(String, &'static str, bool),
+    /// (About › Name) The field was touched: the keyboard comes; on its clear key, what is
+    /// typed goes first.
+    Type(bool),
+    /// (About › Name) Save: the name as typed is kept, and the page is left.
+    SaveName,
 }
 
 /// A state at the right of its row (fp-lamp): on green, link blue, fault red, busy blinking.
@@ -260,6 +270,9 @@ enum Part {
     Figure { value: String, unit: String, say: String },
     /// (9 Dec) A group with nothing in it: its name, and one soft line under it.
     Quiet { label: &'static str, line: &'static str },
+    /// (About › Name) A field typed in with the keyboard, its name over it; untyped, it shows
+    /// what stands when it is left empty.
+    Field { label: &'static str, placeholder: &'static str, text: String },
 }
 
 /// A list without lamps.
@@ -352,6 +365,7 @@ fn title(page: Page) -> &'static str {
         Page::NetTest => "Connection test",
         Page::Privacy => "Privacy",
         Page::Usb => "USB access",
+        Page::Name => "Name",
     }
 }
 
@@ -664,6 +678,8 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 Part::Note("A passcode is typed on the system\u{2019}s own keypad, so no application ever sees it. Four figures at least; after five wrong ones the phone makes you wait, longer each time."),
             ]
         }
+        // (as the page is opened, before a key is typed: the menu draws it with what is typed, `Menu::parts`)
+        Page::Name => name_page(&st.host_name),
         // (the question, and the passcode with it, are Display's: the switch only asks for them)
         Page::Usb => [
             Some(rows(None, vec![(
@@ -713,7 +729,13 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 second.push(info("USB startup", &usb_line(phase)));
             }
             vec![
-                rows(None, vec![info("System", "VioletOS"), info("Device", &device_name()), info("Kernel", "seL4 · AArch64")]),
+                rows(None, vec![
+                    // the name the phone gives the networks it joins (the DHCP host name): its own, or the owner's
+                    (Row::new("Name").value(pages::host_shown(&st.host_name)).trail(Trail::Chevron), Act::Open(Page::Name)),
+                    info("System", "VioletOS"),
+                    info("Device", &device_name()),
+                    info("Kernel", "seL4 · AArch64"),
+                ]),
                 rows(None, second),
             ]
         }
@@ -872,6 +894,16 @@ fn app_page(st: &Status) -> Vec<Part> {
         rows(Some("It may use"), uses),
         Part::Note("An application asks the first time it needs one of these. What you allow stands here until you take it back."),
         rows(None, vec![(Row::new(format!("Delete {}", a.title)).icon("trash"), Act::AskDelete(i))]),
+    ]
+}
+
+/// (About › Name) The name the phone gives the networks it joins: the field with what is typed,
+/// what it is for, and Save.
+fn name_page(typed: &str) -> Vec<Part> {
+    vec![
+        Part::Field { label: "Name", placeholder: pages::HOST_OWN, text: typed.to_string() },
+        Part::Note("Networks this phone joins see this name. Letters, digits and hyphens. Leave it empty for Violet-Phone."),
+        Part::Key { word: "Save", glyph: "check", tone: Tone::Accent, act: Act::SaveName },
     ]
 }
 
@@ -1299,7 +1331,7 @@ fn names(st: &Status) -> Vec<(String, Page)> {
                 Part::Key { word, .. } => out.push((word.to_string(), at)),
                 Part::Spacing { label, .. } => out.push((label.to_string(), at)),
                 Part::Quiet { label, .. } => out.push((label.to_string(), at)),
-                Part::Note(_) | Part::Offer | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } => {}
+                Part::Note(_) | Part::Offer | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::Field { .. } => {}
             }
         }
     }
@@ -1661,6 +1693,8 @@ pub struct Menu {
     keys: Keyboard,
     pub search: String,
     pub typing: bool,
+    /// (About › Name) What stands in the name's field.
+    name: String,
     /// The open pages, the first page at the bottom, each with how far it is scrolled.
     stack: Vec<(Page, f32)>,
     down: Option<Down>,
@@ -1740,6 +1774,7 @@ impl Menu {
             keys: Keyboard::with_action("search"),
             search: String::new(),
             typing: false,
+            name: String::new(),
             stack: vec![(Page::Root, 0.0)],
             down: None,
             slide: None,
@@ -1787,6 +1822,25 @@ impl Menu {
     }
 
     pub fn cancel_emoji_touch(&mut self) { self.keys.cancel_emoji_touch(); }
+
+    /// (About › Name) The keyboard rises for the name's field: its key says "done", which saves.
+    fn type_name(&mut self) {
+        if !self.typing {
+            self.keys = Keyboard::with_action("done").without_emoji();
+            // a name is taken as typed: no full stop for two spaces
+            self.keys.exact = true;
+            self.keys.show();
+        }
+        self.typing = true;
+    }
+
+    /// (About › Name) The name as typed is to be kept: the page is left, and the application
+    /// is asked to save it (empty: the phone's own again).
+    fn save_name(&mut self) -> Action {
+        let name = pages::host_saved(&self.name);
+        self.back();
+        Action::Name(name)
+    }
 
     /// Search is left: the keyboard goes down.
     fn stop_typing(&mut self) {
@@ -2172,6 +2226,9 @@ impl Menu {
                 .collect();
             return if rows.is_empty() { vec![Part::Offer] } else { vec![self::rows(None, rows)] };
         }
+        if self.page() == Page::Name {
+            return name_page(&self.name);
+        }
         page(self.page(), st)
     }
 
@@ -2198,6 +2255,7 @@ impl Menu {
                 Part::Offer => return studio::OFFER_H,
                 Part::Figure { .. } => return studio::FIGURE_H,
                 Part::Quiet { .. } => return studio::label_height() + studio::LINE,
+                Part::Field { .. } => return studio::label_height() + studio::FIELD_H,
                 _ => {}
             }
         }
@@ -2228,6 +2286,7 @@ impl Menu {
             Part::Slider { .. } => size::CONTROL_LG,
             Part::Note(text) => parts::note_height(f, text, FULL),
             Part::Offer => parts::offer_height(),
+            Part::Field { .. } => labelled(size::CONTROL_MD),
         }
     }
 
@@ -2597,6 +2656,14 @@ impl Menu {
                         parts::slider(cv, f, x + shift, y, FULL, shown, &value, "%", glyph);
                     }
                 }
+                Part::Field { label, placeholder, text } if studio => {
+                    let y = studio::part_name(cv, f, label, y);
+                    studio::field(cv, f, y, placeholder, text, self.typing);
+                }
+                Part::Field { label, placeholder, text } => {
+                    f.label(cv, fp::t().caption, label, x + layout::PAD, y, fp::g().ink_2);
+                    parts::search(cv, f, x, y + fp::t().caption.line + LABEL_GAP, FULL, placeholder, text, self.typing);
+                }
                 Part::Note(text) if studio => {
                     studio::note(cv, f, text, y);
                 }
@@ -2665,6 +2732,17 @@ impl Menu {
 
     pub fn key(&mut self, key: Key) {
         if self.keys.emoji_search_input(key) { return; }
+        if self.page() == Page::Name {
+            if key == Key::Go {
+                // the keyboard's "done" saves, as the key Save does
+                self.tapped = Some(self.save_name());
+            } else {
+                self.keys.press(key, &mut self.name, 2 * pages::HOST_MAX);
+                // only what a name may hold stays: a space, a dot or an accent is not typed
+                self.name = pages::host_typed(&self.name);
+            }
+            return;
+        }
         if key == Key::Go {
             self.stop_typing()
         } else {
@@ -2751,6 +2829,8 @@ impl Menu {
                 }
                 Part::Offer => Some((n, 0, Act::Ask)),
                 Part::Key { act, .. } => Some((n, 0, act.clone())),
+                // (the classic field carries a key that clears it, at its end, once it holds words)
+                Part::Field { text, .. } => Some((n, 0, Act::Type(!studio && !text.is_empty() && under_label >= 0.0 && parts::search_clear_hit(x, layout::MARGIN, FULL)))),
                 Part::Slider { .. } | Part::Spacing { .. } | Part::Note(_) | Part::Code { .. } | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::Quiet { .. } => None,
             };
         }
@@ -2773,6 +2853,10 @@ impl Menu {
     /// Leave the page in view. False on the first page: there is nothing to go back to.
     pub fn back(&mut self) -> bool {
         if self.stack.len() > 1 {
+            // (About › Name) the keyboard goes down with its page
+            if self.page() == Page::Name {
+                self.stop_typing();
+            }
             self.stack.pop();
             self.list.set(self.scroll());
             self.slide = Some(false);
@@ -2789,7 +2873,8 @@ impl Menu {
         // a touch that begins on the keyboard is the keyboard's until it lifts
         if self.typing && (self.on_keys || (kind == TOUCH_DOWN && y >= violet::keyboard::TOP)) {
             self.on_keys = kind != TOUCH_UP;
-            for key in self.keys.touch(kind, x, y, &self.search.clone()) {
+            let typed = if self.page() == Page::Name { self.name.clone() } else { self.search.clone() };
+            for key in self.keys.touch(kind, x, y, &typed) {
                 self.key(key);
             }
             return None;
@@ -3031,7 +3116,9 @@ impl Menu {
             return None;
         }
         let (n, i, act) = self.hit(st, x, y)?;
-        self.stop_typing();
+        if !matches!(act, Act::Type(_)) {
+            self.stop_typing();
+        }
         if let Some(feel) = self.tap_feel(st, n, i, &act) {
             fp::feel::haptic(feel);
         }
@@ -3047,6 +3134,11 @@ impl Menu {
                 self.list.set(0.0);
                 self.slide = Some(true);
                 self.keys_go_with_the_page();
+                if page == Page::Name {
+                    // the field holds the owner's name, if there is one, and the keyboard comes with the page
+                    self.name = st.host_name.clone();
+                    self.type_name();
+                }
                 match page {
                     Page::Time => println!("settings: Time"),
                     Page::Apps => println!("settings: AgentApps"),
@@ -3063,6 +3155,14 @@ impl Menu {
                 self.keys_go_with_the_page();
                 Some(Action::System(section))
             }
+            Act::Type(clear) => {
+                if clear {
+                    self.name.clear();
+                }
+                self.type_name();
+                None
+            }
+            Act::SaveName => Some(self.save_name()),
             Act::Switch { key, on, off } => {
                 look::set(key, if fp::look().settings.is(key, on) { off } else { on });
                 None
@@ -4816,6 +4916,107 @@ mod tests {
             })
             .expect("Device row in Settings -> About");
         assert_eq!(dev, "Violet phone");
+    }
+
+    /// About › Name: the row says the phone's own name, or the owner's. Its page opens with the
+    /// owner's name in the field and the keyboard coming; only what a name may hold stays as it
+    /// is typed; Save, or the keyboard's "done", hands the name to Settings and leaves the page,
+    /// the keyboard going down; an empty field asks for the phone's own name again.
+    #[test]
+    fn about_names_the_phone_and_takes_a_new_name() {
+        use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        let _held = look::hold_worn();
+        for studio in [false, true] {
+            if studio {
+                studio_worn();
+            } else {
+                look::wear(Settings::default());
+            }
+            let mut st = Status::default();
+            let mut menu = Menu::new();
+            menu.open("about");
+            assert_eq!(row_value(&menu.parts(&st), "Name").as_deref(), Some("Violet-Phone"));
+            st.host_name = "Roses-phone".into();
+            assert_eq!(row_value(&menu.parts(&st), "Name").as_deref(), Some("Roses-phone"));
+            let find = |menu: &Menu, st: &Status, want: &dyn Fn(&Act) -> bool| {
+                let (top, bottom) = menu.window(st);
+                (0..400).map(|i| top + 2.0 * i as f32).take_while(|y| *y < bottom).find(|&y| menu.hit(st, 100.0, y).is_some_and(|(_, _, act)| want(&act)))
+            };
+            let tap = |menu: &mut Menu, st: &Status, y: f32| {
+                touch_at(menu, st, TOUCH_DOWN, 100.0, y);
+                touch_at(menu, st, TOUCH_UP, 100.0, y)
+            };
+            let y = find(&menu, &st, &|a| *a == Act::Open(Page::Name)).expect("the Name row");
+            assert_eq!(tap(&mut menu, &st, y), None);
+            assert_eq!((menu.page(), menu.typing, menu.name.as_str()), (Page::Name, true, "Roses-phone"), "studio {studio}");
+            assert!(menu.keys.moving(), "the keyboard rises with the page");
+            // typed: a space, a full stop and an accent do not stay, nor a hyphen first
+            menu.name.clear();
+            for c in "-my phone.\u{e9} 2-".chars() {
+                menu.key(if c == ' ' { Key::Space } else { Key::Char(c) });
+            }
+            assert_eq!(menu.name, "myphone2-");
+            assert!(matches!(&menu.parts(&st)[0], Part::Field { text, .. } if text == "myphone2-"));
+            // "done" saves it, without the hyphen at its end, and the page and the keyboard go
+            menu.key(Key::Go);
+            assert_eq!(menu.answered(), Some(Action::Name("myphone2".into())));
+            assert_eq!((menu.page(), menu.typing), (Page::About, false));
+            // the key Save does the same; an empty field is the phone's own name again
+            let y = find(&menu, &st, &|a| *a == Act::Open(Page::Name)).expect("the Name row");
+            tap(&mut menu, &st, y);
+            menu.keys.advance(Instant::now() + std::time::Duration::from_secs(2));
+            while !menu.name.is_empty() {
+                menu.key(Key::Back);
+            }
+            let y = find(&menu, &st, &|a| *a == Act::SaveName).expect("Save stands over the keyboard");
+            assert_eq!(tap(&mut menu, &st, y), Some(Action::Name(String::new())), "studio {studio}");
+            assert_eq!((menu.page(), menu.typing), (Page::About, false));
+            // left by the back key, nothing is saved and the keyboard goes down
+            let y = find(&menu, &st, &|a| *a == Act::Open(Page::Name)).expect("the Name row");
+            tap(&mut menu, &st, y);
+            menu.key(Key::Char('x'));
+            assert!(menu.back());
+            assert_eq!((menu.page(), menu.typing, menu.answered()), (Page::About, false, None));
+            // a touch on the field brings the keyboard back
+            tap(&mut menu, &st, y);
+            menu.stop_typing();
+            let y = find(&menu, &st, &|a| matches!(a, Act::Type(_))).expect("the field");
+            assert_eq!(tap(&mut menu, &st, y), None);
+            assert!(menu.typing && menu.page() == Page::Name);
+        }
+    }
+
+    /// SETTINGS_PREVIEW=dir also draws About and its Name page, in both looks (about-*.rgba,
+    /// name-*.rgba: raw 720 x 1600 RGBA).
+    #[test]
+    fn preview_of_the_name() {
+        let Ok(dir) = std::env::var("SETTINGS_PREVIEW") else { return };
+        let _held = look::hold_worn();
+        let fonts = Fonts::load();
+        for (look_name, studio) in [("classic", false), ("studio", true)] {
+            if studio {
+                studio_worn();
+            } else {
+                look::wear(Settings::default());
+            }
+            let st = Status { host_name: "Roses-phone".into(), ..Status::default() };
+            let mut menu = Menu::new();
+            menu.open("about");
+            let mut keep = |menu: &Menu, name: &str| {
+                let mut c = Canvas::new(violet::W, violet::H);
+                menu.draw(&mut c, &st, &fonts);
+                let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+                std::fs::write(format!("{dir}/{name}-{look_name}.rgba"), bytes).unwrap();
+            };
+            keep(&menu, "about");
+            menu.stack.push((Page::Name, 0.0));
+            menu.name = st.host_name.clone();
+            menu.type_name();
+            menu.keys.advance(Instant::now() + std::time::Duration::from_secs(2));
+            keep(&menu, "name");
+            menu.name.clear();
+            keep(&menu, "name-empty");
+        }
     }
 
     /// Studio keeps Applications available. Look and Colours stay hidden.
