@@ -114,6 +114,7 @@ struct AgentShell<PhonePage: View>: View {
 
     @ObservedObject private var updater = AppUpdater.shared
     @ObservedObject private var router = ShellRouter.shared
+    @ObservedObject private var directory = AppDirectoryStore.shared
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
 
     /// the build running now, if any
@@ -442,11 +443,21 @@ struct AgentShell<PhonePage: View>: View {
                      canOpenOnPhone: catalog.canOpenOnPhone,
                      phoneName: phone?.name ?? state.phoneName,
                      physicalVioletName: host.physicalPhone?.displayName,
+                     directory: directory,
+                     installed: Set(state.phoneApps.apps.map(\.name)),
                      open: { place = .builder($0) },
                      openApp: { openPairedApp($0) },
                      openBuilderApp: { openBuilderApp($0) },
+                     get: { draft = AppDirectory.installRequest(for: $0); place = .current },
+                     share: { draft = "Share \($0.build.title) to the store"; place = .current },
                      studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
                      missions: { place = .missions })
+        case .games:
+            GamesPage(directory: directory,
+                      installed: Set(state.phoneApps.apps.map(\.name)),
+                      canOpenOnPhone: coexistingApps.canOpenOnPhone,
+                      openApp: { openPairedApp($0) },
+                      get: { draft = AppDirectory.installRequest(for: $0); place = .current })
         case .buyViolet:
             BuyVioletPage(openVioletTab: { tab = .phone })
         case .settings:
@@ -743,7 +754,7 @@ struct Sidebar: View {
             .accessibilityIdentifier("sidebar.nav.missions")
             row(selected: place == .apps, action: { place = .apps }) {
                 Image(systemName: "square.grid.2x2").font(.system(size: 12.5)).frame(width: 16)
-                Text("Your apps")
+                Text("Apps")
                 Spacer(minLength: 4)
                 if !builders.isEmpty {
                     Text("\(builders.count)").font(Violet.text(12).monospacedDigit()).foregroundStyle(Violet.inkFaint)
@@ -769,6 +780,11 @@ struct Sidebar: View {
                 .help("Open it to follow it, stop it or try again.")
                 .transition(.opacity)
             }
+            row(selected: place == .games, action: { place = .games }) {
+                Image(systemName: "gamecontroller").font(.system(size: 12.5)).frame(width: 16)
+                Text("Games")
+            }
+            .accessibilityIdentifier("sidebar.nav.games")
             if let buildsProblem {
                 Text(buildsProblem).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)
