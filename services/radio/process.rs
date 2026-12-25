@@ -67,6 +67,11 @@ pub fn run() -> ! {
             // A WPA3 or 802.1X credential: the virtual networks are WPA2 or
             // open, so it is taken and never needed.
             (EXECUTE, WIFI_SECRET) => Message::result(0),
+            // The name for DHCP: the emulator's relay runs none, so it is checked and dropped.
+            (EXECUTE, WIFI_NAME) => match wifi_name(&m) {
+                Some(name) => Message::result(name.len() as u32),
+                None => Message::error(INVALID),
+            },
             (GET, NETWORK | PROFILE) => {
                 let mut r = Message::result(if m.key == NETWORK {
                     (associated != 0) as u32

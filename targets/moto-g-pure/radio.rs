@@ -164,6 +164,10 @@ pub fn run() -> ! {
     let mut join_target = None;
     // The join request came right after its credential (WIFI_SECRET).
     let mut with_credential = false;
+    // The join request came right after the phone's name (WIFI_NAME). A join
+    // that came without one gives the network no name: a name an earlier
+    // join was given is never used for another network.
+    let mut named = false;
     // The supplicant retains its device context for group rekeys across IPC calls.
     static mut DEVICE: wlan_axi::Axi = wlan_axi::Axi::new();
     let dev = core::ptr::addr_of_mut!(DEVICE);
@@ -195,6 +199,13 @@ pub fn run() -> ! {
     let mut dispatch = |m: Message| {
         if (m.op, m.key) == (EXECUTE, WIFI_SECRET) {
             return join::secret(unsafe { &mut *core::ptr::addr_of_mut!(CREDENTIAL) }, &m);
+        }
+        if (m.op, m.key) == (EXECUTE, WIFI_NAME) {
+            // What is no name leaves Radio with none, and the request refused.
+            let name = wifi_name(&m);
+            wpa::host_name(name.unwrap_or(&[]));
+            named = name.is_some();
+            return name.map_or(Message::error(INVALID), |name| Message::result(name.len() as u32));
         }
         if (m.op, m.key, m.value) == (EXECUTE, RELAY, 2) {
             let mut bytes = [0u8; RELAY_CODE_LEN / 2];
@@ -362,6 +373,11 @@ pub fn run() -> ! {
             // A credential counts for this join only if it was uploaded just
             // before it: a join that came without one is WPA2 or open.
             with_credential = unsafe { (*core::ptr::addr_of_mut!(CREDENTIAL)).take_fresh() };
+            // The same for the name: this join's own, or none. (Radio's rejoin
+            // of this network after a link failure keeps the name it joined with.)
+            if !core::mem::take(&mut named) {
+                wpa::host_name(&[]);
+            }
             if !firmware || !matches!(probe_status, 43 | 46..=54) {
                 return Message::error(OFFLINE);
             }
@@ -546,8 +562,11 @@ pub fn run() -> ! {
                             if join_target.is_none() {
                                 return Err(49);
                             }
-                            // A USB join is WPA2 or open, whatever was uploaded.
+                            // A USB join is WPA2 or open, whatever was uploaded,
+                            // and gives the network no name.
                             with_credential = false;
+                            named = false;
+                            wpa::host_name(&[]);
                         }
                         let credential = join_target.filter(|_| core::mem::take(&mut with_credential)).and_then(|t| unsafe {
                             (*core::ptr::addr_of!(CREDENTIAL)).get(&t.ssid[..t.ssid_len])

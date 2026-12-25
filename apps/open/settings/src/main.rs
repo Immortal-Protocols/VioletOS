@@ -98,6 +98,7 @@ fn status() -> Status {
         screen_pair_ready: screen.get("paired").is_some_and(|v| v == "1"),
         screen_save_failed: screen.get("save_failed").is_some_and(|v| v == "1"),
         relay_at: faceplate::relay_host(&violet::sys("get relay")),
+        host_name: pages::host_setting(&violet::sys("get wifi.name")),
         wifi_up: violet::wifi::state().connected != 0,
         ..Status::default()
     };
@@ -308,6 +309,16 @@ impl App {
                 self.code = new_code();
                 self.save_relay();
                 self.refresh();
+            }
+            Action::Name(name) => {
+                // "-" is the setting's word for none: the phone gives a network no name
+                let value = if name.is_empty() { "-" } else { name.as_str() };
+                if violet::sys(&format!("set wifi.name {value}")) == "ok" {
+                    println!("settings: name {}", if name.is_empty() { "none" } else { "chosen" });
+                    self.status.host_name = name;
+                } else {
+                    self.menu.tell("Could not save the name", "");
+                }
             }
             Action::City(i) => {
                 if violet::sys(&format!("set time.city {i}")) == "ok" {

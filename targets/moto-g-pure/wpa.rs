@@ -292,9 +292,15 @@ pub unsafe fn host_ip(dev: *mut Axi, password: &[u8]) -> bool {
 }
 extern "C" {
     fn station_net_close();
+    fn station_net_hostname(name: *const u8, n: u32);
     fn station_net_join(mac: *const u8) -> i32;
     fn station_net_poll();
     fn station_net_uuid(out: *mut u8) -> i32;
+}
+/// The name DHCP gives the network joined next (WIFI_NAME); empty for none:
+/// the phone then gives no name at all (ip/client.c).
+pub fn host_name(name: &[u8]) {
+    unsafe { station_net_hostname(name.as_ptr(), name.len() as u32) }
 }
 static mut DEVICE: *mut Axi = core::ptr::null_mut();
 static mut LINK_ERROR: bool = false;
