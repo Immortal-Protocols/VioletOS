@@ -363,6 +363,10 @@ struct Radio {
     waiting: bool,
     result: Option<Message>,
     cell_gen: u32,
+    /// The join request came right after the phone's name (WIFI_NAME): a join
+    /// that came without one goes out under Radio's own name, so a name an
+    /// earlier join was given is never used for another network.
+    named: bool,
 }
 
 impl Radio {
@@ -888,15 +892,23 @@ impl Radio {
             (EXECUTE, PROFILE) if self.enabled && m.value == self.connected => {
                 Message::result(self.connected)
             }
-            (EXECUTE, PROFILE) if self.available && self.enabled => self.join(m.value, &m.data),
-            // The name DHCP gives the networks joined from now on; empty for Radio's own (ip/client.c).
-            (EXECUTE, WIFI_NAME) => match wifi_name(&m) {
-                Some(name) => {
-                    unsafe { station_net_hostname(name.as_ptr(), name.len() as u32) };
-                    Message::result(name.len() as u32)
+            (EXECUTE, PROFILE) if self.available && self.enabled => {
+                // The name is this join's own, or none. (A rejoin Radio makes by
+                // itself keeps the name the network was joined with.)
+                if !core::mem::take(&mut self.named) {
+                    unsafe { station_net_hostname(b"".as_ptr(), 0) };
                 }
-                None => Message::error(INVALID),
-            },
+                self.join(m.value, &m.data)
+            }
+            // The name DHCP gives the network joined by the request right after this one; empty
+            // for Radio's own (ip/client.c). What is no name leaves Radio with its own, refused.
+            (EXECUTE, WIFI_NAME) => {
+                let name = wifi_name(&m);
+                let given = name.unwrap_or(&[]);
+                unsafe { station_net_hostname(given.as_ptr(), given.len() as u32) };
+                self.named = name.is_some();
+                name.map_or(Message::error(INVALID), |name| Message::result(name.len() as u32))
+            }
             (GET | EXECUTE, CELLULAR) => self.handle_cellular(m),
             (EXECUTE, RADIO_TEST) if self.connected != 0 || unsafe { cell_netif_is_online() != 0 } => {
                 let mut uuid = [0; 36];
@@ -957,6 +969,7 @@ pub fn run() -> ! {
         key: None,
         recovery: None, draining: false, job: None, token: 0, waiting: false, result: None,
         cell_gen: 0,
+        named: false,
     };
     let one_ms_ticks = unsafe { ticks_per_ms }.max(1);
     let burst_grace_ticks = one_ms_ticks.saturating_mul(3);

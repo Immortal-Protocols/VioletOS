@@ -458,13 +458,43 @@ pub fn agent_command_setting_allowed(value: &str) -> bool {
     !value.split_once(':').is_some_and(|(_, verb)| verb == "unpair")
 }
 
+/// A shared setting that says whose phone this is: the name the owner gave it
+/// for the networks it joins (wifi.rs HOST_SETTING). Unlike the other shared
+/// settings, no application reads it: `get` answers Settings and the cable
+/// alone, and `get-prefix` leaves it out for everyone else (device.rs).
+pub fn private_setting(key: &str) -> bool {
+    key == "wifi.name"
+}
+
+/// "get-prefix PREFIX" over the saved settings ("key=value" lines): the lines
+/// whose key starts with `prefix`, the private ones only for a caller who may
+/// read them (`private`: `may("get", ..)` for that key), and none of those
+/// `elsewhere` names (device.rs keeps them in memory and adds them itself).
+pub fn settings_with_prefix(saved: &str, prefix: &str, private: bool, elsewhere: fn(&str) -> bool) -> String {
+    let mut out = String::new();
+    for l in saved.lines() {
+        if let Some((k, v)) = l.split_once('=') {
+            if k.starts_with(prefix) && !elsewhere(k) && (private || !private_setting(k)) {
+                out.push_str(k);
+                out.push('=');
+                out.push_str(v);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 /// Ok, or the answer that refuses the command.
 pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
     let rule = match (verb, arg) {
+        // Settings reads its own setting in front or not (it draws About from it
+        // as it starts); the developer's cable reads what it may set.
+        ("get", Some(key)) if private_setting(key) => return if c.settings || c.usb { Ok(()) } else { Err("error not allowed\n") },
         // Where the agent connects: the developer or a system app only.
         ("set", Some("relay" | "stun")) => SYSTEM | USB,
         ("set", Some("fp.unlock")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(()) } else { Err("error not allowed\n") },
-        // The name the phone gives the networks it joins (wifi.rs HOST_SETTING): Settings in front, or the cable.
+        // The name the phone gives the networks it joins (`private_setting`): Settings in front, or the cable.
         ("set", Some("wifi.name")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(()) } else { Err("error not allowed\n") },
         ("set", _) => FRONT | SYSTEM | USB,
         // Power off (power.rs): from the app on screen, never past the lock screen.

@@ -408,10 +408,12 @@ pub const JOIN_DOWNGRADE: u32 = 63;
 /// in order. EXECUTE with arg 0 drops the credential. Only the Open Runtime
 /// sends it (for Settings).
 pub const WIFI_SECRET: u32 = 35;
-/// EXECUTE: the name the phone gives the networks it joins from now on (DHCP's
-/// host name option): value its length, data its bytes (`wifi_name_ok`).
-/// Value 0 goes back to Radio's own name, the same on every phone
-/// ("Violet-Phone"). Only the Open Runtime sends it.
+/// EXECUTE: the name the phone gives the network it joins with the request
+/// right after this one (DHCP's host name option): value its length, data its
+/// bytes (`wifi_name_ok`). Value 0 is Radio's own name, the same on every
+/// phone ("Violet-Phone"), which is also what a join that comes without a
+/// name goes out under. The answer's value is the length Radio took: the Open
+/// Runtime, the only sender, asks for no join until it has that answer.
 pub const WIFI_NAME: u32 = 37;
 /// The longest name (a message's data).
 pub const WIFI_NAME_MAX: usize = 32;

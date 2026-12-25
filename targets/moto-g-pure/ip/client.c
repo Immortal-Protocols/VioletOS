@@ -267,7 +267,10 @@ int station_relay_info(unsigned char *password, unsigned *len) {
   return 1;
 }
 // The name for the joins that follow; none (n == 0) goes back to the default.
-// Radio has checked it (protocol.rs `wifi_name`); here only its length.
+// Radio has checked it (protocol.rs `wifi_name`); here only its length. Radio
+// gives a name for one join request and takes it back before the next one
+// that comes without its own (radio.rs, wlan/service.rs `named`), so only
+// its own rejoin of the same network uses a name twice.
 void station_net_hostname(const unsigned char *name, unsigned n) {
   if (n == 0 || n >= sizeof(hostname)) {
     memcpy(hostname, HOSTNAME_DEFAULT, sizeof(HOSTNAME_DEFAULT));

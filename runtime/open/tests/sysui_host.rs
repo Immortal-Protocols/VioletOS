@@ -527,6 +527,26 @@ fn sys_command_table() {
     assert!(may("set", Some("wifi.name"), &front).is_err() && may("set", Some("wifi.name"), &home).is_err());
     assert!(may("set", Some("wifi.name"), &Caller { locked: true, ..settings }).is_err());
     assert!(may("set", Some("wifi.name"), &Caller { front: false, ..settings }).is_err());
+    // It says whose phone this is, so no application reads it either: Settings (in front
+    // or not: it draws About from it as it starts) and the cable alone. Home and the agent
+    // are system applications and are refused like any other.
+    assert!(private_setting("wifi.name") && !private_setting("wifi.names") && !private_setting("city"));
+    assert!(may("get", Some("wifi.name"), &settings).is_ok() && may("get", Some("wifi.name"), &usb).is_ok());
+    assert!(may("get", Some("wifi.name"), &Caller { front: false, ..settings }).is_ok());
+    for other in [&front, &home, &system, &app] {
+        assert_eq!(may("get", Some("wifi.name"), other), Err("error not allowed\n"));
+        assert!(may("get", Some("city"), other).is_ok() && may("get-prefix", Some("wifi."), other).is_ok());
+    }
+    // "get-prefix" gives the private setting to the caller who may read it, and leaves it
+    // out for the rest, whatever prefix reaches it.
+    let saved = "city=3\nwifi.name=Roses-phone\nwifi.band=auto\nui.now=x\n";
+    let kept_elsewhere: fn(&str) -> bool = |k| k.starts_with("ui.");
+    assert_eq!(settings_with_prefix(saved, "wifi.", true, kept_elsewhere), "wifi.name=Roses-phone\nwifi.band=auto\n");
+    assert_eq!(settings_with_prefix(saved, "wifi.", false, kept_elsewhere), "wifi.band=auto\n");
+    for prefix in ["w", "wifi.n", "wifi.name"] {
+        assert!(!settings_with_prefix(saved, prefix, false, kept_elsewhere).contains("Roses"), "{prefix}");
+    }
+    assert_eq!(settings_with_prefix(saved, "ui.", true, kept_elsewhere), "");
     // The passcode: anyone may ask whether one is set; only Settings in front changes it.
     assert!(may("passcode", None, &app).is_ok());
     assert!(may("passcode", Some("set"), &front).is_err());

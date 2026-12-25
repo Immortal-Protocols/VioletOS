@@ -676,6 +676,14 @@ impl Runtime {
                 Some(key) => alloc::format!("{}\n", self.setting(key).unwrap_or_default()),
                 None => String::from("error\n"),
             },
+            // device.rs `system` ("get-prefix") + `sys_get_prefix`, without the settings kept in memory.
+            "get-prefix" => match (words.next().filter(|k| setting_key(k)), words.next()) {
+                (Some(prefix), None) => {
+                    let out = super::sysui::settings_with_prefix(&self.settings_text(), prefix, self.ui_may(i, "get wifi.name").is_ok(), |_| false);
+                    if out.is_empty() { String::from("empty\n") } else { out }
+                }
+                _ => String::from("error\n"),
+            },
             "set" => match (words.next().filter(|k| setting_key(k)), words.next()) {
                 (Some(key), Some(value)) if value.len() <= 64 && words.next().is_none() => {
                     let mut lines: Vec<String> = self.settings_text().lines().filter(|l| l.split_once('=').map_or(false, |(k, _)| k != key)).map(String::from).collect();

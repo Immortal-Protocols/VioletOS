@@ -3857,7 +3857,8 @@ impl Runtime {
             Some("get-prefix") => {
                 let prefix = words.next().filter(|k| setting_key(k));
                 match (prefix, words.next()) {
-                    (Some(prefix), None) => self.sys_get_prefix(prefix),
+                    // (what only Settings and the cable read is left out for the others: sysui.rs `private_setting`)
+                    (Some(prefix), None) => self.sys_get_prefix(prefix, self.ui_may(i, "get wifi.name").is_ok()),
                     _ => String::from("error\n"),
                 }
             }
@@ -4485,18 +4486,8 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn sys_get_prefix(&self, prefix: &str) -> String {
-        let mut out = String::new();
-        for l in self.settings_text().lines() {
-            if let Some((k, v)) = l.split_once('=') {
-                if k.starts_with(prefix) && !is_ephemeral_setting(k) {
-                    out.push_str(k);
-                    out.push('=');
-                    out.push_str(v);
-                    out.push('\n');
-                }
-            }
-        }
+    fn sys_get_prefix(&self, prefix: &str, private: bool) -> String {
+        let mut out = super::sysui::settings_with_prefix(&self.settings_text(), prefix, private, is_ephemeral_setting);
         for (k, v) in self.ephemeral_settings.iter() {
             if is_ephemeral_setting(k) && k.starts_with(prefix) {
                 out.push_str(k);

@@ -29,6 +29,42 @@ fn phone() -> (World, usize) {
     (w, probe)
 }
 
+/// The name the owner gave the phone for the networks it joins (Settings ›
+/// About › Name, the shared setting `wifi.name`) says whose phone this is.
+/// Settings reads it, in front or behind; no other application does, by its
+/// key or with the settings of a prefix, in front or behind, the agent (a
+/// system application) no more than one from the store. The other shared
+/// settings are read as before.
+#[test]
+fn the_phones_name_is_read_by_settings_alone() {
+    let mut w = World::boot(Image::new().app("settings", "").app("agent", "").app("probe", ""));
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("set wifi.name Roses-phone"), "ok");
+    assert_eq!(w.app(settings).sys("set wifi.band auto"), "ok");
+    assert_eq!(w.app(settings).sys("get wifi.name"), "Roses-phone");
+    assert_eq!(w.app(settings).sys("get-prefix wifi.na"), "wifi.name=Roses-phone");
+    let (agent, probe) = (w.open_app("agent"), w.open_app("probe"));
+    for front in [agent, probe] {
+        w.front(Some(front));
+        for app in [agent, probe] {
+            assert_eq!(w.app(app).sys("get wifi.name"), "error not allowed");
+            assert_eq!(w.app(app).sys("get-prefix wifi.name"), "empty");
+            assert_eq!(w.app(app).sys("get-prefix wifi.na"), "empty");
+            assert_eq!(w.app(app).sys("get-prefix wifi."), "wifi.band=auto");
+            assert!(!w.app(app).sys("get-prefix w").contains("Roses"));
+            assert_eq!(w.app(app).sys("get wifi.band"), "auto");
+            assert_eq!(w.app(app).read_file("/data/.settings").ok(), None, "nor from the file it is kept in");
+        }
+        // Settings, behind another application, still reads its own.
+        assert_eq!(w.app(settings).sys("get wifi.name"), "Roses-phone");
+    }
+    // Dropped: there is nothing to read, and still no answer for the others.
+    w.front(Some(settings));
+    assert_eq!(w.app(settings).sys("set wifi.name -"), "ok");
+    assert_eq!(w.app(settings).sys("get wifi.name"), "-");
+    assert_eq!(w.app(probe).sys("get wifi.name"), "error not allowed");
+}
+
 #[test]
 fn an_app_reaches_only_its_own_data() {
     let (mut w, probe) = phone();

@@ -41,8 +41,11 @@
 //!
 //! The name the phone gives a network (DHCP's host name) is Radio's own, the
 //! same on every phone, unless the owner chose one (the shared setting
-//! `wifi.name`, device.rs). A chosen name goes to Radio before every join
-//! (WIFI_NAME), and so does the news that there is none any more, once.
+//! `wifi.name`, device.rs). Every join, the auto-connector's too, first tells
+//! Radio the name, or that there is none (WIFI_NAME), and goes on only when
+//! Radio has answered that it took exactly that: a name the owner has since
+//! dropped or changed is never given to another network. Radio for its part
+//! uses a name only for the join request right after it.
 //!
 //! Saved networks rejoin on their own: the Wi-Fi app keeps them in
 //! /data/networks (most recently joined first), and the auto-connector here
@@ -142,9 +145,9 @@ pub struct Wifi {
     /// The name the owner chose for the phone on a network (the setting
     /// `wifi.name`); empty for Radio's own.
     host: Vec<u8>,
-    /// Radio may still hold a name the owner has since dropped: joins tell
-    /// it so until it has answered.
-    host_stale: bool,
+    /// The length of the name in the WIFI_NAME request Radio is working on:
+    /// its answer must say the same.
+    host_sent: u32,
     /// The saved name was read once since boot (and is again at every look
     /// of the auto-connector).
     host_read: bool,
@@ -389,7 +392,8 @@ const SCAN_ROWS: u32 = 64;
 ///   eap CRED            802.1X: the credential, in hex
 pub const SAVED: &str = "/data/networks";
 /// The shared setting that holds the owner's name for the phone on a network
-/// ("-" for none); only Settings and the developer's cable set it (sysui.rs).
+/// ("-" for none); only Settings and the developer's cable set it or read it
+/// (sysui.rs `may`, `private_setting`).
 pub const HOST_SETTING: &str = "wifi.name";
 
 /// The owner's name in the shared settings file ("key=value" lines); empty
@@ -488,11 +492,11 @@ fn forget() -> (Step, Message) {
     (Step::Forget, Message::new(EXECUTE, WIFI_SECRET, 0))
 }
 
-/// What goes to Radio before a join: the phone's name if there is one to
-/// tell (`Wifi::name_step`), then the credential's pieces, or the drop of
+/// What goes to Radio before a join: the phone's name or that it has none
+/// (`Wifi::name_step`), then the credential's pieces, or the drop of
 /// whatever Radio holds.
-fn before_join(name: Option<(Step, Message)>, credential: Option<&[u8]>) -> Vec<(Step, Message)> {
-    let mut steps: Vec<(Step, Message)> = name.into_iter().collect();
+fn before_join(name: (Step, Message), credential: Option<&[u8]>) -> Vec<(Step, Message)> {
+    let mut steps = Vec::from([name]);
     match credential {
         Some(c) => steps.extend(pieces(c)),
         None => steps.push(forget()),
@@ -531,14 +535,14 @@ impl Wifi {
         let name = if wifi_name_ok(name) { name } else { &[] };
         if self.host != name {
             self.host = Vec::from(name);
-            self.host_stale = true;
         }
     }
 
-    /// The WIFI_NAME request a join starts with: a chosen name every time
-    /// (Radio may have started again since), no name only as news.
-    fn name_step(&self) -> Option<(Step, Message)> {
-        (self.host_stale || !self.host.is_empty()).then(|| (Step::Name, wifi_name_message(&self.host)))
+    /// The WIFI_NAME request every join starts with: the owner's name, or
+    /// that there is none. Radio must take it before the join is asked for
+    /// (`poll`).
+    fn name_step(&self) -> (Step, Message) {
+        (Step::Name, wifi_name_message(&self.host))
     }
 
     fn read_scan(&mut self) {
@@ -611,14 +615,17 @@ impl Wifi {
                         }
                     }
                 }
-                // The name is a courtesy to the network: the join goes on
-                // whatever Radio said (an older Radio does not know the request).
+                // The name, or that there is none, must have reached Radio:
+                // its answer says how long a name it took. Anything else ends
+                // the chain as a failed step does, before the join is asked
+                // for, so Radio never joins under a name it was told to drop.
                 if step == Step::Name {
-                    // Radio is back to its own name, and that is still what is wanted.
-                    if p.op == OK && p.value == 0 && self.host.is_empty() {
-                        self.host_stale = false;
+                    if p.op == OK && p.value == self.host_sent {
+                        continue;
                     }
-                    continue;
+                    if p.op == OK {
+                        p = Message::error(INVALID);
+                    }
                 }
                 // Dropping the credential is housekeeping: go on with the
                 // chain whatever Radio said (none left: say nothing).
@@ -659,11 +666,17 @@ impl Wifi {
             if self.cell.job.is_some() {
                 return;
             }
-            let Some((step, m)) = self.queue.pop_front() else { return };
+            let Some((step, mut m)) = self.queue.pop_front() else { return };
+            if step == Step::Name {
+                // The name as it is now: the owner may have changed it while
+                // the join waited its turn.
+                m = wifi_name_message(&self.host);
+                self.host_sent = m.value;
+            }
             match submit(m) {
                 Ok(ticket) => self.job = Some((step, ticket)),
                 Err(_) if step == Step::Snapshot => return,
-                Err(_) if matches!(step, Step::Forget | Step::Name) && !self.queue.is_empty() => continue,
+                Err(_) if step == Step::Forget && !self.queue.is_empty() => continue,
                 Err(code) => {
                     self.queue.clear();
                     if core::mem::take(&mut self.auto_job) {

@@ -311,6 +311,7 @@ fn radio(aps: &[AccessPoint]) -> Radio {
         waiting: false,
         result: None,
         cell_gen: 0,
+        named: false,
     }
 }
 fn join(r: &mut Radio, ap: AccessPoint) -> Message {
@@ -556,15 +557,38 @@ fn the_name_for_dhcp_is_taken_checked_and_given_up() {
     // The owner's name (from the Open Runtime) reaches the IP client as sent.
     assert_eq!(r.dispatch(&wifi_name_message(b"Roses-phone")).value, 11);
     assert_eq!(hardware::with(|h| h.hostname.take()), Some(b"Roses-phone".to_vec()));
-    // What is no name is refused, and the client keeps what it had.
+    // What is no name is refused, and the client is back to its own name:
+    // a refused name never leaves an earlier one standing.
     let mut bad = wifi_name_message(b"Roses-phone");
     bad.data[5] = b' ';
     assert_eq!(r.dispatch(&bad).op, INVALID);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
     bad.value = 33;
     assert_eq!(r.dispatch(&bad).op, INVALID);
-    assert_eq!(hardware::with(|h| h.hostname.take()), None);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
     // No name: the client goes back to its own.
     assert_eq!(r.dispatch(&wifi_name_message(b"")).op, OK);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
+}
+
+/// A name is for the join request right after it. A join that comes without
+/// one (the request to tell Radio that the owner dropped the name failed, or
+/// never came) goes out under Radio's own name, never under the one an
+/// earlier join was given.
+#[test]
+fn a_name_is_used_for_the_join_right_after_it_and_no_other() {
+    let _lock = SERIAL.lock().unwrap();
+    let (a, b) = (ap(1, 1, 6), ap(2, 2, 36));
+    let mut r = radio(&[a, b]);
+    assert_eq!(r.dispatch(&wifi_name_message(b"Roses-phone")).op, OK);
+    assert_eq!(hardware::with(|h| h.hostname.take()), Some(b"Roses-phone".to_vec()));
+    // The join it was sent for: the client keeps the name.
+    let first = join(&mut r, a);
+    assert_eq!(hardware::with(|h| h.hostname.take()), None);
+    complete(&mut r, 1);
+    assert_eq!(r.dispatch(&first).value, a.profile_id());
+    // Another network, and no name came first: back to Radio's own before the join starts.
+    assert_eq!(join(&mut r, b).op, RADIO_PENDING);
     assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
 }
 
