@@ -902,7 +902,7 @@ fn app_page(st: &Status) -> Vec<Part> {
 fn name_page(typed: &str) -> Vec<Part> {
     vec![
         Part::Field { label: "Name", placeholder: "No name", text: typed.to_string() },
-        Part::Note("Networks this phone joins see this name. Letters, digits and hyphens. Left empty, the phone gives them no name."),
+        Part::Note("Networks this phone joins see this name. Letters, digits and hyphens. Left empty, the phone gives them no name. Saving a change joins Wi-Fi again, so the network hears of it."),
         Part::Key { word: "Save", glyph: "check", tone: Tone::Accent, act: Act::SaveName },
     ]
 }

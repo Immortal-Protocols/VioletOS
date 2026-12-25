@@ -580,6 +580,11 @@ struct FakeRadio {
     joined_as: Vec<Vec<u8>>,
     /// How Radio answers WIFI_NAME.
     name_answer: NameAnswer,
+    /// The leaves asked for, whether the last request left the network, and
+    /// whether Radio refuses to leave.
+    leaves: u32,
+    left: bool,
+    refuse_leave: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -604,6 +609,9 @@ fn fake_radio(scan: Vec<(u32, &'static [u8], u32)>) -> Rc<RefCell<FakeRadio>> {
         name: (Vec::new(), false),
         joined_as: Vec::new(),
         name_answer: NameAnswer::Taken,
+        leaves: 0,
+        left: false,
+        refuse_leave: false,
     }));
     let r = radio.clone();
     serve_through_runtime(move |m: Message| {
@@ -628,8 +636,16 @@ fn fake_radio(scan: Vec<(u32, &'static [u8], u32)>) -> Rc<RefCell<FakeRadio>> {
                     Message::error(INVALID)
                 }
             },
-            (EXECUTE, PROFILE) if m.value == 0 => Message::result(0),
+            (EXECUTE, PROFILE) if m.value == 0 => {
+                radio.leaves += 1;
+                if radio.refuse_leave {
+                    return Message::error(OFFLINE);
+                }
+                radio.left = true;
+                Message::result(0)
+            }
             (EXECUTE, PROFILE) => {
+                radio.left = false;
                 let fresh = radio.store.take_fresh();
                 // A name counts for the join right after it; without one, none.
                 if !core::mem::take(&mut radio.name.1) {
@@ -648,7 +664,7 @@ fn fake_radio(scan: Vec<(u32, &'static [u8], u32)>) -> Rc<RefCell<FakeRadio>> {
                 r.data[0] = if fresh { 8 } else { 2 };
                 r
             }
-            (GET, PROFILE) => Message::result(radio.joins.last().filter(|j| !radio.fail.contains(&j.value)).map_or(0, |j| j.value)),
+            (GET, PROFILE) => Message::result(radio.joins.last().filter(|j| !radio.left && !radio.fail.contains(&j.value)).map_or(0, |j| j.value)),
             (EXECUTE, RADIO) => Message::result(0),
             (GET, SCAN) => match scan.get(m.value as usize) {
                 Some((id, ssid, flags)) => {
@@ -1126,6 +1142,84 @@ fn the_saved_name_is_read_before_the_phone_joins_by_itself() {
     assert_eq!((r.joins.len(), &r.names, &r.joined_as), (1, &vec![b"Violet-9".to_vec()], &vec![b"Violet-9".to_vec()]));
     let join = r.order.iter().position(|o| o.0 == PROFILE).unwrap();
     assert_eq!(r.order[join - 2..join], [(WIFI_NAME, 0), (WIFI_SECRET, 0)]);
+}
+
+/// A name saved as device.rs `sys_set` saves it: into the shared settings,
+/// then handed to the Wi-Fi module.
+fn save_name(wifi: &mut Wifi, fs: &mut Fs, name: &str) {
+    *fs.writable(crate::open::manifest::SETTINGS, true, true, 0).unwrap() = format!("wifi.name={name}\n").into_bytes();
+    wifi.set_host(name.as_bytes());
+}
+
+/// The network the phone is on has the name it joined with, and hears it
+/// again at every renewal of the lease. A name the owner changes or takes
+/// away (Settings › About › Name, Save) therefore reaches a saved network at
+/// once: the phone leaves it and joins it again, under the name as it is now.
+#[test]
+fn a_changed_name_joins_the_saved_network_again_under_it() {
+    let radio = fake_radio(vec![(41, b"Home", SCAN_OPEN)]);
+    let mut wifi = Wifi::default();
+    let mut fs = Fs::new(&[]);
+    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = format!("{} open\n", hexs(b"Home")).into_bytes();
+    run_for(&mut wifi, &fs, 20);
+    assert_eq!((radio.borrow().leaves, radio.borrow().joined_as.clone()), (0, vec![Vec::new()]));
+    save_name(&mut wifi, &mut fs, "Roses-phone");
+    run_for(&mut wifi, &fs, 2);
+    {
+        let r = radio.borrow();
+        assert_eq!((r.leaves, &r.joined_as), (1, &vec![Vec::new(), b"Roses-phone".to_vec()]));
+        // Left, scanned, then the join as every join is made: the name first.
+        let n = r.order.len();
+        assert_eq!(r.order[n - 5..n - 1], [(PROFILE, 0), (RADIO, 0), (WIFI_NAME, 0), (WIFI_SECRET, 0)]);
+        assert_eq!(r.order[n - 1].0, PROFILE);
+    }
+    assert!(wifi.command(true, &mut "state".split_whitespace()).contains(&format!("connected=41 ssid={} ", hexs(b"Home"))));
+    // Taken away again: the network is joined once more, with no name.
+    save_name(&mut wifi, &mut fs, "-");
+    run_for(&mut wifi, &fs, 2);
+    assert_eq!((radio.borrow().leaves, radio.borrow().joined_as.len(), radio.borrow().joined_as.last().cloned()), (2, 3, Some(Vec::new())));
+    // Saved as it already is: nothing to tell the network.
+    save_name(&mut wifi, &mut fs, "-");
+    run_for(&mut wifi, &fs, 60);
+    assert_eq!((radio.borrow().leaves, radio.borrow().joins.len()), (2, 3));
+}
+
+/// A changed name leaves the phone where it is when it could not come back:
+/// on a network that is not saved, and when Radio does not leave (asked once,
+/// not over and over). The name then goes out with the next join. With no
+/// network joined there is nothing to leave.
+#[test]
+fn a_changed_name_keeps_the_phone_on_a_network_it_could_not_rejoin() {
+    // Joined from Settings and not saved.
+    let radio = fake_radio(vec![(41, b"Home", SCAN_OPEN)]);
+    let mut wifi = Wifi::default();
+    let mut fs = Fs::new(&[]);
+    wifi.tick(&fs, 1_000, 0);
+    assert_eq!(wifi.command(true, &mut "scan".split_whitespace()), "ok\n");
+    assert!(join_41(&mut wifi, &fs));
+    assert!(wifi.command(true, &mut "state".split_whitespace()).contains(&format!("ssid={} ", hexs(b"Home"))));
+    save_name(&mut wifi, &mut fs, "Roses-phone");
+    run_for(&mut wifi, &fs, 60);
+    assert_eq!((radio.borrow().leaves, radio.borrow().joins.len()), (0, 1));
+    assert!(join_41(&mut wifi, &fs));
+    assert_eq!(radio.borrow().joined_as, [&b""[..], b"Roses-phone"]);
+
+    // Saved, but Radio does not leave.
+    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = format!("{} open\n", hexs(b"Home")).into_bytes();
+    radio.borrow_mut().refuse_leave = true;
+    save_name(&mut wifi, &mut fs, "Violet-7");
+    run_for(&mut wifi, &fs, 120);
+    assert_eq!((radio.borrow().leaves, radio.borrow().joins.len()), (1, 2), "asked once, and the link kept");
+    assert!(wifi.command(true, &mut "state".split_whitespace()).contains("connected=41 "));
+
+    // Nothing joined: the saved network is out of range.
+    let radio = fake_radio(vec![]);
+    let mut wifi = Wifi::default();
+    *fs.writable(crate::open::manifest::SETTINGS, true, true, 0).unwrap() = Vec::new();
+    run_for(&mut wifi, &fs, 20);
+    save_name(&mut wifi, &mut fs, "Roses-phone");
+    run_for(&mut wifi, &fs, 20);
+    assert_eq!((radio.borrow().leaves, radio.borrow().joins.len()), (0, 0));
 }
 
 #[test]

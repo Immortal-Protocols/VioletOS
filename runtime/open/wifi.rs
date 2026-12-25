@@ -47,6 +47,13 @@
 //! given to another network. Radio for its part uses a name only for the
 //! join request right after it.
 //!
+//! A network the phone is on learned the name it joined with, and keeps
+//! hearing it at every renewal of the lease. So when the owner changes the
+//! name, or takes it away, while the phone is on a saved network, the phone
+//! leaves it and the auto-connector joins it again at once, under the name
+//! as it is now (`renamed`). A network that is not saved (a join over USB)
+//! is left alone: there would be no way back onto it.
+//!
 //! Saved networks rejoin on their own: the Wi-Fi app keeps them in
 //! /data/networks (most recently joined first), and the auto-connector here
 //! scans and joins the first one in range a few seconds after boot, and again
@@ -151,6 +158,9 @@ pub struct Wifi {
     /// The saved name was read once since boot (and is again at every look
     /// of the auto-connector).
     host_read: bool,
+    /// The name changed and no join has told Radio yet: a network the phone
+    /// is on still has the old one (`renamed`).
+    host_due: bool,
     /// Cellular modem, auto-APN, and status snapshot.
     #[cfg(any(test, not(target_arch = "arm")))]
     cell: Cellular,
@@ -535,7 +545,43 @@ impl Wifi {
         let name = if wifi_name_ok(name) { name } else { &[] };
         if self.host != name {
             self.host = Vec::from(name);
+            self.host_due = true;
         }
+    }
+
+    /// The joined network's SSID in hex, as the saved networks name it, once
+    /// a scan has shown which network the joined profile is.
+    fn joined_ssid(&mut self) -> Option<String> {
+        if !self.linked() {
+            return None;
+        }
+        if self.name.0 != self.connected {
+            let n = self.scan_rows.iter().find(|r| r.value == self.connected)?;
+            let text = n.text();
+            let len = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(32);
+            self.name = (self.connected, text[..len].to_vec());
+        }
+        Some(hex(&self.name.1))
+    }
+
+    /// The owner changed the phone's name, or took it away, and no join has
+    /// carried the change: the network the phone is on still has the old
+    /// name, and would hear it again at every renewal. Leave it; the
+    /// auto-connector joins it again at once (`auto_done`), and that join
+    /// starts with the name as it is now. Only a saved network is left:
+    /// the phone could not come back to another. True if the leave is queued.
+    fn renamed(&mut self, fs: &Files) -> bool {
+        let Some(ssid) = self.joined_ssid() else { return false };
+        let saved = fs
+            .with(SAVED, |d| d.split(|&b| b == b'\n').any(|l| l.split(|&b| b == b' ').next() == Some(ssid.as_bytes())))
+            .unwrap_or(false);
+        if !saved {
+            return false;
+        }
+        log!("wifi: the name changed: joining the network again");
+        self.auto.skip.clear();
+        self.auto_start(Step::Leave, Message::new(EXECUTE, PROFILE, 0));
+        true
     }
 
     /// The WIFI_NAME request every join starts with: the owner's name, or
@@ -672,6 +718,7 @@ impl Wifi {
                 // the join waited its turn.
                 m = wifi_name_message(&self.host);
                 self.host_sent = m.value;
+                self.host_due = false;
             }
             match submit(m) {
                 Ok(ticket) => self.job = Some((step, ticket)),
@@ -734,9 +781,21 @@ impl Wifi {
         // The owner's name, as saved: at the first turn, for a join the app asks for,
         // and before every join made from here.
         let look = !(self.job.is_some() || self.auto.paused || now < self.auto.next_ns);
-        if look || !core::mem::replace(&mut self.host_read, true) {
+        let first = !core::mem::replace(&mut self.host_read, true);
+        if look || first {
             let host = fs.with(super::manifest::SETTINGS, |d| Vec::from(saved_host(d))).unwrap_or_default();
             self.set_host(&host);
+            // The name as it was saved before this boot is no change.
+            self.host_due &= !first;
+        }
+        // A changed name, once nothing else is running (a join on its way
+        // may have gone out under the old one).
+        if self.host_due && self.job.is_none() && self.queue.is_empty() {
+            self.host_due = false;
+            if self.renamed(fs) {
+                self.poll();
+                return;
+            }
         }
         if !look {
             return;
@@ -815,6 +874,16 @@ impl Wifi {
             self.auto.next_ns = now + WATCH_NS;
             return;
         }
+        if step == Step::Leave {
+            // Left to join again under the owner's new name (`renamed`): look
+            // at once, and the look finds nothing joined. A leave Radio did
+            // not make keeps the link; the name then waits for the next join.
+            if ok {
+                self.auto.tries = 0;
+            }
+            self.auto.next_ns = if ok { now } else { now + WATCH_NS };
+            return;
+        }
         if ok {
             // A scan: choose a network on the next tick. A join: watch the link.
             self.auto.scanned = step == Step::Scan;
@@ -871,14 +940,7 @@ impl Wifi {
                     None => ("-", "-", 0),
                     Some((s, ok, r)) => (s.name(), if ok { "ok" } else { "failed" }, r),
                 };
-                if self.connected != 0 && self.connected != HOSTING && self.name.0 != self.connected {
-                    if let Some(n) = self.scan_rows.iter().find(|r| r.value == self.connected) {
-                        let text = n.text();
-                        let len = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(32);
-                        self.name = (self.connected, text[..len].to_vec());
-                    }
-                }
-                let ssid = if self.connected != 0 && self.name.0 == self.connected { hex(&self.name.1) } else { String::new() };
+                let ssid = self.joined_ssid().unwrap_or_default();
                 let (keys, td) = if self.connected != 0 { self.keys } else { (0, 0) };
                 let link = if self.diagnostic.is_some_and(|d| d[3] == 0) { "unavailable" }
                     else if self.diagnostic.is_some_and(|d| d[2] != 0) { "reconnecting" }
