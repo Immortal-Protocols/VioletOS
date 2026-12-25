@@ -101,6 +101,11 @@ pub fn sync(maps: &[(usize, Map)], who: usize, from: Va, to: Va, piece: usize, m
             let differs = |k: usize| mine[k] != theirs[k];
             let Some(first) = (0..n).find(|&k| differs(k)) else { continue };
             let last = (0..n).rev().find(|&k| differs(k)).unwrap_or(first);
+            // (Between its first and last change the mapping has the file's own bytes.)
+            if !store.write(m.handle, file_at + first as u64, &mine[first..=last]) {
+                ok = false;
+                break;
+            }
             // The other mappings get each changed run alone: what lies
             // between two runs may be their own unwritten bytes.
             let mut k = first;
@@ -112,11 +117,6 @@ pub fn sync(maps: &[(usize, Map)], who: usize, from: Va, to: Va, piece: usize, m
                 let run = (k..=last).find(|&j| !differs(j)).unwrap_or(last + 1);
                 written(maps, Some((who, m.start)), m.ino, file_at + k as u64, &mine[k..run], mem);
                 k = run;
-            }
-            // (Between its first and last change the mapping has the file's own bytes.)
-            if !store.write(m.handle, file_at + first as u64, &mine[first..=last]) {
-                ok = false;
-                break;
             }
         }
     }
