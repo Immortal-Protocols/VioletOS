@@ -67,6 +67,12 @@ impl Roles {
         self.0[n].enabled = enabled;
         Some(())
     }
+    pub fn provider_status(&self, id: &Id) -> Option<bool> {
+        self.0
+            .iter()
+            .find(|c| c.role == PROVIDER && &c.id == id)
+            .map(|c| c.enabled)
+    }
     pub fn manager(&self, caller: &Id, site: &str) -> Option<&Id> {
         if !site.is_empty()
             && (!web_origin(site)
@@ -133,7 +139,7 @@ impl Drop for Exchange {
 }
 impl Exchange {
     pub fn waiting(&self) -> bool {
-        matches!(self.kind, FILL | SAVE)
+        matches!(self.kind, FILL | SAVE | CHOOSE_PROVIDER)
     }
     pub fn matches(&self, who: &Party, token: u64, provider: bool) -> bool {
         self.token == token
@@ -143,6 +149,31 @@ impl Exchange {
             } else {
                 &self.caller == who
             }
+    }
+    /// A default-manager prompt cannot carry a password or grant a browser role.
+    /// The runtime also checks the Settings image and the live caller on every call.
+    pub fn default_decision(
+        &self,
+        settings: &Party,
+        token: u64,
+        approve: u8,
+        roles: &Roles,
+    ) -> Option<Option<Roles>> {
+        if self.kind != CHOOSE_PROVIDER
+            || !self.matches(settings, token, true)
+            || roles.provider_status(&self.caller.id) != Some(false)
+        {
+            return None;
+        }
+        match approve {
+            0 => Some(None),
+            1 => {
+                let mut next = roles.clone();
+                next.set(&self.caller.id, PROVIDER, true)?;
+                Some(Some(next))
+            }
+            _ => None,
+        }
     }
     pub fn respond(&mut self, frame: &[u8], now: u64) -> Option<()> {
         match (self.kind, frame[2]) {
@@ -220,6 +251,38 @@ mod tests {
             token: 37,
             payload: alloc::vec![0;SIZE],
         }
+    }
+    #[test]
+    fn default_change_requires_the_original_prompt_and_exact_advertised_build() {
+        let mut r = Roles::default();
+        let old = id("old", 3);
+        let mut e = txn(CHOOSE_PROVIDER);
+        r.advertise(old.clone(), PROVIDER).unwrap();
+        r.set(&old, PROVIDER, true).unwrap();
+        r.advertise(e.caller.id.clone(), BROWSER).unwrap();
+        assert!(e.default_decision(&e.provider, 37, 1, &r).is_none());
+        r.advertise(e.caller.id.clone(), PROVIDER).unwrap();
+        assert!(e.default_decision(&e.caller, 37, 1, &r).is_none());
+        assert!(e.default_decision(&party(2, 201), 37, 1, &r).is_none());
+        assert!(e.default_decision(&e.provider, 38, 1, &r).is_none());
+        assert!(e.default_decision(&e.provider, 37, 2, &r).is_none());
+        assert!(e
+            .default_decision(&e.provider, 37, 0, &r)
+            .unwrap()
+            .is_none());
+        assert_eq!(r.provider_status(&old), Some(true));
+        let next = e.default_decision(&e.provider, 37, 1, &r).unwrap().unwrap();
+        assert_eq!(next.provider_status(&old), Some(false));
+        assert_eq!(next.provider_status(&e.caller.id), Some(true));
+        assert!(!next.0.iter().any(|c| c.role == BROWSER && c.enabled));
+        assert!(e.default_decision(&e.provider, 37, 1, &next).is_none());
+        assert!(e.respond(&[0, 0, SAVED], 0).is_none());
+        assert!(!e.matches(&e.caller, 37, false));
+        r.advertise(id("app", 9), PROVIDER).unwrap();
+        assert!(e.default_decision(&e.provider, 37, 1, &r).is_none());
+        assert!(txn(FILL)
+            .default_decision(&e.provider, 37, 1, &next)
+            .is_none());
     }
     #[test]
     fn device_lock_invalidates_session_and_exchange() {

@@ -121,6 +121,47 @@ pub fn advertise(role: Role) -> io::Result<()> {
     f.0[2] = role as u8;
     f.call()
 }
+/// True only for this exact build of the selected password manager.
+pub fn is_default() -> io::Result<bool> {
+    let mut f = Frame::new(IS_DEFAULT);
+    f.call()?;
+    Ok(f.0[3] == 1)
+}
+
+/// Ask Settings to select this app after advertise(Role::Provider).
+/// Success means the prompt opened or this app is already selected.
+/// Check is_default on return. Do not repeat a declined prompt on launch.
+pub fn request_default() -> io::Result<()> {
+    Frame::new(REQUEST_DEFAULT).call()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultRequest {
+    pub ticket: Ticket,
+    pub requester: Identity,
+}
+
+/// System Settings only. Display the runtime-supplied app ID.
+pub fn pending_default() -> io::Result<Option<DefaultRequest>> {
+    let mut f = Frame::new(DEFAULT_PENDING);
+    f.call()?;
+    match f.0[2] {
+        0 => Ok(None),
+        CHOOSE_PROVIDER => Ok(Some(DefaultRequest {
+            ticket: Ticket(ticket(&f.0)),
+            requester: f.identity()?,
+        })),
+        _ => Err(invalid()),
+    }
+}
+
+/// System Settings only. Resolve the original request and return focus.
+pub fn decide_default(ticket: Ticket, approve: bool) -> io::Result<()> {
+    let mut f = Frame::with_ticket(DEFAULT_DECIDE, ticket);
+    f.0[3] = approve as u8;
+    f.call()
+}
+
 /// Settings only.
 pub fn candidates() -> io::Result<Vec<Candidate>> {
     let mut out = Vec::new();

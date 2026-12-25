@@ -58,12 +58,15 @@ impl Runtime {
             },
         })
     }
-    fn exchange_focus(&mut self, to: usize, e: Exchange) {
-        // Normal focus loss clears any previous exchange. Publish the new one
-        // only once the handoff is complete.
+    fn focus_party(&mut self, to: usize) {
         self.set_foreground(Some(to));
         self.refresh(to);
         self.lifecycle(to, abi::LIFECYCLE_FOCUS_GAINED);
+    }
+    fn exchange_focus(&mut self, to: usize, e: Exchange) {
+        // Normal focus loss clears any previous exchange. Publish the new one
+        // only once the handoff is complete.
+        self.focus_party(to);
         self.credentials.live = Some(e);
     }
     pub(super) fn provider_ioctl(&mut self, i: usize, ptr: Va) -> i32 {
@@ -97,12 +100,7 @@ impl Runtime {
         self.load_roles();
         let now = sys::now_ns();
         self.credentials.expire(now);
-        let manager = self
-            .credentials
-            .roles
-            .0
-            .iter()
-            .any(|c| c.role == PROVIDER && c.enabled && c.id == who.id);
+        let manager = self.credentials.roles.provider_status(&who.id) == Some(true);
         let settings = who.id.name == "settings" && self.profile(i).origin == policy::Origin::Image;
         match b[1] {
             SESSION => {
@@ -133,26 +131,66 @@ impl Runtime {
                 roles.set(&Id::read(b)?, b[2], b[3] == 1)?;
                 self.write_roles(roles)?;
             }
-            BEGIN => {
+            IS_DEFAULT => {
+                b.fill(0);
+                b[3] = manager as u8;
+            }
+            DEFAULT_DECIDE if settings => {
+                let e = self.credentials.live.as_ref()?;
+                if self.party(e.caller.slot)? != e.caller {
+                    return None;
+                }
+                let change = e.default_decision(&who, ticket(b), b[3], &self.credentials.roles)?;
+                let caller = e.caller.slot;
+                if self.quarantined(caller) {
+                    return None;
+                }
+                self.credentials.live = None;
+                let result = change.map_or(Some(()), |roles| self.write_roles(roles));
+                self.focus_party(caller);
+                result?;
+            }
+            BEGIN | REQUEST_DEFAULT => {
                 if self.credentials.live.is_some() {
                     return None;
                 }
-                let kind = b[2];
-                let site = get(&b[SITE])?;
-                let id = self.credentials.roles.manager(&who.id, site)?.clone();
                 let mut payload = vec![0; SIZE];
-                put(&mut payload[SITE], site)?;
-                if kind == SAVE {
-                    valid_login(b)?
-                } else if kind != FILL {
-                    return None;
-                }
-                let path = alloc::format!("/apps/{}", id.name);
+                let (kind, id, path) = if b[1] == REQUEST_DEFAULT {
+                    if settings {
+                        return None;
+                    }
+                    if self.credentials.roles.provider_status(&who.id)? {
+                        return Some(());
+                    }
+                    (
+                        CHOOSE_PROVIDER,
+                        None,
+                        alloc::string::String::from("/apps/settings"),
+                    )
+                } else {
+                    let site = get(&b[SITE])?;
+                    let id = self.credentials.roles.manager(&who.id, site)?.clone();
+                    put(&mut payload[SITE], site)?;
+                    match b[2] {
+                        SAVE => valid_login(b)?,
+                        FILL => (),
+                        _ => return None,
+                    }
+                    let path = alloc::format!("/apps/{}", id.name);
+                    (b[2], Some(id), path)
+                };
                 let target = (0..super::MAX_APPS)
                     .find(|&n| self.started_from(n, &path))
                     .or_else(|| self.launch(&path, &[], None).ok())?;
                 let provider = self.party(target)?;
-                if provider.id != id
+                let expected = match id {
+                    Some(id) => provider.id == id,
+                    None => {
+                        provider.id.name == "settings"
+                            && self.profile(target).origin == policy::Origin::Image
+                    }
+                };
+                if !expected
                     || self.quarantined(target)
                     || self.credential_binding(i, "exchange")? != binding
                 {
@@ -175,28 +213,33 @@ impl Runtime {
                 };
                 self.exchange_focus(target, e);
             }
-            PENDING => {
+            PENDING | DEFAULT_PENDING => {
+                let prompt = b[1] == DEFAULT_PENDING;
+                if prompt && !settings {
+                    return None;
+                }
                 b.fill(0);
-                if manager {
-                    if let Some(e) = self
-                        .credentials
-                        .live
-                        .as_ref()
-                        .filter(|e| e.waiting() && e.provider == who)
-                    {
-                        if self.party(e.caller.slot)?.ne(&e.caller) {
-                            return None;
-                        }
-                        b.copy_from_slice(&e.payload);
-                        b[2] = e.kind;
-                        b[8..16].copy_from_slice(&e.token.to_le_bytes());
-                        e.caller.id.stamp(b);
+                if let Some(e) = self.credentials.live.as_ref().filter(|e| {
+                    e.waiting()
+                        && e.provider == who
+                        && (e.kind == CHOOSE_PROVIDER) == prompt
+                        && (prompt || manager)
+                }) {
+                    if self.party(e.caller.slot)?.ne(&e.caller) {
+                        return None;
                     }
+                    b.copy_from_slice(&e.payload);
+                    b[2] = e.kind;
+                    b[8..16].copy_from_slice(&e.token.to_le_bytes());
+                    e.caller.id.stamp(b);
                 }
             }
             FINISH if manager => {
                 let e = self.credentials.live.as_ref()?;
-                if !e.matches(&who, ticket(b), true) || self.party(e.caller.slot)?.ne(&e.caller) {
+                if e.kind == CHOOSE_PROVIDER
+                    || !e.matches(&who, ticket(b), true)
+                    || self.party(e.caller.slot)?.ne(&e.caller)
+                {
                     return None;
                 }
                 let mut e = self.credentials.live.take()?;

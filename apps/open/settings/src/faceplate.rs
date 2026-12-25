@@ -81,6 +81,7 @@ pub enum Action {
     NetTest,
     /// (9 Dec) Settings › Privacy: application `name`'s answer for `cap` (a word of
     /// `pages::PRIVACY`) taken back (false), or the application lets ask again (true).
+    DefaultManager(violet::credentials::Ticket, bool),
     Credential(violet::credentials::Candidate),
     Consent(String, &'static str, bool),
 }
@@ -1934,6 +1935,18 @@ impl Menu {
         (bottom - top, (height - (bottom - top)).max(0.0))
     }
 
+    pub fn ask_manager(&mut self, request: violet::credentials::DefaultRequest) {
+        // Keep even the longest app ID on screen. wrap() only breaks at whitespace.
+        let mut name = String::new();
+        for (i, ch) in request.requester.app.chars().enumerate() {
+            if i > 0 && i % 16 == 0 { name.push('\n'); }
+            name.push(ch);
+        }
+        let message = format!("{name}\nThis app will fill logins and receive passwords you offer to save. It will replace your current manager.");
+        self.dialog = Some((Dialog::new("Default password manager?", message, "Set as default", Tone::Accent),
+            Action::DefaultManager(request.ticket, false)));
+    }
+
     pub fn reset(&mut self) {
         self.search.clear();
         self.typing = false;
@@ -2815,7 +2828,7 @@ impl Menu {
         if let Some((dialog, action)) = self.dialog.as_mut() {
             // A scrolled delete row can sit directly under the confirmation.
             // Reject the entire second press even if its release comes later.
-            if kind == TOUCH_DOWN && matches!(action, Action::Uninstall(_))
+            if kind == TOUCH_DOWN && matches!(action, Action::Uninstall(_) | Action::DefaultManager(..))
                 && dialog.opened.elapsed() < std::time::Duration::from_millis(400)
                 && dialog.key_at(&self.fonts, x, y) == Some(0)
             {
@@ -2826,7 +2839,11 @@ impl Menu {
             let (dialog, then) = self.dialog.take()?;
             // it falls away first; what the answer asks for is done once it has gone
             dialog.close();
-            self.closing = Some((dialog, answer.then_some(then)));
+            let decision = match then {
+                Action::DefaultManager(ticket, _) => Some(Action::DefaultManager(ticket, answer)),
+                action => answer.then_some(action),
+            };
+            self.closing = Some((dialog, decision));
             return None;
         }
         // (while it falls away the scrim is still there: nothing under it is touched)
