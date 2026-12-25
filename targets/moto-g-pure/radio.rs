@@ -165,8 +165,8 @@ pub fn run() -> ! {
     // The join request came right after its credential (WIFI_SECRET).
     let mut with_credential = false;
     // The join request came right after the phone's name (WIFI_NAME). A join
-    // that came without one goes out under Radio's own name: a name an
-    // earlier join was given is never used for another network.
+    // that came without one gives the network no name: a name an earlier
+    // join was given is never used for another network.
     let mut named = false;
     // The supplicant retains its device context for group rekeys across IPC calls.
     static mut DEVICE: wlan_axi::Axi = wlan_axi::Axi::new();
@@ -201,7 +201,7 @@ pub fn run() -> ! {
             return join::secret(unsafe { &mut *core::ptr::addr_of_mut!(CREDENTIAL) }, &m);
         }
         if (m.op, m.key) == (EXECUTE, WIFI_NAME) {
-            // What is no name leaves Radio with its own, and the request refused.
+            // What is no name leaves Radio with none, and the request refused.
             let name = wifi_name(&m);
             wpa::host_name(name.unwrap_or(&[]));
             named = name.is_some();
@@ -563,7 +563,7 @@ pub fn run() -> ! {
                                 return Err(49);
                             }
                             // A USB join is WPA2 or open, whatever was uploaded,
-                            // and under Radio's own name.
+                            // and gives the network no name.
                             with_credential = false;
                             named = false;
                             wpa::host_name(&[]);

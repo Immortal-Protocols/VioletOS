@@ -214,7 +214,7 @@ pub struct Status {
     /// The relay the agent reaches its Mac through, as a host name (Settings › Agent › Relay).
     pub relay_at: String,
     /// The name the owner gave the phone for the networks it joins (the shared setting
-    /// `wifi.name`); empty while it goes by its own, `HOST_OWN`.
+    /// `wifi.name`); empty while there is none: the phone then gives a network no name.
     pub host_name: String,
     pub cell_available: bool,
     pub cell_enabled: bool,
@@ -333,9 +333,9 @@ fn decode_hex_utf8(hex: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// The name every phone gives a network unless its owner chose one (Radio's own:
-/// targets/moto-g-pure/ip/client.c).
-pub const HOST_OWN: &str = "Violet-Phone";
+/// What About says while the owner has chosen no name: the phone gives a network none
+/// (targets/moto-g-pure/ip/client.c).
+pub const HOST_NONE: &str = "None";
 /// The longest name (runtime/protocol.rs WIFI_NAME_MAX).
 pub const HOST_MAX: usize = 32;
 
@@ -345,8 +345,8 @@ pub fn host_typed(text: &str) -> String {
     text.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').skip_while(|c| *c == '-').take(HOST_MAX).collect()
 }
 
-/// The name as it is saved: what the field may hold, without a hyphen at its end. Empty asks
-/// for the phone's own name.
+/// The name as it is saved: what the field may hold, without a hyphen at its end. Empty is
+/// no name: the phone gives a network none.
 pub fn host_saved(text: &str) -> String {
     host_typed(text).trim_end_matches('-').to_string()
 }
@@ -358,9 +358,9 @@ pub fn host_setting(answer: &str) -> String {
     if !name.is_empty() && host_saved(name) == name { name.to_string() } else { String::new() }
 }
 
-/// The name as About shows it: the owner's, or the phone's own.
+/// The name as About shows it: the owner's, or that there is none.
 pub fn host_shown(name: &str) -> &str {
-    if name.is_empty() { HOST_OWN } else { name }
+    if name.is_empty() { HOST_NONE } else { name }
 }
 
 pub fn cellular_status_parse(s: &mut Status, text: &str) {
@@ -473,6 +473,6 @@ mod tests {
         for none in ["", "\n", "-", "error not allowed", "my phone", "a-"] {
             assert_eq!(host_setting(none), "", "{none:?}");
         }
-        assert_eq!((host_shown(""), host_shown("Roses-phone")), (HOST_OWN, "Roses-phone"));
+        assert_eq!((host_shown(""), host_shown("Roses-phone")), ("None", "Roses-phone"));
     }
 }

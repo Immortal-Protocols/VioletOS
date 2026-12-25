@@ -410,10 +410,11 @@ pub const JOIN_DOWNGRADE: u32 = 63;
 pub const WIFI_SECRET: u32 = 35;
 /// EXECUTE: the name the phone gives the network it joins with the request
 /// right after this one (DHCP's host name option): value its length, data its
-/// bytes (`wifi_name_ok`). Value 0 is Radio's own name, the same on every
-/// phone ("Violet-Phone"), which is also what a join that comes without a
-/// name goes out under. The answer's value is the length Radio took: the Open
-/// Runtime, the only sender, asks for no join until it has that answer.
+/// bytes (`wifi_name_ok`). Value 0 is no name: the phone's DHCP requests then
+/// carry no host name at all, which is how a phone is until its owner chooses
+/// one, and what a join that comes without this request gives too. The
+/// answer's value is the length Radio took: the Open Runtime, the only
+/// sender, asks for no join until it has that answer.
 pub const WIFI_NAME: u32 = 37;
 /// The longest name (a message's data).
 pub const WIFI_NAME_MAX: usize = 32;
@@ -425,14 +426,14 @@ pub fn wifi_name_ok(name: &[u8]) -> bool {
         && name[0] != b'-'
         && name[name.len() - 1] != b'-'
 }
-/// The WIFI_NAME request for `name`; an empty or unusable one asks for Radio's own.
+/// The WIFI_NAME request for `name`; an empty or unusable one asks for none.
 pub fn wifi_name_message(name: &[u8]) -> Message {
     let name = if wifi_name_ok(name) { name } else { &[] };
     let mut m = Message::new(EXECUTE, WIFI_NAME, name.len() as u32);
     m.data[..name.len()].copy_from_slice(name);
     m
 }
-/// The name in a WIFI_NAME request: empty for Radio's own, None when it is no name.
+/// The name in a WIFI_NAME request: empty for none, None when it is no name.
 pub fn wifi_name(m: &Message) -> Option<&[u8]> {
     let name = m.data.get(..m.value as usize)?;
     (name.is_empty() || wifi_name_ok(name)).then_some(name)

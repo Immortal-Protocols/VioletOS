@@ -83,7 +83,7 @@ pub enum Action {
     /// `pages::PRIVACY`) taken back (false), or the application lets ask again (true).
     Consent(String, &'static str, bool),
     /// (About › Name) The name the phone gives the networks it joins from now on; empty for
-    /// the phone's own.
+    /// none.
     Name(String),
 }
 
@@ -901,8 +901,8 @@ fn app_page(st: &Status) -> Vec<Part> {
 /// what it is for, and Save.
 fn name_page(typed: &str) -> Vec<Part> {
     vec![
-        Part::Field { label: "Name", placeholder: pages::HOST_OWN, text: typed.to_string() },
-        Part::Note("Networks this phone joins see this name. Letters, digits and hyphens. Leave it empty for Violet-Phone."),
+        Part::Field { label: "Name", placeholder: "No name", text: typed.to_string() },
+        Part::Note("Networks this phone joins see this name. Letters, digits and hyphens. Left empty, the phone gives them no name."),
         Part::Key { word: "Save", glyph: "check", tone: Tone::Accent, act: Act::SaveName },
     ]
 }
@@ -1835,7 +1835,7 @@ impl Menu {
     }
 
     /// (About › Name) The name as typed is to be kept: the page is left, and the application
-    /// is asked to save it (empty: the phone's own again).
+    /// is asked to save it (empty: no name).
     fn save_name(&mut self) -> Action {
         let name = pages::host_saved(&self.name);
         self.back();
@@ -4918,10 +4918,10 @@ mod tests {
         assert_eq!(dev, "Violet phone");
     }
 
-    /// About › Name: the row says the phone's own name, or the owner's. Its page opens with the
+    /// About › Name: the row says None, or the owner's name. Its page opens with the
     /// owner's name in the field and the keyboard coming; only what a name may hold stays as it
     /// is typed; Save, or the keyboard's "done", hands the name to Settings and leaves the page,
-    /// the keyboard going down; an empty field asks for the phone's own name again.
+    /// the keyboard going down; an empty field is no name again.
     #[test]
     fn about_names_the_phone_and_takes_a_new_name() {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
@@ -4935,7 +4935,7 @@ mod tests {
             let mut st = Status::default();
             let mut menu = Menu::new();
             menu.open("about");
-            assert_eq!(row_value(&menu.parts(&st), "Name").as_deref(), Some("Violet-Phone"));
+            assert_eq!(row_value(&menu.parts(&st), "Name").as_deref(), Some("None"));
             st.host_name = "Roses-phone".into();
             assert_eq!(row_value(&menu.parts(&st), "Name").as_deref(), Some("Roses-phone"));
             let find = |menu: &Menu, st: &Status, want: &dyn Fn(&Act) -> bool| {
@@ -4961,7 +4961,7 @@ mod tests {
             menu.key(Key::Go);
             assert_eq!(menu.answered(), Some(Action::Name("myphone2".into())));
             assert_eq!((menu.page(), menu.typing), (Page::About, false));
-            // the key Save does the same; an empty field is the phone's own name again
+            // the key Save does the same; an empty field is no name again
             let y = find(&menu, &st, &|a| *a == Act::Open(Page::Name)).expect("the Name row");
             tap(&mut menu, &st, y);
             menu.keys.advance(Instant::now() + std::time::Duration::from_secs(2));
@@ -5002,12 +5002,15 @@ mod tests {
             let st = Status { host_name: "Roses-phone".into(), ..Status::default() };
             let mut menu = Menu::new();
             menu.open("about");
-            let mut keep = |menu: &Menu, name: &str| {
+            let keep_with = |menu: &Menu, st: &Status, name: &str| {
                 let mut c = Canvas::new(violet::W, violet::H);
-                menu.draw(&mut c, &st, &fonts);
+                menu.draw(&mut c, st, &fonts);
                 let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
                 std::fs::write(format!("{dir}/{name}-{look_name}.rgba"), bytes).unwrap();
             };
+            // as a new phone has it: no name
+            keep_with(&menu, &Status::default(), "about-none");
+            let keep = |menu: &Menu, name: &str| keep_with(menu, &st, name);
             keep(&menu, "about");
             menu.stack.push((Page::Name, 0.0));
             menu.name = st.host_name.clone();

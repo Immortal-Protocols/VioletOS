@@ -364,8 +364,8 @@ struct Radio {
     result: Option<Message>,
     cell_gen: u32,
     /// The join request came right after the phone's name (WIFI_NAME): a join
-    /// that came without one goes out under Radio's own name, so a name an
-    /// earlier join was given is never used for another network.
+    /// that came without one gives the network no name, so a name an earlier
+    /// join was given is never used for another network.
     named: bool,
 }
 
@@ -901,7 +901,7 @@ impl Radio {
                 self.join(m.value, &m.data)
             }
             // The name DHCP gives the network joined by the request right after this one; empty
-            // for Radio's own (ip/client.c). What is no name leaves Radio with its own, refused.
+            // for none (ip/client.c). What is no name leaves Radio with none, refused.
             (EXECUTE, WIFI_NAME) => {
                 let name = wifi_name(&m);
                 let given = name.unwrap_or(&[]);

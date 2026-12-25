@@ -39,13 +39,13 @@
 //! stays in Radio after the network is left. Radio also uses a credential
 //! only for the join request right after it.
 //!
-//! The name the phone gives a network (DHCP's host name) is Radio's own, the
-//! same on every phone, unless the owner chose one (the shared setting
-//! `wifi.name`, device.rs). Every join, the auto-connector's too, first tells
-//! Radio the name, or that there is none (WIFI_NAME), and goes on only when
-//! Radio has answered that it took exactly that: a name the owner has since
-//! dropped or changed is never given to another network. Radio for its part
-//! uses a name only for the join request right after it.
+//! The phone gives a network no name (DHCP's host name) unless its owner
+//! chose one (the shared setting `wifi.name`, device.rs). Every join, the
+//! auto-connector's too, first tells Radio the name, or that there is none
+//! (WIFI_NAME), and goes on only when Radio has answered that it took
+//! exactly that: a name the owner has since dropped or changed is never
+//! given to another network. Radio for its part uses a name only for the
+//! join request right after it.
 //!
 //! Saved networks rejoin on their own: the Wi-Fi app keeps them in
 //! /data/networks (most recently joined first), and the auto-connector here
@@ -143,7 +143,7 @@ pub struct Wifi {
     /// The wall clock at the last tick (Unix seconds), for 802.1X joins.
     wall_s: u64,
     /// The name the owner chose for the phone on a network (the setting
-    /// `wifi.name`); empty for Radio's own.
+    /// `wifi.name`); empty for none: the phone then gives no name.
     host: Vec<u8>,
     /// The length of the name in the WIFI_NAME request Radio is working on:
     /// its answer must say the same.

@@ -311,10 +311,10 @@ impl App {
                 self.refresh();
             }
             Action::Name(name) => {
-                // "-" is the setting's word for none: the phone goes by its own name again
+                // "-" is the setting's word for none: the phone gives a network no name
                 let value = if name.is_empty() { "-" } else { name.as_str() };
                 if violet::sys(&format!("set wifi.name {value}")) == "ok" {
-                    println!("settings: name {}", if name.is_empty() { "the phone's own" } else { "chosen" });
+                    println!("settings: name {}", if name.is_empty() { "none" } else { "chosen" });
                     self.status.host_name = name;
                 } else {
                     self.menu.tell("Could not save the name", "");
