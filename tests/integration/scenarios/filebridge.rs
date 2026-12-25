@@ -843,3 +843,79 @@ fn twin_storage_boundary_tracks_home_layout_and_settings() {
     assert!(!rt.fs.take_twin_dirty());
     assert!(!rt.fs.take_settings_dirty());
 }
+
+#[test]
+fn failed_mapsync_write_leaves_peer_mappings_unchanged() {
+    use fb::mapsync::{sync, Map, Mem, Store};
+    struct FailingStore(Vec<u8>);
+    impl Store for FailingStore {
+        fn size(&mut self, _: u64) -> u64 { self.0.len() as u64 }
+        fn read(&mut self, _: u64, at: u64, n: usize) -> Option<Vec<u8>> {
+            let a = at as usize;
+            Some(self.0[a..self.0.len().min(a + n)].to_vec())
+        }
+        fn write(&mut self, _: u64, _: u64, _: &[u8]) -> bool { false }
+    }
+    let mut mem = Memory::default();
+    let m = Map { start: 0x10000, end: 0x11000, offset: 0, handle: 1, ino: 1, writes: true };
+    for k in 0..4096 {
+        mem.0.insert((0, 0x10000 + k), b'a');
+        mem.0.insert((1, 0x10000 + k), b'a');
+    }
+    let maps = vec![(0, m), (1, m)];
+    let mut store = FailingStore(vec![b'a'; 4096]);
+    mem.poke(0, 0x10000, b"FAIL");
+    assert!(!sync(&maps, 0, 0x10000, 0x11000, 4096, &mut mem, &mut store));
+    assert_eq!(mem.read(1, 0x10000, 4).as_deref(), Some(&b"aaaa"[..]));
+}
+
+#[test]
+fn files_tick_drops_dead_process_multi_piece_write() {
+    let (rt, _b) = fb::phone_with(16 * 2048, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let rw = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE | proto::OPEN_EMPTY;
+    let Ok(fb::data::Opened::Stored(h, _)) = fb::data::open(&me, "/data/notes.dead", rw, 1) else { panic!("open") };
+    let piece = proto::DATA_MAX;
+    let id = fb::data::submit(9, fb::data::Job::Write { h, at: 0, append: false, data: vec![1; piece + 4096], done: 0, end: 0, now: 1 });
+    fb::data::files_tick(|_| true);
+    fb::data::flush(&mut fb::Files::new(&[]));
+    assert!(fb::data::finished(id).is_none());
+    for _ in 0..10 {
+        fb::data::files_tick(|pid| pid != 9);
+        fb::data::flush(&mut fb::Files::new(&[]));
+        if !fb::data::files_busy() {
+            break;
+        }
+    }
+    assert!(!fb::data::files_busy());
+    assert_eq!(fb::data::hstat(h).map(|s| s.size), Some(piece as u64));
+    fb::data::hclose(h);
+}
+
+#[test]
+fn files_tick_keeps_concurrent_append_writes_intact() {
+    let (rt, _b) = fb::phone_with(16 * 2048, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let rw = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE | proto::OPEN_EMPTY;
+    let Ok(fb::data::Opened::Stored(a, _)) = fb::data::open(&me, "/data/notes.append", rw, 1) else { panic!("open") };
+    let Ok(fb::data::Opened::Stored(b, _)) = fb::data::open(&me, "/data/notes.append", proto::OPEN_READ | proto::OPEN_WRITE, 1) else { panic!("open") };
+    let first = vec![0xaa; 100_000];
+    let second = vec![0xbb; 10_000];
+    let j1 = fb::data::submit(1, fb::data::Job::Write { h: a, at: 0, append: true, data: first.clone(), done: 0, end: 0, now: 2 });
+    let j2 = fb::data::submit(2, fb::data::Job::Write { h: b, at: 0, append: true, data: second.clone(), done: 0, end: 0, now: 2 });
+    for _ in 0..100 {
+        fb::data::files_tick(|_| true);
+        fb::data::flush(&mut fb::Files::new(&[]));
+        if !fb::data::files_busy() {
+            break;
+        }
+    }
+    assert!(fb::data::finished(j1).is_some_and(|r| r.is_ok()));
+    assert!(fb::data::finished(j2).is_some_and(|r| r.is_ok()));
+    let got = fb::data::hread(a, 0, first.len() + second.len()).unwrap();
+    assert_eq!(got.len(), first.len() + second.len());
+    assert!(got[..first.len()].iter().all(|&x| x == 0xaa));
+    assert!(got[first.len()..].iter().all(|&x| x == 0xbb));
+    fb::data::hclose(a);
+    fb::data::hclose(b);
+}

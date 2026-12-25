@@ -2214,12 +2214,6 @@ impl Runtime {
             let app = self.apps[i].as_ref().unwrap();
             crate::log!("jit: {} (pid {}) maps {} KiB of code memory", app.name, app.pid, len >> 10);
         }
-        // A mapping placed over a shared file mapping ends that one: its
-        // bytes go to the file first.
-        #[cfg(target_arch = "aarch64")]
-        if fixed && flags & MAP_FIXED_NOREPLACE == 0 && addr & 0xfff == 0 {
-            self.sync_shared(i, addr, addr.saturating_add(len), true);
-        }
         let app = self.apps[i].as_mut().unwrap();
         // A hint is taken above the low addresses (above 4 GiB for a 64-bit app,
         // whose regions are all there) and below the mmap area's top.
@@ -2253,6 +2247,13 @@ impl Runtime {
         if !app.space.room(start, start + len, 1) {
             return Done(ENOMEM);
         }
+        // A mapping placed over a shared file mapping ends that one: its
+        // bytes go to the file first.
+        #[cfg(target_arch = "aarch64")]
+        if fixed && flags & MAP_FIXED_NOREPLACE == 0 {
+            self.sync_shared(i, start, start + len, true);
+        }
+        let app = self.apps[i].as_mut().unwrap();
         if fixed {
             app.space.remove(&mut self.k, &mut self.pool, start, start + len);
         }
@@ -2503,12 +2504,6 @@ impl Runtime {
             return Done(EINVAL);
         }
         let (Some(ol), Some(nl)) = (round_up(old_len, 4096), round_up(new_len, 4096)) else { return Done(EINVAL) };
-        // A shared file mapping that is resized is written back and followed
-        // no further: map the file again for the new range to be the file's.
-        #[cfg(target_arch = "aarch64")]
-        if self.apps[i].as_ref().is_some_and(|a| a.shared_files.iter().any(|m| m.map.start < old.saturating_add(ol) && old < m.map.end)) {
-            self.sync_shared(i, old, old.saturating_add(ol), true);
-        }
         let app = self.apps[i].as_mut().unwrap();
         let Some(old_end) = old.checked_add(ol) else { return Done(EFAULT) };
         if ol == 0 || !super::vma::permits(&app.space.vmas, old, ol as usize, super::vma::ANY) {
@@ -2525,7 +2520,9 @@ impl Runtime {
                 if !app.space.room(old + nl, old_end, 0) {
                     return Done(ENOMEM);
                 }
-                app.space.remove(&mut self.k, &mut self.pool, old + nl, old_end);
+                #[cfg(target_arch = "aarch64")]
+                self.sync_shared(i, old + nl, old_end, true);
+                self.apps[i].as_mut().unwrap().space.remove(&mut self.k, &mut self.pool, old + nl, old_end);
             }
             return address_answer(old);
         }
@@ -2539,7 +2536,9 @@ impl Runtime {
         });
         match grows {
             Some(end) => {
-                app.space.add(old_end, end, prot);
+                #[cfg(target_arch = "aarch64")]
+                self.sync_shared(i, old, old_end, true);
+                self.apps[i].as_mut().unwrap().space.add(old_end, end, prot);
                 address_answer(old)
             }
             None => Done(ENOMEM),
