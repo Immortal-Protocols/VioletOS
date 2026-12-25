@@ -5,6 +5,8 @@
 //!     tests/integration/run.sh           build and run (make test-integration)
 #![allow(dead_code, unused_imports, unused_macros, static_mut_refs)]
 extern crate alloc;
+#[path = "../../runtime/open/credential_exchange.rs"]
+mod credential_exchange;
 
 /// The Open Runtime's `log!` (runtime/open/mod.rs writes its log page): the
 /// same lines, kept per machine for the tests to read.

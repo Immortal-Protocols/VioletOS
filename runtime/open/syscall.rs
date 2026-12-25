@@ -2099,8 +2099,9 @@ impl Runtime {
             return Done(client.borrow_mut().ioctl(self, i, cmd, ptr));
         }
         #[cfg(target_os = "none")]
-        if matches!(cmd, 0x56b0..=0x56b3) {
+        if matches!(cmd, 0x56b0..=0x56b4) {
             if !matches!(f.borrow().kind, Kind::Sys { .. }) { return Done(ENOTTY); }
+            if cmd == super::credential_exchange::wire::COMMAND { return Done(self.provider_ioctl(i, ptr)); }
             return Done(self.credential_ioctl(i, cmd, ptr));
         }
         let is_screen = matches!(f.borrow().kind, Kind::Screen);

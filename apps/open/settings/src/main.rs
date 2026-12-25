@@ -186,6 +186,9 @@ impl App {
         self.status.update_ready = self.updates.ready();
         self.status.net = self.test.outcome();
         // Privacy open: every application's answers (runtime/open/manifest.rs `consents`)
+        if self.menu.on_privacy() || !studio::on() {
+            self.status.credentials = violet::credentials::candidates().unwrap_or_default();
+        }
         if self.menu.on_privacy() {
             self.status.consents = pages::parse_consents(&violet::sys("consents"), &self.status.installed);
         }
@@ -393,6 +396,12 @@ impl App {
                     self.test.start();
                     self.refresh();
                 }
+            }
+            Action::Credential(c) => {
+                if violet::credentials::set_enabled(&c, !c.enabled).is_err() {
+                    self.menu.tell("Could not change access", "Unlock the device and try again");
+                }
+                self.refresh();
             }
             Action::Consent(name, cap, allow) => {
                 let answer = violet::sys(&pages::may_command(&name, cap, allow));

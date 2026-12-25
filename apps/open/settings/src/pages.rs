@@ -236,6 +236,7 @@ pub struct Status {
     pub net: super::nettest::Outcome,
     /// Every application's answers to the system's questions (Settings › Privacy), read while
     /// that page is open; None while the system has not said.
+    pub credentials: Vec<violet::credentials::Candidate>,
     pub consents: Option<Vec<Consent>>,
 }
 

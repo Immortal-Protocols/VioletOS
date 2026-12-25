@@ -81,6 +81,7 @@ pub enum Action {
     NetTest,
     /// (9 Dec) Settings › Privacy: application `name`'s answer for `cap` (a word of
     /// `pages::PRIVACY`) taken back (false), or the application lets ask again (true).
+    Credential(violet::credentials::Candidate),
     Consent(String, &'static str, bool),
 }
 
@@ -207,6 +208,7 @@ enum Act {
     /// (9 Dec) The connection test again.
     Retest,
     /// (9 Dec) A switch of Privacy: the application, the power, on (it may ask again) or off.
+    Credential(violet::credentials::Candidate),
     Grant(String, &'static str, bool),
 }
 
@@ -829,7 +831,7 @@ fn root_rest(st: &Status) -> Vec<Part> {
             label: None,
             // (9 Dec, settings.js `root`: Privacy first in its group, in Studio; the classic root is as it was)
             rows: [
-                studio::on().then(|| nav("Privacy", "eye", String::new(), Act::Open(Page::Privacy))),
+                (studio::on() || !st.credentials.is_empty()).then(|| nav("Privacy", "eye", String::new(), Act::Open(Page::Privacy))),
                 Some(nav("Passcode", "lock", if st.passcode { "On" } else { "Off" }.into(), Act::Open(Page::Passcode))),
                 studio::on().then(|| nav("Fingerprint", "finger", pages::fp_summary(st), Act::System(Section::Fingerprint))),
                 st.usb_here.then(|| nav("USB access", "swap", if st.usb_on { "On" } else { "Off" }.into(), Act::Open(Page::Usb))),
@@ -1263,6 +1265,20 @@ fn privacy_page(st: &Status) -> Vec<Part> {
             }
         })
         .collect();
+    use violet::credentials::Role;
+    for (role, title, note) in [
+        (Role::Browser, "Trusted browsers", "Only trust browsers that verify the website before asking for a password."),
+        (Role::Provider, "Password manager", "One manager receives passwords you offer to save. Choose an app you trust."),
+    ] {
+        let choices: Vec<_> = st.credentials.iter().filter(|c| c.role == role).map(|c| {
+            let row = Row::new(c.identity.app.clone()).trail(Trail::Switch(if c.enabled {1.0} else {0.0}));
+            (row, Act::Credential(c.clone()))
+        }).collect();
+        if !choices.is_empty() {
+            out.insert(0, Part::Note(note));
+            out.insert(0, rows(Some(title), choices));
+        }
+    }
     out.push(Part::Note("An application asks the first time it needs one of these. Turned off, it may not use it; turned on again, it asks the next time it needs it."));
     out
 }
@@ -3166,6 +3182,7 @@ impl Menu {
                 None
             }
             Act::Retest => Some(Action::NetTest),
+            Act::Credential(c) => Some(Action::Credential(c)),
             Act::Grant(name, cap, allow) => Some(Action::Consent(name, cap, allow)),
             Act::Respace => {
                 for (key, value) in [("seam", "4"), ("homeGap", "4"), ("homePad", "12")] {
