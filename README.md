@@ -355,6 +355,7 @@ Made by others with VioletOS, and not run by the VioletOS project. To add yours,
 
 - [Developing on your Violet](docs/developing-on-your-violet.md): official release vs. local dev builds, key pinning (Key ID 1 vs. Key ID 2), A/B OTA channels, and returning to production OTAs.
 - [Open app model RFC](docs/open-app-model-rfc.md), with its implementation status.
+- [Notifications service RFC](docs/notifications-rfc.md): a proposal, not yet built, for one service that owns apps' notifications, their alerts and what the lock screen shows of them.
 - [Cellular relay plan](docs/cellular-relay-plan.md) for Phone Internet.
 - [Cellular](docs/cellular.md), [Biometrics](docs/biometrics.md) and [GPU, video and the display engine](docs/gpu-video.md): what the device has, what VioletOS drives of it, and why the rest is not done.
 - [Shield data](docs/shield-data.md) and [Shield pairing](docs/shield-pairing.md): collecting real traces, and enrolling a companion's key.
