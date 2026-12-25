@@ -557,7 +557,7 @@ fn the_name_for_dhcp_is_taken_checked_and_given_up() {
     // The owner's name (from the Open Runtime) reaches the IP client as sent.
     assert_eq!(r.dispatch(&wifi_name_message(b"Roses-phone")).value, 11);
     assert_eq!(hardware::with(|h| h.hostname.take()), Some(b"Roses-phone".to_vec()));
-    // What is no name is refused, and the client is back to its own name:
+    // What is no name is refused, and the client is left with none:
     // a refused name never leaves an earlier one standing.
     let mut bad = wifi_name_message(b"Roses-phone");
     bad.data[5] = b' ';
@@ -566,14 +566,14 @@ fn the_name_for_dhcp_is_taken_checked_and_given_up() {
     bad.value = 33;
     assert_eq!(r.dispatch(&bad).op, INVALID);
     assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
-    // No name: the client goes back to its own.
+    // No name: the client is told there is none.
     assert_eq!(r.dispatch(&wifi_name_message(b"")).op, OK);
     assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
 }
 
 /// A name is for the join request right after it. A join that comes without
 /// one (the request to tell Radio that the owner dropped the name failed, or
-/// never came) goes out under Radio's own name, never under the one an
+/// never came) gives the network no name, never the one an
 /// earlier join was given.
 #[test]
 fn a_name_is_used_for_the_join_right_after_it_and_no_other() {
@@ -587,7 +587,7 @@ fn a_name_is_used_for_the_join_right_after_it_and_no_other() {
     assert_eq!(hardware::with(|h| h.hostname.take()), None);
     complete(&mut r, 1);
     assert_eq!(r.dispatch(&first).value, a.profile_id());
-    // Another network, and no name came first: back to Radio's own before the join starts.
+    // Another network, and no name came first: the client is told there is none before the join starts.
     assert_eq!(join(&mut r, b).op, RADIO_PENDING);
     assert_eq!(hardware::with(|h| h.hostname.take()), Some(Vec::new()));
 }

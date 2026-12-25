@@ -43,7 +43,7 @@ static slirp_ssize_t receive(const void *data, size_t n, void *unused) {
 }
 // The host name option (12) of the last DHCP message the client sent; -1 without one.
 static char sent_name[256];
-static int sent_name_len = -1, dhcp_messages;
+static int sent_name_len = -1, dhcp_messages, dhcp_named;
 static void inspect_dhcp(const unsigned char *f, size_t n) {
   if (n < 14 + 20 + 8 + 240 || f[12] != 8 || f[13] != 0 || f[23] != 17)
     return;
@@ -61,6 +61,7 @@ static void inspect_dhcp(const unsigned char *f, size_t n) {
     if (o + 2 > n || o + 2 + f[o + 1] > n)
       return;
     if (f[o] == 12) {
+      dhcp_named++;
       sent_name_len = f[o + 1];
       memcpy(sent_name, f + o + 2, f[o + 1]);
     }
@@ -133,25 +134,27 @@ int main(void) {
     return 1;
   const unsigned char mac[] = {2, 0, 0, 0, 0, 1};
   unsigned char id[37] = {0};
-  // The name DHCP gives: the owner's when one is set, and the phone's own before and after.
-  static const char own[] = "Violet-Phone", chosen[] = "violet-test";
-  const char *expect[] = {own, chosen, own};
+  // The name DHCP gives: none (no message of the join carries the option) before the
+  // owner sets one and after it is dropped, and the owner's in between.
+  static const char chosen[] = "violet-test";
+  const char *expect[] = {NULL, chosen, NULL};
   for (int i = 0; i < 3; i++) {
     if (i == 1)
       station_net_hostname((const unsigned char *)chosen, sizeof chosen - 1);
     if (i == 2)
       station_net_hostname(NULL, 0);
-    dhcp_messages = 0;
+    dhcp_messages = dhcp_named = 0;
     if (!station_net_join(mac)) {
       fputs("DHCP failed\n", stderr);
       return 2;
     }
-    if (!dhcp_messages || !named(expect[i])) {
-      fprintf(stderr, "DHCP did not name the phone %s (join %d)\n", expect[i], i);
+    if (!dhcp_messages || (expect[i] ? !named(expect[i]) : dhcp_named != 0)) {
+      fprintf(stderr, "DHCP did not name the phone %s (join %d: %d of %d messages named it)\n", expect[i] ? expect[i] : "nothing", i,
+              dhcp_named, dhcp_messages);
       return 4;
     }
   }
-  puts("Moto IP client acquired DHCP lease on test Ethernet, under its own name and a chosen one");
+  puts("Moto IP client acquired DHCP lease on test Ethernet, with no name and with a chosen one");
   fflush(stdout);
   int ok = station_net_uuid(id);
   station_net_close();

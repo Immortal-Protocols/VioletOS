@@ -144,7 +144,7 @@
 #define UDP_LOCAL_PORT_RANGE_START 0xc000
 #define UDP_LOCAL_PORT_RANGE_END 0xdfff
 #define UDP_ENSURE_LOCAL_PORT_RANGE(port) ((u16_t)(((port) & 0x1fff) + 0xc000))
-// The station's DHCP requests carry a host name (client.c `hostname`).
+// The station's DHCP requests carry a host name when the owner chose one (client.c `hostname`).
 #define LWIP_NETIF_HOSTNAME 1
 #define LWIP_NETIF_STATUS_CALLBACK 0
 #define LWIP_TIMEVAL_PRIVATE 0

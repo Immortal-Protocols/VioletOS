@@ -21,10 +21,11 @@ static struct netif iface;
 #define HOST_ADDR 0xc0a84d01u  /* 192.168.77.1 */
 #define PHONE_ADDR 0xc0a84d02u /* 192.168.77.2 */
 static int hosting, leased;
-// The name DHCP gives a network the phone joins (option 12): the same for every
-// phone, unless its owner chose one (WIFI_NAME, runtime/protocol.rs).
-#define HOSTNAME_DEFAULT "Violet-Phone"
-static char hostname[33] = HOSTNAME_DEFAULT;
+// The name DHCP gives a network the phone joins (option 12). There is none,
+// and the requests carry no such option, unless the phone's owner chose one
+// (WIFI_NAME, runtime/protocol.rs): a phone says nothing about itself that
+// it was not asked to.
+static char hostname[33];
 static unsigned char host_mac[6], relay_password[64];
 static unsigned relay_password_len;
 
@@ -266,17 +267,16 @@ int station_relay_info(unsigned char *password, unsigned *len) {
   *len = relay_password_len;
   return 1;
 }
-// The name for the joins that follow; none (n == 0) goes back to the default.
-// Radio has checked it (protocol.rs `wifi_name`); here only its length. Radio
-// gives a name for one join request and takes it back before the next one
-// that comes without its own (radio.rs, wlan/service.rs `named`), so only
-// its own rejoin of the same network uses a name twice.
+// The name for the joins that follow; n == 0 is none (lwIP leaves the option
+// out for an empty name). Radio has checked it (protocol.rs `wifi_name`); here
+// only its length. Radio gives a name for one join request and takes it back
+// before the next one that comes without its own (radio.rs, wlan/service.rs
+// `named`), so only its own rejoin of the same network uses a name twice.
 void station_net_hostname(const unsigned char *name, unsigned n) {
-  if (n == 0 || n >= sizeof(hostname)) {
-    memcpy(hostname, HOSTNAME_DEFAULT, sizeof(HOSTNAME_DEFAULT));
-    return;
-  }
-  memcpy(hostname, name, n);
+  if (n >= sizeof(hostname))
+    n = 0;
+  if (n)
+    memcpy(hostname, name, n);
   hostname[n] = 0;
 }
 

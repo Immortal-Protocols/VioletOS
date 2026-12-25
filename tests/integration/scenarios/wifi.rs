@@ -571,12 +571,12 @@ struct FakeRadio {
     fail: Vec<u32>,
     /// Answer the drop of the credential with an error.
     refuse_forget: bool,
-    /// The names WIFI_NAME brought, in order (empty: back to Radio's own).
+    /// The names WIFI_NAME brought, in order (empty: none).
     names: Vec<Vec<u8>>,
-    /// The name Radio holds for DHCP (empty: its own), and whether it came
+    /// The name Radio holds for DHCP (empty: none), and whether it came
     /// right before the join request, as radio.rs `named` keeps it.
     name: (Vec<u8>, bool),
-    /// For each join: the name it went out under (empty: Radio's own).
+    /// For each join: the name it went out under (empty: none).
     joined_as: Vec<Vec<u8>>,
     /// How Radio answers WIFI_NAME.
     name_answer: NameAnswer,
@@ -631,7 +631,7 @@ fn fake_radio(scan: Vec<(u32, &'static [u8], u32)>) -> Rc<RefCell<FakeRadio>> {
             (EXECUTE, PROFILE) if m.value == 0 => Message::result(0),
             (EXECUTE, PROFILE) => {
                 let fresh = radio.store.take_fresh();
-                // A name counts for the join right after it; without one, Radio's own.
+                // A name counts for the join right after it; without one, none.
                 if !core::mem::take(&mut radio.name.1) {
                     radio.name.0.clear();
                 }
@@ -956,14 +956,14 @@ fn run_for(wifi: &mut Wifi, fs: &Fs, seconds: u64) {
 
 #[test]
 fn a_name_is_a_host_name_label_of_at_most_32() {
-    for good in [&b"Violet-Phone"[..], b"a", b"7", b"Roses-phone-2", &[b'a'; 32]] {
+    for good in [&b"Violet-phone"[..], b"a", b"7", b"Roses-phone-2", &[b'a'; 32]] {
         assert!(wifi_name_ok(good), "{good:?}");
         let m = wifi_name_message(good);
         assert_eq!((m.op, m.key, wifi_name(&m)), (EXECUTE, WIFI_NAME, Some(good)));
     }
     for bad in [&b""[..], b"-", b"-a", b"a-", b"my phone", b"phone.local", b"caf\xc3\xa9", &[b'a'; 33]] {
         assert!(!wifi_name_ok(bad), "{bad:?}");
-        // Nothing that is no name reaches Radio as one: it is asked for its own.
+        // Nothing that is no name reaches Radio as one: it is told there is none.
         assert_eq!(wifi_name(&wifi_name_message(bad)), Some(&b""[..]));
     }
     // What Radio refuses: a length past the data, and bytes that are no name.
@@ -1067,7 +1067,7 @@ fn the_auto_connector_does_not_join_until_radio_took_the_name_s_end() {
     radio.borrow_mut().name_answer = NameAnswer::Taken;
     run_for(&mut wifi, &fs, 700);
     let r = radio.borrow();
-    assert_eq!(r.joined_as[1..], [b""], "joined under Radio's own name");
+    assert_eq!(r.joined_as[1..], [b""], "joined with no name");
 }
 
 /// A name the owner changes while a join waits its turn (Radio is still on the
