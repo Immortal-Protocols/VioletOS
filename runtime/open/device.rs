@@ -2957,6 +2957,19 @@ impl Runtime {
                 let r = self.write(i, *fd, *buf, *len, None);
                 (r != super::syscall::EAGAIN).then_some(r)
             }
+            Wait::SendMsg { fd, carrier, buf, len, rights } => {
+                let Some(sock) = self.matching_carrier(i, *fd, carrier) else {
+                    return Some(super::syscall::EBADF);
+                };
+                let r = self.write(i, *fd, *buf, *len, None);
+                if r == super::syscall::EAGAIN {
+                    return None;
+                }
+                if r >= 0 {
+                    Self::push_unix_fds(&sock, rights.clone());
+                }
+                Some(r)
+            }
             Wait::Read { fd, buf, len } => {
                 let r = self.read_now(i, *fd, *buf, *len);
                 (r != super::syscall::EAGAIN).then_some(r)
