@@ -121,6 +121,36 @@ fn a2dp_sets_up_a_stream_and_carries_sbc() {
 }
 
 #[test]
+fn avdtp_rejects_incoming_configuration_while_initiator_is_configuring() {
+    let source = Endpoint { seid: 1, sink: false, caps: SbcCaps::ALL, state: State::Idle, config: None, peer: 0 };
+    let mut phone = Session::new(vec![source]);
+    phone.stream();
+    phone.out.clear();
+    phone.receive(&[0x12, avdtp::DISCOVER, 3 << 2, 1 << 3]);
+    phone.out.clear();
+    let mut caps = vec![0x22, avdtp::GET_CAPABILITIES, 1, 0, 7, 6, 0, 0];
+    caps.extend_from_slice(&SbcCaps::ALL.bytes());
+    phone.receive(&caps);
+    assert_eq!(phone.out.len(), 1);
+    assert_eq!(phone.out[0][1], avdtp::SET_CONFIGURATION);
+    phone.out.clear();
+
+    let chosen = SbcCaps { freq: 0x2, mode: 0x1, blocks: 0x1, subbands: 0x1, alloc: 0x1, min_bitpool: 2, max_bitpool: 35 };
+    let mut set_cfg = vec![0x30, avdtp::SET_CONFIGURATION, 1 << 2, 3 << 2, 1, 0, 7, 6, 0, 0];
+    set_cfg.extend_from_slice(&chosen.bytes());
+    phone.receive(&set_cfg);
+    assert_eq!(phone.out.pop(), Some(vec![0x33, avdtp::SET_CONFIGURATION, 7, avdtp::SEP_IN_USE]));
+
+    phone.receive(&[0x40, avdtp::ABORT, 1 << 2]);
+    assert_eq!(phone.out.pop(), Some(vec![0x42, avdtp::ABORT]));
+
+    let ev = phone.receive(&[0x32, avdtp::SET_CONFIGURATION]);
+    assert_eq!(phone.endpoints[0].state, State::Configured);
+    assert!(matches!(ev.as_slice(), [Av::Configured { seid: 1, .. }]));
+    assert_eq!(phone.out.pop(), Some(vec![0x40, avdtp::OPEN, 3 << 2]));
+}
+
+#[test]
 fn sbc_frames_follow_the_specification_and_survive_a_round_trip() {
     // The CRC: x^8 + x^4 + x^3 + x^2 + 1 from 0x0F (A2DP 12.6.1). Zero bits give the initial value.
     assert_eq!(sbc::crc8(&[], 0), 0x0f);
