@@ -2407,9 +2407,22 @@ pub fn level_now(player: Option<&crate::player::Player>) -> f32 {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/live_appearance.rs"]
+mod live_appearance;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use violet::faceplate::look::{settings_from, wear};
+
+    #[test]
+    fn live_appearance_music_shelf() {
+        let _look = crate::kit::tests::wearing();
+        let tracks = library();
+        let scene = scene(&View::Stations, &tracks, &[], None);
+        let mut face = Music::new();
+        live_appearance::verify("music", |cv| face.draw(cv, &scene));
+    }
 
     fn library() -> Vec<Track> {
         let (mut tracks, mut local) = (Vec::new(), Default::default());

@@ -1756,6 +1756,11 @@ impl Display {
             band.len += 1;
         }
         self.band = band;
+        // An accent or text-size change need not change a single band pixel. Acknowledge
+        // the commit even then, once, alongside any other events in this SYNC's reply.
+        if m.value & SYNC_CONFIG_CHANGED != 0 {
+            self.events |= EV_CONFIG_CHANGED;
+        }
         let counts = (m.arg & 0xffff, m.arg >> 16);
         if counts != self.counts {
             self.counts = counts;

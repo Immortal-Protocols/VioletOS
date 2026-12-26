@@ -1408,10 +1408,11 @@ fn main() {
         // handle everything that queued up, then draw once
         while let Some(e) = next {
             if e.kind == device::LIFECYCLE {
-                notes.let_go();
-                if e.focus_gained() {
-                    // a setting of Appearance may have changed while another application was in front
-                    if fp::refresh() {
+                if !e.config_changed() {
+                    notes.let_go();
+                }
+                if e.focus_gained() || e.config_changed() {
+                    if violet::frame::refresh_appearance(&e) {
                         notes.relay();
                         notes.scroll = notes.scroll.min(notes.most_scroll());
                         notes.text_scroll = notes.text_scroll.min(notes.most_text_scroll());
@@ -1459,6 +1460,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/live_appearance.rs"]
+mod live_appearance;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard};
@@ -1497,6 +1502,16 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let base = dir.join("notes").to_string_lossy().into_owned();
         Fresh(Notes::new(Book::load(&base).unwrap(), &base), dir)
+    }
+
+    #[test]
+    fn live_appearance_notes_list() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("appearance");
+        live_appearance::verify("notes", |cv| {
+            notes.relay();
+            notes.draw(cv);
+        });
     }
 
     #[test]

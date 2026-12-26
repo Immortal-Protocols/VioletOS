@@ -769,9 +769,11 @@ pub const SYNC_MIC: u32 = 8;
 pub const SYNC_CAM: u32 = 16;
 pub const SYNC_ASLEEP: u32 = 32;
 pub const SYNC_HAS_GROUND: u32 = 1 << 6;
+/// An fp.rev commit is waiting for Display to apply the associated band settings.
+pub const SYNC_CONFIG_CHANGED: u32 = 1 << 7;
 
 /// Pack an active theme ground color (`0xAARRGGBB` / `0x00RRGGBB`) into `SCREEN_SYNC` `value`
-/// bits 6 and 8..=31 (`SYNC_*` flags keep bits 0..=5).
+/// bits 6 and 8..=31 (bits 0..=5 and 7 are other SYNC flags).
 pub const fn sync_ground_bits(ground: u32) -> u32 {
     SYNC_HAS_GROUND | ((ground & 0x00ff_ffff) << 8)
 }
@@ -830,6 +832,8 @@ pub const EV_ALLOW: u32 = 64;
 /// A pending question went away without a user answer (SCREEN_SYNC data[16..20] is its pid).
 /// Leave bits 13–15 available for the typed consent answers in the credential stack.
 pub const EV_PROMPT_GONE: u32 = 1 << 16;
+/// Display has applied this SYNC's appearance. Applications may redraw on their next frame.
+pub const EV_CONFIG_CHANGED: u32 = 1 << 17;
 /// The band was held for a second: go Home.
 pub const EV_HOME: u32 = 128;
 /// Short tap on the left ear of the top band (start when off, stop when on).

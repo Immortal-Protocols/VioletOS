@@ -4513,6 +4513,10 @@ impl Runtime {
     }
 
     pub(super) fn sync_trusted_ui_setting(key: &str, value: &str) {
+        // Faceplate writes this last, after all parts of a look or preset are stored.
+        if key == "fp.rev" {
+            super::trusted_ui::appearance_committed();
+        }
         if key == "fp.edgeRows" {
             super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
         }
@@ -4561,7 +4565,6 @@ impl Runtime {
             }
             return String::from("ok\n");
         }
-        Self::sync_trusted_ui_setting(key, value);
         let prev_raw = self.settings_text();
         let mut text = String::new();
         for l in prev_raw.lines() {
@@ -4575,6 +4578,7 @@ impl Runtime {
         text.push_str(value);
         text.push('\n');
         if text.len() <= super::twin::MAX_PREFS_BYTES && self.fs.replace(SETTINGS, text.as_bytes(), 0) {
+            Self::sync_trusted_ui_setting(key, value);
             self.sync_twin_dirty();
             String::from("ok\n")
         } else {

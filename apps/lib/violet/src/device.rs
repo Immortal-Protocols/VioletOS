@@ -210,6 +210,8 @@ pub const QUIT: i32 = 3;
 pub const LOW_MEMORY: i32 = 4;
 /// Refresh the installed app list after a successful installation or removal.
 pub const APPS_CHANGED: i32 = 5;
+/// Display has applied a new Faceplate appearance. This does not change focus.
+pub const CONFIG_CHANGED: i32 = 7;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
@@ -227,6 +229,9 @@ pub struct Event {
 impl Event {
     pub fn focus_gained(&self) -> bool {
         self.kind == LIFECYCLE && self.value == FOCUS_GAINED
+    }
+    pub fn config_changed(&self) -> bool {
+        self.kind == LIFECYCLE && self.value == CONFIG_CHANGED
     }
     pub fn low_memory(&self) -> bool {
         self.kind == LIFECYCLE && self.value == LOW_MEMORY
