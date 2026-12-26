@@ -55,6 +55,26 @@ static void test_suid_roundtrip(void)
     assert(out.high == 0x01ffeeddccbbaa99ull);
 }
 
+/* QMI indication for client 1 with a length-prefixed Protobuf payload. */
+static size_t make_indication(uint8_t *out, size_t cap, uint16_t id,
+                              const uint8_t *pb, size_t len)
+{
+    assert(len <= SSC_REPORT_MAX);
+    const size_t tlv_len = 2 + len;
+    const size_t body_len = 11 + 3 + tlv_len;
+    const uint8_t header[] = {
+        0x04, 0, 0, (uint8_t)id, (uint8_t)(id >> 8),
+        (uint8_t)body_len, (uint8_t)(body_len >> 8),
+        0x01, 8, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        0x02, (uint8_t)tlv_len, (uint8_t)(tlv_len >> 8),
+        (uint8_t)len, (uint8_t)(len >> 8),
+    };
+    assert(sizeof(header) + len <= cap);
+    memcpy(out, header, sizeof(header));
+    memcpy(out + sizeof(header), pb, len);
+    return sizeof(header) + len;
+}
+
 static void test_stream_req_and_accel_decode(void)
 {
     const struct ssc_suid accel_suid = {0x1111222233334444ull, 0x5555666677778888ull};
@@ -84,26 +104,14 @@ static void test_stream_req_and_accel_decode(void)
         0x0d, 0x0a, 0xe8, 0x1c, 0x41,
         0x10, 0x03,
     };
-    uint8_t ind[256] = {
-        0x04, 0x00, 0x00, 0x21, 0x00, 0, 0,
-        0x01, 8, 0, 1, 0, 0, 0, 0, 0, 0, 0,
-        0x02, 0, 0, 0, 0,
-    };
-    uint16_t tlv2_len = (uint16_t)(2 + sizeof(pb));
-    uint16_t qbody_len = (uint16_t)(11 + 3 + tlv2_len);
-    ind[5] = (uint8_t)(qbody_len & 0xffu);
-    ind[6] = (uint8_t)(qbody_len >> 8);
-    ind[19] = (uint8_t)(tlv2_len & 0xffu);
-    ind[20] = (uint8_t)(tlv2_len >> 8);
-    ind[21] = (uint8_t)(sizeof(pb) & 0xffu);
-    ind[22] = (uint8_t)(sizeof(pb) >> 8);
-    memcpy(ind + 23, pb, sizeof(pb));
+    uint8_t ind[256];
+    size_t ind_len = make_indication(ind, sizeof(ind), SNS_QMI_MSG_REPORT, pb, sizeof(pb));
 
     uint16_t mid = 0;
     uint64_t cid = 0;
     const uint8_t *pb_out = NULL;
     size_t pb_len = 0;
-    assert(sns_qmi_decode_ind(ind, 7 + qbody_len, &mid, &cid, &pb_out, &pb_len) == SSC_OK);
+    assert(sns_qmi_decode_ind(ind, ind_len, &mid, &cid, &pb_out, &pb_len) == SSC_OK);
     assert(mid == SNS_QMI_MSG_REPORT && cid == 1 && pb_len == sizeof(pb));
 
     struct ssc_accel_binding b;
@@ -153,6 +161,58 @@ static const uint8_t valid[] = {
     0x0d, 0x0a, 0xe8, 0x1c, 0x41,
     0x10, 0x03,
 };
+
+static void test_jumbo_batch_recovery(void)
+{
+    /* Establish the last good reading and keep the same binding throughout. */
+    struct ssc_accel_binding b;
+    struct ssc_accel_sample sample;
+    unsigned events;
+    assert(ssc_accel_bind(&b, &suid, UINT64_MAX) == SSC_OK);
+    assert(ssc_decode_accel_events(&b, valid, sizeof(valid), 20, &sample, &events) == SSC_OK);
+    assert(events == 1 && sample.timestamp == 20);
+
+    /* Seven readings cross the one-byte length boundary in all three QMI lengths. */
+    enum { envelope = 20, event_len = sizeof(valid) - envelope, count = 7, last_ts = 20 + count };
+    uint8_t batch[envelope + count * event_len];
+    memcpy(batch, valid, envelope);
+    for (unsigned i = 0; i < count; ++i) {
+        uint8_t *event = batch + envelope + i * event_len;
+        memcpy(event, valid + envelope, event_len);
+        event[8] = (uint8_t)(21 + i); /* Low byte of the fixed64 timestamp. */
+    }
+    batch[sizeof(batch) - 1] = 2; /* Distinguish the final reading's status from the others. */
+
+    uint8_t ind[512];
+    uint16_t mid;
+    uint64_t cid;
+    const uint8_t *pb;
+    size_t len;
+    size_t n = make_indication(ind, sizeof(ind), SNS_QMI_MSG_JUMBO, batch, sizeof(batch));
+    /* A short transport packet must stop at the outer decoder. */
+    assert(sns_qmi_decode_ind(ind, n - 1, &mid, &cid, &pb, &len) == SSC_E_MALFORMED);
+
+    /* A complete indication can still contain an incomplete final event.
+     * None of the preceding six readings should be committed in that case. */
+    n = make_indication(ind, sizeof(ind), SNS_QMI_MSG_JUMBO, batch, sizeof(batch) - 1);
+    assert(sns_qmi_decode_ind(ind, n, &mid, &cid, &pb, &len) == SSC_OK);
+    assert(mid == SNS_QMI_MSG_JUMBO && cid == 1 && len == sizeof(batch) - 1);
+    assert(ssc_decode_accel_events(&b, pb, len, last_ts, &sample, &events) == SSC_E_MALFORMED);
+    assert(events == 0 && sample.timestamp == 0 && sample.status == 0);
+    for (unsigned axis = 0; axis < 3; ++axis) assert(sample.xyz_um_s2[axis] == 0);
+    assert(b.last_timestamp == 20 && b.accepted == 1 && b.refused == 1);
+
+    /* Count all seven once and return the latest sample. */
+    n = make_indication(ind, sizeof(ind), SNS_QMI_MSG_JUMBO, batch, sizeof(batch));
+    assert(sns_qmi_decode_ind(ind, n, &mid, &cid, &pb, &len) == SSC_OK);
+    assert(mid == SNS_QMI_MSG_JUMBO && cid == 1 && len == sizeof(batch));
+    assert(ssc_decode_accel_events(&b, pb, len, last_ts, &sample, &events) == SSC_OK);
+    assert(events == count && sample.timestamp == last_ts && sample.status == 2);
+    assert(sample.xyz_um_s2[1] == -500000);
+    assert(b.last_timestamp == last_ts && b.accepted == 1 + count && b.refused == 1);
+    assert(ssc_decode_accel_events(&b, pb, len, last_ts, &sample, &events) == SSC_E_REPLAY);
+    assert(events == 0 && b.last_timestamp == last_ts && b.accepted == 1 + count);
+}
 
 static void test_strict_status_is_transactional(void)
 {
@@ -268,6 +328,7 @@ static void test_rejected_reports_preserve_accel_state(void)
 
 int main(void)
 {
+    test_jumbo_batch_recovery();
     test_strict_status_is_transactional();
     test_truncation_and_mixed_reports();
     test_suid_roundtrip();
