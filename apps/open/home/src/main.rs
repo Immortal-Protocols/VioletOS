@@ -1555,7 +1555,7 @@ fn main() {
                 visit=visit.wrapping_add(1);
                 edit::invalidate_image_apps();
                 apps_epoch = apps_epoch.wrapping_add(1);
-                let look_changed = violet::faceplate::refresh();
+                let look_changed = violet::frame::refresh_appearance(&e);
                 pull::read_spring();
                 home.index=violet::faceplate::look().is("home","index");
                 on_keys = false;
@@ -1758,6 +1758,21 @@ fn main() {
             // an application closing has landed in its tile (the runtime's frame): the tile
             // gives way under it and comes back (land.rs)
             // (taken back: the app was caught again before it arrived)
+            Ok(e) if e.config_changed() => {
+                if violet::frame::refresh_appearance(&e) {
+                    home.index = violet::faceplate::look().is("home", "index");
+                    home.clear_tile_cache();
+                    pull::forget();
+                    drop_landing(&mut landing, &mut stage);
+                    drop_still(&mut flat, &mut stage);
+                    drop_still(&mut was_flat, &mut stage);
+                    art.prepare(&fonts, &s.apps);
+                    home.arrange_for(&s.apps, &s);
+                    home.scroll = bento::snap_within(home.scroll, home.max_scroll_for(&s));
+                    land::publish(&home, &s);
+                    owe_draw = true;
+                }
+            }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
                 edit::invalidate_image_apps();
                 apps_epoch = apps_epoch.wrapping_add(1);
@@ -4110,8 +4125,25 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/live_appearance.rs"]
+mod live_appearance;
+
+#[cfg(test)]
 mod preview {
     use super::ui;
+
+    #[test]
+    fn live_appearance_home_grid() {
+        let _look = violet::faceplate::look::hold_worn();
+        let fonts = violet::Fonts::faceplate();
+        let s = crate::pull::tests::state();
+        let mut home = super::bento::Home::new();
+        super::live_appearance::verify("home", |cv| {
+            home.clear_tile_cache();
+            home.arrange_for(&s.apps, &s);
+            home.draw(cv, &fonts, &s, cv.bounds());
+        });
+    }
 
     #[test]
     fn the_glass_is_on_home_once_scrolled_and_frost_alone_lays_the_tone() {

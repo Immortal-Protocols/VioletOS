@@ -51,6 +51,13 @@ fn grid() -> MutexGuard<'static, Grid> {
     GRID.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Handle an appearance notification on the drawing thread, before laying out the
+/// next frame. A focus gain also catches commits missed while the app was suspended.
+/// Only a new revision needs a repaint and invalidation of app-specific layout caches.
+pub fn refresh_appearance(event: &crate::Event) -> bool {
+    (event.config_changed() || event.focus_gained()) && crate::faceplate::refresh()
+}
+
 /// The frames of one application: a grid of one period, the instant the frame being drawn is
 /// computed for, and the frame last shown. All instants are nanoseconds since BASE (0: none).
 #[derive(Clone, Copy, Debug, PartialEq)]

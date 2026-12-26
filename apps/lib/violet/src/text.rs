@@ -53,12 +53,23 @@ pub struct Fonts {
     bold: Rc<Family>,
 }
 
+thread_local! {
+    static FAMILIES: RefCell<HashMap<&'static str, Rc<Family>>> = RefCell::new(HashMap::new());
+}
+
+/// Discard the old scale's bitmaps and widths, retaining parsed outlines and live faces.
+pub(crate) fn clear_sizes() {
+    FAMILIES.with(|all| {
+        for family in all.borrow().values() {
+            family.cache.borrow_mut().clear();
+            family.advances.borrow_mut().clear();
+        }
+    });
+}
+
 /// The family of a named font file, one for the whole application (the Faceplate faces and the
 /// keyboard's fonts are the same files: they were parsed twice), parsed on first use.
 pub(crate) fn family_named(key: &'static str, load: impl Fn() -> std::borrow::Cow<'static, [u8]> + 'static) -> Rc<Family> {
-    thread_local! {
-        static FAMILIES: RefCell<HashMap<&'static str, Rc<Family>>> = RefCell::new(HashMap::new());
-    }
     FAMILIES.with(|all| {
         all.borrow_mut()
             .entry(key)
@@ -287,6 +298,24 @@ impl Face {
 mod tests {
     use super::*;
     use crate::Rect;
+
+    #[test]
+    fn switching_text_size_drops_glyphs_and_widths_but_keeps_the_parsed_family() {
+        use crate::faceplate::look::{hold_worn, settings_from, wear, Settings};
+        let _held = hold_worn();
+        wear(Settings::default());
+        let face = Fonts::faceplate().regular(30.0);
+        let glyph = Rc::downgrade(&face.glyph('A'));
+        let parsed = face.family.font();
+        wear(settings_from(&[("accent", "red")]));
+        assert!(glyph.upgrade().is_some(), "a colour change keeps cached text");
+        assert!(!face.family.advances.borrow().is_empty());
+        wear(settings_from(&[("typeScale", "125%")]));
+        assert!(glyph.upgrade().is_none());
+        assert!(face.family.advances.borrow().is_empty());
+        assert!(std::ptr::eq(parsed, face.family.font()));
+        wear(Settings::default());
+    }
 
     #[test]
     fn color_sequences_have_one_advance_and_respect_the_clip() {

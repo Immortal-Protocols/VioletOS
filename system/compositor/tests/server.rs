@@ -562,6 +562,19 @@ fn phone_with(pin: Option<&str>, layer: bool) -> (Display, Phone) {
 }
 
 #[test]
+fn a_committed_look_emits_one_event_even_when_the_band_colour_stays_put() {
+    let (mut d, mut p) = phone_with(None, false);
+    let flags = SYNC_FOCUSED | SYNC_APP | sync_ground_bits(0xff08_1248);
+    assert_eq!(sync_ground(flags | SYNC_CONFIG_CHANGED), Some(0xff08_1248));
+    for changed in [false, true, false, true, true, false] {
+        let m = sync(&mut d, &mut p, flags | if changed { SYNC_CONFIG_CHANGED } else { 0 }, "NOTES");
+        assert_eq!(m.op, OK);
+        assert_eq!(m.arg & EV_CONFIG_CHANGED != 0, changed);
+        assert_eq!(m.arg & (EV_CHANGED | EV_ANSWER | EV_PROMPT_GONE), 0);
+    }
+}
+
+#[test]
 fn the_open_runtimes_surface_is_shown_below_the_band_only() {
     the_open_runtimes_surface_is_shown_below_the_band_only_on(false)
 }

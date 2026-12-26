@@ -95,6 +95,8 @@ struct State {
     /// edge over the front camera (round 34's `agentDrop`: top) or beside the power key; bit 1,
     /// the prompts in Studio (`fp.form` studio). Read once, and again whenever look settings change.
     pub(super) drop_top: Option<u8>,
+    /// Coalesce completed changes until the next successful Display SYNC.
+    config_changed: bool,
     /// Cached voice style and reduced motion in SCREEN_SYNC tail[7].
     header_options: Option<u8>,
     /// Actual pairing, seeded from disk once and updated by Agent's state publications.
@@ -161,6 +163,7 @@ fn st() -> &'static mut State {
             hush_at: 0,
             edge_rows: None,
             drop_top: None,
+            config_changed: false,
             header_options: None,
             agent_paired: None,
             non_classic: false,
@@ -464,6 +467,10 @@ pub fn voice_agent_ui(value: &str) {
 /// Voice style and motion settings leave the current app's ground unchanged.
 pub fn voice_header_set() {
     st().header_options = None;
+}
+
+pub(super) fn appearance_committed() {
+    st().config_changed = true;
 }
 
 /// `fp.*` look settings changed: invalidate cached look/ground state so the next tick reloads it.
@@ -820,13 +827,17 @@ impl Runtime {
         // checked or something waits for us; while system UI is up (its
         // back-off count, its taps' arming); and otherwise when anything the
         // band shows changed, or every 100 ms (the idle lock) / 33 ms (voice glow).
-        let due = s.word & (ST_CHECKING | ST_EVENTS) != 0
+        let due = s.config_changed || s.word & (ST_CHECKING | ST_EVENTS) != 0
             || covers()
             || told != s.told
             || now.wrapping_sub(s.synced_ns) >= sync_period;
         if due {
             s.told = told;
             s.synced_ns = now;
+            // This is a pulse, not persistent band state. Keep it out of `told`.
+            if s.config_changed {
+                flags |= SYNC_CONFIG_CHANGED;
+            }
             let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
             m.arg = counts;
             put_title(&mut m, &title);
@@ -841,6 +852,7 @@ impl Runtime {
             m.tail[7] = drop;
             let r = call(m);
             if r.op == OK {
+                st().config_changed = false;
                 self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]), now);
             }
         }
@@ -897,6 +909,13 @@ impl Runtime {
 
     /// What happened in Display since the last SYNC.
     fn ui_events(&mut self, events: u32, answered: u32, now: u64) {
+        if events & EV_CONFIG_CHANGED != 0 {
+            for i in 0..self.apps.len() {
+                if self.apps[i].is_some() {
+                    self.lifecycle(i, super::abi::LIFECYCLE_CONFIG_CHANGED);
+                }
+            }
+        }
         if events & EV_WRONG != 0 {
             note("wrong passcode");
         }
