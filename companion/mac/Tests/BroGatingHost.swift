@@ -23,9 +23,30 @@ enum BroGatingHost {
         try testBackendKindGating()
         try testLiveModelChoicesAndPickAction()
         testVoiceSessionHandoff()
+        testVoiceLinkInterruption()
         testTalkingBeforeTheModelCanBeUsed()
         testPhoneTasksEndWithTheirWorker()
         print("BroGatingHost: ok")
+    }
+
+    private static func testVoiceLinkInterruption() {
+        let backend = ListeningBackend(), call = VoiceSession(), bytes = Data([1, 2])
+        assertTrue(call.interruptLink(on: backend) == nil, "An idle phone holds no session")
+        call.setListening(true, explicitToggle: true, endSession: false, on: backend)
+        let id = call.interruptLink(on: backend)
+        assertTrue(id != nil && call.interruptLink(on: backend) == id, "One interruption per outage")
+        assertEqual(backend.controls, [[true,true,false],[false,true,false]], "Pause without ending")
+        call.feed(bytes, to: backend)
+        call.confirmLink(active: true, on: backend)
+        call.feed(bytes, to: backend)
+        assertTrue(backend.input.isEmpty, "Neither an outage nor a hello authorizes mic data")
+        call.setListening(true, explicitToggle: true, endSession: false, on: backend)
+        call.feed(bytes, to: backend)
+        assertEqual(backend.input, bytes, "The original call accepts only fresh input")
+        assertTrue(call.interruptLink(on: backend) != id, "An old deadline cannot end a later call")
+        call.confirmLink(active: false, on: backend)
+        assertEqual(backend.controls.last, [false,true,true], "Offline hangup closes the backend")
+        assertTrue(call.interruption == nil, "No hold remains")
     }
 
     /// The phone's microphone was turned on while the model chosen could not be used: nothing is opened then, and

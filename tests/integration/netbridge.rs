@@ -112,7 +112,7 @@ pub mod radio {
                 set(slot, 3, state);
                 set(slot, 2, get(slot, 0));
             }
-            if get(slot, 3) == net::OPEN && get(slot, 1) == net::CMD_CONNECT {
+            if get(slot, 3) == net::OPEN && matches!(get(slot, 1), net::CMD_CONNECT | net::CMD_VOICE_CELL) {
                 let (tx, rx) = net::host::rings(slot);
                 while get(slot, 8) != get(slot, 7) && get(slot, 9).wrapping_sub(get(slot, 10)) < RX {
                     let (sent, head) = (get(slot, 8), get(slot, 9));

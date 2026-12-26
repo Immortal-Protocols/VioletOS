@@ -474,6 +474,7 @@ final class AgentModel: ObservableObject {
     @Published var relayUp = false
     @Published var online = false
     private let voiceSession = VoiceSession()
+    private var phoneSupportsVoiceHandoff = false
     @Published var phone: PairedPhone?
     @Published private(set) var hasMadeFirstApp = false
 
@@ -3310,6 +3311,8 @@ final class AgentModel: ObservableObject {
 
     func detach() {
         guard let key = phone?.key else { return }
+        phoneSupportsVoiceHandoff = false
+        voiceSession.end()
         on(.online(false))
         LocomoServer.shared.revoke(key)
         phone = nil
@@ -3345,7 +3348,17 @@ final class AgentModel: ObservableObject {
             if let session = shieldSession { shield.disconnectAgent(session) }
             shieldSession = up ? UUID() : nil
             if !up {
-                voiceSession.end()
+                // A capable phone may be changing bearers. Suspend only its
+                // active voice backend. All other offline cleanup stays immediate.
+                if phoneSupportsVoiceHandoff, let token = voiceSession.interruptLink(on: agent) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                        guard let self, self.voiceSession.interruption == token else { return }
+                        self.voiceSession.confirmLink(active: false, on: self.agent)
+                        if !self.online { self.agent.phone(online: false) }
+                    }
+                } else {
+                    voiceSession.end()
+                }
                 handsetDictation.cancel()
                 shield.setEnabled(false)
                 disconnectPublisher()
@@ -3368,7 +3381,7 @@ final class AgentModel: ObservableObject {
                     }
                 }
             }
-            agent.phone(online: up)
+            if up || voiceSession.interruption == nil { agent.phone(online: up) }
             if up {
                 chatModelRevision = UUID().uuidString
                 let locomoActive = Self.locomoFeatureEnabled && self.phone?.relay != PhoneLink.emulatorRelay && locomoApp != nil
@@ -4038,6 +4051,11 @@ final class AgentModel: ObservableObject {
             MainActor.assumeIsolated { publisher.receive(peer: peer, id: id, proof: o["proof"] as? String) }
         case "hello":
             sendChatModels(force: true)
+            if o["version"] != nil {
+                let active = o["voice_handoff"] as? Bool
+                phoneSupportsVoiceHandoff = active != nil
+                voiceSession.confirmLink(active: active == true, on: agent)
+            }
             if o["typed_status"] as? Bool == true, let scope = o["conversation_id"] as? String {
                 handsetTypedPeer = true
                 if (try? handsetTexts.establish(scope)) == true {

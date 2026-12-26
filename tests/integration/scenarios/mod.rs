@@ -32,4 +32,5 @@ mod ui_tree;
 mod usb_access;
 mod wifi;
 mod voice_header;
+mod voice_handoff;
 mod usb_serial;

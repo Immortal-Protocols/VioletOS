@@ -91,7 +91,7 @@ enum { SLOTS = 32, TX = 8192, RX = 16384, STRIDE = TX + RX };
 enum { HEADERS = 0x1000, HEADER = 512, NAME = 256, RINGS_A = 0x5000, FIRST = 9, RINGS_B = 0x43000 };
 #endif
 enum { MAGIC = 0x3254454e };  // "NET2"
-enum { CMD_CONNECT = 1, CMD_CLOSE = 2, CMD_UDP = 3, CMD_LISTEN = 4, CMD_ACCEPT = 5 };
+enum { CMD_CONNECT = 1, CMD_CLOSE = 2, CMD_UDP = 3, CMD_LISTEN = 4, CMD_ACCEPT = 5, CMD_VOICE_CELL = 6 };
 enum { IDLE, CONNECTING, OPEN, PEER_CLOSED, FAILED };
 enum {
   E_NONAME = 2, E_AGAIN = 11, E_INVALID = 22, E_OPNOTSUPP = 95, E_ADDRINUSE = 98, E_NETUNREACH = 101, E_RESET = 104,
@@ -163,7 +163,7 @@ static struct state {
   unsigned owner;
   // The question this slot waits on, plus one (asks[]).
   unsigned char ask;
-  unsigned char phase, dns, sent, connected, failed, eof, relay, waiting, shut, backlog;
+  unsigned char phase, dns, sent, connected, failed, eof, relay, waiting, shut, backlog, voice_cell, remembered;
 } s[SLOTS];
 // Connections that came to a listening slot, waiting for an accept.
 static struct parked {
@@ -327,6 +327,36 @@ static err_t on_connected(void *arg, struct tcp_pcb *pcb, err_t err) {
   sockets_activity++;
   return ERR_OK;
 }
+#if defined(FOGONA_CELL_IPV6) || defined(TEST_VOICE_MOBILE)
+// A default DNS cache miss would ask the stalled Wi-Fi resolver. Keep
+// only recent TCP destinations, in Radio memory, for up to 20 s after
+// receiving data. Never answer a DNS request from these or expose a
+// literal IP to the application. Owner, exact hostname and port must all
+// match a fresh policy-checked voice connect; TLS still verifies the name.
+struct voice_peer {
+  unsigned owner, port, heard;
+  ip_addr_t addr;
+  char name[NAME];
+};
+static struct voice_peer recent[SLOTS];
+static void remember_peer(int i) {
+  volatile struct slot *q = slot(i);
+  if (!s[i].owner || s[i].relay || !q->name[0] || s[i].owner != q->owner ||
+      q->cmd_seq != q->done_seq || (q->cmd != CMD_CONNECT && q->cmd != CMD_VOICE_CELL)) return;
+#ifdef VIOLET_NATIVE_VPN
+  if (vpn_netif_protected()) return;
+#endif
+  struct voice_peer *p = &recent[i];
+  if (!s[i].remembered || !p->owner) {
+    p->owner = s[i].owner;
+    p->port = q->port;
+    p->addr = s[i].addr;
+    for (int k = 0; k < NAME; k++) p->name[k] = q->name[k];
+    s[i].remembered = 1;
+  }
+  p->heard = radio_monotonic_ms();
+}
+#endif
 static void on_error(void *arg, err_t err) {
   int i = tagged(arg);
   if (i < 0) return;
@@ -360,6 +390,9 @@ static err_t on_received(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
   }
   s[i].owed += p->tot_len;
   if (s[i].phase == P_UP) {
+#if defined(FOGONA_CELL_IPV6) || defined(TEST_VOICE_MOBILE)
+    remember_peer(i);
+#endif
     barrier();
     q->rx_head = in;
   } else {
@@ -445,6 +478,18 @@ static void set_ip4_host(ip_addr_t *dst, unsigned ip) {
   IP_ADDR4(dst, ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255);
 }
 
+// Voice is allowed to use a second, already online bearer. Never change
+// netif_default, reconfigure the modem, or route around a protected tunnel.
+static struct netif *voice_mobile(void) {
+#if defined(FOGONA_CELL_IPV6) || defined(TEST_VOICE_MOBILE)
+#ifdef VIOLET_NATIVE_VPN
+  if (vpn_netif_protected()) return NULL;
+#endif
+  if (cell_netif_is_online() && cell_netif_active_ipv4_host()) return cell_netif_ptr();
+#endif
+  return NULL;
+}
+
 static void start_tcp(int i, const ip_addr_t *addr, unsigned port, unsigned now) {
 #if LWIP_IPV6
   s[i].pcb = tcp_new_ip_type(IP_GET_TYPE(addr));
@@ -452,6 +497,13 @@ static void start_tcp(int i, const ip_addr_t *addr, unsigned port, unsigned now)
   s[i].pcb = tcp_new();
 #endif
   if (!s[i].pcb) return fail(i, E_NOBUFS);
+#if defined(FOGONA_CELL_IPV6) || defined(TEST_VOICE_MOBILE)
+  if (s[i].voice_cell) {
+    struct netif *mobile = voice_mobile();
+    if (!mobile) return fail(i, E_NETUNREACH);
+    tcp_bind_netif(s[i].pcb, mobile);
+  }
+#endif
   tcp_nagle_disable(s[i].pcb);
   tcp_arg(s[i].pcb, tag(i));
   tcp_err(s[i].pcb, on_error);
@@ -920,11 +972,29 @@ static void command(int i, unsigned online, unsigned now) {
   }
   if (cmd == CMD_LISTEN) return listen_start(i, online);
   if (cmd == CMD_ACCEPT) return accept_start(i);
-  if (cmd != CMD_CONNECT) return fail(i, E_INVALID);
+  if (cmd == CMD_VOICE_CELL) {
+    if (online != 1 || !voice_mobile()) return fail(i, E_NETUNREACH);
+    s[i].voice_cell = 1;
+  } else if (cmd != CMD_CONNECT) return fail(i, E_INVALID);
   if (q->name[0]) {
     char name[NAME];
     slot_name(i, name);
     if (numeric(name)) return fail(i, E_NONAME);
+#if defined(FOGONA_CELL_IPV6) || defined(TEST_VOICE_MOBILE)
+    if (s[i].voice_cell) {
+      struct voice_peer *best = NULL;
+      for (int k = 0; k < SLOTS; k++) {
+        struct voice_peer *p = &recent[k];
+        if (p->owner && p->owner == s[i].owner && p->port == q->port &&
+            now - p->heard < 20000 && !memcmp(name, p->name, NAME) &&
+            (!best || now - p->heard < now - best->heard)) best = p;
+      }
+      if (best) {
+        s[i].addr = best->addr;
+        return start_tcp(i, &s[i].addr, q->port, now);
+      }
+    }
+#endif
   }
   if (online == 2) {
     // SOCKS5 CONNECT through Violet Relay on the phone.
@@ -1044,6 +1114,10 @@ void open_sockets_poll(void *base, unsigned online) {
   unsigned rg = cell_netif_route_generation();
   if (last_route_gen && last_route_gen != rg) {
     for (int i = 0; i < (int)count; i++) {
+      // Changing the default interface does not move a pinned connection.
+      // A replacement cellular interface must still invalidate its old PCB.
+      if (s[i].voice_cell && s[i].pcb && voice_mobile() &&
+          s[i].pcb->netif_idx == netif_get_index(voice_mobile())) continue;
       if (s[i].phase != P_IDLE)
         fail(i, E_UNREACH);
       else
@@ -1071,6 +1145,9 @@ void open_sockets_poll(void *base, unsigned online) {
   if (share < MIN_SHARE) share = MIN_SHARE;
   for (int i = 0; i < (int)count; i++) {
     volatile struct slot *q = slot(i);
+#if defined(FOGONA_CELL_IPV6) || defined(TEST_VOICE_MOBILE)
+    if (recent[i].owner && now - recent[i].heard >= 20000) memset(&recent[i], 0, sizeof recent[i]);
+#endif
     unsigned seq = q->cmd_seq;
     if (seq != q->done_seq) {
       sockets_activity++;
@@ -1084,6 +1161,10 @@ void open_sockets_poll(void *base, unsigned online) {
       q->done_seq = seq;
     }
     if (!online) continue;
+    if (s[i].voice_cell && (online != 1 || !voice_mobile())) {
+      fail(i, E_NETUNREACH);
+      continue;
+    }
     if (s[i].phase == P_IDLE) {
       // A connection this Radio does not have (it restarted): reset, not silence.
       unsigned state = q->state;
