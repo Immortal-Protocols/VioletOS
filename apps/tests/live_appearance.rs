@@ -15,7 +15,9 @@ fn capture(pass: &str, app: &str, form: &str, scale: &str, cv: &Canvas) {
 pub fn verify(app: &str, mut draw: impl FnMut(&mut Canvas)) {
     for (form, theme) in [("faceplate", "ivory"), ("studio", "studio")] {
         let mut render = |scale: &str| {
-            wear(settings_from(&[("form", form), ("theme", theme), ("typeScale", scale)]));
+            // Freeze animated artwork (notably Music's Studio genre sketches) so a change
+            // of animation frame cannot be mistaken for a text layout difference.
+            wear(settings_from(&[("form", form), ("theme", theme), ("typeScale", scale), ("reduce", "on")]));
             let mut cv = Canvas::new(W, H);
             draw(&mut cv);
             cv

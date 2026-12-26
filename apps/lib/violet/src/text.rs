@@ -307,8 +307,8 @@ mod tests {
         let face = Fonts::faceplate().regular(30.0);
         let glyph = Rc::downgrade(&face.glyph('A'));
         let parsed = face.family.font();
-        wear(settings_from(&[("accent", "red")]));
-        assert!(glyph.upgrade().is_some(), "a colour change keeps cached text");
+        wear(settings_from(&[("typeScale", "100%")]));
+        assert!(glyph.upgrade().is_some(), "an equivalent size keeps cached text");
         assert!(!face.family.advances.borrow().is_empty());
         wear(settings_from(&[("typeScale", "125%")]));
         assert!(glyph.upgrade().is_none());

@@ -1756,7 +1756,7 @@ impl Display {
             band.len += 1;
         }
         self.band = band;
-        // An accent or text-size change need not change a single band pixel. Acknowledge
+        // A text-size change need not change a single band pixel. Acknowledge
         // the commit even then, once, alongside any other events in this SYNC's reply.
         if m.value & SYNC_CONFIG_CHANGED != 0 {
             self.events |= EV_CONFIG_CHANGED;

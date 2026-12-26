@@ -947,9 +947,11 @@ fn main() {
                 if app.section == Section::Fingerprint {
                     app.fp.set_behind(true, app.status.passcode);
                 }
+            } else if e.config_changed() {
+                dirty |= violet::frame::refresh_appearance(&e);
             } else if e.focus_gained() {
                 behind = false;
-                violet::faceplate::refresh();
+                violet::frame::refresh_appearance(&e);
                 let requested = requested_section();
                 if std::mem::take(&mut app.screen_access_asked) && requested.is_none() {
                     app.refresh();

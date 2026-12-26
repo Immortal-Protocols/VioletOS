@@ -25,12 +25,15 @@ fn live_appearance_settings_look() {
     let fonts = violet::Fonts::faceplate();
     let typography = Typography::load();
     let sizes = fp::look::OPTIONS.iter().find(|(key, _)| *key == "typeScale").unwrap().1;
-    let mut menu = crate::faceplate::Menu::new();
-    menu.open("look");
+    let mut classic = crate::faceplate::Menu::new();
+    classic.open("look");
+    let mut studio = crate::faceplate::Menu::new();
+    studio.open("type");
     live_appearance::verify("settings", |cv| {
         // Each label must fit its own segment, including the largest size in Studio.
         let cell = (W - 8.0) / sizes.len() as f32;
         assert!(sizes.iter().all(|name| typography.width(fp::t().label, name) <= cell));
+        let menu = if on() { &mut studio } else { &mut classic };
         menu.draw(cv, &st, &fonts);
     });
 }
