@@ -439,6 +439,11 @@ impl Scroller {
                 self.coast_until = None;
                 let t = now.saturating_duration_since(at).as_secs_f32();
                 let (s, speed) = bounce(s0, u0, t);
+                // The rubber band returns through one slop distance. A small
+                // stretch, a coast still going out, or a hard stop stays quiet.
+                if (self.offset - edge) * side >= gesture::SLOP && s < gesture::SLOP {
+                    super::feel::haptic("tick");
+                }
                 if s < 0.0 {
                     // a list let go moving inward past its end: it comes back in, and coasts on
                     // from the end with the speed it has there
@@ -627,6 +632,28 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1000;
+
+    #[test]
+    fn a_rebound_ticks_once_on_the_way_in_at_either_end() {
+        use super::super::feel;
+        let now = Instant::now();
+        feel::record(true);
+        for (start, speed) in [(25.0, -1400.0), (275.0, 1400.0)] {
+            let mut list = Scroller::new(500.0, 300.0);
+            list.set(start);
+            list.release(speed, now);
+            run(&mut list, now, 100, 8);
+            assert!(feel::take().is_empty(), "nothing on the way out");
+            run(&mut list, now + Duration::from_millis(100), 1200, 8);
+            assert_eq!(feel::take(), ["tick"]);
+        }
+        let mut list = Scroller::new(500.0, 300.0);
+        list.set(-1.0);
+        list.release(0.0, now);
+        run(&mut list, now, 1200, 16);
+        assert!(feel::take().is_empty());
+        feel::record(false);
+    }
 
     /// A finger from `y` moving `dy` every 8 ms (120 a second) `n` times, lifted 8 ms after the
     /// last move: the times are the touch's own.

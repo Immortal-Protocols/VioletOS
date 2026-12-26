@@ -1826,6 +1826,7 @@ impl Store {
                         // the page follows the finger to the right; to the left of its place it resists
                         let to = down.sheet + x - down.x - down.ox;
                         if let Some(page) = self.page.as_mut() {
+                            fp::back::detent(page.at.value, to, W);
                             page.at.set(if to < 0.0 { springs::rubberband(to, W) } else { to });
                         }
                         true
@@ -1890,10 +1891,9 @@ impl Store {
                     // let go: the page leaves on iOS's rule (9 Dec, faceplate interactions.swipeBack,
                     // fp::back: where it is + 0.35 s of its speed and acceleration past half the width)
                     let velocity = down.speed().0;
-                    let (gone, thrown) = self.page.as_ref().map_or((false, velocity), |p| fp::back::release(&down.trail, p.at.value / W, W));
+                    let (gone, thrown) = self.page.as_ref().map_or((false, velocity), |p| fp::back::finish(&down.trail, p.at.value / W, W));
                     if gone {
                         // let go far enough: the page goes (pane.js)
-                        fp::feel::haptic("tick");
                         self.close_page(thrown);
                     } else if let Some(page) = self.page.as_mut() {
                         page.send(0.0, velocity);

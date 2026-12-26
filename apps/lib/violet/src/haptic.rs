@@ -8,6 +8,9 @@
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+mod waveform;
+pub use waveform::{waveform, Waveform};
+
 /// The signals by name, as the design writes them.
 pub const KINDS: [&str; 6] = ["tick", "press", "commit", "success", "warning", "error"];
 
@@ -80,9 +83,13 @@ impl Drop for Worker {
 
 static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
 
-/// Feel `kind` now (one of `KINDS`); anything else is ignored.
+fn command(kind: &str) -> String {
+    format!("haptic {kind}")
+}
+
+/// Feel `kind` now (one of `KINDS`, or snap/confirm for press/commit).
 pub fn haptic(kind: &str) {
-    let Some(&kind) = KINDS.iter().find(|&&k| k == kind) else {
+    let Some(signal) = waveform(kind) else {
         return;
     };
     if cfg!(target_os = "macos") {
@@ -93,10 +100,10 @@ pub fn haptic(kind: &str) {
     }
     if let Some(worker) = WORKER.get_or_init(|| {
         Worker::spawn(|k| {
-            let _ = crate::sys(&format!("haptic {k}"));
+            let _ = crate::sys(&command(k));
         })
     }) {
-        worker.post(kind);
+        worker.post(signal.kind);
     }
 }
 
@@ -106,6 +113,25 @@ mod tests {
     use crate::faceplate::look;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn waveforms_use_the_existing_wire_commands() {
+        use crate::faceplate::tokens::haptic as tokens;
+        for (name, wire, steps) in [
+            ("tick", "haptic tick", tokens::TICK),
+            ("snap", "haptic press", tokens::PRESS),
+            ("confirm", "haptic commit", tokens::COMMIT),
+            ("error", "haptic error", &[30, 40, 30][..]),
+        ] {
+            let signal = waveform(name).unwrap();
+            assert_eq!(command(signal.kind), wire);
+            assert_eq!(signal.steps, steps);
+        }
+        for kind in KINDS {
+            assert_eq!(waveform(kind).unwrap().kind, kind);
+        }
+        assert_eq!(waveform("buzz"), None);
+    }
 
     /// Settings › Sound and touch › Touch signals: on unless the owner turned it off.
     #[test]

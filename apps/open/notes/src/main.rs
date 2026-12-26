@@ -1264,6 +1264,7 @@ impl Notes {
                     }
                     let ox = *pane.ox.get_or_insert(dx.signum() * gesture::SLOP.min(dx.abs()));
                     let v = pane.start + dx - ox;
+                    fp::back::detent(pane.at.value, v, W);
                     pane.at.set(if v < 0.0 { rubberband(v, W) } else { v });
                     return true;
                 }
@@ -1280,6 +1281,7 @@ impl Notes {
                         (None, _) => self.shot(i, self.typing),
                     };
                     let ox = gesture::SLOP.min(dx);
+                    fp::back::detent(0.0, dx - ox, W);
                     let mut pane = Pane::new(shot, Glide::at(dx - ox), Way::Back);
                     pane.held = true;
                     pane.ox = Some(ox);
@@ -1330,10 +1332,9 @@ impl Notes {
                     // (9 Dec) iOS's rule decides (faceplate interactions.swipeBack, fp::back):
                     // where it is + 0.35 s of its speed and acceleration past half the width
                     pane.trail.add(stamp, x, y);
-                    let (leaves, speed) = fp::back::release(&pane.trail, pane.at.value / W, W);
+                    let (leaves, speed) = fp::back::finish(&pane.trail, pane.at.value / W, W);
                     if leaves {
                         // let go far enough: the page goes (pane.js)
-                        fp::feel::haptic("tick");
                         self.close(speed);
                     } else {
                         pane.way = Way::Back;

@@ -17,6 +17,29 @@ pub fn edge() -> f32 {
     sb::EDGE * super::parts::W
 }
 
+fn threshold() -> f32 {
+    (sb::LEAVE / super::parts::W).min(0.5)
+}
+
+/// Feel the distance threshold while dragging, in logical or device pixels.
+/// Only the finger calls this. A throw or a spring passing the line stays quiet.
+pub fn detent(previous: f32, next: f32, width: f32) {
+    let line = threshold() * width;
+    if (previous > line) != (next > line) {
+        super::feel::haptic(if next > line { "press" } else { "tick" });
+    }
+}
+
+/// Finish a drag that used `detent`. A short flick can pop the page on speed
+/// alone. Give it the usual release tick, without repeating a distance detent.
+pub fn finish(trail: &Tracker, share: f32, width: f32) -> (bool, f32) {
+    let result = release(trail, share, width);
+    if result.0 && share <= threshold() {
+        super::feel::haptic("tick");
+    }
+    result
+}
+
 /// Let go: whether the page leaves, and the speed it goes with (the tracker's units a second).
 /// `share` is where the page's left edge is, as a share of the width; `width` is the width in
 /// the tracker's units (logical or device px, whichever the app fed it).
@@ -48,7 +71,7 @@ pub fn release(trail: &Tracker, share: f32, width: f32) -> (bool, f32) {
     }
     let k = n.min(3).max(1) as f32;
     let (v_mean, a_mean) = (vs.iter().sum::<f32>() / k, accs.iter().sum::<f32>() / k);
-    let line = (sb::LEAVE / super::parts::W).min(0.5);
+    let line = threshold();
     let leaves = if n < sb::SAMPLES as usize {
         // (too few samples to judge its speed: going right at all, as iOS, or already past the line)
         v_mean > 0.0 || share > line
@@ -177,6 +200,36 @@ mod tests {
     #[test]
     fn the_edge_strip_is_a_tenth_of_the_width() {
         assert_eq!(edge(), 36.0);
+    }
+
+    #[test]
+    fn crossing_the_back_line_snaps_once_and_retreat_ticks() {
+        use super::super::feel;
+        feel::record(true);
+        for width in [360.0, 720.0] {
+            let half = width / 2.0;
+            detent(0.0, half, width);
+            assert!(feel::take().is_empty());
+            detent(half, half + 1.0, width);
+            assert_eq!(feel::take(), ["press"]);
+            detent(half + 1.0, width, width);
+            assert!(feel::take().is_empty());
+            detent(width, half, width);
+            assert_eq!(feel::take(), ["tick"]);
+        }
+        feel::record(false);
+    }
+
+    #[test]
+    fn only_a_short_successful_flick_needs_a_release_tick() {
+        use super::super::feel;
+        feel::record(true);
+        for (speed, share, leaves, tick) in [(0.93, 0.13, false, false), (1.25, 0.13, true, true), (1.5, 0.6, true, false)] {
+            let (trail, at) = swipe(speed, share, &[]);
+            assert_eq!(finish(&trail, at, 360.0).0, leaves);
+            assert_eq!(feel::take(), if tick { &["tick"][..] } else { &[] });
+        }
+        feel::record(false);
     }
 
     #[test]
