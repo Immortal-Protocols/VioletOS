@@ -662,8 +662,7 @@ fn touch_event(app: &mut App, p: Pages, fonts: &Fonts, c: &mut Canvas, (kind, ex
         let tapped = p.edge.caught && !p.edge.moved;
         *p.edge = EdgeDrag::default();
         // a page caught on its way and let go where it was caught was tapped, not drawn: it goes
-        // on arriving, and the tap is the page's, where the finger is on it (CI's QEMU taps the
-        // back key while Wi-Fi still slides in; on the phone a key is tapped as the page comes)
+        // on arriving, and the tap is the page's, where the finger is on it
         if tapped {
             *p.slide = Some(Slide::arrive(at, 0.0, now));
             let x = ex - at.round() as i32;
@@ -851,6 +850,10 @@ fn main() {
                     dirty = !s.x.moving();
                     others = true;
                     if dirty {
+                        // The scan can finish before the Back key reaches its final position.
+                        if s.on_top && app.section == Section::Wifi {
+                            println!("settings: Wi-Fi shown");
+                        }
                         slide = None;
                     }
                 }
@@ -1150,7 +1153,7 @@ mod swipe_back {
         }
     }
 
-    /// CI's QEMU test taps Wi-Fi's back key while the page still slides in: the finger lands on
+    /// A tap on Wi-Fi's back key while the page still slides in: the finger lands on
     /// the page's strip, is not moved, and the tap is the page's: back to the menu, and the page
     /// that was arriving turns back.
     #[test]
