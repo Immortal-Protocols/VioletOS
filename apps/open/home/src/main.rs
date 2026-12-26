@@ -19,6 +19,7 @@ mod press;
 mod pull;
 mod remove;
 mod rename;
+mod search;
 mod sheet;
 mod still;
 mod tile;
@@ -653,10 +654,10 @@ fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>
     for key in keys {
         if home.keyboard.emoji_search_input(key) { continue; }
         if key == violet::keyboard::Key::Go {
-            if let Some(i) = home.first_result(&s.apps) {
-                if !edit::open_suggestion(&s.apps[i]) {
-                    home.layout.used(&s.apps[i].name);
-                    let _ = violet::sys(&format!("open {}", s.apps[i].path()));
+            if let Some(target) = home.first_result(&s.apps).and_then(|id| search::Target::resolve(&s.apps, id)) {
+                if target.open(None, violet::sys) == "ok" {
+                    home.layout.used(&target.name);
+                    home.layout.opened(&target.name);
                 }
             } else if !home.query.trim().is_empty() {
                 let _ = open_agent_draft(&home.query);
@@ -1114,7 +1115,7 @@ fn main() {
     let mut pull_meter = (0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
     // an app chosen from search: search closes first, and the app opens out of its tile on Home
     // a moment later (os/shell.js: `closeSearch(); setTimeout(() => os.open(id), 240)`)
-    let mut pending_open: Option<(String, String, usize, Instant)> = None;
+    let mut pending_open: Option<(search::Target, Instant)> = None;
     let mut glance: Option<Glance> = None;
     let mut cmd_seq: u32 = 0;
     let (tx, glances) = mpsc::channel::<Result<Glance, String>>();
@@ -1415,7 +1416,7 @@ fn main() {
                 let sound = sounding.then(|| (last_sound + SOUND_PERIOD).saturating_duration_since(now));
                 let agent_poll = (last_agent + agent_period(&s)).saturating_duration_since(now);
                 let status_poll = (last_status + STATUS_PERIOD).saturating_duration_since(now);
-                let open = pending_open.as_ref().map(|o| o.3.saturating_duration_since(now));
+                let open = pending_open.as_ref().map(|o| o.1.saturating_duration_since(now));
                 [film, sound, Some(agent_poll), Some(status_poll), open, Some(Duration::from_secs(1))].into_iter().flatten().min().unwrap_or(DISPLAY_PERIOD)
             } else {
                 Duration::from_secs(1)
@@ -3101,19 +3102,20 @@ fn main() {
                         let _ = violet::sys("open /apps/agent");
                         break 'up_arm;
                     }
-                    let (name, path) = match s.apps.get(i) {
-                        Some(a) => (a.name.clone(), a.path()),
-                        None => ("settings".to_string(), "/apps/settings".to_string()),
-                    };
                     // (os/shell.js open(); the Community tile too, which opens its page in the Store)
                     violet::haptic("press");
                     if s.apps.get(i).is_some_and(edit::open_suggestion) { break 'up_arm; }
                     if home.searching {
+                        let Some(target) = search::Target::resolve(&s.apps, i) else { break 'up_arm; };
                         close_search(&mut pull, &mut c, &mut home, &s, &fonts);
                         pull_needs_draw = true;
-                        pending_open = Some((name, path, i, Instant::now() + Duration::from_millis(240)));
+                        pending_open = Some((target, Instant::now() + Duration::from_millis(240)));
                         break 'up_arm;
                     }
+                    let (name, path) = match s.apps.get(i) {
+                        Some(a) => (a.name.clone(), a.path()),
+                        None => ("settings".to_string(), "/apps/settings".to_string()),
+                    };
                     println!("home: opening {}", name);
                     home.layout.used(&name);
                     let origin = home.tile_rect(i).filter(|_| !home.searching);
@@ -3158,19 +3160,17 @@ fn main() {
                 }
             }
         }
-        if pending_open.as_ref().is_some_and(|o| Instant::now() >= o.3) {
-            let (name, path, i, _) = pending_open.take().unwrap();
-            println!("home: opening {} (from search)", name);
-            home.layout.used(&name);
-            let command = home.tile_rect(i).map_or_else(|| format!("open {path}"), |r|
-                format!("open {path} {} {} {} {}", r.x0, r.y0, r.width(), r.height()));
-            let answer = violet::sys(&command);
+        if pending_open.as_ref().is_some_and(|o| Instant::now() >= o.1) {
+            let (target, _) = pending_open.take().unwrap();
+            let origin = s.apps.iter().position(|a| a.name == target.name).and_then(|i| home.tile_rect(i));
+            let answer = target.open(origin, violet::sys);
             if answer != "ok" {
-                println!("home: open {} -> {}", path, answer);
+                println!("home: open {} -> {}", target.name, answer);
                 let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
                 s.launch_error = Some(format!("Couldn’t open app · {reason}"));
             } else {
-                home.layout.opened(&name);
+                home.layout.used(&target.name);
+                home.layout.opened(&target.name);
             }
         }
         let had_deadline = frame_due_at.is_some();
