@@ -8,7 +8,7 @@ An app is either **Rust** (native, fastest) or **Python** (a single script, no c
 
 ## Apps from GitHub
 
-1. Call `get_github_app` with `repo` (`OWNER/REPO`). It checks the repository carries the `violetos` topic, returns the downloaded folder under `github/` and lists its files. You have no network yourself; this is the only way to fetch one.
+1. Call `get_github_app` with `repo` (`OWNER/REPO`). It checks the repository carries the `violetos` topic and checks for a Store release. If a release is ready, pass the returned name, title and path directly to `install_app` and stop. Stop on verification errors. Only follow the remaining steps when the tool returns the downloaded folder under `github/` and lists its files. You have no network yourself; this is the only way to fetch one.
 2. A **Rust** app has `Cargo.toml`, `app.txt` and `src/` at its root (and maybe `manifest.txt`, `backend_url.txt`, `build.rs`): copy those into `apps/NAME/`, where NAME is the package name in its `Cargo.toml` (shortened to the rules below if needed, renaming the package to match). A **Python** app has `main.py` at its root or in one `python/NAME/` folder: copy `main.py`, `app.txt`, `manifest.txt`, and `backend_url.txt` (if present) into `python/NAME/`.
 3. Record the upstream repository in `apps/NAME/.violet-source.json` (or `python/NAME/.violet-source.json`) as `{"repo": "OWNER/REPO"}` so future updates know which repository to re-fetch.
 4. **Never deploy a server when installing or updating an app from GitHub.** Do not copy `server/` into `servers/` and do not call `deploy_backend`. The shared app connects directly to its published backend URL (already in client source or in `backend_url.txt`, which `./build NAME` picks up automatically).
