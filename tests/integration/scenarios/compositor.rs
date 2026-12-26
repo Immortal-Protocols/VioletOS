@@ -92,6 +92,45 @@ fn an_open_apps_frame_is_composed_by_display_below_the_band() {
 }
 
 #[test]
+fn trusted_ui_never_paints_into_either_open_runtime_surface() {
+    const SPARE: u32 = 0xff12_56ab;
+    for layer in [false, true] {
+        let mut w = phone();
+        set_passcode(&mut w, "1357");
+        w.install("notes", "caps: net\n");
+        let app = w.open_app("notes");
+        display::with(|_, b| {
+            b.layer_capable = layer;
+            b.surface1.fill(SPARE);
+        });
+        assert_eq!(w.present(app, RED), OK);
+        assert_eq!(display::with(|_, b| b.layer.is_some()), layer);
+
+        // World::present fills surface 0, including the rows behind the band.
+        // Display can read these buffers, but its own pixels belong in scanout.
+        let check_surfaces = |w: &World, mode: Mode| {
+            assert_eq!(w.mode(), mode);
+            display::with(|_, b| {
+                assert!(b.surface.iter().all(|&p| p == RED), "front changed in {mode:?}, layer={layer}");
+                assert!(b.surface1.iter().all(|&p| p == SPARE), "spare changed in {mode:?}, layer={layer}");
+            });
+        };
+        assert_ne!(w.screen.pixel(360, 8), RED);
+        check_surfaces(&w, Mode::App);
+        assert!(w.app(app).sys("consent net").starts_with("pending"));
+        w.advance_ms(1200); // Let the prompt finish painting before checking either surface.
+        check_surfaces(&w, Mode::Prompt);
+        w.answer_prompt(false);
+        check_surfaces(&w, Mode::App);
+        assert_eq!(w.app(app).sys("lock"), "ok");
+        w.settle();
+        check_surfaces(&w, Mode::Lock);
+        w.enter("1357");
+        check_surfaces(&w, Mode::App);
+    }
+}
+
+#[test]
 fn a_rectangle_is_clipped_to_the_screen_and_never_reaches_system_rows() {
     let mut w = phone();
     w.open_app("probe");

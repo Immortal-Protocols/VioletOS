@@ -1,13 +1,16 @@
-//! Explicitly user-authorized, app-scoped screen sharing for Violet Agent,
-//! tested end-to-end against the shipped Display compositor/trusted UI,
-//! shipped Sentinel policy, shipped Agent manifest, and shipped sysui rules.
+//! App-only sharing and separately authorized Display snapshots. The host
+//! models each app's private frame as a solid colour. Display itself composes
+//! the panel and supplies the frozen full-display pixels.
 use crate::open::sysui::{Mode, BAND_H};
 use crate::open::trusted_ui::{SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
+use crate::protocol::{OK, SNAPSHOT_H, SNAPSHOT_W};
 use crate::world::*;
 
 const BLUE: u32 = 0xff22_44ee;
 const GREEN: u32 = 0xff11_cc55;
 const RED: u32 = 0xffee_2211;
+const APP_FILE: &str = "/tmp/.agent-screen";
+const DISPLAY_FILE: &str = crate::open::snapshot::PATH;
 
 fn phone() -> (World, usize) {
     let mut w = World::boot(
@@ -35,6 +38,24 @@ fn band_has_scr_pill(w: &World) -> bool {
     (SCREEN_SHARE_X0 as usize..SCREEN_SHARE_X1 as usize).any(|x| (20..44).any(|y| w.screen.pixel(x, y) == SCREEN_SHARE_PILL))
 }
 
+// AppHandle::read_file stops after 4096 bytes. Read as the recipient through
+// EOF so a correct first pixel cannot stand in for the rest of the frame.
+fn assert_frame(w: &mut World, agent: usize, path: &str, expected: &[u8]) {
+    let mut app = w.app(agent);
+    let fd = app.open(path, O_RDONLY).unwrap();
+    for (i, chunk) in expected.chunks(4096).enumerate() {
+        let actual = app.read(fd, 4096).unwrap();
+        assert!(actual == chunk, "{path}: frame differs in chunk {i}");
+    }
+    assert!(app.read(fd, 4096).unwrap().is_empty(), "{path}: trailing bytes");
+    app.close(fd).unwrap();
+}
+
+fn assert_app_frame(w: &mut World, agent: usize, color: u32) {
+    let [_, r, g, b] = color.to_be_bytes();
+    assert_frame(w, agent, APP_FILE, &[r, g, b].repeat(SNAPSHOT_W * SNAPSHOT_H));
+}
+
 #[test]
 fn no_capture_without_consent_and_deny_blocks_capture() {
     let (mut w, agent) = phone();
@@ -47,7 +68,7 @@ fn no_capture_without_consent_and_deny_blocks_capture() {
     w.settle();
     assert_eq!(w.mode(), Mode::Prompt);
     assert!(!band_has_scr_pill(&w));
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
+    assert_eq!(w.app(agent).read_file(APP_FILE), Err(ENOENT));
 
     // While the prompt is up, another screenshot call is refused as busy and captures nothing.
     assert_eq!(w.app(agent).sys("screenshot"), "error busy");
@@ -55,7 +76,7 @@ fn no_capture_without_consent_and_deny_blocks_capture() {
     w.finger(510, 965, true);
     w.finger(510, 965, false);
     assert_eq!(w.mode(), Mode::Prompt);
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
+    assert_eq!(w.app(agent).read_file(APP_FILE), Err(ENOENT));
 
     // User explicitly taps DENY.
     w.answer_prompt(false);
@@ -63,7 +84,7 @@ fn no_capture_without_consent_and_deny_blocks_capture() {
     assert!(!band_has_scr_pill(&w));
     assert_eq!(w.app(agent).sys("screen-share status"), "off");
     assert_eq!(w.app(agent).sys("screenshot"), "error denied");
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
+    assert_eq!(w.app(agent).read_file(APP_FILE), Err(ENOENT));
 }
 
 #[test]
@@ -85,19 +106,17 @@ fn app_only_share_captures_authorized_app_and_blocks_unrelated_apps() {
 
     // Authorized capture succeeds and returns only myapp's pixels.
     assert_eq!(w.app(agent).sys("screenshot"), "ok 360 800 720 1600 myapp");
-    let raw = w.app(agent).read_file("/tmp/.agent-screen").expect("shipped agent reads /tmp/.agent-screen");
-    assert_eq!(&raw[..3], &[0x22, 0x44, 0xee]);
-    assert_eq!(w.rt.fs.contents("/tmp/.agent-screen").map(|d| d.len()), Some(360 * 800 * 3));
+    assert_app_frame(&mut w, agent, BLUE);
 
     // Non-agent apps cannot read /tmp/.agent-screen or invoke screenshot.
-    assert_eq!(w.app(app).read_file("/tmp/.agent-screen"), Err(ENOENT));
+    assert_eq!(w.app(app).read_file(APP_FILE), Err(ENOENT));
     assert!(w.app(app).sys("screenshot").starts_with("error"));
 
     // Switching to an unrelated app blocks capture and clears staged pixels.
     let other = w.open_app("other");
     w.present(other, RED);
     assert_eq!(w.app(agent).sys("screenshot"), "error wrong_app");
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
+    assert_eq!(w.app(agent).read_file(APP_FILE), Err(ENOENT));
     // No surprise prompt was raised over the unrelated app.
     assert_eq!(w.mode(), Mode::App);
 
@@ -105,8 +124,7 @@ fn app_only_share_captures_authorized_app_and_blocks_unrelated_apps() {
     w.front(Some(app));
     w.present(app, GREEN);
     assert_eq!(w.app(agent).sys("screenshot"), "ok 360 800 720 1600 myapp");
-    let raw2 = w.app(agent).read_file("/tmp/.agent-screen").unwrap();
-    assert_eq!(&raw2[..3], &[0x11, 0xcc, 0x55]);
+    assert_app_frame(&mut w, agent, GREEN);
 
     // Ending/replacing myapp revokes the share so a new instance needs fresh consent.
     w.rt.end(app, 0);
@@ -140,7 +158,7 @@ fn one_shot_capture_consumes_authorization_immediately() {
 
     // Second capture requires fresh user consent.
     assert_eq!(w.app(agent).sys("screenshot once"), "error consent_required");
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
+    assert_eq!(w.app(agent).read_file(APP_FILE), Err(ENOENT));
 }
 
 #[test]
@@ -162,7 +180,7 @@ fn revoking_via_trusted_band_indicator_or_stop_blocks_capture() {
     w.settle();
     assert!(!band_has_scr_pill(&w));
     assert_eq!(w.app(agent).sys("screen-share status"), "off");
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
+    assert_eq!(w.app(agent).read_file(APP_FILE), Err(ENOENT));
     assert_eq!(w.app(agent).sys("screenshot"), "error consent_required");
     w.settle();
     w.answer_prompt(true);
@@ -194,7 +212,7 @@ fn lock_and_sleep_revoke_share_and_block_capture_before_and_after_unlock() {
     assert_eq!(w.app(home).sys("lock"), "ok");
     w.settle();
     assert!(w.locked());
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
+    assert_eq!(w.app(agent).read_file(APP_FILE), Err(ENOENT));
     assert_eq!(w.app(agent).sys("screenshot"), "error locked");
     assert_eq!(w.app(agent).sys("front"), "error locked");
 
@@ -248,10 +266,8 @@ fn sensitive_system_ui_can_never_be_captured_or_prompted() {
     w.present(calc, BLUE);
     assert!(w.app(home).sys("screenshot").starts_with("error only the agent"));
     assert!(w.app(settings).sys("screenshot").starts_with("error only the agent"));
-    assert_eq!(w.app(agent).read_file("/tmp/.agent-screen"), Err(ENOENT));
+    assert_eq!(w.app(agent).read_file(APP_FILE), Err(ENOENT));
 }
-
-const DISPLAY_FILE: &str = crate::open::snapshot::PATH;
 
 fn begin_display(w: &mut World, agent: usize) -> String {
     let reply = w.app(agent).sys("screenshot display");
@@ -268,7 +284,6 @@ fn answer_display(w: &mut World, allow: bool) {
 }
 
 fn composed(w: &World) -> Vec<u8> {
-    use crate::protocol::{SNAPSHOT_H, SNAPSHOT_W};
     (0..SNAPSHOT_H).flat_map(|y| {
         (0..SNAPSHOT_W).flat_map(move |x| {
             let p = w.screen.pixel(x * 2, y * 2);
@@ -277,15 +292,66 @@ fn composed(w: &World) -> Vec<u8> {
     }).collect()
 }
 
-fn assert_display_frame(w: &mut World, agent: usize, expected: &[u8]) {
-    let mut app = w.app(agent);
-    let fd = app.open(DISPLAY_FILE, O_RDONLY).unwrap();
-    for (i, row) in expected.chunks(4096).enumerate() {
-        let actual = app.read(fd, 4096).unwrap();
-        assert!(actual == row, "composed frame differs in page {i}");
+#[test]
+fn app_sharing_does_not_grant_a_composed_display_snapshot() {
+    let (mut w, agent) = phone();
+    w.install("notes", "");
+    w.install("other", "");
+    let other = w.open_app("other");
+    assert_eq!(w.present(other, RED), OK);
+    let notes = w.open_app("notes");
+    assert_eq!(w.present(notes, BLUE), OK);
+
+    assert_eq!(w.app(agent).sys("screenshot"), "error consent_required");
+    w.answer_prompt(true);
+    assert!(band_has_scr_pill(&w));
+    assert_eq!(w.app(agent).sys("screenshot"), "ok 360 800 720 1600 notes");
+    assert_eq!(w.app(other).read_file(APP_FILE), Err(ENOENT));
+    assert_app_frame(&mut w, agent, BLUE);
+
+    // The band is visible on the panel, but sharing the app does not
+    // authorize a frame containing it. Display must ask separately.
+    let request = begin_display(&mut w, agent);
+    assert_eq!(w.mode(), Mode::Prompt);
+    assert_eq!(w.app(agent).read_file(DISPLAY_FILE), Err(ENOENT));
+    answer_display(&mut w, false);
+    assert_eq!(w.app(agent).sys(&request), "error denied");
+    assert_eq!(w.app(agent).read_file(DISPLAY_FILE), Err(ENOENT));
+}
+
+#[test]
+fn switching_apps_revokes_an_uncollected_display_approval() {
+    let (mut w, agent) = phone();
+    w.install("first", "");
+    w.install("second", "");
+    let first = w.open_app("first");
+    assert_eq!(w.present(first, BLUE), OK);
+    let request = begin_display(&mut w, agent);
+    answer_display(&mut w, true);
+    assert_eq!(w.mode(), Mode::App);
+
+    // Approval was for the first foreground process. After a switch neither
+    // the old frame nor the new one may be collected with that approval.
+    let second = w.open_app("second");
+    assert_eq!(w.present(second, GREEN), OK);
+    assert_eq!(w.screen.pixel(360, 800), GREEN);
+    assert_eq!(w.app(agent).sys(&request), "error revoked");
+    assert_eq!(w.app(agent).read_file(DISPLAY_FILE), Err(ENOENT));
+
+    // A fresh approval releases precisely the frozen frame, even if that
+    // same app redraws before collection. Only the Agent may read it.
+    let approved = composed(&w);
+    let request = begin_display(&mut w, agent);
+    assert_eq!(w.mode(), Mode::Prompt);
+    answer_display(&mut w, true);
+    assert_eq!(w.present(second, RED), OK);
+    assert_eq!(w.screen.pixel(360, 800), RED);
+    assert_eq!(w.app(agent).sys(&request), "ok 360 800 720 1600 display");
+    for app in [first, second] {
+        assert_eq!(w.app(app).read_file(DISPLAY_FILE), Err(ENOENT));
     }
-    assert!(app.read(fd, 4096).unwrap().is_empty());
-    app.close(fd).unwrap();
+    assert_frame(&mut w, agent, DISPLAY_FILE, &approved);
+    assert_eq!(w.app(agent).sys(&request), "error revoked");
 }
 
 #[test]
@@ -306,7 +372,7 @@ fn full_display_shares_one_frozen_home_frame_with_the_system_band() {
     answer_display(&mut w, true);
     assert_eq!(w.mode(), Mode::App);
     assert_eq!(w.app(agent).sys(&request), "ok 360 800 720 1600 display");
-    assert_display_frame(&mut w, agent, &expected);
+    assert_frame(&mut w, agent, DISPLAY_FILE, &expected);
     assert_eq!(w.app(home).read_file(DISPLAY_FILE), Err(ENOENT));
     assert_eq!(w.app(agent).sys(&request), "error revoked");
 }
@@ -324,7 +390,7 @@ fn full_display_can_show_a_pristine_lock_or_passcode_pad_and_blocks_active_entry
     answer_display(&mut w, true);
     assert_eq!(w.mode(), Mode::Entry);
     assert_eq!(w.app(agent).sys(&request), "ok 360 800 720 1600 display");
-    assert_display_frame(&mut w, agent, &keypad);
+    assert_frame(&mut w, agent, DISPLAY_FILE, &keypad);
     assert_eq!(w.app(agent).sys("screen-share stop"), "ok");
     w.key(0);
     assert_eq!(w.app(agent).sys("screenshot display"), "error credential_active");
@@ -342,7 +408,7 @@ fn full_display_can_show_a_pristine_lock_or_passcode_pad_and_blocks_active_entry
     answer_display(&mut w, true);
     assert_eq!(w.mode(), Mode::Lock);
     assert_eq!(w.app(agent).sys(&request), "ok 360 800 720 1600 display");
-    assert_display_frame(&mut w, agent, &lock);
+    assert_frame(&mut w, agent, DISPLAY_FILE, &lock);
 }
 
 #[test]
@@ -378,7 +444,7 @@ fn full_display_uses_the_committed_hardware_layer() {
     let request = begin_display(&mut w, agent);
     answer_display(&mut w, true);
     assert_eq!(w.app(agent).sys(&request), "ok 360 800 720 1600 display");
-    assert_display_frame(&mut w, agent, &expected);
+    assert_frame(&mut w, agent, DISPLAY_FILE, &expected);
 }
 
 #[test]
@@ -395,7 +461,7 @@ fn full_display_shares_an_existing_permission_prompt_without_answering_it() {
     answer_display(&mut w, true);
     assert_eq!(w.mode(), Mode::Prompt);
     assert_eq!(w.app(agent).sys(&request), "ok 360 800 720 1600 display");
-    assert_display_frame(&mut w, agent, &original);
+    assert_frame(&mut w, agent, DISPLAY_FILE, &original);
     w.answer_prompt(false);
     assert_eq!(w.mode(), Mode::App);
 }
@@ -428,7 +494,7 @@ fn assert_standing_capture(w: &mut World, agent: usize, pairing: &str) {
     let id = paired_capture(w, agent, pairing);
     assert_eq!(w.mode(), Mode::App);
     assert_eq!(w.app(agent).sys(&format!("screenshot display {id}")), "ok 360 800 720 1600 display");
-    assert_display_frame(w, agent, &expected);
+    assert_frame(w, agent, DISPLAY_FILE, &expected);
     assert_eq!(w.app(agent).sys(&format!("screen-access release {id}")), "ok");
     assert_eq!(w.app(agent).sys(&format!("screen-access release {id}")), "error revoked");
 }

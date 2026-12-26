@@ -68,6 +68,15 @@ So a host test proves the decisions and how they combine. It cannot prove that `
 
 When a file leaves that list (its fixed addresses go behind a function), add it to `shipped!` in `open/mod.rs` and delete its stand-in.
 
+## Screen privacy
+
+Run `tests/integration/run.sh 'scenarios::compositor::' 'scenarios::screen_share::'` for both page sizes.
+
+- [Compositor](scenarios/compositor.rs) checks both Open Runtime drawing surfaces while Display owns the status band, a permission prompt and the lock screen. The simulated board exercises both copying and the hardware layer.
+- [Screen sharing](scenarios/screen_share.rs) checks app-only consent separately from full-display approval. A change of foreground process cancels an uncollected snapshot. A redraw by the same process leaves the approved frame frozen. The tests compare the entire RGB file through the Agent's reads and check that other apps cannot read it.
+
+The host models an app's private frame as a solid colour. The shipped compositor and [snapshot transfer](../../runtime/open/snapshot.rs) supply the full-display image. These checks cover the handoff between them. Kernel mappings and physical display hardware require separate testing.
+
 ## Add a test
 
 Put it in the file for its area under [scenarios/](scenarios/) (or add a file and name it in `scenarios/mod.rs`). A test builds a phone, acts and asserts:
