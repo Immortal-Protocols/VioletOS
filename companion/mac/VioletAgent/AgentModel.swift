@@ -642,6 +642,7 @@ final class AgentModel: ObservableObject {
         var cancelled = false
         var backend: (ok: Bool, text: String, url: String?, revision: Int?)?
         var install: (ok: Bool, text: String, title: String?)?
+        var github: GitHubApps.Fetch?
     }
     var buildingApp: Bool { building != nil }
     private var building: Build?
@@ -1797,7 +1798,8 @@ final class AgentModel: ObservableObject {
     private static let builderInstructions = """
     You build apps for the user's VioletOS phone, following AGENTS.md in this workspace. Requests come from the \
     voice agent the user is talking with. To install or update an app from GitHub (a repository with the violetos \
-    topic), fetch it with get_github_app and follow "Apps from GitHub" in AGENTS.md—NEVER deploy a server or call \
+    topic), call get_github_app. For a ready release call install_app with its returned arguments directly. Only \
+    build when it returns source files. Stop on errors. NEVER deploy a server or call \
     deploy_backend when installing from GitHub. Otherwise write or edit the app. Follow the owner's language choice \
     and keep an existing app's language and name on edits. For a new shared-data app, follow "Full-stack apps" in \
     AGENTS.md: deploy servers/NAME/worker.mjs with deploy_backend, then put the URL in the app (directly or via \
@@ -1810,11 +1812,11 @@ final class AgentModel: ObservableObject {
 
     private static let builderTools: [[String: Any]] = [
         ["type": "function", "name": "install_app",
-         "description": "Install a program built with ./build on the user's phone. Returns once it is installed and listed on the phone.",
+         "description": "Install a release from get_github_app or a program built with ./build on the user's phone. Returns once it is installed and listed on the phone.",
          "inputSchema": ["type": "object", "properties": [
             "name": ["type": "string", "description": "The app's folder name"],
             "title": ["type": "string", "description": "The title shown on the phone"],
-            "path": ["type": "string", "description": "The path ./build printed"]],
+            "path": ["type": "string", "description": "The exact release handle from get_github_app or path printed by ./build"]],
                          "required": ["name", "title", "path"]]],
         ["type": "function", "name": "deploy_backend",
          "description": "Publish servers/NAME/worker.mjs with the connected phone and save its URL/revision to servers/NAME/deployment.json. Only call when creating or changing worker.mjs—never when installing from GitHub or on client-only edits.",
@@ -1823,7 +1825,7 @@ final class AgentModel: ObservableObject {
             "revision": ["type": "integer", "description": "Optional current revision when resolving a revision conflict"]],
                          "required": ["name"]]],
         ["type": "function", "name": "get_github_app",
-         "description": "Download a public GitHub repository tagged with the violetos topic into this workspace's github/ folder. Returns the folder and its files.",
+         "description": "Get a public violetos app. Pass the returned release directly to install_app. Build only if source files are returned.",
          "inputSchema": ["type": "object", "properties": [
             "repo": ["type": "string", "description": "OWNER/REPO"]],
                          "required": ["repo"]]],
@@ -2131,13 +2133,23 @@ final class AgentModel: ObservableObject {
             }
             if tool == "get_github_app" {
                 let repo = args["repo"] as? String ?? ""
-                if let b = self.building { self.agent.buildProgress(b.task, "Fetching \(repo) from GitHub.") }
+                guard let build = self.building else { return }
+                self.building?.github = .failure("Wait for the GitHub download to finish.")
+                self.agent.buildProgress(build.task, "Checking GitHub releases for \(repo).")
                 let workspace = self.workspace
+                let peer = self.phone?.key
                 Task { @MainActor in
-                    let (ok, text) = await GitHubApps.fetch(repo, workspace: workspace, sourceHelper:
-                        self.repo.appendingPathComponent("companion/mac/scripts/github_source.py"))
-                    self.log("github \(repo): \(ok ? "fetched" : text)")
-                    done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
+                    // Missions stage locally built artifacts for review.
+                    let result = await GitHubApps.fetch(repo, workspace: workspace, sourceHelper:
+                        self.repo.appendingPathComponent("companion/mac/scripts/github_source.py"),
+                        architecture: build.mission == nil ? architecture : nil)
+                    guard self.building?.id == build.id, self.building?.cancelled == false, self.phone?.key == peer else {
+                        return done(["success": false, "contentItems": [["type": "inputText", "text": "The build or target changed."]]])
+                    }
+                    self.building?.github = result
+                    let ok = result.success
+                    self.log("github \(repo): \(ok ? "fetched" : result.text)")
+                    done(["success": ok, "contentItems": [["type": "inputText", "text": result.text]]])
                 }
                 return
             }
@@ -2948,6 +2960,37 @@ final class AgentModel: ObservableObject {
         for (name, (_, done)) in interrupted { log("install of \(name) cut off"); done(["ok": false, "error": "the phone went offline during the transfer"]) }
     }
 
+    /// A standard Store request works with every builder, even before a Cargo workspace exists.
+    /// Only the absence of a compatible release should continue into the source builder.
+    private func tryStoreInstall(_ repo: String, build: Build) async -> Bool {
+        let peer = phone?.key
+        agent.buildProgress(build.task, "Checking GitHub releases for \(repo).")
+        let result = await GitHubApps.fetch(repo, workspace: workspace,
+            sourceHelper: self.repo.appendingPathComponent("companion/mac/scripts/github_source.py"),
+            architecture: pythonArch, releaseOnly: true)
+        guard building?.id == build.id else { return true }
+        guard building?.cancelled == false, phone?.key == peer else {
+            builderReply = "The build or target changed."
+            buildEnded(false)
+            return true
+        }
+        switch result {
+        case .source: return false
+        case .failure(let reason):
+            builderReply = reason
+            buildEnded(false)
+        case .release(let app):
+            building?.github = result
+            agent.buildProgress(build.task, "Installing \(app.title).")
+            install(app.arguments, fromBuilder: true) { [weak self] ok, text in
+                guard let self, self.building?.id == build.id else { return }
+                self.building?.install = (ok, text, app.title)
+                self.buildEnded(ok)
+            }
+        }
+        return true
+    }
+
     private func startBuild(_ task: Int, _ request: String, mission: UInt64? = nil) {
         guard phone != nil else {
             return agent.buildDone(task, status: "failed", result: "This phone is unpaired.")
@@ -2975,6 +3018,8 @@ final class AgentModel: ObservableObject {
                 }
                 // A build that hangs before it starts would hold every other one up. The first setup can be slow.
                 self.limit(build.id, minutes: 30, writing: false, "The app workspace is still being set up on this Mac.")
+                if mission == nil, let repo = GitHubApps.requestedInstall(request),
+                   await self.tryStoreInstall(repo, build: build) { return }
                 guard await self.ensureWorkspace() else {
                     if self.building?.id == build.id {
                         self.builderReply = "The private app workspace could not be prepared."
@@ -4496,6 +4541,23 @@ final class AgentModel: ObservableObject {
 
     private func install(_ args: [String: Any], fromBuilder: Bool = false, _ done: @escaping (Bool, String) -> Void) {
         guard missionDelivery == nil else { return done(false, "Another app is being installed on this phone.") }
+        if fromBuilder, case .failure(let reason) = building?.github {
+            return done(false, reason)
+        }
+        if fromBuilder, case .release(let release) = building?.github {
+            // Only Store has the installed version receipt and protected update policy.
+            guard !phoneApps.contains(where: { $0.name == release.name }) else {
+                return done(false, "An app named \(release.name) is already installed. Use Store on the phone for updates.")
+            }
+            guard building?.cancelled == false, release.matches(args) else {
+                return done(false, "Use the exact release name, title and path returned by get_github_app.")
+            }
+            AppBuildDeployPipeline.deploy(
+                .init(name: release.name, title: release.title, binaryData: release.data, fromBuilder: true),
+                on: self, completion: done
+            )
+            return
+        }
         prepareInstall(args, fromBuilder: fromBuilder) { artifact, data, error in
             guard let artifact, let data else { return done(false, error) }
             let rawPath = (args["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
