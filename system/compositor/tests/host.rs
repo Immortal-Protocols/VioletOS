@@ -25,6 +25,7 @@ mod protocol;
 /// Display's requests (server.rs) over a fake board.
 #[path = "server.rs"]
 mod server_tests;
+mod night_light;
 
 // protocol.rs's IPC and clock, which nothing here calls.
 #[no_mangle]
