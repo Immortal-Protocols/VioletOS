@@ -116,6 +116,66 @@ fn an_installed_app_comes_back_checked_against_its_sealed_directory() {
 }
 
 #[test]
+fn single_programs_and_bundles_keep_installed_permissions_after_reload() {
+    use crate::open::policy::{Cap, Origin};
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let manifest = "caps: audio-out mic system wifi-admin\ndata: networks\ntmp: .ota-chunk\n";
+
+    // Install the same declarations through both storage formats.
+    let code = program("recorder");
+    let mut wrapped = code.clone();
+    wrapped.extend_from_slice(manifest.as_bytes());
+    wrapped.extend_from_slice(&(manifest.len() as u16).to_le_bytes());
+    wrapped.extend_from_slice(b"VMF1");
+    install(&mut w, &mut store, "recorder", &wrapped);
+    let mixer = program("mixer");
+    let raw = crate::open::bundle::encode("bin/mixer", manifest, &[("bin/mixer", 0o755, &mixer)]).unwrap();
+    assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "mixer", "Mixer", 0, &raw, 0), Ok(false));
+    assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "mixer", "Mixer", raw.len() as u32, &[], 0), Ok(true));
+    assert_eq!(app(&w, "recorder"), Some(code.clone()));
+
+    let (image, kept, _) = off(w);
+    let mut w = on(&image, &kept, 2);
+    let store = Store::load(&mut w.rt.fs, &mut Io);
+    assert_eq!(app(&w, "recorder"), Some(code));
+    // Feed the host launcher's store from the reloaded entries and mounted bytes.
+    // World::install would supply the original manifest again, masking a lost one.
+    assert_eq!(store.entries.len(), 2);
+    for entry in &store.entries {
+        assert_eq!(entry.manifest, manifest, "{}", entry.name);
+        w.rt.store.entries.push(crate::open::Entry {
+            name: entry.name.clone(),
+            package: entry.package,
+            bundle: entry.bundle,
+            manifest: entry.manifest.clone(),
+        });
+    }
+    let path = "/apps/mixer/bin/mixer";
+    let file = w.rt.fs.bundle_file(path).unwrap();
+    let contents = appstore::read_bundle_slice(&mut Io, file, 0, file.len as usize).unwrap();
+    assert_eq!(contents, mixer);
+    w.rt.store.bundled.push((path.to_string(), contents));
+
+    // Have Settings create the files first so a missing-file result checks permissions.
+    let settings = w.open_app("settings");
+    w.app(settings).write_file("/data/networks", b"saved").unwrap();
+    w.app(settings).write_file("/tmp/.ota-chunk", b"update").unwrap();
+    for (name, allow_mic) in [("recorder", true), ("mixer", false)] {
+        let i = w.open_app(name);
+        assert_eq!(w.rt.profile(i).origin, Origin::Installed);
+        assert!(w.app(i).holds(Cap::AudioOut));
+        assert!(!w.app(i).holds(Cap::Mic));
+        assert_eq!(w.app(i).sys("consent mic"), "pending");
+        w.answer_prompt(allow_mic);
+        assert_eq!(w.app(i).holds(Cap::Mic), allow_mic);
+        assert!(!w.app(i).holds(Cap::System) && !w.app(i).holds(Cap::WifiAdmin));
+        assert_eq!(w.app(i).read_file("/data/networks"), Err(ENOENT));
+        assert_eq!(w.app(i).read_file("/tmp/.ota-chunk"), Err(ENOENT));
+    }
+}
+
+#[test]
 fn a_program_changed_on_the_disk_is_refused_and_the_others_still_load() {
     let mut w = phone();
     let mut store = Store::load(&mut w.rt.fs, &mut Io);

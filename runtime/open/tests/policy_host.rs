@@ -206,6 +206,22 @@ fn wrap(program: &[u8], manifest: &str) -> Vec<u8> {
 }
 
 #[test]
+fn vmf1_lengths_count_utf8_bytes_through_the_full_u16_range() {
+    let program = b"#!/bin/python3\nprint('ready')\n";
+    // A multibyte comment makes a character count different from a byte count.
+    // This tests the wire format, independently of the Sentinel's smaller limit.
+    for size in [255, 256, u16::MAX as usize] {
+        let mut manifest = String::from("caps: net\n# café ");
+        manifest.push_str(&"x".repeat(size - manifest.len()));
+        let blob = wrap(program, &manifest);
+        assert_eq!(envelope(&blob), (Some(manifest.as_str()), program.as_slice()));
+        let (text, code) = split_manifest(blob);
+        assert_eq!(text, manifest);
+        assert_eq!(code, program);
+    }
+}
+
+#[test]
 fn installs_get_back_the_program_exactly() {
     // appstore.rs splits at install and at every load: the program, not its tail.
     let python = b"#!/bin/python3\nimport violet\nviolet.beep()\n".to_vec();
