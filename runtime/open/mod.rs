@@ -7,6 +7,10 @@
 pub mod abi;
 #[cfg(target_os = "none")]
 mod credential_runtime;
+#[cfg(target_os = "none")]
+mod credential_exchange;
+#[cfg(target_os = "none")]
+mod credential_provider;
 #[cfg(target_arch = "aarch64")]
 pub mod abi64;
 /// What differs between AArch32 and AArch64 (runtime/arch), pure code.
@@ -363,6 +367,8 @@ pub struct Runtime {
     pub apps: [Option<App>; MAX_APPS],
     untypeds: Vec<u32>,
     /// The capability policy: the image's manifests and the user's answers (manifest.rs).
+    #[cfg(target_os = "none")]
+    credentials: credential_exchange::Broker,
     pub book: manifest::Book,
     /// Runtime has put this process in front.
     pub focused: bool,
@@ -660,6 +666,8 @@ impl Runtime {
             home: None,
             home_tried: false,
             untypeds,
+            #[cfg(target_os = "none")]
+            credentials: Default::default(),
             book,
             focused: false,
             foreground: None,
@@ -1409,6 +1417,8 @@ impl Runtime {
         let status = alloc::format!("status {}", app.exit_code.unwrap_or(-1));
         let ev = TelemetryEvent::new(sys::now_ns(), AppId(app.pid), EventKind::Exit, 0, status.as_bytes());
         self.shield.ring.emit(ev);
+        #[cfg(target_os = "none")]
+        self.credentials.exit(index);
         if self.foreground == Some(index) {
             self.foreground = None;
             let now = sys::now_ns();
@@ -3272,6 +3282,14 @@ impl Runtime {
     /// state, memory pressure, and closing an app when the pool or the heap
     /// is nearly gone.
     fn lifecycle_tick(&mut self, now: u64) {
+        #[cfg(target_os = "none")]
+        {
+            self.credentials.expire(now);
+            self.credentials.device_state(self.power.asleep || trusted_ui::locked() || !trusted_ui::opened() || trusted_ui::credential_cable());
+            if self.credentials.live.is_some() && (!self.focused || self.power.asleep || trusted_ui::locked() || trusted_ui::covers() || !trusted_ui::opened() || trusted_ui::credential_cable()) {
+                self.credentials.live = None;
+            }
+        }
         use lifecycle::{Pressure, State};
         if let Some(f) = self.foreground {
             match self.apps[f].as_ref().map(|a| a.life.state) {

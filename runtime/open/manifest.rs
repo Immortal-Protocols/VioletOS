@@ -282,6 +282,8 @@ impl Runtime {
     /// it starts with none of the answers given to whatever had that name,
     /// neither those kept in /data/.grants nor this boot's in the trusted UI.
     pub fn forget_consent(&mut self, name: &str) {
+        #[cfg(target_os = "none")]
+        self.forget_role(name);
         self.cancel_location();
         self.revoke_mic(name);
         super::trusted_ui::forget_consent(name);
