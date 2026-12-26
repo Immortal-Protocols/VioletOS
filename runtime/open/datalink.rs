@@ -414,7 +414,7 @@ pub fn files_tick(alive: impl Fn(u32) -> bool) {
             let piece = &data[*done..data.len().min(*done + DATA_MAX)];
             window(|win| win[..piece.len()].copy_from_slice(piece));
             let at = if *done == 0 { *at } else { *end };
-            call(request(HSEND, HWRITE, piece.len() as u32, &[lo(*h), hi(*h), lo(at), hi(at), *now, *append as u32]))
+            call(request(HSEND, HWRITE, piece.len() as u32, &[lo(*h), hi(*h), lo(at), hi(at), *now, (*append && *done == 0) as u32]))
         }
     };
     let e = &mut state().jobs[k];

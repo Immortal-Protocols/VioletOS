@@ -919,3 +919,35 @@ fn files_tick_keeps_concurrent_append_writes_intact() {
     fb::data::hclose(a);
     fb::data::hclose(b);
 }
+
+#[test]
+fn files_tick_keeps_append_contiguous_across_intervening_resize() {
+    let (rt, _b) = fb::phone_with(16 * 2048, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let rw = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE | proto::OPEN_EMPTY;
+    let Ok(fb::data::Opened::Stored(a, _)) = fb::data::open(&me, "/data/notes.resize", rw, 1) else { panic!("open") };
+    let Ok(fb::data::Opened::Stored(b, _)) = fb::data::open(&me, "/data/notes.resize", proto::OPEN_READ | proto::OPEN_WRITE, 1) else { panic!("open") };
+    let prefix = 4096usize;
+    fb::data::hwrite(a, 0, false, &vec![0x11; prefix], 1).unwrap();
+    let payload = vec![0xaa; proto::DATA_MAX + 4096];
+    let j = fb::data::submit(1, fb::data::Job::Write { h: a, at: 0, append: true, data: payload.clone(), done: 0, end: 0, now: 2 });
+    fb::data::files_tick(|_| true);
+    fb::data::flush(&mut fb::Files::new(&[]));
+    fb::data::hresize(b, (prefix + proto::DATA_MAX + 8192) as u64, 3).unwrap();
+    for _ in 0..100 {
+        fb::data::files_tick(|_| true);
+        fb::data::flush(&mut fb::Files::new(&[]));
+        if !fb::data::files_busy() {
+            break;
+        }
+    }
+    let Some(Ok(fb::data::Job::Write { done, end, .. })) = fb::data::finished(j) else { panic!("append finished") };
+    assert_eq!(done, payload.len());
+    assert_eq!(end, (prefix + payload.len()) as u64);
+    let got = fb::data::hread(a, 0, prefix + proto::DATA_MAX + 8192).unwrap();
+    assert!(got[..prefix].iter().all(|&x| x == 0x11));
+    assert!(got[prefix..prefix + payload.len()].iter().all(|&x| x == 0xaa));
+    assert!(got[prefix + payload.len()..].iter().all(|&x| x == 0x00));
+    fb::data::hclose(a);
+    fb::data::hclose(b);
+}
