@@ -584,7 +584,8 @@ final class EmulatorShmRing {
         arg1: UInt32 = 0,
         arg2: UInt64 = 0,
         payload: Data = Data(),
-        timeoutMs: Int = 3000
+        timeoutMs: Int = 3000,
+        expectedSession: UInt32? = nil
     ) -> ShmCmdResult {
         guard let ptr = currentBasePtr(), isGuestReady else {
             return ShmCmdResult(
@@ -605,6 +606,15 @@ final class EmulatorShmRing {
         let startNs = DispatchTime.now().uptimeNanoseconds
 
         cmdLock.lock()
+        // rotateSessionBeforeReset takes this same lock before changing the ring.
+        if let expectedSession, expectedSession != sessionIdSnapshot() {
+            cmdLock.unlock()
+            return ShmCmdResult(
+                ok: false, status: -125, arg0: 0, arg1: 0, guestTimestampNs: 0,
+                data: Data("{\"ok\":false,\"error\":\"emulator session changed\"}".utf8),
+                roundTripUs: 0
+            )
+        }
         // Backpressure check against guest cmd_tail
         let backDeadline = startNs &+ UInt64(max(100, timeoutMs)) * 1_000_000
         while true {
@@ -777,6 +787,8 @@ final class EmulatorShmRing {
                 roundTripUs: 0
             )
         }
+        // Keep every command, including a best-effort abort, on the original guest.
+        let session = sessionIdSnapshot()
         let startNs = DispatchTime.now().uptimeNanoseconds
         let effectiveTitle = (title?.isEmpty == false ? title! : name)
         var beginPayload = Data(name.utf8)
@@ -789,7 +801,7 @@ final class EmulatorShmRing {
             flags: beginFlags,
             arg0: UInt32(data.count),
             payload: beginPayload,
-            timeoutMs: timeoutMs
+            timeoutMs: timeoutMs, expectedSession: session
         )
         guard beginRes.ok else { return beginRes }
 
@@ -805,10 +817,10 @@ final class EmulatorShmRing {
                 arg0: UInt32(offset),
                 payload: nameData,
                 bulkBytes: chunk,
-                timeoutMs: timeoutMs
+                timeoutMs: timeoutMs, expectedSession: session
             )
             if !chunkRes.ok {
-                _ = sendCommand(op: Self.cmdInstallAbort, payload: nameData, timeoutMs: 1000)
+                _ = sendCommand(op: Self.cmdInstallAbort, payload: nameData, timeoutMs: 1000, expectedSession: session)
                 return chunkRes
             }
             offset += chunkLen
@@ -820,7 +832,7 @@ final class EmulatorShmRing {
             flags: beginFlags,
             arg0: UInt32(data.count),
             payload: sha,
-            timeoutMs: timeoutMs
+            timeoutMs: timeoutMs, expectedSession: session
         )
         let totalUs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1000.0
         return ShmCmdResult(
@@ -879,7 +891,8 @@ final class EmulatorShmRing {
         arg0: UInt32,
         payload: Data,
         bulkBytes: Data,
-        timeoutMs: Int
+        timeoutMs: Int,
+        expectedSession: UInt32? = nil
     ) -> ShmCmdResult {
         guard let ptr = currentBasePtr(), isGuestReady else {
             return ShmCmdResult(
@@ -901,6 +914,15 @@ final class EmulatorShmRing {
         let deadline = startNs &+ UInt64(max(100, timeoutMs)) * 1_000_000
 
         cmdLock.lock()
+        // rotateSessionBeforeReset takes this same lock before changing the ring.
+        if let expectedSession, expectedSession != sessionIdSnapshot() {
+            cmdLock.unlock()
+            return ShmCmdResult(
+                ok: false, status: -125, arg0: 0, arg1: 0, guestTimestampNs: 0,
+                data: Data("{\"ok\":false,\"error\":\"emulator session changed\"}".utf8),
+                roundTripUs: 0
+            )
+        }
         while true {
             OSMemoryBarrier()
             let cmdTail = Self.loadU32(ptr, Self.offG2HHdr + 0x18)
