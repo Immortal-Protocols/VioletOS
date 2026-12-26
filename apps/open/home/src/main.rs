@@ -6,6 +6,7 @@ mod carry;
 #[cfg(test)]
 mod carrysim;
 mod clock;
+mod controls;
 mod edit;
 mod foot;
 mod games;
@@ -1356,6 +1357,7 @@ fn main() {
     // the exact way edit mode has scrolled Home under a carried tile (Home is drawn at it on
     // a whole device pixel)
     let mut auto_scroll: Option<f32> = None;
+    let mut restore_volume = 8;
     loop {
         let mut showed_frame = false;
         PULLING.store(pull.is_some(), std::sync::atomic::Ordering::Relaxed);
@@ -1427,6 +1429,15 @@ fn main() {
         // Paint the latest finger position. Keep the release, next press or
         // lifecycle event in order, even when several moves arrive during a draw.
         let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
+        if pictures_active && removing.is_none() && landing.is_none() && pending_open.is_none() {
+            if let Ok(e) = event {
+                if controls::begins(&e) {
+                    deferred_event = controls::run(e, &events, &mut c, &mut screen, &mut restore_volume);
+                    frame_due_at = None;
+                    continue;
+                }
+            }
+        }
         let timed_out = matches!(event, Err(mpsc::RecvTimeoutError::Timeout));
         // something may change what Home shows: edit mode's still picture is drawn anew (the
         // last one is kept for a glide to take its tiles from). In edit mode only for Home

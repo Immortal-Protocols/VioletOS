@@ -461,6 +461,13 @@ pub fn agent_command_setting_allowed(value: &str) -> bool {
 /// Ok, or the answer that refuses the command.
 pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
     let rule = match (verb, arg) {
+        // The shade belongs only to the foreground image Home. A signal queued before
+        // a lock, a prompt or a change of foreground cannot operate a control behind it.
+        ("controls", _) => return if c.home && c.front && !c.covered && !c.locked && !c.usb {
+            Ok(())
+        } else {
+            Err("error not allowed\n")
+        },
         // Where the agent connects: the developer or a system app only.
         ("set", Some("relay" | "stun")) => SYSTEM | USB,
         ("set", Some("fp.unlock")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(()) } else { Err("error not allowed\n") },
@@ -501,6 +508,42 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
     }
     let who = (c.front as u8) * FRONT | (c.system as u8) * SYSTEM | (c.opener as u8) * OPENER | (c.usb as u8) * USB | (c.home as u8) * HOME;
     if rule & who != 0 { Ok(()) } else { Err("error not allowed\n") }
+}
+
+/// Home's controls have no network administration or raw Bluetooth access. Report link
+/// and controller state only. Volume and brightness replies are applied hardware values.
+/// A single mute command samples the live level, so a side-key change just before a tap
+/// is reflected in both the direction of the toggle and the level to restore.
+pub fn controls(
+    line: &str, linked: bool, bluetooth: bool, max_volume: u32,
+    mut volume: impl FnMut(Option<u32>) -> Option<u32>,
+    mut brightness: impl FnMut(Option<u32>) -> Option<u32>,
+) -> String {
+    let mut words = line.split_whitespace();
+    let invalid = || String::from("error controls\n");
+    match (words.next(), words.next(), words.next(), words.next()) {
+        (Some("controls"), None, None, None) => {
+            let level = volume(None).filter(|&v| v <= max_volume);
+            let light = brightness(None).filter(|&v| v <= 100);
+            let field = |value: Option<u32>| value.map_or_else(|| String::from("-"), |v| alloc::format!("{v}"));
+            alloc::format!("wifi={} bluetooth={} volume={} brightness={}\n",
+                linked as u8, bluetooth as u8, field(level), field(light))
+        }
+        (Some("controls"), Some("mute"), Some(saved), None) => {
+            let Some(restore) = saved.parse::<u32>().ok().filter(|v| (1..=max_volume).contains(v)) else { return invalid() };
+            let Some(old) = volume(None).filter(|&v| v <= max_volume) else { return invalid() };
+            let Some(applied) = volume(Some(if old == 0 { restore } else { 0 })).filter(|&v| v <= max_volume) else { return invalid() };
+            alloc::format!("volume={applied} restore={}\n", if old == 0 { restore } else { old })
+        }
+        (Some("controls"), Some("brightness"), Some(value), None) => {
+            let Some(pct) = value.parse::<u32>().ok().filter(|p| (5..=100).contains(p)) else { return invalid() };
+            match brightness(Some(pct)) {
+                Some(applied) if applied <= 100 => alloc::format!("brightness={applied}\n"),
+                _ => invalid(),
+            }
+        }
+        _ => invalid(),
+    }
 }
 
 // ---- theme / ground resolution for the status band ----
