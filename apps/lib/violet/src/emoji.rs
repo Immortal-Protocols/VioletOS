@@ -135,9 +135,9 @@ pub(crate) fn units(mut text: &str) -> impl Iterator<Item = Unit> + '_ {
     })
 }
 
-/// Remove a complete supported emoji sequence, otherwise the last character.
-pub(crate) fn pop(text: &mut String) -> bool {
-    let Some(last) = text.chars().next_back() else { return false };
+/// The previous caret stop: a complete supported emoji sequence or one character.
+pub(crate) fn last_start(text: &str) -> Option<usize> {
+    let last = text.chars().next_back()?;
     if !last.is_ascii() {
         if let Some(atlas) = atlas() {
             let mut first = None;
@@ -145,10 +145,17 @@ pub(crate) fn pop(text: &mut String) -> bool {
                 if text.len() - at > atlas.max_bytes { break; }
                 if atlas.lookup.contains_key(&text[at..]) { first = Some(at); }
             }
-            if let Some(at) = first { text.truncate(at); return true; }
+            if first.is_some() { return first; }
         }
     }
-    text.pop().is_some()
+    Some(text.len() - last.len_utf8())
+}
+
+/// Remove a complete supported emoji sequence, otherwise the last character.
+pub(crate) fn pop(text: &mut String) -> bool {
+    let Some(at) = last_start(text) else { return false };
+    text.truncate(at);
+    true
 }
 
 /// Draw the native pixels with nearest-neighbor scaling and the same clipping as text.
