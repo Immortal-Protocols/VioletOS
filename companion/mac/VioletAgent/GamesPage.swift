@@ -17,21 +17,20 @@ struct GamesPage: View {
 
     private func pictured(_ app: DirectoryApp) -> Bool { !DirectoryArt.shots(for: app).isEmpty }
     private var available: [DirectoryApp] {
-        let titles = directory.apps
-        return titles + MacGame.bundled.filter { game in
-            !titles.contains { $0.owner == game.owner && $0.package == game.package }
-        }
+        DirectoryIndex.addingBundled(MacGame.bundled, to: directory.apps)
     }
     private var featured: DirectoryApp? {
         AppDirectory.featured(shared: available, builtIn: AppsPage.builtIn, games: true, pictured: pictured)
     }
     var body: some View {
-        let top = featured
-        let games = AppDirectory.games(shared: available, builtIn: AppsPage.builtIn, featured: top, pictured: pictured)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                Text("Games").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                    .accessibilityAddTraits(.isHeader)
+        DirectoryScroll { proxy in
+            Text("Games").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+                .accessibilityAddTraits(.isHeader)
+            DirectorySearchView(directory: directory, scope: .games, bundled: MacGame.bundled,
+                                proxy: proxy, showingDetails: shown != nil, actionLabel: actionLabel,
+                                busy: busy, open: { shown = $0 }, act: act) {
+                let top = featured
+                let games = AppDirectory.games(shared: available, builtIn: AppsPage.builtIn, featured: top, pictured: pictured)
                 if let top {
                     FeaturedApp(app: top, action: actionLabel(top), busy: busy(top), open: { shown = top }, act: { act(top) })
                         .padding(.top, Phi.s21)
@@ -55,15 +54,7 @@ struct GamesPage: View {
                 DirectoryPosterGrid(items: games, identifier: "games.poster", actionLabel: actionLabel,
                                     busy: busy, open: { shown = $0 }, act: act)
             }
-            .padding(.top, Phi.s55)
-            .padding(.bottom, Phi.s89)
-            .padding(.horizontal, textInset)
-            .frame(maxWidth: Violet.column, alignment: .leading)
-            .padding(.horizontal, 32)
-            .frame(maxWidth: .infinity)
         }
-        .scrollIndicators(.never)
-        .background(Violet.ground)
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
         .task(id: installed) { await install.refreshInventory() }
         .task { await directory.refreshWhileVisible() }
