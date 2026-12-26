@@ -828,8 +828,8 @@ def refresh_python_api(files):
 
 
 def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False, board=None):
-    """compress=True writes "VGZ1", the gzip length, then the gzip of the
-    archive (the handset carries it compressed in its boot image's ramdisk).
+    """compress=True writes the handset ramdisk, VLZ1 on AArch64 Pure
+    and VGZ1 (gzip) on the other targets.
     `arch` is the programs' architecture: VIOLET_ARCH (aarch64) unless given.
     `board` ("play" or "pure", else VIOLET_WHATS_NEW_BOARD) is the handset whose features of
     "What's new" are packed; without one the notes are packed whole (QEMU)."""
@@ -1103,8 +1103,24 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     for name, (data, mode) in sorted(files.items()):
         blob += entry(name, data, mode)
     blob += entry("TRAILER!!!", b"", 0)
+    out_bytes = encode_archive(blob, compress, arch, board)
+    if not out.is_file() or out.read_bytes() != out_bytes:
+        tmp_out = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+        tmp_out.write_bytes(out_bytes)
+        os.replace(tmp_out, out)
+    print(f"open apps image: {len(files)} files, {len(out_bytes)} bytes -> {out}")
+
+
+def encode_archive(blob, compress, arch, board):
+    """Encode the same, already release-checked CPIO for the selected boot path."""
     if len(blob) > LIMIT:
         raise SystemExit(f"open apps image is {len(blob)} bytes; the window holds {LIMIT}")
+    if compress and board == "pure" and arch == "aarch64":
+        import pure_initfs
+        try:
+            return pure_initfs.pack(blob)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     if compress:
         import gzip, struct
         try:
@@ -1115,12 +1131,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         except ModuleNotFoundError:
             packed = gzip.compress(bytes(blob), compresslevel=9, mtime=0)
         blob = b"VGZ1" + struct.pack("<I", len(packed)) + packed
-    out_bytes = bytes(blob)
-    if not out.is_file() or out.read_bytes() != out_bytes:
-        tmp_out = out.with_name(f".{out.name}.{os.getpid()}.tmp")
-        tmp_out.write_bytes(out_bytes)
-        os.replace(tmp_out, out)
-    print(f"open apps image: {len(files)} files, {len(out_bytes)} bytes -> {out}")
+    return bytes(blob)
 
 
 if __name__ == "__main__":
