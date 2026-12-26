@@ -15,14 +15,7 @@ use super::interactions::haptics::GAP;
 
 /// How strong a signal is, for the gap (haptics.js RANK); 0 for an unknown name.
 pub fn rank(kind: &str) -> u8 {
-    match kind {
-        "tick" => 1,
-        "press" => 2,
-        "commit" => 3,
-        "success" | "warning" => 4,
-        "error" => 5,
-        _ => 0,
-    }
+    crate::haptic::waveform(kind).map_or(0, |signal| signal.rank)
 }
 
 thread_local! {

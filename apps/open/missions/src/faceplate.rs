@@ -1593,6 +1593,7 @@ impl Face {
                     Target::BoardGrip => {
                         let to = down.pane_from + x - down.x - down.ox;
                         if let Some(b) = self.board.as_mut() {
+                            fp::back::detent(b.at.value, to, W);
                             b.at.set(if to < 0.0 { springs::rubberband(to, W) } else { to });
                         }
                         (true, None)
@@ -1600,6 +1601,7 @@ impl Face {
                     Target::DetailGrip => {
                         let to = down.pane_from + x - down.x - down.ox;
                         if let Some(d) = self.detail.as_mut() {
+                            fp::back::detent(d.at.value, to, W);
                             d.at.set(if to < 0.0 { springs::rubberband(to, W) } else { to });
                         }
                         (true, None)
@@ -1607,6 +1609,7 @@ impl Face {
                     Target::LaunchGrip => {
                         let to = down.pane_from + x - down.x - down.ox;
                         if let Some(l) = self.launch.as_mut() {
+                            fp::back::detent(l.at.value, to, W);
                             l.at.set(if to < 0.0 { springs::rubberband(to, W) } else { to });
                         }
                         (true, None)
@@ -1614,6 +1617,7 @@ impl Face {
                     Target::ProfileGrip => {
                         let to = down.pane_from + x - down.x - down.ox;
                         if let Some(p) = self.profile.as_mut() {
+                            fp::back::detent(p.at.value, to, W);
                             p.at.set(if to < 0.0 { springs::rubberband(to, W) } else { to });
                         }
                         (true, None)
@@ -1659,10 +1663,9 @@ impl Face {
                 match down.target {
                     Target::BoardGrip => {
                         // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
-                        let (gone, thrown) = self.board.as_ref().map_or((false, vx), |p| fp::back::release(&down.trail, p.at.value / W, W));
+                        let (gone, thrown) = self.board.as_ref().map_or((false, vx), |p| fp::back::finish(&down.trail, p.at.value / W, W));
                         if let Some(b) = self.board.as_mut() {
                             if gone {
-                                fp::feel::haptic("tick");
                                 b.leaving = true;
                                 b.send(W, thrown);
                             } else {
@@ -1672,10 +1675,9 @@ impl Face {
                     }
                     Target::DetailGrip => {
                         // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
-                        let (gone, thrown) = self.detail.as_ref().map_or((false, vx), |p| fp::back::release(&down.trail, p.at.value / W, W));
+                        let (gone, thrown) = self.detail.as_ref().map_or((false, vx), |p| fp::back::finish(&down.trail, p.at.value / W, W));
                         if let Some(d) = self.detail.as_mut() {
                             if gone {
-                                fp::feel::haptic("tick");
                                 d.leaving = true;
                                 d.send(W, thrown);
                             } else {
@@ -1685,10 +1687,9 @@ impl Face {
                     }
                     Target::LaunchGrip => {
                         // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
-                        let (gone, thrown) = self.launch.as_ref().map_or((false, vx), |p| fp::back::release(&down.trail, p.at.value / W, W));
+                        let (gone, thrown) = self.launch.as_ref().map_or((false, vx), |p| fp::back::finish(&down.trail, p.at.value / W, W));
                         if let Some(l) = self.launch.as_mut() {
                             if gone {
-                                fp::feel::haptic("tick");
                                 l.typing = false;
                                 l.leaving = true;
                                 l.send(W, thrown);
@@ -1699,10 +1700,9 @@ impl Face {
                     }
                     Target::ProfileGrip => {
                         // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
-                        let (gone, thrown) = self.profile.as_ref().map_or((false, vx), |p| fp::back::release(&down.trail, p.at.value / W, W));
+                        let (gone, thrown) = self.profile.as_ref().map_or((false, vx), |p| fp::back::finish(&down.trail, p.at.value / W, W));
                         if let Some(p) = self.profile.as_mut() {
                             if gone {
-                                fp::feel::haptic("tick");
                                 p.leaving = true;
                                 p.send(W, thrown);
                             } else {

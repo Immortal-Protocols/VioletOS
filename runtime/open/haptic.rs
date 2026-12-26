@@ -1,7 +1,7 @@
 //! The phone's motor, played for "haptic KIND" in /dev/violet/sys (apps/lib/violet/src/haptic.rs)
 //! and for the system's own moments (an application landing in its tile).
 //!
-//! The patterns are the design's (tokens::haptic: ms on, off, on ...), sent as they are. Power
+//! The patterns are shared with the app library (ms on, off, on ...). Power
 //! plays them (services/power/motor.rs, PM6125 GPIO9 on the handset) once it has checked, every
 //! boot, that the PMIC peripheral it would switch is that GPIO, and as its motor can (motor.rs
 //! `ERM`: the handset's eccentric-mass motor needs each pulse longer and each pause longer than
@@ -15,10 +15,9 @@
 //! when the key's question is still with Power does a haptic wait for that answer first, as every
 //! request on the lane does (mod.rs `key_settle`).
 //!
-//! The design's rule for signals close together (src/motion/haptics.js, os/interactions.js ›
-//! haptics.gap): never two within 40 ms, unless the later one is stronger (commit over press over
-//! tick). Beyond it, no more than sixty a second whatever the ranks. A pattern that is let
-//! through replaces one still playing (Power).
+//! A signal starts no sooner than 16 ms after the previous one, even if stronger. From
+//! 16 to 40 ms, only a stronger one plays (commit over press over tick). The sustained
+//! rate stays capped at sixty per second. Power replaces a pattern still playing.
 //!
 //! The first signal of a boot asks Power for the motor's state, once, and waits for the answer
 //! (a few hundred microseconds): the log then says whether the motor was found and what was read.
@@ -26,36 +25,27 @@
 //! Host tests: `rustc --edition=2021 --test -O runtime/open/haptic.rs` (the parts that call
 //! Runtime are left out of the test build).
 
-/// The pattern of a signal, ms on, off, on ... (tokens::haptic), or None for an unknown name.
+#[path = "../../apps/lib/violet/src/haptic/waveform.rs"]
+mod waveform;
+use waveform::waveform;
+
+/// Milliseconds on, off, on for a supported signal.
 pub fn pattern(kind: &str) -> Option<&'static [u16]> {
-    Some(match kind {
-        "tick" => &[4],
-        "press" => &[8],
-        "commit" => &[12],
-        "success" => &[10, 40, 10],
-        "warning" => &[20, 60, 20],
-        "error" => &[30, 40, 30, 40, 30],
-        _ => return None,
-    })
+    waveform(kind).map(|signal| signal.steps)
 }
 
-/// How strong a signal is, for the gap rule (src/motion/haptics.js RANK).
+/// Strength for the gap rule, or zero for an unknown signal.
 pub fn rank(kind: &str) -> u8 {
-    match kind {
-        "tick" => 1,
-        "press" => 2,
-        "commit" => 3,
-        "success" | "warning" => 4,
-        "error" => 5,
-        _ => 0,
-    }
+    waveform(kind).map_or(0, |signal| signal.rank)
 }
 
+/// Minimum interval between any two waveforms, across all apps and the system.
+const MIN_GAP_NS: u64 = 16_000_000;
 /// os/interactions.js › haptics.gap.
 pub const GAP_NS: u64 = 40_000_000;
 /// At most this many a second, sustained.
 pub const PER_SECOND: u64 = 60;
-/// A burst of this many may come together (each stronger than the last).
+/// Short-term allowance for the sustained rate, subject to the minimum interval.
 pub const BURST: u64 = 5;
 const INTERVAL_NS: u64 = 1_000_000_000 / PER_SECOND;
 
@@ -76,14 +66,15 @@ impl Limiter {
     /// Whether a signal of `rank` at `now_ns` is played (and counted).
     pub fn admit(&mut self, rank: u8, now_ns: u64) -> bool {
         if let Some(last) = self.last_ns {
-            if now_ns.saturating_sub(last) < GAP_NS && rank <= self.last_rank {
+            let elapsed = now_ns.saturating_sub(last);
+            if elapsed < MIN_GAP_NS || (elapsed < GAP_NS && rank <= self.last_rank) {
                 return false;
             }
         }
-        if self.due_ns > now_ns + (BURST - 1) * INTERVAL_NS {
+        if self.due_ns > now_ns.saturating_add((BURST - 1) * INTERVAL_NS) {
             return false;
         }
-        self.due_ns = self.due_ns.max(now_ns) + INTERVAL_NS;
+        self.due_ns = self.due_ns.max(now_ns).saturating_add(INTERVAL_NS);
         self.last_ns = Some(now_ns);
         self.last_rank = rank;
         true
@@ -326,20 +317,24 @@ mod tests {
     const MS: u64 = 1_000_000;
 
     #[test]
-    fn the_design_patterns() {
-        // tokens/motion.json › haptic, faceplate 6c4c3f4.
-        assert_eq!(pattern("tick"), Some(&[4][..]));
-        assert_eq!(pattern("press"), Some(&[8][..]));
-        assert_eq!(pattern("commit"), Some(&[12][..]));
-        assert_eq!(pattern("success"), Some(&[10, 40, 10][..]));
-        assert_eq!(pattern("warning"), Some(&[20, 60, 20][..]));
-        assert_eq!(pattern("error"), Some(&[30, 40, 30, 40, 30][..]));
-        assert_eq!(pattern("buzz"), None);
-        for k in ["tick", "press", "commit", "success", "warning", "error"] {
-            let p = pattern(k).unwrap();
-            assert!(p.len() <= 8 && p.len() % 2 == 1, "{k}: at most eight steps, ending on");
-            assert!(rank(k) > 0);
+    fn the_detents_reach_power_as_distinct_waveforms() {
+        for (kind, steps) in [
+            ("tick", &[4][..]),
+            ("snap", &[8]),
+            ("confirm", &[12]),
+            ("success", &[10, 40, 10]),
+            ("warning", &[20, 60, 20]),
+            ("error", &[30, 40, 30]),
+        ] {
+            let (value, data) = encode(pattern(kind).unwrap());
+            assert_eq!(value, 0xa00 | steps.len() as u32);
+            let mut expected = [0u8; 32];
+            for (i, &ms) in steps.iter().enumerate() {
+                expected[i * 2] = ms;
+            }
+            assert_eq!(data, expected, "{kind}");
         }
+        assert_eq!(waveform("buzz"), None);
         assert!(rank("tick") < rank("press") && rank("press") < rank("commit") && rank("commit") < rank("error"));
     }
 
@@ -361,11 +356,26 @@ mod tests {
         assert!(!l.admit(rank("tick"), 10 * MS), "a second tick 10 ms on");
         assert!(!l.admit(rank("tick"), 39 * MS));
         assert!(l.admit(rank("tick"), 40 * MS), "40 ms on");
-        assert!(l.admit(rank("commit"), 45 * MS), "stronger: through, and it replaces the tick");
-        assert!(!l.admit(rank("press"), 50 * MS), "weaker than the commit");
-        assert!(!l.admit(rank("commit"), 60 * MS), "as strong");
-        assert!(l.admit(rank("error"), 61 * MS));
-        assert!(l.admit(rank("press"), 101 * MS), "the gap after the error");
+        assert!(!l.admit(rank("commit"), 56 * MS - 1), "inside the minimum interval");
+        assert!(l.admit(rank("commit"), 56 * MS), "stronger at exactly 16 ms");
+        assert!(!l.admit(rank("press"), 72 * MS), "weaker than the commit");
+        assert!(!l.admit(rank("commit"), 80 * MS), "as strong");
+        assert!(l.admit(rank("error"), 81 * MS));
+        assert!(l.admit(rank("press"), 121 * MS), "the gap after the error");
+    }
+
+    #[test]
+    fn even_rising_bursts_start_only_one_pattern_per_16_ms() {
+        let mut limiter = Limiter::new();
+        let mut played = Vec::new();
+        for ms in 0..=64 {
+            for kind in ["tick", "snap", "confirm", "success", "error"] {
+                if limiter.admit(rank(kind), ms * MS) {
+                    played.push((ms, kind));
+                }
+            }
+        }
+        assert_eq!(played, [(0, "tick"), (16, "snap"), (32, "confirm"), (48, "success"), (64, "error")]);
     }
 
     #[test]

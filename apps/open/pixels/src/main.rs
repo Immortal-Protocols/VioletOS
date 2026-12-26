@@ -1057,6 +1057,7 @@ impl Icons {
                         self.pressed = None;
                         let to = from + (x - x0);
                         // to the left of its place it resists
+                        fp::back::detent(self.slide.value, to, W);
                         self.slide.set(if to < 0.0 { rubberband(to, W) } else { to.min(W) });
                         return true;
                     }
@@ -1120,10 +1121,9 @@ impl Icons {
                         // leaving at the finger's speed when that is the faster
                         // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back): where
                         // it is + 0.35 s of its speed and acceleration past half the width
-                        let (leaves, thrown) = fp::back::release(&self.trail, self.slide.value / W, W);
+                        let (leaves, thrown) = fp::back::finish(&self.trail, self.slide.value / W, W);
                         if leaves {
                             // let go far enough: the builder goes (pane.js)
-                            fp::feel::haptic("tick");
                             self.close_at(thrown);
                         } else {
                             self.slide.to(0.0, true, speed, Instant::now());

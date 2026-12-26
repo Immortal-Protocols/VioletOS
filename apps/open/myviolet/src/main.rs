@@ -954,6 +954,9 @@ impl Drag {
         let size = if self.down { violet::H } else { violet::W } as f32 / SCALE;
         let v = self.start / SCALE + along - ox;
         let v = if v < 0.0 { rubberband(v, size) } else { v };
+        if !self.down {
+            violet::faceplate::back::detent(self.at.unwrap_or(self.start), v * SCALE, violet::W as f32);
+        }
         self.at = Some(v * SCALE);
         self.at
     }
@@ -968,7 +971,7 @@ impl Drag {
             // (9 Dec) a page from the right: iOS's rule (faceplate interactions.swipeBack,
             // violet::faceplate::back)
             let w = violet::W as f32 / SCALE;
-            return violet::faceplate::back::release(&self.trail, at / SCALE / w, w);
+            return violet::faceplate::back::finish(&self.trail, at / SCALE / w, w);
         }
         let size = violet::H as f32 / SCALE;
         (at / SCALE + project(vy, gesture::DECELERATION_FAST) > size * push::DISMISS, vy)
@@ -1194,7 +1197,9 @@ fn main() {
                     drag = Drag::default();
                     let now = violet::frame::time();
                     if leave {
-                        fp::feel::haptic("tick");
+                        if down {
+                            fp::feel::haptic("tick");
+                        }
                         app.stack.pop();
                         app.fit(&f);
                         slide = Some(Slide::leave(at, speed * SCALE, down, now));

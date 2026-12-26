@@ -1121,6 +1121,7 @@ impl EdgeDrag {
         };
         let v = self.start / SCALE + dx - ox;
         let v = if v < 0.0 { rubberband(v, violet::W as f32 / SCALE) } else { v };
+        violet::faceplate::back::detent(self.at.unwrap_or(self.start), v * SCALE, violet::W as f32);
         self.at = Some(v * SCALE);
         self.at
     }
@@ -1131,7 +1132,7 @@ impl EdgeDrag {
         }
         // (9 Dec) iOS's rule (faceplate interactions.swipeBack, violet::faceplate::back)
         let w = violet::W as f32 / SCALE;
-        violet::faceplate::back::release(&self.trail, at / SCALE / w, w)
+        violet::faceplate::back::finish(&self.trail, at / SCALE / w, w)
     }
 }
 
@@ -1332,7 +1333,6 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                     edge = EdgeDrag::default();
                     let now = violet::frame::time();
                     if leave {
-                        fp::feel::haptic("tick");
                         app.stack.pop();
                         app.fit(&f);
                         slide = Some(Slide::leave(at, speed * SCALE, now));
