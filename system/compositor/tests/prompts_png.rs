@@ -5,6 +5,9 @@
 //!   rustc --edition=2021 --test -O --cfg band_over_app system/compositor/tests/prompts_png.rs -o build/tests/display/prompts
 //!   build/tests/display/prompts --ignored          (writes build/tests/display/prompt-pictures/*.ppm)
 //!
+//! Set VIOLET_NIGHT_LIGHT_PREVIEW to also write a separate, display-toned
+//! copy of each picture. See system/compositor/night_light.md.
+//!
 //! Under the prompt lies a stand-in for Studio's Home (white, its boxes #f0f0f0), the system
 //! font is src/glyphs.h, and the touch targets the prompt is drawn with are checked to be the
 //! ones its taps are judged by (trusted.rs `studio_rect`).
@@ -16,6 +19,8 @@ mod blit;
 mod display;
 #[path = "../gate.rs"]
 mod gate;
+#[path = "../night_light.rs"]
+mod night_light;
 #[path = "../planes.rs"]
 mod planes;
 #[path = "../scene.rs"]
@@ -72,10 +77,27 @@ impl Screen {
         Screen { px, font: font() }
     }
     fn save(&self, name: &str) {
+        self.write_ppm(name, |p| p);
+        if let Ok(request) = std::env::var("VIOLET_NIGHT_LIGHT_PREVIEW") {
+            let mut fields = request.split_whitespace();
+            let settings = fields.next().expect("night-light settings").parse().expect("night-light settings");
+            let second = fields.next().and_then(night_light::clock).expect("night-light preview time HH:MM");
+            let lux = fields.next().map(|s| s.parse().expect("night-light preview lux"));
+            assert!(fields.next().is_none(), "unexpected night-light preview field");
+            let mut ambient = night_light::Ambient::default();
+            // Show a steady reading in a still picture. The clock is fixed.
+            for _ in 0..180 { ambient.sample(settings, second, 1000, lux); }
+            let tone = ambient.sample(settings, second, 0, lux);
+            self.write_ppm(&format!("{name}-night"), |p| tone.pixel(p));
+        }
+    }
+
+    fn write_ppm(&self, name: &str, output: impl Fn(u32) -> u32) {
         let dir = std::path::Path::new("build/tests/display/prompt-pictures");
         std::fs::create_dir_all(dir).unwrap();
         let mut out = format!("P6\n{W} {H}\n255\n").into_bytes();
         for &p in &self.px[..PIXELS] {
+            let p = output(p);
             out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
         }
         std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
