@@ -46,8 +46,6 @@ const LEVEL: Color = 0xFFA6A6A6;
 /// The name of a page: its line's top, on the first page and on a page of its own.
 const NAME_ROOT: f32 = 60.0;
 const NAME_PAGE: f32 = 92.0;
-/// The foot of the band (the status bar): what scrolls on the first page is seen under it.
-pub const BAND_FOOT: f32 = 52.0;
 /// The search field of the first page.
 pub const SEARCH_Y: f32 = 122.0;
 /// Where what scrolls begins: 24 under the search field, 32 under a page's name.

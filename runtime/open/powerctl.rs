@@ -47,6 +47,23 @@ use super::request_with;
 use crate::protocol::*;
 use alloc::string::String;
 
+#[path = "../../services/power/cell.rs"]
+mod cell;
+
+/// Decode one GET POWER sample as (percent, measured millivolts). Moto G Pure
+/// flags the raw voltage in value. Fogona supplies a gauge percentage and
+/// millivolts in arg. QEMU uses arg for sleep state and has no voltage sensor.
+pub(super) fn battery(sample: &Message) -> (Option<u32>, Option<u32>) {
+    if sample.op != OK { return (None, None); }
+    if sample.arg & POWER_MILLIVOLTS != 0 {
+        let percent = cell::percent_from_millivolts(sample.value);
+        return (percent, percent.map(|_| sample.value));
+    }
+    let percent = (sample.value <= 100).then_some(sample.value);
+    let mv = (2500..=5000).contains(&sample.arg).then_some(sample.arg);
+    (percent, mv)
+}
+
 /// An app's lock lapses this long after it was last taken with the screen
 /// on (policy::APP_LOCK_MS); Power's OK says when exactly.
 pub const LAPSE_NS: u64 = 600_000_000_000;
