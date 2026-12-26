@@ -1424,6 +1424,17 @@ impl Runtime {
                 String::from(if saved { "ok\n" } else { "error not saved\n" })
             }
             ("lock", _) => ok(call(Message::new(EXECUTE, SCREEN_LOCK, 0)).arg == 1),
+            ("controls", _) => sysui::controls(
+                line, self.wifi.linked(), super::hci::up(), VOLUME_MAX,
+                |level| {
+                    let r = super::request(if level.is_some() { EXECUTE } else { GET }, VOLUME, level.unwrap_or(0));
+                    (r.op == OK).then_some(r.value)
+                },
+                |pct| {
+                    let r = call(Message::new(EXECUTE, SCREEN_BRIGHTNESS, pct.unwrap_or(u32::MAX)));
+                    (r.op == OK).then_some(r.arg)
+                },
+            ),
             ("brightness", None) => {
                 let r = call(Message::new(EXECUTE, SCREEN_BRIGHTNESS, u32::MAX));
                 alloc::format!("{}\n", r.arg)

@@ -12,6 +12,46 @@ extern crate alloc;
 mod sysui;
 use sysui::*;
 
+#[test]
+fn quick_controls_are_only_for_uncovered_home_and_expose_no_radio_commands() {
+    let home = Caller { front: true, home: true, system: true, ..Caller::default() };
+    for arg in [None, Some("mute"), Some("brightness")] {
+        assert!(may("controls", arg, &home).is_ok());
+        for other in [
+            Caller { front: false, ..home }, Caller { covered: true, ..home },
+            Caller { locked: true, ..home }, Caller { usb: true, ..home },
+            Caller { home: false, ..home }, Caller { front: true, ..Caller::default() },
+        ] {
+            assert!(may("controls", arg, &other).is_err());
+        }
+    }
+    for line in ["controls wifi off", "controls bluetooth on", "controls mute 0", "controls mute 16",
+                 "controls brightness 4", "controls brightness 101", "controls brightness 20 extra"] {
+        assert!(controls(line, true, false, 15, |_| panic!("volume"), |_| panic!("display")).starts_with("error"));
+    }
+}
+
+#[test]
+fn quick_controls_use_the_current_level_and_report_the_hardware_reply() {
+    let mut calls = Vec::new();
+    let mut live = 11;
+    let mut audio = |set| {
+        calls.push(set);
+        if let Some(v) = set { live = v; }
+        Some(live)
+    };
+    assert_eq!(controls("controls", true, false, 15, &mut audio, |_| Some(60)),
+        "wifi=1 bluetooth=0 volume=11 brightness=60\n");
+    assert_eq!(controls("controls mute 8", true, false, 15, &mut audio, |_| panic!()), "volume=0 restore=11\n");
+    assert_eq!(controls("controls mute 11", true, false, 15, &mut audio, |_| panic!()), "volume=11 restore=11\n");
+    assert_eq!(calls, [None, None, Some(0), None, Some(11)]);
+    assert_eq!(controls("controls brightness 37", false, true, 15, |_| panic!(), |p| {
+        assert_eq!(p, Some(37)); Some(35)
+    }), "brightness=35\n");
+    assert_eq!(controls("controls", false, true, 15, |_| None, |_| None), "wifi=0 bluetooth=1 volume=- brightness=-\n");
+    assert!(controls("controls mute 8", false, true, 15, |_| None, |_| panic!()).starts_with("error"));
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
