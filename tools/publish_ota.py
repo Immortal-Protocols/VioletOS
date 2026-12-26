@@ -150,11 +150,22 @@ def image_commit(image: bytes) -> str | None:
     """The source commit a built image embeds, or None.
 
     tools/build_initfs.py writes it to etc/violet-commit in the initfs (system
-    v17 and later). A handset image carries the initfs as "VGZ1", the gzip
-    length, then the gzip of the cpio archive; other images carry the archive
-    as it is.
+    v17 and later). A handset carries a compressed VGZ1 or VLZ1 ramdisk.
+    Other images carry the archive as it is.
     """
     found = _cpio_commit(image)
+    at = image.find(b"VLZ1")
+    while found is None and at >= 0:
+        import pure_initfs
+        # The kernel can contain the magic too. Exclude Android's padding
+        # and continue searching if this isn't a complete, valid ramdisk.
+        length = int.from_bytes(image[at + 4:at + 8], "little") + pure_initfs.HEADER.size
+        if length <= pure_initfs.MAX_PACKED and at + length <= len(image):
+            try:
+                found = _cpio_commit(pure_initfs.unpack(image[at:at + length]))
+            except ValueError:
+                pass
+        at = image.find(b"VLZ1", at + 1)
     at = image.find(b"VGZ1")
     while found is None and at >= 0:
         if image[at + 8:at + 10] == b"\x1f\x8b" and len(image) >= at + 8:

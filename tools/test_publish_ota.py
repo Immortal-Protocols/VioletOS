@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "image/packages"))
 import publish_ota  # noqa: E402
+import pure_initfs  # noqa: E402
 import sign  # noqa: E402
 
 # Kept so a mock can copy its shape while Publish replaces the name in publish_ota.
@@ -151,6 +152,16 @@ class Names(unittest.TestCase):
 
 
 class ImageCommit(unittest.TestCase):
+    def test_pure_ramdisk_commit_skips_stray_magic_and_invalid_streams(self):
+        invalid = bytearray(pure_initfs.pack(initfs(OTHER)))
+        invalid[12] ^= 1
+        decoys = (b"VLZ1" + struct.pack("<I", 0xffffffff) + invalid
+                  + pure_initfs.pack(initfs()) + b"VLZ1")
+        self.assertIsNone(publish_ota.image_commit(decoys))
+        for ramdisk in (pure_initfs.pack(initfs(IMAGE)), vgz1(initfs(IMAGE))):
+            image = b"ANDROID!" + bytes(4088) + decoys + ramdisk + bytes(4096)
+            self.assertEqual(publish_ota.image_commit(image), IMAGE)
+
     def test_commit_is_read_from_the_compressed_initfs_of_a_boot_image(self):
         image = b"ANDROID!" + bytes(4088) + b"kernel" * 100 + bytes(8) + vgz1(initfs(IMAGE)) + bytes(123)
         self.assertEqual(publish_ota.image_commit(image), IMAGE)

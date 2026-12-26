@@ -316,7 +316,7 @@ def build(out, stock_path, probe_stage=None):
     verified = [str(out / "verify-crypto.o"), str(build_crypto(REPO, out, common)[1])]
     (out / "loader.json").write_text(json.dumps({"defines": defines, "cc": str(cc), "verified": verified}) + "\n")
 
-    # The open apps for aarch64 Linux (the handset's set), gzip in the ramdisk.
+    # The open apps for aarch64 Linux (the handset's set), VLZ1 in the ramdisk.
     from build_initfs import main as build_initfs, HANDSET_SKIP
     build_initfs(out / "initfs.cpio", bundle_python=True, compress=True, skip=HANDSET_SKIP, arch=ARCH, board="pure")
     sys.path.insert(0, str(HERE))
