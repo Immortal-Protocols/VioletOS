@@ -1,16 +1,22 @@
 //! The connection to the relay: a WebSocket client (ws:// or wss:// with
 //! rustls) on its own thread that reconnects by itself, with waits growing
 //! from 1 to 30 seconds, until the app drops its sender.
+use crate::{handoff::{self,Heartbeat,Stability,Step},voice_path};
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SendError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+// Twelve 40 ms mic chunks, even if the transport is blocked on a dial.
+const MAX_AUDIO: usize = 12;
+
 struct QueueState {
     high: VecDeque<Vec<u8>>,
+    audio: VecDeque<(Instant,Vec<u8>)>,
     low: VecDeque<Vec<u8>>,
     nudged: bool,
     tx_closed: bool,
@@ -21,6 +27,10 @@ struct Queue {
     state: Mutex<QueueState>,
     cv: Condvar,
     queued: AtomicUsize,
+    live: AtomicBool,
+    mobile: AtomicBool,
+    mic_enabled: AtomicBool,
+    audio_epoch: AtomicUsize,
 }
 
 impl Queue {
@@ -28,6 +38,7 @@ impl Queue {
         Arc::new(Self {
             state: Mutex::new(QueueState {
                 high: VecDeque::new(),
+                audio: VecDeque::new(),
                 low: VecDeque::new(),
                 nudged: false,
                 tx_closed: false,
@@ -35,7 +46,26 @@ impl Queue {
             }),
             cv: Condvar::new(),
             queued: AtomicUsize::new(0),
+            live: AtomicBool::new(false),
+            mobile: AtomicBool::new(false),
+            mic_enabled: AtomicBool::new(false),
+            audio_epoch: AtomicUsize::new(0),
         })
+    }
+
+    fn voice(&self, live: bool, muted: bool) {
+        self.live.store(live, Ordering::Release);
+        let enabled = live && !muted;
+        if self.mic_enabled.swap(enabled, Ordering::AcqRel) && !enabled {
+            self.clear_audio();
+        }
+    }
+
+    fn clear_audio(&self) {
+        let mut s = self.state.lock().unwrap();
+        self.audio_epoch.fetch_add(1, Ordering::Release);
+        dec_queued(&self.queued, s.audio.len());
+        s.audio.clear();
     }
 
     fn push(&self, m: Vec<u8>, low_priority: bool) -> Result<(), SendError<Vec<u8>>> {
@@ -60,6 +90,7 @@ impl Queue {
 
 enum RecvItem {
     Msg(Vec<u8>),
+    Audio(Vec<u8>),
     Nudge,
 }
 
@@ -68,9 +99,17 @@ struct OutboxRx {
 }
 
 impl OutboxRx {
-    fn pop_locked(s: &mut QueueState) -> Option<RecvItem> {
+    fn live(&self) -> bool { self.queue.live.load(Ordering::Acquire) }
+
+    fn pop_locked(&self,s: &mut QueueState) -> Option<RecvItem> {
+        while s.audio.front().is_some_and(|(at,_)| !self.live() || at.elapsed() > handoff::FRESH_AUDIO) {
+            s.audio.pop_front();
+            self.dec_queued(1);
+        }
         if let Some(m) = s.high.pop_front() {
             Some(RecvItem::Msg(m))
+        } else if let Some((_,m)) = s.audio.pop_front() {
+            Some(RecvItem::Audio(m))
         } else if let Some(m) = s.low.pop_front() {
             Some(RecvItem::Msg(m))
         } else if s.nudged {
@@ -83,7 +122,7 @@ impl OutboxRx {
 
     fn try_recv(&self) -> Result<RecvItem, TryRecvError> {
         let mut s = self.queue.state.lock().unwrap();
-        if let Some(item) = Self::pop_locked(&mut s) {
+        if let Some(item) = self.pop_locked(&mut s) {
             Ok(item)
         } else if s.tx_closed {
             Err(TryRecvError::Disconnected)
@@ -96,7 +135,7 @@ impl OutboxRx {
         let mut s = self.queue.state.lock().unwrap();
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(item) = Self::pop_locked(&mut s) {
+            if let Some(item) = self.pop_locked(&mut s) {
                 return Ok(item);
             }
             if s.tx_closed {
@@ -142,6 +181,41 @@ pub struct Outbox {
 }
 
 impl Outbox {
+    pub fn mobile(&self) -> bool {
+        match &self.inner {
+            OutboxInner::Queue(q) => q.mobile.load(Ordering::Acquire),
+            #[cfg(test)]
+            OutboxInner::Channel { .. } => false,
+        }
+    }
+
+    pub fn voice(&self, live: bool, muted: bool) {
+        match &self.inner {
+            OutboxInner::Queue(q) => q.voice(live, muted),
+            #[cfg(test)]
+            OutboxInner::Channel { .. } => {}
+        }
+    }
+
+    pub fn send_audio(&self, m: Vec<u8>) {
+        match &self.inner {
+            OutboxInner::Queue(q) => {
+                let mut s = q.state.lock().unwrap();
+                if !s.rx_closed && q.mic_enabled.load(Ordering::Acquire) {
+                    if s.audio.len() == MAX_AUDIO {
+                        s.audio.pop_front();
+                        dec_queued(&q.queued,1);
+                    }
+                    q.queued.fetch_add(1,Ordering::Relaxed);
+                    s.audio.push_back((Instant::now(),m));
+                    q.cv.notify_one();
+                }
+            }
+            #[cfg(test)]
+            OutboxInner::Channel { .. } => { let _ = self.send(m); }
+        }
+    }
+
     pub fn send(&self, m: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
         self.enqueue(m, false)
     }
@@ -197,6 +271,7 @@ impl Drop for Outbox {
     fn drop(&mut self) {
         match &self.inner {
             OutboxInner::Queue(q) => {
+                q.voice(false, true);
                 if let Ok(mut s) = q.state.lock() {
                     s.tx_closed = true;
                     q.cv.notify_all();
@@ -227,23 +302,56 @@ pub enum Net {
     Message(Vec<u8>),
     /// Lost the relay; the text says why.
     Lost(String),
+    /// Only an established voice call may survive a local route interruption.
+    Interrupted,
 }
 
 /// The socket under TLS, written with plain write(): rustls writes records
 /// with writev, which Open Runtimes before November 2026 answered with EAGAIN
 /// on a blocking socket whose send ring was full.
-struct Sock(TcpStream);
+struct Sock {
+    tcp: TcpStream,
+    live: bool,
+    blocked: Option<Instant>,
+}
+
 impl Read for Sock {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        self.0.read(b)
+        self.tcp.read(b)
     }
 }
+
+// Open Runtime has a receive deadline but a blocking send on a full
+// ring can wait indefinitely. Bound just the live TLS writer. Retain the
+// deadline across retries if rustls buffered the record before flushing.
+fn voice_write(w: &mut impl Write, b: &[u8], blocked: &mut Option<Instant>) -> io::Result<usize> {
+    loop {
+        match w.write(b) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if blocked.get_or_insert_with(Instant::now).elapsed() >= handoff::STALL {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "voice send stalled"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => {
+                *blocked = None;
+                return result;
+            }
+        }
+    }
+}
+
 impl Write for Sock {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.0.write(b)
+        if !self.live { return self.tcp.write(b); }
+        self.tcp.set_nonblocking(true)?;
+        let result = voice_write(&mut self.tcp, b, &mut self.blocked);
+        self.tcp.set_nonblocking(false)?;
+        result
     }
+
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.tcp.flush()
     }
 }
 
@@ -308,17 +416,71 @@ fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "bad relay address")
 }
 
+#[derive(Clone)]
+struct Relay {
+    url: String,
+    mobile: bool,
+    return_default: Arc<AtomicBool>,
+}
+
+impl Relay {
+    fn new(url: String,mobile: bool) -> Self {
+        Self { url,mobile,return_default:Arc::new(AtomicBool::new(false)) }
+    }
+
+    fn watch(&self) {
+        if !self.mobile { return; }
+        let destination = Relay::new(self.url.clone(),false);
+        let flag = Arc::downgrade(&self.return_default);
+        // Validate only the same TLS endpoint. No room ID, request, message
+        // or mic data is sent, and there is no second relay registration.
+        std::thread::spawn(move || {
+            let mut stability = Stability::default();
+            loop {
+                std::thread::sleep(handoff::PROBE_GAP);
+                let Some(return_default) = flag.upgrade() else { return };
+                let paths = voice_path::paths();
+                let valid = paths.wifi && probe(&destination).is_ok() && voice_path::paths().wifi;
+                if !paths.cellular || stability.update(Instant::now(),valid) {
+                    return_default.store(true,Ordering::Release);
+                    return;
+                }
+            }
+        });
+    }
+
+    fn leave(&self, live: bool) -> bool {
+        self.mobile && (!live || self.return_default.load(Ordering::Acquire))
+    }
+}
+
+fn probe(relay: &Relay) -> io::Result<()> {
+    let mut stream = open_stream(relay,Duration::from_secs(2))?;
+    let Stream::Tls(t) = &mut stream else { return Err(bad()) };
+    while t.conn.is_handshaking() { t.conn.complete_io(&mut t.sock)?; }
+    Ok(())
+}
+
 /// A TCP (and, for https, TLS) connection to the relay.
-fn open_stream(url: &str, timeout: Duration) -> io::Result<Stream> {
-    let (secure, host, port, _) = split(url).ok_or_else(bad)?;
-    let sock = TcpStream::connect((host.as_str(), port))?;
+fn open_stream(url: &Relay, timeout: Duration) -> io::Result<Stream> {
+    let (secure, host, port, _) = split(&url.url).ok_or_else(bad)?;
+    let sock = if url.mobile {
+        voice_path::mobile(&host, port)?
+    } else if timeout <= handoff::STALL {
+        // The runtime returns a policy-checked stand-in for this hostname.
+        let addr = (host.as_str(), port).to_socket_addrs()?.next().ok_or_else(bad)?;
+        TcpStream::connect_timeout(&addr, timeout)?
+    } else {
+        TcpStream::connect((host.as_str(), port))?
+    };
     let _ = sock.set_nodelay(true);
     sock.set_read_timeout(Some(timeout))?;
     let _ = sock.set_write_timeout(Some(timeout));
     Ok(if secure {
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| bad())?;
         let conn = rustls::ClientConnection::new(tls(), name).map_err(io::Error::other)?;
-        Stream::Tls(Box::new(rustls::StreamOwned::new(conn, Sock(sock))))
+        let tcp = Sock { tcp: sock, live: timeout <= handoff::STALL, blocked: None };
+        Stream::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
     } else {
         Stream::Plain(sock)
     })
@@ -327,9 +489,10 @@ fn open_stream(url: &str, timeout: Duration) -> io::Result<Stream> {
 /// A relay that refused the WebSocket upgrade (a proxy in front of it).
 const REFUSED: &str = "relay refused";
 
-fn connect(url: &str, path: &str) -> io::Result<Stream> {
-    let (_, host, _, base) = split(url).ok_or_else(bad)?;
-    let mut s = open_stream(url, Duration::from_secs(15))?;
+fn connect(url: &Relay, path: &str, live: bool) -> io::Result<Stream> {
+    let (_, host, _, base) = split(&url.url).ok_or_else(bad)?;
+    let timeout = if live { handoff::STALL } else { Duration::from_secs(15) };
+    let mut s = open_stream(url, timeout)?;
     let key = crate::secure::b64url(&crate::secure::random::<16>()).replace('-', "+").replace('_', "/");
     let req = format!(
         "GET {base}{path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}==\r\nSec-WebSocket-Version: 13\r\nUser-Agent: VioletOS-Agent/1\r\n\r\n"
@@ -423,16 +586,19 @@ impl Frames {
 }
 
 /// One connection, until it fails or the app hangs up (Ok).
-fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> io::Result<()> {
-    let mut s = connect(url, path)?;
+fn session(url: &Relay, path: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> io::Result<()> {
+    let mut s = connect(url, path, outgoing.live())?;
     set_timeout(&s, Duration::from_millis(10));
     if events.send(Net::Connected).is_err() {
         return Ok(());
     }
     let mut frames = Frames::default();
     let mut buf = vec![0u8; 32 << 10];
+    let mut heartbeat = Heartbeat::default();
+    url.watch();
     let (mut pinged, mut heard) = (Instant::now(), Instant::now());
     loop {
+        if let Stream::Tls(t) = &mut s { t.sock.live = outgoing.live(); }
         match s.read(&mut buf) {
             Ok(0) => return Err(io::Error::other("relay closed the connection")),
             Ok(n) => {
@@ -444,6 +610,10 @@ fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> 
                         1 if data.windows(6).any(|w| w == b"\"down\"") => Net::PeerDown,
                         2 => Net::Message(data),
                         8 => return Err(io::Error::other("relay closed the connection")),
+                        10 if data == b"voice" => {
+                            heartbeat.pong();
+                            continue;
+                        }
                         9 => {
                             s.write_all(&frame(10, &data))?;
                             continue;
@@ -458,12 +628,22 @@ fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> 
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
             Err(e) => return Err(e),
         }
+        if url.leave(outgoing.live()) { return Err(io::Error::other("return to default route")); }
         let mut wrote = false;
+        match heartbeat.poll(Instant::now(),outgoing.live()) {
+            Step::Ping => {
+                s.write_all(&frame(9,b"voice"))?;
+                wrote = true;
+            }
+            Step::Retry => return Err(io::Error::other("voice relay stalled")),
+            Step::Wait => {}
+        }
         let mut drained = 0usize;
-        loop {
+        // Return to the read and heartbeat checks even with a busy outbox.
+        while drained < 32 {
             match outgoing.try_recv() {
                 Ok(RecvItem::Nudge) => continue,
-                Ok(RecvItem::Msg(m)) => {
+                Ok(RecvItem::Msg(m) | RecvItem::Audio(m)) => {
                     drained += 1;
                     if let Err(e) = s.write_all(&frame(2, &m)) {
                         outgoing.dec_queued(drained);
@@ -479,7 +659,7 @@ fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> 
                 }
             }
         }
-        if pinged.elapsed() > Duration::from_secs(20) {
+        if !outgoing.live() && pinged.elapsed() > Duration::from_secs(20) {
             s.write_all(&frame(9, b"violet"))?;
             pinged = Instant::now();
             wrote = true;
@@ -500,7 +680,7 @@ fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> 
 fn set_timeout(s: &Stream, d: Duration) {
     let t = match s {
         Stream::Plain(t) => t,
-        Stream::Tls(t) => &t.get_ref().0,
+        Stream::Tls(t) => &t.get_ref().tcp,
     };
     let _ = t.set_read_timeout(Some(d));
     let _ = t.set_write_timeout(Some(d));
@@ -516,7 +696,7 @@ struct KeptConn {
 }
 
 /// One HTTP request on a kept-alive connection (reopened when the server closes it).
-fn http(conn: &mut Option<KeptConn>, url: &str, timeout: Duration, method: &str, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+fn http(conn: &mut Option<KeptConn>, url: &Relay, timeout: Duration, method: &str, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
     let started = Instant::now();
     if conn.as_ref().is_some_and(|c| c.last_used.elapsed() >= IDLE_KEEPALIVE) {
         *conn = None;
@@ -526,8 +706,8 @@ fn http(conn: &mut Option<KeptConn>, url: &str, timeout: Duration, method: &str,
         .map_err(|e| io::Error::new(e.kind(), format!("{method} after {} ms ({}): {e}", started.elapsed().as_millis(), if fresh { "new" } else { "kept" })))
 }
 
-fn http_once(conn: &mut Option<KeptConn>, url: &str, timeout: Duration, method: &str, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
-    let (_, host, _, base) = split(url).ok_or_else(bad)?;
+fn http_once(conn: &mut Option<KeptConn>, url: &Relay, timeout: Duration, method: &str, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    let (_, host, _, base) = split(&url.url).ok_or_else(bad)?;
     let fresh = conn.is_none();
     let t0 = Instant::now();
     if fresh {
@@ -545,6 +725,7 @@ fn http_once(conn: &mut Option<KeptConn>, url: &str, timeout: Duration, method: 
         set_timeout(&c.stream, timeout);
     }
     let s = &mut conn.as_mut().unwrap().stream;
+    if let Stream::Tls(t) = s { t.sock.live = timeout == handoff::STALL; }
     let head = format!(
         "{method} {base}{path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nUser-Agent: VioletOS-Agent/1\r\n\r\n",
         body.len()
@@ -553,14 +734,14 @@ fn http_once(conn: &mut Option<KeptConn>, url: &str, timeout: Duration, method: 
     if let Err(e) = sent {
         *conn = None;
         // A kept-alive connection the server dropped: try once more on a new one.
-        return if fresh { Err(e) } else { http_once(conn, url, timeout, method, path, body) };
+        return if fresh || timeout == handoff::STALL { Err(e) } else { http_once(conn, url, timeout, method, path, body) };
     }
     let mut head = Vec::new();
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
         match s.read(&mut b) {
             Ok(1) => head.push(b[0]),
-            Ok(_) if head.is_empty() && !fresh => {
+            Ok(_) if head.is_empty() && !fresh && timeout != handoff::STALL => {
                 *conn = None;
                 return http_once(conn, url, timeout, method, path, body);
             }
@@ -572,7 +753,7 @@ fn http_once(conn: &mut Option<KeptConn>, url: &str, timeout: Duration, method: 
                 *conn = None;
                 let e = io::Error::new(e.kind(), format!("reply, {} ms in: {e}", t0.elapsed().as_millis()));
                 // A kept-alive connection a proxy dropped without a word: once more on a new one.
-                return if fresh { Err(e) } else { http_once(conn, url, timeout, method, path, body) };
+                return if fresh || timeout == handoff::STALL { Err(e) } else { http_once(conn, url, timeout, method, path, body) };
             }
         }
         if head.len() > 16384 {
@@ -616,25 +797,29 @@ const BATCH: Duration = Duration::from_millis(20);
 /// The relay over plain HTTP, for proxies that refuse WebSockets (a Chariot's):
 /// messages go up in POSTs, one at a time with what queued meanwhile, and come down in GETs the relay
 /// holds for up to 8 seconds, on a thread of their own.
-fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> io::Result<()> {
+fn poll_session(url: &Relay, room: &str, role: &str, events: &Sender<Net>, outgoing: &OutboxRx) -> io::Result<()> {
     let id = crate::secure::hex(&crate::secure::random::<8>());
     let send_path = format!("/v1/send/{room}?role={role}&id={id}");
     let recv_path = format!("/v1/recv/{room}?role={role}&id={id}");
     let mut up: Option<KeptConn> = None;
-    http(&mut up, url, Duration::from_secs(15), "POST", &send_path, &[])?;
+    let timeout = if outgoing.live() { handoff::STALL } else { Duration::from_secs(15) };
+    let (status, _) = http(&mut up, url, timeout, "POST", &send_path, &[])?;
+    if status != 200 { return Err(io::Error::other(format!("relay answered {status}"))); }
     if events.send(Net::Connected).is_err() {
         return Ok(());
     }
+    url.watch();
     let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let failure = Arc::new(std::sync::Mutex::new(None::<String>));
     {
-        let (url, events, alive, failure) = (url.to_string(), events.clone(), alive.clone(), failure.clone());
+        let (url, events, alive, failure) = (url.clone(), events.clone(), alive.clone(), failure.clone());
         std::thread::spawn(move || {
             let mut down: Option<KeptConn> = None;
             let mut misses = 0;
             while alive.load(std::sync::atomic::Ordering::Relaxed) {
                 match http(&mut down, &url, Duration::from_secs(15), "GET", &recv_path, &[]) {
                     Ok((200, data)) => {
+                        if !alive.load(Ordering::Acquire) { return; }
                         misses = 0;
                         for (op, m) in poll_frames(&data) {
                             let e = match op {
@@ -672,12 +857,18 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
             alive.store(false, std::sync::atomic::Ordering::Relaxed);
         });
     }
+    let mut posted = Instant::now();
     let result = loop {
+        if url.leave(outgoing.live()) { break Err(io::Error::other("return to default route")); }
         if !alive.load(std::sync::atomic::Ordering::Relaxed) {
             let why = failure.lock().unwrap().take().unwrap_or_else(|| "relay lost".into());
             break Err(io::Error::other(why));
         }
+        let epoch = outgoing.queue.audio_epoch.load(Ordering::Acquire);
+        let mut audio = Vec::new();
         let first = match outgoing.recv_timeout(Duration::from_millis(200)) {
+            Ok(RecvItem::Audio(m)) => { audio.push(0..5 + m.len()); m }
+            Err(RecvTimeoutError::Timeout) if outgoing.live() && posted.elapsed()>=handoff::HEARTBEAT => Vec::new(),
             Ok(RecvItem::Nudge) => continue,
             Ok(RecvItem::Msg(m)) => m,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -704,20 +895,31 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
         while batch.len() < 256 << 10 {
             match outgoing.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(RecvItem::Msg(m)) => add(&mut batch, &mut batch_msgs, &m),
+                Ok(RecvItem::Audio(m)) => {
+                    let start = batch.len();
+                    add(&mut batch, &mut batch_msgs, &m);
+                    audio.push(start..batch.len());
+                }
                 Ok(RecvItem::Nudge) => continue,
                 Err(_) => break,
             }
+        }
+        // A mute, End or route loss can race the 20 ms batch window.
+        // Keep control frames, even when they share a batch with stale mic data.
+        if epoch != outgoing.queue.audio_epoch.load(Ordering::Acquire) {
+            for range in audio.drain(..).rev() { batch.drain(range); }
         }
         // Only a 200 delivered the batch: a Chariot's front end answers 503 now
         // and then, and a batch taken as sent then (an install's answer) is lost.
         let mut tries = 0;
         let sent = loop {
-            let e = match http(&mut up, url, Duration::from_secs(6), "POST", &send_path, &batch) {
+            let timeout = if !audio.is_empty() || outgoing.live() { handoff::STALL } else { Duration::from_secs(6) };
+            let e = match http(&mut up, url, timeout, "POST", &send_path, &batch) {
                 Ok((200, _)) => break Ok(()),
                 Ok((code, _)) => io::Error::other(format!("relay answered {code}")),
                 Err(e) => e,
             };
-            if tries >= 5 {
+            if !audio.is_empty() || outgoing.live() || tries >= 5 {
                 break Err(e);
             }
             tries += 1;
@@ -725,6 +927,7 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
             println!("agent: relay: {e}; again");
             std::thread::sleep(Duration::from_millis(300 * tries));
         };
+        posted = Instant::now();
         outgoing.dec_queued(batch_msgs);
         if let Err(e) = sent {
             break Err(e);
@@ -742,12 +945,16 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
         let path = format!("/v1/pipe/{}?role={role}", crate::secure::hex(&room));
         let mut wait = Duration::from_secs(1);
         let mut polling = false;
+        let mut mobile = false;
         loop {
             let started = Instant::now();
+            mobile &= rx.live();
+            rx.queue.mobile.store(mobile, Ordering::Release);
+            let destination = Relay::new(url.clone(), mobile);
             let r = if polling {
-                poll_session(&url, &crate::secure::hex(&room), role, &events, &rx)
+                poll_session(&destination, &crate::secure::hex(&room), role, &events, &rx)
             } else {
-                session(&url, &path, &events, &rx)
+                session(&destination, &path, &events, &rx)
             };
             let net_down = match r {
                 Ok(()) => return,
@@ -758,7 +965,17 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
                 }
                 Err(e) => {
                     let down = e.raw_os_error() == Some(101) || e.kind() == io::ErrorKind::NetworkUnreachable;
-                    if events.send(Net::Lost(e.to_string())).is_err() {
+                    let loss = if rx.live() {
+                        rx.queue.mic_enabled.store(false, Ordering::Release);
+                        rx.queue.clear_audio();
+                        let tls = split(&url).is_some_and(|(tls,_,_,_)|tls);
+                        mobile = voice_path::paths().try_mobile(true,tls,mobile);
+                        Net::Interrupted
+                    } else {
+                        mobile = false;
+                        Net::Lost(e.to_string())
+                    };
+                    if events.send(loss).is_err() {
                         return;
                     }
                     down
@@ -771,7 +988,7 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
                 wait = wait.min(Duration::from_secs(2));
             }
             // Wait, but notice the app hanging up (or an empty nudge to retry right away).
-            let until = Instant::now() + wait;
+            let until = Instant::now() + if rx.live() { Duration::from_millis(300) } else { wait };
             let mut nudged = false;
             while Instant::now() < until {
                 match rx.recv_timeout(Duration::from_millis(200)) {
@@ -779,7 +996,7 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
                         nudged = true;
                         break;
                     }
-                    Ok(RecvItem::Msg(_)) => rx.dec_queued(1), // nothing to send to while offline
+                    Ok(RecvItem::Msg(_) | RecvItem::Audio(_)) => rx.dec_queued(1), // nothing to send to while offline
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -814,6 +1031,57 @@ mod tests {
         f.buf.extend_from_slice(b"hi");
         assert_eq!(f.next().unwrap(), (1, b"hi".to_vec()));
     }
+    #[test]
+    fn voice_handoff_full_tls_send_ring_times_out_without_replaying() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(io::ErrorKind::WouldBlock.into()) }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let mut blocked = Some(Instant::now() - handoff::STALL);
+        for _ in 0..2 {
+            let error = voice_write(&mut Full, b"old", &mut blocked).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        }
+        let mut writer = Vec::new();
+        assert_eq!(voice_write(&mut writer, b"fresh", &mut blocked).unwrap(), 5);
+        assert_eq!(writer, b"fresh");
+        assert!(blocked.is_none());
+    }
+
+    #[test]
+    fn voice_handoff_audio_expires_and_never_survives_a_mute_or_route_change() {
+        let q=Queue::new();
+        let out=Outbox { inner:OutboxInner::Queue(Arc::clone(&q)) };
+        let rx=OutboxRx {queue:Arc::clone(&q)};
+        out.voice(true,false);
+        for i in 0..100 { out.send_audio(vec![i]); }
+        assert_eq!(out.queued(),MAX_AUDIO);
+        assert!(matches!(rx.try_recv(),Ok(RecvItem::Audio(m)) if m==[88]));
+        rx.dec_queued(1);
+        q.clear_audio();
+        out.send_audio(vec![1]);
+        q.state.lock().unwrap().audio[0].0 -= Duration::from_secs(1);
+        assert!(matches!(rx.try_recv(),Err(TryRecvError::Empty)));
+        out.send_audio(vec![2]);
+        out.voice(true,true);
+        out.send_audio(vec![99]);
+        assert_eq!(out.queued(),0);
+        q.mobile.store(true, Ordering::Release);
+        assert!(out.mobile());
+        out.voice(true,false);
+        out.send_audio(vec![3]);
+        out.send(b"control".to_vec()).unwrap();
+        q.clear_audio();
+        assert!(matches!(rx.try_recv(),Ok(RecvItem::Msg(m)) if m == b"control"));
+        assert!(matches!(rx.try_recv(),Err(TryRecvError::Empty)));
+        out.send_audio(vec![4]);
+        assert!(matches!(rx.try_recv(),Ok(RecvItem::Audio(m)) if m==[4]));
+        out.voice(false,true);
+        out.send_audio(vec![5]);
+        assert!(matches!(rx.try_recv(),Err(TryRecvError::Empty)));
+    }
+
     #[test]
     fn outbox_tracks_queued_depth_and_ignores_nudges() {
         let (tx, rx) = std::sync::mpsc::channel();

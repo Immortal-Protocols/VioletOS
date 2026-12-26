@@ -160,6 +160,8 @@ pub const CMD_LISTEN: u32 = 4;
 /// address in 13; FAILED with EAGAIN when none is waiting, EINVAL when word 5
 /// is not that owner's listener.
 pub const CMD_ACCEPT: u32 = 5;
+/// An ordinary policy-checked TCP connect bound to an existing mobile bearer.
+pub const CMD_VOICE_CELL: u32 = 6;
 /// The largest UDP payload an app can send.
 pub const MAX_DATAGRAM: usize = 1472;
 pub const IDLE: u32 = 0;
@@ -240,6 +242,8 @@ pub fn close(slot: usize) {
     // for sending, so the server sends them, then FIN), or after LINGER_NS
     // (linger_tick). As on Linux, `send` then `close` (or exit) delivers
     // what was sent, a datagram included.
+    // CMD_VOICE_CELL deliberately does not linger. Once the call leaves
+    // that path, queued speech must never be drained onto a later route.
     let stream = matches!(get(slot, 1), CMD_CONNECT | CMD_ACCEPT);
     let state = get(slot, 3);
     let stream_active = stream && matches!(state, OPEN | PEER_CLOSED);
@@ -388,6 +392,9 @@ impl Net {
     }
     /// Start a connection for an app (`owner` is its pid, `apps` how many
     /// apps can run at once); returns the slot.
+    pub fn voice_cell_for(&mut self, owner: u32, apps: usize, ip: u32, port: u16) -> Result<usize, i32> {
+        self.start(owner, apps, CMD_VOICE_CELL, ip, port)
+    }
     pub fn connect_for(&mut self, owner: u32, apps: usize, ip: u32, port: u16) -> Result<usize, i32> {
         self.start(owner, apps, CMD_CONNECT, ip, port)
     }
@@ -417,7 +424,7 @@ impl Net {
         }
         let mut name = [0u8; NAME];
         // Only a connect's word 5 is an address (a listen's is its backlog, an accept's a slot).
-        match if cmd == CMD_CONNECT { self.names.lookup(owner, ip) } else { Lookup::Literal } {
+        match if matches!(cmd, CMD_CONNECT | CMD_VOICE_CELL) { self.names.lookup(owner, ip) } else { Lookup::Literal } {
             Lookup::Name(n) if n.len() < NAME => name[..n.len()].copy_from_slice(n.as_bytes()),
             Lookup::Literal => {}
             _ => return Err(EHOSTUNREACH),

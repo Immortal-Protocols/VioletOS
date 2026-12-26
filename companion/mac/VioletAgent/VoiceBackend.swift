@@ -227,19 +227,41 @@ enum TurnOrigin: String {
 final class VoiceSession {
     private enum State { case off, listening, muted }
     private var state: State = .off
+    private(set) var interruption: UUID?
     /// The phone talks, but its backend was not asked to listen: the model chosen could not be used then.
     private var unheard = false
 
     /// `allowed`: the model chosen can be used. When not, the phone's wish is kept for when it can.
     func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool, allowed: Bool = true, on backend: VoiceBackend) {
         if explicitToggle {
+            interruption = nil
             state = listening ? .listening : (endSession ? .off : .muted)
             unheard = listening && !allowed
         }
         if !unheard { backend.setListening(listening, explicitToggle: explicitToggle, endSession: endSession) }
     }
 
-    func end() { state = .off }
+    func end() { state = .off; interruption = nil }
+
+    /// Suspend the existing backend for one short path change. Drop all
+    /// input until an authenticated, explicit mic command arrives.
+    func interruptLink(on backend: VoiceBackend) -> UUID? {
+        guard state != .off, !unheard else { return nil }
+        if let interruption { return interruption }
+        let id = UUID()
+        interruption = id
+        state = .muted
+        backend.setListening(false, explicitToggle: true, endSession: false)
+        return id
+    }
+
+    /// A reconnected phone may be still muted, or it may have ended the
+    /// call while offline. A hello never starts listening.
+    func confirmLink(active: Bool, on backend: VoiceBackend) {
+        guard interruption != nil else { return }
+        interruption = nil
+        if !active { setListening(false, explicitToggle: true, endSession: true, on: backend) }
+    }
 
     /// Local speech consumes every PCM frame it receives, so mute/end must gate
     /// input here as well as stopping the handset's microphone. Called only while the model chosen can be used.

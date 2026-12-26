@@ -69,7 +69,7 @@ pub enum Kind {
     /// A TCP socket: its slot once connect (or a network listen) was called,
     /// the peer, the address it is bound to, whether it is AF_INET6, and, for
     /// a listener or a loopback connection, its loopback.rs side (sockets.rs).
-    Tcp { slot: Option<usize>, peer: (u32, u16), local: (u32, u16), v6: bool, lo: Option<super::loopback::Lo> },
+    Tcp { slot: Option<usize>, voice_cell: bool, peer: (u32, u16), local: (u32, u16), v6: bool, lo: Option<super::loopback::Lo> },
     /// A UDP socket: DNS questions to the runtime's resolver are answered here;
     /// anything else goes through a Radio slot, opened on first use. `replies`
     /// holds datagrams (source, payload) ready to read; `allowed` the
@@ -3415,7 +3415,7 @@ impl Runtime {
         })
     }
 
-    fn is_image_installer(&self, i: usize) -> bool {
+    pub(super) fn is_image_installer(&self, i: usize) -> bool {
         self.apps[i].as_ref().is_some_and(|a| {
             !a.new_hash
                 && (!self.fs.from_layer(&a.path) || self.is_authentic_layer(&a.path, &a.digest))

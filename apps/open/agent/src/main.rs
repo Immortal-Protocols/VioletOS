@@ -26,6 +26,8 @@ mod publisher;
 mod secure;
 mod twin;
 mod voice;
+mod voice_path;
+mod handoff;
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
@@ -66,6 +68,8 @@ const WAKELOCK_RENEW: Duration = Duration::from_secs(240);
 const WAKELOCK_RETRY: Duration = Duration::from_secs(5);
 /// Bound how long a tap-to-talk attempt waits for the Mac session before giving up.
 const PENDING_MIC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Shorter than the paired Mac's 20 s suspended-backend grace.
+const VOICE_RECOVERY: Duration = Duration::from_secs(18);
 /// Shield telemetry cadence over direct UDP vs Chariot HTTP relay.
 const SHIELD_POLL_DIRECT: Duration = Duration::from_millis(250);
 const SHIELD_POLL_RELAY: Duration = Duration::from_secs(1);
@@ -319,6 +323,10 @@ struct Agent {
     muted: bool,
     /// User explicitly started a voice session (from Home, top ear, or Agent orb).
     home_session: bool,
+    /// A previously established call is waiting for its authenticated relay.
+    /// Distinct from the initial Talk deadline and from a remote hangup.
+    recovering_voice: Option<Instant>,
+    voice_after: Option<Instant>,
     /// User tapped Talk before `session` finished connecting; send `mic` as soon as `on_hello` completes.
     pending_mic_wake: bool,
     /// When `pending_mic_wake` started waiting for `session` to connect.
@@ -426,6 +434,8 @@ pub(crate) fn test_agent() -> Agent {
         listening: Arc::new(AtomicBool::new(false)),
         muted: true,
         home_session: false,
+        recovering_voice: None,
+        voice_after: None,
         pending_mic_wake: false,
         pending_mic_since: None,
         wakelock_held: false,
@@ -556,7 +566,9 @@ impl Agent {
 
     /// Look for a direct path: a new key, our candidates to the Mac, then probes.
     fn start_direct(&mut self) {
-        if self.using == LOCAL_RELAY {
+        // The default route may still point at stalled Wi-Fi. Keep both
+        // directions on the working relay while it is pinned to mobile.
+        if self.using == LOCAL_RELAY || self.link.as_ref().is_some_and(link::Outbox::mobile) {
             return;
         }
         self.stop_direct();
@@ -624,7 +636,13 @@ impl Agent {
         plain.push(kind);
         plain.extend_from_slice(body);
         let m = s.seal(&plain);
-        self.send_raw(m);
+        // Mic data must never join the direct path's retransmission backlog.
+        // Keep it on the measured relay with a short, disposable queue.
+        if matches!(kind, 0x22 | 0x23) && self.home_session {
+            if let Some(link) = &self.link { link.send_audio(m); }
+        } else {
+            self.send_raw(m);
+        }
     }
 
     /// Low-priority send for background telemetry (Shield) so interactive
@@ -696,13 +714,13 @@ impl Agent {
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
                 self.invalidate_chat_models();
-        self.builds.lost(Instant::now());
-        self.twin.on_disconnected();
+                self.builds.lost(Instant::now());
+                self.twin.on_disconnected();
                 self.offer = None;
                 self.stop_direct();
                 self.abort_overlay_install();
                 self.overlay_enroll_poll = None;
-                if had_session && (self.home_session || !self.muted || self.speaking) {
+                if (had_session || self.recovering_voice.is_some()) && (self.home_session || !self.muted || self.speaking) {
                     self.end_voice_session(false);
                 } else {
                     self.update_mic();
@@ -712,20 +730,29 @@ impl Agent {
                     self.status = format!("Waiting for {}…", self.mac_name());
                 }
             }
-            link::Net::Lost(why) => {
-                println!("agent: relay: {why}");
-                let had_session = self.session.is_some();
+            loss @ (link::Net::Lost(_) | link::Net::Interrupted) => {
+                if let link::Net::Lost(ref why) = loss { println!("agent: relay: {why}"); }
+                let had_session = self.session.is_some() || self.recovering_voice.is_some();
+                let recover = matches!(loss, link::Net::Interrupted) && self.paired()
+                    && self.home_session && had_session;
                 self.relay_up = false;
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
                 self.invalidate_chat_models();
-        self.builds.lost(Instant::now());
-        self.twin.on_disconnected();
+                self.builds.lost(Instant::now());
+                self.twin.on_disconnected();
                 self.offer = None;
                 self.stop_direct();
                 self.abort_overlay_install();
                 self.overlay_enroll_poll = None;
-                if had_session && (self.home_session || !self.muted || self.speaking) {
+                if recover {
+                    self.recovering_voice.get_or_insert_with(Instant::now);
+                    self.stop_speaking(false);
+                    self.gate.reset_buffers();
+                    self.silence = 0;
+                    self.update_mic();
+                    self.sync_wakelock();
+                } else if had_session && (self.home_session || !self.muted || self.speaking) {
                     self.end_voice_session(false);
                 } else {
                     self.update_mic();
@@ -794,7 +821,14 @@ impl Agent {
             return;
         }
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        self.check_pending_mic_timeout(Instant::now());
         self.session = Some(session);
+        if self.recovering_voice.is_some() {
+            // Discard mic messages captured while disconnected, including
+            // chunks still waiting in the bounded capture channel.
+            self.voice_after = Some(Instant::now());
+            self.recovering_voice = None;
+        }
         self.invalidate_chat_models();
         self.builds.lost(Instant::now());
         self.typed_status_supported = false;
@@ -841,6 +875,7 @@ impl Agent {
             "name": device,
             "version": 1,
             "listening": listening,
+            "voice_handoff": self.home_session,
             "python": has_python(),
             "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(),
             "python_arch": true,
@@ -1409,7 +1444,8 @@ impl Agent {
     /// Listening whenever paired and not muted, in front or not: the runtime
     /// keeps the agent's microphone on in the background (Home shows a mic).
     fn update_mic(&mut self) {
-        let on = self.session.is_some() && (!self.muted || (self.focused && self.composer.dictation.as_ref().is_some_and(|d|d.ready)));
+        let on = (self.session.is_some() && (!self.muted || (self.focused && self.composer.dictation.as_ref().is_some_and(|d|d.ready))))
+            || (self.recovering_voice.is_some() && self.home_session && !self.muted);
         self.listening.store(on, Ordering::Relaxed);
     }
 
@@ -1417,14 +1453,14 @@ impl Agent {
     /// inside an active session or while awaiting initial handshake after tapping Talk).
     pub(crate) fn voice_session_active(&self) -> bool {
         (self.home_session || !self.muted || self.speaking)
-            && (self.session.is_some() || self.pending_mic_since.is_some())
+            && (self.session.is_some() || self.pending_mic_since.is_some() || self.recovering_voice.is_some())
     }
 
     /// Header corners describe a live conversation. Playback from a typed message or
     /// a delayed Audible event after End does not start that conversation.
     pub(crate) fn header_voice_active(&self) -> bool {
         (self.home_session || !self.muted)
-            && (self.session.is_some() || self.pending_mic_since.is_some())
+            && (self.session.is_some() || self.pending_mic_since.is_some() || self.recovering_voice.is_some())
     }
 
     /// Hold a CPU wake lock only while a live voice session is active, renewing before the
@@ -1434,6 +1470,12 @@ impl Agent {
     }
 
     pub(crate) fn sync_wakelock_at(&mut self, now: Instant) {
+        if let Some(link) = &self.link {
+            link.voice(
+                self.home_session && (self.session.is_some() || self.recovering_voice.is_some()),
+                self.muted || self.session.is_none(),
+            );
+        }
         // (a system on its way needs the network and the slot with the screen off too)
         if self.voice_session_active() || self.os_install.is_some() {
             let need = if self.wakelock_held {
@@ -1458,6 +1500,8 @@ impl Agent {
     /// optionally notify the paired Mac, and release any wake lock immediately.
     pub(crate) fn end_voice_session(&mut self, tell_mac: bool) {
         self.home_session = false;
+        self.recovering_voice = None;
+        self.voice_after = None;
         self.pending_mic_wake = false;
         self.pending_mic_since = None;
         self.muted = true;
@@ -1476,6 +1520,13 @@ impl Agent {
     /// Abort a pending tap-to-talk attempt if the Mac session does not come up in time,
     /// so a failed start neither leaks a wake lock nor wakes capture unexpectedly later.
     pub(crate) fn check_pending_mic_timeout(&mut self, now: Instant) {
+        if let Some(started) = self.recovering_voice {
+            if now.saturating_duration_since(started) >= VOICE_RECOVERY {
+                self.end_voice_session(false);
+                self.status = "Voice disconnected. Tap Talk to retry.".into();
+            }
+            return;
+        }
         if self.session.is_none()
             && (self.pending_mic_wake || self.home_session)
             && self.pending_mic_since.is_some_and(|at| now.saturating_duration_since(at) >= PENDING_MIC_TIMEOUT)
@@ -2647,6 +2698,8 @@ fn main() {
         // Start muted when booted behind Home so Home shows calm TAP TO TALK until tapped.
         muted: true,
         home_session: false,
+        recovering_voice: None,
+        voice_after: None,
         pending_mic_wake: false,
         pending_mic_since: None,
         wakelock_held: false,
@@ -2838,6 +2891,7 @@ fn main() {
         while let Ok(mic_msg) = mic_rx.try_recv() {
             match mic_msg {
                 voice::Mic::Samples(pcm, peak, at) => {
+                    if a.voice_after.is_some_and(|cutoff| at < cutoff) { continue; }
                     if let Some(d)=&a.composer.dictation {
                         if d.ready && a.focused && a.session.is_some(){
                             a.level=(peak as f32/4800.).clamp(0.,1.);a.dirty=true;
@@ -3399,6 +3453,60 @@ pub(crate) mod tests {
         a.update_mic();
         a.sync_wakelock();
         assert!(!a.listening.load(Ordering::Relaxed) && !a.wakelock_held);
+    }
+
+    #[test]
+    fn voice_handoff_keeps_one_conversation_and_obeys_mute_end_and_revocation() {
+        for action in ["resume", "mute", "end", "denied", "peer", "timeout", "muted end"] {
+            let (mut a, rx, mut previous, mac, room, locks) = connected_agent();
+            a.stun.clear(); // No real network in this integration test.
+            a.handle_agent_cmd("talk");
+            let conversation = a.chat.conversation.clone();
+            let _ = drain_json(&rx,&mut previous);
+            a.silence = 3200;
+            a.on_net(link::Net::Interrupted);
+            a.on_net(link::Net::Interrupted);
+            assert!(a.home_session && a.recovering_voice.is_some() && a.header_voice_active());
+            assert!(a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+            assert!(a.session.is_none() && a.silence==0);
+            a.send(0x22,b"discard during interruption");
+            assert!(rx.try_recv().is_err());
+            match action {
+                "mute" | "end" => { a.handle_agent_cmd(action); }
+                "denied" => a.on_mic_permission_denied("permission denied".into()),
+                "peer" => a.on_net(link::Net::PeerDown),
+                "muted end" => { a.handle_agent_cmd("mute"); a.handle_agent_cmd("end"); }
+                "timeout" => {
+                    let started = a.recovering_voice.unwrap();
+                    a.check_pending_mic_timeout(started + Duration::from_secs(17));
+                    a.on_net(link::Net::Interrupted);
+                    assert_eq!(a.recovering_voice,Some(started));
+                    a.check_pending_mic_timeout(started + super::VOICE_RECOVERY);
+                    assert!(a.status.contains("disconnected"));
+                }
+                _=>{}
+            }
+            let resume = action == "resume";
+            let live = resume || action == "mute";
+            assert_eq!(a.listening.load(Ordering::Relaxed),resume);
+            assert_eq!(a.header_voice_active(),live);
+            a.on_net(link::Net::Connected);
+            a.on_net(link::Net::PeerUp);
+            let hp = secure::parse_hello(&rx.try_recv().unwrap(),&room).unwrap();
+            let ans = secure::answer(&mac,secure::MAC,secure::SESSION,&room,None,&hp.x);
+            let reply = ans.message.clone();
+            let mut next = secure::complete(ans,&hp,secure::MAC,&room,&a.me.public(),&mac.public()).unwrap();
+            a.on_hello(&reply);
+            a.on_hello(&reply); // delayed duplicate cannot wake the call twice
+            let post = drain_json(&rx,&mut next);
+            assert_eq!(post.iter().filter(|v|v["t"]=="mic" && v["listening"]==true).count(),resume as usize);
+            assert_eq!(a.chat.conversation,conversation);
+            assert_eq!(a.room,room);
+            assert_eq!(a.listening.load(Ordering::Relaxed),resume);
+            assert_eq!(a.wakelock_held,live);
+            assert_eq!(a.voice_after.is_some(),live);
+            assert_eq!(*locks.lock().unwrap(),if live { vec![true] } else { vec![true,false] });
+        }
     }
 
     #[test]

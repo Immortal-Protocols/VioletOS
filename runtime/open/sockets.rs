@@ -96,7 +96,7 @@ fn holds_port(kind: &Kind, udp: bool) -> u16 {
 
 /// A new socket file.
 fn tcp(local: (u32, u16), v6: bool, slot: Option<usize>, peer: (u32, u16), lo: Option<Lo>) -> Kind {
-    Kind::Tcp { slot, peer, local, v6, lo }
+    Kind::Tcp { slot, voice_cell: false, peer, local, v6, lo }
 }
 
 impl Runtime {
@@ -187,6 +187,25 @@ impl Runtime {
             }
             294 => {
                 let Some(f) = self.socket_file(i, a[0] as i32) else { return Done(EBADF) };
+                // SOL_SOCKET SO_BINDTODEVICE "cell": only the installed Agent's
+                // outgoing live voice stream. Never change the default route.
+                if a[1] == 1 && a[2] == 25 && a[4] == 5 {
+                    let mut name = [0u8; 5];
+                    let app = self.apps[i].as_mut().unwrap();
+                    if !app.space.read(&mut self.k, &mut self.pool, v[3], &mut name) {
+                        return Done(EFAULT);
+                    }
+                    if &name == b"cell\0" {
+                        if !cfg!(fogona_board) || !self.is_image_installer(i) || !super::trusted_ui::voice_active()
+                        {
+                            return Done(-13);
+                        }
+                        match &mut f.borrow_mut().kind {
+                            Kind::Tcp { slot: None, lo: None, voice_cell, .. } => *voice_cell = true,
+                            _ => return Done(EOPNOTSUPP),
+                        }
+                    }
+                }
                 // SOL_SOCKET SO_RCVTIMEO: struct timeval with 32-bit (20) or
                 // 64-bit (66, musl's time64 form) fields. Other options are accepted.
                 if a[1] == 1 && (a[2] == 20 || a[2] == 66) {
@@ -757,14 +776,23 @@ impl Runtime {
                         return Done(r);
                     }
                 }
-                let mut file = f.borrow_mut();
-                let Kind::Tcp { slot, peer, .. } = &mut file.kind else { return Done(EBADF) };
-                drop(file);
-                let mut made = self.net.connect_for(self.pid_of(i), self.net_apps(i), ip, port);
+                let mobile = matches!(&f.borrow().kind, Kind::Tcp { voice_cell: true, .. });
+                if mobile && (!super::trusted_ui::voice_active() || !self.is_image_installer(i))
+                {
+                    return Done(-13);
+                }
+                let dial = |rt: &mut Runtime| {
+                    if mobile {
+                        rt.net.voice_cell_for(rt.pid_of(i), rt.net_apps(i), ip, port)
+                    } else {
+                        rt.net.connect_for(rt.pid_of(i), rt.net_apps(i), ip, port)
+                    }
+                };
+                let mut made = dial(self);
                 // No slot left for the app in front: its longest idle
                 // connection gives up its own (`reclaim_idle`), once.
                 if matches!(made, Err(e) if e == EMFILE || e == super::slots::ENFILE) && self.reclaim_idle(i) {
-                    made = self.net.connect_for(self.pid_of(i), self.net_apps(i), ip, port);
+                    made = dial(self);
                 }
                 let mut file = f.borrow_mut();
                 let Kind::Tcp { slot, peer, .. } = &mut file.kind else { return Done(EBADF) };

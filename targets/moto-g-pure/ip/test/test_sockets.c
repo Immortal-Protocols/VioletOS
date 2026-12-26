@@ -2,6 +2,13 @@
 // a small stand-in for lwIP (fake_lwip.h) that the test drives by hand. The
 // clock only moves when a test moves it and nothing here can poll the
 // network, so a sockets.c that waited for anything would hang the test.
+#define TEST_VOICE_MOBILE
+struct netif;
+struct tcp_pcb;
+static int cell_netif_is_online(void);
+static unsigned cell_netif_active_ipv4_host(void);
+static struct netif *cell_netif_ptr(void);
+static void tcp_bind_netif(struct tcp_pcb *, struct netif *);
 #include "../sockets.c"
 #include <arpa/inet.h>
 #include <assert.h>
@@ -11,6 +18,16 @@
 // ---- The stand-in for lwIP -------------------------------------------------
 const ip_addr_t fake_any;
 struct netif *netif_default;
+static struct netif cellular;
+static struct tcp_pcb *mobile_socket;
+static int cellular_up;
+static int cell_netif_is_online(void) { return cellular_up; }
+static unsigned cell_netif_active_ipv4_host(void) { return cellular_up ? 0x0a000001 : 0; }
+static struct netif *cell_netif_ptr(void) { return &cellular; }
+static void tcp_bind_netif(struct tcp_pcb *pcb, struct netif *n) {
+  assert(n == &cellular);
+  mobile_socket = pcb;
+}
 static unsigned now_ms, live_pbufs, live_tcp, live_udp, refuse_writes, no_pcbs;
 unsigned radio_monotonic_ms(void) { return now_ms; }
 static int relay_known = 1;
@@ -1427,7 +1444,64 @@ static void rx_ring_wrap_and_open_sockets_active(void) {
   assert(open_sockets_active() == 0);
 }
 
+static void voice_binds_only_its_socket(void) {
+  fresh();
+  struct netif *original = netif_default;
+  start(0, CMD_CONNECT, ip4(203, 0, 113, 1), 443, NULL);
+  poll();
+  net_connected(pcb_of(0));
+  poll();
+  start(1, CMD_VOICE_CELL, ip4(203, 0, 113, 2), 443, NULL);
+  poll();
+  assert(state(1) == FAILED && state(0) == OPEN);
+  cellular_up = 1;
+  start(1, CMD_VOICE_CELL, ip4(203, 0, 113, 2), 443, NULL);
+  poll();
+  assert(mobile_socket && mobile_socket == pcb_of(1));
+  net_connected(mobile_socket);
+  poll();
+  assert(state(1) == OPEN && state(0) == OPEN && netif_default == original);
+  cellular_up = 0;
+  poll();
+  assert(state(1) == FAILED && state(0) == OPEN && netif_default == original);
+}
+
+static void voice_uses_only_its_own_recent_relay_address(void) {
+  fresh();
+  as_owner = 77;
+  cellular_up = 1;
+  start(0, CMD_CONNECT, 0, 443, "voice.example");
+  poll();
+  assert(dns_answer("voice.example", 203, 0, 113, 5) == 1);
+  poll();
+  net_connected(pcb_of(0));
+  poll();
+  assert(net_deliver(pcb_of(0), "ok", 2) == ERR_OK);
+  start(0, CMD_CLOSE, 0, 0, NULL);
+  poll();
+  start(0, CMD_VOICE_CELL, 0, 443, "voice.example");
+  poll();
+  assert(asked_count == 1 && pcb_of(0) && remote(pcb_of(0)) == ip4(203, 0, 113, 5));
+  // Another hostname, port, owner or an expired address goes through
+  // the existing resolver, even if the old address would still respond.
+  start(1, CMD_VOICE_CELL, 0, 443, "other.example");
+  start(2, CMD_VOICE_CELL, 0, 8443, "voice.example");
+  poll();
+  as_owner = 78;
+  start(3, CMD_VOICE_CELL, 0, 443, "voice.example");
+  poll();
+  assert(asked_count == 4 && !pcb_of(1) && !pcb_of(2) && !pcb_of(3));
+  as_owner = 77;
+  now_ms += 20001;
+  start(4, CMD_VOICE_CELL, 0, 443, "voice.example");
+  poll();
+  assert(asked_count == 5 && !pcb_of(4));
+  cellular_up = 0;
+}
+
 int main(void) {
+  RUN(voice_binds_only_its_socket);
+  RUN(voice_uses_only_its_own_recent_relay_address);
   RUN(layout_is_net2_and_keeps_out_of_the_hole);
   RUN(a_connect_that_never_answers_delays_nobody);
   RUN(names_resolve_without_waiting);
