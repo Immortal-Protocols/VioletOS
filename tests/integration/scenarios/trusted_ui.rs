@@ -156,6 +156,27 @@ fn a_prompt_takes_the_touches_and_the_screen_and_only_the_user_answers_it() {
     assert_eq!(w.mode(), Mode::App);
 }
 
+/// Outside Studio a question is a box over part of each row. On a board with
+/// two print buffers it may be drawn into the one that is behind; the rows
+/// copied over at the commit must not take the box away again.
+#[test]
+fn a_question_stays_on_a_print_buffer_that_was_behind() {
+    use crate::display::scene::{Damage, Rect, H, W};
+    let mut w = phone();
+    w.install("recorder", "caps: mic\n");
+    let app = w.open_app("recorder");
+    w.present(app, RED);
+    let mut stale = Damage::new();
+    stale.add(Rect::new(0, 0, W, H));
+    crate::display::with(|_, b| b.behind = Some((stale, b.screen.clone())));
+    assert_eq!(w.app(app).sys("consent mic"), "pending");
+    w.settle();
+    assert_eq!(w.mode(), Mode::Prompt);
+    assert_eq!(w.screen.pixel(360, 700), PANEL, "the last frame was copied over the question");
+    w.answer_prompt(true);
+    assert_eq!(w.app(app).sys("consent mic"), "allow");
+}
+
 /// (9 Dec) An app of the image that asks (Compass, where you are: the one thing the image's apps
 /// are asked about) gives Display its picture's name and why it asks, in its manifest's words,
 /// with the prompt; an app the agent installed gives neither.
