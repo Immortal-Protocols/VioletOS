@@ -52,6 +52,86 @@ fn an_app_reaches_only_its_own_data() {
 }
 
 #[test]
+fn installed_apps_keep_separate_documents_across_restart_and_uninstall() {
+    let mut w = World::boot(Image::new());
+    w.install("notes", "");
+    w.install("planner", "");
+
+    // Both apps save a document with the same filename under their own directory.
+    for (dir, text) in [("notes", "minutes"), ("planner", "schedule")] {
+        let app = w.open_app(dir);
+        let mut a = w.app(app);
+        let folder = format!("/data/{dir}");
+        let draft = format!("{folder}/draft");
+        a.mkdir(&folder).unwrap();
+        a.write_file(&draft, text.as_bytes()).unwrap();
+        a.rename(&draft, &format!("{folder}/today")).unwrap();
+        assert_eq!(a.listdir(&folder).unwrap(), ["today"]);
+    }
+
+    let mut w = w.reboot();
+    let notes = w.open_app("notes");
+    let planner = w.open_app("planner");
+    for (app, own, other, text) in [
+        (notes, "notes", "planner", "minutes"),
+        (planner, "planner", "notes", "schedule"),
+    ] {
+        let mut a = w.app(app);
+        assert_eq!(a.listdir("/data").unwrap(), [own]);
+        assert_eq!(a.read_file(&format!("/data/{own}/today")), Ok(text.as_bytes().to_vec()));
+        let hidden = format!("/data/{other}/today");
+        assert_eq!(a.stat(&hidden), Err(ENOENT), "{own}: stat {hidden}");
+        assert_eq!(a.read_file(&hidden), Err(ENOENT), "{own}: read {hidden}");
+
+        // A directory descriptor for /data gives the same view as an absolute path.
+        let dir = a.open("/data", O_RDONLY).unwrap();
+        for name in [own, other] {
+            let path = a.string(0, &format!("{name}/today"));
+            let fd = a.syscall(322, [dir as u32, path, O_RDONLY, 0, 0, 0]); // openat
+            if name == own {
+                assert!(fd >= 0, "{own}: openat returned {fd}");
+                assert_eq!(a.read(fd, 32).unwrap(), text.as_bytes());
+                a.close(fd).unwrap();
+            } else {
+                assert_eq!(fd, ENOENT, "{own}: openat {hidden}");
+            }
+        }
+        a.close(dir).unwrap();
+        let saved = format!("/data/{own}/today");
+        assert!(HIDDEN.contains(&a.rename(&saved, &hidden).unwrap_err()));
+        assert_eq!(a.read_file(&saved).unwrap(), text.as_bytes());
+    }
+
+    w.rt.end(notes, 0);
+    w.uninstall("notes");
+    assert_eq!(w.app(planner).read_file("/data/planner/today"), Ok(b"schedule".to_vec()));
+    w.install("notes", "");
+    let fresh = w.open_app("notes");
+    assert_eq!(w.app(fresh).read_file("/data/notes/today"), Err(ENOENT));
+}
+
+#[test]
+fn installed_apps_share_scratch_files_but_not_reserved_tmp_files() {
+    let mut w = World::boot(Image::new());
+    w.install("notes", "");
+    w.install("planner", "");
+    let settings = w.open_app("settings");
+    let reserved = "/tmp/.ota-chunk";
+    w.app(settings).write_file(reserved, b"update").unwrap();
+    let notes = w.open_app("notes");
+    w.app(notes).write_file("/tmp/agenda", b"meeting").unwrap();
+    let planner = w.open_app("planner");
+    assert_eq!(w.app(planner).read_file("/tmp/agenda").unwrap(), b"meeting");
+    for i in [notes, planner] {
+        let mut a = w.app(i);
+        assert_eq!(a.stat(reserved), Err(ENOENT));
+        assert_eq!(a.read_file(reserved), Err(ENOENT));
+        assert_eq!(a.write_file(reserved, b"draft"), Err(ENOENT));
+    }
+    assert_eq!(w.app(settings).read_file(reserved).unwrap(), b"update");
+}
+
+#[test]
 fn an_o_creat_open_does_not_tell_whether_a_hidden_file_exists() {
     let (mut w, probe) = phone();
     let mut p = w.app(probe);
