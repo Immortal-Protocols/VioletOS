@@ -296,6 +296,32 @@ fn data_namespace() {
 }
 
 #[test]
+fn installed_apps_own_the_same_names_for_reads_and_writes() {
+    let profile = installed("");
+    let names = ["note", "notes", "notebook", "planner"];
+    for owner in names {
+        for suffix in ["", ".state", "/today.txt", "/archive/june.txt"] {
+            let name = format!("{owner}{suffix}");
+            let paths = [
+                ("/", format!("/data/{name}")),
+                ("/data", name.clone()),
+                ("/data", format!("./{name}")),
+                ("/", format!("/data//{name}")),
+            ];
+            for caller in names {
+                let expected = if caller == owner { Ok(()) } else { Err(ENOENT) };
+                for write in [false, true] {
+                    for (cwd, path) in &paths {
+                        assert_eq!(reach(caller, &profile, cwd, path, write), expected,
+                                   "{caller}: {path} from {cwd}, write={write}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn paths_resolve_before_they_are_judged() {
     let none = Profile::minimal(Origin::Other);
     // "..", ".", "//" and relative paths are resolved first, so none of them escape.
