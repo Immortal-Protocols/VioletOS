@@ -443,6 +443,12 @@ const RULES: [(&str, u8); 17] = [
     ("gesture", SYSTEM | NOT_LOCKED | NOT_COVERED),
 ];
 
+/// The existing status percentage is public. Only the visible Settings image
+/// gets the more precise cell measurement.
+pub fn battery_voltage_allowed(c: &Caller) -> bool {
+    c.settings && c.front && !c.locked && !c.covered
+}
+
 /// Whether the foreground app `owner` may be shared with the paired Agent.
 /// Sensitive system UI (Home, Settings, Agent, FingerID, the classic launcher,
 /// and any built-in app holding privileged capabilities) is unconditionally excluded.

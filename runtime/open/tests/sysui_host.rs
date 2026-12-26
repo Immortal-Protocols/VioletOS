@@ -463,6 +463,22 @@ fn notifications_are_private_on_the_lock_screen() {
 }
 
 #[test]
+fn detailed_voltage_is_only_for_settings_while_visible() {
+    let settings = Caller { settings: true, system: true, front: true, ..Default::default() };
+    assert!(battery_voltage_allowed(&settings));
+    for caller in [
+        Caller { front: true, ..Default::default() },
+        Caller { settings: false, ..settings },
+        Caller { front: false, ..settings },
+        Caller { locked: true, ..settings },
+        Caller { covered: true, ..settings },
+        Caller { usb: true, ..Default::default() },
+    ] {
+        assert!(!battery_voltage_allowed(&caller));
+    }
+}
+
+#[test]
 fn sys_command_table() {
     let app = Caller::default();
     let front = Caller { front: true, ..app };

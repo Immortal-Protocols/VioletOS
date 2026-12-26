@@ -766,9 +766,10 @@ impl Runtime {
         let voice_word = (v_flags as u32) | ((v_out as u32) << 8) | ((v_in as u32) << 16);
         if st().battery_checked.is_none_or(|t| now.saturating_sub(t) >= 30_000_000_000) {
             let battery = super::request(GET, POWER, 0);
+            let (percent, _) = super::powerctl::battery(&battery);
             st().battery_checked = Some(now);
-            st().battery_present = battery.op == OK && battery.value <= 100;
-            st().battery_percent = if st().battery_present { battery.value } else { 0 };
+            st().battery_present = percent.is_some();
+            st().battery_percent = percent.unwrap_or(0);
         }
         if st().charge_checked.is_none_or(|t| now.saturating_sub(t) >= CHARGE_EVERY_NS) {
             // POWER_INFO's tail word 0: the charger's state in its low four bits
@@ -1219,7 +1220,7 @@ impl Runtime {
     }
 
     /// What `may` needs to know about the caller of a /dev/violet/sys command.
-    fn caller(&self, i: usize) -> sysui::Caller {
+    pub(super) fn caller(&self, i: usize) -> sysui::Caller {
         let path = self.apps[i].as_ref().map_or("", |a| a.path.as_str());
         // new_hash: written since boot, or another app's program started by
         // an app (manifest.rs `exec_identity`), which is not that app.
