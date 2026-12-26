@@ -548,8 +548,13 @@ impl Home {
     }
 
     fn results(&self, apps: &[App]) -> Vec<usize> {
-        let query = self.query.trim().to_lowercase();
-        if query.is_empty() && fp::studio::on() {
+        if !self.query.trim().is_empty() {
+            let mut cache = self.tile_cache.borrow_mut();
+            cache.sync_names();
+            return crate::search::rank(apps, &cache.names, &self.query, if fp::studio::on() { S_ROWS } else { 8 });
+        }
+        let mut all: Vec<_> = (0..apps.len()).filter(|&i| crate::search::installed(&apps[i])).collect();
+        if fp::studio::on() {
             // (os/shell.js: the four used last, then the system's own in its order)
             let alias = |n: &str| match n { "locomo" => "music", "faceplate-notes" => "notes", "violet-repos" => "store", o => o }.to_string();
             let rank = |a: &App| {
@@ -559,24 +564,10 @@ impl Home {
                     None => 100 + CORE.iter().position(|c| *c == n).unwrap_or(100),
                 }
             };
-            let mut all: Vec<usize> = (0..apps.len()).filter(|&i| !apps[i].name.starts_with(crate::edit::SUGGEST)).collect();
             all.sort_by_key(|&i| (rank(&apps[i]), i));
-            all.truncate(4);
-            return all;
         }
-        let mut hits: Vec<_> = apps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, app)| {
-                let name = crate::edit::renamed(&app.name).unwrap_or_else(|| crate::ui::display_label(app).to_string()).to_lowercase();
-                name.find(&query).map(|pos| (pos, i))
-            })
-            .collect();
-        hits.sort();
-        hits.into_iter()
-            .take(if query.is_empty() { 4 } else if fp::studio::on() { S_ROWS } else { 8 })
-            .map(|(_, i)| i)
-            .collect()
+        all.truncate(4);
+        all
     }
 
     /// Where result `row` stands: in Studio a column of the card (nothing written) or a row.
@@ -777,7 +768,8 @@ impl Home {
             self.draw_studio_found(canvas, state, visible);
             self.keyboard.draw_grey(canvas, legacy_fonts);
         } else if self.searching {
-            for (row, i) in self.results(&state.apps).into_iter().enumerate() {
+            let results = self.results(&state.apps);
+            for (row, i) in results.iter().copied().enumerate() {
                 let r = Self::result_rect(row);
                 if !r.touches(visible) {
                     continue;
@@ -786,12 +778,13 @@ impl Home {
                 fp::tile(canvas, r, if pressed { boxes.key_pressed } else { boxes.key });
                 let top = r.y0 as f32 / fp::SCALE;
                 let center = (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE);
-                let title = crate::ui::display_label(&state.apps[i]);
+                let (title, name) = crate::search::label(&state.apps, i, false);
+                let title = title.as_str();
                 let height = r.height() as f32 / fp::SCALE;
                 crate::tile::draw_picture(
                     canvas,
                     title,
-                    picture(&state.apps[i].name),
+                    picture(name),
                     0,
                     center - size::ICON_LG / 2.0,
                     top + (height - size::ICON_LG - layout::PAD_LG) / 2.0,
@@ -812,7 +805,7 @@ impl Home {
                 canvas.set_clip(visible);
             }
             if !self.query.trim().is_empty() {
-                let rect = self.ask(self.results(&state.apps).len());
+                let rect = self.ask(results.len());
                 let y = rect.y0 as f32 / fp::SCALE;
                 // one bar like the tiles above it, a light grey: the agent's mark, the words, what was typed
                 let asked = self.is_pressed(state, ASK);
@@ -1544,8 +1537,8 @@ impl Home {
         let body = fp::Style { mono: false, size: 14.0, line: 20.0, weight: 400, tracking_em: 0.0, uppercase: false };
         let results = self.results(&state.apps);
         let written = !self.query.trim().is_empty();
-        let label = if !written { "Suggested".to_string() } else if results.is_empty() { "No application is called that".to_string() } else { "Applications".to_string() };
-        self.fonts.label(canvas, body, &label, layout::MARGIN + 20.0, S_LABEL_Y, FAINT);
+        let label = if !written { "Suggested" } else if results.is_empty() { "No results" } else { "Results" };
+        self.fonts.label(canvas, body, label, layout::MARGIN + 20.0, S_LABEL_Y, FAINT);
         if written && !results.is_empty() {
             let n = results.len().to_string();
             self.fonts.label(canvas, body, &n, WIDTH - layout::MARGIN - 20.0 - self.fonts.width(body, &n), S_LABEL_Y, FAINT);
@@ -1559,18 +1552,18 @@ impl Home {
                 continue;
             }
             let pressed = state.pressed == Some(i);
-            let title = crate::edit::renamed(&state.apps[i].name).unwrap_or_else(|| crate::ui::display_label(&state.apps[i]).to_string());
+            let (title, name) = crate::search::label(&state.apps, i, true);
             let (x, y, w) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE);
             if !written {
                 if pressed {
                     canvas.round_rect(r, 16.0 * fp::SCALE, PRESSED);
                 }
-                crate::tile::draw_picture(canvas, &title, picture(&state.apps[i].name), 0, x + (w - 32.0) / 2.0, y + S_APP_PICTURE, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
+                crate::tile::draw_picture(canvas, &title, picture(name), 0, x + (w - 32.0) / 2.0, y + S_APP_PICTURE, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
                 // (9 Dec, the owner: "long names … add … at the end") one line, cut with "…"
                 fp::parts::one_line_mid(canvas, &self.fonts, body, &title, x + 4.0, x + w - 4.0, y + S_APP_NAME, INK);
             } else {
                 canvas.round_rect(r, 23.0 * fp::SCALE, if pressed { 0xFFE8E8E8 } else { TILE });
-                crate::tile::draw_picture(canvas, &title, picture(&state.apps[i].name), 0, x + 20.0, y + (S_ROW_H - 32.0) / 2.0, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
+                crate::tile::draw_picture(canvas, &title, picture(name), 0, x + 20.0, y + (S_ROW_H - 32.0) / 2.0, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
                 // (one line, cut with "…" 12 before the chevron)
                 fp::parts::one_line(canvas, &self.fonts, body, &title, x + 20.0 + 32.0 + 14.0, y + (S_ROW_H - 20.0) / 2.0, w - 66.0 - 22.0 - 10.0 - 12.0, INK);
                 // the chevron, 10 x 16, 22 from the right
@@ -1612,6 +1605,7 @@ impl Home {
         self.ask(self.results(apps).len())
     }
     pub fn first_result(&self, apps: &[App]) -> Option<usize> {
+        if self.query.trim().is_empty() { return None; }
         self.results(apps).first().copied()
     }
 
@@ -1836,6 +1830,42 @@ fn picture(id: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_pages_render_and_tap_the_same_result_as_return_in_both_looks() {
+        let _look = fp::look::hold_worn();
+        for form in ["faceplate", "studio"] {
+            fp::look::wear(fp::look::settings_from(&[("form", form), ("theme", if form == "studio" { "studio" } else { "ivory" })]));
+            let state = crate::pull::tests::state();
+            let mut home = Home::new();
+            home.arrange_for(&state.apps, &state);
+            home.searching = true;
+            home.query = "  ".into();
+            assert_eq!(home.results(&state.apps).len(), 4);
+            assert_eq!(home.first_result(&state.apps), None);
+            home.query = "wifi".into();
+            let id = home.first_result(&state.apps).unwrap();
+            assert_eq!(id, crate::ui::FIXED);
+            let r = home.result_at(0);
+            assert_eq!(home.hit_with(&state, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2), Some(id));
+            home.query = "settings".into();
+            let results = home.results(&state.apps);
+            assert_eq!(results.len(), 4);
+            for (row, id) in results.into_iter().enumerate() {
+                let rect = home.result_at(row);
+                assert_eq!(home.hit_with(&state, (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2), Some(id));
+            }
+            let mut cv = Canvas::new(violet::W, violet::H);
+            let all = cv.bounds();
+            home.draw(&mut cv, &violet::Fonts::faceplate(), &state, all);
+            for row in 0..4 {
+                let r = home.result_at(row).inset(fp::px(12.0));
+                let bg = cv.get(r.x0, r.y0);
+                assert!((r.y0..r.y1).any(|y| (r.x0..r.x1).any(|x| cv.get(x, y) != bg)), "{form} row {row} blank");
+            }
+        }
+        fp::look::wear(fp::look::Settings::default());
+    }
 
     /// (9 Dec, owner-setup-wifi.json) In Studio the first run is Home's foot: the key 12, 713,
     /// 336 × 63, the line 12 over it, the foot's fade from 665; only the key takes a touch, and
