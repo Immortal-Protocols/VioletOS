@@ -170,7 +170,7 @@ enum ChatLockHost {
         check(!arguments.contains("features.shell_tool=false") && !arguments.contains("features.view_image=false"), "the chat keeps its commands and looks at pictures in its folder")
         check(ChatLock.writer.arguments.contains("features.shell_tool=false") && ChatLock.writer.arguments.contains("features.view_image=false"), "the writer has neither")
         check(arguments[2] == "default_permissions=\"violet_chat\"", "the profile is the default too")
-        check(arguments[4].hasPrefix("permissions.violet_chat={ filesystem = { ") && arguments[4].hasSuffix(" }, network = { enabled = false } }"), "no network: \(arguments[4])")
+        check(arguments[4].hasPrefix("permissions.violet_chat={ filesystem = { ") && arguments[4].hasSuffix(" }, network = { enabled = true } }"), "chat network: \(arguments[4])")
         check(arguments[4].contains("\"\(folders.attachments.path)\" = \"read\"") && !arguments[4].contains("extends"), "paths with spaces are quoted whole")
         check(lock.thread["permissions"] as? String == "violet_chat" && lock.thread["runtimeWorkspaceRoots"] as? [String] == [work.path]
               && lock.thread["sandbox"] == nil, "the thread names the profile and no sandbox mode")
@@ -215,7 +215,7 @@ enum ChatLockHost {
         changed("the sign-in open", config: { filesystem(&$0) { $0[signIn.path] = "read" } })
         changed("everything readable", config: { filesystem(&$0) { $0[":minimal"] = nil; $0[":root"] = "read" } })
         changed("added files writable", config: { filesystem(&$0) { $0[folders.attachments.path] = "write" } })
-        changed("the network on", config: { profile(&$0) { $0["network"] = ["enabled": true] } })
+        changed("the network off", config: { profile(&$0) { $0["network"] = ["enabled": false] } })
         changed("the network unsaid", config: { profile(&$0) { $0["network"] = nil } })
         changed("built on another profile", config: { profile(&$0) { $0["extends"] = ":workspace" } })
         changed("no such profile", config: { $0["permissions"] = [String: Any]() })

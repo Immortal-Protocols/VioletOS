@@ -816,7 +816,7 @@ private struct ItemRow: View, Equatable {
         case .run(let seconds, let steps, let stopped):
             WorkedRow(seconds: seconds, steps: steps, stopped: stopped).padding(.leading, textInset).transition(.resolve)
         case .build(let build):
-            BuildRow(id: id, build: build, device: device,
+            BuildRow(id: id, build: build, device: device, directAppChat: hands.actions.directAppChat,
                      stop: { hands.actions.stopBuild(id) },
                      retry: { _ = hands.actions.retryBuild(id) },
                      placeKey: { hands.actions.placeKey(id, $0) },
@@ -1488,6 +1488,7 @@ private struct BuildRow: View {
     let build: BuildCardState
     /// the phone it is for, as a value: the row does not watch the host
     var device: PairedPhone? = nil
+    let directAppChat: Bool
     let stop: () -> Void
     let retry: () -> Void
     /// a key under the sentence that says where the app is ("Once", "Always", "Try again")
@@ -1561,8 +1562,10 @@ private struct BuildRow: View {
                             )
                         }
                         Menu {
-                            Button(BuildCardActions.Key.change.rawValue, action: change)
-                                .accessibilityIdentifier("chat.build.\(id).change")
+                            if !directAppChat {
+                                Button(BuildCardActions.Key.change.rawValue, action: change)
+                                    .accessibilityIdentifier("chat.build.\(id).change")
+                            }
                             if let history {
                                 Button("History", action: history)
                                     .accessibilityIdentifier("chat.build.\(id).history")
@@ -1580,7 +1583,7 @@ private struct BuildRow: View {
                     }
                 case .failed, .stopped:
                     // Try again, and Say what to change (in this chat); an earlier try above a newer one has neither
-                    ForEach(BuildCardActions.keys(retries: build.retryLabel != nil), id: \.self) { key in
+                    ForEach(BuildCardActions.keys(retries: !directAppChat && build.retryLabel != nil), id: \.self) { key in
                         switch key {
                         case .tryAgain:
                             let label = build.retryLabel ?? key.rawValue

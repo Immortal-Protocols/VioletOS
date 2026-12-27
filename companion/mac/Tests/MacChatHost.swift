@@ -196,7 +196,15 @@ enum MacChatHost {
         same(try Data(contentsOf: current.sourceFolder.appendingPathComponent(source.entry)), Data(original.replacingOccurrences(of: "let _value = 1", with: "let _value = 2").utf8), "checkpoint keeps the entire large source")
         let threads = try String(contentsOf: home.appendingPathComponent("threads.log"), encoding: .utf8)
         check(threads.split(separator: "\n").last == ":root=deny", "project writer keeps the deny-all Codex filesystem profile")
-        check(c.build(title: "Converter Mod", brief: "QA no-edit response", replacing: build.id), "no-op regression build starts")
+        check(c.selectBuildForEdit(build.id), "select the original project from its card")
+        say("QA selected edit. Do not create a new app.", to: c)
+        check(c.lines.last?.proposal == nil && c.builds.last?.id == build.id,
+              "direct ChatGPT ignores a legacy Build offer without starting another writer")
+        // Exercise the legacy writer's no-op protection independently of chat routing.
+        check(c.build(title: "Converter Mod", brief: "QA no-edit response", replacing: build.id),
+              "explicit writer test starts against the same project")
+        check(c.builds.last?.name == build.name && c.builds.last?.tasks.first?.projectID == project.id.uuidString,
+              "explicit writer keeps the selected project")
         wait("prose-only edit stops") { c.builds.last.map { $0.status != .running && $0.status != .queued } ?? false }
         let noEdit = c.builds.last!
         same(noEdit.status, .failed, "prose-only completion cannot become a saved build")
@@ -240,7 +248,7 @@ enum MacChatHost {
         var asked: [String] = []
         private var answers: [(Bool, String) -> Void] = []
         var installer: MacChat.Installer {
-            { [self] name, _, _, _, done in asked.append(name); answers.append(done) }
+            { [self] name, _, _, _, _, done in asked.append(name); answers.append(done) }
         }
         func answer(_ ok: Bool, _ text: String = "") {
             let waiting = answers
@@ -1135,7 +1143,7 @@ enum MacChatHost {
     }
 
     private static func voiceBuilds() {
-        for local in [false, true] {
+        for (local, phone, mod) in [(false, nil as String?, false), (false, "h", false), (false, "h", true), (true, nil, false)] {
             let p = Places()
             p.workspace = AgentIsolation.macBuildsDirectory(support: home).appendingPathComponent("testVoiceWorkspace")
             p.alsoHandset = true
@@ -1144,12 +1152,13 @@ enum MacChatHost {
             var results = [String]()
             let bridge = MacVoiceBuild(chat: c, progress: { _, _ in }, finish: { _, status, _ in results.append(status) })
             let request = local ? "Build a tic-tac-toe app" : "Build a sample chopper app"
-            c.appendHeard(user: true, text: request, from: nil)
-            bridge.start(7, request: request)
-            bridge.start(7, request: request)
-            same(c.builds.count, 1, "one card per spoken request")
+            c.appendHeard(user: true, text: request, from: phone)
+            let target: MacChat.VoiceProject? = mod ? (UUID(), "modexample", p.workspace!, "originalapp") : nil
+            bridge.start(7, request: request, phone: phone, target: target)
+            bridge.start(7, request: request, phone: phone, target: target)
+            same(c.builds.count, local ? 1 : 0, "only local voice starts a separate writer")
             same(c.lines.count, 1, "speech is recorded only once")
-            check(c.builds[0].previewOnly && c.builds[0].local == local, "current model, Preview only")
+            if local { check(c.builds[0].previewOnly && c.builds[0].local, "local Preview only") }
             bridge.cancel(8)
             if local {
                 wait("local voice writer") { p.local.count == 1 }
@@ -1159,7 +1168,16 @@ enum MacChatHost {
                 wait("voice completed") { results == ["done"] }
                 check(p.handset.asked.isEmpty, "no physical install")
             } else {
-                wait("ChatGPT voice writer") { c.builds.first?.code.contains("import violet") == true }
+                wait("voice entered ChatGPT chat") { c.streaming?.contains("import violet") == true }
+                if let target {
+                    check(asked().contains { $0.contains(target.project.uuidString) && $0.contains(target.package) && $0.contains(target.original) && $0.contains(target.folder.path) }, "voice mod uses the verified private copy")
+                }
+                bridge.update(7, instruction: "voice correction")
+                _ = c.send("typed correction")
+                wait("both updates steer chat") {
+                    asked().contains { $0.contains(" steer ") && $0.contains("voice correction") } &&
+                    asked().contains { $0.contains(" steer ") && $0.contains("typed correction") }
+                }
                 bridge.cancel(7)
                 wait("cancelled") { results == ["cancelled"] }
             }
@@ -1857,7 +1875,7 @@ enum MacChatHost {
         wait("the earlier one's folder goes") { !here(first) }
         check(here(second) && c.builds.first { $0.id == first.id }?.superseded == true, "the later one stays")
         var handed: [String] = []
-        c.handOff({ _, _, folder, _, done in handed.append(folder.lastPathComponent); done(true, "") })
+        c.handOff({ _, _, folder, _, _, done in handed.append(folder.lastPathComponent); done(true, "") })
         wait("it is on the phone") { c.builds.first { $0.id == second.id }?.installed == true }
         same(handed, [second.folder.lastPathComponent], "only the later one is put on a phone")
         clear()
@@ -1937,7 +1955,7 @@ enum MacChatHost {
                 record("\(p["model"] ?? "") \(whole)")
                 reply(["turn": ["id": "u\(n)"]])
                 note("turn/started", ["turn": ["id": "u\(n)"]])
-                if text.hasPrefix("Write this app: Sample Chopper.") {
+                if text.hasPrefix("Write this app: Sample Chopper.") || text.contains("Build a sample chopper app") {
                     note("item/agentMessage/delta", ["itemId": "writer", "delta": "import violet"])
                     continue
                 }
@@ -1976,6 +1994,11 @@ enum MacChatHost {
                     note("item/started", ["item": ["type": "commandExecution", "id": "c\(n)", "command": "sleep"]])
                     usleep(1_800_000)
                     note("item/completed", ["item": ["type": "commandExecution", "id": "c\(n)"]])
+                    continue
+                }
+                if whole.contains("QA selected edit. Do not create a new app.") {
+                    item("I’ll update it.\nBUILD: Converter Mod | QA no-edit response")
+                    end("completed")
                     continue
                 }
                 if text.hasPrefix("Edit this project:"), text.contains("QA no-edit response") {

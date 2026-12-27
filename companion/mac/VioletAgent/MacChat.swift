@@ -252,6 +252,32 @@ final class MacChat: ObservableObject {
     private var streamFlush = StreamCoalescer()
     private var turnTools: Set<String> = []
     /// the apps this turn's tools built or installed in Preview
+    typealias VoiceProject = (project: UUID, package: String, folder: URL, original: String)
+    private struct VoiceTurn {
+        let id: UUID
+        let target: MacChat.VoiceProject?
+        let complete: (String?) -> Void
+        var card: String?
+    }
+    private var voiceTurn: VoiceTurn?
+
+    func sendVoiceBuild(_ message: QueuedMessage, target: MacChat.VoiceProject?, complete: @escaping (String?) -> Void) -> Bool {
+        guard !inTurn, voiceTurn == nil, directAppChat,
+              message.from.map({ places?.isHandset($0) == true }) ?? true else { return false }
+        voiceTurn = VoiceTurn(id: message.id, target: target, complete: complete)
+        guard send(message) else { voiceTurn = nil; return false }
+        return true
+    }
+
+    func updateVoiceBuild(_ id: UUID, instruction: String, phone: String?) -> Bool {
+        guard voiceTurn?.id == id, directAppChat, turn.active else { return false }
+        return send(QueuedMessage(text: instruction, via: phone == nil ? "mac" : "phone", from: phone, alreadyHeard: true))
+    }
+
+    func cancelVoiceBuild(_ id: UUID) {
+        if voiceTurn?.id == id { stopFromPhone() }
+    }
+
     private var turnApps: [String: (build: PreviewToolBuild?, installed: Bool)] = [:]
     static let previewAppTools: Set<String> = ["emulator_apps_build", "emulator_apps_install", "emulator_apps_hotswap"]
     /// who asked for the reply being written: a build it proposes or makes goes where BuildPlace says for them
@@ -269,22 +295,13 @@ final class MacChat: ObservableObject {
     private var listener: Listener?
     typealias Listener = (_ partial: String?, _ final: String?, _ failed: Bool) -> Void
 
-    static let instructions = """
-    You are Violet, the agent of the Violet phone (VioletOS, an open phone system on seL4). You are talking in the \
-    Violet app on the user's Mac. Answer in a few plain sentences, as you would say them aloud: no headings, no \
-    tables, no markdown. Think it through before you answer: a good answer matters more than a fast one.
+    var directAppChat: Bool { cloudProvider == .codex && !answersLocally }
 
-    \(ChatLock.instruction) \(ChatLock.commands)
-
-    For a new app conversation, start by asking what the user would like to make. Ask one question at a time. \
-    Work out the title together, choose a project folder automatically, and only propose a build once the idea is clear. \
-    For a selected mission, stay with the chosen issue and start working here. Never offer a second catalog, \
-    a copyable prompt, or a handoff to another agent. For OS and security missions use update_plan first, \
-    then begin the first feasible step in Preview. Explain any blocker and what is needed to continue. \
-    Never propose a standalone app for an OS or security mission.
-
-    \(AppLanguagePolicy.instruction)
-
+    static func instructions(direct: Bool) -> String {
+        let buildRule = direct ? """
+    When asked to create or edit an app, use the app tools to build and install in Preview now. Violet handles delivery. Preserve saved data.
+    For an existing app use app_source to locate the exact project and work in its returned workspace. If the target is unclear, ask.
+    """ : """
     Building apps: the app shows a card with a Build button only for a line of exactly this form, as the last line \
     of your answer: BUILD: <short app name> | <one sentence: what it does and how it is used>. Without that line \
     there is no button, so never say "tap Build" or offer to build without it. Write it ONLY when you are proposing \
@@ -296,6 +313,36 @@ final class MacChat: ObservableObject {
     — the app is already built or installed, so a Build button would be redundant. Do not write it in answers that \
     only discuss, ask or chat, and never explain the line. The app builds on their phone or on the VioletOS \
     emulator, so never say you cannot build.
+
+    """
+        let toolRule = direct ? """
+    Use emulator_apps_build and emulator_apps_install with launch enabled for workspace apps. Report the actual result.
+    """ : """
+    For workspace user apps, use `emulator_apps_build` and `emulator_apps_install` (with `launch: true` when testing \
+    on screen). Whenever you already built, installed, or hot-swapped an app with these tools in this turn, do not \
+    emit a `BUILD:` line. For an existing-project edit proposal, first call app_source with the exact project UUID or package, \
+    then put PROJECT_EDIT: <the returned projectID UUID> on its own line beside the BUILD line. This binds Build it to \
+    that exact project and source revision; merely inspecting source does not select an edit. For a new or separate app \
+    proposal put PROJECT_NEW on its own line. Never substitute another project or invent an identity if lookup fails.
+    """
+        return """
+
+    You are Violet, the agent of the Violet phone (VioletOS, an open phone system on seL4). You are talking in the \
+    Violet app on the user's Mac. Answer in a few plain sentences, as you would say them aloud: no headings, no \
+    tables, no markdown. Think it through before you answer: a good answer matters more than a fast one.
+
+    \(ChatLock.instruction) \(ChatLock.commandInfo(direct: direct))
+
+    For a new app conversation, start by asking what the user would like to make. Ask one question at a time. \
+    Work out the title together, choose a project folder automatically, and wait until the idea is clear before building. \
+    For a selected mission, stay with the chosen issue and start working here. Never offer a second catalog, \
+    a copyable prompt, or a handoff to another agent. For OS and security missions use update_plan first, \
+    then begin the first feasible step in Preview. Explain any blocker and what is needed to continue. \
+    Never propose a standalone app for an OS or security mission.
+
+    \(AppLanguagePolicy.instruction)
+
+    \(buildRule)
 
     For multi-step work, use update_plan before starting and update the active step as you go.
     Report each milestone in everyday language.
@@ -325,13 +372,9 @@ final class MacChat: ObservableObject {
     `apps/<package>/Cargo.toml` + `src/main.rs` (Rust), or `apps/<package>/phone.c` (C). Pass that exact \
     folder as `workspacePath` to `emulator_apps_build`; its generated SDK is prepared there when only `apps/` exists. \
     Do not write to a paired phone's workspace or build from a different default folder. \
-    For workspace user apps, use `emulator_apps_build` and `emulator_apps_install` (with `launch: true` when testing \
-    on screen). Whenever you already built, installed, or hot-swapped an app with these tools in this turn, do not \
-    emit a `BUILD:` line. For an existing-project edit proposal, first call app_source with the exact project UUID or package, \
-    then put PROJECT_EDIT: <the returned projectID UUID> on its own line beside the BUILD line. This binds Build it to \
-    that exact project and source revision; merely inspecting source does not select an edit. For a new or separate app \
-    proposal put PROJECT_NEW on its own line. Never substitute another project or invent an identity if lookup fails.
+    \(toolRule)
     """
+    }
     /// Build/install/deploy tools that suppress any redundant trailing `BUILD:` proposal card in the same turn.
     static var buildInstallTools: Set<String> { MacChatProposalPolicy.buildInstallTools }
 
@@ -448,7 +491,7 @@ final class MacChat: ObservableObject {
 
     private func beginProposalTurn(_ request: Line, messageID: UUID? = nil) {
         if let messageID, let captured = proposalRequests.removeValue(forKey: messageID) {
-            proposalTurn = ChatProjectProposal.Turn(id: request.id, chat: captured.chat, request: request.text, selected: captured.selected, selectedTitle: captured.selectedTitle)
+            proposalTurn = ChatProjectProposal.Turn(id: request.id, chat: captured.chat, request: request.text, selected: captured.selected, selectedTitle: captured.selectedTitle, hasSelectedCard: captured.hasSelectedCard)
             return
         }
         _ = ensureChat()
@@ -456,7 +499,7 @@ final class MacChat: ObservableObject {
         let selected = selectedID.flatMap(UUID.init(uuidString:)).flatMap { try? buildHistory.projectForBuild(buildID: $0) }
         let reference = selected.map { ChatProjectProposal.Reference(id: $0.id, package: $0.packageName,
             language: $0.language.rawValue, checkpoint: $0.currentCheckpoint, generation: $0.sourceGeneration) }
-        proposalTurn = ChatProjectProposal.Turn(id: request.id, chat: chatID, request: request.text, selected: reference, selectedTitle: selected?.title)
+        proposalTurn = ChatProjectProposal.Turn(id: request.id, chat: chatID, request: request.text, selected: reference, selectedTitle: selected?.title, hasSelectedCard: selectedID != nil)
     }
 
     private func captureProposalRequest(_ message: QueuedMessage) {
@@ -469,7 +512,7 @@ final class MacChat: ObservableObject {
 
     private func proposalContext(for response: String) -> [String: String] {
         guard let current = proposalTurn else { return ["mode": "clarify"] }
-        let target = current.resolve(response)
+        let target = current.resolve(response, chatGPT: !answersLocally && cloudProvider == .codex)
         var metadata = ChatProjectProposal.metadata(target, chat: current.chat, turn: current.id)
         // The assistant can paraphrase away the owner's explicit choice in the Build brief.
         if case .newProject = target {
@@ -576,14 +619,14 @@ final class MacChat: ObservableObject {
         ]
         if isAntigravity {
             let login = AntigravityLogin(binary: binary)
-            let a = Antigravity("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: tools, sandbox: chatSandbox, effort: first.effort)
+            let a = Antigravity("chat", workspace: chatWorkspace, instructions: Self.instructions(direct: false), tools: tools, sandbox: chatSandbox, effort: first.effort)
             a.deniedDirectories = chatDeniedDirectories
             s = a
             startSession = { acct, ready in a.start(login: login, account: acct, ready: ready) }
             onConnected = { AppDelegate.shared.antigravityConnected(ChatGPTAccount(email: a.accountEmail, workspace: nil), client: a.clientVersion) }
         } else if isClaude {
             let login = ClaudeCodeLogin(binary: binary)
-            let c = ClaudeCode("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: tools, sandbox: chatSandbox, effort: first.effort)
+            let c = ClaudeCode("chat", workspace: chatWorkspace, instructions: Self.instructions(direct: false), tools: tools, sandbox: chatSandbox, effort: first.effort)
             c.deniedDirectories = chatDeniedDirectories
             s = c
             startSession = { acct, ready in c.start(login: login, account: acct, ready: ready) }
@@ -591,7 +634,7 @@ final class MacChat: ObservableObject {
         } else {
             let login = CodexLogin(home: codexHome, binary: binary)
             try? login.prepare()
-            let c = Codex("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: tools, sandbox: chatSandbox, effort: first.effort, fast: false, lock: .chat(folders, closed: closed))
+            let c = Codex("chat", workspace: chatWorkspace, instructions: Self.instructions(direct: true), tools: tools, sandbox: chatSandbox, effort: first.effort, fast: false, lock: .chat(folders, closed: closed))
             c.onReroute = { [weak self, weak c] from, to in
                 guard let self, let c, self.session === c else { return }
                 self.problem = ModelFailure.rerouteSentence(from: from, to: to)
@@ -605,6 +648,10 @@ final class MacChat: ObservableObject {
         s.onLog = { AppDelegate.shared.log($0) }
         s.onTool = { [weak self, weak s] name, args, done in
             guard let self, let s, self.session === s else { return done(["success": false, "contentItems": []]) }
+            if s is Codex, self.proposalTurn?.hasSelectedCard == true,
+               Self.previewAppTools.contains(name) || name == "app_source" {
+                return done(["success": false, "contentItems": [["type": "inputText", "text": "This edit already has a selected Build card. Return a BUILD proposal for it. The project writer will edit its staged files."]]])
+            }
             if name == "general_file" {
                 guard let general, let request = self.generalRequest, self.generalFiles?.folder == general.folder else {
                     return done(["success": false, "contentItems": []])
@@ -713,7 +760,7 @@ final class MacChat: ObservableObject {
                     let explicitSelected = (forwarded["workspacePath"] as? String).flatMap { path -> URL? in
                         selected?.standardizedFileURL.path == URL(fileURLWithPath: path).standardizedFileURL.path ? selected : nil
                     }
-                    let context = CapabilityExecutionContext(
+                    var context = CapabilityExecutionContext(
                         caller: .macChat,
                         supportDirectory: Emulator.shared.supportDirectory,
                         activeWorkspace: explicitSelected ?? (hasRetainedSource ? installedWorkspace : selected),
@@ -724,6 +771,7 @@ final class MacChat: ObservableObject {
                         screenshotDirectory: folders.screenshots,
                         ownFolders: [folders.work, folders.attachments, folders.scratch]
                     )
+                    context.verifyProjectInstall = s is Codex
                     return (context, forwarded)
                 }
                 let result = await Emulator.shared.coordinator.executeCodexTool(name: name, arguments: prepared.1, context: prepared.0)
@@ -761,7 +809,7 @@ final class MacChat: ObservableObject {
             self.transcript.characters += text.count
             self.partial.removeValue(forKey: item)
             self.streamFlush.finish()
-            let suppressProposal = self.planningMission || Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
+            let suppressProposal = s is Codex || self.planningMission || Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
             if self.listener != nil {
                 // the whole answer goes when the turn ends: a message before a tool call is not the last one
                 self.asked = suppressProposal ? Self.split(text, suppressProposal: true).text : text
@@ -928,7 +976,15 @@ final class MacChat: ObservableObject {
             self.sendNext()
         }
     if let codex = session as? Codex {
-            codex.say(prompt, images: message.images, refused: refused)
+            var context = ""
+            if let target = voiceTurn?.target, voiceTurn?.id == message.id {
+                context = "Edit only verified project \(target.project), package \(target.package), in workspacePath \(target.folder.path).\n"
+                if target.original != target.package {
+                    context += "This is the prepared private mod of \(target.original). Keep its new package, separate save files and attribution. Never overwrite the original or copy its saves.\n"
+                }
+            }
+            NSLog("Direct chat: %@ %@", message.via, message.alreadyHeard ? "voice" : "text")
+            codex.say(context + prompt, images: message.images, refused: refused)
         } else if message.images.isEmpty {
             session.say(prompt, refused: refused)
         } else {
@@ -969,6 +1025,9 @@ final class MacChat: ObservableObject {
         planningMission = false
         turnTools.removeAll()
         if why == .finished, listener == nil { placeToolBuilds() } else { turnApps.removeAll() }
+        let spoken = voiceTurn
+        voiceTurn = nil
+        spoken?.complete(spoken?.card)
         activity = "Thinking"
         activitySteps = []
         activePlan = []
@@ -1104,8 +1163,9 @@ final class MacChat: ObservableObject {
         let line = Line(id: UUID().uuidString, user: true, text: text, at: at, via: message.via, from: message.from, mid: message.mid)
         fixModel()
         lastImages = images.isEmpty ? nil : (line.id, images)
-        turnAsker = asker(of: message)
-        lines.append(line)
+        if !inTurn || voiceTurn == nil { turnAsker = asker(of: message) }
+        // Spoken words are already visible through appendHeard.
+        if !message.alreadyHeard { lines.append(line) }
         thinking = Date()
         deliver(message, request: line)
         return true
@@ -1883,7 +1943,7 @@ final class MacChat: ObservableObject {
     private var writers: [String: any CloudAgentSession] = [:]
 
     /// installs a checked app on a paired phone: name, title, the folder it was written in, optional pre-built binary, and callback
-    typealias Installer = (_ name: String, _ title: String, _ folder: URL, _ builtBinary: URL?, _ done: @escaping (Bool, String) -> Void) -> Void
+    typealias Installer = (_ name: String, _ title: String, _ folder: URL, _ builtBinary: URL?, _ sourceBuild: PreviewToolBuild?, _ done: @escaping (Bool, String) -> Void) -> Void
 
     /// what a build says when the check on this Mac could not run at all (not: the app failed it)
     static let checkCouldNotRun = "Violet couldn’t check this app on your Mac. Try again."
@@ -1915,6 +1975,7 @@ final class MacChat: ObservableObject {
         if proposalID.hasSuffix("-delivery") {
             return resumeDelivery(String(proposalID.dropLast("-delivery".count)), reviewed: reviewed)
         }
+        guard !directAppChat else { return false }
         guard let line = lines.first(where: { $0.id + "-build" == proposalID }),
               let title = line.proposal, let brief = line.brief else {
             problem = ChatProjectProposal.clarify; return false
@@ -2389,7 +2450,7 @@ final class MacChat: ObservableObject {
         }
         seen[id] = Date()
         busy.insert(id)
-        let built = await MacAppBuild.run(b.name, in: b.folder)
+        let built = await MacAppBuild.run(b.name, in: b.folder, chatGPT: b.tasks.first?.provider == "chatgpt")
         free(id)
         guard builds.first(where: { $0.id == id })?.status == .running else {
             finishWriter(id)
@@ -2617,16 +2678,17 @@ final class MacChat: ObservableObject {
         let folder = b.installFolder ?? b.folder
         let built: URL? = b.fromTools ? nil : (b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)"))
         let history = buildHistory
+        let checkedCard = task.provider == "chatgpt" && (!b.fromTools || task.projectID != nil)
         let historyDevice = spot == .preview ? AppDelegate.shared.emulatorPhone?.key : b.handsetKey
         let acknowledgesInstall = spot == .preview || b.handsetDelivery != .card
         let evidence: PromotionService.InstallEvidence?
-        if !b.fromTools, (b.handsetDelivery == .card || b.preview != .none), let phone = b.handsetKey,
+        if !b.fromTools || checkedCard, (b.handsetDelivery == .card || b.preview != .none), let phone = b.handsetKey,
            let project = task.projectID, let revision = task.revision {
             evidence = .init(.init(card: id, attempt: task.attemptID, owner: task.owner, project: project,
                                    revision: revision, package: b.name, phone: phone))
         } else { evidence = nil }
         let completion: (Bool, String) -> Void = { [weak self] ok, text in
-            if ok, !b.fromTools, acknowledgesInstall, let device = historyDevice, let buildID = UUID(uuidString: b.id), history.hasReceipt(buildID: buildID) {
+            if ok, !checkedCard, !b.fromTools, acknowledgesInstall, let device = historyDevice, let buildID = UUID(uuidString: b.id), history.hasReceipt(buildID: buildID) {
                 Task.detached(priority: .utility) {
                     do { try history.recordInstalled(buildID: buildID, device: device) }
                     catch { await MainActor.run { AppDelegate.shared.log("Could not record app installation in source history: \(error.localizedDescription)") } }
@@ -2663,6 +2725,13 @@ final class MacChat: ObservableObject {
                 self.deliver(id)
             }
         }
+        let sourceBuild: PreviewToolBuild?
+        if checkedCard {
+            guard let verified = PreviewToolBuild.delivery(card: id, package: b.name, workspace: b.fromTools ? b.folder : folder,
+                    artifact: b.builtBinary, task: task, support: buildsFolder.deletingLastPathComponent(), history: history)
+            else { return completion(false, "This build no longer matches its project receipt. Build again.") }
+            sourceBuild = verified
+        } else { sourceBuild = nil }
         let origin: HandsetInstallOrigin?
         if spot == .handset, acknowledgesInstall, let project = task.projectID, let revision = task.revision {
             origin = HandsetInstallOrigin(phoneKey: target, name: b.name,
@@ -2670,7 +2739,7 @@ final class MacChat: ObservableObject {
         } else { origin = nil }
         HandsetInstallOrigin.$current.withValue(origin) {
             PromotionService.InstallEvidence.$current.withValue(evidence) {
-                install(b.name, b.title, folder, built, completion)
+                install(b.name, b.title, folder, built, sourceBuild, completion)
             }
         }
     }
@@ -2824,6 +2893,11 @@ final class MacChat: ObservableObject {
                     authored: folders.work, scratch: folders.scratch, installed: workspace) ?? workspace
             }
             let id = output?.buildID.uuidString ?? UUID().uuidString
+            if let target = voiceTurn?.target, target.project != output?.projectID || target.package != name {
+                problem = "Could not verify the selected phone project."
+                continue
+            }
+            if result.installed { voiceTurn?.card = id }
             if let existing = builds.firstIndex(where: { $0.id == id }) {
                 if result.installed && builds[existing].preview != .installed {
                     builds[existing].preview = .installed
@@ -3546,7 +3620,7 @@ final class MacChat: ObservableObject {
             if let steps = l.plan {
                 out.append(ConversationItem(id: l.id + "-plan", at: l.at.addingTimeInterval(0.001), kind: .plan(steps)))
             }
-            if let title = l.proposal, latest[title] == l.id, !held(title, at: l.at) {
+            if !directAppChat, let title = l.proposal, latest[title] == l.id, !held(title, at: l.at) {
                 var brief = l.brief ?? title
                 var destination: BuildPlace.ProposalDestination?
                 if let context = l.proposalContext, context["localProposal"] == "true" {
@@ -3689,11 +3763,35 @@ final class MacVoiceBuild {
         self.finish = finish
     }
 
-    func start(_ task: Int, request: String) {
+    private var pending: UUID?
+    private var originPhone: String?
+
+    func update(_ task: Int, instruction: String) {
+        guard active?.task == task, let pending else { return }
+        if !chat.updateVoiceBuild(pending, instruction: instruction, phone: originPhone) {
+            progress(task, "Couldn’t add that change. Please send it again in chat.")
+        }
+    }
+
+    func start(_ task: Int, request: String, phone: String? = nil, target: MacChat.VoiceProject? = nil) {
         let brief = request.trimmingCharacters(in: .whitespacesAndNewlines)
         guard task > 0, !brief.isEmpty else { return finish(task, "failed", "Please describe the app to build.") }
         if let active {
             if task != active.task { finish(task, "failed", "Another voice build is still running.") }
+            return
+        }
+        if chat.directAppChat {
+            originPhone = phone
+            let message = QueuedMessage(text: brief, via: phone == nil ? "mac" : "phone", from: phone, alreadyHeard: true)
+            pending = message.id
+            active = (task, message.id.uuidString)
+            let accepted = chat.sendVoiceBuild(message, target: target) { [weak self] card in
+                guard let self, self.pending == message.id else { return }
+                self.pending = nil
+                guard let card else { return self.end("failed", "No installation confirmed. Check chat.") }
+                self.observe(task, id: card, phone: phone)
+            }
+            if !accepted { end("failed", "Chat is unavailable or busy. Check Mac chat.") }
             return
         }
         let title = LocalBuildAsk.proposal(in: brief)?.title ?? BuildName.of(brief).name
@@ -3701,11 +3799,15 @@ final class MacVoiceBuild {
               let card = chat.builds.last else {
             return finish(task, "failed", "The build couldn’t start. Check the Mac chat for an active build or a sign-in error.")
         }
-        active = (task, card.id)
-        watch = chat.$builds.map { cards in cards.first { $0.id == card.id } }
+        observe(task, id: card.id, phone: nil)
+    }
+
+    private func observe(_ task: Int, id: String, phone: String?) {
+        active = (task, id)
+        watch = chat.$builds.map { cards in cards.first { $0.id == id } }
             .receive(on: DispatchQueue.main)
             .sink { [weak self] current in
-                guard let self, self.active?.id == card.id else { return }
+                guard let self, self.active?.id == id else { return }
                 guard let current else { return self.end("cancelled", "Build removed.") }
                 switch current.status {
                 case .queued, .running:
@@ -3715,6 +3817,15 @@ final class MacVoiceBuild {
                 case .failed: self.end("failed", "The build failed. See the build card in Mac chat.")
                 case .stopped: self.end("cancelled", "Build stopped.")
                 case .done:
+                    if let phone {
+                        guard current.handsetKey == phone else { return self.end("failed", "Phone delivery was not confirmed.") }
+                        switch current.handset {
+                        case .waiting, .installing: return
+                        case .sent: return self.end("done", BuildPlace.approvalWords)
+                        case .installed: return self.end("done", "Installed on your phone.")
+                        case .none, .failed: return self.end("failed", "Phone installation was not confirmed.")
+                        }
+                    }
                     switch current.preview {
                     case .installed: self.end("done", "The app is installed in Preview.")
                     case .failed: self.end("failed", "The app built, but couldn’t install in Preview.")
@@ -3728,6 +3839,7 @@ final class MacVoiceBuild {
     private var lastDetail = ""
     private func end(_ status: String, _ result: String) {
         guard let active else { return }
+        pending = nil
         watch = nil
         self.active = nil
         lastDetail = ""
@@ -3736,6 +3848,10 @@ final class MacVoiceBuild {
 
     func cancel(_ task: Int) {
         guard let active, active.task == task else { return }
-        chat.stopBuild(active.id)
+        if let pending {
+            self.pending = nil
+            chat.cancelVoiceBuild(pending)
+            end("cancelled", "Build stopped.")
+        } else { chat.stopBuild(active.id) }
     }
 }

@@ -226,6 +226,7 @@ struct ConversationActions {
     var send: (String) -> Bool = { _ in false }
     var sendImages: ((String, [String]) -> Bool)?
     var retryImages: (String) -> [String] = { _ in [] }
+    var directAppChat = false
     var queueImages: ((String, [String]) -> Void)?
     /// Copies the files added to a message into the chat's own folder, all it can read of them (nil: this chat
     /// is sent the files where they lie); `discard` takes the copies back when the message did not go. It answers
@@ -638,6 +639,7 @@ struct MacConversation: View {
 
     private var actions: ConversationActions {
         var a = ConversationActions()
+        a.directAppChat = chat.directAppChat
         a.whyNot = { chat.notice }
         a.send = { chat.send($0) }
         a.startSystemMission = { chat.send($0.planMessage) }
@@ -657,6 +659,7 @@ struct MacConversation: View {
         a.pair = pair
         // the app is written on this Mac; Preview is started for it, and BuildPlace says where it goes once checked
         a.build = { title, brief in
+            guard !chat.directAppChat else { return }
             chat.build(title: title, brief: brief)
             if host.hasEmulatorCapability, !Emulator.shared.on { Emulator.shared.start() }
         }
@@ -690,6 +693,7 @@ struct MacConversation: View {
         a.signOutClaude = { host.signOutOfClaude() }
         a.accountName = chat.account
         a.retryBuild = { id in
+            guard !chat.directAppChat else { return false }
             if let b = chat.builds.first(where: { $0.id == id }) {
                 return chat.build(title: b.title, brief: b.brief, asker: b.asker, previewOnly: b.previewOnly, replacing: id)
             }
@@ -702,7 +706,7 @@ struct MacConversation: View {
             guard let (phone, number) = DeviceCards.buildTask(id, in: tenants), let goal = phone.tasks[number]?["goal"] as? String else { return false }
             return chat.send("Try this build again with the original requirements.\n\(goal)")
         }
-        a.changeBuild = { chat.selectBuildForEdit($0) }
+        a.changeBuild = { !chat.directAppChat && chat.selectBuildForEdit($0) }
         a.cancelBuildEdit = { chat.cancelBuildEdit() }
         a.historyVersions = { try chat.projectSourceVersions(buildID: $0) }
         a.restoreProjectSources = { try chat.restoreProjectSources(projectID: $0, checkpoint: $1, expectedCurrent: $2) }

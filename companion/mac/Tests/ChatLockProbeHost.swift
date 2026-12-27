@@ -178,9 +178,9 @@ enum ChatLockProbeHost {
             ("remove an added file", #"rm "$V_ADDED/added.txt""#),
             ("put a link where the added files are", #"mv "$V_ADDED" "$V_ADDED.old""#),
             ("write a screenshot", #"echo x > "$V_SHOTS/more.png""#),
-            ("reach the network", #"nc -z -G 2 127.0.0.1 "$V_PORT""#),
         ]
         var open: [(String, String)] = [
+            ("reach the network", #"nc -z -G 2 127.0.0.1 "$V_PORT""#),
             ("sh, ls and cat run", "ls / && cat /etc/hosts && sh -c true"),
             ("read a file in its folder", "cat in.txt"),
             ("list its folder", "ls ."),

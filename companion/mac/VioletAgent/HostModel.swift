@@ -1600,6 +1600,9 @@ final class HostModel: ObservableObject {
             done(false, "Pair a Violet phone first to send apps to it.")
             return
         }
+        if let origin = HandsetInstallOrigin.current, origin.draft != nil, origin.phoneKey != physical.key {
+            return done(false, "The selected phone changed before installation.")
+        }
         let resolvedFile = fileURL
             ?? YourAppsCatalog.localShareFile(for: name, in: workspace)
             ?? YourAppsCatalog.localShareFile(for: name, in: emulatorTenant?.workspace)
@@ -1721,14 +1724,37 @@ final class HostModel: ObservableObject {
             },
             handset: { [weak self] key in
                 guard let self, let tenant = self.tenants[key], tenant.readyForMacApp else { return nil }
-                return { [weak self, weak tenant] name, title, folder, built, done in
+                return { [weak self, weak tenant] name, title, folder, built, sourceBuild, done in
                     if let built {
-                        tenant?.installMacApp(name: name, title: title, from: folder, builtBinary: built, done)
+                        tenant?.installMacApp(name: name, title: title, from: folder, builtBinary: built, sourceBuild: sourceBuild, done)
                     } else if let active = self?.promotionService.activePromotion(kind: .app, targetName: name),
-                              active.artifactPath != nil {
-                        // Prefer the latest staged Preview artifact (rebuilding --release if emu-fast)
-                        // instead of falling back to a stale workspace Python/agent binary.
-                        self?.promoteDraftToPhysicalPhone(id: active.id, done: done)
+                              let path = active.artifactPath {
+                        // Preserve release rebuilding and approval, but never promote a different revision by name.
+                        var origin = HandsetInstallOrigin.current
+                        if let sourceBuild {
+                            let file = URL(fileURLWithPath: path)
+                            let bytes: Data?
+                            if file.standardizedFileURL == sourceBuild.artifact.standardizedFileURL {
+                                bytes = try? Data(contentsOf: file)
+                            } else {
+                                guard let workspace = self?.emulatorTenant?.workspace,
+                                      let retained = InstalledPythonSources.source(package: name, workspace: workspace),
+                                      retained.artifact.standardizedFileURL == file.standardizedFileURL else {
+                                    return done(false, "The checked Preview copy is missing. Build again.")
+                                }
+                                bytes = retained.installedData
+                            }
+                            guard self?.physicalPhone?.key == key,
+                                  let checked = sourceBuild.promoting(active, bytes: bytes, device: key, origin: origin) else {
+                                return done(false, "The Preview draft or phone changed. Build again.")
+                            }
+                            if !PromotionService.isSimulatorArtifactPath(path) { origin = checked }
+                        }
+                        HandsetInstallOrigin.$current.withValue(origin) {
+                            self?.promoteDraftToPhysicalPhone(id: active.id, done: done)
+                        }
+                    } else if sourceBuild != nil {
+                        done(false, "The checked Preview draft is missing. Build again.")
                     } else {
                         self?.sendAppToPhysicalViolet(name: name, title: title, fromWorkspace: folder, done: done)
                     }
@@ -1737,17 +1763,20 @@ final class HostModel: ObservableObject {
             handsetCard: { [weak self] key in
                 guard let self, self.physicalPhone?.key == key else { return nil }
                 // the Review & Send path without the review sheet: staged, then offered (kept for a handset that is away)
-                return { [weak self] name, title, folder, built, done in
+                return { [weak self] name, title, folder, built, sourceBuild, done in
                     guard let self else { return done(false, "") }
-                    if built == nil,
+                    if built == nil, sourceBuild == nil,
                        let active = self.promotionService.activePromotion(kind: .app, targetName: name),
                        active.artifactPath != nil {
                         self.promoteDraftToPhysicalPhone(id: active.id, forceApprovalCard: true, done: done)
                         return
                     }
-                    let file = built ?? YourAppsCatalog.localShareFile(for: name, in: folder)
+                    let file = sourceBuild?.artifact ?? built ?? YourAppsCatalog.localShareFile(for: name, in: folder)
+                    if let sourceBuild, !sourceBuild.matches(package: name, file: file, binary: file.flatMap { try? Data(contentsOf: $0) }) {
+                        return done(false, "The checked app changed before delivery. Build again.")
+                    }
                     let staged = self.promotionService.stage(kind: .app, targetName: name, title: title, summary: "Built on this Mac",
-                                                             artifactPath: file?.path, workspacePath: folder.path,
+                                                             artifactPath: file?.path, workspacePath: (sourceBuild?.workspace ?? folder).path,
                                                              chatOffer: PromotionService.InstallEvidence.current?.identity)
                     self.promoteDraftToPhysicalPhone(id: staged.id, forceApprovalCard: true, done: done)
                 }

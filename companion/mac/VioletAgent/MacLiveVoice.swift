@@ -309,6 +309,7 @@ final class MacLiveVoice: LiveVoice {
             }
             self.voiceBuild?.start(task, request: request)
         }
+        voice.onBuildUpdate = { [weak self] task, instruction in self?.voiceBuild?.update(task, instruction: instruction) }
         voice.onBuildCancel = { [weak self] task in self?.voiceBuild?.cancel(task) }
         voice.onCall = { [weak self] id, _, _ in
             self?.voice.answer(id, ["ok": false, "error": "No phone is connected to this voice chat."])

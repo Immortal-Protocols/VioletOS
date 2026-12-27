@@ -1910,6 +1910,18 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         swift_specs.append(("HermeticToolchainHost", [va / "HermeticToolchain.swift", ts / "HermeticToolchainHost.swift"], REPO / "build/tests/companion-hermetic/host", 8))
     for sname, srcs, out_bin, prio in swift_specs:
         add_swift_test(dag, cas, sname, srcs, out_bin, priority=prio)
+    # Exercise restart delivery through MacChat without starting a provider.
+    chat_sources = next(srcs for name, srcs, _, _ in swift_specs if name == "MacChatHost")
+    restart_sources = [file for file in chat_sources if file.name != "MacChatHost.swift"]
+    add_swift_test(dag, cas, "MacTaskRestartHost", [*restart_sources, ts / "MacTaskRestartHost.swift"],
+                   REPO / "build/tests/companion-app-model/task-restart", priority=8, arguments=["--fixture-only"])
+    add_swift_test(dag, cas, "PreviewToolBuildRecoveryHost",
+        [*(va / f"{name}.swift" for name in (
+            "AgentIsolation", "BuildPlace", "UnifiedChatStore", "ChatDatabase", "TaskLifecycle",
+            "AppLanguagePolicy", "BuildCardSource", "ProjectCatalog", "ProjectHistory", "ProjectCoordinator",
+            "ProjectSourceRestore", "ProjectFileWriter", "BuildCardHistory", "MacLocalChat",
+            "PreviewToolBuildRecovery", "PromotionService")), ts / "PreviewToolBuildRecoveryHost.swift"],
+        REPO / "build/tests/companion-app-model/preview-recovery", priority=8)
     add_swift_test(
         dag, cas, "EmulatorFramebufferHost",
         [va / "EmulatorFramebuffer.swift", ts / "EmulatorFramebufferHost.swift"],

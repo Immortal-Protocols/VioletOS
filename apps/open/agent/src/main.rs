@@ -1487,7 +1487,8 @@ impl Agent {
         let staged = self.install_stage_path.clone();
         println!("agent: install {}: {} bytes arrived in {} ms over the {}", i.name, i.size, i.started.elapsed().as_millis(), if self.direct_up.is_some() { "direct path" } else { "relay" });
         let data = if i.deflate {
-            miniz_oxide::inflate::decompress_to_vec_with_limit(&i.data, 8 << 20).unwrap_or_default()
+            // Match the runtime’s VZ1 expansion limit. The transfer itself stays capped at 8 MiB.
+            miniz_oxide::inflate::decompress_to_vec_with_limit(&i.data, 16 << 20).unwrap_or_default()
         } else {
             i.data.clone()
         };
@@ -4420,6 +4421,23 @@ pub(crate) mod tests {
         let msgs2 = drain_json(&rx2, &mut mac_s2);
         assert!(msgs2.iter().any(|m| m["t"] == "offer_status" && m["offer_id"] == "app-off-1" && m["state"] == "ready"));
         assert!(!msgs2.iter().any(|m| m["t"] == "accept_offer"), "autoApps OFF must wait for approval");
+    }
+
+    #[test]
+    fn compressed_install_obeys_runtime_expansion_limit() {
+        use serde_json::json;
+        let (mut a, rx, mut mac, _, _, _) = connected_agent();
+        a.sys_hook = Box::new(|_| "ok".into());
+        for len in [16 << 20, (16 << 20) + 1] {
+            let raw = vec![42u8; len];
+            let wire = miniz_oxide::deflate::compress_to_vec(&raw, 1);
+            a.on_json(json!({"t":"install", "name":"timer", "title":"Timer", "encoding":"deflate",
+                "size":wire.len(), "bytes":len, "sha256":secure::hex(&secure::sha256(&[&raw]))}));
+            a.install.as_mut().unwrap().data = wire;
+            a.on_json(json!({"t":"install_end"}));
+            let messages = drain_json(&rx, &mut mac);
+            assert!(messages.iter().any(|m| m["t"] == "installed" && m["ok"] == (len == 16 << 20)));
+        }
     }
 
     #[test]
