@@ -222,7 +222,15 @@ The boot history now tells which loader got how far: the AArch64 loader records 
 
 ### Building an image that fits (December 22, 2026)
 
-The full 64-bit image no longer fits this phone's limits: the Open Runtime built for speed is over its package window, the catalog with every service is over the catalog limit, and the compressed apps image is over the 16 MiB the boot image has before the storage marker. Until the layout grows, this builds one that fits:
+Three limits bound the 64-bit image. Service sizes below are from December 27, 2026 (Rust 1.91.1):
+
+| Limit | Default build | With `VIOLET_OPEN_OPT=z` |
+| --- | --- | --- |
+| Open Runtime in memory: 786,432 bytes | 778,240: fits | 638,976: fits |
+| All 16 services in a catalog bank, for installing a single service: 1,507,328 bytes | 1,634,612: over, single installs are refused | 1,496,684: fits |
+| Compressed apps image, before the storage marker: 16 MiB | over with every app | the same |
+
+`VIOLET_OPEN_OPT=z` serves the same load more slowly: about a quarter fewer round trips in QEMU (`tools/loop_bench.py`), not measured on the phone. This is the smallest build, without Bluetooth and the apps that do not fit the apps image:
 
 ```sh
 VIOLET_NO_BLUETOOTH=1 VIOLET_OPEN_OPT=z VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP=bitchat,hypernova make moto
@@ -232,7 +240,7 @@ VIOLET_NO_BLUETOOTH=1 VIOLET_OPEN_OPT=z VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP
 - `VIOLET_OPEN_OPT=z` builds the Open Runtime for size instead of speed.
 - `VIOLET_OPEN_NO_PYTHON=1` and `VIOLET_OPEN_SKIP` leave the bundled Python and the named apps out of the apps image ([tools/build_initfs.py](../../tools/build_initfs.py)).
 
-Sizes of that build: catalog 1,486,276 bytes of 1,507,328; apps image 14,458,427 bytes compressed; `boot.img` 20,844,032 bytes. It was installed and started on an XT2163DL on December 22, 2026.
+Sizes of that build on December 22, 2026: catalog 1,486,276 bytes of 1,507,328; apps image 14,458,427 bytes compressed; `boot.img` 20,844,032 bytes. It was installed and started on an XT2163DL on December 22, 2026.
 
 ### Suspend to RAM
 
