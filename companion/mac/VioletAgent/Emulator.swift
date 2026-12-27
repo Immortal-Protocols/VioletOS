@@ -4734,12 +4734,9 @@ extension Emulator {
             try West3DPhoneBuild.verifyRecipe(in: localRepo)
             // The app keeps its headers in Resources. Helpers/sysroot links there,
             // and the West3d compiler deliberately refuses symlinked dependencies.
-            let helpers = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/toolchain")
-            if env["VIOLET_TOOLCHAIN_DIR"] == helpers.path,
-               let sdk = Bundle.main.resourceURL?.appendingPathComponent("toolchain"),
-               helpers.appendingPathComponent("sysroot").resolvingSymlinksInPath().path == sdk.appendingPathComponent("sysroot").path,
-               helpers.appendingPathComponent("bin/clang").resolvingSymlinksInPath().path == sdk.appendingPathComponent("bin/clang").resolvingSymlinksInPath().path {
-                env["VIOLET_TOOLCHAIN_DIR"] = sdk.path
+            if let root = env["VIOLET_TOOLCHAIN_DIR"] {
+                env["VIOLET_TOOLCHAIN_DIR"] = try HermeticToolchain.compilerDataRoot(
+                    URL(fileURLWithPath: root), bundle: Bundle.main.bundleURL).path
             }
         }
         // Compilation runs out of process. Keep the last app's transient probe screens
