@@ -114,6 +114,27 @@ struct BuildCardSource {
     }
     """
 
+    static func lastJSONLine(from stdout: String) -> [String: Any]? {
+        for rawLine in stdout.split(whereSeparator: \.isNewline).reversed() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("{"),
+                  let data = trimmed.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+            return obj
+        }
+        return nil
+    }
+
+    /// agent_build.py reports on stdout. A later process failure invalidates its JSON.
+    static func compilerResult(stdout: String, exitCode: Int32) -> (fields: [String: Any], path: String)? {
+        guard exitCode == 0, let fields = lastJSONLine(from: stdout),
+              fields["ok"] as? Bool == true, let path = fields["path"] as? String, !path.isEmpty
+        else { return nil }
+        return (fields, path)
+    }
+
     /// Keep the first actual diagnostic and its signature notes, not just a cargo tail.
     static func compilerFeedback(_ text: String) -> String {
         let lines = text.components(separatedBy: "\n")

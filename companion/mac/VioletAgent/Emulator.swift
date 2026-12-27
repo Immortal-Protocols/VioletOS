@@ -4581,7 +4581,7 @@ extension Emulator {
             currentDirectoryURL: localRepo,
             environment: locked?.environment ?? env
         )
-        var parsed = Self.parseLastJSONLine(from: res.stdout)
+        var parsed = BuildCardSource.lastJSONLine(from: res.stdout)
         guard res.exitCode == 0,
               (parsed?["ok"] as? Bool) != false,
               var builtPath = parsed?["path"] as? String,
@@ -4756,17 +4756,13 @@ extension Emulator {
             currentDirectoryURL: locked?.folder ?? localRepo,
             environment: locked?.environment ?? env
         )
-        let parsed = Self.parseLastJSONLine(from: res.stdout)
-        guard res.exitCode == 0,
-              let parsed,
-              (parsed["ok"] as? Bool) == true,
-              var builtPath = parsed["path"] as? String,
-              !builtPath.isEmpty else {
+        guard let (parsed, path) = BuildCardSource.compilerResult(stdout: res.stdout, exitCode: res.exitCode) else {
             let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
             throw CapabilityError.internalError(
                 "Building app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
             )
         }
+        var builtPath = path
         if let locked {
             guard let produced = locked.lock.produced(builtPath) else { throw CapabilityError.forbidden(ChatLock.buildOutside) }
             builtPath = produced
@@ -5305,7 +5301,8 @@ extension Emulator {
         executableURL: URL,
         arguments: [String],
         currentDirectoryURL: URL?,
-        environment: [String: String]
+        environment: [String: String],
+        mergeDiagnostics: Bool = false
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         let proc = Process()
         proc.executableURL = executableURL
@@ -5318,7 +5315,8 @@ extension Emulator {
         AgentIsolation.setCloseOnExec(outPipe.fileHandleForReading.fileDescriptor)
         AgentIsolation.setCloseOnExec(errPipe.fileHandleForReading.fileDescriptor)
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        proc.standardError = mergeDiagnostics ? outPipe : errPipe
+        if mergeDiagnostics { try errPipe.fileHandleForWriting.close() }
         proc.standardInput = FileHandle.nullDevice
 
         final class SubprocessBox: @unchecked Sendable {
@@ -5371,19 +5369,6 @@ extension Emulator {
                 cont.resume(returning: (proc.terminationStatus, out, err))
             }
         }
-    }
-
-    private static func parseLastJSONLine(from stdout: String) -> [String: Any]? {
-        for rawLine in stdout.split(whereSeparator: \.isNewline).reversed() {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("{"),
-                  let data = trimmed.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                continue
-            }
-            return obj
-        }
-        return nil
     }
 
     private static func tailSummary(_ text: String, maxChars: Int = 500) -> String {

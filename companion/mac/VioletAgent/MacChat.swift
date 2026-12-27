@@ -2395,7 +2395,7 @@ final class MacChat: ObservableObject {
         }
         seen[id] = Date()
         busy.insert(id)
-        let built = await MacAppBuild.run(b.name, in: b.folder)
+        let built = await MacAppBuild.run(b.name, in: b.folder, chatGPT: b.tasks.first?.provider == "chatgpt")
         free(id)
         guard builds.first(where: { $0.id == id })?.status == .running else {
             finishWriter(id)

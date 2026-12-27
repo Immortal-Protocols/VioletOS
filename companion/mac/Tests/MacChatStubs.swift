@@ -114,7 +114,7 @@ enum MacAppBuild {
     static var next = Built()
     /// what the check on this Mac says of an app (what was set to come next, until a test says otherwise)
     static var result: (_ name: String, _ folder: URL) -> Built = { _, _ in next }
-    static func run(_ name: String, in folder: URL) async -> Built {
+    static func run(_ name: String, in folder: URL, chatGPT: Bool = false) async -> Built {
         var built = result(name, folder)
         if built.ok, let path = built.path, let bytes = try? Data(contentsOf: URL(fileURLWithPath: path)) {
             let target = folder.appendingPathComponent("target/test-artifact/" + name)

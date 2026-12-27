@@ -36,6 +36,12 @@ enum BuildCardTemplateHost {
         } catch { precondition((error as NSError).code == 2) }
         // Python cards do not require a Rust example when only that runtime is available.
         try await BuildCardSource(language: .python, package: "counter").prepareTemplate(root) { true }
+        let success = #"{"ok":true,"path":"target/agent-out/counter"}"#
+        precondition(BuildCardSource.compilerResult(stdout: success, exitCode: 1) == nil)
+        precondition(BuildCardSource.compilerResult(stdout: success + "\nwarning", exitCode: 0)?.path == "target/agent-out/counter")
+        for invalid in ["", "garbage", #"{"ok":true}"#, #"{"ok":true,"path":""}"#, success + "\n" + #"{"ok":false}"#] {
+            precondition(BuildCardSource.compilerResult(stdout: invalid, exitCode: 0) == nil)
+        }
         let signature = "error[E0061]: this function takes 3 arguments\nApp::run(title: &str, state: S, view: F)"
         let compiler = String(repeating: "Compiling dependency\n", count: 150) + signature + String(repeating: "\nnote: other details", count: 120)
         let feedback = BuildCardSource.compilerFeedback(compiler)
