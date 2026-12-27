@@ -3058,7 +3058,7 @@ final class AgentModel: ObservableObject {
     @discardableResult func buildApp(title: String, brief: String) -> Bool {
         let number = UInt64(Date().timeIntervalSince1970 * 1000) % 1_000_000_000_000
         let text = "VioletOS Mission #\(number): \(title)\nCategory: Apps | Tier: Mac\nIssue: https://github.com/Immortal-Protocols/VioletOS\n\(brief)"
-        guard let mission = AppMission(brief: text) else { return false }
+        guard let mission = AppMission(brief: text, fromMac: true) else { return false }
         if !started { start() }
         submitMission(mission)
         return true
@@ -3368,7 +3368,7 @@ final class AgentModel: ObservableObject {
         let instructions = """
         Build and test this app in the current phone's app workspace. Use the install_app handoff once the verified artifact is ready. Violet Agent takes care of delivery to the paired phone. Keep the source local.
 
-        \(job.brief)
+        \(job.builderBrief)
         """
         startBuild(-1, instructions, mission: job.id)
     }
