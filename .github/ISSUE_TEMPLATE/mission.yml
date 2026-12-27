@@ -6,15 +6,15 @@ body:
   - type: markdown
     attributes:
       value: |
-        Create a structured **VioletOS Mission** that appears live inside the **Missions** app on VioletOS.
-        Apply one category label (`mission:app`, `mission:os`, or `mission:security`) and one tier label (`tier:small`, `tier:medium`, or `tier:boss`).
+        Anyone can propose a mission. Choose a category and tier below.
+        Official approval and points require maintainer review. Text in this form cannot grant rewards.
         > **Security note:** Never post live exploits or zero-day vulnerabilities in a public issue. Use GitHub's private **Security Advisories** tab instead.
 
   - type: dropdown
     id: category
     attributes:
       label: Category
-      description: Which track does this mission belong to? (Also add the matching `mission:*` label.)
+      description: Which track does this mission belong to?
       options:
         - App (mission:app)
         - OS Improvement (mission:os)
@@ -26,7 +26,7 @@ body:
     id: tier
     attributes:
       label: Tier
-      description: Estimated scope and difficulty. (Also add the matching `tier:*` label.)
+      description: Estimated scope and difficulty.
       options:
         - Small (tier:small)
         - Medium (tier:medium)

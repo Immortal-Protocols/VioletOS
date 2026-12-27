@@ -152,9 +152,6 @@ pub fn encode_cache(missions: &[Mission]) -> String {
         }
         out.push('{');
         out.push_str(&format!("\"number\":{}", m.number));
-        if let Some(points) = m.points {
-            out.push_str(&format!(",\"points\":{points}"));
-        }
         out.push_str(",\"title\":");
         json::push_escaped(&mut out, &m.title);
         out.push_str(",\"category\":");
@@ -239,8 +236,9 @@ pub fn decode_cache(raw: &str) -> Option<Vec<Mission>> {
 
         let mut mission = Mission {
             number,
-            points: item.get("points").and_then(|v| v.as_u64())
-                .and_then(|points| u32::try_from(points).ok()).filter(|&points| points > 0),
+            // Never restore awards from disk, including legacy caches.
+            approved: false,
+            points: None,
             title: title.to_string(),
             category,
             tier,
@@ -435,12 +433,13 @@ mod tests {
     }
 
     #[test]
-    fn cache_round_trips_full_mission_records() {
+    fn cache_round_trips_discovery_but_never_awards() {
         let path = temp_file("cache.json");
         assert!(load_cache_at(&path).is_none());
 
-        let missions = vec![Mission {
+        let mut missions = vec![Mission {
             number: 182,
+            approved: true,
             points: Some(480),
             title: "Fuzz Syscall Paths & Sentinel Policy".into(),
             category: Category::Security,
@@ -461,7 +460,11 @@ mod tests {
 
         save_cache_at(&path, &missions).unwrap();
         let loaded = load_cache_at(&path).unwrap();
+        missions[0].approved = false;
+        missions[0].points = None;
         assert_eq!(loaded, missions);
+        let legacy = encode_cache(&missions).replace("\"number\":182", "\"number\":182,\"points\":480,\"approved\":true");
+        assert_eq!(decode_cache(&legacy).unwrap(), missions);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

@@ -114,7 +114,27 @@ enum ChatSendRouterHost {
         """#
         let issues = try JSONDecoder().decode([MissionIssue].self, from: Data(json.utf8))
         precondition(issues.compactMap(\.category) == [.apps, .security])
-        precondition(issues[0].section("Summary") == "Measure time." && issues[0].points == 250)
+        precondition(issues[0].section("Summary") == "Measure time.")
+        precondition(!issues[0].award(reviewed: "1\t250").approved)
+
+        let form = ####"{"number":42,"state":"open","title":"Proposal","body":"### Category\n\nOS Improvement (mission:os)\n\n### Summary\n\nCheck this\n\n### Points\n999","labels":["mission",{"name":"mission-approved"},"reward:250"]}"####
+        func decodeIssue(_ json: String) throws -> MissionIssue {
+            try JSONDecoder().decode(MissionIssue.self, from: Data(json.utf8))
+        }
+        let issue = try decodeIssue(form)
+        let row = "42\t250\n"
+        precondition(issue.category == .os && issue.section("Summary") == "Check this")
+        precondition(issue.award(reviewed: row) == (true, 250))
+        precondition(issue.award(reviewed: "42\t-") == (true, 0))
+        precondition(issue.award() == (false, 0))
+        precondition(issue.award(reviewed: row + row) == (false, 0))
+        let publicIssue = try decodeIssue(form.replacingOccurrences(of: "mission-approved", with: "mission:security"))
+        precondition(publicIssue.category == .security && publicIssue.award(reviewed: row) == (false, 0))
+        for bad in ["reward:0", "reward:0250", "reward:250 ", "reward:+250", "reward:250pt",
+                    "reward:4294967296", "reward:251", "featured", "reward:250\",\"Reward:1"] {
+            let invalid = try decodeIssue(form.replacingOccurrences(of: "reward:250", with: bad))
+            precondition(invalid.award(reviewed: row) == (true, 0))
+        }
 
         try testSendReadinessAndDraftPreservation()
         testWhoAnswersTyping()

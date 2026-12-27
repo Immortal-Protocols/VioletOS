@@ -1754,8 +1754,7 @@ private struct MissionBanner: View {
             }
             Spacer(minLength: 8)
             HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text("\(mission.points)").font(Violet.display(26)).monospacedDigit()
-                Text("pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                Text(mission.rewardLabel).font(Violet.text(15)).monospacedDigit()
             }
             .foregroundStyle(Violet.ink)
             HStack(spacing: 7) {

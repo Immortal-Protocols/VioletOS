@@ -35,7 +35,7 @@ fn initial_missions() -> Vec<model::Mission> {
         .unwrap_or_default();
     for mission in published {
         if let Some(old) = cached.iter_mut().find(|m| m.number == mission.number) {
-            if old.updated_at <= mission.updated_at || old.points.is_none() {
+            if old.updated_at <= mission.updated_at {
                 *old = mission;
             }
         } else {
@@ -138,6 +138,10 @@ impl MissionsApp {
                     self.state.missions = missions;
                 }
                 FetchMsg::Loaded(Err(err)) => {
+                    for mission in &mut self.state.missions {
+                        mission.approved = false;
+                        mission.points = None;
+                    }
                     self.state.loading = false;
                     self.state.error = Some(err);
                 }

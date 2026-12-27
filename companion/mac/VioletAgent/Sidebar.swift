@@ -880,9 +880,10 @@ struct AgentShell<PhonePage: View>: View {
         let choices = MissionCatalog.shared.choices(category)
         let page = previous.flatMap { $0.category == category ? $0.page + 1 : nil } ?? 0
         let result = MissionPage(category: category, page: page % MissionPage.pageCount(choices.count))
-        let names = choices.dropFirst(result.offset(in: choices.count)).prefix(MissionPage.size).map { "\($0.name) · \($0.points) pt" }
+        let references = choices.dropFirst(result.offset(in: choices.count)).prefix(MissionPage.size)
+            .compactMap { $0.issue.map { "VioletOS issue #\($0)" } }
         let lines = [(id: "catalog-question/" + key, user: true, text: question),
-                     (id: result.id(key), user: false, text: (["Open missions"] + names).joined(separator: "\n"))]
+                     (id: result.id(key), user: false, text: (["Open missions"] + references).joined(separator: "\n"))]
         if let add = actions.addLines {
             // lines of the current chat: kept with it, and told to the model with the next message
             add(lines)

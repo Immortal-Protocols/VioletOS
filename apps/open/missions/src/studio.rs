@@ -23,8 +23,7 @@
 //!
 //! What it shows is the live Missions app's (main.rs): the GitHub issues, the contributors'
 //! leaderboard and the missions taken on; Build with Violet hands the mission's brief to the
-//! agent as the Mission Board does (model::compose_agent_prompt, which for an Apps mission
-//! asks for the build and install flow).
+//! agent as the Mission Board does (model::compose_agent_prompt).
 use crate::data::{self, Mission, BUILT, FIRST, KINDS};
 use crate::faceplate::Action;
 use crate::{pic, MissionsApp};
@@ -562,10 +561,12 @@ impl App {
     fn built(&self, f: &Typography) -> Page {
         let going: Vec<&Mission> = self.missions.iter().filter(|m| !m.closed && self.is_taken(m)).collect();
         let done: Vec<&Mission> = self.missions.iter().filter(|m| m.closed).collect();
-        let still: u32 = going.iter().filter_map(|m| m.points).sum();
+        let still: u64 = going.iter().filter_map(|m| m.points).map(u64::from).sum();
         let open = self.missions.iter().filter(|m| !m.closed).count();
         let mut p = if going.is_empty() {
             Page::new(f, "Built".into(), ((BUILT.len() + done.len()).to_string(), ""), format!("missions completed, {open} still open"), FOOT)
+        } else if still == 0 {
+            Page::new(f, "Built".into(), (going.len().to_string(), ""), "in progress".into(), FOOT)
         } else {
             let n = going.len();
             Page::new(f, "Built".into(), (data::pts(still), "pt"), format!("still to come from {n} {} in progress", if n == 1 { "mission" } else { "missions" }), FOOT)
@@ -593,16 +594,16 @@ impl App {
         let Some(m) = self.get(number) else {
             return Page::new(f, String::new(), (String::new(), ""), String::new(), KEYS_TOP).end();
         };
-        let worth = m.points.map_or("\u{2013}".to_string(), |p| format!("+{}", data::pts(p)));
+        let worth = m.points.map_or(String::new(), |p| format!("+{}", data::pts(p)));
         // (9 Dec, faceplate e5e53c9, the owner: "on Built, when you click Build with Violet it
         // should say Open Violet and take you to that chat where you are building it") a mission
         // already taken on opens the agent. Missions knows only that it was taken on: whether it
         // is being built, failed or never reached the Mac is the agent's to say, so no "Building"
         let going = self.is_taken(m);
         let title = if going { format!("{}.", m.name) } else { format!("Take on {}.", m.name) };
-        let about = format!("{} · {}{}", m.kind, m.size, if going { " · taken on" } else { "" });
+        let about = format!("{} · {} · {}{}", m.status(), m.kind, m.size, if going { " · taken on" } else { "" });
         // (9 Dec, the owner: "Missions: remove the share key"; faceplate aa0385b) nothing at the top right
-        let mut p = Page::new(f, title, (worth, "pt"), about, KEYS_TOP);
+        let mut p = Page::new(f, title, (worth, if m.points.is_some() { "pt" } else { "" }), about, KEYS_TOP);
         let boxed = |label, ink, text: &str, icon: Option<&'static str>| {
             let w = 282.0 - if icon.is_some() { 34.0 + 16.0 } else { 0.0 };
             let lines = wrap(f, body(), text, w);
@@ -622,9 +623,13 @@ impl App {
     fn kind(&self, f: &Typography, k: usize) -> Page {
         let mut list: Vec<&Mission> = self.open_of(KINDS[k]).collect();
         list.sort_by_key(|m| std::cmp::Reverse(m.points.unwrap_or(0)));
-        let total: u32 = list.iter().filter_map(|m| m.points).sum();
+        let total: u64 = list.iter().filter_map(|m| m.points).map(u64::from).sum();
         let top = KEY_TOP;
-        let mut p = Page::new(f, KINDS[k].into(), (data::pts(total), "pt"), format!("points open in {} missions", list.len()), top);
+        let mut p = if total == 0 {
+            Page::new(f, KINDS[k].into(), (list.len().to_string(), ""), "open missions".into(), top)
+        } else {
+            Page::new(f, KINDS[k].into(), (data::pts(total), "pt"), format!("points open in {} missions", list.len()), top)
+        };
         for m in list {
             p.row(studio::ROW_H, Body::Mission(m.number), Some(Hit::Mission(m.number)), TILE);
         }
@@ -761,7 +766,7 @@ impl App {
         match &r.body {
             Body::Mission(n) => {
                 let Some(m) = self.get(*n) else { return };
-                let worth = m.points.map_or(String::new(), |p| format!("+{} pt · ", data::pts(p)));
+                let worth = m.points.map_or_else(|| format!("{} · ", m.status()), |p| format!("+{} pt · ", data::pts(p)));
                 let second = format!("{worth}{}{}", m.size, if self.is_taken(m) { " · taken on" } else { "" });
                 lines(cv, &[(&m.name, INK), (&second, INK)], left, room(34.0));
                 pic::icon(cv, m.icon, PIC_X - 34.0, mid(34.0), 34.0, INK);
@@ -801,7 +806,7 @@ impl App {
                 let Some(m) = self.get(*n) else { return };
                 let second = match m.points {
                     Some(p) => format!("Taken on · +{} pt", data::pts(p)),
-                    None => "Taken on".to_string(),
+                    None => format!("{} · Taken on", m.status()),
                 };
                 lines(cv, &[(&m.name, INK), (&second, SOFT_ON_TILE)], left, room(44.0));
                 ring::draw(cv, PIC_X - 22.0, y + h / 2.0, 44.0, Mode::Hand, self.ring_t(), INK);

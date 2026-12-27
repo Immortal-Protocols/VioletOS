@@ -17,6 +17,8 @@ use crate::store;
 pub const REPO: &str = "Immortal-Protocols/VioletOS";
 pub const MISSIONS_INDEX_URL: &str =
     "https://raw.githubusercontent.com/Immortal-Protocols/VioletOS/refs/heads/main/docs/missions.json";
+const APPROVALS_URL: &str =
+    "https://raw.githubusercontent.com/Immortal-Protocols/VioletOS/main/docs/mission-approvals.tsv";
 pub const ISSUES_URL: &str =
     "https://api.github.com/repos/Immortal-Protocols/VioletOS/issues?labels=mission&state=all&per_page=100";
 pub const LEADERBOARD_URL: &str =
@@ -297,6 +299,37 @@ pub mod json {
 /// `docs/missions.json` (`{"missions":[...]}`) into `(missions, raw_item_count)`.
 /// Pull requests (items with a non-null `"pull_request"` key) are skipped.
 pub fn parse_issues_page(bytes: &[u8]) -> Result<(Vec<Mission>, usize), String> {
+    parse_page(bytes, "")
+}
+
+// Triage can label issues. Require an independent review on main for both
+// the issue number and the exact value. A '-' row allows approval alone.
+fn award(number: u64, labels: &[&str], reviewed: &str) -> (bool, Option<u32>) {
+    if !labels.contains(&"mission-approved") {
+        return (false, None);
+    }
+    let prefix = format!("{number}\t");
+    let mut rows = reviewed.lines().filter_map(|line| line.strip_prefix(&prefix));
+    let Some(value) = rows.next() else { return (false, None) };
+    if rows.next().is_some() {
+        return (false, None);
+    }
+    if value == "-" {
+        return (true, None);
+    }
+    let Ok(amount) = value.parse::<u32>() else { return (false, None) };
+    if amount == 0 || amount.to_string() != value {
+        return (false, None);
+    }
+    let mut rewards = labels.iter().copied().filter(|name| {
+        name.trim().to_ascii_lowercase().starts_with("reward")
+    });
+    let expected = format!("reward:{amount}");
+    let matches = rewards.next() == Some(expected.as_str()) && rewards.next().is_none();
+    (true, matches.then_some(amount))
+}
+
+fn parse_page(bytes: &[u8], reviewed: &str) -> Result<(Vec<Mission>, usize), String> {
     let root = json::parse(bytes).map_err(|_| "Malformed GitHub JSON response".to_string())?;
     let items = root
         .as_arr()
@@ -304,6 +337,8 @@ pub fn parse_issues_page(bytes: &[u8]) -> Result<(Vec<Mission>, usize), String> 
         .or_else(|| root.get("issues").and_then(|v| v.as_arr()))
         .ok_or_else(|| "Unexpected GitHub response format".to_string())?;
 
+    // A snapshot is only for discovery, even if it carries old labels.
+    let reviewed = if root.as_arr().is_some() { reviewed } else { "" };
     let raw_count = items.len();
     let mut missions = Vec::with_capacity(raw_count);
     for item in items {
@@ -325,13 +360,7 @@ pub fn parse_issues_page(bytes: &[u8]) -> Result<(Vec<Mission>, usize), String> 
             .get("closed")
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| state.eq_ignore_ascii_case("closed"));
-        let url = item
-            .get("html_url")
-            .and_then(|v| v.as_str())
-            .or_else(|| item.get("url").and_then(|v| v.as_str()))
-            .filter(|u| !u.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| format!("https://github.com/{REPO}/issues/{number}"));
+        let url = format!("https://github.com/{REPO}/issues/{number}");
         let updated_at = item
             .get("updated_at")
             .and_then(|v| v.as_str())
@@ -351,6 +380,7 @@ pub fn parse_issues_page(bytes: &[u8]) -> Result<(Vec<Mission>, usize), String> 
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        let mut names = Vec::new();
         if let Some(labels) = item.get("labels").and_then(|v| v.as_arr()) {
             for label in labels {
                 let name = label
@@ -358,6 +388,7 @@ pub fn parse_issues_page(bytes: &[u8]) -> Result<(Vec<Mission>, usize), String> 
                     .and_then(|v| v.as_str())
                     .or_else(|| label.as_str())
                     .unwrap_or("");
+                names.push(name);
                 let lower = name.trim().to_ascii_lowercase();
                 match lower.as_str() {
                     "mission:app" => category = Some(Category::App),
@@ -372,6 +403,14 @@ pub fn parse_issues_page(bytes: &[u8]) -> Result<(Vec<Mission>, usize), String> 
             }
         }
 
+        if number == 0 || raw_title.is_empty() || !names.contains(&"mission") {
+            continue;
+        }
+        let (approved, points) = if !closed && state == "open" {
+            award(number, &names, reviewed)
+        } else {
+            (false, None)
+        };
         let (fallback_cat, fallback_tier) = parse_form_fallback_meta(body);
         let category = category.or(fallback_cat).unwrap_or(Category::App);
         let tier = tier.or(fallback_tier).unwrap_or(Tier::Medium);
@@ -390,7 +429,8 @@ pub fn parse_issues_page(bytes: &[u8]) -> Result<(Vec<Mission>, usize), String> 
 
         let mut mission = Mission {
             number,
-            points: parsed.points,
+            approved,
+            points,
             title,
             category,
             tier,
@@ -688,6 +728,11 @@ fn fetch_missions_index() -> Result<Vec<Mission>, String> {
 }
 
 fn fetch_missions_paginated() -> Result<Vec<Mission>, String> {
+    let reviewed = http_get_follow(APPROVALS_URL, &[("User-Agent", "VioletOS")])
+        .ok()
+        .filter(|resp| resp.status == 200)
+        .and_then(|resp| String::from_utf8(resp.body).ok())
+        .unwrap_or_default();
     let mut pages = Vec::new();
     for page in 1..=MAX_ISSUE_PAGES {
         let url = format!("{ISSUES_URL}&page={page}");
@@ -710,7 +755,7 @@ fn fetch_missions_paginated() -> Result<Vec<Mission>, String> {
             }
             return Err(format!("GitHub returned HTTP {}", resp.status));
         }
-        let (missions, raw_count) = parse_issues_page(&resp.body)?;
+        let (missions, raw_count) = parse_page(&resp.body, &reviewed)?;
         pages.push(missions);
         if raw_count < ISSUES_PER_PAGE {
             break;
@@ -719,17 +764,9 @@ fn fetch_missions_paginated() -> Result<Vec<Mission>, String> {
     Ok(merge_mission_pages(pages))
 }
 
-/// Fetch live missions over VioletOS HTTPS.
-///
-/// 1. First tries `docs/missions.json` (1 single request for 300–500+ missions,
-///    zero GitHub API rate limit).
-/// 2. Falls back to paginated live GitHub Issues API (`per_page=100`, up to 5
-///    pages / 500 missions) if the index isn't published yet.
+/// Only a live Issues response can confirm that a label is still present.
 pub fn fetch_missions() -> Result<Vec<Mission>, String> {
-    if let Ok(missions) = fetch_missions_index() {
-        return Ok(missions);
-    }
-    fetch_missions_paginated()
+    fetch_missions_paginated().or_else(|_| fetch_missions_index())
 }
 
 /// Spawn a background thread that fetches live missions, updates the local
@@ -889,6 +926,28 @@ mod tests {
         assert!(parse_issues_json(b"not json").is_err());
         assert!(parse_issues_json(b"{\"message\":\"rate limit\"}").is_err());
         assert_eq!(parse_issues_json(b"[]").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn only_live_reviewed_labels_can_grant_rewards() {
+        let live = r####"[{"number":42,"title":"Proposal","state":"open","body":"### Category\n\nOS Improvement (mission:os)\n\n## Points\n999","labels":["mission",{"name":"mission-approved"},"reward:250"]}]"####;
+        let parse = |json: &str, registry: &str| {
+            let m = parse_page(json.as_bytes(), registry).unwrap().0.remove(0);
+            assert_eq!(m.category, Category::Os);
+            (m.approved, m.points)
+        };
+        let row = "42\t250\n";
+        assert_eq!(parse(live, row), (true, Some(250)));
+        assert_eq!(parse(live, "42\t-\n"), (true, None));
+        assert_eq!(parse(live, ""), (false, None));
+        assert_eq!(parse(live, "42\t250\n42\t250"), (false, None));
+        assert_eq!(parse(&live.replace("mission-approved", "featured"), row), (false, None));
+        assert_eq!(parse(&format!(r#"{{"missions":{live}}}"#), row), (false, None));
+        assert!(parse_issues_json(live.as_bytes()).unwrap()[0].points.is_none());
+        for bad in ["reward:0", "reward:0250", "reward:250 ", "reward:+250", "reward:250pt",
+                    "reward:4294967296", "reward:251", "featured", "reward:250\",\"Reward:1"] {
+            assert_eq!(parse(&live.replace("reward:250", bad), row), (true, None));
+        }
     }
 
     #[test]

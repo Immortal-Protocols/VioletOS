@@ -2242,7 +2242,8 @@ impl Face {
             );
         }
         let size = if m.tier == model::Tier::Boss { "Large" } else { m.tier.label() };
-        let metadata = format!("{size} · {}", mission_topic(m));
+        let status = if m.approved { "Approved" } else { "Proposal" };
+        let metadata = format!("{status} · {size} · {}", mission_topic(m));
         parts::clip(cv, f, t.caption, &metadata, mid_x, title_y + title_height + space::S4, title_w, bx.ink_2);
     }
 
@@ -2624,15 +2625,12 @@ impl Face {
         let x = layout::MARGIN;
         let mut y = top + space::S4 - scroll;
 
-        let reward = m.points.map(|points| format!("+{}", format_points(points)));
-        let title_w = reward.as_ref().map_or(FULL, |text| {
-            FULL - f.width(t.caption, text) - space::S12
-        });
+        let status = if m.approved { "Approved" } else { "Proposal" };
+        let reward = m.points.map_or_else(|| status.to_string(), |points| format!("+{}", format_points(points)));
+        let title_w = FULL - f.width(t.caption, &reward) - space::S12;
         let title_lines = wrap_clamped(f, t.readout_sm, &m.title, title_w, 2);
-        if let Some(reward) = reward {
-            let reward_y = y + (t.readout_sm.line - t.caption.line) / 2.0;
-            f.label_end(cv, t.caption, &reward, x + FULL, reward_y, bx.accent);
-        }
+        let reward_y = y + (t.readout_sm.line - t.caption.line) / 2.0;
+        f.label_end(cv, t.caption, &reward, x + FULL, reward_y, bx.accent);
         for line in &title_lines {
             f.label(cv, t.readout_sm, line, x, y, g.ink_1);
             y += t.readout_sm.line;
@@ -3230,6 +3228,7 @@ pub fn sample_state() -> AppState {
     let missions = vec![
         Mission {
             number: 184,
+            approved: true,
             points: Some(220),
             title: "Build a Minimal Pomodoro Timer".into(),
             category: Category::App,
@@ -3253,6 +3252,7 @@ pub fn sample_state() -> AppState {
         },
         Mission {
             number: 183,
+            approved: false,
             points: None,
             title: "Unit Converter Utility".into(),
             category: Category::App,
@@ -3272,6 +3272,7 @@ pub fn sample_state() -> AppState {
         },
         Mission {
             number: 182,
+            approved: false,
             points: None,
             title: "Smooth Edge-Swipe Spring Tuning".into(),
             category: Category::Os,
@@ -3291,6 +3292,7 @@ pub fn sample_state() -> AppState {
         },
         Mission {
             number: 181,
+            approved: false,
             points: None,
             title: "Audit Open Runtime tmp: Manifest Boundaries".into(),
             category: Category::Security,
@@ -3310,6 +3312,7 @@ pub fn sample_state() -> AppState {
         },
         Mission {
             number: 170,
+            approved: false,
             points: None,
             title: "Native Dark Mode for Weather".into(),
             category: Category::App,
@@ -3521,7 +3524,8 @@ mod tests {
         match action {
             Some(Action::SendToAgent { number, prompt }) => {
                 assert_eq!(number, 184);
-                assert!(prompt.contains("Minimal Pomodoro Timer"));
+                assert!(!prompt.contains("Minimal Pomodoro Timer"));
+                assert!(prompt.contains("VioletOS Mission #184"));
                 assert!(prompt.contains("Add sound"));
             }
             other => panic!("expected SendToAgent, got {other:?}"),
@@ -3681,6 +3685,7 @@ mod tests {
         let missions: Vec<Mission> = (1..=500u64)
             .map(|n| Mission {
                 number: n,
+                approved: false,
                 points: None,
                 title: format!("Mission #{n} Build Feature"),
                 category: match n % 3 {

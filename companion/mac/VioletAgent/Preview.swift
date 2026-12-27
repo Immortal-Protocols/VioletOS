@@ -170,7 +170,7 @@ struct PreviewRoot: View {
                 guard state.live != nil, state.items.last?.id == id else { return }
                 state.live = nil
                 state.items.append(ConversationItem(id: id + "-reply", at: Date(),
-                    kind: .message(user: false, text: "I’ll start by checking how \(mission.name) works today.", linkURL: nil, linkLabel: nil)))
+                    kind: .message(user: false, text: "I’ll start by checking how \(mission.appTitle) works today.", linkURL: nil, linkLabel: nil)))
                 state.items.append(ConversationItem(id: id + "-plan", at: Date(),
                     kind: .plan(["Review the issue and current behavior", "Make the change in Preview", "Verify the result with a test"])))
             }
@@ -352,8 +352,7 @@ struct PreviewRoot: View {
             b.steps.append("On your phone in 2s"); b.seconds = Date().timeIntervalSince(started)
         }
         try? await Task.sleep(for: .seconds(0.8))
-        let points = Mission.all.first { $0.appTitle == title }.map { " and the \($0.points) points are yours" } ?? ""
-        await say("\(title) is on your phone, with its own tile on Home. Try it; when you like it, share it to the store\(points).")
+        await say("\(title) is on your phone, with its own tile on Home. Try it; when you like it, share it to the store.")
     }
 
     static var ready: ConversationState {

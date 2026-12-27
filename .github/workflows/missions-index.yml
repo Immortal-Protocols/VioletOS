@@ -59,13 +59,20 @@ jobs:
                   num = issue.get("number")
                   if not isinstance(num, int) or num in seen:
                       continue
-                  seen.add(num)
                   labels = []
                   for lbl in issue.get("labels") or []:
                       if isinstance(lbl, dict) and lbl.get("name"):
                           labels.append(str(lbl["name"]))
                       elif isinstance(lbl, str):
                           labels.append(lbl)
+                  if "mission" not in labels:
+                      continue
+                  seen.add(num)
+                  # Snapshots are discovery data. Only a live check can grant awards.
+                  labels = [
+                      name for name in labels
+                      if name != "mission-approved" and not name.strip().lower().startswith("reward")
+                  ]
                   missions.append(
                       {
                           "number": num,

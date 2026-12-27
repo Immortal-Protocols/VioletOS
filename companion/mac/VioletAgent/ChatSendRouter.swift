@@ -674,16 +674,40 @@ struct MissionIssue: Decodable {
             default: break
             }
         }
-        return nil
+        // GitHub's public issue form applies only the discovery label.
+        switch section("Category") {
+        case "App (mission:app)": return .apps
+        case "OS Improvement (mission:os)": return .os
+        case "Security Testing (mission:security)": return .security
+        default: return .apps
+        }
     }
 
     func section(_ name: String) -> String {
         let lines = (body ?? "").split(whereSeparator: \.isNewline)
-        guard let header = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "## " + name }) else { return "" }
-        return lines.dropFirst(header + 1).prefix { !$0.hasPrefix("## ") }.joined(separator: " ")
+        guard let header = lines.firstIndex(where: {
+            let line = $0.trimmingCharacters(in: .whitespaces)
+            return line == "## " + name || line == "### " + name
+        }) else { return "" }
+        let value = lines.dropFirst(header + 1).prefix { !$0.hasPrefix("##") }.joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return value == "_No response_" ? "" : value
     }
-    var points: Int { max(0, Int(section("Points").prefix(while: \.isNumber)) ?? 0) }
+
+    // A saved page never supplies the live, reviewed registry.
+    func award(reviewed: String = "") -> (approved: Bool, points: Int) {
+        guard category != nil, labels.contains(where: { $0.name == "mission-approved" }) else { return (false, 0) }
+        let prefix = "\(number)\t"
+        let rows = reviewed.split(whereSeparator: \.isNewline).filter { $0.hasPrefix(prefix) }
+        guard rows.count == 1 else { return (false, 0) }
+        let value = String(rows[0].dropFirst(prefix.count))
+        if value == "-" { return (true, 0) }
+        guard let amount = UInt32(value), amount > 0, String(amount) == value else { return (false, 0) }
+        let rewards = labels.map(\.name).filter {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("reward")
+        }
+        return (true, rewards == ["reward:\(amount)"] ? Int(amount) : 0)
+    }
 }
 
 /// Heights include row insets. Leave the Chats heading and at least two history rows.

@@ -12,7 +12,7 @@ pub struct Mission {
     pub number: u64,
     pub name: String,
     pub kind: &'static str,
-    /// None when the issue does not say what it is worth.
+    pub approved: bool,
     pub points: Option<u32>,
     pub size: &'static str,
     pub icon: &'static str,
@@ -20,6 +20,12 @@ pub struct Mission {
     pub today: String,
     pub builds: String,
     pub closed: bool,
+}
+
+impl Mission {
+    pub fn status(&self) -> &'static str {
+        if self.approved { "Approved" } else { "Proposal" }
+    }
 }
 
 pub const KINDS: [&str; 3] = ["Apps", "OS", "Security"];
@@ -64,6 +70,7 @@ impl Mission {
             number: m.number,
             name: m.title.clone(),
             kind: m.category.label(),
+            approved: m.approved,
             points: m.points,
             size: m.tier.label(),
             icon: icon(m),
@@ -88,7 +95,7 @@ pub const BUILT: &[(&str, &str)] = &[
 ];
 
 /// Points as en-US writes them: 26,176.
-pub fn pts(n: u32) -> String {
+pub fn pts(n: impl ToString) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {

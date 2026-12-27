@@ -1,0 +1,8 @@
+# Mission approvals reviewed on main. Never populate from issue text.
+# One row per issue: positive issue number, TAB, positive decimal reward or - for none.
+# Example (comment only):
+# 123	250
+# Also require live mission and mission-approved labels. Only a single exact
+# reward:250 label matching the reviewed value can display 250 points.
+# Remove mission-approved to suspend. Remove the row to revoke approval.
+# Keep this file separate from the automatically generated discovery index.
