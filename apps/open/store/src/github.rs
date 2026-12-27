@@ -3,6 +3,7 @@
 //!
 //! Uses only `std` + `violet::http` (rustls + webpki-roots) so `store` adds
 //! zero external crates to `boot.img`.
+use crate::catalogue::Installed;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1464,11 +1465,12 @@ fn stream_vbdl_with_ops<R: Read>(
     } else {
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
         let error = format_install_error(&reply);
-        // Runtime can return these verdicts only before committing this attempt.
-        // Keep the receipt pending after an ambiguous failure or a lost reply.
-        if protected.is_some() && matches!(reply.trim(),
-            "error credential migration denied" | "error credential migration canceled"
-                | "error protected release did not advance")
+        // Only restore an update receipt after a definite precommit refusal.
+        // A lost reply or a newly occupied slot cannot establish who owns it.
+        if replace && matches!(reply.trim(),
+            "error locked" | "error busy" | "error not allowed" | "error download changed"
+                | "error protected update requires approval" | "error credential migration denied"
+                | "error credential migration canceled" | "error protected release did not advance")
         {
             receipt(ReceiptStage::RestorePrevious).map_err(|restore| format!("{error}. {restore}"))?;
         }
@@ -1480,8 +1482,38 @@ fn stream_vbdl_with_ops<R: Read>(
 // install/update/remove operations. Catalogue and version lookups remain asynchronous.
 static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn is_installed(pkg: &str) -> bool {
-    violet::sys("installed").lines().any(|line| line.split('\t').next() == Some(pkg))
+fn install_target(pkg: &str, reply: &str) -> Result<Option<Installed>, &'static str> {
+    let mut inventory = crate::catalogue::parse_installed(reply).ok_or("Could not verify installed apps")?;
+    let target = inventory.remove(pkg);
+    if target.as_ref().is_some_and(|app| app.package) { return Err("Package ID already in use"); }
+    Ok(target)
+}
+
+/// Match the stored bundle length. A wrapped program's download length is smaller.
+/// A replacement outside Store with the same size can leave a stale receipt.
+fn check_source(bytes: Option<u64>, replace: bool, repo: &str, recorded: Option<(&str, u64)>) -> Result<(), &'static str> {
+    if replace {
+        if !recorded.is_some_and(|(r, size)| r.eq_ignore_ascii_case(repo) && Some(size) == bytes) {
+            return Err("Installed source changed or unavailable");
+        }
+    } else if bytes.is_some() {
+        return Err("Package ID already in use");
+    }
+    Ok(())
+}
+
+/// Recheck before staging any receipt or fresh-install guard. No protected
+/// update can have passed guard_update at the start of this attempt.
+fn recheck_target(
+    pkg: &str, reply: &str, target: Option<&Installed>,
+    receipt: Option<&versions::Receipt>,
+) -> Result<(), String> {
+    if install_target(pkg, reply)?.as_ref() != target || (target.is_some()
+        && (versions::load_receipt(pkg).as_ref() != receipt || versions::protected_update(pkg)))
+    {
+        return Err("Installed app changed. Try again".into());
+    }
+    Ok(())
 }
 
 fn install_or_update_from_github(
@@ -1505,13 +1537,20 @@ fn install_or_update_from_github(
         .or_else(|| derive_pkg_id(&repo, repo_name)) else { return failed("Invalid application name".into()); };
     let default_title = preferred_title.map(|t| clean_title(t, &pkg_id))
         .unwrap_or_else(|| derive_title(repo_name, &pkg_id));
-    let existing = is_installed(&pkg_id);
+    let inventory = violet::sys("installed");
+    let target = match install_target(&pkg_id, &inventory) {
+        Ok(target) => target,
+        Err(err) => return failed(err.into()),
+    };
+    let existing = target.is_some();
     let prior_fresh_only = versions::protected_update(&pkg_id);
+    let receipt = if existing || replace { versions::load_receipt(&pkg_id) } else { None };
     if let Err(err) = versions::guard_update(existing || replace, prior_fresh_only, false) {
         return failed(err);
     }
-    if !replace && existing {
-        return failed("Application already installed; use Update".into());
+    let recorded = receipt.as_ref().map(|r| (r.repo.as_str(), r.installed_bytes));
+    if let Err(err) = check_source(target.as_ref().map(|app| app.bytes), replace, &repo, recorded) {
+        return failed(err.into());
     }
 
     progress(InstallStage::Checking);
@@ -1545,9 +1584,8 @@ fn install_or_update_from_github(
             404 => return failed("Repository not found on GitHub".into()),
             status => return failed(format!("GitHub returned HTTP {status}")),
         }
-        let receipt = if existing || replace { versions::load_receipt(&pkg_id) } else { None };
         let installed_tag = receipt.as_ref()
-            .filter(|r| r.repo == repo && !matches!(r.version.as_str(), "Source" | "Release"))
+            .filter(|r| !matches!(r.version.as_str(), "Source" | "Release"))
             .map(|r| r.version.as_str());
         match select_release_asset(&resp.body, &pkg_id, TargetArch::current(), existing || replace, installed_tag, |asset| {
             let commit = asset.tag.as_deref().and_then(|tag| versions::resolve_ref(&repo, "tags", tag).ok());
@@ -1564,6 +1602,16 @@ fn install_or_update_from_github(
         (a.tag.clone().unwrap_or_else(|| "Release".into()), a.digest.is_some())
     });
     let fresh_only = install_policy == versions::InstallPolicy::FreshOnly;
+    // INSTALL_LOCK serializes Store workers only. An external install may have
+    // changed this slot during the download or while waiting for consent.
+    let on_receipt = |stage| match stage {
+        ReceiptStage::BeforeCommit => {
+            recheck_target(&pkg_id, &violet::sys("installed"), target.as_ref(), receipt.as_ref())?;
+            if fresh_only { versions::persist_update_guard(&pkg_id)?; }
+            versions::begin_receipt(&pkg_id)
+        }
+        ReceiptStage::RestorePrevious => versions::restore_previous_receipt(&pkg_id),
+    };
     // A valid protected policy is an authorization boundary. Publisher and
     // release provenance failures must never fall back to ordinary packages.
     let protected = match &install_policy {
@@ -1584,9 +1632,6 @@ fn install_or_update_from_github(
     let outcome = match asset {
         Some(ref asset) if asset.kind == AssetKind::Vbdl => {
             if let Err(e) = ensure_install_consent() { return failed(e); }
-            if fresh_only {
-                if let Err(e) = versions::persist_update_guard(&pkg_id) { return failed(e); }
-            }
             progress(InstallStage::Downloading);
             let (status, content_len, mut stream) = match violet::http::get_stream_follow(
                 &asset.url,
@@ -1597,7 +1642,8 @@ fn install_or_update_from_github(
                 Err(e) => return failed(format!("Network error: {e}")),
             };
             if status != 200 { return failed(format!("Download returned HTTP {status}")); }
-            install_stream(&mut stream, content_len, Some(asset), protected.as_deref(), &pkg_id, &title, replace, &progress)
+            install_stream(&mut stream, content_len, Some(asset), protected.as_deref(),
+                           &pkg_id, &title, replace, on_receipt, &progress)
         }
         _ => {
             let payload = match asset {
@@ -1625,14 +1671,14 @@ fn install_or_update_from_github(
                 },
             };
             progress(InstallStage::Installing);
-            install_payload(&pkg_id, &title, &payload, replace, fresh_only)
+            install_payload(&pkg_id, &title, &payload, replace, on_receipt)
         }
     };
     match outcome {
-        Ok((digest, bytes)) => {
+        Ok(InstalledArtifact { digest, bytes, installed_bytes }) => {
             if !fresh_only && !existing && !replace { versions::clear_update_guard(&pkg_id); }
             let receipt_saved = versions::save_receipt(&pkg_id, &versions::Receipt {
-                repo, version, commit, digest, bytes, verified, fresh_only,
+                repo, version, commit, digest, bytes, installed_bytes, verified, fresh_only,
             });
             InstallOutcome::Ok { key: key.to_string(), pkg_id, receipt_saved }
         }
@@ -1640,32 +1686,37 @@ fn install_or_update_from_github(
     }
 }
 
+struct InstalledArtifact {
+    digest: String,
+    bytes: u64,
+    installed_bytes: u64,
+}
+
 // Native bundles and wrapped downloads use the same staging and commit path.
 fn install_stream(reader: &mut impl Read, size: Option<u64>, asset: Option<&ReleaseAsset>,
                   protected: Option<&str>, pkg_id: &str, title: &str, replace: bool,
-                  progress: &impl Fn(InstallStage)) -> Result<(String, u64), String> {
+                  mut receipt: impl FnMut(ReceiptStage) -> Result<(), String>,
+                  progress: &impl Fn(InstallStage)) -> Result<InstalledArtifact, String> {
     let result = stream_vbdl_with_ops(
         reader, size, asset, protected, pkg_id, title, replace,
         &mut |chunk| fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")),
         &mut |cmd| violet::sys(cmd),
-        &mut |stage| match stage {
-            ReceiptStage::BeforeCommit => versions::begin_receipt(pkg_id),
-            ReceiptStage::RestorePrevious => versions::restore_previous_receipt(pkg_id),
-        },
-        progress,
+        &mut receipt, progress,
     );
     let _ = fs::remove_file(BUNDLE_CHUNK_FILE);
-    result
+    result.map(|(digest, bytes)| InstalledArtifact { digest, bytes, installed_bytes: bytes })
 }
 
-fn install_payload(pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool) -> Result<(String, u64), String> {
+fn install_payload(
+    pkg_id: &str, title: &str, payload: &[u8], replace: bool,
+    receipt: impl FnMut(ReceiptStage) -> Result<(), String>,
+) -> Result<InstalledArtifact, String> {
     ensure_install_consent()?;
-    if fresh_only { versions::persist_update_guard(pkg_id)?; }
     let digest = sha256_hex(payload);
     let (mut bundle, size) = single_app::stream(pkg_id, payload)?;
-    let result = install_stream(&mut bundle, Some(size), None, None, pkg_id, title, replace, &|_| {});
-    // The receipt identifies the original download, not its local container.
-    result.map(|_| (digest, payload.len() as u64))
+    let installed = install_stream(&mut bundle, Some(size), None, None, pkg_id, title, replace, receipt, &|_| {})?;
+    // Keep the source digest and length for display. APPSTORE lists the padded bundle size.
+    Ok(InstalledArtifact { digest, bytes: payload.len() as u64, ..installed })
 }
 
 pub fn install_from_github(
@@ -1708,9 +1759,25 @@ pub fn update_from_github(
     )
 }
 
-pub fn uninstall_app(key: &str, pkg_id: &str) -> InstallOutcome {
+/// Removal can wait behind an install review and a consent prompt. Match the
+/// confirmed page again, including local apps that have no usable receipt.
+fn check_removal(
+    pkg: &str, inventory: &str, app: &Installed,
+    expected: Option<&versions::Receipt>, current: Option<&versions::Receipt>,
+) -> Result<(), String> {
+    if install_target(pkg, inventory)?.as_ref() != Some(app)
+        || current.filter(|r| r.installed_bytes == app.bytes) != expected
+    {
+        return Err("Installed app changed. Try again".into());
+    }
+    Ok(())
+}
+
+fn uninstall_app(key: &str, pkg_id: &str, app: &Installed, receipt: Option<&versions::Receipt>) -> InstallOutcome {
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(message) = ensure_install_consent() {
+    if let Err(message) = ensure_install_consent().and_then(|()| {
+        check_removal(pkg_id, &violet::sys("installed"), app, receipt, versions::load_receipt(pkg_id).as_ref())
+    }) {
         return InstallOutcome::Error {
             key: key.to_string(),
             message,
@@ -1802,9 +1869,9 @@ pub fn spawn_update(
     });
 }
 
-pub fn spawn_uninstall(tx: Sender<WorkerMsg>, key: String, pkg_id: String) {
+pub fn spawn_uninstall(tx: Sender<WorkerMsg>, key: String, pkg_id: String, app: Installed, receipt: Option<versions::Receipt>) {
     std::thread::spawn(move || {
-        let outcome = uninstall_app(&key, &pkg_id);
+        let outcome = uninstall_app(&key, &pkg_id, &app, receipt.as_ref());
         let _ = tx.send(WorkerMsg::InstallDone(outcome));
     });
 }
@@ -1812,6 +1879,96 @@ pub fn spawn_uninstall(tx: Sender<WorkerMsg>, key: String, pkg_id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_inventory_can_confirm_a_package_is_absent() {
+        for reply in [
+            "", "error busy", "other\t5\tOther", "other\t5\tOther\n.free\t",
+            "bad id\t5\tOther\n.free\t0", "other\t5\n.free\t0", "other\tbad\tOther\n.free\t0",
+            "other\t5\tOther\tunexpected\n.free\t0", "other\t5\tA\nother\t6\tB\n.free\t0",
+            ".free\t0\nnotes\t5\tNotes", ".free\t0\n.free\t0", "notes\t5\tPython\tpackage\n.free\t0",
+        ] {
+            assert!(install_target("notes", reply).is_err(), "{reply:?}");
+        }
+        let full = format!("other\t5\t{}\n.free\t0", "X".repeat(4096));
+        assert!(install_target("notes", &full).is_err());
+        assert_eq!(install_target("notes", "python\t5\tPython\tpackage\n.free\t0\t\n"), Ok(None));
+    }
+
+    #[test]
+    fn an_update_matches_the_installed_bundle_and_rechecks_the_selected_row() {
+        let payload = prepare_python_program(b"#!/usr/bin/env python3\nprint(2)\n", Some("caps: net")).unwrap();
+        let (_, installed_bytes) = single_app::stream("notes", &payload).unwrap();
+        let inventory = format!("notes\t{installed_bytes}\tNotes\n.free\t0");
+        let target = install_target("notes", &inventory).unwrap();
+        let size = target.as_ref().map(|app| app.bytes);
+        let recorded = Some(("Ada/notes", installed_bytes));
+        assert!(check_source(size, true, "Ada/notes", recorded).is_ok());
+        assert!(check_source(size, true, "Jo/notes", recorded).is_err());
+        assert!(check_source(size, true, "Ada/notes", Some(("Ada/notes", payload.len() as u64))).is_err());
+        assert!(recheck_target("notes", ".free\t0", target.as_ref(), None).is_err());
+        assert!(recheck_target("notes", &inventory.replace("Notes", "Other"), target.as_ref(), None).is_err());
+    }
+
+    #[test]
+    fn removal_rechecks_the_confirmed_app_and_source_after_consent() {
+        let inventory = "notes\t42\tNotes\n.free\t512";
+        let app = install_target("notes", inventory).unwrap().unwrap();
+        let receipt = versions::Receipt {
+            repo: "Ada/notes".into(), version: "v1".into(), commit: None,
+            digest: "a".repeat(64), bytes: 18, installed_bytes: 42, verified: true, fresh_only: true,
+        };
+        for source in [None, Some(&receipt)] {
+            assert!(check_removal("notes", inventory, &app, source, source).is_ok());
+            for changed in [
+                "notes\t42\tOther\n.free\t512",
+                "notes\t41\tNotes\n.free\t512",
+                "notes\t42\tNotes",
+                ".free\t512",
+            ] {
+                assert!(check_removal("notes", changed, &app, source, source).is_err(), "{changed:?}");
+            }
+        }
+        let other = versions::Receipt { repo: "Jo/notes".into(), ..receipt.clone() };
+        assert!(check_removal("notes", inventory, &app, Some(&receipt), Some(&other)).is_err());
+        assert!(check_removal("notes", inventory, &app, None, Some(&receipt)).is_err());
+    }
+
+    #[test]
+    fn bundle_get_aborts_when_the_slot_changes_during_download() {
+        let bundle = make_vbdl_header_blob(256);
+        let start = install_target("notes", ".free\t512").unwrap();
+        for (reply, commit) in [
+            ("", false), ("notes\t8\tNotes\n.free\t0", false), ("other\t8\tOther\n.free\t0", true),
+        ] {
+            let mut commands = Vec::new();
+            let result = stream_vbdl_with_ops(
+                &mut std::io::Cursor::new(&bundle), Some(bundle.len() as u64), None, None, "notes", "Notes", false,
+                &mut |_| Ok(()),
+                &mut |cmd| { commands.push(cmd.to_string()); "ok".into() },
+                &mut |stage| if matches!(stage, ReceiptStage::BeforeCommit) {
+                    recheck_target("notes", reply, start.as_ref(), None)
+                } else { Ok(()) },
+                &|_| {},
+            );
+            assert_eq!(result.is_ok(), commit, "{reply:?}");
+            assert_eq!(commands.iter().any(|cmd| cmd.starts_with("install-app .bundle-end") && cmd.ends_with(" new")), commit);
+            assert_eq!(commands.last().unwrap() == "install-app .bundle-abort notes", !commit);
+        }
+    }
+
+    #[test]
+    fn only_the_recorded_repository_can_update_an_installed_package() {
+        let recorded = Some(("Ada/notes", 512));
+        assert!(check_source(None, false, "Bob/notes", None).is_ok());
+        assert!(check_source(Some(512), false, "Bob/notes", recorded).is_err());
+        assert!(check_source(Some(512), true, "Bob/notes", recorded).is_err());
+        assert!(check_source(Some(512), true, "Ada/violetos-notes", recorded).is_err());
+        assert!(check_source(Some(512), true, "Ada/notes", None).is_err());
+        assert!(check_source(Some(513), true, "Ada/notes", recorded).is_err());
+        assert!(check_source(None, true, "Ada/notes", recorded).is_err());
+        assert!(check_source(Some(512), true, "ada/notes", recorded).is_ok());
+    }
 
     fn fake_elf(class: u8, machine: u16, extra: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8; 64 + extra.len()];
@@ -2245,7 +2402,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_update_restores_receipt_only_after_definite_precommit_rejection() {
+    fn updates_restore_receipts_only_after_definite_precommit_rejections() {
         let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
         let metadata = "1 2 3 2.0.0 0000000000000000000000000000000000000001 account";
         let old_receipt = format!(
@@ -2258,13 +2415,18 @@ mod tests {
         let path = root.join("store.p-example");
         let scratch = root.join("store.q-example");
 
-        for (reply, confirms, installed_version, restores_receipt) in [
-            ("error credential migration denied", true, "1.0.0", true),
-            ("error credential migration canceled", true, "1.0.0", true),
-            ("error protected release did not advance", false, "1.0.0", true),
-            ("error protected release did not advance", true, "1.0.0", true),
-            ("error transport interrupted", true, "2.0.0", false),
-            ("error transport interrupted", false, "1.0.0", false),
+        for (policy, reply, confirms, installed_version, restores_receipt) in [
+            (Some(metadata), "error credential migration denied", true, "1.0.0", true),
+            (Some(metadata), "error credential migration canceled", true, "1.0.0", true),
+            (Some(metadata), "error protected release did not advance", false, "1.0.0", true),
+            (Some(metadata), "error protected release did not advance", true, "1.0.0", true),
+            (Some(metadata), "error transport interrupted", true, "2.0.0", false),
+            (Some(metadata), "error transport interrupted", false, "1.0.0", false),
+            (None, "error locked", false, "1.0.0", true),
+            (None, "error busy", false, "1.0.0", true),
+            (None, "error not allowed", false, "1.0.0", true),
+            (None, "error download changed", false, "1.0.0", true),
+            (None, "error directory write failed", false, "2.0.0", false),
         ] {
             fs::write(&path, &old_receipt).unwrap();
             let previous = versions::read_receipt(&path).unwrap();
@@ -2273,11 +2435,11 @@ mod tests {
             let mut installed = "1.0.0";
             let mut reader = std::io::Cursor::new(&bundle);
             let error = stream_vbdl_with_ops(
-                &mut reader, Some(bundle.len() as u64), None, Some(metadata), "example", "Example", true,
+                &mut reader, Some(bundle.len() as u64), None, policy, "example", "Example", true,
                 &mut |_| Ok(()),
                 &mut |command| {
                     commands.push(command.to_string());
-                    if command.starts_with("install-app .protected-end") {
+                    if command.starts_with("install-app .protected-end") || command.starts_with("install-app .bundle-end") {
                         assert!(versions::read_receipt(&path).is_none());
                         if confirms {
                             "error credential migration pending".into()

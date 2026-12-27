@@ -61,7 +61,10 @@ fn mark_mine(pkg_id: &str) {
 fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
     let installed = violet::sys("installed");
-    let mut all = catalogue::build_with_state(&read("/apps/.home"), &read("/apps/.manifests"), &installed, remote);
+    let mut all = catalogue::build_with_sources(
+        &read("/apps/.home"), &read("/apps/.manifests"), &installed, remote,
+        |id| github::versions::load_receipt(id).map(|r| (r.repo, r.installed_bytes)),
+    );
     all.extend(yours(&mine::State::read()));
     all
 }
@@ -86,7 +89,7 @@ fn yours(state: &mine::State) -> Vec<Entry> {
             fetched: 0,
             made: Some((a.made, state.open(i))),
             built_in: false,
-            installed_bytes: None,
+            installation: None,
             removable: false,
         })
         .collect()
@@ -170,6 +173,7 @@ fn format_size(bytes: u64) -> String {
 fn studio_word(state: KeyState) -> (&'static str, bool) {
     match state {
         KeyState::Get => ("Get", false),
+        KeyState::Info => ("Info", false),
         KeyState::Busy => ("", false),
         KeyState::Done => ("Open", false),
         KeyState::Open => ("Open", true),
@@ -301,6 +305,21 @@ struct Page {
 }
 
 impl Page {
+    /// Never display a receipt from another publisher sharing the package ID.
+    fn read_source(&mut self, entry: &Entry) {
+        // A second tap must confirm the same listing the user saw on the first.
+        self.confirm_remove = false;
+        self.receipt = None;
+        self.protected_update = false;
+        if entry.removable {
+            let repo = entry.from.as_deref().and_then(github::normalize_repo);
+            self.receipt = github::versions::load_receipt(&entry.id)
+                .filter(|r| entry.installation.as_ref().is_some_and(|app| app.bytes == r.installed_bytes)
+                    && repo.is_some_and(|name| name.eq_ignore_ascii_case(&r.repo)));
+            self.protected_update = github::versions::protected_update(&entry.id);
+        }
+    }
+
     /// A page that comes in from `from` (the right edge, or where one on its way out stood).
     fn new(id: &str, from: f32) -> Self {
         let mut at = Glide::at(from);
@@ -654,10 +673,32 @@ impl Store {
     }
 
     fn rebuild_catalog(&mut self) {
-        self.entries = catalog(&self.remote);
+        self.replace_catalog(catalog(&self.remote));
+    }
+
+    fn replace_catalog(&mut self, entries: Vec<Entry>) {
+        // A touch can still be down, or waiting for its press animation to finish.
+        // Never deliver an old row index to a different publisher after a refresh.
+        let target = self.down.as_ref().map(|d| d.target).or(self.held.shown());
+        let pending_row = |store: &Self| match target {
+            Some(Target::Row(i) | Target::RowKey(i)) => store.results().get(i)
+                .map(|e| (e.key.clone(), e.installed, store.package_taken(e))),
+            _ => None,
+        };
+        let before = pending_row(self);
+        self.entries = entries;
+        if before != pending_row(self) {
+            self.pressed = None;
+            self.held.cancel();
+            if let Some(down) = &mut self.down { down.target = Target::List; }
+        }
         self.arrivals();
-        if self.page.as_ref().is_some_and(|p| !self.entries.iter().any(|e| e.key == p.id)) {
-            self.page = None;
+        if let Some(page) = &mut self.page {
+            if let Some(entry) = self.entries.iter().find(|e| e.key == page.id) {
+                page.read_source(entry);
+            } else {
+                self.page = None;
+            }
         }
         self.mark_build();
     }
@@ -698,8 +739,6 @@ impl Store {
                         self.removing.remove(&key);
                         self.no_release.remove(&key);
                         if let Some(page) = self.page.as_mut().filter(|p| p.id == key) {
-                            page.receipt = if receipt_saved { github::versions::load_receipt(&pkg_id) } else { None };
-                            page.protected_update = github::versions::protected_update(&pkg_id);
                             page.confirm_version = None;
                         }
                         self.asked.insert(pkg_id);
@@ -740,7 +779,7 @@ impl Store {
                             self.sheet_no_release = Some(repo);
                         } else {
                             self.no_release.insert(key.clone());
-                            if self.page.as_ref().is_none_or(|p| p.id != key) {
+                            if self.entries.iter().any(|e| e.key == key) && self.page.as_ref().is_none_or(|p| p.id != key) {
                                 self.inspect(&key);
                             }
                         }
@@ -754,8 +793,7 @@ impl Store {
                         }
                         if let Some(page) = self.page.as_mut().filter(|page| page.id == key) {
                             if let Some(entry) = self.entries.iter().find(|entry| entry.key == key) {
-                                page.receipt = github::versions::load_receipt(&entry.id);
-                                page.protected_update = github::versions::protected_update(&entry.id);
+                                page.read_source(entry);
                             }
                         }
                         self.message = message;
@@ -940,7 +978,13 @@ impl Store {
         self.built_for = q;
     }
 
+    fn package_taken(&self, entry: &Entry) -> bool {
+        !entry.installed && !entry.mine()
+            && self.entries.iter().any(|e| e.installed && !e.mine() && e.id == entry.id)
+    }
+
     fn state(&self, entry: &Entry) -> KeyState {
+        if self.package_taken(entry) { return KeyState::Info; }
         KeyState::of(entry.installed, self.fetching.contains_key(&entry.key), self.landed.get(&entry.key).map(|at| since(*at)))
     }
 
@@ -1011,6 +1055,7 @@ impl Store {
         let (deck, get_w, ask_x) = self.page_deck();
         if (deck..deck + Self::key_h()).contains(&y) {
             if (layout::MARGIN..layout::MARGIN + get_w).contains(&x) {
+                if self.page_entry().is_some_and(|e| self.package_taken(e)) { return Target::Nothing; }
                 return Target::PageGet;
             }
             if (ask_x..layout::MARGIN + FULL).contains(&x) {
@@ -1296,6 +1341,10 @@ impl Store {
     /// (or Python `main.py`) download + `install-app` when it has a GitHub repo, otherwise
     /// hand off to the Agent.
     fn fetch(&mut self, entry: &Entry) {
+        if self.package_taken(entry) {
+            self.inspect(&entry.key);
+            return;
+        }
         if entry.installed || self.fetching.contains_key(&entry.key) {
             return;
         }
@@ -1352,10 +1401,12 @@ impl Store {
         if !entry.installed || !entry.removable || self.fetching.contains_key(&entry.key) {
             return;
         }
+        let Some(app) = &entry.installation else { return };
+        let receipt = self.page.as_ref().and_then(|page| page.receipt.clone());
         fp::feel::haptic("commit");
         self.fetching.insert(entry.key.clone(), Instant::now());
         self.removing.insert(entry.key.clone());
-        github::spawn_uninstall(self.worker_tx.clone(), entry.key.clone(), entry.id.clone());
+        github::spawn_uninstall(self.worker_tx.clone(), entry.key.clone(), entry.id.clone(), app.clone(), receipt);
     }
 
     /// Open the page of one application: it comes in from the right on the glide (round 27).
@@ -1366,18 +1417,17 @@ impl Store {
         self.typing = None;
         let from = self.page.as_ref().map_or(W, |p| p.at.value);
         let mut page = Page::new(id, from);
-        if let Some(entry) = self.entries.iter().find(|e| e.key == id && e.installed && e.removable) {
-            page.receipt = github::versions::load_receipt(&entry.id);
-            page.protected_update = github::versions::protected_update(&entry.id);
+        if let Some(entry) = self.entries.iter().find(|e| e.key == id) {
+            page.read_source(entry);
         }
         self.page = Some(page);
     }
 
     fn page_repo(&self, entry: &Entry) -> Option<String> {
-        entry.from.as_deref().and_then(github::normalize_repo).or_else(|| {
-            self.page.as_ref().filter(|p| p.id == entry.key)
-                .and_then(|p| p.receipt.as_ref()).map(|receipt| receipt.repo.clone())
-        })
+        if self.package_taken(entry) { return None; }
+        // For removable apps the catalog derives this solely from the receipt.
+        // The install worker checks that receipt again under its lock.
+        entry.from.as_deref().and_then(github::normalize_repo)
     }
 
     fn browse_versions(&mut self, entry: &Entry) {
@@ -2364,6 +2414,8 @@ impl Store {
             // in a kind or a search who made it
             let second = if let Some((made, open)) = entry.made {
                 Some(format!("Made {made} \u{b7} {}", if open { "open source" } else { "private" }))
+            } else if entry.from.is_some() {
+                entry.maker.as_ref().map(|m| format!("by {m}"))
             } else if mix && entry.fetched > 0 {
                 // (one the catalogue has no count for, an application of the system's own, says
                 // who made it, as in a kind)
@@ -2536,7 +2588,7 @@ impl Store {
         // fetched, size, version: size is real for Store/Agent-installed apps (`installed` list);
         // fetched and version remain the design's missing-value dash without trusted live installed metadata.
         let fact_w = (FULL - 2.0 * layout::SEAM) / 3.0;
-        let size_val = entry.installed_bytes.map(format_size);
+        let size_val = entry.installation.as_ref().map(|app| format_size(app.bytes));
         for (i, label) in ["fetched", "size", "version"].iter().enumerate() {
             let fx = x + i as f32 * (fact_w + layout::SEAM);
             fp::plate(cv, fp::bounds(fx, y, fact_w, fact_h()), bx.key);
@@ -2678,7 +2730,9 @@ impl Store {
         let (deck, get_w, ask_x) = self.page_deck();
         let h = Self::key_h();
         let state = self.state(entry);
-        if state == KeyState::Busy {
+        if state == KeyState::Info {
+            block_key(cv, f, x, deck, get_w, h, "Another app uses this ID", None, false, Tone::Well, false, 0.0);
+        } else if state == KeyState::Busy {
             block_key(cv, f, x, deck, get_w, h, "", None, false, Tone::Strong, false, self.travel(Target::PageGet));
             let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
             spinner(cv, x + get_w / 2.0, deck + h / 2.0, size::ICON_MD, motion::spin(spun), bx.on_strong, bx.strong);
@@ -3594,19 +3648,70 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_cannot_redirect_a_tap_page_or_retry_to_another_publisher() {
+        let mut s = store();
+        s.query = "notes".into();
+        let mut repos = github::parse_search_json(br#"{"items":[
+            {"full_name":"Ada/notes"}, {"full_name":"Bob/violetos-notes"}
+        ]}"#).unwrap();
+        s.replace_catalog(catalogue::build_with_remote("", "", &repos));
+        assert_eq!(s.results()[0].key, "ada/notes");
+        s.touch(device::TOUCH_DOWN, fp::px(316.0), fp::px(250.0));
+        s.touch(device::TOUCH_UP, fp::px(316.0), fp::px(250.0));
+        assert_eq!(s.pressed, Some(Target::RowKey(0)));
+        repos[1].stars = 1;
+        s.replace_catalog(catalogue::build_with_remote("", "", &repos));
+        assert_eq!(s.results()[0].key, "bob/violetos-notes");
+        assert_eq!(s.held.due(Instant::now(), true), None, "the pending tap was cancelled");
+
+        s.tap(Target::Row(1));
+        repos[1].stars = 0;
+        s.replace_catalog(catalogue::build_with_remote("", "", &repos));
+        let entry = s.page_entry().unwrap();
+        assert_eq!(s.page_repo(entry).as_deref(), Some("Ada/notes"));
+        assert_eq!(entry.id, "notes");
+        s.tap(Target::PageBack);
+        s.tap(Target::Row(0));
+        assert_eq!(s.page_entry().unwrap().key, "ada/notes");
+        s.replace_catalog(catalogue::build_with_remote("", "", &repos[1..]));
+        assert!(s.page.is_none(), "a disappeared listing cannot delegate its page");
+    }
+
+    #[test]
+    fn a_conflicting_package_opens_details_without_install_or_update() {
+        let mut s = store();
+        s.query = "notes".into();
+        let repos = github::parse_search_json(br#"{"items":[{"full_name":"Bob/notes"}]}"#).unwrap();
+        s.entries = catalogue::build_with_sources("notes\tNotes\n", "", "notes\t100\tNotes\n.free\t0",
+            &repos, |_| Some(("Ada/notes".into(), 100)));
+        let at = s.results().iter().position(|e| e.key == "bob/notes").unwrap();
+        s.tap(Target::RowKey(at));
+        let e = s.page_entry().unwrap();
+        assert_eq!(s.state(e), KeyState::Info);
+        assert!(s.page_repo(e).is_none());
+        assert!(s.page.as_ref().unwrap().receipt.is_none());
+        for action in [Target::PageGet, Target::PageVersions, Target::PageUpdate, Target::PageRemove] {
+            s.tap(action);
+        }
+        assert!(s.fetching.is_empty() && !s.page.as_ref().unwrap().versions_loading);
+    }
+
+    #[test]
     fn removable_app_opens_page_with_update_and_two_tap_remove() {
         let mut s = store();
-        s.entries = catalogue::build_with_state(
+        s.entries = catalogue::build_with_sources(
             "ladybird\tLadybird\nnotes\tNotes\n",
             "@notes\ncaps:\n",
-            "ladybird\t26214400\tBrowser\n",
+            "ladybird\t26214400\tBrowser\n.free\t0",
             &[],
+            |_| Some(("LadybirdBrowser/ladybird".into(), 26214400)),
         );
         let b_idx = s.results().iter().position(|e| e.key == "browser").unwrap();
         // Tapping the row opens Page for a removable app (unlike built-in apps).
         s.tap(Target::Row(b_idx));
         assert_eq!(s.page.as_ref().map(|p| p.id.as_str()), Some("browser"));
         s.page.as_mut().unwrap().at.value = 0.0;
+        assert_eq!(s.page_repo(s.page_entry().unwrap()).as_deref(), Some("LadybirdBrowser/ladybird"));
 
         // Drawing the Page computes hit bands for Update and Remove application.
         let mut cv = Canvas::new(violet::W, violet::H);
@@ -3630,6 +3735,10 @@ mod tests {
         // First Remove tap arms confirmation; second tap starts removal.
         s.tap(Target::PageRemove);
         assert!(s.page.as_ref().unwrap().confirm_remove);
+        assert!(!s.removing.contains("browser"));
+        s.replace_catalog(s.entries.clone());
+        assert!(!s.page.as_ref().unwrap().confirm_remove);
+        s.tap(Target::PageRemove);
         assert!(!s.removing.contains("browser"));
         s.tap(Target::PageRemove);
         assert!(s.removing.contains("browser"));

@@ -67,6 +67,8 @@ pub struct Entry {
     /// What the Store knows it by while it is asked for and arrives: the catalogue's name,
     /// which stays the same when the application comes under a name of its own (Browser
     /// arrives as `ladybird`, Camera as `obskura`, Messages as `buzz`).
+    /// For a discovered app, the case-folded GitHub owner/repository. A package ID
+    /// alone cannot identify a listing, even when there is only one result today.
     pub key: String,
     pub title: String,
     pub picture: String,
@@ -89,9 +91,9 @@ pub struct Entry {
     pub made: Option<(&'static str, bool)>,
     /// True when the handset image carries a manifest for this app in `/apps/.manifests`.
     pub built_in: bool,
-    /// Size in bytes reported by `APPSTORE` (`violet::sys("installed")`), if Store/Agent installed it.
-    pub installed_bytes: Option<u64>,
-    /// True when Store/Agent installed this app (`installed_bytes.is_some()`) and it is not built in.
+    /// Preserve the runtime title as well as the size. A curated title can differ.
+    pub installation: Option<Installed>,
+    /// True for Store/Agent installations that are not built in.
     pub removable: bool,
 }
 
@@ -182,42 +184,76 @@ pub fn has_manifest(manifests: &str, id: &str) -> bool {
     manifests.lines().any(|line| line.strip_prefix('@').is_some_and(|name| name.trim() == id))
 }
 
-/// Parse `violet::sys("installed")` output (`NAME<TAB>BYTES<TAB>TITLE[\tpackage]`) into
-/// per-app installed byte sizes, skipping `.free`, invalid lines, and `package` runtimes.
-pub fn parse_installed_sizes(installed: &str) -> std::collections::HashMap<String, u64> {
-    let mut sizes = std::collections::HashMap::new();
-    for line in installed.lines() {
-        let mut parts = line.split('\t');
-        let Some(name) = parts.next() else { continue };
-        let Some(bytes_str) = parts.next() else { continue };
-        let Some(_title) = parts.next() else { continue };
-        let flag = parts.next();
-        if name.is_empty() || name.starts_with('.') || flag == Some("package") {
-            continue;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub bytes: u64,
+    pub title: String,
+    pub package: bool,
+}
+
+/// Runtime's appstore::list ends with a .free row. sys trims its trailing tab
+/// and newline, returns an empty string on I/O failure, and reads at most 4 KiB.
+/// A partial inventory can never tell us that a package slot is free.
+pub fn parse_installed(reply: &str) -> Option<std::collections::HashMap<&str, Installed>> {
+    if reply.len() >= 4096 { return None; }
+    let mut apps = std::collections::HashMap::new();
+    let mut lines = reply.lines();
+    while let Some(line) = lines.next() {
+        let mut fields = line.split('\t');
+        let id = fields.next()?;
+        let size = fields.next()?;
+        if !size.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        let bytes = size.parse::<u64>().ok()?;
+        if id == ".free" {
+            return (matches!(fields.next(), None | Some("")) && fields.next().is_none()
+                && lines.next().is_none()).then_some(apps);
         }
-        if let Ok(bytes) = bytes_str.trim().parse::<u64>() {
-            sizes.insert(name.to_string(), bytes);
+        if !(1..=23).contains(&id.len()) || !(1..=u32::MAX as u64).contains(&bytes)
+            || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        let title = fields.next()?;
+        let package = match fields.next() {
+            None => false,
+            Some("package") => true,
+            _ => return None,
+        };
+        if fields.next().is_some() || apps.insert(id, Installed { bytes, title: title.to_owned(), package }).is_some() {
+            return None;
         }
     }
-    sizes
+    None
 }
 
 /// The catalogue from the applications on the handset ("NAME<TAB>TITLE" lines of
 /// `/apps/.home`) and the image's manifests: the design's catalogue in its order, each one
 /// that is here under its own name, then the rest of what is here by name.
+#[cfg(test)]
 pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
     build_with_remote(home, manifests, &[])
 }
 
 /// Merge installed apps (`/apps/.home` + `/apps/.manifests`), curated `KNOWN` metadata, and
 /// live/cached `topic:violetos` GitHub repositories without duplicates.
+#[cfg(test)]
 pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> Vec<Entry> {
-    build_with_state(home, manifests, "", remote)
+    build_with_state(home, manifests, ".free\t0", remote)
 }
 
 /// Build the Store catalogue including `APPSTORE` installed byte sizes (`violet::sys("installed")`)
 /// so removable Store/Agent-installed apps are distinguished from built-in image apps.
+#[cfg(test)]
 pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[RemoteRepo]) -> Vec<Entry> {
+    build_with_sources(home, manifests, installed, remote, |_| None)
+}
+
+/// Only a Store receipt ties a removable package to its repository. Read it once per
+/// installed app so a missing listing or a reordered response can't change the owner.
+pub fn build_with_sources(
+    home: &str, manifests: &str, installed: &str, remote: &[RemoteRepo],
+    receipt: impl Fn(&str) -> Option<(String, u64)>,
+) -> Vec<Entry> {
     let mut here: Vec<Entry> = Vec::new();
     for row in home.lines() {
         let Some((id, title)) = row.split_once('\t') else { continue };
@@ -225,20 +261,45 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
             continue;
         }
         if !here.iter().any(|e| e.id == id) {
-            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: None, from: None, fetched: 0, made: None, built_in: false, installed_bytes: None, removable: false });
+            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: None, from: None, fetched: 0, made: None, built_in: false, installation: None, removable: false });
         }
     }
     here.sort_by_key(|e| e.title.to_lowercase());
+    let inventory = parse_installed(installed);
+    let complete = inventory.is_some();
+    let mut apps = inventory.unwrap_or_default();
+    apps.retain(|_, app| !app.package);
+    for entry in &mut here {
+        let app = apps.get(entry.id.as_str());
+        if has_manifest(manifests, &entry.id) || (complete && app.is_none()) { continue; }
+        // A replacement made outside Store can leave the old receipt behind.
+        // Matching sizes catch some changes but cannot prove publisher identity.
+        if let Some((repo, _)) = app.and_then(|app| receipt(&entry.id).filter(|(_, size)| *size == app.bytes)) {
+            entry.key = repo.to_ascii_lowercase();
+            entry.maker = repo.split_once('/').map(|(owner, _)| owner.into());
+            entry.from = Some(format!("github.com/{repo}"));
+        } else {
+            // Agent installs and unreadable receipts must stay local.
+            entry.key = format!("local:{}", entry.id);
+        }
+    }
+    // Preserve the GitHub ranking. Break ties by repository so a re-ordered
+    // response cannot change the order of identically named results.
+    let mut remote: Vec<_> = remote.iter().collect();
+    remote.sort_by_cached_key(|r| (std::cmp::Reverse(r.stars), r.full_name.to_ascii_lowercase()));
+    let mut seen = std::collections::HashSet::new();
+    remote.retain(|r| seen.insert(r.full_name.to_ascii_lowercase()));
     let mut consumed = vec![false; remote.len()];
     let mut out = Vec::new();
     for k in KNOWN {
-        let found = here.iter().position(|e| k.ids.contains(&e.id.as_str()) || e.title.eq_ignore_ascii_case(k.title));
-        let k_norm = k.from.and_then(github::normalize_repo);
-        let r_idx = remote.iter().enumerate().position(|(i, r)| {
-            !consumed[i]
-                && (k_norm.as_ref().is_some_and(|kn| kn.eq_ignore_ascii_case(&r.full_name))
-                    || k.ids.contains(&r.pkg_id.as_str()))
+        // A title or package ID alone never identifies a publisher.
+        let repo = k.from.and_then(github::normalize_repo);
+        let found = here.iter().position(|e| {
+            // Image apps keep their handset key. A Store install needs its exact source.
+            (e.key == e.id && k.ids.contains(&e.id.as_str()))
+                || repo.as_ref().is_some_and(|r| e.key.eq_ignore_ascii_case(r))
         });
+        let r_idx = repo.as_ref().and_then(|name| remote.iter().position(|r| name.eq_ignore_ascii_case(&r.full_name)));
         if let Some(i) = r_idx {
             consumed[i] = true;
         }
@@ -256,14 +317,15 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
             fetched: 0,
             made: None,
             built_in: false,
-            installed_bytes: None,
+            installation: None,
             removable: false,
         });
         entry.key = k.picture.into();
         entry.title = k.title.into();
         entry.picture = k.picture.into();
         entry.kind = Some(k.kind);
-        entry.maker = Some(k.maker.into());
+        let publisher = repo.as_deref().and_then(|s| s.split_once('/')).map(|(owner, _)| owner);
+        entry.maker = Some(publisher.unwrap_or(k.maker).into());
         entry.line = Some(k.line.into());
         entry.from = k
             .from
@@ -281,22 +343,11 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
         if consumed[i] {
             continue;
         }
-        let repo_norm = r.full_name.to_ascii_lowercase();
-        let dup_repo = out.iter().any(|e| {
-            e.from
-                .as_deref()
-                .and_then(github::normalize_repo)
-                .is_some_and(|n| n.eq_ignore_ascii_case(&repo_norm))
-        });
-        if dup_repo || out.iter().any(|e| e.key == r.pkg_id) {
-            continue;
-        }
-        let found = here
-            .iter()
-            .position(|e| e.id == r.pkg_id || (r.pkg_id == "app-store" && e.id == "violet-repos"));
+        let key = r.full_name.to_ascii_lowercase();
+        let found = here.iter().position(|e| e.key == key);
         let mut entry = found.map(|idx| here.remove(idx)).unwrap_or_else(|| Entry {
             id: r.pkg_id.clone(),
-            key: r.pkg_id.clone(),
+            key,
             title: r.title.clone(),
             picture: r.pkg_id.clone(),
             installed: false,
@@ -308,10 +359,9 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
             fetched: 0,
             made: None,
             built_in: false,
-            installed_bytes: None,
+            installation: None,
             removable: false,
         });
-        entry.key = r.pkg_id.clone();
         if entry.title.is_empty() || !entry.installed {
             entry.title = r.title.clone();
         }
@@ -325,17 +375,16 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
         out.push(entry);
     }
     out.extend(here);
-    let installed_sizes = parse_installed_sizes(installed);
     // what the image's manifest says comes before what the catalogue says
     for entry in out.iter_mut().filter(|e| e.installed) {
         // When Store::list() state is available (at least `.free\t...`), any
         // installed app without an APPSTORE entry is a built-in image app even
         // if it has no `@id` section in `/apps/.manifests` (e.g. `community`).
         let built_in = has_manifest(manifests, &entry.id)
-            || (!installed.is_empty() && !installed_sizes.contains_key(&entry.id));
+            || (complete && !apps.contains_key(entry.id.as_str()));
         entry.built_in = built_in;
-        entry.installed_bytes = installed_sizes.get(&entry.id).copied();
-        entry.removable = !built_in && entry.installed_bytes.is_some();
+        entry.installation = apps.remove(entry.id.as_str());
+        entry.removable = !built_in && entry.installation.is_some();
         entry.uses = caps_of(manifests, &entry.id);
     }
     out
@@ -371,11 +420,9 @@ pub fn shown<'a>(entries: &'a [Entry], query: &str, kind: usize) -> (Vec<&'a Ent
     }
 }
 
-/// The fine line under a name: who made it, in a kind and in a search. In Top the design
-/// prints how often it was fetched; there is no such figure on the handset, so the line is
-/// left out there.
+/// Always name the publisher of a GitHub download, including in Top.
 pub fn under_name(entry: &Entry, ranked: bool) -> Option<String> {
-    if ranked {
+    if ranked && entry.from.is_none() {
         return None;
     }
     entry.maker.as_ref().map(|m| format!("by {m}").to_lowercase())
@@ -638,15 +685,16 @@ mod tests {
                 kind: RepoKind::Tools,
             },
         ];
-        let all = build_with_remote("kino\tKino\n", "", &remote);
+        let all = build_with_sources("kino\tKino\n", "", "kino\t100\tKino\n.free\t0", &remote,
+            |_| Some(("wonderdawg/violetos-kino".into(), 100)));
         assert_eq!(all.iter().filter(|e| e.key == "hypernova").count(), 1, "KNOWN entry is not duplicated");
         let hypernova = all.iter().find(|e| e.key == "hypernova").unwrap();
         assert_eq!(hypernova.from.as_deref(), Some("github.com/wonderdawg/violetos-hypernova"));
-        let kino = all.iter().find(|e| e.key == "kino").unwrap();
+        let kino = all.iter().find(|e| e.key == "wonderdawg/violetos-kino").unwrap();
         assert!(kino.installed);
         assert_eq!(kino.kind, Some(Kind::Media));
         assert_eq!(kino.from.as_deref(), Some("github.com/wonderdawg/violetos-kino"));
-        let wifi = all.iter().find(|e| e.key == "wifispeed").unwrap();
+        let wifi = all.iter().find(|e| e.key == "nskpaun/wifispeed").unwrap();
         assert!(!wifi.installed);
         assert_eq!(wifi.kind, Some(Kind::Tools));
         for entry in [hypernova, kino, wifi] {
@@ -658,13 +706,13 @@ mod tests {
     fn installed_state_distinguishes_built_in_vs_removable_and_merges_bitchat() {
         let home = "ladybird\tLadybird\nmoonlander\tMoon Lander\nbitchat\tbitchat\ncommunity\tCommunity\n";
         let manifests = "@ladybird\ncaps: net\n@bitchat\ncaps: hci\n";
-        let installed = "python\t15406558\tPython\tpackage\nmoonlander\t262144\tMoon Lander\nladybird\t2999800\tLadybird\n.free\t1048576\t\n";
-        let all = build_with_state(home, manifests, installed, &[]);
+        let installed = "python\t15406558\tPython\tpackage\nmoonlander\t262144\tLander on disk\nladybird\t2999800\tLadybird\n.free\t1048576\t\n";
+        let all = build_with_sources(home, manifests, installed, &[], |_| Some(("wonderdawg/violetos-moonlander".into(), 262144)));
 
-        let sizes = parse_installed_sizes(installed);
-        assert_eq!(sizes.get("moonlander"), Some(&262144));
-        assert!(!sizes.contains_key("python"));
-        assert!(!sizes.contains_key(".free"));
+        let apps = parse_installed(installed).unwrap();
+        assert_eq!(apps["moonlander"].bytes, 262144);
+        assert!(apps["python"].package);
+        assert!(!apps.contains_key(".free"));
 
         let browser = all.iter().find(|e| e.key == "browser").unwrap();
         assert!(browser.installed && browser.built_in);
@@ -675,12 +723,71 @@ mod tests {
 
         let lander = all.iter().find(|e| e.key == "moonlander").unwrap();
         assert!(lander.installed && !lander.built_in && lander.removable);
-        assert_eq!(lander.installed_bytes, Some(262144));
+        assert_ne!(lander.title, apps["moonlander"].title);
+        assert_eq!(lander.installation.as_ref(), Some(&apps["moonlander"]));
 
         assert_eq!(all.iter().filter(|e| e.id == "bitchat").count(), 1);
         let messages = all.iter().find(|e| e.key == "messages").unwrap();
         assert_eq!(messages.id, "bitchat");
         assert!(messages.installed && messages.built_in && !messages.removable);
         assert_eq!(messages.uses.as_ref().unwrap(), &["hci"]);
+    }
+
+    #[test]
+    fn missing_inventory_or_an_outdated_receipt_cannot_claim_an_installed_app() {
+        for reply in ["", "ladybird\t100\tLocal\n", "ladybird\t101\tLocal\n.free\t0"] {
+            let all = build_with_sources("ladybird\tLocal\n", "", reply, &[],
+                |_| Some(("LadybirdBrowser/ladybird".into(), 100)));
+            let local = all.iter().find(|e| e.installed).unwrap();
+            assert_eq!(local.title, "Local");
+            assert!(local.from.is_none() && !local.built_in);
+            assert_eq!(local.removable, reply.ends_with(".free\t0"));
+            assert!(!all.iter().find(|e| e.key == "browser").unwrap().installed);
+        }
+    }
+
+    #[test]
+    fn a_shared_package_id_never_transfers_installed_state_between_listings() {
+        let repos = github::parse_search_json(br#"{"items":[
+            {"full_name":"Ada/abcdefghijkl-one"}, {"full_name":"Bob/abcdefghijkl-two"},
+            {"full_name":"ADA/abcdefghijkl-one"}
+        ]}"#).unwrap();
+        let build = |source: Option<&str>, rows: &[RemoteRepo]| build_with_sources(
+            "abcdefghijkl\tMy Journal\n", "", "abcdefghijkl\t4096\tMy Journal\n.free\t0", rows,
+            |_| source.map(|repo| (repo.into(), 4096)),
+        );
+        let mut cached = github::decode_cache(&github::encode_cache(&repos));
+        cached.reverse();
+        for rows in [&repos, &cached] {
+            let all = build(Some("BOB/abcdefghijkl-two"), rows);
+            let hits: Vec<_> = all.iter().filter(|e| e.id == "abcdefghijkl").collect();
+            assert_eq!(hits.len(), 2, "only a duplicate repository is collapsed");
+            assert_eq!(hits[0].key, "ada/abcdefghijkl-one");
+            assert!(!hits[0].installed && !hits[0].removable);
+            assert!(hits[0].installation.is_none());
+            assert_eq!(hits[1].key, "bob/abcdefghijkl-two");
+            assert!(hits[1].installed && hits[1].removable);
+            assert_eq!(hits[1].installation.as_ref().unwrap().bytes, 4096);
+            assert_eq!(hits[1].title, "My Journal");
+            assert_eq!(under_name(hits[1], true).as_deref(), Some("by bob"));
+        }
+        let missing = build(Some("Bob/abcdefghijkl-two"), &repos[..1]);
+        assert!(missing.iter().any(|e| e.installed && e.key == "bob/abcdefghijkl-two"));
+        let unclaimed = build(None, &repos);
+        assert!(unclaimed.iter().any(|e| e.installed && e.from.is_none() && e.removable));
+        assert_eq!(unclaimed.iter().filter(|e| e.id == "abcdefghijkl" && !e.installed).count(), 2);
+    }
+
+    #[test]
+    fn a_matching_slug_cannot_supply_a_curated_tiles_repository() {
+        let repos = github::parse_search_json(br#"{"items":[
+            {"full_name":"Ada/weather"}, {"full_name":"Ada/violetos-hypernova"}
+        ]}"#).unwrap();
+        let all = build_with_remote("", "", &repos);
+        let entry = |key| all.iter().find(|e| e.key == key).unwrap();
+        assert!(entry("weather").from.is_none());
+        assert_eq!(entry("hypernova").from.as_deref(), Some("github.com/wonderdawg/violetos-hypernova"));
+        assert_eq!(entry("ada/weather").maker.as_deref(), Some("Ada"));
+        assert_eq!(entry("ada/violetos-hypernova").maker.as_deref(), Some("Ada"));
     }
 }

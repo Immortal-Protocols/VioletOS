@@ -29,6 +29,8 @@ pub const SPIN_ARC: f32 = 14.1 / (14.1 + 42.4);
 pub enum KeyState {
     /// Not on the handset: the arrow that fetches it.
     Get,
+    /// Another app occupies this package ID. The row can still open details.
+    Info,
     /// Being fetched: the system's spinner.
     Busy,
     /// Just arrived: for a moment a check mark.
@@ -56,6 +58,7 @@ impl KeyState {
     pub fn glyph(self) -> Option<&'static str> {
         match self {
             KeyState::Get => Some("download"),
+            KeyState::Info => Some("info"),
             KeyState::Busy => None,
             KeyState::Done => Some("check"),
             KeyState::Open => Some("open"),

@@ -29,6 +29,8 @@ pub struct Receipt {
     pub commit: Option<String>,
     pub digest: String,
     pub bytes: u64,
+    /// Size reported by APPSTORE, including any local VBDL wrapper.
+    pub installed_bytes: u64,
     /// The downloaded artifact matches its published digest.
     pub verified: bool,
     pub fresh_only: bool,
@@ -427,6 +429,9 @@ fn encode_receipt(r: &Receipt) -> String {
         out.push(':');
         json::push_escaped(&mut out, value);
     }
+    if r.installed_bytes != r.bytes {
+        out.push_str(&format!(",\"installed_bytes\":{}", r.installed_bytes));
+    }
     out.push_str(&format!(
         ",\"bytes\":{},\"verified\":{},\"fresh_only\":{}}}",
         r.bytes, r.verified, r.fresh_only
@@ -445,12 +450,17 @@ fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
     let digest = field("sha256")?;
     let commit = field("commit")?;
     let size = root.get("bytes")?.as_u64()?;
+    let installed_bytes = match root.get("installed_bytes") {
+        Some(value) => value.as_u64()?,
+        None => size,
+    };
     if normalize_repo(repo)?.as_str() != repo
         || !safe_tag(version)
         || !valid_sha256(digest)
         || (!commit.is_empty() && !is_commit(commit))
         || size == 0
-        || size > MAX_BUNDLE_BYTES as u64
+        || installed_bytes < size
+        || installed_bytes > MAX_BUNDLE_BYTES as u64
     {
         return None;
     }
@@ -459,6 +469,7 @@ fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
         version: version.into(),
         digest: digest.into(),
         bytes: size,
+        installed_bytes,
         commit: (!commit.is_empty()).then(|| commit.to_string()),
         verified: root.get("verified") == Some(&json::Val::Bool(true)),
         fresh_only: root.get("fresh_only") == Some(&json::Val::Bool(true)),
@@ -703,7 +714,7 @@ mod tests {
         let guard = root.join(receipt_name("checklist", 'r').unwrap());
         let mut receipt = Receipt {
             repo: "example/checklist".into(), version: "v1".into(), commit: Some("a".repeat(40)),
-            digest: "b".repeat(64), bytes: 50, verified: true, fresh_only: true,
+            digest: "b".repeat(64), bytes: 50, installed_bytes: 50, verified: true, fresh_only: true,
         };
         write_synced(&path, encode_receipt(&receipt).as_bytes()).unwrap();
         assert_eq!(read_receipt(&path), Some(receipt.clone()));
@@ -733,10 +744,16 @@ mod tests {
             commit: Some("a".repeat(40)),
             digest: "b".repeat(64),
             bytes: 50,
+            installed_bytes: 131072,
             verified: true,
             fresh_only: true,
         };
         let encoded = encode_receipt(&receipt);
+        let old = encoded.replace(r#","installed_bytes":131072"#, "");
+        assert_eq!(decode_receipt(old.as_bytes()).unwrap().installed_bytes, receipt.bytes);
+        for invalid in ["null", "0", "49", "536870913"] {
+            assert!(decode_receipt(encoded.replace("131072", invalid).as_bytes()).is_none());
+        }
         assert_eq!(decode_receipt(encoded.as_bytes()), Some(receipt));
         assert!(decode_receipt(encoded.replace(&"b".repeat(64), "bad").as_bytes()).is_none());
         assert!(decode_receipt(b"{}").is_none());
