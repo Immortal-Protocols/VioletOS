@@ -1903,6 +1903,9 @@ enum MacChatHost {
                         call("read", ["operation": "read", "path": projectPath])
                     } else if tool == "project-read", (payload["text"] as? String)?.contains("let _value = 1") == true {
                         call("edit", ["operation": "edit", "path": projectPath, "sha256": payload["sha256"] ?? "", "oldText": "let _value = 1", "text": "let _value = 2"])
+                    } else if tool == "project-read", (payload["text"] as? String)?.contains("# a test app") == true {
+                        // The install and handoff fixtures need a real revision before they can deliver an edit.
+                        call("edit", ["operation": "edit", "path": projectPath, "sha256": payload["sha256"] ?? "", "oldText": "# a test app", "text": "# an edited test app"])
                     } else { item("Saved the project files."); end("completed") }
                     continue
                 }
