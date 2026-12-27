@@ -396,32 +396,6 @@ def is_self_echo(text: str, spoken_texts, under: bool = True) -> bool:
     return _long_contiguous_echo(text, said, spoken, require_tail_end=long_tail)
 
 
-def echo_metrics(text: str, spoken_texts, under: bool = True) -> dict[str, int | float]:
-    """Numeric-only echo alignment telemetry (ZERO text content)."""
-
-    said = words(text)
-    spoken = _spoken(spoken_texts)
-    long_tail = not under and len(said) > TAIL_WORDS
-    if not under:
-        spoken = spoken[-TAIL_LONG_WORDS:] if long_tail else spoken[-TAIL_WORDS:]
-    said_n = len(said)
-    spoken_n = len(spoken)
-    exact_run_n = _longest_exact_run(said, spoken)[0] if said and spoken else 0
-    if said and spoken:
-        guard_numbers = not (not text.strip().endswith("?") and _is_counting_context(said, spoken))
-        cost = round(_run_cost(said, spoken, guard_numbers=guard_numbers, anchor_end=long_tail), 3)
-    else:
-        cost = -1.0
-    slack = round(_slack(said_n), 3) if said_n else 0.0
-    return {
-        "spoken_n": spoken_n,
-        "said_n": said_n,
-        "exact_run_n": exact_run_n,
-        "cost": cost,
-        "slack": slack,
-    }
-
-
 def owner_spoke(text: str, spoken_texts) -> bool:
     """A transcript so far that already shows the owner: two words Violet did
     not say, a stop or hold word she did not say, or a short "stop" / "hold on"."""
