@@ -521,7 +521,7 @@ final class AppDirectoryStore: ObservableObject {
     // Lookup only. Never promote an installed bundle to a downloadable Mac app.
     func installedModCandidates(package: String) -> [DirectoryApp] {
         let matches = apps.filter { !$0.builtIn && $0.package == package }
-        guard matches.isEmpty, ProcessInfo.processInfo.environment["VIOLET_QA_ONLINE_CHAT"] == "1",
+        guard matches.isEmpty,
               let url = Bundle.main.url(forResource: "catalog-snapshot", withExtension: "json"),
               let data = try? Data(contentsOf: url),
               let index = try? HostedDirectory.parse(data, allowOld: true, forInstalledMod: true)
