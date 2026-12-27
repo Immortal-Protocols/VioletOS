@@ -222,6 +222,34 @@ struct HermeticBuildResult: Equatable {
 // MARK: - Toolchain
 
 final class HermeticToolchain {
+    /// Compilers that validate every header dependency need the regular data tree,
+    /// rather than Helpers' links. Accept only our exact split bundle layout.
+    static func compilerDataRoot(_ root: URL, bundle: URL) throws -> URL {
+        let root = root.standardizedFileURL
+        let helpers = bundle.appendingPathComponent("Contents/Helpers/toolchain").standardizedFileURL
+        guard root.path == helpers.path else { return root }
+        let resources = bundle.appendingPathComponent("Contents/Resources/toolchain").standardizedFileURL
+        let fm = FileManager.default
+        func plain(_ file: URL, type: FileAttributeType) -> Bool {
+            file.resolvingSymlinksInPath().path == file.path &&
+                (try? fm.attributesOfItem(atPath: file.path)[.type]) as? FileAttributeType == type
+        }
+        func link(_ name: String) -> Bool {
+            (try? fm.destinationOfSymbolicLink(atPath: helpers.appendingPathComponent(name).path)) == "../../Resources/toolchain/" + name
+        }
+        let compiler = helpers.appendingPathComponent("bin/clang").resolvingSymlinksInPath()
+        guard plain(helpers, type: .typeDirectory), plain(resources, type: .typeDirectory),
+              link("sysroot"), link("manifest.json"),
+              plain(resources.appendingPathComponent("sysroot"), type: .typeDirectory),
+              plain(resources.appendingPathComponent("manifest.json"), type: .typeRegular),
+              compiler.path.hasPrefix(helpers.appendingPathComponent("bin").path + "/"),
+              plain(compiler, type: .typeRegular), fm.isExecutableFile(atPath: compiler.path),
+              resources.appendingPathComponent("bin/clang").resolvingSymlinksInPath().path == compiler.path else {
+            throw HermeticToolchainError.unavailable("The bundled compiler and SDK do not match. Reinstall Violet before building this game.")
+        }
+        return resources
+    }
+
     static let requiredExecutables = ["clang", "ld.lld", "llvm-ar", "llvm-objcopy", "rustc", "cargo", "python3", "host-cc"]
     static let muslLibc = "sysroot/aarch64-unknown-linux-musl/lib/libc.a"
     static let tbdSystem = "sdk/macosx-tbd/usr/lib/libSystem.B.tbd"

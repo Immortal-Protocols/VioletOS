@@ -116,6 +116,8 @@ enum MacLocalBuildSteps {
             ["src/dead-west.c", "build/west.js"].allSatisfy { regular("apps/\(name)/" + $0) } ||
             ["game.js", "platform-render.js", "target-loop.js", "embed-target.c", "quickjs/quickjs.c"].allSatisfy {
                 regular("apps/\(name)/" + $0)
+            } || ["tools/vulkan/dead-west/app.c", "app.txt", "manifest.txt"].allSatisfy {
+                regular("apps/\(name)/" + $0)
             }
     }
 
