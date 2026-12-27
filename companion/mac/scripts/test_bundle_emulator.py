@@ -7,6 +7,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -170,9 +171,16 @@ class BundleEmulatorTests(unittest.TestCase):
             (app / "Contents" / "Resources" / "Emulator" / "manifest.json").write_text(
                 json.dumps(manifest), encoding="utf-8"
             )
-            rep_missing = be.verify_bundled_emulator(
-                app, skip_codesign=True, required_builtins="violet3d,wireguard"
-            )
+            # This header can be inspected but cannot execute QEMU's version command.
+            version = [str(qemu_dst.resolve()), "--version"]
+            with patch.object(be.subprocess, "run", return_value=be.subprocess.CompletedProcess(
+                version, 0, stdout="QEMU emulator version 11.1.4", stderr=""
+            )) as run:
+                rep_missing = be.verify_bundled_emulator(
+                    app, skip_codesign=True, required_builtins="violet3d,wireguard"
+                )
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], version)
             self.assertFalse(rep_missing["passed"])
             self.assertTrue(
                 any("violet3d, wireguard" in p for p in rep_missing["problems"]),
