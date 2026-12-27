@@ -1752,6 +1752,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("sockets_c_wide", ["targets/moto-g-pure/ip/test/test_sockets.c"], "build/tests/netcaps/sockets_c_wide", ["-DVIOLET_WIDE_SOCKETS", *sock_flags]),
         ("sockets_c_fogona", ["targets/moto-g-pure/ip/test/test_sockets.c"], "build/tests/netcaps/sockets_c_fogona", ["-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS", *sock_flags]),
         ("timekeeper_test", ["system/supervisor/tests/timekeeper_test.c"], "build/tests/power2/timekeeper_test", [*sys_c_flags, "-I", "platform/sel4/include"]),
+        ("strings_test", ["platform/sel4/loader/test_strings.c"], "build/tests/power2/strings_test", [*sys_c_flags, "-Werror", "-fno-builtin"]),
         ("suspend_test", ["system/supervisor/tests/suspend_test.c"], "build/tests/power2/suspend_test", [*sys_c_flags, "-Werror"]),
         ("memory_test", ["system/supervisor/tests/memory_test.c"], "build/tests/aarch64-supervisor/memory_test", [*sys_c_flags, "-I", "system/supervisor/tests/model", "-I", "platform/sel4/include"]),
         ("service_core", ["system/supervisor/tests/service_core_test.c"], "build/tests/aarch64-supervisor/service_core_test", sys_c_flags),
