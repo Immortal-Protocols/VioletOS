@@ -1215,7 +1215,7 @@ pub mod mic {
     const _: () = assert!(mic_policy::MIC_KEEP_ASLEEP == MIC_KEEP_ASLEEP);
     const HEADER: *mut u32 = 0x0910_0000 as *mut u32;
     const RING: *const i16 = 0x0911_1000 as *const i16;
-    pub const SAMPLES: u32 = 8 * 4096 / 2;
+    pub const SAMPLES: u32 = if cfg!(fogona_board) { 4096 * 2 } else { 4096 * 4 };
     static READERS: AtomicU32 = AtomicU32::new(0);
     pub fn written() -> u32 {
         unsafe { HEADER.add(17).read_volatile() }
@@ -1263,18 +1263,23 @@ pub mod mic {
             request(EXECUTE, MICROPHONE, MIC_OFF);
         }
     }
-    /// Samples after `seen`, up to `max`; an overrun skips to the newest second.
-    pub fn take(seen: &mut u32, max: usize) -> alloc::vec::Vec<u8> {
+    /// Samples after `seen`, up to `max`; an overrun skips to the oldest retained frame.
+    pub fn take(seen: &mut u32, max: usize, paired: bool) -> alloc::vec::Vec<u8> {
         let w = written();
         core::sync::atomic::fence(Ordering::Acquire);
         if w.wrapping_sub(*seen) > SAMPLES {
             *seen = w.wrapping_sub(SAMPLES);
         }
         let n = (w.wrapping_sub(*seen) as usize).min(max);
-        let mut v = alloc::vec::Vec::with_capacity(n * 2);
+        let mut v = alloc::vec::Vec::with_capacity(n * if paired { 4 } else { 2 });
         for k in 0..n as u32 {
             let s = unsafe { RING.add((seen.wrapping_add(k) % SAMPLES) as usize).read_volatile() };
             v.extend_from_slice(&s.to_le_bytes());
+            if paired {
+                let index = SAMPLES + seen.wrapping_add(k) % SAMPLES;
+                let r = unsafe { RING.add(index as usize).read_volatile() };
+                v.extend_from_slice(&r.to_le_bytes());
+            }
         }
         *seen = seen.wrapping_add(n as u32);
         v
@@ -3562,7 +3567,8 @@ impl Runtime {
                     }
                     return EACCES;
                 }
-                let v = mic::take(seen, len as usize / 2);
+                let paired = cfg!(fogona_board) && self.holds(i, Cap::System) && self.started_from(i, "/apps/agent");
+                let v = mic::take(seen, len as usize / if paired { 4 } else { 2 }, paired);
                 if v.is_empty() {
                     return if len < 2 { EINVAL } else { EAGAIN };
                 }

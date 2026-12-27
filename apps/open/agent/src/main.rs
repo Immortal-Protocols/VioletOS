@@ -2769,6 +2769,8 @@ fn main() {
     let (speech_tx, speech_rx) = mpsc::channel();
     let (played_tx, played_rx) = mpsc::channel();
     let playing = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    #[cfg(feature = "speaker-aec")]
+    let mut cancel = voice::echo::Cancel::default();
     let play_log = Arc::new(voice::PlayLog::default());
     let mut route = voice::Route::parse(&violet::sys("status")).unwrap_or(voice::Route::Speaker(15));
     let mut route_read = Instant::now();
@@ -3072,7 +3074,7 @@ fn main() {
         }
         while let Ok(mic_msg) = mic_rx.try_recv() {
             match mic_msg {
-                voice::Mic::Samples(pcm, peak, at) => {
+                voice::Mic::Samples(pcm, peak, at, paired) => {
                     if let Some(d)=&a.composer.dictation {
                         if d.ready && a.focused && a.session.is_some(){
                             a.level=(peak as f32/4800.).clamp(0.,1.);a.dirty=true;
@@ -3081,7 +3083,28 @@ fn main() {
                         continue
                     }
                     if a.session.is_some() && a.listening.load(Ordering::Relaxed) {
-                        match a.gate.feed(pcm, peak, play_log.level_at(at), route, at) {
+                        #[cfg(not(feature = "speaker-aec"))]
+                        let gated = {
+                            let _ = paired;
+                            a.gate.feed(pcm, peak, play_log.level_at(at), route, at)
+                        };
+                        #[cfg(feature = "speaker-aec")]
+                        let (peak, gated) = {
+                            let mut pcm = pcm;
+                            let peak = if matches!(route, voice::Route::Speaker(_)) {
+                                cancel.process(&paired, at, &mut pcm)
+                            } else { peak };
+                            // During direct playback let Mac VAD hear quiet interruptions.
+                            // Account for buffered samples once so the clock stays continuous.
+                            let gated = if a.speaking && a.direct_up.is_some() {
+                                a.silence += a.gate.flush_buffers_samples();
+                                voice::Gated::Audio(vec![pcm])
+                            } else {
+                                a.gate.feed(pcm, peak, 0, voice::Route::Headphones, at)
+                            };
+                            (peak, gated)
+                        };
+                        match gated {
                             voice::Gated::Audio(chunks) => {
                                 mic_glow_level = (peak as f32 / 4800.0).clamp(0.0, 1.0);
                                 if a.silence > 0 {

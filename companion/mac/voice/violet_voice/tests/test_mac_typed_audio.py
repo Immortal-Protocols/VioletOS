@@ -759,5 +759,49 @@ class SelfEchoTests(unittest.TestCase):
 
 
 
+    def test_turn_end_aligns_only_for_the_actual_echo_verdict(self):
+        from violet_voice import selfecho
+
+        for data, expected_calls, expected_kind in (
+            (UNDER, 1, "self_echo_dropped"),
+            ({}, 0, "user_turn"),
+        ):
+            with self.subTest(data=data):
+                conductor, speaker, events = self._make()
+                conductor.on_listen(ListenEvent("speech_start", data=data))
+                with patch.object(selfecho, "_run_cost", wraps=selfecho._run_cost) as align:
+                    conductor.on_listen(ListenEvent(
+                        "turn_end", text="The weather in Paris is sunny today.", data=data))
+                self.assertEqual(align.call_count, expected_calls)
+                self.assertTrue(_wait_for(lambda: expected_kind in self._kinds(events)))
+                self.assertEqual(self._kinds(events), [expected_kind])
+                self.assertEqual(len([e for e in events if e["kind"] == "echo_telemetry"]), 1)
+
+    def test_echo_telemetry_is_strictly_numeric_and_zero_content(self):
+        conductor, speaker, events = self._make()
+        data = {**UNDER, "backlog_ms": 64.0, "vad_p_max": 0.912, "vad_frames": 18}
+        conductor.on_listen(ListenEvent("speech_start", data=data))
+        conductor.on_listen(ListenEvent("turn_end", text="The weather in Paris is sunny today.", data=data))
+        conductor.on_listen(ListenEvent("speech_start", data=data))
+        conductor.on_listen(ListenEvent("turn_end", text="Actually, what about London?", data=data))
+        telem = [e for e in events if e.get("kind") == "echo_telemetry"]
+        self.assertEqual(len(telem), 2)
+        expected_keys = {
+            "kind", "t", "live", "under", "audible", "backlog_ms", "vad_p_max", "vad_frames",
+            "verdict",
+        }
+        for row in telem:
+            self.assertEqual(set(row.keys()), expected_keys)
+            # Zero text content anywhere in telemetry payload.
+            blob = str(row).lower()
+            for forbidden in ("paris", "weather", "london", "sunny", "actually", "text"):
+                self.assertNotIn(forbidden, blob)
+        self.assertEqual(telem[0]["verdict"], "echo")
+        self.assertEqual(telem[0]["backlog_ms"], 64.0)
+        self.assertEqual(telem[0]["vad_p_max"], 0.912)
+        self.assertEqual(telem[0]["vad_frames"], 18)
+        self.assertEqual(telem[1]["verdict"], "user_turn")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,10 @@ name = "agent"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = []
+speaker-aec = []
+
 [dependencies]
 violet.workspace = true
 ring = "0.17"
