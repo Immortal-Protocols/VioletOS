@@ -240,7 +240,7 @@ enum MacChatHost {
         var asked: [String] = []
         private var answers: [(Bool, String) -> Void] = []
         var installer: MacChat.Installer {
-            { [self] name, _, _, _, done in asked.append(name); answers.append(done) }
+            { [self] name, _, _, _, _, done in asked.append(name); answers.append(done) }
         }
         func answer(_ ok: Bool, _ text: String = "") {
             let waiting = answers
@@ -1857,7 +1857,7 @@ enum MacChatHost {
         wait("the earlier one's folder goes") { !here(first) }
         check(here(second) && c.builds.first { $0.id == first.id }?.superseded == true, "the later one stays")
         var handed: [String] = []
-        c.handOff({ _, _, folder, _, done in handed.append(folder.lastPathComponent); done(true, "") })
+        c.handOff({ _, _, folder, _, _, done in handed.append(folder.lastPathComponent); done(true, "") })
         wait("it is on the phone") { c.builds.first { $0.id == second.id }?.installed == true }
         same(handed, [second.folder.lastPathComponent], "only the later one is put on a phone")
         clear()

@@ -1889,7 +1889,7 @@ final class MacChat: ObservableObject {
     private var writers: [String: any CloudAgentSession] = [:]
 
     /// installs a checked app on a paired phone: name, title, the folder it was written in, optional pre-built binary, and callback
-    typealias Installer = (_ name: String, _ title: String, _ folder: URL, _ builtBinary: URL?, _ done: @escaping (Bool, String) -> Void) -> Void
+    typealias Installer = (_ name: String, _ title: String, _ folder: URL, _ builtBinary: URL?, _ sourceBuild: PreviewToolBuild?, _ done: @escaping (Bool, String) -> Void) -> Void
 
     /// what a build says when the check on this Mac could not run at all (not: the app failed it)
     static let checkCouldNotRun = "Violet couldn’t check this app on your Mac. Try again."
@@ -2623,6 +2623,7 @@ final class MacChat: ObservableObject {
         let folder = b.installFolder ?? b.folder
         let built: URL? = b.fromTools ? nil : (b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)"))
         let history = buildHistory
+        let checkedCard = !b.fromTools && task.provider == "chatgpt"
         let historyDevice = spot == .preview ? AppDelegate.shared.emulatorPhone?.key : b.handsetKey
         let acknowledgesInstall = spot == .preview || b.handsetDelivery != .card
         let evidence: PromotionService.InstallEvidence?
@@ -2632,7 +2633,7 @@ final class MacChat: ObservableObject {
                                    revision: revision, package: b.name, phone: phone))
         } else { evidence = nil }
         let completion: (Bool, String) -> Void = { [weak self] ok, text in
-            if ok, !b.fromTools, acknowledgesInstall, let device = historyDevice, let buildID = UUID(uuidString: b.id), history.hasReceipt(buildID: buildID) {
+            if ok, !checkedCard, !b.fromTools, acknowledgesInstall, let device = historyDevice, let buildID = UUID(uuidString: b.id), history.hasReceipt(buildID: buildID) {
                 Task.detached(priority: .utility) {
                     do { try history.recordInstalled(buildID: buildID, device: device) }
                     catch { await MainActor.run { AppDelegate.shared.log("Could not record app installation in source history: \(error.localizedDescription)") } }
@@ -2669,6 +2670,13 @@ final class MacChat: ObservableObject {
                 self.deliver(id)
             }
         }
+        let sourceBuild: PreviewToolBuild?
+        if checkedCard {
+            guard let verified = PreviewToolBuild.delivery(card: id, package: b.name, workspace: folder,
+                    artifact: b.builtBinary, task: task, support: buildsFolder.deletingLastPathComponent(), history: history)
+            else { return completion(false, "This build no longer matches its project receipt. Build again.") }
+            sourceBuild = verified
+        } else { sourceBuild = nil }
         let origin: HandsetInstallOrigin?
         if spot == .handset, acknowledgesInstall, let project = task.projectID, let revision = task.revision {
             origin = HandsetInstallOrigin(phoneKey: target, name: b.name,
@@ -2676,7 +2684,7 @@ final class MacChat: ObservableObject {
         } else { origin = nil }
         HandsetInstallOrigin.$current.withValue(origin) {
             PromotionService.InstallEvidence.$current.withValue(evidence) {
-                install(b.name, b.title, folder, built, completion)
+                install(b.name, b.title, folder, built, sourceBuild, completion)
             }
         }
     }

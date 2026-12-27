@@ -1721,9 +1721,9 @@ final class HostModel: ObservableObject {
             },
             handset: { [weak self] key in
                 guard let self, let tenant = self.tenants[key], tenant.readyForMacApp else { return nil }
-                return { [weak self, weak tenant] name, title, folder, built, done in
+                return { [weak self, weak tenant] name, title, folder, built, sourceBuild, done in
                     if let built {
-                        tenant?.installMacApp(name: name, title: title, from: folder, builtBinary: built, done)
+                        tenant?.installMacApp(name: name, title: title, from: folder, builtBinary: built, sourceBuild: sourceBuild, done)
                     } else if let active = self?.promotionService.activePromotion(kind: .app, targetName: name),
                               active.artifactPath != nil {
                         // Prefer the latest staged Preview artifact (rebuilding --release if emu-fast)
@@ -1737,7 +1737,7 @@ final class HostModel: ObservableObject {
             handsetCard: { [weak self] key in
                 guard let self, self.physicalPhone?.key == key else { return nil }
                 // the Review & Send path without the review sheet: staged, then offered (kept for a handset that is away)
-                return { [weak self] name, title, folder, built, done in
+                return { [weak self] name, title, folder, built, sourceBuild, done in
                     guard let self else { return done(false, "") }
                     if built == nil,
                        let active = self.promotionService.activePromotion(kind: .app, targetName: name),
@@ -1746,6 +1746,9 @@ final class HostModel: ObservableObject {
                         return
                     }
                     let file = built ?? YourAppsCatalog.localShareFile(for: name, in: folder)
+                    if let sourceBuild, !sourceBuild.matches(package: name, file: file, binary: file.flatMap { try? Data(contentsOf: $0) }) {
+                        return done(false, "The checked app changed before delivery. Build again.")
+                    }
                     let staged = self.promotionService.stage(kind: .app, targetName: name, title: title, summary: "Built on this Mac",
                                                              artifactPath: file?.path, workspacePath: folder.path,
                                                              chatOffer: PromotionService.InstallEvidence.current?.identity)

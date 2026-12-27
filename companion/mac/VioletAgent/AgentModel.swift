@@ -42,8 +42,8 @@ final class AgentModel: ObservableObject {
 
     /// Puts an app that was written and checked on this Mac onto this device.
     var macAppInstaller: MacChat.Installer {
-        { name, title, folder, builtBinary, done in
-            self.installMacApp(name: name, title: title, from: folder, builtBinary: builtBinary, done)
+        { name, title, folder, builtBinary, sourceBuild, done in
+            self.installMacApp(name: name, title: title, from: folder, builtBinary: builtBinary, sourceBuild: sourceBuild, done)
         }
     }
 
@@ -3059,6 +3059,7 @@ final class AgentModel: ObservableObject {
         title: String,
         from folder: URL,
         builtBinary: URL? = nil,
+        sourceBuild: PreviewToolBuild? = nil,
         _ done: @escaping (Bool, String) -> Void
     ) {
         Task { @MainActor [weak self] in
@@ -3066,6 +3067,8 @@ final class AgentModel: ObservableObject {
             let binaryURL: URL
             if let builtBinary, FileManager.default.fileExists(atPath: builtBinary.path) {
                 binaryURL = builtBinary
+            } else if sourceBuild != nil {
+                return done(false, "The checked app file is missing. Build again.")
             } else {
                 let jobID = UUID()
                 let built: MacAppBuild.Result = await withCheckedContinuation { cont in
@@ -3124,6 +3127,9 @@ final class AgentModel: ObservableObject {
                 return done(false, "Built app file is missing at \(synced.binaryURL.path).")
             }
 
+            if let sourceBuild, !sourceBuild.matches(package: name, file: binaryURL, binary: data) {
+                return done(false, "The checked app changed before delivery. Build again.")
+            }
             AppBuildDeployPipeline.deploy(
                 AppBuildDeployPipeline.DeployRequest(
                     name: name,
@@ -3132,7 +3138,8 @@ final class AgentModel: ObservableObject {
                     binaryURL: synced.binaryURL,
                     sourceDirectory: synced.sourceDir,
                     launch: true,
-                    fromBuilder: true
+                    fromBuilder: true,
+                    sourceBuild: sourceBuild
                 ),
                 on: self
             ) { [weak self] ok, text in

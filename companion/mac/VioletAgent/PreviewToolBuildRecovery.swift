@@ -1,6 +1,18 @@
 import Foundation
 
 extension PreviewToolBuild {
+    /// The install attempt may be a retry. Only its original build supplies the bytes.
+    static func delivery(card: String, package: String, workspace: URL, artifact: URL?,
+                         task: TaskLifecycle.Record, support: URL, history: BuildCardHistory) -> Self? {
+        guard task.kind == .install, (task.dependencyAttemptID ?? task.attemptID) == card,
+              let artifact, let id = UUID(uuidString: card),
+              let (receipt, project) = verifiedReceipt(id: id, package: package, support: support, history: history),
+              task.projectID == project.id.uuidString, task.revision == receipt.checkpoint,
+              project.currentCheckpoint == receipt.checkpoint else { return nil }
+        return Self(buildID: id, projectID: project.id, package: package, checkpoint: receipt.checkpoint,
+                    artifactSHA256: receipt.artifactSHA256, workspace: workspace, artifact: artifact)
+    }
+
     /// Recover only from the current conversation's own tool card. A title,
     /// package, or matching bytes alone cannot select a build.
     static func recover(cards: [ChatFile.Card], package: String, artifact: URL, support: URL,

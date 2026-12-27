@@ -8,7 +8,7 @@ import Foundation
     @MainActor final class Installer {
         var calls = 0
         var callbacks: [(Bool, String) -> Void] = []
-        var action: MacChat.Installer { { [self] _, _, _, _, done in calls += 1; callbacks.append(done) } }
+        var action: MacChat.Installer { { [self] _, _, _, _, proof, done in precondition(proof != nil); calls += 1; callbacks.append(done) } }
         func answer(_ ok: Bool) { let done = callbacks.removeFirst(); done(ok, ok ? "" : "uncertain failure"); settle() }
     }
     static func fixture(_ root: URL, midInstall: Bool, handset: Bool = false) throws -> (ChatStore, MacChat, String, String) {
@@ -18,19 +18,28 @@ import Foundation
         let folder = root.appendingPathComponent("mac-builds/fixture")
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let binary = folder.appendingPathComponent("artifact"); try Data("fixture".utf8).write(to: binary)
-        let build = TaskLifecycle.Record(id: id + ":build", attemptID: id, kind: .build, owner: owner, provider: "chatgpt", model: "captured-model", projectID: "project-a", revision: "revision-a", target: "mac", status: .completed, nextStep: .none)
-        let install = TaskLifecycle.Record(id: id + ":install", attemptID: id, kind: .install, owner: owner, provider: "chatgpt", model: "captured-model", projectID: "project-a", revision: "revision-a", target: handset ? "phone-a" : "preview", dependency: build.id, status: midInstall ? .running : .waiting, nextStep: .wait)
+        let history = BuildCardHistory(support: root, workspace: root.appendingPathComponent("mac-builds"),
+                                       gitExecutable: URL(fileURLWithPath: "/usr/bin/git"))
+        let source = BuildCardSource(language: .python, package: "counter")
+        let buildID = UUID(uuidString: id)!
+        _ = try history.prepare(buildID: buildID, title: "Counter", proposedPackage: "counter", language: .python)
+        try source.write("count = 1", title: "Counter", caps: [], in: folder)
+        let receipt = try history.record(buildID: buildID, title: "Counter", snapshot: BuildCardHistory.capture(source, in: folder),
+                                         artifact: binary, toolchain: "fixture")
+        let build = TaskLifecycle.Record(id: id + ":build", attemptID: id, kind: .build, owner: owner, provider: "chatgpt", model: "captured-model", projectID: receipt.projectID.uuidString, revision: receipt.checkpoint, target: "mac", status: .completed, nextStep: .none)
+        let install = TaskLifecycle.Record(id: id + ":install", attemptID: id, kind: .install, owner: owner, provider: "chatgpt", model: "captured-model", projectID: receipt.projectID.uuidString, revision: receipt.checkpoint, target: handset ? "phone-a" : "preview", dependency: build.id, status: midInstall ? .running : .waiting, nextStep: .wait)
         var card = ChatFile.Card(id: id, title: "Counter", name: "counter", stage: midInstall ? "installing" : "waiting", at: Date(), folder: folder.path, built: binary.path)
         card.preview = handset ? .installed : (midInstall ? .installing : .waiting)
         card.handset = handset ? .installing : .none; card.tasks = [build, install]
         store.setCards([card], chat: owner)
         let reopened = ChatStore(folder: root.appendingPathComponent("chats"))
         let chat = MacChat(codexHome: root.appendingPathComponent("no-auth"), workspace: root.appendingPathComponent("workspace"), builds: root.appendingPathComponent("mac-builds"), store: reopened)
+        chat.buildHistoryOverride = history
         return (reopened, chat, owner, id)
     }
     static func main() throws {
         guard CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--fixture-only" else { exit(64) }
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MacTaskRestart-" + UUID().uuidString)
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("MacTaskRestart-" + UUID().uuidString)
         AppDelegate.home = root
         defer { try? FileManager.default.removeItem(at: root) }
         let (a, interrupted, owner, id) = try fixture(root.appendingPathComponent("uncertain"), midInstall: true)
@@ -51,7 +60,7 @@ import Foundation
         retry.places = .init(facts: { _ in .init(handset: "phone-a", alsoHandset: true, autoApps: true) }, isHandset: { _ in true }, preview: { nil }, handset: { _ in phone.action }, handsetCard: { _ in phone.action }, previewWait: { "" }, always: {}, handsetPaired: { true }, localWorkspace: { nil }, localBuild: { _, _ in nil })
         retry.alsoOnHandset(retryID, always: false)
         check(phone.calls == 0, "manual retry cannot bypass unknown outcome")
-        check(retry.reconcileInstallNotInstalled(cardID: retryID, attemptID: retryID, target: "phone-a", revision: "revision-a"), "accept exact negative evidence")
+        check(retry.reconcileInstallNotInstalled(cardID: retryID, attemptID: retryID, target: "phone-a", revision: c.file(retryOwner)!.cards[0].tasks![0].revision!), "accept exact negative evidence")
         retry.alsoOnHandset(retryID, always: false); retry.alsoOnHandset(retryID, always: false)
         check(phone.calls == 1, "known negative permits one explicit delivery retry")
         let task = c.file(retryOwner)!.cards[0].tasks!.first { $0.kind == .install && $0.target == "phone-a" }!
