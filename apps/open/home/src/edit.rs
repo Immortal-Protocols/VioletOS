@@ -602,7 +602,7 @@ fn read_image_apps_at(path: &Path, cache: &Mutex<Option<ImageAppsCache>>) -> Arc
     parsed
 }
 
-fn read_image_apps() -> Arc<HashSet<String>> {
+pub(crate) fn read_image_apps() -> Arc<HashSet<String>> {
     read_image_apps_at(Path::new(MANIFESTS_FILE), &IMAGE_APPS_CACHE)
 }
 
