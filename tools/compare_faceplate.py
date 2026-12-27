@@ -1,14 +1,34 @@
 #!/usr/bin/env python3
-"""Compare captured 720×1600 BGRA scanouts with the selected Faceplate handoff."""
+"""Compare captured 720×1600 BGRA scanouts with the selected Faceplate handoff.
+
+For deterministic host renders after a live switch, from the repository root:
+  VIOLET_APPEARANCE_CAPTURES="$PWD/build/appearance" cargo test --manifest-path apps/Cargo.toml \
+    -p home -p settings -p faceplate-notes -p music --bins live_appearance
+  python3 tools/compare_faceplate.py --exact build/appearance/before build/appearance/after
+"""
 import argparse
 from html import escape
 import json
 from pathlib import Path
 import re
-from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageFont
+
+
+def compare_exact(reference, captures):
+    """Check a live switch back to the original settings, including every band pixel."""
+    expected = {p.name for p in reference.glob("*.bgra")}
+    actual = {p.name for p in captures.glob("*.bgra")}
+    if not expected or expected != actual:
+        raise SystemExit(f"Expected matching nonempty BGRA sets, differing names: {sorted(expected ^ actual)}")
+    for name in sorted(expected):
+        before = (reference / name).read_bytes()
+        after = (captures / name).read_bytes()
+        if len(before) != 720 * 1600 * 4 or before != after:
+            raise SystemExit(f"{name}: invalid or differing 720×1600 scanouts")
+    print(f"Compared {len(expected)} BGRA pairs, all identical")
 
 
 def compare_edges(reference, native, parts):
+    from PIL import ImageColor
     # Use the middle of each measured edge only when the reference shows a flat
     # inside and a different flat outside. Occluded edges are not measurable.
     matched = total = 0
@@ -68,7 +88,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="handoff/screens directory")
     parser.add_argument("captures", type=Path, help="directory containing native .bgra captures")
+    parser.add_argument("--exact", action="store_true", help="compare two BGRA directories byte for byte, without Pillow")
     args = parser.parse_args()
+    if args.exact:
+        return compare_exact(args.reference, args.captures)
+    from PIL import Image, ImageChops, ImageDraw, ImageFont
     gallery = []
     records = {}
     font_path = Path(__file__).resolve().parents[1] / "apps/lib/violet/fonts/faceplate/SpaceGrotesk-Medium.ttf"

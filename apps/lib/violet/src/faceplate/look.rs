@@ -4,10 +4,9 @@
 //!
 //! The settings are the ones of the Faceplate reference (os/shell.js: `defaults`, `LOOKS`,
 //! `colours()`), kept in the runtime's shared settings as `fp.<key>` so that they survive a
-//! restart and every application reads the same values. `fp.rev` counts changes: an
-//! application that comes to the front reads that one number and loads the rest only when
-//! it has moved.
-use std::sync::atomic::{AtomicPtr, Ordering};
+//! restart and every application reads the same values. A commit writes `fp.rev` last.
+//! Applications check it on Display's change event and again on return to the front.
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use super::looks::{self, Style, Type, LOOKS, LOOK_BASE, PRESETS};
 use super::themes::{Roles, Theme, RAMP, THEMES};
@@ -19,7 +18,8 @@ use crate::Color;
 /// "Appearance on the handset".)
 pub const OPTIONS: &[(&str, &[&str])] = &[
     ("corner", &["system", "round"]),
-    ("typeScale", &["small", "large"]),
+    // Keep both original named scales and offer exact reading sizes in the same Type control.
+    ("typeScale", &["small", "large", "90%", "100%", "125%"]),
     ("keys", &["centre", "split"]),
     ("density", &["regular", "compact"]),
     ("fullIcon", &["small", "large"]),
@@ -451,6 +451,26 @@ fn opposite(theme: &Theme, dark: bool, grey: bool) -> Roles {
     Roles { chassis: ash.key_well, key: ash.level_soft, key_pressed: ash.level, ..ash }
 }
 
+/// Scale reading text within the existing control line boxes. The large figures
+/// (clocks, counters and readouts) have their own fixed geometry.
+fn type_for(settings: &Settings) -> Type {
+    let mut text = if settings.studio() { STUDIO_TYPE } else if settings.is("typeScale", "large") { looks::LARGE } else { looks::SMALL };
+    let factor = match settings.get("typeScale") {
+        "90%" => 0.9,
+        "125%" => 1.25,
+        "large" if settings.studio() => 1.25,
+        _ => return text,
+    };
+    for style in [
+        &mut text.title, &mut text.heading, &mut text.body, &mut text.label, &mut text.caption,
+        &mut text.micro, &mut text.fine, &mut text.data, &mut text.data_lg, &mut text.stamp,
+    ] {
+        style.size *= factor;
+        style.line = style.line.max(style.size.ceil());
+    }
+    text
+}
+
 impl Look {
     pub fn of(settings: Settings) -> Self {
         let theme = &THEMES[settings.theme];
@@ -465,7 +485,7 @@ impl Look {
             opposite_part: opposite_part(theme, dark, settings.is("agentShade", "grey")),
             dark,
             theme,
-            text: if settings.studio() { STUDIO_TYPE } else if settings.is("typeScale", "large") { looks::LARGE } else { looks::SMALL },
+            text: type_for(&settings),
             corner: if settings.studio() {
                 STUDIO_CORNERS
             } else if round {
@@ -498,17 +518,31 @@ impl Look {
 
 // ---------------------------------------------------------------- the one look in use
 
-static CURRENT: AtomicPtr<(u32, Look)> = AtomicPtr::new(std::ptr::null_mut());
+static CURRENT: AtomicPtr<Look> = AtomicPtr::new(std::ptr::null_mut());
+static REVISION: AtomicU32 = AtomicU32::new(0);
 
 fn install(rev: u32, look: Look) -> &'static Look {
-    // A look is a few hundred bytes and changes only when a setting does: the old one is
-    // left where it is, so a reference taken before the change stays good.
-    let fresh = Box::leak(Box::new((rev, look)));
-    CURRENT.store(fresh, Ordering::Release);
-    &fresh.1
+    // The public getters return static references. Share an immutable snapshot when
+    // switching back to an earlier look, regardless of how often its revision changes.
+    static SNAPSHOTS: std::sync::Mutex<Vec<&'static Look>> = std::sync::Mutex::new(Vec::new());
+    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if current().is_some_and(|old| old.text.body != look.text.body || old.text.heading != look.text.heading) {
+        crate::text::clear_sizes();
+    }
+    let fresh = match snapshots.iter().copied().find(|prior| prior.settings == look.settings) {
+        Some(existing) => existing,
+        None => {
+            let fresh: &'static Look = Box::leak(Box::new(look));
+            snapshots.push(fresh);
+            fresh
+        }
+    };
+    CURRENT.store(std::ptr::from_ref(fresh).cast_mut(), Ordering::Release);
+    REVISION.store(rev, Ordering::Release);
+    fresh
 }
 
-fn current() -> Option<&'static (u32, Look)> {
+fn current() -> Option<&'static Look> {
     let at = CURRENT.load(Ordering::Acquire);
     (!at.is_null()).then(|| unsafe { &*at })
 }
@@ -746,7 +780,7 @@ pub const OWN_PRESETS: usize = 6;
 /// The look in use. The first call reads the settings.
 pub fn look() -> &'static Look {
     match current() {
-        Some((_, look)) => look,
+        Some(look) => look,
         None => {
             crate::frame::start_mark("look begin");
             let look = install(revision(), Look::of(read()));
@@ -756,13 +790,16 @@ pub fn look() -> &'static Look {
     }
 }
 
-/// Call when the application comes to the front: true if a setting has changed since.
+/// Check a config event or return to the front against this process's last revision.
 pub fn refresh() -> bool {
-    let rev = revision();
-    if current().is_some_and(|(seen, _)| *seen == rev) {
+    refresh_with(revision(), read)
+}
+
+fn refresh_with(rev: u32, read_settings: impl FnOnce() -> Settings) -> bool {
+    if REVISION.load(Ordering::Acquire) == rev && current().is_some() {
         return false;
     }
-    install(rev, Look::of(read()));
+    install(rev, Look::of(read_settings()));
     true
 }
 
@@ -776,8 +813,8 @@ fn commit(settings: Settings) {
     install(rev, Look::of(settings));
 }
 
-/// Change one setting. It holds at once, here and (when they next come to the front) in
-/// every other application, and it is kept. A look is "own" once one of its parts is changed.
+/// Change one setting. It holds here at once and notifies other applications on commit.
+/// A look is "own" once one of its parts is changed.
 pub fn set(key: &str, value: &str) {
     let mut settings = look().settings.clone();
     if key == "look" {
@@ -848,7 +885,7 @@ pub(crate) fn hold_look() -> std::sync::MutexGuard<'static, ()> {
 
 /// For tests and tools: put a look in place without the shared settings.
 pub fn wear(settings: Settings) -> &'static Look {
-    install(current().map_or(0, |(rev, _)| *rev), Look::of(settings))
+    install(REVISION.load(Ordering::Acquire), Look::of(settings))
 }
 
 /// For tests and tools: the settings in use with one application's picture drawn by the owner.
@@ -879,6 +916,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_text_size_commit_refreshes_once_and_reuses_previous_tokens() {
+        let _held = hold_look();
+        let rev = REVISION.load(Ordering::Acquire);
+        let initial = wear(Settings::default());
+        let next = rev.wrapping_add(1);
+        assert!(refresh_with(next, || settings_from(&[("typeScale", "125%")])));
+        let changed = look();
+        assert_eq!(changed.theme.name, initial.theme.name);
+        assert_eq!(changed.ground, initial.ground);
+        assert_eq!(changed.boxes, initial.boxes);
+        assert_eq!(changed.text.body.size, 1.25 * initial.text.body.size);
+        assert!(!refresh_with(next, || panic!("duplicate event reread settings")));
+        assert!(refresh_with(rev, Settings::default));
+        assert!(std::ptr::eq(look(), initial));
+    }
+
+    #[test]
+    fn scale_is_independent_of_the_design_and_invalid_preferences_keep_the_defaults() {
+        for form in ["faceplate", "studio"] {
+            let make = |factor| Look::of(settings_from(&[("form", form), ("typeScale", factor)]));
+            let normal = make("100%");
+            for (name, factor) in [("90%", 0.9), ("125%", 1.25), ("invalid", 1.0)] {
+                let sized = make(name);
+                assert_eq!(sized.text.heading.size, normal.text.heading.size * factor);
+                assert!(sized.text.heading.line >= sized.text.heading.size);
+                assert_eq!(sized.text.display, normal.text.display);
+            }
+        }
+    }
 
     #[test]
     fn the_accent_key_is_grained_unless_chosen_otherwise() {
