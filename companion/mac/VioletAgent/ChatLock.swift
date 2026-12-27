@@ -92,10 +92,9 @@ struct ChatLock: Equatable {
     }
 
     /// What the chat is told of the commands it has, so that it does not reach for ones that are not there.
-    static let onlineChat = ProcessInfo.processInfo.environment["VIOLET_QA_ONLINE_CHAT"] == "1"
-    var networkEnabled: Bool { id == "violet_chat" && Self.onlineChat }
+    var networkEnabled: Bool { id == "violet_chat" }
     static func commandInfo(direct: Bool) -> String {
-        let access = direct && onlineChat ? "with network access" : "without the network"
+        let access = direct ? "with network access" : "without the network"
         return "Your commands run \(access) and with the system's own tools only: grep, sed, awk, perl, python3 and git are there; rg, node, cargo, Homebrew and xcrun are not. Search with grep, script with python3, keep temporary files under $TMPDIR, and build only with the emulator tools."
     }
 
@@ -133,7 +132,7 @@ struct ChatLock: Equatable {
     /// leaves out. Nothing of the owner's is in them.
     static let systemLibraries = ["/System/Library/Perl", "/System/Library/Frameworks/Ruby.framework", "/Library/Ruby"]
 
-    /// The typed chat: its own folders, the system files a command needs to start, offline by default. `closed` are
+    /// The typed chat: its own folders, the system files a command needs to start, with network access. `closed` are
     /// the app's own folder and the one that holds the sign-in: they stay closed even when a developer keeps
     /// them inside the source the chat works on, and only the chat's three folders in them are opened again.
     /// `temp` is this user's temporary folder, which stays closed to it too.
