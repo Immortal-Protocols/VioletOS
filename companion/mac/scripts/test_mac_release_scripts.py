@@ -72,6 +72,21 @@ def _make_minimal_app(root: Path, *, binary_src: Path | None = None) -> Path:
     return app
 
 
+class PreviewImagePolicyTests(unittest.TestCase):
+    def test_preview_packaging_selects_studio_image_with_python(self):
+        makefile = (REPO_ROOT / "Makefile").read_text()
+        recipe = makefile.split("mac-emulator-image: setup $(MUSL64)\n", 1)[1].split("# The 32-bit", 1)[0]
+        self.assertIn("VIOLET_ARCH=aarch64 $(PYTHON) tools/build_python.py ensure", recipe)
+        self.assertIn("VIOLET_EMULATOR_STUDIO_DEFAULT=1", recipe)
+        for name in ["build_dev_preview_app.sh", "build_release_app.sh"]:
+            script = (SCRIPTS_DIR / name).read_text()
+            self.assertIn("$REPO_ROOT/build/sel4/mac-emulator", script)
+            self.assertIn('grep -qx "bin/python3"', script)
+        pipeline = (REPO_ROOT / "tools/release_pipeline.py").read_text()
+        self.assertIn('build_dir / "sel4" / "mac-emulator"', pipeline)
+        self.assertIn('["make", "mac-emulator-image"]', pipeline)
+
+
 class GitHelperTests(unittest.TestCase):
     def test_offline_missing_and_corrupt_archives_stop_before_build(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.object(bg.subprocess, "run") as run:
