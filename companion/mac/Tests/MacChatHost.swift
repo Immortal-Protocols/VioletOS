@@ -196,7 +196,12 @@ enum MacChatHost {
         same(try Data(contentsOf: current.sourceFolder.appendingPathComponent(source.entry)), Data(original.replacingOccurrences(of: "let _value = 1", with: "let _value = 2").utf8), "checkpoint keeps the entire large source")
         let threads = try String(contentsOf: home.appendingPathComponent("threads.log"), encoding: .utf8)
         check(threads.split(separator: "\n").last == ":root=deny", "project writer keeps the deny-all Codex filesystem profile")
-        check(c.build(title: "Converter Mod", brief: "QA no-edit response", replacing: build.id), "no-op regression build starts")
+        check(c.selectBuildForEdit(build.id), "select the original project from its card")
+        say("QA selected edit. Do not create a new app.", to: c)
+        guard let line = c.lines.last, line.proposal != nil else { preconditionFailure("missing selected edit proposal") }
+        check(c.buildProposal(line.id + "-build"), "selected proposal enters the staged writer")
+        check(c.builds.last?.name == build.name && c.builds.last?.tasks.first?.projectID == project.id.uuidString,
+              "negated creation survives chat, card approval and writer startup")
         wait("prose-only edit stops") { c.builds.last.map { $0.status != .running && $0.status != .queued } ?? false }
         let noEdit = c.builds.last!
         same(noEdit.status, .failed, "prose-only completion cannot become a saved build")
@@ -1976,6 +1981,11 @@ enum MacChatHost {
                     note("item/started", ["item": ["type": "commandExecution", "id": "c\(n)", "command": "sleep"]])
                     usleep(1_800_000)
                     note("item/completed", ["item": ["type": "commandExecution", "id": "c\(n)"]])
+                    continue
+                }
+                if whole.contains("QA selected edit. Do not create a new app.") {
+                    item("I’ll update it.\nBUILD: Converter Mod | QA no-edit response")
+                    end("completed")
                     continue
                 }
                 if text.hasPrefix("Edit this project:"), text.contains("QA no-edit response") {
