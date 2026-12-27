@@ -5125,6 +5125,7 @@ extension Emulator {
             title: resolvedTitle,
             workspace: retainedSource?.workspace ?? context.activeWorkspace,
             artifactURL: retainedSource?.artifact ?? artifactURL,
+            isVBDL: bundle != nil,
             bytes: installedBytes
         )
 

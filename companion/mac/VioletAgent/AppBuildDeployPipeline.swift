@@ -531,7 +531,7 @@ enum AppBuildDeployPipeline {
                     if draftID == nil {
                         draftID = AppDelegate.shared.syncEmulatorInstalledApp(
                             name: cleanName, title: request.title, workspace: tenant.workspace,
-                            artifactURL: request.binaryURL, bytes: request.binaryData.count
+                            artifactURL: request.binaryURL, isVBDL: isVBDL, bytes: request.binaryData.count
                         )
                     }
                     PromotionService.InstallEvidence.current?.capturePreview(name: cleanName, draftID: draftID)
