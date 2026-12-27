@@ -759,5 +759,35 @@ class SelfEchoTests(unittest.TestCase):
 
 
 
+    def test_echo_telemetry_is_strictly_numeric_and_zero_content(self):
+        conductor, speaker, events = self._make()
+        data = {**UNDER, "backlog_ms": 64.0, "vad_p_max": 0.912, "vad_frames": 18}
+        conductor.on_listen(ListenEvent("speech_start", data=data))
+        conductor.on_listen(ListenEvent("turn_end", text="The weather in Paris is sunny today.", data=data))
+        conductor.on_listen(ListenEvent("speech_start", data=data))
+        conductor.on_listen(ListenEvent("turn_end", text="Actually, what about London?", data=data))
+        telem = [e for e in events if e.get("kind") == "echo_telemetry"]
+        self.assertEqual(len(telem), 2)
+        expected_keys = {
+            "kind", "t", "live", "under", "audible", "backlog_ms", "vad_p_max", "vad_frames",
+            "spoken_n", "said_n", "exact_run_n", "cost", "slack", "verdict",
+        }
+        for row in telem:
+            self.assertEqual(set(row.keys()), expected_keys)
+            # Zero text content anywhere in telemetry payload.
+            blob = str(row).lower()
+            for forbidden in ("paris", "weather", "london", "sunny", "actually", "text"):
+                self.assertNotIn(forbidden, blob)
+        self.assertEqual(telem[0]["verdict"], "echo")
+        self.assertEqual(telem[0]["exact_run_n"], 7)
+        self.assertEqual(telem[0]["said_n"], 7)
+        self.assertEqual(telem[0]["cost"], 0.0)
+        self.assertEqual(telem[0]["backlog_ms"], 64.0)
+        self.assertEqual(telem[0]["vad_p_max"], 0.912)
+        self.assertEqual(telem[0]["vad_frames"], 18)
+        self.assertEqual(telem[1]["verdict"], "user_turn")
+        self.assertEqual(telem[1]["exact_run_n"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

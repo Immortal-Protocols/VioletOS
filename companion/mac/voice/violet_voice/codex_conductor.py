@@ -1468,6 +1468,22 @@ class CodexConductor:
             if echo:
                 self.log(self.sessions['conversation'], 'self_echo_dropped', text=ev.text)
                 self.bus.emit('self_echo_dropped', text=redact(ev.text))
+            if ev.kind == 'turn_end':
+                live_flag = bool(ev.data.get('live'))
+                under_flag = bool(ev.data.get('under'))
+                metrics = selfecho.echo_metrics(ev.text, self._spoken(),
+                                                under=under_flag if live_flag else True)
+                telemetry = {
+                    'live': live_flag, 'under': under_flag,
+                    'audible': bool(self.speaker and self.speaker.audible),
+                    'backlog_ms': float(ev.data.get('backlog_ms', 0.0)),
+                    'vad_p_max': float(ev.data.get('vad_p_max', 0.0)),
+                    'vad_frames': int(ev.data.get('vad_frames', 0)),
+                    **metrics,
+                    'verdict': 'echo' if echo else 'backchannel' if (self._backchannel_candidate and is_backchannel(ev.text)) else 'hold' if is_hold(ev.text) else 'user_turn',
+                }
+                self.log(self.sessions['conversation'], 'echo_telemetry', **telemetry)
+                self.bus.emit('echo_telemetry', **telemetry)
             if echo or ev.kind == 'noise' or (self._backchannel_candidate and is_backchannel(ev.text)):
                 if self.speaker:
                     self.speaker.resume()
