@@ -113,6 +113,9 @@ struct CapabilityExecutionContext: Sendable {
     /// The chat's own folders besides the source it works on: a file it names to a tool must lie in one of them,
     /// in that source, or in a workspace where the app builds.
     let ownFolders: [URL]
+    // Host-only constraints. Neither can be supplied by tool arguments.
+    var verifyProjectInstall = false
+    var expectedAppSHA256: String?
 
     init(
         caller: CapabilityAudience,

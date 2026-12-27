@@ -85,6 +85,7 @@ struct CapabilityExecutionContext {
     var isEmulatorTarget: Bool
     var screenshotDirectory: URL?
     var ownFolders: [URL] = []
+    var verifyProjectInstall = false
 }
 final class Emulator {
     final class Coordinator {

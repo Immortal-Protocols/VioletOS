@@ -47,6 +47,13 @@ import Foundation
         check(noReplay.calls == 0, "restart must not resend mid-transfer")
         let saved = a.file(owner)!.cards.first { $0.id == id }!
         check(saved.tasks!.last!.status == .interrupted && saved.tasks!.last!.nextStep == .reconcile, "persist uncertainty")
+        let missingRoot = root.appendingPathComponent("missing")
+        let (missingStore, missing, missingOwner, missingID) = try fixture(missingRoot, midInstall: false)
+        try FileManager.default.removeItem(at: missingRoot.appendingPathComponent("project-history/builds/" + missingID.lowercased() + ".json"))
+        missing.handOff(noReplay.action)
+        settle()
+        check(noReplay.calls == 0 && missingStore.file(missingOwner)?.cards.first?.tasks?.last?.status == .failed,
+              "a missing build receipt stops delivery before any installer call")
         let (b, waiting, chatID, cardID) = try fixture(root.appendingPathComponent("waiting"), midInstall: false)
         let delivery = Installer(); waiting.handOff(delivery.action); waiting.handOff(delivery.action)
         check(delivery.calls == 1, "waiting install dispatches once across repeated handOff")

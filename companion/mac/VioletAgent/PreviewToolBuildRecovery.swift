@@ -5,12 +5,10 @@ extension PreviewToolBuild {
     static func delivery(card: String, package: String, workspace: URL, artifact: URL?,
                          task: TaskLifecycle.Record, support: URL, history: BuildCardHistory) -> Self? {
         guard task.kind == .install, (task.dependencyAttemptID ?? task.attemptID) == card,
-              let artifact, let id = UUID(uuidString: card),
-              let (receipt, project) = verifiedReceipt(id: id, package: package, support: support, history: history),
-              task.projectID == project.id.uuidString, task.revision == receipt.checkpoint,
-              project.currentCheckpoint == receipt.checkpoint else { return nil }
-        return Self(buildID: id, projectID: project.id, package: package, checkpoint: receipt.checkpoint,
-                    artifactSHA256: receipt.artifactSHA256, workspace: workspace, artifact: artifact)
+              let artifact, let build = current(card, package: package, workspace: workspace, artifact: artifact,
+                                                support: support, history: history),
+              task.projectID == build.projectID.uuidString, task.revision == build.checkpoint else { return nil }
+        return build
     }
 
     /// Recover only from the current conversation's own tool card. A title,
@@ -20,13 +18,18 @@ extension PreviewToolBuild {
         let path = artifact.standardizedFileURL.path
         guard let card = cards.last(where: { $0.name == package && $0.built == path }),
               card.brief == "", !card.system, ["built", "installed"].contains(card.stage),
-              let id = UUID(uuidString: card.id), let folder = card.folder,
-              folder.hasPrefix("/"), path.hasPrefix(folder + "/"),
-              let (receipt, project) = verifiedReceipt(id: id, package: package, support: support, history: history),
+              let folder = card.folder, folder.hasPrefix("/"), path.hasPrefix(folder + "/") else { return nil }
+        return current(card.id, package: package, workspace: URL(fileURLWithPath: folder, isDirectory: true),
+                       artifact: artifact, support: support, history: history)
+    }
+
+    private static func current(_ card: String, package: String, workspace: URL, artifact: URL,
+                                support: URL, history: BuildCardHistory) -> Self? {
+        guard let id = UUID(uuidString: card),
+              let (receipt, project) = history.verifiedReceipt(id: id, support: support, package: package),
               project.currentCheckpoint == receipt.checkpoint else { return nil }
         return Self(buildID: id, projectID: project.id, package: package, checkpoint: receipt.checkpoint,
-                    artifactSHA256: receipt.artifactSHA256, workspace: URL(fileURLWithPath: folder, isDirectory: true),
-                    artifact: artifact)
+                    artifactSHA256: receipt.artifactSHA256, workspace: workspace, artifact: artifact)
     }
 
     /// The staged draft sends a binary without its original tool result.
@@ -39,7 +42,7 @@ extension PreviewToolBuild {
             $0.preview == .installed && $0.handset == .installing
         }
         guard candidates.count == 1, let card = candidates.first, let id = UUID(uuidString: card.id),
-              let (receipt, project) = verifiedReceipt(id: id, package: package, support: support, history: history),
+              let (receipt, project) = history.verifiedReceipt(id: id, support: support, package: package),
               receipt.artifactSHA256 == digest, project.currentCheckpoint == receipt.checkpoint,
               let task = card.tasks?.first(where: {
                   $0.kind == .install && $0.status == .running && $0.target == device &&
@@ -76,7 +79,7 @@ extension PreviewToolBuild {
         }
         guard waiting(card), let saved = current.cards.first(where: { $0.id == key.card }), waiting(saved),
               let id = UUID(uuidString: key.card),
-              let (receipt, project) = verifiedReceipt(id: id, package: key.package, support: support, history: history),
+              let (receipt, project) = history.verifiedReceipt(id: id, support: support, package: key.package),
               receipt.projectID.uuidString == key.project, receipt.checkpoint == key.revision,
               project.currentCheckpoint == key.revision, receipt.artifactSHA256 == confirmation.sha256 else { return false }
         return (try? history.recordInstalled(buildID: id, device: key.phone)) != nil
@@ -104,7 +107,7 @@ extension PreviewToolBuild {
                   $0.status == .completed && $0.owner == task.owner &&
                   $0.projectID == task.projectID && $0.revision == revision
               }) == true,
-              let (receipt, project) = verifiedReceipt(id: id, package: card.name, support: support, history: history),
+              let (receipt, project) = history.verifiedReceipt(id: id, support: support, package: card.name),
               receipt.projectID == projectID, receipt.checkpoint == revision else { return nil }
         return (receipt, project)
     }
@@ -145,24 +148,5 @@ extension PreviewToolBuild {
               (try? history.recordInstalled(buildID: receipt.buildID, device: entry.phoneKey)) != nil else { return false }
         task = completed
         return true
-    }
-
-    private static func verifiedReceipt(id: UUID, package: String, support: URL, history: BuildCardHistory)
-        -> (BuildCardHistory.Receipt, ProjectCatalog.Project)? {
-        guard history.hasReceipt(buildID: id) else { return nil }
-        // hasReceipt checks private path ownership. The receipt, not the chat,
-        // supplies the digest. The installer still checks the exact payload.
-        let file = support.appendingPathComponent("project-history/builds/" + id.uuidString.lowercased() + ".json")
-        guard file.resolvingSymlinksInPath().path == file.standardizedFileURL.path,
-              let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
-              attributes[.type] as? FileAttributeType == .typeRegular,
-              let size = attributes[.size] as? NSNumber, size.intValue <= 16384,
-              let data = try? Data(contentsOf: file),
-              let receipt = try? JSONDecoder().decode(BuildCardHistory.Receipt.self, from: data),
-              receipt.buildID == id, receipt.package == package,
-              let project = try? history.projectForBuild(buildID: id),
-              project.id == receipt.projectID, project.packageName == package,
-              project.successfulCheckpoints.contains(receipt.checkpoint) else { return nil }
-        return (receipt, project)
     }
 }

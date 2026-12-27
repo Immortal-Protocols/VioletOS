@@ -717,7 +717,7 @@ final class MacChat: ObservableObject {
                     let explicitSelected = (forwarded["workspacePath"] as? String).flatMap { path -> URL? in
                         selected?.standardizedFileURL.path == URL(fileURLWithPath: path).standardizedFileURL.path ? selected : nil
                     }
-                    let context = CapabilityExecutionContext(
+                    var context = CapabilityExecutionContext(
                         caller: .macChat,
                         supportDirectory: Emulator.shared.supportDirectory,
                         activeWorkspace: explicitSelected ?? (hasRetainedSource ? installedWorkspace : selected),
@@ -728,6 +728,7 @@ final class MacChat: ObservableObject {
                         screenshotDirectory: folders.screenshots,
                         ownFolders: [folders.work, folders.attachments, folders.scratch]
                     )
+                    context.verifyProjectInstall = s is Codex
                     return (context, forwarded)
                 }
                 let result = await Emulator.shared.coordinator.executeCodexTool(name: name, arguments: prepared.1, context: prepared.0)

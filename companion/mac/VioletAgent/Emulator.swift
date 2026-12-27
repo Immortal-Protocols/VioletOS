@@ -4936,6 +4936,11 @@ extension Emulator {
             binaryData = nil
         }
 
+        if let expected = context.expectedAppSHA256,
+           AppBundleDelivery.hash(binaryData ?? bundleData ?? Data()) != expected {
+            throw BuildCardHistory.Failure.changedSource
+        }
+
         let manifestText: String?
         if let mPath = input.manifestPath?.trimmingCharacters(in: .whitespacesAndNewlines), !mPath.isEmpty {
             let mData = try CapabilityPathValidator.readValidatedFile(
@@ -5049,10 +5054,14 @@ extension Emulator {
             registered = PreviewToolBuild.recover(cards: cards, package: cleanName, artifact: artifactURL,
                                                   support: context.supportDirectory, history: history)
         }
-        if VoiceBuildHistory.isVoiceBuilder(caller: context.caller.rawValue) {
-            try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData ?? bundleData ?? Data(),
+        if context.verifyProjectInstall || VoiceBuildHistory.isVoiceBuilder(caller: context.caller.rawValue) {
+            let tracked = try VoiceBuildHistory.requireTrackedInstall(registered, package: cleanName, bytes: binaryData ?? bundleData ?? Data(),
                 support: context.supportDirectory, history: history,
                 requiresCheckpoint: VoiceBuildHistory.authoring != nil)
+            if context.verifyProjectInstall && tracked &&
+                (registered?.artifact.standardizedFileURL.path != artifactURL?.standardizedFileURL.path || bundleData != nil) {
+                throw VoiceBuildHistory.Failure.managedBuildRequired
+            }
         }
 
         let cleanTitle = input.title?.trimmingCharacters(in: .whitespacesAndNewlines)
