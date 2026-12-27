@@ -2624,11 +2624,11 @@ final class MacChat: ObservableObject {
         let folder = b.installFolder ?? b.folder
         let built: URL? = b.fromTools ? nil : (b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)"))
         let history = buildHistory
-        let checkedCard = !b.fromTools && task.provider == "chatgpt"
+        let checkedCard = task.provider == "chatgpt" && (!b.fromTools || task.projectID != nil)
         let historyDevice = spot == .preview ? AppDelegate.shared.emulatorPhone?.key : b.handsetKey
         let acknowledgesInstall = spot == .preview || b.handsetDelivery != .card
         let evidence: PromotionService.InstallEvidence?
-        if !b.fromTools, (b.handsetDelivery == .card || b.preview != .none), let phone = b.handsetKey,
+        if !b.fromTools || checkedCard, (b.handsetDelivery == .card || b.preview != .none), let phone = b.handsetKey,
            let project = task.projectID, let revision = task.revision {
             evidence = .init(.init(card: id, attempt: task.attemptID, owner: task.owner, project: project,
                                    revision: revision, package: b.name, phone: phone))
@@ -2673,7 +2673,7 @@ final class MacChat: ObservableObject {
         }
         let sourceBuild: PreviewToolBuild?
         if checkedCard {
-            guard let verified = PreviewToolBuild.delivery(card: id, package: b.name, workspace: folder,
+            guard let verified = PreviewToolBuild.delivery(card: id, package: b.name, workspace: b.fromTools ? b.folder : folder,
                     artifact: b.builtBinary, task: task, support: buildsFolder.deletingLastPathComponent(), history: history)
             else { return completion(false, "This build no longer matches its project receipt. Build again.") }
             sourceBuild = verified

@@ -105,6 +105,13 @@ import Foundation
                 digest: hash, device: phone, origin: origin, support: root, history: disk)
         }
         let digest = receipt.artifactSHA256
+        let delivery = sending.tasks![1]
+        guard PreviewToolBuild.delivery(card: attempt, package: name, workspace: edit.workspace, artifact: artifact,
+                  task: delivery, support: root, history: disk) == output,
+              PreviewToolBuild.delivery(card: first.uuidString, package: name, workspace: edit.workspace, artifact: artifact,
+                  task: delivery, support: root, history: disk) == nil,
+              !output.matches(package: name, bytes: Data("newer same-package draft".utf8))
+        else { throw Failure.unexpected("card and managed delivery must agree on the exact build") }
         // The approval card has its own identity, even if a second draft uses
         // the exact same output file and bytes. Only the accepted ACK counts.
         do {
