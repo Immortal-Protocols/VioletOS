@@ -94,6 +94,14 @@ enum ChatProjectProposal {
         private(set) var inspected = false
         private var references: [UUID: Reference] = [:]
         private var changed = Set<UUID>()
+        init(id: String, chat: String?, request: String, selected: Reference?, selectedTitle: String? = nil) {
+            self.id = id
+            self.chat = chat
+            self.request = request
+            self.selected = selected
+            self.selectedTitle = selectedTitle
+        }
+
         mutating func lookup() { inspected = true }
         mutating func record(_ reference: Reference) {
             if let old = references[reference.id] ?? (selected?.id == reference.id ? selected : nil), old != reference { changed.insert(reference.id) }

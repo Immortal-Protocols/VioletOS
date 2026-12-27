@@ -227,6 +227,14 @@ enum MacChatHost {
         return c
     }
 
+    /// Each project scenario owns its catalog, just as an independent app-support fixture does.
+    private static func projectChat(_ name: String, _ places: Places? = nil) -> MacChat {
+        let support = home.appendingPathComponent("projects-review-" + name)
+        let c = configuredChat(codexHome: home, workspace: support.appendingPathComponent("mac-chat"))
+        c.places = places?.places
+        return c
+    }
+
     /// The engine as the window has it: its chats kept in a store in `name`, so a new one reads them back.
     private static func keptChat(_ name: String, _ places: Places? = nil) -> MacChat {
         let folder = home.appendingPathComponent(name)
@@ -324,7 +332,7 @@ enum MacChatHost {
     /// already on the handset is no exception. With no handset the card only says it is in Preview.
     private static func installOnTheHandset() {
         let p = Places()
-        let c = placed("handset", p)
+        let c = projectChat("handset", p)
         let first = built("Metronome", in: c) { p.preview.asked.count == 1 }
         same(p.handset.asked, [], "the switch is off: not on the handset")
         p.preview.answer(true)
@@ -341,7 +349,9 @@ enum MacChatHost {
         check(shown?.place == "In Preview and on your Violet." && shown?.placeKeys == [], "both, and nothing more to ask")
         check(!p.alsoHandset, "Once leaves the switch as it was")
         // the same app again, built in Preview again: still asks (it being on the handset changes nothing)
-        let again = built("Metronome", in: c) { p.preview.asked.count == 2 }
+        let again = built("Metronome", in: c, replacing: first) { p.preview.asked.count == 2 }
+        same(build(again, in: c).name, build(first, in: c).name, "an explicit edit keeps the package identity")
+        same(build(again, in: c).tasks.first?.projectID, build(first, in: c).tasks.first?.projectID, "an explicit edit keeps the project identity")
         p.preview.answer(true)
         wait("in Preview") { build(again, in: c).preview == .installed }
         same(p.handset.asked, ["metronome"], "not put on the handset by itself")
@@ -437,12 +447,23 @@ enum MacChatHost {
 
     /// Two builds of one app that both wait: only the newer is installed, and the older says it was passed.
     private static func onlyTheNewerIsInstalled() {
-        let c = chat("newer"), installs = Installs()
-        let older = built("Stopwatch", in: c), newer = built("Stopwatch", in: c)
+        let independent = projectChat("same-title")
+        let identityA = built("Stopwatch", in: independent), identityB = built("Stopwatch", in: independent)
+        check(build(identityA, in: independent).name != build(identityB, in: independent).name,
+              "new projects with the same title keep distinct packages")
+        check(build(identityA, in: independent).tasks.first?.projectID != build(identityB, in: independent).tasks.first?.projectID,
+              "new projects with the same title keep distinct project identities")
+        check(card(identityA, in: independent.unifiedItems)?.superseded == false,
+              "a same-title project does not supersede another project")
+        let c = projectChat("newer"), installs = Installs()
+        let older = built("Stopwatch", in: c), newer = built("Stopwatch", in: c, replacing: older)
         check(older != newer, "two builds")
-        let was = card(older, in: c.unifiedItems)
-        check(was?.superseded == true, "the older card says a newer one took its place")
-        check(was?.waitsToInstall == false, "and does not say it waits")
+        same(build(older, in: c).tasks.first?.projectID, build(newer, in: c).tasks.first?.projectID,
+             "explicit replacement stays in the same project")
+        check(build(older, in: c).superseded, "the older build says a newer one took its place")
+        check(card(older, in: c.unifiedItems) == nil, "the replaced card no longer offers a waiting install")
+        check(card(newer, in: c.unifiedItems)?.earlier.contains(older) == true,
+              "the newer card preserves the replaced build's history")
         check(card(newer, in: c.unifiedItems)?.waitsToInstall == true, "the newer one waits")
         c.handOff(installs.installer)
         same(installs.asked, ["stopwatch"], "one install")
@@ -585,7 +606,7 @@ enum MacChatHost {
         clear()
         let p = Places()
         p.workspace = nil
-        let c = placed("inkling-build", p)
+        let c = projectChat("inkling-build", p)
         c.local = MacChat.LocalRoute(answers: { true }, port: { 1 })
         var told = 0
         c.onBuildWaiting = { told += 1 }
@@ -595,7 +616,7 @@ enum MacChatHost {
         same(build(id, in: c).detail, "Preview isn’t set up on this Mac yet.", "and says why")
         same(told, 1, "whoever hands it over is told")
         same(p.local.count, 0, "Inkling is not asked yet")
-        p.workspace = AgentIsolation.macBuildsDirectory(support: home).appendingPathComponent("inkling-workspace")
+        p.workspace = AgentIsolation.macBuildsDirectory(support: home.appendingPathComponent("projects-review-inkling-build")).appendingPathComponent("inkling-workspace")
         c.handOff()
         wait("Inkling's builder is asked") { p.local.count == 1 }
         check(p.local[0].request.hasPrefix("Tip Calculator: "), "with the app and what it is for")
@@ -603,7 +624,7 @@ enum MacChatHost {
         p.local[0].events.progress("Writing main.py")
         wait("it shows") { build(id, in: c).detail == "Writing main.py" }
         localBuilt(p.local[0].events, in: p.workspace!)
-        wait("it is checked and goes to Preview") { p.preview.asked == ["tipcalculator"] }
+        wait("it is checked and goes to Preview") { p.preview.asked == [build(id, in: c).name] }
         p.preview.answer(true)
         wait("in Preview") { build(id, in: c).preview == .installed }
         check(build(id, in: c).steps.contains("Inkling wrote it"), "its steps say who wrote it")
@@ -625,8 +646,28 @@ enum MacChatHost {
     /// the model picked last), going back brings the old one whole, and its ChatGPT is locked to its own folders.
     private static func eachChatItsOwn() {
         clear()
+        // The shipping engine keeps one conversation: obsolete navigation cannot replace its words or files.
+        let current = keptChat("own-current")
+        current.start()
+        wait("one conversation is ready") { current.status == .ready }
+        say("one conversation words", to: current)
+        let currentID = current.chatID
+        let currentFolder = current.chatFolder
+        let currentLines = current.lines.map(\.text)
+        check(current.store?.singleConversation == true, "the shipping fixture has one conversation")
+        current.newChat()
+        current.newChat(id: "obsolete-phone-chat")
+        current.open("obsolete-chat")
+        same(current.chatID, currentID, "navigation retains the one conversation")
+        same(current.chatFolder, currentFolder, "navigation retains its files")
+        same(current.lines.map(\.text), currentLines, "navigation retains its words")
+        let reopened = keptChat("own-current")
+        same(reopened.lines.map(\.text), currentLines, "a new engine restores the one conversation")
+        current.clearConversation()
+        check(current.lines.isEmpty, "Clear conversation explicitly removes its words")
+        // Retain isolation coverage for imported legacy multi-chat stores.
         let folder = home.appendingPathComponent("own")
-        let c = configuredChat(codexHome: home, workspace: folder.appendingPathComponent("mac-chat"), store: ChatStore(folder: folder))
+        let c = configuredChat(codexHome: home, workspace: folder.appendingPathComponent("mac-chat"), store: ChatStore(folder: folder, singleConversation: false))
         c.start()
         wait("ChatGPT is ready") { c.status == .ready }
         say("first chat words", to: c)
@@ -746,7 +787,7 @@ enum MacChatHost {
     private static func eachChatItsModel() {
         clear()
         let folder = home.appendingPathComponent("models")
-        let store = ChatStore(folder: folder)
+        let store = ChatStore(folder: folder, singleConversation: false)
         let c = configuredChat(codexHome: home, workspace: folder.appendingPathComponent("mac-chat"), store: store)
         // who answers, as HostModel asks it: the chat's own model, else the setup choice (here: ChatGPT until it
         // is "connected" away)
@@ -803,7 +844,10 @@ enum MacChatHost {
             call.chunk("data: [DONE]\n\n")
             call.end()
         }
-        let c = keptChat("dropped")
+        // Imported multi-chat stores retain their queued-line / card ownership rules.
+        let folder = home.appendingPathComponent("dropped")
+        let c = configuredChat(codexHome: home, workspace: folder.appendingPathComponent("mac-chat"),
+                               store: ChatStore(folder: folder, singleConversation: false))
         c.local = MacChat.LocalRoute(answers: { true }, port: { server.port })
         var told: [(String, String)] = []
         c.onDropped = { chat, message in told.append((chat, message.mid ?? "")) }
@@ -822,7 +866,10 @@ enum MacChatHost {
     /// Try again on a card of an earlier chat builds in that chat, on its model: it is taken up again first.
     private static func tryAgainInItsChat() {
         clear()
-        let c = keptChat("again")
+        // Imported multi-chat stores retain their queued-line / card ownership rules.
+        let folder = home.appendingPathComponent("again")
+        let c = configuredChat(codexHome: home, workspace: folder.appendingPathComponent("mac-chat"),
+                               store: ChatStore(folder: folder, singleConversation: false))
         c.start()
         wait("ChatGPT is ready") { c.status == .ready }
         say("make me a timer", to: c)
@@ -925,7 +972,8 @@ enum MacChatHost {
         same(c.lines.last?.text, "Partly", "the words that came are kept")
         same(c.problem, "Inkling ran out of memory on this Mac. Start it again in Settings → Models, then send again.", "out of memory, plainly")
 
-        // a new chat ends a reply being written and keeps none of it
+        // Obsolete New chat navigation leaves the shipping conversation and its reply intact;
+        // Clear conversation is the explicit action that ends the reply and removes its words.
         server.on { call in
             call.head()
             call.piece("Never kept")
@@ -935,8 +983,14 @@ enum MacChatHost {
         }
         check(c.send("Start"), "it goes")
         wait("words show") { c.streaming == "Never kept" }
+        let conversation = c.chatID
+        let keptWords = c.lines.map(\.text)
         c.newChat()
-        check(c.lines.isEmpty && !c.inTurn && c.streaming == nil && c.problem == nil, "a new chat is empty and quiet")
+        same(c.chatID, conversation, "New chat retains the one conversation")
+        same(c.lines.map(\.text), keptWords, "New chat retains its words")
+        check(c.inTurn && c.streaming == "Never kept", "New chat leaves the active Inkling reply intact")
+        c.clearConversation()
+        check(c.lines.isEmpty && !c.inTurn && c.streaming == nil && c.problem == nil, "Clear conversation is empty and quiet")
         settle()
         check(c.lines.isEmpty, "and stays so")
 
@@ -1405,8 +1459,16 @@ enum MacChatHost {
         say("bob three", to: c)
         check(asked()[2].contains("Me: bob one"), "this account's own words go on")
         // put away and taken up once more, here and in an app that starts with it
+        let conversation = c.chatID
+        let retained = c.lines.map(\.text)
         phone.newChat()
         phone.reopen()
+        same(c.chatID, conversation, "General stays in the same conversation")
+        same(c.lines.map(\.text), retained, "New chat and reopen preserve General's visible history")
+        // General's New chat no longer restarts the provider. Restart explicitly to
+        // exercise replay and account filtering across a fresh provider session.
+        c.pause()
+        c.start()
         wait("ready") { c.status == .ready }
         say("bob four", to: c)
         c = kept()
@@ -1660,7 +1722,7 @@ enum MacChatHost {
     /// never a folder this app did not make, or one a send to the phone still installs from.
     private static func buildFolders() {
         let fm = FileManager.default
-        let c = chat("made")
+        let c = projectChat("made")
         let promotions = AppDelegate.shared.promotionService
         MacAppBuild.result = { name, folder in
             let built = folder.appendingPathComponent("target/python/\(name)")
@@ -1669,9 +1731,9 @@ enum MacChatHost {
             return MacAppBuild.Built(ok: true, path: built.path)
         }
         defer { MacAppBuild.result = { _, _ in MacAppBuild.Built() }; promotions.activePromotions = [] }
-        func build(_ title: String, line: UInt = #line) -> MacChat.MacBuild {
+        func build(_ title: String, replacing: String? = nil, line: UInt = #line) -> MacChat.MacBuild {
             let known = Set(c.builds.map(\.id))
-            c.build(title: title, brief: "a small app")
+            c.build(title: title, brief: "a small app", replacing: replacing)
             guard let id = c.builds.first(where: { !known.contains($0.id) })?.id else { check(false, "it begins", line: line); exit(1) }
             func now() -> MacChat.MacBuild { c.builds.first { $0.id == id }! }
             wait("the build of \(title) ends", line: line) { now().status != .running && now().status != .queued }
@@ -1709,7 +1771,8 @@ enum MacChatHost {
         settle()
         check(here(first), "a finished app is not deleted")
         // until a later build of the same app is done: that one is the app now
-        let second = build("Tally")
+        let second = build("Tally", replacing: first.id)
+        same(first.tasks.first?.projectID, second.tasks.first?.projectID, "the newer build explicitly edits the same project")
         wait("the earlier one's folder goes") { !here(first) }
         check(here(second) && c.builds.first { $0.id == first.id }?.superseded == true, "the later one stays")
         var handed: [String] = []

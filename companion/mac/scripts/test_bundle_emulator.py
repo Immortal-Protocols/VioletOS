@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -154,11 +155,9 @@ class BundleEmulatorTests(unittest.TestCase):
             helpers.mkdir(parents=True)
             image_dir.mkdir(parents=True)
             qemu_dst = helpers / "qemu-system-aarch64"
-            if Path("/usr/bin/true").is_file():
-                qemu_dst.write_bytes(Path("/usr/bin/true").read_bytes())
-                qemu_dst.chmod(0o755)
-            else:
-                qemu_dst.write_bytes(b"fake-qemu")
+            # A minimal arm64 Mach-O header keeps the fixture identical on Linux and macOS.
+            qemu_dst.write_bytes(struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0))
+            qemu_dst.chmod(0o755)
             (image_dir / "qemu64.json").write_text(
                 json.dumps({"board": "qemu64", "image": "qemu64.bin", "cores": 4}),
                 encoding="utf-8",

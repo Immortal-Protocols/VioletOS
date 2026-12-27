@@ -1787,6 +1787,8 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     # --- Python tests: every test_*.py, found by name ---
     took = last_durations()
     for name, path in discover_python_tests():
+        if path == MAC_PROPOSAL_TEST:
+            continue  # Registered with the Darwin Swift tests because it links CryptoKit.
         dag.add(f"py:{name}", lambda path=path: run_python_test(py, path), priority=python_test_priority(name, path, took))
     # Checks that are a mode of a tool, not a test file.
     python_checks: list[tuple[str, list[str]]] = [
@@ -1799,11 +1801,15 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     return dag
 
 
+MAC_PROPOSAL_TEST = "companion/mac/Tests/test_chat_project_proposal.py"
+
+
 def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
     """Register all verified Darwin Swift host tests."""
     if HOST_SYSTEM != "Darwin" or not shutil.which("swiftc"):
         return
     va = REPO / "companion/mac/VioletAgent"
+    dag.add("py:test_chat_project_proposal", lambda: run_python_test(sys.executable, MAC_PROPOSAL_TEST))
     ts = REPO / "companion/mac/Tests"
     ios_socks = REPO / "companion/ios/App/Socks5Server.swift"
     swift_specs: list[tuple[str, list[Path], Path, int]] = [
