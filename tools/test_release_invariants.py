@@ -484,6 +484,32 @@ class ReleaseBuildGuardrailsTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, name, msg=name):
                 packages.refuse_diagnostics({"VIOLET_RELEASE": "1", name: "1"})
 
+    def test_phone_hardware_defaults(self):
+        board = self._load("fogona_defaults", self.FOGONA_BUILD)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "radio-assets/radio.raw"
+            raw.parent.mkdir()
+            ipa = root / "ipa-firmware.tar"
+            def options(**overrides):
+                return argparse.Namespace(out=root, no_radio=False, no_gpu=False, fp_probe=False,
+                                          fp_radio_raw=None, ipa_firmware=None, **overrides)
+            with mock.patch.object(board, "gpu_cache_roots", return_value=[root / "empty", root]):
+                self.assertFalse(board.phone_hardware(options(lightweight=True), {}))
+                with self.assertRaisesRegex(SystemExit, "development only"):
+                    board.phone_hardware(options(lightweight=True), {"VIOLET_RELEASE": "1"})
+                for path in (raw, ipa):
+                    with self.assertRaisesRegex(SystemExit, path.name):
+                        board.phone_hardware(options(lightweight=False), {})
+                    path.write_bytes(b"input")
+                for env in ({}, {"VIOLET_RELEASE": "1"}):
+                    args = options(lightweight=False)
+                    self.assertTrue(board.phone_hardware(args, env))
+                    self.assertTrue(args.fp_service and args.require_gpu)
+                    self.assertEqual((args.fp_radio_raw, args.ipa_firmware), (raw, ipa))
+                    self.assertEqual(env["VIOLET_TURNIP_PLAY"], "1")
+                    self.assertEqual(env["VIOLET_GPU_GOVERNOR"], "auto")
+
     def test_release_refuses_omitted_gpu_radio_or_app_inputs_while_dev_keeps_them(self) -> None:
         board = self._load("violet_fogona_incomplete_guardrails", self.FOGONA_BUILD)
         with tempfile.TemporaryDirectory() as tmp:

@@ -2,7 +2,8 @@
 
     python3 targets/moto-g-play-2024/build.py [--out DIR] [--timeout-sec N]
 
-By default this builds the daily image: Wi-Fi, the audio DSP (speakers,
+By default this builds the daily image with fingerprint, Vulkan, cellular firmware,
+Wi-Fi, the audio DSP (speakers,
 headphones and the microphone) and the RETUS speaker presets, all read from the
 shared factory firmware cache (build/moto-fogona in the primary checkout). A
 Wi-Fi image cannot leave the DSP firmware out: without it the phone has no
@@ -363,9 +364,9 @@ def packages_build():
     return module("violet_package_build", REPO / "image/packages/build.py")
 
 
-def release_defaults(environ):
-    """A release has Vulkan games and the automatic clock unless it says otherwise."""
-    if environ.get("VIOLET_RELEASE") == "1":
+def release_defaults(environ, *, full=False):
+    """Full phone images use the release Vulkan and clock defaults."""
+    if full or environ.get("VIOLET_RELEASE") == "1":
         environ.setdefault("VIOLET_TURNIP_PLAY", "1")
         if environ["VIOLET_TURNIP_PLAY"] == "1":
             environ.setdefault("VIOLET_GPU_GOVERNOR", "auto")
@@ -896,7 +897,12 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             ("moon", "vulkan-multi/moon-lander-vk/game.fixed", "04a02ac63958a421502cdc7b899eff11f82689988fdaf3e7eb8f25117c8dcb4b"),
             ("sunset", "vulkan-sunset/sunset-prism/game.fixed", "0483e32e8d874fcfb6f6a19910d028a469c50d6b360860c16739f3b2d2de4ae8"),
         ]:
-            fixture = (REPO / "build" / path).read_bytes()
+            source = REPO / "build" / path
+            if not source.is_file():
+                source = firmware_cache().parent / path
+            if not source.is_file():
+                raise SystemExit(f"Missing Vulkan fixture {path} in the local or shared build directory.")
+            fixture = source.read_bytes()
             if hashlib.sha256(fixture).hexdigest() != digest:
                 raise SystemExit(f"Unexpected Turnip game fixture {name}")
             # Embed checked bytes without reopening the recorder output during assembly.
@@ -1176,6 +1182,41 @@ def resolve_gpu_firmware(
     return None, None
 
 
+def phone_hardware(args, env):
+    """Set hardware defaults once, before the kernel or apps start building."""
+    release = env.get("VIOLET_RELEASE") == "1"
+    if args.lightweight and release:
+        raise SystemExit("--lightweight is for development only.")
+    # Preserve the existing, explicit bring-up modes.
+    if args.lightweight or args.no_radio or args.no_gpu or args.fp_probe or env.get("VIOLET_TURNIP_QUALIFY") == "1":
+        if release:
+            raise SystemExit("Release builds require full phone hardware.")
+        return False
+    if env.get("VIOLET_TURNIP_PLAY", "1") != "1":
+        raise SystemExit("Full builds require Vulkan. Use --lightweight for development without Vulkan.")
+    if env.get("VIOLET_RELEASE", "") == "":
+        env["VIOLET_RELEASE"] = "0"
+    release_defaults(env, full=True)
+    args.require_gpu = True
+    args.fp_service = True
+    roots = gpu_cache_roots()
+
+    def required(value, relative):
+        choices = [value] if value is not None else [d / relative for d in roots]
+        for path in choices:
+            if path.is_file() and path.stat().st_size:
+                return path
+        raise SystemExit(f"Missing phone firmware: {choices[-1]}. "
+                         "See the board README or use --lightweight for a development test.")
+
+    # Release jobs can supply the extracted sensor app directly.
+    packed = args.out / "fp-ta/fpctzapp.fpta"
+    if args.fp_radio_raw is not None or not (packed.is_file() and packed.stat().st_size):
+        args.fp_radio_raw = required(args.fp_radio_raw, "radio-assets/radio.raw")
+    args.ipa_firmware = required(args.ipa_firmware, "ipa-firmware.tar")
+    return True
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=REPO / "build/sel4/fogona")
@@ -1185,6 +1226,7 @@ def main():
                    help="Auto-reboot timeout in seconds (0 = disable the timeout)")
     p.add_argument("--skip-initfs", action="store_true",
                    help="Reuse existing build/sel4/fogona/initfs.cpio if present")
+    p.add_argument("--lightweight", action="store_true", help="developer test with optional fingerprint, GPU and cellular firmware")
     p.add_argument("--no-radio", action="store_true",
                    help="bare display and touch bring-up image: no Wi-Fi, audio DSP, speakers or microphone")
     p.add_argument("--wlan-firmware", type=Path, help="the extracted WLAN firmware tar (default: the shared firmware cache)")
@@ -1227,10 +1269,11 @@ def main():
     if os.environ.get("VIOLET_RELEASE") == "1":
         pkg.companion_key_path(REPO, os.environ)
         require_release_system_version(os.environ)
+    full = phone_hardware(args, os.environ)
     if args.no_radio:
         if any(getattr(args, name) is not None for name in CACHED):
             p.error("--no-radio takes no firmware")
-    elif args.wlan_firmware is not None or args.audio_firmware is None:
+    elif full or args.wlan_firmware is not None or args.audio_firmware is None:
         # The daily image, or a Wi-Fi trial: always with the audio DSP.
         daily_inputs(args)
     if args.ipa_firmware is None:
@@ -1249,7 +1292,6 @@ def main():
         gpu_zap_dir=args.gpu_zap_dir,
         require_gpu=require_gpu,
     )
-    release_defaults(os.environ)
     build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware, firmware_source=args.firmware_source, allow_any_signed_modem=args.allow_any_signed_modem, initfs_layout=args.initfs_layout)
 
 

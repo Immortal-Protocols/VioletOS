@@ -47,7 +47,6 @@ WORK = ROOT.parent
 FASTBOOT = WORK / "platform-tools/fastboot"
 HOST = ROOT / "build/fogona-tools/fogona-host"
 HOST_SOURCE = ROOT / "targets/moto-g-play-2024/fogona_host.c"
-FIRMWARE = WORK / "VioletOS/build/moto-fogona"
 STATE = ROOT / "build/moto-state.json"
 SERIAL = os.environ.get("MOTO_SERIAL", "").strip()
 SCALE = 2
@@ -213,37 +212,11 @@ def checked(s):
 
 # ---------------------------------------------------------------- commands
 
-GPU_FIRMWARE = FIRMWARE / "service-ref/vendor-files/firmware"
-RADIO_RAW = ROOT / "build/moto-fogona/radio-assets/radio.raw"
-GPU_ZAP = ROOT / "build/moto-fogona/gpu-zap"
-
-
-def hardware():
-    """The Adreno 610 GPU (and Display's copy to the screen on it, #128) and the fingerprint
-    service (#127), when this Mac has the phone's own firmware for them. Without the files the
-    image is built as before, and the build says so."""
-    extra = ""
-    if (GPU_FIRMWARE / "a630_sqe.fw").is_file() and (GPU_ZAP / "a610_zap.mdt").is_file():
-        # the zap image TrustZone accepts is the radio partition's /image copy: the vendor
-        # partition's a610_zap.mdt differs and is refused at PAS init (gpu_err 0x302)
-        extra += f" --gpu-firmware '{GPU_FIRMWARE}' --gpu-zap-dir '{GPU_ZAP}'"
-    else:
-        say("no Adreno firmware on this Mac: the image has no GPU")
-    if RADIO_RAW.is_file():
-        extra += f" --fp-service --fp-radio-raw '{RADIO_RAW}'"
-    else:
-        say(f"no {RADIO_RAW.relative_to(ROOT)}: the image has no fingerprint service")
-    return extra
-
-
 def cmd_build(name=None):
     name = name or "fogona-faceplate-" + time.strftime("%m%d-%H%M")
     out = ROOT / "build/sel4" / name
     env = (f"cd '{ROOT}' && source ../violet-build-env.sh && VIOLET_OPEN_SKIP=ladybird,gputest,community VIOLET_OPEN_NO_PYTHON=1 python3 targets/moto-g-play-2024/build.py "
-           f"--out '{out}' --wlan-firmware '{FIRMWARE}/wlan-firmware-efs.tar' --audio-firmware '{FIRMWARE}/audio-dsp.tar' "
-           f"--speaker-acdb '{FIRMWARE}/service-ref/vendor-files/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb' "
-           f"--speaker-profile '{FIRMWARE}/service-ref/vendor-files/firmware/aw882xx_acf.bin'"
-           + hardware())
+           f"--out '{out}'")
     t = time.time()
     code, text = run(["/bin/zsh", "-c", env], timeout=1800)
     image = out / "boot.img"

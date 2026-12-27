@@ -211,14 +211,16 @@ class OwnerBuild(unittest.TestCase):
         self.refused("is missing", "--args-file", str(self.root / "none.json"))
 
     def test_missing_firmware(self):
+        self.assertEqual(self.build()[1][-1]["warnings"], [])
+        record = self.cache / "owner-build.json"
+        record.write_text('{"args": ["--lightweight"]}')
         warnings = self.build()[1][-1]["warnings"]
         self.assertEqual([w.split(":")[0] for w in warnings],
                          ["No cellular data", "No graphics chip", "No fingerprint unlock"])
         (self.cache / "ipa-firmware.tar").write_bytes(b"")
         (self.cache / "gpu-firmware").mkdir()
         (self.cache / "gpu-firmware/a630_sqe.fw").write_bytes(b"")
-        record = self.cache / "owner-build.json"
-        record.write_text('{"args": ["--fp-service"]}')
+        record.write_text('{"args": ["--lightweight", "--fp-service"]}')
         # build.py leaves the graphics chip out without all three files, from where it looks for them.
         zap = self.cache / "gpu-zap"
         zap.mkdir()
@@ -228,9 +230,9 @@ class OwnerBuild(unittest.TestCase):
         self.assertEqual(self.build()[1][-1]["warnings"], [])
         zap.rename(self.root / "build/zap")
         self.assertEqual(self.build()[1][-1]["warnings"], [f"No graphics chip: {zap} has no a610_zap.mdt and no a610_zap.b02."])
-        record.write_text('{"args": ["--fp-service", "--gpu-zap-dir=build/zap"]}')
+        record.write_text('{"args": ["--lightweight", "--fp-service", "--gpu-zap-dir=build/zap"]}')
         self.assertEqual(self.build()[1][-1]["warnings"], [])
-        record.write_text('{"args": ["--fp-service"]}')
+        record.write_text('{"args": ["--lightweight", "--fp-service"]}')
         for name in ("a610_zap.mdt", "a610_zap.b02"):
             (self.cache / "gpu-firmware" / name).write_bytes(b"")
         self.assertEqual(self.build()[1][-1]["warnings"], [])

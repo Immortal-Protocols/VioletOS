@@ -122,6 +122,9 @@ def recorded(path, required):
 def left_out(args, cache):
     """What the phone will lack because its firmware is not on this Mac."""
     has = lambda flag: any(a == flag or a.startswith(flag + "=") for a in args)
+    # A successful standard build already verified these inputs.
+    if not any(map(has, ("--lightweight", "--no-gpu", "--no-radio", "--fp-probe"))):
+        return []
     out = []
     if not has("--ipa-firmware") and not (cache / "ipa-firmware.tar").is_file():
         out.append(f"No cellular data: {cache / 'ipa-firmware.tar'} is missing.")
