@@ -1874,6 +1874,7 @@ fn main() {
                         drop_still(&mut was_flat, &mut stage);
                         owe_draw = true;
                     } else if !home.searching
+                        && pull.is_none()
                         && s.sheet.is_none()
                         && hold.is_none()
                         && renaming.is_none()
@@ -3248,6 +3249,17 @@ fn main() {
         let had_deadline = frame_due_at.is_some();
         let frame_due = focused && frame_due_at.is_none_or(|d| timed_out || Instant::now() >= d);
         if focused {
+            // Catalog and layout changes also affect the open drawer. Refresh the same
+            // results that a tap or Return will use before taking the next input.
+            if home.searching && std::mem::take(&mut owe_draw) {
+                if let Some(p) = pull.as_mut() {
+                    p.redraw_results(&mut home, &s, &fonts, pull::area());
+                    pull_needs_draw = true;
+                } else {
+                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    showed_frame = true;
+                }
+            }
             if let Some(p) = pull.as_mut() {
                 // Keep motion_ms current while pulling so post-dismiss doesn't trigger a
                 // simultaneous burst of stale film frames across all tiles.
@@ -3283,13 +3295,7 @@ fn main() {
                         PULLING.store(false, std::sync::atomic::Ordering::Relaxed);
                         if owe_draw {
                             owe_draw = false;
-                            if home.searching {
-                                let all = c.bounds();
-                                home.draw(&mut c, &fonts, &s, all);
-                                show(&mut c, &mut screen, all, &home, &s);
-                            } else {
-                                draw(&mut c, &mut s, &home, &glance, &mut screen);
-                            }
+                            draw(&mut c, &mut s, &home, &glance, &mut screen);
                         }
                         // its last frame is already Home at rest (or search without caret):
                         // no redundant post-close full redraw; in search, add the caret alone
@@ -4084,7 +4090,10 @@ fn main() {
                 s.notice = update.notice;
                 s.can_lock = update.can_lock;
                 s.setup = update.setup;
-                if apps != s.apps { art.prepare(&fonts, &s.apps); }
+                if apps != s.apps {
+                    s.pressed = s.pressed.and_then(|i| still_the_tile(i, &apps, &s.apps));
+                    art.prepare(&fonts, &s.apps);
+                }
             }
             if apps != s.apps || moved {
                 home.arrange_for(&s.apps, &s);
