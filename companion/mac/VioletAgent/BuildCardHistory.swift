@@ -227,8 +227,9 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
 
     /// At actual writer start, use this project's current source (including pending
     /// owner edits), never a similarly named or older installed app. Queue successors
-    /// bind to the latest completed checkpoint when they reach their turn.
-    func sourceSeedForBuild(buildID: UUID) throws -> SourceSeed? {
+    /// bind to the latest completed checkpoint when they reach their turn. File-based
+    /// writers stage the snapshot directly and omit the legacy inline text context.
+    func sourceSeedForBuild(buildID: UUID, includeWriterContext: Bool = true) throws -> SourceSeed? {
         Self.lock.lock(); defer { Self.lock.unlock() }
         let coordinator = try makeCoordinator()
         let project = try allocated(buildID, coordinator: coordinator)
@@ -249,7 +250,7 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
         guard let primary = inputs.files[source.entry], String(data: primary, encoding: .utf8) != nil else { throw Failure.missingSource }
         var context = "Current project source is authoritative. Preserve its behavior, dependencies and metadata; apply only the requested change. Do not substitute installed code or a fresh example.\n"
         let order = [source.entry] + inputs.files.keys.sorted().filter { $0 != source.entry && $0 != "Cargo.lock" }
-        for path in order {
+        for path in includeWriterContext ? order : [] {
             guard let bytes = inputs.files[path] else { continue }
             let ext = (path as NSString).pathExtension.lowercased()
             let textual: Set<String> = ["rs", "py", "c", "h", "cpp", "hpp", "swift", "js", "ts", "toml", "txt", "json", "yaml", "yml", "html", "css"]

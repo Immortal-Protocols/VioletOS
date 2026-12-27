@@ -1562,6 +1562,7 @@ final class MacChat: ObservableObject {
         let briefSkill: String
         let sourceContext: String
         let seeded: Bool
+        let projectWriter: ProjectFileWriter?
     }
 
     @Published private(set) var signingOut = false
@@ -2097,9 +2098,10 @@ final class MacChat: ObservableObject {
                         let fm = FileManager.default
                         try fm.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
                         try fm.copyItem(at: template, to: folder)
-                        let seed = try sourceHistory.sourceSeedForBuild(buildID: UUID(uuidString: id)!)
+                        let projectEditing = !useAntigravity && !useClaude
+                        let seed = try sourceHistory.sourceSeedForBuild(buildID: UUID(uuidString: id)!, includeWriterContext: !projectEditing)
                         if let seed {
-                            guard seed.inputs.layout == .standard else {
+                            guard projectEditing || seed.inputs.layout == .standard else {
                                 throw NSError(domain: "VioletBuild", code: 1, userInfo: [NSLocalizedDescriptionKey:
                                     "This game uses multiple source files. Ask the assistant to edit it with app_source and the managed app builder instead of this Build card."])
                             }
@@ -2151,7 +2153,8 @@ final class MacChat: ObservableObject {
                             skill: skill,
                             briefSkill: briefSkill,
                             sourceContext: seed?.writerContext ?? "",
-                            seeded: seed != nil
+                            seeded: seed != nil,
+                            projectWriter: projectEditing ? seed.map { ProjectFileWriter(root: folder, source: BuildCardSource(language: $0.inputs.language, package: $0.inputs.package, layout: $0.inputs.layout), files: $0.inputs.files) } : nil
                         ))
                     } catch {
                         return .failure(error)
@@ -2175,7 +2178,7 @@ final class MacChat: ObservableObject {
                 }
 
                 self.updateBuild(id) { $0.preservesProjectSource = ctx.seeded }
-                let writerInstructions = """
+                let writerInstructions = ctx.projectWriter != nil ? ProjectFileWriter.instruction + "\n" + ctx.design + "\n" + ctx.guide : """
                 Write a single-file VioletOS app in \(file.label), package \(name).
                 Return only the complete contents of \(file.filename). No prose, markdown fences or tools.
                 If current project source is provided below, modify that source and preserve its existing behavior; never start from installed code or replace it with an example.
@@ -2220,9 +2223,25 @@ final class MacChat: ObservableObject {
                         self.updateBuild(id) { $0.status = .failed; $0.detail = error.localizedDescription }
                         return
                     }
-                    let c = Codex("writer", workspace: folder, instructions: writerInstructions, tools: [], sandbox: "read-only", effort: "high", fast: false, lock: .writer)
+                    let c = Codex("writer", workspace: folder, instructions: writerInstructions, tools: ctx.projectWriter == nil ? [] : [ProjectFileWriter.tool], sandbox: "read-only", effort: "high", fast: false, lock: .writer)
                     writer = c
                     startWriter = { c.start(login: login, account: { _ in }, ready: $0) }
+                }
+                if let editor = ctx.projectWriter {
+                    self.projectFileWriters[id] = editor
+                    writer.onTool = { [weak self, weak writer] name, args, done in
+                        guard let self, let writer, self.writers[id] === writer,
+                              self.builds.contains(where: { $0.id == id && $0.status == .running }),
+                              name == "project_file" else { return done(["success": false, "contentItems": []]) }
+                        self.seen[id] = Date()
+                        do {
+                            let response = try editor.perform(args)
+                            self.updateBuild(id) { $0.detail = "Editing project files"; $0.position = 2 }
+                            done(["success": true, "contentItems": [["type": "inputText", "text": response]]])
+                        } catch {
+                            done(["success": false, "contentItems": [["type": "inputText", "text": error.localizedDescription]]])
+                        }
+                    }
                 }
                 writer.onActivity = { [weak self] a in
                     self?.seen[id] = Date()
@@ -2246,6 +2265,7 @@ final class MacChat: ObservableObject {
                 writer.onStop = { [weak self, weak writer] in
                     guard let self, let writer, self.writers[id] === writer else { return }
                     self.writers[id] = nil
+                    self.projectFileWriters[id] = nil
                     self.finishBuildQueueSlot(id)
                     if let current = self.builds.first(where: { $0.id == id }),
                        current.status == .running || current.status == .queued {
@@ -2273,13 +2293,14 @@ final class MacChat: ObservableObject {
                     self.updateBuild(id) { $0.detail = "Thinking it through" }
                     self.seen[id] = Date()
                     self.watchQuiet(id)
-                    writer?.say("Write this app: \(title). \(brief)", refused: nil)
+                    writer?.say(ctx.projectWriter != nil ? "Edit this project: \(title). \(brief)" : "Write this app: \(title). \(brief)", refused: nil)
                 }
             }
         }
         return true
     }
 
+    private var projectFileWriters: [String: ProjectFileWriter] = [:]
     private var pendingCode: [String: String] = [:]
     private var flushing: Set<String> = []
     private var finishedQueueSlots: Set<String> = []
@@ -2315,7 +2336,8 @@ final class MacChat: ObservableObject {
             return
         }
         let source = Self.unfenced(b.code)
-        guard ok, b.language == .c ? source.contains("main") : source.contains("violet") else {
+        let editingFiles = projectFileWriters[id] != nil
+        guard ok, editingFiles || (b.language == .c ? source.contains("main") : source.contains("violet")) else {
             finishWriter(id)
             finishBuildQueueSlot(id)
             return updateBuild(id) { $0.status = .failed; $0.detail = ok ? "The answer wasn’t a whole app. Try again." : "\(self.providerName) didn’t finish writing it. Try again." }
@@ -2325,7 +2347,9 @@ final class MacChat: ObservableObject {
         let caps = Self.caps(in: source) ?? []
         do {
             try await Task.detached(priority: .userInitiated) {
-                try file.write(source, title: b.title, caps: caps, in: b.folder, preservingProjectMetadata: b.preservesProjectSource)
+                if !editingFiles {
+                    try file.write(source, title: b.title, caps: caps, in: b.folder, preservingProjectMetadata: b.preservesProjectSource)
+                }
             }.value
         } catch {
             finishWriter(id)
@@ -2335,7 +2359,8 @@ final class MacChat: ObservableObject {
         updateBuild(id) { b in
             b.code = source
             // written again after a fix: the step says what stands now
-            if let i = b.steps.firstIndex(where: { $0.hasPrefix("Wrote it") }) { b.steps[i] = "Wrote it: \(lines) lines of \(file.label)" }
+            if editingFiles { b.steps.append("Saved project files") }
+            else if let i = b.steps.firstIndex(where: { $0.hasPrefix("Wrote it") }) { b.steps[i] = "Wrote it: \(lines) lines of \(file.label)" }
             else { b.steps.append("Wrote it: \(lines) lines of \(file.label)") }
             b.detail = "Checking it on this Mac"
             b.position = 3
@@ -2376,7 +2401,7 @@ final class MacChat: ObservableObject {
                 // the error goes back to the writer once or twice: it answers with the whole file again
                 updateBuild(id) { b in b.fixes += 1; b.code = ""; b.position = 2; b.steps.append("Fixing what the check found"); b.detail = "Fixing it" }
                 seen[id] = Date()
-                writer.say(file.repairPrompt(built.error), refused: nil)
+                writer.say(editingFiles ? "Compilation failed. Fix the staged project files with project_file, preserving the requested edit.\n" + built.error : file.repairPrompt(built.error), refused: nil)
                 return
             }
             finishWriter(id)
@@ -2944,6 +2969,7 @@ final class MacChat: ObservableObject {
     }
 
     private func finishWriter(_ id: String) {
+        projectFileWriters[id] = nil
         let w = writers.removeValue(forKey: id)
         w?.stop()
     }
@@ -3287,6 +3313,7 @@ final class MacChat: ObservableObject {
         // Only a build that waits or runs: one that has ended keeps how it ended.
         guard let b = builds.first(where: { $0.id == id }), b.status == .running || b.status == .queued else { return }
         let writer = writers.removeValue(forKey: id)
+        projectFileWriters[id] = nil
         writer?.interrupt()
         writer?.stop()
         pendingCode[id] = nil
@@ -3330,6 +3357,7 @@ final class MacChat: ObservableObject {
     private func endRunaway(_ id: String, _ why: String) {
         guard builds.first(where: { $0.id == id })?.status == .running, !installing(id) else { return }
         let writer = writers.removeValue(forKey: id)
+        projectFileWriters[id] = nil
         writer?.interrupt()
         writer?.stop()
         pendingCode[id] = nil
