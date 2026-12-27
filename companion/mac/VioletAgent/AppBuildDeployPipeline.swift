@@ -389,8 +389,25 @@ enum AppBuildDeployPipeline {
     ) async {
         let sourceDevice = tenant.phone?.key
         let isEmulator = tenant.phone?.isEmulator == true
+        let isVBDL = request.binaryData.starts(with: vbdl1Magic)
         let cleanName: String
         do {
+            let deviceBuild: AppBundleDelivery.VerifiedDeviceBuild?
+            if !isEmulator {
+                deviceBuild = try tenant.verifiedDeviceBundle(name: request.name, data: request.binaryData)
+            } else if isVBDL {
+                // Checking for a phone-only build can hash the whole bundle and scan the receipt history.
+                let support = tenant.host.support
+                deviceBuild = await Task.detached(priority: .userInitiated) {
+                    try? West3DPhoneBuild.verifiedProof(support: support, package: request.name, bytes: request.binaryData)
+                }.value
+                guard tenant.phone?.key == sourceDevice else {
+                    completion(false, "The selected phone changed before installation.")
+                    return
+                }
+            } else {
+                deviceBuild = nil
+            }
             cleanName = try validateProgram(
                 request.binaryData,
                 name: request.name,
@@ -398,16 +415,13 @@ enum AppBuildDeployPipeline {
                 expectedArch: tenant.phoneArch,
                 isEmulator: isEmulator,
                 deployedBackendURL: request.deployedBackendURL,
-                verifiedDeviceBuild: isEmulator
-                    ? (try? tenant.verifiedDeviceBundle(name: request.name, data: request.binaryData))
-                    : (try tenant.verifiedDeviceBundle(name: request.name, data: request.binaryData))
+                verifiedDeviceBuild: deviceBuild
             )
         } catch {
             completion(false, error.localizedDescription)
             return
         }
 
-        let isVBDL = request.binaryData.starts(with: vbdl1Magic)
         let isPython = request.binaryData.starts(with: shebangMagic)
         if isPython, isEmulator {
             do { try InstalledPythonSources.checkIntegrity(package: cleanName, workspace: tenant.workspace) }
