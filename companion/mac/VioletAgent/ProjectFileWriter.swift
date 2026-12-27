@@ -4,23 +4,26 @@ import CryptoKit
 
 final class ProjectFileWriter {
     enum Failure: Error, LocalizedError {
-        case unsafe, changed, invalid, ambiguous
+        case unsafe, changed, invalid, ambiguous, unchanged
         var errorDescription: String? {
             switch self {
             case .unsafe: return "Only this staged project's source files can be accessed."
             case .changed: return "The file changed. Read it again before editing."
             case .invalid: return "Use a bounded read, or an exact text edit with the current sha256."
             case .ambiguous: return "The old text must occur exactly once. Read a more specific region."
+            case .unchanged: return "The assistant did not save a project change. Existing files were preserved. Try again."
             }
         }
     }
     let root: URL
     private let sourcePrefix: String
     private var paths: Set<String>
+    private let initialHashes: [String: String]
     init(root: URL, source: BuildCardSource, files: [String: Data]) {
         self.root = root.standardizedFileURL
         sourcePrefix = source.directory + "/"
         paths = Set(files.keys)
+        initialHashes = files.mapValues(Self.hash)
     }
     static let tool: [String: Any] = ["name": "project_file", "description": "Read and edit the staged project's actual files. List returns at most 100 paths and sizes; offset pages through them. Search finds a literal text and returns bounded excerpts with byte offsets. Read returns at most 16000 bytes starting at byte offset, plus sha256 and nextOffset. Edit replaces exactly one oldText occurrence using the sha256 from read; Write uses an empty sha256 string to create a new file, or the current sha256 to replace a small file. Prefer exact edits to rewriting files. Never return code as your answer.",
         "inputSchema": ["type": "object", "properties": [
@@ -93,6 +96,14 @@ final class ProjectFileWriter {
         default: throw Failure.invalid
         }
         return String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), as: UTF8.self)
+    }
+    /// Verify actual staged bytes, rather than trusting tool calls or completion prose.
+    /// An identical write or edits reverted within the turn are still a no-op.
+    func requireChanges() throws {
+        for path in paths {
+            if initialHashes[path] != Self.hash(try read(path)) { return }
+        }
+        throw Failure.unchanged
     }
     private func read(_ path: String) throws -> Data {
         let url = try checked(path)

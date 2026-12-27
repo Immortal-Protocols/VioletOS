@@ -2342,6 +2342,14 @@ final class MacChat: ObservableObject {
             finishBuildQueueSlot(id)
             return updateBuild(id) { $0.status = .failed; $0.detail = ok ? "The answer wasn’t a whole app. Try again." : "\(self.providerName) didn’t finish writing it. Try again." }
         }
+        if let editor = projectFileWriters[id] {
+            do { try editor.requireChanges() }
+            catch {
+                finishWriter(id)
+                finishBuildQueueSlot(id)
+                return updateBuild(id) { $0.status = .failed; $0.detail = error.localizedDescription }
+            }
+        }
         let lines = source.split(separator: "\n", omittingEmptySubsequences: false).count
         let file = b.sourceFile
         let caps = Self.caps(in: source) ?? []

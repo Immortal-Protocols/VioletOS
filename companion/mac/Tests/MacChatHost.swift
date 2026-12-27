@@ -174,7 +174,9 @@ enum MacChatHost {
         try Data("original binary".utf8).write(to: binary)
         let receipt = try history.record(buildID: first, title: "Converter Mod", snapshot: BuildCardHistory.capture(source, in: initial), artifact: binary, toolchain: "fixture")
         var compiledActualFiles = false
+        var compilationCount = 0
         MacAppBuild.result = { name, folder in
+            compilationCount += 1
             let expected = original.replacingOccurrences(of: "let _value = 1", with: "let _value = 2")
             compiledActualFiles = (try? Data(contentsOf: folder.appendingPathComponent(source.entry))) == Data(expected.utf8)
             let program = folder.appendingPathComponent("target/program")
@@ -194,6 +196,14 @@ enum MacChatHost {
         same(try Data(contentsOf: current.sourceFolder.appendingPathComponent(source.entry)), Data(original.replacingOccurrences(of: "let _value = 1", with: "let _value = 2").utf8), "checkpoint keeps the entire large source")
         let threads = try String(contentsOf: home.appendingPathComponent("threads.log"), encoding: .utf8)
         check(threads.split(separator: "\n").last == ":root=deny", "project writer keeps the deny-all Codex filesystem profile")
+        check(c.build(title: "Converter Mod", brief: "QA no-edit response", replacing: build.id), "no-op regression build starts")
+        wait("prose-only edit stops") { c.builds.last.map { $0.status != .running && $0.status != .queued } ?? false }
+        let noEdit = c.builds.last!
+        same(noEdit.status, .failed, "prose-only completion cannot become a saved build")
+        check(noEdit.detail.contains("did not save a project change"), "no-op explains that source was preserved")
+        same(compilationCount, 1, "no-op never reaches the compiler")
+        same(try history.projectForBuild(buildID: UUID(uuidString: noEdit.id)!).currentCheckpoint, current.currentCheckpoint, "no-op does not create a checkpoint")
+
     }
 
     // MARK: an app written on this Mac, where it goes (BuildPlace), and its hand-over (BuildHandOff)
@@ -1963,6 +1973,11 @@ enum MacChatHost {
                     note("item/started", ["item": ["type": "commandExecution", "id": "c\(n)", "command": "sleep"]])
                     usleep(1_800_000)
                     note("item/completed", ["item": ["type": "commandExecution", "id": "c\(n)"]])
+                    continue
+                }
+                if text.hasPrefix("Edit this project:"), text.contains("QA no-edit response") {
+                    item("The project is already correct. No changes were needed.")
+                    end("completed")
                     continue
                 }
                 if text.hasPrefix("Edit this project:") {

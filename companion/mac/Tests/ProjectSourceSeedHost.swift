@@ -47,6 +47,9 @@ import Foundation
         let found = try JSONSerialization.jsonObject(with: Data(editor.perform(["operation": "search", "path": source.entry, "query": "let _ ="]).utf8)) as! [String: Any]
         try check((found["matches"] as? [[String: Any]])?.count == 1 && found["complete"] as? Bool == true, "search locates the relevant region without loading all source into context")
         let hash = info["sha256"] as! String
+        try refused { try editor.requireChanges() }
+        _ = try editor.perform(["operation": "edit", "path": source.entry, "sha256": hash, "oldText": "let _ =", "text": "let _ ="])
+        try refused { try editor.requireChanges() }
         _ = try editor.perform(["operation": "edit", "path": source.entry, "sha256": hash, "oldText": "let _ =", "text": "let _converted ="])
         try refused { _ = try editor.perform(["operation": "edit", "path": source.entry, "sha256": hash, "oldText": "let _ =", "text": "bad"]) }
         try refused { _ = try editor.perform(["operation": "read", "path": "../initial/" + source.entry]) }
@@ -61,6 +64,7 @@ import Foundation
         try fm.removeItem(at: linked)
         let extra = source.directory + "/src/units.rs"
         _ = try editor.perform(["operation": "write", "path": extra, "sha256": "", "text": "pub const UNIT: u32 = 1;\n"])
+        try editor.requireChanges()
         let expected = original.replacingOccurrences(of: "let _ =", with: "let _converted =")
         try check(try Data(contentsOf: staged.appendingPathComponent(source.entry)) == Data(expected.utf8), "a small exact edit preserves every other byte")
         try check(try Data(contentsOf: project.sourceFolder.appendingPathComponent(source.entry)) == Data(original.utf8), "generation never writes canonical source")
