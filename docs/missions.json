@@ -1,9 +1,44 @@
 {
   "schema_version": "1.0.0",
   "repo": "Immortal-Protocols/VioletOS",
-  "count": 29,
-  "generated_at": "2026-12-19T20:47:20Z",
+  "count": 32,
+  "generated_at": "2026-12-27T19:00:57Z",
   "missions": [
+    {
+      "number": 428,
+      "title": "[Mission] Pick the microphone and the speaker separately",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/428",
+      "updated_at": "2026-12-26T20:13:47Z",
+      "labels": [
+        "mission"
+      ],
+      "body": "### Category\n\nOS Improvement (mission:os)\n\n### Tier\n\nMedium (tier:medium)\n\n### Summary\n\nChoose the mic and the sound output separately, like a desktop call app\n\n### Goal\n\nLet people choose the audio input and the audio output on VioletOS independently, instead of the headphone jack deciding both. Today Audio picks the output from the jack and always records from the main mic. Add the headset-jack microphone as a second input on the Moto G Play 2024 (Fogona), expose input and output choices through Runtime, and add an Audio page in Settings with two pickers: Microphone (Auto, Phone mic, Headset mic) and Output (Auto, Speaker, Headphones). Choices persist and apply to recordings and live voice sessions, and the design leaves room for Bluetooth, USB audio and future phone calls to join the same pickers.\n\n### The Problem\nOn most phones the last device plugged in takes over both the microphone and the sound. Someone who wants to listen on headphones but talk through the phone's mic, or speak through a lavalier or desk mic on the jack while sound stays on the speaker, can't do it. VioletOS owns its whole audio stack, so it can fix this at the OS level before calling arrives.\n\n### Acceptance Criteria\n\n- [ ] Audio reports which inputs and outputs are available (phone mic, headset mic, speaker, headphones), with headset-mic detection on Fogona's jack\n- [ ] The headset-jack mic captures 16 kHz mono through the existing mic pipeline; MIC_LISTEN, MIC_RECORD and /dev/violet/mic use the selected input\n- [ ] Input and output can be set independently, including headphones out + phone mic in, and speaker out + headset mic in\n- [ ] \"Auto\" keeps today's behaviour, so nothing changes for people who never choose\n- [ ] If the chosen device is unplugged, Audio falls back to Auto without ending a live voice session, and returns to the choice when it is plugged back in\n- [ ] Settings → Audio shows both pickers in Faceplate Round 5, light and dark themes; choices persist across reboot under /data/\n- [ ] Only Settings (or the app on screen, under the existing foreground rule) can change the route; any app can read it\n- [ ] The route API leaves room for Bluetooth, USB audio and an earpiece/call route without breaking changes\n- [ ] make test-audio covers independent routing, fallback on unplug and persistence; the QEMU H key still works\n- [ ] Document a Fogona handset check: wired headset, record with each mic on each output, confirm by playback\n\n### Hints\n\n- services/audio/README.md documents the VOLUME, PLAYBACK and MICROPHONE keys; audio flags live in runtime/protocol.rs\n- targets/moto-g-play-2024/audio.rs: route() and inputs() pick the output from the jack today; mic_start() and mic_read() handle capture\n- services/audio/process.rs and services/audio/mic.rs hold the service loop and the meter\n- A headset mic normally needs its own mic bias and ADC input on the jack; check the vendor kernel for Fogona's headset-mic path\n- The bench route request (0400000R) in the audio README helps test forced routes\n- apps/open/settings/ is where the new Audio page goes"
+    },
+    {
+      "number": 396,
+      "title": "[Mission] Update memory / limits to fit base set of apps on Moto G Pure + bitchat carries req for bluetooth settings panel",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/396",
+      "updated_at": "2026-12-23T20:03:59Z",
+      "labels": [
+        "mission"
+      ],
+      "body": "### Category\n\nOS Improvement (mission:os)\n\n### Tier\n\nSmall (tier:small)\n\n### Summary\n\nMemory limits are too low to fit all apps on Moto G Pure, and without bitchat the BT settings panel is not built.\n\n### Goal\n\n## Bluetooth is in the image, but nothing uses it without bitchat\n\nOn the Moto G Pure (XT2163DL), this builds and starts with the Bluetooth service in the image:\n\n```sh\nVIOLET_OPEN_OPT=z VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP=bitchat,hypernova make moto\n```\n\nbitchat is the one app that talks Bluetooth: it holds the `hci` capability and chats over Bluetooth LE, and in the Studio look it is the Messages tile. With bitchat skipped, the Bluetooth service is in the image but nothing on the phone uses it. Settings › Bluetooth shows \"Bluetooth is not built yet.\" in the Studio look on every image.\n\nWhat the service costs while unused:\n\n- 123,216 bytes of catalog\n- the catalog is over a catalog bank, so single-package installs are refused\n\n## What it would take to put bitchat back\n\nbitchat adds about 1,019,860 compressed bytes to the apps image. The boot payload has 192,512 bytes to spare under its 16 MiB limit, so roughly 827,000 bytes have to come out of the apps image.\n\nThe largest apps in that image, by compressed size:\n\n| App | Compressed bytes |\n|---|---:|\n| home | 1,711,323 |\n| agent | 1,342,871 |\n| missions | 1,243,332 |\n| settings | 1,193,088 |\n| store | 1,119,948 |\n| music | 857,973 |\n| recorder | 531,260 |\n| maps | 522,775 |\n| myviolet | 462,078 |\n| pixels | 454,587 |\n| notes | 453,141 |\n| arcade | 434,505 |\n| chess | 424,927 |\n\nTwo swaps that should fit, by these estimates:\n\n- **Skip recorder and maps:** frees about 1,054,000 bytes, leaving roughly 226,000 to spare with bitchat in.\n- **Skip music alone:** frees about 858,000 bytes, leaving only about 30,000 to spare, which is too tight to rely on.\n\nThe first would be:\n\n```sh\nVIOLET_OPEN_OPT=z VIOLET_OPEN_NO_PYTHON=1 VIOLET_OPEN_SKIP=hypernova,recorder,maps make moto\n```\n\nThat command has not been built. The per-app sizes come from compressing each file on its own; together they add up to within 10 KB of the real apps image (14,431,600 bytes).\n\n\n### Acceptance Criteria\n\n- [] run  make moto  with zero apps excluded\n- [] run make moto VIOLET_OPEN_SKIP=bitchat  and the BT panel is still there\n\n### Hints\n\n_No response_"
+    },
+    {
+      "number": 338,
+      "title": "[Mission] Fast, polished Apps and Games search in Violet Agent",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/338",
+      "updated_at": "2026-12-20T08:47:04Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:medium"
+      ],
+      "body": "## Summary\nFind apps and games quickly in Violet Agent, with clear results and smooth interaction.\n\n## Points\n300\n\n## Goal\nBuild a polished search experience for the Mac Violet Agent Apps and Games catalog that stays fast as the catalog grows. During testing, searching for Focus Timer left the featured card and other sections above the matching result, pushing it below the fold. Search is being removed from the current release while this experience is improved.\n\nMake it immediately clear what a search found and how to open or install it. Match Violet Agent’s existing design, support keyboard use, and keep the experience responsive while the catalog refreshes.\n\n## Acceptance Criteria\n- [ ] Typing a query places matching results directly below the search control, visible without scrolling past featured content or unrelated sections. Featured titles such as Focus Timer remain discoverable.\n- [ ] Search finds relevant titles, creators, and descriptions with sensible ordering. Document and test matching and ranking, including partial queries, case, whitespace, punctuation, and no matches.\n- [ ] Apps and Games have clear search scope. Existing category filters, installed state, and release eligibility work consistently, and each result opens the right detail or installed app through the existing flow.\n- [ ] Clearing search returns to a coherent browsing view. Loading, empty results, offline cached results, refresh failures, and changing queries during a refresh are understandable and stable, without stale results or disruptive layout shifts.\n- [ ] Keyboard focus is predictable, Escape and clear behave consistently, and results can be reached and activated using the keyboard. Check accessibility labels, readable contrast, and narrow window layouts.\n- [ ] Measure typing-to-visible-results latency and memory use with realistic catalogs of 100, 1,000, and 10,000 entries. Target visible local results within 100 ms at 10,000 entries on the tested Mac, report the hardware and results, and keep expensive work off the main thread.\n- [ ] Repeated keystrokes do not trigger repeated GitHub catalog requests. Reuse the existing refresh/cache flow and document how filtering and rendering scale.\n- [ ] Host tests cover matching, ranking, featured titles, category scope, refresh races, and empty/error states. Keep CI within the project’s existing test budget.\n- [ ] Include captioned screenshots or a short recording from the actual Violet Agent app showing searching, selecting a result, clearing, and recovering from no results at narrow and wide window sizes. Demonstrate one result being installed and opened successfully through the ordinary app flow.\n\n## Hints\n- Start with `companion/mac/VioletAgent/BuilderView.swift`, `GamesPage.swift`, and `AppDirectory.swift`, and the existing Mac host tests.\n- Inspect the current shipping Apps and Games UI before designing. The search control is being removed, so avoid depending on its presence.\n- Preserve the catalog’s compatible published-release requirement and existing install behavior.\n- The separate [Home Search mission](https://github.com/Immortal-Protocols/VioletOS/issues/201) concerns the phone Home drawer. This mission covers the Mac app catalog.\n"
+    },
     {
       "number": 228,
       "title": "Seamless Voice Network Handoff",
@@ -46,9 +81,9 @@
     {
       "number": 207,
       "title": "Screen Privacy",
-      "state": "open",
+      "state": "closed",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/207",
-      "updated_at": "2026-12-06T10:16:58Z",
+      "updated_at": "2026-12-26T17:10:23Z",
       "labels": [
         "mission",
         "mission:security",
@@ -59,9 +94,9 @@
     {
       "number": 206,
       "title": "Trusted Prompts",
-      "state": "open",
+      "state": "closed",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/206",
-      "updated_at": "2026-12-06T10:16:57Z",
+      "updated_at": "2026-12-22T22:15:20Z",
       "labels": [
         "mission",
         "mission:security",
@@ -111,9 +146,9 @@
     {
       "number": 202,
       "title": "Spacebar Cursor",
-      "state": "open",
+      "state": "closed",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/202",
-      "updated_at": "2026-12-06T10:16:54Z",
+      "updated_at": "2026-12-26T20:29:23Z",
       "labels": [
         "mission",
         "mission:os",
@@ -137,9 +172,9 @@
     {
       "number": 200,
       "title": "Haptic Tuning",
-      "state": "open",
+      "state": "closed",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/200",
-      "updated_at": "2026-12-06T10:16:53Z",
+      "updated_at": "2026-12-27T18:42:36Z",
       "labels": [
         "mission",
         "mission:os",
@@ -178,7 +213,7 @@
       "title": "Sun Compass",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/197",
-      "updated_at": "2026-12-06T10:16:51Z",
+      "updated_at": "2026-12-26T18:36:17Z",
       "labels": [
         "mission",
         "mission:app",
@@ -191,7 +226,7 @@
       "title": "Weather Log",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/196",
-      "updated_at": "2026-12-06T10:16:50Z",
+      "updated_at": "2026-12-26T18:36:55Z",
       "labels": [
         "mission",
         "mission:app",
@@ -204,7 +239,7 @@
       "title": "Sample Chopper",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/195",
-      "updated_at": "2026-12-06T10:16:50Z",
+      "updated_at": "2026-12-26T18:36:43Z",
       "labels": [
         "mission",
         "mission:app",
@@ -217,7 +252,7 @@
       "title": "Tone Telegraph",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/194",
-      "updated_at": "2026-12-06T10:16:49Z",
+      "updated_at": "2026-12-26T18:35:27Z",
       "labels": [
         "mission",
         "mission:app",
@@ -230,7 +265,7 @@
       "title": "Metronome",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/193",
-      "updated_at": "2026-12-06T10:16:48Z",
+      "updated_at": "2026-12-26T18:36:02Z",
       "labels": [
         "mission",
         "mission:app",
@@ -243,7 +278,7 @@
       "title": "Spirograph",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/192",
-      "updated_at": "2026-12-06T10:16:47Z",
+      "updated_at": "2026-12-26T18:36:43Z",
       "labels": [
         "mission",
         "mission:app",
@@ -256,7 +291,7 @@
       "title": "Color Swatches",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/191",
-      "updated_at": "2026-12-06T10:16:46Z",
+      "updated_at": "2026-12-26T18:37:01Z",
       "labels": [
         "mission",
         "mission:app",
@@ -269,7 +304,7 @@
       "title": "Flipbook",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/190",
-      "updated_at": "2026-12-06T10:16:46Z",
+      "updated_at": "2026-12-26T18:36:30Z",
       "labels": [
         "mission",
         "mission:app",
@@ -282,7 +317,7 @@
       "title": "Text Art",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/189",
-      "updated_at": "2026-12-06T10:16:45Z",
+      "updated_at": "2026-12-26T18:36:36Z",
       "labels": [
         "mission",
         "mission:app",
@@ -295,7 +330,7 @@
       "title": "Pixel Studio",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/188",
-      "updated_at": "2026-12-06T10:16:44Z",
+      "updated_at": "2026-12-26T18:36:23Z",
       "labels": [
         "mission",
         "mission:app",
@@ -308,7 +343,7 @@
       "title": "App Sandbox",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/183",
-      "updated_at": "2026-12-06T08:37:49Z",
+      "updated_at": "2026-12-22T19:19:06Z",
       "labels": [
         "mission",
         "mission:security",
@@ -332,9 +367,9 @@
     {
       "number": 181,
       "title": "Keyboard",
-      "state": "open",
+      "state": "closed",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/181",
-      "updated_at": "2026-12-06T08:37:47Z",
+      "updated_at": "2026-12-21T22:25:34Z",
       "labels": [
         "mission",
         "mission:os",
@@ -347,7 +382,7 @@
       "title": "Battery Monitor",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/180",
-      "updated_at": "2026-12-06T08:37:47Z",
+      "updated_at": "2026-12-22T15:08:53Z",
       "labels": [
         "mission",
         "mission:os",
@@ -360,7 +395,7 @@
       "title": "Converter",
       "state": "closed",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/179",
-      "updated_at": "2026-12-19T17:44:01Z",
+      "updated_at": "2026-12-19T21:01:37Z",
       "labels": [
         "mission",
         "mission:app",
@@ -373,7 +408,7 @@
       "title": "Focus Timer",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/178",
-      "updated_at": "2026-12-06T08:37:45Z",
+      "updated_at": "2026-12-26T18:36:49Z",
       "labels": [
         "mission",
         "mission:app",
