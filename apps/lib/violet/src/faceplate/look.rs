@@ -609,8 +609,12 @@ fn read_with_profile(sys_fn: &mut impl FnMut(&str) -> String, emulator_studio: b
     // choices, including classic QEMU preferences and paired phone preferences.
     let mut qemu_cached = qemu;
     if emulator_studio && is_qemu_cached(&mut qemu_cached, sys_fn) && schema_v < 20 {
-        let has_choices = ["look", "form", "theme", "ground", "box", "iconTheme", "appearance"]
-            .iter().any(|key| !stored_in(&bulk, key, sys_fn).is_empty());
+        let has_choices = bulk.as_ref().map_or_else(
+            || ["look", "theme", "ground", "box"].into_iter()
+                .chain(OPTIONS.iter().map(|(key, _)| *key))
+                .any(|key| !stored_in(&bulk, key, sys_fn).is_empty()),
+            |map| map.iter().any(|(key, value)| key != "v" && key != "rev" && !value.is_empty()),
+        );
         if studio_preview_is_fresh(schema_v, has_choices) {
             for (key, value) in EMULATOR_STUDIO_BASE {
                 settings.put(key, value);
