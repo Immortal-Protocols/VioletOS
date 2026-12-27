@@ -1284,6 +1284,7 @@ impl Notes {
                     }
                     let ox = *pane.ox.get_or_insert(dx.signum() * gesture::SLOP.min(dx.abs()));
                     let v = pane.start + dx - ox;
+                    fp::back::detent(pane.at.value, v, W);
                     pane.at.set(if v < 0.0 { rubberband(v, W) } else { v });
                     return true;
                 }
@@ -1300,6 +1301,7 @@ impl Notes {
                         (None, _) => self.shot(i, self.typing),
                     };
                     let ox = gesture::SLOP.min(dx);
+                    fp::back::detent(0.0, dx - ox, W);
                     let mut pane = Pane::new(shot, Glide::at(dx - ox), Way::Back);
                     pane.held = true;
                     pane.ox = Some(ox);
@@ -1350,10 +1352,9 @@ impl Notes {
                     // (9 Dec) iOS's rule decides (faceplate interactions.swipeBack, fp::back):
                     // where it is + 0.35 s of its speed and acceleration past half the width
                     pane.trail.add(stamp, x, y);
-                    let (leaves, speed) = fp::back::release(&pane.trail, pane.at.value / W, W);
+                    let (leaves, speed) = fp::back::finish(&pane.trail, pane.at.value / W, W);
                     if leaves {
                         // let go far enough: the page goes (pane.js)
-                        fp::feel::haptic("tick");
                         self.close(speed);
                     } else {
                         pane.way = Way::Back;
@@ -1428,10 +1429,11 @@ fn main() {
         // handle everything that queued up, then draw once
         while let Some(e) = next {
             if e.kind == device::LIFECYCLE {
-                notes.let_go();
-                if e.focus_gained() {
-                    // a setting of Appearance may have changed while another application was in front
-                    if fp::refresh() {
+                if !e.config_changed() {
+                    notes.let_go();
+                }
+                if e.focus_gained() || e.config_changed() {
+                    if violet::frame::refresh_appearance(&e) {
                         notes.relay();
                         notes.scroll = notes.scroll.min(notes.most_scroll());
                         notes.text_scroll = notes.text_scroll.min(notes.most_text_scroll());
@@ -1479,6 +1481,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/live_appearance.rs"]
+mod live_appearance;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard};
@@ -1517,6 +1523,16 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let base = dir.join("notes").to_string_lossy().into_owned();
         Fresh(Notes::new(Book::load(&base).unwrap(), &base), dir)
+    }
+
+    #[test]
+    fn live_appearance_notes_list() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("appearance");
+        live_appearance::verify("notes", |cv| {
+            notes.relay();
+            notes.draw(cv);
+        });
     }
 
     #[test]

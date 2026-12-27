@@ -85,6 +85,7 @@ struct CapabilityExecutionContext {
     var isEmulatorTarget: Bool
     var screenshotDirectory: URL?
     var ownFolders: [URL] = []
+    var verifyProjectInstall = false
 }
 final class Emulator {
     final class Coordinator {
@@ -114,7 +115,7 @@ enum MacAppBuild {
     static var next = Built()
     /// what the check on this Mac says of an app (what was set to come next, until a test says otherwise)
     static var result: (_ name: String, _ folder: URL) -> Built = { _, _ in next }
-    static func run(_ name: String, in folder: URL) async -> Built {
+    static func run(_ name: String, in folder: URL, chatGPT: Bool = false) async -> Built {
         var built = result(name, folder)
         if built.ok, let path = built.path, let bytes = try? Data(contentsOf: URL(fileURLWithPath: path)) {
             let target = folder.appendingPathComponent("target/test-artifact/" + name)
@@ -161,6 +162,12 @@ final class Dictation: ObservableObject {
 }
 
 // The real installer and draft queue are exercised by PromotionServiceHost.
+struct StagedPromotion: Sendable {
+    let id: String
+    let revision, localSeq: Int
+    let artifactPath: String?
+    let targetName: String
+}
 enum PromotionService {
     struct AppInstallConfirmation: Sendable {
         let id: String

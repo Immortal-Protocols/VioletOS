@@ -429,6 +429,25 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
         return match
     }
 
+    func verifiedReceipt(id: UUID, support expected: URL? = nil, package: String)
+        -> (BuildCardHistory.Receipt, ProjectCatalog.Project)? {
+        guard expected == nil || expected?.standardizedFileURL.path == support.path, hasReceipt(buildID: id) else { return nil }
+        // hasReceipt checks private path ownership. The receipt, not the chat,
+        // supplies the digest. The installer still checks the exact payload.
+        let file = receiptURL(id)
+        guard file.resolvingSymlinksInPath().path == file.standardizedFileURL.path,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber, size.intValue <= 16384,
+              let data = try? Data(contentsOf: file),
+              let receipt = try? JSONDecoder().decode(BuildCardHistory.Receipt.self, from: data),
+              receipt.buildID == id, receipt.package == package,
+              let project = try? projectForBuild(buildID: id),
+              project.id == receipt.projectID, project.packageName == package,
+              project.successfulCheckpoints.contains(receipt.checkpoint) else { return nil }
+        return (receipt, project)
+    }
+
     func hasReceipt(buildID: UUID) -> Bool {
         let file = receiptURL(buildID)
         return (try? requirePrivate(file)) != nil && FileManager.default.fileExists(atPath: file.path)

@@ -115,6 +115,44 @@ class BundleEmulatorTests(unittest.TestCase):
             out.append(0)
         return bytes(out)
 
+    @staticmethod
+    def _loader(machine: int = 183, kind: int = 3, interp: bool = False) -> bytes:
+        # ELF64 PIE with a single executable load segment and optional PT_INTERP.
+        offset = 64 + 56 * (1 + interp)
+        header = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", kind, machine, 1,
+                             0x10000 + offset, 64, 0, 0, 64, 56, 1 + interp, 0, 0, 0)
+        load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0x10000, 0, offset + 4, offset + 4, 4096)
+        other = struct.pack("<IIQQQQQQ", 3, 4, offset, 0, 0, 4, 4, 1) if interp else b""
+        return header + load + other + b"xyz\0"
+
+    def test_preview_needs_a_runnable_aarch64_loader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "initfs.cpio"
+            name = "lib/ld-musl-aarch64.so.1"
+            valid = (name, self._loader(), 0o100755)
+            image.write_bytes(self._make_cpio_newc([valid]))
+            self.assertIsNone(be.preview_loader_problem(image))
+            for entries in ([], [valid, valid], [(name, valid[1], 0o100644)],
+                            [(name, valid[1], 0o120777)], [("apps/" + name, valid[1], valid[2])]):
+                image.write_bytes(self._make_cpio_newc(entries))
+                self.assertIn("make mac-emulator-image", be.preview_loader_problem(image))
+            for bad in (b"", valid[1][:-1], self._loader(machine=62),
+                        self._loader(kind=2), self._loader(interp=True)):
+                image.write_bytes(self._make_cpio_newc([(name, bad, valid[2])]))
+                self.assertIn(name, be.preview_loader_problem(image))
+
+    def test_reused_image_without_loader_stops_before_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(be, "stage_qemu") as stage:
+            root = Path(tmp)
+            (root / "Contents").mkdir()
+            (root / "qemu64.json").write_text("{}")
+            (root / "qemu64.bin").write_bytes(b"image")
+            (root / "initfs.cpio").write_bytes(self._make_cpio_newc([("bin/python3", b"python", 0o100755)]))
+            with self.assertRaisesRegex(SystemExit, "ld-musl-aarch64"):
+                be.bundle_emulator(root, cache_dir=root, image_dir=root, fetch=False, sign_identity=None,
+                                   hardened_runtime=False, timestamp=False, required_builtins=[])
+            stage.assert_not_called()
+
     def test_initfs_builtin_app_parity_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base_entries = [
@@ -182,6 +220,7 @@ class BundleEmulatorTests(unittest.TestCase):
             run.assert_called_once()
             self.assertEqual(run.call_args.args[0], version)
             self.assertFalse(rep_missing["passed"])
+            self.assertTrue(any("ld-musl-aarch64" in p for p in rep_missing["problems"]))
             self.assertTrue(
                 any("violet3d, wireguard" in p for p in rep_missing["problems"]),
                 f"expected missing builtins problem, got: {rep_missing['problems']}",

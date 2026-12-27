@@ -191,7 +191,7 @@ enum AppDirectory {
     }
 
     /// Published native AArch64 executables and standalone Violet Python programs are installable.
-    static func releaseAsset(_ data: Data, for app: DirectoryApp) throws -> DirectoryRelease? {
+    static func releaseAsset(_ data: Data, for app: DirectoryApp, forInstalledMod: Bool = false) throws -> DirectoryRelease? {
         guard let releases = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw Malformed() }
         for release in releases.sorted(by: { ($0["published_at"] as? String ?? "") > ($1["published_at"] as? String ?? "") }) {
             guard release["draft"] as? Bool == false, release["prerelease"] as? Bool == false,
@@ -206,13 +206,13 @@ enum AppDirectory {
                 let selected = DirectoryRelease(name: name, url: url, size: size, architecture: name.lowercased().hasSuffix(".py") ? "python" : "aarch64",
                     assetID: asset["id"] as? Int64, modified: asset["updated_at"] as? String,
                     published: release["published_at"] as? String)
-                if isCompatibleRelease(selected, repo: app.repo, package: app.package) { return selected }
+                if isCompatibleRelease(selected, repo: app.repo, package: app.package, forInstalledMod: forInstalledMod) { return selected }
             }
         }
         return nil
     }
 
-    static func isCompatibleRelease(_ release: DirectoryRelease, repo: String, package: String) -> Bool {
+    static func isCompatibleRelease(_ release: DirectoryRelease, repo: String, package: String, forInstalledMod: Bool = false) -> Bool {
         let url = release.url
         guard ["aarch64", "python"].contains(release.architecture), release.size > 0, release.size <= 32 * 1024 * 1024,
               normalizeRepo(repo) == repo, url.scheme == "https", url.host == "github.com",
@@ -234,6 +234,9 @@ enum AppDirectory {
         let lower = release.name.lowercased()
         if release.architecture == "python" {
             return lower == package.lowercased() + "-violet.py" && release.size <= 8 * 1024 * 1024
+        }
+        if forInstalledMod, [package + ".vbdl", package + "-aarch64.vbdl"].contains(lower) {
+            return release.architecture == "aarch64"
         }
         guard lower.hasSuffix(".elf") else { return false }
         let stem = String(lower.dropLast(4))
@@ -412,7 +415,7 @@ enum HostedDirectory {
     static let maximumBytes = 4 * 1024 * 1024
     struct Snapshot { let generatedAt: Date; let apps: [DirectoryApp] }
 
-    static func parse(_ data: Data, now: Date = Date(), allowOld: Bool = false) throws -> Snapshot {
+    static func parse(_ data: Data, now: Date = Date(), allowOld: Bool = false, forInstalledMod: Bool = false) throws -> Snapshot {
         guard data.count <= maximumBytes,
               let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               root["version"] as? Int == 1,
@@ -441,7 +444,7 @@ enum HostedDirectory {
                 var app = base
                 app.package = package
                 guard seen.insert(app.id).inserted else { continue }
-                app.release = try AppDirectory.releaseAsset(data, for: app)
+                app.release = try AppDirectory.releaseAsset(data, for: app, forInstalledMod: forInstalledMod)
                 if app.release != nil { eligible.append(app) }
             }
         }
@@ -513,6 +516,17 @@ final class AppDirectoryStore: ObservableObject {
            let snapshot = try? HostedDirectory.parse(data, allowOld: true) {
             apps = DirectorySelection.load(beside: cache)?.apply(snapshot.apps) ?? snapshot.apps
         }
+    }
+
+    // Lookup only. Never promote an installed bundle to a downloadable Mac app.
+    func installedModCandidates(package: String) -> [DirectoryApp] {
+        let matches = apps.filter { !$0.builtIn && $0.package == package }
+        guard matches.isEmpty,
+              let url = Bundle.main.url(forResource: "catalog-snapshot", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let index = try? HostedDirectory.parse(data, allowOld: true, forInstalledMod: true)
+        else { return matches }
+        return index.apps.filter { $0.package == package && $0.release?.url.pathExtension == "vbdl" }
     }
 
     private enum Lookup: Sendable {

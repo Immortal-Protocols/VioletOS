@@ -1731,6 +1731,7 @@ impl Recorder {
                 if down.moved && down.drag == Drag::Edge(list) {
                     // the page follows the finger one to one; leftward it resists
                     let v = down.oy + dx;
+                    fp::back::detent(self.carry.value, v, W);
                     self.carry.set(if v < 0. { fp::spring::rubberband(v, W) } else { v });
                     changed = true;
                 }
@@ -1766,9 +1767,8 @@ impl Recorder {
                 // let go: the page goes on iOS's rule
                 let at = self.carry.value;
                 // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
-                let (leaves, thrown) = fp::back::release(&down.trail, at / W, W);
+                let (leaves, thrown) = fp::back::finish(&down.trail, at / W, W);
                 if leaves {
-                    fp::feel::haptic("tick");
                     self.thrown = (thrown.max(0.), at.max(0.));
                     self.carry.set(0.);
                     self.act(Hit::Back);

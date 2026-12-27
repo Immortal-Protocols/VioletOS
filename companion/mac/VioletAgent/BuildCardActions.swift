@@ -90,16 +90,18 @@ enum ChatProjectProposal {
         let chat: String?
         let request: String
         let selected: Reference?
-        var selectedTitle: String? = nil
+        let selectedTitle: String?
+        let hasSelectedCard: Bool
         private(set) var inspected = false
         private var references: [UUID: Reference] = [:]
         private var changed = Set<UUID>()
-        init(id: String, chat: String?, request: String, selected: Reference?, selectedTitle: String? = nil) {
+        init(id: String, chat: String?, request: String, selected: Reference?, selectedTitle: String? = nil, hasSelectedCard: Bool = false) {
             self.id = id
             self.chat = chat
             self.request = request
             self.selected = selected
             self.selectedTitle = selectedTitle
+            self.hasSelectedCard = hasSelectedCard || selected != nil
         }
 
         mutating func lookup() { inspected = true }
@@ -134,18 +136,23 @@ enum ChatProjectProposal {
             }
         }
 
-        func resolve(_ response: String) -> Target {
+        func resolve(_ response: String, chatGPT: Bool = false) -> Target {
             let markers = response.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { $0.uppercased().hasPrefix("PROJECT_EDIT") || $0.uppercased().hasPrefix("PROJECT_NEW") }
-            let lower = request.lowercased()
-            let fresh = ChatProjectProposal.requestsNewProject(request)
-            let first = lower.split(whereSeparator: { !$0.isLetter }).first.map(String.init) ?? ""
-            let editing = ["change", "modify", "update", "fix", "rename", "recolor", "adjust", "tweak", "edit"].contains(first)
-                || ["make it ", "make that ", "make this "].contains { lower.contains($0) }
+            // A captured card already supplies the identity. Do not re-interpret
+            // the owner's words (including "do not create a new app") as a choice.
+            if chatGPT, hasSelectedCard, selected == nil { return .clarify }
+            let fresh = !(chatGPT && selected != nil) && ChatProjectProposal.requestsNewProject(request)
             guard markers.count <= 1 else { return .clarify }
             if let marker = markers.first {
                 if marker.uppercased() == "PROJECT_NEW" {
-                    return !fresh && (editing || selected != nil) ? .clarify : .newProject
+                    if fresh { return .newProject }
+                    guard selected == nil else { return .clarify }
+                    let lower = request.lowercased()
+                    let first = lower.split(whereSeparator: { !$0.isLetter }).first.map(String.init) ?? ""
+                    let editing = ["change", "modify", "update", "fix", "rename", "recolor", "adjust", "tweak", "edit"].contains(first)
+                        || ["make it ", "make that ", "make this "].contains { lower.contains($0) }
+                    return editing ? .clarify : .newProject
                 }
                 guard !fresh, marker.uppercased().hasPrefix("PROJECT_EDIT:"),
                       let id = UUID(uuidString: String(marker.dropFirst("PROJECT_EDIT:".count)).trimmingCharacters(in: .whitespaces)),

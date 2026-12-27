@@ -45,8 +45,11 @@ struct PreviewToolBuild: Equatable, Sendable {
     }
 
     func matches(package: String, file: URL?, binary: Data?) -> Bool {
-        guard package == self.package, file?.standardizedFileURL.path == artifact.standardizedFileURL.path,
-              let binary, !binary.isEmpty else { return false }
+        file?.standardizedFileURL.path == artifact.standardizedFileURL.path && matches(package: package, bytes: binary)
+    }
+
+    func matches(package: String, bytes: Data?) -> Bool {
+        guard package == self.package, let binary = bytes, !binary.isEmpty else { return false }
         return SHA256.hash(data: binary).map { String(format: "%02x", $0) }.joined() == artifactSHA256
     }
 

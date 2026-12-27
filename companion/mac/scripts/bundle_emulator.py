@@ -35,12 +35,14 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import time
 import urllib.request
 from pathlib import Path
+from typing import Iterator
 
 from mac_build_utils import (
     clear_xattrs,
@@ -52,6 +54,10 @@ from mac_build_utils import (
 )
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR.parents[2] / "tools"))
+import elf_check  # noqa: E402
+
+PREVIEW_LOADER = elf_check.ARCHES["aarch64"]["loader"].lstrip("/")
 LOCKFILE_PATH = SCRIPT_DIR / "qemu_emulator.lock.json"
 QEMU_ENTITLEMENTS_PATH = SCRIPT_DIR / "qemu_entitlements.plist"
 
@@ -453,14 +459,11 @@ def parse_required_builtins(raw: str | Iterable[str] | None) -> list[str]:
     return sorted(out)
 
 
-def list_initfs_builtin_apps(initfs_path: Path) -> list[str]:
-    """Return sorted built-in app names directly under `apps/<name>` in a `newc` initfs.cpio."""
+def _initfs_entries(initfs_path: Path) -> Iterator[tuple[str, int, memoryview]]:
+    """Read newc records without copying the bodies of unrelated files."""
     if not initfs_path.is_file():
-        return []
+        return
     data = initfs_path.read_bytes()
-    if len(data) < 110 or data[:6] not in (b"070701", b"070702"):
-        return []
-    apps: set[str] = set()
     off = 0
     total = len(data)
     while off + 110 <= total:
@@ -475,7 +478,7 @@ def list_initfs_builtin_apps(initfs_path: Path) -> list[str]:
             break
         name_start = off + 110
         name_end = name_start + namesize
-        if name_end > total:
+        if namesize < 1 or filesize < 0 or name_end > total or data[name_end - 1] != 0:
             break
         raw_name = data[name_start:name_end].rstrip(b"\x00").decode("utf-8", errors="replace")
         if raw_name == "TRAILER!!!":
@@ -484,14 +487,48 @@ def list_initfs_builtin_apps(initfs_path: Path) -> list[str]:
         data_end = data_start + filesize
         if data_end > total:
             break
-        is_regular = (mode & 0o170000) == 0o100000
-        clean = raw_name.lstrip("./")
-        if is_regular and clean.startswith("apps/"):
+        yield raw_name, mode, memoryview(data)[data_start:data_end]
+        off = (data_end + 3) & ~3
+
+
+def list_initfs_builtin_apps(initfs_path: Path) -> list[str]:
+    """Return sorted built-in app names directly under apps/<name>."""
+    apps: set[str] = set()
+    for name, mode, _ in _initfs_entries(initfs_path):
+        clean = name.lstrip("./")
+        if mode & 0o170000 == 0o100000 and clean.startswith("apps/"):
             tail = clean[5:]
             if tail and "/" not in tail and not tail.startswith("."):
                 apps.add(tail)
-        off = (data_end + 3) & ~3
     return sorted(apps)
+
+
+def preview_loader_problem(initfs_path: Path) -> str | None:
+    """Reused images can predate the Mac target's loader, even with all built-ins present."""
+    matches = [(mode, body) for name, mode, body in _initfs_entries(initfs_path) if name == PREVIEW_LOADER]
+    message = f"Preview requires one executable AArch64 /{PREVIEW_LOADER} in {initfs_path}. Run 'make mac-emulator-image'."
+    if len(matches) != 1:
+        return message
+    mode, body = matches[0]
+    if mode & 0o170000 != 0o100000 or not mode & 0o111:
+        return message
+    info = elf_check.inspect(bytes(body), arch="aarch64")
+    if not info or not info["pie"] or info["interp"] is not None:
+        return message
+    # Check the entry point is backed by executable file bytes, including on a
+    # truncated cache hit. inspect() validates the program header table itself.
+    entry, phoff = struct.unpack_from("<QQ", body, 24)
+    stride, count = struct.unpack_from("<HH", body, 54)
+    executable = False
+    for i in range(count):
+        kind, flags, offset, va, _, size, mem = struct.unpack_from("<IIQQQQQ", body, phoff + i * stride)
+        if kind == 1:  # PT_LOAD
+            if size > mem or offset + size > len(body):
+                return message
+            executable |= bool(flags & 1) and va <= entry < va + size
+    if not executable or elf_check.problems(info, loader=True):
+        return message
+    return None
 
 
 def check_builtin_parity(initfs_path: Path, required_builtins: str | Iterable[str] | None) -> list[str]:
@@ -603,6 +640,8 @@ def bundle_emulator(
             f"{', '.join(missing_builtins)}"
         )
 
+    if problem := preview_loader_problem(initfs_src):
+        raise SystemExit(problem)
     staged_dir = stage_qemu(cache_dir, fetch=fetch, lockfile=lockfile)
     lock = load_lockfile(lockfile)
 
@@ -710,6 +749,8 @@ def verify_bundled_emulator(
     if not initfs_path.is_file():
         problems.append(f"Missing initfs: {initfs_path}")
     else:
+        if problem := preview_loader_problem(initfs_path):
+            problems.append(problem)
         actual_builtins = list_initfs_builtin_apps(initfs_path)
         manifest_builtins = manifest.get("builtinApps")
         if manifest_builtins is not None and sorted(manifest_builtins) != actual_builtins:

@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 /// The same registered-project history is used by typed and voice builder tools.
 enum VoiceBuildHistory {
@@ -42,10 +41,8 @@ enum VoiceBuildHistory {
             if requiresCheckpoint { throw Failure.managedBuildRequired }
             return false
         }
-        guard let build, build.projectID == project.id, build.package == package,
-              project.successfulCheckpoints.contains(build.checkpoint),
-              SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == build.artifactSHA256,
-              try history.projectForBuild(buildID: build.buildID).id == project.id
+        guard let build, build.projectID == project.id,
+              build.verified(package: package, bytes: bytes, history: history)
         else { throw Failure.managedBuildRequired }
         return true
     }
@@ -77,14 +74,18 @@ enum VoiceBuildHistory {
     static func recordConfirmedInstall(_ build: PreviewToolBuild?, package: String, bytes: Data,
                                        confirmed: Bool, before: String?, after: String?,
                                        history: BuildCardHistory) throws -> Bool {
-        guard confirmed, let build, package == build.package, !bytes.isEmpty,
-              let device = before, !device.isEmpty, device == after,
-              SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == build.artifactSHA256
-        else { return false }
-        let project = try history.projectForBuild(buildID: build.buildID)
-        guard project.id == build.projectID, project.packageName == package,
-              project.successfulCheckpoints.contains(build.checkpoint) else { return false }
+        guard confirmed, let build,
+              let device = PreviewToolBuild.confirmedTarget(requested: nil, before: before, after: after),
+              build.verified(package: package, bytes: bytes, history: history) else { return false }
         try history.recordInstalled(buildID: build.buildID, device: device)
         return true
+    }
+}
+
+private extension PreviewToolBuild {
+    func verified(package: String, bytes: Data, history: BuildCardHistory) -> Bool {
+        guard matches(package: package, bytes: bytes),
+              let (receipt, _) = history.verifiedReceipt(id: buildID, package: package) else { return false }
+        return receipt.projectID == projectID && receipt.checkpoint == checkpoint && receipt.artifactSHA256 == artifactSHA256
     }
 }

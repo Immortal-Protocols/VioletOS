@@ -187,9 +187,9 @@ enum VoiceAppEdit {
         }
 
         func matches(_ output: PreviewToolBuild?, data: Data) -> Bool {
-            guard let output, output.projectID == project, output.package == package,
-                  output.workspace.standardizedFileURL.path == folder.standardizedFileURL.path, !data.isEmpty else { return false }
-            return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() == output.artifactSHA256
+            guard let output, output.projectID == project,
+                  output.workspace.standardizedFileURL.path == folder.standardizedFileURL.path else { return false }
+            return output.matches(package: package, bytes: data)
         }
     }
 }

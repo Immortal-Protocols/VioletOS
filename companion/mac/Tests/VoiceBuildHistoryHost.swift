@@ -207,6 +207,15 @@ import Foundation
         } catch VoiceBuildHistory.Failure.managedBuildRequired { }
         try check(transferCalls == 1, "source proof cannot install another artifact")
         try check(try !VoiceBuildHistory.recordConfirmedInstall(nil, package: receipt.package, bytes: bytes, confirmed: true, before: "phone", after: "phone", history: history), "missing build proof never guesses the latest project")
+        let mixed = PreviewToolBuild(buildID: output.buildID, projectID: output.projectID, package: output.package,
+            checkpoint: after.successfulCheckpoints.first(where: { $0 != output.checkpoint })!,
+            artifactSHA256: output.artifactSHA256, workspace: output.workspace, artifact: output.artifact)
+        try check(try !VoiceBuildHistory.recordConfirmedInstall(mixed, package: receipt.package, bytes: bytes,
+            confirmed: true, before: "phone", after: "phone", history: history), "a real checkpoint from a different build cannot be substituted")
+        do {
+            try installIfVerified(mixed, package: project.packageName, bytes: bytes)
+            throw NSError(domain: "mixed revision dispatched", code: 1)
+        } catch VoiceBuildHistory.Failure.managedBuildRequired { }
         let wrongProject = PreviewToolBuild(buildID: output.buildID, projectID: UUID(), package: output.package,
             checkpoint: output.checkpoint, artifactSHA256: output.artifactSHA256, workspace: output.workspace, artifact: output.artifact)
         try check(try !VoiceBuildHistory.recordConfirmedInstall(wrongProject, package: receipt.package, bytes: bytes, confirmed: true, before: "phone", after: "phone", history: history), "receipt cannot be redirected to another project")

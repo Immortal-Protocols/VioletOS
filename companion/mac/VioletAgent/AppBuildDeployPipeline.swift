@@ -448,7 +448,7 @@ enum AppBuildDeployPipeline {
 
             if Emulator.shared.ramInspector.isAttached {
                 tenant.missionDeliversDirectly(request.deliveryToken)
-                let context = CapabilityExecutionContext(
+                var context = CapabilityExecutionContext(
                     caller: .ui,
                     supportDirectory: Emulator.shared.supportDirectory,
                     activeWorkspace: tenant.workspace,
@@ -457,6 +457,8 @@ enum AppBuildDeployPipeline {
                     isEmulatorTarget: true
                 )
 
+                // Preview reopens the workspace path. Check those bytes too.
+                context.expectedAppSHA256 = request.sourceBuild?.artifactSHA256
                 var bundlePath: String?
                 var binaryPath: String?
                 var dataBase64: String?

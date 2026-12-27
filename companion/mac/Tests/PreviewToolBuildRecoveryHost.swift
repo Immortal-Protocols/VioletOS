@@ -101,10 +101,19 @@ import Foundation
             owner: current, provider: "test", projectID: original.id.uuidString, revision: output.checkpoint,
             target: device, dependency: build.id, status: .running, nextStep: .wait)]
         func pin(_ candidates: [ChatFile.Card], _ phone: String, _ hash: String, _ origin: HandsetInstallOrigin? = nil) -> UUID? {
-            PreviewToolBuild.sendingPromotion(cards: candidates, package: name, artifactPath: artifact.path,
-                digest: hash, device: phone, origin: origin, support: root, history: disk)
+            let confirmation = PromotionService.AppInstallConfirmation(id: "legacy", revision: 1, localSeq: 1,
+                name: name, phoneKey: phone, artifactPath: artifact.path, bytes: bytes.count, sha256: hash)
+            return PreviewToolBuild.sendingPromotion(cards: candidates, confirmation: confirmation,
+                origin: origin, support: root, history: disk)
         }
         let digest = receipt.artifactSHA256
+        let delivery = sending.tasks![1]
+        guard PreviewToolBuild.delivery(card: attempt, package: name, workspace: edit.workspace, artifact: artifact,
+                  task: delivery, support: root, history: disk) == output,
+              PreviewToolBuild.delivery(card: first.uuidString, package: name, workspace: edit.workspace, artifact: artifact,
+                  task: delivery, support: root, history: disk) == nil,
+              !output.matches(package: name, bytes: Data("newer same-package draft".utf8))
+        else { throw Failure.unexpected("card and managed delivery must agree on the exact build") }
         // The approval card has its own identity, even if a second draft uses
         // the exact same output file and bytes. Only the accepted ACK counts.
         do {
@@ -184,12 +193,57 @@ import Foundation
             awaiting.handset = .installed
             guard !record(ack, awaiting) else { throw Failure.unexpected("duplicate acceptance") }
         }
+        let retained = root.appendingPathComponent("preview/.violet-installed-python/aspen/revision/installed.py")
+        try FileManager.default.createDirectory(at: retained.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: retained)
+        let drafts = PromotionService(supportDirectory: root.appendingPathComponent("direct"))
+        let staged = drafts.stage(kind: .app, targetName: name, title: "Aspen", summary: "App", artifactPath: retained.path)
+        let sender = HandsetInstallOrigin(phoneKey: device, name: name,
+            owner: .chat(card: attempt, attempt: attempt, taskOwner: current, project: original.id.uuidString, revision: output.checkpoint))
+        guard drafts.appInstallConfirmation(phoneKey: device, name: name, data: Data("different".utf8)) == nil,
+              let draft = drafts.appInstallConfirmation(phoneKey: device, name: name, data: bytes),
+              draft.artifactPath != artifact.path else { throw Failure.unexpected("retained draft bytes") }
+        let otherProject = HandsetInstallOrigin(phoneKey: device, name: name,
+            owner: .chat(card: attempt, attempt: attempt, taskOwner: current, project: UUID().uuidString, revision: output.checkpoint))
+        guard let checked = output.promoting(staged, bytes: bytes, device: device, origin: sender),
+              output.promoting(staged, bytes: Data("wrong".utf8), device: device, origin: sender) == nil,
+              output.promoting(staged, bytes: bytes, device: "other", origin: sender) == nil,
+              output.promoting(staged, bytes: bytes, device: device, origin: otherProject) == nil,
+              output.promoting(staged, bytes: bytes, device: device, origin: nil) == nil else {
+            throw Failure.unexpected("only the checked build and target can bind the retained copy")
+        }
+        func retainedPin(_ confirmation: PromotionService.AppInstallConfirmation, _ origin: HandsetInstallOrigin?) -> UUID? {
+            PreviewToolBuild.sendingPromotion(cards: [sending], confirmation: confirmation, origin: origin,
+                support: root, history: disk)
+        }
+        let otherPhone = drafts.appInstallConfirmation(phoneKey: "other", name: name, data: bytes)
+        try Data("changed".utf8).write(to: retained)
+        guard drafts.appInstallConfirmation(phoneKey: device, name: name, data: bytes) == nil,
+              let changedDraft = drafts.appInstallConfirmation(phoneKey: device, name: name, data: Data("changed".utf8)),
+              retainedPin(changedDraft, checked) == nil, let otherPhone, retainedPin(otherPhone, checked) == nil,
+              retainedPin(draft, nil) == nil, retainedPin(draft, sender) == nil else {
+            throw Failure.unexpected("retained file, phone, or owner changed")
+        }
+        try bytes.write(to: retained)
+        var retainedBuildID: UUID?
+        drafts.onExecuteAcceptedOffer = { snapshot, phone, _, done in
+            guard snapshot.state == .promoting,
+                  let actual = drafts.appInstallConfirmation(phoneKey: phone, name: name, data: bytes) else {
+                return done(false, "missing transfer")
+            }
+            retainedBuildID = retainedPin(actual, HandsetInstallOrigin.current)
+            done(retainedBuildID != nil, "")
+        }
+        HandsetInstallOrigin.$current.withValue(checked) {
+            drafts.executeAcceptedOffer(id: staged.id, phoneKey: device, targetArch: "aarch64") { _, _ in }
+        }
         let foreign = HandsetInstallOrigin(phoneKey: device, name: name,
             owner: .chat(card: attempt, attempt: "unrelated", taskOwner: current, project: original.id.uuidString, revision: output.checkpoint))
         guard pin([sending], device, "wrong") == nil, pin([sending], "other", digest) == nil,
               pin([sending], device, digest, foreign) == nil, pin([sending, sending], device, digest) == nil,
               pin(cards, device, digest) == nil,
-              let pinned = pin([sending], device, digest), pinned == output.buildID,
+              pin([sending], device, digest) == output.buildID,
+              let pinned = retainedBuildID, pinned == output.buildID,
               try disk.projectForBuild(buildID: first).installedRevisions[device] == start.checkpoint,
               try disk.recordPromotedInstall(buildID: pinned, digest: digest, device: device) else {
             throw Failure.unexpected("exact pending draft only, no write before ACK")

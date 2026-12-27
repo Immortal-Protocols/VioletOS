@@ -269,6 +269,14 @@ struct HandsetInstallOrigin: Equatable, Sendable {
     let name: String
     let owner: Owner
 
+    // The owner already pins the card, attempt, project and revision.
+    struct Draft: Equatable, Sendable {
+        let id: String
+        let revision, localSeq: Int
+        let path, built, digest: String
+    }
+    var draft: Draft? = nil
+
     func matches(request: UUID, phoneKey: String, name: String) -> Bool {
         self.request == request && self.phoneKey == phoneKey && self.name == name
     }
