@@ -65,6 +65,11 @@ pub struct Server {
     pub slices: Vec<u32>,
     /// Each slot's screen surface: pool pages the Open Runtime sees too.
     pub surfaces: Vec<Vec<u32>>,
+    /// Prepared screen surfaces kept mapped in `SLOT_RT_PD` after an app exits
+    /// so the next cold launch skips 4,608 `runtime_show`/`runtime_hide` syscalls.
+    pub surface_pool: Vec<Vec<u32>>,
+    /// Maximum prepared surfaces retained in `surface_pool` (scaled by RAM).
+    pub surface_pool_max: usize,
     load: Option<Load>,
     /// Each slot's space is new (NEW) and no program was loaded into it
     /// yet: LOAD is taken only then, so a running app never gets code or a
@@ -96,6 +101,14 @@ impl Server {
     /// A process manager over `pool` with one kernel memory slice per app slot.
     pub fn new(k: Kernel, pool: Pool, slices: Vec<u32>, app_pages: usize) -> Server {
         let n = slices.len().min(SLOTS);
+        let ram_bytes = app_pages.saturating_mul(sys::PAGE);
+        let surface_pool_max = if ram_bytes < (48 << 20) {
+            0
+        } else if ram_bytes < (128 << 20) {
+            1
+        } else {
+            2
+        };
         Server {
             k,
             pool,
@@ -104,6 +117,8 @@ impl Server {
             cnodes: alloc::vec![0; n],
             slices,
             surfaces: (0..n).map(|_| Vec::new()).collect(),
+            surface_pool: Vec::new(),
+            surface_pool_max,
             load: None,
             loadable: alloc::vec![false; n],
             app_cap: (app_pages - app_pages / 8) as u32,
@@ -118,10 +133,33 @@ impl Server {
         }
     }
 
+    /// Total pages currently held in `surface_pool` (reclaimable on demand).
+    pub fn surface_pool_pages(&self) -> usize {
+        self.surface_pool.iter().map(Vec::len).sum()
+    }
+
+    /// Return prepared surfaces from `surface_pool` back to `self.pool` until
+    /// `self.pool.available() >= need_pages` (or `need_pages == usize::MAX` to
+    /// drain unconditionally). Returns the number of pages returned.
+    pub fn drain_surface_pool(&mut self, need_pages: usize) -> usize {
+        let mut freed = 0usize;
+        while let Some(pages) = self.surface_pool.pop() {
+            for p in pages {
+                sys::runtime_hide(&self.pool, p);
+                self.pool.give_back(p);
+                freed += 1;
+            }
+            if need_pages != usize::MAX && self.pool.available() >= need_pages {
+                break;
+            }
+        }
+        freed
+    }
+
     /// The status page's words (proto.rs ST_*).
     pub fn status(&self, out: &mut [u32]) {
         out[ST_MAGIC] = STATUS_MAGIC;
-        out[ST_AVAILABLE] = self.pool.available() as u32;
+        out[ST_AVAILABLE] = (self.pool.available() + self.surface_pool_pages()) as u32;
         out[ST_CAP] = self.app_cap;
         out[ST_SERVED] = self.served;
         out[ST_DENIED] = self.denied;
@@ -184,8 +222,23 @@ impl Server {
         if sys::heap_low() && matches!(m.op, NEW | THREAD | ADD | ADD_CODE | REMOVE | PROTECT | BRK | FORK | SHM_NEW | SHM_SIZE | FILE_NEW) {
             return Err(ENOMEM);
         }
+        if m.op == SURFACE_TRIM {
+            self.drain_surface_pool(usize::MAX);
+            return Ok(none);
+        }
+        if m.op == SURFACE_PREWARM {
+            return self.surface_prewarm(m.value as usize, w[0] as usize);
+        }
         if (SHM_NEW..=SHM_FREE).contains(&m.op) || (FILE_NEW..=FILE_MAP).contains(&m.op) || m.op == FILE_READ {
-            return self.shared(j, m.op, m.value, w, window);
+            if !self.surface_pool.is_empty() && self.pool.available() < 64 {
+                self.drain_surface_pool(64);
+            }
+            let r = self.shared(j, m.op, m.value, w, window);
+            if r.as_ref().is_err_and(|&e| e == ENOMEM) && !self.surface_pool.is_empty() {
+                self.drain_surface_pool(usize::MAX);
+                return self.shared(j, m.op, m.value, w, window);
+            }
+            return r;
         }
         // Requests about an address space need one in the slot.
         let present = self.spaces[j].is_some();
@@ -209,15 +262,29 @@ impl Server {
             THREAD => self.thread(j, m.value, m.arg, w[0] as u32, w[1] as u32).map(|()| none),
             STUB => u32::try_from(w[0]).ok().and_then(|t| s?.stub(k, pool, m.value as usize, t)).map(word).ok_or(ENOMEM),
             FAULT => {
+                if !self.surface_pool.is_empty() && self.pool.available() < 16 {
+                    self.drain_surface_pool(16);
+                }
                 let access = match m.value & 3 {
                     0 => Access::Read,
                     1 => Access::Write,
                     _ => Access::Exec,
                 };
-                Ok(value(s.ok_or(EINVAL)?.fault_ahead(k, pool, w[0], access, m.value & FAULT_ALONE == 0) as u32))
+                let alone = m.value & FAULT_ALONE == 0;
+                let mut ok = self.spaces[j].as_mut().ok_or(EINVAL)?.fault_ahead(&mut self.k, &mut self.pool, w[0], access, alone);
+                if !ok && !self.surface_pool.is_empty() {
+                    self.drain_surface_pool(usize::MAX);
+                    ok = self.spaces[j].as_mut().ok_or(EINVAL)?.fault_ahead(&mut self.k, &mut self.pool, w[0], access, alone);
+                }
+                Ok(value(ok as u32))
             }
             HOLDS => Ok(value(s.ok_or(EINVAL)?.holds(w[0]) as u32)),
-            READ | WRITE | POKE | POKE_CODE => self.copy(j, m.op, w, window).map(|()| none),
+            READ | WRITE | POKE | POKE_CODE => {
+                if !self.surface_pool.is_empty() && self.pool.available() < 16 {
+                    self.drain_surface_pool(16);
+                }
+                self.copy(j, m.op, w, window).map(|()| none)
+            }
             READ_STRING => self.read_string(j, w[0], w[1] as usize, window).map(|(n, ended)| Ans { value: n as u32, arg: ended as u32, word: 0 }),
             ADD => self.add(j, w[0], w[1], m.value).map(|()| none),
             ADD_CODE => self.add_code(j, w[0], w[1]).map(|()| none),
@@ -254,13 +321,32 @@ impl Server {
                 s.ok_or(EINVAL)?.sync_code(w[0], w[1]);
                 Ok(none)
             }
-            FORK => self.fork(j, m.value as usize).map(|()| none),
+            FORK => {
+                if !self.surface_pool.is_empty() {
+                    let need = self.spaces[j].as_ref().map_or(16, |s| s.usage().0 as usize + 16);
+                    if self.pool.available() < need {
+                        self.drain_surface_pool(need);
+                    }
+                }
+                self.fork(j, m.value as usize).map(|()| none)
+            }
             JOIN => self.join(j, m.value as usize).map(|()| none),
-            GATE64 => self.gate64(j, w[0], w[1]).map(|()| none),
+            GATE64 => {
+                if !self.surface_pool.is_empty() && self.pool.available() < 8 {
+                    self.drain_surface_pool(8);
+                }
+                self.gate64(j, w[0], w[1]).map(|()| none)
+            }
             CLOCK64 => self.clock64(j, w[0], w[1]).map(|()| none),
-            RESOLVE => Ok(value(s.ok_or(EINVAL)?.resolve(k, pool, w[0]).is_some() as u32)),
-            SURFACE => self.surface(j, m.value as usize, window).map(|()| none),
+            RESOLVE => {
+                if !self.surface_pool.is_empty() && self.pool.available() < 4 {
+                    self.drain_surface_pool(4);
+                }
+                Ok(value(self.spaces[j].as_mut().ok_or(EINVAL)?.resolve(&mut self.k, &mut self.pool, w[0]).is_some() as u32))
+            }
+            SURFACE => self.surface(j, m.value as usize, window),
             MAP => self.map(j, m.value, w[0]).map(|()| none),
+            SURFACE_MAP => self.surface_map(j, w[0], w[1], w[2]).map(|()| none),
             REGIONS => {
                 let s = s.ok_or(EINVAL)?;
                 let from = usize::try_from(w[0]).map_err(|_| EINVAL)?;
@@ -325,9 +411,19 @@ impl Server {
             None => sys::revoke(self.slices[j]),
         }
         // Screen pages only now, when no mapping holds them (frames.rs).
-        for p in core::mem::take(&mut self.surfaces[j]) {
-            sys::runtime_hide(&self.pool, p);
-            self.pool.give_back(p);
+        // Retain up to `surface_pool_max` prepared surfaces still mapped in
+        // `SLOT_RT_PD` when every page is unowned (`owner == 0`).
+        let pages = core::mem::take(&mut self.surfaces[j]);
+        if !pages.is_empty()
+            && self.surface_pool.len() < self.surface_pool_max
+            && pages.iter().all(|&p| procmgr::ledger().owner(p) == 0)
+        {
+            self.surface_pool.push(pages);
+        } else {
+            for p in pages {
+                sys::runtime_hide(&self.pool, p);
+                self.pool.give_back(p);
+            }
         }
     }
 
@@ -496,6 +592,12 @@ impl Server {
             return Message::new(0, 0, 0);
         }
         let Some(mut l) = self.load.take().filter(|l| l.slot == j) else { return refused(0) };
+        if !self.surface_pool.is_empty() && matches!(step, LOAD_DATA | LOAD_FINISH) {
+            let need = (w[1] as usize / sys::PAGE + 16).max(16);
+            if self.pool.available() < need {
+                self.drain_surface_pool(need);
+            }
+        }
         let (k, pool) = (&mut self.k, &mut self.pool);
         let s = self.spaces[j].as_mut().unwrap();
         let r: Result<Option<Message>, u32> = match step {
@@ -588,9 +690,35 @@ impl Server {
     /// The screen surface: `n` pool pages that slot `j`'s app and the Open
     /// Runtime both see (at their pool addresses in the runtime). The only
     /// pool pages besides its own heap and image that the runtime sees.
-    fn surface(&mut self, j: usize, n: usize, window: &mut [u8]) -> Result<(), i32> {
-        if self.spaces[j].is_none() || !self.surfaces[j].is_empty() || n == 0 || 4 * n > WINDOW || n > self.pool.available() {
+    /// Returns `Ans { value: 1, .. }` when recycled from `surface_pool` (caller
+    /// must zero all `n * PAGE` bytes before exposing to the app) and `0` when
+    /// freshly allocated.
+    fn surface(&mut self, j: usize, n: usize, window: &mut [u8]) -> Result<Ans, i32> {
+        if self.spaces[j].is_none() || !self.surfaces[j].is_empty() || n == 0 || 4 * n > WINDOW {
             return Err(if self.spaces[j].is_none() || n == 0 || 4 * n > WINDOW { EINVAL } else { ENOMEM });
+        }
+        // Fast path: pop a prepared surface of matching page count (`n`),
+        // verifying every page is unowned (`ledger().owner(p) == 0`).
+        while let Some(pos) = self.surface_pool.iter().position(|v| v.len() == n) {
+            let pages = self.surface_pool.swap_remove(pos);
+            if pages.iter().all(|&p| procmgr::ledger().owner(p) == 0) {
+                for (i, p) in pages.iter().enumerate() {
+                    window[4 * i..4 * i + 4].copy_from_slice(&p.to_le_bytes());
+                }
+                self.surfaces[j] = pages;
+                return Ok(Ans { value: 1, ..Ans::default() });
+            }
+            // Unexpectedly owned page: drain this entry and keep looking.
+            for p in pages {
+                sys::runtime_hide(&self.pool, p);
+                self.pool.give_back(p);
+            }
+        }
+        if n > self.pool.available() {
+            self.drain_surface_pool(n);
+        }
+        if n > self.pool.available() {
+            return Err(ENOMEM);
         }
         let mut pages = Vec::with_capacity(n);
         for _ in 0..n {
@@ -617,7 +745,45 @@ impl Server {
             window[4 * i..4 * i + 4].copy_from_slice(&p.to_le_bytes());
         }
         self.surfaces[j] = pages;
-        Ok(())
+        Ok(Ans { value: 0, ..Ans::default() })
+    }
+
+    /// Pre-warm 1 prepared surface of `n` pages into `surface_pool` when empty
+    /// and `pool.available() >= n + reserve_margin`. Non-slot-bound.
+    fn surface_prewarm(&mut self, n: usize, reserve_margin: usize) -> Result<Ans, i32> {
+        if n == 0 || 4 * n > WINDOW {
+            return Err(EINVAL);
+        }
+        if self.surface_pool_max == 0 || !self.surface_pool.is_empty() {
+            return Ok(Ans { value: 0, ..Ans::default() });
+        }
+        let need = n.saturating_add(reserve_margin);
+        if self.pool.available() < need {
+            return Ok(Ans { value: 0, ..Ans::default() });
+        }
+        let mut pages = Vec::with_capacity(n);
+        for _ in 0..n {
+            match self.pool.take() {
+                Some(p) if super::procmgr::ledger().owner(p) == 0 && sys::runtime_show(&mut self.k, &self.pool, p) => pages.push(p),
+                Some(p) => {
+                    self.pool.give_back(p);
+                    for q in pages {
+                        sys::runtime_hide(&self.pool, q);
+                        self.pool.give_back(q);
+                    }
+                    return Ok(Ans { value: 0, ..Ans::default() });
+                }
+                None => {
+                    for q in pages {
+                        sys::runtime_hide(&self.pool, q);
+                        self.pool.give_back(q);
+                    }
+                    return Ok(Ans { value: 0, ..Ans::default() });
+                }
+            }
+        }
+        self.surface_pool.push(pages);
+        Ok(Ans { value: 1, ..Ans::default() })
     }
 
     /// Shared memory objects (proto.rs SHM_*), for the Open Runtime's memfd
@@ -867,6 +1033,28 @@ impl Server {
         let (k, pool) = (&mut self.k, &self.pool);
         let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
         s.map(k, pool, va, index, false)
+    }
+
+    /// mmap of /dev/violet/screen: batch-map surface pages `[first, first + count)`
+    /// of slot `j`'s own surface starting at `va`.
+    fn surface_map(&mut self, j: usize, va: Va, first: u64, count: u64) -> Result<(), i32> {
+        let page_bytes = sys::PAGE as Va;
+        let first = usize::try_from(first).map_err(|_| EINVAL)?;
+        let count = usize::try_from(count).map_err(|_| EINVAL)?;
+        if va % page_bytes != 0 || first.checked_add(count).map_or(true, |e| e > self.surfaces[j].len()) {
+            return Err(EINVAL);
+        }
+        let end = va.checked_add(count as Va * page_bytes).ok_or(EINVAL)?;
+        let (k, pool) = (&mut self.k, &self.pool);
+        let s = self.spaces[j].as_mut().ok_or(EINVAL)?;
+        if end > s.layout.user_top {
+            return Err(EFAULT);
+        }
+        for n in 0..count {
+            let index = self.surfaces[j][first + n];
+            s.map(k, pool, va + n as Va * page_bytes, index, false)?;
+        }
+        Ok(())
     }
 }
 

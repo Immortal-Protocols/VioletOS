@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// An app installed or built-in on the paired VioletOS phone.
 struct PhoneApp: Identifiable, Codable, Equatable, Hashable {
@@ -303,6 +304,10 @@ enum PhoneAppCatalog {
 
     private static func resolveSource(for name: String, repo: URL, workspace: URL) -> AppSourceKind? {
         let fm = FileManager.default
+        if InstalledPythonSources.hasRecord(package: name, workspace: workspace) {
+            guard let installed = InstalledPythonSources.source(package: name, workspace: workspace) else { return nil }
+            return .python(name: name, script: installed.script, workspace: installed.workspace)
+        }
 
         let wsApp = workspace.appendingPathComponent("apps").appendingPathComponent(name)
         let wsManifest = wsApp.appendingPathComponent("Cargo.toml")
@@ -339,5 +344,131 @@ enum PhoneAppCatalog {
         }
 
         return nil
+    }
+}
+
+/// Exact Python bytes from successful installations. Original author files remain untouched.
+enum InstalledPythonSources {
+    struct Record: Codable, Equatable {
+        let package: String
+        let sha256: String
+        let sourceSha256: String
+        let revision: String
+    }
+    struct Source {
+        let record: Record
+        let script: URL
+        let artifact: URL
+        let workspace: URL
+        let working: URL
+        let data: Data
+        let installedData: Data
+        var workingChanged: Bool { (try? Data(contentsOf: working)) != data }
+    }
+    struct Editable {
+        let workspace: URL
+        let script: URL
+        let changed: Bool
+    }
+    /// Prepare a copy under the provider's existing writable root. Keep pending edits intact.
+    static func editable(_ source: Source, scratch: URL, manifest: String?) throws -> Editable {
+        lock.lock(); defer { lock.unlock() }
+        let workspace = scratch.appendingPathComponent("installed-projects/\(source.record.package)/\(source.record.revision)", isDirectory: true)
+        let script = workspace.appendingPathComponent("python/\(source.record.package)/main.py")
+        let manifestFile = script.deletingLastPathComponent().appendingPathComponent("manifest.txt")
+        guard safe(script, under: scratch), safe(manifestFile, under: scratch) else { throw Failure.unsafePath }
+        let fm = FileManager.default
+        try fm.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: script.path) { try source.data.write(to: script, options: .withoutOverwriting) }
+        if let manifest, !fm.fileExists(atPath: manifestFile.path) { try Data(manifest.utf8).write(to: manifestFile, options: .withoutOverwriting) }
+        let changed = (try Data(contentsOf: script)) != source.data
+            || (manifest.map { (try? String(contentsOf: manifestFile, encoding: .utf8)) != $0 } ?? fm.fileExists(atPath: manifestFile.path))
+        return Editable(workspace: workspace, script: script, changed: changed)
+    }
+    enum Failure: Error { case unsafePath, invalidPackage, invalidPython, damagedRecord }
+    static let damagedMessage = "The retained installed source is missing or changed. Recover the intended source before rebuilding this app."
+    static func checkIntegrity(package: String, workspace: URL) throws {
+        if hasRecord(package: package, workspace: workspace), source(package: package, workspace: workspace) == nil {
+            throw Failure.damagedRecord
+        }
+    }
+    static let toolDefinition: [String: Any] = [
+        "type": "function", "name": "app_source",
+        "description": "Retrieve a registered Rust/C/Python project's source by exact package name or permanent project UUID, or legacy installed Python source by package. Returns a scoped editable copy inside this conversation's authorized workspace. Preserve projectID, package and language. Edit workingPath, then build with the returned package and buildWorkspace. If workingChanged or canonicalWorkingChanged is true, preserve pending edits and resolve conflicting versions before replacing anything.",
+        "inputSchema": ["type": "object", "properties": ["name": ["type": "string"]],
+                        "required": ["name"], "additionalProperties": false]
+    ]
+    static func hasRecord(package: String, workspace: URL) -> Bool {
+        valid(package) && FileManager.default.fileExists(atPath: base(workspace, package).path)
+    }
+    private static let lock = NSRecursiveLock()
+    private static func valid(_ name: String) -> Bool {
+        !name.isEmpty && name.count <= 12 && name.utf8.allSatisfy {
+            (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
+    private static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    private static func base(_ workspace: URL, _ package: String) -> URL {
+        workspace.appendingPathComponent(".violet-installed-python", isDirectory: true).appendingPathComponent(package, isDirectory: true)
+    }
+    private static func safe(_ path: URL, under root: URL) -> Bool {
+        let root = root.standardizedFileURL
+        guard root.resolvingSymlinksInPath().path == root.path else { return false }
+        let clean = path.standardizedFileURL
+        guard clean.path.hasPrefix(root.path + "/") else { return false }
+        var check = clean
+        while check.path != root.path {
+            if (try? FileManager.default.destinationOfSymbolicLink(atPath: check.path)) != nil { return false }
+            check.deleteLastPathComponent()
+        }
+        return true
+    }
+    static func source(package: String, workspace: URL) -> Source? {
+        lock.lock(); defer { lock.unlock() }
+        guard valid(package) else { return nil }
+        let folder = base(workspace, package), index = folder.appendingPathComponent("current.json")
+        guard safe(index, under: workspace),
+              let bytes = try? Data(contentsOf: index),
+              let record = try? JSONDecoder().decode(Record.self, from: bytes), record.package == package,
+              UUID(uuidString: record.revision) != nil else { return nil }
+        let revision = folder.appendingPathComponent(record.revision, isDirectory: true)
+        let script = revision.appendingPathComponent("python/\(package)/main.py")
+        guard safe(workspace.appendingPathComponent("python/\(package)/main.py"), under: workspace),
+              safe(script, under: workspace), let data = try? Data(contentsOf: script),
+              digest(data) == record.sourceSha256,
+              safe(revision.appendingPathComponent("installed.py"), under: workspace),
+              let artifact = try? Data(contentsOf: revision.appendingPathComponent("installed.py")),
+              digest(artifact) == record.sha256 else { return nil }
+        return Source(record: record, script: script, artifact: revision.appendingPathComponent("installed.py"), workspace: revision,
+                      working: workspace.appendingPathComponent("python/\(package)/main.py"), data: data, installedData: artifact)
+    }
+    @discardableResult
+    static func record(package: String, data: Data, program: Data? = nil, manifest: String? = nil, workspace: URL) throws -> Source {
+        lock.lock(); defer { lock.unlock() }
+        guard valid(package) else { throw Failure.invalidPackage }
+        let program = program ?? data
+        guard program.starts(with: Data("#!".utf8)), String(data: program, encoding: .utf8) != nil else { throw Failure.invalidPython }
+        let fm = FileManager.default, previous = source(package: package, workspace: workspace)
+        let record = Record(package: package, sha256: digest(data), sourceSha256: digest(program), revision: UUID().uuidString.lowercased())
+        let folder = base(workspace, package)
+        let revision = folder.appendingPathComponent(record.revision, isDirectory: true)
+        let script = revision.appendingPathComponent("python/\(package)/main.py")
+        let working = workspace.appendingPathComponent("python/\(package)/main.py")
+        guard safe(script, under: workspace), safe(working, under: workspace),
+              safe(folder.appendingPathComponent("current.json"), under: workspace) else { throw Failure.unsafePath }
+        try fm.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try program.write(to: script, options: .withoutOverwriting)
+        let artifact = revision.appendingPathComponent("installed.py")
+        try data.write(to: artifact, options: .withoutOverwriting)
+        if let manifest { try Data(manifest.utf8).write(to: script.deletingLastPathComponent().appendingPathComponent("manifest.txt"), options: .withoutOverwriting) }
+        // Keep one ordinary working source for the existing build tools, but never overwrite unsaved edits.
+        let oldWorking = try? Data(contentsOf: working)
+        if (oldWorking == nil && !fm.fileExists(atPath: working.path)) || previous.map({ oldWorking == $0.data }) == true || oldWorking == program {
+            try fm.createDirectory(at: working.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try program.write(to: working, options: .atomic)
+        }
+        let encoded = try JSONEncoder().encode(record)
+        try encoded.write(to: folder.appendingPathComponent("current.json"), options: .atomic)
+        return Source(record: record, script: script, artifact: artifact, workspace: revision, working: working, data: program, installedData: data)
     }
 }

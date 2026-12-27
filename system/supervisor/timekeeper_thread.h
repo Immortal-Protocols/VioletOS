@@ -191,9 +191,9 @@ static void tk_arm_root(unsigned ticks) {
 // capability to signal its deadlines on, or 0 for a notification of its own
 // at TK_WAIT_SLOT. All or nothing: a process is told TK_LIVE only if this
 // returned true.
-static bool tk_attach(unsigned id, seL4_CPtr notify) {
+static bool tk_attach_client(unsigned id, unsigned client, seL4_CPtr notify) {
   struct task *t = &procs[id].task;
-  if (!tk_ready || id >= TK_CLIENTS || !t->pd || !t->caps || tk.c[id].page) return false;
+  if (!tk_ready || client >= TK_CLIENTS || !t->pd || !t->caps || tk.c[client].page) return false;
   unsigned bits = t->cap_bits ? t->cap_bits : CAP_BITS;
   seL4_CPtr frame = tk_make(seL4_ARM_SmallPageObject);
   if (!frame || boot->empty.end - next_slot <= TK_SLOT_RESERVE) return false;
@@ -205,7 +205,7 @@ static bool tk_attach(unsigned id, seL4_CPtr notify) {
   if (seL4_ARM_Page_Map(frame, t->pd, TK_PAGE, seL4_AllRights,
                         seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever))
     return false;
-  unsigned va = TK_ROOT_VA + id * PAGE;
+  unsigned va = TK_ROOT_VA + client * PAGE;
   ensure_table(&bootstrap, va);
   if (seL4_ARM_Page_Map(copy, bootstrap.pd, va, seL4_AllRights,
                         seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever))
@@ -223,13 +223,15 @@ static bool tk_attach(unsigned id, seL4_CPtr notify) {
     if (id == POWER && seL4_TCB_BindNotification(t->thread, own)) return false;
   }
   if (seL4_CNode_Mint(t->caps, TK_KICK_SLOT, bits, seL4_CapInitThreadCNode, tk_ntfn, SEL4_DEPTH,
-                      seL4_CapRights_new(0, 0, 0, 1), 1u << id))
+                      seL4_CapRights_new(0, 0, 0, 1), 1u << client))
     return false;
-  tk_notify[id] = notify;
-  tk.c[id].page = (struct tk_page *)(uintptr_t)va;
-  if (id == POWER) tk.power = POWER;
+  tk_notify[client] = notify;
+  tk.c[client].page = (struct tk_page *)(uintptr_t)va;
+  if (id == POWER) tk.power = client;
   return true;
 }
+
+static bool tk_attach(unsigned id, seL4_CPtr notify) { return tk_attach_client(id, id, notify); }
 
 // Before the Open Runtime is wired: the thread, the timer and a check that
 // it fires.
@@ -334,10 +336,22 @@ static bool timekeeper_open(struct task *t, seL4_CPtr wake, seL4_CPtr badged) {
 static void timekeeper_attach_all(void) {
   for (unsigned id = 1; id < TOTAL && tk_ready; id++)
     if (tk_serves(id, TOTAL, 1u << OPEN_RT | 1u << SENTINEL | 1u << PROCMGR)) tk_attach(id, 0);
+#ifdef VIOLET_FOGONA
+  // GPU's process ID31 exceeds the27 kick bits. Index26 is deliberately
+  // unused: Sentinel never sleeps or receives a timekeeper page.
+  _Static_assert(SENTINEL == 26 && GPU >= TK_CLIENTS, "review GPU timer client alias");
+  if (gpu_timer_note && tk_attach_client(GPU, SENTINEL, gpu_timer_note))
+    // Only root grants this exemption. Clients cannot change it via pages.
+    tk.urgent_mask |= 1u << SENTINEL;
+#endif
 }
 
 // What a process is started with in r1: TK_LIVE if it may sleep on the timekeeper.
 static unsigned timekeeper_token(unsigned id) {
+#ifdef VIOLET_FOGONA
+  if (id == SENTINEL) return 0;
+  if (id == GPU) id = SENTINEL;
+#endif
   return tk_ready && id < TK_CLIENTS && tk.c[id].page ? TK_LIVE : 0;
 }
 

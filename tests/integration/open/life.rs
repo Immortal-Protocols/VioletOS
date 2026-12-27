@@ -77,6 +77,7 @@ impl Runtime {
             return;
         }
         self.life.last_ns = now;
+        super::gpu::retry_retirements();
         let p = self.update_pressure();
         for i in 0..MAX_APPS {
             let Some(app) = self.apps[i].as_ref() else { continue };
@@ -85,8 +86,11 @@ impl Runtime {
                 continue;
             }
             if next == State::Frozen {
+                super::gpu::suspend_owner(i);
+                super::gpu::retry_retirements();
                 crate::log!("lifecycle: froze {} (pid {}) in the background", app.name, app.pid);
             }
+            if cur==State::Frozen&&next!=State::Frozen{super::gpu::resume_owner(i);}
             self.apps[i].as_mut().unwrap().life.state = next;
         }
         if p == Pressure::Critical {
@@ -115,11 +119,13 @@ impl Runtime {
     pub fn set_foreground(&mut self, next: Option<usize>) {
         let now = clock::now_ns();
         if let Some(old) = self.foreground.filter(|&o| Some(o) != next) {
+            let root=self.root(old);let family:Vec<usize>=(0..MAX_APPS).filter(|&n|self.apps[n].is_some()&&self.root(n)==root).collect();for n in family{super::gpu::suspend_owner(n);}super::gpu::retry_retirements();super::gpu::clear_stage_cache();
             if let Some(app) = self.apps[old].as_mut() {
                 app.used_ns = now;
             }
         }
         self.foreground = next;
+        if let Some(n)=next{let root=self.root(n);let family:Vec<usize>=(0..MAX_APPS).filter(|&n|self.apps[n].is_some()&&self.root(n)==root).collect();for n in family{super::gpu::resume_owner(n);}}
         if let Some(app) = next.and_then(|n| self.apps[n].as_mut()) {
             app.used_ns = now;
             app.life.state = State::Foreground;
@@ -199,7 +205,9 @@ impl Runtime {
             entry: loaded.entry as u32,
             sp: loaded.sp as u32,
             frame_color: None,
+            gpu_has_frame: false,
         });
+        self.gpu_started(slot, caller);
         Ok(slot)
     }
     /// Home, Settings or the Agent from the image asked (they open apps for the user).

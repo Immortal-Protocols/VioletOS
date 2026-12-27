@@ -10,6 +10,7 @@ pub mod device;
 mod emoji;
 pub mod faceplate;
 pub mod frame;
+pub mod gpu;
 pub mod haptic;
 #[cfg(feature = "net")]
 pub mod http;

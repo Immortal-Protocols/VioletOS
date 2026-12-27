@@ -563,13 +563,15 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// data[31] bit 7 selects the three-row Edge ramp.
 pub const SCREEN_SYNC: u32 = 0x5c01;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
-/// Runtime's two), of which rows changed: value x0 | y0 << 16, arg x1 | y1
+/// Runtime's two; the Moto G Play 2024 has a third, 2), of which rows changed: value x0 | y0 << 16, arg x1 | y1
 /// << 16. Reply arg: what the composition took, in microseconds. DENIED:
 /// not in front; BUSY: system UI covers the screen (nothing of the surface
 /// is shown). Every reply, refusals too, says where to draw next: data[0]
 /// the surface, data[1] 1 if it may be written now (0: Display still shows
 /// it until the panel's frame ends; ask SCREEN_BACK), data[2] 1 if the front
-/// surface is the hardware layer.
+/// surface is the hardware layer. With three surfaces: data[5] 1 if it may be
+/// drawn into although data[1] is 0 (it may only not be handed over yet),
+/// data[6] 1 + another surface that is free too (0: none).
 pub const SCREEN_SHOW: u32 = 0x5c02;
 /// Touch reports for the Open Runtime (value TOUCH_SAMPLE: also ask the
 /// controller now). Reply arg: how many (0..=6); data: 6 bytes each, x and y

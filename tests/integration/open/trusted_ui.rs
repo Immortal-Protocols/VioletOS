@@ -390,7 +390,11 @@ impl Runtime {
         let caller = self.caller(i);
         sysui::may(verb, w.next(), &caller)?;
         let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::INSTALLER);
-        if sysui::needs_a_hand(line, agent) && (caller.usb || cable_touched(clock::now_ns())) {
+        let offer = self.setting("agent.offer");
+        if sysui::needs_a_hand(line, agent)
+            && (caller.usb || cable_touched(clock::now_ns()))
+            && !sysui::usb_tap_may_accept_app_offer(line, &caller, usb_access(), offer.as_deref())
+        {
             crate::log!("trusted ui: refused: the last touch came from the cable");
             return Err("error touch the phone\n");
         }

@@ -75,6 +75,7 @@ struct timekeeper {
   unsigned long long thaw;   // when the held deadlines are next released
   unsigned long long period; // ticks between releases while frozen
   unsigned hold_min;         // requests shorter than this are served on time while frozen
+  unsigned urgent_mask;      // root-owned device deadlines exempt from suspend batching
 };
 
 // Look at every page at time `now`; `kicked` has a bit for each client that
@@ -133,7 +134,7 @@ static inline unsigned tk_scan(struct timekeeper *k, unsigned long long now, uns
     if (kicked >> i & 1) {
       c->deadline = now + ticks;
       c->counted = 0;
-      c->urgent = ticks < k->hold_min;
+      c->urgent = ticks < k->hold_min || (k->urgent_mask >> i & 1);
     }
     if (!ticks) c->deadline = 0;
     if (!c->deadline) continue;

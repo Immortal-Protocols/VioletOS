@@ -32,6 +32,10 @@ enum {
 /* The word of the install control page that counts injected touches: the Open
  * Runtime does not take an update agreed to with one (trusted_ui.rs). */
 enum { FG_USB_TOUCHES = 56 };
+/* Test images only: the word after it is the power key as held from the cable,
+ * and request 0x53 is what sets it (wIdx 0), or makes the game's next GPU draw
+ * fail (wIdx 1, gpu_fault.rs). Everybody else's runtime does not read it. */
+enum { FG_USB_KEY = 57, FG_USB_TEST_KEY = 0, FG_USB_TEST_GPU = 1 };
 
 enum fg_usb_answer { FG_USB_REFUSE, FG_USB_HEALTH, FG_USB_YES };
 
@@ -62,6 +66,7 @@ static inline enum fg_usb_answer fg_usb_may(unsigned bmReq, unsigned bReq, unsig
     case 0x49: case 0x4a: case 0x4b: ok = on || setup; break; /* installs: the Open Runtime asks again */
     case 0x4e: ok = on; break; /* the audio bench */
     case 0x54: ok = glass; break; /* a touch */
+    case 0x53: ok = on && test; break; /* the power key, a failing draw */
     case 0x56: /* the fingerprint service; 2, 6 and 7 say whose finger opens the phone */
       ok = wVal == 2u || wVal == 6u || wVal == 7u ? on && test
          : on && (wVal == 1u || (wVal >= 3u && wVal <= 5u) || wVal == 8u || wVal == 9u);
@@ -147,6 +152,9 @@ static unsigned fg_usb_lines(unsigned char *dst, unsigned p, unsigned cap, unsig
 #define FG_USB_FIELD(key, name) unsigned long name;
 struct fg_usb_health {
   unsigned word, healthy;
+#ifdef FOGONA_GPU_RATE_DIAG
+  unsigned long tsens_gpu_valid, tsens_gpu_mc;
+#endif
   _Bool has_previous, has_previous_usb, has_battery, has_heat;
   /* All six words of the last fault and of the Open Runtime's: in a test image
    * only (else NULL), and told only while Display is silent. */
@@ -164,6 +172,10 @@ static unsigned fg_usb_health_text(unsigned char *dst, unsigned cap, const struc
   FG_USB_HEALTH_SLOT(FG_USB_LINE)
   if (h->has_battery) { FG_USB_HEALTH_BATTERY(FG_USB_LINE) }
   if (h->has_heat) { FG_USB_HEALTH_HEAT(FG_USB_LINE) }
+#ifdef FOGONA_GPU_RATE_DIAG
+  p=fg_append_kv(dst,p,cap,"tsens_gpu_valid ",h->tsens_gpu_valid);
+  if(h->tsens_gpu_valid) p=fg_append_kv(dst,p,cap,"tsens_gpu_mc    ",h->tsens_gpu_mc);
+#endif
   FG_USB_HEALTH_NOW(FG_USB_LINE)
 #undef FG_USB_LINE
   for (unsigned i = 1; i < 6 && fg_usb_silent(h->word) && h->last_fault && h->open_fault; i++) {

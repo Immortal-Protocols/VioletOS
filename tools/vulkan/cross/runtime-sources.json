@@ -1,0 +1,11 @@
+{
+  "version": "19.1.7",
+  "archives": {
+    "cmake.tar.xz": "11c5a28f90053b0c43d0dec3d0ad579347fc277199c005206b963c19aae514e3",
+    "libunwind.tar.xz": "10e650f436bc416674f01b5e01177405886f4d0f0b2568c6808044eacad52ea0",
+    "llvm.tar.xz": "96f833c6ad99a3e8e1d9aca5f439b8fd2c7efdcf83b664e0af1c0712c5315910",
+    "libcxxabi.tar.xz": "4d25125109e3febe1393e9e30f93153333d82b48ce7bed637bd2daf52bf40172",
+    "libcxx.tar.xz": "b736109650ffc750dbdc506483347b3713ded9d0300f48432b820ad66b6a9052",
+    "runtimes.tar.xz": "404c54c2df45a307331eba1372917ec480addf3b77ca9943ed4d7ea445efb08f"
+  }
+}

@@ -141,6 +141,7 @@ def kernel_source(parent, out):
 
 def build_kernel(out, timeout_sec=0, cores=8):
     """Build seL4 17.0.0 AArch64 for fogona with linux-svc + ellis-timer + fogona-reset patches."""
+    refuse_release_options(os.environ, timeout_sec=timeout_sec)
     parent = module("violet_kernel_build", REPO / "kernel/sel4/build.py")
     clang_bin = tc.find_llvm_bin("clang", repo=REPO)
     if clang_bin is None:
@@ -357,6 +358,62 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
+def packages_build():
+    sys.path.insert(0, str(REPO / "image/packages"))
+    return module("violet_package_build", REPO / "image/packages/build.py")
+
+
+def release_defaults(environ):
+    """A release has Vulkan games and the automatic clock unless it says otherwise."""
+    if environ.get("VIOLET_RELEASE") == "1":
+        environ.setdefault("VIOLET_TURNIP_PLAY", "1")
+        if environ["VIOLET_TURNIP_PLAY"] == "1":
+            environ.setdefault("VIOLET_GPU_GOVERNOR", "auto")
+
+
+def require_release_system_version(environ):
+    """A release image must set VIOLET_SYSTEM_VERSION explicitly (matching boot_manifest.py)."""
+    if environ.get("VIOLET_RELEASE") != "1":
+        return None
+    text = environ.get("VIOLET_SYSTEM_VERSION", "").strip()
+    if not text:
+        raise SystemExit("VIOLET_RELEASE=1 needs VIOLET_SYSTEM_VERSION set explicitly (e.g. VIOLET_SYSTEM_VERSION=22)")
+    if not text.isdigit() or not 0 < len(text) <= 9 or int(text) == 0:
+        raise SystemExit("VIOLET_SYSTEM_VERSION must be 1 to 999999999")
+    return int(text)
+
+
+def refuse_release_options(
+    environ,
+    *,
+    timeout_sec=0,
+    audio_bench=False,
+    fp_probe=False,
+    skip_initfs=False,
+    no_radio=False,
+    no_gpu=False,
+):
+    """Refuse board-level test, bench, and incomplete-input options in a VIOLET_RELEASE=1 build."""
+    if environ.get("VIOLET_RELEASE") != "1":
+        return
+    if audio_bench:
+        raise SystemExit("--audio-bench is for developer bench images. A release never has it.")
+    if timeout_sec:
+        raise SystemExit("--timeout-sec is for timed trial images. A release never has it.")
+    if fp_probe:
+        raise SystemExit("--fp-probe is for bring-up images. A release never has it.")
+    if skip_initfs:
+        raise SystemExit("--skip-initfs reuses a cached app image. A release must build fresh apps.")
+    if no_radio:
+        raise SystemExit("--no-radio is for bare bring-up images. A release requires radio firmware.")
+    if no_gpu:
+        raise SystemExit("--no-gpu omits Adreno 610 GPU bring-up. A release requires GPU firmware.")
+    if environ.get("VIOLET_OPEN_SKIP", "").strip():
+        raise SystemExit("VIOLET_OPEN_SKIP is for developer/CI builds. A release uses the canonical app lineup.")
+    if environ.get("VIOLET_OPEN_NO_PYTHON", "0") not in ("", "0"):
+        raise SystemExit("VIOLET_OPEN_NO_PYTHON is for developer/CI builds. A release bundles Python.")
+
+
 def usb_test_defines(environ):
     """VIOLET_TEST_USB_PROMPTS=1, for test images only (usb_access.h): with USB access on, a
     computer may also see and answer the phone's own questions and its passcode pad. The image
@@ -373,6 +430,53 @@ def usb_test_defines(environ):
 
 
 def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto"):
+    pkg = packages_build()
+    pkg.refuse_diagnostics(os.environ)
+    refuse_release_options(
+        os.environ,
+        timeout_sec=timeout_sec,
+        audio_bench=audio_bench,
+        fp_probe=fp_probe,
+        skip_initfs=skip_initfs,
+    )
+    if os.environ.get("VIOLET_RELEASE") == "1":
+        pkg.companion_key_path(REPO, os.environ)
+        require_release_system_version(os.environ)
+        if gpu_firmware is None:
+            raise SystemExit("A release build requires Adreno 610 GPU firmware (--gpu-firmware).")
+        if wlan_firmware is None:
+            raise SystemExit("A release build requires radio/WLAN firmware (--wlan-firmware).")
+    qualify = os.environ.get("VIOLET_TURNIP_QUALIFY") == "1"
+    play = os.environ.get("VIOLET_TURNIP_PLAY") == "1"
+    if play and (qualify or os.environ.get("VIOLET_GPU_CHECK_STAGING") == "1"):
+        raise SystemExit("The Vulkan game requires exclusive use of the private tables")
+    if qualify or play:
+        if os.environ.get("VIOLET_RELEASE") not in ("0", "1") or gpu_firmware is None:
+            raise SystemExit("Vulkan games need the GPU firmware, and VIOLET_RELEASE to be 0 or 1")
+        if fp_probe or skip_initfs:
+            raise SystemExit("Turnip tests need a fresh initfs and exclusive use of the GPU pool")
+    rate_diag = os.environ.get("VIOLET_GPU_RATE_DIAG") == "1"
+    # The GPU clock governor (services/gpu/README.md): "auto", or a fixed step to compare with.
+    governor = os.environ.get("VIOLET_GPU_GOVERNOR", "")
+    if governor not in ("", "auto", "0", "0v", "1", "2", "cycle"):
+        raise SystemExit("VIOLET_GPU_GOVERNOR is auto, 0, 0v, 1, 2 or cycle")
+    if governor and not play:
+        raise SystemExit("The GPU governor is in a Fogona Vulkan image only")
+    if governor not in ("", "0") and wlan_firmware is None:
+        raise SystemExit("The GPU governor needs --wlan-firmware: Radio sends its supply votes")
+    options = [n for n in ("VIOLET_GPU_VOTE_RELEASE", "VIOLET_GPU_TRIP_REHEARSAL") if os.environ.get(n, "0") not in ("", "0")]
+    if options and not governor:
+        raise SystemExit(f"{options[0]} needs VIOLET_GPU_GOVERNOR")
+    gone = [n for n in ("VIOLET_GPU_THERMAL_TRIAL", "FG_GPU_T600") if os.environ.get(n)]
+    if gone:
+        raise SystemExit(f"{gone[0]} is gone: use VIOLET_GPU_GOVERNOR (services/gpu/README.md)")
+    # Not yet proven on a phone: giving the supply votes back after a quiet spell.
+    vote_release = os.environ.get("VIOLET_GPU_VOTE_RELEASE") == "1"
+    trip = int(os.environ.get("VIOLET_GPU_TRIP_REHEARSAL") or 0)
+    if trip and not 1000 <= trip <= 60000:
+        raise SystemExit("VIOLET_GPU_TRIP_REHEARSAL is 1000 to 60000 millidegrees")
+    if rate_diag and (not play or os.environ.get("VIOLET_RELEASE") != "0"):
+        raise SystemExit("GPU rate diagnostics require an opt-in Vulkan development image")
     usb_test = usb_test_defines(os.environ)
     usb_host = os.environ.get("VIOLET_FOGONA_USB_HOST") == "1"
     if usb_host:
@@ -428,6 +532,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         "-DVIOLET_FOGONA",
         f"-DVIOLET_FOGONA_TIMEOUT_SEC={timeout_sec}",
         *usb_test,
+        *(["-DFOGONA_GPU_RATE_DIAG", "-DFOGONA_GPU_RATE_DIAG_DEV_ONLY"] if rate_diag else []),
+        *(["-DFOGONA_GPU_GOVERNOR"] if governor else []),
+        *(["-DFOGONA_GPU_VOTE_RELEASE"] if vote_release else []),
+        *([f"-DFOGONA_GPU_TRIP_REHEARSAL={trip}"] if governor and trip else []),
         *(["-DFOGONA_USB_HOST"] if usb_host else []),
     ]
 
@@ -465,6 +573,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         fp_objects.append(fp_smc_obj)
     if gpu_firmware is not None:
         defines.append("-DFOGONA_GPU")
+        if play:
+            defines.append("-DFOGONA_VULKAN")
     meter_enabled = bool(os.environ.get("VIOLET_METER_DIR"))
     if wlan_firmware is not None:
         defines.append("-DFOGONA_WLAN_LOADER")
@@ -474,7 +584,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c", "qmi_cellular.c", "qmap.c", "ipa_gsi.c"] + (["audio_transport.c", "../ssc_wire.c", "../fastrpc_vfs.c"] if daily_audio else []):
             src_path = HERE / source[3:] if source.startswith("../") else wlan / source
             obj = out / (src_path.name + ".o")
-            run(common + (["-DFOGONA_METER"] if meter_enabled else [])
+            run(common + (["-DFOGONA_GPU_GOVERNOR"] if governor else []) + (["-DFG_GPU_VOTE_RELEASE=1"] if vote_release else []) + (["-DFOGONA_METER"] if meter_enabled else [])
                 + (["-DFOGONA_DAILY_AUDIO"] if daily_audio else []) + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
                           "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
                           "-I", wlan, "-I", HERE, "-c", src_path, "-o", obj])
@@ -522,9 +632,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     )
     run(common + ["-c", out / "catalog.S", "-o", "catalog.o"])
 
-    from sign import config as signing_config, write_keys, summary as sign_summary
+    from sign import config as signing_config, write_keys, summary as sign_summary, games_record, games_summary
     signer = signing_config(REPO, "fogona")
-    os.environ["VIOLET_PACKAGE_KEYS_RS"] = str(write_keys(signer, out))
+    games = games_record(*pkg.games_key(REPO, os.environ)) if play else None
+    os.environ["VIOLET_PACKAGE_KEYS_RS"] = str(write_keys(signer, out, games))
     sys.path.insert(0, str(REPO / "services/radio"))
     from build_tls import build as build_crypto
     run(common + [
@@ -560,6 +671,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if len(root) > ROOT_BYTES - 8192:
         sys.exit(f"root.bin ({len(root)}) exceeds ROOT_BYTES ({ROOT_BYTES:#x})")
     print(sign_summary(signer))
+    print(games_summary(games))
 
     # 3. Build /apps initfs.cpio (reuse existing if --skip-initfs and present).
     initfs_path = out / "initfs.cpio"
@@ -757,18 +869,41 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             )
     gpu_inc = ""
     if gpu_firmware is not None:
-        gpu_dir = Path(gpu_firmware).resolve()
-        zap_dir = Path(gpu_zap_dir).resolve() if gpu_zap_dir is not None else gpu_dir
+        gpu_dir, zap_dir = verify_gpu_firmware_dirs(gpu_firmware, gpu_zap_dir)
         for sym, base_dir, fname in (
             ("gpu_sqe_blob", gpu_dir, "a630_sqe.fw"),
             ("gpu_zap_mdt_blob", zap_dir, "a610_zap.mdt"),
             ("gpu_zap_b02_blob", zap_dir, "a610_zap.b02"),
         ):
             fpath = base_dir / fname
-            if not fpath.is_file():
-                raise SystemExit(f"Missing Adreno 610 firmware blob: {fpath}")
             gpu_inc += (f'.balign 16\n.global {sym},{sym}_end\n'
                         f'{sym}: .incbin "{fpath}"\n{sym}_end:\n')
+    if qualify:
+        fixtures = REPO / "build/vulkan-record-26.3.3"
+        for file, digest in [
+            ("probe.fixed", "cbcd0daf4452f004afba10d46636e0bf75b8262afec125fc33a26a82b2c08013"),
+            ("dynamic.fixed", "3bb5e83f43163137282f72580de5c5686b9403cb0fce3869d7bc24d34e8a256a"),
+        ]:
+            if hashlib.sha256((fixtures / file).read_bytes()).hexdigest() != digest:
+                raise SystemExit("Unexpected Turnip qualification fixture: " + file)
+        for name in ("probe", "dynamic"):
+            gpu_inc += (f'.balign 16\n.global vk_{name},vk_{name}_end\n'
+                        f'vk_{name}: .incbin "{fixtures}/{name}.fixed"\nvk_{name}_end:\n')
+    if play:
+        for name, path, digest in [
+            ("neon", "vulkan-template/neon.fixed", "ae4cd0b94a9bc3ec545ae049cc22dedef25e1de97b0b61c77b694afbd0c7fb12"),
+            ("prism", "vulkan-multi/prism-bounce/game.fixed", "8c46b0c0b2f3ccd67cffed690fb266cdc9943df9d6cc7bef7ef8b61dc3c14a66"),
+            ("moon", "vulkan-multi/moon-lander-vk/game.fixed", "04a02ac63958a421502cdc7b899eff11f82689988fdaf3e7eb8f25117c8dcb4b"),
+            ("sunset", "vulkan-sunset/sunset-prism/game.fixed", "0483e32e8d874fcfb6f6a19910d028a469c50d6b360860c16739f3b2d2de4ae8"),
+        ]:
+            fixture = (REPO / "build" / path).read_bytes()
+            if hashlib.sha256(fixture).hexdigest() != digest:
+                raise SystemExit(f"Unexpected Turnip game fixture {name}")
+            # Embed checked bytes without reopening the recorder output during assembly.
+            gpu_inc += f'.balign 16\n.global vk_{name},vk_{name}_end\nvk_{name}:\n'
+            for off in range(0, len(fixture), 32):
+                gpu_inc += '.byte ' + ','.join(map(str, fixture[off:off+32])) + '\n'
+            gpu_inc += f'vk_{name}_end:\n'
     payload_base = (
         '.section .payload,"a"\n'
         '.balign 16\n.global kernel_elf,kernel_elf_end\n'
@@ -813,7 +948,15 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         loader_flags.append("-DFOGONA_FP_SERVICE")
     if gpu_firmware is not None:
         loader_flags += ["-DFOGONA_GPU"]
+        if qualify:
+            loader_flags.append("-DFOGONA_TURNIP_QUALIFY")
+        if play:
+            loader_flags.append("-DFOGONA_VULKAN")
     run(loader_flags + ["-c", HERE / "loader/head.S", "-o", "loader-head.o"])
+    if os.environ.get("FG_OBSERVE") == "1":
+        if os.environ.get("VIOLET_RELEASE") != "0" or not rate_diag or not governor:
+            raise ValueError("only the private diagnostic profile supports clock observation")
+        loader_flags += ["-DFG_PRIVATE_CLOCK_OBSERVER"]
     run(loader_flags + ["-c", HERE / "loader/loader.c", "-o", "loader-main.o"])
     run(loader_flags + ["-c", loader_dir / "strings.c", "-o", "loader-strings.o"])
     bearssl_flags = loader_flags + [
@@ -918,6 +1061,11 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     verify_touch(image_bytes, touch_bytes)
     if (b"VIOLETUSBTESTIMAGE" in image_bytes) != bool(usb_test):
         raise SystemExit("Only a test image has usb_access.h's FG_USB_TEST_MARK, and each has it.")
+    sys.path.insert(0, str(REPO / "tools"))
+    from ota_bundle import games_key as pinned_games_key
+    pinned = pinned_games_key(image_bytes)
+    if (pinned.hex() if pinned else None) != (games["key"] if games else None):
+        raise SystemExit("The image's GPU service does not pin the games key that package-keys.json records.")
     pack_boot_v4(image_bytes, boot_img, ramdisk_bytes=ramdisk_bytes)
     pack_empty_init_boot_v4(out / "empty_init_boot.img")
     print(
@@ -925,9 +1073,107 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         f"kernel={len(image_bytes):,}, ramdisk={len(ramdisk_bytes):,}, "
         f"initfs={resolved_layout}, fdt_budget={fdt_pa:#x}, "
         f"fw={firmware_source if has_dsp_fw else 'none'}, "
+        f"gpu={'on' if gpu_firmware is not None else 'off'}, "
         f"cores={cores}, timeout={timeout_sec}s)"
     )
     return boot_img
+
+
+def gpu_cache_roots(extra_roots=()):
+    """Ordered firmware cache roots: worktree-local `build/moto-fogona` first, then shared cache."""
+    roots = []
+    for cand in (*extra_roots, REPO / "build/moto-fogona", firmware_cache()):
+        resolved = Path(cand).resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def verify_gpu_firmware_dirs(gpu_firmware, gpu_zap_dir=None):
+    """Validate Adreno 610 SQE + radio-signed ZAP blobs, rejecting the incompatible vendor ZAP."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import extract_gpu
+
+    gpu_dir = Path(gpu_firmware).resolve()
+    zap_dir = Path(gpu_zap_dir).resolve() if gpu_zap_dir is not None else gpu_dir
+    for base_dir, fname in (
+        (gpu_dir, "a630_sqe.fw"),
+        (zap_dir, "a610_zap.mdt"),
+        (zap_dir, "a610_zap.b02"),
+    ):
+        fpath = base_dir / fname
+        if not fpath.is_file():
+            raise SystemExit(f"Missing Adreno 610 firmware blob: {fpath}")
+        try:
+            extract_gpu.verify_blob(fname, fpath.read_bytes())
+        except ValueError as err:
+            raise SystemExit(f"Invalid Adreno 610 firmware blob {fpath}: {err}") from None
+    return gpu_dir, zap_dir
+
+
+def resolve_gpu_firmware(
+    *,
+    no_radio=False,
+    no_gpu=False,
+    gpu_firmware=None,
+    gpu_zap_dir=None,
+    require_gpu=False,
+    cache_roots=None,
+    warn_stream=sys.stderr,
+):
+    """Auto-discover Adreno 610 firmware across worktree + shared caches; never drop GPU silently."""
+    if no_radio or no_gpu:
+        return None, None
+    if gpu_firmware is not None:
+        return verify_gpu_firmware_dirs(gpu_firmware, gpu_zap_dir)
+
+    roots = gpu_cache_roots() if cache_roots is None else [Path(r).resolve() for r in cache_roots]
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import extract_gpu
+
+    sqe_cands = []
+    zap_cands = []
+    if gpu_zap_dir is not None:
+        zap_cands.append(Path(gpu_zap_dir).resolve())
+    for root in roots:
+        sqe_cands.extend((root / "gpu-firmware", root / "service-ref/vendor-files/firmware"))
+        zap_cands.extend((root / "gpu-zap", root / "gpu-firmware"))
+
+    found_sqe = next((d for d in sqe_cands if (d / "a630_sqe.fw").is_file()), None)
+    found_zap = None
+    rejected_vendor_zap = None
+    for zcand in zap_cands:
+        mdt = zcand / "a610_zap.mdt"
+        b02 = zcand / "a610_zap.b02"
+        if not (mdt.is_file() and b02.is_file()):
+            continue
+        if hashlib.sha256(mdt.read_bytes()).hexdigest() == extract_gpu.REJECTED_VENDOR_ZAP_MDT_SHA256:
+            rejected_vendor_zap = mdt
+            continue
+        found_zap = zcand
+        break
+
+    if found_sqe is not None and found_zap is not None:
+        return verify_gpu_firmware_dirs(found_sqe, found_zap)
+
+    searched = ", ".join(str(r) for r in roots)
+    detail = []
+    if found_sqe is None:
+        detail.append("a630_sqe.fw")
+    if found_zap is None:
+        detail.append("radio a610_zap.{mdt,b02}")
+    msg = (
+        f"Adreno 610 GPU firmware missing ({' and '.join(detail)}; searched: {searched}). "
+        + (f"Ignored incompatible vendor_a copy at {rejected_vendor_zap}. " if rejected_vendor_zap else "")
+        + "Run `build/sel4/venv/bin/python targets/moto-g-play-2024/extract_gpu.py FACTORY.zip` "
+        "(or pass `--no-gpu` to explicitly build without hardware GPU acceleration)."
+    )
+    if require_gpu:
+        raise SystemExit(f"fogona: {msg}")
+    print(f"WARNING: fogona: building WITHOUT Adreno 610 GPU — {msg}", file=warn_stream)
+    return None, None
 
 
 def main():
@@ -951,6 +1197,7 @@ def main():
     p.add_argument("--fp-service", action="store_true", help="include Phase 2 isolated FINGERPRINT seL4 service and RO TA staging")
     p.add_argument("--fp-radio-raw", type=Path, help="override stock fogona radio.raw path for --fp-probe/--fp-service TA extraction")
     p.add_argument("--no-gpu", action="store_true", help="omit Adreno 610 firmware and GPU service bring-up")
+    p.add_argument("--require-gpu", action="store_true", help="fail the build instead of warning if Adreno 610 firmware is missing")
     p.add_argument("--gpu-firmware", type=Path, help="directory containing Adreno 610 SQE firmware (a630_sqe.fw, and default for a610_zap.{mdt,b02})")
     p.add_argument("--gpu-zap-dir", type=Path, help="optional directory containing Motorola-signed a610_zap.{mdt,b02} (defaults to --gpu-firmware)")
     p.add_argument("--firmware-source", choices=("ufs", "embed"), default="ufs",
@@ -964,8 +1211,22 @@ def main():
     args = p.parse_args()
     if not 1 <= args.cores <= 8:
         p.error("--cores must be between 1 and 8")
-    if args.no_gpu and (args.gpu_firmware is not None or args.gpu_zap_dir is not None):
-        p.error("--no-gpu takes no --gpu-firmware or --gpu-zap-dir")
+    if args.no_gpu and (args.gpu_firmware is not None or args.gpu_zap_dir is not None or args.require_gpu):
+        p.error("--no-gpu takes no --gpu-firmware, --gpu-zap-dir, or --require-gpu")
+    pkg = packages_build()
+    pkg.refuse_diagnostics(os.environ)
+    refuse_release_options(
+        os.environ,
+        timeout_sec=args.timeout_sec,
+        audio_bench=args.audio_bench,
+        fp_probe=args.fp_probe,
+        skip_initfs=args.skip_initfs,
+        no_radio=args.no_radio,
+        no_gpu=args.no_gpu,
+    )
+    if os.environ.get("VIOLET_RELEASE") == "1":
+        pkg.companion_key_path(REPO, os.environ)
+        require_release_system_version(os.environ)
     if args.no_radio:
         if any(getattr(args, name) is not None for name in CACHED):
             p.error("--no-radio takes no firmware")
@@ -976,21 +1237,19 @@ def main():
         cached_ipa = firmware_cache() / "ipa-firmware.tar"
         if cached_ipa.exists():
             args.ipa_firmware = cached_ipa
-    if not args.no_radio and not args.no_gpu and args.gpu_firmware is None:
-        cache = firmware_cache()
-        for cand in (cache / "gpu-firmware", cache / "service-ref/vendor-files/firmware"):
-            if not (cand / "a630_sqe.fw").is_file():
-                continue
-            zap_dir = None
-            for zcand in [args.gpu_zap_dir, cand, cache / "gpu-zap"]:
-                if zcand and (zcand / "a610_zap.mdt").is_file() and (zcand / "a610_zap.b02").is_file():
-                    zap_dir = zcand
-                    break
-            if zap_dir is not None:
-                args.gpu_firmware = cand
-                if args.gpu_zap_dir is None and zap_dir != cand:
-                    args.gpu_zap_dir = zap_dir
-                break
+    require_gpu = (
+        args.require_gpu
+        or os.environ.get("VIOLET_REQUIRE_GPU") == "1"
+        or os.environ.get("VIOLET_RELEASE") == "1"
+    )
+    args.gpu_firmware, args.gpu_zap_dir = resolve_gpu_firmware(
+        no_radio=args.no_radio,
+        no_gpu=args.no_gpu,
+        gpu_firmware=args.gpu_firmware,
+        gpu_zap_dir=args.gpu_zap_dir,
+        require_gpu=require_gpu,
+    )
+    release_defaults(os.environ)
     build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware, firmware_source=args.firmware_source, allow_any_signed_modem=args.allow_any_signed_modem, initfs_layout=args.initfs_layout)
 
 

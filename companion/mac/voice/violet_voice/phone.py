@@ -154,7 +154,7 @@ def decode_screenshot(r: dict) -> tuple[Image.Image | None, dict]:
 
     info = {
         k: r.get(k)
-        for k in ("status", "errorCode", "reason", "width", "height", "displayWidth", "displayHeight", "packageName")
+        for k in ("status", "errorCode", "reason", "width", "height", "displayWidth", "displayHeight", "packageName", "scope")
         if k in r
     }
     if r.get("status") != "ok":
@@ -212,14 +212,16 @@ class Workspace:
         if self.package and package != self.package:
             return {"status": "background_unavailable", "reason": "This session belongs to another app."}
         self.package = package
-        result = self.phone.call("open_app", app=package)
+        result = self.phone.open_app(package)
         if result.get("status") == "opened":
             self.bound_id = self.task_id = f"violet-{package}"
             self.session = {"sessionId": self.bound_id, "targetPackage": package}
+            time.sleep(SETTLE_S)
+            return {"status": "opened", "observation": self.screenshot()}
         return result
 
     def screenshot(self):
-        return self.phone.call("screenshot")
+        return self.phone.call("screenshot_display")
 
     def command(self, action, **params):
         if self.stop_requested.is_set():
@@ -300,20 +302,40 @@ class VisionSession:
     def execute(self, name: str, args: dict) -> dict:
         if name == "observe":
             self.refresh()
-            return {"ok": self.image is not None, "result": "Observed screenshot." if self.image else _ws_why(self.obs)}
+            if self.image is not None:
+                return {"ok": True, "result": "Observed screenshot."}
+            out = {
+                "ok": False,
+                "action_status": self.obs.get("status") or "unavailable",
+                "result": _ws_why(self.obs),
+            }
+            if self.obs.get("errorCode"):
+                out["errorCode"] = self.obs["errorCode"]
+            return out
         if name == "open_app":
             self._search_query = None
             package, label = self.phone.resolve_app(args.get("app", ""))
             if not package:
                 return {"ok": False, "result": "Requested app is unavailable."}
             result = self.workspace.start(package)
-            self._frame(result.get("observation") or result)
+            obs = result.get("observation") if isinstance(result.get("observation"), dict) else result
+            self._frame(obs)
             ok = result.get("status") == "opened" and self.image is not None
-            return {
-                "ok": ok,
-                "action_status": result.get("status"),
-                "result": f"Opened {label}; inspect the screenshot." if ok else _ws_why(result, label),
+            if ok:
+                return {
+                    "ok": True,
+                    "action_status": "opened",
+                    "result": f"Opened {label}; inspect the screenshot.",
+                }
+            blocker = obs if result.get("status") == "opened" else result
+            out = {
+                "ok": False,
+                "action_status": blocker.get("status") or result.get("status"),
+                "result": _ws_why(blocker, label),
             }
+            if blocker.get("errorCode"):
+                out["errorCode"] = blocker["errorCode"]
+            return out
         if name not in ("tap_point", "swipe", "type_text", "submit_search", "back"):
             return {"ok": False, "result": "Only screenshot coordinate controls are available."}
         if not self.frame_id or args.get("frame_id") != self.frame_id or time.monotonic() - self.frame_at > 30:
@@ -425,6 +447,20 @@ class VioletPhone:
         result = self._call("phone", {"action": action, "args": args})
         return result if isinstance(result, dict) else {"status": "failed"}
 
+    def open_app(self, package: str) -> dict:
+        """Open an app via the lightweight open control packet (no legacy app-screenshot prompt)."""
+        if not self.connected:
+            return {"status": "offline", "reason": "The phone is not connected."}
+        result = self._call("open_app", {"name": package})
+        if not isinstance(result, dict):
+            return {"status": "failed", "reason": f"Could not open {package}."}
+        if result.get("ok") is True or result.get("status") == "opened":
+            return {"status": "opened", "app": package}
+        return {
+            "status": result.get("status") or "failed",
+            "reason": result.get("reason") or result.get("error") or f"Could not open {package}.",
+        }
+
     def apps(self):
         if time.monotonic() - self._apps_at > APPS_TTL_S or not self._apps:
             result = self.call("list_apps")
@@ -439,12 +475,11 @@ class VioletPhone:
 
     def resolve_app(self, name):
         want = str(name or "").strip().casefold()
-        for a in self.apps():
-            if want in (a["packageName"].casefold(), a["label"].casefold()):
-                return a["packageName"], a["label"]
-        for a in self.apps():
-            if want and (want in a["label"].casefold() or a["label"].casefold() in want):
-                return a["packageName"], a["label"]
+        # Never open a sibling on a partial transcript ("Meldne" vs "Meld").
+        matches = [(a["packageName"], a["label"]) for a in self.apps()
+                   if want and want in (a["packageName"].casefold(), a["label"].casefold())]
+        if len(matches) == 1:
+            return matches[0]
         return None, None
 
     def app_label(self, package):
@@ -466,7 +501,8 @@ class VioletPhone:
             self._sessions.pop(name, None)
 
     def capture(self, mode=None):
-        shot = self.call("screenshot", mode=mode) if mode else self.call("screenshot")
+        """Capture the whole paired display via display-grant-aware observation with no legacy fallback."""
+        shot = self.call("screenshot_display")
         return self._decode(shot)
 
     def look(self, view=None, mode=None):

@@ -41,6 +41,7 @@ def main():
         mcp_servers = {}
     violet_mcp = mcp_servers.get("violet")
     turn_count = 0
+    pending_reply = False
 
     for line in sys.stdin:
         line = line.strip()
@@ -56,14 +57,16 @@ def main():
             req = msg.get("request") or {}
             sub = req.get("subtype")
             if sub == "initialize":
-                emit({"type": "system", "subtype": "init", "session_id": "fake-claude-session-1"})
+                late_session = os.environ.get("FAKE_CLAUDE_LATE_SESSION")
+                if not late_session:
+                    emit({"type": "system", "subtype": "init", "session_id": "fake-claude-session-1"})
                 emit({
                     "type": "control_response",
                     "response": {
                         "subtype": "success",
                         "request_id": req_id,
                         "response": {
-                            "session_id": "fake-claude-session-1",
+                            **({} if late_session else {"session_id": "fake-claude-session-1"}),
                             "claude_code_version": "2.1.351-fake",
                             "models": [
                                 {"value": "default", "displayName": "Default", "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
@@ -96,9 +99,17 @@ def main():
                 emit({"type": "control_response", "response": {"subtype": "success", "request_id": req_id, "response": {}}})
             elif sub == "interrupt":
                 emit({"type": "control_response", "response": {"subtype": "success", "request_id": req_id, "response": {}}})
+                if pending_reply:
+                    # Claude can acknowledge interrupt before the old terminal result.
+                    __import__("time").sleep(0.1)
+                    emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "LATE_CANCELLED_REPLY"}}})
+                    emit({"type": "result", "subtype": "success", "is_error": False, "result": "LATE_CANCELLED_REPLY"})
+                    pending_reply = False
             else:
                 emit({"type": "control_response", "response": {"subtype": "error", "request_id": req_id, "error": f"Unknown subtype {sub}"}})
         elif mtype == "user":
+            if os.environ.get("FAKE_CLAUDE_LATE_SESSION"):
+                emit({"type": "system", "subtype": "init", "session_id": "late-claude-session"})
             turn_count += 1
             content = ((msg.get("message") or {}).get("content")) or []
             text = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
@@ -107,6 +118,8 @@ def main():
             if "TRIGGER_ARGV_CHECK" in text:
                 leaked = any("bearer" in a.lower() or "authorization" in a.lower() for a in sys.argv[1:])
                 reply = f"ARGV_CLEAN:{'false' if leaked else 'true'}"
+                if parse_arg("--permission-prompt-tool") != "stdio":
+                    reply = "NO_HOST_PERMISSION_TRANSPORT"
                 emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": reply}}})
                 emit({"type": "result", "subtype": "success", "is_error": False, "result": reply})
                 continue
@@ -114,6 +127,20 @@ def main():
                 reply = f"PID:{os.getpid()} TURNS:{turn_count} TEXT:{text}"
                 emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": reply}}})
                 emit({"type": "result", "subtype": "success", "is_error": False, "result": reply})
+                continue
+            if "TRIGGER_ACTIVE_CHAT" in text:
+                for token in ["one", "two", "three", "four"]:
+                    __import__("time").sleep(0.15)
+                    emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": token}}})
+                emit({"type": "result", "subtype": "success", "is_error": False})
+                emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "orphan"}}})
+                continue
+            if "TRIGGER_PENDING_REPLY" in text:
+                pending_reply = True
+                marker = os.environ.get("FAKE_CLAUDE_SLOW_MARKER")
+                if marker:
+                    with open(marker, "w") as f:
+                        f.write(str(os.getpid()))
                 continue
             if "TRIGGER_SLOW_REPLY" in text:
                 marker = os.environ.get("FAKE_CLAUDE_SLOW_MARKER")

@@ -33,3 +33,5 @@ On November 21, 2026, the Mac flashed slot B once with image `2748c642024e`. The
 | Crash at process entry | Signed candidate `e0414e57` executed an undefined instruction on startup. The Mac reconnected to `52406cf1` in generation 7 and read `Diagnostics fault`. |
 
 After both failures, Runtime and disk reported ready. Radio remained `7427e789` and the committed catalog remained in bank 2. Both recoveries completed without handset input or another flash.
+
+For private G Play trials, `VIOLET_USB_COHERENT_SHOT=1 VIOLET_RELEASE=0` retains a single RGB565 frame for a USB screenshot. Strip zero synchronously copies the runtime's current front surface, and later strips read that retained frame. The ordinary `screenshot[=SCALE]` client needs no changes. The cache has a 60-second lifetime, checks scale and dimensions, and uses at most 2,304,000 bytes (576,000 at the default scale of two). All existing USB access, unlock and protected-screen checks still apply on every strip. The build rejects this option for release images and other boards. Default builds retain their existing behavior.

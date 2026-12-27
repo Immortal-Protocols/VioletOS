@@ -1358,8 +1358,12 @@ impl Runtime {
         let caller = self.caller(i);
         sysui::may(verb, w.next(), &caller)?;
         let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER);
+        let offer = self.setting("agent.offer");
         // (Moto G Pure: the cable can also send the command itself)
-        if sysui::needs_a_hand(line, agent) && (caller.usb || cable_touched(sys::now_ns())) {
+        if sysui::needs_a_hand(line, agent)
+            && (caller.usb || cable_touched(sys::now_ns()))
+            && !sysui::usb_tap_may_accept_app_offer(line, &caller, usb_access(), offer.as_deref())
+        {
             note("refused: the last touch came from the cable");
             return Err("error touch the phone\n");
         }

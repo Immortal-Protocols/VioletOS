@@ -494,9 +494,13 @@ mod root {
     /// The version in the image, where tools/ota_bundle.py finds it.
     #[used]
     static SYSTEM_VERSION_NOTE: [u8; super::ota::NOTE] = super::ota::version_note(SYSTEM_VERSION);
+    /// Whether a release build made the image, where tools/ota_bundle.py finds it.
+    #[used]
+    static FLAVOUR_NOTE: [u8; super::ota::FLAVOUR] = super::ota::flavour_note(RELEASE);
     #[no_mangle]
     unsafe extern "C" fn ota_system_version() -> u32 {
-        // Read through the note so the linker keeps it.
+        // Read through the notes so the linker keeps them.
+        core::ptr::read_volatile(core::ptr::addr_of!(FLAVOUR_NOTE));
         let note = core::ptr::read_volatile(core::ptr::addr_of!(SYSTEM_VERSION_NOTE));
         super::ota::note_version(&note).unwrap_or(SYSTEM_VERSION)
     }

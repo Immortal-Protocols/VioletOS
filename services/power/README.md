@@ -149,6 +149,10 @@ What the CPU's own saving should be, by the vendor's points and not measured: dy
 
 `power` also gives `battery=`: a percentage. In QEMU it is the fixture's. On the handset it is estimated from the cell voltage with a generic lithium-ion curve, uncorrected for load or temperature and not measured on this battery (untested on hardware). `status` is unchanged and still reports millivolts there.
 
+### The GPU of the Moto G Play 2024
+
+Not decided here. Its clock follows the foreground game under a ceiling of the supervisor's ([services/gpu/README.md](../gpu/README.md), "The clock governor"). Power counts its battery readings in a word of the shared page ([telemetry.rs](../../targets/moto-g-play-2024/telemetry.rs)): ten seconds without a new one closes that ceiling.
+
 ## Shared supplies
 
 `policy::Gates` counts the users of a supply, so it is switched on by the first request and off by the last release. `policy::Sequence` is the ordered power-up of masked PMIC fields: it saves what each field held, verifies each write, and restores in reverse, so a rail the bootloader left on stays on. The handset's Wi-Fi rails now run through both, with the same register accesses in the same order as before (a host test records them); that port is untested on hardware. Radio is still the only user, and a repeated enable from it is refused and the rails restored, as before. Camera and Audio still switch their own PMIC fields through the allow-lists in the handset backend.

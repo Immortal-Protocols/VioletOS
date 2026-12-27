@@ -556,11 +556,21 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                         .caption(if !st.screen_pair_ready { "Pair with your Mac first" } else if st.screen_access {
                             "On · Your paired Agent can take screenshots on request"
                         } else {
-                            "Off · Confirm each screenshot on this phone"
+                            "Off · Your paired Agent cannot take screenshots"
                         })
                         .trail(Trail::Switch(if st.screen_access { 1.0 } else { 0.0 })),
                     if st.screen_pair_ready { Act::ScreenAccess(!st.screen_access) } else { Act::None },
                 )]),
+                // where an ordinary app build goes is one choice for the whole handset
+                rows(Some("Installing"), vec![
+                    switch(
+                        "Install apps when ready",
+                        Some("Apps and changes to an app install once built and checked"),
+                        "agentAutoApps",
+                        "on",
+                        "off",
+                    ),
+                ]),
                 rows(Some("Voice replies"), vec![
                     switch(
                         "Speak replies to Mac messages",
@@ -3586,7 +3596,7 @@ mod tests {
             (Page::Colours, &["presets", "ground", "box"]),
             (Page::Display, &["appearance", "theme"]),
             (Page::Home, &["home", "searchBar", "topEdge", "dots", "join", "icons", "motion", "searchMove"]),
-            (Page::Agent, &["agentSpeakMac", "agentLook", "edgeRows"]),
+            (Page::Agent, &["agentAutoApps", "agentSpeakMac", "agentLook", "edgeRows"]),
             (Page::Sound, &["haptics", "reduce"]),
         ];
         for (at, keys) in table {
@@ -3832,16 +3842,39 @@ mod tests {
         assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Pair with your Mac", "Relay"]);
         assert_eq!((&rows[0].1, rows[1].0.value.as_deref()), (&Act::OpenAgent, Some("relay.chariots.sh")));
         assert!(matches!(&parts[2], Part::Rows { label: Some("Screen sharing"), .. }));
-        let Part::Rows { label: voice_label, rows: voice_rows, .. } = &parts[3] else { panic!() };
+        let Part::Rows { label: install_label, rows: install_rows, .. } = &parts[3] else { panic!() };
+        assert_eq!(*install_label, Some("Installing"));
+        assert_eq!(install_rows.len(), 1, "only ordinary app auto-install is exposed; system approval stays intact");
+        assert_eq!(install_rows[0].0.label, "Install apps when ready");
+        assert_eq!(install_rows[0].0.trail, Trail::Switch(1.0), "apps on by default until turned off");
+        assert!(matches!(install_rows[0].1, Act::Switch { key: "agentAutoApps", on: "on", off: "off" }));
+        let Part::Rows { label: voice_label, rows: voice_rows, .. } = &parts[4] else { panic!() };
         assert_eq!(*voice_label, Some("Voice replies"));
         assert_eq!(voice_rows[0].0.label, "Speak replies to Mac messages");
         assert_eq!(voice_rows[0].0.trail, Trail::Switch(0.0), "off by default for new and existing installs");
         assert!(matches!(voice_rows[0].1, Act::Switch { key: "agentSpeakMac", on: "on", off: "off" }));
-        assert!(matches!(&parts[4], Part::Rows { label: Some("Summon"), .. }));
-        assert!(matches!(&parts[5], Part::Rows { label: Some("Voice animation"), .. }));
+        assert!(matches!(&parts[5], Part::Rows { label: Some("Summon"), .. }));
+        assert!(matches!(&parts[6], Part::Rows { label: Some("Voice animation"), .. }));
         let paired = page(Page::Agent, &Status { agent_paired: true, ..st.clone() });
         let Part::Rows { rows, lamps, .. } = &paired[1] else { panic!() };
         assert_eq!((rows[0].0.label.as_str(), lamps[0]), ("Your Mac", Lamp::On));
+        // Flipping the Installing switch updates the real faceplate setting OFF -> ON.
+        let mut menu = Menu::new();
+        menu.open("agent");
+        let (top, _) = menu.window(&st);
+        let list = menu.parts(&st);
+        let (tops, _) = menu.place(&list);
+        let y = top + tops[3] + 24.0;
+        let (_, _, act) = menu.hit(&st, 300.0, y).unwrap();
+        assert_eq!(act, Act::Switch { key: "agentAutoApps", on: "on", off: "off" });
+        use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, y);
+        touch_at(&mut menu, &st, TOUCH_UP, 300.0, y);
+        assert!(fp::look().is("agentAutoApps", "off"), "turned off");
+        touch_at(&mut menu, &st, TOUCH_DOWN, 300.0, y);
+        touch_at(&mut menu, &st, TOUCH_UP, 300.0, y);
+        assert!(fp::look().is("agentAutoApps", "on"), "and on again");
+        look::wear(Settings::default());
         for current in [false, true] {
             let access = page(Page::Agent, &Status { screen_pair_ready: true, screen_access: current, ..st.clone() });
             let Part::Rows { rows, .. } = &access[2] else { panic!() };

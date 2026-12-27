@@ -19,7 +19,9 @@ OUT_DIR="${VIOLET_PREVIEW_DIR:-$REPO_ROOT/build/preview-mac}"
 DERIVED_DATA="${VIOLET_PREVIEW_DERIVED_DATA:-$REPO_ROOT/build/preview-mac-derived}"
 SPM_PACKAGES="${VIOLET_SPM_PACKAGES:-$REPO_ROOT/build/spm-packages}"
 XCODE_CAS="${VIOLET_XCODE_CAS:-$REPO_ROOT/build/xcode-cas}"
-SPARKLE_STAGE="${VIOLET_SPARKLE_STAGE:-$REPO_ROOT/build/sparkle}"
+# Xcode resolves both the framework and license relative to this checkout.
+SPARKLE_STAGE="$REPO_ROOT/build/sparkle"
+SPARKLE_CACHE="${VIOLET_SPARKLE_STAGE:-$SPARKLE_STAGE}"
 CLI_ARCHIVES="${VIOLET_CLI_ARCHIVES:-$REPO_ROOT/build/cli-archives}"
 SHIELD_STAGE="${VIOLET_SHIELD_STAGE:-$REPO_ROOT/build/shield}"
 EMULATOR_CACHE="${VIOLET_EMULATOR_CACHE:-$REPO_ROOT/build/emulator-cache}"
@@ -55,6 +57,11 @@ if [[ ! -f "$EMULATOR_IMAGE_DIR/qemu64.json" ]]; then
   echo "Run 'make qemu-image' or pass --image-dir <path>" >&2
   exit 1
 fi
+if ! cpio -it < "$EMULATOR_IMAGE_DIR/initfs.cpio" 2>/dev/null | grep -qx "bin/python3"; then
+  echo "ERROR: $EMULATOR_IMAGE_DIR/initfs.cpio has no bin/python3: the Preview phone could not run Python apps." >&2
+  echo "Build Python first (VIOLET_ARCH=aarch64 python3 tools/build_python.py python), then make qemu-image." >&2
+  exit 1
+fi
 if [[ "$BUNDLE_TOOLCHAIN" != "0" && ! -e "$TOOLCHAIN_CACHE" ]]; then
   echo "ERROR: Hermetic toolchain cache not found at $TOOLCHAIN_CACHE" >&2
   echo "Run '/usr/bin/python3 $SCRIPT_DIR/bundle_toolchain.py stage' or set VIOLET_TOOLCHAIN_CACHE (or pass VIOLET_BUNDLE_TOOLCHAIN=0 / --no-toolchain)" >&2
@@ -62,7 +69,7 @@ if [[ "$BUNDLE_TOOLCHAIN" != "0" && ! -e "$TOOLCHAIN_CACHE" ]]; then
 fi
 
 echo "Staging pinned Sparkle 2 framework..."
-/usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" stage "$SPARKLE_STAGE" --fetch --tools
+/usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" stage "$SPARKLE_STAGE" --cache-dir "$SPARKLE_CACHE" --fetch --tools
 
 XCODEGEN="${XCODEGEN:-}"
 if [[ -z "$XCODEGEN" ]]; then
@@ -146,6 +153,9 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
   SCAN_ARGS+=(--verify-signed)
 fi
 /usr/bin/python3 "$SCRIPT_DIR/scan_macos_bundle.py" "$OUT_APP" "${SCAN_ARGS[@]}"
+
+# The build, the typecheck and the host tests all pass on an app that ends at launch: start it once.
+/usr/bin/python3 "$SCRIPT_DIR/check_app_starts.py" "$OUT_APP"
 
 PLIST="$OUT_APP/Contents/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"

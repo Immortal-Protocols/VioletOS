@@ -197,7 +197,7 @@ enum { FINGERPRINT = FILES + 1, FP_SLOT_STORAGE = 5,
 // 48 MiB GPU DRAM window; Open Runtime talks to it over OPEN_SLOT_GPU + a
 // 64 KiB shared window for /dev/dri/renderD128 (drm/msm).
 enum { GPU = FINGERPRINT + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
-       GPU_SLOT_NOTE = 3,
+       GPU_SLOT_NOTE = 3, GPU_SLOT_OPEN_WAKE = 4, GPU_TIMER_BADGE = 1u << 25,
        GPU_IRQ_GIC = 209, GPU_IRQ_BADGE = 1u << 24,
        GPU_OPEN_WINDOW = 0x09300000, OPEN_GPU_WINDOW = 0x091d0000,
        GPU_OPEN_PAGES = 16, GPU_MMIO_VA = 0x0a000000, GPU_DRAM_VA = 0x10000000 };
@@ -293,6 +293,9 @@ static void give_time(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep) {
 // The Open Runtime's timer interrupt handler and Touch's (handset), deleted
 // before the system is rebuilt.
 static seL4_CPtr open_timer_handler, touch_irq_handler, gpu_irq_handler;
+#ifdef VIOLET_FOGONA
+static seL4_CPtr gpu_timer_note;
+#endif
 // The supervisor's heartbeat, in the last word of Touch's ring page (mapped
 // here at 0x0970a000 while it exists): counted on every health tick, and
 // Touch kicks the SoC watchdog only while it moves (platform/sel4/include/
@@ -311,7 +314,7 @@ enum { TOUCH_GIC_IRQ = 33, TOUCH_EVENT_PRIORITY = 151, TOUCH_RING_VA = 0x0c0e000
 enum { TOUCH_GIC_IRQ = 203, TOUCH_EVENT_PRIORITY = OPEN_EVENT_PRIORITY };
 #endif
 enum { TOUCH_IRQ_BADGE = 1u << 20, OPEN_TOUCH_BADGE = 1u << 26,
-       OPEN_SHM_BADGE = 1u << 25,
+       OPEN_SHM_BADGE = 1u << 25, OPEN_GPU_BADGE = 1u << 24,
        TOUCH_SLOT_IRQ = 9, TOUCH_SLOT_OPEN = 10, TOUCH_SLOT_TCB = 11,
        TOUCH_SLOT_SHM_WAKE = 12 };
 static struct process procs[TOTAL];
@@ -754,9 +757,10 @@ static void prepare_process(unsigned id) {
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
   } else if (id == BT) {
     // Its stack is the heap section's last 64 KiB (above).
-  } else if (id == FINGERPRINT || id == DISPLAY) {
-    // Display's AArch64 overlay painting can exceed two pages. Keep a
-    // guard page below the enlarged stack, like the other private stacks.
+  } else if (id == FINGERPRINT || id == DISPLAY || id == FILES) {
+    // Display overlay painting and Files' directory merge/sort need more
+    // than two pages. Files' main/file frames alone use about 5 KiB; keep
+    // room for bounded sorting recursion and a guard page below the stack.
     for (unsigned i = 1; i <= 4; i++)
       private_page(p, stack_top(id) - i * PAGE, 0, 0, false);
   } else {
@@ -1552,8 +1556,14 @@ static seL4_CPtr spare_section(void) {
 // sections on AArch32; at 0x08000000 and 0x08800000 in the Open Runtime,
 // 0x0a200000 and 0x0aa00000 in Display. Device memory is not cleared: the
 // Open Runtime clears its first frame before it shows anything.
+// The Moto G Play 2024 maps all of the 16 MiB: it has three surfaces there,
+// 0, 6 and 11 MiB in (sys.rs FRAMEBUFFER..2, services/display/process.rs).
 enum { OPEN_SURFACE_VA = 0x08000000, DISPLAY_SURFACE_VA = 0x0a200000, SURFACE_STEP = 0x00800000,
+#ifdef VIOLET_FOGONA
+       SURFACE_BYTES = SURFACE_STEP };
+#else
        SURFACE_BYTES = 720 * 1600 * 4 + 4096 };
+#endif
 #ifdef VIOLET_FOGONA
 enum { FG_VA_OPEN_SURF_BASE = 0x10000000u };
 static volatile unsigned fg_open_surf_mapped;
@@ -1811,6 +1821,11 @@ static void open_runtime(void) {
     grant(&procs[DISPLAY].task, DISPLAY_SLOT_OPEN_WAKE, wake, OPEN_TOUCH_BADGE, false);
     display_open_wake_granted = true;
   }
+  // The GPU service says here that a draw it answered at the kick has ended.
+  // Write only: not grant(), whose GrantReply a signal has no use for.
+  if (procs[GPU].task.pd)
+    check(seL4_CNode_Mint(procs[GPU].task.caps, GPU_SLOT_OPEN_WAKE, CAP_BITS, seL4_CapInitThreadCNode, wake,
+                          SEL4_DEPTH, seL4_CanWrite, OPEN_GPU_BADGE));
 #endif
 #if defined(VIOLET_MOTO) || defined(VIOLET_FOGONA) || (defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA) && VM_AARCH64 && !defined(VIOLET_TEST_ISOLATION))
   // Touch interrupts (services/touch/events.c): the controller's interrupt line
@@ -1900,7 +1915,7 @@ static void open_runtime(void) {
 #endif
   // The apps' kernel memory is the process manager's; the Open Runtime keeps
   // a little for its own objects. On Fogona, place PROCMGR's pool/view page
-  // tables (~5 MiB for the 2 GiB pool) in a separate 8 MiB untyped so all
+  // tables (~7.5 MiB for the 2 GiB pool) in a separate 8 MiB untyped so all
   // 64 MiB of PM_SLOT_KERNEL stays aligned (16 x 4 MiB), then add 32 + 16 + 16
   // MiB of spare untypeds (strictly never from shared `ram`) for 32 x 4 MiB
   // total app kernel slices.
@@ -2462,6 +2477,7 @@ static void wire(void) {
     check(seL4_TCB_SetPriority(procs[GPU].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
 #ifdef VIOLET_FOGONA
     seL4_CPtr gpu_note = create(ram, seL4_NotificationObject);
+    gpu_timer_note = 0;
     seL4_CPtr gpu_badged = next_slot++, gpu_irq = next_slot++;
     check(seL4_CNode_Mint(seL4_CapInitThreadCNode, gpu_badged, SEL4_DEPTH,
                           seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH,
@@ -2484,6 +2500,11 @@ static void wire(void) {
                               seL4_CapInitThreadCNode, gpu_irq, SEL4_DEPTH, seL4_AllRights));
         check(seL4_CNode_Copy(procs[GPU].task.caps, GPU_SLOT_NOTE, CAP_BITS,
                               seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH, seL4_CanRead));
+        // Timer fallback and IRQs wake the same bound notification. The short
+        // deadline remains urgent during suspend; no new timer authority.
+        check(seL4_CNode_Copy(procs[GPU].task.caps, TK_WAIT_SLOT, CAP_BITS,
+                              seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH, seL4_CanRead));
+        gpu_timer_note = tk_mint(gpu_note, seL4_AllRights, GPU_TIMER_BADGE);
       }
     }
 #endif
@@ -3136,6 +3157,20 @@ static bool files_warm_restart(void) {
   seL4_UserContext regs = {.pc = BASE, .sp = stack_top(FILES), .VM_ARG0 = FILES};
   return !seL4_TCB_WriteRegisters(procs[FILES].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
 }
+// Fault containment for the GPU service (services/gpu/process.rs), under the
+// same bounded limits (open_recover.h): on warm restart it halts and isolates
+// any in-flight GPU work, resets and proves the hardware at 320 MHz, wipes
+// stale private tables, replies OFFLINE to any caller that was blocked when
+// it faulted, and wakes Open Runtime. Past the limits a GPU fault falls
+// through to full system rewire so callers cannot deadlock.
+static struct open_warm gpu_warm;
+static bool gpu_warm_restart(void) {
+  if (!procs[GPU].task.thread ||
+      !open_warm_allowed(&gpu_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
+    return false;
+  seL4_UserContext regs = {.pc = BASE, .sp = stack_top(GPU), .VM_ARG0 = GPU};
+  return !seL4_TCB_WriteRegisters(procs[GPU].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+}
 static unsigned stalled(unsigned timeout) {
   unsigned long long now64 = ticks64();
   unsigned now = (unsigned)now64;
@@ -3740,10 +3775,17 @@ void root_main(seL4_BootInfo *bi) {
                                   sizeof(regs) / sizeof(seL4_Word), &regs));
 #else
     for (unsigned i = RUNTIME; i < COUNT; i++)
-      if (i <= PACKAGES && procs[i].package)
+      if (i <= PACKAGES && procs[i].package) {
+#if defined(VIOLET_FOGONA) && FG_USB_TEST_IMAGE
+        if (fg_test_skips(i)) continue;
+#endif
         start(i);
+      }
     for (unsigned w = FIRST_WORKER; w < TOTAL; w++)
       if (procs[w].package) {
+#if defined(VIOLET_FOGONA) && FG_USB_TEST_IMAGE
+        if (fg_test_skips(w)) continue;
+#endif
 #ifdef VIOLET_FOGONA
         fg_started_mask |= 1u << w;
 #endif
@@ -3773,6 +3815,9 @@ void root_main(seL4_BootInfo *bi) {
       watch_self(WATCH_WAIT, 0, 0);
       seL4_MessageInfo_t msg = timekeeper_receive(life, &badge);
       open_faulted = badge == 16 + OPEN_RT; // a fault message, not the stall check below
+#if defined(VIOLET_FOGONA) && FG_USB_TEST_IMAGE
+      fg_test_note = (fg_test_note + 0x10000u) & 0xffff0000u | ((unsigned)badge & 0xffffu);
+#endif
       watch_self(WATCH_SERVE, (unsigned)badge, badge ? seL4_GetMR(0) << 24 | (seL4_GetMR(1) & 0xffff) << 8 | (seL4_GetMR(2) & 0xff) : 0);
 #ifdef VIOLET_MOTO
       if (usb_trial_bytes && ticks64() >= usb_deadline) {
@@ -3784,6 +3829,12 @@ void root_main(seL4_BootInfo *bi) {
       if (!badge) {
 #ifdef VIOLET_FOGONA
         fogona_watchdog_tick();
+#if FG_USB_TEST_IMAGE
+        if (fg_test_rewire & FG_TEST_REWIRE_NOW) {
+          fg_test_rewire &= ~FG_TEST_REWIRE_NOW;
+          break;
+        }
+#endif
 #endif
 #ifdef VIOLET_MOTO
         // Never 0, which Touch reads as no heartbeat at all.
@@ -3893,6 +3944,7 @@ void root_main(seL4_BootInfo *bi) {
         // So does the Bluetooth service.
         if (badge == 16 + BT && bt_warm_restart()) continue;
         if (badge == 16 + FILES && files_warm_restart()) continue;
+        if (badge == 16 + GPU && gpu_warm_restart()) continue;
 #ifdef VIOLET_TEST_ISOLATION
         if (seL4_MessageInfo_get_label(msg) == seL4_Fault_VMFault &&
             seL4_GetMR(1) == report[0])

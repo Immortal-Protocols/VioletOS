@@ -318,6 +318,33 @@ pub fn needs_a_hand(line: &str, agent: bool) -> bool {
     }
 }
 
+/// True when `agent.offer` is an ordinary app install card (never OS, mixed, unknown, or empty).
+pub fn is_ordinary_app_offer(offer: Option<&str>) -> bool {
+    let Some(raw) = offer.map(str::trim) else { return false };
+    let mut parts = raw.splitn(4, '|');
+    let Some("app") = parts.next() else { return false };
+    let Some(state) = parts.next() else { return false };
+    let Some(_) = parts.next().and_then(|p| p.parse::<u8>().ok()).filter(|&p| p <= 100) else { return false };
+    let Some(_) = parts.next().map(str::trim).filter(|t| !t.is_empty() && *t != "-") else { return false };
+    matches!(state, "building" | "ready" | "failed")
+}
+
+/// True when Home's `set agent.cmd <tok>:offer_accept` is accepting a pending ordinary app
+/// install card while existing USB access is enabled (never `offer_try`, never OS/mixed/unknown,
+/// and never Moto G Pure's direct cable `@sys`).
+pub fn usb_tap_may_accept_app_offer(line: &str, c: &Caller, usb_on: bool, pending_offer: Option<&str>) -> bool {
+    if !usb_on || c.usb || !c.home || !c.front || c.locked || c.covered {
+        return false;
+    }
+    let mut w = line.split_whitespace();
+    let is_accept = matches!(
+        (w.next(), w.next(), w.next(), w.next()),
+        (Some("set"), Some("agent.cmd"), Some(value), None)
+            if value.split_once(':').is_some_and(|(tok, verb)| !tok.is_empty() && verb == "offer_accept")
+    );
+    is_accept && is_ordinary_app_offer(pending_offer)
+}
+
 // ---- notifications ----
 
 #[derive(Default)]
@@ -463,6 +490,7 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
     let rule = match (verb, arg) {
         // Where the agent connects: the developer or a system app only.
         ("set", Some("relay" | "stun")) => SYSTEM | USB,
+        ("set", Some("agent.offer")) => return if c.opener && !c.home && !c.usb { Ok(()) } else { Err("error not allowed\n") },
         ("set", Some("fp.unlock")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(()) } else { Err("error not allowed\n") },
         ("set", _) => FRONT | SYSTEM | USB,
         // Power off (power.rs): from the app on screen, never past the lock screen.

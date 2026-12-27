@@ -218,6 +218,22 @@ pub fn paced() {
     PACED.store(true, Relaxed);
 }
 
+/// End any movement currently tracked by the frame meter (e.g. on `FOCUS_LOST`), flushing
+/// its report now and clearing the last-frame timestamp so the next frame after returning
+/// never reports a stale pre-focus movement or joins across a non-motion boundary.
+pub fn end_movement() {
+    PACED.store(false, Relaxed);
+    {
+        let mut g = grid();
+        g.last = 0;
+        g.claim = 0;
+    }
+    if let Ok(mut m) = METER.lock() {
+        report(&mut m);
+        m.since = None;
+    }
+}
+
 static PACED: AtomicBool = AtomicBool::new(false);
 
 /// A frame (or a part of one) was shown now.
@@ -700,6 +716,35 @@ mod tests {
         p.skip_frame(now_spin);
         let w_after_skip = p.due(info2, now_spin + 400);
         assert!(w_after_skip >= Duration::from_micros(10_000), "must not spin at Duration::ZERO after skip: {w_after_skip:?}");
+    }
+
+    #[test]
+    fn end_movement_resets_grid_and_clears_buffered_gaps() {
+        let mut g = Grid::NEW;
+        assert_eq!(g.presented(10_000_000, false), Shown::First);
+        assert_eq!(g.presented(26_667_000, false), Shown::Gap(16_667_000));
+        // Paced frame clears `last` and `claim`, so a subsequent frame starts fresh
+        // instead of measuring an idle gap (e.g. 59 ms) from an earlier status redraw.
+        assert_eq!(g.presented(40_000_000, true), Shown::Paced);
+        assert_eq!(g.presented(99_000_000, false), Shown::First);
+
+        // `end_movement()` flushes/clears METER and resets GRID so a pre-FOCUS_LOST
+        // movement is not held until FOCUS_GAINED and no stale gap is joined.
+        {
+            let mut m = METER.lock().unwrap_or_else(|e| e.into_inner());
+            m.gaps.clear();
+            m.late.clear();
+            m.gaps.extend_from_slice(&[16_700, 16_700]);
+        }
+        end_movement();
+        {
+            let m = METER.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(m.gaps.is_empty(), "end_movement must clear buffered gaps");
+            assert!(m.since.is_none(), "end_movement must clear movement start");
+        }
+        let g_after = *grid();
+        assert_eq!(g_after.last, 0);
+        assert_eq!(g_after.claim, 0);
     }
 }
 
