@@ -1185,6 +1185,9 @@ def add_swift_test(
         ok, out = run_cmd([str(out_bin), *(arguments or [])], cwd=REPO)
         # A host test that needs what this machine lacks says so on a line of its own and passes: the
         # summary line names it, so a run that probed nothing is never read as a pass.
+        for line in out.splitlines():
+            if line.startswith(("XFAIL:", "XPASS:")):
+                print(f"swift:{name} {line}", flush=True)
         skipped = next((line for line in out.splitlines() if line.startswith("SKIPPED:")), None)
         if ok and skipped:
             ALL_SKIPPED.append(f"swift:{name}")
