@@ -1,9 +1,9 @@
 import Foundation
 import CryptoKit
 
-/// Normal app transport for verified device VBDL builds. This is not build
-/// provenance: a producer must supply a proof from its trusted release completion.
-/// No current importer/sidecar/extension is allowed to mint that authority.
+/// Streamed app transport. Existing archives require their verified device build.
+/// Ordinary programs are validated by the install pipeline before this host
+/// packages their exact bytes. A filename or an imported sidecar is never proof.
 enum AppBundleDelivery {
     static let magic = Data("VBDL1\0\0\0".utf8)
     static let maxBytes = 512 << 20 // existing runtime bundle limit, not ordinary program limit
@@ -31,7 +31,7 @@ enum AppBundleDelivery {
         // Deliberately no path, .vbdl extension, AArch64-only or receipt-label fallback.
         guard let proof else { throw Failure.missingProvenance }
         guard package.range(of: "^[a-z0-9_-]{1,12}$", options: .regularExpression) != nil else { throw Failure.wrongIdentity }
-        guard proof.package == package, proof.profile == "release", proof.architecture == "aarch64",
+        guard proof.package == package, proof.profile == "release", ["aarch64", "aarch32"].contains(proof.architecture),
               proof.artifactSHA256 == hash(data) else { throw Failure.wrongIdentity }
         guard supportsStreaming else { throw Failure.unsupportedPhone }
         guard data.count >= 64, data.count <= maxBytes, data.starts(with: magic), piece > 0, piece <= maxPiece else { throw Failure.invalidBundle }
@@ -49,6 +49,22 @@ enum AppBundleDelivery {
                   u32(52) == 32 * ((data.count - payload) / 65_536) else { throw Failure.invalidBundle }
         }
         return Stream(bytes: data, piece: piece)
+    }
+
+    /// Package an ordinary program only after the install pipeline has checked
+    /// its architecture and VMF1 manifest. Keep the compiler output unchanged:
+    /// this archive is transport/storage, not a new source build.
+    static func packageProgram(_ data: Data, package: String, architecture: String) throws
+        -> (archive: Data, proof: VerifiedDeviceBuild) {
+        let isELF = data.count >= 52 && data.starts(with: Data([127, 69, 76, 70])) && data[5] == 1 && data[19] == 0 &&
+            ((architecture == "aarch64" && data[4] == 2 && data[18] == 183) ||
+             (architecture == "aarch32" && data[4] == 1 && data[18] == 40))
+        guard ["aarch64", "aarch32"].contains(architecture), isELF || data.starts(with: Data("#!/bin/python3\n".utf8)) else {
+            throw Failure.wrongIdentity
+        }
+        let archive = try EmulatorVBDL1.packSingleApp(name: package, binaryData: data)
+        guard archive.count <= maxBytes else { throw Failure.invalidBundle }
+        return (archive, .init(package: package, artifactSHA256: hash(archive), architecture: architecture, profile: "release"))
     }
 
     /// Send four sequential chunks as one bounded burst. The next burst waits

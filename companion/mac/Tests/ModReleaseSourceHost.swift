@@ -55,6 +55,10 @@ final class ModReleaseProtocol: URLProtocol {
         precondition(verified.revision == sha && verified.release == "v2" && verified.repository == repo)
         precondition(fm.fileExists(atPath: verified.folder.appendingPathComponent("src/main.rs").path))
         precondition(!ModReleaseProtocol.paths.contains { $0.contains("refs/heads") })
+        let wrapped = try EmulatorVBDL1.packSingleApp(name: app.package, binaryData: elf)
+        let wrappedSource = try await GitHubApps.modSource(app, installedDigest: ModSourceIdentity.hash(wrapped), workspace: root,
+                                                         sourceHelper: helper, session: session)
+        precondition(wrappedSource.revision == verified.revision && wrappedSource.artifactDigest == ModSourceIdentity.hash(wrapped))
         // A stale catalog/receipt must fail before consulting source or tag metadata.
         ModReleaseProtocol.paths = []
         do {
@@ -79,6 +83,10 @@ final class ModReleaseProtocol: URLProtocol {
         ModReleaseProtocol.replies["https://codeload.github.com/owner/game/tar.gz/\(sha)"] = try pack(["main.py": python])
         let py = try await GitHubApps.modSource(app, installedDigest: ModSourceIdentity.hash(Data(python.utf8)), workspace: root, sourceHelper: helper, session: session)
         precondition(try! String(contentsOf: py.folder.appendingPathComponent("main.py"), encoding: .utf8) == python)
+        let wrappedPython = try EmulatorVBDL1.packSingleApp(name: app.package, binaryData: Data(python.utf8))
+        let bundledPy = try await GitHubApps.modSource(app, installedDigest: ModSourceIdentity.hash(wrappedPython), workspace: root,
+                                                     sourceHelper: helper, session: session)
+        precondition(bundledPy.artifactDigest == ModSourceIdentity.hash(wrappedPython))
         ModReleaseProtocol.replies["https://codeload.github.com/owner/game/tar.gz/\(sha)"] = rust
         do {
             _ = try await GitHubApps.modSource(app, installedDigest: ModSourceIdentity.hash(Data(python.utf8)), workspace: root, sourceHelper: helper, session: session)

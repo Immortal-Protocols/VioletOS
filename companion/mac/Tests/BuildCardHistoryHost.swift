@@ -84,6 +84,7 @@ import Foundation
         try check(vmfReceipt.twinProgramSHA256 != vmfReceipt.artifactSHA256, "receipt keeps full artifact and mounted identity distinct")
         var legacyJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(vmfReceipt)) as! [String: Any]
         legacyJSON.removeValue(forKey: "twinProgramSHA256")
+        legacyJSON.removeValue(forKey: "phoneBundleSHA256")
         let legacyReceipt = try JSONDecoder().decode(BuildCardHistory.Receipt.self, from: JSONSerialization.data(withJSONObject: legacyJSON))
         try check(legacyReceipt.twinProgramSHA256 == nil && legacyReceipt.artifactSHA256 == vmfReceipt.artifactSHA256,
             "legacy receipt decodes without inventing a mounted digest")
@@ -91,6 +92,19 @@ import Foundation
         let twinHash = vmfReceipt.twinProgramSHA256!
         try check(try helper.installedVoiceProject(package: vmfProject.packageName, phone: "phone", digest: twinHash, confirmedPromotion: false)?.id == vmfProject.id,
             "mounted program digest resolves only the acknowledged exact current project")
+        let phoneBundle = try EmulatorVBDL1.packSingleApp(name: vmfProject.packageName, binaryData: Data(contentsOf: vmfArtifact))
+        try check(vmfReceipt.phoneBundleSHA256 == AppBundleDelivery.hash(phoneBundle), "receipt binds deterministic phone bundle")
+        var oldJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(vmfReceipt)) as! [String: Any]
+        oldJSON.removeValue(forKey: "phoneBundleSHA256")
+        let oldFile = root.appendingPathComponent("project-history/builds/" + vmfID.uuidString.lowercased() + ".json")
+        try JSONSerialization.data(withJSONObject: oldJSON).write(to: oldFile, options: .atomic)
+        try helper.recordInstalled(buildID: vmfID, device: "phone", artifact: envelope)
+        let updated = try JSONDecoder().decode(BuildCardHistory.Receipt.self, from: Data(contentsOf: oldFile))
+        try check(updated.phoneBundleSHA256 == AppBundleDelivery.hash(phoneBundle) && updated.artifactSHA256 == vmfReceipt.artifactSHA256,
+            "resending an older build adds bundle identity without changing source or compiler digest")
+        try check(try helper.installedVoiceProject(package: vmfProject.packageName, phone: "phone",
+            digest: AppBundleDelivery.hash(phoneBundle), confirmedPromotion: false)?.id == vmfProject.id,
+            "bundled phone install retains exact project identity")
         try rejected("full envelope digest was accepted as mounted identity") {
             _ = try helper.installedVoiceProject(package: vmfProject.packageName, phone: "phone", digest: vmfReceipt.artifactSHA256, confirmedPromotion: false)
         }
