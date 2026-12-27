@@ -31,7 +31,7 @@ enum GitHubApps {
     static func modSource(_ app: DirectoryApp, installedDigest: String? = nil,
                           workspace: URL, sourceHelper: URL, session: URLSession = .shared) async throws -> ModInput {
         guard let repo = repoName(app.repo), let release = app.release,
-              AppDirectory.isCompatibleRelease(release, repo: repo, package: app.package),
+              AppDirectory.isCompatibleRelease(release, repo: repo, package: app.package, forInstalledMod: installedDigest != nil),
               let tag = ModSourceIdentity.releaseTag(url: release.url, repository: repo) else {
             throw ModSourceIdentity.Failure.unverifiableRelease
         }
@@ -43,7 +43,14 @@ enum GitHubApps {
               let program = BuildCardSource.twinProgramBytes(raw: artifact) else {
             throw ModSourceIdentity.Failure.unverifiableRelease
         }
-        try ReleasedAppDownload.validate(artifact, expectedSize: release.size, python: release.architecture == "python")
+        // No execution or installation here. Match the whole archive against the phone.
+        if release.url.pathExtension == "vbdl" {
+            guard installedDigest != nil, artifact.count >= 64, artifact.starts(with: Data("VBDL1\0\0\0".utf8)) else {
+                throw ModSourceIdentity.Failure.unverifiableRelease
+            }
+        } else {
+            try ReleasedAppDownload.validate(artifact, expectedSize: release.size, python: release.architecture == "python")
+        }
         let digest = ModSourceIdentity.hash(program)
         try ModSourceIdentity.verify(installedDigest: installedDigest, artifactDigest: digest)
         let revision = try await releaseRevision(repository: repo, tag: tag, session: session)

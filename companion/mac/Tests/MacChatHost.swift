@@ -1140,7 +1140,7 @@ enum MacChatHost {
     }
 
     private static func voiceBuilds() {
-        for local in [false, true] {
+        for (local, phone, mod) in [(false, nil as String?, false), (false, "h", false), (false, "h", true), (true, nil, false)] {
             let p = Places()
             p.workspace = AgentIsolation.macBuildsDirectory(support: home).appendingPathComponent("testVoiceWorkspace")
             p.alsoHandset = true
@@ -1149,12 +1149,13 @@ enum MacChatHost {
             var results = [String]()
             let bridge = MacVoiceBuild(chat: c, progress: { _, _ in }, finish: { _, status, _ in results.append(status) })
             let request = local ? "Build a tic-tac-toe app" : "Build a sample chopper app"
-            c.appendHeard(user: true, text: request, from: nil)
-            bridge.start(7, request: request)
-            bridge.start(7, request: request)
-            same(c.builds.count, 1, "one card per spoken request")
+            c.appendHeard(user: true, text: request, from: phone)
+            let target: MacChat.VoiceProject? = mod ? (UUID(), "modexample", p.workspace!, "originalapp") : nil
+            bridge.start(7, request: request, phone: phone, target: target)
+            bridge.start(7, request: request, phone: phone, target: target)
+            same(c.builds.count, local ? 1 : 0, "only local voice starts a separate writer")
             same(c.lines.count, 1, "speech is recorded only once")
-            check(c.builds[0].previewOnly && c.builds[0].local == local, "current model, Preview only")
+            if local { check(c.builds[0].previewOnly && c.builds[0].local, "local Preview only") }
             bridge.cancel(8)
             if local {
                 wait("local voice writer") { p.local.count == 1 }
@@ -1164,7 +1165,16 @@ enum MacChatHost {
                 wait("voice completed") { results == ["done"] }
                 check(p.handset.asked.isEmpty, "no physical install")
             } else {
-                wait("ChatGPT voice writer") { c.builds.first?.code.contains("import violet") == true }
+                wait("voice entered ChatGPT chat") { c.streaming?.contains("import violet") == true }
+                if let target {
+                    check(asked().contains { $0.contains(target.project.uuidString) && $0.contains(target.package) && $0.contains(target.original) && $0.contains(target.folder.path) }, "voice mod uses the verified private copy")
+                }
+                bridge.update(7, instruction: "voice correction")
+                _ = c.send("typed correction")
+                wait("both updates steer chat") {
+                    asked().contains { $0.contains(" steer ") && $0.contains("voice correction") } &&
+                    asked().contains { $0.contains(" steer ") && $0.contains("typed correction") }
+                }
                 bridge.cancel(7)
                 wait("cancelled") { results == ["cancelled"] }
             }
@@ -1942,7 +1952,7 @@ enum MacChatHost {
                 record("\(p["model"] ?? "") \(whole)")
                 reply(["turn": ["id": "u\(n)"]])
                 note("turn/started", ["turn": ["id": "u\(n)"]])
-                if text.hasPrefix("Write this app: Sample Chopper.") {
+                if text.hasPrefix("Write this app: Sample Chopper.") || text.contains("Build a sample chopper app") {
                     note("item/agentMessage/delta", ["itemId": "writer", "delta": "import violet"])
                     continue
                 }

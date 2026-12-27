@@ -84,6 +84,7 @@ struct QueuedMessage: Identifiable, Equatable {
     var via = "mac"
     var from: String? = nil
     var mid: String? = nil
+    var alreadyHeard = false
 }
 
 extension RangeReplaceableCollection where Self: BidirectionalCollection {

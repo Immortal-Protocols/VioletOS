@@ -92,7 +92,12 @@ struct ChatLock: Equatable {
     }
 
     /// What the chat is told of the commands it has, so that it does not reach for ones that are not there.
-    static let commands = "Your commands run without the network and with the system's own tools only: grep, sed, awk, perl, python3 and git are there; rg, node, cargo, Homebrew and xcrun are not. Search with grep, script with python3, keep temporary files under $TMPDIR, and build only with the emulator tools."
+    static let onlineChat = ProcessInfo.processInfo.environment["VIOLET_QA_ONLINE_CHAT"] == "1"
+    var networkEnabled: Bool { id == "violet_chat" && Self.onlineChat }
+    static func commandInfo(direct: Bool) -> String {
+        let access = direct && onlineChat ? "with network access" : "without the network"
+        return "Your commands run \(access) and with the system's own tools only: grep, sed, awk, perl, python3 and git are there; rg, node, cargo, Homebrew and xcrun are not. Search with grep, script with python3, keep temporary files under $TMPDIR, and build only with the emulator tools."
+    }
 
     let id: String
     /// what a rule names, and what it grants: "read", "write" or "deny"
@@ -128,7 +133,7 @@ struct ChatLock: Equatable {
     /// leaves out. Nothing of the owner's is in them.
     static let systemLibraries = ["/System/Library/Perl", "/System/Library/Frameworks/Ruby.framework", "/Library/Ruby"]
 
-    /// The typed chat: its own folders, the system files a command needs to start, no network. `closed` are
+    /// The typed chat: its own folders, the system files a command needs to start, offline by default. `closed` are
     /// the app's own folder and the one that holds the sign-in: they stay closed even when a developer keeps
     /// them inside the source the chat works on, and only the chat's three folders in them are opened again.
     /// `temp` is this user's temporary folder, which stays closed to it too.
@@ -296,7 +301,7 @@ struct ChatLock: Equatable {
     var arguments: [String] {
         let listed = rules.keys.sorted().map { "\(Self.quoted($0)) = \(Self.quoted(rules[$0]!))" }.joined(separator: ", ")
         return ["--strict-config", "-c", "default_permissions=\(Self.quoted(id))",
-                "-c", "permissions.\(id)={ filesystem = { \(listed) }, network = { enabled = false } }"]
+                "-c", "permissions.\(id)={ filesystem = { \(listed) }, network = { enabled = \(networkEnabled) } }"]
             + without.flatMap { ["-c", "features.\($0)=false"] }
             + settings.keys.sorted().flatMap { ["-c", "\($0)=\(settings[$0]!.written)"] }
     }
@@ -326,7 +331,7 @@ struct ChatLock: Equatable {
             && fields["sandbox_mode"] == nil && fields["sandbox_workspace_write"] == nil && fields["profile"] == nil
             && Set(profile.keys) == ["filesystem", "network"]
             && set(profile["filesystem"]) as? [String: String] == rules
-            && set(profile["network"]) as? [String: Bool] == ["enabled": false]
+            && set(profile["network"]) as? [String: Bool] == ["enabled": networkEnabled]
             && without.allSatisfy { features[$0] as? Bool == false }
             && settings.allSatisfy { name, setting in
                 var value: Any? = fields
