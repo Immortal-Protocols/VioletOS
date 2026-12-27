@@ -364,7 +364,7 @@ struct DirectorySelection: Codable {
     }
     static func key(_ value: String) -> String { value.lowercased().replacingOccurrences(of: "&", with: "and").filter { $0.isLetter || $0.isNumber } }
     func apply(_ apps: [DirectoryApp]) -> [DirectoryApp] {
-        entries.compactMap { entry in
+        let featured: [DirectoryApp] = entries.compactMap { entry in
             if builtIns != nil && Self.systemPackages.contains(entry.package) { return nil }
             if entry.owner == "Leanderlorenzo", entry.kind == .games,
                ["madmax", "roadkill"].contains(entry.package) {
@@ -395,6 +395,14 @@ struct DirectorySelection: Codable {
             app.title = entry.title
             app.kind = entry.kind
             return app
+        }
+        // Keep curated names, order and Mac editions. Reserve their package
+        // identities so another publisher cannot claim an existing tile.
+        let reserved = Set(entries.map(\.package) + featured.map(\.package))
+        return featured + apps.filter { app in
+            guard let release = app.release, !reserved.contains(app.package) else { return false }
+            return AppDirectory.isCompatibleRelease(release, repo: app.repo, package: app.package)
+                && (builtIns == nil || !Self.systemPackages.contains(app.package))
         }
     }
     static func load(beside cache: URL?, bundled: URL? = Bundle.main.url(forResource: "catalog-selection", withExtension: "json")) -> DirectorySelection? {
