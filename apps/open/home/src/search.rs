@@ -160,12 +160,14 @@ impl Target {
         Some(Self { name: app.name.clone(), page, note })
     }
 
-    pub fn open(&self, origin: Option<violet::Rect>, sys: impl FnMut(&str) -> String) -> String {
-        self.open_at(Path::new(note_search::REQUEST), origin, sys)
+    pub fn open(&self, apps: &[App], origin: Option<violet::Rect>, sys: impl FnMut(&str) -> String) -> String {
+        self.open_at(Path::new(note_search::REQUEST), apps, origin, sys)
     }
 
-    fn open_at(&self, request: &Path, origin: Option<violet::Rect>, mut sys: impl FnMut(&str) -> String) -> String {
+    fn open_at(&self, request: &Path, apps: &[App], origin: Option<violet::Rect>, mut sys: impl FnMut(&str) -> String) -> String {
         if let Some(note) = self.note {
+            // Notes can leave the visible catalog while the drawer closes.
+            if !apps.iter().any(|a| a.name == self.name) { return "error Notes unavailable".into(); }
             let bytes = serde_json::to_vec(&note).unwrap();
             if note_search::replace(request, &request.with_extension("new"), &bytes).is_err() {
                 let _ = std::fs::remove_file(request);
@@ -248,7 +250,7 @@ mod tests {
             let id = rank(&apps, &names, &notes, q, 8)[0];
             let target = Target::resolve(&apps, &notes, id).unwrap();
             let mut calls = vec![];
-            assert_eq!(target.open(None, |cmd| { calls.push(cmd.to_string()); "ok".into() }), "ok");
+            assert_eq!(target.open(&apps, None, |cmd| { calls.push(cmd.to_string()); "ok".into() }), "ok");
             assert_eq!(calls, expected);
         }
         assert!(rank(&apps[..1], &names, &notes, "wifi", 8).is_empty());
@@ -257,13 +259,14 @@ mod tests {
 
     #[test]
     fn failed_navigation_stops_and_failed_launch_clears_the_page_hint() {
-        let target = Target::resolve(&[app("settings", "Settings")], &NoteIndex::default(), ui::FIXED).unwrap();
+        let apps = [app("settings", "Settings")];
+        let target = Target::resolve(&apps, &NoteIndex::default(), ui::FIXED).unwrap();
         let mut calls = vec![];
-        let reply = target.open(None, |cmd| { calls.push(cmd.to_string()); "error".into() });
+        let reply = target.open(&apps, None, |cmd| { calls.push(cmd.to_string()); "error".into() });
         assert_eq!(reply, "error");
         assert_eq!(calls, ["set ui.settings wifi"]);
         calls.clear();
-        let reply = target.open(Some(violet::Rect::new(1, 2, 11, 22)), |cmd| {
+        let reply = target.open(&apps, Some(violet::Rect::new(1, 2, 11, 22)), |cmd| {
             calls.push(cmd.to_string());
             if cmd.starts_with("open ") { "error".into() } else { "ok".into() }
         });
@@ -298,9 +301,10 @@ mod tests {
         let target = Target::resolve(&apps, &notes, FIRST_NOTE).unwrap();
         drop(notes);
         let request = std::env::temp_dir().join(format!(".notes-open-{}", std::process::id()));
+        let refreshed = [app("maps", "Maps"), app("notes", "Notes")];
         for reply in ["ok", "error unavailable"] {
             let mut calls = vec![];
-            let answer = target.open_at(&request, None, |cmd| {
+            let answer = target.open_at(&request, &refreshed, None, |cmd| {
                 calls.push(cmd.to_owned());
                 assert_eq!(std::fs::read(&request).unwrap(), b"[55,9]");
                 reply.into()
@@ -309,8 +313,10 @@ mod tests {
             assert_eq!(calls, ["open /apps/notes"]);
             assert_eq!(request.exists(), reply == "ok");
         }
+        assert_ne!(target.open_at(&request, &refreshed[..1], None, |_| panic!("Notes disappeared during dismissal")), "ok");
+        assert!(!request.exists());
         let missing = request.join("absent");
-        assert_ne!(target.open_at(&missing, None, |_| panic!("unpublished selection")), "ok");
+        assert_ne!(target.open_at(&missing, &apps, None, |_| panic!("unpublished selection")), "ok");
     }
 
     #[test]

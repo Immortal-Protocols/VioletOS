@@ -660,7 +660,7 @@ fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>
         if home.keyboard.emoji_search_input(key) { continue; }
         if key == violet::keyboard::Key::Go {
             if let Some(target) = home.first_result(&s.apps).and_then(|id| search::Target::resolve(&s.apps, &home.notes, id)) {
-                if target.open(None, violet::sys) == "ok" {
+                if target.open(&s.apps, None, violet::sys) == "ok" {
                     home.layout.used(&target.name);
                     home.layout.opened(&target.name);
                 }
@@ -3244,7 +3244,7 @@ fn main() {
         if pending_open.as_ref().is_some_and(|o| Instant::now() >= o.1) {
             let (target, _) = pending_open.take().unwrap();
             let origin = s.apps.iter().position(|a| a.name == target.name).and_then(|i| home.tile_rect(i));
-            let answer = target.open(origin, violet::sys);
+            let answer = target.open(&s.apps, origin, violet::sys);
             if answer != "ok" {
                 println!("home: open {} -> {}", target.name, answer);
                 let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
