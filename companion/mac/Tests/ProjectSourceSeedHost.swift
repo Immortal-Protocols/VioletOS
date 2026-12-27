@@ -13,8 +13,71 @@ import Foundation
     static func main() throws {
         let git = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "/usr/bin/git")
         for language in AppLanguagePolicy.Language.allCases { try exercise(language, git: git) }
+        try largeProject(git: git)
         print("ProjectSourceSeedHost: all tests passed")
     }
+
+    static func largeProject(git: URL) throws {
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("project-files-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let workspace = root.appendingPathComponent("builds")
+        try fm.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let history = BuildCardHistory(support: root, workspace: workspace, gitExecutable: git)
+        let first = UUID(), edit = UUID()
+        let project = try history.prepare(buildID: first, title: "Converter Mod", proposedPackage: "convertmod", language: .rust)
+        let source = BuildCardSource(language: .rust, package: project.packageName)
+        let initial = workspace.appendingPathComponent("initial")
+        let original = "// Original attribution\nfn main() { let _ = \"violet\"; }\n" + String(repeating: "// retained converter implementation\n", count: 8_400)
+        try source.write(original, title: "Converter Mod", caps: [], in: initial)
+        let artifact = initial.appendingPathComponent("target/program")
+        try fm.createDirectory(at: artifact.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("first".utf8).write(to: artifact)
+        let receipt = try history.record(buildID: first, title: "Converter Mod", snapshot: BuildCardHistory.capture(source, in: initial), artifact: artifact, toolchain: "fixture")
+        _ = try history.prepare(buildID: edit, title: "Converter Mod", proposedPackage: project.packageName, language: .rust, previousBuildID: first)
+        try refused { _ = try history.sourceSeedForBuild(buildID: edit) }
+        let seed = try history.sourceSeedForBuild(buildID: edit, includeWriterContext: false)!
+        try check(seed.inputs.files[source.entry]!.count > 293_000 && seed.writerContext.utf8.count < 1024, "large projects stay in files instead of the prompt")
+        let staged = workspace.appendingPathComponent(project.packageName + "-" + edit.uuidString.prefix(6))
+        try fm.createDirectory(at: staged, withIntermediateDirectories: true)
+        try history.stageSourceSeed(seed, in: staged)
+        let editor = ProjectFileWriter(root: staged, source: source, files: seed.inputs.files)
+        let info = try JSONSerialization.jsonObject(with: Data(editor.perform(["operation": "read", "path": source.entry]).utf8)) as! [String: Any]
+        try check((info["text"] as! String).utf8.count <= 16_000 && info["complete"] as? Bool == false, "read is bounded and indicates more data")
+        let found = try JSONSerialization.jsonObject(with: Data(editor.perform(["operation": "search", "path": source.entry, "query": "let _ ="]).utf8)) as! [String: Any]
+        try check((found["matches"] as? [[String: Any]])?.count == 1 && found["complete"] as? Bool == true, "search locates the relevant region without loading all source into context")
+        let hash = info["sha256"] as! String
+        try refused { try editor.requireChanges() }
+        _ = try editor.perform(["operation": "edit", "path": source.entry, "sha256": hash, "oldText": "let _ =", "text": "let _ ="])
+        try refused { try editor.requireChanges() }
+        _ = try editor.perform(["operation": "edit", "path": source.entry, "sha256": hash, "oldText": "let _ =", "text": "let _converted ="])
+        try refused { _ = try editor.perform(["operation": "edit", "path": source.entry, "sha256": hash, "oldText": "let _ =", "text": "bad"]) }
+        try refused { _ = try editor.perform(["operation": "read", "path": "../initial/" + source.entry]) }
+        try refused { _ = try editor.perform(["operation": "write", "path": "AGENTS.md", "sha256": "", "text": "escape"]) }
+        try refused { _ = try editor.perform(["operation": "write", "path": source.directory + "/saves/progress.txt", "sha256": "", "text": "save"]) }
+        let linked = staged.appendingPathComponent(source.directory + "/linked.rs")
+        try fm.createSymbolicLink(at: linked, withDestinationURL: project.sourceFolder.appendingPathComponent(source.entry))
+        try refused { _ = try editor.perform(["operation": "write", "path": source.directory + "/linked.rs", "sha256": hash, "text": "overwrite"]) }
+        try fm.removeItem(at: linked)
+        try fm.linkItem(at: project.sourceFolder.appendingPathComponent(source.entry), to: linked)
+        try refused { _ = try editor.perform(["operation": "write", "path": source.directory + "/linked.rs", "sha256": hash, "text": "overwrite"]) }
+        try fm.removeItem(at: linked)
+        let extra = source.directory + "/src/units.rs"
+        _ = try editor.perform(["operation": "write", "path": extra, "sha256": "", "text": "pub const UNIT: u32 = 1;\n"])
+        try editor.requireChanges()
+        let expected = original.replacingOccurrences(of: "let _ =", with: "let _converted =")
+        try check(try Data(contentsOf: staged.appendingPathComponent(source.entry)) == Data(expected.utf8), "a small exact edit preserves every other byte")
+        try check(try Data(contentsOf: project.sourceFolder.appendingPathComponent(source.entry)) == Data(original.utf8), "generation never writes canonical source")
+        let built = staged.appendingPathComponent("target/program")
+        try fm.createDirectory(at: built.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("edited artifact".utf8).write(to: built)
+        let inputs = try history.captureCurrentInputs(buildID: edit, in: staged)
+        try check(inputs.files[extra] != nil, "new source files participate in the checkpoint")
+        let edited = try history.record(buildID: edit, title: "Converter Mod", snapshot: inputs, artifact: built, toolchain: "fixture")
+        try check(edited.projectID == receipt.projectID && edited.checkpoint != receipt.checkpoint, "the same project receives the next source revision")
+        try check(try Data(contentsOf: project.sourceFolder.appendingPathComponent(source.entry)) == Data(expected.utf8), "successful build advances the authoritative source")
+    }
+
     static func exercise(_ language: AppLanguagePolicy.Language, git: URL) throws {
         let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("project-seed-" + UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)

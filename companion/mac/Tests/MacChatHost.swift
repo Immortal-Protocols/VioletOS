@@ -59,6 +59,11 @@ enum MacChatHost {
     private static let sol = "gpt-6.2-sol", terra = "gpt-6.1-terra"
 
     static func main() throws {
+        // Focused test subprocesses must never fall through into the full suite.
+        if ProcessInfo.processInfo.environment["VIOLET_PROJECT_FILES_TEST"] == "1",
+           !CommandLine.arguments.contains("--project-files"), !CommandLine.arguments.contains("app-server") {
+            exit(1)
+        }
         let sources = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let authored = sources.appendingPathComponent("authored")
         let installed = sources.appendingPathComponent("installed")
@@ -103,6 +108,11 @@ enum MacChatHost {
         }
         setenv("PIXEL_CODEX_BIN", URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path, 1)
         account("ada")
+        if CommandLine.arguments.contains("--project-files") {
+            try projectWriterSmoke()
+            print("MacChatHost project files: ok")
+            return
+        }
         turnHandoff()
         voiceBuilds()
         missionWriter()
@@ -144,6 +154,56 @@ enum MacChatHost {
         // Isolate the second click from the single-launch and retry assertions.
         duplicateMissionClick()
         print("MacChatHost: ok")
+    }
+
+    /// Bounded opt-in smoke test of the real Build card and Codex dynamic-tool path.
+    private static func projectWriterSmoke() throws {
+        let c = started("project-writer")
+        let workspace = AgentIsolation.macBuildsDirectory(support: home)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let history = BuildCardHistory(support: home, workspace: workspace, gitExecutable: URL(fileURLWithPath: "/usr/bin/git"))
+        c.buildHistoryOverride = history
+        let first = UUID()
+        let project = try history.prepare(buildID: first, title: "Converter Mod", proposedPackage: "convertermod", language: .rust)
+        let source = BuildCardSource(language: .rust, package: project.packageName)
+        let initial = workspace.appendingPathComponent("smoke-initial")
+        let original = "fn main() { let _value = 1; }\n" + String(repeating: "// preserve converter implementation\n", count: 8_400)
+        try source.write(original, title: "Converter Mod", caps: [], in: initial)
+        let binary = initial.appendingPathComponent("target/program")
+        try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("original binary".utf8).write(to: binary)
+        let receipt = try history.record(buildID: first, title: "Converter Mod", snapshot: BuildCardHistory.capture(source, in: initial), artifact: binary, toolchain: "fixture")
+        var compiledActualFiles = false
+        var compilationCount = 0
+        MacAppBuild.result = { name, folder in
+            compilationCount += 1
+            let expected = original.replacingOccurrences(of: "let _value = 1", with: "let _value = 2")
+            compiledActualFiles = (try? Data(contentsOf: folder.appendingPathComponent(source.entry))) == Data(expected.utf8)
+            let program = folder.appendingPathComponent("target/program")
+            try? FileManager.default.createDirectory(at: program.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? Data("edited binary".utf8).write(to: program)
+            return MacAppBuild.Built(ok: compiledActualFiles, path: program.path, error: "wrong project source")
+        }
+        defer { MacAppBuild.result = { _, _ in MacAppBuild.next } }
+        check(c.build(title: "Converter Mod", brief: "Set value to two", replacing: first.uuidString), "existing project edit accepted")
+        wait("file writer build finishes") { c.builds.last.map { $0.status != .running && $0.status != .queued } ?? false }
+        let build = c.builds.last!
+        same(build.status, .done, "the actual Build card reaches a checked result")
+        check(compiledActualFiles, "compiler received edited files, not the model's final words")
+        let current = try history.projectForBuild(buildID: UUID(uuidString: build.id)!)
+        same(current.id, project.id, "edit retains project identity")
+        check(current.currentCheckpoint != receipt.checkpoint, "successful Build saves another revision")
+        same(try Data(contentsOf: current.sourceFolder.appendingPathComponent(source.entry)), Data(original.replacingOccurrences(of: "let _value = 1", with: "let _value = 2").utf8), "checkpoint keeps the entire large source")
+        let threads = try String(contentsOf: home.appendingPathComponent("threads.log"), encoding: .utf8)
+        check(threads.split(separator: "\n").last == ":root=deny", "project writer keeps the deny-all Codex filesystem profile")
+        check(c.build(title: "Converter Mod", brief: "QA no-edit response", replacing: build.id), "no-op regression build starts")
+        wait("prose-only edit stops") { c.builds.last.map { $0.status != .running && $0.status != .queued } ?? false }
+        let noEdit = c.builds.last!
+        same(noEdit.status, .failed, "prose-only completion cannot become a saved build")
+        check(noEdit.detail.contains("did not save a project change"), "no-op explains that source was preserved")
+        same(compilationCount, 1, "no-op never reaches the compiler")
+        same(try history.projectForBuild(buildID: UUID(uuidString: noEdit.id)!).currentCheckpoint, current.currentCheckpoint, "no-op does not create a checkpoint")
+
     }
 
     // MARK: an app written on this Mac, where it goes (BuildPlace), and its hand-over (BuildHandOff)
@@ -1818,6 +1878,7 @@ enum MacChatHost {
             ["id": id, "displayName": id, "supportedReasoningEfforts": [["reasoningEffort": "low"], ["reasoningEffort": "high"]], "defaultReasoningEffort": "low"]
         }
         var n = 0, slow = false
+        var projectPath = ""
         func note(_ method: String, _ o: [String: Any]) { send(["method": method, "params": o.merging(["threadId": "t"]) { a, _ in a }]) }
         func item(_ text: String) { note("item/completed", ["item": ["type": "agentMessage", "id": "i\(getpid())-\(n)", "text": text]]) }
         func end(_ status: String, _ info: String? = nil) {
@@ -1829,6 +1890,25 @@ enum MacChatHost {
             guard let q = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], let id = q["id"] else { continue }
             // (the app's answer to a tool call: the turn goes on to its end)
             if q["method"] == nil {
+                if let tool = id as? String, tool.hasPrefix("project-") {
+                    let result = q["result"] as? [String: Any] ?? [:]
+                    let contents = result["contentItems"] as? [[String: Any]] ?? []
+                    let raw = contents.first?["text"] as? String ?? "{}"
+                    let payload = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
+                    func call(_ step: String, _ args: [String: Any]) {
+                        send(["id": "project-" + step, "method": "item/tool/call", "params": ["threadId": "t", "tool": "project_file", "arguments": args]])
+                    }
+                    if tool == "project-list" {
+                        projectPath = (payload["files"] as? [[String: Any]])?.compactMap { $0["path"] as? String }.first { $0.hasSuffix("main.rs") || $0.hasSuffix("main.py") || $0.hasSuffix("phone.c") } ?? ""
+                        call("read", ["operation": "read", "path": projectPath])
+                    } else if tool == "project-read", (payload["text"] as? String)?.contains("let _value = 1") == true {
+                        call("edit", ["operation": "edit", "path": projectPath, "sha256": payload["sha256"] ?? "", "oldText": "let _value = 1", "text": "let _value = 2"])
+                    } else if tool == "project-read", (payload["text"] as? String)?.contains("# a test app") == true {
+                        // The install and handoff fixtures need a real revision before they can deliver an edit.
+                        call("edit", ["operation": "edit", "path": projectPath, "sha256": payload["sha256"] ?? "", "oldText": "# a test app", "text": "# an edited test app"])
+                    } else { item("Saved the project files."); end("completed") }
+                    continue
+                }
                 if (id as? String)?.hasPrefix("tool") == true { item("looked"); end("completed") }
                 continue
             }
@@ -1896,6 +1976,15 @@ enum MacChatHost {
                     note("item/started", ["item": ["type": "commandExecution", "id": "c\(n)", "command": "sleep"]])
                     usleep(1_800_000)
                     note("item/completed", ["item": ["type": "commandExecution", "id": "c\(n)"]])
+                    continue
+                }
+                if text.hasPrefix("Edit this project:"), text.contains("QA no-edit response") {
+                    item("The project is already correct. No changes were needed.")
+                    end("completed")
+                    continue
+                }
+                if text.hasPrefix("Edit this project:") {
+                    send(["id": "project-list", "method": "item/tool/call", "params": ["threadId": "t", "tool": "project_file", "arguments": ["operation": "list"]]])
                     continue
                 }
                 // the writer of an app (MacChat.build): a small source that passes for one, the whole file as one

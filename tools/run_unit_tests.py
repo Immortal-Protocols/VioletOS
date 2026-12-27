@@ -1164,6 +1164,8 @@ def add_swift_test(
     va = REPO / "companion/mac/VioletAgent"
     owned = {path.name for path in srcs}
     dependencies = []
+    if "MacChat.swift" in owned or "ProjectSourceSeedHost.swift" in owned:
+        dependencies += ["ProjectFileWriter"]
     if "BuildCardHistory.swift" in owned:
         dependencies += ["West3DPhoneBuild", "AppBundleDelivery", "EmulatorCPIO", "AgentIsolation"]
     elif "PromotionService.swift" in owned:
@@ -1182,6 +1184,10 @@ def add_swift_test(
     def do_run() -> tuple[bool, str]:
         if not dag.results[comp_name][0]:
             return False, "skipped due to compile failure"
+        if name == "MacChatHost":
+            ok, out = run_cmd([str(out_bin), "--project-files"], cwd=REPO,
+                              env={"VIOLET_PROJECT_FILES_TEST": "1"})
+            if not ok: return ok, out
         ok, out = run_cmd([str(out_bin), *(arguments or [])], cwd=REPO)
         # A host test that needs what this machine lacks says so on a line of its own and passes: the
         # summary line names it, so a run that probed nothing is never read as a pass.
