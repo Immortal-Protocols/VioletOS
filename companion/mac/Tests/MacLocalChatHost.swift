@@ -38,6 +38,7 @@ struct MacLocalChatHost {
         history()
         cleaner()
         let server = FakeInkling()
+        phoneStartup(server)
         streams(server)
         stopsMidStream(server)
         serverDown()
@@ -91,6 +92,44 @@ struct MacLocalChatHost {
     }
 
     // MARK: against the made-up server
+
+    static func phoneStartup(_ server: FakeInkling) {
+        var calls = 0
+        server.on { call in
+            calls += 1
+            call.head()
+            call.piece("Mango.")
+            call.chunk("data: [DONE]\n\n")
+            call.end()
+        }
+        var state = MacLocalChatGate.Inkling.starting
+        func gate() -> MacLocalChatGate.Answer { MacLocalChatGate.composer(install: nil, inkling: state) }
+        var answers: [Result<String, LocalChatRequest.Failure>] = []
+        func submit() -> LocalChatRequest {
+            let request = LocalChatRequest(port: server.port, turns: [.init(user: true, text: "what was the original word")],
+                                           onDelta: { _ in }, onEnd: { answers.append($0) })
+            request.startForPhone(gate: gate)
+            return request
+        }
+        check(gate().phoneRefusal == nil, "phone turn accepted during startup")
+        let first = submit(), cancelled = submit()
+        cancelled.cancel()
+        withExtendedLifetime((first, cancelled)) {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            check(calls == 0 && answers.isEmpty, "no request before Inkling is ready")
+            state = .ready
+            wait("first phone turn answered") { !answers.isEmpty }
+            check(answers == [.success("Mango.")] && calls == 1, "one reply and no cancelled POST")
+        }
+        state = .starting
+        let failed = submit()
+        state = .off
+        withExtendedLifetime(failed) { wait("startup failed") { answers.count == 2 } }
+        check(answers.last == .failure(.notRunning) && calls == 1, "failed start never posts")
+        check(gate().phoneRefusal == gate().hint, "off still refuses")
+        let installing = MacLocalChatGate.composer(install: ("Downloading", "Progress"), inkling: .starting)
+        check(installing.phoneRefusal == "Downloading", "download still refuses")
+    }
 
     static func streams(_ server: FakeInkling) {
         let gate = DispatchSemaphore(value: 0)
@@ -345,6 +384,107 @@ struct MacLocalChatHost {
         check(!MacLocalBuildSteps.ready(ws), "an empty folder is not an SDK")
         for name in ["build", "pylib/violet.py", "Cargo.toml"] { try! Data("sdk".utf8).write(to: ws.appendingPathComponent(name)) }
         check(MacLocalBuildSteps.ready(ws), "reuse a prepared workspace")
+        let authored = root.appendingPathComponent("os-workspace")
+        let scratch = root.appendingPathComponent("chat/scratch")
+        func source(_ folder: URL, _ name: String) {
+            let app = folder.appendingPathComponent("python/" + name)
+            try! FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+            try! Data("print(1)".utf8).write(to: app.appendingPathComponent("main.py"))
+        }
+        func sdk(_ folder: URL) {
+            try! FileManager.default.createDirectory(at: folder.appendingPathComponent("pylib"), withIntermediateDirectories: true)
+            for name in ["build", "pylib/violet.py", "Cargo.toml"] { try! Data("sdk".utf8).write(to: folder.appendingPathComponent(name)) }
+        }
+        source(authored, "pinetap")
+        func selected(_ name: String?, explicit: String? = nil) -> URL? {
+            MacLocalBuildSteps.toolWorkspace(name: name, explicit: explicit, authored: authored, scratch: scratch, installed: active)
+        }
+        check(selected("pinetap") == authored, "build source follows the authored project after a model switch")
+        source(scratch, "cedartap")
+        check(!MacLocalBuildSteps.ready(scratch), "loose Python source has no SDK")
+        check(selected("cedartap", explicit: scratch.path)?.path == scratch.path, "explicit source inside the chat's own scratch is buildable")
+        check(MacLocalBuildSteps.hasPythonSource(scratch, name: "cedartap"), "loose Python source does not need SDK cloning")
+        let editable = scratch.appendingPathComponent("installed-projects/opaltap/" + UUID().uuidString)
+        source(editable, "opaltap")
+        check(selected("opaltap", explicit: editable.path)?.path == editable.path, "exact installed source copy builds inside existing scratch without a new SDK")
+        let authoredCopy = authored.appendingPathComponent("installed-projects/junicount/revision")
+        source(authoredCopy, "junicount")
+        check(selected("junicount", explicit: authoredCopy.path)?.path == authoredCopy.path,
+              "retained Python copy builds in the same authored root Claude can edit")
+        check(MacLocalBuildSteps.ownedPythonWorkspace(authoredCopy, name: "junicount", roots: [authored]),
+              "editable Python copy stays within existing authored authority")
+        check(!MacLocalBuildSteps.ownedPythonWorkspace(authoredCopy, name: "junicount", roots: [scratch]),
+              "authored copy does not make another root writable")
+        check(MacLocalBuildSteps.pythonBuildSource(name: "cedartap", requested: authored.path, advertised: authored,
+            authored: authored, scratch: scratch, installed: active) == scratch, "Preview's advertised empty OS root resolves to unique owned package source")
+        check(MacLocalBuildSteps.pythonBuildSource(name: "cedartap", requested: root.path, advertised: authored,
+            authored: authored, scratch: scratch, installed: active) == nil, "unrelated explicit paths are never reinterpreted")
+        source(active, "cedartap")
+        check(MacLocalBuildSteps.pythonBuildSource(name: "cedartap", requested: authored.path, advertised: authored,
+            authored: authored, scratch: scratch, installed: active) == nil, "ambiguous package sources require an explicit choice")
+        let outsidePython = root.appendingPathComponent("outside.py")
+        try! Data("print(1)".utf8).write(to: outsidePython)
+        let escaped = scratch.appendingPathComponent("python/escape")
+        try! FileManager.default.createDirectory(at: escaped, withIntermediateDirectories: true)
+        try! FileManager.default.createSymbolicLink(at: escaped.appendingPathComponent("main.py"), withDestinationURL: outsidePython)
+        check(!MacLocalBuildSteps.hasPythonSource(scratch, name: "escape"), "symlink source cannot extend the selected workspace")
+        for (name, entry) in [("nativec", "apps/nativec/phone.c"), ("nativerust", "apps/nativerust/Cargo.toml")] {
+            let file = authored.appendingPathComponent(entry)
+            try! FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try! Data("source".utf8).write(to: file)
+            check(selected(name) == authored, "authored \(name) source follows its project")
+        }
+        let pine = authored.appendingPathComponent("pinecount_ws")
+        let rustMain = pine.appendingPathComponent("apps/pinecount/src/main.rs")
+        try! FileManager.default.createDirectory(at: rustMain.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! Data("fn main() {}".utf8).write(to: rustMain)
+        try! Data("[package]".utf8).write(to: pine.appendingPathComponent("apps/pinecount/Cargo.toml"))
+        check(selected("pinecount", explicit: pine.path)?.path == pine.path, "Pine's native source root is buildable inside the authored authority")
+        check(MacLocalBuildSteps.canPrepareNativeSDK(pine, name: "pinecount"), "apps-only native root can receive its generated SDK")
+        check(!MacLocalBuildSteps.hasPythonSource(pine, name: "pinecount"), "native build does not substitute Python")
+        try! Data("owner workspace".utf8).write(to: pine.appendingPathComponent("Cargo.toml"))
+        check(!MacLocalBuildSteps.canPrepareNativeSDK(pine, name: "pinecount"), "native SDK preparation never replaces owner's existing workspace files")
+        try! FileManager.default.removeItem(at: pine.appendingPathComponent("Cargo.toml"))
+        let outsideNative = root.appendingPathComponent("outside-native")
+        let outsideMain = outsideNative.appendingPathComponent("apps/pinecount/src/main.rs")
+        try! FileManager.default.createDirectory(at: outsideMain.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! Data("fn main() {}".utf8).write(to: outsideMain)
+        try! Data("[package]".utf8).write(to: outsideNative.appendingPathComponent("apps/pinecount/Cargo.toml"))
+        check(selected("pinecount", explicit: outsideNative.path) != outsideNative, "native source outside authored and scratch roots stays forbidden")
+        check(!MacLocalBuildSteps.ownedNativeWorkspace(outsideNative, name: "pinecount", roots: [scratch, authored]), "SDK preparation cannot widen file authority")
+        try! FileManager.default.removeItem(at: rustMain)
+        try! FileManager.default.createSymbolicLink(at: rustMain, withDestinationURL: outsideMain)
+        check(!MacLocalBuildSteps.hasNativeSource(pine, name: "pinecount"), "native source link cannot escape the managed root")
+        check(!MacLocalBuildSteps.canPrepareNativeSDK(pine, name: "pinecount"), "escaped native source cannot receive SDK files")
+        let west = authored.appendingPathComponent("west_ws")
+        let westEntry = west.appendingPathComponent("apps/westedt/tools/vulkan/dead-west/app.c")
+        try! FileManager.default.createDirectory(at: westEntry.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! Data("int vg_app_open(void) { return 0; }".utf8).write(to: westEntry)
+        let westMetadata = west.appendingPathComponent("apps/westedt")
+        for name in ["app.txt", "manifest.txt"] { try! Data("fixture".utf8).write(to: westMetadata.appendingPathComponent(name)) }
+        check(selected("westedt", explicit: west.path)?.path == west.path, "West3D returned project workspace is a recognized native build source")
+        check(MacLocalBuildSteps.canPrepareNativeSDK(west, name: "westedt"), "West3D apps-only source can prepare its SDK")
+        try! FileManager.default.removeItem(at: westMetadata.appendingPathComponent("manifest.txt"))
+        check(!MacLocalBuildSteps.hasNativeSource(west, name: "westedt"), "incomplete West3D layout is refused")
+        try! Data("fixture".utf8).write(to: westMetadata.appendingPathComponent("manifest.txt"))
+        try! FileManager.default.removeItem(at: westEntry)
+        try! FileManager.default.createSymbolicLink(at: westEntry, withDestinationURL: outsideMain)
+        check(!MacLocalBuildSteps.hasNativeSource(west, name: "westedt"), "West3D source links cannot widen authority")
+        check(selected("missing") == active, "a new app keeps the established Preview workspace")
+        let first = scratch.appendingPathComponent("projects/mod-one")
+        let second = scratch.appendingPathComponent("projects/mod-two")
+        sdk(first); sdk(second); source(first, "modone"); source(second, "modtwo")
+        check(selected("modone")?.resolvingSymlinksInPath().path == first.resolvingSymlinksInPath().path && selected("modtwo")?.resolvingSymlinksInPath().path == second.resolvingSymlinksInPath().path, "two project source roots coexist in one conversation")
+        let privateC = first.appendingPathComponent("apps/privatec/phone.c")
+        try! FileManager.default.createDirectory(at: privateC.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! Data("source".utf8).write(to: privateC)
+        check(selected("privatec")?.resolvingSymlinksInPath().path == first.resolvingSymlinksInPath().path,
+              "C source in a managed private project remains editable after install")
+        check(selected("modone", explicit: second.path)?.path == second.path, "explicit managed project selects its own SDK")
+        check(selected("missing", explicit: root.path) == active, "unrelated explicit path cannot become the active workspace")
+        let linked = scratch.appendingPathComponent("projects/linked")
+        try! FileManager.default.createSymbolicLink(at: linked, withDestinationURL: ws)
+        check(selected("missing", explicit: linked.path) == active, "a linked project cannot extend the existing scratch authority")
         check(Gate.inkling(macReady: false, macStarting: false, serverReady: true, serverStarting: false) == .ready,
               "the Mac's own start failed but the server came up since (the emulator's agent): the chat answers")
         check(Gate.inkling(macReady: false, macStarting: false, serverReady: false, serverStarting: true) == .starting, "server starting")

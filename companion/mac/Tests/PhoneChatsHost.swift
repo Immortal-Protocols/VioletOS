@@ -24,8 +24,22 @@ enum PhoneChatsHost {
     static let mid = "00112233445566778899aabbccddeeff"
 
     static func main() {
+        for (kind, label) in [("claude", "Claude Code"), ("antigravity", "Google Antigravity"),
+                              ("chatgpt", "ChatGPT"), ("local", "Inkling")] {
+            var saved = chat(lines: [ChatFile.Line(id: "l", user: true, text: "hi", at: at(42))])
+            saved.model = ChatModelPick(kind: kind)
+            guard let encoded = try? JSONEncoder().encode(saved),
+                  let restored = try? JSONDecoder().decode(ChatFile.self, from: encoded) else {
+                check(false, "cannot restore provider " + kind)
+                continue
+            }
+            let packet = PhoneChats.list([restored], current: id, model: { $0.model?.label ?? "" })
+            let rows = packet["chats"] as? [[String: Any]]
+            check(rows?.first?["model"] as? String == label, "phone provider label " + kind)
+        }
         samples()
         limits()
+        installedEdit()
         sayInOrder()
         peers()
         if failures > 0 { print("\(failures) failed"); exit(1) }
@@ -52,7 +66,7 @@ enum PhoneChatsHost {
                                  words: "On your handset.", at: at(1734400200))
         var part = PhoneChats.part(chat(lines: lines, cards: [card]), from: 10)
         part["lines"] = (part["lines"] as? [[String: Any]])?.prefix(1).map { $0 }
-        check(same(part, json(#"{"t":"chat_part","v":1,"id":"0a0a0a0a-0000-4000-8000-000000000001","from":10,"n":14,"c":3,"lines":[{"u":true,"text":"…","at":1734400000,"via":"phone","mid":"00112233445566778899aabbccddeeff"}],"cards":[{"id":"…","title":"Focus Timer","stage":"installed","words":"On your handset."}]}"#)),
+        check(same(part, json(#"{"t":"chat_part","v":1,"id":"0a0a0a0a-0000-4000-8000-000000000001","from":10,"n":14,"c":3,"lines":[{"lid":"l10","u":true,"text":"…","at":1734400000,"via":"phone","mid":"00112233445566778899aabbccddeeff"}],"cards":[{"id":"…","title":"Focus Timer","stage":"installed","words":"On your handset."}]}"#)),
               "chat_part as the sample: \(part)")
         check((PhoneChats.part(chat(lines: lines), from: 10)["lines"] as? [[String: Any]])?[1]["mid"] == nil, "mid only on a line typed on a phone")
 
@@ -70,9 +84,55 @@ enum PhoneChatsHost {
         let say = PhoneChats.Say(json(#"{"t":"chat_say","id":"0a0a0a0a-0000-4000-8000-000000000001","mid":"00112233445566778899aabbccddeeff","text":"…","new":true}"#))
         check(say?.id == id && say?.mid == mid && say?.text == "…" && say?.new == true, "chat_say")
         var peer = PhoneChats.Peer(hello: json(#"{"t":"hello","chats":1,"auto_apps":false,"auto_system":true}"#))
-        check(peer.chats && !peer.autoApps && peer.autoSystem, "a phone's hello")
+        check(peer.chats && peer.autoApps == false && peer.autoSystem, "a phone's hello")
         peer.take(prefs: json(#"{"t":"install_prefs","apps":true,"system":false}"#))
-        check(peer.autoApps && !peer.autoSystem, "install_prefs")
+        check(peer.autoApps == true && !peer.autoSystem, "install_prefs")
+        peer.takePartialHello(json(#"{"t":"hello","listening":true}"#))
+        check(peer.chats && peer.autoApps == true && !peer.autoSystem, "partial hello preserves chats and autoApps")
+    }
+
+    static func installedEdit() {
+        let buildID = UUID().uuidString, project = UUID().uuidString
+        let context = ["turn": "turn", "owner": id, "asker": "phone", "mode": "edit", "localProposal": "true",
+                       "project": project, "package": "tally", "acceptedBuild": buildID]
+        let request = ChatFile.Line(id: "turn", user: true, text: "Change it", at: at(1), via: "phone", from: "phone")
+        let reply = ChatFile.Line(id: "reply", user: false, text: "Approval pending", at: at(2), proposalContext: context)
+        let build = TaskLifecycle.Record(id: buildID, attemptID: buildID, kind: .build, owner: id, provider: "local",
+            projectID: project, revision: "checked", target: "mac", status: .completed, nextStep: .none)
+        func install(_ target: String = "phone", revision: String = "checked", attempt: String? = nil) -> TaskLifecycle.Record {
+            TaskLifecycle.Record(id: "install", attemptID: attempt ?? buildID, kind: .install, owner: id, provider: "local",
+                projectID: project, revision: revision, target: target, dependency: buildID, status: .completed, nextStep: .none)
+        }
+        let card = ChatFile.Card(id: buildID, title: "Tally", name: "tally", stage: "installed", asked: "phone",
+            handset: .installed, words: "Installed.", at: at(3), tasks: [build, install()])
+        var file = chat(lines: [request, reply], cards: [card])
+        func reject(_ reason: String, _ change: (inout ChatFile) -> Void) {
+            var copy = file
+            change(&copy)
+            check(copy.installedEditResult(buildID) == nil, reason)
+        }
+        reject("an offer is not an installation") { $0.cards[0].handset = .sent }
+        reject("failed install") { $0.cards[0].handset = .failed }
+        reject("waiting task despite card text") { $0.cards[0].tasks = [build, TaskLifecycle.Record(
+            id: "install", attemptID: buildID, kind: .install, owner: id, provider: "local", projectID: project,
+            revision: "checked", target: "phone", dependency: buildID, status: .waiting, nextStep: .install)] }
+        reject("no install task") { $0.cards[0].tasks = [build] }
+        reject("different phone") { $0.cards[0].tasks = [build, install("other")] }
+        reject("stale attempt") { $0.cards[0].tasks = [build, install(attempt: "old")] }
+        reject("different revision") { $0.cards[0].tasks = [build, install(revision: "old")] }
+        reject("different project") { $0.lines[1].proposalContext?["project"] = "other" }
+        reject("not approved") { $0.lines[1].proposalContext?["acceptedBuild"] = nil }
+        reject("other provider") { $0.lines[1].proposalContext?["localProposal"] = nil }
+        reject("different owner") { $0.id = "other" }
+        reject("cleared request") { $0.lines.removeFirst() }
+        reject("desktop origin") { $0.lines[0].via = "mac" }
+        guard let result = file.installedEditResult(buildID) else { return check(false, "missing install result") }
+        file.lines.append(.init(id: result.id, user: false, text: result.text, at: at(4)))
+        let packet = PhoneChats.part(file, from: 2)
+        let rows = packet["lines"] as? [[String: Any]]
+        check(rows?.count == 1 && rows?.first?["text"] as? String == "Installed the update to Tally on your Violet.",
+              "a phone already holding the proposal gets the new result")
+        check(file.installedEditResult(buildID) == nil, "duplicate callback")
     }
 
     // MARK: limits
@@ -118,8 +178,8 @@ enum PhoneChatsHost {
         check(list["current"] as? String == chats[29].id, "the current chat is named")
         let old = PhoneChats.list([chats[0]], current: chats[0].id, model: { _ in "Inkling" })
         check(((old["chats"] as? [[String: Any]])?.first?["title"] as? String)?.count == 60, "a title is at most 60 characters")
-        check(PhoneChats.list(chats, current: "0a0a0a0a-0000-4000-8000-999999999999", model: { _ in "" })["current"] is NSNull,
-              "a current chat with nothing in it is not named")
+        check(PhoneChats.list(chats, current: "0a0a0a0a-0000-4000-8000-999999999999", model: { _ in "" })["current"] as? String == "0a0a0a0a-0000-4000-8000-999999999999",
+              "an empty current timeline is available before the first send")
     }
 
     // MARK: chat_say, step by step
@@ -176,8 +236,19 @@ enum PhoneChatsHost {
     }
 
     static func peers() {
+        let fresh = PhoneChats.Peer()
+        check(!fresh.chats && fresh.autoApps == nil && !fresh.autoSystem, "before hello: autoApps is unknown (nil)")
         let old = PhoneChats.Peer(hello: json(#"{"t":"hello","typed_status":true,"conversation_id":"abc"}"#))
-        check(!old.chats && old.autoApps && !old.autoSystem, "a phone on 20: no chats, auto apps on, system off")
+        check(!old.chats && old.autoApps == nil && !old.autoSystem, "a phone on 20 without auto_apps: unknown, never silently approved")
+        // 1c9cbc1c app-only portion compatibility: hello with only auto_apps (no auto_system), and install_prefs with only apps (no system)
+        var appOnly = PhoneChats.Peer(hello: json(#"{"t":"hello","version":22,"chats":1,"auto_apps":false}"#))
+        check(appOnly.chats && appOnly.autoApps == false && !appOnly.autoSystem, "1c9cbc1c app-only hello (auto_apps=false, no auto_system)")
+        appOnly.take(prefs: json(#"{"t":"install_prefs","apps":true}"#))
+        check(appOnly.autoApps == true && !appOnly.autoSystem, "1c9cbc1c app-only install_prefs (apps=true, no system)")
+        appOnly.take(prefs: json(#"{"t":"install_prefs","apps":false}"#))
+        check(appOnly.autoApps == false && !appOnly.autoSystem, "1c9cbc1c app-only install_prefs (apps=false, no system)")
+        let appOnlyOn = PhoneChats.Peer(hello: json(#"{"t":"hello","version":22,"auto_apps":true}"#))
+        check(!appOnlyOn.chats && appOnlyOn.autoApps == true && !appOnlyOn.autoSystem, "1c9cbc1c app-only hello (auto_apps=true, no auto_system)")
         check(old.outgoing(PhoneChats.live(id, .idle)) == nil, "nothing is built for a phone without chats")
         check(PhoneChats.Peer(hello: json(#"{"t":"hello","chats":2}"#)).chats == false, "another version of chats is not this one")
         check(PhoneChats.Peer(hello: json(#"{"t":"hello","chats":1}"#)).outgoing(PhoneChats.live(id, .idle)) != nil, "a phone with chats gets them")

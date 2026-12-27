@@ -16,6 +16,8 @@ See [the release guide](UPDATER.md) to assemble a distributable app with its own
 
 ## The window
 
+Pass `--preview-only` to launch directly in compact Preview. The Preview menu also offers Hide chat, and its Show chat control restores the main window. These actions do not change saved sidebar visibility.
+
 The window is your agent ([Sidebar.swift](VioletAgent/Sidebar.swift), [AgentView.swift](VioletAgent/AgentView.swift), [Composer.swift](VioletAgent/Composer.swift)), in a look drawn from references measured with extract-taste ([taste](taste): apple.com, 1x.tech/neo, truffle.net, gentle.systems, the ChatGPT iPhone app) and from ChatGPT's Mac app read with REA ([taste/chatgpt-study.md](taste/chatgpt-study.md)). The values are in [Style.swift](VioletAgent/Style.swift).
 
 - **The window** has the Mac's own close, minimise and zoom buttons, set in from the corner in a 52-point bar, and the rounder corners the Mac gives a window with a toolbar (an empty unified toolbar under a hidden title, as ChatGPT's and Codex's windows have: `WindowChrome` in Style.swift).
@@ -128,7 +130,7 @@ Each online phone has a worker for microphone gating, conversation, transcripts 
 | [local_inkling.py](voice/violet_voice/local_inkling.py) | Inkling 2 Mini chat, tool execution, and multimodal screen inspection client over NanoServer |
 | [model_daemon.py](voice/violet_voice/model_daemon.py) | Shares ASR, turn detection and Phonon weights, and keeps each worker’s streaming state on its own private socket connection |
 | [phone.py](voice/violet_voice/phone.py) | VioletOS phone proxy and screenshot/touch `VisionSession` |
-| [codex-bridge](voice/codex-bridge) | Minimal Node.js stdio bridge to `codex app-server` for Codex CLI mode and journal research |
+| [codex-bridge](voice/codex-bridge) | Minimal Node.js stdio bridge to `codex app-server` and Google Antigravity (`agy acp --stdio`) |
 | [scripts](scripts) | Standalone non-voice helpers: `companion_accounts.py`, `publishing_account.py`, `github_source.py`, and `share.py` |
 
 On startup, the Agent tab restores up to 200 recent transcript entries from the profile. Voice server state lives in the phone’s `voice` folder: `identity.json` (name and voice), `journal/` (diary and memory), `transcripts/`, and `violet-instructions.json`. The default assistant name is **Violet** (rename anytime via **Rename…**, `--name`, or by asking). Interrupting works by tapping the circle on the phone, saying "wait", or talking over Violet. `voice.log` in the phone’s directory is the voice server log.
@@ -148,8 +150,8 @@ For paired Agent telemetry, Sentinel polls the active TCP proxy over an authenti
 | Pairing, keys and the encrypted link | [Secure.swift](VioletAgent/Secure.swift), [PhoneLink.swift](VioletAgent/PhoneLink.swift), [docs/agent-protocol.md](../../docs/agent-protocol.md) |
 | The relay connection (the Chariot service or a local relay) | [Relay.swift](VioletAgent/Relay.swift), [tools/chariot-relay](../../tools/chariot-relay) |
 | Identity and paired phones, in the login Keychain | [Store.swift](VioletAgent/Store.swift) |
-| Voice backends (Local Inkling / Codex / Bro) | [VoiceAgent.swift](VioletAgent/VoiceAgent.swift), [BroAgent.swift](VioletAgent/BroAgent.swift), [NanoServer.swift](VioletAgent/NanoServer.swift), [voice](voice) |
-| App builders (Local Inkling or Codex) | [LocalInklingBuilder.swift](VioletAgent/LocalInklingBuilder.swift), [violet_builder](violet_builder), [Codex.swift](VioletAgent/Codex.swift) |
+| Voice backends (Local Inkling / Codex / Antigravity / Bro) | [VoiceAgent.swift](VioletAgent/VoiceAgent.swift), [BroAgent.swift](VioletAgent/BroAgent.swift), [NanoServer.swift](VioletAgent/NanoServer.swift), [voice](voice) |
+| App builders (Local Inkling, Codex, or Antigravity) | [LocalInklingBuilder.swift](VioletAgent/LocalInklingBuilder.swift), [violet_builder](violet_builder), [Codex.swift](VioletAgent/Codex.swift), [Antigravity.swift](VioletAgent/Antigravity.swift) |
 | Host identity, pairing and shared services | [HostModel.swift](VioletAgent/HostModel.swift) |
 | Per-phone orchestration, installs and timings | [AgentModel.swift](VioletAgent/AgentModel.swift) |
 | The camera scanner, and the code this Mac shows | [Scanner.swift](VioletAgent/Scanner.swift), `PairSheet` in [VioletAgentApp.swift](VioletAgent/VioletAgentApp.swift) |
@@ -161,7 +163,7 @@ For paired Agent telemetry, Sentinel polls the active TCP proxy over an authenti
 
 The Mac warms the shipped Rust and Python examples and Cargo cache once in `build/agent-workspace-template`. On the first build for a phone, it clones this template into that phone’s `workspace/` under Application Support. APFS shares the initial file blocks. When upgrading a single-phone installation, the companion also copies that phone’s existing app, backend and GitHub project directories. [Workspace setup](../../tools/agent_build.py) · [Builder instructions](../../tools/agent-workspace/AGENTS.md)
 
-Builds run in arrival order and install over the requesting phone’s encrypted link. The phone reports its architecture for native Rust builds. Python builds exercise the generated app on a fake display before installation. Builder processes start on demand and stop after ten minutes of inactivity. On Macs with at least 64 GB of memory, set `VIOLET_MAX_BUILDS=2` to run two builds at once. The companion installs Python with the first Python app on phones that lack it, and upgrades older runtimes when installing an app that requests network access (`build/python-package-https-v1-aarch64.vgz`, or `build/python-package-https-v1-aarch32.vgz` on 32-bit, about 6 MB, made by [tools/build_python_package.py](../../tools/build_python_package.py) when missing).
+Builds run in arrival order and install over the requesting phone’s encrypted link. The phone reports its architecture for native Rust builds. Python builds exercise the generated app on a fake display before installation. Builder processes start on demand and stop after ten minutes of inactivity. On Macs with at least 64 GB of memory, set `VIOLET_MAX_BUILDS=2` to run two builds at once. The companion installs Python with the first Python app on phones that lack it, and upgrades older runtimes when installing an app that requests network access (`build/python-package-gpu-v1-aarch64.vgz`, or `build/python-package-gpu-v1-aarch32.vgz` on 32-bit, about 6 MB, made by [tools/build_python_package.py](../../tools/build_python_package.py) when missing).
 
 **Your own system.** A system applied to Preview from a VioletOS checkout (`emulator_os_apply`, with files built in that checkout) can also go to a Moto G Play 2024 over the same link: choose *Review & Send* in Preview. After you accept the offer on the phone, Violet Agent builds the same source for it with [tools/owner_os.py](../../tools/owner_os.py), in the version the phone runs now, signs it with this Mac's key and shows a code. Approve it on the phone only if it shows that code. The phone installs it beside the system it runs, starts it at its next restart and goes back by itself if it fails in about its first 20 seconds, which can pass before you unlock it. After that, going back is in Settings > Updates on the phone; a build whose Home and Settings do not open needs the cable, to select the other slot in Fastboot. The phone can also [try it first](../../docs/developing-on-your-violet.md#try-it-first): *Review & Send* then shows that it is being tried, that it was kept or that the phone went back, and sends nothing else to that phone meanwhile. A changed checkout is refused, so the phone gets what was tried. A build that needs firmware this Mac lacks stops, or says what the phone will be without. The sources bundled with the app cannot build a phone image. [OwnerOSInstaller.swift](VioletAgent/OwnerOSInstaller.swift) · [Messages](../../docs/agent-protocol.md#a-system-from-the-mac)
 
@@ -193,6 +195,8 @@ Phone-specific command-line actions target the key in `--pair CODE` the phone th
 | `--unpair`, `--unpair-remote` | forget the phone here, or tell the phone too |
 
 `VIOLET_AGENT_PROFILE=test` keeps a separate identity; `make test-agent` pairs with the phone in QEMU through a local relay, installs a program, restarts the phone, checks the program is still there and runs, and unpairs. `make test-voice` runs the voice server end to end in QEMU. Host unit tests live in `companion/mac/scripts/test_*.py` and `companion/mac/voice/violet_voice/tests/test_*.py`.
+
+For repeatable pre-release everyday-usage acceptance checks on a staged signed candidate (connection/chat, local Inkling Preview capacity/update, reversible OS edit, physical Violet ChatGPT & hybrid builds, live GPU screen sharing, denial/revocation, leakage/overlap audits), see [docs/testing/mac-release-everyday-usage.md](../../docs/testing/mac-release-everyday-usage.md) and [`tools/ui_eval/run_mac_release_usage_acceptance.py`](../../tools/ui_eval/run_mac_release_usage_acceptance.py).
 
 ## Locomo Music
 

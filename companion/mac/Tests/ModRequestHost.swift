@@ -3,7 +3,12 @@ import Foundation
 // Narrow gallery value fakes; the production request and copier run unchanged.
 struct DirectoryApp { var title: String; var package: String; var maker: String; var repo: String; var builtIn: Bool }
 struct BuildCardState { var name: String; var appName: String? }
-struct BuilderSummary { var build: BuildCardState; var sourceWorkspace: URL? }
+struct BuilderSummary {
+    var id = "inventory"
+    var rawID: String?
+    var build: BuildCardState
+    var sourceWorkspace: URL?
+}
 @main enum ModRequestHost {
     static func main() throws {
         let fm = FileManager.default

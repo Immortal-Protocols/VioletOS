@@ -27,8 +27,8 @@ struct MacLocalModelsHost {
         // starting by themselves: no phone and no emulator appear anywhere in the rule
         check(auto(.local), "Local chosen, installed, able Mac: starts with no phone")
         check(auto(.both), "Both chosen: starts with no phone")
-        check(!auto(.chatGPT), "ChatGPT alone chosen: nothing loads by itself")
-        check(!auto(nil), "here before the choice existed: nothing loads by itself")
+        check(!auto(.chatGPT), "ChatGPT alone chosen: Inkling stays off")
+        check(!auto(nil), "here before the choice existed: Inkling stays off")
         check(!auto(.local, done: false), "setup not finished: nothing loads yet")
         check(!auto(.local, canStart: false), "not all installed, or still arriving: nothing starts")
         check(!auto(.both, support: .needsMemory(haveGB: 16)), "under the memory floor: no start by itself")
@@ -36,6 +36,18 @@ struct MacLocalModelsHost {
         check(auto(.local, support: .needsSpace(freeGB: 3)), "little free space does not stop what is installed")
         check(!auto(.local, speechEnabled: false), "--no-speech or --no-inference: no start")
         check(!auto(.both, allBro: true), "every phone on Bro: no start")
+
+        for path: ModelPath? in [nil, .local, .chatGPT, .both] {
+            var profile = record(path)
+            check(MacLocalModels.wantsSpeech(record: profile, enabled: true), "installed speech works before the voice choice existed")
+            check(!MacLocalModels.wantsSpeech(record: profile, enabled: false), "disabled run cannot start speech")
+            profile.voice = false
+            check(!MacLocalModels.wantsSpeech(record: profile, enabled: true), "respect explicit speech opt-out")
+            profile.voice = true
+            check(MacLocalModels.wantsSpeech(record: profile, enabled: true), "honor enabled speech independently of model")
+            profile.done = false
+            check(!MacLocalModels.wantsSpeech(record: profile, enabled: true), "wait for setup")
+        }
 
         // canStart is LocalModelStartup's: both installed and nothing pending
         var pending = ModelInstallSnapshot()

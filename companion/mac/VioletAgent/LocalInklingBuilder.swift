@@ -6,6 +6,8 @@ import Darwin
 final class LocalInklingBuilder {
     var onProgress: (String) -> Void = { _ in }
     var onInstall: (String, String, String) -> Void = { _, _, _ in }  // name, title, path
+    /// Immutable bytes captured by the trusted harness before this attempt's compiler starts.
+    var onSourceInputs: (String, String, [String: Data]) -> Void = { _, _, _ in }
     var onDone: (Bool, String) -> Void = { _, _ in }                  // ok, summary
     var onStop: () -> Void = {}
     var onLog: (String) -> Void = { _ in }
@@ -20,12 +22,16 @@ final class LocalInklingBuilder {
     private var stdin: FileHandle?
     private var buffer = Data()
     private var nextID = 1
+    private var activeRequestID: Int?
+    private var sourceInputsName: String?
+    private var sourceInputsError: String?
     private(set) var ready = false
     private(set) var isBuilding = false
     private(set) var activeModel: String = ProcessInfo.processInfo.environment["VIOLET_NANO_MODEL"] ?? "flint"
     private(set) var activeProgress: String?
     var isRunning: Bool { process?.isRunning == true }
     var serverPort: Int { port }
+    var workspaceURL: URL { workspace.standardizedFileURL }
 
     init(repo: URL, workspace: URL, codexHome: URL, port: Int, architecture: String) {
         self.codexHome = codexHome
@@ -121,18 +127,26 @@ final class LocalInklingBuilder {
         }
     }
 
-    func build(_ request: String, lang: String? = nil) {
+    func build(_ request: String, lang: String? = nil, name: String? = nil, title: String? = nil) {
         let id = nextID
         nextID += 1
+        activeRequestID = id
+        sourceInputsName = nil
+        sourceInputsError = nil
         isBuilding = true
         activeProgress = "Starting local build…"
         onStateChange()
         var payload: [String: Any] = ["cmd": "build", "id": id, "request": request]
         if let lang { payload["lang"] = lang }
+        if let name { payload["name"] = name }
+        if let title { payload["title"] = title }
         send(payload)
     }
 
     func cancel() {
+        activeRequestID = nil
+        sourceInputsName = nil
+        sourceInputsError = nil
         isBuilding = false
         activeProgress = nil
         onStateChange()
@@ -149,6 +163,9 @@ final class LocalInklingBuilder {
         stdin = nil
         ready = false
         isBuilding = false
+        activeRequestID = nil
+        sourceInputsName = nil
+        sourceInputsError = nil
         activeProgress = nil
         onStateChange()
     }
@@ -161,13 +178,16 @@ final class LocalInklingBuilder {
         try? stdin.write(contentsOf: line)
     }
 
-    private func received(_ data: Data, onReady: (String?) -> Void) {
+    func received(_ data: Data, onReady: (String?) -> Void) {
         buffer.append(data)
         while let nl = buffer.firstIndex(of: 10) {
             let raw = buffer.prefix(upTo: nl)
             buffer.removeSubrange(...nl)
             guard let msg = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
                   let ev = msg["ev"] as? String else { continue }
+            if ev != "ready" {
+                guard let request = msg["id"] as? Int, let activeRequestID, request == activeRequestID else { continue }
+            }
             switch ev {
             case "ready":
                 ready = true
@@ -181,22 +201,61 @@ final class LocalInklingBuilder {
                     onStateChange()
                     onProgress(detail)
                 }
+            case "source_inputs":
+                guard let inputs = Self.decodeSourceInputs(msg) else {
+                    sourceInputsName = nil
+                    sourceInputsError = "Inkling could not capture the exact app source. Try the build again."
+                    continue
+                }
+                sourceInputsName = inputs.name
+                sourceInputsError = nil
+                onSourceInputs(inputs.name, inputs.language, inputs.files)
             case "install":
                 if let name = msg["name"] as? String,
                    let title = msg["title"] as? String,
                    let path = msg["path"] as? String {
+                    guard sourceInputsName == name, sourceInputsError == nil else {
+                        sourceInputsError = "Inkling finished without verified source inputs. Try the build again."
+                        continue
+                    }
                     onInstall(name, title, path)
                 }
             case "done":
                 isBuilding = false
                 activeProgress = nil
                 onStateChange()
-                let ok = msg["ok"] as? Bool ?? false
-                let summary = msg["summary"] as? String ?? (ok ? "Build finished." : "Build failed.")
+                let reportedOK = msg["ok"] as? Bool ?? false
+                if reportedOK && sourceInputsName == nil {
+                    sourceInputsError = "Inkling finished without verified source inputs. Try the build again."
+                }
+                let ok = reportedOK && sourceInputsError == nil
+                let summary = sourceInputsError ?? (msg["summary"] as? String ?? (ok ? "Build finished." : "Build failed."))
+                activeRequestID = nil
+                sourceInputsName = nil
+                sourceInputsError = nil
                 onDone(ok, summary)
             default:
                 break
             }
         }
+    }
+
+    /// Decode only the fixed app inputs supported by the local harness. No arbitrary paths or files cross this boundary.
+    static func decodeSourceInputs(_ message: [String: Any]) -> (name: String, language: String, files: [String: Data])? {
+        guard let name = message["name"] as? String,
+              name.range(of: "^[a-z0-9_-]{1,12}$", options: .regularExpression) != nil,
+              let language = message["lang"] as? String, ["rust", "python"].contains(language),
+              let encoded = message["files"] as? [String: String] else { return nil }
+        let directory = (language == "python" ? "python/" : "apps/") + name
+        var required: Set<String> = [directory + "/app.txt", directory + (language == "python" ? "/main.py" : "/src/main.rs")]
+        if language == "rust" { required.insert(directory + "/Cargo.toml") }
+        let allowed = required.union([directory + "/manifest.txt", directory + "/backend_url.txt", "Cargo.lock"])
+        guard required.isSubset(of: Set(encoded.keys)), Set(encoded.keys).isSubset(of: allowed) else { return nil }
+        var files: [String: Data] = [:]
+        for (path, value) in encoded {
+            guard let bytes = Data(base64Encoded: value), bytes.count <= 8 * 1024 * 1024 else { return nil }
+            files[path] = bytes
+        }
+        return (name, language, files)
     }
 }

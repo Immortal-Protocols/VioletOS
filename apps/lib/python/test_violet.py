@@ -1,6 +1,7 @@
 """The violet Python module against its fake screen (make test-unit; no phone needed)."""
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,30 @@ class Violet(unittest.TestCase):
     def tearDown(self):
         self.data.cleanup()
 
+    def test_screen_import_does_not_load_json_but_storage_uses_real_json(self):
+        source = os.path.dirname(os.path.abspath(__file__))
+        code = r"""
+import os, sys, tempfile
+assert 'json' not in sys.modules
+sys.path.insert(0, sys.argv[1])
+import violet
+screen = violet.Screen()
+screen.fill(violet.WHITE)
+assert 'json' not in sys.modules
+with tempfile.TemporaryDirectory() as directory:
+    os.environ['VIOLET_FAKE_DATA'] = directory
+    payload = {'score': 7, 'title': 'Opal Tap', 'items': [True, None, 'café']}
+    violet.save('startup', payload)
+    assert 'json' in sys.modules
+    assert violet.load('startup') == payload
+    value = violet._json()
+    assert value.__name__ == 'json' and value.dumps({'a': 1}) == '{"a": 1}'
+"""
+        result = subprocess.run([sys.executable, '-S', '-c', code, source],
+                                capture_output=True, text=True, timeout=15,
+                                env={**os.environ, 'VIOLET_FAKE': '1'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_shapes(self):
         s = violet.Screen()
         s.fill(violet.BACKGROUND)
@@ -47,6 +72,23 @@ class Violet(unittest.TestCase):
         if violet._load_faces():
             inked = sum(pixel(s, x, y) != violet.BACKGROUND & 0xFFFFFF for x in range(40, 40 + w) for y in range(300, 360))
             self.assertGreater(inked, 100)
+
+    def test_color_emoji_share_the_text_advance_and_preserve_sequences(self):
+        old = violet._faces
+        try:
+            face = violet._Face(48, False, 44, -4)
+            face.glyphs["?"] = (24, 0, 0, 0, 0, 0)
+            violet._faces = [face]
+            s = violet.Screen()
+            s.fill(violet.WHITE)
+            sequence = "😀👨‍👩‍👧‍👦🇺🇸❤️"
+            self.assertEqual(violet.text_width(sequence, 48), 192)
+            self.assertEqual(s.text(12, 80, sequence, 48), 192)
+            colors = {pixel(s, x, y) for x in range(12, 204) for y in range(80, 128)}
+            self.assertGreater(len(colors), 8)
+            self.assertEqual(list(violet._emoji_units("©©️⚙︎"))[0], "©")
+        finally:
+            violet._faces = old
 
     def test_events_and_home_taps(self):
         os.environ["VIOLET_FAKE_EVENTS"] = "100,113;300,700"

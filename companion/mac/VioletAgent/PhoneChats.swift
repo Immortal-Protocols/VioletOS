@@ -22,15 +22,15 @@ enum PhoneChats {
     struct Peer: Equatable {
         /// it shows the Mac's chats (`"chats": 1`); a phone that does not gets none of these messages
         var chats = false
-        /// "Install apps when ready" on that phone (absent: on)
-        var autoApps = true
+        /// "Install apps when ready" on that phone (nil when not yet heard: never silently approves)
+        var autoApps: Bool? = nil
         /// "Install system changes without asking" on that phone (absent: off)
         var autoSystem = false
 
         init() {}
         init(hello: [String: Any]) {
             chats = (hello["chats"] as? Int) == version
-            autoApps = hello["auto_apps"] as? Bool ?? true
+            autoApps = hello["auto_apps"] as? Bool
             autoSystem = hello["auto_system"] as? Bool ?? false
         }
 
@@ -38,6 +38,13 @@ enum PhoneChats {
         mutating func take(prefs: [String: Any]) {
             if let apps = prefs["apps"] as? Bool { autoApps = apps }
             if let system = prefs["system"] as? Bool { autoSystem = system }
+        }
+
+        /// Apply a partial hello message (e.g. a listening toggle without `version`) without wiping known fields.
+        mutating func takePartialHello(_ hello: [String: Any]) {
+            if let v = hello["chats"] as? Int { chats = (v == version) }
+            if let apps = hello["auto_apps"] as? Bool { autoApps = apps }
+            if let system = hello["auto_system"] as? Bool { autoSystem = system }
         }
 
         /// A chat message for this phone, or nothing for a phone that does not show the Mac's chats.
@@ -48,7 +55,7 @@ enum PhoneChats {
 
     /// `chat_list`: newest first, at most 24. `model`: who answers a chat, as its row says ("ChatGPT", "Inkling").
     static func list(_ chats: [ChatFile], current: String?, model: (ChatFile) -> String) -> [String: Any] {
-        let shown = chats.filter { !$0.lines.isEmpty || !$0.cards.isEmpty }
+        let shown = chats.filter { $0.id == current || !$0.lines.isEmpty || !$0.cards.isEmpty }
             .sorted { a, b in a.updated != b.updated ? a.updated > b.updated : a.id < b.id }
             .prefix(mostChats)
         let rows: [[String: Any]] = shown.map {
@@ -87,7 +94,7 @@ enum PhoneChats {
     }
 
     private static func wire(_ line: ChatFile.Line, limit: Int) -> [String: Any] {
-        var out: [String: Any] = ["u": line.user, "text": cut(line.text, to: limit), "at": Int(line.at.timeIntervalSince1970),
+        var out: [String: Any] = ["lid": line.id, "u": line.user, "text": cut(line.text, to: limit), "at": Int(line.at.timeIntervalSince1970),
                                   "via": ["mac", "phone", "voice"].contains(line.via) ? line.via : "mac"]
         if line.via == "phone", let mid = line.mid { out["mid"] = mid }
         return out
@@ -187,7 +194,7 @@ enum PhoneChats {
         guard validMid(say.mid), ChatStore.validID(say.id) else { return .error(unidentified) }
         if say.text.isEmpty || say.text.utf8.count > mostSay { return .error(tooLong) }
         if waiting.contains(say.mid) { return .again }
-        if let chat, chat.lines.filter(\.user).suffix(64).contains(where: { $0.mid == say.mid }) { return .again }
+        if let chat, chat.lines.filter(\.user).contains(where: { $0.mid == say.mid }) { return .again }
         if chat == nil, !say.new { return .error(gone) }
         if let refusal { return .error(refusal) }
         if say.id != current, busy { return .error(busyElsewhere) }

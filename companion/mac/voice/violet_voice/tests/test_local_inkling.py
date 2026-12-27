@@ -284,6 +284,144 @@ class TestExplicitAssistantRouting(unittest.TestCase):
         conductor.local.turn.assert_called_once()
         conductor.bus.emit.assert_any_call("error", message="The local model couldn't finish that turn.")
 
+    def test_tool_enabled_build_request_delegates_without_showing_route(self):
+        conductor = self.make_conductor("hybrid")
+        tool_exec = Mock()
+        conductor.local = LocalInklingChat(lambda: "", tool_executor=tool_exec)
+        conductor.local.ready.set()
+        request = "Build a phone game called Lime Tap"
+        reply = {"choices": [{"message": {"content": "Route: codex"}}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply) as complete, \
+             patch.object(CodexConductor, "_submit") as cloud:
+            conductor.inject_text_turn(request, origin="mac_text")
+        self.assertTrue(complete.call_args.args[1]["tools"])
+        self.assertEqual([call.args[1] for call in cloud.call_args_list], [request])
+        tool_exec.assert_not_called()
+        self.assertEqual(conductor.local.history, [])
+        self.assertFalse(any(call.args[0] in ("assistant_partial", "assistant_turn")
+                             for call in conductor.bus.emit.call_args_list))
+
+    def test_phone_context_is_ephemeral_for_local_model(self):
+        chat = LocalInklingChat(lambda: "", tool_executor=Mock())
+        chat.ready.set()
+        conductor = self.make_conductor("local")
+        conductor.phone_control = True
+        conductor.bridge = Mock()
+        conductor.bridge.call.return_value = {"ok": True, "package": "meldnova26", "title": "Meld Neon",
+                                              "screen": {"visible_text": "Score 17"}}
+        conductor.local = chat
+        words = "Make the background blue"
+        reply = {"choices": [{"message": {"content": "Route: chat\nWhich shade?"}}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply) as complete:
+            conductor.inject_text_turn(words, origin="phone")
+        payload = complete.call_args.args[1]
+        self.assertIn("meldnova26", payload["messages"][-1]["content"])
+        self.assertTrue(payload["tools"])
+        self.assertEqual(chat.history[0]["content"], words)
+
+    def test_tool_enabled_chat_only_speaks_and_remembers_the_answer(self):
+        chat = LocalInklingChat(lambda: "", tool_executor=Mock())
+        chat.ready.set()
+        spoken = []
+        reply = {"choices": [{"message": {"content": "Route: chat\nSounds fun."}}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply):
+            answer = chat.turn("I'm excited about the app", spoken.append, lambda: False)
+        self.assertEqual(answer, "Sounds fun.")
+        self.assertEqual("".join(spoken), answer)
+        self.assertEqual(chat.history[-1]["content"], answer)
+
+    def test_hybrid_game_edits_and_answers_bypass_stale_local_replies(self):
+        edit = "Can you make the comet game more colourful?"
+        stale = "I’ll ask Sam what he wants changed."
+        history = [{"user": True, "text": edit}, {"user": False, "text": stale}]
+        for request, context in [(edit, []), ("Please add a level to my puzzle game.", []),
+                                 ("Update the clock app.", []), ("He wants rainbows.", history),
+                                 ("Purple.", history + [{"user": True, "text": "He wants rainbows."},
+                                                        {"user": False, "text": stale}])]:
+            with self.subTest(request=request):
+                conductor = self.make_conductor("hybrid")
+                chat = conductor.local = LocalInklingChat(lambda: "", history=context, tool_executor=Mock())
+                chat.ready.set()
+                before = chat.history.copy()
+                with patch("violet_voice.local_inkling._chat_stream") as stream, \
+                     patch("violet_voice.local_inkling._chat_completion") as complete, \
+                     patch.object(CodexConductor, "_submit") as cloud:
+                    conductor.inject_text_turn(request, origin="phone")
+                self.assertEqual([call.args[1] for call in cloud.call_args_list], [request])
+                stream.assert_not_called()
+                complete.assert_not_called()
+                chat.tool_executor.assert_not_called()
+                self.assertEqual(chat.history, before)
+                self.assertFalse(any(call.args[0] in ("assistant_partial", "assistant_turn")
+                                     for call in conductor.bus.emit.call_args_list))
+
+    def test_edit_route_ends_with_the_question_or_chat(self):
+        chat = LocalInklingChat(lambda: "", tool_executor=Mock())
+        chat.ready.set()
+        edit = {"user": True, "text": "Make that comet game brighter."}
+        question = {"user": False, "text": "Which colors?"}
+
+        def stream(port, payload, emit, cancelled, **kwargs):
+            emit("Route: chat\nHi.")
+            return "Route: chat\nHi.", []
+
+        with patch("violet_voice.local_inkling._chat_stream", side_effect=stream):
+            for message, prior in [("Tell me a joke.", [edit, question]),
+                                   ("I love that game.", [edit, {"user": False, "text": "Installed."}]),
+                                   ("Purple.", [{"user": True, "text": "I am painting."}, question])]:
+                chat.replace_history(prior)
+                self.assertEqual(chat.turn(message, lambda _: None, lambda: False), "Hi.")
+            chat.replace_history([edit, question])
+            self.assertEqual(chat.turn("Purple.", lambda _: None, lambda: True), "")
+            chat.reset()
+            self.assertEqual(chat.turn("Purple.", lambda _: None, lambda: False), "Hi.")
+
+    def test_edit_routing_stays_local_without_a_connected_assistant(self):
+        chat = LocalInklingChat(lambda: "", local_only=True, tool_executor=Mock())
+        chat.ready.set()
+        answer = "Which colors?"
+        with patch("violet_voice.local_inkling._chat_completion",
+                   return_value={"choices": [{"message": {"content": answer}}]}) as complete, \
+             patch("violet_voice.local_inkling._chat_stream") as stream:
+            for request in ("Make the puzzle game brighter.", "Purple."):
+                self.assertEqual(chat.turn(request, lambda _: None, lambda: False), answer)
+                self.assertIn("build_app", [t["function"]["name"] for t in complete.call_args.args[1]["tools"]])
+            stream.assert_not_called()
+            chat.tool_executor.assert_not_called()
+
+    def test_local_only_tool_completion_never_delegates_on_route_marker(self):
+        conductor = self.make_conductor("local")
+        conductor.local_only = True
+        tool_exec = Mock()
+        conductor.local = LocalInklingChat(lambda: "", local_only=True, tool_executor=tool_exec)
+        conductor.local.ready.set()
+        reply = {"choices": [{"message": {"content": "Route: codex"}}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply), \
+             patch.object(CodexConductor, "_submit") as cloud:
+            conductor.inject_text_turn("Build a phone game called Lime Tap", origin="mac_text")
+        cloud.assert_not_called()
+        tool_exec.assert_not_called()
+
+    def test_hybrid_tool_call_with_route_text_delegates_without_local_execution(self):
+        conductor = self.make_conductor("hybrid")
+        tool_exec = Mock()
+        conductor.local = LocalInklingChat(lambda: "", tool_executor=tool_exec)
+        conductor.local.ready.set()
+        request = "Build a game called Lime Tap"
+        reply = {"choices": [{"message": {
+            "content": "Route: codex",
+            "tool_calls": [{"id": "call_0", "type": "function",
+                            "function": {"name": "build_app", "arguments": '{"request": "Lime Tap"}'}}],
+        }}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply), \
+             patch.object(CodexConductor, "_submit") as cloud:
+            conductor.inject_text_turn(request, origin="mac_text")
+        self.assertEqual([call.args[1] for call in cloud.call_args_list], [request])
+        tool_exec.assert_not_called()
+        self.assertEqual(conductor.local.history, [])
+        self.assertFalse(any(call.args[0] in ("assistant_partial", "assistant_turn")
+                             for call in conductor.bus.emit.call_args_list))
+
     def test_connected_violet_uses_inkling_and_delegates_only_on_request(self):
         conductor = self.make_conductor("hybrid")
         conductor.local.turn.side_effect = ["Hello.", None]
@@ -435,6 +573,44 @@ class TestBuildTaskIsolation(unittest.TestCase):
 
     def tool(self, name, **arguments):
         return self.agent._conversation_tool(name, arguments)[0]
+
+    def test_phone_build_status_leaves_verification_to_the_builder(self):
+        self.agent.assistant = "codex"
+        self.agent.phone_control = True
+        self.agent.emulator_tools = True
+        policy = self.agent._runtime_policy()
+        tools = {tool["name"]: tool["description"] for tool in self.agent._conversation_tools()}
+        for text in (policy, tools["emulator_capability"]):
+            self.assertIn("OS edits and ordinary app edits", text)
+            self.assertIn("Preview first", text)
+            self.assertIn("phone-only", text)
+        self.assertIn("verification route", tools["build_app"])
+        self.assertIn("running build_app", policy)
+        session = self.agent.sessions["conversation"]
+        session.rid, session.reply_origin, session.phone_context = 1, "phone", "west3d"
+        result = self.tool("build_app", request="Put the turquoise version here", target_package="west3d")
+        self.assertEqual(result, {"ok": True, "task_id": 1, "status": "running"})
+        self.agent.bridge.send.assert_called_once_with(
+            "build", task=1, request="Put the turquoise version here", phone_turn=1, target_package="west3d")
+
+    def test_spoken_build_carries_the_original_turn_even_after_paraphrasing(self):
+        session = self.agent.sessions["conversation"]
+        session.rid = 41
+        session.reply_origin = "phone"
+        first = self.tool("build_app", request="Change a button")
+        self.agent.bridge.send.assert_called_once_with(
+            "build", task=first["task_id"], request="Change a button", phone_turn=41)
+
+    def test_model_selects_exact_target_or_asks_without_building(self):
+        session = self.agent.sessions["conversation"]
+        session.rid, session.reply_origin, session.phone_context = 19, "phone", "Meld Neon meldnova26"
+        self.assertFalse(self.tool("build_app", request="Edit the game")["ok"])
+        self.agent.bridge.send.assert_not_called()
+        for target in ("meldnova26", "meld"):
+            first = self.tool("build_app", request="Edit the game", target_package=target)
+            self.agent.bridge.send.assert_called_with(
+                "build", task=first["task_id"], request="Edit the game", phone_turn=19, target_package=target)
+            self.agent.tasks.clear()
 
     def test_new_build_does_not_steer_an_active_build(self):
         first = self.tool("build_app", request="Build a music app")

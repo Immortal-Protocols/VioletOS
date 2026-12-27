@@ -241,6 +241,19 @@ fn band(word: u32, studio: bool, name: &str) -> Screen {
 
 #[test]
 #[ignore]
+fn trusted_prompt_illustration() {
+    let normal = band(AT_1_31, true, "trusted-cue-normal");
+    let ask = worded(7, CAP_LOCATION, b"Compass", b"compass", b"It shows the way to water and to places near you.");
+    let genuine = draw(&ask, Some(true), "trusted-cue-genuine");
+    let reference = (8 * W + 360) as usize;
+    assert_eq!(normal.px[reference], 0xffff_ffff);
+    assert_eq!(genuine.px[reference], ui_mix_check());
+    assert_eq!(genuine.px[(4 * W + 360) as usize], ui_mix_check());
+    assert_eq!(genuine.px[(24 * W + 360) as usize], ui_mix_check());
+}
+
+#[test]
+#[ignore]
 fn band_pictures() {
     // owner-band-cell: mobile data, full signal, 91 %; owner-band-low: one bar, 12 %;
     // owner-band-nosim: Wi-Fi, no SIM, 45 % and charging

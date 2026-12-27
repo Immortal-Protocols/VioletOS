@@ -38,7 +38,12 @@ private final class SimulatedPhone: PhoneTwinTransport, @unchecked Sendable {
     var fetchCount = 0
     var fetchedPaths: [String] = []
     var chunkSize = 12288
+    var chunkDelayMs = 0
+    var repeatFirstChunk = false
     var manifestDelayMs = 0
+    var dropManifestCount = 0
+    private var manifestIDs: [UInt32] = []
+    var manifestRequestCount: Int { lock.withLock { manifestIDs.count } }
 
     func sendTwinJSON(phoneKey: String, payload: [String: Any]) -> Bool {
         guard phoneKey == self.phoneKey, let t = payload["t"] as? String else { return false }
@@ -46,6 +51,12 @@ private final class SimulatedPhone: PhoneTwinTransport, @unchecked Sendable {
 
         switch t {
         case "twin_manifest":
+            let ids = lock.withLock { manifestIDs.append(reqID); return manifestIDs }
+            if ids.count <= dropManifestCount { return true }
+            if dropManifestCount > 0, let stale = ids.first {
+                // A delayed malformed first reply must not satisfy the retry.
+                engine?.handleManifestResponse(phoneKey: phoneKey, json: ["id": Int(stale)])
+            }
             let resp = buildManifestJSON(reqID: reqID)
             if injectUnrelatedResponses {
                 engine?.handleManifestResponse(phoneKey: "old", json: ["id": Int(reqID)])
@@ -133,6 +144,8 @@ private final class SimulatedPhone: PhoneTwinTransport, @unchecked Sendable {
         }
         let driftedGen = generation
         let cSize = chunkSize
+        let delayMs = chunkDelayMs
+        let repeatFirst = repeatFirstChunk
         lock.unlock()
 
         guard let bytes = data else {
@@ -181,7 +194,8 @@ private final class SimulatedPhone: PhoneTwinTransport, @unchecked Sendable {
                 engine?.handlePhoneOffline(phoneKey: phoneKey)
                 return
             }
-            engine?.handleFetchChunk(phoneKey: phoneKey, reqID: reqID, offset: off, data: chunk)
+            if delayMs > 0 { Thread.sleep(forTimeInterval: Double(delayMs) / 1000) }
+            engine?.handleFetchChunk(phoneKey: phoneKey, reqID: reqID, offset: repeatFirst ? 0 : off, data: chunk)
         }
 
         engine?.handleFetchEnd(phoneKey: phoneKey, json: [
@@ -205,6 +219,14 @@ private final class MockPreviewApplier: PhoneTwinPreviewApplier, @unchecked Send
     var failNextApply = false
     var applyCount = 0
     var diskState: TwinDiskState? = nil
+    var repairBuiltinsOnce = false
+    var lastRequiredBuiltins: Set<String> = []
+    func preparePairedBuiltinResources(requiredNames: Set<String>, protectedNames: Set<String>) async throws -> Bool {
+        lastRequiredBuiltins = requiredNames
+        let repaired = repairBuiltinsOnce
+        repairBuiltinsOnce = false
+        return repaired
+    }
 
     var beforeDiskRead: (() -> Void)?
     /// Runs while the guest is being written, when its Home shows a half-installed phone.
@@ -224,6 +246,9 @@ private final class MockPreviewApplier: PhoneTwinPreviewApplier, @unchecked Send
         lock.withLock { diskState = state }
     }
 
+    func previewAppNames() async throws -> Set<String> {
+        lock.withLock { Set(installedApps.keys.filter { !$0.hasPrefix(".") }) }
+    }
     func applyTwinDelta(
         addedOrUpdatedApps: [TwinAppApplyItem],
         removedAppNames: [String],
@@ -274,6 +299,63 @@ private final class MockPreviewApplier: PhoneTwinPreviewApplier, @unchecked Send
             }
             prefsBlob = nil
             diskState = nil
+        }
+    }
+}
+
+private func testColdManifestRetry() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    for drops in [1, 2] {
+        let phone = SimulatedPhone()
+        let engine = PhoneTwinSyncEngine(supportDirectory: root.appendingPathComponent("drop-\(drops)"))
+        let guest = MockPreviewApplier()
+        engine.requestTimeoutSeconds = 0.1
+        engine.firstMirrorRedrawSeconds = 0
+        engine.selectHandset(phone.phoneKey)
+        engine.transport = phone
+        engine.applier = guest
+        phone.engine = engine
+        phone.dropManifestCount = drops
+        phone.apps = ["/apps/sample": Data("test".utf8)]
+        do {
+            let result = try await engine.syncNow(phoneKey: phone.phoneKey)
+            try expect(drops == 1 && result.appliedGeneration == 1, "only one cold retry allowed")
+            try expect(phone.fetchCount == 1 && guest.applyCount == 1, "retry must apply exactly once")
+        } catch PhoneTwinError.timeout(let message) {
+            try expect(drops == 2 && message.contains("twin_manifest"), "unexpected timeout: \(message)")
+            try expect(phone.fetchCount == 0 && guest.applyCount == 0, "no apply without a manifest")
+        }
+        try expect(phone.manifestRequestCount == 2, "cold manifest gets one retry")
+    }
+}
+
+/// A large direct transfer can take multiple idle windows. Replaying the
+/// first record at the same cadence must still time out without applying.
+private func testTwinFetchProgress() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    for duplicate in [false, true] {
+        let phone = SimulatedPhone()
+        let engine = PhoneTwinSyncEngine(supportDirectory: root.appendingPathComponent(duplicate ? "duplicate" : "progress"))
+        let guest = MockPreviewApplier()
+        engine.requestTimeoutSeconds = 0.15
+        engine.firstMirrorRedrawSeconds = 0
+        engine.selectHandset(phone.phoneKey)
+        engine.transport = phone
+        engine.applier = guest
+        phone.engine = engine
+        phone.chunkDelayMs = 20
+        phone.repeatFirstChunk = duplicate
+        let bytes = Data(repeating: 42, count: phone.chunkSize * 16)
+        phone.apps = ["/apps/arrneon": bytes]
+        do {
+            let result = try await engine.syncNow(phoneKey: phone.phoneKey)
+            try expect(!duplicate && result.appliedGeneration == phone.generation, "slow progressing fetch should finish")
+            try expect(guest.installedApps["arrneon"] == bytes, "slow fetch lost payload bytes")
+        } catch PhoneTwinError.timeout(let message) {
+            try expect(duplicate && message.contains("twin_fetch"), "unexpected timeout: \(message)")
+            try expect(guest.applyCount == 0, "stalled fetch applied partial bytes")
         }
     }
 }
@@ -502,12 +584,141 @@ private func expectEventually(timeoutMs: Int = 2000, _ msg: String, file: Static
     }
 }
 
+private func testPairedBuiltinSupplement() throws {
+    var elf = Data(repeating: 0, count: 120)
+    elf.replaceSubrange(0..<6, with: [0x7f, 0x45, 0x4c, 0x46, 2, 1])
+    func put(_ offset: Int, _ value: UInt64, _ bytes: Int) {
+        for n in 0..<bytes { elf[offset + n] = UInt8((value >> (8 * n)) & 255) }
+    }
+    put(16, 3, 2); put(18, 183, 2); put(32, 64, 8); put(54, 56, 2); put(56, 1, 2)
+    put(64, 1, 4); put(68, 5, 4); put(96, 120, 8); put(104, 120, 8)
+    let home = CPIOEntry(path: "apps/.home", data: Data("miniatures\tMy miniature\n".utf8))
+    let owner = CPIOEntry(path: "apps/home", mode: 0o100755, data: elf)
+    let manifests = CPIOEntry(path: "apps/.manifests", data: Data("@home\ncaps: system\n# Owner note\n".utf8))
+    let active = [home, owner, manifests, CPIOEntry(path: "data/owner-note", data: Data([3]))]
+    let bundled = [CPIOEntry(path: "apps/wireguard", mode: 0o100755, data: elf),
+                   CPIOEntry(path: "apps/violet3d", mode: 0o100755, data: elf),
+                   CPIOEntry(path: "apps/agent", mode: 0o100755, data: elf),
+                   CPIOEntry(path: "apps/.manifests", data: Data("@wireguard\ncaps: system\n@violet3d\ncaps:\n@agent\ncaps: net\n".utf8))]
+    let operation = try EmulatorCPIO.pairedBuiltinSupplement(active: active, bundled: bundled,
+                           requiredNames: ["wireguard", "violet3d", "agent"], protectedNames: ["wireguard"])
+    try expect(operation?.setFiles.map(\.path) == ["apps/violet3d", "apps/.manifests"], "Supplement only paired unprotected missing resources")
+    try expect(operation?.removePaths.isEmpty == true && operation?.homeTitles.isEmpty == true, "Supplement never removes files or changes Home")
+    let merged = String(data: operation!.setFiles[1].data, encoding: .utf8)!
+    try expect(merged.hasPrefix(String(data: manifests.data, encoding: .utf8)!), "Owner manifest bytes retained")
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("paired-builtins-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let before = root.appendingPathComponent("before.cpio"), after = root.appendingPathComponent("after.cpio")
+    try EmulatorCPIO.write(entries: active, to: before)
+    _ = try EmulatorCPIO.patch(baseURL: before, outputURL: after, operation: operation!)
+    let patched = try EmulatorCPIO.readEntries(from: after)
+    for original in active where original.path != "apps/.manifests" {
+        try expect(patched.first { $0.path == original.path } == original, "Owner file preserved: " + original.path)
+    }
+    let repeated = try EmulatorCPIO.pairedBuiltinSupplement(active: patched, bundled: bundled,
+                   requiredNames: ["violet3d"], protectedNames: [])
+    try expect(repeated == nil, "Repair is idempotent")
+    let existing = CPIOEntry(path: "apps/wireguard", mode: 0o100755, data: Data([99]))
+    let unchanged = try EmulatorCPIO.pairedBuiltinSupplement(active: active + [existing], bundled: bundled,
+                   requiredNames: ["wireguard"], protectedNames: [])
+    try expect(unchanged == nil, "Existing owner executable is never replaced")
+    let unrelated = try EmulatorCPIO.pairedBuiltinSupplement(active: active, bundled: bundled,
+                   requiredNames: ["agent"], protectedNames: [])
+    try expect(unrelated == nil, "Unrelated system programs are never copied")
+    var invalid = bundled; invalid[1].data = Data([1,2,3])
+    do {
+        _ = try EmulatorCPIO.pairedBuiltinSupplement(active: active, bundled: invalid, requiredNames: ["violet3d"], protectedNames: [])
+        throw TestFailure("Invalid bundled executable accepted")
+    } catch is CPIOError { }
+}
+
 // MARK: - Test Runner
+
+private func testConfirmedInstallResumesPairedHome() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("confirmed-twin-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let phone = SimulatedPhone(key: "shs5")
+    phone.apps = ["/apps/.home": Data("home\tHome\n".utf8)]
+    let guest = MockPreviewApplier()
+    let promos = PromotionService(supportDirectory: root)
+    let engine = PhoneTwinSyncEngine(supportDirectory: root)
+    engine.selectHandset(phone.phoneKey)
+    engine.transport = phone; engine.applier = guest; phone.engine = engine
+    engine.previewDirtyScope = {
+        let dirty = promos.previewDirtyTargets(osOverrideActive: false, isCheckout: false)
+        return TwinPreviewDirtyScope(dirtyUserApps: dirty.userApps, dirtyOSApps: [], hasFullOSOverride: false)
+    }
+    _ = try await engine.syncNow(phoneKey: phone.phoneKey)
+    let file = root.appendingPathComponent("plumpop")
+    let installed = Data("exact installed Plum Pop".utf8)
+    try installed.write(to: file)
+    let draft = promos.stage(kind: .app, targetName: "plumpop", title: "Plum Pop", summary: "Preview", artifactPath: file.path)
+    guard let receipt = promos.appInstallConfirmation(phoneKey: phone.phoneKey, name: "plumpop", data: installed) else { throw TestFailure("prepare matching app receipt") }
+    phone.apps["/apps/plumpop"] = installed
+    phone.apps["/apps/.home"] = Data("home\tHome\nplumpop\tPlum Pop\n".utf8)
+    phone.generation += 1
+    let next = phone.generation
+    engine.handleStateChanged(phoneKey: phone.phoneKey, generation: next, baseCommit: phone.baseCommit)
+    try await expectEventually("new phone Home is deferred while its draft is active") { engine.statusSnapshot().pendingChange?.generation == next && !engine.statusSnapshot().syncing }
+    try expect(promos.reconcileConfirmedAppInstall(receipt, phoneKey: phone.phoneKey), "physical acknowledgement retires exact draft")
+    engine.retryPendingSyncIfClean()
+    try await expectEventually("confirmed install retries pending Twin without user refresh") { engine.statusSnapshot().appliedGeneration == next && !engine.statusSnapshot().syncing }
+    try expect(guest.installedApps["plumpop"] == installed, "newly installed phone app mirrors")
+    try expect(guest.installedApps[".home"] == phone.apps["/apps/.home"], "paired Home catches up automatically")
+    try expect(promos.promotion(id: draft.id)?.state == .promoted, "draft is no longer unsent")
+    try expect(engine.statusSnapshot().pendingChange == nil, "pending banner clears")
+
+    let later = Data("older transfer bytes".utf8)
+    try later.write(to: file)
+    _ = promos.stage(kind: .app, targetName: "plumpop", title: "Plum Pop", summary: "In flight", artifactPath: file.path)
+    guard let oldReceipt = promos.appInstallConfirmation(phoneKey: phone.phoneKey, name: "plumpop", data: later) else { throw TestFailure("capture transfer revision") }
+    let unsent = Data("newer unsent Preview edit".utf8)
+    try unsent.write(to: file)
+    let newest = promos.stage(kind: .app, targetName: "plumpop", title: "Plum Pop", summary: "New unsent edit", artifactPath: file.path)
+    guest.installedApps["plumpop"] = unsent
+    phone.apps["/apps/plumpop"] = later; phone.generation += 1
+    engine.handleStateChanged(phoneKey: phone.phoneKey, generation: phone.generation, baseCommit: phone.baseCommit)
+    try await expectEventually("newer Preview draft still defers phone changes") { engine.statusSnapshot().pendingChange?.generation == phone.generation && !engine.statusSnapshot().syncing }
+    try expect(!promos.reconcileConfirmedAppInstall(oldReceipt, phoneKey: phone.phoneKey), "old transfer cannot retire newer revision")
+    engine.retryPendingSyncIfClean()
+    try await Task.sleep(nanoseconds: 80_000_000)
+    try expect(promos.promotion(id: newest.id)?.state == .staged && guest.installedApps["plumpop"] == unsent, "newer unsent edit is preserved")
+    try expect(engine.statusSnapshot().appliedGeneration == next, "old acknowledgement cannot advance protected Home")
+
+    // The receipt can arrive after a sync samples the old dirty scope but before
+    // it publishes its pending banner. Its retry must survive the in-flight sync.
+    guard let newestReceipt = promos.appInstallConfirmation(phoneKey: phone.phoneKey, name: "plumpop", data: unsent) else { throw TestFailure("newest transfer snapshot") }
+    var acknowledgeDuringScopeRead = true
+    var exactReceiptAccepted = false
+    engine.previewDirtyScope = {
+        let dirty = promos.previewDirtyTargets(osOverrideActive: false, isCheckout: false)
+        if acknowledgeDuringScopeRead {
+            acknowledgeDuringScopeRead = false
+            exactReceiptAccepted = promos.reconcileConfirmedAppInstall(newestReceipt, phoneKey: phone.phoneKey)
+            engine.retryPendingSyncIfClean()
+        }
+        return TwinPreviewDirtyScope(dirtyUserApps: dirty.userApps, dirtyOSApps: [], hasFullOSOverride: false)
+    }
+    phone.apps["/apps/plumpop"] = unsent; phone.generation += 1
+    let finalGeneration = phone.generation
+    engine.handleStateChanged(phoneKey: phone.phoneKey, generation: finalGeneration, baseCommit: phone.baseCommit)
+    try await expectEventually("receipt racing dirty deferral still resumes pending sync") {
+        engine.statusSnapshot().appliedGeneration == finalGeneration && !engine.statusSnapshot().syncing
+    }
+    try expect(exactReceiptAccepted && engine.statusSnapshot().pendingChange == nil, "racing receipt clears pending banner")
+    try expect(guest.installedApps["plumpop"] == unsent, "race convergence uses confirmed latest app")
+}
 
 @main
 struct PhoneTwinSyncHost {
     static func main() async {
         do {
+            try await testColdManifestRetry()
+            try await testTwinFetchProgress()
+            try testPairedBuiltinSupplement()
+            try await testConfirmedInstallResumesPairedHome()
             let tmpRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("violet-twin-test-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
@@ -905,6 +1116,7 @@ struct PhoneTwinSyncHost {
             scopedPromos.onRevertOSEdit = { _ in scopedReverts += 1 }
             scopedEngine.previewDirtyScope = {
                 let t = scopedPromos.previewDirtyTargets(
+                    appDraftsSince: scopedEngine.previewSessionStart,
                     osOverrideActive: osOverrideActive,
                     isCheckout: false
                 )
@@ -924,7 +1136,7 @@ struct PhoneTwinSyncHost {
             let draftCatalog = try TwinPreviewDirtyScope.homeCatalog(Data("dots\tDots\n".utf8),
                 installedDrafts: ["dotcount": "Dot Count", "dots": "My Dots"])
             try expect(draftCatalog == Data("dots\tMy Dots\ndotcount\tDot Count\n".utf8), "Keep draft titles, avoid duplicate name prefixes")
-            let homeMetaV1 = Data("home\tHome\nweather\tWeather\n".utf8)
+            let homeMetaV1 = Data("home\tHome\nweather\tWeather\nbundledgame\tGame\nviolet3d\tViolet 3D\n".utf8)
             let manifestsV1 = Data("@home\ncaps: display\n".utf8)
             let prefsLayoutV1 = Data("fp.names.notes=Notes\ntwin.home_layout={\"order\":[\"home\",\"notes\"]}\n".utf8)
             scopedPhone.generation = 1
@@ -1043,13 +1255,38 @@ struct PhoneTwinSyncHost {
             try expect(scopedApplier.installedApps["theta"] == thetaBin, "Unrelated app must install")
             try expect(scopedApplier.installedApps[".home"] == mergedHome, "Draft remains in Home catalog")
             try expect(scopedEngine.statusSnapshot().pendingChange == nil, "No stale review banner")
-            scopedApplier.diskState = nil
+            // A matching marker once hid 31 stale installations on a paired Preview.
+            // Reproduce both extra and missing files without touching the draft.
+            scopedApplier.installedApps["bundledgame"] = Data([7])
+            for n in 0..<31 { scopedApplier.installedApps["stale\(n)"] = Data([42]) }
             scopedApplier.installedApps.removeValue(forKey: "theta")
             await scopedEngine.reapplyCachedMirrorIfNeeded()
             try expect(scopedApplier.installedApps["theta"] == thetaBin, "Reapply restores unrelated app")
             try expect(scopedApplier.installedApps[".home"] == mergedHome, "Reapply retains draft once")
             try expect(scopedApplier.installedApps[localDraftApp.targetName] == draftBytes, "Preserve draft bytes")
+            try expect(scopedApplier.installedApps["bundledgame"] == Data([7]), "Home-listed bundle retained")
+            let beforeRepair = scopedApplier.applyCount
+            scopedApplier.repairBuiltinsOnce = true
+            await scopedEngine.reapplyCachedMirrorIfNeeded()
+            try expect(scopedApplier.applyCount == beforeRepair + 1, "Builtin repair bypasses cached marker")
+            try expect(scopedApplier.lastRequiredBuiltins.contains("violet3d"), "Repair uses authenticated phone Home names")
+            try expect(scopedApplier.installedApps["local_draft"] == draftBytes, "Repair retains active draft")
+
+            try expect(!scopedApplier.installedApps.keys.contains { $0.hasPrefix("stale") }, "Matching marker must not hide stale apps")
+            scopedApplier.diskState = nil
+            let prior = scopedPromos.stage(kind: .app, targetName: "oldgame", title: "Old", summary: "Saved Mac draft", createdAt: .distantPast)
+            _ = scopedPromos.stage(kind: .osOverlay, targetName: "oldgame", title: "Old", summary: "Stale overlay", createdAt: .distantPast)
+            scopedApplier.installedApps["oldgame"] = Data([1])
+            await scopedEngine.reapplyCachedMirrorIfNeeded()
+            try expect(scopedApplier.installedApps["oldgame"] == nil, "Unmarked disk also reconciled")
+            try expect(scopedPromos.activePromotions.contains { $0.id == prior.id }, "Old draft retained on Mac")
+            scopedApplier.installedApps["other_phone"] = Data([2])
+            scopedEngine.handlePhoneHello(phoneKey: scopedPhone.phoneKey, baseCommit: scopedPhone.baseCommit, stateGeneration: 6, twinSupported: true)
+            try await expectEventually("Reconnect rechecks guest inventory at same generation") {
+                scopedApplier.installedApps["other_phone"] == nil && !scopedEngine.statusSnapshot().syncing
+            }
             scopedPromos.dismissAppEdits(named: [localDraftApp.targetName])
+            scopedPromos.dismissAppEdits(named: [prior.targetName])
 
             // 16. Ghost OS drafts when Preview is on Stock OS (osOverrideActive = false) do NOT block even /apps/home
             osOverrideActive = false
@@ -1115,6 +1352,58 @@ struct PhoneTwinSyncHost {
             let decodedLegacy = legacyStore.loadState()
             try expect(decodedLegacy.mode == .mirrored && decodedLegacy.appliedGeneration == 12, "Legacy state.json without new keys must decode cleanly")
             try expect(decodedLegacy.appliedPrefsSha256Override == nil && decodedLegacy.appliedPrefsClearedOverride == false, "Legacy state defaults new override fields cleanly")
+
+            // 19. Phone built-in parity: visible Home inventory is compared independently from Preview executable availability.
+            // When paired v22 phone .home lists violet3d & wireguard but Preview image lacks those executables,
+            // Preview must NOT pretend they run (omit from Preview .home) and must report them explicitly in missingExecutables.
+            let v22PhoneHome = Data("""
+            agent\tAgent
+            arcade\tArcade
+            settings\tSettings
+            store\tStore
+            violet3d\tViolet 3D
+            wireguard\tWireGuard
+            berrytap\tBerry Tap
+            """.utf8)
+            let oldPreviewExecutables: Set<String> = ["agent", "arcade", "settings", "store", "berrytap"]
+            let resMissing = try TwinPreviewDirtyScope.reconcileHomeCatalog(
+                v22PhoneHome,
+                installedDrafts: [:],
+                availableApps: oldPreviewExecutables
+            )
+            try expect(resMissing.visiblePhoneApps == ["agent", "arcade", "settings", "store", "violet3d", "wireguard", "berrytap"],
+                       "Visible phone Home inventory must be recorded independently of executable availability")
+            try expect(resMissing.missingExecutables == ["violet3d", "wireguard"],
+                       "Missing executables must be reported explicitly: \(resMissing.missingExecutables)")
+            let renderedMissing = String(data: resMissing.data, encoding: .utf8) ?? ""
+            try expect(!renderedMissing.contains("violet3d\t") && !renderedMissing.contains("wireguard\t"),
+                       "Preview Home must not pretend missing executables run: \(renderedMissing)")
+            try expect(renderedMissing.contains("settings\tSettings") && renderedMissing.contains("berrytap\tBerry Tap"),
+                       "Runnable entries must remain on mirrored Home")
+
+            // When Preview image DOES include violet3d & wireguard executables:
+            // - On a v22 phone that has them in .home, both appear on mirrored Home with zero missing executables.
+            // - On an older phone whose .home does NOT list them, they are NOT added to mirrored Home.
+            let v22PreviewExecutables: Set<String> = ["agent", "arcade", "settings", "store", "violet3d", "wireguard", "berrytap"]
+            let resParity = try TwinPreviewDirtyScope.reconcileHomeCatalog(
+                v22PhoneHome,
+                installedDrafts: [:],
+                availableApps: v22PreviewExecutables
+            )
+            try expect(resParity.missingExecutables.isEmpty, "No missing executables when Preview image has v22 built-ins")
+            let renderedParity = String(data: resParity.data, encoding: .utf8) ?? ""
+            try expect(renderedParity.contains("violet3d\tViolet 3D") && renderedParity.contains("wireguard\tWireGuard"),
+                       "Paired v22 phone built-ins must appear on mirrored Home when executables exist")
+
+            let olderPhoneHome = Data("agent\tAgent\nsettings\tSettings\nstore\tStore\n".utf8)
+            let resOlderPhone = try TwinPreviewDirtyScope.reconcileHomeCatalog(
+                olderPhoneHome,
+                installedDrafts: [:],
+                availableApps: v22PreviewExecutables
+            )
+            let renderedOlder = String(data: resOlderPhone.data, encoding: .utf8) ?? ""
+            try expect(!renderedOlder.contains("violet3d") && !renderedOlder.contains("wireguard"),
+                       "Built-ins present in Preview image must NOT be added to a phone whose Home does not list them")
 
             print("PhoneTwinSyncHost: ALL PASSED")
         } catch {

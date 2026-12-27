@@ -5,6 +5,11 @@ import Foundation
 @main
 enum ChatSendRouterHost {
     static func main() throws {
+        let proposal = MacChatProposalPolicy.split("I can update it.\nPROJECT_EDIT: 11111111-1111-1111-1111-111111111111\nBUILD: Counter | Add two")
+        precondition(proposal.text == "I can update it." && proposal.proposal?.title == "Counter")
+        precondition(MacChatProposalPolicy.split("PROJECT_NEW\nBUILD: New | New game").text.isEmpty)
+        precondition(MacChatProposalPolicy.streamingText("Visible\nPROJECT_E") == "Visible")
+
         precondition(AgentActivity.title("Build Podcasts for the owner's VioletOS phone. Follow RSS feeds.") == "Podcasts")
         precondition(AgentActivity.summary("running /bin/zsh -lc 'cargo build'") == "Building the app")
         precondition(AgentActivity.summary("calling emulator_apps_build") == "Building the app")
@@ -350,6 +355,16 @@ enum ChatSendRouterHost {
         precondition(ChatWindow.earlier(than: 160) == 120 && ChatWindow.earlier(than: 20) == 0)
         // back at the end nothing is held: the latest page again, however far up the reader had gone
         precondition(ChatWindow.first(held: nil, count: 203) == 160)
+        // Search and Back to latest must not animate through a thousand lazy rows.
+        for count in [1_000, 1_001, 1_019] {
+            let latest = ChatWindow.first(held: nil, count: count)
+            precondition(ChatWindow.animateJump(first: latest, count: count))
+            precondition(ChatWindow.animateJump(first: ChatWindow.earlier(than: latest), count: count))
+            for index in [0, 24, 511, 760] {
+                let first = ChatWindow.start(count: count, pages: ChatWindow.pages(toShow: index, count: count))
+                precondition(first <= index && !ChatWindow.animateJump(first: first, count: count))
+            }
+        }
         // going to an earlier chapter draws it and everything after it
         for index in [0, 1, 39, 100, 159, 160, 202] {
             let pages = ChatWindow.pages(toShow: index, count: 203)

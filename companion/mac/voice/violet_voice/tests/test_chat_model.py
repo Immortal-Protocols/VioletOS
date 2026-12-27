@@ -168,6 +168,90 @@ class ConductorCase(unittest.TestCase):
 
 
 class TurnRouteTests(ConductorCase):
+    def test_home_named_edit_then_failed_build_status_on_followup(self):
+        c = self.conductor()
+        c.bridge.call = Mock(side_effect=[
+            {"ok": True, "home": True},
+            {"ok": True, "apps": [{"name": "minttally", "title": "Mint Tally"}]},
+            {"ok": True, "package": "minttally", "title": "Mint Tally"},
+            {"ok": True, "package": "minttally", "title": "Mint Tally"},
+        ])
+        self.codex.hold.add("conversation")
+        c.inject_text_turn("Could you make the button on Mint Tally purple?", origin="phone", route=SOL)
+        self.assertTrue(_wait_for(lambda: "conversation" in self.codex.running))
+        first = self.codex.ops("submit")[-1][1]["text"]
+        self.assertIn('"foreground": "home"', first)
+        self.assertNotIn("latest_build", first)
+        self.call("list_apps", SOL)
+        package = self.result()["apps"][0]["name"]
+        self.call("build_app", SOL, request="Make button purple", target_package=package)
+        task = self.result(2)
+        self.assertEqual(task["status"], "running")
+        self.assertEqual(c.bridge.sent[-1][1]["target_package"], "minttally")
+        self.codex.finish("conversation")
+        self.assertTrue(_wait_for(lambda: len(self.kinds("assistant_turn")) == 1))
+        c.build_done(task["task_id"], "failed", "Private failure detail")
+        self.assertTrue(_wait_for(lambda: len(self.kinds("assistant_turn")) == 2))
+        c.inject_text_turn("Could you make this button purple?", origin="phone", route=SOL)
+        self.assertTrue(_wait_for(lambda: len(self.codex.ops("submit")) == 2))
+        followup = self.codex.ops("submit")[-1][1]["text"]
+        self.assertIn('"latest_build": {"id": 1, "status": "failed"}', followup)
+        self.assertNotIn("Private failure detail", followup)
+        self.call("build_app", SOL, request="Make button purple", target_package=package)
+        self.assertEqual(self.result(3)["task_id"], 2)
+        self.codex.finish("conversation")
+        self.assertTrue(_wait_for(lambda: len(self.kinds("assistant_turn")) == 3))
+        c.inject_text_turn("Is it running?", origin="phone", route=SOL)
+        self.assertTrue(_wait_for(lambda: len(self.codex.ops("submit")) == 3))
+        self.assertIn('"latest_build": {"id": 2, "status": "running"}', self.codex.ops("submit")[-1][1]["text"])
+
+
+    def test_appearance_requests_have_image_tool_guidance_without_forcing_unrelated_capture(self):
+        for provider in ("codex", "claude", "antigravity"):
+            with self.subTest(provider=provider):
+                c = self.conductor(assistant=provider)
+                self.assertIn("look_at_screen", [t["name"] for t in c._conversation_tools()])
+                policy = c._runtime_policy()
+                self.assertIn("appearance, color, tone", policy)
+                self.assertIn("not an attached image", policy)
+                self.assertIn("not evidence that screen permission is disabled", policy)
+                self.assertIn("Do not request a screen image for unrelated questions", policy)
+                c.phone.look = Mock()
+                c.bridge.call = Mock(return_value={"ok": True, "package": "westviolet", "title": "West Violet",
+                                                   "screen": {"access": "pending"}})
+                context = c._phone_context(types.SimpleNamespace(reply_origin="phone", rid=4))
+                self.assertIn('"access": "pending"', context)
+                c.phone.look.assert_not_called()
+                self.assertEqual(c.bridge.call.call_args.kwargs["timeout"], 2.5)
+                c.phone_control = False
+                self.assertNotIn("not an attached image", c._runtime_policy())
+
+    def test_voice_context_precedes_model_selection_and_never_carries_forward(self):
+        for provider, route in [("codex", SOL), ("claude", {"model": "sonnet"}),
+                                ("antigravity", {"model": "gemini-4-hydrogen"})]:
+            with self.subTest(provider=provider):
+                c = self.conductor(assistant=provider)
+                c.bridge.call = Mock(side_effect=[
+                    {"ok": True, "package": "meldnova26", "title": "Meld Neon", "screen": {"score": 17}},
+                    {"ok": True, "package": "clock", "title": "Clock"},
+                    {"ok": False, "invoked": True}])
+                for i, words in enumerate(["Make the background blue", "Edit Meld instead", "How tall is Everest?"]):
+                    c.inject_text_turn(words, origin="phone", route=route)
+                    self.assertTrue(_wait_for(lambda: len(self.kinds("assistant_turn")) > i))
+                    sent = self.codex.ops("submit")[-1][1]
+                    self.assertEqual(sent["route"], route)
+                    self.assertIn(words, sent["text"])
+                    self.assertEqual("meldnova26" in sent["text"], i == 0)
+                    self.assertEqual("Meld Neon" in sent["text"], i == 0)
+                    self.assertEqual('"score": 17' in sent["text"], i == 0)
+                    self.assertEqual("Clock" in sent["text"], i == 1)
+                    self.assertEqual(self.kinds("user_turn")[-1]["text"], words)
+                self.assertEqual(c.bridge.call.call_count, 3)
+                self.assertFalse(c.tasks)
+                self.say("Continue on Mac", route)
+                self.assertNotIn("Phone context", self.codex.ops("submit")[-1][1]["text"])
+                self.assertEqual(c.bridge.call.call_count, 3)
+
     def test_each_message_carries_the_choice_it_was_sent_with(self):
         self.conductor()
         self.assertIs(self.codex.ops("open")[0][1]["modelPerTurn"], True)
@@ -256,6 +340,24 @@ class TurnRouteTests(ConductorCase):
 
 
 class FailureTests(ConductorCase):
+    def test_failures_name_the_selected_cloud_provider(self):
+        self.conductor()
+        for provider, name in (("claude", "Claude Code"), ("antigravity", "Google Antigravity")):
+            with self.subTest(provider=provider):
+                self.c.assistant = provider
+                self.events.clear()
+                self.codex.fail = "unknown-backend-error"
+                self.say("question", SOL)
+                error, = self.kinds("error")
+                self.assertEqual(error["message"], f"{name} couldn’t complete that request. Send it again.")
+                self.assertNotIn("Codex", error["message"])
+                self.events.clear()
+                self.codex.fail = "turn_failed"
+                self.say("question", SOL)
+                error, = self.kinds("error")
+                self.assertEqual(error["message"], f"{name} couldn’t finish that reply. Send it again.")
+                self.assertNotIn("ChatGPT", error["message"])
+
     def test_a_failed_turn_says_why_keeps_its_words_and_frees_the_queue(self):
         self.conductor()
         self.codex.text = "Half an ans"

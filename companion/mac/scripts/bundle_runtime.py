@@ -69,6 +69,7 @@ REQUIRED_FILES = (
     "tools/agent_build.py",
     "tools/roadkill_build.py",
     "tools/deadwest_build.py",
+    "tools/west3d_build.py",
     "tools/deadwest-engine.json.gz",
     "tools/roadkill-renderer/renderer.a.gz",
     "tools/roadkill-renderer/renderer.a.sha256",
@@ -95,6 +96,9 @@ REQUIRED_FILES = (
     "docs/missions.json",
     "docs/leaderboard.json",
     "apps/lib/python/violet.py",
+    "apps/lib/python/violet_gpu.py",
+    "apps/lib/python/_violet_gpu.c",
+    "apps/lib/python/_violet_https.c",
     "apps/Cargo.toml",
     "apps/Cargo.lock",
 )

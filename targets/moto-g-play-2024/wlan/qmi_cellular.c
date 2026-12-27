@@ -6,6 +6,7 @@
 #ifdef FOGONA_RADIO
 #include "ipa_gsi.h"
 extern int fg_ipa_clock_vote(int enable);
+extern void fg_gpu_votes_tick(unsigned long now_ms);
 #endif
 
 extern unsigned long fg_modem_now_ms(void);
@@ -3105,6 +3106,7 @@ void fg_cell_qmi_tick(unsigned long now_ms)
     cell_tick_wds_one(&cell.wds_c[0], now_ms, want_v6);
     cell_tick_wds_one(&cell.wds_c[1], now_ms, want_v4);
 #ifdef FOGONA_RADIO
+    fg_gpu_votes_tick(now_ms);
     if (data_on) {
         if (!cell.ipa_clk_voted && now_ms >= cell.ipa_clk_retry_ms) {
             int ok = fg_ipa_clock_vote(1);

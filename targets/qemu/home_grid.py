@@ -14,12 +14,12 @@ STEP, LEFT, TOP, SEAM = 170, 24, 80, 8
 ON_HOME = {
     "music", "locomo", "recorder", "calculator", "compass", "notes",
     "faceplate-notes", "maps", "arcade", "health", "pixels", "store",
-    "violet-repos", "settings", "missions", "abi64", "sounds",
+    "violet-repos", "settings", "missions", "violet3d", "abi64", "sounds",
 }
 STUDIO_ON_HOME = {
     "missions", "music", "locomo", "recorder", "calculator", "compass", "notes",
     "faceplate-notes", "arcade", "health", "store", "violet-repos", "settings",
-    "myviolet", "bitchat", "abi64", "sounds",
+    "myviolet", "bitchat", "violet3d", "abi64", "sounds",
 }
 GAMES = {"chess", "meld", "hypernova", "moonlander", "orbit", "stack", "bastion", "skybreak", "violetcity"}
 
@@ -149,20 +149,20 @@ _settings_at_bottom = False
 def settings_open(label):
     global _settings_at_bottom
     import time as _t
-    # Geometry of the Faceplate Settings root page, in scanout pixels (ROW_MD = 112, GAP = 48, max_scroll = 1088).
+    # Geometry of the Faceplate Settings root page, in scanout pixels (ROW_MD = 112, GAP = 48, max_scroll = 1200).
     centers = {"Wi-Fi": 400, "Bluetooth": 512, "Applications": 1008,
-               "Phone Link": 1888, "Passcode": 2048, "Date & Time": 2160, "Updates": 2320}
+               "Memory": 1888, "Phone Link": 2000, "Passcode": 2160, "Date & Time": 2272, "Updates": 2432}
     y = centers[label]
     if y >= 1450:
         if not _settings_at_bottom:
-            _drag(1200, 646)
-            _drag(1200, 646)
+            _drag(1200, 590)
+            _drag(1200, 590)
             _t.sleep(0.15)
             _settings_at_bottom = True
-        y -= 1068
+        y -= 1180
     elif _settings_at_bottom:
-        _drag(450, 1004)
-        _drag(450, 1004)
+        _drag(450, 1060)
+        _drag(450, 1060)
         _t.sleep(0.15)
         _settings_at_bottom = False
     tap(360, y)
@@ -195,7 +195,11 @@ def open_icon(name):
     x, y = HOME_ICONS[name]
     # Setup::needed_for returns Ready in QEMU. Stay within the grid's
     # own scroll range even when an optional agent key adds more room.
-    wanted = min(HOME_SCROLL_LIMIT, max(0, y - 800))
+    # A tile within one row of center is fully visible. A short drag just
+    # to center it can leave Home coasting and consume the following tap.
+    wanted = _home_scroll
+    if abs(y - _home_scroll - 800) > 340:
+        wanted = min(HOME_SCROLL_LIMIT, max(0, y - 800))
     # Home's Scroller::moved absorbs gesture::SLOP (10 logical = 20 output px) before scrolling.
     SLOP_PX = 20
     while abs(wanted - _home_scroll) >= 20:

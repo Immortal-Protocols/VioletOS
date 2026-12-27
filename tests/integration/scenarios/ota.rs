@@ -599,7 +599,7 @@ fn bridge_stage_write(
     use crate::filebridge::{self as fb, bridge::proto};
     let path = "/data/settings.ota-staging";
     assert!(rt.fs.create_as(who_settings, path, true, true, 10));
-    assert_eq!(rt.fs.write_as(who_settings, path, 0, false, bytes, 10), Ok(bytes.len() as u64));
+    assert_eq!(rt.fs.write_as(who_settings, path, 0, false, bytes, 10).map(|w| w.end), Ok(bytes.len() as u64));
     fb::data::update(proto::UPDATE_WRITE, path, &[sector, exact])
 }
 
@@ -617,7 +617,7 @@ fn aarch64_file_bridge_stages_verifies_switches_and_marks_update() {
     let who_notes = rt.who(1, "/data/notes");
     // Save ordinary user data to verify it survives the full OTA lifecycle untouched.
     assert!(rt.fs.create_as(&who_notes, "/data/notes", true, true, 1));
-    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"keep-across-ota", 1), Ok(15));
+    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"keep-across-ota", 1).map(|w| w.end), Ok(15));
     assert!(fb::data::sync(&mut rt.fs));
 
     let mut disk = Disk::factory();
@@ -831,7 +831,7 @@ fn file_bridge_fault_mid_staging_fails_cleanly_and_recovers_on_retry() {
     let who_settings = rt.who(0, "/data/settings.ota-staging");
     let who_notes = rt.who(1, "/data/notes");
     assert!(rt.fs.create_as(&who_notes, "/data/notes", true, true, 1));
-    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"important-user-file", 1), Ok(19));
+    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"important-user-file", 1).map(|w| w.end), Ok(19));
     assert!(fb::data::sync(&mut rt.fs));
 
     let mut disk = Disk::factory();
@@ -848,7 +848,7 @@ fn file_bridge_fault_mid_staging_fails_cleanly_and_recovers_on_retry() {
     assert_eq!(bridge_stage_write(&mut rt, &who_settings, GEO.sectors - 1, 512, &manifest).unwrap().0.op, OK);
     assert_eq!(bridge_stage_write(&mut rt, &who_settings, 0, 0, &image[..4 * 512]).unwrap().0.op, OK);
     assert!(rt.fs.create_as(&who_settings, "/data/settings.ota-staging", true, true, 11));
-    assert_eq!(rt.fs.write_as(&who_settings, "/data/settings.ota-staging", 0, false, &image[4 * 512..8 * 512], 11), Ok(4 * 512));
+    assert_eq!(rt.fs.write_as(&who_settings, "/data/settings.ota-staging", 0, false, &image[4 * 512..8 * 512], 11).map(|w| w.end), Ok(4 * 512));
     bridge.borrow_mut().fault_next = true;
     assert_eq!(fb::data::update(proto::UPDATE_WRITE, "/data/settings.ota-staging", &[4, 0]).err(), Some(proto::EIO));
     assert_eq!(fb::data::restarts(), 1);
@@ -904,7 +904,7 @@ fn unhealthy_trial_boot_restarts_never_marks_and_rolls_back_preserving_data() {
     let who_settings = rt.who(0, "/data/settings.ota-staging");
     let who_notes = rt.who(1, "/data/notes");
     assert!(rt.fs.create_as(&who_notes, "/data/notes", true, true, 1));
-    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"survives-rollback", 1), Ok(17));
+    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"survives-rollback", 1).map(|w| w.end), Ok(17));
     assert!(fb::data::sync(&mut rt.fs));
 
     let mut disk = Disk::factory();
@@ -1143,7 +1143,7 @@ impl<S: Slots> Handset<S> {
         let path = format!("/data/{app}.ota-staging");
         let who = self.files.who(["settings", "agent", "home"].iter().position(|a| *a == app).unwrap(), &path);
         assert!(self.files.fs.create_as(&who, &path, true, true, 10));
-        assert_eq!(self.files.fs.write_as(&who, &path, 0, false, bytes, 10), Ok(bytes.len() as u64));
+        assert_eq!(self.files.fs.write_as(&who, &path, 0, false, bytes, 10).map(|w| w.end), Ok(bytes.len() as u64));
         self.sys(app, line)
     }
     fn image(&mut self, app: &str) -> String {
@@ -1357,4 +1357,112 @@ fn the_owners_system_needs_the_passcode_and_a_phone_that_stays_awake() {
     h.w.enter("1357");
     assert_eq!((h.sys("agent", "update answer"), approved(&h)), ("allowed".into(), true));
     assert!(h.sys("agent", "update check").starts_with("ok version=4"));
+}
+
+#[test]
+fn rc5_normal_updater_upgrade_failed_upgrade_rollback_and_data_retention() {
+    let image = fixture("image.bin");
+    let sectors = image.len().div_ceil(512);
+    let release = format!("ok version=7 system=4 sectors={sectors} key=1");
+
+    let write_data = |h: &mut Handset, path: &str, bytes: &[u8]| {
+        *h.w.rt.fs.writable(path, true, true, 0).unwrap() = bytes.to_vec();
+    };
+    let read_data = |h: &Handset, path: &str| -> Vec<u8> {
+        h.w.rt.fs.read_at(path, 0, 4096).expect(path)
+    };
+
+    // 1. Pre-upgrade saved app data on proven slot A.
+    let mut h = Handset::start(Disk::factory());
+    assert!(h.sys("settings", "update info").contains("running=a trial=0"));
+    write_data(&mut h, "/data/dead-west.web", b"score=1200;stage=3\n");
+    write_data(&mut h, "/data/sunslip", b"\x01\x02\x03\x04sunslip-save");
+    write_data(&mut h, "/data/notes.txt", b"pre-upgrade note");
+
+    // 2. Normal Settings release upgrade (A -> B), restart, trial lock, and healthy mark.
+    assert_eq!(h.put("settings", &fixture("release.manifest"), "update manifest"), "ok 1");
+    assert_eq!(h.sys("settings", "update check"), release);
+    assert_eq!(h.send("settings", &image), format!("ok {sectors}"));
+    assert_eq!(h.sys("settings", "update apply"), release);
+    {
+        let c = h.slots.borrow_mut().0.control();
+        assert!(c.slot(1).priority > c.slot(0).priority && !c.slot(1).successful && c.slot(1).tries == ACTIVE_TRIES);
+        assert!(c.slot(0).successful);
+    }
+
+    let mut h = h.reboot();
+    assert!(h.sys("settings", "update info").contains("running=b trial=1"));
+    assert_eq!(h.put("settings", &image[..512], "update write 0"), "error write failed");
+    assert_eq!(read_data(&h, "/data/dead-west.web"), b"score=1200;stage=3\n");
+    assert_eq!(read_data(&h, "/data/sunslip"), b"\x01\x02\x03\x04sunslip-save");
+    assert_eq!(read_data(&h, "/data/notes.txt"), b"pre-upgrade note");
+
+    {
+        let (disk, updater) = &mut *h.slots.borrow_mut();
+        updater.mark_successful(disk).unwrap();
+    }
+    assert!(h.sys("settings", "update info").contains("running=b trial=0"));
+    // Write new saved data on the upgraded slot B.
+    write_data(&mut h, "/data/dead-west.web", b"score=4800;stage=7\n");
+    write_data(&mut h, "/data/night-shift", b"\x09\x08\x07\x06\x05\x04");
+    let mut h = h.reboot();
+    assert!(h.sys("settings", "update info").contains("running=b trial=0"));
+    assert_eq!(read_data(&h, "/data/dead-west.web"), b"score=4800;stage=7\n");
+    assert_eq!(read_data(&h, "/data/night-shift"), b"\x09\x08\x07\x06\x05\x04");
+
+    // 3a. Failed upgrades refused before switching: downgrade, forged signature, tampered image.
+    assert_eq!(h.put("settings", &fixture("good.manifest"), "update manifest"), "ok 1");
+    assert_eq!(h.sys("settings", "update check"), "error refused=5 system=4 sectors=0 key=2");
+    let mut forged = fixture("release.manifest");
+    forged[ota::SIGNED + 5] ^= 1;
+    assert_eq!(h.put("settings", &forged, "update manifest"), "ok 1");
+    assert_eq!(h.sys("settings", "update check"), "error refused=4 system=4 sectors=0 key=1");
+    assert_eq!(h.put("settings", &fixture("release.manifest"), "update manifest"), "ok 1");
+    let mut tampered = image.clone();
+    tampered[64] ^= 0x55;
+    assert_eq!(h.send("settings", &tampered), format!("ok {sectors}"));
+    assert_eq!(h.sys("settings", "update apply"), "error refused=7 system=4 sectors=0 key=1");
+    assert!(h.sys("settings", "update info").contains("running=b trial=0"));
+
+    // 3b. Failed trial boot (6 unbootable starts on A) -> automatic bootloader rollback to B, data intact.
+    assert_eq!(h.put("settings", &fixture("release.manifest"), "update manifest"), "ok 1");
+    assert_eq!(h.send("settings", &image), format!("ok {sectors}"));
+    assert_eq!(h.sys("settings", "update apply"), release);
+    for attempt in 1..=ACTIVE_TRIES {
+        h = h.reboot();
+        assert!(h.sys("settings", "update info").contains("running=a trial=1"), "attempt {attempt}");
+    }
+    let mut h = h.reboot();
+    assert!(h.sys("settings", "update info").contains("running=b trial=0"), "automatic rollback to proven B");
+    assert!(!h.slots.borrow_mut().0.control().bootable(0));
+    assert_eq!(read_data(&h, "/data/dead-west.web"), b"score=4800;stage=7\n");
+    assert_eq!(read_data(&h, "/data/sunslip"), b"\x01\x02\x03\x04sunslip-save");
+    assert_eq!(read_data(&h, "/data/night-shift"), b"\x09\x08\x07\x06\x05\x04");
+    assert_eq!(read_data(&h, "/data/notes.txt"), b"pre-upgrade note");
+
+    // 4. Explicit user-initiated rollback (Settings -> Go back) after a clean A -> B upgrade, data intact.
+    let mut h = Handset::start(Disk::factory());
+    write_data(&mut h, "/data/sandwake", b"\xde\xad\xbe\xef");
+    assert_eq!(h.put("settings", &fixture("release.manifest"), "update manifest"), "ok 1");
+    assert_eq!(h.send("settings", &image), format!("ok {sectors}"));
+    assert_eq!(h.sys("settings", "update apply"), release);
+    let mut h = h.reboot();
+    {
+        let (disk, updater) = &mut *h.slots.borrow_mut();
+        updater.mark_successful(disk).unwrap();
+    }
+    write_data(&mut h, "/data/notes.txt", b"written-on-b");
+    assert_eq!(h.sys("settings", "update can-back"), "ok yes");
+    assert_eq!(h.sys("settings", "update back"), "ok pending");
+    h.w.answer_prompt(true);
+    assert_eq!(h.sys("settings", "update back-apply"), "ok");
+    let mut h = h.reboot();
+    assert!(h.sys("settings", "update info").contains("running=a trial=1"));
+    {
+        let (disk, updater) = &mut *h.slots.borrow_mut();
+        updater.mark_successful(disk).unwrap();
+    }
+    assert!(h.sys("settings", "update info").contains("running=a trial=0"));
+    assert_eq!(read_data(&h, "/data/sandwake"), b"\xde\xad\xbe\xef");
+    assert_eq!(read_data(&h, "/data/notes.txt"), b"written-on-b");
 }

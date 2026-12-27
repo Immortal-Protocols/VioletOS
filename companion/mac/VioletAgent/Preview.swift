@@ -94,7 +94,7 @@ struct PreviewRoot: View {
         case .builder: return .builder("4")
         case .built: return .builder("8")
         case .failed: return .builder("h-build7")
-        case .chat: return .chat(Self.oldChats[0].id)
+        case .chat: return .current
         case .missions: return .missions
         case .apps: return .apps
         case .games: return .games
@@ -116,17 +116,11 @@ struct PreviewRoot: View {
 
     private func withModels(_ s: ConversationState) -> ConversationState {
         var s = s
-        let hasBro = BroAgent.hasPairToken()
-        let effectiveModel = (model == "bro" && !hasBro) ? "local" : model
-        var choices = [
-            ModelChoice(id: "local", name: "Violet", line: "Inkling 2 Mini on this Mac. Private and quick; no account.", selected: effectiveModel == "local"),
+        let effectiveModel = model
+        let choices = [
+            ModelChoice(id: "local", name: "Inkling", line: "Inkling 2 Mini on this Mac. Private and quick; no account.", selected: effectiveModel == "local"),
             ModelChoice(id: "codex", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: effectiveModel == "codex"),
         ]
-        if hasBro {
-            choices.append(
-                ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac: audio straight through, no local model.", selected: effectiveModel == "bro")
-            )
-        }
         s.models = choices
         return s
     }
@@ -207,7 +201,7 @@ struct PreviewRoot: View {
         a.approve = { id, _ in state.items.removeAll { $0.id == id } }
         a.deny = { id in state.items.removeAll { $0.id == id } }
         a.pickModel = { picked in
-            model = (picked == "bro" && !BroAgent.hasPairToken()) ? "local" : picked
+            model = picked
         }
         a.addModel = { addingModel = true }
         // the made-up reply that was running belongs to the old chat: the new one starts empty
@@ -651,13 +645,10 @@ private struct MenusPreview: View {
     ]
 
     private var providers: [ModelChoice] {
-        var list = [
-            ModelChoice(id: "local", name: "Violet", line: "On this Mac. Private, no account."),
+        let list = [
+            ModelChoice(id: "local", name: "Inkling", line: "On this Mac. Private, no account."),
             ModelChoice(id: "codex", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: true),
         ]
-        if BroAgent.hasPairToken() {
-            list.append(ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac."))
-        }
         return list
     }
 

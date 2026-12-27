@@ -1,0 +1,15 @@
+This fixed Neon Run renderer provides a real Vulkan 1.3 graphics workload for the native phone-driver experiment.
+
+Run python3 tools/vulkan/play/build.py to compile and validate the fixed vertex/fragment shaders, embed them and build two host executables. Run python3 tools/vulkan/play/test.py to exercise real rendering and readback across 34 frames. Generated files stay under build/vulkan-play.
+
+play.h exposes play_init, play_record, play_submit_readback, play_offline_capture and play_close. Define PLAY_LIBRARY when linking another main. Initialization requires a genuine integrated or discrete Vulkan 1.3 device and dynamicRendering feature. The renderer allocates one reusable primary command buffer, RGBA8 target, coherent readback buffer, graphics pipeline and fence. play_record resets and re-records that primary with exactly 64 bytes of float push data. It records the image barriers, dynamic rendering, one fullscreen triangle and transfer into the linear buffer. play_submit_readback submits, waits and copies 192 by 384 RGBA8 pixels in top-down order. This path executes native programmable shaders.
+
+The push block begins with four floats containing width, height, elapsed seconds and zero. The twelve remaining floats come from Neon Run game_uniforms. game.c owns the gameplay state and exposes the same game_reset/game_update/game_uniforms API as the lab examples. The fixed shader is copied from the lab example.
+
+build/vulkan-play/play-record zero|sentinel|game compiles with VIOLET_OFFLINE_RECORD. It resolves the offline ICD, records the same primary with zeros, sixteen distinct floats 1001 through 1016, or real initial game state, and prints exact PUSH_HEX64. It calls optional record_readback(VkBuffer) followed by record_commands(VkCommandBuffer). That executable returns before submission or pixel verification and allocates no fence. All three exact payloads are in pushes.json and separate .push files. Sentinel and zero inputs are intended for command capture only.
+
+The Mac test used genuine Vulkan 1.3 dynamic rendering through MoltenVK on M3 Ultra. All 34 frames had opaque alpha, input and time changed 21,064 pixels, reset restored identical output, an undersized destination was rejected, and non-finite push data was rejected. Median rendering including fence and readback was 3.55 ms at 192 by 384. This does not establish native phone support or handset performance.
+
+The source shader and command path were frozen after the template agent captured all three modes. Its report found exactly 64 differing bytes at GPU address 0xf2ca82a0, with code and command buffers otherwise identical. The readback buffer was at 0xf2c58000 with length 0x48000. The fixed sparse fixture and relocation validation belong to tools/vulkan/template and are separate from this renderer. Any future shader or renderer change requires recapturing and revalidating those fixtures.
+
+No phone is accessed by these tools. The native implementation, command relocation, submission isolation and display glue belong to the board-driver and phone-wrapper work.

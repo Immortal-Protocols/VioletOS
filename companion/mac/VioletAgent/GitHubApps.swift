@@ -3,6 +3,7 @@
 // into the workspace's github/ folder, then builds and installs it per AGENTS.md.
 // The builder's sandbox has no network, so the download happens on this side.
 import Foundation
+import CryptoKit
 
 enum GitHubApps {
     static let topic = "violetos"
@@ -21,6 +22,69 @@ enum GitHubApps {
         return parts.joined(separator: "/")
     }
 
+
+    typealias ModInput = ModSourceIdentity.Input
+
+    /// A receipt label is not evidence of what is installed. Match the mounted
+    /// program first, then resolve that publisher release's tag to immutable source.
+    /// No standalone/default-branch override is allowed on this path.
+    static func modSource(_ app: DirectoryApp, installedDigest: String? = nil,
+                          workspace: URL, sourceHelper: URL, session: URLSession = .shared) async throws -> ModInput {
+        guard let repo = repoName(app.repo), let release = app.release,
+              AppDirectory.isCompatibleRelease(release, repo: repo, package: app.package),
+              let tag = ModSourceIdentity.releaseTag(url: release.url, repository: repo) else {
+            throw ModSourceIdentity.Failure.unverifiableRelease
+        }
+        var request = URLRequest(url: release.url)
+        request.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
+        let (artifact, response) = try await session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, artifact.count == release.size,
+              artifact.count <= 32 * 1024 * 1024,
+              let program = BuildCardSource.twinProgramBytes(raw: artifact) else {
+            throw ModSourceIdentity.Failure.unverifiableRelease
+        }
+        try ReleasedAppDownload.validate(artifact, expectedSize: release.size, python: release.architecture == "python")
+        let digest = ModSourceIdentity.hash(program)
+        try ModSourceIdentity.verify(installedDigest: installedDigest, artifactDigest: digest)
+        let revision = try await releaseRevision(repository: repo, tag: tag, session: session)
+        var folder: URL?
+        let result = await fetch(repo, workspace: workspace, sourceHelper: sourceHelper,
+                                 modPackage: app.package, exactRevision: revision, session: session) { folder = $0 }
+        guard result.ok, let folder else { throw ModSourceIdentity.Failure.unavailableSource }
+        if release.architecture == "python" {
+            guard let bytes = try? Data(contentsOf: folder.appendingPathComponent("main.py")),
+                  bytes == program else { throw ModSourceIdentity.Failure.changedSource }
+        }
+        var input = ModInput(folder: folder, repository: repo, release: tag, revision: revision, artifactDigest: digest)
+        input.releaseURL = release.url
+        input.releaseAssetID = release.assetID
+        return input
+    }
+
+    private static func releaseRevision(repository: String, tag: String, session: URLSession) async throws -> String {
+        var components = URLComponents(string: "https://api.github.com")!
+        components.path = "/repos/" + repository + "/git/ref/tags/" + tag
+        guard let start = components.url else { throw ModSourceIdentity.Failure.unverifiableRelease }
+        var url = start
+        for _ in 0..<5 {
+            var request = URLRequest(url: url)
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await session.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let object = value["object"] as? [String: Any],
+                  let sha = object["sha"] as? String,
+                  sha.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil else {
+                throw ModSourceIdentity.Failure.unverifiableRelease
+            }
+            if object["type"] as? String == "commit" { return sha }
+            guard object["type"] as? String == "tag" else { throw ModSourceIdentity.Failure.unverifiableRelease }
+            url = URL(string: "https://api.github.com/repos/" + repository + "/git/tags/" + sha)!
+        }
+        throw ModSourceIdentity.Failure.unverifiableRelease
+    }
+
     /// Up to 200 regular files under dir, relative to it.
     private static func listing(_ dir: URL) -> [String] {
         var files: [String] = []
@@ -36,7 +100,7 @@ enum GitHubApps {
 
     /// Fetch OWNER/REPO's default branch into a fresh directory in workspace/github after checking it carries the violetos topic.
     /// Returns the folder and its files, or an error to hand back to the builder.
-    static func fetch(_ raw: String, workspace: URL, sourceHelper: URL, modPackage: String? = nil, destination: ((URL) -> Void)? = nil) async -> (ok: Bool, text: String) {
+    static func fetch(_ raw: String, workspace: URL, sourceHelper: URL, modPackage: String? = nil, exactRevision: String? = nil, session: URLSession = .shared, destination: ((URL) -> Void)? = nil) async -> (ok: Bool, text: String) {
         guard let repo = repoName(raw) else { return (false, "Give the repository as OWNER/REPO.") }
         do {
             var downloadRepo = repo
@@ -44,6 +108,13 @@ enum GitHubApps {
             let about: String
             // Use the standalone source for the exact catalog pair only. The default
             // branches also contain stream clients or an entire game collection.
+            if let exactRevision {
+                guard exactRevision.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil else {
+                    return (false, "The selected source revision is invalid.")
+                }
+                ref = exactRevision
+                about = " (verified release source)"
+            } else {
             switch (repo.lowercased(), modPackage ?? "") {
             case ("wonderdawg/violetos-windowseat", "windowseat"),
                  ("wonderdawg/violetos-metro", "metro"),
@@ -118,7 +189,7 @@ enum GitHubApps {
                 var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)")!)
                 req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
                 req.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
-                let (meta, resp) = try await URLSession.shared.data(for: req)
+                let (meta, resp) = try await session.data(for: req)
                 let response = resp as? HTTPURLResponse
                 if response?.statusCode == 429 || (response?.statusCode == 403 &&
                     response?.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0") {
@@ -142,9 +213,10 @@ enum GitHubApps {
                 ref = "refs/heads/\(branch)"
                 about = (info["description"] as? String).map { " (\($0))" } ?? ""
             }
+            }
             var tarReq = URLRequest(url: URL(string: "https://codeload.github.com/\(downloadRepo)/tar.gz/\(ref)")!)
             tarReq.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
-            let (tgz, tarResp) = try await URLSession.shared.data(for: tarReq)
+            let (tgz, tarResp) = try await session.data(for: tarReq)
             guard (tarResp as? HTTPURLResponse)?.statusCode == 200, !tgz.isEmpty, tgz.count < 32 << 20 else {
                 return (false, "Could not download \(repo).")
             }

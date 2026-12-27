@@ -41,7 +41,67 @@ OPEN_PANIC = (
 # `moto-debug` prints. A message would cost kilobytes of the catalog's window.
 PROCMGR_PANIC = "#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{process::panicked()}\n"
 
-def companion_key(repo, dest):
+def usb_test_image(target, environ):
+    """Whether the cable may hold the power key and make a game's draw fail: never in a release."""
+    return (target == "fogona" and environ.get("VIOLET_TEST_USB_PROMPTS") == "1"
+            and environ.get("VIOLET_RELEASE") != "1")
+
+
+# What only a private image may be built with: measuring, comparing and rehearsing.
+GPU_DIAGNOSTICS = ("VIOLET_GPU_RATE_DIAG", "VIOLET_GPU_CHECK_STAGING", "VIOLET_GPU_SUBMIT", "VIOLET_GPU_VOTE_RELEASE",
+                   "VIOLET_GPU_TRIP_REHEARSAL", "VIOLET_TURNIP_QUALIFY", "VIOLET_W4_LAYOUT", "FG_OBSERVE")
+RELEASE_FORBIDDEN_ENV = GPU_DIAGNOSTICS + ("VIOLET_SENTINEL_FAULT", "VIOLET_LOOP_METER", "VIOLET_MOTION_SLOW")
+
+
+def refuse_diagnostics(environ):
+    """A release has Vulkan games with the automatic clock, or neither, and no diagnostic or dev seed."""
+    if environ.get("VIOLET_RELEASE") != "1":
+        return
+    for name in RELEASE_FORBIDDEN_ENV:
+        if environ.get(name, "0") not in ("", "0"):
+            raise SystemExit(f"{name} is for private images. A release never has it.")
+    if environ.get("VIOLET_DEV_KEY_SEED"):
+        raise SystemExit("VIOLET_DEV_KEY_SEED is for developer builds. A release never has it.")
+    if environ.get("VIOLET_GPU_GOVERNOR", "") not in ("", "auto"):
+        raise SystemExit("A release has VIOLET_GPU_GOVERNOR=auto or none")
+
+
+def companion_key_path(repo, environ=None):
+    """Where the companion's Shield-signing key PEM lives.
+
+    A release (VIOLET_RELEASE=1) must name an existing key file via
+    VIOLET_SHIELD_KEY outside build/shield, and never uses VIOLET_DEV_KEY_SEED
+    or generates a local key. Developer builds default to
+    build/shield/companion-signing.pem and generate one on first use.
+    """
+    environ = os.environ if environ is None else environ
+    repo = Path(repo)
+    dev_dir = (repo / "build/shield").resolve()
+    default = repo / "build/shield/companion-signing.pem"
+    configured = environ.get("VIOLET_SHIELD_KEY", "").strip()
+    if environ.get("VIOLET_RELEASE") == "1":
+        if environ.get("VIOLET_DEV_KEY_SEED"):
+            raise SystemExit("VIOLET_DEV_KEY_SEED is for developer builds. A release never has it.")
+        if not configured:
+            raise SystemExit(
+                "VIOLET_RELEASE=1 needs VIOLET_SHIELD_KEY: an existing companion public key PEM "
+                "(never the local build/shield development key)"
+            )
+        key = Path(configured)
+        if not key.is_file():
+            raise SystemExit(
+                f"VIOLET_SHIELD_KEY: {key} not found (a release build never generates a local companion key)"
+            )
+        resolved = key.resolve()
+        if resolved == default.resolve() or resolved.is_relative_to(dev_dir):
+            raise SystemExit(
+                f"VIOLET_RELEASE=1 refuses the local development companion key under {dev_dir}: {key}"
+            )
+        return key
+    return Path(configured) if configured else default
+
+
+def companion_key(repo, dest, environ=None):
     """The iPhone companion's Shield-signing public key, pinned into the image.
 
     On a real pairing this is the Secure Enclave key's public half. For the
@@ -49,11 +109,17 @@ def companion_key(repo, dest):
     and hands the private half to the companion in the iOS Simulator, which has
     no Secure Enclave. Only the public key enters the image.
     """
+    environ = os.environ if environ is None else environ
+    pkg_dir = str(Path(__file__).resolve().parent)
+    if pkg_dir not in sys.path:
+        sys.path.insert(0, pkg_dir)
     from sign import _seed_sec1_pem, public_point
-    key = Path(os.environ.get("VIOLET_SHIELD_KEY", repo / "build/shield/companion-signing.pem"))
+    key = companion_key_path(repo, environ)
     if not key.exists():
+        if environ.get("VIOLET_RELEASE") == "1":
+            raise SystemExit(f"VIOLET_SHIELD_KEY: {key} not found (a release build never generates a local companion key)")
         key.parent.mkdir(parents=True, exist_ok=True)
-        seed = os.environ.get("VIOLET_DEV_KEY_SEED")
+        seed = environ.get("VIOLET_DEV_KEY_SEED")
         tmp = key.with_suffix(".new")
         if seed:
             tmp.write_text(_seed_sec1_pem(b"violet-companion-key\0" + seed.encode()))
@@ -64,6 +130,45 @@ def companion_key(repo, dest):
     public = public_point(key)
     out = dest / "companion_key.rs"
     text = "pub const COMPANION_KEY: [u8; 65] = [" + ",".join(map(str, public)) + "];\n"
+    if not out.is_file() or out.read_text() != text:
+        out.write_text(text)
+    return out
+
+
+# In front of the games key in the GPU service, so that a tool can read which key an image
+# pins (tools/ota_bundle.py games_key).
+GAMES_MARK = b"VIOLETGAMESKEY1"
+
+
+def games_key(repo, environ):
+    """(point, source) of the one key whose signature lets a Vulkan game's GPU program run.
+
+    A release pins the committed public half (sign.py games_public); a developer
+    image pins this machine's own key, made on first use, or the public key that
+    VIOLET_GAMES_PUBLIC_KEY names, to try a release's games. No private key is read then."""
+    release = environ.get("VIOLET_RELEASE")
+    if release == "1" or release == "0" and environ.get("VIOLET_GAMES_PUBLIC_KEY"):
+        from sign import games_public
+        return games_public(repo, environ)
+    if release != "0":
+        raise SystemExit("Vulkan games need VIOLET_RELEASE to be 0 or 1")
+    signer = repo / "tools/vulkan/app-trust/sign.py"
+    public_hex = subprocess.check_output(
+        [sys.executable, signer, "--init"], cwd=repo, env=environ, text=True,
+    ).strip()
+    if not re.fullmatch(r"04[0-9a-fA-F]{128}", public_hex):
+        raise SystemExit("shader signer must return one 65-byte uncompressed public key")
+    return bytes.fromhex(public_hex), "developer"
+
+
+def shader_key(repo, dest, environ):
+    """games_key as the GPU service's module. The key it checks with is the marked one itself."""
+    public, _ = games_key(repo, environ)
+    out = dest / "shader_key.rs"
+    row = ",".join(map(str, public))
+    text = (f"#[repr(C)] pub struct Pin {{ mark: [u8; {len(GAMES_MARK)}], key: [u8; 65] }}\n"
+            f"#[used] static PIN: Pin = Pin {{ mark: *b\"{GAMES_MARK.decode()}\", key: [{row}] }};\n"
+            "pub static PUBLIC: &[u8; 65] = &PIN.key;\n")
     if not out.is_file() or out.read_text() != text:
         out.write_text(text)
     return out
@@ -139,6 +244,21 @@ def link_flags(arch):
     return ["-z", "max-page-size=4096"] if arch == "aarch64" else []
 
 
+def page_frames(data):
+    """[(address, bytes)]: functions of an AArch64 ELF whose stack frame takes a
+    page or more. A service's stack is a few pages and host tests cannot see it
+    overflow: one value of the GPU's state on it was over the GPU service's two."""
+    import violet_arch
+    found = []
+    for s in violet_arch.sections(data)[0]:
+        if s[1] == 1 and s[2] & 4:  # code
+            for n, (word,) in enumerate(struct.iter_unpack("<I", data[s[4] : s[4] + s[5] // 4 * 4])):
+                # sub sp, sp, #imm, lsl #12
+                if word & 0xFFC003FF == 0xD14003FF and word >> 10 & 0xFFF:
+                    found.append((s[3] + 4 * n, (word >> 10 & 0xFFF) << 12))
+    return found
+
+
 def package_image(data, skip_bss_at=None):
     """(code size, image bytes) of a linked component ELF (ELF32 or ELF64).
 
@@ -165,11 +285,17 @@ def package_image(data, skip_bss_at=None):
 
 
 def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), gpu_backend=None):
+    coherent_shot = os.environ.get("VIOLET_USB_COHERENT_SHOT") == "1"
+    if coherent_shot and (os.environ.get("VIOLET_RELEASE") != "0" or target != "fogona"):
+        raise SystemExit("Coherent USB screenshots require a private Fogona development image")
     from package_format import package_abi, radio_abi
     # The architecture comes from VIOLET_ARCH (violet_arch.py): aarch32 unless set.
     # It decides the Rust target, the link, and the architecture recorded in
     # every package's ABI word (package_format.ARCH_ABI); `common` and `incs`
     # (the C flags and libsel4 headers) come from the caller for the same one.
+    refuse_diagnostics(os.environ)
+    if os.environ.get("VIOLET_RELEASE") == "1":
+        companion_key_path(repo, os.environ)
     import violet_arch
     violet_arch.require_components()
     arch = violet_arch.selected()
@@ -302,6 +428,19 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     # Open Runtime runs the HCI multiplexer and the host itself.
     if arch == "aarch32":
         manifest = [item for item in manifest if item["name"] not in ("net", "bluetooth", "files")]
+    # VIOLET_NO_BLUETOOTH=1 (the 64-bit Moto G Pure, targets/moto-g-pure/build64.py):
+    # an image without the Bluetooth service, to fit the catalog limit. Its
+    # Open Runtime is built to answer for the missing service (cfg no_bluetooth).
+    no_bluetooth = os.environ.get("VIOLET_NO_BLUETOOTH") == "1"
+    if no_bluetooth:
+        if arch != "aarch64" or target != "moto":
+            sys.exit("VIOLET_NO_BLUETOOTH=1 is for the 64-bit Moto G Pure image (make moto) only")
+        manifest = [item for item in manifest if item["name"] != "bluetooth"]
+    # VIOLET_OPEN_OPT=z builds the Open Runtime for size where it is built for
+    # speed by default (the 64-bit Moto G Pure, below).
+    open_opt = os.environ.get("VIOLET_OPEN_OPT", "")
+    if open_opt not in ("", "s", "z"):
+        sys.exit("VIOLET_OPEN_OPT is s (speed and size) or z (size)")
     if selected is not None:
         manifest = [item for item in manifest if item["name"] in selected]
     # Components a measurement image leaves out to make room in QEMU's 1 MiB
@@ -336,12 +475,30 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     manifest.append({"id": 9, "name": "package_manager"})
     scripts["package_manager"] = repo / "system/package-manager/process.rs"
     env_snapshot = os.environ.copy()
+    play = (target == "fogona" and env_snapshot.get("VIOLET_TURNIP_PLAY") == "1"
+            and env_snapshot.get("VIOLET_RELEASE") in ("0", "1"))
+    refuse_diagnostics(env_snapshot)
+    if env_snapshot.get("VIOLET_RELEASE") == "1":
+        companion_key_path(repo, env_snapshot)
+    rate_diag = env_snapshot.get("VIOLET_GPU_RATE_DIAG") == "1"
+    governor = env_snapshot.get("VIOLET_GPU_GOVERNOR", "")
+    if governor and not play:
+        raise SystemExit("The GPU governor is in a Fogona Vulkan image only")
+    if rate_diag and not play:
+        raise SystemExit("GPU rate diagnostics require a Fogona Vulkan development image")
+    # How the Open Runtime submits mesh draws, to compare: "sync" waits for
+    # each one, "ab" changes every 120 draws. Unset is what ships.
+    gpu_submit = env_snapshot.get("VIOLET_GPU_SUBMIT", "")
+    if gpu_submit and (gpu_submit not in ("sync", "ab") or not play):
+        raise SystemExit("VIOLET_GPU_SUBMIT is sync or ab, in a Fogona Vulkan development image only")
+    usb_test = usb_test_image(target, env_snapshot)
     env_kv = {
         k: env_snapshot.get(k, "")
         for k in (
-            "VIOLET_ARCH", "VIOLET_BUILD_EPOCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_BEAM",
+            "VIOLET_TURNIP_PLAY", "VIOLET_GPU_RATE_DIAG", "VIOLET_GPU_GOVERNOR", "VIOLET_GPU_CHECK_STAGING", "VIOLET_GPU_SUBMIT", "VIOLET_TEST_USB_PROMPTS", "VIOLET_ARCH", "VIOLET_BUILD_EPOCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_BEAM",
             "VIOLET_PHONE_BAND", "VIOLET_DISPLAY_OVERLAY", "VIOLET_SENTINEL_FAULT",
             "VIOLET_TEST_FAULT", "VIOLET_RELEASE", "VIOLET_CORES", "VIOLET_RELEASE_PARITY",
+            "VIOLET_NO_BLUETOOTH", "VIOLET_OPEN_OPT",
         )
     }
     for env_file_var in ("VIOLET_GLYPHS_RS", "VIOLET_FIRMWARE_RS", "VIOLET_CATALOG_VOLUME_RS"):
@@ -349,7 +506,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         env_kv[env_file_var + ":sha"] = cas.sha256_file(p) if p and Path(p).is_file() else ""
     obj_hashes = [cas.sha256_file(o) for o in objects]
     transport_hash = cas.sha256_file(transport)
-    from package_format import package_abi, package_window, radio_abi, touch_assets_abi
+    from package_format import package_abi, package_window, radio_abi, touch_assets_abi, code_word, trim_zeros
 
     def _build_component(item):
         name = item["name"]
@@ -370,6 +527,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             modules["fingerprint_backend"] = fingerprint_backend
         if name == "gpu":
             modules["gpu_backend"] = gpu_backend
+            if play:
+                modules["shader_key"] = shader_key(repo, dest, env_snapshot)
         if name in scripts:
             modules["process"] = scripts[name]
         if name == "launcher" or "entry" in item:
@@ -377,7 +536,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 sdk=repo / "runtime/sdk.rs", drawing=repo / "apps/drawing.rs"
             )
         if name == "open":
-            modules["companion_key"] = companion_key(repo, dest)
+            modules["companion_key"] = companion_key(repo, dest, env_snapshot)
         if name == "sentinel" and target == "moto":
             modules["sentinel_key"] = sentinel_key(repo, dest)
         body = "process::run()"
@@ -427,6 +586,14 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "--crate-type=staticlib",
             "--target=" + violet_arch.rust_target(),
             "-Cpanic=abort",
+            *(["--cfg", "fogona_vulkan"] if play and name in ("open", "gpu", "procmgr", "files") else []),
+            *(["--cfg", "gpu_async_meter"] if rate_diag and name == "open" else []),
+            *(["--cfg", "gpu_submit_" + gpu_submit] if gpu_submit and name == "open" else []),
+            *(["--cfg", "fogona_gpu_governor"] if governor and name == "gpu" else []),
+            *(["--cfg", "gpu_cycle" if governor == "cycle" else "gpu_fixed_" + governor] if governor not in ("", "auto") and name == "gpu" else []),
+            *(["--cfg", "fogona_gpu_rate_diag"] if rate_diag and name in ("gpu", "display") else []),
+            f"-Copt-level={open_opt}" if name == "open" and open_opt else
+            "-Copt-level=z" if play and name == "gpu" else
             "-Copt-level=s" if name == "open" and arch == "aarch64" and target == "moto" else
             "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
             # Preview draws the full handset overlay. Use the same size profile as
@@ -436,9 +603,14 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             or (arch == "aarch32" and name in ("runtime", "display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
             or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
             "-Clto=fat",
+            # A component is under 1 MiB (package_window), so one instruction reaches
+            # any of its addresses instead of two. Not the handsets' Radio, whose
+            # private RAM is linked at 0x02800000.
+            *(["-Ccode-model=tiny"] if arch == "aarch64" and name != "radio" else []),
             *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
             *(["--cfg", "files_bridge"] if name == "files" else []),
             *(["--cfg", "open_runtime"] if name == "open" else []),
+            *(["--cfg", "no_bluetooth"] if name == "open" and no_bluetooth else []),
             *(["--cfg", "small_catalog"] if target == "qemu" and arch == "aarch32" and name in ("open", "display") else []),
             *(["--cfg", "loop_meter"] if name == "open" and env_snapshot.get("VIOLET_LOOP_METER") == "1" else []),
             *(["--cfg", "heap_free"] if name == "procmgr" else []),
@@ -449,6 +621,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "fogona_slot_health"] if target == "fogona" and name == "storage" else []),
             *(["--cfg", "fogona_power"] if target == "fogona" and name == "power" else []),
             *(["--cfg", "fogona_usb_status"] if target == "fogona" and name == "open" else []),
+            *(["--cfg", "usb_coherent_shot"] if coherent_shot and name == "open" else []),
             *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),
             *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
             *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
@@ -469,6 +642,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
               and env_snapshot.get("VIOLET_DISPLAY_OVERLAY") != "0" else []),
             *(["--cfg", "sentinel_fault"] if name == "open" and env_snapshot.get("VIOLET_SENTINEL_FAULT") == "1" else []),
             *(["--cfg", "device_root_key"] if name == "sentinel" and target != "moto" else []),
+            # A test image (targets/moto-g-play-2024/build.py `usb_test_defines`): the cable
+            # may hold the power key and make a game's next draw fail.
+            *(["--cfg", "cable_key"] if usb_test and name == "open" else []),
+            *(["--cfg", "gpu_fault_test"] if usb_test and governor and name == "gpu" else []),
             *(["--cfg", "open_fault_probe"] if name == "open" and env_snapshot.get("VIOLET_TEST_FAULT") == "1"
               and env_snapshot.get("VIOLET_RELEASE") != "1" else []),
             *(["--cfg", "net_fault_probe"] if name in ("open", "net") and target == "qemu" and arch == "aarch64"
@@ -506,7 +683,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         extra_hashes.extend(cas.sha256_file(o) for o in (radio_objects if name == "radio" else ()) )
         extra_hashes.extend(cas.sha256_file(o) for o in (fingerprint_objects if name == "fingerprint" else ()))
         extra_hashes.extend(cas.sha256_file(v) for v in modules.values())
-        if name == "open":
+        if name == "open" or (play and name == "gpu"):
             bear_tar = repo / "build/sel4/downloads/bearssl-0.6.tar.gz"
             if bear_tar.is_file():
                 extra_hashes.append(cas.sha256_file(bear_tar))
@@ -514,13 +691,19 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             bear_tar = repo / "build/sel4/downloads/bearssl-0.6.tar.gz"
             if bear_tar.is_file():
                 extra_hashes.append(cas.sha256_file(bear_tar))
+        if play and name == "gpu":
+            # These linked inputs are not Rust module dependencies. Pin them
+            # before a component CAS hit, alongside the generated public key.
+            extra_hashes.extend(cas.sha256_file(repo / p) for p in (
+                "system/package-manager/verify_crypto.c", "services/radio/build_tls.py",
+            ))
         link_script_text = (
             ld_text.replace(".bss (NOLOAD)", ". = 0x02800000; .bss (NOLOAD)")
             + f'\nASSERT(SIZEOF(.bss) <= {(0x100000 if fogona_radio else 0x30000):#x}, "Radio private RAM exceeded")\n'
         ) if moto_radio else ld_text
         pub_hex = package_signer.keys[package_signer.key_id].hex()
         comp_digest = hashlib.sha256(json.dumps({
-            "v": 1,
+            "v": 3,
             "name": name,
             "id": item["id"],
             "title": item.get("title", ""),
@@ -591,6 +774,16 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                      "-MMD", "-MF", bt_d, "-c", repo / "services/bluetooth/crypto.c", "-o", bt_crypto], env=env_snapshot)
                 dep_paths.extend(cas.parse_dep_info(bt_d))
                 tls_objects += [crypto, bt_crypto, bearssl]
+            if play and name == "gpu":
+                sys.path.insert(0, str(repo / "services/radio"))
+                from build_tls import build as build_crypto
+                bearssl = build_crypto(repo, out, common_mapped)[1]
+                crypto = dest / "shader-verify-crypto.o"
+                crypto_d = dest / "shader-verify-crypto.d"
+                run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
+                     "-MMD", "-MF", crypto_d, "-c", repo / "system/package-manager/verify_crypto.c", "-o", crypto], env=env_snapshot)
+                dep_paths.extend(cas.parse_dep_info(crypto_d))
+                tls_objects += [crypto, bearssl]
             if name == "bluetooth":
                 sys.path.insert(0, str(repo / "services/radio"))
                 from build_tls import build as build_crypto
@@ -654,22 +847,27 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 "-o",
                 elf,
             ], env=env_snapshot)
+            if name == "gpu" and arch == "aarch64" and page_frames(elf.read_bytes()):
+                raise SystemExit(f"gpu: a function's frame takes a page or more of its two-page stack: {page_frames(elf.read_bytes())}")
             code_size, image = package_image(elf.read_bytes(), 0x02800000 if moto_radio else None)
+            word = code_word(code_size)
             if "entry" in item:
                 image += b"APP1" + item["title"].encode("ascii").ljust(16, b"\0")
                 if len(image) > 65512:
                     raise ValueError("application exceeds 64 KiB package slot")
-            if target == "moto" and name == "touch":
+            elif target == "moto" and name == "touch":
                 image += hashlib.sha256((out / "touch-assets.bin").read_bytes()).digest()
             window = package_window(item["id"])
             if len(image) > window:
                 raise SystemExit(f"{name}: {len(image):#x} bytes, over its {window:#x}-byte package window")
+            if "entry" not in item and not (target == "moto" and name == "touch"):
+                image, word = trim_zeros(image, code_size)
             header = struct.pack(
                 "<4s5I",
                 b"VPK2",
                 abi,
                 item["id"],
-                code_size,
+                word,
                 len(image),
                 binascii.crc32(image),
             )
@@ -698,9 +896,13 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         list(pool.map(_build_component, selected_items))
     if only:
         return
-    from package_format import HANDSET_LIMIT, catalog_limit, pack
+    from package_format import factory_limit, pack
 
-    factory_limit = 0x1d0000 if target == "fogona" else catalog_limit(target, arch)
+    w4_layout = os.environ.get("VIOLET_W4_LAYOUT", "0")
+    if w4_layout not in ("0", "1"):
+        raise SystemExit("VIOLET_W4_LAYOUT must be 0 or 1")
+    if w4_layout == "1" and (not play or target != "fogona" or env_snapshot.get("VIOLET_RELEASE") != "0"):
+        raise SystemExit("W4 layout requires a private Fogona Vulkan development image")
     (out / "catalog.bin").write_bytes(
-        pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit, arch=arch)
+        pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit(target, arch), arch=arch)
     )

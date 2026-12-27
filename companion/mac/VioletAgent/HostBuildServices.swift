@@ -31,11 +31,20 @@ final class HostBuildServices: ObservableObject {
     }
 
     /// A fresh build workspace lives inside the requesting chat's existing writable scratch root.
-    @MainActor func prepareMod(host: HostModel, chat: URL) async -> Bool {
+    @MainActor func prepareMod(host: HostModel, chat: URL, projectID: String? = nil) async -> Bool {
         // Mod runs before the first chat turn creates scratch. The clone log lives there.
         let folders = ChatFolders(chat: chat, work: nil)
         do { try folders.prepare() } catch { return false }
-        let folder = folders.scratch.appendingPathComponent("mod-workspace", isDirectory: true)
+        let folder: URL
+        if let projectID {
+            guard let project = folders.projectWorkspace(projectID) else { return false }
+            folder = project
+        } else {
+            folder = folders.scratch.appendingPathComponent("mod-workspace", isDirectory: true)
+        }
+        do { try ChatFolders.makePlain(folder.deletingLastPathComponent()) } catch { return false }
+        guard (try? FileManager.default.destinationOfSymbolicLink(atPath: folder.path)) == nil else { return false }
+        if MacLocalBuildSteps.ready(folder) { return true }
         guard !FileManager.default.fileExists(atPath: folder.path),
               await warm(repo: host.repo, template: host.workspaceTemplate,
                          log: host.support.appendingPathComponent("workspace-setup.log")),
@@ -44,7 +53,23 @@ final class HostBuildServices: ObservableObject {
             base: AgentSetupTool.withoutChariot(ProcessInfo.processInfo.environment), workspace: folder, support: host.support)
         return await AgentSetupTool.run(python, [host.repo.appendingPathComponent("tools/agent_build.py").path,
             "clone", host.workspaceTemplate.path, folder.path],
-            log: folder.deletingLastPathComponent().appendingPathComponent("mod-workspace-setup.log"), environment: env)
+            log: folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent + "-setup.log"), environment: env)
+    }
+
+    /// A native package written in this chat's existing authority gets its SDK
+    /// there, instead of requiring write access to the paired phone's workspace.
+    @MainActor func prepareChatNative(host: HostModel, folder: URL, name: String, roots: [URL]) async -> Bool {
+        guard MacLocalBuildSteps.ownedNativeWorkspace(folder, name: name, roots: roots),
+              MacLocalBuildSteps.canPrepareNativeSDK(folder, name: name),
+              await warm(repo: host.repo, template: host.workspaceTemplate,
+                         log: host.support.appendingPathComponent("workspace-setup.log")),
+              let python = HermeticToolchain.shared.python(fallbackRepo: host.repo),
+              MacLocalBuildSteps.canPrepareNativeSDK(folder, name: name) else { return false }
+        let env = HermeticToolchain.shared.buildEnvironment(
+            base: AgentSetupTool.withoutChariot(ProcessInfo.processInfo.environment), workspace: folder, support: host.support)
+        return await AgentSetupTool.run(python, [host.repo.appendingPathComponent("tools/agent_build.py").path,
+            "clone", host.workspaceTemplate.path, folder.path],
+            log: host.support.appendingPathComponent("chat-native-workspace.log"), environment: env)
     }
 
     private var preparingPreview: Task<Bool, Never>?

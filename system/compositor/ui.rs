@@ -408,6 +408,19 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
     }
 }
 
+/// The ordinary status band's background, used only when restoring a missing app surface.
+pub fn band_ground(studio: bool, ground: Option<u32>) -> u32 {
+    status_band::background(studio, ground)
+}
+
+/// Apply the same integer black scrim as the system prompt animation.
+#[inline]
+pub fn scrim_pixel(pixel: u32, dim: u32) -> u32 {
+    let weight = 256 - dim.min(256);
+    let ch = |s: u32| ((((pixel >> s) & 255) * weight) >> 8) << s;
+    0xff00_0000 | ch(16) | ch(8) | ch(0)
+}
+
 /// The band while system UI is up: the accent colour no app can put there
 /// (no app's pixels reach these rows at all), and still MIC, CAM and SCR. `studio`: a prompt in
 /// Studio, whose band is ink (`band_studio`); `status` the band's status word.
@@ -419,7 +432,8 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, sta
 pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, status: u32, studio: bool, ground: Option<u32>) {
     #[cfg(band_over_app)]
     if studio && mode == Mode::Prompt {
-        return band_studio(p, status, indicators, ground);
+        band_studio(p, status, indicators, ground);
+        return;
     }
     let _ = (studio, status, ground);
     p.rect(0, 0, W, BAND_H, ACCENT);
@@ -453,6 +467,13 @@ fn band_studio<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, ground
         .map(|g| status_band::ink_for(0xff00_0000 | g, true))
         .unwrap_or(status_band::colors::INK_1);
     status_band::paint_over_on(p, status, indicators, &VoiceRender::ZERO, ink, true, ground);
+    status_band::screen_share_lamp(p, indicators);
+}
+
+/// The same over an app's own rows: each end in the ink that reads on what is there.
+#[cfg(band_over_app)]
+pub fn band_studio_over<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, palette: HeaderColors, ground: Option<u32>) {
+    status_band::paint_header(p, status, indicators, &VoiceRender::ZERO, palette, true, ground);
     status_band::screen_share_lamp(p, indicators);
 }
 

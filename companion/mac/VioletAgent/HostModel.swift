@@ -26,6 +26,10 @@ final class HostModel: ObservableObject {
     private var emulatorShieldCancellable: AnyCancellable?
     private var locomoStateObserver: NSObjectProtocol?
     private var appActiveObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var terminateObserver: NSObjectProtocol?
+    private var lastAntigravityCheckAt = Date.distantPast
+    private var lastClaudeCheckAt = Date.distantPast
     private let activeFixtureMode = ModelInstallFixtureMode.fromEnvironment()
     private var modelInstaller: ModelInstallCoordinator!
     private var resourceMonitor: ModelResourceMonitor!
@@ -36,6 +40,8 @@ final class HostModel: ObservableObject {
     /// The Mac's own hold on the local models: they start and stay up with no phone and no emulator.
     private(set) var macModels: HostLocalModels!
     var onboarding: Onboarding { setup }
+    /// True when the user explicitly chose Local-only mode; passive cloud logins must not override it.
+    var isLocalOnlyMode: Bool { setup?.record.path == .local }
 
     let support: URL
     let whatsNew: WhatsNewController
@@ -81,6 +87,55 @@ final class HostModel: ObservableObject {
     private var configuredCommands = false
     private var appLogin: CodexLogin?
     private var appBackends: [String: (AppModelService.Backend, String)] = [:]
+    @Published private(set) var antigravityInstalled: Bool = Antigravity.cloudBinary() != nil
+    @Published private(set) var antigravitySignIn: CodexSignIn = .checking
+    @Published private(set) var antigravityAccount: String?
+    @Published private(set) var antigravitySignInProblem: String?
+    @Published private(set) var claudeInstalled: Bool = ClaudeCode.cloudBinary() != nil
+    @Published private(set) var claudeSignIn: CodexSignIn = .checking
+    @Published private(set) var claudeAccount: String?
+    @Published private(set) var claudeSignInProblem: String?
+    @Published private(set) var claudeSignInAcceptsCode = false
+    @Published private(set) var defaultCloudProvider: CloudProviderDefault = CloudProviderDefault.saved() ?? .codex
+    private var chatGPTAccountConnected = false
+    private(set) var cloudAccountGenerations = CloudAccountGenerations()
+    private var antigravitySignInAttempt: AntigravitySignIn?
+    private var claudeSignInAttempt: ClaudeCodeSignIn?
+
+    var codexConnected: Bool {
+        chatGPTAccountConnected || tenants.values.contains { $0.codexSignIn == .signedIn }
+    }
+
+    /// Active default cloud provider for builds, Mac chat, and phone app Q&A.
+    /// Automatically uses whichever cloud account is signed in when the saved default isn't connected.
+    var effectiveCloudProvider: CloudProviderDefault {
+        CloudProviderDefault.effective(
+            preferred: CloudProviderDefault.saved() ?? defaultCloudProvider,
+            codexSignedIn: codexConnected,
+            antigravitySignedIn: antigravitySignIn == .signedIn,
+            claudeSignedIn: claudeSignIn == .signedIn
+        )
+    }
+
+    func setDefaultCloudProvider(_ provider: CloudProviderDefault) {
+        defaultCloudProvider = provider
+        AgentIsolation.defaults.set(provider.rawValue, forKey: CloudProviderDefault.preferenceKey)
+        let macProvider: ModelProvider = {
+            switch provider {
+            case .antigravity: return .antigravity
+            case .claude: return .claude
+            case .codex: return .codex
+            }
+        }()
+        MacChat.shared.setCloudProvider(macProvider)
+        for tenant in tenants.values {
+            tenant.syncPreferredAppBackend()
+            tenant.refreshLocalModels(notifyHost: false)
+        }
+        refreshAppBackendSelection()
+        refreshLocalModels()
+        objectWillChange.send()
+    }
     private let args = CommandLine.arguments
     private var commandInvitation: Invitation? {
         guard let i = args.firstIndex(of: "--pair"), i + 1 < args.count else { return nil }
@@ -157,16 +212,33 @@ final class HostModel: ObservableObject {
         pairingError = stored == nil ? Store.lastError : nil
         identity = Store.identity(initial)
         saved = initial
+        // A recorded account mismatch also protects startup if storage failed
+        // before the store could write its switch marker. Defer engine access
+        // until the host singleton has finished initializing.
+        let timelines = ChatStore.forSupport(support, switchingAccount: modelChoices.anyCloudAccountChanged)
+        if timelines.accountSwitchPending || modelChoices.anyCloudAccountChanged {
+            DispatchQueue.main.async { [weak self] in self?.crossAccountBoundary() }
+        }
         modelChoices.onChange = { [weak self] in
             guard let self else { return }
             self.objectWillChange.send()
+            // A worker or a model-list fetch may discover the change first.
+            // Let the current failure callback finish before ending its session.
+            if self.modelChoices.anyCloudAccountChanged {
+                if !self.switchingAccount && !timelines.accountSwitchPending {
+                    DispatchQueue.main.async { [weak self] in
+                        if !timelines.accountSwitchPending { self?.crossAccountBoundary() }
+                    }
+                }
+                return
+            }
             // the account or its list can change what goes with the next message, without anyone choosing
             for tenant in self.tenants.values { tenant.syncChatModel() }
         }
-        modelChoices.onBroOffers = { [weak self] in self?.tenants.values.forEach { $0.retryBroRoute() } }
         modelChoices.onPick = { [weak self] provider in self?.modelPicked(provider) }
         modelChoices.fetchModels = { [weak self] done in self?.fetchChatGPTModels(done) ?? {} }
-        modelChoices.fetchBro = { BroAgent.fetchTaskModels(refresh: $0, $1) }
+        modelChoices.fetchAntigravityModels = { [weak self] done in self?.fetchAntigravityModels(done) ?? {} }
+        modelChoices.fetchClaudeModels = { [weak self] done in self?.fetchClaudeModels(done) ?? {} }
         appModel.send = { [weak self] key, message in self?.tenants[key]?.sendModel(message) }
         appModel.phoneLog = { [weak self] key, message in self?.tenants[key]?.log(message) }
         appModel.log = { [weak self] in self?.log($0) }
@@ -178,6 +250,24 @@ final class HostModel: ObservableObject {
                 guard let self, let login = self.appLogin else { return nil }
                 return CodexAnswerer(login: login, workspace: self.support.appendingPathComponent("app-model"),
                                      log: { [weak self] in self?.log($0) })
+            case .antigravity(let binary):
+                guard let self else { return nil }
+                let workspace = self.support.appendingPathComponent("app-model")
+                try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+                let agy = Antigravity("apps", workspace: workspace, instructions: AppModelText.instructions, tools: [], sandbox: "read-only", effort: "low")
+                let login = AntigravityLogin(binary: binary)
+                return CodexAnswerer(session: agy, serviceName: "Antigravity", log: { [weak self] in self?.log($0) }) { ready in
+                    agy.start(login: login, account: { _ in }, ready: ready)
+                }
+            case .claude(let binary):
+                guard let self else { return nil }
+                let workspace = self.support.appendingPathComponent("app-model")
+                try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+                let cc = ClaudeCode("apps", workspace: workspace, instructions: AppModelText.instructions, tools: [], sandbox: "read-only", effort: "low")
+                let login = ClaudeCodeLogin(binary: binary)
+                return CodexAnswerer(session: cc, serviceName: "Claude Code", log: { [weak self] in self?.log($0) }) { ready in
+                    cc.start(login: login, account: { _ in }, ready: ready)
+                }
             }
         }
         appModel.onStateChange = { [weak self] in
@@ -205,6 +295,28 @@ final class HostModel: ObservableObject {
             guard let self else { return }
             self.tenants.values.forEach { $0.refreshLocalModels(notifyHost: false) }
             self.refreshLocalModels()
+            self.recheckAntigravityAccountIfNeeded(force: false)
+            self.recheckClaudeAccountIfNeeded(force: false)
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.recheckAntigravityAccountIfNeeded(force: true)
+            self?.recheckClaudeAccountIfNeeded(force: true)
+        }
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.antigravitySignInAttempt?.cancel()
+            self?.antigravitySignInAttempt = nil
+            self?.claudeSignInAttempt?.cancel()
+            self?.claudeSignInAttempt = nil
+            Antigravity.stopAll()
+            ClaudeCode.stopAll()
         }
         let executor: any ModelInstallExecutor
         if let fixture = activeFixtureMode {
@@ -304,11 +416,41 @@ final class HostModel: ObservableObject {
             case .none: break
             }
         }
-        onboarding.selectConversationAssistant = { [weak self] path in
+        onboarding.startLocalInstall = { [weak self] in self?.installAllLocalVoice() }
+        onboarding.selectConversationAssistant = { [weak self] path, cloudProvider in
             guard let self, let path else { return }
             // Completing setup is an explicit choice. Loading an older onboarding
             // record never invokes this callback or changes existing profiles.
-            let selected: AgentBackendKind = path == .chatGPT ? .codex : .local
+            let selected: AgentBackendKind
+            let activateChosenCloud = {
+                if cloudProvider == .antigravity && self.antigravitySignIn == .signedIn {
+                    let login = Antigravity.cloudBinary().map(AntigravityLogin.init(binary:))
+                    self.antigravityConnected(ChatGPTAccount(email: self.antigravityAccount, workspace: nil), client: nil)
+                    for tenant in self.tenants.values { tenant.syncAntigravity(status: .signedIn, login: login) }
+                } else if cloudProvider == .claude && self.claudeSignIn == .signedIn {
+                    let login = ClaudeCode.cloudBinary().map(ClaudeCodeLogin.init(binary:))
+                    self.claudeConnected(ChatGPTAccount(email: self.claudeAccount, workspace: nil), client: nil)
+                    for tenant in self.tenants.values { tenant.syncClaude(status: .signedIn, login: login) }
+                }
+            }
+            switch path {
+            case .chatGPT:
+                selected = cloudProvider == .antigravity ? .antigravity : (cloudProvider == .claude ? .claude : .codex)
+                self.setDefaultCloudProvider(cloudProvider)
+                activateChosenCloud()
+            case .both:
+                selected = .local
+                self.setDefaultCloudProvider(cloudProvider)
+                activateChosenCloud()
+            case .local:
+                selected = .local
+                for tenant in self.tenants.values {
+                    tenant.syncAntigravity(status: self.antigravitySignIn, login: nil)
+                    tenant.syncClaude(status: self.claudeSignIn, login: nil)
+                }
+                self.refreshAppBackendSelection()
+                self.refreshLocalModels()
+            }
             self.saved.preferredConversationBackend = selected.rawValue
             Store.save(self.saved)
             // (each device's own voice assistant; the Mac's chats keep the model the owner picks in them)
@@ -340,6 +482,11 @@ final class HostModel: ObservableObject {
         promotionService.sendPhoneBulk = { [weak self] phoneKey, kind, body in
             self?.tenants[phoneKey]?.sendBulk(kind: kind, body) ?? false
         }
+        promotionService.isManagedPhoneBundle = { [weak self] promotion, phoneKey in
+            guard let self, promotion.kind == .app, let path = promotion.artifactPath,
+                  let bytes = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return false }
+            return (try? West3DPhoneBuild.verifiedProof(support: self.support, package: promotion.targetName, bytes: bytes)) != nil
+        }
         promotionService.appProgram = { [weak self] promotion, phoneKey in
             guard let self else { throw PromotionSafetyError.releaseBuildFailed("Host unavailable.") }
             return try self.appProgram(promotion, for: phoneKey)
@@ -361,8 +508,17 @@ final class HostModel: ObservableObject {
             let arch = self.tenants[phoneKey]?.phoneArch ?? self.saved.phones.first { $0.key == phoneKey }?.architecture ?? "aarch64"
             self.simulatorBuildCoordinator.prebuildOSOverlay(promotion: promotion, phoneKey: phoneKey, targetArch: arch, host: self)
         }
+        promotionService.buildApp = { [weak self] promotion, phoneKey in
+            guard let self else { return }
+            let arch = self.tenants[phoneKey]?.phoneArch ?? self.saved.phones.first { $0.key == phoneKey }?.architecture ?? "aarch64"
+            self.simulatorBuildCoordinator.prebuildReleaseApp(promotion: promotion, phoneKey: phoneKey, targetArch: arch, host: self)
+        }
         _ = ownerOS // goes on with a system that was on its way when the app last ended
         phoneTwinSync.transport = self
+        DispatchQueue.main.async {
+            self.checkAntigravityAccount()
+            self.checkClaudeAccount()
+        }
         phoneTwinSync.applier = Emulator.shared
 
         let initialEmu = Emulator.shared
@@ -427,6 +583,7 @@ final class HostModel: ObservableObject {
                 (self.cachedOSOverrideActive, self.cachedLiveHotSwappedOSApps)
             }
             let targets = self.promotionService.previewDirtyTargets(
+                appDraftsSince: self.phoneTwinSync.previewSessionStart,
                 osOverrideActive: osOverrideActive,
                 isCheckout: self.hasLocalCheckout,
                 liveHotSwappedOSApps: liveHotSwapped
@@ -590,40 +747,360 @@ final class HostModel: ObservableObject {
     /// account itself, including a phone that was offline during browser login.
     func chatGPTDidSignIn(home: URL, source: AgentModel? = nil) {
         guard home == codexHome else { return }
+        chatGPTAccountConnected = true
         onboarding.connectedChatGPT()
         MacChat.shared.signedInElsewhere()
         for tenant in tenants.values {
             tenant.chatGPTSignedIn()
             if tenant !== source { tenant.refreshSharedChatGPTLogin() }
         }
+        refreshLocalModels()
     }
 
     // MARK: model choices
 
+    /// Retires cached builders and phone app-model sessions bound to `provider` whenever its
+    /// account signs out or changes, across all tenants.
+    func retireCloudSessions(for provider: CloudProviderDefault, invalidateGeneration: Bool = false) {
+        if invalidateGeneration { cloudAccountGenerations.invalidate(provider) }
+        for tenant in tenants.values { tenant.invalidateCloudBuilder(for: provider) }
+        appModel.retireModel(where: { backend in
+            switch (provider, backend) {
+            case (.codex, .codex), (.claude, .claude), (.antigravity, .antigravity): return true
+            default: return false
+            }
+        })
+    }
+
     /// A sign-in check reported ready (the voice worker was started first): whose account it is, then its models.
     func chatGPTConnected(_ account: ChatGPTAccount, client: String?) {
+        chatGPTAccountConnected = true
+        let generationChanged = cloudAccountGenerations.update(provider: .codex, signedIn: true, accountKey: account.key)
         modelChoices.signedIn(account, client: client)
-        // nothing was said yet, so there is no chat to keep from the new account
-        if modelChoices.accountChanged, MacChat.shared.lines.isEmpty, !tenants.values.contains(where: \.hasConversation) {
-            modelChoices.newChat()
+        if generationChanged || modelChoices.accountChanged {
+            retireCloudSessions(for: .codex, invalidateGeneration: !generationChanged)
         }
+        guard crossAccountBoundary() else { return }
         DispatchQueue.main.async { [weak self] in
             self?.modelChoices.refreshModels(.stale)
             self?.tenants.values.forEach { $0.chatGPTReady() }
+            self?.refreshLocalModels()
         }
     }
 
     /// Signed out from one chat is signed out for every phone of this profile. Nothing local stops.
     func chatGPTDidSignOut() {
+        chatGPTAccountConnected = false
+        retireCloudSessions(for: .codex, invalidateGeneration: true)
         for tenant in tenants.values { tenant.chatGPTSignedOut() }
         if MacChat.shared.status != .signIn { MacChat.shared.signedOut() }
+        refreshLocalModels()
+        objectWillChange.send()
+    }
+
+    // MARK: Google Antigravity
+
+    func installAntigravity() {
+        if ChatGPTBrowser.open(AntigravityLogin.installURL) {
+            antigravitySignInProblem = nil
+        } else {
+            antigravitySignInProblem = "Couldn’t open your browser. Install the Antigravity CLI (agy) from \(AntigravityLogin.installURL.absoluteString)"
+        }
+    }
+
+    /// Re-verifies `agy login --status` on app activation or Mac wake so external sign-in,
+    /// sign-out, CLI install, token revocation, or Google account switches take effect promptly.
+    func recheckAntigravityAccountIfNeeded(force: Bool) {
+        let nowInstalled = Antigravity.cloudBinary() != nil
+        let installChanged = nowInstalled != antigravityInstalled
+        if installChanged {
+            antigravityInstalled = nowInstalled
+            if nowInstalled { antigravitySignInProblem = nil }
+        }
+        guard antigravitySignInAttempt == nil, nowInstalled,
+              force || installChanged || Date().timeIntervalSince(lastAntigravityCheckAt) >= 30 else { return }
+        checkAntigravityAccount(notifySignOutIfPreviouslySignedIn: antigravitySignIn == .signedIn)
+    }
+
+    func checkAntigravityAccount(notifySignOutIfPreviouslySignedIn: Bool = false) {
+        guard let binary = Antigravity.cloudBinary() else {
+            antigravityInstalled = false
+            applyAntigravity(status: .required, email: nil)
+            return
+        }
+        antigravityInstalled = true
+        lastAntigravityCheckAt = Date()
+        if !notifySignOutIfPreviouslySignedIn { antigravitySignIn = .checking }
+        AntigravityLogin(binary: binary).checkStatus { [weak self] st in
+            guard let self else { return }
+            let wasSignedIn = notifySignOutIfPreviouslySignedIn || self.antigravitySignIn == .signedIn
+            self.applyAntigravity(status: st.signedIn ? .signedIn : .required, email: st.signedIn ? st.email : nil,
+                                  notifySignOut: wasSignedIn && !st.signedIn, explicitUserAction: false)
+        }
+    }
+
+    func signInToAntigravity() {
+        antigravitySignInAttempt?.cancel()
+        antigravitySignInAttempt = nil
+        antigravitySignInProblem = nil
+        guard let binary = Antigravity.cloudBinary() else {
+            antigravitySignInProblem = AntigravitySignIn.Failure.start
+            return
+        }
+        let attempt = AntigravitySignIn(login: AntigravityLogin(binary: binary), openBrowser: ChatGPTBrowser.open)
+        antigravitySignInAttempt = attempt
+        applyAntigravity(status: .inBrowser, email: antigravityAccount)
+        attempt.start { [weak self, weak attempt] outcome in
+            guard let self, let attempt, self.antigravitySignInAttempt === attempt else { return }
+            self.antigravitySignInAttempt = nil
+            switch outcome {
+            case .signedIn(let already, let email):
+                if !already { ChatGPTBrowser.comeBack() }
+                self.antigravitySignInProblem = nil
+                self.applyAntigravity(status: .signedIn, email: email, runMissions: true, explicitUserAction: true)
+            case .canceled:
+                self.antigravitySignInProblem = nil
+                self.applyAntigravity(status: .required, email: nil)
+            case .failed(let why):
+                self.antigravitySignInProblem = why
+                self.applyAntigravity(status: .required, email: nil)
+            }
+        }
+    }
+
+    func cancelAntigravitySignIn() {
+        antigravitySignInAttempt?.cancel()
+        antigravitySignInAttempt = nil
+        if antigravitySignIn == .inBrowser { applyAntigravity(status: .required, email: nil) }
+    }
+
+    func signOutOfAntigravity() {
+        antigravitySignInAttempt?.cancel()
+        antigravitySignInAttempt = nil
+        applyAntigravity(status: .required, email: nil, notifySignOut: true)
+        if let binary = Antigravity.cloudBinary() { AntigravityLogin(binary: binary).logout() }
+    }
+
+    func antigravityDidSignIn() {
+        applyAntigravity(status: .signedIn, email: antigravityAccount, runMissions: true, explicitUserAction: true)
+    }
+    func antigravityDidSignOut() { applyAntigravity(status: .required, email: nil, notifySignOut: true) }
+
+    func antigravityConnected(_ account: ChatGPTAccount, client: String?) {
+        let generationChanged = cloudAccountGenerations.update(provider: .antigravity, signedIn: true, accountKey: account.key)
+        modelChoices.antigravitySignedIn(account, client: client)
+        if generationChanged || modelChoices.antigravityAccountChanged {
+            retireCloudSessions(for: .antigravity, invalidateGeneration: !generationChanged)
+        }
+        if modelChoices.antigravityAccountChanged { tenants.values.forEach { $0.markAntigravityAccountChangedIfRunning() } }
+        guard crossAccountBoundary() else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.modelChoices.refreshAntigravityModels(.stale)
+            self?.tenants.values.forEach { $0.antigravityReady() }
+        }
+    }
+
+    private func applyAntigravity(status: CodexSignIn, email: String?, notifySignOut: Bool = false,
+                                  runMissions: Bool = false, explicitUserAction: Bool = false) {
+        let wasSignedIn = antigravitySignIn == .signedIn
+        antigravitySignIn = status
+        antigravityAccount = status == .signedIn ? email : nil
+        let login = status == .signedIn ? Antigravity.cloudBinary().map(AntigravityLogin.init(binary:)) : nil
+        if status == .signedIn {
+            antigravitySignInProblem = nil
+            if let setup, CloudDiscoveryPolicy.shouldLeaveLocalMode(record: setup.record, explicitUserAction: explicitUserAction) {
+                setup.connectedChatGPT()
+            }
+            if CloudDiscoveryPolicy.shouldAutoSelectProvider(
+                explicitUserAction: explicitUserAction,
+                codexConnected: codexConnected || claudeSignIn == .signedIn,
+                savedDefault: CloudProviderDefault.saved()
+            ) {
+                defaultCloudProvider = .antigravity
+                if !MacChat.shared.inTurn && MacChat.shared.cloudProvider != .antigravity {
+                    MacChat.shared.setCloudProvider(.antigravity)
+                }
+            }
+            let canActivate = setup.map { CloudDiscoveryPolicy.shouldActivateCloud(record: $0.record, onboardingNeeded: $0.needed) } ?? true
+            if canActivate {
+                antigravityConnected(ChatGPTAccount(email: email, workspace: nil), client: nil)
+                if !wasSignedIn && MacChat.shared.cloudProvider == .antigravity { MacChat.shared.signedInElsewhere() }
+            }
+        } else if notifySignOut || wasSignedIn {
+            retireCloudSessions(for: .antigravity, invalidateGeneration: true)
+            if notifySignOut, MacChat.shared.cloudProvider == .antigravity, MacChat.shared.status != .signIn {
+                MacChat.shared.signedOut()
+            }
+        }
+        let tenantLogin = isLocalOnlyMode ? nil : login
+        for tenant in tenants.values {
+            tenant.syncAntigravity(status: status, login: tenantLogin, signedOut: notifySignOut, runMissions: runMissions)
+        }
+        refreshLocalModels()
+        objectWillChange.send()
+    }
+
+    // MARK: Claude Code
+
+    func installClaude() {
+        if ChatGPTBrowser.open(ClaudeCodeLogin.installURL) {
+            claudeSignInProblem = nil
+        } else {
+            claudeSignInProblem = "Couldn’t open your browser. Install the Claude Code CLI (claude) from \(ClaudeCodeLogin.installURL.absoluteString)"
+        }
+    }
+
+    func recheckClaudeAccountIfNeeded(force: Bool) {
+        let nowInstalled = ClaudeCode.cloudBinary() != nil
+        let installChanged = nowInstalled != claudeInstalled
+        if installChanged {
+            claudeInstalled = nowInstalled
+            if nowInstalled { claudeSignInProblem = nil }
+        }
+        guard claudeSignInAttempt == nil, nowInstalled,
+              force || installChanged || Date().timeIntervalSince(lastClaudeCheckAt) >= 30 else { return }
+        checkClaudeAccount(notifySignOutIfPreviouslySignedIn: claudeSignIn == .signedIn)
+    }
+
+    func checkClaudeAccount(notifySignOutIfPreviouslySignedIn: Bool = false) {
+        guard let binary = ClaudeCode.cloudBinary() else {
+            claudeInstalled = false
+            applyClaude(status: .required, email: nil)
+            return
+        }
+        claudeInstalled = true
+        lastClaudeCheckAt = Date()
+        if !notifySignOutIfPreviouslySignedIn { claudeSignIn = .checking }
+        ClaudeCodeLogin(binary: binary).checkStatus { [weak self] st in
+            guard let self else { return }
+            let wasSignedIn = notifySignOutIfPreviouslySignedIn || self.claudeSignIn == .signedIn
+            self.applyClaude(status: st.signedIn ? .signedIn : .required, email: st.signedIn ? st.email : nil,
+                             notifySignOut: wasSignedIn && !st.signedIn, explicitUserAction: false)
+        }
+    }
+
+    func signInToClaude() {
+        claudeSignInAttempt?.cancel()
+        claudeSignInAttempt = nil
+        claudeSignInProblem = nil
+        claudeSignInAcceptsCode = false
+        guard let binary = ClaudeCode.cloudBinary() else {
+            claudeSignInProblem = ClaudeCodeSignIn.Failure.start
+            return
+        }
+        let attempt = ClaudeCodeSignIn(login: ClaudeCodeLogin(binary: binary), openBrowser: ChatGPTBrowser.open)
+        attempt.onManualCodeAvailable = { [weak self, weak attempt] available in
+            guard let self, let attempt, self.claudeSignInAttempt === attempt else { return }
+            self.claudeSignInAcceptsCode = available
+        }
+        claudeSignInAttempt = attempt
+        applyClaude(status: .inBrowser, email: claudeAccount)
+        attempt.start { [weak self, weak attempt] outcome in
+            guard let self, let attempt, self.claudeSignInAttempt === attempt else { return }
+            self.claudeSignInAttempt = nil
+            self.claudeSignInAcceptsCode = false
+            switch outcome {
+            case .signedIn(let already, let email):
+                if !already { ChatGPTBrowser.comeBack() }
+                self.claudeSignInProblem = nil
+                self.applyClaude(status: .signedIn, email: email, runMissions: true, explicitUserAction: true)
+            case .canceled:
+                self.claudeSignInProblem = nil
+                self.applyClaude(status: .required, email: nil)
+            case .failed(let why):
+                self.claudeSignInProblem = why
+                self.applyClaude(status: .required, email: nil)
+            }
+        }
+    }
+
+    /// Submits a one-time authentication code to the active Claude Code login attempt without logging or storing it.
+    @discardableResult
+    func submitClaudeSignInCode(_ code: String) -> Bool {
+        let attempt = claudeSignInAttempt ?? MacChat.shared.activeClaudeSignInAttempt
+        guard let attempt, attempt.submitCode(code) else { return false }
+        claudeSignInAcceptsCode = false
+        return true
+    }
+
+    func cancelClaudeSignIn() {
+        claudeSignInAttempt?.cancel()
+        claudeSignInAttempt = nil
+        claudeSignInAcceptsCode = false
+        if claudeSignIn == .inBrowser { applyClaude(status: .required, email: nil) }
+    }
+
+    func signOutOfClaude() {
+        claudeSignInAttempt?.cancel()
+        claudeSignInAttempt = nil
+        claudeSignInAcceptsCode = false
+        applyClaude(status: .required, email: nil, notifySignOut: true)
+        if let binary = ClaudeCode.cloudBinary() { ClaudeCodeLogin(binary: binary).logout() }
+    }
+
+    func claudeDidSignIn() {
+        applyClaude(status: .signedIn, email: claudeAccount, runMissions: true, explicitUserAction: true)
+    }
+    func claudeDidSignOut() { applyClaude(status: .required, email: nil, notifySignOut: true) }
+
+    func claudeConnected(_ account: ChatGPTAccount, client: String?) {
+        let generationChanged = cloudAccountGenerations.update(provider: .claude, signedIn: true, accountKey: account.key)
+        modelChoices.claudeSignedIn(account, client: client)
+        if generationChanged || modelChoices.claudeAccountChanged {
+            retireCloudSessions(for: .claude, invalidateGeneration: !generationChanged)
+        }
+        if modelChoices.claudeAccountChanged { tenants.values.forEach { $0.markClaudeAccountChangedIfRunning() } }
+        guard crossAccountBoundary() else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.modelChoices.refreshClaudeModels(.stale)
+            self?.tenants.values.forEach { $0.claudeReady() }
+        }
+    }
+
+    private func applyClaude(status: CodexSignIn, email: String?, notifySignOut: Bool = false,
+                             runMissions: Bool = false, explicitUserAction: Bool = false) {
+        let wasSignedIn = claudeSignIn == .signedIn
+        claudeSignIn = status
+        claudeAccount = status == .signedIn ? email : nil
+        let login = status == .signedIn ? ClaudeCode.cloudBinary().map(ClaudeCodeLogin.init(binary:)) : nil
+        if status == .signedIn {
+            claudeSignInProblem = nil
+            if let setup, CloudDiscoveryPolicy.shouldLeaveLocalMode(record: setup.record, explicitUserAction: explicitUserAction) {
+                setup.connectedChatGPT()
+            }
+            if CloudDiscoveryPolicy.shouldAutoSelectProvider(
+                explicitUserAction: explicitUserAction,
+                codexConnected: codexConnected || antigravitySignIn == .signedIn,
+                savedDefault: CloudProviderDefault.saved()
+            ) {
+                defaultCloudProvider = .claude
+                if !MacChat.shared.inTurn && MacChat.shared.cloudProvider != .claude {
+                    MacChat.shared.setCloudProvider(.claude)
+                }
+            }
+            let canActivate = setup.map { CloudDiscoveryPolicy.shouldActivateCloud(record: $0.record, onboardingNeeded: $0.needed) } ?? true
+            if canActivate {
+                claudeConnected(ChatGPTAccount(email: email, workspace: nil), client: nil)
+                if !wasSignedIn && MacChat.shared.cloudProvider == .claude { MacChat.shared.signedInElsewhere() }
+            }
+        } else if notifySignOut || wasSignedIn {
+            retireCloudSessions(for: .claude, invalidateGeneration: true)
+            if notifySignOut, MacChat.shared.cloudProvider == .claude, MacChat.shared.status != .signIn {
+                MacChat.shared.signedOut()
+            }
+        }
+        let tenantLogin = isLocalOnlyMode ? nil : login
+        for tenant in tenants.values {
+            tenant.syncClaude(status: status, login: tenantLogin, signedOut: notifySignOut, runMissions: runMissions)
+        }
+        refreshLocalModels()
         objectWillChange.send()
     }
 
     /// A pick reaches the chat engine and every device's voice assistant at once.
     private func modelPicked(_ provider: ModelProvider) {
         for tenant in tenants.values { tenant.modelChoiceChanged(provider) }
-        if provider == .codex {
+        if provider == .codex || provider == .claude || provider == .antigravity {
             // the model and thinking picked are this chat's from now on, and the next new chat's (not when a chat
             // taken up again put its own back in the picker)
             MacChat.shared.modelPicked()
@@ -650,8 +1127,7 @@ final class HostModel: ObservableObject {
             chatStore.setModel(.local)
             startLocalModelsIfWanted()
         } else {
-            let route = modelChoices.route(.typedChat)
-            chatStore.setModel(ChatModelPick(kind: "chatgpt", model: route.model, effort: route.effort))
+            chatStore.setModel(engine.cloudPick)
             if engine.status == .off { engine.start() }
         }
         objectWillChange.send()
@@ -660,14 +1136,35 @@ final class HostModel: ObservableObject {
         currentChatChanged()
     }
 
-    /// A phone started a new conversation after the ChatGPT account changed: no other open session may carry the
-    /// old account's words on either.
-    func crossAccountBoundary() {
-        guard modelChoices.accountChanged else { return }
-        // first what is still being written ends, so that it is dated before the new account's time
-        MacChat.shared.forget()
-        for tenant in tenants.values { tenant.forgetCloudContext() }
-        modelChoices.newChat()
+    private var switchingAccount = false
+    private var reconnectAfterAccountSwitch = false
+
+    /// All sign-ins and explicit recovery actions use the same owner change,
+    /// including an empty transcript that still owns cards and General files.
+    @discardableResult
+    func crossAccountBoundary() -> Bool {
+        guard !switchingAccount else { return false }
+        let store = chatStore
+        guard modelChoices.anyCloudAccountChanged || store.accountSwitchPending else { return true }
+        switchingAccount = true
+        defer { switchingAccount = false }
+        let engine = MacChat.shared
+        if engine.status == .ready || engine.status == .starting { reconnectAfterAccountSwitch = true }
+        let previous = store.currentID
+        let ready = modelChoices.switchAccount {
+            engine.beginAccountBoundary()
+            for tenant in tenants.values { tenant.forgetCloudContext() }
+            guard let id = store.currentID, id != previous, id == engine.chatID else { return false }
+            return !store.accountSwitchPending && store.persistenceError == nil
+        }
+        currentChatChanged()
+        if ready {
+            publishChats()
+            let reconnect = reconnectAfterAccountSwitch
+            reconnectAfterAccountSwitch = false
+            if reconnect && !engine.answersLocally && engine.status == .off { engine.start() }
+        }
+        return ready
     }
 
     /// The account's models from the Codex that runs the turns, over a connection of its own that then ends.
@@ -687,13 +1184,56 @@ final class HostModel: ObservableObject {
         return { codex.stop() }
     }
 
+    /// The signed-in Google Antigravity account's available models over a short-lived ACP session.
+    private func fetchAntigravityModels(_ done: @escaping (FetchedModels?) -> Void) -> () -> Void {
+        guard let binary = Antigravity.cloudBinary() else {
+            done(nil)
+            return {}
+        }
+        let login = AntigravityLogin(binary: binary)
+        let agy = Antigravity("models", workspace: support, instructions: "", tools: [])
+        agy.start(login: login, listOnly: true, account: { _ in }, ready: { error in
+            guard error == nil else { return done(nil) }
+            done(FetchedModels(account: ChatGPTAccount(email: agy.accountEmail, workspace: nil),
+                               client: agy.clientVersion, models: CatalogModel.list(agy.available)))
+        })
+        return { agy.stop() }
+    }
+
+    /// The signed-in Claude Code account's available models over a short-lived stream-json session.
+    private func fetchClaudeModels(_ done: @escaping (FetchedModels?) -> Void) -> () -> Void {
+        guard let binary = ClaudeCode.cloudBinary() else {
+            done(nil)
+            return {}
+        }
+        let login = ClaudeCodeLogin(binary: binary)
+        let cc = ClaudeCode("models", workspace: support, instructions: "", tools: [])
+        cc.start(login: login, listOnly: true, account: { _ in }, ready: { error in
+            guard error == nil else { return done(nil) }
+            done(FetchedModels(account: ChatGPTAccount(email: cc.accountEmail, workspace: nil),
+                               client: cc.clientVersion, models: CatalogModel.list(cc.available)))
+        })
+        return { cc.stop() }
+    }
+
     static let unifiedChatResetNotification = Notification.Name("violet.unifiedChat.reset")
 
     /// New chat on the Mac: the engine's reply ends and a new chat is the current one. No device's own conversation
     /// changes (a phone is not told); each running voice assistant is told what the current chat now holds.
     @MainActor func resetActiveConversationsForNewChat() {
-        // nothing said under another ChatGPT account goes on in a phone's own conversation either
-        if modelChoices.accountChanged { tenants.values.forEach { $0.forgetHandsetWords() } }
+        if modelChoices.anyCloudAccountChanged || chatStore.accountSwitchPending {
+            crossAccountBoundary()
+            return
+        }
+        if chatStore.singleConversation {
+            // A model refusal only needs a fresh provider session.
+            let engine = MacChat.shared
+            if engine.decision.needsNewChat && !engine.answersLocally {
+                engine.pause()
+                engine.start()
+            }
+            return
+        }
         VoiceChat.log("new chat: the New chat key or ⌘N")
         modelChoices.newChat()
         MacChat.shared.newChat()
@@ -702,10 +1242,20 @@ final class HostModel: ObservableObject {
 
     /// An earlier chat is taken up again.
     @MainActor func reopenChat(_ id: UUID) {
+        guard !chatStore.singleConversation else { return }
         let id = id.uuidString.lowercased()
         // (asked again by each key of an earlier chat's page that takes it up: only a change is told)
         guard MacChat.shared.chatID != id || chatStore.currentID != id else { return }
         MacChat.shared.open(id)
+        currentChatChanged()
+    }
+
+    @MainActor func clearConversation() {
+        if modelChoices.anyCloudAccountChanged || chatStore.accountSwitchPending {
+            crossAccountBoundary()
+            return
+        }
+        MacChat.shared.clearConversation()
         currentChatChanged()
     }
 
@@ -770,13 +1320,13 @@ final class HostModel: ObservableObject {
         try await tenant.ensureEmulatorPythonAndFont()
     }
 
-    @MainActor func syncEmulatorInstalledApp(
+    @discardableResult @MainActor func syncEmulatorInstalledApp(
         name: String,
         title: String,
         workspace: URL?,
         artifactURL: URL?,
         bytes: Int
-    ) {
+    ) -> String? {
         emulatorTenant?.syncEmulatorInstalledApp(
             name: name,
             title: title,
@@ -784,21 +1334,32 @@ final class HostModel: ObservableObject {
             artifactURL: artifactURL,
             bytes: bytes
         )
-        promotionService.stage(
+        let retained = emulatorTenant.flatMap { InstalledPythonSources.source(package: name, workspace: $0.workspace) }
+        if let target = emulatorTenant?.workspace, InstalledPythonSources.hasRecord(package: name, workspace: target), retained == nil {
+            issue = InstalledPythonSources.damagedMessage
+            return nil
+        }
+        return promotionService.stage(
             kind: .app,
             targetName: name,
             title: title,
             summary: "Verified in Preview",
-            artifactPath: artifactURL?.path,
-            workspacePath: workspace?.path
-        )
+            artifactPath: retained?.artifact.path ?? artifactURL?.path,
+            workspacePath: retained?.workspace.path ?? workspace?.path
+        ).id
     }
 
-    /// Offers a staged draft to the paired physical Violet phone (or queues it cleanly if offline).
-    /// - `.osOverlay` / `.osFull`: always sends `staged_offer` (state `.offered`); live signed transfer runs on phone `accept_offer`.
-    ///   `.osFull` only to a phone whose hello says it takes one, and from a checkout.
-    /// - `.app`: sends `staged_offer` if the phone advertised `staged_offers: true` in `hello`; otherwise installs live immediately.
-    func promoteDraftToPhysicalPhone(id: String, done: @escaping (Bool, String) -> Void) {
+    /// Delivers a staged draft to the paired physical Violet phone (or queues it cleanly if offline).
+    /// - `.osOverlay` / `.osFull` and mixed offers: always send an approval offer (`offer_list` / `staged_offer`).
+    /// - `.app`: honors the receiving phone's live `autoApps` preference:
+    ///   - ON (`true`) while online after `hello`: installs directly via `executeAcceptedOffer`.
+    ///   - OFF (`false`) or unknown (`nil`): shows an approval card (never silently approves).
+    func promoteDraftToPhysicalPhone(
+        id: String,
+        isMixedOffer: Bool = false,
+        forceApprovalCard: Bool = false,
+        done: @escaping (Bool, String) -> Void
+    ) {
         guard let physical = DeviceCoexistence.explicitSendToVioletTarget(phones: saved.phones),
               let tenant = tenants[physical.key] else {
             done(false, "Pair a Violet phone first to send changes to it.")
@@ -806,6 +1367,10 @@ final class HostModel: ObservableObject {
         }
         guard let promo = promotionService.promotion(id: id) else {
             done(false, PromotionSafetyError.promotionNotFound("Staged promotion '\(id)' not found.").localizedDescription)
+            return
+        }
+        if let targetKey = promo.targetPhoneKey, targetKey != physical.key {
+            done(false, "This change belongs to another phone. Select that phone before sending.")
             return
         }
         let macName = Host.current().localizedName ?? "Your Mac"
@@ -817,8 +1382,34 @@ final class HostModel: ObservableObject {
             done(false, why)
             return
         }
-        // A phone that pulls is published to, here or away: it hears the list now or at its hello.
-        if tenant.offersPull {
+
+        let managedBundle = promotionService.isManagedPhoneBundle?(promo, physical.key) == true
+        if managedBundle, !tenant.canStreamAppBundles {
+            done(false, "Connect a phone with the GPU app bundle streaming update before sending this build.")
+            return
+        }
+        let delivery = BuildPlace.promotionDelivery(
+            isApp: promo.kind == .app,
+            isMixedOffer: isMixedOffer,
+            forceApprovalCard: forceApprovalCard,
+            isPhoneOnline: tenant.online,
+            phoneHelloDone: tenant.phoneHelloDone,
+            autoApps: receivingAutoApps(for: physical.key),
+            offersPull: tenant.offersPull && !managedBundle,
+            supportsStagedOffers: tenant.phoneSupportsStagedOffers
+        )
+
+        switch delivery {
+        case .directInstall:
+            if promotionService.isTrying(phoneKey: physical.key) {
+                done(false, PromotionService.tryingFirst)
+                return
+            }
+            let arch = tenant.phoneArch ?? physical.architecture ?? "aarch64"
+            promotionService.executeAcceptedOffer(id: id, phoneKey: physical.key, targetArch: arch, done: done)
+            return
+
+        case .approvalCardPull:
             do {
                 let offered = try promotionService.offerToPhone(
                     id: id,
@@ -842,8 +1433,8 @@ final class HostModel: ObservableObject {
                 done(false, error.localizedDescription)
             }
             return
-        }
-        if !tenant.online {
+
+        case .queueWhenOffline:
             do {
                 _ = try promotionService.offerToPhone(
                     id: id,
@@ -857,17 +1448,8 @@ final class HostModel: ObservableObject {
                 done(false, error.localizedDescription)
             }
             return
-        }
 
-        let shouldOfferFirst: Bool
-        switch promo.kind {
-        case .osOverlay, .osFull:
-            shouldOfferFirst = true
-        case .app:
-            shouldOfferFirst = tenant.phoneSupportsStagedOffers
-        }
-
-        if shouldOfferFirst {
+        case .approvalCardPush:
             do {
                 let startsBuilding = promo.kind == .osOverlay
                 let offered = try promotionService.offerToPhone(
@@ -903,10 +1485,11 @@ final class HostModel: ObservableObject {
                 done(false, error.localizedDescription)
             }
             return
-        }
 
-        let arch = tenant.phoneArch ?? physical.architecture ?? "aarch64"
-        promotionService.executeAcceptedOffer(id: id, phoneKey: physical.key, targetArch: arch, done: done)
+        case .refuseUnsupported:
+            done(false, "\(physical.displayName) requires approval before installing apps, but doesn’t support approval cards.")
+            return
+        }
     }
 
     /// Promotes all currently active staged drafts to the paired physical Violet phone (or queues them if offline).
@@ -920,12 +1503,13 @@ final class HostModel: ObservableObject {
             done(false, "Pair a Violet phone first to send changes to it.")
             return
         }
+        let isMixed = active.contains { $0.kind != .app }
         let group = DispatchGroup()
         var failures: [String] = []
         let lock = NSLock()
         for item in active {
             group.enter()
-            promoteDraftToPhysicalPhone(id: item.id) { ok, msg in
+            promoteDraftToPhysicalPhone(id: item.id, isMixedOffer: isMixed) { ok, msg in
                 if !ok {
                     lock.lock()
                     failures.append("\(item.title): \(msg)")
@@ -970,10 +1554,10 @@ final class HostModel: ObservableObject {
                     _ = try? await Emulator.shared.launchApp(name: pkg)
                 }
             } else {
-                emulatorTenant?.openAppOnPhone(pkg) { _, _, _, _ in }
+                emulatorTenant?.openAppOnPhone(pkg, observeAfterOpen: false) { _, _, _, _ in }
             }
         case .physical(let deviceID, let pkg):
-            tenants[deviceID]?.openAppOnPhone(pkg) { _, _, _, _ in }
+            tenants[deviceID]?.openAppOnPhone(pkg, observeAfterOpen: false) { _, _, _, _ in }
         }
     }
 
@@ -986,10 +1570,19 @@ final class HostModel: ObservableObject {
                 ?? YourAppsCatalog.localShareFile(for: promotion.targetName, in: emulatorTenant?.workspace) else {
             throw PromotionSafetyError.releaseBuildFailed("Could not locate the built app file for \(promotion.title).")
         }
-        try PromotionService.validatePhysicalArtifact(url: file)
-        let data = try Data(contentsOf: file)
+        let rawData = try Data(contentsOf: file)
+        let deviceProof = try West3DPhoneBuild.verifiedProof(support: support, package: promotion.targetName, bytes: rawData)
+        try PromotionService.validatePhysicalArtifact(url: file, verifiedDeviceBuild: deviceProof)
+        let data = try deviceProof != nil ? rawData : PromotionService.ensureSourceManifestEnvelope(
+            data: rawData,
+            name: promotion.targetName,
+            artifactPath: file.path,
+            workspacePath: promotion.workspacePath ?? emulatorTenant?.workspace.path,
+            osWorkspaceRoot: Emulator.shared.osWorkspaceURL,
+            localRepo: effectiveLocalRepo
+        )
         _ = try AppBuildDeployPipeline.validateProgram(data, name: promotion.targetName, sourceDir: nil,
-                                                       expectedArch: tenants[phoneKey]?.phoneArch, isEmulator: false)
+                                                       expectedArch: tenants[phoneKey]?.phoneArch, isEmulator: false, verifiedDeviceBuild: deviceProof)
         return data
     }
 
@@ -1014,7 +1607,32 @@ final class HostModel: ObservableObject {
             done(false, "Could not locate the built app file for \(title).")
             return
         }
-        tenant.installBuiltFile(name: name, title: title, fileURL: resolvedFile, done)
+        var deliveryFile = resolvedFile
+        do {
+            let rawData = try Data(contentsOf: resolvedFile)
+            let deviceProof = try West3DPhoneBuild.verifiedProof(support: support, package: name, bytes: rawData)
+            try PromotionService.validatePhysicalArtifact(url: resolvedFile, verifiedDeviceBuild: deviceProof)
+            let enveloped = try deviceProof != nil ? rawData : PromotionService.ensureSourceManifestEnvelope(
+                data: rawData,
+                name: name,
+                artifactPath: resolvedFile.path,
+                workspacePath: workspace?.path ?? emulatorTenant?.workspace.path,
+                osWorkspaceRoot: Emulator.shared.osWorkspaceURL,
+                localRepo: effectiveLocalRepo
+            )
+            if enveloped != rawData {
+                let stageDir = support.appendingPathComponent("release-builds", isDirectory: true)
+                try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+                let staged = stageDir.appendingPathComponent("\(name)-enveloped")
+                try enveloped.write(to: staged, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: staged.path)
+                deliveryFile = staged
+            }
+        } catch {
+            done(false, error.localizedDescription)
+            return
+        }
+        tenant.installBuiltFile(name: name, title: title, fileURL: deliveryFile, done)
     }
 
     // MARK: handing a checked app to Preview (BuildHandOff)
@@ -1061,15 +1679,35 @@ final class HostModel: ObservableObject {
         }
     }
 
+    /// Reconciles Mac UI and promotion state when exact app-revision confirmation arrives after
+    /// an interrupted/cut-off transfer. Never re-sends automatically.
+    @MainActor
+    func reconcileConfirmedAppInstall(_ entry: UnconfirmedAppInstallTracker.Entry,
+                                      draft: PromotionService.AppInstallConfirmation?) {
+        if let draft, draft.name == entry.name, draft.sha256 == entry.artifactSHA256, draft.bytes == entry.bytes {
+            _ = promotionService.reconcileConfirmedAppInstall(draft, phoneKey: entry.phoneKey)
+        }
+        MacChat.shared.reconcileHandsetInstalled(entry)
+        emulatorTenant?.reconcileAlsoSentInstalled(entry)
+        tenants[entry.phoneKey]?.recordStudioInstalledApp(name: entry.name, title: entry.title, bytes: entry.bytes)
+    }
+
+    /// Receiving phone's live `auto_apps` preference, or `nil` when unknown, offline, or before `hello`.
+    func receivingAutoApps(for phoneKey: String?) -> Bool? {
+        guard let phoneKey, let tenant = tenants[phoneKey], tenant.online, tenant.phoneHelloDone else { return nil }
+        return tenant.peer.autoApps
+    }
+
     /// What BuildPlace decides from, for a build asked for by `asker`, as this Mac stands now.
     func buildPlaceFacts(_ asker: BuildPlace.Asker) -> BuildPlace.Facts {
         var facts = BuildPlace.Facts()
         facts.asker = asker
         facts.hasPreview = hasEmulatorCapability
         facts.handset = physicalPhone?.key
+        facts.previewKey = emulatorPhone?.key
         facts.alsoHandset = alsoHandset
         let receiving: String? = { if case .handset(let key) = asker { return key } else { return facts.handset } }()
-        if let receiving, let tenant = tenants[receiving] { facts.autoApps = tenant.peer.autoApps }
+        facts.autoApps = receivingAutoApps(for: receiving)
         return facts
     }
 
@@ -1084,9 +1722,16 @@ final class HostModel: ObservableObject {
             handset: { [weak self] key in
                 guard let self, let tenant = self.tenants[key], tenant.readyForMacApp else { return nil }
                 return { [weak self, weak tenant] name, title, folder, built, done in
-                    if let built { tenant?.installMacApp(name: name, title: title, from: folder, builtBinary: built, done) }
-                    // (built by a tool in Preview's workspace: the file there is the one that goes)
-                    else { self?.sendAppToPhysicalViolet(name: name, title: title, fromWorkspace: folder, done: done) }
+                    if let built {
+                        tenant?.installMacApp(name: name, title: title, from: folder, builtBinary: built, done)
+                    } else if let active = self?.promotionService.activePromotion(kind: .app, targetName: name),
+                              active.artifactPath != nil {
+                        // Prefer the latest staged Preview artifact (rebuilding --release if emu-fast)
+                        // instead of falling back to a stale workspace Python/agent binary.
+                        self?.promoteDraftToPhysicalPhone(id: active.id, done: done)
+                    } else {
+                        self?.sendAppToPhysicalViolet(name: name, title: title, fromWorkspace: folder, done: done)
+                    }
                 }
             },
             handsetCard: { [weak self] key in
@@ -1094,10 +1739,17 @@ final class HostModel: ObservableObject {
                 // the Review & Send path without the review sheet: staged, then offered (kept for a handset that is away)
                 return { [weak self] name, title, folder, built, done in
                     guard let self else { return done(false, "") }
+                    if built == nil,
+                       let active = self.promotionService.activePromotion(kind: .app, targetName: name),
+                       active.artifactPath != nil {
+                        self.promoteDraftToPhysicalPhone(id: active.id, forceApprovalCard: true, done: done)
+                        return
+                    }
                     let file = built ?? YourAppsCatalog.localShareFile(for: name, in: folder)
                     let staged = self.promotionService.stage(kind: .app, targetName: name, title: title, summary: "Built on this Mac",
-                                                             artifactPath: file?.path, workspacePath: folder.path)
-                    self.promoteDraftToPhysicalPhone(id: staged.id, done: done)
+                                                             artifactPath: file?.path, workspacePath: folder.path,
+                                                             chatOffer: PromotionService.InstallEvidence.current?.identity)
+                    self.promoteDraftToPhysicalPhone(id: staged.id, forceApprovalCard: true, done: done)
                 }
             },
             previewWait: { [weak self] in
@@ -1116,10 +1768,11 @@ final class HostModel: ObservableObject {
 
     private func macLocalBuild(_ request: String, _ events: MacChat.LocalBuild) -> MacChat.LocalWriter? {
         guard let tenant = emulatorTenant ?? physicalTenant else { return nil }
-        let workspace = tenant.workspace
+        let workspace = events.workspace ?? tenant.workspace
         macBuilderEvents = events
         func ask(_ builder: LocalInklingBuilder) {
-            builder.build(request, lang: "python")
+            builder.onSourceInputs = events.inputs
+            builder.build(request, lang: events.language, name: events.package, title: events.title)
         }
         if let kept = macBuilder, kept.workspace == workspace, kept.builder.isRunning, kept.builder.ready {
             ask(kept.builder)
@@ -1142,6 +1795,12 @@ final class HostModel: ObservableObject {
         Task { @MainActor [weak self, weak builder] in
             guard let self, let builder, self.macBuilder?.builder === builder else { return }
             if !MacLocalBuildSteps.ready(workspace) {
+                // A project edit already has its current source and SDK staged by MacChat.
+                // Falling back to the tenant could silently build an older installed copy.
+                guard events.workspace == nil else {
+                    self.macBuilderEvents?.done(false, "The current project workspace is not ready. Try the build again.")
+                    return
+                }
                 events.progress("Preparing the app workspace…")
                 guard await tenant.workspaceForBuild(), MacLocalBuildSteps.ready(workspace) else {
                     self.log("Mac chat local builder: the app workspace could not be prepared")
@@ -1186,7 +1845,7 @@ final class HostModel: ObservableObject {
     }
 
     private func modelLabel(_ chat: ChatFile) -> String {
-        (chat.model ?? ChatModelPick(kind: macChatAnswersLocally ? "local" : "chatgpt")).label
+        (chat.model ?? (macChatAnswersLocally ? .local : MacChat.shared.cloudPick)).label
     }
 
     /// `chat_list` as it stands now.
@@ -1196,6 +1855,7 @@ final class HostModel: ObservableObject {
 
     /// Every connected phone that shows the Mac's chats gets the list again (it asks for what it lacks).
     private func publishChats() {
+        guard chatStore.persistenceError == nil else { return }
         let phones = tenants.values.filter { $0.peer.chats && $0.online }
         guard !phones.isEmpty else { return }
         let list = chatList
@@ -1222,10 +1882,10 @@ final class HostModel: ObservableObject {
         let engine = MacChat.shared
         if pick?.isLocal ?? macChatAnswersLocally {
             let gate = macLocalChatGate
-            return gate.canCompose ? nil : gate.hint
+            return gate.phoneRefusal
         }
         if !MacChat.available { return "ChatGPT can’t answer on your Mac." }
-        if engine.status == .signIn { return "Sign in to ChatGPT on your Mac." }
+        if engine.status == .signIn { return "Sign in to \(engine.providerName) on your Mac." }
         if case .failed(let why) = engine.status, !engine.stopped { return why }
         return engine.decision.refusal
     }
@@ -1238,10 +1898,20 @@ final class HostModel: ObservableObject {
         case "chat_need":
             guard let need = PhoneChats.need(message) else { return }
             // a chat this Mac does not hold: the list says so
-            if let chat = store.file(need.id) { phone.sendChat(PhoneChats.part(chat, from: need.from)) }
+            guard store.persistenceError == nil else { return }
+            if need.id == store.currentID, let chat = store.file(need.id) { phone.sendChat(PhoneChats.part(chat, from: need.from)) }
             else { phone.sendChat(chatList) }
         case "chat_say":
             guard let say = PhoneChats.Say(message) else { return }
+            guard say.id == store.currentID else {
+                phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid, error: PhoneChats.gone))
+                phone.sendChat(chatList)
+                return
+            }
+            if let error = store.persistenceError {
+                phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid, error: error))
+                return
+            }
             let chat = store.file(say.id)
             let verdict = PhoneChats.check(say, chat: chat, current: engine.chatID, waiting: engine.waitingMids,
                                            refusal: chatRefusal(chat?.model ?? (chat == nil ? store.modelForNewChat : nil)),
@@ -1255,7 +1925,7 @@ final class HostModel: ObservableObject {
                 if !engine.answersLocally, engine.status == .off { engine.start() }
                 let sent = engine.send(say.text, via: "phone", from: key, mid: say.mid)
                 phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid,
-                                               error: sent ? nil : (engine.notice ?? chatRefusal(store.currentModel) ?? "Your Mac couldn’t take this message. Try again.")))
+                                               error: store.persistenceError ?? (sent ? nil : (engine.notice ?? chatRefusal(store.currentModel) ?? "Your Mac couldn’t take this message. Try again."))))
             }
         case "chat_stop":
             if message["id"] as? String == engine.chatID, engine.inTurn { engine.stopFromPhone() }
@@ -1395,6 +2065,17 @@ final class HostModel: ObservableObject {
         refreshEmulatorContextSnapshot()
     }
 
+    /// The first Models refresh precedes onboarding initialization. Do not consult
+    /// conversation setup until it exists; the subsequent refresh supplies the route.
+    private var macConversationBuilderChoice: AppBuilderChoice? {
+        guard setup != nil else { return nil }
+        return PhoneBuilderRoute.choice(
+            selected: chatStore.currentModel?.kind ?? (macChatAnswersLocally ? "local" : MacChat.shared.cloudPick.kind),
+            preferLocal: AgentIsolation.defaults.bool(forKey: AppBuilderChoice.preferenceKey),
+            localOnly: isLocalOnlyMode
+        )
+    }
+
     func refreshLocalModels(forceProbe: Bool = false) {
         if let fixture = activeFixtureMode {
             let input = fixtureLocalModelsInput(for: fixture)
@@ -1485,6 +2166,8 @@ final class HostModel: ObservableObject {
             switch appModel.backend {
             case .chat(let port): appBackendSnap = .localChat(port: port)
             case .codex: appBackendSnap = .codex
+            case .claude: appBackendSnap = .claude
+            case .antigravity: appBackendSnap = .antigravity
             case nil: appBackendSnap = .none
             }
             let locomoInstalled = FileManager.default.fileExists(atPath: support.appendingPathComponent("locomo-plugin").path)
@@ -1521,6 +2204,7 @@ final class HostModel: ObservableObject {
                     endpoint: BroAgent.defaultEndpointString()
                 ),
                 builder: LocalBuilderRuntimeSnapshot(
+                    choice: macConversationBuilderChoice,
                     port: inklingSnap.port,
                     modelID: inklingSnap.configuredModelID,
                     nanoReady: inklingSnap.ready,
@@ -1596,7 +2280,7 @@ final class HostModel: ObservableObject {
     /// a run that switched the local models off (`--no-speech`, `--no-inference`)
     var wantsMacSpeech: Bool {
         guard let setup else { return false } // The first installer snapshot precedes onboarding.
-        return localRunEnabled && setup.record.voice != false && !madeUpRun
+        return MacLocalModels.wantsSpeech(record: setup.record, enabled: localRunEnabled && !madeUpRun)
     }
 
     private var localRunEnabled: Bool { !args.contains("--no-speech") && !args.contains("--no-inference") }
@@ -1636,13 +2320,10 @@ final class HostModel: ObservableObject {
         let here = localInstalled
         // Inkling starts from the Python environment, not from the speech weights: each starts when it is here.
         let wantsLocal = macWantsLocalModels(canStart: true)
-        // ChatGPT still uses the Mac speech stack, including on Macs too small for Inkling.
-        guard wantsLocal || (localRunEnabled && onboarding.record.done &&
-            onboarding.record.path?.wantsChatGPT == true && onboarding.record.voice == true) else { return }
         // a start that failed is not tried again by itself: the row says why, and Start is the owner's
         if wantsLocal, here.inkling, !LocalModelStartup.hasPendingInstall(modelInstallSnapshot),
            MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.inklingFailure != nil) { macModels.startInkling() }
-        if onboarding.record.voice != false,
+        if wantsMacSpeech,
            LocalModelStartup.canWarmSpeech(modelInstallSnapshot, installed: here.speech),
            MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.speechFailed) { macModels.startSpeech() }
     }
@@ -2151,7 +2832,17 @@ final class HostModel: ObservableObject {
         // handset ask only while one is paired)
         handOffWaitingBuilds()
         // a voice assistant that is free hears what the Mac's chat has said since
-        MacChat.shared.onTurnEnded = { [weak self] in self?.tenants.values.forEach { $0.chatContextChanged() } }
+        MacChat.shared.onTurnEnded = { [weak self] in
+            self?.tenants.values.forEach { $0.chatContextChanged() }
+            // One-chat has no New Chat button. Replace an outdated provider
+            // session after its callback unwinds, without resending the turn.
+            if MacChat.shared.needsNewChatFor != nil {
+                DispatchQueue.main.async { [weak self] in
+                    guard MacChat.shared.needsNewChatFor != nil, !MacChat.shared.inTurn else { return }
+                    self?.resetActiveConversationsForNewChat()
+                }
+            }
+        }
         if let invitation = commandInvitation { pair(invitation) }
         if args.contains("--show-code") { showCode() }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -2160,6 +2851,7 @@ final class HostModel: ObservableObject {
             for tenant in self.tenants.values {
                 if tenant.tick() { anyChanged = true }
             }
+            // Automatic memory extraction is deferred. Keep the idle Inkling worker free for chat.
             if anyChanged || self.modelsViewVisibleCount > 0 {
                 self.refreshLocalModels()
             }
@@ -2239,6 +2931,35 @@ final class HostModel: ObservableObject {
         tenant.configureCommandLine(args)
     }
 
+    /// Use the same saved choice for Mac, Preview and paired phone. Never restart
+    /// a worker with an outstanding reply. Independent project builds keep their own route.
+    func selectChatBackend(_ kind: AgentBackendKind) -> String? {
+        guard kind != .bro else { return "Choose an available model." }
+        if let source = physicalTenant ?? emulatorTenant {
+            return setConversationBackend(kind, source: source)
+        }
+        guard saved.phones.isEmpty else { return "Check your pairing on the Mac." }
+        guard !MacChat.shared.hasPendingReply else { return "Wait for the reply to finish." }
+        var proposed = saved
+        proposed.preferredConversationBackend = kind.rawValue
+        guard Store.save(proposed) else { return "Check storage on your Mac." }
+        saved = proposed
+        applyChatBackend(kind)
+        return nil
+    }
+
+    private func applyChatBackend(_ kind: AgentBackendKind) {
+        let engine = MacChat.shared
+        switch kind {
+        case .local: pickChatModel(local: true); return
+        case .bro: return
+        case .codex: engine.setCloudProvider(.codex)
+        case .claude: engine.setCloudProvider(.claude)
+        case .antigravity: engine.setCloudProvider(.antigravity)
+        }
+        pickChatModel(local: false)
+    }
+
     /// Apply the unified picker to an explicit, stable set of saved device identities.
     /// Persist before restarting sessions so offline devices and future tenants
     /// receive the same selection, including a repeated pick that repairs drift.
@@ -2248,17 +2969,18 @@ final class HostModel: ObservableObject {
             return "Check your pairing on the Mac."
         }
         let target = kind
-        // the one already chosen: send it to the phone again, which repairs one left on another, and refuse nothing
-        let again = source.backendKind == target
-        guard target.canUse() else {
+        guard target != .bro, target.canUse() else {
             source.sendChatModels(force: true)
-            return again ? nil : "Set up Bro on your Mac first."
+            return "Choose an available model."
+        }
+        guard !MacChat.shared.hasPendingReply else {
+            return "Wait for the reply to finish."
         }
         var proposed = saved
+        proposed.preferredConversationBackend = target.rawValue
         let keys = proposed.selectConversationBackend(target.rawValue, sourceKey: key)
         guard !keys.isEmpty else { return "Check your pairing on the Mac." }
         guard !keys.contains(where: { tenants[$0]?.backendKind != target && tenants[$0]?.handsetModelPickerBusy == true }) else {
-            if again { source.sendChatModels(force: true); return nil }
             let error = "Try again when the reply or task ends."
             source.sendChatModels(force: true, error: error)
             return error
@@ -2269,6 +2991,7 @@ final class HostModel: ObservableObject {
             return error
         }
         saved = proposed
+        applyChatBackend(target)
         for key in keys {
             guard let phone = saved.phones.first(where: { $0.key == key }),
                   let tenant = tenants[key] else { continue }
@@ -2332,14 +3055,37 @@ final class HostModel: ObservableObject {
         if let login { appLogin = login }
         if let backend, tenants[key] != nil { appBackends[key] = (backend, label) }
         else { appBackends.removeValue(forKey: key) }
-        // A second phone's readiness probe can finish while the first has an app request in flight.
-        // Prefer the shared signed-in account, falling back to a ready local server.
+        refreshAppBackendSelection()
+    }
+
+    private func refreshAppBackendSelection() {
         let ready = saved.phones.compactMap { appBackends[$0.key] }
-        let signedIn = ready.first { entry in
-            if case .codex = entry.0 { return true }
-            return false
+        if isLocalOnlyMode {
+            let localOnly = ready.first { entry in
+                if case .chat = entry.0 { return true }
+                return false
+            }
+            appModel.setBackend(localOnly?.0)
+            for tenant in tenants.values { tenant.appModelChanged(label: localOnly?.1 ?? "") }
+            return
         }
-        let selected = signedIn ?? ready.first
+        // Prefer the user's effective default cloud account, then any other signed-in cloud account, then local.
+        let preferredCloud = effectiveCloudProvider
+        let preferred = ready.first { entry in
+            switch entry.0 {
+            case .antigravity: return preferredCloud == .antigravity
+            case .claude: return preferredCloud == .claude
+            case .codex: return preferredCloud == .codex
+            case .chat: return false
+            }
+        }
+        let anyCloud = ready.first { entry in
+            switch entry.0 {
+            case .codex, .claude, .antigravity: return true
+            case .chat: return false
+            }
+        }
+        let selected = preferred ?? anyCloud ?? ready.first
         appModel.setBackend(selected?.0)
         for tenant in tenants.values { tenant.appModelChanged(label: selected?.1 ?? "") }
     }
@@ -2586,6 +3332,9 @@ final class HostModel: ObservableObject {
     /// Whether the typed chat on this Mac may send now, and what to say when not.
     /// When Inkling answers it (the owner's setup choice, with no phone), that is whether Inkling is running.
     static func macComposer(_ mac: MacChat) -> (canCompose: Bool, hint: String) {
+        if let store = mac.store, store.accountSwitchPending {
+            return (false, store.persistenceError ?? "Restart Violet to finish switching accounts.")
+        }
         guard mac.answersLocally else { return mac.composer }
         let gate = AppDelegate.shared.macLocalChatGate
         return (gate.canCompose, gate.hint)

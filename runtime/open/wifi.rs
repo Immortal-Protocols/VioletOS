@@ -18,6 +18,14 @@
 //!   wifi forget             drop the credential Radio holds (Settings'
 //!                           Forget; a leave and every join do it too)
 //!
+//! To Settings alone (wifi-admin) the state also gives the joined link's
+//! addresses, as far as Radio reports them (runtime/protocol.rs PROFILE_LINK):
+//! ip=A.B.C.D/N router=A.B.C.D dns=A.B.C.D mac=XX:.. (the Wi-Fi address the
+//! phone joined with) ap=XX:.. (the access point's), and the link's mode:
+//! gen=N (1 for 802.11a/b/g, 4 for 802.11n, 5 for ac, 6 for ax) streams=N
+//! width=MHZ. The addresses name the phone and the place it is in, so no
+//! other app gets any of this.
+//!
 //! The state also says how the joined network was joined: keys=N (the key
 //! management: 0 open, 2 or 6 PSK, 8 SAE, 1 or 5 802.1X) and td=N (the
 //! Transition Disable bits the access point sent), so Settings can remember
@@ -45,6 +53,9 @@
 use super::{request, sys, Files};
 use crate::log;
 use crate::protocol::*;
+#[cfg(any(fogona_board, test))]
+#[path="cell_meter.rs"]
+mod cell_meter;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -107,6 +118,8 @@ pub struct Wifi {
     scan_rows: Vec<Message>,
     has_scan: bool,
     diagnostic: Option<[u8; 13]>,
+    /// The joined link's addresses, when Radio reports them (PROFILE_LINK).
+    link: Option<Link>,
     radio_enabled: bool,
     auto: Auto,
     /// Phone Internet: Radio's last answer (op, state, failure code), and
@@ -136,6 +149,8 @@ const CELLULAR_FALLBACK_NS: u64 = 8_000_000_000;
 #[cfg(any(test, not(target_arch = "arm")))]
 #[derive(Clone, Copy, PartialEq)]
 enum CellStep {
+    #[cfg(any(fogona_board, test))]
+    Meter,
     Page0,
     Page1,
     Page2,
@@ -145,8 +160,13 @@ enum CellStep {
 
 #[cfg(any(test, not(target_arch = "arm")))]
 struct Cellular {
+    #[cfg(any(fogona_board, test))]
+    meter: cell_meter::Meter,
     available: bool,
     bg_enabled: bool,
+    /// Nothing was saved (CELLULAR_SAVED) when the poll looked. Only
+    /// `cellular_cmd` writes it, and that sets `bg_enabled`.
+    none_saved: bool,
     enabled: bool,
     probe_only: bool,
     default_route: bool,
@@ -191,7 +211,10 @@ impl Default for Cellular {
     fn default() -> Self {
         Self {
             available: false,
+            #[cfg(any(fogona_board, test))]
+            meter: Default::default(),
             bg_enabled: false,
+            none_saved: false,
             enabled: false,
             probe_only: false,
             default_route: false,
@@ -274,6 +297,15 @@ pub fn parse_cellular_saved(text: &str) -> (u8, Option<(String, u8)>) {
     (enabled, override_apn)
 }
 
+#[cfg(any(test, not(target_arch = "arm")))]
+/// Nothing is saved, as opposed to an answer that did not come (EIO after a
+/// fault in the file bridge).
+fn cellular_absent(fs: &Files) -> bool {
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    return fs.absent(CELLULAR_SAVED);
+    #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
+    return fs.stat(CELLULAR_SAVED).is_none();
+}
 #[cfg(any(test, not(target_arch = "arm")))]
 fn format_cellular_saved(enabled: u8, manual_apn: Option<&(String, u8)>) -> String {
     match manual_apn {
@@ -375,6 +407,37 @@ fn submit(m: Message) -> Result<u32, u32> {
     }
 }
 
+/// The joined link's addresses as fields of the "wifi" state line, each led by
+/// a space: ip=A.B.C.D/N router= dns= mac= ap= gen= streams= width=. One Radio does not know is left out.
+fn link_words(l: &Link) -> String {
+    let dotted = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+    let colons = |a: [u8; 6]| a.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
+    let mut out = String::new();
+    if l.address != [0; 4] {
+        out += &format!(" ip={}", dotted(l.address));
+        if l.prefix != 0 {
+            out += &format!("/{}", l.prefix);
+        }
+    }
+    for (name, a) in [("router", l.router), ("dns", l.dns)] {
+        if a != [0; 4] {
+            out += &format!(" {name}={}", dotted(a));
+        }
+    }
+    for (name, a) in [("mac", l.station), ("ap", l.ap)] {
+        if a != [0; 6] {
+            out += &format!(" {name}={}", colons(a));
+        }
+    }
+    let (streams, mhz) = l.streams_and_mhz();
+    for (name, n) in [("gen", l.mode[0] as u32), ("streams", streams as u32), ("width", mhz)] {
+        if n != 0 {
+            out += &format!(" {name}={n}");
+        }
+    }
+    out
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
@@ -457,6 +520,7 @@ impl Wifi {
         self.connected = p.value;
         self.radio_enabled = p.arg & 1 != 0;
         self.diagnostic = (p.arg & PROFILE_SWITCH != 0).then(|| p.data[..13].try_into().unwrap());
+        self.link = p.link();
         self.observed_at = Some(sys::now_ns());
     }
 
@@ -764,10 +828,15 @@ impl Wifi {
                     Some(_) => " gtk_install_seen=0",
                     None => "",
                 };
+                // The link's addresses name the phone and the place it is in: for Settings alone.
+                let addresses = match self.link {
+                    Some(l) if admin && self.connected != 0 && self.connected != HOSTING => link_words(&l),
+                    _ => String::new(),
+                };
                 format!(
-                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={} target={}{}\n",
+                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={} target={}{}{}\n",
                     state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason, keys, td, self.auto_job as u8, link,
-                    d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), target, install
+                    d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), target, install, addresses
                 )
             }
             Some("scan") => self.start(admin, &[(Step::Scan, Message::new(EXECUTE, RADIO, 1))]),
@@ -1105,6 +1174,8 @@ impl Wifi {
                             }
                         }
                     }
+                    #[cfg(any(fogona_board, test))]
+                    CellStep::Meter => self.meter_reply(&p),
                     CellStep::Page1 => self.apply_cell_page1(&p),
                     CellStep::Page2 => self.apply_cell_page2(&p),
                     CellStep::SetEnable | CellStep::SetApn => {}
@@ -1165,7 +1236,14 @@ impl Wifi {
 
     fn tick_cellular(&mut self, fs: &Files, now: u64) {
         if !cfg!(fogona_board) && !self.cell.bg_enabled {
+            // Asked until it is known, then not again: the answer comes from
+            // Storage, after any commit it is making, and every app's calls
+            // wait with this loop meanwhile.
+            if self.cell.none_saved {
+                return;
+            }
             if fs.with(CELLULAR_SAVED, |_| ()).is_none() {
+                self.cell.none_saved = cellular_absent(fs);
                 return;
             }
             self.cell.bg_enabled = true;
@@ -1191,10 +1269,7 @@ impl Wifi {
         let mut pushed = false;
         if !self.cell.restored {
             let saved = fs.with(CELLULAR_SAVED, |d| core::str::from_utf8(d).ok().map(String::from)).flatten();
-            #[cfg(all(target_os = "none", target_arch = "aarch64"))]
-            let absent = saved.is_none() && fs.absent(CELLULAR_SAVED);
-            #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
-            let absent = saved.is_none() && fs.stat(CELLULAR_SAVED).is_none();
+            let absent = saved.is_none() && cellular_absent(fs);
             if self.restore_cellular_from(saved.as_deref(), absent, cfg!(fogona_board)) {
                 pushed = true;
             }
@@ -1542,6 +1617,20 @@ mod cell_tests {
         assert!(!w.apply_cell_page0(&Message::error(OFFLINE)));
         assert!(!w.cell.available);
         assert_eq!(w.cell_band_bits(), 0);
+    }
+
+    /// Where cellular is not turned on by itself, the poll asks for a saved
+    /// choice once: each question waits for the commit Storage is making.
+    #[test]
+    fn no_saved_cellular_is_asked_for_once() {
+        let mut fs = Files::new(&[]);
+        let mut w = Wifi::default();
+        w.tick_cellular(&fs, 1);
+        assert!(w.cell.none_saved && !w.cell.bg_enabled);
+        // Behind `cellular_cmd`'s back, so that a second look would show.
+        assert!(fs.replace(CELLULAR_SAVED, b"enabled=0\nmanual=0\n", 1));
+        w.tick_cellular(&fs, 2);
+        assert!(!w.cell.bg_enabled);
     }
 
     #[test]

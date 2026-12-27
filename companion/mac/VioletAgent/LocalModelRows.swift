@@ -13,6 +13,8 @@ struct LocalModelsViewActions {
     var onResumeInstall: (String) -> Void
     var onRetryInstall: (String) -> Void
     var onStartModel: (String) -> Void
+    var canChooseBuilder: Bool = false
+    var defaultCloudName: String = "ChatGPT"
     var onRefresh: () -> Void
     var onRemoveModel: (String) -> Void = { _ in }
     var canRemoveModel: (String) -> Bool = { _ in false }

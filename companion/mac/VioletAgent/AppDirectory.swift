@@ -50,6 +50,13 @@ struct DirectoryApp: Identifiable, Equatable, Codable, Sendable {
 }
 
 enum AppDirectory {
+    /// Metadata only for a phone Mod. Never add this to the Mac Get or Preview catalog.
+    static func phoneStoreMod(package: String) -> DirectoryApp? {
+        guard package == "west3d" else { return nil }
+        return DirectoryApp(repo: "wonderdawg/violetos-west3d", owner: "wonderdawg", package: package,
+                            title: "Dead West 3D", blurb: "", kind: .games, updated: nil)
+    }
+
     static let search = URL(string: "https://api.github.com/search/repositories?q=topic:violetos&sort=stars&order=desc&per_page=100")!
 
 
@@ -473,6 +480,9 @@ final class AppDirectoryStore: ObservableObject {
 
     @Published private(set) var apps: [DirectoryApp] = []
     @Published private(set) var status: Status = .idle
+    // Hosted catalogs have a one-minute cooldown, even for forced requests.
+    // refreshWhileVisible handles their next attempt.
+    var offersManualRetry: Bool { hosted == nil }
     private var fetched: Date?
     private let cache: URL?
     private let hosted: (() async throws -> Data)?
@@ -544,8 +554,8 @@ final class AppDirectoryStore: ObservableObject {
                 apps = selected
                 status = .idle
             } catch {
-                status = .failed(apps.isEmpty ? "The catalog could not be loaded. Try again shortly."
-                                             : "Showing the saved catalog. Updates are temporarily unavailable.")
+                status = .failed(apps.isEmpty ? "The catalog is unavailable. Retrying automatically."
+                                             : "Showing the saved catalog. Retrying automatically.")
             }
             return
         }
@@ -634,13 +644,25 @@ final class AppDirectoryStore: ObservableObject {
 struct CatalogReceipts {
     private let file: URL
     private var installed: [String: DirectoryRelease]
-    init(directory: URL) {
+    private let bundledPackages: Set<String>
+    init(directory: URL, bundledPackages: Set<String> = []) {
+        self.bundledPackages = bundledPackages
         file = directory.appendingPathComponent("catalog-installs.json")
         installed = (try? JSONDecoder().decode([String: DirectoryRelease].self, from: Data(contentsOf: file))) ?? [:]
     }
     func offersUpdate(_ app: DirectoryApp) -> Bool {
         guard !app.builtIn, let next = app.release else { return false }
-        guard let previous = installed[app.id] else { return true }
+        guard let previous = installed[app.id] else {
+            // The bundled game has the same main.rs as v0.1.0 (f2c3b362).
+            // Its standalone ELF can miss the hot-swap first-frame deadline.
+            // Only this exact upload is redundant. Never synthesize a receipt.
+            let shipped = app.package == "moonlander" && bundledPackages.contains(app.package)
+                && app.repo.lowercased() == "wonderdawg/violetos-moonlander"
+                && next.assetID == 816741846 && next.size == 1123408
+                && next.modified == "2026-12-01T09:44:49Z" && next.published == "2026-12-01T09:44:50Z"
+                && next.url.path.hasSuffix("/releases/download/v0.1.0/moonlander-violet-aarch64.elf")
+            return !shipped
+        }
         // Never offer a bundled fallback over a newer live release.
         if let old = previous.published {
             guard let new = next.published, new >= old else { return false }

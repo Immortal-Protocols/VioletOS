@@ -19,6 +19,7 @@ mod press;
 mod pull;
 mod remove;
 mod rename;
+mod search;
 mod sheet;
 mod still;
 mod tile;
@@ -651,11 +652,12 @@ fn grid_view() -> f32 {
 fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>, c: &mut Canvas, fonts: &Fonts, screen: &mut Screen, pull: Option<&mut pull::Pull>) -> bool {
     let mut changed = false;
     for key in keys {
+        if home.keyboard.emoji_search_input(key) { continue; }
         if key == violet::keyboard::Key::Go {
-            if let Some(i) = home.first_result(&s.apps) {
-                if !edit::open_suggestion(&s.apps[i]) {
-                    home.layout.used(&s.apps[i].name);
-                    let _ = violet::sys(&format!("open {}", s.apps[i].path()));
+            if let Some(target) = home.first_result(&s.apps).and_then(|id| search::Target::resolve(&s.apps, id)) {
+                if target.open(None, violet::sys) == "ok" {
+                    home.layout.used(&target.name);
+                    home.layout.opened(&target.name);
                 }
             } else if !home.query.trim().is_empty() {
                 let _ = open_agent_draft(&home.query);
@@ -770,6 +772,49 @@ fn send_agent_cmd(seq: &mut u32, cmd: &str) -> String {
 /// Snapshot of the layout geometry that the Home surface `c` was last full-drawn for.
 fn should_defer_layout_reload(editing: bool, has_drag: bool) -> bool {
     editing || has_drag
+}
+
+fn should_defer_press_release(searching: bool, pressed: Option<usize>, up: Option<usize>, apps: &[ui::App]) -> bool {
+    !searching
+        && pressed.is_some()
+        && pressed == up
+        && pressed.and_then(|i| apps.get(i)).is_some_and(|a| !edit::is_suggestion(a))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_app_tile_with<F, H>(
+    home: &mut bento::Home,
+    s: &ui::State,
+    press: &mut Option<press::Press>,
+    i: usize,
+    name: &str,
+    path: &str,
+    sys_fn: &mut F,
+    haptic_fn: &mut H,
+) -> Result<(), String>
+where
+    F: FnMut(&str) -> String,
+    H: FnMut(&str),
+{
+    let origin = home.tile_rect(i).filter(|_| !home.searching);
+    let command = origin.map_or_else(
+        || format!("open {path}"),
+        |r| format!("open {path} {} {} {} {}", r.x0, r.y0, r.width(), r.height()),
+    );
+    let answer = sys_fn(&command);
+    if answer != "ok" {
+        if let Some(p) = press.as_mut().filter(|p| p.down && p.name == name) {
+            p.release(home, s);
+        }
+        return Err(answer);
+    }
+    home.layout.used(name);
+    home.layout.opened(name);
+    if let Some(p) = press.as_mut().filter(|p| p.down && p.name == name) {
+        p.freeze();
+    }
+    haptic_fn("press");
+    Ok(())
 }
 
 fn record_home_installations(layout: &mut edit::Layout, installed: &[ui::App]) -> bool {
@@ -951,65 +996,29 @@ fn still_trying(offer: &mac_offer::Offer, kept: Option<&str>) -> bool {
     matches!(offer.state, mac_offer::OfferState::Trying(_)) && !offer.offer_id.is_empty() && kept == Some(offer.offer_id.as_str())
 }
 
-/// The "From your Mac" card the owner put away with its ×. Only the Agent takes the offer down
-/// (`agent.offer`), and only while it runs: until it has, the card stays away, and Home tells it
-/// again every few seconds (a dead Agent reads nothing, and a later command in `agent.cmd`
-/// would have written over the first). It is forgotten once `agent.offer` names no offer, another
-/// offer, or this one in a state without its × (the restart, the trial).
-#[derive(Default)]
-struct Dismissal {
-    /// The offer's id (its title when it has none), and when Home last told the Agent.
-    offer: Option<(String, String, Instant)>,
-}
-
-impl Dismissal {
-    /// How often Home tells the Agent again while the offer is still published.
-    const AGAIN: Duration = Duration::from_secs(2);
-
-    /// The owner put `offer` away: the command for the Agent.
-    fn dismiss(&mut self, offer: &mac_offer::Offer, now: Instant) -> String {
-        self.offer = Some((offer.offer_id.clone(), offer.title.clone(), now));
-        Self::command(&offer.offer_id)
-    }
-
-    /// `offer_dismiss=ID` names the offer, so that a command told again never puts away the next one.
-    /// (`=`, not a space: a setting is one word, or the runtime refuses it whole, runtime/open/device.rs `sys_set`)
-    fn command(id: &str) -> String {
-        if id.is_empty() { "offer_dismiss".into() } else { format!("offer_dismiss={id}") }
-    }
-
-    /// The offer to draw, and the command to tell the Agent again when it is time.
-    fn filter(&mut self, offer: Option<mac_offer::Offer>, now: Instant) -> (Option<mac_offer::Offer>, Option<String>) {
-        let Some(o) = offer else {
-            self.offer = None;
-            return (None, None);
+/// Suppresses an already-in-flight poll from resurrecting a `mac_offer` that the user
+/// just dismissed on Home before Agent's 100 ms `agent.cmd` poll processes `offer_dismiss`.
+fn filter_dismissed_offer(
+    offer: Option<mac_offer::Offer>,
+    dismissed: &mut Option<(String, String, Instant)>,
+) -> Option<mac_offer::Offer> {
+    const GRACE: Duration = Duration::from_millis(1500);
+    let Some(o) = offer.filter(|o| !still_trying(o, KEPT_NOW.lock().unwrap().as_deref())) else {
+        *dismissed = None;
+        return None;
+    };
+    if let Some((ref id, ref title, at)) = *dismissed {
+        let same = if !id.is_empty() && !o.offer_id.is_empty() {
+            *id == o.offer_id
+        } else {
+            *title == o.title
         };
-        if let Some((id, title, sent)) = &mut self.offer {
-            // (by its id when it has one: two offers can share a title, an app and a system both "Miniatures")
-            let same = if id.is_empty() { o.offer_id.is_empty() && *title == o.title } else { *id == o.offer_id };
-            if same && o.dismissible() {
-                if now.saturating_duration_since(*sent) < Self::AGAIN {
-                    return (None, None);
-                }
-                *sent = now;
-                return (None, Some(Self::command(id)));
-            }
-            self.offer = None;
+        if same && at.elapsed() < GRACE {
+            return None;
         }
-        (Some(o), None)
+        *dismissed = None;
     }
-}
-
-/// The offer Home draws: none for a system kept a moment ago, none for the one the owner put away
-/// (told to the Agent again when it is time).
-fn filter_dismissed_offer(offer: Option<mac_offer::Offer>, dismissed: &mut Dismissal, seq: &mut u32) -> Option<mac_offer::Offer> {
-    let offer = offer.filter(|o| !still_trying(o, KEPT_NOW.lock().unwrap().as_deref()));
-    let (offer, again) = dismissed.filter(offer, Instant::now());
-    if let Some(cmd) = again {
-        println!("home: mac_offer still dismissed -> {cmd}");
-        send_agent_cmd(seq, &cmd);
-    }
-    offer
+    Some(o)
 }
 
 /// (9 Dec) Home is told of the build on Home (build.rs): kept in its state, its picture begins
@@ -1100,7 +1109,7 @@ fn take_mac_offer(home: &mut bento::Home, s: &mut ui::State, offer: Option<mac_o
         s.offer_sheet = None;
     }
     s.mac_offer = offer;
-    let moved = mac_offer::show_set(s.mac_offer.as_ref(), &home.fonts);
+    let moved = mac_offer::show(s.mac_offer.as_ref());
     if moved {
         home.arrange_for(&s.apps, s);
     }
@@ -1149,7 +1158,7 @@ fn main() {
     let mut pull_meter = (0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
     // an app chosen from search: search closes first, and the app opens out of its tile on Home
     // a moment later (os/shell.js: `closeSearch(); setTimeout(() => os.open(id), 240)`)
-    let mut pending_open: Option<(String, String, usize, Instant)> = None;
+    let mut pending_open: Option<(search::Target, Instant)> = None;
     let mut glance: Option<Glance> = None;
     let mut cmd_seq: u32 = 0;
     let (tx, glances) = mpsc::channel::<Result<Glance, String>>();
@@ -1243,6 +1252,7 @@ fn main() {
         let all = c.bounds();
         home.draw(c, &fonts, s, all);
         mark_layout_drawn(home, s);
+        violet::frame::paced();
         show(c, screen, all, home, s);
     };
     // Home drawn whole apart and put into its surface only where it changed, a row at a time
@@ -1256,11 +1266,12 @@ fn main() {
         land::draw_apart(c, &mut apart, all, |cv, r| home.draw(cv, &fonts, s, r));
         stage.keep_screen(apart);
         mark_layout_drawn(home, s);
+        violet::frame::paced();
         show(c, screen, all, home, s);
     };
     status_with_nonvisual(&mut s, false);
     update_card::show(s.update.as_ref());
-    mac_offer::show_set(s.mac_offer.as_ref(), &home.fonts);
+    mac_offer::show(s.mac_offer.as_ref());
     // (one installed before Home started is not announced)
     s.build = s.build.take().filter(|b| b.stage != violet::faceplate::building::Stage::Installed);
     build::show(s.build.as_ref());
@@ -1384,8 +1395,8 @@ fn main() {
     let mut rename_keys = false;
     // Home changed while the menu or the sheet stood over it: drawn whole once they are gone
     let mut owe_draw = false;
-    // The `mac_offer` the owner put away on Home, until the Agent takes it down.
-    let mut dismissed_offer = Dismissal::default();
+    // Briefly suppresses in-flight poll results for a `mac_offer` the user just dismissed on Home.
+    let mut dismissed_offer: Option<(String, String, Instant)> = None;
     // Home under the key at the foot while the key goes down after edit mode, without it
     let mut foot_under: Option<Canvas> = None;
     // the exact way edit mode has scrolled Home under a carried tile (Home is drawn at it on
@@ -1450,7 +1461,7 @@ fn main() {
                 let sound = sounding.then(|| (last_sound + SOUND_PERIOD).saturating_duration_since(now));
                 let agent_poll = (last_agent + agent_period(&s)).saturating_duration_since(now);
                 let status_poll = (last_status + STATUS_PERIOD).saturating_duration_since(now);
-                let open = pending_open.as_ref().map(|o| o.3.saturating_duration_since(now));
+                let open = pending_open.as_ref().map(|o| o.1.saturating_duration_since(now));
                 [film, sound, Some(agent_poll), Some(status_poll), open, Some(Duration::from_secs(1))].into_iter().flatten().min().unwrap_or(DISPLAY_PERIOD)
             } else {
                 Duration::from_secs(1)
@@ -1611,7 +1622,7 @@ fn main() {
                 installed = ui::apps(&catalog_raw);
                 // (9 Dec) the build on Home as it is now (the tiles stand under it)
                 let update_moved = take_update(&mut home, &mut s, read_update_banner());
-                let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer, &mut cmd_seq);
+                let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
                 let mac_offer_moved = take_mac_offer(&mut home, &mut s, next_offer);
                 let build_moved = take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
                 // (not for the tiles alone: their order can differ at each return)
@@ -1747,6 +1758,8 @@ fn main() {
             }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                 focused = false;
+                violet::frame::end_movement();
+                home.keyboard.cancel_emoji_touch();
                 pull = None;
                 drag = None;
                 drag_was_scroll = None;
@@ -1811,7 +1824,7 @@ fn main() {
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 // (9 Dec) an app installed: the build/offer on Home goes as the app arrives, read now
                 // rather than at the next poll (the tiles would jump up under the landing)
-                let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer, &mut cmd_seq);
+                let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
                 let moved = take_mac_offer(&mut home, &mut s, next_offer)
                     | take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
                 if !deferred_layout_reload && !layout_externally_updated {
@@ -2234,8 +2247,10 @@ fn main() {
                             Some(mac_offer::Act::Stay) => {
                                 violet::haptic("tick");
                                 println!("home: the Mac's system is kept");
-                                let cmd = s.mac_offer.as_ref().map_or_else(|| "offer_dismiss".into(), |o| dismissed_offer.dismiss(o, Instant::now()));
-                                send_agent_cmd(&mut cmd_seq, &cmd);
+                                if let Some(o) = &s.mac_offer {
+                                    dismissed_offer = Some((o.offer_id.clone(), o.title.clone(), Instant::now()));
+                                }
+                                send_agent_cmd(&mut cmd_seq, "offer_dismiss");
                                 if take_mac_offer(&mut home, &mut s, None) {
                                     drop_still(&mut flat, &mut stage);
                                     drop_landing(&mut landing, &mut stage);
@@ -2849,12 +2864,17 @@ fn main() {
                 let up = home.hit_with(&s, e.x, e.y);
                 let pressed = s.pressed.take();
                 // a pressed tile let go comes back up on the press spring, from where it is,
-                // in its own tones at once (press.rs)
+                // in its own tones at once (press.rs) — except on a direct non-searching app
+                // tile launch, where `open` immediately triggers FOCUS_LOST and we defer
+                // `p.release()` to the `answer != "ok"` error path so pre-open latency is zero.
                 let pressed_name = pressed.and_then(|i| s.apps.get(i)).map(|a| a.name.clone());
+                let defer_press_release = should_defer_press_release(home.searching, pressed, up, &s.apps);
                 let mut released = false;
-                if let Some(p) = press.as_mut().filter(|p| p.down && pressed_name.as_deref() == Some(p.name.as_str())) {
-                    p.release(&home, &s);
-                    released = true;
+                if !defer_press_release {
+                    if let Some(p) = press.as_mut().filter(|p| p.down && pressed_name.as_deref() == Some(p.name.as_str())) {
+                        p.release(&home, &s);
+                        released = true;
+                    }
                 }
                 if pressed != up && !released {
                     if let Some(rect) = pressed.and_then(|i| home.tile_rect(i)) {
@@ -2886,7 +2906,7 @@ fn main() {
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
                         break 'up_arm;
                     }
-                    if let Some(r) = home.tile_rect(i).filter(|_| !home.searching && !released) {
+                    if let Some(r) = home.tile_rect(i).filter(|_| !home.searching && !released && !defer_press_release) {
                         home.draw(&mut c, &fonts, &s, r);
                         show(&mut c, &mut screen, r, &home, &s);
                     }
@@ -2984,8 +3004,10 @@ fn main() {
                     if i == ui::MAC_OFFER_DISMISS && s.mac_offer.as_ref().is_none_or(|o| o.dismissible()) {
                         violet::haptic("tick");
                         println!("home: mac_offer dismissed");
-                        let cmd = s.mac_offer.as_ref().map_or_else(|| "offer_dismiss".into(), |o| dismissed_offer.dismiss(o, Instant::now()));
-                        send_agent_cmd(&mut cmd_seq, &cmd);
+                        if let Some(o) = &s.mac_offer {
+                            dismissed_offer = Some((o.offer_id.clone(), o.title.clone(), Instant::now()));
+                        }
+                        send_agent_cmd(&mut cmd_seq, "offer_dismiss");
                         if take_mac_offer(&mut home, &mut s, None) {
                             drop_still(&mut flat, &mut stage);
                             drop_landing(&mut landing, &mut stage);
@@ -3131,32 +3153,39 @@ fn main() {
                         let _ = violet::sys("open /apps/agent");
                         break 'up_arm;
                     }
+                    // (os/shell.js open(); the Community tile too, which opens its page in the Store)
+                    if s.apps.get(i).is_some_and(edit::is_suggestion) {
+                        violet::haptic("press");
+                        let _ = s.apps.get(i).is_some_and(edit::open_suggestion);
+                        break 'up_arm;
+                    }
+                    if home.searching {
+                        let Some(target) = search::Target::resolve(&s.apps, i) else { break 'up_arm; };
+                        violet::haptic("press");
+                        close_search(&mut pull, &mut c, &mut home, &s, &fonts);
+                        pull_needs_draw = true;
+                        pending_open = Some((target, Instant::now() + Duration::from_millis(240)));
+                        break 'up_arm;
+                    }
                     let (name, path) = match s.apps.get(i) {
                         Some(a) => (a.name.clone(), a.path()),
                         None => ("settings".to_string(), "/apps/settings".to_string()),
                     };
-                    // (os/shell.js open(); the Community tile too, which opens its page in the Store)
-                    violet::haptic("press");
-                    if s.apps.get(i).is_some_and(edit::open_suggestion) { break 'up_arm; }
-                    if home.searching {
-                        close_search(&mut pull, &mut c, &mut home, &s, &fonts);
-                        pull_needs_draw = true;
-                        pending_open = Some((name, path, i, Instant::now() + Duration::from_millis(240)));
-                        break 'up_arm;
-                    }
                     println!("home: opening {}", name);
-                    home.layout.used(&name);
-                    let origin = home.tile_rect(i).filter(|_| !home.searching);
-                    let command = origin.map_or_else(|| format!("open {path}"), |r|
-                        format!("open {path} {} {} {} {}", r.x0, r.y0, r.width(), r.height()));
-                    let answer = violet::sys(&command);
-                    if answer != "ok" {
+                    if let Err(answer) = launch_app_tile_with(
+                        &mut home,
+                        &s,
+                        &mut press,
+                        i,
+                        &name,
+                        &path,
+                        &mut violet::sys,
+                        &mut violet::haptic,
+                    ) {
                         println!("home: open {} -> {}", path, answer);
                         let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
                         s.launch_error = Some(format!("Couldn’t open app · {reason}"));
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
-                    } else {
-                        home.layout.opened(&name);
                     }
                 }
             }
@@ -3188,19 +3217,17 @@ fn main() {
                 }
             }
         }
-        if pending_open.as_ref().is_some_and(|o| Instant::now() >= o.3) {
-            let (name, path, i, _) = pending_open.take().unwrap();
-            println!("home: opening {} (from search)", name);
-            home.layout.used(&name);
-            let command = home.tile_rect(i).map_or_else(|| format!("open {path}"), |r|
-                format!("open {path} {} {} {} {}", r.x0, r.y0, r.width(), r.height()));
-            let answer = violet::sys(&command);
+        if pending_open.as_ref().is_some_and(|o| Instant::now() >= o.1) {
+            let (target, _) = pending_open.take().unwrap();
+            let origin = s.apps.iter().position(|a| a.name == target.name).and_then(|i| home.tile_rect(i));
+            let answer = target.open(origin, violet::sys);
             if answer != "ok" {
-                println!("home: open {} -> {}", path, answer);
+                println!("home: open {} -> {}", target.name, answer);
                 let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
                 s.launch_error = Some(format!("Couldn’t open app · {reason}"));
             } else {
-                home.layout.opened(&name);
+                home.layout.used(&target.name);
+                home.layout.opened(&target.name);
             }
         }
         let had_deadline = frame_due_at.is_some();
@@ -4016,7 +4043,7 @@ fn main() {
             let build = s.build.clone();
             let prev_update = s.update.clone();
             let prev_mac_offer = s.mac_offer.clone();
-            let next_offer = filter_dismissed_offer(update.mac_offer, &mut dismissed_offer, &mut cmd_seq);
+            let next_offer = filter_dismissed_offer(update.mac_offer, &mut dismissed_offer);
             let had_sheet = s.offer_sheet.is_some();
             let mut moved = take_mac_offer(&mut home, &mut s, next_offer);
             if had_sheet && s.offer_sheet.is_none() {
@@ -4131,6 +4158,7 @@ fn main() {
                     }
                     stage.keep_screen(apart);
                     if !dirty.is_empty() {
+                        violet::frame::paced();
                         show(&mut c, &mut screen, dirty, &home, &s);
                     }
                 }
@@ -5202,94 +5230,18 @@ mod preview {
         assert!(!super::layout_matches_canvas(&home, &s));
     }
 
-    fn offer(setting: &str, id: &str) -> super::mac_offer::Offer {
-        let mut o = super::mac_offer::Offer::parse_setting(setting).unwrap();
-        o.offer_id = id.into();
-        o
-    }
-
     #[test]
-    fn a_dismissed_card_stays_hidden_while_the_agent_still_publishes_it() {
-        let t0 = std::time::Instant::now();
-        let secs = |n: u64| t0 + std::time::Duration::from_secs(n);
-        let mut d = super::Dismissal::default();
-        let card = offer("os|installing|90|Miniatures", "AF9A");
-        assert_eq!(d.dismiss(&card, t0), "offer_dismiss=AF9A");
-        // (the Agent is dead: agent.offer stays as it was, for minutes)
-        assert_eq!(d.filter(Some(card.clone()), secs(1)), (None, None));
-        assert_eq!(d.filter(Some(card.clone()), secs(60 * 20)).0, None);
-        // another state of the same offer is still the offer put away
-        assert_eq!(d.filter(Some(offer("os|failed|0|Miniatures", "AF9A")), secs(60 * 20 + 1)).0, None);
-    }
+    fn filter_dismissed_offer_suppresses_inflight_poll_and_allows_new_offer() {
+        let mut dismissed = Some((String::from("off-1"), String::from("Pomodoro"), std::time::Instant::now()));
+        let mut same = super::mac_offer::Offer::parse_setting("app|installing|20|Pomodoro").unwrap();
+        same.offer_id = "off-1".into();
+        assert!(super::filter_dismissed_offer(Some(same), &mut dismissed).is_none());
 
-    #[test]
-    fn a_dismissed_card_is_told_to_the_agent_again_every_two_seconds() {
-        let t0 = std::time::Instant::now();
-        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
-        let mut d = super::Dismissal::default();
-        let card = offer("app|installing|20|Pomodoro", "off-1");
-        d.dismiss(&card, t0);
-        let again = |d: &mut super::Dismissal, at| d.filter(Some(card.clone()), at).1;
-        assert_eq!(again(&mut d, ms(500)), None);
-        assert_eq!(again(&mut d, ms(1999)), None);
-        assert_eq!(again(&mut d, ms(2000)).as_deref(), Some("offer_dismiss=off-1"));
-        assert_eq!(again(&mut d, ms(3000)), None);
-        assert_eq!(again(&mut d, ms(4000)).as_deref(), Some("offer_dismiss=off-1"));
-        // (each is sent with a new sequence number: send_agent_cmd)
-    }
-
-    #[test]
-    fn another_offer_or_none_ends_the_dismissal() {
-        let t0 = std::time::Instant::now();
-        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
-        let card = offer("os|installing|90|Miniatures", "seq-86");
-        // a new offer with the same title: shown at once, and nothing is told again
-        let mut d = super::Dismissal::default();
-        d.dismiss(&card, t0);
-        let next = offer("app|ready|0|Miniatures", "seq-87");
-        let (shown, again) = d.filter(Some(next.clone()), ms(2500));
-        assert_eq!(shown.map(|o| o.offer_id), Some("seq-87".into()));
-        assert_eq!(again, None);
-        assert!(d.offer.is_none());
-        // the Agent took it down (`-`), and a later card with the old id is the Mac's again
-        let mut d = super::Dismissal::default();
-        d.dismiss(&card, t0);
-        assert_eq!(d.filter(None, ms(100)), (None, None));
-        assert_eq!(d.filter(Some(card.clone()), ms(200)).0.map(|o| o.offer_id), Some("seq-86".into()));
-    }
-
-    #[test]
-    fn a_card_without_its_cross_shows_though_it_was_put_away() {
-        let t0 = std::time::Instant::now();
-        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
-        for setting in ["os|restart_ready|100|Miniatures", "os|trying|0|Miniatures", "os|trying|100|Miniatures"] {
-            let mut d = super::Dismissal::default();
-            d.dismiss(&offer("os|installing|90|Miniatures", "AF9A"), t0);
-            let (shown, again) = d.filter(Some(offer(setting, "AF9A")), ms(100));
-            assert!(shown.is_some(), "{setting}");
-            assert_eq!(again, None);
-            assert!(d.offer.is_none(), "{setting}");
-        }
-    }
-
-    #[test]
-    fn the_dismiss_naming_its_offer_is_one_word_the_runtime_takes() {
-        // (runtime/open/device.rs `sys_set`: `set KEY VALUE` with a VALUE of one word, at most 64
-        // bytes, else `error`; the Mac names its offers with a UUID)
-        let id = "6F9619FF-8B86-D011-B42D-00CF4FC964FF";
-        let cmd = super::Dismissal::default().dismiss(&offer("os|installing|90|Miniatures", id), std::time::Instant::now());
-        let value = format!("{}-{}:{cmd}", 99_999, 999_999);
-        assert!(!value.contains(char::is_whitespace) && value.len() <= 64, "{value}");
-        assert_eq!(cmd, format!("offer_dismiss={id}"));
-    }
-
-    #[test]
-    fn an_offer_without_an_id_is_known_by_its_title() {
-        let t0 = std::time::Instant::now();
-        let mut d = super::Dismissal::default();
-        assert_eq!(d.dismiss(&offer("app|failed|0|Timer", ""), t0), "offer_dismiss");
-        assert_eq!(d.filter(Some(offer("app|failed|0|Timer", "")), t0 + std::time::Duration::from_secs(5)).0, None);
-        assert!(d.filter(Some(offer("app|failed|0|Clock", "")), t0 + std::time::Duration::from_secs(6)).0.is_some());
+        let mut newer = super::mac_offer::Offer::parse_setting("app|ready|0|Timer").unwrap();
+        newer.offer_id = "off-2".into();
+        let kept = super::filter_dismissed_offer(Some(newer), &mut dismissed);
+        assert_eq!(kept.as_ref().map(|o| o.offer_id.as_str()), Some("off-2"));
+        assert!(dismissed.is_none());
     }
 
     #[test]
@@ -5470,5 +5422,80 @@ mod preview {
         assert_eq!(home.layout.sizes.get("notes"), Some(&super::bento::TileSize::Half));
         assert_eq!(home.tile_rect(2).map(|r| r.width()), home.tile_rect(0).map(|r| r.width()));
         assert_eq!(crate::edit::renamed("notes").as_deref(), Some("My Notes"));
+    }
+
+    #[test]
+    fn failed_open_releases_press_and_ok_runs_used_and_haptic_after_sys() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+        let mut s = state(0);
+        s.apps = vec![
+            ui::App { name: "settings".into(), title: "Settings".into() },
+            ui::App { name: format!("{}music", crate::edit::SUGGEST), title: "Music".into() },
+        ];
+        let mut home = super::bento::Home::new();
+        home.layout = crate::edit::Layout::default();
+        home.arrange(&s.apps);
+
+        // Defer `p.release()` ONLY on non-searching real app-tile launches.
+        assert!(super::should_defer_press_release(false, Some(0), Some(0), &s.apps));
+        assert!(!super::should_defer_press_release(true, Some(0), Some(0), &s.apps));
+        assert!(!super::should_defer_press_release(false, Some(0), Some(1), &s.apps));
+        assert!(!super::should_defer_press_release(false, Some(1), Some(1), &s.apps));
+        assert!(!super::should_defer_press_release(false, Some(ui::SETUP), Some(ui::SETUP), &s.apps));
+
+        // Failed `open` must release `Press` (`!press.down`) and not mark the app used.
+        let mut stage = super::glide::Stage::default();
+        s.pressed = Some(0);
+        let mut press = super::press::Press::start_in(&home, &s, 0, 1.0, 0.0, &mut stage);
+        s.pressed = None;
+        assert!(press.as_ref().is_some_and(|p| p.down));
+        let mut haptics = Vec::new();
+        let res = super::launch_app_tile_with(
+            &mut home,
+            &s,
+            &mut press,
+            0,
+            "settings",
+            "/apps/settings",
+            &mut |_| "error not found".to_string(),
+            &mut |h| haptics.push(h.to_string()),
+        );
+        assert!(res.is_err());
+        assert!(press.as_ref().is_some_and(|p| !p.down), "failed open must release Press");
+        assert!(home.layout.recent.is_empty(), "failed open must not mark layout.used()");
+        assert!(haptics.is_empty(), "failed open must not emit press haptic");
+
+        // Successful `open` runs `sys(open ...)` BEFORE `layout.used()` and `haptic("press")`,
+        // and freezes `Press` so Home stops presenting `press` frames during cold launch.
+        s.pressed = Some(0);
+        let mut press = super::press::Press::start_in(&home, &s, 0, 1.0, 0.0, &mut stage);
+        s.pressed = None;
+        assert!(press.as_ref().is_some_and(|p| p.down && p.moving()));
+        let events = std::cell::RefCell::new(Vec::new());
+        let res = super::launch_app_tile_with(
+            &mut home,
+            &s,
+            &mut press,
+            0,
+            "settings",
+            "/apps/settings",
+            &mut |cmd| {
+                assert!(cmd.starts_with("open /apps/settings"));
+                events.borrow_mut().push("sys");
+                "ok".to_string()
+            },
+            &mut |h| {
+                assert_eq!(h, "press");
+                events.borrow_mut().push("haptic");
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(*events.borrow(), vec!["sys", "haptic"]);
+        assert_eq!(home.layout.recent.first().map(String::as_str), Some("settings"));
+        assert!(
+            press.as_ref().is_some_and(|p| p.down && !p.moving() && !p.over()),
+            "successful open must freeze Press so Home stops presenting during cold launch",
+        );
     }
 }

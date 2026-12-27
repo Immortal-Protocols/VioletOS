@@ -1,9 +1,16 @@
-"""Wire formats shared with the supervisor. One MiB per boot catalog on QEMU,
-1.4375 MiB on the handset (HANDSET_LIMIT).
+"""Wire formats shared with the supervisor. The factory catalog in a 64-bit
+boot image holds up to 1.9375 MiB (FACTORY_LIMIT); an installed one what its
+board's banks hold (catalog_limit).
 
 A package is a VPK2 record: header[24] | image[size] | signature trailer[80]
 (sign.py). inspect() checks a record's shape; given the pinned keys it also
 checks the publisher signature, as the supervisor does before running it.
+
+The header's code word says how the image lies in memory without the package
+carrying zeros (split_code): bits 12-19 are the code's size, whole 4 KiB pages;
+bits 20-31 the zero bytes left out at the end of its last page; bits 0-11 the
+blank pages the component starts with after its image (its .bss, and .data that
+ends in zeros).
 
 The header's ABI word also names the CPU architecture the image was built for
 (ARCH_ABI): nothing for AArch32, so every 32-bit package is byte for byte what
@@ -20,36 +27,76 @@ import struct
 import sys
 
 LIMIT = 1 << 20
-# The handset's built-in and installed catalogs: its catalog banks
+# The Moto G Pure's installed catalogs: its catalog banks
 # (system/package-manager/catalog_volume.rs LIMIT under package_catalog) and
-# the supervisor's CATALOG_LIMIT. Both QEMU architectures reserve
-# 2 MiB catalog windows (supervisor.c, tools/run.py), so they take as much.
+# the supervisor's CATALOG_LIMIT. The banks end just below the installed apps
+# at 20 MiB of boot_b, so this cannot grow without moving those.
 HANDSET_LIMIT = 0x170000
+# QEMU's installed catalogs: 2 MiB windows (supervisor.c, tools/run.py) and
+# two banks in the 4 MiB package disk.
+QEMU_LIMIT = 0x1F0000
+# The factory catalog of every 64-bit image. It is part of the supervisor's
+# image, not of a bank, so only the root task's window bounds it (ROOT_BYTES in
+# targets/qemu64/stack.py and both handsets' builds), which leaves the
+# supervisor's own code, data and stack more than a MiB beside it.
+FACTORY_LIMIT = 0x1F0000
 
 
 def catalog_limit(target, arch=None):
     """The largest catalog the supervisor of `target` (built for `arch`) boots."""
-    if target in ("moto", "qemu"):
-        return HANDSET_LIMIT
-    return LIMIT
+    return {"moto": HANDSET_LIMIT, "qemu": QEMU_LIMIT}.get(target, LIMIT)
+
+
+def factory_limit(target, arch=None):
+    """The largest catalog built into the boot image of `target` for `arch`.
+    On a handset it may be larger than catalog_limit: that image boots, but
+    installing a single package (the supervisor then writes the whole set to a
+    bank) is refused until the set fits one. The 32-bit images keep their
+    1.5 MiB window (platform/sel4/loader/build.py)."""
+    return HANDSET_LIMIT if selected_arch(arch) == "aarch32" else FACTORY_LIMIT
+
+
 HEADER = 24
 # "VSG1", key ID, security version, target tag, then the raw P-256 signature.
 TRAILER = 80
 
 
 # Services whose stack is outside their image (supervisor.c own_stack) may
-# fill 0x80000 bytes, the Open Runtime (24) 0xB0000 (supervisor.c
+# fill 0x80000 bytes, the Open Runtime (24) 0xC0000 (supervisor.c
 # OPEN_WINDOW); Runtime (3) 0x38000; the rest 0x3E000.
 # supervisor.c TOTAL - 1: the most records a catalog may hold (parse).
 MAX_RECORDS = 31
 OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
 
 
+def split_code(word):
+    """(code bytes in memory, blank pages after the image, zero bytes left out
+    at the end of the code) of a header's code word."""
+    return word & 0xFF000, word & 0xFFF, word >> 20
+
+
+def code_word(code, blank=0, padding=0):
+    if code % 4096 or code >= 1 << 20 or not 0 <= blank < 4096 or not 0 <= padding < 4096:
+        raise ValueError("sizes do not fit the header's code word")
+    return code | blank | padding << 20
+
+
+def trim_zeros(image, code):
+    """(image without its zeros, the code word). `image` runs from the code to
+    the end of .bss; its blank tail and the padding of the code's last page go."""
+    kept = max(len(image.rstrip(b"\0")), code)
+    pages = lambda size: (size + 4095) // 4096
+    # In steps of 8 bytes: the supervisor copies what follows from memory that
+    # may be mapped as device memory, where words must stay aligned.
+    padding = min(code - len(image[:code].rstrip(b"\0")), 4095) & ~7
+    return image[:code - padding] + image[code:kept], code_word(code, pages(len(image)) - pages(kept), padding)
+
+
 def package_window(identity):
     if identity == 3:
         return 0x38000
     if identity == 24:
-        return 0xB0000
+        return 0xC0000
     return 0x80000 if identity in OWN_STACK else 0x3E000
 
 
@@ -133,8 +180,13 @@ def inspect(blob, keys=None, target=None, arch=None):
     ):
         raise ValueError("unsupported package or ABI")
     window = package_window(identity)
-    if not 0 < code <= size <= window or code % 4096 or len(blob) != HEADER + size + TRAILER:
+    code, blank, padding = split_code(code)
+    if (not 0 < code <= size + padding or padding % 8
+            or (size + padding + 4095) // 4096 * 4096 + blank * 4096 > window or len(blob) != HEADER + size + TRAILER):
         raise ValueError("invalid segment sizes")
+    # Both end in a fixed footer, so neither has zeros to leave out.
+    if (blank or padding) and (11 <= identity <= 14 or abi == touch_assets_abi(arch)):
+        raise ValueError("package with a footer cannot leave zeros out")
     if identity == 4 and abi == touch_assets_abi(arch) and size - code < 32:
         raise ValueError("Touch package missing board asset digest")
     image = blob[HEADER : HEADER + size]

@@ -486,6 +486,10 @@ The last 64 bytes of the reservation hold numeric timekeeper, USB, Radio
 and modem progress. When the record survives a warm reset, the next
 VioletOS boot includes it in the `prev_*` fields of USB status.
 
+### GPU clock
+
+The loader leaves the GPU at 320 MHz. A Vulkan development image built with `VIOLET_GPU_GOVERNOR=auto` raises it for a foreground game that needs it: [services/gpu/README.md](../../services/gpu/README.md), "The clock governor".
+
 ## Boot slots and handset acceptance
 
 On November 28, 2026, stock Android completed boot on slot A and the
@@ -511,6 +515,10 @@ the Open Runtime log. The host’s `touch` command needs [USB access](#usb-acces
 the panel goes on working beside it.
 
 ### USB access
+
+For a timed developer build that uses the port for a serial adapter, see
+[experimental USB host mode](usb-host.md). The following diagnostics apply
+to normal device-mode builds.
 
 A computer on the cable can look at the screen, touch it, read the logs and
 install apps only while **Settings › USB access** is on. It is off on every

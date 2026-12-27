@@ -11,7 +11,6 @@ enum AgentPlace: Hashable {
     case games
     case settings
     case buyViolet
-    case chat(UUID)
     case builder(String)
 }
 

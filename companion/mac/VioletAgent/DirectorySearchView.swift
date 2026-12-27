@@ -48,6 +48,7 @@ struct DirectorySearchView<Browse: View>: View {
             .id("directory.search")
             .task {
                 for await apps in directory.$apps.values {
+                    guard !Task.isCancelled else { return }
                     search.replace(scope: scope, shared: apps, builtIn: AppsPage.builtIn, bundled: bundled)
                 }
             }
@@ -73,7 +74,7 @@ struct DirectorySearchView<Browse: View>: View {
                 .font(Violet.text(13)).foregroundStyle(Violet.ink)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("directory.search.status")
-            if case .failed = directory.status {
+            if case .failed = directory.status, directory.offersManualRetry {
                 Button("Try again") { Task { await directory.refresh(force: true) } }
                     .buttonStyle(Pill(height: 30))
             }
@@ -158,7 +159,9 @@ private struct DirectoryField: NSViewRepresentable {
     func updateNSView(_ field: NSSearchField, context: Context) {
         let closing = context.coordinator.owner.showingDetails && !showingDetails
         context.coordinator.owner = self
-        if field.stringValue != text { field.stringValue = text }
+        if field.stringValue != text, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
+            field.stringValue = text
+        }
         if closing && context.coordinator.returnToField {
             context.coordinator.returnToField = false
             field.window?.makeFirstResponder(field)

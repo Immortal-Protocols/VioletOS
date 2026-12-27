@@ -88,6 +88,8 @@ final class DirectorySearch: ObservableObject {
     @Published private(set) var selection = 0
     private var index: Task<DirectoryIndex, Never>?
     private var request: Task<Void, Never>?
+    // A second catalog can arrive while the first replacement is still indexing.
+    private var pendingSelection: String?
 
     var searching: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var selected: DirectoryApp? {
@@ -102,31 +104,35 @@ final class DirectorySearch: ObservableObject {
 
     func replace(scope: DirectoryIndex.Scope, shared: [DirectoryApp], builtIn: [DirectoryApp],
                  bundled: [DirectoryApp] = []) {
+        if let selected { pendingSelection = selected.id }
         index?.cancel()
         index = Task.detached(priority: .userInitiated) {
             DirectoryIndex(scope: scope, shared: shared, builtIn: builtIn, bundled: bundled)
         }
-        submit(keeping: selected?.id)
+        submit()
     }
 
     func edit(_ newText: String) {
         guard newText != text else { return }
+        pendingSelection = nil
         text = newText
         submit()
     }
 
-    private func submit(keeping selectedID: String? = nil) {
+    private func submit() {
         request?.cancel()
+        request = nil
         matches = nil
         selection = 0
         guard searching, let index else { return }
-        request = Task { [weak self, text] in
+        request = Task { [weak self, text, pendingSelection] in
             let ready = await index.value
             guard !Task.isCancelled else { return }
-            let result = await ready.results(text, keeping: selectedID)
+            let result = await ready.results(text, keeping: pendingSelection)
             // Both a new catalog and a new query cancel this request, including the
             // race where the worker has finished but the UI has not yet consumed it.
             guard !Task.isCancelled else { return }
+            self?.pendingSelection = nil
             self?.matches = result.rows
             self?.selection = result.selection
         }
@@ -137,20 +143,29 @@ final class DirectorySearch: ObservableObject {
     func stop() {
         request?.cancel()
         index?.cancel()
+        request = nil
+        index = nil
+        pendingSelection = nil
+        matches = nil
+        selection = 0
     }
 
     /// A negative result only means "not found" after a successful refresh or
     /// when we have a cached list. Never claim an empty network response is a match count.
     func message(scope: DirectoryIndex.Scope, status: AppDirectoryStore.Status, hasCache: Bool) -> String {
+        let count = matches.map { $0.count == 1 ? "1 result" : "\($0.count) results" }
         switch status {
         case .loading:
-            return hasCache ? "Refreshing the saved catalog…" : "Checking \(scope.rawValue)…"
+            let progress = hasCache ? "Refreshing the saved catalog…" : "Checking \(scope.rawValue)…"
+            if let count, matches?.isEmpty == false { return count + " · " + progress }
+            return progress
         case .failed(let reason):
+            if let count, matches?.isEmpty == false { return count + " · " + reason }
             return hasCache && matches?.isEmpty == true ? "No matching \(scope.rawValue). " + reason : reason
         case .idle: break
         }
-        guard let matches else { return "Searching…" }
-        if matches.isEmpty { return "No matching \(scope.rawValue). Try another title, creator or description." }
-        return matches.count == 1 ? "1 result" : "\(matches.count) results"
+        guard let count else { return "Searching…" }
+        if matches?.isEmpty == true { return "No matching \(scope.rawValue). Try another title, creator or description." }
+        return count
     }
 }

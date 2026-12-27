@@ -16,7 +16,7 @@ Ties keep catalog order. For example, `focus timer` lists **Focus Timer** before
 
 ## Refresh and scaling
 
-The view observes the current `AppDirectoryStore` snapshot. It uses the same eligible releases, local games and built-ins as browsing, with no featured title removed. Typing never starts a catalog request or a release lookup. An existing list stays searchable while a refresh is in flight or fails. The status line identifies saved results and offers the existing retry action. A replacement list cancels old work and re-runs the current query, keeping the selected item if it still matches.
+The view observes the current `AppDirectoryStore` snapshot. It uses the same eligible releases, local games and built-ins as browsing, with no featured title removed. Typing never starts a catalog request or a release lookup. An existing list stays searchable while a refresh is in flight or fails. The status line shows the match count alongside the saved-catalog notice. Hosted catalogs retry automatically while visible and enforce a minute between requests. The direct GitHub store offers manual retry. Replacements cancel old work and run the current query again. Even if a second list arrives before the first finishes indexing, the selection follows its app ID when that app still matches. Return has no target until the new list is ready.
 
 A background task normalizes the catalog once per snapshot. An actor scans it once per query, checking for cancellation between entries. Five buckets avoid sorting. For a fixed query, time and index storage grow linearly with the text in the catalog. A lazy stack exposes 40 results at a time, extending as the user presses Down or chooses **Show more results**. Only visible rows need icons and install-state checks.
 
@@ -38,10 +38,12 @@ Measured on an Apple M5 Max MacBook Pro with 18 CPU cores and 128 GB of memory, 
 
 | App entries | Index + first search | Model p95 | UI median | UI p95 | UI max | UI process peak RSS |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 0.95 ms | 0.08 ms | 11.6 ms | 14.4 ms | 24.7 ms | 60.9 MiB |
-| 1,000 | 6.04 ms | 0.64 ms | 12.3 ms | 13.3 ms | 14.4 ms | 67.7 MiB |
-| 10,000 | 57.21 ms | 6.36 ms | 20.3 ms | 22.4 ms | 22.8 ms | 157.3 MiB |
+| 100 | 1.07 ms | 0.14 ms | 54.2 ms | 73.3 ms | 73.8 ms | 135.3 MiB |
+| 1,000 | 6.60 ms | 0.66 ms | 56.0 ms | 70.0 ms | 71.7 ms | 140.5 MiB |
+| 10,000 | 57.96 ms | 6.58 ms | 56.5 ms | 61.0 ms | 65.8 ms | 217.8 MiB |
 
-For the UI measurement, an isolated, unoptimized AppKit host rendered the actual Apps page in an 820 × 760 point offscreen window. It used the same sample titles and descriptions as the benchmark, with synthetic release records loaded from a cache. The hosted service’s existing response limit stayed intact. Timings ran from updating the native search field through the first matching SwiftUI row and an AppKit display flush. Peak resident memory includes the entire process and fixture generation. These measurements exclude display hardware latency.
+The UI measurement used the actual Apps page in an isolated, unoptimized AppKit test host. The 820 × 760 point window was offscreen. The cache contained synthetic, compatible release records and the same titles and descriptions as the model test. The hosted response size limit stayed intact. A simulated network failure kept the saved catalog visible.
 
-Host checks covered light Apps and dark Games at widths of 480 and 920 points. Clearing restored the original browsing image at both sizes. The harness suppressed background network and inventory work, used SwiftUI’s property-wrapper form of State and substituted a placeholder for the unrelated Shield tokenizer. It checked Get and Open/Play routing with callbacks. A signed application run with a live install and launch remains to be verified.
+Each of 30 edits started at the native field editor. The measurement ended after layout, an AppKit display flush and a pixel comparison of the first visible row with its settled reference for that query. Consecutive edits had different top results. This includes the overhead of reading back the row and excludes physical panel latency. Peak resident memory covers the process, fixtures and reference images. The test host used a stand-in for the unrelated Shield tokenizer. These are local measurements, outside the CI loop.
+
+The UI checks exercised Apps and Games at 480 and 920 points, including a featured title, selection with the arrow keys, Return, closing details with Escape, no matches and clearing. The installed Violet Agent separately installed and opened Converter in Preview. The test host used the resulting package name and receipt for the Open state. The installed app did not run the proposed search code. VoiceOver and the complete search-to-install flow in a signed build remain unverified.

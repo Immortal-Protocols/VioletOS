@@ -19,6 +19,14 @@ import sparkle_framework  # noqa: E402
 
 
 class SparkleScriptsTest(unittest.TestCase):
+    def test_beta_is_explicit_and_stable_is_untagged(self) -> None:
+        fields = dict(title="Violet", version="1.5", build="25", min_macos="15.0",
+                      enclosure_url="https://downloads.tellviolet.com/mac/app.dmg",
+                      ed_signature="test", length=10, pub_date="today")
+        self.assertNotIn("sparkle:channel", generate_appcast.render_appcast_xml(**fields))
+        self.assertIn("<sparkle:channel>beta</sparkle:channel>",
+                      generate_appcast.render_appcast_xml(**fields, beta=True))
+
     def test_xcode_staging_needs_both_framework_and_license(self):
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp)

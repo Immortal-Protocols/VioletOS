@@ -1,20 +1,6 @@
-// The Mac's chats. A chat is words between the owner and one model, plus the build cards it started. It lives on
-// this Mac and belongs to no device: Preview and a paired phone are places an app installs, and a phone's Agent
-// app is a window onto these same chats (PhoneChats.swift).
-//
-// On disk, under the app's support folder:
-//   chats/<id>.json    one chat (ChatFile), written whole on each change
-//   chats/<id>/        that chat's own files (ChatFolders: what was added to its messages, its screenshots, its
-//                      temporary files), kept as long as the chat is; its ChatGPT reads this folder and no other's
-//   chats/state.json   which chat is the current one, and the model the last new chat was started on (written
-//                      with the first change, never by reading: a Mac where nothing was said has none)
-// The list is made at launch by reading chats/*.json. A file that does not decode is skipped and left alone.
-//
-// One owner per state: this store owns the records; MacChat.shared (the one engine) tells it each change of the
-// current chat's lines and of any chat's cards, and `onChanged` tells whoever shows the chats elsewhere (a phone).
-// Files of earlier versions (chats.json, mac-chat/current-chat.json, phones/*/typed-chat, phones/*/chats.json) are
-// neither read nor deleted.
-// Foundation + Combine only so standalone host tests can compile it directly.
+// The owner's one conversation is stored in chats/history.sqlite3. Project
+// folders remain independent of the timeline. Legacy multi-chat fixtures still
+// use the old JSON format. Clear and account changes rotate the conversation ID.
 import Combine
 import Foundation
 
@@ -41,7 +27,7 @@ struct SavedLine: Codable, Equatable {
 
 /// Which model answers a chat.
 struct ChatModelPick: Codable, Equatable {
-    /// "chatgpt", or "local" (Inkling on this Mac)
+    /// "chatgpt", "claude", "antigravity", or "local" (Inkling on this Mac)
     var kind: String
     var model: String? = nil
     var effort: String? = nil
@@ -49,10 +35,17 @@ struct ChatModelPick: Codable, Equatable {
     static let local = ChatModelPick(kind: "local")
     var isLocal: Bool { kind == "local" }
     /// as a phone's list names it
-    var label: String { isLocal ? "Inkling" : "ChatGPT" }
+    var label: String {
+        switch kind {
+        case "local": return "Inkling"
+        case "claude": return "Claude Code"
+        case "antigravity": return "Google Antigravity"
+        default: return "ChatGPT"
+        }
+    }
 }
 
-/// One chat as it is kept in `chats/<id>.json`.
+/// The snapshot shared by the store, chat engine and phone protocol.
 struct ChatFile: Codable, Equatable {
     struct Line: Codable, Equatable {
         var id: String
@@ -68,6 +61,8 @@ struct ChatFile: Codable, Equatable {
         var proposal: String? = nil, brief: String? = nil
         var plan: [String]? = nil
         var saidAt: Date? = nil
+        /// Exact proposal project selection; absent legacy proposals require clarification.
+        var proposalContext: [String: String]? = nil
     }
 
     struct Card: Codable, Equatable {
@@ -89,6 +84,11 @@ struct ChatFile: Codable, Equatable {
         var brief: String? = nil
         /// the card of the try that Try again put this one in the place of (it no longer stands on its own)
         var replaces: String? = nil
+        /// Runner-owned task metadata travels in the same durable card payload.
+        var tasks: [TaskLifecycle.Record]? = nil
+        // Keep the reviewed targets, never the receiving phone's install preference.
+        var reviewed: BuildPlace.ProposalDestination? = nil
+        var needsReview: Bool? = nil
     }
 
     var version = 1
@@ -105,6 +105,65 @@ struct ChatFile: Codable, Equatable {
     var cards: [Card] = []
     /// one more for every change to `cards`
     var cardsRev = 0
+    /// The first timeline of this owner. Clearing messages retains files. An account boundary starts fresh.
+    var generalOwnerID: String? = nil
+
+    // Bounded derived data travels in the SQLite conversation header. Never
+    // include it in phone payloads, exports of lines or the history index.
+    struct Memory: Codable, Equatable {
+        struct Fact: Codable, Equatable {
+            let key, value, sourceID: String
+            let position: Int
+        }
+        var cursor = 0
+        var facts: [Fact] = []
+    }
+    var memory: Memory? = nil
+
+    /// Older cards have no destination receipt. Recover the original requester
+    /// only to show a fresh review, never as permission to send.
+    func deliveryReview(for card: Card) -> (destination: BuildPlace.ProposalDestination?, held: Bool) {
+        if let destination = card.reviewed {
+            guard destination.asker.saved == card.asked else { return (nil, true) }
+            return (destination, card.needsReview ?? true)
+        }
+        if let held = card.needsReview { return (nil, held) }
+        guard let context = lines.last(where: {
+            !$0.user && $0.proposalContext?["acceptedBuild"] == card.id
+        })?.proposalContext, context["localProposal"] == "true" else { return (nil, false) }
+        guard context["owner"] == id, context["asker"] == card.asked,
+              let request = lines.first(where: { $0.user && $0.id == context["turn"] }) else { return (nil, true) }
+        let origin = BuildPlace.Facts(handset: card.asked == "mac" ? nil : card.asked,
+                                      previewKey: card.asked == "mac" ? request.from : nil)
+        return (BuildPlace.ProposalDestination(saved: card.asked, via: request.via, from: request.from, facts: origin), true)
+    }
+
+    /// A handset pulls only new lines. A completed card alone cannot replace
+    /// the earlier approval prompt on a phone that already read it.
+    func installedEditResult(_ buildID: String) -> (id: String, text: String)? {
+        let resultID = "installed-" + buildID
+        guard let card = cards.first(where: { $0.id == buildID }), card.handset == .installed,
+              card.stage == "installed", !card.asked.isEmpty, card.asked != "mac",
+              let tasks = card.tasks,
+              let build = tasks.first(where: { $0.kind == .build && $0.attemptID == buildID }),
+              build.owner == id, build.provider == "local", build.status == .completed,
+              let project = build.projectID, let revision = build.revision, !revision.isEmpty,
+              tasks.contains(where: {
+                  $0.kind == .install && $0.status == .completed && $0.target == card.asked &&
+                  $0.owner == id && $0.provider == build.provider && $0.attemptID == buildID &&
+                  $0.dependency == build.id && ($0.dependencyAttemptID ?? $0.attemptID) == build.attemptID &&
+                  $0.projectID == project && $0.revision == revision
+              }),
+              !lines.contains(where: { $0.id == resultID }),
+              let context = lines.last(where: { !$0.user && $0.proposalContext?["acceptedBuild"] == buildID })?.proposalContext,
+              context["localProposal"] == "true", context["mode"] == "edit",
+              context["owner"] == id, context["asker"] == card.asked,
+              context["project"] == project, context["package"] == card.name,
+              lines.contains(where: {
+                  $0.id == context["turn"] && $0.user && $0.via == "phone" && $0.from == card.asked
+              }) else { return nil }
+        return (resultID, "Installed the update to \(card.title) on your Violet.")
+    }
 
     var uuid: UUID { UUID(uuidString: id) ?? UUID() }
     var empty: Bool { lines.isEmpty && cards.isEmpty && mission == nil && !titled }
@@ -137,13 +196,22 @@ final class ChatStore: ObservableObject {
 
     /// every chat this Mac holds, by id
     private(set) var files: [String: ChatFile] = [:]
+    private var database: ChatDatabase?
+    private var pendingOwner: String?
+    private(set) var accountSwitchPending = false
+    private static let switchMarker = "account-switch-pending"
     private var lastModel: ChatModelPick?
+    let singleConversation: Bool
+    private var conversationID: String?
+    private var persistenceErrors: [String: String] = [:]
+    var persistenceError: String? { persistenceErrors.sorted { $0.key < $1.key }.first?.value }
     private let folder: URL?
     /// something a phone shows changed: a chat was made, renamed, deleted or made current, a line or a card changed
     var onChanged: (() -> Void)?
 
     private struct State: Codable {
         var version = 1
+        var conversation: String?
         var current: String?
         var lastModel: ChatModelPick?
         /// the apps that waited in the version before this one were looked for (once)
@@ -154,17 +222,17 @@ final class ChatStore: ObservableObject {
     private static var supportStores: [String: ChatStore] = [:]
 
     /// One store per Application Support directory.
-    static func forSupport(_ support: URL) -> ChatStore {
+    static func forSupport(_ support: URL, switchingAccount: Bool = false) -> ChatStore {
         let key = support.standardizedFileURL.path
         if let existing = supportStores[key] { return existing }
-        let store = ChatStore(folder: support)
+        let store = ChatStore(folder: support, switchingAccount: switchingAccount)
         supportStores[key] = store
         return store
     }
 
     static var shared: ChatStore { forSupport(AgentIsolation.effectiveSupportDirectory()) }
 
-    private static func coder() -> (JSONEncoder, JSONDecoder) {
+    static func coder() -> (JSONEncoder, JSONDecoder) {
         let e = JSONEncoder(), d = JSONDecoder()
         e.dateEncodingStrategy = .secondsSince1970
         d.dateDecodingStrategy = .secondsSince1970
@@ -173,9 +241,47 @@ final class ChatStore: ObservableObject {
     }
 
     /// `folder`: the app's support folder (nil: kept in memory).
-    init(folder support: URL?) {
+    init(folder support: URL?, singleConversation: Bool = true, switchingAccount: Bool = false) {
+        self.singleConversation = singleConversation
         folder = support?.appendingPathComponent("chats", isDirectory: true)
-        guard support != nil, let folder else { return }
+        guard support != nil, let folder else {
+            if singleConversation { _ = ensureConversation() }
+            return
+        }
+        if singleConversation {
+            let marker = folder.appendingPathComponent(Self.switchMarker)
+            accountSwitchPending = switchingAccount || FileManager.default.fileExists(atPath: marker.path)
+            do {
+                let db = try ChatDatabase(folder: folder)
+                if accountSwitchPending, let id = try db.pendingOwnerIfInitialized() {
+                    database = db
+                    pendingOwner = id
+                    persistenceErrors["owner"] = Self.switchError
+                    return
+                }
+                let (file, model) = try db.open { try Self.initialConversation(in: folder) }
+                database = db
+                if accountSwitchPending {
+                    pendingOwner = file.id
+                    persistenceErrors["owner"] = Self.switchError
+                    try Self.finishMigration(in: folder, imported: file)
+                    return
+                }
+                files[file.id] = file
+                conversationID = file.id
+                currentID = file.id
+                lastModel = model
+                since = Date()
+                publish()
+                // A crash between commit and cleanup retries only this timeline's
+                // old files. Never scan, import or remove other chat records.
+                try Self.finishMigration(in: folder, imported: file)
+            } catch {
+                persistenceErrors["open"] = "This Mac could not open the conversation. Check storage and restart Violet."
+                if database == nil { _ = ensureConversation() }
+            }
+            return
+        }
         let fm = FileManager.default
         let (_, decoder) = Self.coder()
         for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasSuffix(".json") && name != "state.json" {
@@ -190,7 +296,10 @@ final class ChatStore: ObservableObject {
             earlierTaken = state.earlier == true
             if let id = state.current, Self.validID(id) {
                 // (a chat in which nothing was said yet has no file, but may have a folder: it is the same chat)
-                if files[id] == nil { files[id] = ChatFile(id: id, started: Date(), updated: Date(), model: lastModel) }
+                if files[id] == nil {
+                    files[id] = ChatFile(id: id, title: "New chat",
+                                         started: Date(), updated: Date(), model: lastModel)
+                }
                 currentID = id
             }
         }
@@ -200,9 +309,50 @@ final class ChatStore: ObservableObject {
         publish()
     }
 
+    private static func fresh(_ id: String, model: ChatModelPick?) -> ChatFile {
+        let now = Date()
+        return ChatFile(id: id, title: "Violet", titled: true, started: now, updated: now, model: model)
+    }
+
+    private static func initialConversation(in folder: URL) throws -> (ChatFile, ChatModelPick?) {
+        let stateURL = folder.appendingPathComponent("state.json")
+        let decoder = coder().1
+        guard FileManager.default.fileExists(atPath: stateURL.path) else { return (fresh(newID(), model: nil), nil) }
+        let state = try decoder.decode(State.self, from: Data(contentsOf: stateURL))
+        guard state.version == 1 else { throw ChatDatabase.Failure.invalidHistory }
+        // Multi-chat state had only "current". That is not a one-chat opt-in.
+        guard let id = state.conversation else { return (fresh(newID(), model: nil), nil) }
+        guard validID(id), state.current == nil || state.current == id else { throw ChatDatabase.Failure.invalidHistory }
+        let source = folder.appendingPathComponent(id + ".json")
+        guard FileManager.default.fileExists(atPath: source.path) else {
+            return (fresh(id, model: state.lastModel), state.lastModel)
+        }
+        let file = try decoder.decode(ChatFile.self, from: Data(contentsOf: source))
+        guard file.id == id, file.version == 1 else { throw ChatDatabase.Failure.invalidHistory }
+        return (file, state.lastModel ?? file.model)
+    }
+
+    private static func finishMigration(in folder: URL, imported: ChatFile) throws {
+        let id = imported.id
+        let state = folder.appendingPathComponent("state.json")
+        guard let data = try? Data(contentsOf: state),
+              let old = try? coder().1.decode(State.self, from: data), old.conversation == id else { return }
+        let source = folder.appendingPathComponent(id + ".json")
+        let fm = FileManager.default
+        if fm.fileExists(atPath: source.path) {
+            // A previous version may have written a different file after a
+            // downgrade. Only retire a record we have actually read back.
+            let previous = try coder().1.decode(ChatFile.self, from: Data(contentsOf: source))
+            guard previous == imported else { throw ChatDatabase.Failure.invalidHistory }
+            try fm.removeItem(at: source)
+        }
+        try fm.removeItem(at: state)
+    }
+
     /// For the preview: made-up chats, kept in memory.
     init(preview chats: [ChatRecord], since: Date = .distantPast) {
         folder = nil
+        singleConversation = false
         for record in chats {
             let id = record.id.uuidString.lowercased()
             files[id] = ChatFile(id: id, title: record.title, titled: true, started: record.started, updated: record.ended,
@@ -233,6 +383,89 @@ final class ChatStore: ObservableObject {
     /// Where every chat keeps its records and its files (nil: kept in memory).
     var chatsFolder: URL? { folder }
 
+    /// One stable timeline per owner. Legacy records remain for project references.
+    @discardableResult
+    func ensureConversation() -> String {
+        guard !accountSwitchPending else { return "" }
+        if let id = conversationID, files[id] != nil {
+            currentID = id
+            return id
+        }
+        let id = Self.newID()
+        files[id] = Self.fresh(id, model: lastModel)
+        conversationID = id
+        currentID = id
+        since = Date()
+        publish()
+        return id
+    }
+
+    private static let switchError = "Couldn’t switch chat accounts. Check storage and restart Violet."
+
+    /// Persist intent separately so a rolled-back SQLite transaction cannot
+    /// expose the former owner on restart. No usable ID exists until commit.
+    @discardableResult
+    func beginAccountBoundary() -> String {
+        let old = pendingOwner ?? currentID
+        let fresh = Self.fresh(Self.newID(), model: lastModel)
+        do {
+            if let folder {
+                let marker = folder.appendingPathComponent(Self.switchMarker)
+                try Data().write(to: marker, options: .atomic)
+                guard let database, let old else { throw ChatDatabase.Failure.storage }
+                try database.rotate(from: old, to: fresh, model: lastModel, clearing: false)
+                pendingOwner = fresh.id
+                try FileManager.default.removeItem(at: marker)
+            }
+        } catch {
+            pendingOwner = pendingOwner ?? old
+            accountSwitchPending = true
+            persistenceErrors["owner"] = Self.switchError
+            files = [:]
+            conversationID = nil
+            currentID = nil
+            lastModel = nil
+            publish()
+            return ""
+        }
+        pendingOwner = nil
+        accountSwitchPending = false
+        persistenceErrors["owner"] = nil
+        persistenceErrors["write"] = nil
+        files = [fresh.id: fresh]
+        conversationID = fresh.id
+        currentID = fresh.id
+        since = fresh.started
+        publish()
+        return fresh.id
+    }
+
+    private func clearTimeline() {
+        guard let old = current, !accountSwitchPending else { return }
+        var fresh = Self.fresh(Self.newID(), model: lastModel)
+        fresh.generalOwnerID = old.generalOwnerID ?? old.id
+        fresh.cards = old.cards
+        fresh.cardsRev = old.cardsRev
+        do {
+            if let database {
+                try database.rotate(from: old.id, to: fresh, model: lastModel, clearing: true)
+                persistenceErrors["write"] = nil
+            } else if folder != nil { throw ChatDatabase.Failure.storage }
+        } catch {
+            persistenceErrors["write"] = Self.saveError
+            return
+        }
+        var empty = old
+        empty.lines = []
+        empty.memory = nil
+        files = [fresh.id: fresh, old.id: empty]
+        conversationID = fresh.id
+        currentID = fresh.id
+        since = fresh.started
+        publish()
+        onChanged?()
+    }
+
     // MARK: reading
 
     var current: ChatFile? { currentID.flatMap { files[$0] } }
@@ -241,7 +474,7 @@ final class ChatStore: ObservableObject {
 
     /// Every chat, newest first: what a phone's list shows.
     var newestFirst: [ChatFile] {
-        files.values.sorted { a, b in a.updated != b.updated ? a.updated > b.updated : a.id < b.id }
+        files.values.filter { !singleConversation || $0.id == conversationID }.sorted { a, b in a.updated != b.updated ? a.updated > b.updated : a.id < b.id }
     }
 
     /// The model that answers the current chat (nil: as this Mac was set up, nothing picked yet).
@@ -249,6 +482,43 @@ final class ChatStore: ObservableObject {
 
     /// the model a new chat starts on
     var modelForNewChat: ChatModelPick? { lastModel }
+
+    /// A fixed prompt budget leaves room for the reply and tools as history grows.
+    static func context(_ lines: [SavedLine], limit: Int = 24_000) -> String {
+        var result: [String] = [], used = 0
+        for line in lines.reversed() {
+            let prefix = line.user ? "Me: " : "You: "
+            let remaining = limit - used - prefix.count - 1
+            guard remaining > 0 else { break }
+            let text = String(line.text.suffix(remaining))
+            result.append(prefix + text)
+            used += prefix.count + text.count + 1
+            if used >= limit { break }
+        }
+        return result.reversed().joined(separator: "\n")
+    }
+
+    /// Exact local history, restricted to the current owner and provider's account boundary.
+    func search(_ query: String, lineID: String? = nil, mayShare: (Date?) -> Bool) -> [ChatFile.Line] {
+        let terms = query.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard lineID != nil || !terms.isEmpty else { return [] }
+        func accepts(_ line: ChatFile.Line) -> Bool {
+            guard mayShare(line.saidAt ?? line.at) else { return false }
+            if let lineID { return line.id == lineID }
+            let text = line.text.lowercased()
+            return terms.allSatisfy { text.contains($0) }
+        }
+        if let database, let file = current {
+            do { return try database.search(in: file, lineID: lineID, terms: terms, accepts: accepts) }
+            catch { return [] }
+        }
+        var matches = [ChatFile.Line]()
+        for line in (current?.lines ?? []).reversed() where accepts(line) {
+            matches.append(line)
+            if matches.count == 12 { break }
+        }
+        return matches.reversed()
+    }
 
     // MARK: the current chat's words and every chat's cards
 
@@ -264,13 +534,27 @@ final class ChatStore: ObservableObject {
         }
         guard kept != file.lines else { return }
         let grew = kept.count != file.lines.count || zip(kept, file.lines).contains { $0.id != $1.id }
+        if singleConversation, !kept.starts(with: file.lines, by: {
+            $0.id == $1.id && $0.user == $1.user && $0.text == $1.text && $0.saidAt == $1.saidAt
+        }) {
+            historyGeneration &+= 1
+            file.memory = nil
+        }
         file.lines = kept
         if grew { file.updated = max(Date(), file.updated) }
         if !file.titled { file.title = Self.title(for: file) }
-        files[id] = file
-        write(file)
+        guard commit(file) else { return }
         publish()
         onChanged?()
+    }
+
+    private(set) var historyGeneration: UInt64 = 0
+
+    @discardableResult
+    func saveMemory(_ memory: ChatFile.Memory, chat id: String) -> Bool {
+        guard singleConversation, var file = current, file.id == id else { return false }
+        file.memory = memory
+        return commit(file)
     }
 
     func setCards(_ cards: [ChatFile.Card], chat id: String) {
@@ -278,8 +562,7 @@ final class ChatStore: ObservableObject {
         file.cards = cards
         file.cardsRev += 1
         file.updated = max(Date(), file.updated)
-        files[id] = file
-        write(file)
+        guard commit(file) else { return }
         publish()
         onChanged?()
     }
@@ -290,6 +573,7 @@ final class ChatStore: ObservableObject {
     /// which nothing was said is not).
     @discardableResult
     func newChat(id: String? = nil) -> String {
+        if singleConversation { return ensureConversation() }
         leaveCurrent()
         let now = Date()
         let made = ChatFile(id: id.flatMap { Self.validID($0) && files[$0] == nil ? $0 : nil } ?? Self.newID(),
@@ -307,6 +591,7 @@ final class ChatStore: ObservableObject {
 
     @discardableResult
     func makeCurrent(_ id: String) -> ChatFile? {
+        if singleConversation { return files[ensureConversation()] }
         guard let file = files[id] else { return nil }
         guard id != currentID else { return file }
         leaveCurrent()
@@ -330,8 +615,7 @@ final class ChatStore: ObservableObject {
         guard var file = files[id] else { return }
         file.mission = missionID
         if !file.titled, let missionTitle, !missionTitle.isEmpty { file.title = missionTitle }
-        files[id] = file
-        write(file)
+        guard commit(file) else { return }
         publish()
         onChanged?()
     }
@@ -349,8 +633,7 @@ final class ChatStore: ObservableObject {
         guard !t.isEmpty, var file = files[id] else { return }
         file.title = t
         file.titled = true
-        files[id] = file
-        write(file)
+        guard commit(file) else { return }
         publish()
         onChanged?()
     }
@@ -364,6 +647,11 @@ final class ChatStore: ObservableObject {
     }
 
     private func delete(_ id: String) {
+        if singleConversation {
+            guard id == conversationID else { return }
+            clearTimeline()
+            return
+        }
         guard files[id] != nil else { return }
         files[id] = nil
         remove(id)
@@ -382,6 +670,10 @@ final class ChatStore: ObservableObject {
     func fix(_ model: ChatModelPick, chat id: String) {
         guard var file = files[id], file.model == nil else { return }
         file.model = model
+        if singleConversation {
+            _ = commit(file, model: lastModel ?? model)
+            return
+        }
         files[id] = file
         // (an empty chat is written with its first line)
         if !file.empty { write(file) }
@@ -390,6 +682,13 @@ final class ChatStore: ObservableObject {
 
     /// The owner picked who answers the current chat: it is this chat's from now on, and a new chat starts on it.
     func setModel(_ pick: ChatModelPick) {
+        if singleConversation, var file = current {
+            file.model = pick
+            guard commit(file, model: pick) else { return }
+            publish()
+            onChanged?()
+            return
+        }
         lastModel = pick
         if let id = currentID, var file = files[id], file.model != pick {
             file.model = pick
@@ -433,10 +732,39 @@ final class ChatStore: ObservableObject {
         if override != currentTitleOverride { currentTitleOverride = override }
     }
 
+    private static let saveError = "This Mac could not save the conversation. Check available storage and try again."
+
+    /// Publish only a committed snapshot. A failed append cannot become a
+    /// successful phone receipt or be mistaken for a stored duplicate.
+    private func commit(_ file: ChatFile, model: ChatModelPick? = nil) -> Bool {
+        if singleConversation {
+            guard file.id == conversationID, let prior = files[file.id] else { return false }
+            if let database {
+                do {
+                    try database.save(file, previous: prior, model: model ?? lastModel)
+                    persistenceErrors["write"] = nil
+                } catch {
+                    persistenceErrors["write"] = Self.saveError
+                    return false
+                }
+            } else if folder != nil { return false }
+            if let model { lastModel = model }
+        } else {
+            write(file)
+        }
+        files[file.id] = file
+        return true
+    }
+
     private func write(_ file: ChatFile) {
         guard let folder else { return }
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try? Self.coder().0.encode(file).write(to: folder.appendingPathComponent(file.id + ".json"), options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Self.coder().0.encode(file).write(to: folder.appendingPathComponent(file.id + ".json"), options: .atomic)
+            persistenceErrors[file.id] = nil
+        } catch {
+            persistenceErrors[file.id] = Self.saveError
+        }
     }
 
     /// The chat's record and its own files go.
@@ -448,9 +776,14 @@ final class ChatStore: ObservableObject {
 
     private func saveState() {
         guard let folder else { return }
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try? Self.coder().0.encode(State(current: currentID, lastModel: lastModel, earlier: earlierTaken ? true : nil))
-            .write(to: folder.appendingPathComponent("state.json"), options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Self.coder().0.encode(State(conversation: conversationID, current: currentID, lastModel: lastModel, earlier: earlierTaken ? true : nil))
+                .write(to: folder.appendingPathComponent("state.json"), options: .atomic)
+            persistenceErrors["state"] = nil
+        } catch {
+            persistenceErrors["state"] = "This Mac could not save the conversation. Check available storage and try again."
+        }
     }
 
     /// A checked app that waited to be installed, as the version before this one kept it.
@@ -472,7 +805,7 @@ final class ChatStore: ObservableObject {
     /// again at the next launch if Preview's chat may hold some).
     @discardableResult
     func takeEarlierBuilds(previewKey: String?) -> Bool {
-        guard let folder, !earlierTaken else { return false }
+        guard !singleConversation, let folder, !earlierTaken else { return false }
         let support = folder.deletingLastPathComponent()
         let fm = FileManager.default
         var sources = [support.appendingPathComponent("mac-chat/waiting-builds.json")]

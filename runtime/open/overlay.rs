@@ -20,11 +20,11 @@
 //!   and relaunches stock `home` cleanly.
 #![allow(dead_code)]
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::small::Small;
 use super::{elf, vma};
 
 pub const OVERLAY_DIR: &str = "/data/.overlays";
@@ -113,6 +113,8 @@ pub struct EnrolledKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveOverlay {
+    // Saved metadata can survive an unreadable boot. Only verified bytes confer trust.
+    verified: bool,
     pub meta: OverlayMeta,
     pub path: String,
 }
@@ -511,8 +513,8 @@ pub fn prompt_name(name: &str, max: usize) -> &str {
 pub struct State {
     pub base_os_digest: [u8; 32],
     pub enrolled: Option<EnrolledKey>,
-    pub last_seq: BTreeMap<String, u64>,
-    pub active: BTreeMap<String, ActiveOverlay>,
+    pub last_seq: Small<u64>,
+    pub active: Small<ActiveOverlay>,
     /// Persisted to `/data/.overlays/state` BEFORE launching an overlaid app.
     /// Cleared only after the 10 s probation window passes or rollback completes.
     pub probation_active: bool,
@@ -537,7 +539,7 @@ impl State {
 
     /// True ONLY when `(path, digest)` matches a verified active overlay.
     pub fn is_authentic(&self, path: &str, digest: &[u8; 32]) -> bool {
-        self.active.get(path).is_some_and(|a| &a.meta.sha256 == digest)
+        self.active.get(path).is_some_and(|a| a.verified && &a.meta.sha256 == digest)
     }
 
     pub fn last_seq_for(&self, app_name: &str) -> u64 {
@@ -693,6 +695,7 @@ impl State {
         self.active.insert(
             path.clone(),
             ActiveOverlay {
+                verified: true,
                 meta,
                 path,
             },
@@ -854,7 +857,7 @@ impl State {
             self.probation_active = false;
         }
         let mut drop_paths = Vec::new();
-        for (path, ov) in &self.active {
+        for (path, ov) in self.active.iter() {
             if ov.meta.base_os_digest != self.base_os_digest
                 || ov.meta.arch != expected_arch
                 || self.enrolled.is_none()
@@ -920,7 +923,7 @@ impl State {
         if let Some(k) = &self.enrolled {
             out.push_str(&format!("key {} {}\n", encode_hex(&k.pubkey), k.mac_name));
         }
-        for (app, seq) in &self.last_seq {
+        for (app, seq) in self.last_seq.iter() {
             out.push_str(&format!("seq {} {}\n", app, seq));
         }
         if self.probation_active {
@@ -1001,6 +1004,7 @@ impl State {
                 st.active.insert(
                     path.clone(),
                     ActiveOverlay {
+                        verified: false,
                         meta: OverlayMeta {
                             app_name: String::from(app),
                             arch,
@@ -1092,6 +1096,9 @@ mod runtime_impl {
                     }
                 };
                 if ok {
+                    if let Some(active) = self.overlay.active.values_mut().find(|a| a.path == path) {
+                        active.verified = true;
+                    }
                     log!("overlay: mounted signed {} (seq {})", path, meta.local_seq);
                 } else {
                     self.overlay.active.remove(&path);
@@ -1111,6 +1118,10 @@ mod runtime_impl {
             let size = match self.fs.stat(path) {
                 Some(st) if st.mode & super::super::fs::S_IFMT != super::super::fs::S_IFDIR => st.size,
                 _ if path.ends_with(".overlay-staging") => return Err("staged overlay binary not found"),
+                // A restarting file bridge can fail STAT. Only confirmed absence
+                // permits removing a persisted binary and its saved entry.
+                #[cfg(target_arch = "aarch64")]
+                None if !self.fs.absent(path) => return Err("overlay status unavailable"),
                 _ => return Err(UNREAD_MISSING),
             };
             // Before the buffer is reserved, not after: the pieces read into

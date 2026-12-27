@@ -19,6 +19,12 @@ pub const COMMIT_FILE: &str = "/etc/violet-commit";
 pub const MAX_PREFS_BYTES: usize = 16 * 1024;
 /// Upper bound on serialized `/data/home.layout` mirrored via `twin.home_layout=`.
 pub const MAX_HOME_LAYOUT_BYTES: usize = 16 * 1024;
+/// Upper bound on a single VBDL1 bundle mirrored over Phone Twin (32 MiB;
+/// covers shipped v22 Vulkan game bundles such as 17,104,896-byte `dead-west.vbdl`
+/// while staying below Mac `maxAppBytes` = 64 MiB and excluding huge browsers).
+pub const MAX_TWIN_BUNDLE_BYTES: u32 = 32 * 1024 * 1024;
+/// Maximum raw VBDL1 bytes returned by a single `twin-apps read` call (64 KiB).
+pub const MAX_TWIN_BUNDLE_READ_BYTES: usize = 64 * 1024;
 /// Explicit sentinel emitted when `/data/home.layout` does not exist on the phone.
 pub const HOME_LAYOUT_ABSENT: &str = "-";
 
@@ -234,6 +240,17 @@ pub fn is_mirrorable_app_path(path: &str) -> bool {
         }
     }
     true
+}
+
+/// Strict single-segment app name validator for `twin-apps stat/read <name>`.
+pub fn is_mirrorable_bundle_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 120 || name.contains('/') {
+        return false;
+    }
+    let mut path = String::with_capacity(6 + name.len());
+    path.push_str("/apps/");
+    path.push_str(name);
+    !matches!(path.as_str(), "/apps/.home" | "/apps/.manifests") && is_mirrorable_app_path(&path)
 }
 
 fn collect_mirrorable_entries(raw: &str) -> BTreeMap<&str, &str> {

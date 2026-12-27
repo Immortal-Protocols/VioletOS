@@ -15,7 +15,7 @@ A zero-dependency (Python 3.9+ stdlib) source-driven capability extractor, exact
 - `platform/sel4/include/tasks.h`
 
 The extractor:
-1. Preprocesses C `#ifdef` / `#ifndef` / `#if` / `#elif` / `#else` / `#endif` conditionals using the active Fogona feature profile (`full`, `daily`, or `minimal`), preserving exact 1-based line numbers for every extracted capability edge.
+1. Preprocesses C `#ifdef` / `#ifndef` / `#if` / `#elif` / `#else` / `#endif` conditionals using the active Fogona feature profile (`full`, `governor`, `daily`, or `minimal`), preserving exact 1-based line numbers for every extracted capability edge.
 2. Evaluates all `enum` constants, numeric `#define`s, static device/pool/SMC tables (`fg_low_devices[]`, `fg_gpu_low_devices[]`, `fg_ram_devices[]`, `fg_pool[]`, `fp_smc_caps[]`), and helper implementations (`grant()`, `give_open()`, `give_pm()`, `map_shared()`, `map_lane()`, `share_with_open()`, `share_with_open_attrs()`, `surface()`, `open_surface()`, `camera_frames()`).
 3. Symbolically executes `wire()` and its Fogona callees (`fogona_wire_devices`, `fogona_map_devices`, `fogona_open_memory`, `fogona_display_map`, `procmgr_setup`, `open_runtime`, `workers`, `timekeeper_*`) against seL4 capability operations (`CNode_Mint`, `CNode_Copy`, `CNode_Move`, `ARM_Page_Map`, `ARM_Page_Unmap`, `TCB_BindNotification`, `IRQControl_Get*`, `Untyped_Retype`), deriving framebuffer (`FG_PA_FB`, `FG_PA_FB1`), `/apps` initfs, and GPU DRAM/pool ranges directly from parsed loop bounds.
 4. Explicitly models dynamic `OPEN_APP` processes spawned at runtime by `PROCMGR` from `fg_pool[]` + `PM_SLOT_KERNEL` + badged `Write|GrantReply` on `fault_ep`.
@@ -67,6 +67,8 @@ python3 -m tools.cap_verify --profile full
 # 3. Check other build profiles (daily / minimal) and dump boundary edges
 python3 -m tools.cap_verify --profile daily --dump-graph
 python3 -m tools.cap_verify --profile minimal
+# The development image whose GPU service sets its own clock
+python3 -m tools.cap_verify --profile governor
 
 # 4. Regenerate the CapDL (.cdl) artifact and JSON report
 python3 -m tools.cap_verify --profile full \
@@ -79,9 +81,14 @@ python3 -m tools.cap_verify \
   --supervisor /tmp/mutated_supervisor.c
 ```
 
+## seL4 proof coverage
+
+The [seL4 proofs](https://github.com/seL4/l4v) use Isabelle/HOL to check kernel properties such as functional correctness for [specific configurations](https://docs.sel4.systems/projects/sel4/verified-configurations.html). `cap_verify` checks the VioletOS capability graph using seL4 access-control rules.
+
+The [Fogona build](../../targets/moto-g-play-2024/build.py) runs seL4 17.0.0 on eight AArch64 cores with SMC calls enabled and three local patches (`linux-svc`, `ellis-timer`, `fogona-reset`). The upstream proofs do not cover this configuration. The graph results depend on this kernel enforcing the modeled capability rules.
+
 ## Remaining Trust Assumptions
 
-1. **8-core SMP seL4 kernel (`fogona`):** VioletOS runs seL4 17.0.0 AArch64 with `KernelMaxNumNodes=8`, `KernelAllowSMCCalls=ON`, and local patches tracked in `kernel/sel4/delta.json` (`linux-svc`, `ellis-timer`, `fogona-reset`). Kernel soundness is assumed, not re-proved here.
-2. **Supervisor root task (`bootstrap`):** Trusted to execute `wire()` accurately, hold initial untypeds/SMC/IRQControl, and not leak root capabilities at runtime.
-3. **Hardware DMA / SMMU confinement:** seL4 capabilities confine CPU MMU accesses. DMA isolation for Adreno 610 (`kgsl-smmu CB0`), Camera (`TFE0 RDI0`), UFSHCI, WLAN/ADSP, and DWC3 USB relies on bootloader/TZ SMMU programming.
-4. **Trusted service logic & declassifiers:** Multi-hop data flow from `FG_PA_ROOT_KEY` to `OPEN_RT` is mediated by trusted services `STORAGE` (via `FILES`) and `SENTINEL` (via `SENTINEL_REPLY`); trusted UI touch/band enforcement and `PROCMGR` frame/W^X invariants are verified separately in `tests/formal/`.
+1. **Supervisor root task (`bootstrap`):** Trusted to execute `wire()` accurately, hold initial untypeds/SMC/IRQControl, and not leak root capabilities at runtime.
+2. **Hardware DMA / SMMU confinement:** seL4 capabilities confine CPU MMU accesses. DMA isolation for Adreno 610 (`kgsl-smmu CB0`), Camera (`TFE0 RDI0`), UFSHCI, WLAN/ADSP, and DWC3 USB relies on bootloader/TZ SMMU programming.
+3. **Trusted service logic & declassifiers:** Multi-hop data flow from `FG_PA_ROOT_KEY` to `OPEN_RT` is mediated by trusted services `STORAGE` (via `FILES`) and `SENTINEL` (via `SENTINEL_REPLY`); trusted UI touch/band enforcement and `PROCMGR` frame/W^X invariants are verified separately in `tests/formal/`.

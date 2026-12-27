@@ -20,21 +20,23 @@ final class MacChat: ObservableObject {
         var from: String? = nil
         /// the phone's own id for a line it typed
         var mid: String? = nil
+        var proposalContext: [String: String]? = nil
 
         var saved: SavedLine { SavedLine(user: user, text: text, at: at, saidAt: saidAt) }
         var kept: ChatFile.Line {
             ChatFile.Line(id: id, user: user, text: text, at: at, via: via, from: from, mid: mid, proposal: proposal,
-                          brief: brief, plan: plan, saidAt: saidAt)
+                          brief: brief, plan: plan, saidAt: saidAt, proposalContext: proposalContext)
         }
         init(id: String, user: Bool, text: String, at: Date, proposal: String? = nil, brief: String? = nil,
-             plan: [String]? = nil, saidAt: Date? = nil, via: String = "mac", from: String? = nil, mid: String? = nil) {
+             plan: [String]? = nil, saidAt: Date? = nil, via: String = "mac", from: String? = nil, mid: String? = nil,
+             proposalContext: [String: String]? = nil) {
             self.id = id; self.user = user; self.text = text; self.at = at
             self.proposal = proposal; self.brief = brief; self.plan = plan; self.saidAt = saidAt
-            self.via = via; self.from = from; self.mid = mid
+            self.via = via; self.from = from; self.mid = mid; self.proposalContext = proposalContext
         }
         init(_ k: ChatFile.Line) {
             self.init(id: k.id, user: k.user, text: k.text, at: k.at, proposal: k.proposal, brief: k.brief, plan: k.plan,
-                      saidAt: k.saidAt, via: k.via, from: k.from, mid: k.mid)
+                      saidAt: k.saidAt, via: k.via, from: k.from, mid: k.mid, proposalContext: k.proposalContext)
         }
     }
     enum Status: Equatable { case off, starting, signIn, ready, failed(String) }
@@ -55,6 +57,7 @@ final class MacChat: ObservableObject {
     }
     /// The chats this engine answers (nil: the windowless answerer of one phone, which keeps nothing).
     let store: ChatStore?
+    lazy var memory = store.flatMap { $0.singleConversation ? LocalMemory(store: $0) : nil }
     /// the chat whose lines these are
     private(set) var chatID: String?
     /// the lines are being loaded or cleared, not said: nothing is written
@@ -67,10 +70,21 @@ final class MacChat: ObservableObject {
     }
 
     /// Who answers the next message here, as a chat keeps it.
+    private var providerKind: String {
+        switch cloudProvider {
+        case .antigravity: return "antigravity"
+        case .claude: return "claude"
+        default: return "chatgpt"
+        }
+    }
+
     private var answering: ChatModelPick {
-        if answersLocally { return .local }
-        let route = choices.route(.typedChat)
-        return ChatModelPick(kind: "chatgpt", model: route.model, effort: route.effort)
+        answersLocally ? .local : cloudPick
+    }
+
+    var cloudPick: ChatModelPick {
+        let route = choices.route(.typedChat, provider: cloudProvider)
+        return ChatModelPick(kind: providerKind, model: route.model, effort: route.effort)
     }
 
     /// A line is about to be added: a chat nobody picked a model for keeps the one that answers it (ChatStore.fix).
@@ -107,7 +121,7 @@ final class MacChat: ObservableObject {
     @Published private(set) var account: String?
     /// what was said in this chat, for a Codex that has not heard it: an earlier chat taken up again, or this one
     /// after its Codex ended
-    private var transcript: [SavedLine] = []
+    private var transcript = CloudTranscript()
     // Only retain explicit image selections for the last send in this session.
     // Never reconstruct file permissions from message text or archived conversations.
     private var lastImages: (id: String, paths: [String])?
@@ -115,8 +129,7 @@ final class MacChat: ObservableObject {
         guard let lastImages, lastImages.id == id else { return [] }
         return lastImages.paths
     }
-    /// the Codex that runs now has heard it
-    private var told = false
+    var hasPendingReply: Bool { inTurn || !queued.isEmpty || !waiting.isEmpty }
     @Published private(set) var streaming: String?
     @Published private(set) var thinking: Date?
     var activityStarted: Date? {
@@ -161,13 +174,43 @@ final class MacChat: ObservableObject {
     /// the model this chat's Codex is too old for, though the account's list has it
     @Published private(set) var needsNewChatFor: String?
 
+    /// Active cloud provider for this Mac chat (`.codex` for ChatGPT, `.claude` for Claude Code, or `.antigravity` for Google Antigravity).
+    @Published private(set) var cloudProvider: ModelProvider = .codex
+    var providerName: String {
+        switch cloudProvider {
+        case .antigravity: return "Google Antigravity"
+        case .claude: return "Claude Code"
+        default: return "ChatGPT"
+        }
+    }
+
+    /// Switch between ChatGPT (`.codex`), Claude Code (`.claude`), and Google Antigravity (`.antigravity`), preserving the visible chat.
+    func setCloudProvider(_ next: ModelProvider) {
+        let normalized: ModelProvider = (next == .antigravity || next == .claude) ? next : .codex
+        guard normalized != cloudProvider else { return }
+        pause()
+        cloudProvider = normalized
+        if let store, store.currentModel?.isLocal == false { store.setModel(cloudPick) }
+        account = nil
+        status = .off
+        problem = nil
+        signInPhase = .idle
+        signInProblem = nil
+        if self === Self.shared {
+            AgentIsolation.defaults.set(normalized.rawValue, forKey: Self.providerPreferenceKey)
+        }
+        start()
+    }
+
+    private static let providerPreferenceKey = "violet.macChat.cloudProvider"
+
     private var choices: ModelChoices { AppDelegate.shared.modelChoices }
     /// the model and thinking of the next message, read when it goes
-    private var route: ModelRoute { choices.route(.typedChat) }
+    private var route: ModelRoute { choices.route(.typedChat, provider: cloudProvider) }
 
-    /// What the menu shows for ChatGPT here, and whether a message may go.
+    /// What the menu shows for the active cloud provider here, and whether a message may go.
     var decision: ModelDecision {
-        choices.decision(.codex) {
+        choices.decision(cloudProvider) {
             $0.path = .typedChat
             $0.signedIn = status == .signIn ? false : (status == .ready ? true : nil)
             $0.needsNewChatFor = needsNewChatFor
@@ -189,14 +232,17 @@ final class MacChat: ObservableObject {
     private var localAsked: UUID?
     /// the message Inkling is answering asked for an app in plain words (LocalBuildAsk)
     private var localAsk = false
+    private var localBuildAccepted: Bool?
     private var localShown = Date.distantPast
 
     private let codexHome: URL
     private let workspace: URL
-    private var codex: Codex?
-    /// said before ChatGPT was ready
+    private var session: (any CloudAgentSession)? {
+        didSet { transcript.resetSession() }
+    }
+    /// said before the cloud provider was ready
     private var waiting: [QueuedMessage] = []
-    /// Codex ended by itself after it had answered here: the next message starts it again
+    /// Provider ended by itself after it had answered here: the next message starts it again
     private(set) var stopped = false
     /// the last whole message of a reply someone else shows
     private var asked: String?
@@ -206,13 +252,19 @@ final class MacChat: ObservableObject {
     private var streamFlush = StreamCoalescer()
     private var turnTools: Set<String> = []
     /// the apps this turn's tools built or installed in Preview
-    private var turnApps: Set<String> = []
+    private var turnApps: [String: (build: PreviewToolBuild?, installed: Bool)] = [:]
     static let previewAppTools: Set<String> = ["emulator_apps_build", "emulator_apps_install", "emulator_apps_hotswap"]
     /// who asked for the reply being written: a build it proposes or makes goes where BuildPlace says for them
     private var turnAsker: BuildPlace.Asker = .mac
+    private var turnTaskProvider = "unknown"
+    private var turnTaskModel: String?
     private var planningMission = false
     private var turnLineIDs: [String] = []
     private var signingIn: ChatGPTSignIn?
+    private var antigravitySigningIn: AntigravitySignIn?
+    private var claudeSigningIn: ClaudeCodeSignIn?
+    var activeClaudeSignInAttempt: ClaudeCodeSignIn? { claudeSigningIn }
+    @Published private(set) var claudeSignInAcceptsCode = false
     /// someone else shows the answer (the preview): the words so far, then the whole answer
     private var listener: Listener?
     typealias Listener = (_ partial: String?, _ final: String?, _ failed: Bool) -> Void
@@ -230,6 +282,8 @@ final class MacChat: ObservableObject {
     a copyable prompt, or a handoff to another agent. For OS and security missions use update_plan first, \
     then begin the first feasible step in Preview. Explain any blocker and what is needed to continue. \
     Never propose a standalone app for an OS or security mission.
+
+    \(AppLanguagePolicy.instruction)
 
     Building apps: the app shows a card with a Build button only for a line of exactly this form, as the last line \
     of your answer: BUILD: <short app name> | <one sentence: what it does and how it is used>. Without that line \
@@ -267,9 +321,16 @@ final class MacChat: ObservableObject {
     checkout or writable `os-workspace`), edit built-in OS apps such as `apps/open/home` and use \
     `emulator_os_build_app` (which builds the app and hot-swaps it live in RAM via VHSP when available, or patches \
     `initfs.cpio` + reboots otherwise) or `emulator_apps_hotswap`, then verify visually with `emulator_screenshot`. \
+    For a new Rust or C app, create a private folder inside your writable workspace with \
+    `apps/<package>/Cargo.toml` + `src/main.rs` (Rust), or `apps/<package>/phone.c` (C). Pass that exact \
+    folder as `workspacePath` to `emulator_apps_build`; its generated SDK is prepared there when only `apps/` exists. \
+    Do not write to a paired phone's workspace or build from a different default folder. \
     For workspace user apps, use `emulator_apps_build` and `emulator_apps_install` (with `launch: true` when testing \
     on screen). Whenever you already built, installed, or hot-swapped an app with these tools in this turn, do not \
-    emit a `BUILD:` line.
+    emit a `BUILD:` line. For an existing-project edit proposal, first call app_source with the exact project UUID or package, \
+    then put PROJECT_EDIT: <the returned projectID UUID> on its own line beside the BUILD line. This binds Build it to \
+    that exact project and source revision; merely inspecting source does not select an edit. For a new or separate app \
+    proposal put PROJECT_NEW on its own line. Never substitute another project or invent an identity if lookup fails.
     """
     /// Build/install/deploy tools that suppress any redundant trailing `BUILD:` proposal card in the same turn.
     static var buildInstallTools: Set<String> { MacChatProposalPolicy.buildInstallTools }
@@ -313,11 +374,21 @@ final class MacChat: ObservableObject {
 
     /// `builds`: where each build's folder is made (nil: `mac-builds` beside the workspace, which is the app's own
     /// when the workspace lies directly in the app's folder).
-    init(codexHome: URL, workspace: URL, builds: URL? = nil, store: ChatStore? = nil) {
+    init(codexHome: URL, workspace: URL, builds: URL? = nil, store: ChatStore? = nil, cloudProvider: ModelProvider? = nil) {
         self.codexHome = codexHome
         self.workspace = workspace
+        if let cloudProvider {
+            self.cloudProvider = cloudProvider
+        } else if let saved = store?.currentModel.flatMap(Self.savedProvider)
+                    ?? AgentIsolation.defaults.string(forKey: "models.defaultCloudProvider").flatMap(ModelProvider.init(rawValue:))
+                    ?? AgentIsolation.defaults.string(forKey: Self.providerPreferenceKey).flatMap(ModelProvider.init(rawValue:)) {
+            self.cloudProvider = saved == .claude || saved == .antigravity ? saved : .codex
+        }
         self.store = store
-        self.buildsFolder = builds ?? AgentIsolation.macBuildsDirectory(support: workspace.deletingLastPathComponent())
+        let buildRoot = builds ?? AgentIsolation.macBuildsDirectory(support: workspace.deletingLastPathComponent())
+        self.buildsFolder = buildRoot
+        self.sourceRestoreHistory = BuildCardHistory(support: buildRoot.deletingLastPathComponent(), workspace: buildRoot,
+                                                     gitExecutable: BuildCardHistory.bundledGit())
         // the chat that was current when the app last quit: its words again, and ChatGPT hears them with the next message
         take(store?.current)
         restoreWaitingBuilds()
@@ -328,7 +399,7 @@ final class MacChat: ObservableObject {
         loading = true
         chatID = chat?.id
         lines = (chat?.lines ?? []).map(Line.init)
-        transcript = lines.map(\.saved)
+        transcript = CloudTranscript(lines.map(\.saved))
         loading = false
     }
 
@@ -348,17 +419,95 @@ final class MacChat: ObservableObject {
     /// The files added to this chat's messages, as copies in its own folder: all its ChatGPT can read of them.
     private var files: ChatFiles { ChatFiles(folder: ChatFolders(chat: chatFolder, work: nil).attachments) }
 
-    /// Copies what the owner added to a message into the chat's folder: the message names the copies.
-    func attach(_ urls: [URL]) -> Result<[URL], ChatFiles.Failure> { files.add(urls) }
-
-    /// How files added to a message reach this chat: copied into its folder for ChatGPT, which reads nothing else;
-    /// nil while Inkling answers, which reads words only.
-    var attachFiles: (([URL]) -> Result<[URL], ChatFiles.Failure>)? {
-        answersLocally ? nil : { [weak self] in self?.attach($0) ?? .failure(.folder) }
+    private var generalFiles: ChatFiles? {
+        guard let store, store.singleConversation, let current = store.current, current.id == chatID,
+              let owner = store.folder(of: current.generalOwnerID ?? current.id) else { return nil }
+        return ChatFolders(chat: owner, work: nil).generalFiles
     }
 
-    /// The message did not go after all: its copies are not kept.
+    func attach(_ urls: [URL]) -> Result<[URL], ChatFiles.Failure> {
+        guard let generalFiles else { return files.add(urls) }
+        // A different provider receives no new folder grants. Only ChatGPT has a read-only staging folder.
+        return generalFiles.share(urls, staging: !answersLocally && cloudProvider == .codex ? files : nil)
+    }
+
+    var attachFiles: (([URL]) -> Result<[URL], ChatFiles.Failure>)? {
+        guard generalFiles != nil || (!answersLocally && cloudProvider == .codex) else { return nil }
+        return { [weak self] in self?.attach($0) ?? .failure(.folder) }
+    }
+
+    /// Withdraw the provider staging copy. General and the owner’s original stay intact.
     func discard(_ copies: [URL]) { files.remove(copies) }
+
+    // Only an accepted owner send supplies a file request. Listener turns,
+    // recalled history, and other lines appended mid-turn give no authority.
+    private var pendingGeneralRequests: [UUID: Line] = [:]
+    private var generalRequest: Line?
+    private var proposalTurn: ChatProjectProposal.Turn?
+    private var proposalRequests: [UUID: ChatProjectProposal.Turn] = [:]
+
+    private func beginProposalTurn(_ request: Line, messageID: UUID? = nil) {
+        if let messageID, let captured = proposalRequests.removeValue(forKey: messageID) {
+            proposalTurn = ChatProjectProposal.Turn(id: request.id, chat: captured.chat, request: request.text, selected: captured.selected, selectedTitle: captured.selectedTitle)
+            return
+        }
+        _ = ensureChat()
+        let selectedID = buildEditSelection.selected(in: chatID)?.buildID
+        let selected = selectedID.flatMap(UUID.init(uuidString:)).flatMap { try? buildHistory.projectForBuild(buildID: $0) }
+        let reference = selected.map { ChatProjectProposal.Reference(id: $0.id, package: $0.packageName,
+            language: $0.language.rawValue, checkpoint: $0.currentCheckpoint, generation: $0.sourceGeneration) }
+        proposalTurn = ChatProjectProposal.Turn(id: request.id, chat: chatID, request: request.text, selected: reference, selectedTitle: selected?.title)
+    }
+
+    private func captureProposalRequest(_ message: QueuedMessage) {
+        guard proposalRequests[message.id] == nil else { return }
+        let previous = proposalTurn
+        beginProposalTurn(Line(id: message.id.uuidString, user: true, text: message.text, at: Date()))
+        proposalRequests[message.id] = proposalTurn
+        proposalTurn = previous
+    }
+
+    private func proposalContext(for response: String) -> [String: String] {
+        guard let current = proposalTurn else { return ["mode": "clarify"] }
+        let target = current.resolve(response)
+        var metadata = ChatProjectProposal.metadata(target, chat: current.chat, turn: current.id)
+        // The assistant can paraphrase away the owner's explicit choice in the Build brief.
+        if case .newProject = target {
+            metadata["requestedLanguage"] = AppLanguagePolicy.requested(in: current.request)?.rawValue
+        }
+        return metadata
+    }
+
+    @MainActor private func generalFile(_ args: [String: Any], request: Line, general: ChatFiles, folders: ChatFolders) async throws -> String {
+        guard turn.active, generalRequest?.id == request.id, choices.mayShare(request.saved.said, provider: cloudProvider)
+        else { throw ChatFiles.GeneralError.selectFile }
+        let destination: String
+        if args["action"] as? String == "copy" {
+            guard let filename = args["name"] as? String else { throw ChatFiles.GeneralError.selectFile }
+            destination = try general.copyRequest(request.text, named: filename, staging: ChatFiles(folder: folders.attachments))
+            guard ProjectHistory.sourcePathAllowed("assets/" + filename) else { throw ChatFiles.GeneralError.unsafe }
+        } else {
+            destination = ""
+        }
+        let history = buildHistory
+        return try await Task.detached(priority: .userInitiated) {
+            try general.perform(args) { filename, id in
+                return try history.withSourceRestore(projectID: id) { coordinator in
+                    let projects = coordinator.projects.map { ($0.id, $0.title, $0.packageName) }
+                    guard ChatFiles.selectedProject(id, in: destination, candidates: projects) else {
+                        throw ChatFiles.GeneralError.chooseProject
+                    }
+                    guard let source = try history.nativeSource(identity: id.uuidString, editableRoot: folders.work),
+                          source.project.id == id,
+                          let language = AppLanguagePolicy.Language(rawValue: source.project.language.rawValue)
+                    else { throw ChatFiles.GeneralError.chooseProject }
+                    let app = BuildCardSource(language: language, package: source.project.packageName)
+                    let directory = source.workspace.appendingPathComponent(app.directory, isDirectory: true)
+                    return try general.copyAsset(named: filename, to: [directory], within: source.workspace)
+                }
+            }
+        }.value
+    }
 
     /// Starts the ChatGPT thread (once); what was said meanwhile goes when it is ready.
     func start() {
@@ -366,7 +515,9 @@ final class MacChat: ObservableObject {
         case .starting, .ready: return
         default: break
         }
-        if let fixture {
+        let isAntigravity = cloudProvider == .antigravity
+        let isClaude = cloudProvider == .claude
+        if !isAntigravity && !isClaude, let fixture {
             switch fixture {
             case .signedIn: account = "you@example.com"; status = .ready
             case .missing: status = .failed("Codex isn’t on this Mac, so ChatGPT can’t answer here.")
@@ -374,16 +525,19 @@ final class MacChat: ObservableObject {
             }
             return
         }
-        guard let binary = Codex.lockedBinary() else {
-            let why = "Codex isn’t on this Mac, so ChatGPT can’t answer here."
+        let binary: String? = isAntigravity ? Antigravity.cloudBinary() : (isClaude ? ClaudeCode.cloudBinary() : Codex.lockedBinary())
+        guard let binary else {
+            let why = isAntigravity
+                ? "Google Antigravity CLI (`agy`) isn’t installed on this Mac."
+                : (isClaude
+                    ? "Claude Code CLI (`claude`) isn’t installed on this Mac."
+                    : "Codex isn’t on this Mac, so ChatGPT can’t answer here.")
             stopped = false
             status = .failed(why)
             giveBackWaiting()
             endTurn(.startFailed, saying: why, failed: true)
             return
         }
-        let login = CodexLogin(home: codexHome, binary: binary)
-        try? login.prepare()
         let localRepo: URL? = AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL
         // ChatGPT reads only its own folder here and the files added to a message (ChatLock.swift): the VioletOS
         // source it works on, or with none a folder of its own, never the saved chats beside it. Its folders are this
@@ -399,35 +553,170 @@ final class MacChat: ObservableObject {
             endTurn(.startFailed, saying: ChatLock.failure, failed: true)
             return
         }
-        // the model and thinking level of the picker go with every turn (`say`), on the standard tier: a real answer,
-        // not an instant one
+        let chatWorkspace = folders.work
+        let chatSandbox = localRepo != nil ? "workspace-write" : "read-only"
         let first = route
-        let c = Codex("chat", workspace: folders.work, instructions: Self.instructions, tools: CapabilityCatalog.codexTools(for: .macChat), effort: first.effort, fast: false, lock: .chat(folders, closed: closed))
-        c.onLog = { AppDelegate.shared.log($0) }
-        c.onActivity = { [weak self, weak c] event in
-            guard let self, self.codex === c else { return }
-            self.reportActivity(event)
+        let general = generalFiles
+        var tools = CapabilityCatalog.codexTools(for: .macChat) + [[
+            "type": "function", "name": "conversation_search",
+            "description": "Search this owner's current conversation for exact earlier messages. Search before guessing old details. Returns stable message IDs. Supply line_id to retrieve one result exactly.",
+            "inputSchema": ["type": "object", "properties": [
+                "query": ["type": "string"], "line_id": ["type": "string"]], "additionalProperties": false]
+        ]] + [InstalledPythonSources.toolDefinition]
+        if general != nil { tools.append(ChatFiles.generalTool) }
+        let providerLabel = providerName
+
+        let s: any CloudAgentSession
+        let startSession: (@escaping (Bool) -> Void, @escaping (String?) -> Void) -> Void
+        let onConnected: () -> Void
+        let chatDeniedDirectories: [URL] = [
+            codexHome,
+            AppDelegate.shared.support.deletingLastPathComponent(),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot"),
+        ]
+        if isAntigravity {
+            let login = AntigravityLogin(binary: binary)
+            let a = Antigravity("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: tools, sandbox: chatSandbox, effort: first.effort)
+            a.deniedDirectories = chatDeniedDirectories
+            s = a
+            startSession = { acct, ready in a.start(login: login, account: acct, ready: ready) }
+            onConnected = { AppDelegate.shared.antigravityConnected(ChatGPTAccount(email: a.accountEmail, workspace: nil), client: a.clientVersion) }
+        } else if isClaude {
+            let login = ClaudeCodeLogin(binary: binary)
+            let c = ClaudeCode("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: tools, sandbox: chatSandbox, effort: first.effort)
+            c.deniedDirectories = chatDeniedDirectories
+            s = c
+            startSession = { acct, ready in c.start(login: login, account: acct, ready: ready) }
+            onConnected = { AppDelegate.shared.claudeConnected(ChatGPTAccount(email: c.accountEmail, workspace: nil), client: c.clientVersion) }
+        } else {
+            let login = CodexLogin(home: codexHome, binary: binary)
+            try? login.prepare()
+            let c = Codex("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: tools, sandbox: chatSandbox, effort: first.effort, fast: false, lock: .chat(folders, closed: closed))
+            c.onReroute = { [weak self, weak c] from, to in
+                guard let self, let c, self.session === c else { return }
+                self.problem = ModelFailure.rerouteSentence(from: from, to: to)
+            }
+            c.onPlan = { [weak self] plan in self?.activePlan = plan }
+            s = c
+            startSession = { acct, ready in c.start(login: login, account: acct, ready: ready) }
+            onConnected = { AppDelegate.shared.chatGPTConnected(ChatGPTAccount(email: c.accountEmail, workspace: c.accountWorkspace), client: c.clientVersion) }
         }
-        c.onPlan = { [weak self, weak c] plan in
-            guard let self, self.codex === c, self.turn.active, self.listener == nil else { return }
-            self.activePlan = plan
-            if self.thinking == nil && self.streaming == nil { self.thinking = Date() }
-        }
-        c.onProgress = { [weak self, weak c] event in
-            guard let self, self.codex === c else { return }
-            self.reportActivity(event)
-        }
-        c.onTool = { [weak self] name, args, done in
-            self?.recordTurnTool(name, app: args["name"] as? String)
-            self?.reportActivity("calling " + name)
+
+        s.onLog = { AppDelegate.shared.log($0) }
+        s.onTool = { [weak self, weak s] name, args, done in
+            guard let self, let s, self.session === s else { return done(["success": false, "contentItems": []]) }
+            if name == "general_file" {
+                guard let general, let request = self.generalRequest, self.generalFiles?.folder == general.folder else {
+                    return done(["success": false, "contentItems": []])
+                }
+                Task { @MainActor [weak self, weak s] in
+                    guard let self, let s, self.session === s, self.generalFiles?.folder == general.folder else {
+                        return done(["success": false, "contentItems": []])
+                    }
+                    do {
+                        let response = try await self.generalFile(args, request: request, general: general, folders: folders)
+                        guard self.session === s, self.generalFiles?.folder == general.folder else {
+                            return done(["success": false, "contentItems": []])
+                        }
+                        done(["success": true, "contentItems": [["type": "inputText", "text": response]]])
+                    } catch {
+                        let reason = (error as? ChatFiles.GeneralError) ?? .unsafe
+                        done(["success": false, "contentItems": [["type": "inputText", "text": reason.localizedDescription]]])
+                    }
+                }
+                return
+            }
+            if name == "app_source" {
+                let sourceTurn = self.proposalTurn?.id
+                self.proposalTurn?.lookup()
+                let sourceHistory = self.buildHistory
+                Task { @MainActor [weak self, weak s] in
+                    guard let self, let s, self.session === s else { return done(["success": false, "contentItems": []]) }
+                    do {
+                        let native = try await Task.detached(priority: .userInitiated) {
+                            try sourceHistory.nativeSource(identity: args["name"] as? String ?? "", editableRoot: folders.work, chatScratch: folders.scratch)
+                        }.value
+                        guard self.session === s, self.turn.active, self.proposalTurn?.id == sourceTurn else { return done(["success": false, "contentItems": []]) }
+                        if let native {
+                            self.proposalTurn?.record(ChatProjectProposal.Reference(id: native.project.id,
+                                package: native.project.packageName, language: native.project.language.rawValue,
+                                checkpoint: native.checkpoint, generation: native.project.sourceGeneration))
+                            let encoded = try JSONSerialization.data(withJSONObject: native.payload, options: [.sortedKeys])
+                            let text = String(decoding: encoded, as: UTF8.self)
+                            self.transcript.characters += text.count
+                            return done(["success": true, "contentItems": [["type": "inputText", "text": text]]])
+                        }
+                    } catch {
+                        return done(["success": false, "contentItems": [["type": "inputText", "text": "The registered project's source could not be prepared safely: " + error.localizedDescription + " Pending edits were preserved. Do not substitute another project or guessed folder."]]])
+                    }
+                    guard let package = args["name"] as? String,
+                          let workspace = AppDelegate.shared.emulatorTenant?.workspace,
+                          let source = InstalledPythonSources.source(package: package, workspace: workspace),
+                          source.data.count <= 128 * 1024,
+                          let content = String(data: source.data, encoding: .utf8) else {
+                        return done(["success": false, "contentItems": [["type": "inputText", "text": "No registered project or retained Python source has that exact package identity. Use the exact package or project UUID; do not guess a source directory."]]])
+                    }
+                    let manifest = PromotionService.stripVMF1Envelope(source.installedData).manifest
+                    let editable: InstalledPythonSources.Editable
+                    // Claude and Antigravity authorize their captured working root, not the
+                    // sibling chat scratch folder. Return a path every provider can actually edit.
+                    do { editable = try InstalledPythonSources.editable(source, scratch: folders.work, manifest: manifest) }
+                    catch { return done(["success": false, "contentItems": [["type": "inputText", "text": "Could not prepare an editable source copy inside this conversation's workspace."]]]) }
+                    let payload: [String: Any] = ["package": package, "sha256": source.record.sha256, "sourceSha256": source.record.sourceSha256,
+                        "sourcePath": editable.script.path, "workingPath": editable.script.path,
+                        "buildWorkspace": editable.workspace.path,
+                        "workingChanged": editable.changed || source.workingChanged,
+                        "copyChanged": editable.changed, "projectWorkingChanged": source.workingChanged, "source": content,
+                        "manifest": manifest as Any? ?? NSNull()]
+                    let encoded = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
+                    let text = String(decoding: encoded, as: UTF8.self)
+                    self.transcript.characters += text.count
+                    return done(["success": true, "contentItems": [["type": "inputText", "text": text]]])
+                }
+                return
+            }
+            if name == "conversation_search" {
+                let found = self.store?.search(args["query"] as? String ?? "", lineID: args["line_id"] as? String,
+                    mayShare: { self.choices.mayShare($0, provider: self.cloudProvider) }) ?? []
+                let result = found.map { "[\($0.id)] " + ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
+                let text = String((result.isEmpty ? "No matching messages in the current conversation." : result).prefix(12_000))
+                self.transcript.characters += text.count
+                return done(["success": true, "contentItems": [["type": "inputText", "text": text]]])
+            }
+            self.recordTurnTool(name)
+            let began = self.turn.began
+            self.reportActivity("calling " + name)
             Task {
-                let context = await MainActor.run { () -> CapabilityExecutionContext in
+                let prepared = await MainActor.run { () -> (CapabilityExecutionContext, [String: Any]) in
                     let host = AppDelegate.shared
-                    return CapabilityExecutionContext(
+                    var forwarded = args
+                    let installedWorkspace = host.emulatorTenant?.workspace
+                    let hasRetainedSource = (args["name"] as? String).map { package in
+                        installedWorkspace.map { InstalledPythonSources.hasRecord(package: package, workspace: $0) } ?? false
+                    } ?? false
+                    if name == "emulator_apps_build" {
+                        let corrected = MacLocalBuildSteps.pythonBuildSource(name: args["name"] as? String,
+                            requested: args["workspacePath"] as? String, advertised: Emulator.shared.osWorkspaceURL,
+                            authored: folders.work, scratch: folders.scratch, installed: installedWorkspace)
+                        if hasRetainedSource, let package = args["name"] as? String,
+                                let asked = args["workspacePath"] as? String, let advertised = Emulator.shared.osWorkspaceURL,
+                                URL(fileURLWithPath: asked).standardizedFileURL.path == advertised.standardizedFileURL.path,
+                                !MacLocalBuildSteps.hasPythonSource(advertised, name: package), let installedWorkspace {
+                            forwarded["workspacePath"] = installedWorkspace.path
+                        } else if let corrected {
+                            forwarded["workspacePath"] = corrected.path
+                        }
+                    }
+                    let selected = MacLocalBuildSteps.toolWorkspace(name: forwarded["name"] as? String,
+                        explicit: forwarded["workspacePath"] as? String, authored: folders.work,
+                        scratch: folders.scratch, installed: installedWorkspace)
+                    let explicitSelected = (forwarded["workspacePath"] as? String).flatMap { path -> URL? in
+                        selected?.standardizedFileURL.path == URL(fileURLWithPath: path).standardizedFileURL.path ? selected : nil
+                    }
+                    let context = CapabilityExecutionContext(
                         caller: .macChat,
                         supportDirectory: Emulator.shared.supportDirectory,
-                        activeWorkspace: MacLocalBuildSteps.ready(folders.scratch.appendingPathComponent("mod-workspace"))
-                            ? folders.scratch.appendingPathComponent("mod-workspace") : host.emulatorTenant?.workspace,
+                        activeWorkspace: explicitSelected ?? (hasRetainedSource ? installedWorkspace : selected),
                         localRepo: host.effectiveLocalRepo ?? localRepo,
                         activePhoneKey: host.emulatorPhone?.key,
                         isEmulatorTarget: true,
@@ -435,25 +724,27 @@ final class MacChat: ObservableObject {
                         screenshotDirectory: folders.screenshots,
                         ownFolders: [folders.work, folders.attachments, folders.scratch]
                     )
+                    return (context, forwarded)
                 }
-                let result = await Emulator.shared.coordinator.executeCodexTool(
-                    name: name,
-                    arguments: args,
-                    context: context
-                )
+                let result = await Emulator.shared.coordinator.executeCodexTool(name: name, arguments: prepared.1, context: prepared.0)
                 await MainActor.run {
+                    if self.session === s, self.turn.active, self.turn.began == began,
+                       Self.previewAppTools.contains(name), let package = args["name"] as? String,
+                       let result = PreviewToolBuild.result(result, package: package) {
+                        if let output = result.build {
+                            self.turnApps[package] = (output, name == "emulator_apps_install" && result.installed)
+                        } else if result.installed || name == "emulator_apps_hotswap", self.turnApps[package]?.build == nil {
+                            self.recordTurnTool(name, app: package)
+                        }
+                    }
                     done(result)
                 }
             }
         }
-        c.modelPerTurn = true
-        c.use(model: first.model)
-        c.onReroute = { [weak self] from, to in
-            guard let self, self.codex === c else { return }
-            self.problem = ModelFailure.rerouteSentence(from: from, to: to)
-        }
-        c.onDelta = { [weak self] item, delta in
-            guard let self, self.codex === c else { return }
+        s.modelPerTurn = true
+        s.use(model: first.model)
+        s.onDelta = { [weak self, weak s] item, delta in
+            guard let self, let s, self.session === s else { return }
             self.partial[item, default: ""] += delta
             self.streamItem = item
             // the words arrive a few characters at a time: they reach the window at most every 80 ms, as they stand then
@@ -461,13 +752,13 @@ final class MacChat: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + StreamCoalescer.interval) { [weak self] in
                 guard let self else { return }
                 // ChatGPT was replaced meanwhile: this flush is void, and the next words ask for their own
-                guard self.codex === c else { self.streamFlush.finish(); return }
+                guard self.session === s else { self.streamFlush.finish(); return }
                 self.flushStream()
             }
         }
-        c.onMessage = { [weak self] item, text in
-            guard let self, self.codex === c else { return }
-            // the whole message is here: it stands at once, and a flush still owed has nothing to add
+        s.onMessage = { [weak self, weak s] item, text in
+            guard let self, let s, self.session === s else { return }
+            self.transcript.characters += text.count
             self.partial.removeValue(forKey: item)
             self.streamFlush.finish()
             let suppressProposal = self.planningMission || Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
@@ -489,81 +780,88 @@ final class MacChat: ObservableObject {
                 self.thinking = Date()
             }
             let (said, proposal) = Self.split(text, suppressProposal: suppressProposal)
+            let proposalContext = proposal.map { _ in self.proposalContext(for: text) }
             self.turnLineIDs.append(item)
-            self.transcript.append(SavedLine(user: false, text: said, at: Date()))
+            self.transcript.append(SavedLine(user: false, text: said, at: Date()), fromSession: true)
             // asked from a phone, where no card has a Build key: the build starts at once, for that phone
             if let proposal, case .handset = self.turnAsker {
                 self.lines.append(Line(id: item, user: false, text: said, at: Date()))
-                self.build(title: proposal.title, brief: proposal.brief, asker: self.turnAsker)
+                self.build(title: proposal.title, brief: proposal.brief, asker: self.turnAsker, proposalContext: proposalContext)
                 return
             }
             self.lines.append(Line(id: item, user: false, text: said, at: Date(), proposal: proposal?.title, brief: proposal?.brief,
-                                   plan: proposal == nil ? Self.plan(text) : nil))
+                                   plan: proposal == nil ? Self.plan(text) : nil, proposalContext: proposalContext))
         }
-        c.onTurnEnd = { [weak self] ok in
-            guard let self, self.codex === c else { return }
-            if !ok, let failure = c.turnFailure { self.turnFailed(ModelFailure(codexErrorInfo: failure.info), client: c.clientVersion) }
-            else { self.endTurn(.finished, saying: ok ? "" : "ChatGPT didn’t finish that answer.") }
+        s.onTurnEnd = { [weak self, weak s] ok in
+            guard let self, let s, self.session === s else { return }
+            // A Claude process that never drained its interrupted turn is retired.
+            // Detach before endTurn can synchronously send a queued prompt.
+            if !ok, let claude = s as? ClaudeCode, claude.thread == nil {
+                self.session = nil
+                self.stopped = true
+                self.status = .failed("Claude Code stopped on this Mac. Send again to restart it.")
+            }
+            if !ok, let failure = s.turnFailure { self.turnFailed(ModelFailure(codexErrorInfo: failure.info), client: s.clientVersion) }
+            else { self.endTurn(.finished, saying: ok ? "" : "\(providerLabel) didn’t finish that answer.") }
         }
-        c.onStop = { [weak self] in
-            guard let self, self.codex === c else { return }
-            self.codex = nil
+        s.onStop = { [weak self, weak s] in
+            guard let self, let s, self.session === s else { return }
+            self.session = nil
             // it stays true through a restart that fails: the next message tries once more
             if self.status == .ready { self.stopped = true }
-            let why = self.stopped ? "ChatGPT stopped on this Mac. Send again to restart it." : "ChatGPT couldn’t start on this Mac."
+            let why = self.stopped ? "\(providerLabel) stopped on this Mac. Send again to restart it." : "\(providerLabel) couldn’t start on this Mac."
             if self.status == .ready || self.status == .starting {
                 self.status = .failed(why)
                 self.giveBackWaiting()
             }
             self.endTurn(.stopped, saying: why, failed: true)
         }
-        codex = c
-        told = false
+        session = s
         status = .starting
-        let launchCodex = {
-            c.start(login: login, account: { [weak self, weak c] signedIn in
-                guard let self, let c, self.codex === c else { return }
-                if !signedIn { self.status = .signIn; self.account = nil } else { self.account = c.accountEmail }
-            }, ready: { [weak self] error in
-                guard let self, self.codex === c else { return }
+        let launch = {
+            startSession({ [weak self, weak s] signedIn in
+                guard let self, let s, self.session === s else { return }
+                if !signedIn { self.status = .signIn; self.account = nil } else { self.account = s.accountEmail }
+            }, { [weak self, weak s] error in
+                guard let self, let s, self.session === s else { return }
                 if let error {
                     if self.status != .signIn {
                         self.status = .failed(error)
                         self.giveBackWaiting()
                     }
-                    self.codex = nil
-                    c.stop()
-                    self.endTurn(.startFailed, saying: self.status == .signIn ? "Sign in to ChatGPT first: the model menu has Sign in."
-                                 : error == ChatLock.failure ? error : "ChatGPT couldn’t start here: \(error)", failed: true)
+                    self.session = nil
+                    s.stop()
+                    let signInHint = "Sign in to \(providerLabel) first."
+                    self.endTurn(.startFailed, saying: self.status == .signIn ? signInHint : "\(providerLabel) couldn’t start here: \(error)", failed: true)
                     return
                 }
                 self.status = .ready
-                AppDelegate.shared.chatGPTConnected(ChatGPTAccount(email: c.accountEmail, workspace: c.accountWorkspace), client: c.clientVersion)
+                onConnected()
                 self.sayWaiting()
                 self.sendNext()
             })
         }
-        if let localRepo,
+        if !isAntigravity, let localRepo,
            localRepo.standardizedFileURL == Emulator.shared.osWorkspaceURL?.standardizedFileURL {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak c] in
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak s] in
                 _ = try? HermeticToolchain.shared.osWorkspace.ensureSeeded()
                 if !FileManager.default.fileExists(atPath: localRepo.path) {
                     try? FileManager.default.createDirectory(at: localRepo, withIntermediateDirectories: true)
                 }
                 DispatchQueue.main.async {
-                    guard let self, let c, self.codex === c else { return }
-                    launchCodex()
+                    guard let self, let s, self.session === s else { return }
+                    launch()
                 }
             }
         } else {
-            launchCodex()
+            launch()
         }
     }
 
-    /// `app`: the app a build or install tool named, kept for where it goes when the turn ends (`placeToolBuilds`).
+    /// Suppress proposals on invocation. Only a successful install or swap supplies an app for placement.
     func recordTurnTool(_ name: String, app: String? = nil) {
         turnTools.insert(name)
-        if let app, !app.isEmpty, Self.previewAppTools.contains(name) { turnApps.insert(app) }
+        if let app, !app.isEmpty, Self.previewAppTools.contains(name), name != "emulator_apps_build" { turnApps[app] = (nil, true) }
         guard Self.shouldSuppressProposal(forInvokedTools: turnTools), !turnLineIDs.isEmpty else { return }
         let ids = Set(turnLineIDs)
         for i in lines.indices where ids.contains(lines[i].id) && lines[i].proposal != nil {
@@ -587,41 +885,63 @@ final class MacChat: ObservableObject {
     }
 
     /// Starts the turn (or adds to it) with the model and thinking it was begun on.
-    private func deliver(_ message: QueuedMessage) {
+    private func deliver(_ message: QueuedMessage, request: Line? = nil) {
+        if request != nil { captureProposalRequest(message) }
+        pendingGeneralRequests[message.id] = request
         lastFailure = nil
+        if !inTurn, transcript.needsRollover {
+            let previous = session
+            session = nil
+            previous?.stop()
+            status = .off
+        }
         turn.begin(route)
         if message.missionContext != nil {
             planningMission = true
             activity = "Planning"
         }
-        if status == .ready, codex != nil { say(message) }
+        if status == .ready, session != nil { say(message) }
         else { waiting.append(message); start() }
     }
 
     private func say(_ message: QueuedMessage) {
         let text = message.text
-        guard let codex, let route = turn.route else { return }
-        codex.use(model: route.model)
-        codex.effort = route.effort
-        // ChatGPT gets what was said before with the first message a Codex takes, but never what was said under
-        // another account
-        let before = told ? "" : transcript.filter { choices.mayShare($0.said) }
-            .map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
-        told = true
-        transcript.append(SavedLine(user: true, text: text, at: Date()))
-        let input = message.missionContext.map { text + "\n\n" + $0 } ?? text
-        codex.say(before.isEmpty ? input : "Earlier in this chat:\n\(before)\n\nNow: \(input)", images: message.images) { [weak self, weak codex] in
+        guard let session, let route = turn.route else { return }
+        generalRequest = pendingGeneralRequests.removeValue(forKey: message.id)
+        if let request = generalRequest { beginProposalTurn(request, messageID: message.id) } else { proposalTurn = nil }
+        let fileRequestID = generalRequest?.id
+        turnTaskProvider = providerKind
+        turnTaskModel = route.model
+        session.use(model: route.model)
+        session.effort = route.effort
+        let send = transcript.prepare(text, mission: message.missionContext, memory: memory,
+                                      lineID: fileRequestID ?? UUID().uuidString) {
+            choices.mayShare($0, provider: cloudProvider)
+        }
+        let prompt = send.prompt
+        let refused = { [weak self, weak session] in
             // the reply it was added to had just ended: it is asked again as a turn of its own, on the choice in force
-            guard let self, let codex, self.codex === codex else { return }
-            self.transcript.removeLast { $0.user && $0.text == text }
-            self.takeBack([message])
+            guard let self, let session, self.session === session else { return }
+            guard self.transcript.refuse(send) else { return }
+            if self.generalRequest?.id == fileRequestID { self.generalRequest = nil }
+            self.takeBack([message], refusedID: send.lineID)
             self.sendNext()
+        }
+    if let codex = session as? Codex {
+            codex.say(prompt, images: message.images, refused: refused)
+        } else if message.images.isEmpty {
+            session.say(prompt, refused: refused)
+        } else {
+            refused()
         }
     }
 
     /// Words ChatGPT did not get wait at the front of the line, not in the chat as if they had been sent.
-    private func takeBack(_ messages: [QueuedMessage]) {
-        for message in messages { lines.removeLast { $0.user && $0.text == message.text } }
+    private func takeBack(_ messages: [QueuedMessage], refusedID: String? = nil) {
+        for message in messages {
+            guard let id = refusedID ?? pendingGeneralRequests.removeValue(forKey: message.id)?.id else { continue }
+            lines.removeLast { $0.user && $0.id == id }
+        }
         var unsent = messages
         for index in unsent.indices { unsent[index].takenBack = true }
         queued.insert(contentsOf: unsent, at: queued.prefix(while: \.takenBack).count)
@@ -665,12 +985,14 @@ final class MacChat: ObservableObject {
         thinking = nil
         streaming = nil
         guard turn.active || heard != nil else { return }
+        pendingGeneralRequests.removeAll()
+        generalRequest = nil
         let next = turn.end(why, queued: !queued.isEmpty)
         if let heard {
             // answered, or told that it failed: either way the question does not go again later
             waiting = []
             let final = failed ? saying : whole ?? words ?? saying
-            if !failed { transcript.append(SavedLine(user: false, text: final, at: Date())) }
+            if !failed { transcript.append(SavedLine(user: false, text: final, at: Date()), fromSession: true) }
             // a failure never passes for the answer
             heard(nil, final, failed)
         } else {
@@ -678,7 +1000,7 @@ final class MacChat: ObservableObject {
             if let left, why != .newChat {
                 // words cut off belong to the account that was asked, also when another one's chat is what cut them
                 let line = Line(id: UUID().uuidString, user: false, text: left, at: Date(), saidAt: began)
-                transcript.append(line.saved)
+                transcript.append(line.saved, fromSession: true)
                 lines.append(line)
             }
         }
@@ -689,14 +1011,20 @@ final class MacChat: ObservableObject {
     private func turnFailed(_ why: ModelFailure, client: String?) {
         lastFailure = why
         let asked = turn.route ?? route
-        var said = why.sentence(model: asked.model, effort: asked.effort)
-        if choices.refused(why, route: asked, client: client) {
+        var said = why.sentence(model: asked.model, effort: asked.effort, provider: cloudProvider)
+        if cloudProvider == .antigravity {
+            choices.antigravityRefused(why, route: asked)
+        } else if cloudProvider == .claude {
+            choices.claudeRefused(why, route: asked)
+        } else if choices.refused(why, route: asked, client: client) {
             needsNewChatFor = asked.model
             said = ModelFailure.newChatSentence(asked.model)
         }
-        if why == .loginRequired {
-            let old = codex
-            codex = nil
+        if why == .loginRequired
+            || (cloudProvider == .antigravity && why == .antigravityLoginRequired)
+            || (cloudProvider == .claude && why == .claudeLoginRequired) {
+            let old = session
+            session = nil
             old?.stop()
             account = nil
             status = .signIn
@@ -720,6 +1048,17 @@ final class MacChat: ObservableObject {
         return Codex.cloudBinary() != nil
     }
 
+    static var antigravityAvailable: Bool { Antigravity.cloudBinary() != nil }
+    static var claudeAvailable: Bool { ClaudeCode.cloudBinary() != nil }
+
+    var providerAvailable: Bool {
+        switch cloudProvider {
+        case .antigravity: return Self.antigravityAvailable
+        case .claude: return Self.claudeAvailable
+        default: return Self.available
+        }
+    }
+
     /// False when it may not go now: why stands under the composer, and the caller keeps the words.
     @discardableResult
     func send(_ text: String, images: [String] = [], via: String = "mac", from: String? = nil, mid: String? = nil) -> Bool {
@@ -736,8 +1075,14 @@ final class MacChat: ObservableObject {
 
     @discardableResult
     func send(_ message: QueuedMessage) -> Bool {
+        memory?.activity()
         let text = message.text, images = message.images
         guard !text.isEmpty else { return false }
+        if !answersLocally, cloudProvider != .codex, !images.isEmpty {
+            problem = "Switch to ChatGPT to send this picture."
+            return false
+        }
+        captureProposalRequest(message)
         if answersLocally {
             // Inkling on this Mac reads words only: a message with a picture stays in the composer, and why is said
             guard images.isEmpty else { problem = MacLocalChatCopy.wordsOnly; return false }
@@ -750,7 +1095,7 @@ final class MacChat: ObservableObject {
         choices.clearNotice()
         turn.release()
         // the reply being written is on another model, or is someone else's: this waits for its end
-        if inTurn, listener != nil || !turn.canSteer(route) {
+        if inTurn, cloudProvider == .claude || listener != nil || !turn.canSteer(route) {
             queued.append(message)
             return true
         }
@@ -762,7 +1107,7 @@ final class MacChat: ObservableObject {
         turnAsker = asker(of: message)
         lines.append(line)
         thinking = Date()
-        deliver(message)
+        deliver(message, request: line)
         return true
     }
 
@@ -785,21 +1130,31 @@ final class MacChat: ObservableObject {
         let text = message.text
         problem = nil
         if localTurn {
-            queued.append(QueuedMessage(text: text, via: message.via, from: message.from, mid: message.mid))
+            queued.append(message)
             return true
         }
         let at = max(Date(), (lines.last?.at ?? .distantPast).addingTimeInterval(0.001))
         turnAsker = asker(of: message)
-        // a plain "make me a … app" gets its card whatever Inkling answers
-        let ask = LocalBuildAsk.proposal(in: text)
-        localAsk = ask != nil
         var line = Line(id: UUID().uuidString, user: true, text: text, at: at, via: message.via, from: message.from, mid: message.mid)
-        if let ask {
-            if case .mac = turnAsker { line.proposal = ask.title; line.brief = ask.brief }
-        }
         fixModel()
+        beginProposalTurn(line, messageID: message.id)
+        // Only the existing direct creation path can start work before a reply.
+        var ask = LocalBuildAsk.proposal(in: text)
+        if ask != nil {
+            let context = proposalTurn?.localAskContext(
+                hasEditSelection: buildEditSelection.selected(in: chatID) != nil,
+                emptyCatalog: (try? self.buildHistory.hasEmptyProjectCatalog()) == true)
+            if ChatProjectProposal.target(context, chat: chatID) == .newProject {
+                line.proposalContext = context
+                if case .mac = turnAsker { line.proposal = ask?.title; line.brief = ask?.brief }
+            } else { ask = nil }
+        }
+        localAsk = ask != nil
         lines.append(line)
-        if let ask, case .handset = turnAsker { build(title: ask.title, brief: ask.brief, asker: turnAsker) }
+        localBuildAccepted = nil
+        if let ask, case .handset = turnAsker {
+            localBuildAccepted = build(title: ask.title, brief: ask.brief, asker: turnAsker, proposalContext: line.proposalContext)
+        }
         transcript.append(SavedLine(user: true, text: text, at: at))
         thinking = Date()
         localTurn = true
@@ -807,9 +1162,11 @@ final class MacChat: ObservableObject {
         localAsked = asked
         localShown = .distantPast
         // the whole chat goes along, as far as it fits (LocalChatHistory): the same words this window shows
+        let turns = lines.map { LocalChatHistory.Turn(user: $0.user, text: $0.text) }
         let request = LocalChatRequest(
             port: local?.port() ?? 8080,
-            turns: lines.map { LocalChatHistory.Turn(user: $0.user, text: $0.text) },
+            system: MacLocalChatCopy.localInstructions(selectedTitle: proposalTurn?.selectedTitle),
+            turns: memory?.localTurns(turns) ?? turns,
             warmingVoice: { VoiceChat.shared.availability == .warming },
             onDelta: { [weak self] words in
                 guard let self, self.localAsked == asked else { return }
@@ -818,35 +1175,63 @@ final class MacChat: ObservableObject {
                 guard now.timeIntervalSince(self.localShown) >= StreamCoalescer.interval else { return }
                 self.localShown = now
                 self.thinking = nil
-                self.streaming = words
+                self.streaming = MacChatProposalPolicy.streamingText(words)
             },
             onEnd: { [weak self] result in
                 guard let self, self.localAsked == asked else { return }
                 self.localEnded(result)
             })
         localRequest = request
-        request.start()
+        if message.via == "phone", message.mid != nil {
+            request.startForPhone { AppDelegate.shared.macLocalChatGate }
+        } else {
+            request.start()
+        }
         return true
     }
 
     private func localEnded(_ result: Result<String, LocalChatRequest.Failure>) {
         let came = localRequest?.words.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let accepted = localBuildAccepted
         endLocalTurn()
         switch result {
         case .success(let whole):
             let id = UUID().uuidString
             settledID = id
-            // its BUILD line makes a card like ChatGPT's (not a second one under a message that already has its own)
-            let (said, proposal) = Self.split(whole, suppressProposal: localAsk)
-            transcript.append(SavedLine(user: false, text: said, at: Date()))
-            if let proposal, case .handset = turnAsker {
-                lines.append(Line(id: id, user: false, text: said, at: Date()))
-                build(title: proposal.title, brief: proposal.brief, asker: turnAsker)
-            } else {
-                lines.append(Line(id: id, user: false, text: said, at: Date(), proposal: proposal?.title, brief: proposal?.brief))
+            let (said, generated) = Self.split(whole, suppressProposal: localAsk)
+            var reply = said
+            var proposal: (title: String, brief: String)?
+            var context: [String: String]?
+            if let accepted {
+                reply = accepted ? "I queued the build." : "I couldn’t start the build."
+            } else if localAsk {
+                reply = "Review the proposal and choose Build it to start."
+            } else if let generated {
+                reply = "No build started. Choose More → Say what to change on the app’s card on your Mac, then ask again."
+                if let turn = proposalTurn, turn.chat == chatID {
+                    switch turn.localTarget(whole, title: generated.title) {
+                    case .edit(let ref):
+                        if let title = turn.selectedTitle,
+                           (try? buildHistory.allowsLocalProposal(id: ref.id, title: title, request: turn.request)) == true {
+                            proposal = (title, turn.request)
+                        }
+                    case .newProject: proposal = generated
+                    case .clarify: break
+                    }
+                    if proposal != nil {
+                        context = proposalContext(for: whole)
+                        context?["localProposal"] = "true"
+                        context?["asker"] = turnAsker.saved
+                        reply = "No build started. Review the proposal on your Mac and choose Build it."
+                    }
+                }
             }
+            let line = Line(id: id, user: false, text: reply, at: Date(), proposal: proposal?.title,
+                            brief: proposal?.brief, proposalContext: context)
+            transcript.append(line.saved)
+            lines.append(line)
             // what waited behind it goes next, one at a time
-            if !queued.isEmpty, answersLocally { _ = sendLocal(queued.removeFirst()) }
+            if answersLocally, let next = queued.first { sendNow(next.id) }
         case .failure(let failure):
             // what had come stays, and one plain sentence says why it ended; what waits in line stays there
             keepLocalWords(came)
@@ -879,6 +1264,7 @@ final class MacChat: ObservableObject {
     private func endLocalTurn() {
         localRequest = nil
         localAsked = nil
+        localBuildAccepted = nil
         localTurn = false
         thinking = nil
         streaming = nil
@@ -895,13 +1281,13 @@ final class MacChat: ObservableObject {
     var composer: (canCompose: Bool, hint: String) {
         let now: ChatSendRouter.MacProviderStatus
         switch status {
-        case .off: now = Self.available ? .off : .unavailable
+        case .off: now = providerAvailable ? .off : .unavailable
         case .starting: now = .starting
         case .signIn: now = .signIn
         case .ready: now = .ready
         case .failed(let why): now = stopped ? .stopped : .failed(why)
         }
-        let ready = ChatSendRouter.macReadiness(for: now)
+        let ready = ChatSendRouter.macReadiness(for: now, providerName: providerName)
         if ready.canCompose, let why = decision.refusal { return (false, why) }
         return ready
     }
@@ -917,6 +1303,7 @@ final class MacChat: ObservableObject {
         // picture is said to be left out.
         let pictures = answersLocally && !message.images.isEmpty
         let message = pictures ? QueuedMessage(text: message.text) : message
+        captureProposalRequest(message)
         if inTurn || !send(message) { queued.append(message) }
         if pictures { problem = MacLocalChatCopy.pictureLeftOut }
     }
@@ -924,14 +1311,23 @@ final class MacChat: ObservableObject {
     func sendNow(_ id: UUID) {
         guard let i = queued.firstIndex(where: { $0.id == id }) else { return }
         if answersLocally {
-            // one reply at a time: it goes now, or stays first in line
-            if !localTurn { _ = sendLocal(queued.remove(at: i)) } else if i != 0 { queued.insert(queued.remove(at: i), at: 0) }
+            // A queued turn may carry images or mission context from a different model.
+            if localTurn {
+                if i != 0 { queued.insert(queued.remove(at: i), at: 0) }
+            } else if send(queued[i]) {
+                queued.removeAll { $0.id == id }
+            }
             return
         }
         guard decision.canSend else { return }
         turn.release()
         let message = queued.remove(at: i)
-        if inTurn, listener != nil || !turn.canSteer(route) { queued.insert(message, at: 0) } else { send(message) }
+        if inTurn, cloudProvider == .claude || listener != nil || !turn.canSteer(route) {
+            queued.insert(message, at: 0)
+        } else if !send(message) {
+            // A new provider may not accept this message's attachments. Keep it available to retry.
+            queued.insert(message, at: min(i, queued.count))
+        }
     }
 
     func remove(_ id: UUID) {
@@ -948,11 +1344,12 @@ final class MacChat: ObservableObject {
     private func sendNext() {
         guard !inTurn, !turn.held, !queued.isEmpty, decision.canSend else { return }
         let message = queued.removeFirst()
-        send(message)
+        if !send(message) { queued.insert(message, at: 0) }
     }
 
     /// A new chat: the reply ends, the chat that was current is kept by the store, and a new one is the current.
     func newChat() {
+        if store?.singleConversation == true { return }
         clear()
         guard let store else { return }
         // (whoever asked may have made the new chat already, or deleted the one that was current)
@@ -964,6 +1361,7 @@ final class MacChat: ObservableObject {
 
     /// A chat a phone made, with the id the phone gave it, is the current one.
     func newChat(id: String) {
+        if store?.singleConversation == true { return }
         clear()
         guard let store else { return }
         store.newChat(id: id)
@@ -972,7 +1370,27 @@ final class MacChat: ObservableObject {
         if restartAfterClear, !answersLocally { start() }
     }
 
-    /// A phone asked for the reply to end: Inkling's stops where it is; ChatGPT's turn is ended.
+    /// Clear messages while retaining project sources and active task records.
+    func clearConversation() {
+        guard let store else { return }
+        let previousID = chatID
+        clear()
+        store.deleteCurrent()
+        take(store.current)
+        for i in builds.indices where builds[i].chat == previousID { builds[i].chat = chatID }
+        for i in notes.indices where notes[i].chat == previousID { notes[i].chat = chatID }
+        keepCards()
+        if restartAfterClear, !answersLocally { start() }
+    }
+
+    func beginAccountBoundary() {
+        guard let store else { return }
+        clear()
+        _ = store.beginAccountBoundary()
+        take(store.current)
+        applyModel()
+    }
+
     func stopFromPhone() {
         if localTurn { stopReply() } else if turn.active { pause() }
     }
@@ -980,6 +1398,7 @@ final class MacChat: ObservableObject {
     /// An earlier chat is taken up again (or a chat a phone wrote into becomes the current one): its words stand
     /// as they were written, its model answers, and the next message carries the words to it.
     func open(_ id: String) {
+        if store?.singleConversation == true { return }
         guard let store, id != chatID || store.currentID != id else { return }
         clear()
         take(store.makeCurrent(id))
@@ -989,12 +1408,29 @@ final class MacChat: ObservableObject {
 
     /// The model of the chat this engine holds, as far as the owner picked one: Inkling is asked through
     /// `local`, which reads the same pick; a ChatGPT model and thinking go to the picker's own store.
+    private static func savedProvider(_ pick: ChatModelPick) -> ModelProvider? {
+        switch pick.kind {
+        case "chatgpt": return .codex
+        case "antigravity": return .antigravity
+        case "claude": return .claude
+        default: return nil
+        }
+    }
+
     private func applyModel() {
-        guard let pick = store?.currentModel, !pick.isLocal, let model = pick.model else { return }
+        guard let pick = store?.currentModel, let saved = Self.savedProvider(pick) else { return }
+        if saved != cloudProvider {
+            cloudProvider = saved
+            account = nil
+            status = .off
+            signInPhase = .idle
+            signInProblem = nil
+        }
+        guard let model = pick.model else { return }
         applyingModel = true
         defer { applyingModel = false }
-        if choices.route(.typedChat).model != model { choices.choose(.codex, model: model, path: .typedChat) }
-        if let effort = pick.effort, choices.route(.typedChat).effort != effort { choices.choose(.codex, effort: effort, path: .typedChat) }
+        if choices.route(.typedChat, provider: cloudProvider).model != model { choices.choose(cloudProvider, model: model, path: .typedChat) }
+        if let effort = pick.effort, choices.route(.typedChat, provider: cloudProvider).effort != effort { choices.choose(cloudProvider, effort: effort, path: .typedChat) }
     }
 
     private var restartAfterClear = false
@@ -1006,9 +1442,9 @@ final class MacChat: ObservableObject {
         defer { loading = false }
         lastImages = nil
         dropLocalReply()
-        let shouldRestart = codex != nil || status == .ready || status == .starting
-        let previous = codex
-        codex = nil
+        let shouldRestart = session != nil || status == .ready || status == .starting
+        let previous = session
+        session = nil
         previous?.interrupt()
         previous?.stop()
         // a new chat does not sign anyone in: signed out stays signed out, with its Sign in button
@@ -1023,7 +1459,7 @@ final class MacChat: ObservableObject {
         endTurn(.newChat, saying: "A new chat was started.", failed: true)
         turn = ChatTurn()
         lines = []
-        transcript = []
+        transcript = CloudTranscript()
         stopped = false
         problem = nil
         needsNewChatFor = nil
@@ -1034,8 +1470,8 @@ final class MacChat: ObservableObject {
     /// End this provider session without discarding the visible current chat or what waits in line.
     func pause(_ why: ChatTurn.End = .paused) {
         stopReply()
-        let previous = codex
-        codex = nil
+        let previous = session
+        session = nil
         previous?.interrupt()
         previous?.stop()
         if status != .signIn { status = .off }
@@ -1056,7 +1492,7 @@ final class MacChat: ObservableObject {
     func setConversationContext(_ saved: [SavedLine]) {
         lastImages = nil
         pause()
-        transcript = saved
+        transcript = CloudTranscript(saved)
     }
 
     /// Another account's chat ended elsewhere: nothing of it goes on here, and what waits in line goes only when asked.
@@ -1070,6 +1506,7 @@ final class MacChat: ObservableObject {
     /// A spoken exchange on a device is lines of the current chat: appended, and told to the model with the next
     /// message. No turn starts here (the device's own voice assistant answered).
     func appendHeard(user: Bool, text: String, from key: String?) {
+        memory?.activity()
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let at = max(Date(), (lines.last?.at ?? .distantPast).addingTimeInterval(0.001))
@@ -1081,15 +1518,18 @@ final class MacChat: ObservableObject {
 
     /// A build a device's own agent runs (asked by voice, or in a phone that keeps its own conversation) is a card
     /// in the chat that was current when it began, saying where it installed.
-    func noteDeviceBuild(id: String, title: String, stage: String, words: String, from key: String? = nil) {
+    func noteDeviceBuild(id: String, title: String, stage: String, words: String, from key: String? = nil,
+                         tasks: [TaskLifecycle.Record]? = nil) {
         if let i = notes.firstIndex(where: { $0.card.id == id }) {
-            guard notes[i].card.stage != stage || notes[i].card.words != words || notes[i].card.title != title else { return }
+            guard notes[i].card.stage != stage || notes[i].card.words != words || notes[i].card.title != title
+                || (tasks != nil && notes[i].card.tasks != tasks) else { return }
+            if let tasks { notes[i].card.tasks = tasks }
             notes[i].card.stage = stage
             notes[i].card.words = words
             notes[i].card.title = title
         } else {
             _ = ensureChat()
-            notes.append((chatID, ChatFile.Card(id: id, title: title, stage: stage, asked: key ?? "mac", words: words, at: Date())))
+            notes.append((chatID, ChatFile.Card(id: id, title: title, stage: stage, asked: key ?? "mac", words: words, at: Date(), tasks: tasks)))
         }
         itemsCache = nil
         keepCards()
@@ -1120,43 +1560,39 @@ final class MacChat: ObservableObject {
         let design: String
         let skill: String
         let briefSkill: String
+        let sourceContext: String
+        let seeded: Bool
+        let projectWriter: ProjectFileWriter?
     }
 
-    /// Signs this Mac out of ChatGPT (`codex logout` with the app's Codex home).
     @Published private(set) var signingOut = false
+    /// Signs this Mac out of the active cloud provider (`codex logout` or `agy logout`).
     func signOut() {
-        guard !signingOut else { return }
-        cancelSignIn()
-        signInProblem = nil
-        if fixture != nil { signedOut(); return }
-        guard let binary = Codex.cloudBinary() else {
-            signInProblem = "Codex isn’t available. ChatGPT is still connected."
+        let activeProvider = cloudProvider
+        signedOut()
+        if activeProvider == .antigravity {
+            if let binary = Antigravity.cloudBinary() {
+                AntigravityLogin(binary: binary).logout { AppDelegate.shared.antigravityDidSignOut() }
+            }
             return
         }
-        signingOut = true
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: binary)
-        process.arguments = ["logout"]
-        process.environment = ProcessInfo.processInfo.environment.merging(["CODEX_HOME": codexHome.path]) { _, new in new }
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { [weak self] task in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.signingOut = false
-                if task.terminationStatus == 0 {
-                    self.signedOut()
-                    AppDelegate.shared.chatGPTDidSignOut()
-                } else {
-                    self.signInProblem = "Couldn’t disconnect ChatGPT. Try again."
-                }
+        if activeProvider == .claude {
+            if let binary = ClaudeCode.cloudBinary() {
+                ClaudeCodeLogin(binary: binary).logout { AppDelegate.shared.claudeDidSignOut() }
             }
+            return
         }
-        do { try process.run() }
-        catch {
-            signingOut = false
-            signInProblem = "Couldn’t start Codex to disconnect ChatGPT. Try again."
-        }
+        if fixture != nil { return }
+        guard let binary = Codex.cloudBinary() else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: binary)
+        p.arguments = ["logout"]
+        p.environment = ProcessInfo.processInfo.environment.merging(["CODEX_HOME": codexHome.path]) { _, new in new }
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+        AppDelegate.shared.chatGPTDidSignOut()
     }
 
     func reopenSignIn() {
@@ -1166,13 +1602,14 @@ final class MacChat: ObservableObject {
     /// This Mac is signed out, here or from another phone's chat: the reply ends, the words and the queue stay.
     func signedOut() {
         lastImages = nil
-        let previous = codex
-        codex = nil
+        let previous = session
+        session = nil
         previous?.stop()
         account = nil
         status = .signIn
         giveBackWaiting()
-        endTurn(.signedOut, saying: ModelFailure.loginRequired.sentence(model: nil), failed: true)
+        let why: ModelFailure = cloudProvider == .antigravity ? .antigravityLoginRequired : (cloudProvider == .claude ? .claudeLoginRequired : .loginRequired)
+        endTurn(.signedOut, saying: why.sentence(model: nil, provider: cloudProvider), failed: true)
     }
 
     /// Signed in from another chat of this Mac: this one can start again, and what waited for that goes.
@@ -1182,13 +1619,70 @@ final class MacChat: ObservableObject {
         turn.release()
     }
 
-    /// ChatGPT sign-in in the browser (the Codex app server's own login, with the app's Codex home; no Terminal);
-    /// when it ends well, ChatGPT starts. A Mac already signed in starts at once and no browser opens.
+    /// Cloud provider sign-in in the browser (Codex app server or `agy login`);
+    /// when it ends well, the provider starts. A Mac already signed in starts at once and no browser opens.
     func signIn() {
         guard !signingOut else { return }
         // asked again while one is open (its browser tab was lost): that one ends and a new one starts
         if signInPhase == .waiting { cancelSignIn() }
         signInProblem = nil
+        let finishSignIn: (Bool, String?, @escaping () -> Void) -> Void = { [weak self] already, failed, notify in
+            guard let self else { return }
+            if let failed { self.signInProblem = failed; self.signInPhase = .failed; return }
+            self.signInPhase = .idle
+            notify()
+            if !already { ChatGPTBrowser.comeBack() }
+            if self.status != .ready && self.status != .starting {
+                let previous = self.session; self.session = nil; previous?.stop()
+                self.status = .off; self.turn.release(); self.start()
+            }
+        }
+        if cloudProvider == .antigravity {
+            guard let binary = Antigravity.cloudBinary() else {
+                signInProblem = "Google Antigravity CLI (`agy`) isn’t installed on this Mac."
+                signInPhase = .failed
+                return
+            }
+            let attempt = AntigravitySignIn(login: AntigravityLogin(binary: binary), openBrowser: ChatGPTBrowser.open)
+            antigravitySigningIn = attempt
+            signInPhase = .waiting
+            attempt.start { [weak self, weak attempt] outcome in
+                guard let self, let attempt, self.antigravitySigningIn === attempt else { return }
+                self.antigravitySigningIn = nil
+                switch outcome {
+                case .signedIn(let already, _): finishSignIn(already, nil) { AppDelegate.shared.antigravityDidSignIn() }
+                case .canceled: self.signInPhase = .idle
+                case .failed(let why): finishSignIn(false, why) {}
+                }
+            }
+            return
+        }
+        if cloudProvider == .claude {
+            guard let binary = ClaudeCode.cloudBinary() else {
+                signInProblem = "Claude Code CLI (`claude`) isn’t installed on this Mac."
+                signInPhase = .failed
+                return
+            }
+            let attempt = ClaudeCodeSignIn(login: ClaudeCodeLogin(binary: binary), openBrowser: ChatGPTBrowser.open)
+            attempt.onManualCodeAvailable = { [weak self, weak attempt] available in
+                guard let self, let attempt, self.claudeSigningIn === attempt else { return }
+                self.claudeSignInAcceptsCode = available
+            }
+            claudeSigningIn = attempt
+            claudeSignInAcceptsCode = false
+            signInPhase = .waiting
+            attempt.start { [weak self, weak attempt] outcome in
+                guard let self, let attempt, self.claudeSigningIn === attempt else { return }
+                self.claudeSigningIn = nil
+                self.claudeSignInAcceptsCode = false
+                switch outcome {
+                case .signedIn(let already, _): finishSignIn(already, nil) { AppDelegate.shared.claudeDidSignIn() }
+                case .canceled: self.signInPhase = .idle
+                case .failed(let why): finishSignIn(false, why) {}
+                }
+            }
+            return
+        }
         if let fixture {
             signInPhase = .waiting
             guard [.succeeds, .cancels, .fails].contains(fixture) else { return }
@@ -1218,25 +1712,9 @@ final class MacChat: ObservableObject {
             guard let self, let attempt, self.signingIn === attempt else { return }
             self.signingIn = nil
             switch outcome {
-            case .signedIn(let already):
-                self.signInPhase = .idle
-                AppDelegate.shared.chatGPTDidSignIn(home: self.codexHome)
-                // the browser kept the focus: Violet comes forward with ChatGPT connected
-                if !already { ChatGPTBrowser.comeBack() }
-                if self.status != .ready && self.status != .starting {
-                    let previous = self.codex
-                    self.codex = nil
-                    previous?.stop()
-                    self.status = .off
-                    // signing in again is what the line waited for
-                    self.turn.release()
-                    self.start()
-                }
-            case .canceled:
-                self.signInPhase = .idle
-            case .failed(let why):
-                self.signInProblem = why
-                self.signInPhase = .failed
+            case .signedIn(let already): finishSignIn(already, nil) { AppDelegate.shared.chatGPTDidSignIn(home: self.codexHome) }
+            case .canceled: self.signInPhase = .idle
+            case .failed(let why): finishSignIn(false, why) {}
             }
         }
     }
@@ -1246,10 +1724,24 @@ final class MacChat: ObservableObject {
         let attempt = signingIn
         signingIn = nil
         attempt?.cancel()
+        let agyAttempt = antigravitySigningIn
+        antigravitySigningIn = nil
+        agyAttempt?.cancel()
+        let claudeAttempt = claudeSigningIn
+        claudeSigningIn = nil
+        claudeSignInAcceptsCode = false
+        claudeAttempt?.cancel()
         signInPhase = .idle
     }
 
-    // MARK: building
+    @discardableResult
+    func submitClaudeSignInCode(_ code: String) -> Bool {
+        guard let attempt = claudeSigningIn, attempt.submitCode(code) else { return false }
+        claudeSignInAcceptsCode = false
+        return true
+    }
+
+    // MARK: building without a phone
 
     /// An app written on this Mac: the chat's model writes its real source (ChatGPT in a folder of its own, Inkling
     /// in a device's workspace), the Mac checks it, and the chat shows each step and the code as it is written.
@@ -1269,7 +1761,9 @@ final class MacChat: ObservableObject {
         var position: Double = 1
         /// the source as it streams in
         var code = ""
-        /// the app's folder name (python/NAME)
+        var language: AppLanguagePolicy.Language = .rust
+        var sourceFile: BuildCardSource { BuildCardSource(language: language, package: name) }
+        /// The package name on the phone.
         var name = "app"
         /// how often the writer was asked to fix a failed check
         var fixes = 0
@@ -1277,6 +1771,8 @@ final class MacChat: ObservableObject {
         var chat: String? = nil
         /// who asked: where it goes follows from that (BuildPlace)
         var asker: BuildPlace.Asker = .mac
+        var reviewed: BuildPlace.ProposalDestination? = nil
+        var needsReview = false
         /// where it is in Preview, and on the handset
         var preview: BuildPlace.State = .none
         var handset: BuildPlace.State = .none
@@ -1285,6 +1781,7 @@ final class MacChat: ObservableObject {
         var handsetDelivery: BuildPlace.Delivery? = nil
         /// why the handset install failed
         var handsetReason = ""
+        var firstInstall: PromotionService.InstallEvidence?
         /// "Once" was pressed on its card
         var once = false
         /// where it is installed from once checked: the workspace it was copied into (nil: its own folder)
@@ -1298,8 +1795,10 @@ final class MacChat: ObservableObject {
         var local = false
         /// the built file is a tool's, in Preview's workspace: there is no folder of its own to install from
         var fromTools = false
+        var preservesProjectSource = false
         /// Preserve the previous job for diagnostics but present its retry in its place.
         var replaces: String? = nil
+        var tasks: [TaskLifecycle.Record] = []
         /// pre-built binary path so handOff and installMacApp never run MacAppBuild.run twice
         var builtBinary: URL? = nil
         /// a later build of the same app is done: the folder this one was written in is gone, and it is not put on
@@ -1339,14 +1838,49 @@ final class MacChat: ObservableObject {
         /// written and checked: name, title, the built file
         var installed: (_ name: String, _ title: String, _ path: String) -> Void
         var done: (_ ok: Bool, _ summary: String) -> Void
+        var package: String = ""
+        var title: String = ""
+        var language: String? = nil
+        var workspace: URL? = nil
+        var inputs: (_ name: String, _ language: String, _ files: [String: Data]) -> Void = { _, _, _ in }
     }
     struct LocalWriter { var cancel: () -> Void }
     private var localWriters: [String: LocalWriter] = [:]
+    private var localHistoryInputs: [String: BuildCardHistory.Snapshot] = [:]
     /// Inkling builds that wait for a workspace to be written in
     private var localWaits: Set<String> = []
 
     @Published private(set) var builds: [MacBuild] = [] { didSet { itemsCache = nil } }
-    private var writers: [String: Codex] = [:]
+    @Published private(set) var buildEditSelection = BuildCardActions.EditSelection()
+    var editingBuildTitle: String? { buildEditSelection.selected(in: chatID)?.title }
+
+    /// A card's change action names its identity. Never infer an edit from a title.
+    @discardableResult
+    func selectBuildForEdit(_ id: String) -> Bool {
+        let live = builds.first { $0.id == id }
+        let saved = (notes.map(\.card) + (store?.newestFirst ?? []).flatMap(\.cards)).first { $0.id == id }
+        guard UUID(uuidString: id) != nil, live != nil || saved != nil else {
+            problem = "Choose the app's own build card before editing it."
+            return false
+        }
+        if let owner = originChat(of: id), owner != chatID, store?.file(owner) != nil { open(owner) }
+        buildEditSelection.select(buildID: id, title: live?.title ?? saved!.title, chat: chatID)
+        return true
+    }
+
+    func cancelBuildEdit() { buildEditSelection.cancel() }
+
+    /// These use an immutable, preconfigured backend; the History sheet calls them off the main thread.
+    func projectSourceVersions(buildID: String) throws -> ProjectSourceRestore.Versions {
+        guard let id = UUID(uuidString: buildID) else { throw ProjectHistory.Failure.missingRevision }
+        let project = try sourceRestoreHistory.projectForBuild(buildID: id)
+        return try ProjectSourceRestore(history: sourceRestoreHistory).versions(projectID: project.id)
+    }
+
+    func restoreProjectSources(projectID: UUID, checkpoint: String, expectedCurrent: String) throws -> ProjectSourceRestore.Versions {
+        try ProjectSourceRestore(history: sourceRestoreHistory).restore(projectID: projectID, checkpoint: checkpoint, expectedCurrent: expectedCurrent)
+    }
+    private var writers: [String: any CloudAgentSession] = [:]
 
     /// installs a checked app on a paired phone: name, title, the folder it was written in, optional pre-built binary, and callback
     typealias Installer = (_ name: String, _ title: String, _ folder: URL, _ builtBinary: URL?, _ done: @escaping (Bool, String) -> Void) -> Void
@@ -1375,12 +1909,61 @@ final class MacChat: ObservableObject {
         return (try? CapabilityPathValidator.validateAppName(name)) ?? "app"
     }
 
+    /// Resolve the saved proposal itself, never whichever card was selected later.
+    @discardableResult
+    func buildProposal(_ proposalID: String, reviewed: BuildPlace.ProposalDestination? = nil) -> Bool {
+        if proposalID.hasSuffix("-delivery") {
+            return resumeDelivery(String(proposalID.dropLast("-delivery".count)), reviewed: reviewed)
+        }
+        guard let line = lines.first(where: { $0.id + "-build" == proposalID }),
+              let title = line.proposal, let brief = line.brief else {
+            problem = ChatProjectProposal.clarify; return false
+        }
+        if let accepted = line.proposalContext?["acceptedBuild"],
+           builds.contains(where: { $0.id == accepted }) || store?.file(chatID ?? "")?.cards.contains(where: { $0.id == accepted }) == true { return true }
+        var asker = BuildPlace.Asker.mac
+        if let context = line.proposalContext, context["localProposal"] == "true" {
+            guard answersLocally else {
+                problem = "Select Inkling to approve this proposal."
+                return false
+            }
+            guard context["owner"] == chatID, let turn = context["turn"],
+                  let request = lines.first(where: { $0.id == turn && $0.user }),
+                  let current = BuildPlace.ProposalDestination(saved: context["asker"], via: request.via, from: request.from,
+                                                          facts: places?.facts(.mac) ?? BuildPlace.Facts()) else {
+                problem = "I couldn’t verify the original destination. Ask again from the device you want to use."
+                return false
+            }
+            guard reviewed == current else { return destinationChanged() }
+            problem = nil
+            asker = current.asker
+        } else if reviewed != nil { return false }
+        let before = Set(builds.map(\.id))
+        let started = build(title: title, brief: brief, asker: asker, proposalContext: line.proposalContext ?? [:], reviewed: reviewed)
+        if started, let created = builds.first(where: { !before.contains($0.id) }),
+           let index = lines.firstIndex(where: { $0.id == line.id }) {
+            lines[index].proposalContext?["acceptedBuild"] = created.id
+        }
+        return started
+    }
+
     /// A mission goes straight to the writer. Record its visible turn for future follow-ups,
     /// without also asking the conversational model for a second build proposal.
     /// `asker`: who asked, which decides where it goes once checked (BuildPlace). `previewOnly`: a mission's app.
     @discardableResult
     func build(title: String, brief: String, asker: BuildPlace.Asker = .mac,
-               previewOnly: Bool = false, missionRequest: String? = nil, replacing: String? = nil, once: Bool = false) -> Bool {
+               previewOnly: Bool = false, missionRequest: String? = nil, replacing: String? = nil, once: Bool = false,
+               proposalContext: [String: String]? = nil, reviewed: BuildPlace.ProposalDestination? = nil) -> Bool {
+        let exact: ChatProjectProposal.Reference?
+        if let proposalContext {
+            switch ChatProjectProposal.target(proposalContext, chat: chatID) {
+            case .clarify: problem = ChatProjectProposal.clarify; return false
+            case .newProject: exact = nil
+            case .edit(let reference): exact = reference
+            }
+        } else { exact = nil }
+        let replacing = proposalContext != nil || missionRequest != nil ? nil
+            : buildEditSelection.replacement(explicit: replacing, in: chatID)
         // a mission's app is ChatGPT's to write: with Inkling answering nothing is written (and no request is put in the chat)
         // Try again on a card is asked in the chat the card is in, with that chat's model: the chat is taken up again
         if let replacing {
@@ -1392,15 +1975,21 @@ final class MacChat: ObservableObject {
             }
         }
         if missionRequest != nil, answersLocally { problem = MacLocalChatCopy.needsChatGPT; return false }
-        let name = Self.normalizedAppSlug(from: title)
-        // Red-Team #9: dedupe active builds by normalized package slug and who asked.
-        guard !builds.contains(where: {
-            $0.name == name && $0.asker == asker && ($0.status == .running || $0.status == .queued)
-        }) else { return replacing != nil }   // (a Try again while that app is being built: it already is)
-        let writtenLocally = answersLocally
-        let binary = Codex.lockedBinary()
+        let previous = replacing.flatMap { id in builds.first { $0.id == id } }
+        var name = previous?.name ?? Self.normalizedAppSlug(from: title)
+        let language: AppLanguagePolicy.Language
+        guard let builderChoice = PhoneBuilderRoute.choice(selected: answering.kind,
+            preferLocal: AgentIsolation.defaults.bool(forKey: AppBuilderChoice.preferenceKey),
+            localOnly: AppDelegate.shared.isLocalOnlyMode) else {
+            problem = "The selected assistant is unavailable for app builds."
+            return false
+        }
+        let writtenLocally = builderChoice == .local
+        let useAntigravity = cloudProvider == .antigravity
+        let useClaude = cloudProvider == .claude
+        let binary = useAntigravity ? Antigravity.cloudBinary() : (useClaude ? ClaudeCode.cloudBinary() : Codex.lockedBinary())
         if !writtenLocally, binary == nil {
-            status = .failed("Codex isn’t on this Mac, so nothing can be written here.")
+            status = .failed("\(providerName) is unavailable on this Mac.")
             return false
         }
         if let missionRequest {
@@ -1411,6 +2000,29 @@ final class MacChat: ObservableObject {
         }
         _ = ensureChat()
         let id = UUID().uuidString
+        let taskProject: ProjectCatalog.Project
+        do {
+            let occupied = places?.localWorkspace().flatMap { BuildCardSource.existing(name, in: $0) } != nil
+            let project = try buildHistory.prepareCard(buildID: UUID(uuidString: id)!, title: title,
+                proposedPackage: name, brief: brief, replacing: replacing, liveLanguage: previous?.language,
+                reservedPackages: occupied ? [name] : [], editingProjectID: exact?.id,
+                expectedCheckpoint: exact?.checkpoint, expectedSourceGeneration: exact?.generation,
+                requestedLanguage: proposalContext?["requestedLanguage"].flatMap(AppLanguagePolicy.Language.init(rawValue:)))
+            taskProject = project
+            name = project.packageName
+            guard let selected = AppLanguagePolicy.Language(rawValue: project.language.rawValue) else {
+                throw BuildCardHistory.Failure.languageMismatch
+            }
+            language = selected
+        } catch {
+            problem = "Couldn’t prepare this app’s source history: " + error.localizedDescription
+            return false
+        }
+        let file = BuildCardSource(language: language, package: name)
+        // Red-Team #9: dedupe active builds by normalized package slug and who asked.
+        guard !builds.contains(where: {
+            $0.name == name && $0.asker == asker && ($0.status == .running || $0.status == .queued)
+        }) else { return replacing != nil }   // (a Try again while that app is being built: it already is)
         let jobID = UUID()
         let folder = buildsFolder.appendingPathComponent("\(name)-\(id.prefix(6))")
         let b = MacBuild(
@@ -1423,12 +2035,20 @@ final class MacChat: ObservableObject {
             detail: "Queued on this Mac",
             status: .queued,
             position: 0,
-            name: name,
-            chat: chatID, asker: asker, once: once,
-            previewOnly: previewOnly, local: writtenLocally, replaces: replacing
+            language: language, name: name,
+            chat: chatID, asker: asker, reviewed: reviewed, once: once,
+            previewOnly: previewOnly, local: writtenLocally, replaces: replacing,
+            tasks: initialTasks(id: id, replacing: replacing, owner: chatID ?? "unknown",
+                provider: writtenLocally ? "local" : providerKind, project: taskProject)
         )
         builds.append(b)
+        buildEditSelection.accepted(replacing: replacing, in: chatID)
+        if proposalContext != nil { buildEditSelection.cancel() }
         keepCards()
+        guard store?.persistenceError == nil else {
+            updateBuild(id) { $0.status = .failed; $0.detail = "The task could not be saved. No build was started." }
+            return false
+        }
         if writtenLocally { startLocal(id); return true }
         guard let binary else { return false }
         made.insert(folder.lastPathComponent)
@@ -1438,7 +2058,7 @@ final class MacChat: ObservableObject {
         let hostBuilds = AppDelegate.shared.buildServices.builds
         let codexHome = self.codexHome
 
-        hostBuilds.submit(jobID) { [weak self] in
+        hostBuilds.submit(jobID, project: name) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else {
                     hostBuilds.finish(jobID)
@@ -1454,14 +2074,38 @@ final class MacChat: ObservableObject {
                     $0.detail = "Preparing workspace"
                 }
 
+                // First launch can ask for a card before the tenant finishes warming its SDK.
+                // Await that shared setup before cloning; an empty fallback cannot build an app.
+                do {
+                    try await file.prepareTemplate(template) {
+                        await AppDelegate.shared.buildServices.warm(repo: repo, template: template,
+                            log: AppDelegate.shared.support.appendingPathComponent("workspace-setup.log"))
+                    }
+                } catch {
+                    self.finishBuildQueueSlot(id)
+                    self.updateBuild(id) { $0.status = .failed; $0.detail = "Workspace preparation failed: \(error.localizedDescription)" }
+                    return
+                }
+                guard self.builds.contains(where: { $0.id == id && $0.status == .running }) else {
+                    self.finishBuildQueueSlot(id)
+                    return
+                }
                 // Copy workspaceTemplate and load writer instructions off @MainActor.
                 self.busy.insert(id)
+                let sourceHistory = self.buildHistory
                 let prepared: Result<WriterContext, Error> = await Task.detached(priority: .userInitiated) {
                     do {
                         let fm = FileManager.default
                         try fm.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        if (try? fm.copyItem(at: template, to: folder)) == nil {
-                            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                        try fm.copyItem(at: template, to: folder)
+                        let projectEditing = !useAntigravity && !useClaude
+                        let seed = try sourceHistory.sourceSeedForBuild(buildID: UUID(uuidString: id)!, includeWriterContext: !projectEditing)
+                        if let seed {
+                            guard projectEditing || seed.inputs.layout == .standard else {
+                                throw NSError(domain: "VioletBuild", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                                    "This game uses multiple source files. Ask the assistant to edit it with app_source and the managed app builder instead of this Build card."])
+                            }
+                            try sourceHistory.stageSourceSeed(seed, in: folder)
                         }
                         let atlas = repo.appendingPathComponent("build/violet-font.bin")
                         let pylib = folder.appendingPathComponent("pylib/violet_font.bin")
@@ -1473,10 +2117,24 @@ final class MacChat: ObservableObject {
 
                         let agents = (try? String(contentsOf: folder.appendingPathComponent("AGENTS.md"), encoding: .utf8))
                             ?? (try? String(contentsOf: repo.appendingPathComponent("tools/agent-workspace/AGENTS.md"), encoding: .utf8)) ?? ""
-                        let recipe = agents.range(of: "## Python recipe").map { String(agents[$0.lowerBound...].prefix(2500)) } ?? ""
-                        let guide = agents.range(of: "### The phone, from Python").map { String(agents[$0.lowerBound...].prefix(3500)) } ?? ""
-                        let example = (try? String(contentsOf: folder.appendingPathComponent("python/tally/main.py"), encoding: .utf8))
-                            ?? (try? String(contentsOf: repo.appendingPathComponent("tools/agent-workspace/pyexample/main.py"), encoding: .utf8)) ?? ""
+                        let recipe: String, guide: String, example: String
+                        switch language {
+                        case .rust:
+                            recipe = BuildCardSource.rustUIRecipe
+                            guide = agents.range(of: "### The phone, from Rust").map {
+                                String(agents[$0.lowerBound...].components(separatedBy: "## What the app may use")[0])
+                            } ?? ""
+                            example = BuildCardSource.rustUIExample
+                        case .c:
+                            recipe = BuildCardSource.cUIRecipe
+                            guide = ""
+                            example = BuildCardSource.cUIExample
+                        case .python:
+                            recipe = agents.range(of: "## Python recipe").map { String(agents[$0.lowerBound...].prefix(2500)) } ?? ""
+                            guide = agents.range(of: "### The phone, from Python").map { String(agents[$0.lowerBound...].prefix(3500)) } ?? ""
+                            example = (try? String(contentsOf: folder.appendingPathComponent("python/tally/main.py"), encoding: .utf8))
+                                ?? (try? String(contentsOf: repo.appendingPathComponent("tools/agent-workspace/pyexample/main.py"), encoding: .utf8)) ?? ""
+                        }
                         let design = (try? String(contentsOf: folder.appendingPathComponent("DESIGN.md"), encoding: .utf8))
                             ?? (try? String(contentsOf: repo.appendingPathComponent("tools/agent-workspace/DESIGN.md"), encoding: .utf8)) ?? ""
                         let skillPath = ".agents/skills/violet-app-design/SKILL.md"
@@ -1493,7 +2151,10 @@ final class MacChat: ObservableObject {
                             example: example,
                             design: design,
                             skill: skill,
-                            briefSkill: briefSkill
+                            briefSkill: briefSkill,
+                            sourceContext: seed?.writerContext ?? "",
+                            seeded: seed != nil,
+                            projectWriter: projectEditing ? seed.map { ProjectFileWriter(root: folder, source: BuildCardSource(language: $0.inputs.language, package: $0.inputs.package, layout: $0.inputs.layout), files: $0.inputs.files) } : nil
                         ))
                     } catch {
                         return .failure(error)
@@ -1516,26 +2177,15 @@ final class MacChat: ObservableObject {
                     return
                 }
 
-                let login = CodexLogin(home: codexHome, binary: binary)
-                do {
-                    try login.prepare()
-                } catch {
-                    self.finishBuildQueueSlot(id)
-                    self.updateBuild(id) { $0.status = .failed; $0.detail = error.localizedDescription }
-                    return
-                }
+                self.updateBuild(id) { $0.preservesProjectSource = ctx.seeded }
+                let writerInstructions = ctx.projectWriter != nil ? ProjectFileWriter.instruction + "\n" + ctx.design + "\n" + ctx.guide : """
+                Write a single-file VioletOS app in \(file.label), package \(name).
+                Return only the complete contents of \(file.filename). No prose, markdown fences or tools.
+                If current project source is provided below, modify that source and preserve its existing behavior; never start from installed code or replace it with an example.
+                Otherwise use the guide and example below. Follow DESIGN.md. Keep the brief in a source comment.
+                If needed, declare capabilities in the first comment with \(language == .python ? "#" : "//") caps: followed by
+                required words only (net, audio-out, mic, camera, bluetooth, llm). Ask before use and handle refusal.
 
-                let c = Codex("writer", workspace: folder, instructions: """
-                You write one small app for VioletOS, an open phone system, as one Python file (main.py) for its phone. \
-                Answer with the complete contents of main.py and nothing else: no prose, no markdown fences, no tools. \
-                One screen, readable, with short comments. Use only what the guide and the working example below use. \
-                It must look and behave as DESIGN.md says (its values, tiles, the one round key, pressed tiles, kept data, \
-                empty states, undo): never the violet module's old dark colours (BACKGROUND, PANEL, ACCENT). \
-                If it needs the internet or the Mac's model, make its first line `# caps: net` (or `# caps: llm`, or both: \
-                `# caps: net llm`; the other words are audio-out, mic, camera, bluetooth), ask with violet.ask first, and \
-                show a failed request on screen: the check on the Mac has no network.
-
-                First, the brief (its result is main.py's docstring):
                 \(ctx.briefSkill)
 
                 \(ctx.design)
@@ -1547,31 +2197,75 @@ final class MacChat: ObservableObject {
 
                 \(ctx.guide)
 
-                The working example, python/tally/main.py:
-                \(ctx.example)
-                """, tools: [], sandbox: "read-only", effort: "high", fast: false, lock: .writer)
-                c.onActivity = { [weak self] a in
+                \(ctx.seeded || ctx.example.isEmpty ? "" : "Working example:")
+                \(ctx.seeded ? "" : ctx.example)
+                \(ctx.sourceContext)
+                """
+
+                let writer: any CloudAgentSession
+                let startWriter: (@escaping (String?) -> Void) -> Void
+                if useAntigravity {
+                    let login = AntigravityLogin(binary: binary)
+                    let a = Antigravity("writer", workspace: folder, instructions: writerInstructions, tools: [], sandbox: "read-only", effort: "high")
+                    writer = a
+                    startWriter = { a.start(login: login, account: { _ in }, ready: $0) }
+                } else if useClaude {
+                    let login = ClaudeCodeLogin(binary: binary)
+                    let c = ClaudeCode("writer", workspace: folder, instructions: writerInstructions, tools: [], sandbox: "read-only", effort: "high")
+                    writer = c
+                    startWriter = { c.start(login: login, account: { _ in }, ready: $0) }
+                } else {
+                    let login = CodexLogin(home: codexHome, binary: binary)
+                    do {
+                        try login.prepare()
+                    } catch {
+                        self.finishBuildQueueSlot(id)
+                        self.updateBuild(id) { $0.status = .failed; $0.detail = error.localizedDescription }
+                        return
+                    }
+                    let c = Codex("writer", workspace: folder, instructions: writerInstructions, tools: ctx.projectWriter == nil ? [] : [ProjectFileWriter.tool], sandbox: "read-only", effort: "high", fast: false, lock: .writer)
+                    writer = c
+                    startWriter = { c.start(login: login, account: { _ in }, ready: $0) }
+                }
+                if let editor = ctx.projectWriter {
+                    self.projectFileWriters[id] = editor
+                    writer.onTool = { [weak self, weak writer] name, args, done in
+                        guard let self, let writer, self.writers[id] === writer,
+                              self.builds.contains(where: { $0.id == id && $0.status == .running }),
+                              name == "project_file" else { return done(["success": false, "contentItems": []]) }
+                        self.seen[id] = Date()
+                        do {
+                            let response = try editor.perform(args)
+                            self.updateBuild(id) { $0.detail = "Editing project files"; $0.position = 2 }
+                            done(["success": true, "contentItems": [["type": "inputText", "text": response]]])
+                        } catch {
+                            done(["success": false, "contentItems": [["type": "inputText", "text": error.localizedDescription]]])
+                        }
+                    }
+                }
+                writer.onActivity = { [weak self] a in
                     self?.seen[id] = Date()
                     if a == "thinking" { self?.updateBuild(id) { if $0.code.isEmpty { $0.detail = "Thinking it through" } } }
                 }
-                c.onDelta = { [weak self] _, delta in
+                writer.onDelta = { [weak self] _, delta in
                     guard let self else { return }
                     self.seen[id] = Date()
                     self.pendingCode[id, default: ""] += delta
                     guard self.flushing.insert(id).inserted else { return }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.flushCode(id) }
                 }
-                c.onMessage = { [weak self] _, text in
+                writer.onMessage = { [weak self] _, text in
                     self?.pendingCode[id] = nil
                     self?.updateBuild(id) { $0.code = text }
                 }
-                c.onTurnEnd = { [weak self] ok in
+                writer.onTurnEnd = { [weak self] ok in
                     guard let self else { return }
                     Task { @MainActor in await self.check(id, ok: ok) }
                 }
-                c.onStop = { [weak self, weak c] in
-                    guard let self, let c, self.writers[id] === c else { return }
+                writer.onStop = { [weak self, weak writer] in
+                    guard let self, let writer, self.writers[id] === writer else { return }
                     self.writers[id] = nil
+                    self.projectFileWriters[id] = nil
                     self.finishBuildQueueSlot(id)
                     if let current = self.builds.first(where: { $0.id == id }),
                        current.status == .running || current.status == .queued {
@@ -1581,9 +2275,9 @@ final class MacChat: ObservableObject {
                         }
                     }
                 }
-                self.writers[id] = c
+                self.writers[id] = writer
                 self.updateBuild(id) { $0.detail = "Starting the writer" }
-                c.start(login: login, account: { _ in }, ready: { [weak self, weak c] error in
+                startWriter { [weak self, weak writer] error in
                     guard let self else { return }
                     if let error {
                         self.finishWriter(id)
@@ -1599,13 +2293,14 @@ final class MacChat: ObservableObject {
                     self.updateBuild(id) { $0.detail = "Thinking it through" }
                     self.seen[id] = Date()
                     self.watchQuiet(id)
-                    c?.say("Write this app: \(title). \(brief)")
-                })
+                    writer?.say(ctx.projectWriter != nil ? "Edit this project: \(title). \(brief)" : "Write this app: \(title). \(brief)", refused: nil)
+                }
             }
         }
         return true
     }
 
+    private var projectFileWriters: [String: ProjectFileWriter] = [:]
     private var pendingCode: [String: String] = [:]
     private var flushing: Set<String> = []
     private var finishedQueueSlots: Set<String> = []
@@ -1625,7 +2320,7 @@ final class MacChat: ObservableObject {
         }
         updateBuild(id) { b in
             if b.code.isEmpty {
-                b.detail = "Writing main.py"
+                b.detail = "Writing \(b.sourceFile.filename)"
                 b.position = 2
             }
             b.code += more
@@ -1641,29 +2336,56 @@ final class MacChat: ObservableObject {
             return
         }
         let source = Self.unfenced(b.code)
-        guard ok, source.contains("violet") else {
+        let editingFiles = projectFileWriters[id] != nil
+        guard ok, editingFiles || (b.language == .c ? source.contains("main") : source.contains("violet")) else {
             finishWriter(id)
             finishBuildQueueSlot(id)
-            return updateBuild(id) { $0.status = .failed; $0.detail = ok ? "The answer wasn’t a whole app. Try again." : "ChatGPT didn’t finish writing it. Try again." }
+            return updateBuild(id) { $0.status = .failed; $0.detail = ok ? "The answer wasn’t a whole app. Try again." : "\(self.providerName) didn’t finish writing it. Try again." }
+        }
+        if let editor = projectFileWriters[id] {
+            do { try editor.requireChanges() }
+            catch {
+                finishWriter(id)
+                finishBuildQueueSlot(id)
+                return updateBuild(id) { $0.status = .failed; $0.detail = error.localizedDescription }
+            }
         }
         let lines = source.split(separator: "\n", omittingEmptySubsequences: false).count
-        let app = b.folder.appendingPathComponent("python/\(b.name)")
-        try? await Task.detached(priority: .userInitiated) {
-            try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
-            try source.write(to: app.appendingPathComponent("main.py"), atomically: true, encoding: .utf8)
-            try b.title.write(to: app.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
-            try? FileManager.default.removeItem(at: app.appendingPathComponent("manifest.txt"))
-            if let caps = Self.caps(in: source) {
-                try "caps: \(caps.joined(separator: " "))\n".write(to: app.appendingPathComponent("manifest.txt"), atomically: true, encoding: .utf8)
-            }
-        }.value
+        let file = b.sourceFile
+        let caps = Self.caps(in: source) ?? []
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                if !editingFiles {
+                    try file.write(source, title: b.title, caps: caps, in: b.folder, preservingProjectMetadata: b.preservesProjectSource)
+                }
+            }.value
+        } catch {
+            finishWriter(id)
+            finishBuildQueueSlot(id)
+            return updateBuild(id) { $0.status = .failed; $0.detail = "Couldn’t save \(file.filename): \(error.localizedDescription)" }
+        }
         updateBuild(id) { b in
             b.code = source
             // written again after a fix: the step says what stands now
-            if let i = b.steps.firstIndex(where: { $0.hasPrefix("Wrote it") }) { b.steps[i] = "Wrote it: \(lines) lines of Python" }
-            else { b.steps.append("Wrote it: \(lines) lines of Python") }
+            if editingFiles { b.steps.append("Saved project files") }
+            else if let i = b.steps.firstIndex(where: { $0.hasPrefix("Wrote it") }) { b.steps[i] = "Wrote it: \(lines) lines of \(file.label)" }
+            else { b.steps.append("Wrote it: \(lines) lines of \(file.label)") }
             b.detail = "Checking it on this Mac"
             b.position = 3
+        }
+        let historyInputs: BuildCardHistory.Snapshot
+        do {
+            let history = buildHistory
+            historyInputs = try await Task.detached(priority: .userInitiated) {
+                if b.preservesProjectSource {
+                    return try history.captureCurrentInputs(buildID: UUID(uuidString: b.id)!, in: b.folder)
+                }
+                return try BuildCardHistory.capture(file, in: b.folder)
+            }.value
+        } catch {
+            finishWriter(id)
+            finishBuildQueueSlot(id)
+            return updateBuild(id) { $0.status = .failed; $0.detail = "Couldn’t capture the app’s source for history." }
         }
         seen[id] = Date()
         busy.insert(id)
@@ -1687,15 +2409,42 @@ final class MacChat: ObservableObject {
                 // the error goes back to the writer once or twice: it answers with the whole file again
                 updateBuild(id) { b in b.fixes += 1; b.code = ""; b.position = 2; b.steps.append("Fixing what the check found"); b.detail = "Fixing it" }
                 seen[id] = Date()
-                writer.say("The build failed with this. Answer with the corrected main.py only.\n\n\(built.error)")
+                writer.say(editingFiles ? "Compilation failed. Fix the staged project files with project_file, preserving the requested edit.\n" + built.error : file.repairPrompt(built.error), refused: nil)
                 return
             }
             finishWriter(id)
             finishBuildQueueSlot(id)
             return updateBuild(id) { $0.status = .failed; $0.detail = "It didn’t pass its check: " + String(built.error.suffix(300)) }
         }
+        do { try await checkpointBuild(b, inputs: historyInputs, artifact: URL(fileURLWithPath: builtPath)) }
+        catch {
+            finishWriter(id)
+            finishBuildQueueSlot(id)
+            return updateBuild(id) { $0.status = .failed; $0.detail = "The app built, but its source history could not be saved: " + error.localizedDescription }
+        }
         finishWriter(id)
         await place(id, folder: b.folder, built: URL(fileURLWithPath: builtPath))
+    }
+
+    var buildHistoryOverride: BuildCardHistory?
+    var buildHistoryToolchainOverride: String?
+    private var buildHistory: BuildCardHistory {
+        buildHistoryOverride ?? BuildCardHistory(support: buildsFolder.deletingLastPathComponent(), workspace: buildsFolder,
+                                               gitExecutable: BuildCardHistory.bundledGit(),
+                                               additionalSourceRoots: places?.localWorkspace().map { [$0] } ?? [])
+    }
+    @MainActor private func checkpointBuild(_ build: MacBuild, inputs: BuildCardHistory.Snapshot, artifact: URL) async throws {
+        let history = buildHistory
+        let manifest = HermeticToolchain.shared.discover(support: buildsFolder.deletingLastPathComponent())?.url.appendingPathComponent("manifest.json")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
+        let description = try buildHistoryToolchainOverride ?? BuildCardHistory.toolchainDescription(manifest: manifest, version: version)
+        guard let buildID = UUID(uuidString: build.id) else { throw BuildCardHistory.Failure.unsafePath }
+        let receipt = try await Task.detached(priority: .userInitiated) {
+            try history.record(buildID: buildID, title: build.title, snapshot: inputs, artifact: artifact, toolchain: description)
+        }.value
+        updateBuild(build.id) { b in
+            for i in b.tasks.indices { _ = b.tasks[i].bind(projectID: receipt.projectID.uuidString, revision: receipt.checkpoint) }
+        }
     }
 
     private var placing: Set<String> = []
@@ -1747,6 +2496,13 @@ final class MacChat: ObservableObject {
             b.installFolder = installFolder
             b.status = .done
             b.position = 3
+            // A build may have waited in the writer queue. Do not even
+            // create install tasks until the current destination is approved.
+            if let reviewed = b.reviewed, reviewed.refreshed(facts) != reviewed {
+                b.needsReview = true
+                b.detail = "Destination changed. Review where to send this app."
+                return
+            }
             // (a Mac with no Preview and no one handset: it waits for Preview, as an app made before any device did)
             b.preview = to.preview || to.handset == nil ? .waiting : .none
             b.handsetKey = to.handset
@@ -1759,17 +2515,77 @@ final class MacChat: ObservableObject {
         if let now = builds.first(where: { $0.id == id }), now.preview == .waiting || now.handset == .waiting { onBuildWaiting?() }
     }
 
+    private func destinationChanged() -> Bool {
+        itemsCache = nil
+        problem = "The destination changed. Review the updated card before continuing."
+        objectWillChange.send()
+        return false
+    }
+
+    /// Resume the checked artifact without starting another build.
+    private func resumeDelivery(_ id: String, reviewed: BuildPlace.ProposalDestination?) -> Bool {
+        guard answersLocally else {
+            problem = "Select Inkling to review this delivery."
+            return false
+        }
+        guard let b = builds.first(where: { $0.id == id }), b.chat == chatID,
+              b.needsReview, !b.superseded, b.status == .done, let old = b.reviewed,
+              let facts = places?.facts(b.asker), let current = old.refreshed(facts),
+              current == reviewed else { return destinationChanged() }
+        problem = nil
+        updateBuild(id) {
+            $0.reviewed = current
+            $0.needsReview = false
+            $0.detail = ""
+            if current.preview && $0.preview == .none { $0.preview = .waiting }
+            if let key = current.handset, $0.handset == .none {
+                $0.handsetKey = key
+                $0.handset = .waiting
+            }
+        }
+        deliver(id)
+        if let now = builds.first(where: { $0.id == id }), now.preview == .waiting || now.handset == .waiting {
+            onBuildWaiting?()
+        }
+        return true
+    }
+
+    private static func holdDelivery(_ build: inout MacBuild) {
+        build.needsReview = true
+        build.detail = "Destination changed. Review where to send this app."
+        let previewWaiting = build.preview == .waiting
+        let handsetWaiting = build.handset == .waiting
+        if previewWaiting { build.preview = .none }
+        if handsetWaiting {
+            build.handset = .none
+            build.handsetKey = nil
+            build.handsetDelivery = nil
+        }
+        build.tasks.removeAll { $0.kind == .install && $0.status == .waiting &&
+            ($0.target == "preview" ? previewWaiting : handsetWaiting) }
+    }
+
     private enum Spot { case preview, handset }
 
     /// Tries each place a checked app still waits for. A place that is installing, done or failed is not asked again.
     private func deliver(_ id: String, preview given: Installer? = nil) {
         guard let b = builds.first(where: { $0.id == id }), b.status == .done || b.status == .running, !b.superseded else { return }
+        guard !b.needsReview, b.preview == .waiting || b.handset == .waiting else { return }
+        if let reviewed = b.reviewed,
+           reviewed.refreshed(places?.facts(b.asker) ?? BuildPlace.Facts()) != reviewed ||
+           (b.preview == .waiting && !reviewed.preview) ||
+           (b.handset == .waiting && b.handsetKey != reviewed.handset) {
+            // Includes delayed handoff. Leave completed and in-flight work alone.
+            updateBuild(id) { Self.holdDelivery(&$0) }
+            return
+        }
         if b.preview == .waiting, let install = given ?? places?.preview() { run(id, .preview, install) }
         if b.handset == .waiting, let places {
-            // (one that waited through a restart is decided again for the handset as it is now)
-            let facts = b.handsetKey == nil || b.handsetDelivery == nil ? places.facts(b.asker) : nil
-            guard let key = b.handsetKey ?? facts?.handset else { return }
-            let delivery = b.handsetDelivery ?? (facts?.autoApps == false ? .card : .install)
+            // Re-evaluate the receiving handset's live autoApps preference right before delivering
+            // (unknown preference must never silently approve).
+            let facts = places.facts(b.asker)
+            guard let key = b.handsetKey ?? facts.handset else { return }
+            let delivery: BuildPlace.Delivery = facts.autoApps == true ? .install : .card
             guard let install = delivery == .card ? places.handsetCard(key) : places.handset(key) else { return }
             updateBuild(id) { $0.handsetKey = key; $0.handsetDelivery = delivery }
             run(id, .handset, install)
@@ -1777,23 +2593,65 @@ final class MacChat: ObservableObject {
     }
 
     private func run(_ id: String, _ spot: Spot, _ install: Installer) {
-        guard let b = builds.first(where: { $0.id == id }) else { return }
+        guard let b = builds.first(where: { $0.id == id }),
+              (spot == .preview ? b.preview : b.handset) == .waiting else { return }
+        let target = spot == .preview ? "preview" : (b.handsetKey ?? "unknown")
+        guard let task = b.tasks.first(where: { $0.kind == .install && $0.target == target }),
+              task.canStart(after: b.tasks) else { return }
         updateBuild(id) {
             if spot == .preview { $0.preview = .installing } else { $0.handset = .installing }
             $0.status = .running
             $0.position = 3.6
             $0.detail = spot == .preview ? "Putting it in Preview" : "Putting it on your Violet"
         }
+        guard store?.persistenceError == nil else {
+            updateBuild(id) { value in
+                if spot == .preview { value.preview = .failed } else { value.handset = .failed }
+                for i in value.tasks.indices where value.tasks[i].kind == .install && value.tasks[i].target == target {
+                    _ = value.tasks[i].transition(to: .failed, nextStep: .retry)
+                }
+                value.status = .failed; value.detail = "The install task could not be saved. No install was started."
+            }
+            return
+        }
         let folder = b.installFolder ?? b.folder
         let built: URL? = b.fromTools ? nil : (b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)"))
-        install(b.name, b.title, folder, built) { [weak self] ok, text in
+        let history = buildHistory
+        let historyDevice = spot == .preview ? AppDelegate.shared.emulatorPhone?.key : b.handsetKey
+        let acknowledgesInstall = spot == .preview || b.handsetDelivery != .card
+        let evidence: PromotionService.InstallEvidence?
+        if !b.fromTools, (b.handsetDelivery == .card || b.preview != .none), let phone = b.handsetKey,
+           let project = task.projectID, let revision = task.revision {
+            evidence = .init(.init(card: id, attempt: task.attemptID, owner: task.owner, project: project,
+                                   revision: revision, package: b.name, phone: phone))
+        } else { evidence = nil }
+        let completion: (Bool, String) -> Void = { [weak self] ok, text in
+            if ok, !b.fromTools, acknowledgesInstall, let device = historyDevice, let buildID = UUID(uuidString: b.id), history.hasReceipt(buildID: buildID) {
+                Task.detached(priority: .utility) {
+                    do { try history.recordInstalled(buildID: buildID, device: device) }
+                    catch { await MainActor.run { AppDelegate.shared.log("Could not record app installation in source history: \(error.localizedDescription)") } }
+                }
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
+                guard self.builds.first(where: { $0.id == id })?.tasks.contains(where: {
+                    $0.kind == .install && $0.target == target && $0.attemptID == task.attemptID && $0.status == .running
+                }) == true else { return }
                 self.updateBuild(id) { b in
                     if spot == .preview { b.preview = ok ? .installed : .failed }
                     else {
                         b.handset = ok ? (b.handsetDelivery == .card ? .sent : .installed) : .failed
                         b.handsetReason = ok ? "" : text
+                    }
+                    if ok, acknowledgesInstall, let evidence, !b.superseded, b.name == evidence.identity.package,
+                       b.handsetKey == evidence.identity.phone {
+                        if let first = b.firstInstall, b.preview == .installed, b.handset == .installed,
+                           b.handsetDelivery == .install,
+                           AppDelegate.shared.promotionService.reconcilePairedInstall(first, evidence,
+                               phoneKey: AppDelegate.shared.physicalPhone?.key) {
+                            AppDelegate.shared.phoneTwinSync.retryPendingSyncIfClean()
+                        }
+                        b.firstInstall = evidence
                     }
                     guard b.preview != .installing, b.handset != .installing else { return }
                     // it failed where it was for; a handset it was only also sent to says so on its card
@@ -1805,45 +2663,181 @@ final class MacChat: ObservableObject {
                 self.deliver(id)
             }
         }
+        let origin: HandsetInstallOrigin?
+        if spot == .handset, acknowledgesInstall, let project = task.projectID, let revision = task.revision {
+            origin = HandsetInstallOrigin(phoneKey: target, name: b.name,
+                owner: .chat(card: id, attempt: task.attemptID, taskOwner: task.owner, project: project, revision: revision))
+        } else { origin = nil }
+        HandsetInstallOrigin.$current.withValue(origin) {
+            PromotionService.InstallEvidence.$current.withValue(evidence) {
+                install(b.name, b.title, folder, built, completion)
+            }
+        }
+    }
+
+    private func failedHandsetDelivery(_ entry: UnconfirmedAppInstallTracker.Entry)
+        -> (ChatFile, MacBuild, Int)? {
+        guard case let .chat(id, attempt, _, _, _)? = entry.confirmedOwner,
+              let store, !store.accountSwitchPending, let current = store.current, current.id == chatID,
+              let b = builds.first(where: { $0.id == id }), !b.superseded, b.chat == current.id, b.name == entry.name,
+              b.handsetKey == entry.phoneKey, b.handsetDelivery == .install, b.handset == .failed,
+              let index = b.tasks.firstIndex(where: {
+                  $0.kind == .install && $0.target == entry.phoneKey && $0.attemptID == attempt
+              }) else { return nil }
+        return (current, b, index)
+    }
+
+    func reconcileHandsetRejected(_ refusal: UnconfirmedAppInstallTracker.Rejection) {
+        let entry = refusal.entry
+        guard let (current, b, index) = failedHandsetDelivery(entry),
+              let receipt = PreviewToolBuild.transferReceipt(entry, current: current, task: b.tasks[index],
+                  support: buildsFolder.deletingLastPathComponent(), history: buildHistory) else { return }
+        reconcileInstallNotInstalled(cardID: b.id, attemptID: b.tasks[index].attemptID,
+                                     target: entry.phoneKey, revision: receipt.checkpoint)
+    }
+
+    /// The offer callback only means "sent". The physical installer calls this
+    /// after the phone confirms the exact staged artifact.
+    func reconcileAcceptedOffer(_ confirmation: PromotionService.AppInstallConfirmation) {
+        guard let key = confirmation.chatOffer, let store, !store.accountSwitchPending,
+              store.persistenceError == nil, let chat = store.current, chat.id == chatID,
+              let b = builds.first(where: { $0.id == key.card }), !b.superseded, b.chat == chat.id,
+              b.handsetKey == key.phone, b.handset == .sent, !b.needsReview,
+              PreviewToolBuild.recordAcceptedOffer(confirmation, current: chat, card: card(b),
+                  support: buildsFolder.deletingLastPathComponent(), history: buildHistory) else { return }
+        updateBuild(key.card) {
+            $0.handset = .installed
+            $0.handsetReason = ""
+        }
+    }
+
+    /// An exact transfer can resolve its own card without dispatching another install.
+    func reconcileHandsetInstalled(_ entry: UnconfirmedAppInstallTracker.Entry) {
+        guard let (current, b, index) = failedHandsetDelivery(entry) else { return }
+        var task = b.tasks[index]
+        guard PreviewToolBuild.reconcileLateInstall(entry, current: current, task: &task,
+            support: buildsFolder.deletingLastPathComponent(), history: buildHistory) else { return }
+        updateBuild(b.id) { build in
+            build.tasks[index] = task
+            build.handset = .installed
+            build.handsetReason = ""
+            guard build.preview != .installing else { return }
+            let failed = build.preview == .failed
+            build.status = failed ? .failed : .done
+            build.position = failed ? 3.6 : 4
+            if !failed { build.detail = "" }
+        }
     }
 
     /// "Once" on a card: this app also goes on the handset. "Always": the Mac's switch goes on first.
     func alsoOnHandset(_ id: String, always: Bool) {
         if always { places?.always() }
-        guard revive(id), let b = builds.first(where: { $0.id == id }), b.status == .done, b.handset == .none || b.handset == .failed,
+        reconcileStoredInstalls(previewKey: AppDelegate.shared.emulatorPhone?.key)
+        guard revive(id), let b = builds.first(where: { $0.id == id }), !b.needsReview, b.status == .done, b.handset == .none || b.handset == .failed,
               let places else { return }
         var facts = places.facts(b.asker)
         facts.once = true
-        guard let key = BuildPlace.decide(facts).handset else { return }
-        updateBuild(id) { $0.once = true; $0.handset = .waiting; $0.handsetKey = key; $0.handsetDelivery = facts.autoApps ? .install : .card }
+        let to = BuildPlace.decide(facts)
+        guard let key = to.handset else { return }
+        let oldTask = b.tasks.firstIndex(where: { $0.kind == .install && $0.target == key })
+        let retry: TaskLifecycle.Record?
+        if let oldTask, b.tasks[oldTask].status == .failed || b.tasks[oldTask].status == .interrupted {
+            guard let next = b.tasks[oldTask].retry(attemptID: UUID().uuidString) else {
+                problem = "The earlier install has not been resolved. Check the device before trying again."
+                return
+            }
+            retry = next
+        } else { retry = nil }
+        updateBuild(id) {
+            if let oldTask, let retry { $0.tasks[oldTask] = retry }
+            // This separate, explicit send has its own destination.
+            $0.reviewed = nil
+            $0.once = true; $0.handset = .waiting; $0.handsetKey = key; $0.handsetDelivery = to.delivery
+        }
         deliver(id)
         if builds.first(where: { $0.id == id })?.handset == .waiting { onBuildWaiting?() }
     }
 
-    /// The chat's tools built or installed these apps in Preview during the turn that just ended. Preview has them,
-    /// so only the handset part of the decision is acted on, once per app and turn: with a handset paired each gets
-    /// a card, which installs it there (the Mac's switch is on, or it was asked on the handset) or asks whether to.
-    /// With no handset nothing is added: the words of the turn say what was done.
+    /// The device/receipt owner calls this only with a confirmed negative result for this exact delivery.
+    /// A missing receipt or disconnected device is not negative evidence.
+    @discardableResult
+    func reconcileInstallNotInstalled(cardID: String, attemptID: String, target: String, revision: String) -> Bool {
+        guard let store else { return false }
+        for file in store.newestFirst {
+            var cards = file.cards
+            guard let index = cards.firstIndex(where: { $0.id == cardID }), var tasks = cards[index].tasks,
+                  let task = tasks.firstIndex(where: { $0.kind == .install && $0.attemptID == attemptID && $0.target == target }),
+                  tasks[task].reconcileNotInstalled(attemptID: attemptID, target: target, revision: revision) else { continue }
+            cards[index].tasks = tasks
+            store.setCards(cards, chat: file.id)
+            guard store.persistenceError == nil else { return false }
+            if let live = builds.firstIndex(where: { $0.id == cardID }) { builds[live].tasks = tasks }
+            return true
+        }
+        return false
+    }
+
     static func toolSourceWorkspace(name: String, authored: URL?, installed: URL) -> URL {
-        if let authored, ["python/\(name)/main.py", "apps/\(name)/Cargo.toml"].contains(where: {
-            FileManager.default.fileExists(atPath: authored.appendingPathComponent($0).path)
-        }) { return authored }
+        if let authored, MacLocalBuildSteps.hasNativeSource(authored, name: name) ||
+            FileManager.default.fileExists(atPath: authored.appendingPathComponent("python/\(name)/main.py").path) { return authored }
         return installed
     }
 
+    /// A registered build has its own History card, even without a paired handset.
+    /// Only a confirmed install can trigger the normal handset placement decision.
     func placeToolBuilds() {
-        let apps = turnApps.sorted()
+        let apps = turnApps.sorted { $0.key < $1.key }
         turnApps.removeAll()
-        guard let places, !apps.isEmpty, let workspace = AppDelegate.shared.emulatorTenant?.workspace else { return }
-        for name in apps {
+        guard let places, !apps.isEmpty else { return }
+        for (name, result) in apps {
+            let output = result.build
+            guard let workspace = AppDelegate.shared.emulatorTenant?.workspace ?? output?.workspace else { continue }
             var facts = places.facts(turnAsker)
             facts.asker = turnAsker
             let to = BuildPlace.decide(facts)
-            guard to.handset != nil || (turnAsker == .mac && places.handsetPaired()) else { continue }
+            guard output != nil || to.handset != nil || (turnAsker == .mac && places.handsetPaired()) else { continue }
             _ = ensureChat()
-            var b = MacBuild(id: UUID().uuidString, jobID: UUID(), title: name.prefix(1).uppercased() + name.dropFirst(),
-                             brief: "", started: Date(), folder: Self.toolSourceWorkspace(name: name,
-                                authored: AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL, installed: workspace))
+            let folders = ChatFolders(chat: chatFolder,
+                work: AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL)
+            let source: URL
+            var title = name.prefix(1).uppercased() + name.dropFirst()
+            var language: AppLanguagePolicy.Language = .rust
+            if let output {
+                guard let project = try? buildHistory.projectForBuild(buildID: output.buildID),
+                      project.id == output.projectID, project.packageName == name,
+                      project.successfulCheckpoints.contains(output.checkpoint),
+                      let selected = AppLanguagePolicy.Language(rawValue: project.language.rawValue) else {
+                    problem = "Could not verify this build’s project history."
+                    continue
+                }
+                source = output.workspace
+                title = project.title
+                language = selected
+            } else if InstalledPythonSources.hasRecord(package: name, workspace: workspace) {
+                guard let retained = InstalledPythonSources.source(package: name, workspace: workspace) else {
+                    problem = InstalledPythonSources.damagedMessage
+                    continue
+                }
+                source = retained.workspace
+            } else {
+                source = MacLocalBuildSteps.toolWorkspace(name: name, explicit: nil,
+                    authored: folders.work, scratch: folders.scratch, installed: workspace) ?? workspace
+            }
+            let id = output?.buildID.uuidString ?? UUID().uuidString
+            if let existing = builds.firstIndex(where: { $0.id == id }) {
+                if result.installed && builds[existing].preview != .installed {
+                    builds[existing].preview = .installed
+                    builds[existing].handsetKey = to.handset
+                    builds[existing].handsetDelivery = to.delivery
+                    if to.handset != nil { builds[existing].handset = .waiting }
+                    keepCards()
+                    deliver(id)
+                }
+                continue
+            }
+            var b = MacBuild(id: id, jobID: UUID(), title: title, brief: "", started: Date(), folder: source)
+            b.language = language
+            b.builtBinary = output?.artifact
             b.ended = Date()
             b.detail = ""
             b.status = .done
@@ -1851,11 +2845,15 @@ final class MacChat: ObservableObject {
             b.name = name
             b.chat = chatID
             b.asker = turnAsker
-            b.preview = turnAsker == .mac ? .installed : .none
-            b.handset = to.handset == nil ? .none : .waiting
+            b.preview = result.installed && (output != nil || turnAsker == .mac) ? .installed : .none
+            b.handset = result.installed && to.handset != nil ? .waiting : .none
             b.handsetKey = to.handset
             b.handsetDelivery = to.delivery
             b.fromTools = true
+            b.tasks = [TaskLifecycle.Record(id: id, attemptID: id, kind: .build, owner: chatID ?? "unknown",
+                provider: turnTaskProvider, model: turnTaskModel,
+                projectID: output?.projectID.uuidString, revision: output?.checkpoint,
+                target: "mac", status: .completed, nextStep: .none)]
             b.installFolder = workspace
             builds.append(b)
             keepCards()
@@ -1869,7 +2867,7 @@ final class MacChat: ObservableObject {
     /// same queue as every build, so it never runs beside a device's own build in that folder.
     private func startLocal(_ id: String) {
         guard let b = builds.first(where: { $0.id == id }), b.status == .queued else { return }
-        guard let places, let workspace = places.localWorkspace() else {
+        guard let places, let defaultWorkspace = places.localWorkspace() else {
             // nowhere to write it yet: it waits, and is written once Preview is set up
             localWaits.insert(id)
             updateBuild(id) { $0.detail = self.places?.previewWait() ?? "Preview isn’t set up on this Mac yet." }
@@ -1878,13 +2876,49 @@ final class MacChat: ObservableObject {
         }
         localWaits.remove(id)
         let hostBuilds = AppDelegate.shared.buildServices.builds
-        hostBuilds.submit(b.jobID) { [weak self] in
+        hostBuilds.submit(b.jobID, project: b.name) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, let current = self.builds.first(where: { $0.id == id }), current.status == .queued else {
                     hostBuilds.finish(b.jobID)
                     return
                 }
-                self.updateBuild(id) { $0.status = .running; $0.position = 1; $0.detail = "Starting Inkling’s builder"; $0.installFolder = workspace }
+                self.updateBuild(id) { $0.status = .running; $0.position = 1; $0.detail = "Preparing current project source" }
+                let history = self.buildHistory
+                let workspace: URL
+                let hasSource: Bool
+                let inheritedInputs: [String: Data]
+                do {
+                    let seed = try await Task.detached(priority: .userInitiated) {
+                        try history.sourceSeedForBuild(buildID: UUID(uuidString: b.id)!)
+                    }.value
+                    if let seed {
+                        let host = AppDelegate.shared
+                        let template = host.workspaceTemplate
+                        try await b.sourceFile.prepareTemplate(template) {
+                            await host.buildServices.warm(repo: host.repo, template: template,
+                                log: host.support.appendingPathComponent("workspace-setup.log"))
+                        }
+                        try await Task.detached(priority: .userInitiated) {
+                            try FileManager.default.createDirectory(at: b.folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            try FileManager.default.copyItem(at: template, to: b.folder)
+                            try history.stageSourceSeed(seed, in: b.folder)
+                        }.value
+                        workspace = b.folder
+                        hasSource = true
+                        inheritedInputs = seed.inputs.files
+                        self.made.insert(b.folder.lastPathComponent)
+                    } else {
+                        workspace = defaultWorkspace
+                        hasSource = false
+                        inheritedInputs = [:]
+                    }
+                } catch {
+                    self.finishBuildQueueSlot(id)
+                    self.updateBuild(id) { $0.status = .failed; $0.detail = "Couldn’t prepare the current project source: " + error.localizedDescription }
+                    return
+                }
+                guard self.builds.first(where: { $0.id == id })?.status == .running else { return self.finishBuildQueueSlot(id) }
+                self.updateBuild(id) { $0.detail = "Starting Inkling’s builder"; $0.installFolder = workspace; $0.preservesProjectSource = hasSource }
                 self.seen[id] = Date()
                 self.watchQuiet(id)
                 let events = LocalBuild(
@@ -1897,18 +2931,40 @@ final class MacChat: ObservableObject {
                         guard let self, self.builds.first(where: { $0.id == id })?.status == .running, !self.placing.contains(id) else { return }
                         self.localWriters[id] = nil
                         self.placing.insert(id)
-                        self.updateBuild(id) { $0.name = name; $0.steps.append("Inkling wrote it") }
-                        Task { @MainActor in await self.place(id, folder: workspace, built: URL(fileURLWithPath: path)) }
+                        self.updateBuild(id) { $0.steps.append("Inkling wrote it") }
+                        Task { @MainActor in
+                            do {
+                                guard name == b.name, let inputs = self.localHistoryInputs.removeValue(forKey: id) else { throw BuildCardHistory.Failure.missingSource }
+                                try await self.checkpointBuild(b, inputs: inputs, artifact: URL(fileURLWithPath: path))
+                                await self.place(id, folder: workspace, built: URL(fileURLWithPath: path))
+                            } catch {
+                                self.placing.remove(id)
+                                self.finishBuildQueueSlot(id)
+                                self.updateBuild(id) { $0.status = .failed; $0.detail = "The app built, but its exact source history could not be saved: " + error.localizedDescription }
+                            }
+                        }
                     },
                     done: { [weak self] ok, summary in
                         guard let self, let now = self.builds.first(where: { $0.id == id }), now.status == .running,
                               now.builtBinary == nil, !self.placing.contains(id) else { return }
                         self.localWriters[id] = nil
+                        self.localHistoryInputs[id] = nil
                         self.finishBuildQueueSlot(id)
                         self.updateBuild(id) {
                             $0.status = .failed
                             $0.detail = !ok && !summary.isEmpty ? summary : "Inkling didn’t finish writing it. Try again."
                         }
+                    }, package: b.name, title: b.title, language: b.language.rawValue, workspace: hasSource ? workspace : nil,
+                    inputs: { [weak self] name, language, files in
+                        guard let self, name == b.name, let language = AppLanguagePolicy.Language(rawValue: language), language == b.language else { return }
+                        do {
+                            let captured = try BuildCardHistory.captured(root: workspace, package: name, language: language, files: files)
+                            if hasSource {
+                                let merged = inheritedInputs.merging(captured.files) { _, successfulAttempt in successfulAttempt }
+                                self.localHistoryInputs[id] = BuildCardHistory.Snapshot(root: workspace, package: name, language: language,
+                                    files: merged, extendedSourceSet: true)
+                            } else { self.localHistoryInputs[id] = captured }
+                        } catch { self.localHistoryInputs[id] = nil }
                     })
                 guard let writer = places.localBuild("\(b.title): \(b.brief)", events) else {
                     self.finishBuildQueueSlot(id)
@@ -1921,6 +2977,7 @@ final class MacChat: ObservableObject {
     }
 
     private func finishWriter(_ id: String) {
+        projectFileWriters[id] = nil
         let w = writers.removeValue(forKey: id)
         w?.stop()
     }
@@ -1932,7 +2989,7 @@ final class MacChat: ObservableObject {
         let known = ["net", "audio-out", "mic", "camera", "bluetooth", "llm"]
         for line in source.split(separator: "\n").prefix(8) {
             let t = line.trimmingCharacters(in: .whitespaces)
-            guard t.hasPrefix("#"), let r = t.range(of: "caps:") else { continue }
+            guard t.hasPrefix("#") || t.hasPrefix("//"), let r = t.range(of: "caps:") else { continue }
             let words = t[r.upperBound...].split(whereSeparator: { $0 == " " || $0 == "," }).map(String.init).filter(known.contains)
             return words.isEmpty ? nil : words
         }
@@ -1955,6 +3012,7 @@ final class MacChat: ObservableObject {
     /// writing is started. A build is installed in a place once: one that fails there ends with its sentence, and
     /// is not sent again by itself. `install`: what puts an app in Preview now (nil: whoever owns the devices says).
     func handOff(_ install: Installer? = nil) {
+        reconcileStoredInstalls(previewKey: AppDelegate.shared.emulatorPhone?.key)
         // a handset paired or unpaired since: each card's sentence, and whether it asks, follow (decision 4)
         let paired = places?.handsetPaired() ?? false
         if paired != handsetWasPaired {
@@ -1978,6 +3036,74 @@ final class MacChat: ObservableObject {
 
     // MARK: cards, kept by the store
 
+    private func initialTasks(id: String, replacing: String?, owner: String, provider: String,
+                              project: ProjectCatalog.Project) -> [TaskLifecycle.Record] {
+        let previous = replacing.flatMap { prior in
+            builds.first(where: { $0.id == prior })?.tasks.first(where: { $0.kind == .build })
+                ?? store?.newestFirst.flatMap(\.cards).first(where: { $0.id == prior })?.tasks?.first(where: { $0.kind == .build })
+        }
+        if let previous, previous.provider == provider, var retried = previous.retry(attemptID: id),
+           retried.bind(projectID: project.id.uuidString, revision: project.currentCheckpoint) {
+            return [retried]
+        }
+        return [TaskLifecycle.Record(id: id, attemptID: id, kind: .build, owner: owner, provider: provider,
+            projectID: project.id.uuidString, revision: project.currentCheckpoint, target: "mac",
+            retryOf: previous?.attemptID)]
+    }
+
+    /// Project real runner state onto the persisted card. Picker changes never rewrite task ownership.
+    private func refreshTasks(_ b: inout MacBuild) {
+        if b.tasks.isEmpty {
+            b.tasks = [TaskLifecycle.Record(id: b.id, attemptID: b.id, kind: .build,
+                owner: b.chat ?? "unknown", provider: "unknown", target: "mac")]
+        }
+        guard let root = b.tasks.firstIndex(where: { $0.kind == .build }) else { return }
+        let state: TaskLifecycle.Status
+        switch b.status {
+        case .queued: state = .queued
+        case .running:
+            state = (b.preview == .installing || b.handset == .installing) && b.builtBinary != nil ? .completed : .running
+        case .done: state = .completed
+        case .failed: state = .failed
+        case .stopped: state = .cancelled
+        }
+        let next: TaskLifecycle.NextStep = state == .queued ? .start : state == .running ? .wait : state == .failed ? .retry : .none
+        _ = b.tasks[root].transition(to: state, nextStep: next)
+        let build = b.tasks[root]
+        let destinations: [(String, BuildPlace.State)] = [("preview", b.preview)] +
+            (b.handset == .none ? [] : [(b.handsetKey ?? "unknown", b.handset)])
+        for (target, delivery) in destinations where delivery != .none {
+            let index: Int
+            if let kept = b.tasks.firstIndex(where: { $0.kind == .install && $0.target == target }) { index = kept }
+            else {
+                b.tasks.append(TaskLifecycle.Record(id: build.id + ":install:" + target, attemptID: b.id, kind: .install,
+                    owner: build.owner, provider: build.provider, model: build.model, projectID: build.projectID,
+                    revision: build.revision, target: target, dependency: build.id, status: .waiting, nextStep: .wait))
+                index = b.tasks.count - 1
+            }
+            if let project = build.projectID { _ = b.tasks[index].bind(projectID: project, revision: build.revision) }
+            if b.superseded {
+                _ = b.tasks[index].transition(to: .cancelled, nextStep: .none)
+                continue
+            }
+            switch delivery {
+            case .none: break
+            case .waiting, .sent:
+                _ = b.tasks[index].transition(to: .waiting, nextStep: build.status == .completed ? .install : .wait)
+            case .installing:
+                if build.status == .completed { _ = b.tasks[index].transition(to: .running, nextStep: .wait) }
+            case .failed:
+                _ = b.tasks[index].transition(to: .failed, nextStep: .reconcile)
+            case .installed:
+                if build.status == .completed {
+                    if let revision = b.tasks[index].revision {
+                        _ = b.tasks[index].reconcileInstalled(attemptID: b.tasks[index].attemptID, target: target, revision: revision)
+                    } else { _ = b.tasks[index].transition(to: .completed, nextStep: .none) }
+                }
+            }
+        }
+    }
+
     private func stage(_ b: MacBuild) -> String {
         switch b.status {
         case .queued: return "queued"
@@ -1987,7 +3113,8 @@ final class MacChat: ObservableObject {
             if b.preview == .installing || b.handset == .installing { return "installing" }
             return b.position >= 3 ? "checking" : "building"
         case .done:
-            if b.installed || b.handset == .sent { return "installed" }
+            if b.fromTools && !b.installed && b.handset == .none { return "built" }
+            if b.installed { return "installed" }
             return b.superseded ? "stopped" : "waiting"
         }
     }
@@ -2005,12 +3132,18 @@ final class MacChat: ObservableObject {
         return ChatFile.Card(id: b.id, title: b.title, name: b.name, stage: stage(b), asked: b.asker.saved,
                              mission: b.previewOnly, system: false, preview: b.preview, handset: b.handset, words: words,
                              at: b.started, folder: b.folder.path, built: built.path, brief: b.brief,
-                             replaces: b.replaces)
+                             replaces: b.replaces, tasks: b.tasks, reviewed: b.reviewed,
+                             needsReview: b.needsReview && !b.superseded)
     }
 
     /// Each chat's cards as they stand now, told to the store (which writes only what changed). A card of an
     /// earlier run of the app stays as it was kept.
     private func keepCards() {
+        for i in builds.indices {
+            var value = builds[i]
+            refreshTasks(&value)
+            if value.tasks != builds[i].tasks { builds[i] = value }
+        }
         guard let store else { return }
         var live: [String: [ChatFile.Card]] = [:]
         for b in builds { if let chat = b.chat { live[chat, default: []].append(card(b)) } }
@@ -2032,16 +3165,104 @@ final class MacChat: ObservableObject {
         guard let store else { return }
         for file in store.newestFirst {
             var cards = file.cards
-            for (i, c) in cards.enumerated() where !builds.contains(where: { $0.id == c.id }) {
-                let waits = c.stage == "waiting" || c.stage == "installing" || c.handset == .waiting || c.handset == .installing
+            for (i, saved) in cards.enumerated() where !builds.contains(where: { $0.id == saved.id }) {
+                var c = saved
+                let uncertainInstall = c.stage == "installing" || c.preview == .installing || c.handset == .installing
+                // One target can already be installed while the other still waits.
+                let waits = c.needsReview == true || c.stage == "waiting" || c.stage == "installing" ||
+                    c.handset == .waiting || c.handset == .installing ||
+                    (c.reviewed != nil && c.stage == "installed" && c.preview == .waiting)
+                if c.tasks == nil, waits || ["queued", "building", "checking"].contains(c.stage) {
+                    var tasks = [TaskLifecycle.Record(id: c.id, attemptID: c.id, kind: .build,
+                        owner: file.id, provider: "unknown", target: "mac", status: waits ? .completed : .queued,
+                        nextStep: waits ? .none : .start)]
+                    for (target, delivery) in [("preview", c.preview), (c.asked == "mac" ? "unknown" : c.asked, c.handset)] where delivery == .installing {
+                        tasks.append(TaskLifecycle.Record(id: c.id + ":install:" + target, attemptID: c.id,
+                            kind: .install, owner: file.id, provider: "unknown", target: target,
+                            dependency: c.id, status: .running, nextStep: .wait))
+                    }
+                    c.tasks = tasks
+                }
+                c.tasks = c.tasks?.map { $0.interrupted() }
+                if uncertainInstall {
+                    if c.preview == .installing { c.preview = .failed }
+                    if c.handset == .installing { c.handset = .failed }
+                    c.stage = "failed"
+                    c.words = "Install interrupted. Check this device before trying again."
+                }
+                cards[i] = c
                 if waits, let b = revived(c, chat: file.id) {
-                    builds.append(b)
+                    var recovered = b
+                    let review = file.deliveryReview(for: c)
+                    recovered.reviewed = review.destination
+                    if review.held { Self.holdDelivery(&recovered) }
+                    if uncertainInstall {
+                        recovered.detail = c.words
+                        recovered.status = c.preview == .waiting || c.handset == .waiting || c.preview == .installed ||
+                            c.handset == .installed || c.handset == .sent ? .done : .failed
+                    }
+                    refreshTasks(&recovered)
+                    cards[i] = card(recovered)
+                    builds.append(recovered)
                 } else if ["queued", "building", "checking", "installing", "waiting"].contains(c.stage) {
                     cards[i].stage = "stopped"
-                    cards[i].words = "Stopped."
+                    cards[i].words = "Interrupted when Violet closed. Try again."
                 }
             }
             store.setCards(cards, chat: file.id)
+        }
+        // Handset identity is already in the task. Preview's runtime key may only
+        // become available later; handOff repeats this read-only reconciliation.
+        reconcileStoredInstalls(previewKey: nil)
+        // Recover a quit between saving the installed card and appending its
+        // result, without resurfacing older approvals over a newer conversation.
+        if let id = lines.last?.proposalContext?["acceptedBuild"] { reportInstalledEdit(id) }
+    }
+
+    private func reportInstalledEdit(_ id: String) {
+        guard let store, !store.accountSwitchPending, store.persistenceError == nil,
+              let chat = store.current, chat.id == chatID,
+              let result = chat.installedEditResult(id) else { return }
+        appendShown(id: result.id, user: false, text: result.text)
+    }
+
+    /// Exact durable install evidence updates the old attempt, never schedules a transfer.
+    private func reconcileStoredInstalls(previewKey: String?) {
+        guard let store else { return }
+        let support = buildsFolder.deletingLastPathComponent()
+        let history = buildHistory
+        for file in store.newestFirst {
+            var cards = file.cards
+            var restoredIDs: [String] = []
+            for index in cards.indices {
+                var c = cards[index]
+                guard var tasks = c.tasks else { continue }
+                var restored = false
+                for task in tasks.indices where tasks[task].nextStep == .reconcile {
+                    if PreviewToolBuild.reconcileInstalled(card: c, task: &tasks[task], previewKey: previewKey,
+                                                          support: support, history: history) {
+                        if tasks[task].target == "preview" { c.preview = .installed } else { c.handset = .installed }
+                        restored = true
+                    }
+                }
+                guard restored else { continue }
+                c.tasks = tasks
+                c.stage = "installed"
+                c.words = "Installed."
+                if let live = builds.firstIndex(where: { $0.id == c.id }) {
+                    var b = builds[live]
+                    b.tasks = tasks; b.preview = c.preview; b.handset = c.handset
+                    b.status = b.preview == .installing || b.handset == .installing ? .running : .done
+                    b.detail = ""; builds[live] = b
+                    c = card(b)
+                }
+                cards[index] = c
+                restoredIDs.append(c.id)
+            }
+            if !restoredIDs.isEmpty {
+                store.setCards(cards, chat: file.id)
+                if file.id == chatID { for id in restoredIDs { reportInstalledEdit(id) } }
+            }
         }
     }
 
@@ -2052,6 +3273,7 @@ final class MacChat: ObservableObject {
         let folder = URL(fileURLWithPath: path)
         var b = MacBuild(id: c.id, jobID: UUID(), title: c.title, brief: c.brief ?? c.title, started: c.at, folder: folder)
         b.ended = c.at
+        b.tasks = c.tasks ?? []
         b.steps = ["Checked it on this Mac"]
         b.detail = ""
         b.status = .done
@@ -2062,10 +3284,14 @@ final class MacChat: ObservableObject {
         b.previewOnly = c.mission
         b.preview = c.preview == .installing ? .waiting : c.preview
         b.handset = c.handset == .installing ? .waiting : c.handset
-        if case .handset(let key) = b.asker { b.handsetKey = key }
+        if let target = c.tasks?.first(where: { $0.kind == .install && $0.target != "preview" && $0.target != "unknown" })?.target {
+            b.handsetKey = target
+        } else if case .handset(let key) = b.asker { b.handsetKey = key }
         b.builtBinary = URL(fileURLWithPath: built)
+        b.fromTools = c.brief == "" && UUID(uuidString: c.id).map { buildHistory.hasReceipt(buildID: $0) } == true
         b.installFolder = folder
-        b.code = (try? String(contentsOf: folder.appendingPathComponent("python/\(c.name)/main.py"), encoding: .utf8)) ?? ""
+        b.language = BuildCardSource.existing(c.name, in: folder) ?? .rust
+        b.code = (try? String(contentsOf: folder.appendingPathComponent(b.sourceFile.entry), encoding: .utf8)) ?? ""
         // (a folder under mac-builds is this app's own: it goes when a newer build of the same app takes its place)
         made.insert(folder.lastPathComponent)
         return b
@@ -2095,10 +3321,12 @@ final class MacChat: ObservableObject {
         // Only a build that waits or runs: one that has ended keeps how it ended.
         guard let b = builds.first(where: { $0.id == id }), b.status == .running || b.status == .queued else { return }
         let writer = writers.removeValue(forKey: id)
+        projectFileWriters[id] = nil
         writer?.interrupt()
         writer?.stop()
         pendingCode[id] = nil
         localWriters.removeValue(forKey: id)?.cancel()
+        localHistoryInputs[id] = nil
         localWaits.remove(id)
         finishBuildQueueSlot(id)
         updateBuild(id) { $0.status = .stopped; $0.detail = "Stopped." }
@@ -2125,7 +3353,7 @@ final class MacChat: ObservableObject {
             return
         }
         // (anything the writer's app server says of it counts, its thinking too: `BuilderLife`)
-        let left = BuilderLife.left(writers[id]?.life, of: Self.quietLimit, seen: last)
+        let left = BuilderLife.left((writers[id] as? Codex)?.life, of: Self.quietLimit, seen: last)
         guard left <= 0, !installing(id) else {
             DispatchQueue.main.asyncAfter(deadline: .now() + (left > 0 ? left + 1 : 30)) { [weak self] in self?.watchQuiet(id) }
             return
@@ -2137,6 +3365,7 @@ final class MacChat: ObservableObject {
     private func endRunaway(_ id: String, _ why: String) {
         guard builds.first(where: { $0.id == id })?.status == .running, !installing(id) else { return }
         let writer = writers.removeValue(forKey: id)
+        projectFileWriters[id] = nil
         writer?.interrupt()
         writer?.stop()
         pendingCode[id] = nil
@@ -2147,6 +3376,7 @@ final class MacChat: ObservableObject {
 
     /// where each build's folder is made: the app's `mac-builds`, beside `phones/` (never inside a phone's folder)
     private let buildsFolder: URL
+    private let sourceRestoreHistory: BuildCardHistory
     /// the folders made there since the app started, by name: the only ones ever deleted
     private var made: Set<String> = []
     /// builds with work under way in their folder (the template being copied, the check): a folder is not deleted
@@ -2164,6 +3394,8 @@ final class MacChat: ObservableObject {
     /// never one a build still waits, runs or is being installed from.
     private func discard(_ b: MacBuild) {
         guard b.status != .running, b.status != .queued, !installing(b.id) else { return }
+        if (b.status == .failed || b.status == .stopped),
+           FileManager.default.fileExists(atPath: b.folder.appendingPathComponent(b.sourceFile.entry).path) { return }
         guard !busy.contains(b.id) else { leaving.insert(b.id); return }
         let folder = b.folder.standardizedFileURL
         guard made.contains(folder.lastPathComponent),
@@ -2208,22 +3440,25 @@ final class MacChat: ObservableObject {
         // it took from its start to the moment it stopped running; taken up again (the hand-over), it runs on
         let active = b.status == .running || b.status == .queued
         if active { b.ended = nil } else if b.ended == nil { b.ended = Date() }
+        let installed = b.handset == .installed && builds[i].handset != .installed && !b.superseded
         let finished = b.status == .done && builds[i].status != .done
         builds[i] = b
         if !active { seen[id] = nil }
         if finished { supersede(by: id) }
         keepCards()
+        if installed { reportInstalledEdit(id) }
     }
 
     /// what to say under the composer, if anything
     var notice: String? {
-        if signInPhase == .waiting { return ChatGPTSignIn.handoff }
-        if signInPhase == .failed, status != .ready { return signInProblem ?? ChatGPTSignIn.Failure.didNotFinish }
-        // Inkling answers here: nothing about ChatGPT is asked of the owner
+        let handoff = cloudProvider == .antigravity ? AntigravitySignIn.handoff : (cloudProvider == .claude ? ClaudeCodeSignIn.handoff : ChatGPTSignIn.handoff)
+        let didNotFinish = cloudProvider == .antigravity ? AntigravitySignIn.Failure.didNotFinish : (cloudProvider == .claude ? ClaudeCodeSignIn.Failure.didNotFinish : ChatGPTSignIn.Failure.didNotFinish)
+        if signInPhase == .waiting { return handoff }
+        if signInPhase == .failed, status != .ready { return signInProblem ?? didNotFinish }
         if answersLocally { return problem }
         if let problem, status != .signIn { return problem }
         switch status {
-        case .signIn: return "Sign in to ChatGPT to talk to Violet on this Mac."
+        case .signIn: return "Sign in to \(providerName) to talk to Violet on this Mac."
         case .failed(let why): return why
         default: return nil
         }
@@ -2237,12 +3472,15 @@ final class MacChat: ObservableObject {
     /// The window asks for these every time it draws; they are made again only when the words or a build change
     /// (making them reads the disk for each finished build and strips the fences from each build's code).
     var unifiedItems: [ConversationItem] {
-        if let itemsCache { return itemsCache }
+        let policy = places?.facts(.mac) ?? BuildPlace.Facts()
+        if let itemsCache, policy == itemsPolicy { return itemsCache }
+        itemsPolicy = policy
         let made = buildItems(from: builds)
         itemsCache = made
         return made
     }
     private var itemsCache: [ConversationItem]?
+    private var itemsPolicy: BuildPlace.Facts?
 
     /// A card as the store kept it (a build of an earlier run of the app, or one a device's own agent ran).
     private func kept(_ c: ChatFile.Card, chat: String?) -> ConversationItem {
@@ -2309,7 +3547,17 @@ final class MacChat: ObservableObject {
                 out.append(ConversationItem(id: l.id + "-plan", at: l.at.addingTimeInterval(0.001), kind: .plan(steps)))
             }
             if let title = l.proposal, latest[title] == l.id, !held(title, at: l.at) {
-                out.append(ConversationItem(id: l.id + "-build", at: l.at.addingTimeInterval(0.001), kind: .proposal(title: title, brief: l.brief ?? title)))
+                var brief = l.brief ?? title
+                var destination: BuildPlace.ProposalDestination?
+                if let context = l.proposalContext, context["localProposal"] == "true" {
+                    if let request = lines.first(where: { $0.id == context["turn"] && $0.user }) {
+                        destination = BuildPlace.ProposalDestination(saved: context["asker"], via: request.via,
+                            from: request.from, facts: places?.facts(.mac) ?? BuildPlace.Facts())
+                    }
+                    brief = (destination?.label ?? "Original destination unavailable") + "\n\n" + brief
+                }
+                out.append(ConversationItem(id: l.id + "-build", at: l.at.addingTimeInterval(0.001),
+                    kind: .proposal(title: title, brief: brief), destination: destination))
             }
         }
         // (a kept card names the try it took the place of too: after a restart, or across an app's renamed slug)
@@ -2326,7 +3574,12 @@ final class MacChat: ObservableObject {
             card.superseded = b.superseded
             card.waitsToInstall = b.status == .done && b.preview == .waiting && !b.superseded
             card.chat = b.chat
-            if b.status == .done, !b.superseded, b.preview != .waiting {
+            if b.needsReview, !b.superseded, b.status == .done, b.chat == chatID {
+                let current = b.reviewed?.refreshed(places?.facts(b.asker) ?? BuildPlace.Facts())
+                let brief = "Destination changed. Review before sending.\n\n" + (current?.label ?? "Original destination unavailable")
+                out.append(ConversationItem(id: b.id + "-delivery", at: b.ended ?? b.started,
+                    kind: .proposal(title: b.title, brief: brief), destination: current))
+            } else if b.status == .done, !b.superseded, b.preview != .waiting {
                 let place = place(of: b)
                 card.place = BuildPlace.words(place)
                 card.placeKeys = BuildPlace.keys(place).map(\.rawValue)
@@ -2415,7 +3668,7 @@ enum ChatGPTBrowser {
         switch chat.signInPhase {
         case .waiting: return ("Cancel sign-in", { chat.cancelSignIn() })
         case .failed: return ("Try again", { chat.signIn() })
-        case .idle: return ("Sign in to ChatGPT", { chat.signIn() })
+        case .idle: return ("Sign in to \(chat.providerName)", { chat.signIn() })
         }
     }
 }

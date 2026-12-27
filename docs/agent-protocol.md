@@ -72,9 +72,9 @@ A plaintext is a kind byte and a body:
 | `0x40` | phone → Mac | an image for an app's `llm` request: request id (u32 LE), image index (u8), offset (u32 LE), then up to 12 KB |
 | `0x41` | phone → Mac | Phone Twin `twin_fetch` binary chunk: request id (u32 LE), offset (u32 LE), then up to 12 KB |
 
-**Microphone.** The phone's uplink through a relay cannot carry 32 KB/s, and silence needs none: a noise gate sends µ-law around speech (320 ms before it, 600 ms after) and a count of silent samples every 200 ms otherwise, so the Mac's endpointing, which counts samples, still sees time pass.
+**Microphone.** The phone's uplink through a relay cannot carry 32 KB/s, and silence needs none: a noise gate sends µ-law around speech (320 ms before it, 600 ms after) and a count of silent samples every 200 ms otherwise, so the Mac's endpointing, which counts samples, still sees time pass. While a reply plays on the loudspeaker, and for up to about a second after, a chunk no louder than twice the learned echo of that playback goes as a silence count, never as audio, and a louder chunk is sent once a second one confirms it. The echo level is learned per volume step; with headphones there is no echo and no such check.
 
-**Speech.** The phone plays streamed 24 kHz TTS segments and obeys player controls. Mac → phone `{"t":"audio","ctl":{"type":"duck","gain":0.25}}` (and `unduck`, `pause`, `resume`, `stop`); phone → Mac `{"t":"audio_report","msg":{"type":"played","seg":N,"samples":S,"done":B}}` every 100 ms for the piece playing (samples within that piece, 24 kHz) and when it ends, and `{"type":"stopped","seg":N,"samples":S}` after a stop.
+**Speech.** The phone plays streamed 24 kHz TTS segments and obeys player controls. Mac → phone `{"t":"audio","ctl":{"type":"duck","gain":0.25}}` (and `unduck`, `pause`, `resume`, `stop`); phone → Mac `{"t":"audio_report","msg":{"type":"played","seg":N,"samples":S,"done":B}}` every 100 ms for the piece playing (samples within that piece, 24 kHz) and when it ends, and `{"type":"stopped","seg":N,"samples":S}` after a stop. What still leaks from the loudspeaker into the microphone the Mac sorts out itself, with no message for it. A transcript that began while her reply was audible on the phone is dropped when it is a run of what Violet said then (a word or two garbled), and one that began within 0.8 s after it only when it is three or more of the reply's last words, so a short answer to her question always counts. Speech that begins in either span ducks and pauses the reply once it holds words that are not hers, or after 1 s with no transcript.
 
 JSON messages carry `"t"`:
 
@@ -210,3 +210,38 @@ The paired Mac sends `chat_models` on connection, on a change, and in response t
 The phone asks for confirmation before switching. It sends `select_chat_model` with the ID, current revision and a random 32-character hexadecimal `request_id`. The Mac checks the paired identity, configuration, revision and ongoing work on the affected devices. It saves a valid choice through the same profile picker as the Mac app. The reply is a fresh `chat_models` snapshot with the request ID and an error explanation if the change failed. A duplicate request returns the current selection without repeating the switch. The phone keeps the draft and waits for confirmation before sending. After a timeout it requests a fresh snapshot. Reconnect discards the previous session’s options.
 
 The phone cannot initiate sign-in, install a provider, or grant cloud consent. Bro has its own history. Selecting ChatGPT can share the current conversation context with that service. A Mac without this protocol continues to handle chat but cannot change models from the phone.
+
+### Capability-gated streamed app bundles (isolated prototype)
+
+A phone advertising `app_bundle_stream: 1` accepts a raw VBDL1 archive with the
+existing authenticated app-install exchange. This does not change ordinary ELF,
+Python, VGZ1, overlay or full-system install behavior or limits.
+
+- Begin: `install` with `encoding: "vbdl1"`, `name`, `title`, nonempty `request`,
+  `size` and `bytes` both equal to the complete raw archive length, and lowercase
+  `sha256` of that exact archive. Existing app auto-install preference or a matching
+  accepted ordinary app offer is required. There is no automatic format conversion.
+- Ready/progress: `install_progress` with the same `name` and `request`,
+  `stream: true`, and the next expected `offset`. Ready is offset zero. The Mac
+  sends exactly one existing `0x30` frame per progress acknowledgement; its
+  four-byte offset precedes at most 64 KiB of raw bundle data (the Mac uses
+  14,336-byte pieces). Nonfinal pieces must be 512-byte aligned. Progress is sent
+  only after the runtime accepts the staged chunk.
+- Finish: `install_end` with `encoding: "vbdl1"` and exact `name`/`request` after
+  the final progress acknowledgement. Only successful runtime whole-archive
+  verification and commit produce `installed: { ok: true }`. Receipt `sha256`
+  remains the complete VBDL1 archive digest, not the executable's digest.
+- Cancel: `install_cancel` with the same encoding and exact name/request. Stale
+  finish/cancel messages do not affect a different transfer or a legacy install.
+  Disconnect, new session, replacement transfer, cancellation and 60 seconds
+  without a chunk abort staged data. No resume is implied.
+
+The receiver reuses the runtime bundle parser, 512 MiB bundle bound, 4 MiB metadata
+bound, 64 KiB Storage window, `.bundle-chunk`, `.bundle-end` verified finish and
+`.bundle-abort`. It retains no whole-payload buffer. Existing protected-release
+checks remain authoritative: this ordinary install route cannot downgrade a
+protected release. Prior installed bytes and saves remain untouched until commit.
+
+This work is isolated from release integration. The Mac must still satisfy its
+existing artifact proof and simulator/physical-target rules; the phone capability
+alone does not provide or relax those proofs.

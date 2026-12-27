@@ -1,0 +1,3 @@
+# Append to Mesa 24.3.4 src/freedreno/ir3/meson.build for the offline test.
+# Mesa's compiler itself is unchanged. This target supplies a SPIR-V-only CLI.
+violet_spirv = executable('violet_spirv', 'violet_spirv.c', include_directories: [inc_freedreno, inc_include, inc_src], link_with: [libfreedreno_ir3, libfreedreno_common], dependencies: [idep_nir, idep_vtn, idep_mesautil, idep_libir3decode], build_by_default: false)

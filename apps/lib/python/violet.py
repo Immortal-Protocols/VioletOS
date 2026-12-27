@@ -25,12 +25,18 @@ On a Mac (no /dev/violet), or with VIOLET_FAKE=1, the screen is an in-memory
 buffer and events() plays VIOLET_FAKE_EVENTS ("x,y;x,y;..." taps) then ends
 the app, so `./build NAME` can run it once before installing.
 """
-import json
 import mmap
 import os
 import struct
 import sys
 import time
+
+def _json():
+    # Screen, touch and sound do not need JSON. Its standard-library imports
+    # are costly on the phone, so load it only for storage or Agent messages.
+    import json
+    return json
+
 
 W, H = 720, 1600
 
@@ -79,6 +85,63 @@ class _Face:
 
 _faces = None
 _atlas = b""
+_emoji = None
+
+
+def _load_emoji():
+    global _emoji
+    if _emoji is not None:
+        return _emoji
+    paths = ("/etc/fonts/emoji/emoji.bin", os.path.join(os.path.dirname(__file__), "../violet/fonts/emoji/emoji.bin"))
+    for path in paths:
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+            magic, count, glyphs, size = struct.unpack_from("<4sHHI", data)
+            if magic != b"VEM1":
+                continue
+            lookup, at = {}, 12
+            for _ in range(count):
+                glyph, _, n, label, words = struct.unpack_from("<HBBHH", data, at)
+                at += 8
+                lookup[data[at:at+n].decode()] = glyph
+                at += n + label + words
+            if at != 12 + size:
+                continue
+            offsets = struct.unpack_from("<" + "I" * (glyphs + 1), data, at)
+            images = memoryview(data)[at + 4 * (glyphs + 1):]
+            if offsets[-1] != len(images):
+                continue
+            _emoji = lookup, max(map(len, lookup)), offsets, images
+            return _emoji
+        except (OSError, UnicodeError, ValueError, struct.error):
+            pass
+    _emoji = {}, 0, (), b""
+    return _emoji
+
+
+def _emoji_units(text):
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        cp = ord(ch)
+        possible = (0x2300 <= cp <= 0x27ff or 0x2b00 <= cp <= 0x2bff or
+                    0x1f000 <= cp <= 0x1faff or text[i+1:i+2] in ("\ufe0f", "\u200d", "\u20e3"))
+        if possible:
+            lookup, longest, _, _ = _load_emoji()
+            for end in range(min(len(text), i + longest), i, -1):
+                glyph = lookup.get(text[i:end])
+                if glyph is not None and text[end:end+1] != "\ufe0e":
+                    yield glyph
+                    i = end
+                    break
+            else:
+                glyph = None
+            if glyph is not None:
+                continue
+        i += 1
+        if ch not in ("\ufe0e", "\ufe0f", "\u200d") and not 0xe0020 <= cp <= 0xe007f:
+            yield ch
 
 
 def _load_faces():
@@ -131,7 +194,8 @@ def text_width(s, size=40, bold=False):
     if f is None:
         return int(len(s) * size * 0.55)
     unknown = f.glyphs.get("?")
-    return int(round(sum((f.glyphs.get(c) or unknown)[0] for c in s)))
+    return int(round(sum(f.size if isinstance(c, int) else (f.glyphs.get(c) or unknown)[0]
+                         for c in _emoji_units(str(s)))))
 
 
 # ---- The screen ----
@@ -231,7 +295,22 @@ class Screen:
         pen = float(x)
         base = int(y) + f.ascent
         fb = self.fb
-        for ch in str(s):
+        for ch in _emoji_units(str(s)):
+            if isinstance(ch, int):
+                _, _, offsets, images = _load_emoji()
+                record = images[offsets[ch]:offsets[ch+1]]
+                n = 1 + 3 * record[0]
+                gx, gy = int(round(pen)), base - (f.size * 11 // 12)
+                for i, color_index in enumerate(record[n:]):
+                    if color_index:
+                        at = 1 + 3 * (color_index - 1)
+                        color = rgb(*record[at:at+3])
+                        col, row = i % 12, i // 12
+                        x0, y0 = col * f.size // 12, row * f.size // 12
+                        self.rect(gx + x0, gy + y0, (col+1) * f.size // 12 - x0,
+                                  (row+1) * f.size // 12 - y0, color)
+                pen += f.size
+                continue
             g = f.glyphs.get(ch) or unknown
             if g is None:
                 continue
@@ -565,14 +644,14 @@ def llm(prompt, system=None, images=None, schema=None, max_tokens=None, on_statu
     header["images"] = [{"type": t, "width": w, "height": h, "bytes": len(d)} for t, w, h, d in pics]
     fd = _agent_open()
     try:
-        body = json.dumps(header).encode()
+        body = _json().dumps(header).encode()
         out = struct.pack("<I", len(body)) + body
         for _, _, _, d in pics:
             out += struct.pack("<I", len(d)) + d
         _write_all(fd, out)
         while True:
             (n,) = struct.unpack("<I", _read_exact(fd, 4))
-            msg = json.loads(_read_exact(fd, n))
+            msg = _json().loads(_read_exact(fd, n))
             t = msg.get("t")
             if t == "done":
                 return msg.get("json", msg.get("text", "")) if schema is not None else msg.get("text", "")
@@ -630,14 +709,14 @@ def _file(name):
 def save(name, value):
     """Keep a small JSON value across restarts (/data/APP.NAME, up to 4 KiB)."""
     with open(os.path.join(_data_dir(), _file(name)), "w") as f:
-        json.dump(value, f, separators=(",", ":"))
+        _json().dump(value, f, separators=(",", ":"))
 
 
 def load(name, default=None):
     """What save(name, ...) kept, or default."""
     try:
         with open(os.path.join(_data_dir(), _file(name))) as f:
-            return json.load(f)
+            return _json().load(f)
     except (OSError, ValueError):
         return default
 
@@ -717,7 +796,7 @@ class Journal:
         self.data = self.load()
 
     def _copy(self, val):
-        return json.loads(json.dumps(val))
+        return _json().loads(_json().dumps(val))
 
     def load(self):
         best_seq = -1

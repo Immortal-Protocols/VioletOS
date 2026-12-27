@@ -37,9 +37,15 @@ impl Cap {
     pub const BLUETOOTH: Cap = Cap(CAP_BLUETOOTH);
     pub const JIT: Cap = Cap(CAP_JIT);
     pub const LLM: Cap = Cap(CAP_LLM);
+    /// Sentinel grants are 16-bit. Display already uses bit 14 for a
+    /// one-time screen capture. Only translate at the prompt boundary.
+    pub const USB_SERIAL: Cap = Cap(1 << 14);
+    pub fn display_word(self) -> u32 {
+        if self == Self::USB_SERIAL { CAP_USB_SERIAL } else { self.0 }
+    }
     /// What the prompt says the app wants to do.
     pub fn words(self) -> Option<&'static str> {
-        cap_words(self.0)
+        cap_words(self.display_word())
     }
     pub fn named(name: &str) -> Option<Cap> {
         Some(match name {
@@ -49,6 +55,7 @@ impl Cap {
             "camera" => Cap::CAMERA,
             "bluetooth" => Cap::BLUETOOTH,
             "jit" => Cap::JIT,
+            "usb-serial" => Cap::USB_SERIAL,
             "llm" => Cap::LLM,
             "hci" => Cap::HCI,
             _ => return None,
@@ -304,10 +311,38 @@ impl CableTouches {
 pub fn needs_a_hand(line: &str, agent: bool) -> bool {
     let mut w = line.split_whitespace();
     match (w.next(), w.next(), w.next()) {
+        (Some("meter"), Some("allow" | "revoke"), _) => true,
         (Some("update"), Some("hand" | "manifest" | "ask" | "keep" | "back"), _) => !agent,
         (Some("set"), Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| matches!(verb, "offer_accept" | "offer_try")),
         _ => false,
     }
+}
+
+/// True when `agent.offer` is an ordinary app install card (never OS, mixed, unknown, or empty).
+pub fn is_ordinary_app_offer(offer: Option<&str>) -> bool {
+    let Some(raw) = offer.map(str::trim) else { return false };
+    let mut parts = raw.splitn(4, '|');
+    let Some("app") = parts.next() else { return false };
+    let Some(state) = parts.next() else { return false };
+    let Some(_) = parts.next().and_then(|p| p.parse::<u8>().ok()).filter(|&p| p <= 100) else { return false };
+    let Some(_) = parts.next().map(str::trim).filter(|t| !t.is_empty() && *t != "-") else { return false };
+    matches!(state, "building" | "ready" | "failed")
+}
+
+/// True when Home's `set agent.cmd <tok>:offer_accept` is accepting a pending ordinary app
+/// install card while existing USB access is enabled (never `offer_try`, never OS/mixed/unknown,
+/// and never Moto G Pure's direct cable `@sys`).
+pub fn usb_tap_may_accept_app_offer(line: &str, c: &Caller, usb_on: bool, pending_offer: Option<&str>) -> bool {
+    if !usb_on || c.usb || !c.home || !c.front || c.locked || c.covered {
+        return false;
+    }
+    let mut w = line.split_whitespace();
+    let is_accept = matches!(
+        (w.next(), w.next(), w.next(), w.next()),
+        (Some("set"), Some("agent.cmd"), Some(value), None)
+            if value.split_once(':').is_some_and(|(tok, verb)| !tok.is_empty() && verb == "offer_accept")
+    );
+    is_accept && is_ordinary_app_offer(pending_offer)
 }
 
 // ---- notifications ----
@@ -455,6 +490,7 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
     let rule = match (verb, arg) {
         // Where the agent connects: the developer or a system app only.
         ("set", Some("relay" | "stun")) => SYSTEM | USB,
+        ("set", Some("agent.offer")) => return if c.opener && !c.home && !c.usb { Ok(()) } else { Err("error not allowed\n") },
         ("set", Some("fp.unlock")) => return if (c.settings && c.front && !c.locked) || c.usb { Ok(()) } else { Err("error not allowed\n") },
         ("set", _) => FRONT | SYSTEM | USB,
         // Power off (power.rs): from the app on screen, never past the lock screen.

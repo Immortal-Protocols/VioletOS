@@ -1,4 +1,4 @@
-//! Which rows of the Open Runtime's two surfaces may not be in memory yet
+//! Which rows of the Open Runtime's surfaces may not be in memory yet
 //! (runtime/open/scanout.rs, Moto G Play 2024 with the beam).
 //!
 //! Display copies a frame into scanout with the GPU (gpu.rs
@@ -20,12 +20,12 @@
 /// how the surfaces were first written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unclean {
-    rows: [(u32, u32); 2],
+    rows: [(u32, u32); 3],
 }
 
 impl Unclean {
     pub const fn new(lines: u32) -> Unclean {
-        Unclean { rows: [(0, lines); 2] }
+        Unclean { rows: [(0, lines); 3] }
     }
 
     /// Rows y0..y1 of surface `buf` were written by the processor.
@@ -33,26 +33,26 @@ impl Unclean {
         if y0 >= y1 {
             return;
         }
-        let r = &mut self.rows[buf & 1];
+        let r = &mut self.rows[buf];
         *r = if r.0 >= r.1 { (y0, y1) } else { (r.0.min(y0), r.1.max(y1)) };
     }
 
     /// Every row of surface `buf` is in memory (cleaned whole, or written
     /// only by the GPU since).
     pub fn all_clean(&mut self, buf: usize) {
-        self.rows[buf & 1] = (0, 0);
+        self.rows[buf] = (0, 0);
     }
 
     /// The rows of surface `buf` to clean now (None: none); from then on
     /// they count as clean.
     pub fn take(&mut self, buf: usize) -> Option<(u32, u32)> {
-        let r = core::mem::replace(&mut self.rows[buf & 1], (0, 0));
+        let r = core::mem::replace(&mut self.rows[buf], (0, 0));
         (r.0 < r.1).then_some(r)
     }
 
     /// No row of surface `buf` may be only in a cache.
     pub fn is_clean(&self, buf: usize) -> bool {
-        let r = self.rows[buf & 1];
+        let r = self.rows[buf];
         r.0 >= r.1
     }
 }

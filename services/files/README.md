@@ -10,11 +10,27 @@ The supervisor ([supervisor.c](../../system/supervisor/supervisor.c) `FILES`) gi
 - a Runtime endpoint under its own badge (`FILES_RUNTIME_BADGE`, protocol.rs `FILES_BRIDGE`), on which Runtime serves Storage's lane (`APPSTORE`) and the polls of that job's tickets, and refuses everything else, streams included (`admits`, `dispatch`); while the bridge runs (its inventory bit), Runtime refuses that lane and Storage's private files to the Open Runtime ([runtime/process.rs](../../runtime/process.rs));
 - the receive side of one endpoint, which only the Open Runtime holds (its slot 27, badge 9), and a 64 KiB window both map (0x09300000 here, 0x091b0000 in the Open Runtime);
 - its own thread (slot 12), allowed up to the Open Runtime's priority (150): it serves at 150, since the Open Runtime waits for each answer, and steps down to 99 while it waits for Storage's lane, so Storage and the lane (100) run (process.rs `sys::pause`);
+- a private 16 KiB stack with an unmapped guard below it. Root listings use in-place unstable sorting, avoiding stable sorting's 4 KiB scratch array. The main and file-call frames already consume about 5 KiB on the shipped AArch64 compiler; four pages also accommodate the bounded sort recursion;
 - its heap, 12 MiB of the app pool, which the process manager maps when the Open Runtime first asks it (pages.rs `FILES_HEAP_PAGES`; the Open Runtime's heap went from 48 to 36 MiB on AArch64, so apps have what they had).
 
 Nothing else: no device, no other endpoint.
 
 It runs the same [data.rs](../../runtime/open/data.rs) the 32-bit Open Runtime runs in itself (built with `--cfg files_bridge`), with [writeback.rs](../storage/writeback.rs) deciding what is sent when, over the same in-memory file system ([fs.rs](../../runtime/open/fs.rs), [fileops.rs](../../runtime/open/fileops.rs)) holding `/data` alone. The background write-back keeps its behaviour: one request a pass, handed to Runtime's Storage lane without waiting ([writeback.rs](../storage/writeback.rs) `Port::send`); the pass is the Open Runtime's loop asking `PASS`. An app's `fsync`, `fdatasync` and `sync` wait as before (`Wait::Sync`): `FSYNC` answers now or gives an id, and the Open Runtime asks `ANSWER` each pass. An `fsync` of a descriptor outside `/data` (`/tmp`, `/apps`, a folder) answers 0 in the Open Runtime without asking the bridge, as on AArch32: nothing there is stored.
+
+## Whose files are where
+
+The bridge keeps only the system's own names in its memory: the dot names (`.settings`, `.grants`, the passcode's record), `networks` and `relay`, and the pieces of a full-system update (`*.ota-staging`, never stored). They are few, small and read at every start, and the write-back ([writeback.rs](../storage/writeback.rs) `load_system`, `pass`) sends them to Storage whole, as before. What apps store cannot make that load fail or grow.
+
+Everything else under `/data` is an app's, and stays on the volume. The bridge applies the path rule and passes the request to Storage for the app ([server.rs](server.rs) `stored`, writeback.rs `direct`), naming the app (`who`), so Storage's own check of the app's names and the app's quota stand behind the bridge's. No byte of an app's file is kept here: a file is as large as its owner's quota allows, and a listing of `/data` joins the names held here with Storage's.
+
+- **Open files.** `OPEN` has Storage open the file and answers its handle ([vfsproto.rs](../storage/vfsproto.rs) `HOPEN`), which the Open Runtime keeps with the descriptor. Reads, writes, sizes and truncation go by the handle (`HREAD`, `HWRITE`, `HSTAT`, `HRESIZE`), so an open file is the file and not whatever its path names now: unlink it or rename another over it and it stays whole in Storage until its last `HCLOSE`. The handles are Storage's, so a fault here loses none of them.
+- **Reads and writes that nobody waits in.** `HSEND` hands one piece of a read or write to Runtime's Storage lane and returns; `HTAKE` has the answer. The Open Runtime's thread for that app waits (`Wait::File`) while its loop serves every other call. The write-back takes its turn between two pieces.
+- **Rename** is one request and one transaction in Storage: after a power cut the new name has the old file or the new one.
+- **Whole-file saves** (`REPLACE`) of an app's file go to Storage as its staged `PUT`, which shows the file under its name when the last piece is there.
+- **fsync** commits what Storage holds. Storage counts its commits; the bridge only remembers whether anything was sent since the last one, and a bridge that started again after a fault assumes something was. So fsync cannot answer 0 for a write that no commit covers.
+- **Commit in the background**: a change that no fsync follows is committed by a pass of the write-back within about 64 passes, as the system's own files are.
+
+With no data volume (an emulator without a disk) or one that could not be read, nothing is passed on: all of `/data` is in memory here and nothing is kept, as before.
 
 ## Each app's view
 
@@ -34,7 +50,9 @@ A fault in the bridge (a panic is `udf`) restarts it alone: the supervisor start
 | --- | --- |
 | `STATE`, `LOAD`, `PASS`, `SYNC` | The write-back's state (in every answer's `key`: kept, busy, waiting, wanted, loaded); read `/data` from Storage; one background pass; the runtime's own sync of everything. |
 | `FSYNC`, `ANSWER` | An app's `fsync`, `fdatasync` or `sync`: its answer now, or an id to ask about each pass. |
-| `STAT`, `READ`, `CREATE`, `WRITE`, `RESIZE`, `MKDIR`, `UNLINK`, `RENAME`, `LIST` | The system calls' work on a file or folder under `/data` (fileops.rs), for the app named. At most 56 KiB of data a request; the Open Runtime sends larger reads and writes in pieces. |
+| `STAT`, `READ`, `CREATE`, `WRITE`, `REPLACE`, `RESIZE`, `MKDIR`, `UNLINK`, `RENAME`, `LIST` | The system calls' work on a file or folder under `/data` (fileops.rs), for the app named. At most 56 KiB of data a request; the Open Runtime sends larger reads and writes in pieces. |
+| `OPEN`, `HREAD`, `HWRITE`, `HRESIZE`, `HSTAT`, `HCLOSE` | An app's open file by Storage's handle. `OPEN` answers "held here" for a system name, which the requests by path serve. |
+| `HSEND`, `HTAKE` | One piece of a read or write by handle that neither the bridge nor the Open Runtime waits for; one at a time. |
 | `STORED` | Whether Storage holds exactly these bytes for one of the runtime's own small files (the Shield's saved mode). |
 | `RELAY` | One of the Open Runtime's remaining requests to Storage's filesystem server, copied through: `UNLOCK` (the volume key at boot), `DISK_INFO`, `APPS_SEAL` and `APPS_CHECK` (the app store's tag), with no path and no app named. Anything else is `EINVAL`. |
 | `SECTORS` | Runtime's `APPSTORE` sector requests for the installed apps' extent (appstore.rs `Medium`), the sectors through both windows; never with vfsproto's `VFS` bit nor the boot slot's `SLOT` or `HASH` bits. |
@@ -49,9 +67,12 @@ The 32-bit Open Runtime keeps `/data` and Storage's window itself (`mod.rs` sele
 
 - The `/apps` image, the writable layer (`/tmp`, copies of image files, the USB push) and the app store's directory (appstore.rs, which reaches the extent through `SECTORS` and its tag through `RELAY`) are still the Open Runtime's, so it still holds the installed programs and reads sectors of the extent: moving them means a request set for the image and the layer (programs are loaded from the runtime's copy today, `contents`), and appstore.rs running here with `install` and `uninstall` as requests; installs then follow. Full-system updates moved (`UPDATE`); `check` and `apply` were always the supervisor's.
 - A program under `/data` does not run on AArch64 (`execve` answers `EACCES`, a launch that it is not a file): programs are loaded from the Open Runtime's own files. No shipped app runs one.
-- A file over 64 KiB is kept on the volume only (its bytes are read from Storage as asked, `remote_size`) once committed. Opening one without `O_TRUNC` changes nothing (fileops.rs `create`); a write, resize or rename brings its bytes in first (data.rs `materialize`, which logs a file Storage holds less of than the bridge expects), and fs.rs refuses to treat its empty buffer as its contents. Before that, SQLite's `open(O_RDWR)` of Ladybird's profile database marked it changed with that empty buffer, and the write-back replaced the database on the volume with nothing: short reads (SQLite's 522) and `EIO` on the rename to `.broken` (`opening_a_large_stored_file_keeps_its_bytes`).
-- `/data` must fit the bridge's 12 MiB heap (with a stored copy of each small file), where on AArch32 it shares the runtime's 48 MiB; the runtime loads it whole at start, as before.
-- Storage's own owner check (`who` in vfsproto.rs) is still not used: the write-back's requests to Storage name no app, as the runtime's did.
+
+- The system's own names are still held in memory and sent whole. They are small; moving them to the same pass-through would let `fs.rs` leave this process.
+- A `MAP_SHARED` mapping of a `/data` file is the mapping process's own pages, kept the file's by two rules ([runtime/open/mapsync.rs](../../runtime/open/mapsync.rs)): what is written to the file (`write`, `pwrite`, a truncation, another mapping's write-back) is copied into every mapping of it at once, and `msync`, `munmap`, `execve` and exit write back only the bytes the process itself changed. So no write-back puts an old byte over a newer one. Unlike Linux, what a process writes into a mapping is seen by `read` and by other mappings only after its write-back.
+- `readv`, `writev`, `ftruncate` and directory calls still wait for Storage in the Open Runtime's loop; `read`, `write`, `pread` and `pwrite` do not.
+- The 32-bit Open Runtime has none of this: it keeps `/data` in memory as before.
+- The large-file code of the earlier design (`remote_size`, `load_lazy`, `write_remote`, eviction after commit) is no longer reached from here and can be removed.
 
 ## Tests
 

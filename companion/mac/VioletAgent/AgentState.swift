@@ -15,6 +15,8 @@ struct ConversationState {
     /// a message sent now is answered (canCompose also holds while ChatGPT is still starting)
     var chatReady = false
     var composeHint = "Available when the models are running"
+    /// Exact project chosen by a build card, not inferred from the draft's title.
+    var editingBuildTitle: String?
     var items: [ConversationItem] = []
     /// the reply being written now
     var streaming: String?
@@ -42,6 +44,12 @@ struct ConversationState {
     var failures = 0
     /// signed in to ChatGPT (nil: not known yet)
     var chatGPT: Bool?
+    /// signed in to Google Antigravity (nil: not known yet)
+    var antigravity: Bool?
+    /// signed in to Claude Code (nil: not known yet)
+    var claude: Bool?
+    /// the phone's screen as it is now (its mirror), when the Mac has it: a build shows it beside its steps
+    var screen: NSImage?
     /// who answers in a window with no phone, in a sentence: a quiet line by the composer when nothing else is said
     var answeredBy: String?
     /// the paired phone's synced or cached app inventory, used to reconcile Your apps across relaunches and chat switches
@@ -69,7 +77,14 @@ extension ModelDecision {
     /// This decision as the composer's menu (nil: the provider has no models to choose from).
     func options(_ backend: ModelProvider, _ choices: ModelChoices, path: ChatPath) -> ModelOptions? {
         guard canRefresh || !notes.isEmpty else { return nil }
-        let refresh: (ListGate.Why) -> Void = { backend == .bro ? choices.refreshBro($0) : choices.refreshModels($0) }
+        let refresh: (ListGate.Why) -> Void = {
+            switch backend {
+            case .bro: choices.refreshBro($0)
+            case .claude: choices.refreshClaudeModels($0)
+            case .antigravity: choices.refreshAntigravityModels($0)
+            default: choices.refreshModels($0)
+            }
+        }
         return ModelOptions(heading: heading,
                             models: rows.map { ModelChoice(id: $0.id, name: $0.name, line: $0.line, selected: $0.selected, unavailable: $0.unavailable) },
                             keyLabel: keyLabel, notes: notes, status: status, refresh: canRefresh ? { refresh(.person) } : nil,
@@ -105,6 +120,7 @@ struct ConversationItem: Identifiable, Equatable {
     let id: String
     let at: Date
     let kind: Kind
+    var destination: BuildPlace.ProposalDestination? = nil
     /// when it was first said, when a chat taken up again dates it anew
     var saidAt: Date? = nil
 }
@@ -234,6 +250,12 @@ struct ConversationActions {
     /// signs in to ChatGPT, or out of it
     var signIn: (() -> Void)? = nil
     var signOut: (() -> Void)? = nil
+    /// signs in to Google Antigravity, or out of it
+    var connectAntigravity: (() -> Void)? = nil
+    var signOutAntigravity: (() -> Void)? = nil
+    /// signs in to Claude Code, or out of it
+    var connectClaude: (() -> Void)? = nil
+    var signOutClaude: (() -> Void)? = nil
     /// the ChatGPT account signed in
     var accountName: String? = nil
     /// Opens an app by its name on the phone with this key (nil: the phone shown now).
@@ -246,6 +268,10 @@ struct ConversationActions {
     var startSystemMission: ((Mission) -> Bool)?
     /// Returns whether it started.
     var retryBuild: (String) -> Bool = { _ in false }
+    var changeBuild: (String) -> Bool = { _ in false }
+    var cancelBuildEdit: () -> Void = {}
+    var historyVersions: ((String) throws -> ProjectSourceRestore.Versions)?
+    var restoreProjectSources: ((UUID, String, String) throws -> ProjectSourceRestore.Versions)?
     var approve: (String, Bool) -> Void = { _, _ in }
     var deny: (String) -> Void = { _ in }
     var pickModel: (String) -> Void = { _ in }
@@ -254,6 +280,7 @@ struct ConversationActions {
     var newChat: () -> Void = {}
     /// build an app on the paired phone (nil: no phone that can build yet)
     var build: ((_ title: String, _ brief: String) -> Void)?
+    var buildProposal: ((String, BuildPlace.ProposalDestination?) -> Bool)?
     /// pair a phone (or the emulator)
     var pair: () -> Void = {}
     /// the one thing that would let it answer (sign in to ChatGPT), shown under the composer
@@ -341,7 +368,7 @@ enum TaskCards {
             card.deviceID = phone
             card.canStop = n == building && (card.status == .running || card.status == .queued)
             let started = (task["started"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
-            items.append(ConversationItem(id: BuildCardID.task(key, n), at: started, kind: .build(card)))
+            items.append(ConversationItem(id: tenant.voiceTasks.attempts[n]?.cardID ?? BuildCardID.task(key, n), at: started, kind: .build(card)))
         }
         kept[id] = (tenant.tasksRevision, key, phone, apps, building, items)
         return items
@@ -386,7 +413,7 @@ enum DeviceCards {
     static func buildTask(_ id: String, in tenants: [AgentModel]) -> (AgentModel, Int)? {
         for phone in tenants {
             guard let key = phone.phone?.key else { continue }
-            for n in phone.tasks.keys where BuildCardID.task(key, n) == id { return (phone, n) }
+            for n in phone.tasks.keys where (phone.voiceTasks.attempts[n]?.cardID ?? BuildCardID.task(key, n)) == id { return (phone, n) }
         }
         return nil
     }
@@ -476,8 +503,9 @@ struct MacConversation: View {
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
     @ObservedObject private var host = AppDelegate.shared
     @ObservedObject private var devices = UnifiedConversationObserver.of(AppDelegate.shared)
-    @State private var draft = DraftStore()
+    @State private var drafts = DraftStore.Window()
     @State private var addingModel = false
+    @State private var selectionError: String?
     let pair: () -> Void
 
     /// Inkling on this Mac answers this chat (MacLocalChatRule): ChatGPT is not asked, and nothing asks for it.
@@ -508,14 +536,19 @@ struct MacConversation: View {
     }
 
     var body: some View {
+        let draft = drafts.draft(for: chats)
         AgentShell(state: state, actions: actions, chats: chats, draft: draft, phone: sidebarPhone, pair: pair) {
             if let device, let phone = device.phone { PhoneDetails(model: device, phone: phone, pair: pair) }
             else {
                 // who is answering, by name
-                Text(MacLocalChatCopy.under(local: localAnswers))
+                Text(localAnswers ? MacLocalChatCopy.under(local: true) : "\(chat.providerName) answers on this Mac.")
                     .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
             }
         }
+            .alert("Couldn’t switch models", isPresented: Binding(
+                get: { selectionError != nil }, set: { if !$0 { selectionError = nil } }
+            )) { Button("OK") { selectionError = nil } }
+            message: { Text(selectionError ?? "") }
             .sheet(isPresented: $addingModel) { if let device { AddModelSheet(model: device, close: { addingModel = false }) } }
             .onAppear {
                 // the local models start by themselves when the setup choice asks for them (asking twice is nothing)
@@ -523,10 +556,10 @@ struct MacConversation: View {
                 host.startPreviewAgent()
                 if !localAnswers { chat.start() }
             }
-            .onChange(of: chat.status) { _, now in
-                if now == .off && !localAnswers {
-                    chat.start()
-                }
+            // Opening an Inkling chat can leave the cloud session off. Moving
+            // back to a cloud chat then changes the route without changing status.
+            .onChange(of: !localAnswers && chat.status == .off) { _, needsConnection in
+                if needsConnection { chat.start() }
             }
     }
 
@@ -538,6 +571,7 @@ struct MacConversation: View {
         let composer = HostModel.macComposer(chat)
         s.canCompose = composer.canCompose
         s.composeHint = composer.hint
+        s.editingBuildTitle = chat.editingBuildTitle
         if chat.status == .signIn, chat.signInPhase != .idle, !localAnswers { s.composeHint = chat.notice ?? "" }
         s.chatReady = composer.canCompose
         s.items = items
@@ -549,20 +583,29 @@ struct MacConversation: View {
         s.settledID = chat.settledID
         s.notice = chat.notice
         s.failures = chat.failures
-        s.chatGPT = chat.status == .signIn ? false : (chat.status == .ready ? true : nil)
+        let activeCloud = chat.cloudProvider
+        s.chatGPT = activeCloud == .codex ? (chat.status == .signIn ? false : (chat.status == .ready ? true : nil)) : nil
+        s.claude = activeCloud == .claude
+            ? (chat.status == .signIn ? false : (chat.status == .ready ? true : host.claudeSignIn.signedIn))
+            : host.claudeSignIn.signedIn
+        s.antigravity = activeCloud == .antigravity
+            ? (chat.status == .signIn ? false : (chat.status == .ready ? true : host.antigravitySignIn.signedIn))
+            : host.antigravitySignIn.signedIn
+        // no phone: choose between ChatGPT, Claude Code, and Google Antigravity on this Mac
+        s.models = [
+            ModelChoice(id: "codex", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: activeCloud == .codex),
+            ModelChoice(id: "claude", name: "Claude", line: "Answers on your Claude Code account.", selected: activeCloud == .claude),
+            ModelChoice(id: "antigravity", name: "Antigravity", line: "Answers on your Google Antigravity account.", selected: activeCloud == .antigravity),
+        ]
+        s.models.append(ModelChoice(id: "local", name: "Inkling", line: "On this Mac", selected: localAnswers))
+        if localAnswers { s.models = s.models.map { var choice = $0; choice.selected = choice.id == "local"; return choice } }
         if let device {
             s.phoneApps = device.phoneAppsInventory
             s.appsWorkspace = device.workspace
         }
-        // who answers this chat: ChatGPT (its models under it, and how hard it thinks) or Inkling on this Mac
-        var models = [ModelChoice(id: "chatgpt", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: !localAnswers)]
-        if !onboarding.tooSmallForLocal || localAnswers {
-            models.append(ModelChoice(id: "local", name: "Inkling", line: "On this Mac", selected: localAnswers))
-        }
-        s.models = models
         let decision = chat.decision
-        s.modelOptions = decision.options(.codex, host.modelChoices, path: .typedChat)
-        s.thinking = decision.thinking(.codex, host.modelChoices, path: .typedChat)
+        s.modelOptions = decision.options(activeCloud, host.modelChoices, path: .typedChat)
+        s.thinking = decision.thinking(activeCloud, host.modelChoices, path: .typedChat)
         s.notice = s.notice ?? host.modelChoices.notice ?? decision.refusal
         if localAnswers {
             // Inkling answers: ChatGPT's models and refusals are not this chat's
@@ -572,7 +615,7 @@ struct MacConversation: View {
             s.chatGPT = nil
         }
         // who answers, by name, in the chat itself, until a device is here
-        if host.saved.phones.isEmpty { s.answeredBy = MacLocalChatCopy.under(local: localAnswers) }
+        if host.saved.phones.isEmpty { s.answeredBy = localAnswers ? MacLocalChatCopy.under(local: true) : "\(chat.providerName) answers on this Mac." }
         return s
     }
 
@@ -617,6 +660,11 @@ struct MacConversation: View {
             chat.build(title: title, brief: brief)
             if host.hasEmulatorCapability, !Emulator.shared.on { Emulator.shared.start() }
         }
+        a.buildProposal = { id, destination in
+            guard chat.buildProposal(id, reviewed: destination) else { return false }
+            if host.hasEmulatorCapability, !Emulator.shared.on { Emulator.shared.start() }
+            return true
+        }
         a.startAppMission = { mission in
             chat.build(title: mission.appTitle, brief: mission.buildBrief, previewOnly: true, missionRequest: mission.request)
         }
@@ -636,6 +684,10 @@ struct MacConversation: View {
         a.forgetBuilds = { chat.discardBuilds($0) }
         a.signIn = { chat.signIn() }
         a.signOut = { chat.signOut() }
+        a.connectAntigravity = { host.signInToAntigravity() }
+        a.signOutAntigravity = { host.signOutOfAntigravity() }
+        a.connectClaude = { host.signInToClaude() }
+        a.signOutClaude = { host.signOutOfClaude() }
         a.accountName = chat.account
         a.retryBuild = { id in
             if let b = chat.builds.first(where: { $0.id == id }) {
@@ -650,7 +702,15 @@ struct MacConversation: View {
             guard let (phone, number) = DeviceCards.buildTask(id, in: tenants), let goal = phone.tasks[number]?["goal"] as? String else { return false }
             return chat.send("Try this build again with the original requirements.\n\(goal)")
         }
-        a.pickModel = { id in host.pickChatModel(local: id == "local") }
+        a.changeBuild = { chat.selectBuildForEdit($0) }
+        a.cancelBuildEdit = { chat.cancelBuildEdit() }
+        a.historyVersions = { try chat.projectSourceVersions(buildID: $0) }
+        a.restoreProjectSources = { try chat.restoreProjectSources(projectID: $0, checkpoint: $1, expectedCurrent: $2) }
+        a.pickModel = { id in
+            let name = id == "chatgpt" ? "codex" : (id == "claude-code" ? "claude" : id)
+            guard let kind = AgentBackendKind(rawValue: name), kind != .bro else { return }
+            selectionError = host.selectChatBackend(kind)
+        }
         a.addModel = {
             if chat.status == .signIn, !localAnswers { chat.signIn() }
             else if device != nil { addingModel = true }
@@ -675,12 +735,27 @@ struct AddModelSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Add a model").font(Violet.display(28)).foregroundStyle(Violet.ink)
-            Text("Models on this Mac stay private and work without an account. ChatGPT answers with the model you choose, and writes apps faster.")
+            Text("Models on this Mac stay private and work without an account. Cloud accounts answer with the model you choose, and write apps faster.")
                 .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
             HostLocalModelsView(host: AppDelegate.shared)
                 .frame(minHeight: 260)
-            ModelsAccountRow()
+            ChatGPTAccountRow()
             HStack(spacing: 8) {
+                if model.codexSignIn == .inBrowser {
+                    Button("Cancel ChatGPT sign-in", action: model.cancelCodexSignIn).buttonStyle(Pill())
+                } else if model.codexSignIn != .signedIn {
+                    Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
+                }
+                if model.antigravitySignIn == .inBrowser {
+                    Button("Cancel Antigravity sign-in", action: model.cancelAntigravitySignIn).buttonStyle(Pill())
+                } else if model.antigravitySignIn != .signedIn {
+                    Button("Sign in to Antigravity", action: model.signInToAntigravity).buttonStyle(Pill())
+                }
+                if model.claudeSignIn == .inBrowser {
+                    Button("Cancel Claude sign-in", action: model.cancelClaudeSignIn).buttonStyle(Pill())
+                } else if model.claudeSignIn != .signedIn {
+                    Button("Sign in to Claude", action: model.signInToClaude).buttonStyle(Pill())
+                }
                 Spacer()
                 Button("Done", action: close).buttonStyle(Pill(kind: .dark)).keyboardShortcut(.cancelAction)
             }

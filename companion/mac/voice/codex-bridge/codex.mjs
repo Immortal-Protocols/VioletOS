@@ -71,7 +71,7 @@ export class Codex extends EventEmitter {
 
   async init() {
     const bin = process.env.VIOLET_CODEX_WRAPPER || process.env.VIOLET_CODEX_BIN || 'codex';
-    const version = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 3000, maxBuffer: 4096 });
+    const version = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 15000, maxBuffer: 4096 });
     if (version.status !== 0 || !supportsSessionPermissionsVersion(version.stdout || '')) {
       throw this.isolationError();
     }

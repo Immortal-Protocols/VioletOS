@@ -164,3 +164,27 @@ We add **one tiny, unified JSON schema (`violet.ui_tree.v1`)** published by Viol
    - Add `"ui_tree"` action in `apps/open/agent/src/control.rs` for Physical Device PhoneLink parity.
 3. **Eval Harness (`tools/ui_eval/`):**
    - Move `violet_ax_driver.swift`, `ui_eval_harness.py`, and `test_harness_selfcheck.py` from `scratch/ui_eval_draft/` into `tools/ui_eval/`.
+
+## One conversation acceptance
+
+`run_emulator_eval.py` keeps the Chat, Missions and Apps navigation checks. Chat
+now opens the current conversation. The removed chat list heading is no longer
+required. Preview OS editing continues in that same conversation.
+
+Record `live_one_conversation_continuity` with `record-live --conversation-proof
+proof.json`. Capture the exact candidate on a paired phone through these stages
+in order: `baseline`, `restart`, `reconnect`, `model_switch`. Follow a real app task
+while switching providers. Save copies of `chats/state.json`, the active
+`chats/<id>.json`, and the visible Mac accessibility tree after each stage.
+
+The proof JSON contains `candidate_binary_sha256`, `phone_key`, `task_ids` and
+`snapshots`. Each snapshot supplies `stage`, `captured_at` (UTC), `state_artifact`,
+`chat_artifact` and `ui_artifact`. Artifact paths are relative to the proof file.
+Use completed turns. The check rejects replaced or reordered messages, duplicate
+message IDs, missing tasks, changed project folders or phone destinations, and
+visible navigation for multiple chats. Clear-conversation and account changes
+are separate destructive test cases and should not occur inside this continuity
+sequence.
+
+These files are evidence captured from the app. The offline self-tests only
+validate the auditor and never count as a live test result.

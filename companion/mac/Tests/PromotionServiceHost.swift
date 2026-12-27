@@ -21,6 +21,10 @@ private func check(_ cond: Bool, _ msg: String) throws {
 
 private func runAll() throws {
     try testAppOfferPreflight()
+    try testEmuFastAppReleasePromotionAndProjectResolution()
+    try testRawReleaseManifestEnvelopeEnforcement()
+    try testReconcileFailedAppInstallOnLateConfirmation()
+    try testConfirmedPhysicalInstallRetiresExactPreviewDraft()
     let fm = FileManager.default
     let tmp = fm.temporaryDirectory.appendingPathComponent("violet-promo-test-\(UUID().uuidString)", isDirectory: true)
     try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -967,6 +971,7 @@ private func tryFirst() throws {
 struct PromotionServiceHost {
     static func main() {
         do {
+            try testPairedInstallCompletionOrder()
             try runAll()
         } catch {
             fputs("PromotionServiceHost FAILED: \(error)\n", stderr)
@@ -1755,4 +1760,367 @@ private func testAppOfferPreflight() throws {
     let good = service.stage(kind: .app, targetName: "skybreak", title: "Skybreak", summary: "Native build")
     let offered = try service.offerToPhone(id: good.id, phoneKey: "phone", macName: "Mac", isPhoneOnline: true)
     try check(offered.state == .offered && messages.last?["t"] as? String == "staged_offer", "Valid native app can still be offered")
+}
+
+/// Regression: `littl_xmas` rev 5 (`emu-fast` Preview artifact with stale Python phone workspace) and
+/// `os-workspace/apps/open/moonpop` resolve the native Cargo project, trigger async `--release` rebuild
+/// on pull promotion instead of failing or shipping stale Python, while keeping `validatePhysicalArtifact`
+/// strictly refusing `emu-fast` and `VBDL1`.
+private func testEmuFastAppReleasePromotionAndProjectResolution() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("promo-emufast-rel-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // Layout matching real user state:
+    // - os-workspace/littl_xmas/Cargo.toml (direct native crate)
+    // - os-workspace/apps/open/moonpop/Cargo.toml (open app crate)
+    // - os-workspace/build/open-cargo/aarch64-unknown-linux-musl/emu-fast/littl_xmas (emu-fast Preview binary)
+    // - phone-workspace/python/littl_xmas/main.py + target/python/littl_xmas (older 1925-byte Python bundle)
+    let osWS = root.appendingPathComponent("os-workspace", isDirectory: true)
+    let littlDir = osWS.appendingPathComponent("littl_xmas", isDirectory: true)
+    let moonpopDir = osWS.appendingPathComponent("apps/open/moonpop", isDirectory: true)
+    let emuFastDir = osWS.appendingPathComponent("build/open-cargo/aarch64-unknown-linux-musl/emu-fast", isDirectory: true)
+    let phoneWS = root.appendingPathComponent("phone-workspace", isDirectory: true)
+    let oldPySrc = phoneWS.appendingPathComponent("python/littl_xmas", isDirectory: true)
+    let oldPyTarget = phoneWS.appendingPathComponent("target/python", isDirectory: true)
+    for d in [littlDir, moonpopDir, emuFastDir, oldPySrc, oldPyTarget] {
+        try fm.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+    try "[package]\nname = \"littl_xmas\"\n".write(to: littlDir.appendingPathComponent("Cargo.toml"), atomically: true, encoding: .utf8)
+    try "[package]\nname = \"moonpop\"\n".write(to: moonpopDir.appendingPathComponent("Cargo.toml"), atomically: true, encoding: .utf8)
+    let emuFastBin = emuFastDir.appendingPathComponent("littl_xmas")
+    try Data([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]).write(to: emuFastBin)
+    try "#!/bin/python3\nprint('old')\n".write(to: oldPySrc.appendingPathComponent("main.py"), atomically: true, encoding: .utf8)
+    try "#!/bin/python3\nprint('old')\n".write(to: oldPyTarget.appendingPathComponent("littl_xmas"), atomically: true, encoding: .utf8)
+
+    // 1. Simulator artifact detection & preserved safety guard
+    try check(PromotionService.isSimulatorArtifactPath(emuFastBin.path), "emu-fast path must be detected as simulator artifact")
+    var guardBlocked = false
+    do {
+        try PromotionService.validatePhysicalArtifact(url: emuFastBin)
+    } catch PromotionSafetyError.emuFastForbidden {
+        guardBlocked = true
+    }
+    try check(guardBlocked, "validatePhysicalArtifact must still unconditionally refuse emu-fast artifacts")
+
+    // 2. Native project resolution prefers os-workspace/<name> and os-workspace/apps/open/<name>, never python/<name>
+    let resolvedLittl = PromotionService.resolveNativeAppProject(
+        name: "littl_xmas",
+        artifactPath: emuFastBin.path,
+        workspacePath: phoneWS.path,
+        osWorkspaceRoot: osWS,
+        localRepo: nil
+    )
+    try check(
+        resolvedLittl?.projectDir.standardizedFileURL == littlDir.standardizedFileURL,
+        "littl_xmas must resolve to os-workspace/littl_xmas, got \(resolvedLittl?.projectDir.path ?? "nil")"
+    )
+    let resolvedMoonpop = PromotionService.resolveNativeAppProject(
+        name: "moonpop",
+        artifactPath: emuFastDir.appendingPathComponent("moonpop").path,
+        workspacePath: phoneWS.path,
+        osWorkspaceRoot: osWS,
+        localRepo: nil
+    )
+    try check(
+        resolvedMoonpop?.projectDir.standardizedFileURL == moonpopDir.standardizedFileURL
+            && resolvedMoonpop?.layout == .osOpenApp(repoRoot: osWS),
+        "moonpop must resolve to os-workspace/apps/open/moonpop, got \(String(describing: resolvedMoonpop))"
+    )
+    let pythonOnly = PromotionService.resolveNativeAppProject(
+        name: "pyonly",
+        artifactPath: nil,
+        workspacePath: phoneWS.path,
+        osWorkspaceRoot: osWS,
+        localRepo: nil
+    )
+    try check(pythonOnly == nil, "resolveNativeAppProject must never fall back to python/<name>")
+
+    // 3. Normal pull promotion workflow for emu-fast .app triggers buildApp -> appBuilt -> ready offer with native ELF blob
+    let support = root.appendingPathComponent("support", isDirectory: true)
+    try fm.createDirectory(at: support, withIntermediateDirectories: true)
+    let svc = PromotionService(supportDirectory: support)
+    svc.phoneOffersPull = { _ in true }
+    var sentPayloads: [[String: Any]] = []
+    svc.sendPhoneJSON = { _, payload in sentPayloads.append(payload); return true }
+    var buildRequestedFor: String?
+    svc.buildApp = { promo, _ in buildRequestedFor = promo.id }
+
+    // Stage older Python rev 1, then newer native emu-fast rev 2 (superseding rev 1)
+    _ = svc.stage(
+        kind: .app,
+        targetName: "littl_xmas",
+        title: "Littler Christmas Music",
+        summary: "Verified in Preview",
+        artifactPath: oldPyTarget.appendingPathComponent("littl_xmas").path,
+        workspacePath: phoneWS.path
+    )
+    let rev2 = svc.stage(
+        kind: .app,
+        targetName: "littl_xmas",
+        title: "Littler Christmas Music",
+        summary: "Verified in Preview",
+        artifactPath: emuFastBin.path,
+        workspacePath: phoneWS.path
+    )
+    try check(svc.activePromotion(kind: .app, targetName: "littl_xmas")?.id == rev2.id, "activePromotion must return latest rev 2")
+
+    let offered = try svc.offerToPhone(id: rev2.id, phoneKey: "shs5", macName: "Mac", isPhoneOnline: true)
+    try check(offered.state == .offered && offered.build?.state == "building" && offered.blob == nil,
+              "emu-fast .app pull offer should enter building state instead of failing")
+    try check(buildRequestedFor == rev2.id, "buildApp callback must be invoked for emu-fast .app promotion")
+
+    // Passing emu-fast into appBuilt must STILL be rejected by the safety guard
+    svc.appBuilt(id: rev2.id, raw: Data([0x7f, 0x45, 0x4c, 0x46]), releaseArtifactURL: emuFastBin)
+    try check(svc.promotion(id: rev2.id)?.state == .failed, "appBuilt must refuse emu-fast URL via validatePhysicalArtifact")
+
+    // Re-offer and complete with a genuine release ELF artifact
+    let reoffered = try svc.offerToPhone(id: rev2.id, phoneKey: "shs5", macName: "Mac", isPhoneOnline: true)
+    try check(reoffered.state == .offered && reoffered.build?.state == "building", "re-offer after failure enters building")
+    let releaseBin = support.appendingPathComponent("release-builds/littl_xmas-aarch64-release")
+    try fm.createDirectory(at: releaseBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let fakeReleaseELF = Data([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]) + Data(repeating: 0x90, count: 4096)
+    try fakeReleaseELF.write(to: releaseBin)
+
+    svc.appBuilt(id: rev2.id, raw: fakeReleaseELF, releaseArtifactURL: releaseBin)
+    let ready = try unwrap(svc.promotion(id: rev2.id), "ready promotion")
+    try check(ready.state == .offered && ready.build?.state == "ready", "appBuilt must mark promotion ready")
+    try check(ready.artifactPath == releaseBin.path, "artifactPath must update to release binary")
+    try check(ready.blob?.python == false && ready.blob?.bytes == fakeReleaseELF.count, "blob must hold native ELF, not stale Python")
+}
+
+/// Regression: a raw native release ELF staged without VMF1 (e.g. `littl_xmas` rev 6 from Cargo `release/`)
+/// must be enveloped with its project's `manifest.txt` (`caps: audio-out`) before sending to a physical phone,
+/// stale VMF1 trailers must be refreshed without double-enveloping, and apps without manifests stay unchanged.
+private func testRawReleaseManifestEnvelopeEnforcement() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("promo-manifest-env-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    let osWS = root.appendingPathComponent("os-workspace", isDirectory: true)
+    let littlDir = osWS.appendingPathComponent("littl_xmas", isDirectory: true)
+    let moonpopDir = osWS.appendingPathComponent("apps/open/moonpop", isDirectory: true)
+    let releaseDir = osWS.appendingPathComponent("build/open-cargo/aarch64-unknown-linux-musl/release", isDirectory: true)
+    for d in [littlDir, moonpopDir, releaseDir] {
+        try fm.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+    try "[package]\nname = \"littl_xmas\"\n".write(to: littlDir.appendingPathComponent("Cargo.toml"), atomically: true, encoding: .utf8)
+    try "# comment\ncaps: audio-out\nwhy: To play Christmas music.\n".write(
+        to: littlDir.appendingPathComponent("manifest.txt"),
+        atomically: true,
+        encoding: .utf8
+    )
+    try "[package]\nname = \"moonpop\"\n".write(to: moonpopDir.appendingPathComponent("Cargo.toml"), atomically: true, encoding: .utf8)
+
+    let rawReleaseELF = Data([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]) + Data(repeating: 0xAB, count: 256)
+    let rawReleasePath = releaseDir.appendingPathComponent("littl_xmas")
+    try rawReleaseELF.write(to: rawReleasePath)
+
+    // 1. Raw release ELF without VMF1 -> source manifest.txt enveloped cleanly
+    let enveloped = try PromotionService.ensureSourceManifestEnvelope(
+        data: rawReleaseELF,
+        name: "littl_xmas",
+        artifactPath: rawReleasePath.path,
+        workspacePath: nil,
+        osWorkspaceRoot: osWS,
+        localRepo: nil
+    )
+    try check(enveloped != rawReleaseELF, "raw release ELF missing VMF1 must be enveloped with source manifest")
+    let (stripped, embedded) = PromotionService.stripVMF1Envelope(enveloped)
+    try check(stripped == rawReleaseELF, "stripping VMF1 must recover exact raw ELF bytes")
+    try check(
+        embedded == "caps: audio-out\nwhy: To play Christmas music.\n",
+        "unexpected canonical VMF1 manifest: \(String(describing: embedded))"
+    )
+
+    // 2. Already-matching VMF1 -> idempotent (unchanged, never double-enveloped)
+    let idempotent = try PromotionService.ensureSourceManifestEnvelope(
+        data: enveloped,
+        name: "littl_xmas",
+        artifactPath: rawReleasePath.path,
+        workspacePath: nil,
+        osWorkspaceRoot: osWS,
+        localRepo: nil
+    )
+    try check(idempotent == enveloped, "matching VMF1 trailer must be returned unchanged")
+
+    // 3. Stale/mismatched VMF1 -> replaced cleanly without double-enveloping
+    let staleEnveloped = try PromotionService.appendVMF1Envelope(program: rawReleaseELF, canonicalManifest: "caps: net\n")
+    let refreshed = try PromotionService.ensureSourceManifestEnvelope(
+        data: staleEnveloped,
+        name: "littl_xmas",
+        artifactPath: rawReleasePath.path,
+        workspacePath: nil,
+        osWorkspaceRoot: osWS,
+        localRepo: nil
+    )
+    try check(refreshed == enveloped, "stale VMF1 trailer must be replaced with current source manifest")
+
+    // 4. App without manifest.txt -> returned unchanged (safe behavior preserved)
+    let moonpopBin = releaseDir.appendingPathComponent("moonpop")
+    try rawReleaseELF.write(to: moonpopBin)
+    let noManifest = try PromotionService.ensureSourceManifestEnvelope(
+        data: rawReleaseELF,
+        name: "moonpop",
+        artifactPath: moonpopBin.path,
+        workspacePath: nil,
+        osWorkspaceRoot: osWS,
+        localRepo: nil
+    )
+    try check(noManifest == rawReleaseELF, "app without manifest.txt must remain unchanged with no VMF1 trailer")
+
+    // 5. End-to-end pull offer blob for raw release ELF carries the VMF1 manifest
+    let support = root.appendingPathComponent("support", isDirectory: true)
+    try fm.createDirectory(at: support, withIntermediateDirectories: true)
+    let svc = PromotionService(supportDirectory: support)
+    svc.phoneOffersPull = { _ in true }
+    svc.sendPhoneJSON = { _, _ in true }
+    svc.appProgram = { promo, _ in
+        let url = URL(fileURLWithPath: promo.artifactPath!)
+        try PromotionService.validatePhysicalArtifact(url: url)
+        return try PromotionService.ensureSourceManifestEnvelope(
+            data: Data(contentsOf: url),
+            name: promo.targetName,
+            artifactPath: url.path,
+            workspacePath: promo.workspacePath,
+            osWorkspaceRoot: osWS,
+            localRepo: nil
+        )
+    }
+    let rev6 = svc.stage(
+        kind: .app,
+        targetName: "littl_xmas",
+        title: "Littler Christmas Music",
+        summary: "Verified in Preview",
+        artifactPath: rawReleasePath.path
+    )
+    let offered = try svc.offerToPhone(id: rev6.id, phoneKey: "shs5", macName: "Mac", isPhoneOnline: true)
+    try check(offered.state == .offered && offered.build?.state == "ready", "raw release rev 6 offer must become ready")
+    try check(offered.blob?.bytes == enveloped.count, "published blob must have enveloped size \(enveloped.count), got \(offered.blob?.bytes ?? -1)")
+}
+
+private func testReconcileFailedAppInstallOnLateConfirmation() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("violet-promo-reconcile-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    let svc = PromotionService(supportDirectory: tmp)
+    var sentPayloads = 0
+    svc.sendPhoneJSON = { _, _ in sentPayloads += 1; return true }
+    svc.onExecuteAcceptedOffer = { _, _, _, done in
+        done(false, "the phone went offline during the transfer")
+    }
+
+    let kiwi = svc.stage(kind: .app, targetName: "kiwitap", title: "Kiwi Tap", summary: "Tap game")
+    let osEdit = svc.stage(kind: .osOverlay, targetName: "home", title: "Home", summary: "OS tweak")
+
+    var failedCallback = false
+    svc.executeAcceptedOffer(id: kiwi.id, phoneKey: "da1-phone", targetArch: "aarch64") { ok, _ in
+        failedCallback = !ok
+    }
+    try check(failedCallback, "interrupted transfer marks promotion failed")
+    try check(svc.promotion(id: kiwi.id)?.state == .failed, "kiwi promotion must be .failed after cut-off")
+
+    // OS edit failed on same phone must never be reconciled by app reconciliation
+    svc.fail(id: osEdit.id, phoneKey: "da1-phone", reason: "offline")
+    try check(!svc.reconcileFailedAppInstall(phoneKey: "da1-phone", targetName: "home"),
+              "reconcileFailedAppInstall must not touch .osOverlay promotions")
+    try check(svc.promotion(id: osEdit.id)?.state == .failed, "OS promotion remains .failed")
+
+    // Wrong phoneKey must not reconcile kiwi
+    try check(!svc.reconcileFailedAppInstall(phoneKey: "other-phone", targetName: "kiwitap"),
+              "wrong phoneKey must not reconcile failed app promotion")
+    try check(svc.promotion(id: kiwi.id)?.state == .failed, "kiwi remains .failed for wrong phone")
+
+    // Exact phoneKey + targetName reconciles stale .failed -> .promoted without re-sending
+    let beforeSends = sentPayloads
+    try check(svc.reconcileFailedAppInstall(phoneKey: "da1-phone", targetName: "kiwitap"),
+              "matching phoneKey + app reconciles stale false failure")
+    try check(svc.promotion(id: kiwi.id)?.state == .promoted, "kiwi promotion must now be .promoted")
+    try check(svc.promotion(id: kiwi.id)?.lastError == nil, "lastError must be cleared on reconciliation")
+    try check(sentPayloads == beforeSends, "reconciliation must never trigger an automatic re-send")
+}
+
+private func testConfirmedPhysicalInstallRetiresExactPreviewDraft() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("confirmed-draft-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let service = PromotionService(supportDirectory: root)
+    let file = root.appendingPathComponent("plumpop")
+    let one = Data([1, 2, 3, 4]), two = Data([4, 3, 2, 1])
+    try one.write(to: file)
+    let first = service.stage(kind: .app, targetName: "plumpop", title: "Plum Pop", summary: "Verified in Preview", artifactPath: file.path)
+    guard let receipt = service.appInstallConfirmation(phoneKey: "shs5", name: "plumpop", data: one) else { throw TestFailure("exact Preview artifact should be captured") }
+    try check(!service.reconcileConfirmedAppInstall(receipt, phoneKey: "other"), "wrong phone must not retire the draft")
+    try check(service.promotion(id: first.id)?.state == .staged, "draft stays active until confirmed")
+    var sends = 0
+    service.sendPhoneJSON = { _, _ in sends += 1; return true }
+    try check(service.reconcileConfirmedAppInstall(receipt, phoneKey: "shs5"), "confirmed exact revision retires the Preview draft")
+    try check(service.promotion(id: first.id)?.state == .promoted, "draft is promoted")
+    try check(service.previewDirtyTargets(osOverrideActive: false, isCheckout: false).userApps.isEmpty, "promoted draft no longer blocks Twin")
+    try check(sends == 0, "reconciliation does not resend or approve another install")
+    try check(!service.reconcileConfirmedAppInstall(receipt, phoneKey: "shs5"), "duplicate receipt is idempotent")
+    try check(service.appInstallConfirmation(phoneKey: "shs5", name: "missing", data: one) == nil, "missing draft does not match")
+    let old = service.stage(kind: .app, targetName: "plumpop", title: "Plum Pop", summary: "Old", artifactPath: file.path)
+    guard let pending = service.appInstallConfirmation(phoneKey: "shs5", name: "plumpop", data: one) else { throw TestFailure("pending draft snapshot") }
+    let newer = service.stage(kind: .app, targetName: "plumpop", title: "Plum Pop", summary: "Newer same bytes", artifactPath: file.path)
+    try check(!service.reconcileConfirmedAppInstall(pending, phoneKey: "shs5"), "new revision is preserved even if its bytes are identical")
+    try check(service.promotion(id: newer.id)?.state == .staged && service.promotion(id: old.id)?.state == .superseded, "newest draft stays staged")
+    guard let beforeWrite = service.appInstallConfirmation(phoneKey: "shs5", name: "plumpop", data: one) else { throw TestFailure("capture before artifact overwrite") }
+    try two.write(to: file)
+    try check(!service.reconcileConfirmedAppInstall(beforeWrite, phoneKey: "shs5"), "overwritten artifact of same size cannot be retired")
+    try check(service.appInstallConfirmation(phoneKey: "shs5", name: "plumpop", data: one) == nil, "wrong bytes cannot capture a draft")
+    service.executeAcceptedOffer(id: newer.id, phoneKey: "different", targetArch: "aarch64") { _, _ in }
+    try check(service.appInstallConfirmation(phoneKey: "shs5", name: "plumpop", data: two) == nil, "another phone's draft is preserved")
+    let overlay = service.stage(kind: .osOverlay, targetName: "settings", title: "Settings", summary: "OS", artifactPath: file.path)
+    try check(service.appInstallConfirmation(phoneKey: "shs5", name: "settings", data: two) == nil, "app confirmation cannot match OS draft")
+    try check(service.promotion(id: overlay.id)?.state == .staged, "OS draft is untouched")
+}
+
+@MainActor
+private func testPairedInstallCompletionOrder() throws {
+    typealias Evidence = PromotionService.InstallEvidence
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let service = PromotionService(supportDirectory: root)
+    let file = root.appendingPathComponent("dune")
+    let bytes = Data([1, 2, 3])
+    try bytes.write(to: file)
+    func stage() -> String {
+        service.stage(kind: .app, targetName: "dune", title: "Dune", summary: "Preview", artifactPath: file.path).id
+    }
+    let key = Evidence.Identity(card: "card", attempt: "a", owner: "chat", project: "id",
+                                revision: "rev", package: "dune", phone: "shs5")
+    let phone = Evidence(key), preview = Evidence(key)
+    Evidence.$current.withValue(phone) {
+        Evidence.current?.capturePhone(name: "dune", phone: "shs5", data: bytes)
+    }
+    let id = stage()
+    preview.capturePreview(name: "dune", draftID: id)
+    try check(!service.reconcilePairedInstall(phone, preview, phoneKey: "other"), "changed handset")
+    let stale = Evidence(.init(card: "card", attempt: "b", owner: "chat", project: "id",
+                               revision: "rev", package: "dune", phone: "shs5"))
+    stale.capturePreview(name: "dune", draftID: id)
+    try check(!service.reconcilePairedInstall(phone, stale, phoneKey: "shs5"), "different install attempt")
+    let unrelated = Evidence(.init(card: "card", attempt: "a", owner: "chat", project: "other",
+                                   revision: "rev", package: "dune", phone: "shs5"))
+    unrelated.capturePreview(name: "dune", draftID: id)
+    try check(!service.reconcilePairedInstall(phone, unrelated, phoneKey: "shs5"), "different project")
+    try check(!service.reconcilePairedInstall(Evidence(key), preview, phoneKey: "shs5"), "no transfer evidence")
+    try check(service.reconcilePairedInstall(phone, preview, phoneKey: "shs5"), "phone completed before Preview")
+    try check(service.promotion(id: id)?.state == .promoted, "receipt retires the exact draft")
+    try check(!service.reconcilePairedInstall(phone, preview, phoneKey: "shs5"), "duplicate callback")
+    let next = stage()
+    try check(!service.reconcilePairedInstall(phone, preview, phoneKey: "shs5"), "later edit with identical bytes")
+    try check(service.promotion(id: next)?.state == .staged, "later edit stays pending")
+    let second = Evidence(key)
+    second.capturePreview(name: "dune", draftID: next)
+    let wrong = Evidence(key)
+    wrong.capturePhone(name: "dune", phone: "shs5", data: Data([3, 2, 1]))
+    try check(!service.reconcilePairedInstall(second, wrong, phoneKey: "shs5"), "different phone artifact")
+    try check(service.reconcilePairedInstall(second, phone, phoneKey: "shs5"), "Preview completed before phone")
 }

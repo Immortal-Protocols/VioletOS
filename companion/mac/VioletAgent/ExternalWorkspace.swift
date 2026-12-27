@@ -74,7 +74,7 @@ final class ExternalWorkspace: ObservableObject {
 
     private init() {
         external = defaults.bool(forKey: "externalAgent")
-        chatHidden = defaults.bool(forKey: "chatHidden")
+        chatHidden = OnboardingLaunch.previewOnly(CommandLine.arguments) || defaults.bool(forKey: "chatHidden")
         let home = AgentIsolation.isIsolated ? support : FileManager.default.homeDirectoryForCurrentUser
         // Unpublished Previews have no release stamp. Use their published 1.4.4 base.
         let stamp = Bundle.main.object(forInfoDictionaryKey: "VioletSourceCommit") as? String

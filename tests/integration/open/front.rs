@@ -48,6 +48,26 @@ pub enum Touched {
     Ended(i32),
 }
 
+/// `syscall`'s answer when the calling thread waits for the GPU: its place
+/// is the last of `Runtime::gpu_parked`. (No system call result is this.)
+pub const PARKED: i32 = i32::MIN;
+/// A thread that waits in a GPU ioctl (mod.rs `Wait::GpuDraw`, `GpuTurn`, `Held`).
+#[derive(Clone)]
+pub struct GpuParked {
+    pub thread: u32,
+    pub app: usize,
+    pub client: alloc::rc::Rc<core::cell::RefCell<super::gpu::GpuClient>>,
+    /// The ioctl as made: command, argument.
+    pub call: (u32, u32),
+    pub wait: GpuWait,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GpuWait {
+    Draw(u64),
+    Turn(u64),
+    Held(i32),
+}
+
 const MAP_FIXED: u32 = 0x10;
 const MAP_ANONYMOUS: u32 = 0x20;
 const USER_TOP: u32 = vma::USER_TOP as u32;
@@ -148,8 +168,10 @@ impl Runtime {
 
     /// An app ends (mod.rs `reap`, the part the tests see).
     pub fn end(&mut self, i: usize, status: i32) {
+        self.gpu_ended(i);
         let Some(app) = self.apps[i].as_mut() else { return };
         app.exit_code = Some(status);
+        self.gpu_parked.retain(|p| p.app != i); // its saved replies go with it
         crate::log!("{} (pid {}) exited with status {}", app.name, app.pid, status);
         let pid = app.pid;
         app.space.destroy(&mut self.k, &mut self.pool);
@@ -160,9 +182,6 @@ impl Runtime {
         }
         if trusted_ui::screen_share_app_gone(pid) {
             let _ = self.fs.unlink("/tmp/.agent-screen", false);
-        }
-        if self.apps[i].as_ref().is_some_and(|app| app.path == super::INSTALLER) {
-            self.life.agent.ended(Some(status));
         }
         if self.apps[i].as_ref().is_some_and(|app| !app.new_hash && app.path == super::INSTALLER) {
             trusted_ui::call(super::snapshot::process_ended(pid));
@@ -219,6 +238,9 @@ impl Runtime {
                 let (dirfd, ptr) = if matches!(n, 334 | 327) { (a[0] as i32, a[1]) } else { (AT_FDCWD, a[0]) };
                 let p = match self.at(i, dirfd, ptr) { Ok(p) => p, Err(e) => return e };
                 if let Err(e) = self.path_allowed(i, &p, false) { return e; }
+                if p == "/dev/violet/gpu" {
+                    return if super::gpu::present() { 0 } else { ENOENT };
+                }
                 if self.fs.stat(&p).is_some() { 0 } else { ENOENT }
             }
             12 => {
@@ -349,6 +371,8 @@ impl Runtime {
                 let app = self.apps[i].as_mut().unwrap();
                 if app.space.write(&mut self.k, &mut self.pool, a[0].into(), &b) { len as i32 } else { EFAULT }
             }
+            // ioctl (syscall.rs `ioctl`)
+            54 => self.ioctl(i, a[0] as i32, a[1], a[2]),
             // exit, exit_group
             1 | 248 => {
                 self.end(i, a[0] as i32);
@@ -437,6 +461,130 @@ impl Runtime {
         0
     }
 
+    /// syscall.rs `ioctl`.
+    fn ioctl(&mut self, i: usize, fd: i32, cmd: u32, arg: u32) -> i32 {
+        let gpu_client = match self.apps[i].as_ref().unwrap().fds.get(fd as usize).and_then(|f| f.as_ref()) {
+            Some(File::Gpu(c)) => Some(c.clone()),
+            Some(_) => None,
+            None => return EBADF,
+        };
+        if let Some(client) = gpu_client {
+            let answer = client.borrow_mut().ioctl(self, i, cmd, u64::from(arg));
+            let wait = match answer {
+                super::gpu::Answer::Done(r) => return r,
+                super::gpu::Answer::Vsync { .. } => {
+                    self.gpu_vsync_paced += 1;
+                    return 0;
+                }
+                #[cfg(fogona_vulkan)]
+                super::gpu::Answer::Draw(token) => GpuWait::Draw(token),
+                #[cfg(fogona_vulkan)]
+                super::gpu::Answer::Turn(order) => GpuWait::Turn(order),
+            };
+            #[allow(unreachable_code)]
+            {
+                static THREAD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+                let thread = THREAD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                self.gpu_parked.push(GpuParked { thread, app: i, client, call: (cmd, arg), wait });
+                return PARKED;
+            }
+        }
+        ENOTTY
+    }
+
+    /// syscall.rs `execve` in place, its point of no return: the GPU lease
+    /// retires, and every thread of the old program goes with its saved reply.
+    /// Of its descriptors only `cloexec` close.
+    pub fn exec(&mut self, i: usize, cloexec: &[i32]) {
+        super::gpu::close_owner(i);
+        if !self.focused || !self.foreground.is_some_and(|f| self.root(f) == self.root(i)) {
+            super::gpu::suspend_owner(i);
+        }
+        self.gpu_parked.retain(|p| p.app != i);
+        for &fd in cloexec {
+            self.apps[i].as_mut().unwrap().fds[fd as usize] = None;
+        }
+    }
+
+    /// mod.rs `gpu_tick`: the thread whose draw ended, and its answer unless
+    /// its app is frozen (`wake`). None: no draw ended, or nobody waits for it.
+    #[cfg(fogona_vulkan)]
+    pub fn gpu_tick(&mut self, serving: bool) -> Option<(u32, i32)> {
+        let done = super::gpu::collect(clock::now_ns(), serving)?;
+        let mut woken = None;
+        if let Some(k) = self.gpu_parked.iter().position(|p| p.wait == GpuWait::Draw(done.token)) {
+            let p = self.gpu_parked[k].clone();
+            let result = match done.result {
+                Ok(answer) if self.wr(p.app, u64::from(p.call.1) + super::gpu::DRAW_ANSWER, &answer) => 0,
+                Ok(_) => EFAULT,
+                Err(e) => e,
+            };
+            if self.gpu_held(p.app) {
+                self.gpu_parked[k].wait = GpuWait::Held(result);
+            } else {
+                self.gpu_parked.remove(k);
+                woken = Some((p.thread, result));
+            }
+        }
+        super::gpu::retry_retirements();
+        woken
+    }
+    #[cfg(fogona_vulkan)]
+    fn gpu_held(&self, i: usize) -> bool {
+        self.apps[i].as_ref().is_some_and(|a| lifecycle::held(false, &a.life))
+    }
+
+    /// The parked GPU ioctls' part of one pass, after motion: mod.rs
+    /// `check_waiters` for an app that thawed, then `gpu_turns`. Answers what
+    /// each call it made came to (PARKED: a draw, now on the GPU).
+    #[cfg(fogona_vulkan)]
+    pub fn gpu_pass(&mut self) -> Vec<(u32, i32)> {
+        let mut out = Vec::new();
+        let frozen = (0..self.apps.len()).fold(0, |m, i| m | u32::from(self.gpu_held(i)) << i);
+        if core::mem::replace(&mut self.gpu_frozen, frozen) != frozen {
+            super::gpu::hold();
+        }
+        for p in core::mem::take(&mut self.gpu_parked) {
+            match p.wait {
+                GpuWait::Held(r) if !self.gpu_held(p.app) => out.push((p.thread, r)),
+                _ => self.gpu_parked.push(p),
+            }
+        }
+        for _ in 0..8 {
+            if !super::gpu::turns() {
+                break;
+            }
+            let mut turns: Vec<(u64, usize)> = self.gpu_parked.iter().enumerate()
+                .filter(|(_, p)| !self.gpu_held(p.app))
+                .filter_map(|(k, p)| match p.wait { GpuWait::Turn(order) => Some((order, k)), _ => None })
+                .collect();
+            turns.sort();
+            let Some(&(_, k)) = turns.first() else { break };
+            let p = self.gpu_parked[k].clone();
+            let answer = p.client.borrow_mut().ioctl(self, p.app, p.call.0, u64::from(p.call.1));
+            out.push((p.thread, match answer {
+                super::gpu::Answer::Done(r) => {
+                    self.gpu_parked.remove(k);
+                    r
+                }
+                super::gpu::Answer::Vsync { .. } => {
+                    self.gpu_parked.remove(k);
+                    self.gpu_vsync_paced += 1;
+                    0
+                }
+                super::gpu::Answer::Draw(token) => {
+                    self.gpu_parked[k].wait = GpuWait::Draw(token);
+                    PARKED
+                }
+                super::gpu::Answer::Turn(_) => panic!("its turn, and it parked again"),
+            }));
+            if turns.len() > 1 {
+                super::gpu::hold();
+            }
+        }
+        out
+    }
+
     /// syscall.rs `open`.
     fn open(&mut self, i: usize, dirfd: i32, path_ptr: u32, flags: u32) -> i32 {
         let path = match self.at(i, dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
@@ -449,6 +597,16 @@ impl Runtime {
         if let Err(e) = self.open_allowed(i, &path, mode == AccessMode::Write) {
             let asking = super::policy::device_cap(&path).ok().flatten().is_some_and(|c| trusted_ui::pending(self.apps[i].as_ref().unwrap().pid, c));
             return if asking { EAGAIN } else { e };
+        }
+        if path == "/dev/violet/gpu" {
+            if !super::gpu::present() {
+                return ENOENT;
+            }
+            let client = match super::gpu::GpuClient::new(i, &self.apps[i].as_ref().unwrap().owner) {
+                Ok(client) => client,
+                Err(e) => return e,
+            };
+            return self.new_fd(i, File::Gpu(alloc::rc::Rc::new(core::cell::RefCell::new(client))));
         }
         if let Some(node) = path.strip_prefix("/dev/violet/") {
             if matches!(node, "mic" | "camera" | "hci" | "bluetooth" | "audio") {
@@ -494,7 +652,10 @@ impl Runtime {
                 *pos += part.len();
                 part
             }
-            File::Device { answer, .. } => core::mem::take(answer),
+            File::Device { answer, .. } => {
+                let n = answer.len().min(len as usize);
+                answer.drain(..n).collect()
+            }
             _ => return EINVAL,
         };
         let app = self.apps[i].as_mut().unwrap();
@@ -529,9 +690,9 @@ impl Runtime {
             }
             File::Device { node, .. } if node == "sys" => {
                 let line = String::from_utf8_lossy(&data).trim().to_string();
-                let answer = self.system(i, &line);
+                let answer = self.system_bytes(i, &line);
                 if let Some(Some(File::Device { answer: a, .. })) = self.apps.get_mut(i).and_then(|a| a.as_mut()).and_then(|a| a.fds.get_mut(fd as usize)) {
-                    *a = answer.into_bytes();
+                    *a = answer;
                 }
                 data.len() as i32
             }
@@ -574,8 +735,14 @@ impl Runtime {
         if flags & MAP_ANONYMOUS == 0 {
             let (path, fflags) = match app.fds.get(fd as usize).and_then(|f| f.as_ref()) {
                 Some(File::Regular { path, flags, .. }) => (path.clone(), *flags),
-                Some(_) => return ENODEV,
-                None => return EBADF,
+                Some(_) => {
+                    app.space.remove(&mut self.k, &mut self.pool, start, start + len);
+                    return ENODEV;
+                }
+                None => {
+                    app.space.remove(&mut self.k, &mut self.pool, start, start + len);
+                    return EBADF;
+                }
             };
             if !shield::fd_reads(fflags) {
                 return EACCES;
@@ -647,6 +814,62 @@ impl Runtime {
     }
 
     /// device.rs `system`: a command written to /dev/violet/sys.
+    fn host_twin_bundle(&self, name: &str) -> Option<&[u8]> {
+        if !super::twin::is_mirrorable_bundle_name(name) {
+            return None;
+        }
+        let e = self.store.entries.iter().find(|e| e.name == name)?;
+        if e.package || !e.bundle {
+            return None;
+        }
+        let raw = self.store.bundle_archives.iter().find(|(n, _)| n == name).map(|(_, b)| b.as_slice())?;
+        if raw.is_empty() || raw.len() > super::twin::MAX_TWIN_BUNDLE_BYTES as usize {
+            return None;
+        }
+        let path = super::appstore::app_path(name);
+        if !self.fs.stat(&path).is_some_and(|st| st.mode & super::fs::S_IFMT == super::fs::S_IFDIR) {
+            return None;
+        }
+        Some(raw)
+    }
+
+    /// Mirror of `device.rs::system_bytes`: serves binary `twin-apps read` frames
+    /// for built-in `/apps/agent` and delegates all text commands to `system`.
+    pub fn system_bytes(&mut self, i: usize, line: &str) -> Vec<u8> {
+        let mut words = line.split_whitespace();
+        if words.next() == Some("twin-apps") && words.next() == Some("read") {
+            let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
+            });
+            if self.sys_refused(i, line).is_some() || !image_agent {
+                return b"ERR\n".to_vec();
+            }
+            let (Some(name), Some(off_s), Some(len_s), None) = (words.next(), words.next(), words.next(), words.next()) else {
+                return b"ERR\n".to_vec();
+            };
+            let (Ok(offset), Ok(req_len)) = (off_s.parse::<usize>(), len_s.parse::<usize>()) else {
+                return b"ERR\n".to_vec();
+            };
+            if req_len > super::twin::MAX_TWIN_BUNDLE_READ_BYTES {
+                return b"ERR\n".to_vec();
+            }
+            let Some(raw) = self.host_twin_bundle(name) else {
+                return b"ERR\n".to_vec();
+            };
+            if offset > raw.len() {
+                return b"ERR\n".to_vec();
+            }
+            let end = (offset + req_len).min(raw.len());
+            let bytes = &raw[offset..end];
+            let mut out = Vec::with_capacity(8 + bytes.len());
+            out.extend_from_slice(b"OK\0\0");
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+            return out;
+        }
+        self.system(i, line).into_bytes()
+    }
+
     pub fn system(&mut self, i: usize, line: &str) -> String {
         // The capability each command needs (policy.rs `sys_cap`).
         if let Some(refused) = self.sys_refused(i, line) {
@@ -707,6 +930,16 @@ impl Runtime {
                 let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
                 alloc::format!("ok {}\n", front)
             }
+            // device.rs `system` ("ui-tree") + `sys_ui_tree`.
+            "ui-tree" => {
+                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
+                });
+                if !image_agent {
+                    return String::from("error only the agent may query ui-tree\n");
+                }
+                self.sys_ui_tree()
+            }
             "screen-access" => {
                 let app = self.apps[i].as_ref().unwrap();
                 let image = !app.new_hash && !self.fs.from_layer(&app.path);
@@ -738,46 +971,57 @@ impl Runtime {
                     return self.screenshot_display(requester, words);
                 }
                 let _ = self.fs.unlink("/tmp/.agent-screen", false);
-                if !self.focused || trusted_ui::locked() || trusted_ui::covers() || trusted_ui::with(|s| s.asleep) {
-                    return String::from("error the open apps are not on screen\n");
+                trusted_ui::screen_share_revoke();
+                String::from("error denied\n")
+            }
+            "twin-apps" => {
+                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
+                });
+                if !image_agent {
+                    return String::from("error only the agent may list twin apps\n");
                 }
-                let one_shot = match words.next() {
-                    None | Some("app") => false,
-                    Some("once") => true,
-                    _ => return String::from("error usage: screenshot [app|once]\n"),
-                };
-                let Some(fg) = self.foreground else {
-                    return String::from("error no_foreground_app\n");
-                };
-                let Some((fg_pid, fg_owner, fg_name, frame_color)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone(), a.name.clone(), a.frame_color)) else {
-                    return String::from("error no_foreground_app\n");
-                };
-                let fg_image = self.profile(fg).origin == super::policy::Origin::Image;
-                let fg_priv = fg_image
-                    && (self.holds(fg, Cap::System)
-                        || self.holds(fg, Cap::WifiAdmin)
-                        || self.holds(fg, Cap::Hci)
-                        || self.holds(fg, Cap::Biometrics));
-                if !super::sysui::screen_share_target_allowed(&fg_owner, fg_image, fg_priv) {
-                    return String::from("error sensitive_ui\n");
+                if let Some(sub) = words.next() {
+                    if sub == "stat" {
+                        let (Some(name), None) = (words.next(), words.next()) else {
+                            return String::from("error usage: twin-apps stat NAME\n");
+                        };
+                        let Some(raw) = self.host_twin_bundle(name) else {
+                            return String::from("error not found\n");
+                        };
+                        return alloc::format!("ok {} 0\n", raw.len());
+                    }
+                    return String::from("error invalid twin-apps subcommand\n");
                 }
-                match trusted_ui::screen_share_consume(fg_pid, &fg_owner) {
-                    Ok(_) => {}
-                    Err("wrong_app") => return String::from("error wrong_app\n"),
-                    Err("revoked") => return String::from("error revoked\n"),
-                    Err(_) => {
-                        let reason = self.request_screen_share(fg, one_shot);
-                        return alloc::format!("error {}\n", reason);
+                let mut paths: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+                for e in &self.store.entries {
+                    if e.package {
+                        continue;
+                    }
+                    if e.bundle {
+                        if self.host_twin_bundle(&e.name).is_some() {
+                            paths.insert(super::appstore::app_path(&e.name));
+                        }
+                        continue;
+                    }
+                    let p = super::appstore::app_path(&e.name);
+                    if super::twin::is_mirrorable_app_path(&p) && self.fs.stat(&p).is_some() {
+                        paths.insert(p);
                     }
                 }
-                let Some(p) = frame_color else {
-                    return String::from("error no_frame\n");
-                };
-                let rgb = [(p >> 16) as u8, (p >> 8) as u8, p as u8].repeat(360 * 800);
-                if let Some(f) = self.fs.writable("/tmp/.agent-screen", true, true, 0) {
-                    *f = rgb;
+                for meta in [super::appstore::TITLES, super::manifest::MANIFESTS] {
+                    if super::twin::is_mirrorable_app_path(meta)
+                        && self.fs.stat(meta).is_some_and(|st| st.mode & super::fs::S_IFMT == super::fs::S_IFREG)
+                    {
+                        paths.insert(String::from(meta));
+                    }
                 }
-                alloc::format!("ok 360 800 720 1600 {}\n", fg_name)
+                let mut out = String::new();
+                for p in paths {
+                    out.push_str(&p);
+                    out.push('\n');
+                }
+                out
             }
             "passcode" | "usb" | "lock" | "consent" | "notify" | "notifications" => self.ui_sys(i, verb, line),
             // device.rs: "shield-agent" is off unless the Mac link is on;
@@ -806,15 +1050,304 @@ impl Runtime {
                 let replaced = self.fs.from_layer(&path);
                 super::update::command(&path, replaced, &mut self.fs, words)
             }
+            "memory" => {
+                let mut out = self.lifecycle_report((!self.holds(i, Cap::System)).then_some(i));
+                out.push('\n');
+                out
+            }
             // A command the policy and the trusted UI let through and that
             // this stand-in does not carry out.
             _ => String::from("ok\n"),
         }
     }
+    /// device.rs `sys_ui_tree`: aggregate live compositor/lock/foreground state with
+    /// `/tmp/.ui-tree-<app>.json` (or `/tmp/.home-tiles` fallback for Home), omitting
+    /// `"tree"` whenever locked, covered by trusted UI, asleep, or unfocused.
+    pub fn sys_ui_tree(&self) -> String {
+        use core::fmt::Write as _;
+        const WIDTH: usize = crate::kernel::WIDTH;
+        const HEIGHT: usize = crate::kernel::HEIGHT;
+        const HOME_TILES: &str = "/tmp/.home-tiles";
+        let fg_app = self
+            .foreground
+            .and_then(|f| self.apps[f].as_ref())
+            .map_or("home", |a| a.name.as_str());
+        let active_app = if fg_app.is_empty() || fg_app == "apps" { "home" } else { fg_app };
+        let locked = trusted_ui::locked();
+        let covers = trusted_ui::covers();
+        let asleep = trusted_ui::with(|s| s.asleep);
+        let focused = self.focused;
+        let frame_seq = 0u32;
+        let expose_tree = focused && !locked && !covers && !asleep;
+
+        let app_tree: Option<String> = if expose_tree {
+            let mut tree_path = String::with_capacity(24 + active_app.len());
+            tree_path.push_str("/tmp/.ui-tree-");
+            tree_path.push_str(active_app);
+            tree_path.push_str(".json");
+
+            self.fs.contents(&tree_path).and_then(|bytes| {
+                if bytes.len() <= 24 * 1024 {
+                    core::str::from_utf8(bytes)
+                        .ok()
+                        .map(|s| s.trim())
+                        .filter(|s| is_valid_json_object(s))
+                        .map(String::from)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut out = String::with_capacity(256 + app_tree.as_ref().map_or(256, |s| s.len()));
+        out.push_str("{\"ok\":true,\"schema\":\"violet.ui_tree.v1\",\"active_app\":\"");
+        for ch in active_app.chars() {
+            if ch == '"' || ch == '\\' { out.push('\\'); }
+            out.push(ch);
+        }
+        let _ = core::write!(
+            &mut out,
+            "\",\"focused\":{},\"locked\":{},\"covers\":{},\"asleep\":{},\"frame_seq\":{},\"screen\":[{},{}]",
+            focused, locked, covers, asleep, frame_seq, WIDTH, HEIGHT
+        );
+        if expose_tree {
+            if let Some(raw_tree) = app_tree {
+                out.push_str(",\"tree\":");
+                out.push_str(&raw_tree);
+            } else if active_app == "home" {
+                let synth: Option<String> = self.fs.contents(HOME_TILES).and_then(|bytes| {
+                    let text = core::str::from_utf8(bytes).ok()?;
+                    let mut s = String::from("{\"schema\":\"violet.ui_tree.v1\",\"app\":\"home\",\"screen\":[720,1600],\"elements\":[");
+                    let mut first = true;
+                    for line in text.lines() {
+                        let mut it = line.split_whitespace();
+                        let Some(path) = it.next() else { continue };
+                        let Some(pkg) = path.strip_prefix("/apps/") else { continue };
+                        let (Some(x), Some(y), Some(w), Some(h)) = (
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                            it.next().and_then(|v| v.parse::<i32>().ok()),
+                        ) else { continue };
+                        if !first { s.push(','); }
+                        first = false;
+                        let visible = w > 0 && h > 0 && x + w > 0 && x < WIDTH as i32 && y + h > 0 && y < HEIGHT as i32;
+                        let _ = core::write!(
+                            &mut s,
+                            "{{\"id\":\"tile.{pkg}\",\"role\":\"app_tile\",\"package\":\"{pkg}\",\"label\":\"{pkg}\",\"rect\":[{x},{y},{w},{h}],\"visible\":{visible}}}"
+                        );
+                    }
+                    s.push_str("]}");
+                    Some(s)
+                });
+                if let Some(s) = synth {
+                    out.push_str(",\"tree\":");
+                    out.push_str(&s);
+                }
+            }
+        }
+        out.push_str("}\n");
+        out
+    }
+
     fn settings_text(&self) -> String {
         self.fs.contents(super::manifest::SETTINGS).map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
-    fn setting(&self, key: &str) -> Option<String> {
+    pub(super) fn setting(&self, key: &str) -> Option<String> {
         self.settings_text().lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| String::from(v)))
     }
+}
+
+/// Mirror of `runtime/open/device.rs::is_valid_json_object`.
+fn is_valid_json_object(s: &str) -> bool {
+    const MAX_DEPTH: usize = 32;
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+        depth: usize,
+    }
+    fn hex_val(b: u8) -> Option<u16> {
+        match b {
+            b'0'..=b'9' => Some(u16::from(b - b'0')),
+            b'a'..=b'f' => Some(u16::from(b - b'a' + 10)),
+            b'A'..=b'F' => Some(u16::from(b - b'A' + 10)),
+            _ => None,
+        }
+    }
+    impl<'a> Parser<'a> {
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.i).copied()
+        }
+        fn next(&mut self) -> Option<u8> {
+            let c = self.peek()?;
+            self.i += 1;
+            Some(c)
+        }
+        fn skip_ws(&mut self) {
+            while self.peek() == Some(b' ') {
+                self.i += 1;
+            }
+        }
+        fn hex4(&mut self) -> Option<u16> {
+            let mut v = 0u16;
+            for _ in 0..4 {
+                v = (v << 4) | hex_val(self.next()?)?;
+            }
+            Some(v)
+        }
+        fn eat(&mut self, lit: &[u8]) -> bool {
+            if self.b[self.i..].starts_with(lit) {
+                self.i += lit.len();
+                true
+            } else {
+                false
+            }
+        }
+        fn string(&mut self) -> bool {
+            if self.next() != Some(b'"') {
+                return false;
+            }
+            while let Some(c) = self.next() {
+                match c {
+                    b'"' => return true,
+                    b'\\' => match self.next() {
+                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {}
+                        Some(b'u') => {
+                            let Some(code) = self.hex4() else { return false };
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.next() != Some(b'\\') || self.next() != Some(b'u') {
+                                    return false;
+                                }
+                                let Some(low) = self.hex4() else { return false };
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return false;
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    },
+                    c if c < 0x20 => return false,
+                    _ => {}
+                }
+            }
+            false
+        }
+        fn number(&mut self) -> bool {
+            if self.peek() == Some(b'-') {
+                self.i += 1;
+            }
+            match self.next() {
+                Some(b'0') => {}
+                Some(b'1'..=b'9') => {
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.i += 1;
+                    }
+                }
+                _ => return false,
+            }
+            if self.peek() == Some(b'.') {
+                self.i += 1;
+                if !matches!(self.next(), Some(b'0'..=b'9')) {
+                    return false;
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.i += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.i += 1;
+                }
+                if !matches!(self.next(), Some(b'0'..=b'9')) {
+                    return false;
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            true
+        }
+        fn array(&mut self) -> bool {
+            if self.next() != Some(b'[') || self.depth >= MAX_DEPTH {
+                return false;
+            }
+            self.depth += 1;
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                self.depth -= 1;
+                return true;
+            }
+            loop {
+                if !self.value() {
+                    return false;
+                }
+                self.skip_ws();
+                match self.next() {
+                    Some(b',') => self.skip_ws(),
+                    Some(b']') => {
+                        self.depth -= 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        fn object(&mut self) -> bool {
+            if self.next() != Some(b'{') || self.depth >= MAX_DEPTH {
+                return false;
+            }
+            self.depth += 1;
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.i += 1;
+                self.depth -= 1;
+                return true;
+            }
+            loop {
+                if !self.string() {
+                    return false;
+                }
+                self.skip_ws();
+                if self.next() != Some(b':') {
+                    return false;
+                }
+                self.skip_ws();
+                if !self.value() {
+                    return false;
+                }
+                self.skip_ws();
+                match self.next() {
+                    Some(b',') => self.skip_ws(),
+                    Some(b'}') => {
+                        self.depth -= 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        fn value(&mut self) -> bool {
+            match self.peek() {
+                Some(b'{') => self.object(),
+                Some(b'[') => self.array(),
+                Some(b'"') => self.string(),
+                Some(b'-' | b'0'..=b'9') => self.number(),
+                Some(b't') => self.eat(b"true"),
+                Some(b'f') => self.eat(b"false"),
+                Some(b'n') => self.eat(b"null"),
+                _ => false,
+            }
+        }
+    }
+    if s.is_empty() || s.as_bytes().iter().any(|&b| b < 0x20) {
+        return false;
+    }
+    let mut p = Parser { b: s.as_bytes(), i: 0, depth: 0 };
+    p.object() && p.i == p.b.len()
 }

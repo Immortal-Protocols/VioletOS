@@ -233,7 +233,10 @@ enum Phi {
     @Published var notice: String?
 
     @Published private var livePackages: Set<String>?
-    private var receipts = CatalogReceipts(directory: Emulator.shared.supportDirectory)
+    private var receipts = CatalogReceipts(
+        directory: Emulator.shared.supportDirectory,
+        bundledPackages: Set(Emulator.shared.bundled?.manifest.builtinApps ?? [])
+    )
     private var revision = 0
 
     func update(_ app: DirectoryApp, get: (DirectoryApp) -> Void) -> Bool {
@@ -525,7 +528,7 @@ struct AppsPage: View {
                     ForEach(shown) { b in
                         AppPoster(title: b.build.name, subtitle: b.stage, package: b.build.appName ?? b.build.title,
                                   screenshot: DirectoryArt.projectShot(b), action: mineAction(b).label,
-                                  open: { shownMine = b }, act: { mineAction(b).run() }, modRequest: ModRequest(b))
+                                  open: { shownMine = b }, act: { mineAction(b).run() }, modRequest: ModRequest(b, installedDeviceKey: b.origin.deviceID ?? "emulator"))
                             .contextMenu { mineMenu(b) }
                     }
                 }
@@ -607,7 +610,9 @@ struct AppsPage: View {
             if case .failed(let message) = directory.status {
                 HStack(spacing: Phi.s13) {
                     Text(message).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
-                    Button("Try again") { Task { await directory.refresh(force: true) } }.buttonStyle(Pill(height: 30))
+                    if directory.offersManualRetry {
+                        Button("Try again") { Task { await directory.refresh(force: true) } }.buttonStyle(Pill(height: 30))
+                    }
                 }
                 .padding(.bottom, Phi.s13)
             }
@@ -979,7 +984,7 @@ struct YourAppSheet: View {
                     Button(openLabel, action: open).buttonStyle(Pill(height: Phi.s34)).disabled(!canOpen)
                         .accessibilityIdentifier("apps.mine.open")
                 }
-                ModButton(request: ModRequest(builder), before: close)
+                ModButton(request: ModRequest(builder, installedDeviceKey: builder.origin.deviceID ?? "emulator"), before: close)
                 Button(running ? "Follow the build" : "Keep building", action: keepBuilding).buttonStyle(Pill(height: Phi.s34))
                     .accessibilityIdentifier("apps.mine.keepBuilding")
               }

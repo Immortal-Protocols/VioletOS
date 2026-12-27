@@ -395,14 +395,21 @@ fn run(key: [u8; 32], stun: &[String], events: &Sender<Event>, rx: &Receiver<Cmd
                 }
             }
         }
-        // Everything that has arrived, then the acks and data it calls for at once.
+        // Block only for the first packet. Waiting for a quiet read timeout
+        // after each burst stalls the peer when its send window fills.
+        // Bound the drain so continuous traffic cannot starve ACKs or voice.
         let mut got = false;
-        loop {
+        for _ in 0..WINDOW {
             let (n, from) = match sock.recv_from(&mut buf) {
                 Ok(x) => x,
                 Err(_) => break,
             };
-            got = true;
+            if !got {
+                if let Err(e) = sock.set_nonblocking(true) {
+                    return (format!("direct socket drain: {e}"), t.unsent());
+                }
+                got = true;
+            }
             let Some(p) = parse(t.key(), &buf[..n]) else { continue };
             if path.is_none() && p.kind == PROBE && !heard_probe {
                 heard_probe = true;
@@ -440,6 +447,11 @@ fn run(key: [u8; 32], stun: &[String], events: &Sender<Event>, rx: &Receiver<Cmd
                         }
                     }
                 }
+            }
+        }
+        if got {
+            if let Err(e) = sock.set_nonblocking(false) {
+                return (format!("direct socket restore: {e}"), t.unsent());
             }
         }
         if let (true, Some(to)) = (got, path) {

@@ -46,6 +46,11 @@ enum ChatLockHost {
         let fm = FileManager.default
         let chat = base.appendingPathComponent("mac-chat"), outside = base.appendingPathComponent("outside")
         let folders = ChatFolders(chat: chat, work: nil)
+        check(folders.projectWorkspace("mod-one") == folders.scratch.appendingPathComponent("projects/mod-one", isDirectory: true), "project source has a stable folder within existing scratch")
+        check(folders.projectWorkspace("mod-one") != folders.projectWorkspace("mod-two"), "projects in one conversation do not reuse a workspace")
+        for invalid in ["", "../outside", "/tmp/elsewhere", "a/b", ".", String(repeating: "x", count: 81)] {
+            check(folders.projectWorkspace(invalid) == nil, "invalid project identity is refused")
+        }
         let files = ChatFiles(folder: folders.attachments)
         try write("saved", chat.appendingPathComponent("current-chat.json"))
         try write("one", outside.appendingPathComponent("a/notes.txt"))

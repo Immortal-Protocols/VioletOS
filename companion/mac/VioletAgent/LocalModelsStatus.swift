@@ -320,12 +320,180 @@ struct BroRuntimeSnapshot: Equatable, Sendable {
     var error: String? = nil
 }
 
+/// User-selectable default cloud agent for app builds, Mac chat, and phone app Q&A.
+enum CloudProviderDefault: String, Codable, CaseIterable, Equatable, Sendable {
+    case codex, claude, antigravity
+
+    static let preferenceKey = "models.defaultCloudProvider"
+
+    var displayName: String {
+        switch self {
+        case .codex: return "ChatGPT"
+        case .claude: return "Claude Code"
+        case .antigravity: return "Google Antigravity"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .codex: return "ChatGPT"
+        case .claude: return "Claude Code"
+        case .antigravity: return "Antigravity"
+        }
+    }
+
+    static func saved(in defaults: UserDefaults = AgentIsolation.defaults) -> Self? {
+        defaults.string(forKey: preferenceKey).flatMap(Self.init(rawValue:))
+    }
+
+    /// Resolves the active default cloud provider: respects the saved preference when signed in,
+    /// otherwise falls back to whichever cloud account IS signed in (never forcing an unconnected ChatGPT).
+    static func effective(preferred: Self?, codexSignedIn: Bool, antigravitySignedIn: Bool, claudeSignedIn: Bool = false) -> Self {
+        func signedIn(_ p: Self) -> Bool {
+            switch p {
+            case .codex: return codexSignedIn
+            case .claude: return claudeSignedIn
+            case .antigravity: return antigravitySignedIn
+            }
+        }
+        if let preferred, signedIn(preferred) { return preferred }
+        for candidate in [Self.codex, .claude, .antigravity] where signedIn(candidate) { return candidate }
+        return preferred ?? .codex
+    }
+}
+
+enum AppBuilderChoice: Equatable, Sendable {
+    case local, codex, claude, antigravity
+
+    static let preferenceKey = "models.useLocalAppBuilder"
+
+    var cloudProvider: CloudProviderDefault? {
+        switch self {
+        case .codex: return .codex
+        case .claude: return .claude
+        case .antigravity: return .antigravity
+        case .local: return nil
+        }
+    }
+
+    static func select(signedIn: Bool, preferLocal: Bool) -> Self {
+        signedIn && !preferLocal ? .codex : .local
+    }
+
+    static func select(
+        codexSignedIn: Bool,
+        antigravitySignedIn: Bool,
+        claudeSignedIn: Bool = false,
+        defaultCloud: CloudProviderDefault,
+        preferLocal: Bool
+    ) -> Self {
+        guard !preferLocal, codexSignedIn || antigravitySignedIn || claudeSignedIn else { return .local }
+        switch CloudProviderDefault.effective(
+            preferred: defaultCloud,
+            codexSignedIn: codexSignedIn,
+            antigravitySignedIn: antigravitySignedIn,
+            claudeSignedIn: claudeSignedIn
+        ) {
+        case .codex: return .codex
+        case .claude: return .claude
+        case .antigravity: return .antigravity
+        }
+    }
+}
+
+/// Conversation builds follow the selected brain, never whichever account happens to be available.
+/// A task's recorded provider remains authoritative even if selection or preferences later change.
+enum PhoneBuilderRoute {
+    static func choice(selected: String, preferLocal: Bool, localOnly: Bool, pinned: String? = nil) -> AppBuilderChoice? {
+        if let pinned { return parse(pinned) }
+        if preferLocal || localOnly { return .local }
+        return parse(selected)
+    }
+
+    private static func parse(_ provider: String) -> AppBuilderChoice? {
+        switch provider {
+        case "local": return .local
+        case "codex", "chatgpt": return .codex
+        case "claude": return .claude
+        case "antigravity": return .antigravity
+        default: return nil
+        }
+    }
+}
+
+/// Tracks per-provider account generations so cached cloud sessions (app builders and phone
+/// app-question answerers) are invalidated on sign-out or account switches across all providers.
+struct CloudAccountGenerations: Equatable, Sendable {
+    private var generations: [CloudProviderDefault: UInt64] = [:]
+    private var accounts: [CloudProviderDefault: String] = [:]
+
+    func generation(for provider: CloudProviderDefault) -> UInt64 {
+        generations[provider] ?? 0
+    }
+
+    /// Records the current signed-in identity for `provider`.
+    /// Returns `true` if the generation advanced (caller must retire cached sessions for `provider`).
+    @discardableResult
+    mutating func update(provider: CloudProviderDefault, signedIn: Bool, accountKey: String?) -> Bool {
+        let normalized: String? = signedIn
+            ? {
+                let trimmed = accountKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return trimmed.isEmpty ? "__signed_in__" : trimmed
+            }()
+            : nil
+        let previous = accounts[provider]
+        guard previous != normalized else { return false }
+        if let normalized {
+            accounts[provider] = normalized
+        } else {
+            accounts.removeValue(forKey: provider)
+        }
+        if previous != nil || !signedIn {
+            generations[provider, default: 0] &+= 1
+            return true
+        }
+        return false
+    }
+
+    /// Unconditionally invalidates `provider` (e.g. explicit sign-out or `account_changed` refusal).
+    mutating func invalidate(_ provider: CloudProviderDefault) {
+        accounts.removeValue(forKey: provider)
+        generations[provider, default: 0] &+= 1
+    }
+}
+
+/// Pure lifecycle policy tying a cached cloud builder session to its provider, target arch,
+/// and account generation so stale builders are never reused across sign-out or account changes.
+struct BuilderSessionReusePolicy: Equatable, Sendable {
+    let provider: AppBuilderChoice
+    let architecture: String
+    let accountGeneration: UInt64
+
+    func canReuse(
+        requestedChoice: AppBuilderChoice,
+        requestedArchitecture: String,
+        currentGeneration: UInt64,
+        hasLiveThread: Bool,
+        isSignedIn: Bool
+    ) -> Bool {
+        guard requestedChoice != .local else { return false }
+        return requestedChoice == provider
+            && requestedArchitecture == architecture
+            && currentGeneration == accountGeneration
+            && hasLiveThread
+            && isSignedIn
+    }
+
+    func shouldRetireAfterBuild(currentGeneration: UInt64, forced: Bool) -> Bool {
+        forced || currentGeneration != accountGeneration
+    }
+}
+
 struct LocalBuilderRuntimeSnapshot: Equatable, Sendable {
     var workerRunning: Bool = false
     var ready: Bool = false
     var building: Bool = false
-    var usingCodex: Bool = false
-    var codexSignedIn: Bool = false
+    var choice: AppBuilderChoice? = .local
     var port: Int = 8080
     var modelID: String = "flint"
     var progressDetail: String? = nil
@@ -337,6 +505,8 @@ enum AppModelBackendSnapshot: Equatable, Sendable {
     case none
     case localChat(port: Int)
     case codex
+    case claude
+    case antigravity
 }
 
 struct AppModelRuntimeSnapshot: Equatable, Sendable {
@@ -889,7 +1059,7 @@ enum LocalModelInventory {
 
         let broActive = input.voiceBackendIsBro && input.bro.hasPairToken
         let isThinking = !broActive && speech.voiceReady && speech.activity == "thinking"
-        let isLocalBuilding = input.builder.building && !input.builder.usingCodex
+        let isLocalBuilding = input.builder.building && input.builder.choice == .local
         let isAnsweringApp: Bool = {
             if case .localChat = input.appModel.backend, input.appModel.activeApp != nil { return true }
             return false
@@ -1228,11 +1398,20 @@ enum LocalModelInventory {
         let activeTask: String?
         let detail: String?
 
-        if b.usingCodex || (b.codexSignedIn && !b.workerRunning && !b.building) {
+        if b.choice == nil {
+            state = .unavailable
+            isLoaded = false
+            activeTask = nil
+            detail = "The selected assistant is unavailable for app builds"
+        } else if b.choice == .codex || b.choice == .claude || b.choice == .antigravity {
             state = .off
             isLoaded = false
             activeTask = nil
-            detail = "Inactive · builds routed to Codex CLI"
+            switch b.choice {
+            case .antigravity: detail = "Inactive · builds routed to Google Antigravity"
+            case .claude: detail = "Inactive · builds routed to Claude Code"
+            default: detail = "Inactive · builds routed to ChatGPT"
+            }
         } else if b.building {
             state = .running
             isLoaded = true
@@ -1248,7 +1427,7 @@ enum LocalModelInventory {
             isLoaded = false
             activeTask = "Starting builder"
             detail = "violet_builder on 127.0.0.1:\(b.port)"
-        } else if b.nanoReady {
+        } else if b.nanoReady || (input.inkling.checkpointInstalled && input.inkling.runtimeInstalled && !b.nanoUnavailable) {
             state = .ready
             isLoaded = false
             activeTask = nil
@@ -1266,7 +1445,7 @@ enum LocalModelInventory {
         }
 
         let action: LocalModelAction?
-        if state == .unavailable {
+        if state == .unavailable && b.choice != nil {
             if !input.inkling.checkpointInstalled || !input.inkling.runtimeInstalled {
                 action = .installInkling
             } else if !input.inkling.ready && !input.inkling.starting {
@@ -1303,6 +1482,12 @@ enum LocalModelInventory {
         case .codex:
             identifier = m.modelLabel ?? "ChatGPT (Codex)"
             backend = "Codex CLI (cloud)"
+        case .claude:
+            identifier = m.modelLabel ?? "Claude Code"
+            backend = "Claude Code CLI (cloud)"
+        case .antigravity:
+            identifier = m.modelLabel ?? "Google Antigravity"
+            backend = "Antigravity CLI (cloud)"
         case .none:
             identifier = "Inkling 2 Mini (local)"
             backend = "App LLM service"
@@ -1335,6 +1520,16 @@ enum LocalModelInventory {
                 isLoaded = false
                 activeTask = nil
                 detail = "Routed to ChatGPT (Codex)"
+            case .claude:
+                state = .ready
+                isLoaded = false
+                activeTask = nil
+                detail = "Routed to Claude Code"
+            case .antigravity:
+                state = .ready
+                isLoaded = false
+                activeTask = nil
+                detail = "Routed to Google Antigravity"
             case .none:
                 state = .unavailable
                 isLoaded = false

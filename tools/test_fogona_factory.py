@@ -209,13 +209,14 @@ class FactoryHandoff(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'signature'):
                 factory.release_image(path)
 
-    def test_a_test_image_is_no_release_whoever_signed_it(self):
+    def test_a_test_or_developer_image_is_no_release_whoever_signed_it(self):
         import ota_bundle
-        with tempfile.TemporaryDirectory() as directory:
-            path, image, test_root = self.bundle_fixture(directory, mark=ota_bundle.TEST_MARK)
-            with patch.object(ota_bundle.sign, 'public_point', return_value=test_root):
-                with self.assertRaisesRegex(factory.repair.RepairError, 'test image'):
-                    factory.release_image(path)
+        for mark, why in ((ota_bundle.TEST_MARK, 'test image'), (ota_bundle.DEVELOPER_MARK, 'developer image')):
+            with tempfile.TemporaryDirectory() as directory:
+                path, image, test_root = self.bundle_fixture(directory, mark=mark)
+                with patch.object(ota_bundle.sign, 'public_point', return_value=test_root):
+                    with self.assertRaisesRegex(factory.repair.RepairError, why):
+                        factory.release_image(path)
 
     def test_signed_version_mismatch_is_rejected(self):
         import ota_bundle

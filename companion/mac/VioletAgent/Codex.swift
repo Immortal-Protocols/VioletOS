@@ -54,7 +54,7 @@ struct BuilderLife {
     }
 }
 
-final class Codex {
+final class Codex: CloudAgentSession {
     var onDelta: (String, String) -> Void = { _, _ in }       // item id, text
     var onMessage: (String, String) -> Void = { _, _ in }     // item id, full text
     var onActivity: (String) -> Void = { _ in }               // "thinking", "building", "idle"
@@ -142,7 +142,8 @@ final class Codex {
         let writeRules = builderWriteRoots.map { "\(path($0.path)) = \"write\"" }
         let rules = (denied + writeRules).joined(separator: ", ")
         let profile = "permissions.\(Self.builderPermissions)={ extends = \":workspace\", filesystem = { \(rules) }, network = { enabled = false } }"
-        return ["--strict-config", "-c", "default_permissions=\"\(Self.builderPermissions)\"", "-c", profile]
+        return ["--strict-config", "-c", "default_permissions=\"\(Self.builderPermissions)\"", "-c", profile,
+                "-c", "web_search=\"disabled\""]
     }
     private let sandbox: String
     /// The typed chat and the app writer run under a lock on what they may read (ChatLock.swift), checked when
@@ -483,7 +484,11 @@ final class Codex {
 
     /// A user turn, or more input for the turn in progress. `refused`: that turn took no more, so the caller, who
     /// keeps account of its turns, sends the words again; without it they start a turn of their own here.
-    func say(_ text: String, images: [String] = [], refused: (() -> Void)? = nil) {
+    func say(_ text: String, refused: (() -> Void)? = nil) {
+        say(text, images: [], refused: refused)
+    }
+
+    func say(_ text: String, images: [String], refused: (() -> Void)? = nil) {
         guard let thread else { return }
         // Only URLs explicitly selected or dropped in this turn are sent as image inputs.
         // Never parse paths from a prompt or an earlier transcript.

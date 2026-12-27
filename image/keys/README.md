@@ -9,6 +9,32 @@ Every VioletOS package (VPK2) carries an ECDSA P-256 signature over its header, 
 
 Key ID 3 is neither: it marks a full-system update that the phone's owner built, whose manifest carries its own public key. It is never pinned in an image and never valid for a package, and such an update installs only after the person approves it on the phone's screen ([the package manager's notes](../../system/package-manager/README.md#full-system-updates-ota)).
 
+## Vulkan games
+
+A Vulkan game carries a GPU program that our compiler made, and the GPU service runs it only if one key signed it. That key is separate from the package keys above.
+
+- A developer image pins the machine's own key, `build/vulkan-app-trust/compiler.pem`, made on first use. To try a release's games on it, name their public key: `VIOLET_GAMES_PUBLIC_KEY=image/keys/vulkan-games.pub.pem`.
+- A release image pins [vulkan-games.pub.pem](vulkan-games.pub.pem).
+
+A release's games are signed with `VIOLET_RELEASE=1` and one of two settings, like the release root's below: `VIOLET_GAMES_SIGNING_KEY`, a PEM private key, or `VIOLET_GAMES_SIGN_COMMAND`, a command that reads the bytes on standard input and writes a DER ECDSA-SHA256 signature to standard output. The signer stops with neither, with both, or if the signature does not verify under the key a release image pins. Setting either one in a developer build is an error.
+
+```sh
+# a full-screen game: its shader is compiled again and compared, then signed
+VIOLET_RELEASE=1 VIOLET_GAMES_SIGN_COMMAND='...' python3 tools/vulkan/app-trust/sign.py CAPTURE NEW.vks
+# a recorded mesh program that the key in OLD.pub.pem already signed
+VIOLET_RELEASE=1 VIOLET_GAMES_SIGN_COMMAND='...' python3 tools/vulkan/app-trust/sign.py --resign OLD.vkm --from OLD.pub.pem NEW.vkm
+```
+
+The build writes the key it pinned into `package-keys.json` (`vulkan_games`: the point, its SHA-256, where it came from and whether it is a known development key) and stops if the finished image names another. The release root signs a Moto G Play image only if its games key is the committed one. An image built with `VIOLET_TURNIP_PLAY=0` has no games key: set that when signing it too. `tools/publish_ota.py` also refuses an image and a `package-keys.json` that disagree. `VIOLET_GAMES_PUBLIC_KEY` names another public key for a rehearsal; nothing is published to RC or production while it is set.
+
+The release key is the project's production games key, public fingerprint (SHA-256 of its point) `2f504731a29359d5…`. Its private half never enters a repository. If the key is lost, every game and the image must be signed again with a new one. A program's signature names no app, no version and no expiry, and one program cannot be revoked.
+
+An image pins one key, so games signed by an earlier key stop on an image that pins this one. [resign_bundle.py](../../tools/vulkan/app-trust/resign_bundle.py) signs packaged games again, and [games_handoff.py](../../tools/signing-rehearsal/games_handoff.py) also checks them.
+
+The key before it was one Mac's development key (`a1015bb9…`). It stays in `DEVELOPMENT_GAMES_KEYS` ([sign.py](../packages/sign.py)) so that no later image can go back to it: the build and the publisher say so, and `--channel prod` refuses the image.
+
+The GPU's own register protection is not set up either, so this signature is what keeps a game from sending commands of its own ([handset driver](../../docs/vulkan/handset-driver.md)).
+
 ## Developer builds
 
 `make qemu-image` and `make moto` sign every package with the developer key and pin its public half. Nothing needs to be configured. A package built on another machine, or after the key file was deleted, is refused by an older image: rebuild and flash the image, or keep the key file. CI generates a new developer key on every run.

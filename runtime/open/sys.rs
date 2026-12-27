@@ -50,7 +50,9 @@ pub const TIMER_BADGE: u32 = 1 << 27;
 pub const TOUCH_BADGE: u32 = 1 << 26;
 /// The badge Touch signals on QEMU VSHM command/bulk doorbells (0xA5).
 pub const SHM_BADGE: u32 = 1 << 25;
-pub const NOTIFY_BADGES: u32 = TIMER_BADGE | TOUCH_BADGE | SHM_BADGE;
+/// The badge the GPU service signals with when a mesh draw retired or failed (gpu.rs `collect`).
+pub const GPU_BADGE: u32 = 1 << 24;
+pub const NOTIFY_BADGES: u32 = TIMER_BADGE | TOUCH_BADGE | SHM_BADGE | GPU_BADGE;
 /// Above the 100 every process runs at, while the timer works: the Open
 /// Runtime then sleeps between events and wakes ahead of polling services.
 pub const EVENT_PRIORITY: u32 = 150;
@@ -207,7 +209,11 @@ pub use pages::*;
 /// showing it as the display engine's layer. This process does not map
 /// scanout.
 pub const FRAMEBUFFER: usize = 0x0800_0000;
-pub const FRAMEBUFFER1: usize = 0x0880_0000;
+/// The Moto G Play 2024 has three, in the same 16 MiB (supervisor.c `open_surface`).
+pub const FRAMEBUFFER1: usize = if cfg!(fogona_board) { 0x0860_0000 } else { 0x0880_0000 };
+pub const FRAMEBUFFER2: usize = 0x08b0_0000;
+/// Where a surface begins in its first page (services/display/process.rs `OPEN_SURFACE`).
+pub const SURFACE_START: usize = if cfg!(fogona_board) { 1536 } else { 0 };
 pub const LOG_PAGE: usize = 0x0900_0000;
 /// The 64 KiB window shared with Storage (data.rs): AArch32 only. On
 /// AArch64 the file bridge (services/files) maps it, not this process, and

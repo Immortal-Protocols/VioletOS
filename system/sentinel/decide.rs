@@ -173,7 +173,7 @@ pub fn ask(profile: &Profile, grants: &Grants, owner: &str, cap: Cap) -> Decisio
         return Decision::Deny;
     }
     match profile.origin {
-        Origin::Image if cap != Cap::Location => Decision::Allow,
+        Origin::Image if !matches!(cap, Cap::Location | Cap::UsbSerial) => Decision::Allow,
         Origin::Installed if bit & PRIVILEGED != 0 => Decision::Deny,
         Origin::Installed if bit & CONSENT == 0 => Decision::Allow,
         Origin::Image | Origin::Installed => match grants.answer(owner, cap) {
@@ -193,11 +193,13 @@ pub fn device_cap(path: &str) -> Result<Option<Cap>, ()> {
         "screen" | "events" | "sys" | "gpu" => Ok(None),
         "audio" => Ok(Some(Cap::AudioOut)),
         "mic" => Ok(Some(Cap::Mic)),
+        "usb-serial" => Ok(Some(Cap::UsbSerial)),
         "camera" => Ok(Some(Cap::Camera)),
         "hci" => Ok(Some(Cap::Hci)),
         "bluetooth" => Ok(Some(Cap::Bluetooth)),
         "bio" => Ok(Some(Cap::Biometrics)),
         "agent" => Ok(Some(Cap::Llm)),
+        "vpn" => Ok(Some(Cap::System)),
         _ => Err(()),
     }
 }
@@ -209,6 +211,7 @@ pub fn sys_cap(line: &str) -> Option<Cap> {
     match (w.next()?, w.next()) {
         ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-link" | "shield-mode" | "shield-release" | "update" | "consents" | "consent-set" | "twin-state" | "twin-apps" | "twin-prefs", _) => Some(Cap::System),
         ("wifi", Some("join" | "leave" | "forget")) | ("relay", Some(_)) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
+        ("vpn", _) | ("app-api", Some("discover" | "call" | "result" | "cancel" | "disconnect")) => Some(Cap::System),
         ("install-app", _) => Some(Cap::InstallApps),
         ("mic", _) => Some(Cap::Mic),
         ("location", _) => Some(Cap::Location),
@@ -249,8 +252,13 @@ pub fn path_rule(owner: &str, profile: &Profile, path: &str, write: bool) -> Res
     }
     let under = |root: &str| path.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/'));
     if let Some(r) = under("/dev") {
+        // Raw DRM render nodes (`/dev/dri`, `/dev/dri/renderD128`) are closed
+        // to open apps: apps use the hardened structured `/dev/violet/gpu`.
+        if r == "/dri" || r.starts_with("/dri/") {
+            return Err(EACCES);
+        }
         // Device nodes (which need `device_cap`); nothing new can be made here.
-        let node = matches!(r, "/null" | "/urandom" | "/random" | "/tty" | "/stdout" | "/stderr" | "/console" | "/dri/renderD128") || r.starts_with("/violet/");
+        let node = matches!(r, "/null" | "/urandom" | "/random" | "/tty" | "/stdout" | "/stderr" | "/console") || r.starts_with("/violet/");
         return if write && !node { refuse(true) } else { Ok(()) };
     }
     for root in ["/tmp", "/data"] {

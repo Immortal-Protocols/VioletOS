@@ -123,8 +123,33 @@ struct PhoneDetails: View {
             row("Connection", model.online ? (model.directPath == nil ? "Through the relay" : "Direct") : "Offline")
             if let arch = model.phoneArch { row("System", arch) }
             row("On this Mac", model.localModelsSummary.shortLabel)
-            Divider()
-            ModelsAccountRow(inPhone: true)
+            row("ChatGPT", model.codexSignIn == .signedIn ? "Signed in" : model.codexSignIn == .inBrowser ? "Signing in…" : "Not signed in")
+            row("Claude Code", model.claudeSignIn == .signedIn ? "Signed in" : model.claudeSignIn == .inBrowser ? "Signing in…" : "Not signed in")
+            row("Google Antigravity", model.antigravitySignIn == .signedIn ? "Signed in" : model.antigravitySignIn == .inBrowser ? "Signing in…" : "Not signed in")
+            if model.codexSignIn != .signedIn, let message = model.codexConnectionMessage {
+                Text(message).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+            }
+            HStack(spacing: 6) {
+                if model.codexSignIn == .inBrowser {
+                    Button("Cancel ChatGPT sign-in", action: model.cancelCodexSignIn).buttonStyle(Pill())
+                } else if model.codexSignIn != .signedIn {
+                    Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
+                        .accessibilityIdentifier("phone_details.signin_chatgpt")
+                }
+                if model.claudeSignIn == .inBrowser {
+                    Button("Cancel Claude sign-in", action: model.cancelClaudeSignIn).buttonStyle(Pill())
+                } else if model.claudeSignIn != .signedIn {
+                    Button("Sign in to Claude", action: model.signInToClaude).buttonStyle(Pill())
+                        .accessibilityIdentifier("phone_details.signin_claude")
+                }
+                if model.antigravitySignIn == .inBrowser {
+                    Button("Cancel Antigravity sign-in", action: model.cancelAntigravitySignIn).buttonStyle(Pill())
+                } else if model.antigravitySignIn != .signedIn {
+                    Button("Sign in to Antigravity", action: model.signInToAntigravity).buttonStyle(Pill())
+                        .accessibilityIdentifier("phone_details.signin_antigravity")
+                }
+            }
+            .padding(.top, 4)
             if !phone.isEmulator {
                 Divider().overlay(Violet.inkFaint.opacity(0.15))
                 Text("One Violet is paired with this app.")

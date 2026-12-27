@@ -572,6 +572,10 @@ def main():
 # signal, fork while another thread writes copies one instant, and another
 # app's fsync with Storage does not hold this app's calls (Wait::Sync). targets/qemu/test_open_apps.py --arch aarch64 then drives Settings, Music
 # and a setting kept across a restart, and test_ladybird.py --arch aarch64 the browser.
+# Writes a second the AArch64 boot's disk takes. Apps' writes are with Storage as
+# they are made, so an fsync has only its commit to wait for: a few milliseconds
+# on a Mac's disk, too short for abi64 to tell whether other calls waited for it.
+DISK_WRITES = 200
 AARCH64_LAYERS = [
     ("the process manager (component 27) holds the apps' memory", "[open] memory: the process manager holds the pool"),
     ("the network bridge (component 28) answers the Open Runtime", "[open] net: the network bridge (component 28) answers (online 3)"),
@@ -606,6 +610,7 @@ AARCH64_ABI = [
     "abi64: a 100 ms sleep took 100 to 1000 ms true",
     "abi64: missing program refused true",
     "abi64: /data marker kept true read back true",
+    "abi64: short writes and open readers passed",
     "abi64: a thread spinning in user code took its signal true",
     "abi64: fork while another thread writes: 5 of 5 children saw one instant",
     "re:abi64: another app's fsync took \\d+ ms, this app's slowest call \\d+ ms meanwhile: answered beside it true",
@@ -953,6 +958,7 @@ def aarch64_layers():
             (image / name).symlink_to(original / name)
         os.environ["VIOLET_ARCH"] = "aarch64"
         run.IMAGES["aarch64"] = image
+        run.machine = partial(run.machine, disk_writes=DISK_WRITES)
         os.environ["AARCH64_LAYERS"] = json.dumps(AARCH64_LAYERS)
         os.environ["AARCH64_ABI"] = json.dumps(AARCH64_ABI)
         os.environ["AARCH64_C64"] = json.dumps(C64_LINES)

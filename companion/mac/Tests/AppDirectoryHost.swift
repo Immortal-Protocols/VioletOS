@@ -47,6 +47,40 @@ enum AppDirectoryHost {
         func stats() -> (Int, Int) { (calls, maximum) }
     }
 
+    static func bundledMoonLander() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repo = "wonderdawg/violetos-moonlander"
+        let name = "moonlander-violet-aarch64.elf"
+        let url = "https://github.com/" + repo + "/releases/download/v0.1.0/" + name
+        let asset: [String: Any] = ["id": 816741846, "name": name, "size": 1123408,
+                                    "updated_at": "2026-12-01T09:44:49Z", "browser_download_url": url]
+        let feed = try JSONSerialization.data(withJSONObject: [["draft": false, "prerelease": false,
+            "published_at": "2026-12-01T09:44:50Z", "assets": [asset]]])
+        var game = DirectoryApp(repo: repo, owner: "wonderdawg", package: "moonlander", title: "Moon Lander",
+                                blurb: "", kind: .games, updated: nil)
+        game.release = try AppDirectory.releaseAsset(feed, for: game)
+        precondition(game.release?.assetID == 816741846)
+        var stock = CatalogReceipts(directory: directory, bundledPackages: ["moonlander"])
+        precondition(!stock.offersUpdate(game))
+        precondition(CatalogReceipts(directory: directory).offersUpdate(game))
+        precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("catalog-installs.json").path))
+        var other = game
+        other.repo = "other/violetos-moonlander"
+        precondition(stock.offersUpdate(other))
+        var changed = game
+        changed.release?.modified = "2026-12-02T00:00:00Z"
+        precondition(stock.offersUpdate(changed))
+        changed = game
+        changed.release?.assetID = 816741847
+        precondition(stock.offersUpdate(changed))
+        changed.release?.published = "2026-11-30T09:44:50Z"
+        try stock.record(changed)
+        let reopened = CatalogReceipts(directory: directory, bundledPackages: ["moonlander"])
+        precondition(!reopened.offersUpdate(changed) && reopened.offersUpdate(game), "real receipt takes precedence")
+    }
+
     @MainActor static func approvedGallery() async throws {
         let mac = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let resources = mac.appendingPathComponent("VioletAgent")
@@ -189,6 +223,7 @@ enum AppDirectoryHost {
     }
 
     @MainActor static func main() async throws {
+        try bundledMoonLander()
         try await approvedGallery()
         for package in ["synth", "scanner"] {
             let full = "Leanderlorenzo/violetos-" + package

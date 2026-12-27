@@ -217,6 +217,8 @@ def apply_fault(bundle_bytes, *, corrupt=False, downgrade=False, signing_key=Non
         key_id, version, tag, layout, image_len, _digest = ota_bundle.fields(raw[: ota_bundle.SECTOR])
         low_version = max(1, version - 1) if version > 1 else 0
         if signing_key is not None and low_version >= 1:
+            if key_id == sign.RELEASE_KEY_ID:
+                raise ValueError("a test fault is never signed with the release key")
             board = TAG_TO_BOARD[tag]
             point = sign.public_point(signing_key)
             signer = sign.Signer(board, key_id, {key_id: point}, private=str(signing_key))

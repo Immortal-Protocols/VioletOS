@@ -17,6 +17,8 @@ enum UnifiedChatHost {
     }
 
     static func main() throws {
+        try testInstalledPythonSources()
+        try testOneConversation()
         try testRecordRoundTripsAndLinesOnlyGrow()
         try testDamagedFileIsSkippedAndLeft()
         try testEarlierFilesAreNotReadNorDeleted()
@@ -57,12 +59,129 @@ enum UnifiedChatHost {
 
     private static func read(_ url: URL) -> String? { try? String(contentsOf: url, encoding: .utf8) }
 
+    private static func testInstalledPythonSources() throws {
+        let root = try makeTempDir(tag: "installed-source")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = Data("#!/bin/python3\nscore = 1\n".utf8)
+        let update = Data("#!/bin/python3\nscore = 3\n".utf8)
+        let coral = Data("#!/bin/python3\nscore = 5\n".utf8)
+        let first = try InstalledPythonSources.record(package: "opaltap", data: original, workspace: root)
+        let second = try InstalledPythonSources.record(package: "opaltap", data: update, workspace: root)
+        _ = try InstalledPythonSources.record(package: "coralcount", data: coral, workspace: root)
+        try check(first.script != second.script && (try Data(contentsOf: first.script)) == original, "successful update retains original revision")
+        try check((try Data(contentsOf: second.working)) == update, "unchanged managed source follows exact successful update")
+        let reopened = InstalledPythonSources.source(package: "opaltap", workspace: root)
+        try check(reopened?.record == second.record && reopened?.data == update, "package reference recovers exact current source after restart")
+        try check(InstalledPythonSources.source(package: "coralcount", workspace: root)?.data == coral, "other game's source stays separate")
+        let scratch = root.appendingPathComponent("chat/scratch")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let editable = try InstalledPythonSources.editable(second, scratch: scratch, manifest: nil)
+        try check(editable.script.path.hasPrefix(scratch.path + "/") && (try Data(contentsOf: editable.script)) == update, "next provider gets exact installed source inside existing scratch authority")
+        let authoredRoot = root.appendingPathComponent("os-workspace")
+        let authoredCopy = try InstalledPythonSources.editable(second, scratch: authoredRoot, manifest: nil)
+        try check(authoredCopy.script.path.hasPrefix(authoredRoot.path + "/") &&
+            (try Data(contentsOf: authoredCopy.script)) == update,
+            "source copy supports the provider's actual authorized working root without widening access")
+        try Data("my pending edit".utf8).write(to: editable.script)
+        let kept = try InstalledPythonSources.editable(second, scratch: scratch, manifest: nil)
+        try check(kept.script == editable.script && kept.changed && read(kept.script) == "my pending edit", "repeated source lookup preserves provider's pending edits")
+        let escapedScratch = root.appendingPathComponent("escaped-scratch")
+        try FileManager.default.createSymbolicLink(at: escapedScratch, withDestinationURL: root)
+        do {
+            _ = try InstalledPythonSources.editable(second, scratch: escapedScratch, manifest: nil)
+            try check(false, "editable source copy must reject a linked scratch root")
+        } catch InstalledPythonSources.Failure.unsafePath {}
+        if case .python(_, let script, _) = PhoneAppCatalog.capability(for: "opaltap", repo: root, workspace: root).source {
+            try check(script == second.script, "app uses recorded installed revision before guessed paths")
+        } else { try check(false, "app source is available") }
+        try Data("user's unsaved source".utf8).write(to: second.working)
+        let third = try InstalledPythonSources.record(package: "opaltap", data: original, workspace: root)
+        try check(read(second.working) == "user's unsaved source" && third.workingChanged, "install preserves unsaved source changes and reports conflict")
+        try check(third.data == original, "installed source remains exact even while working source differs")
+        let artifact = original + Data([0xFF, 0, 0, 86, 77, 70, 49])
+        let enveloped = try InstalledPythonSources.record(package: "manifest", data: artifact, program: original, manifest: "allow audio", workspace: root)
+        try check((try Data(contentsOf: enveloped.artifact)) == artifact && enveloped.data == original, "manifest artifact bytes and editable program are preserved separately")
+        try check(enveloped.record.sha256 != enveloped.record.sourceSha256, "artifact and source hashes describe their actual bytes")
+        try check(read(enveloped.script.deletingLastPathComponent().appendingPathComponent("manifest.txt")) == "allow audio", "manifest remains attached to editable source")
+        try Data("tampered snapshot".utf8).write(to: third.script)
+        try check(InstalledPythonSources.source(package: "opaltap", workspace: root) == nil, "changed snapshot never masquerades as installed source")
+        do {
+            try InstalledPythonSources.checkIntegrity(package: "opaltap", workspace: root)
+            try check(false, "every builder must reject a damaged retained source")
+        } catch InstalledPythonSources.Failure.damagedRecord {}
+        try InstalledPythonSources.checkIntegrity(package: "coralcount", workspace: root)
+        try InstalledPythonSources.checkIntegrity(package: "brandnew", workspace: root)
+        try FileManager.default.removeItem(at: root.appendingPathComponent(".violet-installed-python/coralcount/current.json"))
+        do {
+            try InstalledPythonSources.checkIntegrity(package: "coralcount", workspace: root)
+            try check(false, "a missing pointer cannot revive guessed old source")
+        } catch InstalledPythonSources.Failure.damagedRecord {}
+        try check(PhoneAppCatalog.capability(for: "opaltap", repo: root, workspace: root).source == nil, "damaged source reference never falls back to a stale working copy")
+        let outside = try makeTempDir(tag: "source-outside")
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("python/escape"), withDestinationURL: outside)
+        do {
+            _ = try InstalledPythonSources.record(package: "escape", data: original, workspace: root)
+            try check(false, "symlink escape must fail")
+        } catch InstalledPythonSources.Failure.unsafePath {}
+        try check(!FileManager.default.fileExists(atPath: outside.appendingPathComponent("main.py").path), "source retention never writes outside managed workspace")
+        let tool = InstalledPythonSources.toolDefinition
+        try check(JSONSerialization.isValidJSONObject(tool), "provider source tool is valid JSON")
+        let schema = tool["inputSchema"] as? [String: Any]
+        try check(tool["name"] as? String == "app_source" && schema?["required"] as? [String] == ["name"], "provider tool has explicit package input")
+        try check(schema?["additionalProperties"] as? Bool == false, "tool cannot request arbitrary file paths")
+    }
+
+    private static func testOneConversation() throws {
+        let support = try makeTempDir(tag: "one")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let legacy = ChatStore(folder: support, singleConversation: false)
+        let old = legacy.newChat()
+        legacy.setLines([line("old", "private old words")], chat: old)
+        let file = support.appendingPathComponent("chats/\(old).json")
+        let oldData = try Data(contentsOf: file)
+        let store = ChatStore(folder: support)
+        let id = store.ensureConversation()
+        try check(id != old && store.current?.lines.isEmpty == true, "fresh timeline does not import old chats")
+        try check(store.newestFirst.map(\.id) == [id], "only one timeline is visible, even empty")
+        try check(store.newChat() == id && store.newChat(id: ChatStore.newID()) == id, "old new-chat commands are idempotent")
+        try check(store.makeCurrent(old)?.id == id, "old links cannot change the active conversation")
+        try check(try Data(contentsOf: file) == oldData, "legacy project records stay untouched")
+        let folder = store.folder(of: id)!
+        try write("source", folder.appendingPathComponent("project.py"))
+        store.setLines([line("message-id", "The orbit color is violet")], chat: id)
+        store.setCards([ChatFile.Card(id: "task-id", title: "Orbit", stage: "building", at: Date())], chat: id)
+        let again = ChatStore(folder: support)
+        try check(again.currentID == id && again.current?.lines.first?.id == "message-id", "restart preserves stable IDs")
+        try check(again.search("orbit", mayShare: { _ in true }).first?.id == "message-id", "search returns source message ID")
+        try check(again.search("orbit", mayShare: { _ in false }).isEmpty, "account boundary filters search")
+        try check(again.search("", lineID: "message-id", mayShare: { _ in true }).first?.text == "The orbit color is violet", "exact lookup recovers source words")
+        let long = Array(repeating: SavedLine(user: true, text: String(repeating: "a", count: 2000)), count: 1000)
+        try check(ChatStore.context(long).count <= 24_000, "model prompt stays bounded as history grows")
+        again.deleteCurrent()
+        try check(again.currentID != id && again.current?.lines.isEmpty == true, "clear rotates ID to reject delayed sends")
+        try check(again.current?.cards.first?.id == "task-id", "clear keeps task IDs")
+        try check(read(folder.appendingPathComponent("project.py")) == "source", "clear keeps project files")
+        try check(again.file(id)?.lines.isEmpty == true, "deleted words cannot be retrieved from former timeline")
+        let cleared = again.currentID
+        _ = again.beginAccountBoundary()
+        try check(again.currentID != cleared && again.current?.lines.isEmpty == true, "account change starts empty")
+        try check(ChatStore(folder: support).currentID == again.currentID, "new owner boundary survives restart")
+        let blocked = try makeTempDir(tag: "blocked")
+        defer { try? FileManager.default.removeItem(at: blocked) }
+        try write("not a directory", blocked.appendingPathComponent("chats"))
+        let failed = ChatStore(folder: blocked)
+        try check(failed.persistenceError != nil, "failed atomic state persistence is visible before receipt")
+        failed.setLines([line("not-durable", "Do not acknowledge as saved")], chat: failed.ensureConversation())
+        try check(failed.persistenceError != nil, "failed message persistence stays visible")
+    }
+
     // MARK: - 1. One file a chat
 
     private static func testRecordRoundTripsAndLinesOnlyGrow() throws {
         let support = try makeTempDir(tag: "record")
         defer { try? FileManager.default.removeItem(at: support) }
-        let store = ChatStore(folder: support)
+        let store = ChatStore(folder: support, singleConversation: false)
         try check(store.currentID == nil && store.chats.isEmpty && store.live == nil, "a new Mac has no chat")
         let id = store.newChat()
         try check(ChatStore.validID(id), "a chat's id is a lowercase UUID")
@@ -78,7 +197,7 @@ enum UnifiedChatHost {
         store.setCards([card], chat: id)
         try check(store.file(id)?.cardsRev == 1, "the same cards again change nothing")
 
-        let again = ChatStore(folder: support)
+        let again = ChatStore(folder: support, singleConversation: false)
         // (a time read back may differ in its last binary digit: kept as seconds since 1970, made as since 2001)
         func plain(_ f: ChatFile?) -> ChatFile? {
             guard var f else { return nil }
@@ -101,14 +220,14 @@ enum UnifiedChatHost {
     private static func testDamagedFileIsSkippedAndLeft() throws {
         let support = try makeTempDir(tag: "damaged")
         defer { try? FileManager.default.removeItem(at: support) }
-        let store = ChatStore(folder: support)
+        let store = ChatStore(folder: support, singleConversation: false)
         let id = store.newChat()
         store.setLines([line("1", "kept")], chat: id)
         let damaged = support.appendingPathComponent("chats/0a0a0a0a-0000-4000-8000-000000000001.json")
         try write("{ not json", damaged)
         let misnamed = support.appendingPathComponent("chats/not-a-chat.json")
         try write(String(data: try Data(contentsOf: support.appendingPathComponent("chats/\(id).json")), encoding: .utf8)!, misnamed)
-        let again = ChatStore(folder: support)
+        let again = ChatStore(folder: support, singleConversation: false)
         try check(again.newestFirst.map(\.id) == [id], "a damaged or misnamed file is skipped")
         try check(read(damaged) == "{ not json" && read(misnamed) != nil, "and left where it is")
     }
@@ -126,12 +245,12 @@ enum UnifiedChatHost {
             "phones/abc/chats.json": #"{"chats":[]}"#,
         ]
         for (name, text) in old { try write(text, support.appendingPathComponent(name)) }
-        let store = ChatStore(folder: support)
+        let store = ChatStore(folder: support, singleConversation: false)
         try check(store.chats.isEmpty && store.live == nil && store.newestFirst.isEmpty, "old chats are not carried over")
         let id = store.newChat()
         store.setLines([line("1", "new words")], chat: id)
         store.newChat()
-        _ = ChatStore(folder: support)
+        _ = ChatStore(folder: support, singleConversation: false)
         for (name, text) in old { try check(read(support.appendingPathComponent(name)) == text, "\(name) is left as it was") }
     }
 
@@ -171,22 +290,22 @@ enum UnifiedChatHost {
         try JSONEncoder().encode(waiting).write(to: file)   // as the version before this one wrote it
         let before = try Data(contentsOf: file)
 
-        let store = ChatStore(folder: support)
+        let store = ChatStore(folder: support, singleConversation: false)
         try check(store.newestFirst.isEmpty && !FileManager.default.fileExists(atPath: support.appendingPathComponent("chats/state.json").path),
                   "reading the chats writes nothing")
         // with Preview's key not known (its keys unread), only the Mac's own chat is read, and Preview's waits
         try check(store.takeEarlierBuilds(previewKey: nil), "the Mac's own are taken")
         try check(store.newestFirst.first?.cards.map(\.id) == ["w1"], "only what was for Preview")
-        let relaunched = ChatStore(folder: support)
+        let relaunched = ChatStore(folder: support, singleConversation: false)
         try check(relaunched.takeEarlierBuilds(previewKey: preview), "Preview's own are taken when its key is known")
         try check(relaunched.newestFirst.flatMap { $0.cards.map(\.id) }.sorted() == ["p1", "w1"], "each once, and none of a handset's")
         try check(relaunched.currentID == nil, "the chat they are in is not made the current one")
-        try check(!ChatStore(folder: support).takeEarlierBuilds(previewKey: preview), "and they are looked for once")
+        try check(!ChatStore(folder: support, singleConversation: false).takeEarlierBuilds(previewKey: preview), "and they are looked for once")
         for file in relaunched.newestFirst { relaunched.delete(UUID(uuidString: file.id)!) }
-        try check(ChatStore(folder: support).newestFirst.isEmpty, "deleted, they do not come back")
+        try check(ChatStore(folder: support, singleConversation: false).newestFirst.isEmpty, "deleted, they do not come back")
         // a fresh look on a Mac where they were read: the chat is the same card again
         try FileManager.default.removeItem(at: support.appendingPathComponent("chats"))
-        let fresh = ChatStore(folder: support)
+        let fresh = ChatStore(folder: support, singleConversation: false)
         fresh.takeEarlierBuilds(previewKey: nil)
         let chat = fresh.newestFirst.first
         try check(chat?.title == "Earlier builds" && chat?.cards.map(\.id) == ["w1"], "each that can still be installed is a card in a chat")
@@ -201,7 +320,7 @@ enum UnifiedChatHost {
     private static func testEachChatKeepsItsModel() throws {
         let support = try makeTempDir(tag: "model")
         defer { try? FileManager.default.removeItem(at: support) }
-        let store = ChatStore(folder: support)
+        let store = ChatStore(folder: support, singleConversation: false)
         try check(store.currentModel == nil, "nothing picked: as this Mac was set up")
         let first = store.newChat()
         store.setModel(.local)
@@ -219,14 +338,14 @@ enum UnifiedChatHost {
         try check(store.file(first)?.model == chatGPT, "a Local chat may go to ChatGPT")
         store.setModel(.local)
         try check(store.file(first)?.model == .local, "and back")
-        let again = ChatStore(folder: support)
+        let again = ChatStore(folder: support, singleConversation: false)
         try check(again.file(first)?.model == .local && again.file(second)?.model == chatGPT && again.modelForNewChat == .local,
                   "kept across a relaunch, and the next new chat starts on the last pick")
 
         // nothing picked: the model that answered its first line is the chat's, and a later sign-in moves nothing
         let fresh = try makeTempDir(tag: "model-pinned")
         defer { try? FileManager.default.removeItem(at: fresh) }
-        let unpicked = ChatStore(folder: fresh)
+        let unpicked = ChatStore(folder: fresh, singleConversation: false)
         let chat = unpicked.newChat()
         try check(unpicked.currentModel == nil, "a chat nobody picked for")
         unpicked.fix(.local, chat: chat)
@@ -235,7 +354,7 @@ enum UnifiedChatHost {
         unpicked.fix(chatGPT, chat: chat)
         try check(unpicked.file(chat)?.model == .local, "and it is not changed by what would answer now")
         try check(unpicked.modelForNewChat == .local, "a new chat starts on it, until the owner picks")
-        try check(ChatStore(folder: fresh).file(chat)?.model == .local, "kept on disk")
+        try check(ChatStore(folder: fresh, singleConversation: false).file(chat)?.model == .local, "kept on disk")
         let next = unpicked.newChat()
         try check(unpicked.file(next)?.model == .local, "the next chat starts on it")
     }
@@ -246,7 +365,7 @@ enum UnifiedChatHost {
         let support = try makeTempDir(tag: "folders")
         defer { try? FileManager.default.removeItem(at: support) }
         let fm = FileManager.default
-        let store = ChatStore(folder: support)
+        let store = ChatStore(folder: support, singleConversation: false)
         let a = store.newChat()
         guard let aFolder = store.folder(of: a) else { throw Failure(message: "a chat has a folder") }
         try check(aFolder.standardizedFileURL.path == support.appendingPathComponent("chats/\(a)").standardizedFileURL.path, "chats/<id>/")
@@ -277,7 +396,7 @@ enum UnifiedChatHost {
     private static func testRenameDeleteAndTheCurrentChatAcrossRelaunch() throws {
         let support = try makeTempDir(tag: "rename")
         defer { try? FileManager.default.removeItem(at: support) }
-        let store = ChatStore(folder: support)
+        let store = ChatStore(folder: support, singleConversation: false)
         var told = 0
         store.onChanged = { told += 1 }
         let first = store.newChat()
@@ -287,17 +406,17 @@ enum UnifiedChatHost {
         let second = store.newChat()
         try check(store.chats.map(\.title) == ["Pinned Notes"], "the chat before is listed under its name")
         store.rename(UUID(uuidString: first)!, to: "Archived Notes")
-        try check(ChatStore(folder: support).file(first)?.title == "Archived Notes" && ChatStore(folder: support).file(first)?.titled == true,
+        try check(ChatStore(folder: support, singleConversation: false).file(first)?.title == "Archived Notes" && ChatStore(folder: support, singleConversation: false).file(first)?.titled == true,
                   "a rename is kept")
         // a chat with nothing said yet stays the current one across a relaunch (its folder is the same chat's)
         try write("x", store.folder(of: second)!.appendingPathComponent("attachments/a.txt"))
-        let relaunched = ChatStore(folder: support)
+        let relaunched = ChatStore(folder: support, singleConversation: false)
         try check(relaunched.currentID == second && relaunched.live == nil, "the empty current chat is still the current one")
         store.setLines([line("2", "Throwaway")], chat: second)
         store.deleteCurrent()
         try check(store.currentID == nil && store.live == nil && store.chats.map(\.title) == ["Archived Notes"], "deleting the current chat")
         store.delete(UUID(uuidString: first)!)
-        let reloaded = ChatStore(folder: support)
+        let reloaded = ChatStore(folder: support, singleConversation: false)
         try check(reloaded.chats.isEmpty && reloaded.live == nil && reloaded.newestFirst.isEmpty, "both are gone for good")
     }
 
@@ -309,6 +428,21 @@ enum UnifiedChatHost {
         let osWorkspacePath = "/tmp/support/os-workspace"
 
         // Physical phone turn with bundled emulator + writable os-workspace -> unifiedBuilder + OS tools!
+        for (paired, simulator) in [(true, false), (true, true), (false, false)] {
+            let gpu = UnifiedBuilderPolicy.configuration(
+                hasEmulatorCapability: true, isEmulatorTarget: simulator, effectiveLocalRepo: nil,
+                osWorkspaceURL: osWorkspacePath, hasPairedPhysicalPhone: paired,
+                baseInstructions: base, phoneOnlyEdit: true)
+            let eligible = paired && !simulator
+            if eligible {
+                let names = gpu.capabilityTools.compactMap { $0["name"] as? String }
+                try check(names == ["emulator_apps_build"], "phone-only edit needs just the managed compiler")
+                try check(!gpu.canModifyOS, "compiler availability must not grant OS edits")
+            }
+            try check(gpu.instructions.contains("then call install_app") == eligible, "physical GPU handoff")
+            try check(gpu.instructions.contains("visually verify") != eligible, "keep ordinary Preview policy")
+            try check(gpu.canModifyOS != eligible && gpu.attachEmulatorTools, "retain compiler without OS edits")
+        }
         let physUnified = UnifiedBuilderPolicy.configuration(
             hasEmulatorCapability: true,
             isEmulatorTarget: false,

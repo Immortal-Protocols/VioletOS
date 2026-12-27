@@ -2,6 +2,7 @@
 // choice screen offers, what the sidebar says about the local models, and who was here before (old chat files or new ones).
 // Run by `make test-unit` on a Mac.
 import Foundation
+import CoreGraphics
 
 var failures = 0
 func check(_ ok: @autoclosure () -> Bool, _ what: String, line: Int = #line) {
@@ -41,6 +42,9 @@ struct OnboardingHost {
         check(OnboardingLaunch.decide(record: nil, signals: ExistingSignals(macChat: true), arguments: [], fresh: false) == .migrate, "an earlier chat is an existing user")
         check(OnboardingLaunch.decide(record: nil, signals: ExistingSignals(chatGPTSignedIn: true), arguments: [], fresh: false) == .migrate, "a ChatGPT sign-in is an existing user")
         check(OnboardingLaunch.decide(record: nil, signals: nobody, arguments: ["app", "--preview", "home"], fresh: false) == .skip, "previews skip setup")
+        check(OnboardingLaunch.decide(record: nil, signals: nobody, arguments: ["app", "--preview-only"], fresh: false) == .skip, "live Preview-only launch skips setup")
+        check(OnboardingLaunch.previewOnly(["app", "--preview-only"]), "Preview-only requests hidden chat")
+        check(!OnboardingLaunch.previewOnly(["app", "--emulator"]), "ordinary emulator launches retain their layout")
         check(OnboardingLaunch.decide(record: done, signals: ExistingSignals(savedPhones: 2), arguments: [], fresh: true) == .show, "the fixture shows it whatever is on disk")
         check(OnboardingRecord.existingUser.path == nil && OnboardingRecord.existingUser.done, "an existing user has nothing chosen and nothing gated")
 
@@ -128,6 +132,50 @@ struct OnboardingHost {
         screen.chatGPT = .signedIn("me@example.com")
         check(screen.primary == .go && screen.line(for: .chatGPT).contains("me@example.com") && !screen.offersLater, "signed in: continue")
         check(ModelPath.both.wantsLocal && ModelPath.both.wantsChatGPT && !ModelPath.local.wantsChatGPT && !ModelPath.chatGPT.wantsLocal, "what each choice wants")
+        var agyScreen = OnboardingScreen(support: .supported, chatGPT: .unavailable, antigravity: .signedOut, cloudProvider: .antigravity, pick: .both)
+        check(agyScreen.available(.both) && agyScreen.available(.chatGPT), "Cloud and Both work when only Antigravity is available")
+        check(agyScreen.primary == .connect && agyScreen.primaryTitle == "Connect Google Antigravity", "Both + Antigravity connects Antigravity")
+        check(agyScreen.line(for: .both).contains("Google Antigravity"), "Both subtitle names selected cloud provider")
+        agyScreen.antigravity = .signedIn("you@gmail.com")
+        check(agyScreen.primary == .go && agyScreen.line(for: .chatGPT).contains("you@gmail.com"), "Antigravity signed in continues")
+        check(OnboardingScreen.resolveCloud(.codex, chatGPT: .unavailable, antigravity: .signedOut) == .antigravity, "falls back to available cloud provider")
+        let installScreen = OnboardingScreen(support: .supported, chatGPT: .signedOut, antigravity: .unavailable, cloudProvider: .antigravity, pick: .both)
+        check(installScreen.primary == .install && installScreen.primaryTitle == "Install Antigravity CLI" && installScreen.offersLater,
+              "offers Install Antigravity CLI when agy is not yet installed")
+        check(installScreen.message.text.contains("agy") == true && installScreen.message.text.contains("desktop app") == true,
+              "install message makes clear the separate agy CLI is required")
+        var claudeScreen = OnboardingScreen(support: .supported, chatGPT: .unavailable, claude: .signedOut, antigravity: .unavailable, cloudProvider: .claude, pick: .both)
+        check(claudeScreen.available(.both) && claudeScreen.available(.chatGPT), "Cloud and Both work when only Claude Code is available")
+        check(claudeScreen.primary == .connect && claudeScreen.primaryTitle == "Connect Claude Code", "Both + Claude connects Claude Code")
+        claudeScreen.claude = .signedIn("you@anthropic.com")
+        check(claudeScreen.primary == .go && claudeScreen.line(for: .chatGPT).contains("you@anthropic.com"), "Claude signed in continues")
+        check(OnboardingScreen.resolveCloud(.codex, chatGPT: .unavailable, antigravity: .unavailable, claude: .signedOut) == .claude, "falls back to Claude when available")
+        let claudeInstall = OnboardingScreen(support: .supported, chatGPT: .signedOut, claude: .unavailable, antigravity: .unavailable, cloudProvider: .claude, pick: .both)
+        check(claudeInstall.primary == .install && claudeInstall.primaryTitle == "Install Claude Code CLI" && claudeInstall.offersLater,
+              "offers Install Claude Code CLI when claude is not yet installed")
+        check(claudeInstall.message.text.contains("claude") == true, "Claude install message names the claude CLI")
+
+        // passive cloud discovery must never override an explicit Local choice or silently switch providers
+        var localOnlyRecord = OnboardingRecord(); localOnlyRecord.done = true; localOnlyRecord.path = .local
+        var bothRecord = OnboardingRecord(); bothRecord.done = true; bothRecord.path = .both
+        check(!CloudDiscoveryPolicy.shouldLeaveLocalMode(record: localOnlyRecord, explicitUserAction: false),
+              "passive discovery preserves explicit Local mode")
+        check(CloudDiscoveryPolicy.shouldLeaveLocalMode(record: localOnlyRecord, explicitUserAction: true),
+              "explicit connect leaves Local mode")
+        check(!CloudDiscoveryPolicy.shouldAutoSelectProvider(explicitUserAction: false, codexConnected: false, savedDefault: nil),
+              "passive discovery never mutates default cloud provider")
+        check(CloudDiscoveryPolicy.shouldAutoSelectProvider(explicitUserAction: true, codexConnected: false, savedDefault: nil),
+              "explicit connect auto-selects when no other cloud provider is connected or saved")
+        check(!CloudDiscoveryPolicy.shouldAutoSelectProvider(explicitUserAction: true, codexConnected: true, savedDefault: nil),
+              "explicit connect keeps existing default when ChatGPT is already connected")
+        check(!CloudDiscoveryPolicy.shouldActivateCloud(record: localOnlyRecord, onboardingNeeded: false),
+              "passive discovery never activates cloud while Local-only mode is selected")
+        check(!CloudDiscoveryPolicy.shouldActivateCloud(record: bothRecord, onboardingNeeded: true),
+              "passive discovery waits until onboarding finishes")
+        check(CloudDiscoveryPolicy.shouldActivateCloud(record: bothRecord, onboardingNeeded: false),
+              "cloud activates after user selects Both or Cloud")
+        check(CloudDiscoveryPolicy.shouldActivateCloud(record: .existingUser, onboardingNeeded: false),
+              "cloud activates for existing users without a Local-only restriction")
 
         // the sidebar's word
         var local = OnboardingRecord(); local.done = true; local.path = .local

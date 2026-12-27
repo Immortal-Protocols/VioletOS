@@ -149,6 +149,16 @@ pub fn note_version(n: &[u8; NOTE]) -> Option<u32> {
     (n[..12] == NOTE_MAGIC && word(n, 16) == !v && v != 0).then_some(v)
 }
 
+/// Whose image this is, as the image carries it, so the tools that use the
+/// release key can refuse every image that a release build did not make: a
+/// developer image pins a developer key and may hold what is only allowed
+/// there (tools/ota_bundle.py, `require_release`). "VIOLETIMAGEIS", then
+/// "RELEASE" or "DEVELOP".
+pub const FLAVOUR: usize = 20;
+pub const fn flavour_note(release: bool) -> [u8; FLAVOUR] {
+    if release { *b"VIOLETIMAGEISRELEASE" } else { *b"VIOLETIMAGEISDEVELOP" }
+}
+
 /// When the supervisor asks Storage to mark the running slot successful:
 /// only once the system has run healthy since the components last started
 /// (`healthy`), and again with a growing wait when Storage did not manage

@@ -1299,12 +1299,12 @@ enum CapabilityCatalog {
             actionDiscriminator: nil,
             lane: .build,
             audiences: [.http, .macChat, .unifiedBuilder, .ui],
-            summary: "Build a workspace app (Python or Rust) for VioletOS inside a managed workspace.",
+            summary: AppLanguagePolicy.buildSummary,
             inputSchema: .object(
                 properties: [
                     "name": .string(description: "App package name (1..12 of a-z, 0-9, _, -)", pattern: "^[a-z0-9_-]{1,12}$"),
                     "title": .string(description: "Optional display title"),
-                    "language": .string(description: "Optional language hint (python, rust or c)", enumValues: ["python", "rust", "c"]),
+                    "language": .string(description: AppLanguagePolicy.languageHint, enumValues: ["python", "rust", "c"]),
                     "workspacePath": .string(description: "Optional managed workspace path"),
                     "phoneKey": .string(description: "Optional target emulator phone key"),
                 ],

@@ -422,6 +422,7 @@ struct BundledEmulatorManifest: Codable, Equatable {
     var cores: Int
     var memory: String
     var version: String?
+    var builtinApps: [String]?
     var sha256: [String: String]?
 }
 

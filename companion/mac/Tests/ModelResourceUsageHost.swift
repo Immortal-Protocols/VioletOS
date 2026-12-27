@@ -384,16 +384,25 @@ enum ModelResourceUsageHost {
 
         // Hide Models -> polling stops immediately
         monitor.setVisible(false)
-        Thread.sleep(forTimeInterval: 0.05)
+        queue.sync {}
         let countAfterHide = disk.scanCount
         Thread.sleep(forTimeInterval: 0.22)
+        queue.sync {}
         check(disk.scanCount == countAfterHide, "Polling must pause immediately when leaving Models")
 
         // Lifecycle change while hidden -> triggers immediate refresh
         ctx.inklingRunning = false
         ctx.inklingPID = nil
         monitor.updateContext(ctx)
-        Thread.sleep(forTimeInterval: 0.08)
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            queue.sync {}
+            if disk.scanCount >= countAfterHide + 1 && monitor.snapshot.entry(for: "inkling-llm")?.ram == .unloaded {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        queue.sync {}
         check(disk.scanCount == countAfterHide + 1, "Lifecycle change must refresh even while hidden")
         check(monitor.snapshot.entry(for: "inkling-llm")?.ram == .unloaded)
     }

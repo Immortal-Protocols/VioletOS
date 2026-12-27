@@ -653,6 +653,27 @@ fn an_apps_memfd_counts_in_its_family_and_under_its_cap() {
     memory::drop_slot(1);
 }
 
+#[test]
+fn open_file_preservation_is_complete_or_releases_every_page() {
+    let phone = manager(PAGES);
+    let free = phone.borrow().server.pool.available();
+    let size = 2 * proto::WINDOW as u64 + 1;
+    let short = memory::Shm::preserve(size, |at, n| Some(vec![3; if at == 0 { n } else { n - 1 }]));
+    assert_eq!(short.err(), Some(crate::open::syscall::EIO));
+    assert_eq!(phone.borrow().server.pool.available(), free);
+    let large = memory::Shm::preserve(17 << 20, |_, _| panic!("refuse before reading"));
+    assert_eq!(large.err(), Some(proto::EFBIG));
+    assert_eq!(phone.borrow().server.pool.available(), free);
+    let file = memory::Shm::preserve(size, |at, n| {
+        assert!(n <= proto::WINDOW);
+        Some(vec![(at / proto::WINDOW as u64) as u8; n])
+    }).unwrap();
+    assert_eq!(file.size(), size);
+    assert_eq!(file.read(size - 2, 3), vec![1, 2]);
+    drop(file);
+    assert_eq!(phone.borrow().server.pool.available(), free);
+}
+
 /// ftruncate shrinking a memfd zeroes what it cut off, an object never
 /// written takes no page, and all of them together have a bound.
 #[test]
@@ -1519,4 +1540,477 @@ fn the_bundle_check_reads_behind_the_fills() {
     assert_eq!(got.unwrap(), disk.borrow().sectors(0, 4));
     assert!(!pagein::raw_busy() && !pagein::busy());
     assert_eq!(disk.borrow().sends, 2);
+}
+
+/// Batched `SURFACE_MAP` maps all 2,304 screen-surface pages (9.2 MiB) in 1 IPC
+/// with the VMA's permissions, rejects invalid ranges, and reclaims every page
+/// cleanly when the app exits (`drop_slot`).
+#[test]
+fn batched_surface_map_maps_2304_pages_with_permissions_and_reclaims_on_exit() {
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let count = (2 * 720 * 1600 * 4) / page as usize; // 2,304 on 4 KiB pages, 144 on 64 KiB pages
+    let phone = manager((count + 64).min(kernel::pool::PAGES));
+    let free = phone.borrow().server.pool.available();
+    let mut a = started(0, "surface");
+    let (mut k, mut p) = (Kernel::new(), ());
+    let len = count as u64 * page;
+
+    let pages = memory::surface(0, count).expect("allocate surface pages");
+    assert_eq!(pages.len(), count);
+    let va = a.layout.mmap_base;
+    a.add(va, va + len, PROT_READ | PROT_WRITE);
+
+    // Invalid requests: unaligned VA and out-of-range slice must be refused.
+    assert_eq!(ask(proto::SURFACE_MAP, 0, 0, &[va + 1, 0, 1]).op as i32, proto::EINVAL);
+    assert_eq!(ask(proto::SURFACE_MAP, 0, 0, &[va, count as u64, 1]).op as i32, proto::EINVAL);
+
+    let (served_before, _) = memory::served();
+    a.map_surface(va, 0, count).expect("batched SURFACE_MAP");
+    let (served_after, _) = memory::served();
+    assert_eq!(served_after - served_before, 1, "expected 1 batched SURFACE_MAP IPC, not {count}");
+
+    // Verify first, middle, and last pages are mapped RW (not X) and hold written data.
+    for idx in [0usize, count / 2, count - 1] {
+        let addr = va + idx as u64 * page;
+        assert!(a.holds(addr), "page {idx} not mapped");
+        let vma = a.find(addr).expect("surface VMA");
+        assert_eq!(vma.prot, PROT_READ | PROT_WRITE);
+        let pat = (0x55aa_0000u32 | idx as u32).to_le_bytes();
+        assert!(a.write(&mut k, &mut p, addr, &pat));
+        let mut got = [0u8; 4];
+        assert!(a.read(&mut k, &mut p, addr, &mut got));
+        assert_eq!(got, pat);
+    }
+
+    // Reclaim on app exit must return every surface and app page to the pool.
+    a.destroy(&mut k, &mut p);
+    memory::drop_slot(0);
+    drop(a);
+    assert_eq!(phone.borrow().server.pool.available(), free, "surface pages leaked on exit");
+}
+
+/// Fix A1/A4: Recycling a prepared surface from `surface_pool` sets `recycled == true`,
+/// and zeroing `POOL_VA` before exposing it guarantees App B never sees App A's pixels.
+#[test]
+fn prepared_surface_pool_zeroes_recycled_pages_and_prevents_pixel_leak() {
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let count = 8usize;
+    let phone = manager(256);
+    phone.borrow_mut().server.surface_pool_max = 2;
+    let free = phone.borrow().server.pool.available();
+    let (mut k, mut p) = (Kernel::new(), ());
+
+    // App A opens a fresh surface, maps it, writes 0xDEAD_BEEF to every page, and exits.
+    let mut a = started(0, "app_a");
+    let (pages_a, recycled_a) = memory::surface_with_recycled(0, count).expect("app A surface");
+    assert!(!recycled_a, "first surface must be freshly allocated");
+    let va = a.layout.mmap_base;
+    a.add(va, va + count as u64 * page, PROT_READ | PROT_WRITE);
+    a.map_surface(va, 0, count).expect("map A");
+    for idx in 0..count {
+        let addr = va + idx as u64 * page;
+        assert!(a.write(&mut k, &mut p, addr, &0xDEAD_BEEFu32.to_le_bytes()));
+    }
+    a.destroy(&mut k, &mut p);
+    memory::drop_slot(0);
+    drop(a);
+    assert_eq!(phone.borrow().server.surface_pool.len(), 1, "exited surface retained in surface_pool");
+    // A1: ST_AVAILABLE includes surface_pool_pages().
+    assert_eq!(phone.borrow().status[proto::ST_AVAILABLE] as usize, free);
+
+    // App B opens a surface -> recycled from surface_pool, zeroed in POOL_VA before map_surface.
+    let mut b = started(1, "app_b");
+    let (pages_b, recycled_b) = memory::surface_with_recycled(1, count).expect("app B surface");
+    assert!(recycled_b, "second surface must recycle from surface_pool");
+    assert_eq!(pages_b, pages_a, "recycled the exact prepared pages");
+    // Match `runtime/open/device.rs:surface()`: zero all recycled pages before exposing to App B.
+    for &pg in &pages_b {
+        unsafe { core::ptr::write_bytes(kernel::pool::page_va(pg) as *mut u8, 0, page as usize) };
+    }
+    let va_b = b.layout.mmap_base;
+    b.add(va_b, va_b + count as u64 * page, PROT_READ | PROT_WRITE);
+    b.map_surface(va_b, 0, count).expect("map B");
+    for idx in 0..count {
+        let mut got = [0u8; 4];
+        assert!(b.read(&mut k, &mut p, va_b + idx as u64 * page, &mut got));
+        assert_eq!(u32::from_le_bytes(got), 0, "pixel leak on page {idx}");
+    }
+    b.destroy(&mut k, &mut p);
+    memory::drop_slot(1);
+    drop(b);
+    memory::surface_trim();
+    assert_eq!(phone.borrow().server.pool.available(), free);
+
+    // A3: Optional non-slot-bound SURFACE_PREWARM prepares 1 surface when pool is empty.
+    assert!(memory::surface_prewarm(count, 16));
+    assert_eq!(phone.borrow().server.surface_pool.len(), 1);
+    assert!(!memory::surface_prewarm(count, 16), "prewarm is a no-op once pool is non-empty");
+    memory::surface_trim();
+    assert_eq!(phone.borrow().server.pool.available(), free);
+}
+
+/// Fix A: Forked child never inherits parent's screen surface PTEs, and parent exit
+/// safely recycles the surface while child continues running.
+#[test]
+fn prepared_surface_pool_fork_safety_and_stale_access_revocation() {
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let count = 4usize;
+    let phone = manager(256);
+    phone.borrow_mut().server.surface_pool_max = 2;
+    let (mut k, mut p) = (Kernel::new(), ());
+
+    let mut parent = started(0, "parent");
+    let (_, recycled) = memory::surface_with_recycled(0, count).expect("parent surface");
+    assert!(!recycled);
+    let va = parent.layout.mmap_base;
+    parent.add(va, va + count as u64 * page, PROT_READ | PROT_WRITE);
+    parent.map_surface(va, 0, count).expect("map parent");
+
+    // Fork parent into slot 1: child must NOT inherit surface mappings.
+    let mut child = Space::new(&mut k, 1).expect("child space");
+    parent.fork_into(&mut child, &mut k, &mut p).expect("fork");
+    assert!(!child.holds(va), "forked child must not inherit parent screen surface");
+
+    // Parent exits while child is still alive -> surface recycles safely with owner == 0.
+    parent.destroy(&mut k, &mut p);
+    memory::drop_slot(0);
+    drop(parent);
+    assert_eq!(phone.borrow().server.surface_pool.len(), 1);
+
+    // App C in slot 2 gets the recycled surface cleanly while child is still running.
+    let mut app_c = started(2, "app_c");
+    let (_, recycled_c) = memory::surface_with_recycled(2, count).expect("app C surface");
+    assert!(recycled_c);
+    app_c.destroy(&mut k, &mut p);
+    memory::drop_slot(2);
+    child.destroy(&mut k, &mut p);
+    memory::drop_slot(1);
+    memory::surface_trim();
+}
+
+/// Fix A1/A3: `surface_pool_max` scales by total RAM (`0` < 48 MiB, `1` < 128 MiB, `2` >= 128 MiB),
+/// and `surface_pool` drains automatically under memory pressure so allocations never get false ENOMEM.
+#[test]
+fn prepared_surface_pool_drains_automatically_under_oom_and_ram_scaling() {
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    // Verify RAM scaling thresholds.
+    let mk = |bytes: usize| {
+        let app_pages = bytes / page as usize;
+        Server::new(Kernel::new(), Pool::with_pages(16), vec![501], app_pages).surface_pool_max
+    };
+    assert_eq!(mk(16 << 20), 0);
+    assert_eq!(mk(47 << 20), 0);
+    assert_eq!(mk(48 << 20), 1);
+    assert_eq!(mk(127 << 20), 1);
+    assert_eq!(mk(128 << 20), 2);
+    assert_eq!(mk(1024 << 20), 2);
+
+    // Fill surface_pool to cap (2 × 40 = 80 pages) inside a tight 160-page pool.
+    let phone = manager(160);
+    phone.borrow_mut().server.surface_pool_max = 2;
+    let free = phone.borrow().server.pool.available();
+    let (mut k, mut p) = (Kernel::new(), ());
+    let mut s0 = started(0, "fill0");
+    let mut s1 = started(1, "fill1");
+    let _ = memory::surface_with_recycled(0, 40).expect("surface 0");
+    let _ = memory::surface_with_recycled(1, 40).expect("surface 1");
+    s0.destroy(&mut k, &mut p);
+    memory::drop_slot(0);
+    s1.destroy(&mut k, &mut p);
+    memory::drop_slot(1);
+    assert_eq!(phone.borrow().server.surface_pool.len(), 2);
+    assert_eq!(phone.borrow().server.surface_pool_pages(), 80);
+    assert_eq!(phone.borrow().status[proto::ST_AVAILABLE] as usize, free);
+    assert!(phone.borrow().server.pool.available() < 100);
+
+    // Request a 100-page surface (larger than `pool.available()`, smaller than total free):
+    // procmgr MUST auto-drain surface_pool and succeed without ENOMEM!
+    let mut big = started(0, "big");
+    let (pages, recycled) = memory::surface_with_recycled(0, 100).expect("auto-drain must prevent ENOMEM");
+    assert!(!recycled);
+    assert_eq!(pages.len(), 100);
+    assert!(phone.borrow().server.surface_pool.len() < 2, "surface_pool drained to satisfy allocation");
+
+    big.destroy(&mut k, &mut p);
+    memory::drop_slot(0);
+    memory::surface_trim();
+    assert_eq!(phone.borrow().server.pool.available(), free);
+}
+
+/// Fix A: 20× rapid open/close stress test verifies pool never exceeds `surface_pool_max`,
+/// recycles on every subsequent open, and leaks zero pages.
+#[test]
+fn prepared_surface_pool_rapid_open_close_stress_20x() {
+    let page = 1u64 << kernel::sys::PAGE_BITS;
+    let count = 16usize;
+    let phone = manager(256);
+    phone.borrow_mut().server.surface_pool_max = 2;
+    let free = phone.borrow().server.pool.available();
+    let (mut k, mut p) = (Kernel::new(), ());
+
+    for iter in 0..20usize {
+        let slot = iter % 4;
+        let mut app = started(slot, "stress");
+        let (pages, recycled) = memory::surface_with_recycled(slot, count).expect("surface");
+        if iter > 0 {
+            assert!(recycled, "iteration {iter} should recycle prepared surface");
+        }
+        assert_eq!(pages.len(), count);
+        let va = app.layout.mmap_base;
+        app.add(va, va + count as u64 * page, PROT_READ | PROT_WRITE);
+        app.map_surface(va, 0, count).expect("map_surface");
+        assert!(app.write(&mut k, &mut p, va, &(iter as u32).to_le_bytes()));
+        app.destroy(&mut k, &mut p);
+        memory::drop_slot(slot);
+        assert!(phone.borrow().server.surface_pool.len() <= 2);
+    }
+    memory::surface_trim();
+    assert_eq!(phone.borrow().server.surface_pool.len(), 0);
+    assert_eq!(phone.borrow().server.pool.available(), free, "zero pages leaked across 20x stress");
+}
+
+/// Build a page-aligned static ARM32 ELF with mutually disjoint RO, RX, and RW+BSS
+/// segments (where RW has `filesz = page + 123` and `memsz = 2 * page + 500`).
+fn aligned_static_elf(page: u32) -> (Vec<u8>, u64, u64, u64) {
+    let ro_off = page;
+    let rx_off = 2 * page;
+    let rw_off = 3 * page;
+    let ro_va = 0x10_0000 + ro_off;
+    let rx_va = 0x20_0000 + rx_off;
+    let rw_va = 0x30_0000 + rw_off;
+    let rw_filesz = page + 123;
+    let rw_memsz = 2 * page + 500;
+    let total = (rw_off + rw_filesz) as usize;
+    let mut img = vec![0u8; total];
+    // ELF32 ARM ET_EXEC header with 3 PT_LOAD program headers at offset 52.
+    img[..4].copy_from_slice(b"\x7fELF");
+    img[4] = 1; // ELFCLASS32
+    img[5] = 1; // ELFDATA2LSB
+    img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    img[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+    img[24..28].copy_from_slice(&rx_va.to_le_bytes()); // e_entry
+    img[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+    img[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+    img[44..46].copy_from_slice(&3u16.to_le_bytes()); // e_phnum
+
+    let segs = [
+        (ro_off, ro_va, page, page, 4u32),             // PF_R
+        (rx_off, rx_va, page, page, 5u32),             // PF_R | PF_X
+        (rw_off, rw_va, rw_filesz, rw_memsz, 6u32),    // PF_R | PF_W + BSS tail
+    ];
+    for (i, &(off, va, filesz, memsz, flags)) in segs.iter().enumerate() {
+        let h = 52 + 32 * i;
+        for (k, w) in [1u32, off, va, va, filesz, memsz, flags, page].iter().enumerate() {
+            img[h + 4 * k..h + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    img[ro_off as usize..(ro_off + page) as usize].fill(0xAA);
+    img[ro_off as usize..ro_off as usize + 4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    img[rx_off as usize..(rx_off + page) as usize].fill(0x55);
+    img[rx_off as usize..rx_off as usize + 4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+    img[rw_off as usize..(rw_off + rw_filesz) as usize].fill(0x77);
+    (img, u64::from(ro_va), u64::from(rx_va), u64::from(rw_va))
+}
+
+/// Fix B1/B2/B3: Demand-paged static ELF loads RO, RX, and RW whole pages through
+/// `FileObj` + `pagein`, COW-writes `.data`, and strictly zeroes `[file_end % page .. page)`
+/// in the partial BSS-tail page.
+#[test]
+fn demand_paged_static_elf_ro_rx_rw_cow_and_bss_tail_zeroing() {
+    let phone = manager(PAGES);
+    let free = phone.borrow().server.pool.available();
+    let page = memory::sys_page();
+    let (img, ro_va, rx_va, rw_va) = aligned_static_elf(page as u32);
+    let leaked: &'static [u8] = Box::leak(img.clone().into_boxed_slice());
+    let obj = pagein::object(format!("/apps/statb/main\0test {}", leaked.len()), leaked.len() as u64, Source::Bytes(leaked)).unwrap();
+
+    let mut k = Kernel::new();
+    let mut p = ();
+    let mut space = Space::new(&mut k, 0).expect("new space");
+    let head = &img[..img.len().min(4096)];
+    let loaded = memory::load_static_backed(
+        &mut space,
+        &mut k,
+        &mut p,
+        head,
+        img.len() as u64,
+        obj.clone(),
+        &["/apps/statb/main".into()],
+        &[],
+        [9; 16],
+        Layout::fixed(),
+        |off, len| Some(img[off as usize..off as usize + len].to_vec()),
+    )
+    .expect("load_static_backed");
+    assert_eq!(loaded.entry, rx_va);
+
+    // Whole file pages are demand-backed; partial BSS-tail page is NOT file-backed.
+    assert!(space.file_at(ro_va).is_some(), "RO page must be file-backed");
+    assert!(space.file_at(rx_va).is_some(), "RX page must be file-backed");
+    assert!(space.file_at(rw_va).is_some(), "RW whole page must be file-backed");
+    assert!(space.file_at(rw_va + page).is_none(), "RW partial BSS-tail page must be LOAD_DATA, not file-backed");
+
+    // 1. RO demand-pages cleanly with exact bytes.
+    let mut ro_word = [0u8; 4];
+    assert!(space.read(&mut k, &mut p, ro_va, &mut ro_word));
+    assert_eq!(u32::from_le_bytes(ro_word), 0x1122_3344);
+
+    // 2. RX demand-pages on Exec fault cleanly with exact bytes.
+    assert!(space.fault(&mut k, &mut p, rx_va, Access::Exec));
+    let mut rx_word = [0u8; 4];
+    assert!(space.read(&mut k, &mut p, rx_va, &mut rx_word));
+    assert_eq!(u32::from_le_bytes(rx_word), 0xCAFE_BABE);
+
+    // 3. RW page 0 is COW-writable without mutating the shared FileObj.
+    assert!(space.write(&mut k, &mut p, rw_va, &0xDEAD_C0DEu32.to_le_bytes()));
+    let mut rw_word = [0u8; 4];
+    assert!(space.read(&mut k, &mut p, rw_va, &mut rw_word));
+    assert_eq!(u32::from_le_bytes(rw_word), 0xDEAD_C0DE);
+
+    // 4. RW partial BSS-tail page: [0..123) == 0x77, [123..page) == 0x00!
+    let mut tail_buf = vec![0xffu8; page as usize];
+    assert!(space.read(&mut k, &mut p, rw_va + page, &mut tail_buf));
+    assert!(tail_buf[..123].iter().all(|&b| b == 0x77), "initialized tail bytes must match file");
+    assert!(tail_buf[123..].iter().all(|&b| b == 0), "BSS tail bytes [file_end%page..page) must be strictly zero");
+
+    // 5. Pure anonymous BSS page (rw_va + 2*page) is all zeroes.
+    let mut bss_word = [0xffu8; 4];
+    assert!(space.read(&mut k, &mut p, rw_va + 2 * page, &mut bss_word));
+    assert_eq!(bss_word, [0, 0, 0, 0]);
+
+    drop(obj);
+    space.destroy(&mut k, &mut p);
+    memory::drop_slot(0);
+    drop(space);
+    let _ = pagein::release_all();
+    assert_eq!(phone.borrow().server.pool.available(), free, "zero pages leaked");
+}
+
+/// Fix B1: Static ELF with segments sharing a `sys_page()` or misaligned offsets
+/// fails `static_backed_ok` and cleanly falls back to eager `memory::load()`.
+#[test]
+fn demand_paged_static_elf_rejects_overlapping_or_unaligned_segments_and_falls_back() {
+    let _phone = manager(PAGES);
+    let page = memory::sys_page();
+
+    // Case 1: Unaligned offset != vaddr mod page -> static_backed_ok == false, eager load succeeds.
+    let unaligned = program("fallback");
+    let plan = crate::open::elf::plan_head(&unaligned[..unaligned.len().min(4096)], unaligned.len() as u64).unwrap();
+    assert!(!memory::static_backed_ok(&plan, unaligned.len() as u64));
+
+    // Case 2: Two segments sharing a `sys_page()` (e.g., 4 KiB-apart segments on 64 KiB pages,
+    // or overlapping on any page size) -> static_backed_ok == false.
+    let mut shared_plan = plan.clone();
+    shared_plan.interp = false;
+    shared_plan.segs = vec![
+        crate::open::elf::Seg { offset: 0, vaddr: 0x10_0000, filesz: 64, memsz: 64, flags: 4 },
+        crate::open::elf::Seg { offset: 128, vaddr: 0x10_0080, filesz: 64, memsz: 64, flags: 6 },
+    ];
+    assert!(!memory::static_backed_ok(&shared_plan, page * 4));
+
+    // Eager fallback loads `unaligned` cleanly with zero errors.
+    let mut k = Kernel::new();
+    let mut p = ();
+    let mut s = Space::new(&mut k, 0).expect("space");
+    let loaded = memory::load(&mut s, &mut k, &mut p, &unaligned, None, &["/apps/fb".into()], &[], [3; 16], Layout::fixed());
+    assert!(loaded.is_ok(), "eager fallback must succeed");
+    s.destroy(&mut k, &mut p);
+    memory::drop_slot(0);
+}
+
+/// Fix B3: Mid-load failure (aborted after LOAD_BEGIN) and rapid launch/kill cycles
+/// leave `procmgr` `self.load` clean and leak zero slots, pages, or `FileObj` refs.
+#[test]
+fn demand_paged_static_elf_mid_load_abort_and_rapid_switch_leaves_zero_leaks() {
+    let phone = manager(PAGES);
+    let free = phone.borrow().server.pool.available();
+    let page = memory::sys_page();
+    let (img, _, rx_va, _) = aligned_static_elf(page as u32);
+    let leaked: &'static [u8] = Box::leak(img.clone().into_boxed_slice());
+    let obj = pagein::object(format!("/apps/abort/main\0test {}", leaked.len()), leaked.len() as u64, Source::Bytes(leaked)).unwrap();
+    let head = &img[..img.len().min(4096)];
+    let mut k = Kernel::new();
+    let mut p = ();
+
+    // 1. Mid-load failure (`read_tail` returns None after LOAD_BEGIN) -> drop_slot cleans up.
+    {
+        let mut s = Space::new(&mut k, 0).expect("space");
+        let err = memory::load_static_backed(
+            &mut s, &mut k, &mut p, head, img.len() as u64, obj.clone(),
+            &["/apps/abort/main".into()], &[], [1; 16], Layout::fixed(),
+            |_, _| None,
+        );
+        assert!(err.is_err());
+        assert!(s.file_at(rx_va).is_none(), "failed load must not attach FileObj backings");
+        memory::drop_slot(0);
+    }
+
+    // 2. Immediately follow with 10x rapid launch + cancel/kill cycles across slots.
+    for iter in 0..10usize {
+        let slot = iter % 4;
+        let mut s = Space::new(&mut k, slot as u32).expect("space");
+        let loaded = memory::load_static_backed(
+            &mut s, &mut k, &mut p, head, img.len() as u64, obj.clone(),
+            &["/apps/abort/main".into()], &[], [iter as u8; 16], Layout::fixed(),
+            |off, len| Some(img[off as usize..off as usize + len].to_vec()),
+        )
+        .expect("load after abort must succeed cleanly");
+        assert_eq!(loaded.entry, rx_va);
+        s.destroy(&mut k, &mut p);
+        memory::drop_slot(slot);
+    }
+
+    drop(obj);
+    let _ = pagein::release_all();
+    assert_eq!(phone.borrow().server.pool.available(), free, "zero leaked pages after abort + rapid switch");
+}
+
+/// Track 2 integration check: Phase 2A bounded prepared-surface pool + Phase 2B
+/// demand-paged static VBDL1 bundles compose cleanly with the 31-app release catalog.
+#[test]
+fn home_launch_perf_composes_with_31_app_catalog_and_surface_pool() {
+    let phone = manager(PAGES);
+    phone.borrow_mut().server.surface_pool_max = 2;
+    let free = phone.borrow().server.pool.available();
+    let page = memory::sys_page();
+    let count = 4usize;
+
+    // 1. Exercise Phase 2A prepared-surface pool allocate -> drop (cache) -> reuse
+    // alongside a Phase 2B demand-paged static ELF load.
+    let (mut k, mut p) = (Kernel::new(), ());
+    let mut a = started(0, "app_a");
+    let (_, recycled_a) = memory::surface_with_recycled(0, count).expect("first surface");
+    assert!(!recycled_a);
+    a.destroy(&mut k, &mut p);
+    memory::drop_slot(0);
+    drop(a);
+    assert_eq!(phone.borrow().server.surface_pool.len(), 1, "dropped surface cached in bounded pool");
+
+    let (img, _, rx_va, rw_va) = aligned_static_elf(page as u32);
+    let leaked: &'static [u8] = Box::leak(img.clone().into_boxed_slice());
+    let obj = pagein::object(format!("/apps/app31/main\0vbdl1 {}", leaked.len()), leaked.len() as u64, Source::Bytes(leaked)).unwrap();
+    let head = &img[..img.len().min(4096)];
+
+    let mut space = Space::new(&mut k, 0).expect("space");
+    let loaded = memory::load_static_backed(
+        &mut space, &mut k, &mut p, head, img.len() as u64, obj.clone(),
+        &["/apps/app31/main".into()], &[], [31; 16], Layout::fixed(),
+        |off, len| Some(img[off as usize..off as usize + len].to_vec()),
+    )
+    .expect("demand-paged static VBDL1 load");
+    assert_eq!(loaded.entry, rx_va);
+    assert!(space.fault(&mut k, &mut p, rx_va, Access::Exec), "code faults in on demand");
+    assert!(space.fault(&mut k, &mut p, rw_va, Access::Write), "data faults in on demand");
+
+    // Reusing the cached prepared surface while a demand-paged app is running hits the pool.
+    let (_, recycled_b) = memory::surface_with_recycled(0, count).expect("reused surface from pool");
+    assert!(recycled_b, "surface reused from prepared pool");
+    assert_eq!(phone.borrow().server.surface_pool.len(), 0);
+
+    space.destroy(&mut k, &mut p);
+    memory::drop_slot(0);
+    drop(obj);
+    let _ = pagein::release_all();
+    memory::surface_trim();
+    assert_eq!(phone.borrow().server.pool.available(), free, "zero leaked pages after combined pool + static demand-paging");
 }

@@ -38,7 +38,9 @@ struct GamesPage: View {
                 if case .failed(let message) = directory.status {
                     HStack(spacing: Phi.s13) {
                         Text(message).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
-                        Button("Try again") { Task { await directory.refresh(force: true) } }.buttonStyle(Pill(height: 30))
+                        if directory.offersManualRetry {
+                            Button("Try again") { Task { await directory.refresh(force: true) } }.buttonStyle(Pill(height: 30))
+                        }
                     }
                     .padding(.top, Phi.s21)
                 }

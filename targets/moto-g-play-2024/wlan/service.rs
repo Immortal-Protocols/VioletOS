@@ -1,3 +1,5 @@
+#[path = "meter.rs"]
+mod meter;
 #[path = "scan.rs"]
 mod scan;
 #[path = "../../moto-g-pure/station.rs"]
@@ -40,6 +42,8 @@ extern "C" {
     fn fg_wifi_counts(rekeys: *mut u32, reason: *mut u32) -> u32;
     fn fg_wifi_event(code: u32, detail: u32);
     fn station_net_has_address() -> i32;
+    // The joined link's addresses (ip/client.c; runtime/protocol.rs PROFILE_LINK).
+    fn station_net_link(out: *mut u8) -> i32;
     fn station_net_poll();
     // Frames the last station_net_poll took (ip/client.c).
     fn station_net_frames() -> u32;
@@ -414,10 +418,17 @@ impl Radio {
 
     fn sync_cellular(&mut self) {
         unsafe {
+            if let Some(mode) = meter::transition() { fg_cell_set_enabled(mode); }
             fg_cell_qmi_poll();
             let gen = fg_cell_bearer_generation();
             let mut st: FgCellQmiStatus = c_zero_init();
             let have_st = fg_cell_qmi_status(&mut st) != 0;
+            if have_st && meter::stop_if_full(st.enabled == 1) {
+                fg_cell_set_enabled(0);
+                cell_netif_close();
+                cell_netif_sync_route((self.connected != 0 && station_net_has_address() != 0) as i32, 0);
+                return;
+            }
             if !self.available || (have_st && st.state == 6) {
                 if cell_netif_is_online() != 0 {
                     cell_netif_close();
@@ -445,8 +456,9 @@ impl Radio {
         }
         if m.op == EXECUTE {
             match m.value {
+                CELL_CMD_METER => return meter::command(m),
                 CELL_CMD_SET_ENABLED if m.arg <= 2 => {
-                    unsafe { fg_cell_set_enabled(m.arg as i32) };
+                    unsafe { fg_cell_set_enabled(meter::enable(m.arg) as i32) };
                     self.sync_cellular();
                     return Message::result(m.arg);
                 }
@@ -846,6 +858,11 @@ impl Radio {
                 r.data[12] = unsafe { fg_wifi_counts(&mut rekeys, &mut reason) } as u8;
                 r.data[4..8].copy_from_slice(&rekeys.to_le_bytes());
                 r.data[8..12].copy_from_slice(&reason.to_le_bytes());
+                // The link's addresses for Settings' page, once there is a lease.
+                let mut net = [0u8; 19];
+                if self.connected != 0 && unsafe { station_net_link(net.as_mut_ptr()) } == 1 {
+                    r = r.with_link(&net, &[0; 6], [0; 2]);
+                }
                 r
             }
             (GET, NETWORK) => {

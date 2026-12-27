@@ -1425,6 +1425,20 @@ impl Motion {
         matches!(self.mode, Mode::Path) && self.p >= 1.0 && self.goal == 1.0 && !self.dragging() && !self.face_only && self.reveal.is_none()
     }
 
+    /// A movement that ends here without landing (its app exited, say) left its last drawing
+    /// on the screen: Home small and dim round the window. Home is in front from the moment a
+    /// close is decided (device.rs `hand_to_home`), so nothing else brings it there again, and
+    /// what it draws next may be one tile's picture. Whether it must be shown again whole.
+    pub fn leaves_home_undrawn(&self, home_in_front: bool) -> bool {
+        home_in_front && !self.shows_app()
+    }
+
+    /// An opening motion that has reached full size (`p >= 1.0`) and is waiting
+    /// solely for the app's first frame (`face_only`, no active finger contact).
+    pub fn waiting_for_frame(&self) -> bool {
+        matches!(self.mode, Mode::Path) && self.goal == 1.0 && self.p >= 1.0 && self.face_only && !self.has_contact()
+    }
+
     pub fn has_contact(&self) -> bool {
         self.contact.is_some()
     }

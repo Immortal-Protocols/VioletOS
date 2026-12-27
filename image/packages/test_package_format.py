@@ -188,12 +188,12 @@ class Format(unittest.TestCase):
             inspect(self.keys.dev.sign(body[:HEADER] + b"\0" + body[HEADER + 1 :], 1))
         # Window limits: the trailer does not count against the image. Services
         # with their own stack (Radio 7, Touch 4, ...) get 0x80000, the Open
-        # Runtime 0xB0000; Runtime 0x38000; the launcher and catalog apps 0x3E000.
+        # Runtime 0xC0000; Runtime 0x38000; the launcher and catalog apps 0x3E000.
         self.assertEqual(inspect(self.keys.dev.sign(unsigned(7, size=0x80000), 1)), 7)
         self.assertEqual(inspect(self.keys.dev.sign(unsigned(4, size=0x80000), 1)), 4)
-        self.assertEqual(inspect(self.keys.dev.sign(unsigned(24, size=0xB0000), 1)), 24)
+        self.assertEqual(inspect(self.keys.dev.sign(unsigned(24, size=0xC0000), 1)), 24)
         self.assertEqual(inspect(self.keys.dev.sign(unsigned(1, size=0x3E000), 1)), 1)
-        for identity, size in [(7, 0x81000), (4, 0x81000), (1, 0x3F000), (3, 0x39000), (24, 0xB1000)]:
+        for identity, size in [(7, 0x81000), (4, 0x81000), (1, 0x3F000), (3, 0x39000), (24, 0xC1000)]:
             with self.assertRaises(ValueError):
                 inspect(self.keys.dev.sign(unsigned(identity, size=size), 1))
         # The handset's Radio is ABI 3 (128 KiB of private RAM) or ABI 4 (192 KiB); nothing else is.
@@ -307,6 +307,37 @@ class Format(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsupported package or ABI"):
                 inspect(record(5, 32), arch=arch)
 
+    def test_zeros_a_package_leaves_out(self):
+        """Blank memory at the end, and the code's padding, are counted in the header."""
+        def memory(image, word):  # as supervisor.c prepare_process lays it out
+            code, blank, padding = package_format.split_code(word)
+            whole = image[:code - padding].ljust(code, b"\0") + image[code - padding:]
+            return whole.ljust((len(whole) + 4095) // 4096 * 4096 + blank * 4096, b"\0")
+
+        page = b"c" * 4096
+        for image, code, size, blank, padding in (
+            (page + b"d" + bytes(8191), 4096, 4097, 1, 0),
+            (page + b"d" + bytes(100), 4096, 4097, 0, 0),
+            (page + bytes(1), 4096, 4096, 1, 0),
+            (b"c" * 4001 + bytes(95) + b"data" + bytes(9000), 4096, 4012, 2, 88),  # 95, in steps of 8
+            (page + b"c" + bytes(4095), 8192, 4104, 0, 4088),
+            (b"c" * 9 + bytes(4087), 4096, 16, 0, 4080),
+        ):
+            kept, word = package_format.trim_zeros(image, code)
+            self.assertEqual((len(kept), package_format.split_code(word)), (size, (code, blank, padding)))
+            self.assertEqual(memory(kept, word), image.ljust((len(image) + 4095) // 4096 * 4096, b"\0"))
+        word, window = package_format.code_word, package_format.package_window(5) // 4096
+        sign = lambda identity, size, code: self.keys.dev.sign(unsigned(identity, size=size, code=code), 1)
+        for size, code in ((8192, word(4096, window - 2)), (8192, word(8192, window - 3, 4088)), (16, word(4096, 0, 4080))):
+            self.assertEqual(inspect(sign(5, size, code), self.keys.points, "qemu"), 5)
+        for size, code in ((8192, word(4096, window - 1)), (8193, word(4096, window - 2)), (8192, word(8192, window - 2, 8)),
+                           (16, word(4096, 0, 4072)), (4096, word(4096, 0, 4)), (4096, 0)):
+            with self.assertRaisesRegex(ValueError, "invalid segment sizes"):
+                inspect(sign(5, size, code))
+        for code in (word(4096, 1), word(4096, 0, 8)):
+            with self.assertRaisesRegex(ValueError, "footer"):
+                inspect(sign(11, 8192, code))
+
     def test_catalog_round_trip(self):
         blobs = [self.keys.dev.sign(unsigned(i, size=4096 + 4 * i + 1), i) for i in (1, 3, 4, 5, 7)]
         catalog = pack(blobs)
@@ -357,12 +388,19 @@ class Format(unittest.TestCase):
         big = [self.keys.dev.sign(unsigned(i, size=0x3E000), 1) for i in (1, 4, 5, 6, 7)]
         with self.assertRaisesRegex(ValueError, "exceeds boot window"):
             pack(big + [self.keys.dev.sign(unsigned(3, size=0x38000), 1)])
-        # The handset's banks take 1.4375 MiB (catalog_volume.rs, supervisor.c
-        # CATALOG_LIMIT); both QEMU architectures use the same bound.
-        # The generic unpack default remains one MiB.
+        # The handset's banks take 1.4375 MiB, both QEMU architectures' 1.9375 MiB
+        # (catalog_volume.rs, supervisor.c CATALOG_LIMIT), twice in the 4 MiB
+        # package disk of tools/run.py. The generic unpack default remains one MiB.
         self.assertEqual((package_format.catalog_limit("moto"), package_format.catalog_limit("qemu", "aarch32"),
                           package_format.catalog_limit("qemu", "aarch64")),
-                         (package_format.HANDSET_LIMIT,) * 3)
+                         (package_format.HANDSET_LIMIT, package_format.QEMU_LIMIT, package_format.QEMU_LIMIT))
+        self.assertLessEqual(2 * (512 + package_format.QEMU_LIMIT), 4 << 20)
+        # A 64-bit image's factory catalog is not in a bank and has one bound on every board;
+        # on QEMU it must also fit a bank, as the first install writes all of it to one.
+        self.assertEqual([package_format.factory_limit(t, "aarch64") for t in ("qemu", "moto", "fogona")],
+                         [package_format.FACTORY_LIMIT] * 3)
+        self.assertEqual(package_format.factory_limit("moto", "aarch32"), package_format.HANDSET_LIMIT)
+        self.assertLessEqual(package_format.FACTORY_LIMIT, package_format.QEMU_LIMIT)
         handset = pack(big + [self.keys.dev.sign(unsigned(3), 1)], limit=package_format.HANDSET_LIMIT)
         self.assertGreater(len(handset), package_format.LIMIT)
         self.assertEqual(sorted(unpack(handset, package_format.HANDSET_LIMIT)), [1, 3, 4, 5, 6, 7])

@@ -9,7 +9,7 @@ enum ChatSendDecision: Equatable {
 }
 
 enum ChatSendRouter {
-    static let defaultBlockedReason = "No chat provider is ready yet. Sign in to ChatGPT or finish setting up local models in Settings → Models."
+    static let defaultBlockedReason = "No chat provider is ready yet. Connect a cloud account or finish setting up local models in Settings → Models."
 
     /// Decide what pressing Send or Return should do.
     /// Never silently drops a non-empty draft: either routes it for sending or returns `.blocked`
@@ -55,18 +55,18 @@ enum ChatSendRouter {
     /// only `.ready` and `.stopped` (sending restarts it) allow sending; `.signIn`, `.off`, `.starting`, `.failed`, and `.unavailable`
     /// block sending with an actionable hint so the composer preserves the user's draft and never
     /// appends an orphaned user bubble.
-    static func macReadiness(for status: MacProviderStatus) -> (canCompose: Bool, hint: String) {
+    static func macReadiness(for status: MacProviderStatus, providerName: String = "ChatGPT") -> (canCompose: Bool, hint: String) {
         switch status {
         case .ready, .stopped:
             return (true, "")
         case .signIn:
-            return (false, "Sign in to ChatGPT to send messages here.")
+            return (false, "Sign in to \(providerName) to send messages here.")
         case .failed(let why):
             return (false, why)
         case .unavailable:
-            return (false, "ChatGPT is unavailable on this Mac. Set up local models in Settings → Models.")
+            return (false, "\(providerName) is unavailable on this Mac. Set up local models in Settings → Models.")
         case .off, .starting:
-            return (false, "Connecting to ChatGPT…")
+            return (false, "Connecting to \(providerName)…")
         }
     }
 }
@@ -249,7 +249,7 @@ enum MacChatProposalPolicy {
     static func streamingText(_ text: String) -> String {
         let last = text.lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
         let tail = text[last...].trimmingCharacters(in: .whitespaces).uppercased()
-        if !tail.isEmpty, "PLAN:".hasPrefix(tail) || "BUILD:".hasPrefix(tail) {
+        if !tail.isEmpty, ["PLAN:", "BUILD:", "PROJECT_EDIT:", "PROJECT_NEW"].contains(where: { $0.hasPrefix(tail) }) {
             return split(String(text[..<last])).text
         }
         return split(text).text
@@ -263,7 +263,7 @@ enum MacChatProposalPolicy {
         var proposal: (String, String)?
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let l = line.trimmingCharacters(in: .whitespaces)
-            if l.uppercased().hasPrefix("PLAN:") { continue }
+            if l.uppercased().hasPrefix("PLAN:") || l.uppercased().hasPrefix("PROJECT_EDIT") || l.uppercased().hasPrefix("PROJECT_NEW") { continue }
             if l.uppercased().hasPrefix("BUILD:") {
                 if !suppressProposal {
                     let parts = l.dropFirst(6).split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -459,7 +459,7 @@ enum HandsetModelPickerPolicy {
             return "Invalid model request. Try again."
         }
         guard !revision.isEmpty, revision == currentRevision else { return "Models changed. Pick again." }
-        guard ["local", "bro", "codex"].contains(id), let option = options.first(where: { $0.id == id }) else {
+        guard ["local", "bro", "codex", "claude", "antigravity"].contains(id), let option = options.first(where: { $0.id == id }) else {
             return "That model is unavailable in this Mac profile."
         }
         guard option.available else { return option.reason.isEmpty ? "Set up this model on your Mac first." : option.reason }
@@ -492,9 +492,8 @@ struct StreamCoalescer {
     mutating func finish() { pending = false }
 }
 
-/// How much of a chat is drawn. Everything drawn is laid out and kept up to date as words arrive, so a chat of a
-/// whole day would cost a whole day's rows for every word; it is drawn from its latest page of items, and a key at
-/// its top (or going to an earlier chapter) draws a page more.
+/// The chat opens on its latest page. Earlier pages become available on request,
+/// and the lazy stack lays out the rows near the viewport.
 enum ChatWindow {
     /// items in a page
     static let page = 40
@@ -516,6 +515,12 @@ enum ChatWindow {
 
     /// The first item drawn after "Show earlier": a page more.
     static func earlier(than first: Int) -> Int { max(0, first - page) }
+
+    /// An animated scroll can force a lazy stack to lay out every intermediate
+    /// screen. Keep the glide for the latest page and one page of earlier messages.
+    static func animateJump(first: Int, count: Int) -> Bool {
+        first >= earlier(than: start(count: count, pages: 1))
+    }
 
     /// The fewest pages that draw the item at `index` (and all after it).
     static func pages(toShow index: Int, count: Int) -> Int {

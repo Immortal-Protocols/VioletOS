@@ -10,12 +10,15 @@ violet = { path = "@VIOLET@", default-features = false }
 [profile.release]
 panic = "abort"
 
-# Quick builds for the phone: no LTO, opt-level 1 for fast codegen, parallel codegen, cached between builds.
+# Quick builds for the phone: no LTO, opt-level 2 for fast codegen + smooth games, parallel codegen, cached between builds.
 [profile.agent]
 inherits = "release"
-opt-level = 1
+opt-level = 2
 lto = false
 codegen-units = 16
 incremental = true
 strip = "symbols"
 panic = "abort"
+
+[profile.agent.package.violet]
+opt-level = 3

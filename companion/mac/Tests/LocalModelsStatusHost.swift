@@ -5,6 +5,11 @@ import Foundation
 @main
 enum LocalModelsStatusHost {
     static func main() throws {
+        testConversationBuilderRouting()
+        if CommandLine.arguments.contains("--builder-routing") {
+            print("Conversation builder routing passed")
+            return
+        }
         testFailureKinds()
         testMemoryAdviceIsTrueForThisMac()
         testDiskAndOtherMessages()
@@ -25,6 +30,31 @@ enum LocalModelsStatusHost {
 
     private static func same<T: Equatable>(_ got: T, _ expected: T, _ what: String, line: UInt = #line) {
         if got != expected { fatalError("line \(line): \(what)\n  expected: \(expected)\n  got:      \(got)") }
+    }
+
+    private static func testConversationBuilderRouting() {
+        for (selected, expected) in [("local", AppBuilderChoice.local), ("codex", .codex),
+                                     ("chatgpt", .codex), ("claude", .claude), ("antigravity", .antigravity)] {
+            same(PhoneBuilderRoute.choice(selected: selected, preferLocal: false, localOnly: false), expected,
+                 "selected brain determines the build route")
+            same(PhoneBuilderRoute.choice(selected: selected, preferLocal: true, localOnly: false), .local,
+                 "explicit Local App Builder overrides a new build")
+            same(PhoneBuilderRoute.choice(selected: selected, preferLocal: false, localOnly: true), .local,
+                 "new local-only builds remain local")
+        }
+        same(PhoneBuilderRoute.choice(selected: "bro", preferLocal: false, localOnly: false), nil,
+             "unsupported selection must not fall back")
+        same(PhoneBuilderRoute.choice(selected: "claude", preferLocal: true, localOnly: false, pinned: "codex"), .codex,
+             "queued task retains recorded provider despite picker and override changes")
+        same(PhoneBuilderRoute.choice(selected: "claude", preferLocal: false, localOnly: true, pinned: "codex"), .codex,
+             "local-only transition must refuse the pinned cloud task at execution, never reroute it")
+        same(PhoneBuilderRoute.choice(selected: "claude", preferLocal: true, localOnly: false, pinned: "unknown"), nil,
+             "invalid recorded provider must not be silently replaced")
+        var input = LocalModelsInput()
+        input.builder.choice = nil
+        let unavailable = entry("local-builder", in: LocalModelInventory.build(input))
+        same(unavailable.state, .unavailable, "unsupported selected builder is unavailable")
+        same(unavailable.action, nil, "unsupported route must not offer an unrelated Inkling install")
     }
 
     // MARK: failure messages
@@ -465,8 +495,7 @@ enum LocalModelsStatusHost {
             workerRunning: true,
             ready: true,
             building: true,
-            usingCodex: false,
-            codexSignedIn: false,
+            choice: .local,
             port: 8080,
             modelID: "flint",
             progressDetail: "Compiling Python app",
@@ -686,7 +715,7 @@ enum LocalModelsStatusHost {
         input.locomo = LocomoRuntimeSnapshot(appInstalled: false, setupPhase: "failed", setupMessage: "Out of disk space")
         input.dictation = DictationRuntimeSnapshot(active: false, authorized: true, available: true, supportsOnDevice: true)
         input.appModel = AppModelRuntimeSnapshot(enabled: false, backend: .codex)
-        input.builder = LocalBuilderRuntimeSnapshot(codexSignedIn: true)
+        input.builder = LocalBuilderRuntimeSnapshot(choice: .select(signedIn: true, preferLocal: false))
 
         let entries = LocalModelInventory.build(input)
         precondition(entry("violet-shield", in: entries).state == .unavailable)
@@ -695,6 +724,19 @@ enum LocalModelsStatusHost {
         precondition(entry("handset-dictation", in: entries).state == .ready)
         precondition(entry("phone-app-llm", in: entries).state == .paused)
         precondition(entry("local-builder", in: entries).state == .off)
+        precondition(AppBuilderChoice.select(signedIn: false, preferLocal: false) == .local)
+        input.builder.choice = .select(signedIn: true, preferLocal: true)
+        input.builder.nanoUnavailable = true
+        precondition(entry("local-builder", in: LocalModelInventory.build(input)).action == .installInkling)
+        input.builder.nanoUnavailable = false
+        input.inkling.checkpointInstalled = true
+        input.inkling.runtimeInstalled = true
+        let local = entry("local-builder", in: LocalModelInventory.build(input))
+        precondition(local.state == .ready && !local.isLoaded)
+        input.builder.workerRunning = true
+        input.builder.ready = true
+        input.builder.choice = .select(signedIn: true, preferLocal: false)
+        precondition(entry("local-builder", in: LocalModelInventory.build(input)).state == .off)
     }
 
     private static func testModelActionsAndInklingInstaller() throws {

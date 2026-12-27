@@ -48,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             && Snapshot.directory == nil
             && !AppDelegate.shared.onboarding.needed
             && !AppDelegate.shared.onboarding.fixture.fresh
-        if CommandLine.arguments.contains("--emulator") || normalLaunch {
+        if CommandLine.arguments.contains("--emulator") || OnboardingLaunch.previewOnly(CommandLine.arguments) || normalLaunch {
             Emulator.shared.start()
         }
         // `--write-app "Title|what it is"`: the Mac writes that app at once (to check the writer without the window)

@@ -45,33 +45,27 @@ fn agent_speak_mac_replies_setting_defaults_off_and_persists_across_restart() {
     assert_eq!(w.app(agent).sys("get fp.agentSpeakMac").trim(), "off");
 }
 
-/// Settings › Agent › Installing: where this handset's builds go. Unset reads empty, which the
-/// Agent takes as apps on and system changes off (apps/open/agent `auto_apps_on`,
-/// `auto_system_on`); what Settings stores is what the Agent reads after a restart.
+/// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`): unset reads
+/// empty (which Agent treats as on), and Settings' off/on choice persists across a restart.
 #[test]
-fn agent_install_settings_read_empty_when_unset_and_persist_across_restart() {
+fn agent_install_apps_setting_reads_empty_when_unset_and_persists_across_restart() {
     let mut w = World::boot(Image::new().app("settings", "").app("agent", ""));
     let settings = w.open_app("settings");
     let agent = w.open_app("agent");
     assert_eq!(w.app(agent).sys("get fp.agentAutoApps").trim(), "");
-    assert_eq!(w.app(agent).sys("get fp.agentAutoSystem").trim(), "");
 
-    // The owner turns apps off and system changes on, then restarts.
+    // Turn off in Settings and reboot: off persists.
     assert!(w.app(settings).sys("set fp.agentAutoApps off").starts_with("ok"));
-    assert!(w.app(settings).sys("set fp.agentAutoSystem on").starts_with("ok"));
     let mut w = w.reboot();
     let agent = w.open_app("agent");
     assert_eq!(w.app(agent).sys("get fp.agentAutoApps").trim(), "off");
-    assert_eq!(w.app(agent).sys("get fp.agentAutoSystem").trim(), "on");
 
-    // And back.
+    // Turn back on in Settings and reboot: on persists.
     let settings = w.open_app("settings");
     assert!(w.app(settings).sys("set fp.agentAutoApps on").starts_with("ok"));
-    assert!(w.app(settings).sys("set fp.agentAutoSystem off").starts_with("ok"));
     let mut w = w.reboot();
     let agent = w.open_app("agent");
     assert_eq!(w.app(agent).sys("get fp.agentAutoApps").trim(), "on");
-    assert_eq!(w.app(agent).sys("get fp.agentAutoSystem").trim(), "off");
 }
 
 #[test]

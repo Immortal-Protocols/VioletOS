@@ -146,27 +146,48 @@ final class MacLiveVoice: LiveVoice {
     private var booted = false
     /// the server said "ready": it listens as soon as the microphone runs
     private var serverReady = false
-    private var bootedLocal = false
+    private var bootedRoute: MacVoiceRoute?
+    private var bootedLocal: Bool { bootedRoute?.provider == .local }
     private var bootedPort = 0
     private var speechPID: pid_t?
 
+    private var selectedRoute: MacVoiceRoute? {
+        let provider = MacChat.shared.cloudProvider
+        let route = host.modelChoices.route(.voiceWorker, provider: provider)
+        let accountChanged: Bool
+        switch provider {
+        case .claude: accountChanged = host.modelChoices.claudeAccountChanged
+        case .antigravity: accountChanged = host.modelChoices.antigravityAccountChanged
+        default: accountChanged = host.modelChoices.accountChanged
+        }
+        return MacVoiceRoute(local: host.macChatAnswersLocally, cloudProvider: provider.rawValue,
+                             model: route.model, effort: route.effort,
+                             accountSince: host.modelChoices.accountBoundary(for: provider), accountChanged: accountChanged)
+    }
+
+    private func modelRoute(_ route: MacVoiceRoute) -> ModelRoute? {
+        route.model.map { ModelRoute(model: $0, effort: route.effort) }
+    }
+
     private func matches(_ host: HostModel) -> Bool {
         booted && host.wantsMacSpeech && host.macModels.speechLoaded && speechPID == VoiceAgent.speechDaemonPID
-            && bootedLocal == host.macChatAnswersLocally
+            && bootedRoute != nil && bootedRoute == selectedRoute
             && (!bootedLocal || (host.macModels.inklingReady && bootedPort == host.macModels.port))
     }
 
     /// Starts the voice server for this Mac (unless one is waiting) and its microphone, on the chat's brain.
     func start() -> Bool {
+        if booted && bootedRoute != selectedRoute { shutDown() }
         if !booted && !boot() { VoiceChat.log("live: server did not start"); return false }
         VoiceChat.log("live: online, ready=\(serverReady) chat=\(MacChat.shared.chatID ?? "none") local=\(host.macChatAnswersLocally)")
-        voice.setConversation(MacChat.shared.lines.suffix(40).map { ["user": $0.user, "text": $0.text] })
-        if !bootedLocal { voice.setChatModel(host.modelChoices.route(.voiceWorker)) }
+        voice.setConversation(host.modelChoices.voiceContext(
+            MacChat.shared.lines.suffix(40).map { ($0.user, $0.text, $0.saved.said) },
+            onMac: bootedLocal, provider: MacChat.shared.cloudProvider))
+        if let route = bootedRoute.flatMap(modelRoute) { voice.setChatModel(route) }
         voice.phone(online: true)
         running = true
         MacLiveVoice.active = self
         chatID = MacChat.shared.chatID
-        bootedLocal = host.macChatAnswersLocally
         // another chat or another brain ends the talk: its lines would land in the wrong chat
         chatWatch = MacChat.shared.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.checkChat() }
@@ -182,25 +203,37 @@ final class MacLiveVoice: LiveVoice {
 
     /// The server process alone: no microphone and not online, so it stays idle.
     private func boot() -> Bool {
-        let local = host.macChatAnswersLocally
-        let context: [[String: Any]] = MacChat.shared.lines.suffix(40).map { ["user": $0.user, "text": $0.text] }
+        guard let selected = selectedRoute,
+              let assistant = AgentBackendKind(rawValue: selected.provider.rawValue) else { return false }
+        let local = selected.provider == .local
+        let provider = MacChat.shared.cloudProvider
+        let context = host.modelChoices.voiceContext(
+            MacChat.shared.lines.suffix(40).map { ($0.user, $0.text, $0.saved.said) },
+            onMac: local, provider: provider)
         let support = host.support.appendingPathComponent("mac-voice")
         let workspace = support.appendingPathComponent("workspace")
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
-        let login = local ? nil : Codex.cloudBinary().map { CodexLogin(home: host.codexHome, binary: $0) }
-        if !local && login == nil { VoiceChat.log("boot: no ChatGPT login for a ChatGPT chat"); return false }
+        let login = selected.provider == .codex
+            ? Codex.cloudBinary().map { CodexLogin(home: host.codexHome, binary: $0) } : nil
+        let claudeLogin = selected.provider == .claude ? ClaudeCode.cloudBinary().map(ClaudeCodeLogin.init(binary:)) : nil
+        let antigravityLogin = selected.provider == .antigravity ? Antigravity.cloudBinary().map(AntigravityLogin.init(binary:)) : nil
+        guard local || login != nil || claudeLogin != nil || antigravityLogin != nil else {
+            VoiceChat.log("boot: selected voice provider is unavailable")
+            return false
+        }
         try? login?.prepare()
         wire()
         guard voice.start(repo: host.repo, support: host.support, workspace: workspace,
                           profile: support.appendingPathComponent("profile"), name: "Violet", voice: nil,
                           log: support.appendingPathComponent("voice.log"), login: login,
-                          assistant: local ? .local : .codex, nanoPort: host.macModels.port)
+                          antigravityLogin: antigravityLogin, claudeLogin: claudeLogin,
+                          assistant: assistant, nanoPort: host.macModels.port, accountSince: selected.accountSince)
         else { VoiceChat.log("boot: voice server did not launch"); return false }
-        if !local { voice.setChatModel(host.modelChoices.route(.voiceWorker)) }
+        if let route = modelRoute(selected) { voice.setChatModel(route) }
         voice.setConversation(context)
         speechPID = VoiceAgent.speechDaemonPID
         booted = true
-        bootedLocal = local
+        bootedRoute = selected
         bootedPort = host.macModels.port
         return true
     }
@@ -238,12 +271,13 @@ final class MacLiveVoice: LiveVoice {
         guard running else { return }
         let chat = MacChat.shared.chatID
         // a chat made for the first line said is this talk's own chat
-        if chatID == nil, chat != nil { chatID = chat; return }
-        if chat != chatID || host.macChatAnswersLocally != bootedLocal { stop() }
+        if chatID == nil, chat != nil { chatID = chat }
+        if chat != chatID || bootedRoute != selectedRoute { stop() }
     }
 
     private func shutDown() {
         booted = false
+        bootedRoute = nil
         serverReady = false
         voice.phone(online: false)
         voiceBuild = nil
@@ -269,7 +303,7 @@ final class MacLiveVoice: LiveVoice {
         voice.onBuild = { [weak self] task, request in
             guard let self, self.running else { return }
             self.checkChat()
-            guard self.running, self.bootedLocal == MacChat.shared.answersLocally else {
+            guard self.running, self.bootedRoute == self.selectedRoute else {
                 self.voice.buildDone(task, status: "failed", result: "The active chat changed. Ask again in the new chat.")
                 return
             }

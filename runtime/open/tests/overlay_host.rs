@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 extern crate alloc;
 
+#[path = "../small.rs"]
+mod small;
 #[path = "../vma.rs"]
 mod vma;
 #[path = "../elf.rs"]
@@ -434,6 +436,9 @@ fn base_os_digest_mismatch_and_os_update_auto_invalidation() {
     let mut back = State::parse_state(&saved, os_v1);
     assert!(!back.leave_alone(Some(true)) && !back.leave_alone(None) && !back.left_alone);
     assert_eq!(back.reconcile_on_boot(Arch::Aarch64).to_mount, vec![String::from("home")]);
+    // Keeping metadata for a retry must not authenticate an unmounted layer.
+    assert!(!back.is_authentic("/apps/home", &v1_meta.sha256));
+    assert!(back.format_state().contains("overlay home "));
 }
 
 #[test]

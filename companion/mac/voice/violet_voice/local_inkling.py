@@ -41,6 +41,40 @@ _APP_RETRY_RE = re.compile(
 _EMULATOR_INTENT_RE = re.compile(r"\b(emulator|qemu|reboot|logs?|initfs)\b", re.IGNORECASE)
 
 
+# A request to revise an app can omit every tool keyword ("make the puzzle game brighter").
+# Keep this narrower than needs_tools: merely mentioning an app is still ordinary chat.
+_APP_EDIT_RE = re.compile(
+    r"^(?:(?:okay|hey|violet|please)[, ]+)*(?:(?:can|could|would|will) you (?:please )?)?"
+    r"(?:(?:change|update|edit|modify|fix|redesign|improve|customize)\b|"
+    r"make (?:the|my|our|this|that)\b|add\b[^.!?]{1,120}\bto\b)"
+    r"[^.!?]{0,120}\b(?:game|app)\b",
+    re.IGNORECASE,
+)
+
+
+def _app_edit_turn(text: str, history: list[dict]) -> bool:
+    if _APP_EDIT_RE.search(text):
+        return True
+    # A short answer to a revision question can be just a color. Don't carry
+    # this route past a topic change, a completed edit or a chat reset.
+    if len(history) < 2 or not text or len(text.split()) > 16 or "?" in text:
+        return False
+    if re.match(r"(?:never ?mind|forget it|thanks?|thank you|hello|hi|tell me|what|why|how)\b", text, re.I):
+        return False
+    previous = history[-1]["content"].strip()
+    if not (previous.endswith("?") or re.search(r"\bask\b.*\bwhat\b.*\bchang(?:e|ed)\b", previous, re.I)):
+        return False
+    # On reopening a stuck chat, the same clarification may already have
+    # followed several answers. Only look through that exact repeated reply.
+    for i in range(len(history) - 1, 0, -2):
+        request, reply = history[i - 1], history[i]
+        if reply["role"] != "assistant" or request["role"] != "user" or reply["content"].strip() != previous:
+            break
+        if _APP_EDIT_RE.search(request["content"].strip()):
+            return True
+    return False
+
+
 def needs_tools(text: str, history: list[dict] | None = None, emulator_tools: bool = False) -> bool:
     """Fast intent check: pure conversation skips tool schemas so nano_server force-prefills
     `<|message_model|><|content_text|>` (zero thinking tokens, ~300-480ms warm turns)."""
@@ -170,7 +204,7 @@ VIOLET_LOCAL_TOOLS = [
     {"type": "function", "function": {
         "name": "build_app",
         "description": "Build a new app for the owner's VioletOS phone, or modify an existing one.",
-        "parameters": {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]},
+        "parameters": {"type": "object", "properties": {"request": {"type": "string"}, "target_package": {"type": "string"}}, "required": ["request"]},
     }},
     {"type": "function", "function": {
         "name": "open_app",
@@ -488,7 +522,7 @@ class LocalInklingChat:
                 return content, calls
         return "", []
 
-    def turn(self, text: str, on_piece: Callable[[str], None], cancelled: Callable[[], bool]) -> str | None:
+    def turn(self, text: str, on_piece: Callable[[str], None], cancelled: Callable[[], bool], *, phone_context: str = "") -> str | None:
         """Handle one user turn on Inkling 2 Mini.
 
         Returns None only when hybrid mode explicitly delegates to Codex.
@@ -497,14 +531,21 @@ class LocalInklingChat:
         if not self.ready.is_set():
             raise InklingUnavailable("Inkling 2 Mini is not ready")
         with self._lock:
+            if cancelled():
+                return ""
+            text = text.strip()
+            edit = _app_edit_turn(text, self.history)
+            if edit and not self.local_only and not phone_context:
+                # Hand off before Inkling can speak or remember a speculative reply.
+                return None
             sys_prompt = self._system_prompt()
             retry_app = self.local_only and self.tool_executor is not None and bool(_APP_RETRY_RE.search(text))
             if retry_app:
                 sys_prompt += ("\nThe owner explicitly asked to retry an app build. Call build_app with the full app "
                                "requirements from this conversation. If you don’t know the requirements, ask for them.")
-            messages = [{"role": "system", "content": sys_prompt}, *self.history, {"role": "user", "content": text.strip()}]
-            use_tools = (self.local_only or self.tool_executor is not None) and needs_tools(
-                text, self.history, emulator_tools=self.emulator_tools
+            messages = [{"role": "system", "content": sys_prompt}, *self.history, {"role": "user", "content": phone_context + text}]
+            use_tools = (self.local_only or self.tool_executor is not None) and (
+                bool(phone_context) or edit or needs_tools(text, self.history, emulator_tools=self.emulator_tools)
             )
             tools = (
                 VIOLET_LOCAL_TOOLS + ([EMULATOR_CAPABILITY_LOCAL_TOOL] if self.emulator_tools else [])
@@ -541,6 +582,16 @@ class LocalInklingChat:
                         msg = body["choices"][0]["message"]
                         tool_calls = msg.get("tool_calls") or []
                         content = sanitize_inkling_text(msg.get("content") or "")
+                        if not self.local_only and not tool_calls and content:
+                            # A tool-enabled completion can return a route instead of a call.
+                            # Parse it before sending anything to speech, chat or history.
+                            visible = []
+                            route = _ChatRoute(visible.append)
+                            route.feed(content)
+                            route.finish()
+                            if route.route == "codex":
+                                return None
+                            content = "".join(visible).strip()
                         if retry_app:
                             if cancelled():
                                 return ""
@@ -609,7 +660,7 @@ class LocalInklingChat:
 
                 if cancelled() or not content.strip():
                     return ""
-                self.history.append({"role": "user", "content": text.strip()})
+                self.history.append({"role": "user", "content": text})
                 self.history.append({"role": "assistant", "content": content})
                 self._trim()
                 return content
@@ -624,7 +675,7 @@ class LocalInklingChat:
                 arguments = {}
             request = arguments.get("request") if isinstance(arguments, dict) else None
             if function.get("name") == "build_app" and isinstance(request, str) and request.strip():
-                result = self.tool_executor("build_app", {"request": request})
+                result = self.tool_executor("build_app", {k: arguments[k] for k in ("request", "target_package") if k in arguments})
                 if result.get("ok") is True:
                     return "I queued the build."
                 return result.get("message") or "I couldn’t queue that build."

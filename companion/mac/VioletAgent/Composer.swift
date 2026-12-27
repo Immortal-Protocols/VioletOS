@@ -17,6 +17,30 @@ let textInset: CGFloat = 18
 final class DraftStore: ObservableObject {
     @Published var text = ""
 
+    // Preview and read-only composers have no live store.
+    private let valid: () -> Bool
+    var isCurrent: Bool { valid() }
+    init(valid: @escaping () -> Bool = { true }) { self.valid = valid }
+
+    /// This reference lives with the window. Clear changes the chat ID but
+    /// keeps the owner. Never rebind a draft that a delayed callback holds.
+    final class Window {
+        private var active: DraftStore?
+        private var activeOwner: String?
+
+        func draft(for chats: ChatStore) -> DraftStore {
+            let owner = chats.current.map { $0.generalOwnerID ?? $0.id }
+            if let active, owner == activeOwner { return active }
+            activeOwner = owner
+            let fresh = DraftStore { [weak chats] in
+                guard let owner, let current = chats?.current else { return false }
+                return owner == (current.generalOwnerID ?? current.id)
+            }
+            active = fresh
+            return fresh
+        }
+    }
+
     /// Puts words in the composer for the owner to read and send. What was already being written there is kept:
     /// they go on a line of their own under it.
     func add(_ words: String) {
@@ -503,7 +527,7 @@ struct MicKey: ButtonStyle {
     }
 }
 
-/// Who answers, in the composer's row: the provider first (Violet on this Mac, ChatGPT, Bro) and, under the chosen
+/// Who answers, in the composer's row: the provider first (Inkling or a cloud model) and, under the chosen
 /// one, its models. Quiet at rest (the name, its model softer, as ChatGPT sets it); a tile under the pointer.
 struct ModelPill: View {
     /// the providers
@@ -563,7 +587,7 @@ struct ModelMenu: View {
     private static func place(of provider: String) -> String {
         switch provider {
         case "local": return ""
-        case "codex", "chatgpt", "bro": return "cloud"
+        case "codex", "chatgpt", "claude", "antigravity": return "cloud"
         default: return ""
         }
     }
@@ -592,8 +616,7 @@ struct ModelMenu: View {
                     .buttonStyle(MenuRow())
                     if confirming == m.id {
                         VStack(alignment: .leading, spacing: 10) {
-                            let involvesBro = m.id == "bro" || models.contains { $0.id == "bro" && $0.selected }
-                            Text(involvesBro ? "Bro has separate conversation history." : "Switch to \(m.name) for this conversation?")
+                            Text("Switch to \(m.name) for this conversation?")
                                 .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
                                 .fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 8) {

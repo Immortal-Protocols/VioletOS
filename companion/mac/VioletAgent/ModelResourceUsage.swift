@@ -497,6 +497,7 @@ final class ModelResourceMonitor {
     private var timer: DispatchSourceTimer?
     private var cachedDisk: [String: ModelDiskUsage] = [:]
     private var scanInFlight = false
+    private var pendingRefresh = false
     private var pendingForceDiskRescan = false
 
     private(set) var snapshot = ModelResourceSnapshot()
@@ -557,6 +558,7 @@ final class ModelResourceMonitor {
 
     func refresh(forceDiskRescan: Bool = false) {
         if scanInFlight {
+            pendingRefresh = true
             if forceDiskRescan { pendingForceDiskRescan = true }
             return
         }
@@ -595,9 +597,11 @@ final class ModelResourceMonitor {
                     self.snapshot = next
                     self.onChange?(next)
                 }
-                if self.pendingForceDiskRescan {
+                if self.pendingRefresh || self.pendingForceDiskRescan {
+                    let force = self.pendingForceDiskRescan
+                    self.pendingRefresh = false
                     self.pendingForceDiskRescan = false
-                    self.refresh(forceDiskRescan: true)
+                    self.refresh(forceDiskRescan: force)
                 }
             }
         }

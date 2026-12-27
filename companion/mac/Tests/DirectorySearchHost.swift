@@ -53,11 +53,26 @@ import Foundation
         precondition(search.selected == focus)
         search.move(1)
         precondition(search.selected?.package == "pro")
+        // Replace again before the first reindex can finish. Until results arrive,
+        // Return must not open a stale row from the previous list.
+        search.replace(scope: .apps, shared: [focus], builtIn: tools)
+        precondition(search.selected == nil)
         search.replace(scope: .apps, shared: [app("mini", "Focus Timer Mini")] + shared, builtIn: tools)
         await search.waitForResults()
         precondition(search.selected?.package == "pro" && search.selection == 2)
+        precondition(search.message(scope: .apps, status: .loading, hasCache: true).hasPrefix("7 results"))
         search.move(100)
         precondition(search.selected?.package == "clock")
+        search.replace(scope: .apps, shared: [focus], builtIn: tools)
+        await search.waitForResults()
+        precondition(search.selection == 0 && search.selected == focus)
+        search.stop()
+        search.edit("focus")
+        await search.waitForResults()
+        precondition(search.matches == nil && search.selected == nil)
+        search.replace(scope: .apps, shared: shared, builtIn: tools)
+        await search.waitForResults()
+        precondition(search.selected?.package == "pro") // Prefix tie in catalog order.
         search.edit("  ")
         precondition(!search.searching && search.selected == nil)
         search.edit("missing")
@@ -128,7 +143,12 @@ import Foundation
         search.replace(scope: .apps, shared: restored.apps, builtIn: [])
         await search.waitForResults()
         precondition(search.matches == store.apps)
-        precondition(search.message(scope: .apps, status: restored.status, hasCache: true).contains("saved catalog"))
+        let saved = search.message(scope: .apps, status: restored.status, hasCache: true)
+        precondition(saved.hasPrefix("1 result") && saved.contains("saved catalog"))
+        precondition(!restored.offersManualRetry && AppDirectoryStore(cache: nil).offersManualRetry)
+        search.edit("not here")
+        await search.waitForResults()
+        precondition(search.message(scope: .apps, status: restored.status, hasCache: true).hasPrefix("No matching apps"))
     }
 
     /// An optional, local measurement of the model. The ordinary host test skips this loop.

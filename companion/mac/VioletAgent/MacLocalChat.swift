@@ -3,6 +3,7 @@
 // (127.0.0.1:<port>/v1/chat/completions), the one a phone's agent and phone apps use. Foundation only, so
 // Tests/MacLocalChatHost.swift runs it against a made-up server. MacChat.swift keeps the words; this only answers.
 import Foundation
+import CryptoKit
 
 /// Who answers a chat on this Mac.
 enum MacLocalChatRule {
@@ -26,6 +27,55 @@ enum MacLocalChatRule {
     }
 }
 
+/// Host-issued fields shared by apps.build, apps.install and the chat card.
+/// These are read from tool results only, never from model arguments.
+struct PreviewToolBuild: Equatable, Sendable {
+    let buildID: UUID
+    let projectID: UUID
+    let package: String
+    let checkpoint: String
+    let artifactSHA256: String
+    let workspace: URL
+    let artifact: URL
+
+    var fields: [String: String] {
+        ["buildID": buildID.uuidString.lowercased(), "projectID": projectID.uuidString.lowercased(),
+         "name": package, "checkpoint": checkpoint, "artifactSHA256": artifactSHA256,
+         "workspacePath": workspace.path, "path": artifact.path]
+    }
+
+    func matches(package: String, file: URL?, binary: Data?) -> Bool {
+        guard package == self.package, file?.standardizedFileURL.path == artifact.standardizedFileURL.path,
+              let binary, !binary.isEmpty else { return false }
+        return SHA256.hash(data: binary).map { String(format: "%02x", $0) }.joined() == artifactSHA256
+    }
+
+    /// A changed or absent Preview pairing cannot acknowledge an install.
+    static func confirmedTarget(requested: String?, before: String?, after: String?) -> String? {
+        guard let before, !before.isEmpty, before == after, requested == nil || requested == before else { return nil }
+        return before
+    }
+
+    static func result(_ response: [String: Any], package: String) -> (build: Self?, installed: Bool)? {
+        guard response["success"] as? Bool == true,
+              let items = response["contentItems"] as? [[String: Any]], let text = items.first?["text"] as? String,
+              let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              json["ok"] as? Bool == true, (json["name"] ?? json["appName"]) as? String == package,
+              json["rolledBack"] as? Bool != true, json["unverifiedProject"] as? Bool != true else { return nil }
+        let installed = json["installed"] as? Bool == true
+        if json["projectID"] == nil && json["buildID"] == nil { return (nil, installed) }
+        guard let id = UUID(uuidString: json["buildID"] as? String ?? ""),
+              let project = UUID(uuidString: json["projectID"] as? String ?? ""),
+              let checkpoint = json["checkpoint"] as? String, !checkpoint.isEmpty,
+              let digest = json["artifactSHA256"] as? String, digest.count == 64,
+              let folder = json["workspacePath"] as? String, folder.hasPrefix("/"),
+              let path = json["path"] as? String, path.hasPrefix(folder + "/") else { return nil }
+        return (Self(buildID: id, projectID: project, package: package, checkpoint: checkpoint,
+                     artifactSHA256: digest, workspace: URL(fileURLWithPath: folder, isDirectory: true),
+                     artifact: URL(fileURLWithPath: path)), installed)
+    }
+}
+
 /// A build asked for in the Mac's chat: the workspace is made first when it is not here.
 enum MacLocalBuildSteps {
     // A directory alone can be left by chat or an interrupted setup.
@@ -34,6 +84,116 @@ enum MacLocalBuildSteps {
         return ["build", "pylib/violet.py", "Cargo.toml"].allSatisfy {
             fm.isReadableFile(atPath: folder.appendingPathComponent($0).path)
         }
+    }
+
+    /// A loose Python app can be checked directly by the shipped build recipe.
+    static func hasPythonSource(_ folder: URL, name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 12, name.utf8.allSatisfy({
+            (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+        }) else { return false }
+        let root = folder.standardizedFileURL
+        let source = root.appendingPathComponent("python/\(name)/main.py")
+        guard source.resolvingSymlinksInPath().path == source.path,
+              root.resolvingSymlinksInPath().path == root.path else { return false }
+        return (try? FileManager.default.attributesOfItem(atPath: source.path)[.type]) as? FileAttributeType == .typeRegular
+    }
+
+    /// Native sources may be authored in a private folder before its SDK exists.
+    /// Recognize only real entry points, never a link into another workspace.
+    static func hasNativeSource(_ folder: URL, name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 12, name.utf8.allSatisfy({
+            (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+        }) else { return false }
+        let root = folder.standardizedFileURL
+        guard root.resolvingSymlinksInPath().path == root.path else { return false }
+        func regular(_ path: String) -> Bool {
+            let file = root.appendingPathComponent(path)
+            return file.resolvingSymlinksInPath().path == file.path &&
+                (try? FileManager.default.attributesOfItem(atPath: file.path)[.type]) as? FileAttributeType == .typeRegular
+        }
+        return regular("apps/\(name)/phone.c") ||
+            (regular("apps/\(name)/Cargo.toml") && regular("apps/\(name)/src/main.rs")) ||
+            ["src/dead-west.c", "build/west.js"].allSatisfy { regular("apps/\(name)/" + $0) } ||
+            ["game.js", "platform-render.js", "target-loop.js", "embed-target.c", "quickjs/quickjs.c"].allSatisfy {
+                regular("apps/\(name)/" + $0)
+            } || ["tools/vulkan/dead-west/app.c", "app.txt", "manifest.txt"].allSatisfy {
+                regular("apps/\(name)/" + $0)
+            }
+    }
+
+    /// Preparing the generated SDK must not replace files the owner already wrote.
+    static func canPrepareNativeSDK(_ folder: URL, name: String) -> Bool {
+        guard hasNativeSource(folder, name: name), !ready(folder),
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return false }
+        return Set(entries).isSubset(of: ["apps", ".DS_Store"])
+    }
+
+    static func ownedNativeWorkspace(_ folder: URL, name: String, roots: [URL]) -> Bool {
+        hasNativeSource(folder, name: name) && ownedWorkspace(folder, roots: roots)
+    }
+
+    static func ownedPythonWorkspace(_ folder: URL, name: String, roots: [URL]) -> Bool {
+        hasPythonSource(folder, name: name) && ownedWorkspace(folder, roots: roots)
+    }
+
+    private static func ownedWorkspace(_ folder: URL, roots: [URL]) -> Bool {
+        let candidate = folder.standardizedFileURL
+        guard candidate.resolvingSymlinksInPath().path == candidate.path else { return false }
+        return roots.contains { root in
+            let root = root.standardizedFileURL
+            return root.resolvingSymlinksInPath().path == root.path &&
+                (candidate.path == root.path || candidate.path.hasPrefix(root.path + "/"))
+        }
+    }
+
+    /// Status can advertise Preview's OS root after a provider session already authored
+    /// a loose app in scratch. Correct that one known mismatch using a unique package.
+    static func pythonBuildSource(name: String?, requested: String?, advertised: URL?, authored: URL, scratch: URL, installed: URL?) -> URL? {
+        guard let name, let requested, let advertised,
+              URL(fileURLWithPath: requested).standardizedFileURL.path == advertised.standardizedFileURL.path,
+              !hasPythonSource(advertised, name: name) else { return nil }
+        var seen = Set<String>()
+        let matches = [authored, scratch, installed].compactMap { $0 }.filter {
+            seen.insert($0.standardizedFileURL.path).inserted && hasPythonSource($0, name: name)
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    /// Select only among roots already writable by this conversation. A build's source
+    /// may live in the authored OS workspace or an older project's private SDK, while
+    /// Preview's installed copy is in a different directory.
+    static func toolWorkspace(name: String?, explicit: String?, authored: URL, scratch: URL, installed: URL?) -> URL? {
+        let fm = FileManager.default
+        let canonicalScratch = scratch.resolvingSymlinksInPath().standardizedFileURL.path
+        func contained(_ folder: URL) -> Bool {
+            let path = folder.resolvingSymlinksInPath().standardizedFileURL.path
+            return scratch.standardizedFileURL.path == canonicalScratch && (path == canonicalScratch || path.hasPrefix(canonicalScratch + "/"))
+        }
+        if let explicit, !explicit.isEmpty {
+            let folder = URL(fileURLWithPath: explicit).standardizedFileURL
+            // Explicit workspace paths still pass the capability validator. This
+            // selects only a project below the chat's existing scratch authority.
+            if contained(folder), ready(folder) || name.map({ hasPythonSource(folder, name: $0) }) == true { return folder }
+            if let name, ownedNativeWorkspace(folder, name: name, roots: [authored, scratch]) ||
+                ownedPythonWorkspace(folder, name: name, roots: [authored, scratch]) { return folder }
+        }
+        let projects = ((try? fm.contentsOfDirectory(at: scratch.appendingPathComponent("projects"),
+            includingPropertiesForKeys: nil)) ?? []).filter { contained($0) && ready($0) }
+        let legacy = scratch.appendingPathComponent("mod-workspace")
+        let privateRoots = projects + (ready(legacy) && contained(legacy) ? [legacy] : [])
+        if let name, !name.isEmpty, !name.contains("/"), !name.contains("\\") {
+            func hasSource(_ folder: URL) -> Bool {
+                if hasNativeSource(folder, name: name) { return true }
+                return ["python/\(name)/main.py", "apps/\(name)/Cargo.toml", "apps/\(name)/phone.c", "apps/open/\(name)/Cargo.toml", "\(name)/Cargo.toml"].contains {
+                    fm.isReadableFile(atPath: folder.appendingPathComponent($0).path)
+                }
+            }
+            if hasSource(authored) { return authored }
+            if hasPythonSource(scratch, name: name) { return scratch }
+            let matches = privateRoots.filter(hasSource)
+            if matches.count == 1 { return matches[0] }
+        }
+        return ready(legacy) && contained(legacy) ? legacy : installed
     }
 
     // A session without a paired device gets an app-owned workspace. Never
@@ -78,19 +238,19 @@ enum MacLocalChatCopy {
         }
     }
 
-    static let instructions = """
-    You are Violet, the agent of the Violet phone (VioletOS, an open phone system). You are talking in the Violet \
-    app on the user's Mac, and you run on this Mac itself, with no account and no network. Answer in a few plain \
-    sentences, as you would say them aloud: no headings, no tables, no markdown. Be warm and direct.
+    static let instructions = localInstructions(selectedTitle: nil)
 
-    Building apps: the app shows a card with a Build button only for a line of exactly this form, as the last line \
-    of your answer: BUILD: <short app name> | <one sentence: what it does and how it is used>. Without that line \
-    there is no button, so never say "tap Build" or offer to build without it. Write it ONLY when you are proposing \
-    an app that has not been built yet: when you propose a new app for their phone (one screen, what a tap does), \
-    when they change what an app you proposed should be (with the new description), or when they ask you to build \
-    one. Do not write it in answers that only discuss, ask or chat, and never explain the line. The app is written \
-    on this Mac and opens in Preview, so never say you cannot build.
-    """
+    static func localInstructions(selectedTitle: String?) -> String {
+        let selected = selectedTitle.map { String(reflecting: $0) } ?? "none"
+        return """
+        You are Violet on this Mac. Answer questions naturally and briefly. You cannot modify, queue, build or install anything yourself. Never claim progress or success.
+        If the user wants to change an existing app, output ONLY this one proposal line:
+        BUILD: <exact app name> | <requested change>
+        The explicitly selected project is \(selected). Use its exact name for "it". If the user names a different app, keep their exact name, including articles. With no selected project and no name ask which app.
+        For a request to create a new app output BUILD: <short app name> | <one sentence describing the app>.
+        For questions, discussion, explanations or instructions not to edit, answer normally without a BUILD line.
+        """
+    }
 }
 
 /// The composer of the local chat: whether a message may go, and what stands under it.
@@ -102,6 +262,10 @@ enum MacLocalChatGate {
         var chatReady: Bool
         var hint: String
         var fix: Fix?
+        var starting = false
+
+        // A phone already submitted the text. Save it as a normal turn while Inkling starts.
+        var phoneRefusal: String? { canCompose || starting ? nil : hint }
     }
 
     /// Inkling as the chat finds it: the server on this Mac's port, whoever started it (the Mac itself, or a
@@ -122,7 +286,7 @@ enum MacLocalChatGate {
         switch inkling {
         case .ready: return Answer(canCompose: true, chatReady: true, hint: "", fix: nil)
         // typing is let in; sending waits
-        case .starting: return Answer(canCompose: false, chatReady: false, hint: MacLocalChatCopy.starting, fix: nil)
+        case .starting: return Answer(canCompose: false, chatReady: false, hint: MacLocalChatCopy.starting, fix: nil, starting: true)
         case .off: return Answer(canCompose: false, chatReady: false, hint: MacLocalChatCopy.notStarted, fix: .startInkling)
         }
     }
@@ -241,6 +405,7 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
     private let system: String
     private let turns: [LocalChatHistory.Turn]
     private let maxTokens: Int
+    private let backgroundPass: Bool
     private var budget: Int
     private let onDelta: (String) -> Void
     private let onEnd: (Result<String, Failure>) -> Void
@@ -272,17 +437,29 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
     /// `onDelta` gets the whole reply so far each time more of it arrives; `onEnd` comes once, unless `cancel` was called.
     init(port: Int, model: String = ProcessInfo.processInfo.environment["VIOLET_NANO_MODEL"] ?? "flint",
          system: String = MacLocalChatCopy.instructions, turns: [LocalChatHistory.Turn], maxTokens: Int = 1024,
-         budget: Int = LocalChatHistory.budget, warmingVoice: @escaping () -> Bool = { false },
+         budget: Int = LocalChatHistory.budget, backgroundPass: Bool = false, warmingVoice: @escaping () -> Bool = { false },
          onDelta: @escaping (String) -> Void, onEnd: @escaping (Result<String, Failure>) -> Void) {
         self.port = port
         self.model = model
         self.system = system
         self.turns = turns
         self.maxTokens = maxTokens
+        self.backgroundPass = backgroundPass
         self.budget = budget
         self.warmingVoice = warmingVoice
         self.onDelta = onDelta
         self.onEnd = onEnd
+    }
+
+    // Wait before the first POST only. The normal turn owns cancellation, history and deduplication.
+    func startForPhone(gate: @escaping () -> MacLocalChatGate.Answer) {
+        guard !ended else { return }
+        let state = gate()
+        if state.chatReady { return start() }
+        guard state.starting else { return finish(.failure(.notRunning)) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.startForPhone(gate: gate)
+        }
     }
 
     func start() {
@@ -331,6 +508,12 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
         onEnd(result)
     }
 
+    // Local prompts must never follow a redirect off loopback.
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
     // MARK: URLSessionDataDelegate
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -371,7 +554,12 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard !ended, task === self.task else { return }
-        if let error = error as? URLError, error.code == .cancelled { return }
+        if !backgroundPass, let error = error as? URLError, error.code == .cancelled { return }
+        // Background work never retries against a foreground turn or
+        // accepts a partial stream as a committed checkpoint.
+        if backgroundPass && (status != 200 || error != nil || streamError != nil || !sawEnd) {
+            return finish(.failure(status == 429 || status == 503 ? .busy : .stopped))
+        }
         if status == 200, error == nil, streamError == nil {
             let rest = cleaner.finish()
             if !rest.isEmpty { words += rest; onDelta(words) }

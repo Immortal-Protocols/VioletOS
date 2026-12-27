@@ -9,7 +9,7 @@ struct AgentScreen: View {
     let actions: ConversationActions
     /// what is being written: held, not observed, so a keystroke redraws the composer and not the conversation
     let draft: DraftStore
-    var newChat: (() -> Void)? = nil
+    var searchTarget: ConversationJump? = nil
     /// take a mission on: a chat starts with it
     var takeOn: (Mission) -> Void = { _ in }
 
@@ -36,8 +36,6 @@ struct AgentScreen: View {
     @State private var sendFeedback: String?
     @State private var revealed: String?
     @StateObject private var dictation = Dictation()
-    /// one voice chat for the window: a first line said on New chat makes the chat, and the page that shows it is a
-    /// new view (`.id(chats.since)`); a voice chat of the view's own would be left behind with the old page
     @ObservedObject private var voice = VoiceChat.shared
     /// the agent's one ring: thinking, speaking and resting are the same ring
     @State private var presence = RingEngine()
@@ -54,6 +52,8 @@ struct AgentScreen: View {
     /// a page of earlier items is going in above what you read: for that pass what is below it stays where it is
     @State private var growingAbove = false
     @State private var scrollingHistory = false
+    private struct HistoryRequest: Identifiable { let id: String }
+    @State private var historyRequest: HistoryRequest?
 
     private var home: Bool { state.items.isEmpty && !speaking }
 
@@ -69,6 +69,11 @@ struct AgentScreen: View {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: home)
         }
         .background(Violet.ground)
+        .sheet(item: $historyRequest) { request in
+            if let load = actions.historyVersions, let restore = actions.restoreProjectSources {
+                ProjectHistoryView(buildID: request.id, load: load, restore: restore)
+            }
+        }
         .overlayPreferenceValue(AttachmentTarget.self) { target in
             if let target { AttachmentChoices(target: target) }
         }
@@ -236,6 +241,19 @@ struct AgentScreen: View {
         geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 36
     }
 
+    // A restored single page can measure selectable replies directly. Avoid the
+    // lazy stack's repeated height estimates while the window finds its size.
+    // Measure the displayed slice. Lazy height estimates can leave the latest page
+    // blank during live speech updates. Expanded history still needs lazy layout.
+    @ViewBuilder
+    private func historyStack<Rows: View>(count: Int, @ViewBuilder rows: () -> Rows) -> some View {
+        if ChatWindow.start(count: count, pages: 1) == 0 {
+            VStack(alignment: .leading, spacing: 22, content: rows)
+        } else {
+            LazyVStack(alignment: .leading, spacing: 22, content: rows)
+        }
+    }
+
     private func threadView(width: CGFloat) -> some View {
         // worked out once for this pass, not again for every row
         let ringAt = state.readOnly ? nil : self.ringAt
@@ -246,8 +264,13 @@ struct AgentScreen: View {
         let lastAsk = state.items.last(where: { Self.isUserMessage($0) })?.at
         // a long chat is drawn from its latest items; the earlier ones come when asked for (or when a chapter is)
         let first = ChatWindow.first(held: top, count: state.items.count)
+        let glideToEnd = ChatWindow.animateJump(first: first, count: state.items.count)
         return ScrollViewReader { proxy in
-            let _ = hands.end = { withAnimation(Violet.glide) { proxy.scrollTo("end", anchor: .bottom) } }
+            let _ = hands.end = {
+                withAnimation(glideToEnd ? Violet.glide : nil) {
+                    proxy.scrollTo("end", anchor: .bottom)
+                }
+            }
             VStack(spacing: 0) {
                 // a mission's card stays at the top, under the bar, while the conversation scrolls under it
                 if let mission = state.mission {
@@ -277,7 +300,7 @@ struct AgentScreen: View {
                     }
                 }
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
+                    historyStack(count: state.items.count - first) {
                         if first > 0 {
                             Button("Show earlier") { showEarlier(above: state.items[first].id, proxy) }
                                 .buttonStyle(Pill())
@@ -351,7 +374,7 @@ struct AgentScreen: View {
                     if !atEnd {
                         BackToLatestKey(working: agentWorking) {
                             atEnd = true
-                            withAnimation(Violet.glide) { proxy.scrollTo("end", anchor: .bottom) }
+                            hands.end()
                         }
                             .padding(.bottom, 12)
                             .transition(.scale(scale: 0.7).combined(with: .opacity))
@@ -394,7 +417,6 @@ struct AgentScreen: View {
                         HStack(spacing: 10) {
                             Text("An earlier chat.").font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
                             Spacer()
-                            if let newChat { Button("New chat", action: newChat).buttonStyle(Pill(kind: .dark)) }
                         }
                         .padding(.horizontal, textInset)
                         .frame(height: 52)
@@ -423,6 +445,11 @@ struct AgentScreen: View {
                 .frame(maxWidth: Violet.column)
                 .padding(.horizontal, Self.composerMargin(width))
                 .frame(maxWidth: .infinity)
+            }
+            .onChange(of: searchTarget) { _, target in
+                guard let target else { return }
+                atEnd = false
+                jump(to: target.messageID, proxy)
             }
             // the chapters of the chat: a line for each thing you asked; hover to read them, click to go there
             .overlay(alignment: .trailing) {
@@ -472,15 +499,22 @@ struct AgentScreen: View {
 
     /// Goes to one of your messages. One from before what is drawn is drawn first, with all that came after it.
     private func jump(to id: String, _ proxy: ScrollViewProxy) {
+        guard let i = state.items.firstIndex(where: { $0.id == id }) else { return }
+        let count = state.items.count
+        let first = ChatWindow.first(held: top, count: count)
+        let start = i < first ? ChatWindow.start(count: count, pages: ChatWindow.pages(toShow: i, count: count)) : first
+        let glide = ChatWindow.animateJump(first: start, count: count)
         let go = {
-            withAnimation(Violet.glide) { proxy.scrollTo(id, anchor: .top) }
+            // Leave room for variable-height rows to settle below the top fade, as in Show earlier.
+            withAnimation(glide ? Violet.glide : nil) {
+                proxy.scrollTo(id, anchor: glide ? .top : UnitPoint(x: 0.5, y: 0.17))
+            }
             growingAbove = false
         }
-        guard let i = state.items.firstIndex(where: { $0.id == id }),
-              i < ChatWindow.first(held: top, count: state.items.count) else { return go() }
+        guard start < first else { return go() }
         folding?.cancel()
         growingAbove = true
-        top = ChatWindow.start(count: state.items.count, pages: ChatWindow.pages(toShow: i, count: state.items.count))
+        top = start
         // (its row exists after this pass)
         DispatchQueue.main.async(execute: go)
     }
@@ -516,6 +550,7 @@ struct AgentScreen: View {
         hands.keep = { draft.text = $0 }
         hands.takeOn = takeOn
         hands.focusDraft = { focused = true }
+        hands.history = { historyRequest = HistoryRequest(id: $0) }
         hands.browse = { id, page in missionPages[id] = page }
         return hands
     }
@@ -560,7 +595,22 @@ struct AgentScreen: View {
     // MARK: composer
 
     private var composer: some View {
-        Composer(state: state, acceptsDraftWhileStarting: !state.readOnly, draft: draft, focused: $focused, dictation: dictation, voice: voice, files: $files,
+        VStack(alignment: .leading, spacing: 8) {
+            if !state.readOnly, let title = state.editingBuildTitle {
+                HStack(spacing: 8) {
+                    Label("Editing \(title)", systemImage: "pencil")
+                        .lineLimit(1)
+                        .accessibilityIdentifier("composer.editing_project")
+                    Spacer()
+                    Button("Cancel", action: actions.cancelBuildEdit)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("composer.cancel_edit")
+                }
+                .font(Violet.text(12.5))
+                .foregroundStyle(Violet.inkSoft)
+                .padding(.horizontal, 12)
+            }
+            Composer(state: state, acceptsDraftWhileStarting: !state.readOnly, draft: draft, focused: $focused, dictation: dictation, voice: voice, files: $files,
                  send: send, queue: queueIt, pickModel: actions.pickModel, addModel: actions.addModel, toggleDictation: {
                      withAnimation(Violet.spring) {
                          if dictation.listening {
@@ -571,7 +621,8 @@ struct AgentScreen: View {
                          }
                      }
                  }, stop: actions.stop, fileNote: actions.attach == nil ? nil : ChatLock.hint, takeUp: actions.takeUp)
-            .matchedGeometryEffect(id: "composer", in: space)
+        }
+        .matchedGeometryEffect(id: "composer", in: space)
     }
 
     /// the latest reply, which can be tried again
@@ -602,6 +653,7 @@ struct AgentScreen: View {
     }
 
     private func sendNow(_ text: String, images: [String] = []) -> Bool {
+        guard draft.isCurrent else { return false }
         let accepted = images.isEmpty ? actions.send(text) : actions.sendImages?(text, images) ?? actions.send(text)
         guard accepted else { return false }
         sendFeedback = nil
@@ -610,6 +662,7 @@ struct AgentScreen: View {
     }
 
     private func send() {
+        guard draft.isCurrent else { return }
         let previous = state.items.last.flatMap { MissionPage(id: $0.id) }
         if requestMissions != nil, files.isEmpty, !state.readOnly,
            let selected = MissionCatalog.shared.selection(draft.text, after: previous, browsing: state.items.last.flatMap { missionPages[$0.id] }) {
@@ -630,6 +683,7 @@ struct AgentScreen: View {
         deliver { sendNow($0, images: images(in: $1)) }
     }
     private func queueIt() {
+        guard draft.isCurrent else { return }
         deliver { text, sent in
             let images = images(in: sent)
             if !images.isEmpty, let queueImages = actions.queueImages { queueImages(text, images) }
@@ -697,6 +751,7 @@ private final class RowHands {
     /// takes on a mission chosen from a page of them
     var takeOn: (Mission) -> Void = { _ in }
     var focusDraft: () -> Void = {}
+    var history: (String) -> Void = { _ in }
     /// the page of mission choices a row is on
     var browse: (String, Int?) -> Void = { _, _ in }
 }
@@ -767,7 +822,8 @@ private struct ItemRow: View, Equatable {
                      placeKey: { hands.actions.placeKey(id, $0) },
                      share: { GitHubShares.shared.ask(build) },
                      open: build.appName.map { name in { hands.actions.openApp(name, build.deviceID) } },
-                     change: { hands.focusDraft() })
+                     change: { if hands.actions.changeBuild(id) { hands.focusDraft() } },
+                     history: hands.actions.historyVersions != nil && hands.actions.restoreProjectSources != nil ? { hands.history(id) } : nil)
                 .padding(.leading, textInset)
                 .transition(.opacity)
         case .plan:
@@ -775,7 +831,11 @@ private struct ItemRow: View, Equatable {
                 .padding(.horizontal, textInset)
                 .transition(.opacity)
         case .proposal(let title, let brief):
-            ProposalCard(title: title, brief: brief, build: canBuild ? { hands.actions.build?($0, $1) } : nil,
+            ProposalCard(title: title, brief: brief, delivery: id.hasSuffix("-delivery"), build: canBuild ? { title, brief in
+                if let exact = hands.actions.buildProposal { return exact(id, item.destination) }
+                guard item.destination == nil else { return false }
+                hands.actions.build?(title, brief); return true
+            } : nil,
                          pair: { hands.actions.pair() }, ask: { if !hands.actions.send($0) { hands.keep($0) } })
                 .padding(.leading, textInset)
                 .transition(.resolve)
@@ -1299,7 +1359,11 @@ struct ReviewedAppSend {
     var titleText: String { "Send \(title) to \(phoneName)?" }
     var actionTitle: String { online ? "Send" : "Send when connected" }
     var detail: String {
-        online ? "Your phone will show this app for installation." : "This app will be sent when \(phoneName) reconnects."
+        guard online else { return "This app will be sent when \(phoneName) reconnects." }
+        if AppDelegate.shared.receivingAutoApps(for: phoneKey) == true {
+            return "\(phoneName) will install this app automatically."
+        }
+        return "Your phone will show this app for installation."
     }
 
     func send(done: @escaping (Bool, String) -> Void) {
@@ -1433,6 +1497,7 @@ private struct BuildRow: View {
     var open: (() -> Void)? = nil
     /// puts the cursor in this chat's composer, to say what to change (a chat never opens App Studio)
     var change: () -> Void = {}
+    var history: (() -> Void)?
     @Environment(\.showPhone) private var showPhone
     /// read when the code is opened, not watched: a card is not drawn again for what the host does
     private var host: HostModel { AppDelegate.shared }
@@ -1498,6 +1563,10 @@ private struct BuildRow: View {
                         Menu {
                             Button(BuildCardActions.Key.change.rawValue, action: change)
                                 .accessibilityIdentifier("chat.build.\(id).change")
+                            if let history {
+                                Button("History", action: history)
+                                    .accessibilityIdentifier("chat.build.\(id).history")
+                            }
                             GitHubPublicationActions(build: build, share: share)
                             ShareWithFriend(build: build)
                         } label: { Label("More", systemImage: "ellipsis") }
@@ -1853,7 +1922,8 @@ private struct ChapterRail: View, Equatable {
 private struct ProposalCard: View {
     let title: String
     let brief: String
-    let build: ((String, String) -> Void)?
+    let delivery: Bool
+    let build: ((String, String) -> Bool)?
     let pair: () -> Void
     let ask: (String) -> Void
     @Environment(\.showPhone) private var showPhone
@@ -1871,8 +1941,8 @@ private struct ProposalCard: View {
                     AgentRing(mode: .load).frame(width: 18, height: 18)
                     Text("Building it").font(Violet.text(13.5)).foregroundStyle(Violet.ink)
                 } else if let build {
-                    Button { withAnimation(Violet.spring) { started = true }; build(title, brief); showPhone() } label: {
-                        Label("Build it", systemImage: "hammer")
+                    Button { if build(title, brief) { withAnimation(Violet.spring) { started = true }; showPhone() } } label: {
+                        Label(delivery ? "Send" : "Build it", systemImage: delivery ? "paperplane" : "hammer")
                     }
                     .buttonStyle(Pill(kind: .dark, height: 34))
                 } else {
@@ -2088,5 +2158,81 @@ struct BuildDetails: View {
                 }
             }.font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
         }
+    }
+}
+
+/// A new request for the same message must still scroll back to it.
+struct ConversationJump: Equatable {
+    let messageID: String
+    private let request = UUID()
+}
+
+/// Local-only lookup in the displayed timeline. The model never receives a search query.
+struct ConversationSearch: View {
+    let items: [ConversationItem]
+    let select: (String) -> Void
+    @State private var query = ""
+    @FocusState private var editing: Bool
+
+    private struct Hit: Identifiable {
+        let id: String
+        let author: String
+        let excerpt: String
+        let date: Date
+    }
+
+    private var matches: [Hit] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return [] }
+        var results = [Hit]()
+        for item in items.reversed() {
+            guard case .message(let user, let text, _, _) = item.kind,
+                  let found = text.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) else { continue }
+            let start = text.index(found.lowerBound, offsetBy: -36, limitedBy: text.startIndex) ?? text.startIndex
+            let excerpt = (start == text.startIndex ? "" : "…") + String(text[start...].prefix(155))
+            results.append(Hit(id: item.id, author: user ? "You" : "Violet", excerpt: excerpt, date: item.at))
+            if results.count == 50 { break }
+        }
+        return results
+    }
+
+    var body: some View {
+        let hits = matches
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("Find in conversation", text: $query)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("chat.find.input")
+                .focused($editing)
+                .onSubmit { if let first = hits.first { select(first.id) } }
+            if hits.isEmpty {
+                if !query.isEmpty { Text("No matching messages").foregroundStyle(.secondary) }
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(hits) { hit in
+                            Button { select(hit.id) } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(hit.author).fontWeight(.medium)
+                                        Spacer()
+                                        Text(hit.date, style: .date).foregroundStyle(.secondary)
+                                    }.font(.caption)
+                                    Text(hit.excerpt).lineLimit(3).multilineTextAlignment(.leading)
+                                }
+                                .padding(.vertical, 9)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Divider()
+                        }
+                    }
+                }
+                .frame(height: min(340, CGFloat(hits.count) * 88))
+                if hits.count == 50 { Text("Showing the 50 most recent matches").font(.caption) }
+            }
+        }
+        .padding(14)
+        .frame(width: 344)
+        .onAppear { editing = true }
     }
 }

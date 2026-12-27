@@ -117,6 +117,7 @@ class Type:
         self.making: list[tuple[str, int, int]] = []    # (file, start, end) of code that runs to make one
         self.members: dict[str, list[tuple[str, int, int]]] = {}
         self.singleton = False
+        self.first_labels: dict[tuple[str, int, int], str | None] = {}
 
 
 def read_types(texts: dict[str, str]) -> dict[str, Type]:
@@ -177,7 +178,12 @@ def read_types(texts: dict[str, str]) -> dict[str, Type]:
                             continue
                         if brace >= 0:
                             stop = close_of(text, brace)
-                            t.members.setdefault(member.group(1) or member.group(2), []).append((file, brace, stop))
+                            span = (file, brace, stop)
+                            t.members.setdefault(member.group(1) or member.group(2), []).append(span)
+                            if member.group(1):
+                                argument = re.search(r"\(\s*([A-Za-z_]\w*)", text[member.end():brace])
+                                label = argument.group(1) if argument else None
+                                t.first_labels[span] = None if label == "_" else label
                             k = stop
                             continue
                 k += 1
@@ -212,10 +218,14 @@ def reads(texts: dict[str, str], t: Type) -> dict[str, str]:
                 found.setdefault(m.group(1), f"{file}:{text.count(chr(10), 0, m.start()) + 1}")
         body = text[start:end]
         for name, spans in t.members.items():
-            for m in re.finditer(rf"(?<![\w.]){re.escape(name)}\b|\bself\.{re.escape(name)}\b", body):
+            for m in re.finditer(rf"(?:(?<![\w.]){re.escape(name)}\b|\bself\.{re.escape(name)}\b)(?!\s*:)", body):
                 if not deferred(text, start, start + m.start()):
-                    todo.extend(spans)
-                    break
+                    # Overloads can run different code: place(of:) is not place(_:folder:built:).
+                    call = re.match(r"\s*\(\s*(?:([A-Za-z_]\w*)\s*:)?", body[m.end():])
+                    local = re.search(rf"\b(?:let|var)\s+{re.escape(name)}\b", body[:m.end()])
+                    todo.extend(span for span in spans if span not in t.first_labels
+                                or (call is None and local is None)
+                                or (call is not None and t.first_labels[span] == call.group(1)))
     return found
 
 
@@ -292,6 +302,8 @@ class SingletonStart(unittest.TestCase):
             "in a stored property": "final class A { static let shared = A()\n let home = AppDelegate.shared.home\n init() {} }",
             "through its own method": "final class A { static let shared = A()\n init() { load() }\n func load() { _ = AppDelegate.shared } }",
             "through its own property": "final class A { static let shared = A()\n init() { _ = place }\n var place: Int { AppDelegate.shared.n } }",
+            "through a method reference": "final class A { static let shared = A()\n init() { let callback = load; callback() }\n func load() { _ = AppDelegate.shared } }",
+            "through a labeled method": "final class A { static let shared = A()\n init() { load(of: 1) }\n func load(of value: Int) { _ = AppDelegate.shared } }",
             "in an extension": "final class A { static let shared = A()\n init() { load() } }\nextension A { func load() { _ = AppDelegate.shared } }",
             "made on first use": "final class A { static let shared = A()\n lazy var tools = Tools(home: AppDelegate.shared.home)\n init() { _ = tools } }",
             "another static": "enum Paths { static let chat = AppDelegate.shared.support }",
@@ -308,6 +320,9 @@ class SingletonStart(unittest.TestCase):
             "a task": "final class A { static let shared = A()\n init() { Task { @MainActor in _ = AppDelegate.shared } } }",
             "the next main turn": "final class A { static let shared = A()\n init() { DispatchQueue.main.async { [weak self] in _ = AppDelegate.shared } } }",
             "a method init does not call": "final class A { static let shared = A()\n init() {}\n func later() { _ = AppDelegate.shared } }",
+            "a local sharing a method name": "final class A { static let shared = A()\n init() { let load = 1; Other.accept(load) }\n func load() { _ = AppDelegate.shared } }",
+            "a different overload": "final class A { static let shared = A()\n init() { load(of: 1) }\n func load(of value: Int) {}\n func load(_ value: Int) { _ = AppDelegate.shared } }",
+            "an argument label": "final class A { static let shared = A()\n init() { Other.accept(load: 1) }\n func load() { _ = AppDelegate.shared } }",
             "a comment or a string": 'final class A { static let shared = A()\n init() { log("AppDelegate.shared") /* AppDelegate.shared */ } }',
         }
         for what, source in allowed.items():

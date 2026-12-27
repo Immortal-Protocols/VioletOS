@@ -165,21 +165,160 @@ struct ModelsStateWord: View {
     }
 }
 
-/// The ChatGPT account: connected, or the key that connects it. It is an account, not a model on this Mac,
-/// so it stands in a section of its own.
+/// Masked one-time authentication code entry shown only when the user opts in during Claude Code browser sign-in.
+/// Clears the local text state immediately on submit, cancel, or disappear and never logs or persists the code.
+struct ClaudeAuthCodeEntry: View {
+    let submit: (String) -> Bool
+    @State private var expanded = false
+    @State private var code = ""
+
+    private var trimmed: String { code.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func send() {
+        let value = trimmed
+        guard !value.isEmpty else { return }
+        _ = submit(value)
+        code = ""
+        expanded = false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if expanded {
+                HStack(spacing: 8) {
+                    SecureField("Paste authentication code", text: $code)
+                        .textFieldStyle(.roundedBorder)
+                        .font(Violet.text(12.5))
+                        .onSubmit { send() }
+                        .accessibilityLabel("Claude Code authentication code")
+                    Button("Submit", action: send)
+                        .buttonStyle(Pill(kind: .dark, height: 28))
+                        .disabled(trimmed.isEmpty)
+                    Button("Hide") {
+                        code = ""
+                        expanded = false
+                    }
+                    .buttonStyle(.plain)
+                    .font(Violet.text(12))
+                    .foregroundStyle(Violet.inkSoft)
+                }
+            } else {
+                Button("Browser showed a code? Paste it here") {
+                    expanded = true
+                }
+                .buttonStyle(.plain)
+                .font(Violet.text(12))
+                .foregroundStyle(Violet.inkSoft)
+                .underline()
+                .accessibilityHint("Opens a masked field to finish Claude Code sign-in with an authentication code")
+            }
+        }
+        .onDisappear {
+            code = ""
+            expanded = false
+        }
+    }
+}
+
+/// A cloud account row (ChatGPT, Claude Code, or Google Antigravity): connected, or the key that connects it.
 struct ModelsAccountRow: View {
+    var title: String = "ChatGPT"
+    var subtitle: String = "Harder questions and app builds, on your ChatGPT plan"
+    var subtitleIsProblem: Bool = false
+    let connected: Bool
+    var signingIn: Bool = false
+    var isDefault: Bool = false
+    var makeDefault: (() -> Void)? = nil
+    let connect: (() -> Void)?
+    var cancelSignIn: (() -> Void)? = nil
+    var acceptsCode: Bool = false
+    var submitCode: ((String) -> Bool)? = nil
+    var installTitle: String = "Install"
+    var installHint: String? = nil
+    var install: (() -> Void)? = nil
+    var signOut: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(Violet.text(15).weight(.medium))
+                        .foregroundStyle(Violet.ink)
+                    Text(subtitle)
+                        .font(Violet.text(13))
+                        .foregroundStyle(subtitleIsProblem ? Violet.problemInk : Violet.inkSoft)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(title), \(subtitle.lowercased())")
+                .accessibilityValue(connected ? (isDefault ? "Connected, default" : "Connected") : (signingIn ? "Signing in" : "Not connected"))
+
+                if connected {
+                    ModelsStateWord(text: isDefault ? "Default" : "Connected", ready: true)
+                        .accessibilityHidden(true)
+                    if !isDefault, let makeDefault {
+                        Button("Set default", action: makeDefault)
+                            .buttonStyle(Pill(kind: .raised, height: 28))
+                            .fixedSize()
+                            .accessibilityLabel("Set \(title) as default cloud agent")
+                    }
+                    if let signOut {
+                        Button("Sign out", action: signOut)
+                            .buttonStyle(Pill(kind: .raised, height: 28))
+                            .fixedSize()
+                            .accessibilityLabel("Sign out of \(title)")
+                    }
+                } else if signingIn {
+                    AgentRing(mode: .load).frame(width: 14, height: 14)
+                    if let cancelSignIn {
+                        Button("Cancel", action: cancelSignIn)
+                            .buttonStyle(Pill(kind: .raised, height: 28))
+                            .fixedSize()
+                            .accessibilityLabel("Cancel \(title) sign-in")
+                    }
+                } else if connect == nil, let install {
+                    Button(installTitle, action: install)
+                        .buttonStyle(Pill(kind: .dark, height: 28))
+                        .fixedSize()
+                        .accessibilityLabel("\(installTitle) \(title)")
+                        .accessibilityHint(installHint ?? "Opens the \(title) installation instructions in your browser")
+                } else {
+                    Button("Connect") { connect?() }
+                        .buttonStyle(Pill(kind: .dark, height: 28))
+                        .fixedSize()
+                        .disabled(connect == nil)
+                        .accessibilityLabel("Connect \(title)")
+                        .accessibilityHint("Signs in with your \(title) account")
+                }
+            }
+            if !connected, signingIn, acceptsCode, let submitCode {
+                ClaudeAuthCodeEntry(submit: submitCode)
+            }
+        }
+        .padding(.horizontal, ModelsLayout.inset)
+        .padding(.vertical, 11)
+        .frame(minHeight: 56)
+        .modelsTile()
+    }
+}
+
+struct ChatGPTAccountRow: View {
     // The phone connection and the Mac profile's ChatGPT login are independent.
     // Both surfaces observe the same owner, including its active browser handoff.
     @ObservedObject private var chat = MacChat.shared
+    @ObservedObject private var host = AppDelegate.shared
     @State private var confirming = false
     @AppStorage("chatGPT.wasConnected") private var wasConnected = false
     var inPhone = false
 
     private var preview: Bool { PreviewScreen.requested != nil }
-    private var connected: Bool { preview || chat.status == .ready }
-    private var waiting: Bool { chat.signInPhase == .waiting }
+    private var connected: Bool { preview || host.codexConnected || (chat.cloudProvider == .codex && chat.status == .ready) }
+    private var waiting: Bool { chat.cloudProvider == .codex && chat.signInPhase == .waiting }
     private var status: String {
         if preview { return "Connected" }
+        if chat.cloudProvider != .codex { return connected ? "Connected" : "Not connected" }
         if chat.signingOut { return "Disconnecting…" }
         if waiting { return "Waiting for your browser" }
         switch chat.status {
@@ -192,6 +331,7 @@ struct ModelsAccountRow: View {
 
     private var explanation: String {
         if preview { return "you@example.com" }
+        if chat.cloudProvider != .codex { return connected ? "Connected on this Mac" : "Use your ChatGPT plan for chat and app builds on this Mac." }
         if let issue = chat.signInProblem { return issue }
         if waiting { return "Finish signing in in your browser, then come back here." }
         if case .failed(let reason) = chat.status { return reason }
@@ -218,7 +358,7 @@ struct ModelsAccountRow: View {
                         .disabled(chat.signingOut || preview)
                         .accessibilityIdentifier("account.disconnect")
                         .confirmationDialog("Disconnect ChatGPT for this Mac and its paired phones?", isPresented: $confirming, titleVisibility: .visible) {
-                            Button("Disconnect", role: .destructive, action: chat.signOut)
+                            Button("Disconnect", role: .destructive, action: { chat.setCloudProvider(.codex); chat.signOut() })
                             Button("Cancel", role: .cancel) {}
                         } message: {
                             Text("Active ChatGPT replies will stop. Your chats and local models stay here.")
@@ -234,6 +374,7 @@ struct ModelsAccountRow: View {
                 ProgressView().controlSize(.small)
             } else if !connected {
                 Button(chat.signInPhase == .failed ? "Try again" : wasConnected ? "Reconnect" : "Connect ChatGPT") {
+                    chat.setCloudProvider(.codex)
                     chat.signIn()
                 }.buttonStyle(Pill(kind: .dark, height: 34))
                     .accessibilityIdentifier(inPhone ? "phone_details.signin_chatgpt" : "models.connect_chatgpt")
@@ -244,11 +385,11 @@ struct ModelsAccountRow: View {
         .modelsTile()
         .onAppear {
             if connected && !preview { wasConnected = true }
-            if chat.status == .off, PreviewScreen.requested == nil { chat.start() }
+            if chat.cloudProvider == .codex, chat.status == .off, PreviewScreen.requested == nil { chat.start() }
         }
         .onChange(of: chat.status) { _, status in
             if status == .ready { wasConnected = true }
-            if status == .off, PreviewScreen.requested == nil { chat.start() }
+            if chat.cloudProvider == .codex, status == .off, PreviewScreen.requested == nil { chat.start() }
         }
     }
 }
@@ -269,18 +410,41 @@ private struct ModelRowView: View {
     @State private var hoveredPart: String?
     /// the Remove key the keyboard is on: the row's id, or a part's
     @FocusState private var focusedRemove: String?
+    @AppStorage(AppBuilderChoice.preferenceKey, store: AgentIsolation.defaults) private var localBuilds = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var showsBuilderSwitch: Bool { item.id == "local-builder" && actions.canChooseBuilder }
+
+    private var rowFace: ModelRowFace {
+        guard showsBuilderSwitch else { return item.face(actions) }
+        let line: String
+        if !localBuilds { line = "New builds go to \(actions.defaultCloudName)" }
+        else if item.action == .installInkling { line = "Install Inkling 2 Mini to build locally" }
+        else if item.state == .unavailable { line = "Check Inkling 2 Mini to build locally" }
+        else { line = "New builds use Inkling 2 Mini on this Mac" }
+        return ModelRowFace(line: line, spoken: line)
+    }
+
     var body: some View {
-        let face = item.face(actions)
+        let face = rowFace
         let removal = item.removal(actions)
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .center, spacing: 12) {
                 words(face, removal)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                slot(face)
-                    .fixedSize(horizontal: true, vertical: false)
+                if !compact, !item.resourceTexts.isEmpty {
+                    resources
+                }
+                if showsBuilderSwitch {
+                    Toggle("Local App Builder", isOn: $localBuilds)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .help("Use Inkling 2 Mini for new app builds on this Mac. Chat stays on your selected assistant.")
+                        .onChange(of: localBuilds) { _, _ in actions.onRefresh() }
+                } else {
+                    slot(face)
+                }
             }
             if face.lineIsProblem, let line = face.line {
                 Text(line)
@@ -674,6 +838,8 @@ struct AgentModelDetailsView: View {
                 onResumeInstall: model.resumeInstall,
                 onRetryInstall: model.retryInstall,
                 onStartModel: model.startModel,
+                canChooseBuilder: !AppDelegate.shared.isLocalOnlyMode && (model.codexSignIn == .signedIn || model.claudeSignIn == .signedIn || model.antigravitySignIn == .signedIn),
+                defaultCloudName: AppDelegate.shared.effectiveCloudProvider.displayName,
                 onRefresh: { model.refreshLocalModels(forceProbe: true) },
                 onRemoveModel: model.removeModel,
                 canRemoveModel: model.canRemoveModel,
@@ -717,6 +883,8 @@ struct HostLocalModelsView: View {
                 onResumeInstall: host.resumeInstall,
                 onRetryInstall: host.retryInstall,
                 onStartModel: host.startModel,
+                canChooseBuilder: !host.isLocalOnlyMode && (host.codexConnected || host.claudeSignIn == .signedIn || host.antigravitySignIn == .signedIn),
+                defaultCloudName: host.effectiveCloudProvider.displayName,
                 onRefresh: { host.refreshLocalModels(forceProbe: true) },
                 onRemoveModel: host.removeModel,
                 canRemoveModel: host.canRemoveModel,

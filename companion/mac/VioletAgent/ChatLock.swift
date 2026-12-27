@@ -27,6 +27,13 @@ struct ChatFolders: Equatable {
 
     var temporary: URL { scratch.appendingPathComponent(".tmp", isDirectory: true) }
 
+    /// Each mod keeps its own source after another project is opened in the same conversation.
+    func projectWorkspace(_ id: String) -> URL? {
+        guard !id.isEmpty, id.count <= 80,
+              id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else { return nil }
+        return scratch.appendingPathComponent("projects", isDirectory: true).appendingPathComponent(id, isDirectory: true)
+    }
+
     /// Makes the folders the app owns. One that is not a plain folder (a link put in its place) is removed first.
     func prepare() throws {
         for folder in [attachments, screenshots, scratch, temporary] { try Self.makePlain(folder) }
@@ -389,7 +396,7 @@ struct ChatFiles {
 
     /// Copies each file into the folder under its own name (a second file of the same name gets a number) and
     /// answers with the copies, in order. All of them, or none.
-    func add(_ urls: [URL], limit: Int64 = ChatFiles.limit) -> Result<[URL], Failure> {
+    func add(_ urls: [URL], limit: Int64 = ChatFiles.limit, avoiding reserved: URL? = nil) -> Result<[URL], Failure> {
         let fm = FileManager.default
         do { try ChatFolders.makePlain(folder) } catch { return .failure(.folder) }
         let home = ChatLock.real(folder)
@@ -398,7 +405,11 @@ struct ChatFiles {
             let name = url.lastPathComponent
             let source = URL(fileURLWithPath: ChatLock.real(url))
             // a file added before is already here: the message names it again
-            if source.deletingLastPathComponent().path == home, fm.isReadableFile(atPath: source.path) {
+            if source.deletingLastPathComponent().path == home, !copies.contains(source),
+               reserved.map({ (try? fm.attributesOfItem(atPath: $0.appendingPathComponent(name).path)) == nil }) ?? true,
+               let attrs = try? fm.attributesOfItem(atPath: source.path),
+               attrs[.type] as? FileAttributeType == .typeRegular,
+               let size = attrs[.size] as? NSNumber, size.int64Value <= limit, fm.isReadableFile(atPath: source.path) {
                 copies.append(source)
                 continue
             }
@@ -409,7 +420,7 @@ struct ChatFiles {
             } else {
                 failure = .unreadable(name)
             }
-            let target = failure == nil ? unused(Self.safeName(name), in: home) : nil
+            let target = failure == nil ? unused(Self.safeName(name), in: home, avoiding: reserved) : nil
             if let target, (try? fm.copyItem(at: source, to: target)) != nil {
                 try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
                 copies.append(target)
@@ -450,13 +461,14 @@ struct ChatFiles {
     func clear() { try? FileManager.default.removeItem(at: folder) }
 
     /// A name no file in the folder has yet, directly in the folder.
-    private func unused(_ name: String, in home: String) -> URL? {
+    private func unused(_ name: String, in home: String, avoiding reserved: URL? = nil) -> URL? {
         let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
         for n in 1...10_000 {
             let candidate = n == 1 ? name : base + " \(n)" + (ext.isEmpty ? "" : "." + ext)
             // (one component, directly in the folder)
             guard !candidate.contains("/"), candidate != ".", candidate != ".." else { return nil }
             let url = URL(fileURLWithPath: home + "/" + candidate)
+            if let reserved, (try? FileManager.default.attributesOfItem(atPath: reserved.appendingPathComponent(candidate).path)) != nil { continue }
             // (a link that leads nowhere is a name taken too)
             if (try? FileManager.default.attributesOfItem(atPath: url.path)) == nil { return url }
         }
@@ -478,5 +490,246 @@ struct ChatFiles {
         // (a numbered copy and the extension still fit in a file name of 255 bytes)
         while base.utf8.count > 180 { base.removeLast() }
         return ext.isEmpty || ext.utf8.count > 40 ? base : base + "." + ext
+    }
+}
+
+extension ChatFolders {
+    /// Owner storage is deliberately absent from prepare(), clear() and the provider's grants.
+    var general: URL { attachments.deletingLastPathComponent().appendingPathComponent("General", isDirectory: true) }
+    var generalFiles: ChatFiles { ChatFiles(folder: general) }
+}
+
+extension ChatFiles {
+    enum GeneralError: LocalizedError {
+        case chooseProject, selectFile, unsafe, tooLarge
+        var errorDescription: String? {
+            switch self {
+            case .chooseProject: return "Ask which project should receive this file. Use one confirmed project ID from app_source."
+            case .selectFile: return "Ask the owner to select the file or give its exact General filename."
+            case .unsafe: return "Couldn’t save this file safely. Existing files were preserved."
+            case .tooLarge: return "Choose a file up to 8 MB for project history."
+            }
+        }
+    }
+
+    // Reject links even in a missing directory's parents. Never repair a project path by deleting it.
+    private static func plain(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        var path = URL(fileURLWithPath: "/")
+        for part in url.standardizedFileURL.pathComponents.dropFirst() {
+            path.appendPathComponent(part)
+            if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path.path) {
+                let aliases = ["/var": "private/var", "/tmp": "private/tmp"]
+                if aliases[path.path] != target.trimmingCharacters(in: CharacterSet(charactersIn: "/")) { return false }
+            }
+        }
+        return true
+    }
+
+    private static func ensureDirectory(_ url: URL) throws {
+        guard plain(url) else { throw GeneralError.unsafe }
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+
+    /// The app supplies the root. A provider can supply bytes, never a host path to read.
+    func save(text: String, named name: String) throws -> URL {
+        try save(data: Data(text.utf8), named: name)
+    }
+
+    private func save(data: Data, named name: String) throws -> URL {
+        guard !name.isEmpty, name == Self.safeName(name), data.count <= Self.limit else { throw GeneralError.unsafe }
+        try Self.ensureDirectory(folder)
+        return try writeNew(data, name: name)
+    }
+
+    private static func directoryFD(_ url: URL) -> Int32 {
+        let path = url.standardizedFileURL.path
+        let physical = path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private" + path : path
+        return open(physical, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+    }
+
+    // Pin the directory for the entire write, including cleanup. A project can be edited concurrently.
+    private func writeNew(_ data: Data, name: String) throws -> URL {
+        let path = folder.standardizedFileURL.path
+        let directory = Self.directoryFD(folder)
+        guard directory >= 0 else { throw GeneralError.unsafe }
+        defer { close(directory) }
+        guard let url = unused(name, in: path) else { throw GeneralError.unsafe }
+        let leaf = url.lastPathComponent
+        let fd = openat(directory, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw GeneralError.unsafe }
+        let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try output.write(contentsOf: data)
+            try output.close()
+        } catch {
+            unlinkat(directory, leaf, 0)
+            throw error
+        }
+        return url
+    }
+
+    /// Preserve one private copy. Only a deliberately attached file gets a second, provider-readable copy.
+    func share(_ urls: [URL], staging: ChatFiles?) -> Result<[URL], Failure> {
+        guard !urls.isEmpty else { return .success([]) }
+        guard Self.plain(folder), staging.map({ Self.plain($0.folder) }) ?? true else { return .failure(.folder) }
+        let existing = Set(urls.map { ChatLock.real($0) })
+        let saved = add(urls, avoiding: staging?.folder)
+        guard let staging, case .success(let originals) = saved else { return saved }
+        let staged = staging.add(originals)
+        if case .success(let copies) = staged {
+            if copies.map(\.lastPathComponent) == originals.map(\.lastPathComponent) { return staged }
+            // A competing writer claimed the reserved name. Never point a message at a different asset.
+            staging.remove(copies)
+            remove(originals.filter { !existing.contains($0.path) })
+            return .failure(.folder)
+        }
+        remove(originals.filter { !existing.contains($0.path) })
+        return staged
+    }
+
+    /// Only the app resolves destination URLs. The tool never accepts a destination path.
+    func copyAsset(named name: String, to projects: [URL], within workspace: URL) throws -> URL {
+        guard projects.count == 1, let project = projects.first else { throw GeneralError.chooseProject }
+        guard name == Self.safeName(name), !name.isEmpty else { throw GeneralError.selectFile }
+        let source = folder.appendingPathComponent(name)
+        let fm = FileManager.default
+        guard Self.plain(source), let attrs = try? fm.attributesOfItem(atPath: source.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.referenceCount] as? NSNumber)?.intValue == 1,
+              let size = attrs[.size] as? NSNumber else { throw GeneralError.selectFile }
+        guard size.int64Value <= 8 * 1024 * 1024 else { throw GeneralError.tooLarge }
+        let destination = project.appendingPathComponent("assets", isDirectory: true)
+        guard project.standardizedFileURL.path.hasPrefix(workspace.standardizedFileURL.path + "/"),
+              Self.plain(destination),
+              (try? fm.attributesOfItem(atPath: project.path)[.type]) as? FileAttributeType == .typeDirectory else { throw GeneralError.unsafe }
+        let data = try Data(contentsOf: source)
+        guard data.count == size.intValue else { throw GeneralError.unsafe }
+        let parent = Self.directoryFD(project)
+        guard parent >= 0 else { throw GeneralError.unsafe }
+        defer { close(parent) }
+        guard mkdirat(parent, "assets", 0o700) == 0 || errno == EEXIST else { throw GeneralError.unsafe }
+        return try ChatFiles(folder: destination).writeNew(data, name: name)
+    }
+
+    /// Return only the destination words of this request. Neither an attachment
+    /// path nor a filename such as Radio.png can select a project called Radio.
+    func copyRequest(_ text: String, named name: String, staging: ChatFiles) throws -> String {
+        guard !name.isEmpty, name == Self.safeName(name) else { throw GeneralError.selectFile }
+        let parts = text.components(separatedBy: "Files added to this chat:\n")
+        let draft = parts[0].components(separatedBy: "Files on this Mac:\n")[0]
+        // Quotation marks delimit one selection, including its spaces. Remove
+        // whole spans before looking for unquoted names or project references.
+        let quotes = try NSRegularExpression(pattern: #""[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<![\p{L}\p{N}])'[^'\n]*'(?![\p{L}\p{N}])|`[^`\n]*`"#)
+        let start = #"(?<![^\s(\[,:])"#
+        let end = #"(?=$|[\s),;:!?\]]|\.(?:\s|$))"#
+        var words = draft
+        var selected = false
+        for match in quotes.matches(in: draft, range: NSRange(draft.startIndex..., in: draft)).reversed() {
+            guard let span = Range(match.range, in: words) else { throw GeneralError.selectFile }
+            if words[span].dropFirst().dropLast() == name {
+                let quoted = NSRegularExpression.escapedPattern(for: String(words[span]))
+                let standalone = try NSRegularExpression(pattern: start + quoted + end)
+                let options: NSRegularExpression.MatchingOptions = [.anchored, .withTransparentBounds, .withoutAnchoringBounds]
+                if standalone.firstMatch(in: draft, options: options, range: match.range) != nil { selected = true }
+            }
+            words.replaceSubrange(span, with: " ")
+        }
+
+        // Mask names independently of authorization. Even a case variant or
+        // a path can hide a shorter filename and must never name a project.
+        guard Self.plain(folder) else { throw GeneralError.selectFile }
+        var names: Set<String> = [name]
+        if FileManager.default.fileExists(atPath: folder.path) {
+            let local = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            // A case-insensitive volume may resolve a tool-supplied alias.
+            if !local.contains(name), local.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                throw GeneralError.selectFile
+            }
+            names.formUnion(local.filter { words.range(of: $0, options: .caseInsensitive) != nil })
+        }
+        let full = NSRange(words.startIndex..., in: words)
+        let escaped = NSRegularExpression.escapedPattern(for: name)
+        let token = try NSRegularExpression(pattern: start + escaped + end)
+        var exact = token.matches(in: words, range: full).map(\.range)
+        var masked = IndexSet()
+        for candidate in names {
+            let literal = NSRegularExpression.escapedPattern(for: candidate)
+            let mask = candidate.contains(where: { $0.isWhitespace }) ? literal :
+                #"(?<![\p{L}\p{N}_])"# + literal + #"(?![\p{L}\p{N}_])"#
+            let pattern = try NSRegularExpression(pattern: mask, options: .caseInsensitive)
+            for match in pattern.matches(in: words, range: full) {
+                let span = match.range
+                exact.removeAll { span.length > $0.length && NSIntersectionRange(span, $0).length > 0 }
+                masked.insert(integersIn: span.location..<NSMaxRange(span))
+            }
+        }
+        for range in masked.rangeView.reversed() {
+            guard let span = Range(NSRange(range), in: words) else { throw GeneralError.selectFile }
+            words.replaceSubrange(span, with: " ")
+        }
+        if selected || !exact.isEmpty { return words }
+        guard parts.count == 2 else { throw GeneralError.selectFile }
+        let paths = Set(parts[1].split(separator: "\n").map(String.init))
+        for directory in [staging.folder, folder] {
+            let file = directory.appendingPathComponent(name)
+            let physical = URL(fileURLWithPath: ChatLock.real(directory)).appendingPathComponent(name)
+            guard paths.contains("- " + file.path) || paths.contains("- " + physical.path), Self.plain(directory),
+                  (try? FileManager.default.attributesOfItem(atPath: file.path)[.type]) as? FileAttributeType == .typeRegular
+            else { continue }
+            return words
+        }
+        throw GeneralError.selectFile
+    }
+
+    /// A model-supplied UUID alone cannot disambiguate two projects the owner could mean.
+    /// File paths in a composer footer are not project choices.
+    static func selectedProject(_ id: UUID, in request: String,
+                                candidates: [(id: UUID, title: String, package: String)]) -> Bool {
+        let words = request.components(separatedBy: "Files added to this chat:\n")[0]
+        func mentions(_ value: String) -> Bool {
+            guard !value.isEmpty else { return false }
+            let pattern = #"(?<![\p{L}\p{N}_./-])"# + NSRegularExpression.escapedPattern(for: value)
+                + #"(?![\p{L}\p{N}_/-]|\.[\p{L}\p{N}_-])"#
+            return words.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        let exact = candidates.filter { mentions($0.id.uuidString) }
+        if !exact.isEmpty { return exact.count == 1 && exact[0].id == id }
+        let matches = candidates.filter { mentions($0.package) || mentions($0.title) }
+        return matches.count == 1 && matches[0].id == id
+    }
+
+    static var generalTool: [String: Any] {
+        ["type": "function", "name": "general_file",
+         "description": """
+         For an explicit request to create a loose file, save it in the owner's General folder with name and text or dataBase64.
+         Report the returned filename. Never save ordinary answers.
+         For an owner-selected file, copy by exact filename into one project's editable assets using projectID from app_source.
+         The same request must attach or name the exact file and identify the project by title, package or ID. Ask if uncertain. Never upload or guess.
+         """,
+         "inputSchema": ["type": "object", "properties": [
+            "action": ["type": "string", "enum": ["save", "copy"]], "name": ["type": "string"],
+            "text": ["type": "string"], "dataBase64": ["type": "string"], "projectID": ["type": "string"]
+         ], "required": ["action", "name"], "additionalProperties": false]]
+    }
+
+    func perform(_ args: [String: Any], copy: (String, UUID) throws -> URL) throws -> String {
+        guard let name = args["name"] as? String, !name.isEmpty, name == Self.safeName(name) else { throw GeneralError.selectFile }
+        switch args["action"] as? String {
+        case "save":
+            guard Set(args.keys).isSubset(of: ["action", "name", "text", "dataBase64"]) else { throw GeneralError.unsafe }
+            let saved: URL
+            if let text = args["text"] as? String, args["dataBase64"] == nil {
+                saved = try save(text: text, named: name)
+            } else if let raw = args["dataBase64"] as? String, args["text"] == nil, let data = Data(base64Encoded: raw) {
+                saved = try save(data: data, named: name)
+            } else { throw GeneralError.unsafe }
+            return "Saved locally in General as " + saved.lastPathComponent
+        case "copy":
+            guard Set(args.keys) == ["action", "name", "projectID"],
+                  let raw = args["projectID"] as? String, let id = UUID(uuidString: raw) else { throw GeneralError.chooseProject }
+            return "Copied into the editable project at " + (try copy(name, id)).path
+        default: throw GeneralError.unsafe
+        }
     }
 }

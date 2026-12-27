@@ -10,10 +10,19 @@ struct UnifiedBuilderConfiguration: Equatable, Sendable {
     let audience: CapabilityAudience
     let attachEmulatorTools: Bool
     let instructions: String
+    let phoneOnly: Bool
+
+    func permits(_ spec: CapabilitySpec) -> Bool {
+        attachEmulatorTools && spec.audiences.contains(audience) && (!phoneOnly || spec.id == .appsBuild)
+    }
+
+    var capabilityTools: [[String: Any]] {
+        CapabilityCatalog.specs.filter { permits($0) }.map { $0.codexToolDefinition() }
+    }
 }
 
 /// Centralized routing and tool-exposure policy so builders (from Mac, emulator, or paired
-/// physical Violet) always prototype and visually verify in the bundled Preview emulator first.
+/// physical Violet) use Preview first except for verified phone-only project edits.
 enum UnifiedBuilderPolicy {
     /// Resolves the active writable VioletOS repository or `<support>/os-workspace` path.
     static func resolveOSWorkspacePath(
@@ -38,19 +47,30 @@ enum UnifiedBuilderPolicy {
         effectiveLocalRepo: String?,
         osWorkspaceURL: String?,
         hasPairedPhysicalPhone: Bool,
-        baseInstructions: String
+        baseInstructions: String,
+        phoneOnlyEdit: Bool = false
     ) -> UnifiedBuilderConfiguration {
         let resolvedOSPath = resolveOSWorkspacePath(
             effectiveLocalRepo: effectiveLocalRepo,
             osWorkspaceURL: osWorkspaceURL
         )
         let hasEmulator = hasEmulatorCapability || isEmulatorTarget
-        let canModifyOS = hasEmulator && resolvedOSPath != nil
-        let audience = CapabilityCatalog.builderAudience(canModifyOS: canModifyOS)
-        let attachEmulatorTools = hasEmulator
+        let deviceEdit = phoneOnlyEdit && hasPairedPhysicalPhone && !isEmulatorTarget
+        let canModifyOS = hasEmulator && resolvedOSPath != nil && !deviceEdit
+        // The managed compiler is registered only for unified builders. Limit both
+        // tool discovery and dispatch to that single capability for device edits.
+        let audience = deviceEdit ? .unifiedBuilder : CapabilityCatalog.builderAudience(canModifyOS: canModifyOS)
+        let attachEmulatorTools = hasEmulator || deviceEdit
 
         let instructions: String
-        if hasEmulator && canModifyOS, let osPath = resolvedOSPath {
+        if deviceEdit {
+            instructions = baseInstructions + """
+             This registered project runs only on the paired physical phone. Preview cannot run it and is not required.
+             Use app_source for the selected project. Work only from its returned source and the bundled tools.
+             Use emulator_apps_build to compile the phone artifact, then call install_app with that exact result.
+             Do not use emulator_apps_install or emulator_apps_launch. Report the actual installation result.
+            """
+        } else if hasEmulator && canModifyOS, let osPath = resolvedOSPath {
             let physicalSafety = hasPairedPhysicalPhone
                 ? " Never push unverified OS edits directly to physical hardware: OS edits verified in Preview are staged automatically for explicit Send to Violet promotion, and only install user apps onto the physical phone via `install_app` after Preview verification when the user asks for the phone."
                 : ""
@@ -76,7 +96,8 @@ enum UnifiedBuilderPolicy {
             osWorkspacePath: resolvedOSPath,
             audience: audience,
             attachEmulatorTools: attachEmulatorTools,
-            instructions: instructions
+            instructions: instructions,
+            phoneOnly: deviceEdit
         )
     }
 

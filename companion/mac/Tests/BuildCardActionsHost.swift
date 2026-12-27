@@ -10,11 +10,49 @@ func check(_ ok: @autoclosure () -> Bool, _ what: String, line: Int = #line) {
 @main
 enum BuildCardActionsHost {
     static func main() {
+        if CommandLine.arguments.contains("--edit-selection") {
+            explicitEdits()
+            if failures > 0 { exit(1) }
+            print("BuildCardActionsHost: explicit edit selection passed")
+            return
+        }
         failedCard()
         staleCards()
+        explicitEdits()
         noEllipsisTitles()
         if failures > 0 { print("\(failures) failed"); exit(1) }
         print("BuildCardActionsHost: ok")
+    }
+
+    static func explicitEdits() {
+        var selection = BuildCardActions.EditSelection()
+        check(selection.replacement(explicit: nil, in: "chat") == nil, "a fresh same-title proposal has no replacement")
+        selection.select(buildID: "one", title: "Counter", chat: "chat")
+        check(selection.selected(in: "chat")?.title == "Counter", "composer displays the explicit edit")
+        let request = "Change only the heading; preserve the current restored behavior."
+        let proposal = selection.localProposal(request: request, in: "chat")
+        check(proposal?.title == "Counter", "local edit uses the selected title")
+        check(proposal?.brief.hasSuffix(request) == true, "literal edit survives a conflicting model summary")
+        check(proposal?.brief.contains("current project source") == true, "edit is anchored to current source")
+        let card = ChatFile.Card(id: "edit", title: proposal!.title, stage: "queued", at: Date(), brief: proposal!.brief)
+        let persisted = try! JSONDecoder().decode(ChatFile.Card.self, from: JSONEncoder().encode(card))
+        check(persisted.brief == proposal?.brief, "restart/retry retains literal edit instead of regenerating stale summary")
+
+        check(selection.localProposal(request: request, in: "other") == nil, "edit request does not cross account boundaries")
+        check(selection.localProposal(request: "  ", in: "chat") == nil, "blank text cannot become an edit")
+
+        check(selection.replacement(explicit: nil, in: "chat") == "one", "an edit keeps the exact selected identity")
+        check(selection.replacement(explicit: nil, in: "other") == nil, "selection cannot cross conversation/account boundaries")
+        selection.select(buildID: "two", title: "Counter", chat: "chat")
+        check(selection.replacement(explicit: nil, in: "chat") == "two", "same title never conflates two explicit selections")
+        check(selection.replacement(explicit: "retry", in: "chat") == "retry", "an explicit retry remains independent")
+        selection.accepted(replacing: "retry", in: "chat")
+        check(selection.replacement(explicit: nil, in: "chat") == "two", "another app's retry does not consume this draft edit")
+        selection.accepted(replacing: "two", in: "chat")
+        check(selection.replacement(explicit: nil, in: "chat") == nil, "accepted edit is consumed, so the next fresh app stays fresh")
+        selection.select(buildID: "one", title: "Counter", chat: "chat")
+        selection.cancel()
+        check(selection.replacement(explicit: nil, in: "chat") == nil, "cancel clears edit identity")
     }
 
     static func failedCard() {

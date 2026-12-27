@@ -31,6 +31,11 @@ enum MacLocalModels {
         }
     }
 
+    /// Older profiles have no model choice. Already-installed speech still serves Mac chat.
+    static func wantsSpeech(record: OnboardingRecord, enabled: Bool) -> Bool {
+        enabled && record.done && record.voice != false
+    }
+
     /// One model, by itself: a start that failed on this Mac is not tried again until the owner presses Start
     /// (the row keeps saying why it failed meanwhile). Start, and removing the model, clear the failure.
     static func startsByItself(wanted: Bool, lastStartFailed: Bool) -> Bool { wanted && !lastStartFailed }

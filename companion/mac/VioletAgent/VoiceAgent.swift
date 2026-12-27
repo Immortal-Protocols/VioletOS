@@ -82,6 +82,7 @@ final class VoiceAgent: VoiceBackend {
     var onControl: ([String: Any]) -> Void = { _ in }
     var onPCM: (UInt32, Data) -> Void = { _, _ in }
     var onCall: (Int, String, [String: Any]) -> Void = { _, _, _ in }
+    var onPhoneBuild: ((Int, String, Int, String?) -> Void)?
     var onBuild: (Int, String) -> Void = { _, _ in }
     var onBuildUpdate: (Int, String) -> Void = { _, _ in }
     var onBuildCancel: (Int) -> Void = { _ in }
@@ -158,6 +159,8 @@ final class VoiceAgent: VoiceBackend {
         voice: String?,
         log: URL,
         login: CodexLogin?,
+        antigravityLogin: AntigravityLogin? = nil,
+        claudeLogin: ClaudeCodeLogin? = nil,
         assistant: AgentBackendKind,
         nanoPort: Int,
         emulatorTools: Bool = false,
@@ -179,6 +182,15 @@ final class VoiceAgent: VoiceBackend {
             onFailed(Self.couldNotStart)
             return false
         }
+        let assistantArg: String = {
+            switch assistant {
+            case .codex: return "codex"
+            case .claude: return "claude"
+            case .antigravity: return "antigravity"
+            default: return login == nil ? "local" : "hybrid"
+            }
+        }()
+        let isLocalOnly = assistant != .antigravity && assistant != .claude && login == nil
         // Only what the daemon says from here on is evidence about this start.
         daemonLog = modelsLog
         daemonLogStart = modelsLog.flatMap { (try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.uint64Value } ?? 0
@@ -187,19 +199,33 @@ final class VoiceAgent: VoiceBackend {
             "--profile", profile.path,
             "--model-socket", socket.path,
             "--name", name,
-            "--assistant", assistant == .codex ? "codex" : (login == nil ? "local" : "hybrid"),
+            "--assistant", assistantArg,
             "--conversation-context-required",
         ]
         if let voice { args += ["--voice", voice] }
-        if login == nil { args.append("--local-only") }
+        if isLocalOnly { args.append("--local-only") }
         if emulatorTools { args.append("--emulator-tools") }
         // for a journal that has not seen a ChatGPT account yet: what is older was said under another one
         if let accountSince { args += ["--account-since", String(accountSince.timeIntervalSince1970)] }
         args += ["--nano-port", String(nanoPort)]
         p.arguments = args
 
-        var environment = login?.environment ?? ProcessInfo.processInfo.environment
-        if let login {
+        var environment: [String: String] = {
+            switch assistant {
+            case .antigravity: return antigravityLogin?.environment ?? ProcessInfo.processInfo.environment
+            case .claude: return claudeLogin?.environment ?? ProcessInfo.processInfo.environment
+            default: return login?.environment ?? ProcessInfo.processInfo.environment
+            }
+        }()
+        if assistant == .antigravity, let antigravityLogin {
+            environment.removeValue(forKey: "VIOLET_LOCAL_ONLY")
+            environment["VIOLET_AGY_BIN"] = antigravityLogin.binary
+            if let node = CodexLogin.node(environment: environment) { environment["VIOLET_NODE_BIN"] = node }
+        } else if assistant == .claude, let claudeLogin {
+            environment.removeValue(forKey: "VIOLET_LOCAL_ONLY")
+            environment["VIOLET_CLAUDE_BIN"] = claudeLogin.binary
+            if let node = CodexLogin.node(environment: environment) { environment["VIOLET_NODE_BIN"] = node }
+        } else if let login {
             environment.removeValue(forKey: "VIOLET_LOCAL_ONLY")
             environment["VIOLET_CODEX_BIN"] = login.binary
             if let node = CodexLogin.node(environment: environment) { environment["VIOLET_NODE_BIN"] = node }
@@ -285,7 +311,8 @@ final class VoiceAgent: VoiceBackend {
                 }
             }
         }
-        recentPeak = max(peak, recentPeak * 0.97)
+        // Zero-filled silence (the phone's gate is shut) says nothing about the room: hold the gain.
+        if peak > 0 { recentPeak = max(peak, recentPeak * 0.97) }
         gain = min(20, 0.25 / max(recentPeak, 0.0125))
         frame(3, out)
     }
@@ -432,7 +459,10 @@ final class VoiceAgent: VoiceBackend {
         case "call":
             onCall(e["id"] as? Int ?? 0, e["name"] as? String ?? "", e["args"] as? [String: Any] ?? [:])
         case "build":
-            onBuild(e["task"] as? Int ?? 0, e["request"] as? String ?? "")
+            let task = e["task"] as? Int ?? 0, request = e["request"] as? String ?? ""
+            if let turn = e["phone_turn"] as? Int, let onPhoneBuild {
+                onPhoneBuild(task, request, turn, e["target_package"] as? String)
+            } else { onBuild(task, request) }
         case "build_update":
             onBuildUpdate(e["task"] as? Int ?? 0, e["instruction"] as? String ?? "")
         case "build_cancel":

@@ -330,6 +330,9 @@ struct StagedPromotion: Codable, Identifiable, Equatable, Sendable {
     /// A file saved before it has none, which is 0.
     var gen: Int?
 
+    /// Only a chat installer that staged this specific offer can finish its waiting task.
+    var chatOffer: PromotionService.InstallEvidence.Identity?
+
     var slotKey: String { "\(kind.rawValue):\(targetName)" }
 
     /// A system on its way to the phone was built from its own copy: what Preview does no longer matters to it.
@@ -512,6 +515,8 @@ final class PromotionService: ObservableObject {
     static let answerTimeout: TimeInterval = 90
     /// Whether this Mac has the phone now. Unset (a test), it counts as there.
     var phoneIsOnline: ((_ phoneKey: String) -> Bool)?
+    /// Host receipt validation only; never a model/imported-file flag.
+    var isManagedPhoneBundle: ((_ item: StagedPromotion, _ phoneKey: String) -> Bool)?
 
     /// Sends a PhoneLink JSON payload to the given physical phone key. Returns true if sent online.
     var sendPhoneJSON: ((_ phoneKey: String, _ payload: [String: Any]) -> Bool)?
@@ -535,6 +540,9 @@ final class PromotionService: ObservableObject {
     var phoneOverlayBase: ((_ phoneKey: String) -> String?)?
     /// Starts an overlay's `--release` build, which ends in `overlayBuilt` or `overlayBuildFailed`.
     var buildOverlay: ((_ promotion: StagedPromotion, _ phoneKey: String) -> Void)?
+    /// Starts a native app's `--release` build when its Preview artifact is simulator-only (`emu-fast` / `VBDL1`),
+    /// ending in `appBuilt` or `overlayBuildFailed`.
+    var buildApp: ((_ promotion: StagedPromotion, _ phoneKey: String) -> Void)?
     /// The program an app's blob is made of, checked for the phone it goes to. Unset, the file at `artifactPath`.
     var appProgram: ((_ promotion: StagedPromotion, _ phoneKey: String) throws -> Data)?
     /// Sends the text font a Python app draws with, if that phone lacks it (as a pushed install does first).
@@ -600,10 +608,22 @@ final class PromotionService: ObservableObject {
         stateLock.withLock { lockedItems }.first { $0.id == id }
     }
 
+    func activePromotion(kind: PromotionKind, targetName: String) -> StagedPromotion? {
+        let clean = targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        return stateLock.withLock { lockedItems }
+            .filter { $0.state.isActive && $0.kind == kind && $0.targetName == clean }
+            .max { lhs, rhs in
+                if lhs.localSeq != rhs.localSeq { return lhs.localSeq < rhs.localSeq }
+                return lhs.createdAt < rhs.createdAt
+            }
+    }
+
     /// Computes genuinely active unpromoted targets in Preview for scoped Phone Twin conflict checks.
     /// Stale OS drafts when Preview is on Stock OS and orphaned app drafts whose artifact and workspace
     /// no longer exist are excluded so they never freeze Phone Twin sync.
     func previewDirtyTargets(
+        appDraftsSince: Date = .distantPast,
         osOverrideActive: Bool,
         isCheckout: Bool,
         liveHotSwappedOSApps: Set<String> = [],
@@ -617,11 +637,13 @@ final class PromotionService: ObservableObject {
         for promo in active {
             switch promo.kind {
             case .app:
-                if !Self.isOrphanedAppPromotion(promo, fileExists: fileExists) {
+                // Prior sessions' drafts remain sendable in the Mac project list.
+                // They are not installations on the currently paired phone.
+                if promo.createdAt >= appDraftsSince && !Self.isOrphanedAppPromotion(promo, fileExists: fileExists) {
                     userApps.insert(promo.targetName)
                 }
             case .osOverlay:
-                if osOverrideActive || isCheckout || liveHotSwappedOSApps.contains(promo.targetName) {
+                if ((osOverrideActive || isCheckout) && promo.createdAt >= appDraftsSince) || liveHotSwappedOSApps.contains(promo.targetName) {
                     osApps.insert(promo.targetName)
                 }
             case .osFull:
@@ -664,6 +686,7 @@ final class PromotionService: ObservableObject {
         diffSummary: String? = nil,
         sourceID: String? = nil,
         canTry: Bool? = nil,
+        chatOffer: InstallEvidence.Identity? = nil,
         id: String = UUID().uuidString,
         createdAt: Date = Date()
     ) -> StagedPromotion {
@@ -707,7 +730,8 @@ final class PromotionService: ObservableObject {
                 targetPhoneKey: nil,
                 lastError: nil,
                 sourceID: sourceID,
-                canTry: canTry
+                canTry: canTry,
+                chatOffer: chatOffer
             )
             lockedItems.append(staged)
             Self.pruneHistoryIfNeeded(&lockedItems)
@@ -769,7 +793,8 @@ final class PromotionService: ObservableObject {
         initialPct: Int = 0
     ) throws -> StagedPromotion {
         onMain { $0.installedID = nil }
-        if phoneOffersPull?(phoneKey) == true {
+        let managedBundle = promotion(id: id).map { isManagedPhoneBundle?($0, phoneKey) == true } ?? false
+        if phoneOffersPull?(phoneKey) == true && !managedBundle {
             self.macName = macName
             stateLock.withLock { pullHellos[phoneKey] = (baseVersion, phoneTries) }
             let published = try publish(id: id, to: phoneKey)
@@ -779,7 +804,10 @@ final class PromotionService: ObservableObject {
         // The phone can accept immediately. Resolve and validate the same program the
         // transfer will send before showing an install card, including when queued.
         // Pull offers perform this check while making their published blob above.
-        if let item = promotion(id: id), item.kind == .app, let appProgram {
+        // Simulator-only artifacts (emu-fast / VBDL1) trigger a target-architecture --release
+        // rebuild on promotion rather than failing upfront.
+        if let item = promotion(id: id), item.kind == .app, let appProgram,
+           (!Self.isSimulatorArtifactPath(item.artifactPath) || managedBundle) {
             do {
                 _ = try appProgram(item, phoneKey)
             } catch {
@@ -869,10 +897,16 @@ final class PromotionService: ObservableObject {
         guard let item = promotion(id: id) else {
             throw PromotionSafetyError.promotionNotFound("Staged promotion '\(id)' was not found.")
         }
-        // (an app's blob is made first, so the list goes once, with it)
+        // (an app's blob is made first, so the list goes once, with it; simulator-only artifacts
+        // trigger an async --release rebuild instead of shipping simulator output)
+        let needsReleaseAppBuild = item.kind == .app && Self.isSimulatorArtifactPath(item.artifactPath) && buildApp != nil
         let made: (blob: OfferBlob?, build: OfferBuild)
         do {
-            made = item.kind == .app ? try makeAppBlob(item, phoneKey) : readyOverlay(item, phoneKey)
+            if needsReleaseAppBuild {
+                made = (nil, OfferBuild(state: "building", pct: 10, message: "Building…"))
+            } else {
+                made = item.kind == .app ? try makeAppBlob(item, phoneKey) : readyOverlay(item, phoneKey)
+            }
         } catch {
             return refuse(item, message: error.localizedDescription)
         }
@@ -916,6 +950,7 @@ final class PromotionService: ObservableObject {
         }
         let published = try result.get()
         if published.kind == .osOverlay, published.blob == nil { buildOverlay?(published, phoneKey) }
+        if published.kind == .app, published.blob == nil, needsReleaseAppBuild { buildApp?(published, phoneKey) }
         return published
     }
 
@@ -1018,6 +1053,46 @@ final class PromotionService: ObservableObject {
                          seq: seq, sig: sig, pubkey: signer.publicKeyHex)
     }
 
+    /// A native app's release rebuild ended: validated against the physical-artifact gate, stored, and published again.
+    func appBuilt(id: String, raw: Data, releaseArtifactURL: URL) {
+        guard let item = promotion(id: id), let phone = item.publishedTo else { return }
+        let blob: OfferBlob
+        do {
+            try Self.validatePhysicalArtifact(url: releaseArtifactURL, profile: "release")
+            guard !raw.isEmpty else {
+                throw PromotionSafetyError.releaseBuildFailed("Built release binary for '\(item.targetName)' is empty.")
+            }
+            guard raw.count <= BlobStore.maxApp else {
+                throw PromotionSafetyError.releaseBuildFailed(Self.tooLarge(item, BlobStore.maxApp))
+            }
+            let (wire, deflated) = BlobStore.appWire(raw)
+            guard wire.count <= BlobStore.maxApp else {
+                throw PromotionSafetyError.releaseBuildFailed(Self.tooLarge(item, BlobStore.maxApp))
+            }
+            let sha = try blobs.put(wire)
+            let rawSha = LocalMacOverlaySigner.encodeHex(LocalMacOverlaySigner.sha256Data(of: raw))
+            blob = OfferBlob(
+                sha256: sha,
+                size: wire.count,
+                encoding: deflated ? "deflate" : "none",
+                bytes: raw.count,
+                rawSha256: rawSha,
+                python: raw.starts(with: Data("#!".utf8))
+            )
+        } catch {
+            return overlayBuildFailed(id: id, message: error.localizedDescription)
+        }
+        mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id && $0.publishedTo == phone }) else { return (false, ()) }
+            lockedItems[idx].artifactPath = releaseArtifactURL.path
+            lockedItems[idx].blob = blob
+            lockedItems[idx].build = .ready
+            lockedItems[idx].state = .offered
+            lockedItems[idx].lastError = nil
+            return (true, ())
+        }
+    }
+
     /// An overlay's build ended: signed for the phone's base, stored and published again.
     func overlayBuilt(id: String, elf: Data, arch: String) {
         guard let item = promotion(id: id), let phone = item.publishedTo else { return }
@@ -1114,7 +1189,11 @@ final class PromotionService: ObservableObject {
         let queued = stateLock.withLock { lockedItems }
             .filter { $0.state == .queued && ($0.targetPhoneKey ?? phoneKey) == phoneKey }
             .sorted { $0.localSeq < $1.localSeq }
-        for item in queued { _ = try? publish(id: item.id, to: phoneKey) }
+        for item in queued {
+            if isManagedPhoneBundle?(item, phoneKey) == true {
+                _ = try? offerToPhone(id: item.id, phoneKey: phoneKey, macName: macName, baseVersion: baseVersion, isPhoneOnline: true)
+            } else { _ = try? publish(id: item.id, to: phoneKey) }
+        }
         if let osRefusal {
             mutateStore {
                 guard let idx = lockedItems.firstIndex(where: { $0.publishedTo == phoneKey && $0.kind == .osFull && $0.state == .offered })
@@ -1398,6 +1477,9 @@ final class PromotionService: ObservableObject {
             let check: AcceptCheck = stateLock.withLock {
                 guard let item = lockedItems.first(where: { $0.id == offerId }) else { return .missing }
                 if item.state == .superseded { return .superseded }
+                if let key = item.chatOffer, item.state != .offered || item.targetPhoneKey != key.phone || phoneKey != key.phone {
+                    return .stale
+                }
                 if item.kind == .osFull, item.state == .dismissed { return .missing }
                 if [.promoting, .awaitingRestart, .trying].contains(item.state) { return .alreadyPromoting }
                 // The phone says it again after its hello, in case the first was lost. A draft that was stopped,
@@ -1706,12 +1788,214 @@ final class PromotionService: ObservableObject {
 
     // MARK: - Release Rebuild & Promotion
 
+    struct ResolvedNativeAppProject: Equatable {
+        enum Layout: Equatable {
+            case osOpenApp(repoRoot: URL)
+            case standaloneCargo(repoRoot: URL)
+        }
+        let name: String
+        let projectDir: URL
+        let layout: Layout
+    }
+
+    /// Returns true when `path` points to a simulator-only artifact (`emu-fast` or `VBDL1`) that must
+    /// be rebuilt with `--release` before shipping to a physical Violet phone.
+    static func isSimulatorArtifactPath(
+        _ path: String?,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        guard let path, !path.isEmpty else { return false }
+        let normalized = path.lowercased()
+        if normalized.contains("/emu-fast/") || normalized.hasSuffix("-emu-fast")
+            || normalized.hasSuffix(".vbdl") || normalized.hasSuffix(".vbdl1") {
+            return true
+        }
+        if fileManager.fileExists(atPath: path),
+           let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) {
+            defer { try? handle.close() }
+            if let head = try? handle.read(upToCount: vbdl1Magic.count), head == vbdl1Magic {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Locates the authoritative native Rust project for `name` (supporting `os-workspace/<name>`,
+    /// `os-workspace/apps/open/<name>`, and `<workspace>/apps/<name>`). Never falls back to stale `python/<name>`.
+    static func resolveNativeAppProject(
+        name: String,
+        artifactPath: String?,
+        workspacePath: String?,
+        osWorkspaceRoot: URL?,
+        localRepo: URL?,
+        fileManager: FileManager = .default
+    ) -> ResolvedNativeAppProject? {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !clean.contains("/"), !clean.contains("..") else { return nil }
+
+        func hasCargo(_ dir: URL) -> Bool {
+            fileManager.fileExists(atPath: dir.appendingPathComponent("Cargo.toml").path)
+        }
+
+        func checkRoot(_ root: URL) -> ResolvedNativeAppProject? {
+            let direct = root.appendingPathComponent(clean, isDirectory: true)
+            if hasCargo(direct) {
+                return ResolvedNativeAppProject(name: clean, projectDir: direct, layout: .standaloneCargo(repoRoot: root))
+            }
+            let openApp = root.appendingPathComponent("apps/open/\(clean)", isDirectory: true)
+            if hasCargo(openApp) {
+                return ResolvedNativeAppProject(name: clean, projectDir: openApp, layout: .osOpenApp(repoRoot: root))
+            }
+            let appsDir = root.appendingPathComponent("apps/\(clean)", isDirectory: true)
+            if hasCargo(appsDir) {
+                return ResolvedNativeAppProject(name: clean, projectDir: appsDir, layout: .standaloneCargo(repoRoot: root))
+            }
+            return nil
+        }
+
+        var roots: [URL] = []
+        if let artifactPath, let range = artifactPath.range(of: "/build/open-cargo/") {
+            let prefix = String(artifactPath[..<range.lowerBound])
+            if !prefix.isEmpty {
+                roots.append(URL(fileURLWithPath: prefix, isDirectory: true))
+            }
+        }
+        if let osWorkspaceRoot { roots.append(osWorkspaceRoot) }
+        if let localRepo { roots.append(localRepo) }
+
+        var seen: Set<String> = []
+        for root in roots {
+            let key = root.standardizedFileURL.path
+            guard seen.insert(key).inserted else { continue }
+            if let found = checkRoot(root) {
+                return found
+            }
+        }
+
+        if let workspacePath, !workspacePath.isEmpty {
+            let ws = URL(fileURLWithPath: workspacePath, isDirectory: true)
+            let fallbackRepo = osWorkspaceRoot ?? localRepo ?? ws
+            let wsApps = ws.appendingPathComponent("apps/\(clean)", isDirectory: true)
+            if hasCargo(wsApps) {
+                return ResolvedNativeAppProject(name: clean, projectDir: wsApps, layout: .standaloneCargo(repoRoot: fallbackRepo))
+            }
+            let wsDirect = ws.appendingPathComponent(clean, isDirectory: true)
+            if hasCargo(wsDirect) {
+                return ResolvedNativeAppProject(name: clean, projectDir: wsDirect, layout: .standaloneCargo(repoRoot: fallbackRepo))
+            }
+        }
+        return nil
+    }
+
+    /// Normalizes `manifest.txt` into the canonical line format expected by `tools/build_initfs.py::envelope`
+    /// and `runtime/open/policy.rs::envelope` (`key: value\n`, stripping comments and blank lines).
+    static func canonicalManifestBody(_ raw: String) -> String {
+        var lines: [String] = []
+        for rawLine in raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let withoutComment = rawLine.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            let trimmed = withoutComment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let colon = trimmed.firstIndex(of: ":") else { continue }
+            let key = trimmed[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
+            let rest = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if key == "why" {
+                let why = rest.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                if !why.isEmpty { lines.append("why: \(why)") }
+            } else {
+                let words = rest.replacingOccurrences(of: ",", with: " ")
+                    .split(whereSeparator: \.isWhitespace)
+                    .map(String.init)
+                lines.append("\(key): \(words.joined(separator: " "))")
+            }
+        }
+        return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Strips a trailing `VMF1` manifest envelope (`<body><u16 LE len>"VMF1"`), if present.
+    static func stripVMF1Envelope(_ data: Data) -> (program: Data, manifest: String?) {
+        let magic = Array("VMF1".utf8)
+        guard data.count >= 6, Array(data.suffix(4)) == magic else {
+            return (data, nil)
+        }
+        let lenOffset = data.count - 6
+        let manifestLen = Int(UInt16(data[lenOffset]) | (UInt16(data[lenOffset + 1]) << 8))
+        guard manifestLen <= lenOffset else { return (data, nil) }
+        let bodyStart = lenOffset - manifestLen
+        guard let decoded = String(bytes: data[bodyStart..<lenOffset], encoding: .utf8) else {
+            return (data, nil)
+        }
+        return (Data(data[..<bodyStart]), decoded)
+    }
+
+    /// Appends a `VMF1` manifest envelope (`<body><u16 LE len>"VMF1"`) matching `tools/build_initfs.py::envelope`.
+    static func appendVMF1Envelope(program: Data, canonicalManifest: String) throws -> Data {
+        let body = Data(canonicalManifest.utf8)
+        guard body.count <= Int(UInt16.max) else {
+            throw PromotionSafetyError.releaseBuildFailed("App manifest exceeds 65535 bytes.")
+        }
+        var out = program
+        out.append(body)
+        var leLen = UInt16(body.count).littleEndian
+        withUnsafeBytes(of: &leLen) { out.append(contentsOf: $0) }
+        out.append(contentsOf: "VMF1".utf8)
+        return out
+    }
+
+    /// Ensures a physical-phone app binary carries the exact `VMF1` manifest matching its resolved
+    /// source project's `manifest.txt` before sending.
+    /// - Raw release ELFs (missing `VMF1`) or binaries with a stale/mismatched `VMF1` trailer get the
+    ///   canonical source `manifest.txt` enveloped.
+    /// - Binaries that already carry the matching `VMF1` manifest, or apps without a `manifest.txt`,
+    ///   are returned unchanged.
+    static func ensureSourceManifestEnvelope(
+        data: Data,
+        name: String,
+        artifactPath: String?,
+        workspacePath: String?,
+        osWorkspaceRoot: URL?,
+        localRepo: URL?,
+        fileManager: FileManager = .default
+    ) throws -> Data {
+        let isPython = data.starts(with: Data("#!".utf8))
+        var manifestURL: URL?
+        if !isPython,
+           let project = resolveNativeAppProject(
+               name: name,
+               artifactPath: artifactPath,
+               workspacePath: workspacePath,
+               osWorkspaceRoot: osWorkspaceRoot,
+               localRepo: localRepo,
+               fileManager: fileManager
+           ) {
+            let cand = project.projectDir.appendingPathComponent("manifest.txt")
+            if fileManager.fileExists(atPath: cand.path) {
+                manifestURL = cand
+            }
+        } else if isPython, let workspacePath, !workspacePath.isEmpty {
+            let cand = URL(fileURLWithPath: workspacePath, isDirectory: true)
+                .appendingPathComponent("python/\(name)/manifest.txt")
+            if fileManager.fileExists(atPath: cand.path) {
+                manifestURL = cand
+            }
+        }
+        guard let manifestURL else { return data }
+        let rawManifest = try String(contentsOf: manifestURL, encoding: .utf8)
+        let canonical = canonicalManifestBody(rawManifest)
+        guard !canonical.isEmpty else { return data }
+
+        let (strippedProgram, embedded) = stripVMF1Envelope(data)
+        if let embedded, canonicalManifestBody(embedded) == canonical {
+            return data
+        }
+        return try appendVMF1Envelope(program: strippedProgram, canonicalManifest: canonical)
+    }
+
     /// Hard safety gate: blocks `emu-fast` profile artifacts and `VBDL1` emulator bundles from ever
     /// reaching a physical Violet phone.
     static func validatePhysicalArtifact(
         url: URL?,
         profile: String? = nil,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild? = nil
     ) throws {
         if let profile, profile.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "emu-fast" {
             throw PromotionSafetyError.emuFastForbidden(
@@ -1724,6 +2008,11 @@ final class PromotionService: ObservableObject {
             throw PromotionSafetyError.emuFastForbidden(
                 "Refused to ship emu-fast artifact (\(url.lastPathComponent)) to a physical Violet phone."
             )
+        }
+        if let verifiedDeviceBuild {
+            let bytes = try Data(contentsOf: url)
+            _ = try AppBundleDelivery.plan(bytes, package: verifiedDeviceBuild.package, supportsStreaming: true, proof: verifiedDeviceBuild, piece: 14_336)
+            return
         }
         if normalizedPath.hasSuffix(".vbdl") || normalizedPath.hasSuffix(".vbdl1") {
             throw PromotionSafetyError.vbdl1Forbidden(
@@ -1817,6 +2106,136 @@ final class PromotionService: ObservableObject {
             lockedItems[idx].state = .promoted
             lockedItems[idx].lastError = nil
             return (true, ())
+        }
+    }
+
+    /// A chat build starts both installers concurrently. Each child task records
+    /// its own input. Only the card's successful callbacks can join the two.
+    final class InstallEvidence: Sendable {
+        @TaskLocal static var current: InstallEvidence?
+        struct Identity: Equatable, Sendable, Codable {
+            let card, attempt, owner, project, revision, package, phone: String
+        }
+        let identity: Identity
+        @MainActor private(set) var draftID: String?
+        @MainActor private(set) var transfer: (bytes: Int, hash: String)?
+
+        init(_ identity: Identity) { self.identity = identity }
+
+        @MainActor func capturePreview(name: String, draftID: String?) {
+            guard name == identity.package else { return }
+            self.draftID = draftID
+        }
+
+        @MainActor func capturePhone(name: String, phone: String, data: Data) {
+            guard name == identity.package, phone == identity.phone, !data.isEmpty else { return }
+            transfer = (data.count, SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+        }
+    }
+
+    @MainActor func reconcilePairedInstall(_ first: InstallEvidence, _ second: InstallEvidence,
+                                           phoneKey: String?) -> Bool {
+        let key = first.identity
+        let (preview, phone) = first.draftID == nil ? (second, first) : (first, second)
+        guard key == second.identity, phoneKey == key.phone, !key.phone.isEmpty,
+              let id = preview.draftID, preview.transfer == nil,
+              let sent = phone.transfer, phone.draftID == nil,
+              let draft = promotion(id: id), draft.kind == .app, draft.targetName == key.package,
+              draft.state == .staged, let path = draft.artifactPath, !path.isEmpty else { return false }
+        let confirmation = AppInstallConfirmation(id: id, revision: draft.revision, localSeq: draft.localSeq,
+            name: key.package, phoneKey: key.phone,
+            artifactPath: URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path,
+            bytes: sent.bytes, sha256: sent.hash)
+        return reconcileConfirmedAppInstall(confirmation, phoneKey: key.phone)
+    }
+
+    /// Snapshot the exact Preview draft whose bytes are being sent. The caller
+    /// keeps this until that physical phone confirms the install.
+    struct AppInstallConfirmation: Sendable {
+        let id: String
+        let revision: Int
+        let localSeq: Int
+        let name: String
+        let phoneKey: String
+        let artifactPath: String
+        let bytes: Int
+        let sha256: String
+        var chatOffer: InstallEvidence.Identity?
+    }
+
+    /// Only the accepted transfer inherits this snapshot. A separate send of
+    /// identical bytes must never finish an outstanding approval card.
+    @TaskLocal static var acceptedOffer: StagedPromotion?
+
+    func appInstallConfirmation(phoneKey: String, name: String, data: Data) -> AppInstallConfirmation? {
+        guard !phoneKey.isEmpty, !data.isEmpty else { return nil }
+        let candidate = stateLock.withLock {
+            lockedItems.last { $0.kind == .app && $0.targetName == name && $0.state.isActive }
+        }
+        guard let candidate, candidate.targetPhoneKey == nil || candidate.targetPhoneKey == phoneKey,
+              let rawPath = candidate.artifactPath, !rawPath.isEmpty else { return nil }
+        let path = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL.path
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard appArtifactMatches(path: path, bytes: data.count, sha256: hash) else { return nil }
+        var result = AppInstallConfirmation(id: candidate.id, revision: candidate.revision, localSeq: candidate.localSeq,
+                                             name: name, phoneKey: phoneKey, artifactPath: path, bytes: data.count, sha256: hash)
+        if candidate.chatOffer != nil || Self.acceptedOffer?.chatOffer != nil {
+            guard let key = candidate.chatOffer, let offer = Self.acceptedOffer,
+                  offer.id == candidate.id, offer.revision == candidate.revision,
+                  offer.localSeq == candidate.localSeq, offer.state == .promoting, candidate.state == .promoting,
+                  offer.targetPhoneKey == phoneKey, candidate.targetPhoneKey == phoneKey,
+                  offer.chatOffer == key, key.package == name, key.phone == phoneKey else { return nil }
+            result.chatOffer = key
+        }
+        return result
+    }
+
+    /// Do not retire a later draft, even if it reuses the same output path (or
+    /// identical bytes). A successful approval-card send never calls this path.
+    @discardableResult
+    func reconcileConfirmedAppInstall(_ confirmation: AppInstallConfirmation, phoneKey: String) -> Bool {
+        guard phoneKey == confirmation.phoneKey,
+              appArtifactMatches(path: confirmation.artifactPath, bytes: confirmation.bytes, sha256: confirmation.sha256) else { return false }
+        return mutateStore {
+            guard let idx = lockedItems.lastIndex(where: {
+                $0.kind == .app && $0.targetName == confirmation.name && $0.state.isActive
+            }), lockedItems[idx].id == confirmation.id,
+                lockedItems[idx].revision == confirmation.revision,
+                lockedItems[idx].localSeq == confirmation.localSeq,
+                lockedItems[idx].chatOffer == confirmation.chatOffer,
+                confirmation.chatOffer == nil || lockedItems[idx].state == .promoting,
+                lockedItems[idx].targetPhoneKey == nil || lockedItems[idx].targetPhoneKey == phoneKey,
+                let path = lockedItems[idx].artifactPath,
+                URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path == confirmation.artifactPath else {
+                return (false, false)
+            }
+            lockedItems[idx].state = .promoted
+            lockedItems[idx].targetPhoneKey = phoneKey
+            lockedItems[idx].waitingPhone = nil
+            lockedItems[idx].lastError = nil
+            return (true, true)
+        }
+    }
+
+    private func appArtifactMatches(path: String, bytes: Int, sha256: String) -> Bool {
+        guard let attributes = try? fm.attributesOfItem(atPath: path),
+              (attributes[.size] as? NSNumber)?.intValue == bytes,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else { return false }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() == sha256
+    }
+
+    /// Reconciles a stale `.failed` `.app` promotion for `(phoneKey, targetName)` into `.promoted`
+    /// after exact app-revision confirmation arrives on reconnect. Never touches OS promotions,
+    /// superseded drafts, or promotions belonging to another phone.
+    @discardableResult
+    func reconcileFailedAppInstall(phoneKey: String, targetName: String) -> Bool {
+        mutateStore {
+            guard let idx = lockedItems.lastIndex(where: {
+                $0.kind == .app && $0.targetName == targetName && $0.targetPhoneKey == phoneKey && $0.state == .failed
+            }) else { return (false, false) }
+            lockedItems[idx].state = .promoted
+            lockedItems[idx].lastError = nil
+            return (true, true)
         }
     }
 

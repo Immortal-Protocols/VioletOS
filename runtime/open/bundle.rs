@@ -462,6 +462,31 @@ pub mod sealed {
         mounted().iter().any(|m| m.first == first) || gone(first)
     }
 
+    /// Return `(metadata_len, payload_start)` for a mounted chunked bundle at `first`.
+    pub fn meta_info(first: u32) -> Option<(usize, u32)> {
+        let m = mounted().iter().find(|m| m.first == first)?;
+        Some((m.meta.len(), m.header.payload_start()?))
+    }
+
+    /// Read verified metadata bytes `[offset, offset + len)` (and canonical zero
+    /// alignment padding up to `payload_start`) of a mounted chunked bundle.
+    pub fn read_meta_slice(first: u32, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let m = mounted().iter().find(|m| m.first == first)?;
+        let payload_start = u64::from(m.header.payload_start()?);
+        if offset >= payload_start || len == 0 {
+            return Some(Vec::new());
+        }
+        let want = (payload_start - offset).min(len as u64) as usize;
+        let mut out = Vec::with_capacity(want);
+        let meta_len = m.meta.len() as u64;
+        if offset < meta_len {
+            let take = (meta_len - offset).min(want as u64) as usize;
+            out.extend_from_slice(&m.meta[offset as usize..offset as usize + take]);
+        }
+        out.resize(want, 0);
+        Some(out)
+    }
+
     /// Bundle `name` at sector `first` is mounted with metadata `meta` (its
     /// prefix up to metadata_end): checked reads from now on if it is chunked.
     pub fn register(name: &str, first: u32, meta: &[u8]) {
@@ -681,6 +706,7 @@ pub fn encode_with(entrypoint: &str, manifest: &str, inputs: &[(&str, u32, &[u8]
 /// On target (`target_os = "none"`), delegates to BearSSL's `br_sha256_*`
 /// already linked into the Open Runtime; on host tests, uses pure Rust.
 #[cfg(target_os = "none")]
+#[derive(Clone)]
 pub struct Sha256 {
     ctx: [u64; 16], // >= sizeof(br_sha256_context) (108 bytes on AArch64)
 }
@@ -710,6 +736,7 @@ impl Sha256 {
 }
 
 #[cfg(not(target_os = "none"))]
+#[derive(Clone)]
 pub struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],

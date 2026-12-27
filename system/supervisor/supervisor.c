@@ -197,18 +197,18 @@ enum { FINGERPRINT = FILES + 1, FP_SLOT_STORAGE = 5,
 // 48 MiB GPU DRAM window; Open Runtime talks to it over OPEN_SLOT_GPU + a
 // 64 KiB shared window for /dev/dri/renderD128 (drm/msm).
 enum { GPU = FINGERPRINT + 1, OPEN_SLOT_GPU = 28, GPU_SLOT_IRQ = 2,
-       GPU_SLOT_NOTE = 3,
+       GPU_SLOT_NOTE = 3, GPU_SLOT_OPEN_WAKE = 4, GPU_TIMER_BADGE = 1u << 25,
        GPU_IRQ_GIC = 209, GPU_IRQ_BADGE = 1u << 24,
        GPU_OPEN_WINDOW = 0x09300000, OPEN_GPU_WINDOW = 0x091d0000,
        GPU_OPEN_PAGES = 16, GPU_MMIO_VA = 0x0a000000, GPU_DRAM_VA = 0x10000000 };
 // The launcher, watchdog, Runtime and catalog apps end below their two-page
 // stack at 0x13e000. The Open Runtime's stack is at OPEN_STACK_TOP instead, so
-// its image may run on up to 0x1b0000 (704 KiB), still below its IPC buffer
+// its image may run on up to 0x1c0000 (768 KiB), still below its IPC buffer
 // at 0x200000; nothing else of it is mapped there. The services (own_stack)
 // keep their stacks out of the image too, and get 512 KiB (SERVICE_WINDOW,
 // also the most a USB upload may be: only Radio and USB Diagnostics are
 // uploaded, never the Open Runtime).
-enum { OPEN_WINDOW = 0xb0000, SERVICE_WINDOW = 0x80000 };
+enum { OPEN_WINDOW = 0xc0000, SERVICE_WINDOW = 0x80000 };
 // Display's capabilities beside its endpoint (services/display/process.rs),
 // and the badge Touch's signal reaches it with (handset). Display's thread
 // has a notification of its own bound to it: the timekeeper's deadlines and
@@ -293,6 +293,9 @@ static void give_time(seL4_CPtr tcb, unsigned priority, seL4_CPtr fault_ep) {
 // The Open Runtime's timer interrupt handler and Touch's (handset), deleted
 // before the system is rebuilt.
 static seL4_CPtr open_timer_handler, touch_irq_handler, gpu_irq_handler;
+#ifdef VIOLET_FOGONA
+static seL4_CPtr gpu_timer_note;
+#endif
 // The supervisor's heartbeat, in the last word of Touch's ring page (mapped
 // here at 0x0970a000 while it exists): counted on every health tick, and
 // Touch kicks the SoC watchdog only while it moves (platform/sel4/include/
@@ -311,7 +314,7 @@ enum { TOUCH_GIC_IRQ = 33, TOUCH_EVENT_PRIORITY = 151, TOUCH_RING_VA = 0x0c0e000
 enum { TOUCH_GIC_IRQ = 203, TOUCH_EVENT_PRIORITY = OPEN_EVENT_PRIORITY };
 #endif
 enum { TOUCH_IRQ_BADGE = 1u << 20, OPEN_TOUCH_BADGE = 1u << 26,
-       OPEN_SHM_BADGE = 1u << 25,
+       OPEN_SHM_BADGE = 1u << 25, OPEN_GPU_BADGE = 1u << 24,
        TOUCH_SLOT_IRQ = 9, TOUCH_SLOT_OPEN = 10, TOUCH_SLOT_TCB = 11,
        TOUCH_SLOT_SHM_WAKE = 12 };
 static struct process procs[TOTAL];
@@ -420,6 +423,15 @@ static unsigned package_version(const struct package *p) {
   return version;
 }
 
+// A header's code word (image/packages/package_format.py split_code): the
+// code's size in whole pages, the zero bytes the package leaves out at the end
+// of its last page, and the blank pages mapped after the image.
+static unsigned code_bytes(const struct package *p) { return p->code & 0xff000; }
+static unsigned code_padding(const struct package *p) { return p->code >> 20; }
+static unsigned blank_pages(const struct package *p) { return p->code & 0xfff; }
+// The image's size in memory, before its blank pages.
+static unsigned image_bytes(const struct package *p) { return p->size + code_padding(p); }
+
 // Services whose stack is kept out of their image (stack_top), so their
 // package may fill SERVICE_WINDOW. Everyone else keeps the 0x3e000 window
 // below the stack at 0x13e000 (Runtime: 0x38000, under its larger stack).
@@ -443,7 +455,7 @@ static bool touch_assets_match(const struct package *p) {
   static bool hashed;
   static unsigned char digest[32];
   size_t bytes = (uintptr_t)touch_assets_end - (uintptr_t)touch_assets;
-  if (!bytes || bytes > IPC_BUFFER - TOUCH_ASSET_VA || p->size - p->code < sizeof(digest))
+  if (!bytes || bytes > IPC_BUFFER - TOUCH_ASSET_VA || p->size - code_bytes(p) < sizeof(digest))
     return false;
   if (!hashed) {
     package_sha256(touch_assets, bytes, digest);
@@ -470,16 +482,17 @@ static bool valid_package(const struct package *p, unsigned limit) {
 #endif
   if (p->magic != 0x324b5056 ||
       !abi_ok || !p->id || p->id == PACKAGES ||
-      !allowed_id || !p->code || p->code % PAGE || p->size < p->code ||
+      !allowed_id || !code_bytes(p) || code_padding(p) % 8 ||
       p->size > limit - sizeof(*p) - SIGNATURE ||
-      p->size > package_window(p->id))
+      p->size > package_window(p->id) || image_bytes(p) < code_bytes(p) ||
+      (image_bytes(p) + PAGE - 1) / PAGE + blank_pages(p) > package_window(p->id) / PAGE)
     return false;
 #ifdef VIOLET_MOTO
-  if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI && !touch_assets_match(p))
+  if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI && (blank_pages(p) || code_padding(p) || !touch_assets_match(p)))
     return false;
 #endif
   if (p->id >= 11 && p->id < COUNT) {
-    if (p->size > 65512 || p->size < p->code + 20 ||
+    if (blank_pages(p) || code_padding(p) || p->size > 65512 || p->size < code_bytes(p) + 20 ||
         memcmp(p->bytes + p->size - 20, "APP1", 4))
       return false;
     const unsigned char *name = p->bytes + p->size - 16;
@@ -552,8 +565,13 @@ static bool parse(const struct archive *a, unsigned limit) {
   if (VM_AARCH64 && found[OPEN_RT] && !found[NET])
     return false;
   // Nor without the Bluetooth service, which holds its HCI and the host (services/bluetooth).
+  // A VIOLET_NO_BLUETOOTH=1 image has none by design (targets/moto-g-pure/build64.py):
+  // nobody maps the HCI pages, and its Open Runtime answers for the service
+  // itself (runtime/open/btremote.rs, cfg no_bluetooth).
+#ifndef VIOLET_NO_BLUETOOTH
   if (VM_AARCH64 && found[OPEN_RT] && !found[BT])
     return false;
+#endif
   // Nor without the file bridge, which holds its /data (services/files).
   if (VM_AARCH64 && found[OPEN_RT] && !found[FILES])
     return false;
@@ -621,8 +639,7 @@ static void private_page(struct process *p, unsigned va,
 // packages may use the whole SERVICE_WINDOW.
 enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 32 };
 // Storage's cipher scratch (services/storage/crypt/mod.rs SCRATCH, its
-// DATA_BATCH): zeroed private RAM outside its package, which as .bss would
-// count against the handset catalog's window.
+// DATA_BATCH): zeroed private RAM outside its image.
 enum { STORAGE_SCRATCH = 0x02800000, STORAGE_SCRATCH_PAGES = 4 };
 enum { RADIO_STACK_TOP = 0x02600000, RADIO_STACK_PAGES = 8 };
 enum { SERVICE_STACK_TOP = 0x02a00000 };
@@ -659,11 +676,15 @@ static void prepare_process(unsigned id) {
     t->caps = allocate(ram, seL4_CapTableObject, CAP_BITS);
   }
   t->thread = create(ram, seL4_TCBObject);
-  for (unsigned off = 0; off < pkg->size; off += PAGE) {
-    unsigned n = pkg->size - off;
-    private_page(p, BASE + off, pkg->bytes + off, n > PAGE ? PAGE : n,
-                 off < pkg->code);
+  for (unsigned off = 0; off < image_bytes(pkg); off += PAGE) {
+    // The code up to its padding, then the data, which follows it in the package.
+    bool code = off < code_bytes(pkg);
+    unsigned from = code ? off : off - code_padding(pkg);
+    unsigned n = (code ? code_bytes(pkg) - code_padding(pkg) : pkg->size) - from;
+    private_page(p, BASE + off, pkg->bytes + from, n > PAGE ? PAGE : n, code);
   }
+  for (unsigned i = 0, at = (image_bytes(pkg) + PAGE - 1) & ~(PAGE - 1u); i < blank_pages(pkg); i++)
+    private_page(p, BASE + at + i * PAGE, 0, 0, false);
 #ifdef VIOLET_MOTO
   if (id == TOUCH && pkg->abi == TOUCH_ASSET_ABI) {
     unsigned bytes = (uintptr_t)touch_assets_end - (uintptr_t)touch_assets;
@@ -736,9 +757,10 @@ static void prepare_process(unsigned id) {
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
   } else if (id == BT) {
     // Its stack is the heap section's last 64 KiB (above).
-  } else if (id == FINGERPRINT || id == DISPLAY) {
-    // Display's AArch64 overlay painting can exceed two pages. Keep a
-    // guard page below the enlarged stack, like the other private stacks.
+  } else if (id == FINGERPRINT || id == DISPLAY || id == FILES) {
+    // Display overlay painting and Files' directory merge/sort need more
+    // than two pages. Files' main/file frames alone use about 5 KiB; keep
+    // room for bounded sorting recursion and a guard page below the stack.
     for (unsigned i = 1; i <= 4; i++)
       private_page(p, stack_top(id) - i * PAGE, 0, 0, false);
   } else {
@@ -800,7 +822,7 @@ static void quit_app(unsigned id) {
   if (!p->running)
     return;
   check(seL4_TCB_Suspend(p->task.thread));
-  for (unsigned off = p->package->code; off < p->package->size; off += PAGE) {
+  for (unsigned off = code_bytes(p->package); off < p->package->size; off += PAGE) {
     unsigned n = p->package->size - off;
     fill_frame(p->frames[off / PAGE], p->package->bytes + off,
                n > PAGE ? PAGE : n);
@@ -1210,12 +1232,16 @@ extern unsigned volume_load(void *destination);
 extern bool volume_commit(const void *data, unsigned length, unsigned active);
 extern bool volume_reject(unsigned active);
 static unsigned volume_bank;
-// The largest catalog this supervisor boots or composes: 1.4375 MiB on the
-// handset (image/packages/package_format.py HANDSET_LIMIT, catalog_volume.rs)
-// and QEMU (its staged and installed windows are 2 MiB, below);
-// Fogona has its own catalog bound and mapping in fogona_supervisor.h.
-#if defined(VIOLET_MOTO) || (defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA))
+// The largest installed catalog this supervisor boots or composes: 1.4375 MiB
+// on the handset, 1.9375 MiB on QEMU, whose staged and installed windows are
+// 2 MiB, below (image/packages/package_format.py HANDSET_LIMIT and QEMU_LIMIT,
+// catalog_volume.rs); Fogona has its own bound and mapping in
+// fogona_supervisor.h. The factory catalog is in this image and may be larger
+// (package_format.py FACTORY_LIMIT).
+#if defined(VIOLET_MOTO)
 enum { CATALOG_LIMIT = 0x170000 };
+#elif defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA)
+enum { CATALOG_LIMIT = 0x1f0000 };
 #else
 enum { CATALOG_LIMIT = 1 << 20 };
 #endif
@@ -1530,8 +1556,14 @@ static seL4_CPtr spare_section(void) {
 // sections on AArch32; at 0x08000000 and 0x08800000 in the Open Runtime,
 // 0x0a200000 and 0x0aa00000 in Display. Device memory is not cleared: the
 // Open Runtime clears its first frame before it shows anything.
+// The Moto G Play 2024 maps all of the 16 MiB: it has three surfaces there,
+// 0, 6 and 11 MiB in (sys.rs FRAMEBUFFER..2, services/display/process.rs).
 enum { OPEN_SURFACE_VA = 0x08000000, DISPLAY_SURFACE_VA = 0x0a200000, SURFACE_STEP = 0x00800000,
+#ifdef VIOLET_FOGONA
+       SURFACE_BYTES = SURFACE_STEP };
+#else
        SURFACE_BYTES = 720 * 1600 * 4 + 4096 };
+#endif
 #ifdef VIOLET_FOGONA
 enum { FG_VA_OPEN_SURF_BASE = 0x10000000u };
 static volatile unsigned fg_open_surf_mapped;
@@ -1789,6 +1821,11 @@ static void open_runtime(void) {
     grant(&procs[DISPLAY].task, DISPLAY_SLOT_OPEN_WAKE, wake, OPEN_TOUCH_BADGE, false);
     display_open_wake_granted = true;
   }
+  // The GPU service says here that a draw it answered at the kick has ended.
+  // Write only: not grant(), whose GrantReply a signal has no use for.
+  if (procs[GPU].task.pd)
+    check(seL4_CNode_Mint(procs[GPU].task.caps, GPU_SLOT_OPEN_WAKE, CAP_BITS, seL4_CapInitThreadCNode, wake,
+                          SEL4_DEPTH, seL4_CanWrite, OPEN_GPU_BADGE));
 #endif
 #if defined(VIOLET_MOTO) || defined(VIOLET_FOGONA) || (defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA) && VM_AARCH64 && !defined(VIOLET_TEST_ISOLATION))
   // Touch interrupts (services/touch/events.c): the controller's interrupt line
@@ -1878,7 +1915,7 @@ static void open_runtime(void) {
 #endif
   // The apps' kernel memory is the process manager's; the Open Runtime keeps
   // a little for its own objects. On Fogona, place PROCMGR's pool/view page
-  // tables (~5 MiB for the 2 GiB pool) in a separate 8 MiB untyped so all
+  // tables (~7.5 MiB for the 2 GiB pool) in a separate 8 MiB untyped so all
   // 64 MiB of PM_SLOT_KERNEL stays aligned (16 x 4 MiB), then add 32 + 16 + 16
   // MiB of spare untypeds (strictly never from shared `ram`) for 32 x 4 MiB
   // total app kernel slices.
@@ -2231,8 +2268,7 @@ static void wire(void) {
 #endif
   report = device(0, 0x49300000, 0x09100000, 12);
 #if VM_AARCH64
-  // 2 MiB windows, so a catalog may be as large as the handset's
-  // (CATALOG_LIMIT); tools/run.py loads the staged and previous catalogs
+  // 2 MiB windows, for a catalog up to CATALOG_LIMIT; tools/run.py loads the staged and previous catalogs
   // and the inbox at these addresses. The inbox holds one package.
   const struct archive *staged = device(0, 0x49400000, 0x09400000, 21);
   const struct archive *previous = device(0, 0x49600000, 0x09600000, 21);
@@ -2441,6 +2477,7 @@ static void wire(void) {
     check(seL4_TCB_SetPriority(procs[GPU].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
 #ifdef VIOLET_FOGONA
     seL4_CPtr gpu_note = create(ram, seL4_NotificationObject);
+    gpu_timer_note = 0;
     seL4_CPtr gpu_badged = next_slot++, gpu_irq = next_slot++;
     check(seL4_CNode_Mint(seL4_CapInitThreadCNode, gpu_badged, SEL4_DEPTH,
                           seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH,
@@ -2463,6 +2500,11 @@ static void wire(void) {
                               seL4_CapInitThreadCNode, gpu_irq, SEL4_DEPTH, seL4_AllRights));
         check(seL4_CNode_Copy(procs[GPU].task.caps, GPU_SLOT_NOTE, CAP_BITS,
                               seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH, seL4_CanRead));
+        // Timer fallback and IRQs wake the same bound notification. The short
+        // deadline remains urgent during suspend; no new timer authority.
+        check(seL4_CNode_Copy(procs[GPU].task.caps, TK_WAIT_SLOT, CAP_BITS,
+                              seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH, seL4_CanRead));
+        gpu_timer_note = tk_mint(gpu_note, seL4_AllRights, GPU_TIMER_BADGE);
       }
     }
 #endif
@@ -3115,6 +3157,20 @@ static bool files_warm_restart(void) {
   seL4_UserContext regs = {.pc = BASE, .sp = stack_top(FILES), .VM_ARG0 = FILES};
   return !seL4_TCB_WriteRegisters(procs[FILES].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
 }
+// Fault containment for the GPU service (services/gpu/process.rs), under the
+// same bounded limits (open_recover.h): on warm restart it halts and isolates
+// any in-flight GPU work, resets and proves the hardware at 320 MHz, wipes
+// stale private tables, replies OFFLINE to any caller that was blocked when
+// it faulted, and wakes Open Runtime. Past the limits a GPU fault falls
+// through to full system rewire so callers cannot deadlock.
+static struct open_warm gpu_warm;
+static bool gpu_warm_restart(void) {
+  if (!procs[GPU].task.thread ||
+      !open_warm_allowed(&gpu_warm, ticks64(), (unsigned long long)OPEN_WARM_QUIET_MS * ticks_per_ms))
+    return false;
+  seL4_UserContext regs = {.pc = BASE, .sp = stack_top(GPU), .VM_ARG0 = GPU};
+  return !seL4_TCB_WriteRegisters(procs[GPU].task.thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+}
 static unsigned stalled(unsigned timeout) {
   unsigned long long now64 = ticks64();
   unsigned now = (unsigned)now64;
@@ -3719,10 +3775,17 @@ void root_main(seL4_BootInfo *bi) {
                                   sizeof(regs) / sizeof(seL4_Word), &regs));
 #else
     for (unsigned i = RUNTIME; i < COUNT; i++)
-      if (i <= PACKAGES && procs[i].package)
+      if (i <= PACKAGES && procs[i].package) {
+#if defined(VIOLET_FOGONA) && FG_USB_TEST_IMAGE
+        if (fg_test_skips(i)) continue;
+#endif
         start(i);
+      }
     for (unsigned w = FIRST_WORKER; w < TOTAL; w++)
       if (procs[w].package) {
+#if defined(VIOLET_FOGONA) && FG_USB_TEST_IMAGE
+        if (fg_test_skips(w)) continue;
+#endif
 #ifdef VIOLET_FOGONA
         fg_started_mask |= 1u << w;
 #endif
@@ -3752,6 +3815,9 @@ void root_main(seL4_BootInfo *bi) {
       watch_self(WATCH_WAIT, 0, 0);
       seL4_MessageInfo_t msg = timekeeper_receive(life, &badge);
       open_faulted = badge == 16 + OPEN_RT; // a fault message, not the stall check below
+#if defined(VIOLET_FOGONA) && FG_USB_TEST_IMAGE
+      fg_test_note = (fg_test_note + 0x10000u) & 0xffff0000u | ((unsigned)badge & 0xffffu);
+#endif
       watch_self(WATCH_SERVE, (unsigned)badge, badge ? seL4_GetMR(0) << 24 | (seL4_GetMR(1) & 0xffff) << 8 | (seL4_GetMR(2) & 0xff) : 0);
 #ifdef VIOLET_MOTO
       if (usb_trial_bytes && ticks64() >= usb_deadline) {
@@ -3763,6 +3829,12 @@ void root_main(seL4_BootInfo *bi) {
       if (!badge) {
 #ifdef VIOLET_FOGONA
         fogona_watchdog_tick();
+#if FG_USB_TEST_IMAGE
+        if (fg_test_rewire & FG_TEST_REWIRE_NOW) {
+          fg_test_rewire &= ~FG_TEST_REWIRE_NOW;
+          break;
+        }
+#endif
 #endif
 #ifdef VIOLET_MOTO
         // Never 0, which Touch reads as no heartbeat at all.
@@ -3872,6 +3944,7 @@ void root_main(seL4_BootInfo *bi) {
         // So does the Bluetooth service.
         if (badge == 16 + BT && bt_warm_restart()) continue;
         if (badge == 16 + FILES && files_warm_restart()) continue;
+        if (badge == 16 + GPU && gpu_warm_restart()) continue;
 #ifdef VIOLET_TEST_ISOLATION
         if (seL4_MessageInfo_get_label(msg) == seL4_Fault_VMFault &&
             seL4_GetMR(1) == report[0])

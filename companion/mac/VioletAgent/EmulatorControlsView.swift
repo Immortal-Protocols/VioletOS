@@ -146,6 +146,12 @@ struct EmulatorAccelFallbackBanner: View {
 }
 
 struct EmulatorFallbackBanner: View {
+    enum Scope: String {
+        case system = "Reverted to Safe OS"
+        case app = "App change reverted"
+    }
+
+    let scope: Scope
     let reason: String
     let dismiss: () -> Void
 
@@ -156,7 +162,7 @@ struct EmulatorFallbackBanner: View {
                 .foregroundStyle(Violet.problemInk)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Reverted to Safe OS")
+                Text(scope.rawValue)
                     .font(Violet.text(11.5).weight(.medium))
                     .foregroundStyle(Violet.problemInk)
                 Text(reason)
@@ -361,12 +367,12 @@ struct EmulatorControlsView: View {
             header
 
             if let fallback = status.bootState.lastFallbackReason, !emulator.watchdogBannerDismissed {
-                EmulatorFallbackBanner(reason: fallback) {
+                EmulatorFallbackBanner(scope: .system, reason: fallback) {
                     emulator.watchdogBannerDismissed = true
                 }
             }
             if let rollbackNotice = emulator.hotswapRollbackNotice {
-                EmulatorFallbackBanner(reason: rollbackNotice) {
+                EmulatorFallbackBanner(scope: .app, reason: rollbackNotice) {
                     emulator.clearHotSwapNotice()
                 }
             }
