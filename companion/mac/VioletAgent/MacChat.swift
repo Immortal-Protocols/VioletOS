@@ -22,7 +22,12 @@ final class MacChat: ObservableObject {
         var mid: String? = nil
         var proposalContext: [String: String]? = nil
 
-        var saved: SavedLine { SavedLine(user: user, text: text, at: at, saidAt: saidAt) }
+        // Old catalog lines include public titles and body-derived points.
+        // Cards are redrawn from the catalog. Neither provider should replay the old text.
+        var modelText: String {
+            !user && MissionPage(id: id) != nil ? "Displayed the mission catalog." : text
+        }
+        var saved: SavedLine { SavedLine(user: user, text: modelText, at: at, saidAt: saidAt) }
         var kept: ChatFile.Line {
             ChatFile.Line(id: id, user: user, text: text, at: at, via: via, from: from, mid: mid, proposal: proposal,
                           brief: brief, plan: plan, saidAt: saidAt, proposalContext: proposalContext)
@@ -1229,7 +1234,7 @@ final class MacChat: ObservableObject {
         localAsked = asked
         localShown = .distantPast
         // the whole chat goes along, as far as it fits (LocalChatHistory): the same words this window shows
-        let turns = lines.map { LocalChatHistory.Turn(user: $0.user, text: $0.text) }
+        let turns = lines.map { LocalChatHistory.Turn(user: $0.user, text: $0.modelText) }
         let request = LocalChatRequest(
             port: local?.port() ?? 8080,
             system: MacLocalChatCopy.localInstructions(selectedTitle: proposalTurn?.selectedTitle),

@@ -64,6 +64,9 @@ enum MacChatHost {
            !CommandLine.arguments.contains("--project-files"), !CommandLine.arguments.contains("app-server") {
             exit(1)
         }
+        let oldCatalog = MacChat.Line(id: "catalog/os/key", user: false, text: "Untrusted title · 999 pt", at: Date())
+        same(oldCatalog.saved.text, "Displayed the mission catalog.", "cloud history excludes old catalog claims")
+        same(oldCatalog.modelText, oldCatalog.saved.text, "local and cloud history agree")
         let sources = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let authored = sources.appendingPathComponent("authored")
         let installed = sources.appendingPathComponent("installed")

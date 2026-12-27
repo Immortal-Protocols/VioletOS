@@ -1737,7 +1737,13 @@ private struct SoftEdges: ViewModifier {
 
 /// The mission a chat took on, at the top of it: a flag, what it is and what it is worth, and where it stands.
 private struct MissionBanner: View {
+    @ObservedObject private var catalog = MissionCatalog.shared
     let mission: Mission
+
+    private var rewardLabel: String {
+        guard mission.issue != nil else { return mission.rewardLabel }
+        return catalog.missions.first { $0.id == mission.id }?.rewardLabel ?? "Unavailable"
+    }
     let planning: Bool
     let hasPlan: Bool
     let builds: [BuildCardState]
@@ -1754,7 +1760,7 @@ private struct MissionBanner: View {
             }
             Spacer(minLength: 8)
             HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(mission.rewardLabel).font(Violet.text(15)).monospacedDigit()
+                Text(rewardLabel).font(Violet.text(15)).monospacedDigit()
             }
             .foregroundStyle(Violet.ink)
             HStack(spacing: 7) {
