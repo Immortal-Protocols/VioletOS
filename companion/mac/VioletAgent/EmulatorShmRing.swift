@@ -451,6 +451,7 @@ final class EmulatorShmRing {
     private let stateLock = NSLock()
     private let touchLock = NSLock()
     private let cmdLock = NSLock()
+    private let installLock = NSLock()
     private let waitersLock = NSLock()
     private let logLock = NSLock()
 
@@ -741,11 +742,16 @@ final class EmulatorShmRing {
             && Self.loadU32(ptr, Self.offG2HDisplayAck + 0x08) == sessionIdSnapshot()
     }
 
-    var isGuestReady: Bool {
-        guard let ptr = currentBasePtr() else { return false }
+    var isGuestReady: Bool { readyGuestSession != nil }
+
+    var readyGuestSession: UInt32? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let ptr = basePtr else { return nil }
         OSMemoryBarrier()
-        return Self.loadU32(ptr, Self.offG2HHdr + 0x00) == Self.vshmMagic
-            && Self.loadU32(ptr, Self.offG2HHdr + 0x08) == sessionIdSnapshot()
+        guard Self.loadU32(ptr, Self.offG2HHdr) == Self.vshmMagic,
+              Self.loadU32(ptr, Self.offG2HHdr + 0x08) == sessionId else { return nil }
+        return sessionId
     }
 
     private func currentBasePtr() -> UnsafeMutableRawPointer? {
@@ -1047,22 +1053,31 @@ final class EmulatorShmRing {
         replace: Bool = true,
         timeoutMs: Int = 15000
     ) -> ShmCmdResult {
-        installArtifact(name: name, title: title, source: .bytes(data), rawELF: rawELF,
-                        replace: replace, timeoutMs: timeoutMs)
+        installArtifact(name: name, title: title, source: .bytes(data), session: sessionIdSnapshot(),
+                        rawELF: rawELF, replace: replace, timeoutMs: timeoutMs)
     }
 
     func installArtifact(
         name: String,
         title: String? = nil,
         source: PreviewInstallPayload,
+        session: UInt32,
         rawELF: Bool = false,
         replace: Bool = true,
         timeoutMs: Int = 15000,
         cancelled: () -> Bool = { Task.isCancelled },
         progress: (Int) -> Void = { _ in }
     ) -> ShmCmdResult {
+        // The guest has one staging slot. Phone Twin can also install between chunks.
+        guard installLock.try() else {
+            return ShmCmdResult(
+                ok: false, status: -16, arg0: 0, arg1: 0, guestTimestampNs: 0,
+                data: Data("install already in progress".utf8), roundTripUs: 0
+            )
+        }
+        defer { installLock.unlock() }
+
         // Keep every command, including a best-effort abort, on the original guest.
-        let session = sessionIdSnapshot()
         return source.install(name: name, title: title, rawELF: rawELF, replace: replace,
                               cancelled: cancelled, progress: progress) { op, flags, arg, payload, bulk in
             if let bulk {

@@ -4885,7 +4885,9 @@ extension Emulator {
         let cleanName = try CapabilityPathValidator.validateAppName(input.name)
         let pathCtx = context.pathValidatorContext
 
-        let bundle = try input.openPreviewBundle(context: pathCtx, streaming: ramInspector.shmRing.isGuestReady)
+        let ring = ramInspector.shmRing
+        let bundleSession = ring.readyGuestSession
+        let bundle = try input.openPreviewBundle(context: pathCtx, streaming: bundleSession != nil)
         var artifactURL = bundle?.url
 
         let binaryData: Data?
@@ -5044,9 +5046,12 @@ extension Emulator {
 
         let cleanTitle = input.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let failure: PreviewAppStoreInventory.Diagnosis?
-        if ramInspector.shmRing.isGuestReady {
+        let session = ring.readyGuestSession
+        if bundle != nil, session != bundleSession {
+            throw CapabilityError.conflict("Preview restarted during bundle validation. Retry after it starts.")
+        }
+        if let session {
             // Keep the transfer in the caller's cancellable task on the backend lane.
-            let ring = ramInspector.shmRing
             let progress = bundle.map { _ in Progress(totalUnitCount: Int64(payload.count)) }
             var previous = -1
             defer {
@@ -5057,7 +5062,7 @@ extension Emulator {
                 }
             }
             let result = ring.installArtifact(
-                name: cleanName, title: cleanTitle, source: payload,
+                name: cleanName, title: cleanTitle, source: payload, session: session,
                 cancelled: { Task.isCancelled || progress?.isCancelled == true },
                 progress: { sent in
                     guard let progress else { return }
