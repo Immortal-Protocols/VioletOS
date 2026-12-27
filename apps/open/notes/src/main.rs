@@ -274,6 +274,18 @@ fn lay(fonts: &Typography, style: Style, text: &str, width: f32) -> Vec<(usize, 
                 if cut >= end {
                     break;
                 }
+                // Kinsoku: a closing punctuation or small kana does not start the
+                // next line; it hangs on this one instead.
+                for _ in 0..4 {
+                    let next = para[cut..].chars().next();
+                    if !matches!(next, Some('、' | '。' | '，' | '．' | '・' | '？' | '！'
+                        | '）' | '」' | '』' | '】' | 'ー' | '々' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ'
+                        | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ'
+                        | 'ッ' | 'ャ' | 'ュ' | 'ョ')) || cut >= end {
+                        break;
+                    }
+                    cut += next.unwrap().len_utf8();
+                }
                 lines.push((base + start, base + cut));
                 start = cut;
             }
