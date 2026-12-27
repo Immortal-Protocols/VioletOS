@@ -174,6 +174,27 @@ User and assistant `transcript` packets carry the conversation identifier and ty
 
 The Mac tags typed handset turns as `phone_text`. Violet and ChatGPT restore completed turns from that phone’s current conversation. Typed handset turns and their replies do not feed the voice journal. They cannot retrieve other conversations through automatic journal context or a journal tool call. Voice turns retain their existing journal behavior.
 
+## The Mac's chats on the phone
+
+A Mac and a phone that both say `"chats": 1` in their `hello` share the Mac's chats: the phone's Agent shows one of them, and what is typed there is a line of that chat. The Mac keeps every chat (`chats/<id>.json` in its support folder); the phone keeps a copy of what it last saw. Every message below is a JSON record that can be applied twice, and nothing is sent on a timer: the phone asks again when a list shows it lacks something, and at each `hello`.
+
+The phone's `hello` also carries `auto_apps` and `auto_system` (Settings > Agent > Installing), and it sends `{"t": "install_prefs", "apps": true, "system": false}` when either changes. A phone without them reads as `auto_apps: true`, `auto_system: false`. The Mac sends chat messages only to a phone whose `hello` had `chats == 1`; the phone sends them only after a Mac `hello` with `chats == 1` in the same session. A phone without `chats` (system 20) keeps `typed` and `typed_status` ([Handset typed conversations](#handset-typed-conversations)); a Mac without it gets them from a new phone too.
+
+From the Mac:
+
+- `{"t": "chat_list", "v": 1, "current": "<id>", "chats": [{"id": "…", "title": "Focus timer", "n": 14, "c": 3, "at": 1734400300, "model": "ChatGPT"}]}` after each `hello` and after every change to a chat (made, renamed, deleted, made current, a line added, a card changed). Newest first, at most 24. `title` at most 60 characters, `model` at most 24 (`ChatGPT` or `Inkling`). `n` counts the lines, `c` counts changes to the cards, `at` is in seconds.
+- `{"t": "chat_part", "v": 1, "id": "…", "from": 10, "n": 14, "c": 3, "lines": [{"u": true, "text": "…", "at": 1734400000, "via": "phone", "mid": "<32 hex>"}], "cards": [{"id": "…", "title": "Focus Timer", "stage": "installed", "words": "On your handset."}]}` answers `chat_need`. The lines follow on from `from`. The record is at most 12,000 bytes and holds at least one line; a line's `text` is cut to 6,000 bytes and ends with "…". `cards` is the whole list each time, the newest 8, with `words` of at most 160 characters. Only a line typed on a phone carries a `mid`.
+- `{"t": "chat_live", "id": "…", "state": "thinking" | "writing" | "idle", "text": "…"}`: the reply being written in the current chat, at most every 300 ms, with the last 6,000 bytes. `idle` once when it ends. It is never kept.
+- `{"t": "chat_said", "id": "…", "mid": "…", "status": "ok"}`, or `"status": "error"` with `error`, the sentence the phone shows.
+
+From the phone:
+
+- `{"t": "chat_need", "id": "…", "from": 10}`: the lines from `from`. An id the Mac does not hold is answered with a new `chat_list`.
+- `{"t": "chat_say", "id": "…", "mid": "<32 lowercase hex>", "text": "…", "new": true}`. `text` is 1 to 4,096 bytes. `new` only for a chat the phone made, with an id it made (a lowercase UUID): every line of that chat carries it until the Mac lists the chat.
+- `{"t": "chat_stop", "id": "…"}`: stop the reply in that chat if it is the one being written.
+
+The Mac checks a `chat_say` in this order: text empty or too long ("Message is too long."); a `mid` already among that chat's last 64 typed lines (`ok` again, nothing else); an unknown id without `new` ("This chat is no longer on your Mac."); the chat's model cannot answer now (the Mac's own sentence); another chat is being answered or has messages waiting ("Your Mac is answering in another chat. Try again in a moment."). Otherwise that chat becomes the current one (made, on the model picked last, when `new`), the line is sent as a line typed on that phone, and the answer is `ok`. An app asked for in a line typed on a phone goes on that phone. Spoken lines come back as lines of the current chat. A line the Mac said `ok` to while it waited behind a reply, and that it then does not send because the Mac moved to another chat, is answered again with `"status": "error"` ("Not sent: your Mac moved to another chat."), so the phone marks it and it can be sent again.
+
 ## Choosing the chat model on the phone
 
 After a successful ChatGPT login, the companion asks each running device in the same Mac profile with stale sign-in state to check the account. An active build delays that check until it finishes. The update does not switch assistants or grant permission to send messages.
@@ -189,3 +210,38 @@ The paired Mac sends `chat_models` on connection, on a change, and in response t
 The phone asks for confirmation before switching. It sends `select_chat_model` with the ID, current revision and a random 32-character hexadecimal `request_id`. The Mac checks the paired identity, configuration, revision and ongoing work on the affected devices. It saves a valid choice through the same profile picker as the Mac app. The reply is a fresh `chat_models` snapshot with the request ID and an error explanation if the change failed. A duplicate request returns the current selection without repeating the switch. The phone keeps the draft and waits for confirmation before sending. After a timeout it requests a fresh snapshot. Reconnect discards the previous session’s options.
 
 The phone cannot initiate sign-in, install a provider, or grant cloud consent. Bro has its own history. Selecting ChatGPT can share the current conversation context with that service. A Mac without this protocol continues to handle chat but cannot change models from the phone.
+
+### Capability-gated streamed app bundles (isolated prototype)
+
+A phone advertising `app_bundle_stream: 1` accepts a raw VBDL1 archive with the
+existing authenticated app-install exchange. This does not change ordinary ELF,
+Python, VGZ1, overlay or full-system install behavior or limits.
+
+- Begin: `install` with `encoding: "vbdl1"`, `name`, `title`, nonempty `request`,
+  `size` and `bytes` both equal to the complete raw archive length, and lowercase
+  `sha256` of that exact archive. Existing app auto-install preference or a matching
+  accepted ordinary app offer is required. There is no automatic format conversion.
+- Ready/progress: `install_progress` with the same `name` and `request`,
+  `stream: true`, and the next expected `offset`. Ready is offset zero. The Mac
+  sends exactly one existing `0x30` frame per progress acknowledgement; its
+  four-byte offset precedes at most 64 KiB of raw bundle data (the Mac uses
+  14,336-byte pieces). Nonfinal pieces must be 512-byte aligned. Progress is sent
+  only after the runtime accepts the staged chunk.
+- Finish: `install_end` with `encoding: "vbdl1"` and exact `name`/`request` after
+  the final progress acknowledgement. Only successful runtime whole-archive
+  verification and commit produce `installed: { ok: true }`. Receipt `sha256`
+  remains the complete VBDL1 archive digest, not the executable's digest.
+- Cancel: `install_cancel` with the same encoding and exact name/request. Stale
+  finish/cancel messages do not affect a different transfer or a legacy install.
+  Disconnect, new session, replacement transfer, cancellation and 60 seconds
+  without a chunk abort staged data. No resume is implied.
+
+The receiver reuses the runtime bundle parser, 512 MiB bundle bound, 4 MiB metadata
+bound, 64 KiB Storage window, `.bundle-chunk`, `.bundle-end` verified finish and
+`.bundle-abort`. It retains no whole-payload buffer. Existing protected-release
+checks remain authoritative: this ordinary install route cannot downgrade a
+protected release. Prior installed bytes and saves remain untouched until commit.
+
+This work is isolated from release integration. The Mac must still satisfy its
+existing artifact proof and simulator/physical-target rules; the phone capability
+alone does not provide or relax those proofs.

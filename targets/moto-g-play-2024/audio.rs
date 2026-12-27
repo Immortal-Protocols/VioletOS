@@ -94,7 +94,9 @@ pub fn stop() {
     Message::new(EXECUTE, AUDIO_SPEAKERS, 0).call(6);
 }
 pub fn writable() -> usize {
-    let queued = read(1).wrapping_sub(read(2));
+    let tail=read(2);
+    completed(tail);
+    let queued = read(1).wrapping_sub(tail);
     barrier();
     if read(3) != 0 && unsafe { AMPS_ON } {
         stop();
@@ -182,6 +184,7 @@ pub fn mic_start() -> bool {
         TONE_COUNT = 0;
         MIC_GENERATION = MIC_GENERATION.wrapping_add(1).max(1);
         MIC_OFFSET = 0;
+        TRACK.reset(read(2));
         write_word(23, 0);
         write_word(19, read(18));
         barrier();
@@ -198,6 +201,90 @@ pub fn mic_read(samples: &mut [i16]) -> usize {
     let size = read(20 + slot).min(1024) as usize;
     unsafe {
         let n = samples.len().min(size.saturating_sub(MIC_OFFSET));
+        if MIC_OFFSET == 0 {
+            completed(read(2));
+            let t = &mut *core::ptr::addr_of_mut!(TRACK);
+            let edge = read(56 + slot).wrapping_sub(size as u32);
+            if !t.listening {
+                t.next = edge;
+                t.pos = edge.wrapping_sub(512);
+                t.listening = true;
+                t.mic_settle_cnt = 1;
+                t.mic_settle_sum = 0;
+                t.mic_gap_streak = 0;
+                t.mic_sign_streak = 0;
+            } else {
+                // Smooth jitter-immune tracking: settle initial jitter over 4 blocks, then
+                // keep 01b's +/-25 ms GLINK jitter-immune EMA while tracking sustained monotonic
+                // mic DMA capture slips (single-buffer-in-flight turnaround) and >56 ms stalls
+                // so t.pos never drifts behind t.end or wraps the 4096-sample reference ring.
+                // 512-sample (32 ms) lookback is the measured sweet spot between 21.3 ms playback
+                // DMA quantization + GLINK jitter and causal headroom across ADSP pipeline drops.
+                let err = edge.wrapping_sub(t.next) as i32;
+                if t.mic_settle_cnt > 0 {
+                    if err.abs() > 896 {
+                        t.next = edge;
+                        t.mic_settle_cnt = 1;
+                        t.mic_settle_sum = 0;
+                        t.mic_err_ema = 0;
+                        t.mic_gap_streak = 0;
+                        t.mic_sign_streak = 0;
+                    } else {
+                        t.mic_settle_sum += err;
+                        t.mic_settle_cnt += 1;
+                        if t.mic_settle_cnt > 4 {
+                            let avg = (t.mic_settle_sum / 4).clamp(-320, 320);
+                            if avg.abs() > 16 {
+                                t.next = t.next.wrapping_add(avg as u32);
+                            }
+                            t.mic_settle_cnt = 0;
+                            t.mic_settle_sum = 0;
+                            t.mic_err_ema = 0;
+                        }
+                    }
+                } else {
+                    if err > 400 {
+                        t.mic_gap_streak = if t.mic_gap_streak > 0 { t.mic_gap_streak.saturating_add(1) } else { 1 };
+                    } else if err < -400 {
+                        t.mic_gap_streak = if t.mic_gap_streak < 0 { t.mic_gap_streak.saturating_sub(1) } else { -1 };
+                    } else {
+                        t.mic_gap_streak = 0;
+                    }
+                    if err > 128 {
+                        t.mic_sign_streak = if t.mic_sign_streak > 0 { t.mic_sign_streak.saturating_add(1) } else { 1 };
+                    } else if err < -128 {
+                        t.mic_sign_streak = if t.mic_sign_streak < 0 { t.mic_sign_streak.saturating_sub(1) } else { -1 };
+                    } else {
+                        t.mic_sign_streak = 0;
+                    }
+                    if err.abs() > 896 || t.mic_gap_streak.abs() >= 3 {
+                        t.next = edge;
+                        t.mic_err_ema = 0;
+                        t.mic_gap_streak = 0;
+                        t.mic_sign_streak = 0;
+                        t.mic_settle_cnt = 1;
+                        t.mic_settle_sum = 0;
+                    } else if t.mic_sign_streak.abs() >= 6 {
+                        let step = (err / 2).clamp(-64, 64);
+                        t.next = t.next.wrapping_add(step as u32);
+                        t.mic_sign_streak = 0;
+                        t.mic_err_ema = 0;
+                    } else {
+                        let clamped = err.clamp(-48, 48);
+                        t.mic_err_ema = (t.mic_err_ema * 63 + clamped * 64) / 64;
+                        if t.mic_err_ema > 1536 {
+                            t.next = t.next.wrapping_add(1);
+                            t.mic_err_ema -= 64;
+                        } else if t.mic_err_ema < -1536 {
+                            t.next = t.next.wrapping_sub(1);
+                            t.mic_err_ema += 64;
+                        }
+                    }
+                }
+                t.pos = t.next.wrapping_sub(512);
+            }
+            t.next = t.next.wrapping_add(size as u32);
+        }
         let pcm = (0x09030000 as *const i16).add(slot * 1024 + MIC_OFFSET);
         let analyze = (read(22) & 0xf) == MIC_RECORD;
         for (i, sample) in samples[..n].iter_mut().enumerate() {
@@ -232,4 +319,233 @@ pub fn debug(_: u32, _: u32) {}
 
 pub fn full_range() -> bool {
     false
+}
+
+// 35-tap symmetric Q15 Kaiser LPF (fc=7350 Hz, beta=5.5) for 48->16 kHz anti-aliased decimation.
+// Passband ripple <0.9 dB to 6 kHz, >50 dB stopband rejection, 18 MACs/16k sample, zero float math.
+const AA_FIR35_Q15: [i32; 35] = [
+    -9, 10, 55, 74, -8, -179, -272, -80, 381, 720, 419, -617,
+    -1666, -1472, 812, 4724, 8479, 10026, 8479, 4724, 812, -1472,
+    -1666, -617, 419, 720, 381, -80, -272, -179, -8, 74, 55, 10, -9,
+];
+
+// Place returned post-gain speaker buffers and captured mic packets on a continuous 16 kHz clock
+// without jitter-induced hard resets (>192/>480) or destructive valid[at] zero-holes.
+struct Track {
+    tail: u32,
+    end: u32,
+    phase: u32,
+    started: bool,
+    listening: bool,
+    next: u32,
+    pos: u32,
+    play_err_ema: i32,
+    mic_err_ema: i32,
+    gap_streak: i8,
+    mic_gap_streak: i8,
+    mic_sign_streak: i8,
+    settle_cnt: u8,
+    settle_sum: i32,
+    settle_prev: i32,
+    mic_settle_cnt: u8,
+    mic_settle_sum: i32,
+    fir_hist: [i16; 35],
+    fir_pos: usize,
+    samples: [i16; 4096],
+    stamp: [u32; 4096],
+}
+impl Track {
+    fn reset(&mut self, tail: u32) {
+        self.tail = tail;
+        self.started = false;
+        self.listening = false;
+        self.phase = 0;
+        self.play_err_ema = 0;
+        self.mic_err_ema = 0;
+        self.gap_streak = 0;
+        self.mic_gap_streak = 0;
+        self.mic_sign_streak = 0;
+        self.settle_cnt = 0;
+        self.settle_sum = 0;
+        self.settle_prev = 0;
+        self.mic_settle_cnt = 0;
+        self.mic_settle_sum = 0;
+        self.fir_hist.fill(0);
+        self.fir_pos = 0;
+        self.samples.fill(0);
+        self.stamp.fill(0);
+    }
+    #[inline]
+    fn push_48k(&mut self, mono: i16) {
+        self.fir_hist[self.fir_pos] = mono;
+        self.fir_pos = (self.fir_pos + 1) % 35;
+        if self.phase == 0 {
+            // Symmetric FIR centered 17 samples back (0.35 ms constant group delay)
+            let mut acc: i32 = 0;
+            let mut idx = self.fir_pos;
+            for &coeff in &AA_FIR35_Q15 {
+                acc += (self.fir_hist[idx] as i32) * coeff;
+                idx += 1;
+                if idx == 35 { idx = 0; }
+            }
+            let dec = ((acc + 16384) >> 15).clamp(-32768, 32767) as i16;
+            let at = (self.end % 4096) as usize;
+            self.samples[at] = dec;
+            self.stamp[at] = self.end;
+            self.end = self.end.wrapping_add(1);
+        }
+        self.phase = (self.phase + 1) % 3;
+    }
+}
+static mut TRACK: Track = Track {
+    tail: 0, end: 0, phase: 0, started: false, listening: false, next: 0, pos: 0,
+    play_err_ema: 0, mic_err_ema: 0, gap_streak: 0, mic_gap_streak: 0, mic_sign_streak: 0,
+    settle_cnt: 0, settle_sum: 0, settle_prev: 0,
+    mic_settle_cnt: 0, mic_settle_sum: 0, fir_hist: [0; 35], fir_pos: 0,
+    samples: [0; 4096], stamp: [0; 4096],
+};
+fn completed(tail: u32) {
+    barrier();
+    let t = unsafe { &mut *core::ptr::addr_of_mut!(TRACK) };
+    if tail.wrapping_sub(t.tail) > SLOTS {
+        t.tail = tail;
+        t.started = false;
+    }
+    while t.tail != tail {
+        let slot = (t.tail % SLOTS) as usize;
+        t.tail = t.tail.wrapping_add(1);
+        if read(58 + slot) != t.tail || read(17) == 0 {
+            t.started = false;
+            t.gap_streak = 0;
+            t.settle_cnt = 0;
+            t.settle_sum = 0;
+            t.settle_prev = 0;
+            t.play_err_ema = 0;
+            continue;
+        }
+        let n = read(32 + slot).min(BLOCK as u32);
+        let first = read(48 + slot).wrapping_sub(n / 3);
+        if !t.started {
+            t.end = first;
+            t.phase = 0;
+            t.play_err_ema = 0;
+            t.fir_hist.fill(0);
+            t.gap_streak = 0;
+            t.settle_cnt = 1;
+            t.settle_sum = 0;
+            t.settle_prev = 0;
+            t.started = true;
+        } else {
+            let gap = first.wrapping_sub(t.end) as i32;
+            if t.settle_cnt > 0 {
+                let step_jump = t.settle_cnt > 1 && (gap - t.settle_prev).abs() > 512;
+                if gap > 896 || gap < -896 || step_jump {
+                    // Genuine pause or short 40-90 ms gap occurred during post-resync settle.
+                    if gap > 0 && gap <= 1600 {
+                        for _ in 0..gap {
+                            let at = (t.end % 4096) as usize;
+                            t.samples[at] = 0;
+                            t.stamp[at] = t.end;
+                            t.end = t.end.wrapping_add(1);
+                        }
+                    } else {
+                        t.end = first;
+                    }
+                    t.phase = 0;
+                    t.play_err_ema = 0;
+                    t.fir_hist.fill(0);
+                    t.gap_streak = 0;
+                    t.settle_cnt = 1;
+                    t.settle_sum = 0;
+                    t.settle_prev = 0;
+                } else {
+                    // Average 6 blocks (~128 ms) after resync to cancel single-shot GLINK jitter.
+                    t.settle_sum += gap;
+                    t.settle_prev = gap;
+                    t.settle_cnt += 1;
+                    if t.settle_cnt > 6 {
+                        let avg = (t.settle_sum / 6).clamp(-320, 320);
+                        if avg > 16 {
+                            for _ in 0..avg {
+                                let at = (t.end % 4096) as usize;
+                                t.samples[at] = 0;
+                                t.stamp[at] = t.end;
+                                t.end = t.end.wrapping_add(1);
+                            }
+                        } else if avg < -16 {
+                            let headroom = if t.listening {
+                                (t.end.wrapping_sub(t.pos) as i32).saturating_sub(64).max(0)
+                            } else {
+                                320
+                            };
+                            let back = (-avg).min(headroom);
+                            t.end = t.end.wrapping_sub(back as u32);
+                        }
+                        t.settle_cnt = 0;
+                        t.settle_sum = 0;
+                        t.settle_prev = 0;
+                        t.play_err_ema = 0;
+                    }
+                }
+            } else {
+                // Immune to +/-25 ms (+/-400 sample) GLINK jitter: resync immediately on
+                // |gap| > 896 (56 ms) or sustained same-sign |gap| > 400 (25 ms) for 3 slots.
+                if gap > 400 {
+                    t.gap_streak = if t.gap_streak > 0 { t.gap_streak.saturating_add(1) } else { 1 };
+                } else if gap < -400 {
+                    t.gap_streak = if t.gap_streak < 0 { t.gap_streak.saturating_sub(1) } else { -1 };
+                } else {
+                    t.gap_streak = 0;
+                }
+                if gap > 896 || gap < -896 || t.gap_streak.abs() >= 3 {
+                    // Genuine inter-sentence pause/jump: stamp-fill short gaps cleanly and
+                    // resync to prevent t.end < t.pos reference blackouts.
+                    if gap > 0 && gap <= 2048 {
+                        for _ in 0..gap {
+                            let at = (t.end % 4096) as usize;
+                            t.samples[at] = 0;
+                            t.stamp[at] = t.end;
+                            t.end = t.end.wrapping_add(1);
+                        }
+                    } else {
+                        t.end = first;
+                    }
+                    t.phase = 0;
+                    t.play_err_ema = 0;
+                    t.fir_hist.fill(0);
+                    t.gap_streak = 0;
+                    t.settle_cnt = 1;
+                    t.settle_sum = 0;
+                    t.settle_prev = 0;
+                } else {
+                    // Smooth jitter-immune drift adjustment (deadzone 1536 = 24 samples).
+                    let clamped = gap.clamp(-48, 48);
+                    t.play_err_ema = (t.play_err_ema * 63 + clamped * 64) / 64;
+                    if t.play_err_ema > 1536 {
+                        let at = (t.end % 4096) as usize;
+                        t.samples[at] = 0;
+                        t.stamp[at] = t.end;
+                        t.end = t.end.wrapping_add(1);
+                        t.play_err_ema -= 64;
+                    } else if t.play_err_ema < -1536 {
+                        t.end = t.end.wrapping_sub(1);
+                        t.play_err_ema += 64;
+                    }
+                }
+            }
+        }
+        for i in 0..n as usize {
+            let pair = unsafe { PCM.add(slot * BLOCK + i).read_volatile() };
+            let mono = ((pair as i16 as i32 + (pair >> 16) as i16 as i32) / 2) as i16;
+            t.push_48k(mono);
+        }
+    }
+}
+pub fn reference() -> i16 {
+    let t = unsafe { &mut *core::ptr::addr_of_mut!(TRACK) };
+    let idx = t.pos;
+    let at = (idx % 4096) as usize;
+    t.pos = t.pos.wrapping_add(1);
+    // Non-destructive timestamp match: eliminates valid[at] zero-holes on minor slip.
+    if t.stamp[at] == idx { t.samples[at] } else { 0 }
 }

@@ -15,6 +15,7 @@ enum HermeticToolchainHost {
     static func main() throws {
         try testManifestValidation()
         try testDiscoveryPriorityAndVerification()
+        try testCompilerDataRoot()
         try testArchiveInstallSHA256AndRollback()
         try testStrippedBuildEnvironment()
         try testOSWorkspaceAndUserAppStudio()
@@ -25,6 +26,68 @@ enum HermeticToolchainHost {
     }
 
     // MARK: - Assertions & Temp Fixtures
+
+    private static func testCompilerDataRoot() throws {
+        let fm = FileManager.default
+        let tmp = try makeTempDir(tag: "compiler-root").resolvingSymlinksInPath()
+        defer { try? fm.removeItem(at: tmp) }
+        let bundle = tmp.appendingPathComponent("Violet.app")
+        let helpers = bundle.appendingPathComponent("Contents/Helpers/toolchain")
+        let resources = bundle.appendingPathComponent("Contents/Resources/toolchain")
+        try populateToolchain(at: helpers, includeAll: false)
+        try fm.createDirectory(at: resources.appendingPathComponent("sysroot"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: resources.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        try fm.moveItem(at: helpers.appendingPathComponent("manifest.json"), to: resources.appendingPathComponent("manifest.json"))
+        for name in ["manifest.json", "sysroot"] {
+            try fm.createSymbolicLink(atPath: helpers.appendingPathComponent(name).path,
+                withDestinationPath: "../../Resources/toolchain/" + name)
+        }
+        let clang = resources.appendingPathComponent("bin/clang")
+        try fm.createSymbolicLink(atPath: clang.path, withDestinationPath: "../../../Helpers/toolchain/bin/clang")
+        try check(try HermeticToolchain.compilerDataRoot(helpers, bundle: bundle).path == resources.path,
+                  "dependency-checking compiler uses regular SDK data from the same bundle")
+        try check(try HermeticToolchain.compilerDataRoot(resources, bundle: bundle).path == resources.path,
+                  "regular SDK root is unchanged")
+        let external = tmp.appendingPathComponent("external")
+        try populateToolchain(at: external)
+        try check(try HermeticToolchain.compilerDataRoot(external, bundle: bundle).path == external.path,
+                  "an explicitly discovered standalone toolchain is unchanged")
+        try fm.removeItem(at: clang)
+        try fm.createSymbolicLink(at: clang, withDestinationURL: external.appendingPathComponent("bin/clang"))
+        try checkThrows("substituted Resources compiler is refused") {
+            _ = try HermeticToolchain.compilerDataRoot(helpers, bundle: bundle)
+        }
+        try fm.removeItem(at: clang)
+        try fm.createSymbolicLink(atPath: clang.path, withDestinationPath: "../../../Helpers/toolchain/bin/clang")
+        let sysroot = resources.appendingPathComponent("sysroot")
+        try fm.removeItem(at: sysroot)
+        try fm.createSymbolicLink(at: sysroot, withDestinationURL: external.appendingPathComponent("sysroot"))
+        try checkThrows("SDK data link outside the bundle is refused") {
+            _ = try HermeticToolchain.compilerDataRoot(helpers, bundle: bundle)
+        }
+        try fm.removeItem(at: sysroot)
+        try fm.createDirectory(at: sysroot, withIntermediateDirectories: true)
+        try fm.removeItem(at: helpers.appendingPathComponent("manifest.json"))
+        try fm.createSymbolicLink(at: helpers.appendingPathComponent("manifest.json"), withDestinationURL: external.appendingPathComponent("manifest.json"))
+        try checkThrows("a different toolchain's manifest cannot authorize SDK remapping") {
+            _ = try HermeticToolchain.compilerDataRoot(helpers, bundle: bundle)
+        }
+        try fm.removeItem(at: helpers.appendingPathComponent("manifest.json"))
+        try fm.createSymbolicLink(atPath: helpers.appendingPathComponent("manifest.json").path,
+            withDestinationPath: "../../Resources/toolchain/manifest.json")
+        let manifest = resources.appendingPathComponent("manifest.json")
+        let manifestData = try Data(contentsOf: manifest)
+        try fm.removeItem(at: manifest)
+        try checkThrows("missing SDK manifest is refused") {
+            _ = try HermeticToolchain.compilerDataRoot(helpers, bundle: bundle)
+        }
+        try manifestData.write(to: manifest)
+        try fm.removeItem(at: helpers.appendingPathComponent("bin/clang"))
+        try fm.createSymbolicLink(at: helpers.appendingPathComponent("bin/clang"), withDestinationURL: external.appendingPathComponent("bin/clang"))
+        try checkThrows("matching links cannot substitute an external compiler") {
+            _ = try HermeticToolchain.compilerDataRoot(helpers, bundle: bundle)
+        }
+    }
 
     private struct AssertionFailure: Error, CustomStringConvertible {
         let message: String

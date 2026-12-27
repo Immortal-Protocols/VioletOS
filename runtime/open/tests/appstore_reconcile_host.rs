@@ -47,6 +47,8 @@ mod policy {
 mod sort;
 #[path = "../inflate.rs"]
 mod inflate;
+#[path = "../twin.rs"]
+mod twin;
 #[path = "../fs.rs"]
 mod fs;
 #[path = "../bundle.rs"]
@@ -532,5 +534,106 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     // The test's trusted installer models the namespace having been erased.
     assert!(store.remove_erased_protected(&mut fs, &mut medium, "chat").is_ok());
     assert!(!store.is_protected("chat"));
+}
 
+#[test]
+fn twin_bundle_streams_verified_vbdl1_and_blocks_packages_and_tampering() {
+    let mut medium = HostMedium::new(8192);
+    let image = leaked_cpio(&[
+        ("apps", &[], 0o040755),
+        ("apps/.home", b"store\tStore\n", 0o100644),
+        ("apps/.manifests", b"@store\ncaps: net\n", 0o100644),
+    ]);
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+
+    // Install a chunked VBDL1 bundle (HDR_CHUNKED) spanning > 64 KiB payload.
+    let big_asset = vec![0x7au8; 80_000];
+    let raw = bundle::encode_with(
+        "bin/game",
+        "caps: audio\n",
+        &[("bin/game", 0o755, b"\x7fELF sandwake".as_slice()), ("assets/dunes.bin", 0o644, big_asset.as_slice())],
+        true,
+    )
+    .expect("encode_with chunked");
+    let raw_hash = sha256(&raw);
+    let mut off = 0usize;
+    while off < raw.len() {
+        let end = (off + 65536).min(raw.len());
+        assert_eq!(store.push_bundle_chunk(&mut fs, &mut medium, "v22sand", "Sandwake v22", off as u32, &raw[off..end], 1), Ok(false));
+        off = end;
+    }
+    assert_eq!(
+        store.push_bundle_finish_verified(&mut fs, &mut medium, "v22sand", raw.len() as u32, raw_hash, 1),
+        Ok(())
+    );
+
+    // 1. twin_bundle finds the mounted bundle and rejects non-bundles/packages/bad names.
+    let backing = store.twin_bundle("v22sand", &fs).expect("mounted bundle eligible");
+    assert_eq!(backing.len as usize, raw.len());
+    assert!(store.twin_bundle("agent", &fs).is_none());
+    assert!(store.twin_bundle(".home", &fs).is_none());
+    assert!(store.twin_bundle("../data/agent", &fs).is_none());
+
+    // 2. Streaming read_bundle_archive_slice reproduces exact original VBDL1 bytes.
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0u64;
+    while (pos as usize) < raw.len() {
+        let piece = appstore::Store::read_bundle_archive_slice(&mut medium, backing.first_sector, backing.len, pos, 64 * 1024)
+            .expect("verified chunk read");
+        assert!(!piece.is_empty());
+        out.extend_from_slice(&piece);
+        pos += piece.len() as u64;
+    }
+    assert_eq!(out, raw);
+
+    // 3. Corrupting a payload sector on disk causes chunk verification to fail (None).
+    let payload_start = bundle::parse_header(&raw).unwrap().payload_start().unwrap();
+    let payload_sector = backing.first_sector as usize + (payload_start as usize / 512);
+    // Clear kept chunk cache by re-registering? Even simpler: corrupt the second payload chunk
+    // after re-mounting (load) so KEPT cache doesn't hide the disk corruption.
+    medium.sectors[payload_sector + 128][0] ^= 0xff;
+    let mut fs2 = fs::Fs::new(image);
+    let store2 = appstore::Store::load(&mut fs2, &mut medium);
+    let b2 = store2.twin_bundle("v22sand", &fs2).expect("chunked bundle mounts lazily");
+    assert!(
+        appstore::Store::read_bundle_archive_slice(&mut medium, b2.first_sector, b2.len, u64::from(payload_start) + 65536, 4096).is_none(),
+        "corrupted payload chunk must be rejected"
+    );
+
+    // 4. Restoring sector and removing bundle invalidates twin_bundle and sealed extent.
+    medium.sectors[payload_sector + 128][0] ^= 0xff;
+    let mut store2 = store2;
+    assert_eq!(store2.remove(&mut fs2, &mut medium, "v22sand"), Ok(()));
+    assert!(store2.twin_bundle("v22sand", &fs2).is_none());
+    assert!(appstore::Store::read_bundle_archive_slice(&mut medium, b2.first_sector, b2.len, 0, 64).is_none());
+}
+
+
+#[test]
+fn compressed_manifest_twin_identity_is_mounted_program_not_disk_storage() {
+    let body = b"#!/bin/python3\nprint(1)\n";
+    let manifest = b"data: count\n";
+    let mut raw = body.to_vec();
+    raw.extend_from_slice(manifest);
+    raw.extend_from_slice(&(manifest.len() as u16).to_le_bytes());
+    raw.extend_from_slice(b"VMF1");
+    // Exact raw-DEFLATE fixture of the envelope above, matching the agent transfer.
+    let wire: &[u8] = &[83, 86, 212, 79, 202, 204, 211, 47, 168, 44, 201, 200, 207, 51, 230, 42, 40, 202, 204, 43, 209, 48, 212, 228, 74, 73, 44, 73, 180, 82, 72, 206, 47, 205, 43, 225, 226, 97, 8, 243, 117, 51, 4, 0];
+    let mut stored = b"VZ1\0".to_vec();
+    stored.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    stored.extend_from_slice(wire);
+    let mut medium = HostMedium::new(2048);
+    let image = leaked_cpio(&[("apps", &[], 0o040755)]);
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    let disk_bytes = stored.clone();
+    assert_eq!(store.install_bytes(&mut fs, &mut medium, "counter", "Counter", 1, &mut stored).unwrap().0, disk_bytes.len());
+    assert_eq!(fs.contents("/apps/counter"), Some(body.as_slice()));
+    assert_ne!(sha256(&disk_bytes), sha256(body));
+    assert_ne!(sha256(&raw), sha256(body));
+    // Reopening the sealed store must expose exactly the same Twin bytes.
+    let mut reopened_fs = fs::Fs::new(image);
+    let _reopened = appstore::Store::load(&mut reopened_fs, &mut medium);
+    assert_eq!(reopened_fs.contents("/apps/counter"), Some(body.as_slice()));
 }

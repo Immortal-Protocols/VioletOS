@@ -138,6 +138,26 @@ pub const RADIO_CANCEL: u32 = 0x40e1;
 pub const RADIO_AUTO_JOIN: u32 = 0x40e2;
 pub const RADIO_DIAGNOSTIC: u32 = 1 << 31;
 pub const POWER_MILLIVOLTS: u32 = 1 << 31;
+
+impl Message {
+    /// GET POWER, selector 0. A gauge providing percentage and millivolts
+    /// may also report signed mA (positive into the cell). Older replies
+    /// have a zero tail, so the presence byte is separate from the reading.
+    pub fn with_battery_current(mut self, ma: Option<i32>) -> Self {
+        self.tail[..4].copy_from_slice(&ma.unwrap_or_default().to_le_bytes());
+        self.tail[4] = ma.is_some() as u8;
+        self
+    }
+    pub fn battery_current(&self) -> Option<i32> {
+        if self.op != OK || self.value > 100 || !(2500..=5000).contains(&self.arg) || self.tail[4] != 1 {
+            return None;
+        }
+        let ma = i32::from_le_bytes([self.tail[0], self.tail[1], self.tail[2], self.tail[3]]);
+        // CW2217B, 5 mOhm sense resistor, 0.32 mA per signed 16-bit count.
+        (-10_485..=10_485).contains(&ma).then_some(ma)
+    }
+}
+
 // Power sub-requests in `value` under the POWER key (services/power/process.rs).
 // GET POWER_INFO: thermal level, flags and governor state. GET POWER_LOCKS|index:
 // a held wake lock, or with arg 1 an owner's accounting. EXECUTE
@@ -563,13 +583,15 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// data[31] bit 7 selects the three-row Edge ramp.
 pub const SCREEN_SYNC: u32 = 0x5c01;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
-/// Runtime's two), of which rows changed: value x0 | y0 << 16, arg x1 | y1
+/// Runtime's two; the Moto G Play 2024 has a third, 2), of which rows changed: value x0 | y0 << 16, arg x1 | y1
 /// << 16. Reply arg: what the composition took, in microseconds. DENIED:
 /// not in front; BUSY: system UI covers the screen (nothing of the surface
 /// is shown). Every reply, refusals too, says where to draw next: data[0]
 /// the surface, data[1] 1 if it may be written now (0: Display still shows
 /// it until the panel's frame ends; ask SCREEN_BACK), data[2] 1 if the front
-/// surface is the hardware layer.
+/// surface is the hardware layer. With three surfaces: data[5] 1 if it may be
+/// drawn into although data[1] is 0 (it may only not be handed over yet),
+/// data[6] 1 + another surface that is free too (0: none).
 pub const SCREEN_SHOW: u32 = 0x5c02;
 /// Touch reports for the Open Runtime (value TOUCH_SAMPLE: also ask the
 /// controller now). Reply arg: how many (0..=6); data: 6 bytes each, x and y
@@ -698,6 +720,8 @@ pub const LIP_CLOSE: u32 = 3;
 /// each: x (u16 LE), y (u16 LE), slot_id (u8), flags (bit 0: down, bit 1: primary,
 /// bits 2..4: controller event 0..=4). Only Open Runtime contacts are included.
 pub const SCREEN_TOUCH_SLOTS: u32 = 0x5c09;
+/// Fresh, non-consuming authorization check for app operations (arg: PID).
+pub const SCREEN_APP_QUERY: u32 = 0x5c12;
 /// Explicit app-scoped screen share control at the trusted Display boundary.
 /// value SHARE_REVOKE (0): clear any active grant.
 /// value SHARE_CONSUME (1) with arg == foreground pid: authorize one frame capture

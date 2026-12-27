@@ -150,6 +150,8 @@ pub const EVENT_POINTER: u16 = 9;
 pub const EVENT_TOUCH_SLOT_DOWN: u16 = 10;
 pub const EVENT_TOUCH_SLOT_MOVE: u16 = 11;
 pub const EVENT_TOUCH_SLOT_UP: u16 = 12;
+/// One app-advertised operation is waiting in the process mailbox.
+pub const EVENT_APP_API: u16 = 13;
 
 pub const KEY_VOL_UP: u16 = 1;
 pub const KEY_VOL_DOWN: u16 = 2;
@@ -182,7 +184,9 @@ pub struct InputEvent {
 // ---------- /dev/violet/sys ----------
 //
 // Line-oriented text control socket/file for system queries and actions:
-//   write "status\n"        -> read "battery_mv=4120 wifi=up volume=10 headphones=0\n"
+//   write "status\n"        -> read "battery=82 volume=10 headphones=0 ...\n"
+// Only visible, uncovered Settings on the unlocked phone gets optional
+// battery_mv (cell voltage) and battery_ma (signed net current, positive in).
 //   write "volume 12\n"     -> sets hardware volume 0..15
 //   write "launch /apps/music/main.py\n" -> opens another app
 //   write "wakelock 1\n"    -> keeps CPU awake while streaming in background

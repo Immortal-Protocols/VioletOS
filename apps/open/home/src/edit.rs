@@ -625,7 +625,7 @@ pub fn on_home(name: &str) -> bool {
             name,
             "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
                 | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
-                | "abi64" | "sounds"
+                | "violet3d" | "abi64" | "sounds"
         );
     }
     matches!(
@@ -637,7 +637,7 @@ pub fn on_home(name: &str) -> bool {
             | "health" | "store" | "violet-repos" | "settings" | "myviolet"
             // (9 Dec) Messages is built (bitchat in Studio): its real tile, not the page of one not built
             | "bitchat"
-            | "abi64" | "sounds"
+            | "violet3d" | "abi64" | "sounds"
     )
 }
 pub fn protected(id: &str) -> bool {
@@ -645,8 +645,11 @@ pub fn protected(id: &str) -> bool {
     // the Store; it is in the image, so it cannot be uninstalled either (runtime: "a built-in app")
     matches!(id, "settings" | "store" | "violet-repos" | "recorder")
 }
+pub fn is_suggestion(app: &App) -> bool {
+    app.name.starts_with(SUGGEST)
+}
 pub fn open_suggestion(app: &App) -> bool {
-    if app.name.starts_with(SUGGEST) {
+    if is_suggestion(app) {
         let path = "/tmp/.faceplate-suggestion";
         if fs::write(path, app.name.trim_start_matches(SUGGEST)).is_ok() {
             if violet::sys("open /apps/store") != "ok" {

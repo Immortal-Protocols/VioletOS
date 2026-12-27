@@ -156,6 +156,15 @@ impl PreparedRelease {
     pub fn requires_migration_approval(&self) -> bool { self.predecessor.is_some() }
 }
 
+/// Read-only handle to a mounted, verified, bounded VBDL1 bundle for Phone Twin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TwinBundleRef {
+    pub first_sector: u32,
+    pub len: u32,
+    pub time: u32,
+    pub hash: [u8; 32],
+}
+
 #[derive(Default)]
 pub struct Store {
     /// Sectors in the extent; 0 when there is none (no Storage, or a small disk).
@@ -1478,6 +1487,72 @@ impl Store {
 
     /// "name<TAB>bytes<TAB>title" lines (bytes as stored), then ".free<TAB>bytes<TAB>"
     /// with the room left for programs.
+    /// Look up a mounted, verified, bounded VBDL1 app bundle eligible for Phone Twin.
+    /// Excludes system packages, pending/unmounted bundles, oversized bundles (> 16 MiB),
+    /// unmounted/replaced chunked extents, and non-mirrorable paths.
+    pub fn twin_bundle(&self, name: &str, fs: &Fs) -> Option<TwinBundleRef> {
+        if !super::twin::is_mirrorable_bundle_name(name) {
+            return None;
+        }
+        if self.pending.iter().any(|p| p.name == name) {
+            return None;
+        }
+        let e = self.entries.iter().find(|e| e.name == name)?;
+        if e.package || !e.bundle || e.len == 0 || e.len > super::twin::MAX_TWIN_BUNDLE_BYTES {
+            return None;
+        }
+        if super::bundle::sealed::gone(e.first) {
+            return None;
+        }
+        let path = app_path(name);
+        if !fs.stat(&path).is_some_and(|st| st.mode & super::fs::S_IFMT == super::fs::S_IFDIR) {
+            return None;
+        }
+        Some(TwinBundleRef { first_sector: e.first, len: e.len, time: e.time, hash: e.hash })
+    }
+
+    /// Read a verified slice of the original VBDL1 archive bytes for a mounted bundle.
+    /// For chunked bundles, metadata comes from the SHA-256-verified in-memory prefix and
+    /// every 64 KiB payload chunk is verified against the sealed chunk table on read.
+    pub fn read_bundle_archive_slice(
+        m: &mut dyn Medium,
+        first_sector: u32,
+        total_len: u32,
+        offset: u64,
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        if total_len == 0 || total_len > super::twin::MAX_TWIN_BUNDLE_BYTES {
+            return None;
+        }
+        let total = u64::from(total_len);
+        if offset > total {
+            return None;
+        }
+        if offset == total || len == 0 {
+            return Some(Vec::new());
+        }
+        if super::bundle::sealed::gone(first_sector) {
+            return None;
+        }
+        let want = (total - offset).min(len as u64).min(super::twin::MAX_TWIN_BUNDLE_READ_BYTES as u64) as usize;
+        if let Some((_meta_len, payload_start)) = super::bundle::sealed::meta_info(first_sector) {
+            let ps = u64::from(payload_start);
+            if offset < ps {
+                let meta_want = want.min((ps - offset) as usize);
+                let mut out = super::bundle::sealed::read_meta_slice(first_sector, offset, meta_want)?;
+                let rem = want - out.len();
+                if rem > 0 {
+                    let backing = super::fs::BundleBacking { first_sector, offset: 0, len: total_len, mode: super::fs::S_IFREG | 0o444 };
+                    let tail = read_bundle_slice(m, &backing, ps, rem)?;
+                    out.extend_from_slice(&tail);
+                }
+                return Some(out);
+            }
+        }
+        let backing = super::fs::BundleBacking { first_sector, offset: 0, len: total_len, mode: super::fs::S_IFREG | 0o444 };
+        read_bundle_slice(m, &backing, offset, want)
+    }
+
     pub fn list(&self) -> String {
         let mut s = String::new();
         for e in &self.entries {

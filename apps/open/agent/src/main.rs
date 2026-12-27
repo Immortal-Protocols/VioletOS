@@ -5,6 +5,13 @@
 //! meet through the Chariot relay from any network, switch to a direct UDP
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
+extern crate alloc;
+mod bundle_install;
+#[cfg(test)]
+mod bundle_install_agent_tests;
+#[cfg(test)]
+#[path = "../../../../runtime/open/voice_header.rs"]
+mod voice_header_test;
 mod code;
 mod builds;
 mod chat;
@@ -186,6 +193,32 @@ enum Activity {
     Building,
 }
 
+/// These are the runtime's existing trusted-installer commands. Each staging file
+/// contains at most one Storage window, and is consumed/unlinked before progress.
+struct RuntimeBundle<'a> {
+    stage: &'a str,
+    sys: &'a mut dyn FnMut(&str) -> String,
+}
+impl bundle_install::Backend for RuntimeBundle<'_> {
+    fn push(&mut self, spec: &bundle_install::Spec, offset: u32, data: &[u8]) -> Result<(), String> {
+        std::fs::write(self.stage, data).map_err(|e| e.to_string())?;
+        let result = (self.sys)(&format!("install-app .bundle-chunk {} {} {}", spec.name, offset, spec.title));
+        let _ = std::fs::remove_file(self.stage);
+        bundle_runtime_result(result)
+    }
+    fn finish(&mut self, spec: &bundle_install::Spec) -> Result<(), String> {
+        bundle_runtime_result((self.sys)(&format!("install-app .bundle-end {} {} {}", spec.name, spec.size, spec.sha256)))
+    }
+    fn abort(&mut self, spec: &bundle_install::Spec) {
+        let _ = (self.sys)(&format!("install-app .bundle-abort {}", spec.name));
+        let _ = std::fs::remove_file(self.stage);
+    }
+}
+fn bundle_runtime_result(result: String) -> Result<(), String> {
+    if result.trim() == "ok" || result.starts_with("ok ") { Ok(()) }
+    else { Err(result.trim().strip_prefix("error ").unwrap_or(result.trim()).to_string()) }
+}
+
 struct Install {
     name: String,
     request: Option<String>,
@@ -237,6 +270,8 @@ struct Agent {
     shield_checked: Option<Instant>,
     /// Settings › Agent › Speak replies to Mac messages (fp.agentSpeakMac): off by default.
     speak_mac_replies: bool,
+    /// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`, on unless turned off).
+    auto_apps: bool,
     /// True while the Mac's current speaking turn originated as a typed Mac message.
     speech_origin_mac: bool,
     me: Identity,
@@ -301,13 +336,18 @@ struct Agent {
     /// The agent's words so far this turn, shown as they arrive.
     partial: Option<String>,
     install: Option<Install>,
+    bundle_install: Option<bundle_install::Transfer>,
+    bundle_stage_path: String,
     overlay_install: Option<OverlayInstall>,
     twin: twin::TwinEngine,
+    twin_worker: Option<twin::TwinWorker>,
     /// Active Trusted UI enrollment poll: `(started_at, last_polled_at)`.
     overlay_enroll_poll: Option<(Instant, Instant)>,
     /// Staging path for incoming signed overlay ELF (matches `runtime/open/overlay.rs:staging_path("/apps/agent")`).
     overlay_stage_path: String,
-    /// Injectable hook for the `overlay ...` and `update ...` runtime sys commands (defaults to `violet::sys`).
+    /// Staging path for incoming ordinary app install payloads (`/apps/.agent-install`).
+    install_stage_path: String,
+    /// Injectable hook for runtime sys commands (`overlay`, `update`, `usb`, `install`, etc.; defaults to `violet::sys`).
     sys_hook: Box<dyn FnMut(&str) -> String>,
     python_requested: Option<Instant>,
     locomo: locomo::Locomo,
@@ -367,6 +407,7 @@ pub(crate) fn test_agent() -> Agent {
         shield_on: false,
         shield_checked: None,
         speak_mac_replies: false,
+        auto_apps: true,
         speech_origin_mac: false,
         me: Identity::from_seed(seed),
         saved: Saved { seed, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None },
@@ -410,11 +451,18 @@ pub(crate) fn test_agent() -> Agent {
         started: Instant::now(),
         partial: None,
         install: None,
+        bundle_install: None,
+        bundle_stage_path: std::env::temp_dir().join(format!("agent-bundle-test-{}.stage", std::process::id())).display().to_string(),
         overlay_install: None,
         twin: twin::TwinEngine::new(),
+        twin_worker: None,
         overlay_enroll_poll: None,
         overlay_stage_path: std::env::temp_dir()
             .join(format!("agent-overlay-test-{}.stage", std::process::id()))
+            .display()
+            .to_string(),
+        install_stage_path: std::env::temp_dir()
+            .join(format!("agent-install-test-{}.stage", std::process::id()))
             .display()
             .to_string(),
         sys_hook: Box::new(|_| String::from("enrolled=0 mac=none arch=aarch64 base=0000000000000000000000000000000000000000000000000000000000000000 probation=0 active=none rollbacks=0\n")),
@@ -458,10 +506,12 @@ impl Agent {
 
     /// (Re)connect to the room this phone belongs in.
     fn connect(&mut self) {
+        self.abort_bundle_install("connection changed", false);
         self.composer.dictation=None;
         self.locomo.set_available(false);
         self.generation += 1;
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        let _ = violet::sys("app-api disconnect");
         self.session = None;
         self.invalidate_chat_models();
         self.builds.lost(Instant::now());
@@ -694,6 +744,7 @@ impl Agent {
             link::Net::PeerDown => {
                 let had_session = self.session.is_some();
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+                let _ = violet::sys("app-api disconnect");
                 self.session = None;
                 self.invalidate_chat_models();
         self.builds.lost(Instant::now());
@@ -701,6 +752,7 @@ impl Agent {
                 self.offer = None;
                 self.stop_direct();
                 self.abort_overlay_install();
+                self.abort_bundle_install("connection lost", false);
                 self.overlay_enroll_poll = None;
                 if had_session && (self.home_session || !self.muted || self.speaking) {
                     self.end_voice_session(false);
@@ -717,6 +769,7 @@ impl Agent {
                 let had_session = self.session.is_some();
                 self.relay_up = false;
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+                let _ = violet::sys("app-api disconnect");
                 self.session = None;
                 self.invalidate_chat_models();
         self.builds.lost(Instant::now());
@@ -724,6 +777,7 @@ impl Agent {
                 self.offer = None;
                 self.stop_direct();
                 self.abort_overlay_install();
+                self.abort_bundle_install("connection lost", false);
                 self.overlay_enroll_poll = None;
                 if had_session && (self.home_session || !self.muted || self.speaking) {
                     self.end_voice_session(false);
@@ -793,7 +847,9 @@ impl Agent {
             self.connect();
             return;
         }
+        self.abort_bundle_install("connection changed", false);
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        let _ = violet::sys("app-api disconnect");
         self.session = Some(session);
         self.invalidate_chat_models();
         self.builds.lost(Instant::now());
@@ -803,6 +859,7 @@ impl Agent {
         self.shield_polled = None;
         self.shield_on = shield_link_on();
         self.speak_mac_replies = speak_mac_replies_on();
+        self.auto_apps = self.read_auto_apps();
         self.speech_origin_mac = false;
         self.shield_checked = Some(Instant::now());
         self.status = self.connected();
@@ -834,6 +891,9 @@ impl Agent {
         let mut hello = json!({
             "t": "hello",
             "typed_status": true,
+            "app_bundle_stream": 1,
+            "chats": 1,
+            "single_timeline": 1,
             "conversation_id": self.chat.conversation,
             "message_ids": self.chat.known_ids(),
             "reset_pending": self.chat.reset_pending,
@@ -856,7 +916,8 @@ impl Agent {
             "state_generation": twin_gen,
             "speech_mulaw": true,
             "shield": self.shield_on,
-            "speak_mac_replies": self.speak_mac_replies
+            "speak_mac_replies": self.speak_mac_replies,
+            "auto_apps": self.auto_apps
         });
         self.owner_os_hello(&mut hello, slot_sectors);
         self.send_json(hello);
@@ -913,6 +974,8 @@ impl Agent {
                 let offset = u32::from_le_bytes(body[..4].try_into().unwrap()) as u64;
                 if self.overlay_install.is_some() {
                     self.write_overlay_chunk(offset, &body[4..]);
+                } else if self.bundle_install.is_some() {
+                    self.write_bundle_chunk(offset, &body[4..]);
                 } else if let Some(i) = self.install.as_mut() {
                     let (at, part) = (offset as usize, &body[4..]);
                     if at + part.len() <= i.size {
@@ -926,6 +989,20 @@ impl Agent {
 
     fn allow_incoming_speech(&self) -> bool {
         !self.speech_origin_mac || self.speak_mac_replies
+    }
+
+    fn read_auto_apps(&mut self) -> bool {
+        (self.sys_hook)("get fp.agentAutoApps").trim() != "off"
+    }
+
+    /// Settings › Agent › Installing › Install apps when ready changed: tell the Mac live.
+    fn apply_install_prefs(&mut self, apps: bool) {
+        if apps == self.auto_apps {
+            return;
+        }
+        self.auto_apps = apps;
+        println!("agent: install apps when ready {}", if apps { "on" } else { "off" });
+        self.send_json(json!({"t": "install_prefs", "apps": apps}));
     }
 
     fn apply_speak_mac_replies(&mut self, on: bool) {
@@ -980,6 +1057,8 @@ impl Agent {
                 self.send_json(json!({"t": "shield", "on": on}));
             }
             self.apply_speak_mac_replies(speak_mac_replies_on());
+            let apps = self.read_auto_apps();
+            self.apply_install_prefs(apps);
         }
         if !self.should_poll_shield() {
             return;
@@ -1053,6 +1132,10 @@ impl Agent {
                     let _ = d.send(direct::Cmd::Punch(peers));
                 }
             }
+            "chat_list" => self.receive_timeline_list(&v),
+            "chat_part" => self.receive_timeline_part(&v),
+            "chat_said" => self.receive_timeline_receipt(&v),
+            "chat_live" => self.receive_timeline_live(&v),
             "chat_models" => self.receive_chat_models(&v),
             "typed_status" => self.receive_typed_status(&v),
             "conversation_status" => self.receive_conversation_status(&v),
@@ -1083,6 +1166,7 @@ impl Agent {
             "dictation" => self.dictation_reply(&v),
             // (what goes with each hello was lost with it)
             "hello_again" => {
+                self.auto_apps = self.read_auto_apps();
                 self.say_hello();
                 self.os_session();
             }
@@ -1102,6 +1186,11 @@ impl Agent {
             "offer_status" => self.receive_offer_status(&v),
             "clear_offer" | "staged_offer_clear" => {
                 if !self.os_restart_waits() {
+                    let cancels_bundle = self.bundle_install.as_ref().is_some_and(|transfer|
+                        self.staged_offer.as_ref().is_some_and(|offer|
+                            offer.matches_app_install(&transfer.spec.name, &transfer.spec.title, Some(&transfer.spec.request))
+                            && v["offer_id"].as_str().is_none_or(|id| id == offer.offer_id)));
+                    if cancels_bundle { self.abort_bundle_install("cancelled", true); }
                     self.cancel_os_install(false);
                     self.clear_staged_offer();
                 }
@@ -1110,6 +1199,8 @@ impl Agent {
             "os_cancel" => self.receive_os_cancel(&v),
             "os_ack" => self.receive_os_ack(&v),
             "transcript" => {
+                // Final voice turns also arrive through the authoritative timeline.
+                if self.chat.timeline.is_some() && v["final"].as_bool().unwrap_or(true) { return }
                 if !self.chat_packet_current(&v) { return }
                 let user = v["who"] == "user";
                 let mut words = text("text");
@@ -1128,8 +1219,8 @@ impl Agent {
                         self.lines.push((user, words));
                     }
                     let n = self.lines.len();
-                    if n > 12 {
-                        self.lines.drain(..n - 12);
+                    if n > chat::CACHE_LINES {
+                        self.lines.drain(..n - chat::CACHE_LINES);
                     }
                     if !id.is_empty() { self.chat.remember_transcript(id, user); }
                     self.persist_chat();
@@ -1162,15 +1253,12 @@ impl Agent {
             "overlay_status" => self.send_overlay_status("ok"),
             "overlay_install" => self.begin_overlay_install(&v),
             "overlay_install_end" => self.finish_overlay_install(),
-            "twin_manifest" if self.session.is_some() => {
-                let id = v.get("id");
-                let msg = self.twin.build_manifest(&twin::SysTwinBackend, id);
-                self.send_json(msg);
-            }
-            "twin_fetch" if self.session.is_some() => {
-                let mut twin = std::mem::take(&mut self.twin);
-                twin.handle_fetch(&twin::SysTwinBackend, &v, |k, d| self.send(k, d));
-                self.twin = twin;
+            "twin_manifest" | "twin_fetch" if self.session.is_some() => {
+                let worker = self.twin_worker.get_or_insert_with(|| twin::TwinWorker::new(self.phone_epoch.clone()));
+                if !worker.submit(self.phone_epoch.load(Ordering::Relaxed), v.clone()) {
+                    self.send_json(json!({"t": if v["t"] == "twin_fetch" { "twin_fetch_end" } else { "twin_manifest" },
+                        "id": v["id"], "ok": false, "error": "Phone sync is busy. Retry shortly."}));
+                }
             }
             // The installed apps and the room left, for the Mac to list or free space.
             "apps" => {
@@ -1200,11 +1288,17 @@ impl Agent {
                     self.poll_twin(true);
                 }
             }
+            "install_end" if self.bundle_install.is_some() || v["encoding"] == "vbdl1" => self.finish_bundle_install(&v),
+            "install_cancel" if v["encoding"] == "vbdl1" => {
+                if self.bundle_install.as_ref().is_some_and(|i| i.spec.matches(v["name"].as_str().unwrap_or(""), v["request"].as_str().unwrap_or(""))) {
+                    self.abort_bundle_install("cancelled", true);
+                }
+            }
             "install_end" => self.finish_install(),
             "open" => {
                 let name = text("name");
                 if secure_name(&name) {
-                    self.open_app(&name);
+                    self.open_app(&name, v["explicit"] == true);
                 }
             }
             "unpair" => self.unpair(false),
@@ -1213,6 +1307,14 @@ impl Agent {
                 let id = v["id"].as_u64().unwrap_or(0);
                 let action = text("action");
                 let args = v["args"].clone();
+                // This is one bounded Runtime command. Keep it on the
+                // authenticated session's event loop so a disconnect can
+                // never race a worker that starts a fresh operation.
+                if action == "app_api" {
+                    let result = control::app_api(&args, || self.session.is_some());
+                    self.send_json(json!({"t": "phone_result", "id": id, "result": result}));
+                    return;
+                }
                 let tx = self.tx.clone();
                 let shots = self.shots.clone();
                 let epoch = self.phone_epoch.clone();
@@ -1247,8 +1349,9 @@ impl Agent {
         }
     }
 
-    fn open_app(&mut self, name: &str) {
-        let result = violet::sys(&format!("open /apps/{name}"));
+    fn open_app(&mut self, name: &str, explicit: bool) {
+        let intent = if explicit { " explicit" } else { "" };
+        let result = violet::sys(&format!("open /apps/{name}{intent}"));
         let ok = result == "ok";
         let reason = result.strip_prefix("error ").unwrap_or(&result);
         if !ok {
@@ -1259,6 +1362,7 @@ impl Agent {
     }
 
     fn begin_install(&mut self, v: &Value) {
+        if v["encoding"] == "vbdl1" { return self.begin_bundle_install(v); }
         let name = v["name"].as_str().unwrap_or("").to_string();
         let size = v["size"].as_u64().unwrap_or(0) as usize;
         let request = v["request"].as_str().map(String::from);
@@ -1272,6 +1376,7 @@ impl Agent {
         let deflate = v["encoding"] == "deflate";
         let bytes = v["bytes"].as_u64().map_or(size, |b| b as usize);
         let sha256 = v["sha256"].as_str().unwrap_or("").to_string();
+        self.abort_bundle_install("replaced by another install", true);
         self.abort_overlay_install();
         if let Some(offer) = self.staged_offer.as_mut() {
             if offer.matches_app_install(&name, &title, request.as_deref()) {
@@ -1287,9 +1392,99 @@ impl Agent {
         self.install = Some(Install { name, request, title, size, bytes, sha256, deflate, data: vec![0; size], started: Instant::now() });
     }
 
+    fn begin_bundle_install(&mut self, v: &Value) {
+        let name = v["name"].as_str().unwrap_or("");
+        let title = v["title"].as_str().unwrap_or(name);
+        let request = v["request"].as_str().unwrap_or("");
+        let checked = bundle_install::Spec::checked(name, title, request, v["size"].as_u64().unwrap_or(0),
+            v["bytes"].as_u64().unwrap_or(0), v["sha256"].as_str().unwrap_or(""));
+        let spec = match checked {
+            Ok(spec) => spec,
+            Err(error) => { self.send_json(json!({"t":"installed", "name":name, "request":request, "ok":false, "error":error})); return; }
+        };
+        let approved = self.session.is_some() && (self.read_auto_apps() || self.staged_offer.as_ref().is_some_and(|offer|
+            offer.is_ordinary_app() && offer.accepted && offer.matches_app_install(name, title, Some(request))));
+        if !approved {
+            self.send_json(json!({"t":"installed", "name":name, "request":request, "ok":false, "error":"app install approval is required"}));
+            return;
+        }
+        self.abort_bundle_install("replaced by another install", true);
+        self.abort_overlay_install();
+        self.install = None;
+        self.status = format!("Installing {}…", spec.title);
+        self.activity = Activity::Building;
+        if let Some(offer) = self.staged_offer.as_mut().filter(|o| o.matches_app_install(&spec.name, &spec.title, Some(&spec.request))) {
+            offer.state = "installing".into(); offer.pct = 20; offer.persist(); self.offer_pub = Some(offer.compact_setting());
+        }
+        self.bundle_install = Some(bundle_install::Transfer::new(spec.clone(), Instant::now()));
+        self.send_json(json!({"t":"install_progress", "name":spec.name, "request":spec.request, "offset":0, "stream":true}));
+    }
+
+    fn write_bundle_chunk(&mut self, offset: u64, data: &[u8]) {
+        let Some(mut transfer) = self.bundle_install.take() else { return };
+        let mut backend = RuntimeBundle { stage: &self.bundle_stage_path, sys: &mut *self.sys_hook };
+        let result = if let Ok(offset) = u32::try_from(offset) {
+            transfer.push(offset, data, Instant::now(), &mut backend)
+        } else { transfer.abort(&mut backend); Err("invalid bundle offset".into()) };
+        match result {
+            Ok(next) => {
+                self.send_json(json!({"t":"install_progress", "name":transfer.spec.name, "request":transfer.spec.request, "offset":next, "stream":true}));
+                self.bundle_install = Some(transfer);
+            }
+            Err(error) => self.bundle_install_result(transfer.spec, Err(error)),
+        }
+    }
+
+    fn finish_bundle_install(&mut self, v: &Value) {
+        if v["encoding"] != "vbdl1" { return; }
+        // A delayed/stale completion cannot finish another request or a legacy transfer.
+        if !self.bundle_install.as_ref().is_some_and(|i| i.spec.matches(v["name"].as_str().unwrap_or(""), v["request"].as_str().unwrap_or(""))) { return; }
+        let transfer = self.bundle_install.take().unwrap();
+        let mut backend = RuntimeBundle { stage: &self.bundle_stage_path, sys: &mut *self.sys_hook };
+        match transfer.finish(Instant::now(), &mut backend) {
+            Ok(spec) => self.bundle_install_result(spec, Ok(())),
+            Err((spec, error)) => self.bundle_install_result(spec, Err(error)),
+        }
+    }
+
+    fn abort_bundle_install(&mut self, error: &str, notify: bool) {
+        if let Some(mut transfer) = self.bundle_install.take() {
+            self.activity = Activity::Listening;
+            transfer.abort(&mut RuntimeBundle { stage: &self.bundle_stage_path, sys: &mut *self.sys_hook });
+            if notify { self.bundle_install_result(transfer.spec, Err(error.into())); }
+        }
+    }
+
+    fn poll_bundle_install(&mut self, now: Instant) {
+        if self.bundle_install.as_ref().is_some_and(|i| i.expired(now)) { self.abort_bundle_install("bundle transfer timed out", true); }
+    }
+
+    fn bundle_install_result(&mut self, spec: bundle_install::Spec, result: Result<(), String>) {
+        let ok = result.is_ok();
+        let error = result.err().unwrap_or_default();
+        self.status = if ok { format!("{} is installed", spec.title) } else { format!("Could not install {}", spec.title) };
+        self.activity = Activity::Listening;
+        if ok {
+            violet::faceplate::feel::haptic("success");
+            self.built = Some((spec.name.clone(), spec.title.clone()));
+        }
+        self.send_json_sure(json!({"t":"installed", "name":spec.name, "request":spec.request, "ok":ok, "error":error,
+            "restart":false, "stream":true, "bytes":spec.size, "sha256":spec.sha256}));
+        if ok { self.poll_twin(true); }
+        if let Some(offer) = self.staged_offer.clone().filter(|o| o.matches_app_install(&spec.name, &spec.title, Some(&spec.request))) {
+            if ok {
+                self.send_json(json!({"t":"offer_status", "offer_id":offer.offer_id, "state":"installed", "pct":100}));
+                self.clear_staged_offer();
+            } else if let Some(current) = self.staged_offer.as_mut() {
+                current.state = "failed".into(); current.pct = 0; current.summary = error; current.persist();
+                self.offer_pub = Some(current.compact_setting());
+            }
+        }
+    }
+
     fn finish_install(&mut self) {
         let Some(i) = self.install.take() else { return };
-        let staged = "/apps/.agent-install";
+        let staged = self.install_stage_path.clone();
         println!("agent: install {}: {} bytes arrived in {} ms over the {}", i.name, i.size, i.started.elapsed().as_millis(), if self.direct_up.is_some() { "direct path" } else { "relay" });
         let data = if i.deflate {
             miniz_oxide::inflate::decompress_to_vec_with_limit(&i.data, 8 << 20).unwrap_or_default()
@@ -1310,12 +1505,12 @@ impl Agent {
         };
         let r = if data.len() != i.bytes || digest != i.sha256 {
             format!("error the program arrived damaged ({} of {} bytes)", data.len(), i.bytes)
-        } else if let Err(e) = std::fs::write(staged, &stored) {
-            let _ = std::fs::remove_file(staged);
+        } else if let Err(e) = std::fs::write(&staged, &stored) {
+            let _ = std::fs::remove_file(&staged);
             format!("error {e}")
         } else {
-            let result = violet::sys(&format!("install {} {}", i.name, i.title));
-            let _ = std::fs::remove_file(staged);
+            let result = (self.sys_hook)(&format!("install {} {}", i.name, i.title));
+            let _ = std::fs::remove_file(&staged);
             result
         };
         let ok = r.starts_with("ok");
@@ -1390,6 +1585,7 @@ impl Agent {
         self.end_voice_session(false);
         println!("agent: unpaired");
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        let _ = violet::sys("app-api disconnect");
         violet::sys("screen-access forget");
         self.invitation = None;
         self.composer = faceplate::Composer::new();
@@ -1737,7 +1933,25 @@ impl Agent {
         if self.os_install.is_some() || self.os_restart_waits() {
             return;
         }
-        let Some(offer) = self.staged_offer.as_mut().filter(|o| !matches!(o.state.as_str(), "restart_ready" | "rolled_back" | "unreachable" | "trying" | "went_back")) else {
+        let Some((ordinary_app, offer_id, raw_kind)) = self
+            .staged_offer
+            .as_ref()
+            .filter(|o| !matches!(o.state.as_str(), "restart_ready" | "rolled_back" | "unreachable" | "trying" | "went_back"))
+            .map(|o| (o.is_ordinary_app(), o.offer_id.clone(), o.raw_kind.clone()))
+        else {
+            return;
+        };
+        // `offer_accept` is shared across ordinary app installs and OS/mixed/unknown offers:
+        // validate the actual pending offer kind at consumption so a cable touch window can
+        // only ever accept an ordinary app offer while existing USB access is enabled.
+        let usb = violet::fields(&(self.sys_hook)("usb"));
+        let cable_wait = usb.get("wait").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let usb_on = usb.get("on").is_some_and(|v| v == "1");
+        if cable_wait > 0 && (as_try || !ordinary_app || !usb_on) {
+            println!("agent: refused {} for {offer_id} ({raw_kind}) during cable touch window (usb_on={usb_on})", if as_try { "offer_try" } else { "offer_accept" });
+            return;
+        }
+        let Some(offer) = self.staged_offer.as_mut() else {
             return;
         };
         // The owner chose already, and the Mac builds it: that choice stands. (Any app in front can
@@ -1998,6 +2212,7 @@ impl Agent {
         }
 
         self.install = None;
+        self.abort_bundle_install("replaced by an overlay install", true);
         self.abort_overlay_install();
         let stage_path = self.overlay_stage_path.clone();
         let file = match std::fs::OpenOptions::new()
@@ -2178,6 +2393,16 @@ impl Agent {
             }));
         }
         self.poll_twin(true);
+    }
+
+    fn flush_twin_records(&mut self) {
+        // Never seal a previous session's queued bytes into a new paired session.
+        for _ in 0..4 {
+            let Some((epoch, kind, bytes)) = self.twin_worker.as_ref().and_then(|worker| worker.record()) else { break };
+            if epoch == self.phone_epoch.load(Ordering::Relaxed) && self.session.is_some() {
+                self.send(kind, &bytes);
+            }
+        }
     }
 
     pub(crate) fn poll_twin(&mut self, force: bool) {
@@ -2371,6 +2596,11 @@ fn speak_mac_replies_on() -> bool {
     violet::sys("get fp.agentSpeakMac").trim() == "on"
 }
 
+/// Settings › Agent › Installing › Install apps when ready (runtime "fp.agentAutoApps"): on unless turned off.
+fn auto_apps_on() -> bool {
+    violet::sys("get fp.agentAutoApps").trim() != "off"
+}
+
 /// The catalog survives reboot and includes packages and a final free-space row.
 fn installed_python_app(catalog: &str, mut is_python: impl FnMut(&str) -> bool) -> bool {
     catalog.lines().any(|line| {
@@ -2539,6 +2769,8 @@ fn main() {
     let (speech_tx, speech_rx) = mpsc::channel();
     let (played_tx, played_rx) = mpsc::channel();
     let playing = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    #[cfg(feature = "speaker-aec")]
+    let mut cancel = voice::echo::Cancel::default();
     let play_log = Arc::new(voice::PlayLog::default());
     let mut route = voice::Route::parse(&violet::sys("status")).unwrap_or(voice::Route::Speaker(15));
     let mut route_read = Instant::now();
@@ -2590,6 +2822,7 @@ fn main() {
         shield_on: false,
         shield_checked: None,
         speak_mac_replies: speak_mac_replies_on(),
+        auto_apps: auto_apps_on(),
         speech_origin_mac: false,
         me,
         saved,
@@ -2633,10 +2866,14 @@ fn main() {
         started: Instant::now(),
         partial: None,
         install: None,
+        bundle_install: None,
+        bundle_stage_path: "/data/agent.bundle-chunk".into(),
         overlay_install: None,
         twin: twin::TwinEngine::new(),
+        twin_worker: None,
         overlay_enroll_poll: None,
         overlay_stage_path: OVERLAY_STAGE_PATH.into(),
+        install_stage_path: "/apps/.agent-install".into(),
         sys_hook: Box::new(|cmd| violet::sys(cmd)),
         python_requested: None,
         locomo: locomo::Locomo::default(),
@@ -2837,7 +3074,7 @@ fn main() {
         }
         while let Ok(mic_msg) = mic_rx.try_recv() {
             match mic_msg {
-                voice::Mic::Samples(pcm, peak, at) => {
+                voice::Mic::Samples(pcm, peak, at, paired) => {
                     if let Some(d)=&a.composer.dictation {
                         if d.ready && a.focused && a.session.is_some(){
                             a.level=(peak as f32/4800.).clamp(0.,1.);a.dirty=true;
@@ -2846,7 +3083,28 @@ fn main() {
                         continue
                     }
                     if a.session.is_some() && a.listening.load(Ordering::Relaxed) {
-                        match a.gate.feed(pcm, peak, play_log.level_at(at), route, at) {
+                        #[cfg(not(feature = "speaker-aec"))]
+                        let gated = {
+                            let _ = paired;
+                            a.gate.feed(pcm, peak, play_log.level_at(at), route, at)
+                        };
+                        #[cfg(feature = "speaker-aec")]
+                        let (peak, gated) = {
+                            let mut pcm = pcm;
+                            let peak = if matches!(route, voice::Route::Speaker(_)) {
+                                cancel.process(&paired, at, &mut pcm)
+                            } else { peak };
+                            // During direct playback let Mac VAD hear quiet interruptions.
+                            // Account for buffered samples once so the clock stays continuous.
+                            let gated = if a.speaking && a.direct_up.is_some() {
+                                a.silence += a.gate.flush_buffers_samples();
+                                voice::Gated::Audio(vec![pcm])
+                            } else {
+                                a.gate.feed(pcm, peak, 0, voice::Route::Headphones, at)
+                            };
+                            (peak, gated)
+                        };
+                        match gated {
                             voice::Gated::Audio(chunks) => {
                                 mic_glow_level = (peak as f32 / 4800.0).clamp(0.0, 1.0);
                                 if a.silence > 0 {
@@ -2901,6 +3159,7 @@ fn main() {
         a.sync_wakelock();
         a.poll_shield();
         a.poll_overlay_enroll();
+        a.poll_bundle_install(Instant::now());
         a.poll_os(Instant::now());
         a.poll_twin(false);
         if a.session.is_none() {
@@ -3019,6 +3278,8 @@ fn main() {
                 let _ = violet::sys(&format!("voice {} {} {} {} {} {}", voice_active as u8, a.muted as u8, out_u8, in_u8, voice_command_token, connecting as u8));
             }
         }
+        // Voice IPC and its acknowledgement above run before bounded Twin output.
+        a.flush_twin_records();
         if a.session.is_none() {
             a.locomo.set_available(false);
         }
@@ -4012,6 +4273,211 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn offer_accept_validates_actual_pending_kind_at_consumption() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let usb_reply = Arc::new(Mutex::new(String::from("on=1 busy=0 here=1 wait=45\n")));
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        {
+            let usb_reply = usb_reply.clone();
+            a.sys_hook = Box::new(move |cmd| {
+                if cmd == "usb" {
+                    usb_reply.lock().unwrap().clone()
+                } else {
+                    String::from("ok\n")
+                }
+            });
+        }
+
+        // Ordinary app offer: allowed immediately during cable touch window when USB access is ON.
+        a.on_json(json!({"t": "staged_offer", "offer_id": "app-1", "kind": "app", "target_name": "timer", "title": "Timer"}));
+        let _ = drain_json(&rx, &mut mac_s);
+        assert!(a.staged_offer.as_ref().unwrap().is_ordinary_app());
+        assert_eq!(a.offer_pub.as_deref(), Some("app|ready|0|Timer"));
+        a.handle_agent_cmd("offer_accept");
+        assert!(a.staged_offer.as_ref().unwrap().accepted);
+        assert_eq!(a.staged_offer.as_ref().unwrap().state, "installing");
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert!(msgs.iter().any(|m| m["t"] == "accept_offer" && m["offer_id"] == "app-1"));
+
+        // USB access OFF during cable touch window: even ordinary app offer is refused at consumption.
+        *usb_reply.lock().unwrap() = String::from("on=0 busy=0 here=1 wait=45\n");
+        a.on_json(json!({"t": "staged_offer", "offer_id": "app-2", "kind": "app", "target_name": "timer", "title": "Timer"}));
+        let _ = drain_json(&rx, &mut mac_s);
+        a.handle_agent_cmd("offer_accept");
+        assert!(!a.staged_offer.as_ref().unwrap().accepted);
+        assert_eq!(a.staged_offer.as_ref().unwrap().state, "ready");
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+
+        // USB access ON during cable touch window: offer_try is always refused.
+        *usb_reply.lock().unwrap() = String::from("on=1 busy=0 here=1 wait=45\n");
+        a.handle_agent_cmd("offer_try");
+        assert!(!a.staged_offer.as_ref().unwrap().accepted);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+
+        // OS, mixed, unknown, missing-kind, and restart-requiring offers:
+        // never treated as ordinary apps, always publish "os|...", and always refused during cable touch window.
+        let protected = [
+            json!({"t": "staged_offer", "offer_id": "os-1", "kind": "os", "title": "OS Build"}),
+            json!({"t": "staged_offer", "offer_id": "ov-1", "kind": "os_overlay", "target_name": "home", "title": "Overlay"}),
+            json!({"t": "staged_offer", "offer_id": "full-1", "kind": "os_full", "title": "Full OS"}),
+            json!({"t": "staged_offer", "offer_id": "mix-1", "kind": "mixed", "title": "Mixed"}),
+            json!({"t": "staged_offer", "offer_id": "unk-1", "kind": "unknown", "title": "Unknown"}),
+            json!({"t": "staged_offer", "offer_id": "none-1", "title": "No Kind"}),
+            json!({"t": "staged_offer", "offer_id": "app-r", "kind": "app", "requires_restart": true, "title": "Restart App"}),
+        ];
+        for offer in protected {
+            // Simulate a race where an ordinary app offer was present first, then replaced before consumption.
+            a.on_json(json!({"t": "staged_offer", "offer_id": "app-pre", "kind": "app", "title": "Timer"}));
+            let _ = drain_json(&rx, &mut mac_s);
+            a.on_json(offer.clone());
+            let _ = drain_json(&rx, &mut mac_s);
+            let cur = a.staged_offer.as_ref().unwrap();
+            assert!(!cur.is_ordinary_app(), "{offer}");
+            assert!(a.offer_pub.as_deref().unwrap().starts_with("os|"), "{offer}: {:?}", a.offer_pub);
+            a.handle_agent_cmd("offer_accept");
+            assert!(!a.staged_offer.as_ref().unwrap().accepted, "must refuse during cable touch window: {offer}");
+            assert!(drain_json(&rx, &mut mac_s).is_empty(), "must not send accept_offer: {offer}");
+        }
+
+        // Once the 60s cable touch window expires (wait=0), accepting the pending OS offer succeeds.
+        *usb_reply.lock().unwrap() = String::from("on=1 busy=0 here=1 wait=0\n");
+        a.on_json(json!({"t": "staged_offer", "offer_id": "ov-ok", "kind": "os_overlay", "target_name": "home", "title": "Overlay"}));
+        let _ = drain_json(&rx, &mut mac_s);
+        a.handle_agent_cmd("offer_accept");
+        assert!(a.staged_offer.as_ref().unwrap().accepted);
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert!(msgs.iter().any(|m| m["t"] == "accept_offer" && m["offer_id"] == "ov-ok"));
+    }
+
+    #[test]
+    fn phone_auto_apps_on_installs_automatically_and_off_shows_approval() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        // autoApps ON: Mac sends direct "install" for an eligible ordinary app -> installs automatically with no approval card.
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        let stage_path = std::env::temp_dir()
+            .join(format!("agent-auto-app-{}.stage", std::process::id()))
+            .display()
+            .to_string();
+        a.install_stage_path = stage_path.clone();
+        let installed_cmd = Arc::new(Mutex::new(String::new()));
+        let installed_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        {
+            let installed_cmd = installed_cmd.clone();
+            let installed_bytes = installed_bytes.clone();
+            let stage_path = stage_path.clone();
+            a.sys_hook = Box::new(move |cmd| {
+                if cmd.starts_with("install ") {
+                    *installed_cmd.lock().unwrap() = cmd.to_string();
+                    *installed_bytes.lock().unwrap() = std::fs::read(&stage_path).unwrap_or_default();
+                    String::from("ok\n")
+                } else {
+                    String::from("ok\n")
+                }
+            });
+        }
+        let payload = b"#!/bin/python3\nprint('hi')\n".to_vec();
+        let sha_hex = crate::secure::hex(&crate::secure::sha256(&[&payload]));
+        a.on_json(json!({
+            "t": "install",
+            "name": "timer",
+            "title": "Timer",
+            "size": payload.len(),
+            "bytes": payload.len(),
+            "sha256": sha_hex,
+            "request": "req-auto-1"
+        }));
+        assert!(a.staged_offer.is_none(), "autoApps ON must not create an approval card");
+        assert!(a.offer_pub.is_none(), "autoApps ON must not publish agent.offer");
+        let mut rec = Vec::with_capacity(5 + payload.len());
+        rec.push(0x30);
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&payload);
+        a.on_record(&rec);
+        a.on_json(json!({"t": "install_end"}));
+        assert_eq!(*installed_cmd.lock().unwrap(), "install timer Timer");
+        assert_eq!(*installed_bytes.lock().unwrap(), payload);
+        assert!(a.staged_offer.is_none());
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert!(msgs.iter().any(|m| m["t"] == "installed" && m["name"] == "timer" && m["ok"] == true && m["request"] == "req-auto-1"));
+        let _ = std::fs::remove_file(&stage_path);
+
+        // autoApps OFF: Mac sends staged_offer -> phone shows approval card and waits for offer_accept.
+        let (mut b, rx2, mut mac_s2, _, _, _) = connected_agent();
+        b.on_json(json!({
+            "t": "staged_offer",
+            "offer_id": "app-off-1",
+            "kind": "app",
+            "target_name": "timer",
+            "title": "Timer"
+        }));
+        let offer = b.staged_offer.as_ref().unwrap();
+        assert_eq!((offer.state.as_str(), offer.accepted), ("ready", false));
+        assert_eq!(b.offer_pub.as_deref(), Some("app|ready|0|Timer"));
+        let msgs2 = drain_json(&rx2, &mut mac_s2);
+        assert!(msgs2.iter().any(|m| m["t"] == "offer_status" && m["offer_id"] == "app-off-1" && m["state"] == "ready"));
+        assert!(!msgs2.iter().any(|m| m["t"] == "accept_offer"), "autoApps OFF must wait for approval");
+    }
+
+    #[test]
+    fn hello_auto_apps_and_live_install_prefs_follow_real_setting_changes() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let pref = Arc::new(Mutex::new(String::new()));
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        {
+            let pref = pref.clone();
+            a.sys_hook = Box::new(move |cmd| {
+                if cmd == "get fp.agentAutoApps" {
+                    pref.lock().unwrap().clone()
+                } else {
+                    String::from("ok\n")
+                }
+            });
+        }
+
+        // Unset fp.agentAutoApps -> hello advertises auto_apps=true and never auto_system=true.
+        a.auto_apps = a.read_auto_apps();
+        a.say_hello();
+        let msgs = drain_json(&rx, &mut mac_s);
+        let hello = msgs.iter().find(|m| m["t"] == "hello").expect("hello packet");
+        assert_eq!(hello["auto_apps"], json!(true));
+        assert!(hello.get("auto_system").is_none(), "automatic OS installation must not be advertised");
+
+        // Flip fp.agentAutoApps -> "off" and run real poll_shield(): emits live install_prefs(apps=false).
+        *pref.lock().unwrap() = String::from("off\n");
+        a.shield_checked = None;
+        a.poll_shield();
+        assert!(!a.auto_apps);
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert_eq!(msgs, vec![json!({"t": "install_prefs", "apps": false})]);
+
+        // Unchanged poll emits nothing.
+        a.shield_checked = None;
+        a.poll_shield();
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+
+        // hello_again re-reads fp.agentAutoApps and advertises auto_apps=false.
+        a.on_json(json!({"t": "hello_again"}));
+        let msgs = drain_json(&rx, &mut mac_s);
+        let hello2 = msgs.iter().find(|m| m["t"] == "hello").expect("hello_again packet");
+        assert_eq!(hello2["auto_apps"], json!(false));
+        assert!(hello2.get("auto_system").is_none());
+
+        // Flip fp.agentAutoApps -> "on" and run real poll_shield(): emits live install_prefs(apps=true).
+        *pref.lock().unwrap() = String::from("on\n");
+        a.shield_checked = None;
+        a.poll_shield();
+        assert!(a.auto_apps);
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert_eq!(msgs, vec![json!({"t": "install_prefs", "apps": true})]);
+    }
+
+    #[test]
     fn shield_polling_yields_to_glass_and_backs_off_on_relay() {
         use serde_json::json;
         let (mut a, _rx, _, _, _, _) = connected_agent();
@@ -4164,10 +4630,10 @@ impl StagedOffer {
             return None;
         }
         // (`raw_kind`: our own file's, see `to_json`; the Mac has only "kind")
-        let raw_kind = v["raw_kind"].as_str().or(v["kind"].as_str()).unwrap_or("app").trim().to_string();
+        let raw_kind = v["raw_kind"].as_str().or(v["kind"].as_str()).unwrap_or("").trim().to_string();
         let kind = match raw_kind.as_str() {
-            "os" | "os_overlay" | "os_full" => "os".to_string(),
-            _ => "app".to_string(),
+            "app" => "app".to_string(),
+            _ => "os".to_string(),
         };
         let target_name = v["target_name"].as_str().unwrap_or("").trim().to_string();
         let title = v["title"]
@@ -4260,9 +4726,15 @@ impl StagedOffer {
                 })
     }
 
+    /// True only for an ordinary app install offer (never OS, mixed, unknown, or restart-requiring).
+    pub(crate) fn is_ordinary_app(&self) -> bool {
+        self.raw_kind == "app" && self.kind == "app" && !self.requires_restart
+    }
+
     /// Compact ephemeral setting value `KIND|STATE|PCT|TITLE` (whitespace-free).
     pub(crate) fn compact_setting(&self) -> String {
-        setting_value(&format!("{}|{}|{}|", self.kind, self.state, self.pct.min(100)), &self.title, "")
+        let kind = if self.is_ordinary_app() { "app" } else { "os" };
+        setting_value(&format!("{kind}|{}|{}|", self.state, self.pct.min(100)), &self.title, "")
     }
 
     pub(crate) fn load_persisted() -> Option<Self> {

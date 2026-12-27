@@ -266,6 +266,8 @@ class _Utterance:
     pauses: int = 0
     live: bool = False  # began while Violet was audible on the phone, or within her tail
     under: bool = False  # began while she was audible
+    vad_p_max: float = 0.0  # peak Silero VAD probability during this utterance
+    backlog_ms: float = 0.0  # queued mic audio ahead of heard_samples at utterance start
 
     def audio(self) -> np.ndarray:
         if len(self.frames) > 1:
@@ -432,6 +434,7 @@ class Listener:
             if self._hot >= need:
                 self._begin()
         else:
+            u.vad_p_max = max(u.vad_p_max, p)
             u.frames.append(frame)
             self._feed_stream(u, frame)
             if not u.paused:
@@ -472,7 +475,9 @@ class Listener:
         u = _Utterance(id=self._next_id, start=self.heard_samples - voiced, frames=[audio],
                        voiced=voiced, voice_end=self.heard_samples,
                        live=self._echo.live(self.heard_samples - voiced),
-                       under=self._echo.under(self.heard_samples - voiced))
+                       under=self._echo.under(self.heard_samples - voiced),
+                       vad_p_max=self.vad_p,
+                       backlog_ms=round(max(0, self._pushed - self.heard_samples) * 1000 / SR, 1))
         self._utt = u
         with self._lock:
             self._asr_utt = u.id
@@ -585,10 +590,13 @@ class Listener:
             "t_speech_start": round(u.start / SR, 3),
             "live": u.live,
             "under": u.under,
+            "backlog_ms": u.backlog_ms,
+            "vad_p_max": round(u.vad_p_max, 3),
+            "vad_frames": u.voiced // FRAME,
         }
         self._end(u)
         self._emit("turn_end", None, text=u.text, speech_ms=u.voiced * 1000 / SR, data=data,
-                   bus={k: data[k] for k in ("t_audio", "endpoint_ms", "asr_ms", "smart_turn_p", "live", "under")})
+                   bus={k: data[k] for k in ("t_audio", "endpoint_ms", "silence_ms", "asr_ms", "smart_turn_p", "by", "live", "under", "backlog_ms", "vad_p_max", "vad_frames")})
 
     def _end(self, u: _Utterance) -> None:
         if u.asr_job is not None:

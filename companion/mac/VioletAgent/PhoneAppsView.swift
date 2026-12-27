@@ -358,12 +358,12 @@ struct PhoneAppsView: View {
             }
             .disabled(!model.online)
             Button("Open on Phone Only") {
-                model.openAppOnPhone(app.name)
+                model.openAppOnPhone(app.name, observeAfterOpen: false)
             }
             .disabled(!model.online)
             if !app.builtIn && app.name != "agent" {
                 Divider()
-                Button("Uninstall from Phone…", role: .destructive) {
+                Button("Uninstall from Phone", role: .destructive) {
                     confirmUninstall = app
                 }
                 .disabled(!model.online)
@@ -430,7 +430,7 @@ struct PhoneAppsView: View {
 
                 if let app, !mirrorPhoneOnly, model.online {
                     Button {
-                        model.openAppOnPhone(app.name)
+                        model.openAppOnPhone(app.name, observeAfterOpen: false)
                     } label: {
                         Label("Open on Phone", systemImage: "iphone.radiowaves.left.and.right")
                     }

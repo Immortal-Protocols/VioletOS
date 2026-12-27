@@ -36,6 +36,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import bundle_git
 from mac_build_utils import clone_dir, inspect_macho, sha256_file
 from scan_macos_bundle import (
     BUNDLE_SUFFIXES,
@@ -477,6 +478,7 @@ def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
                 continue
             if (
                 name.startswith("codex")
+                or p == app / "Contents/Helpers/git"
                 or name == "node"
                 or name.startswith("gh-")
                 or name == "gh"
@@ -509,6 +511,8 @@ def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
         if p.name == "node":  # run a hot loop too: --version alone never reaches the JIT
             args = ["-e", NODE_SMOKE_SCRIPT]
         r = runner.run(f"smoke-{p.name}", [str(p), *args])
+        if p == app / "Contents/Helpers/git" and r.stdout.strip() != f"git version {bundle_git.VERSION}":
+            raise RuntimeError(f"Unexpected bundled Git version: {r.stdout!r}")
         return {
             "binary": p.relative_to(app).as_posix(),
             "version_output": (r.stdout or r.stderr).strip().splitlines()[0]

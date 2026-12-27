@@ -29,18 +29,31 @@ mod intf_beam;
 #[cfg(fogona_cached_scanout)]
 #[path = "../../targets/moto-g-play-2024/scanout_cache.rs"]
 mod scanout_cache;
+#[cfg(fogona_gpu_rate_diag)]
+mod flip_meter;
 mod shm_touch;
 use display::{Hardware, CLASSIC_W, FLIP_LATE_MS, PIXELS, TAIL_WORDS};
 use scene::{Damage, Rect, SCREEN, W};
 
 /// Scanout (cached on moto, double-buffered uncached on Fogona), built-in app
-/// surfaces, the Open Runtime's two surfaces (read-only), Touch's interrupt ring
+/// surfaces, the Open Runtime's surfaces (read-only), Touch's interrupt ring
 /// (handset, read-only) and the page shared with Storage for the key block.
 const SCANOUT: usize = 0x0800_0000;
 const SCANOUT_BUFFERS: [usize; 2] = [SCANOUT, 0x0880_0000];
 const SURFACES: usize = 0x0600_0000;
 const SURFACE_STEP: usize = 0x10_0000;
+#[cfg(not(fogona_board))]
 const OPEN_SURFACE: [usize; 2] = [0x0a20_0000, 0x0aa0_0000];
+/// Moto G Play 2024: three, in the same 16 MiB (supervisor.c `open_surface`).
+/// Each begins 1,536 bytes into its first page, so that row 72 begins a page
+/// and the GPU can be given an app's rows without the band's (gpu_direct.rs).
+#[cfg(fogona_board)]
+const OPEN_SURFACE: [usize; 3] = [0x0a20_0600, 0x0a80_0600, 0x0ad0_0600];
+const OPENS: usize = OPEN_SURFACE.len();
+/// The surface a request names (Compositor refuses any other number).
+fn open_index(buf: usize) -> usize {
+    buf.min(OPENS - 1)
+}
 const RING: usize = 0x0980_7000;
 const KEY_WINDOW: usize = 0x0981_0000;
 /// Handset: Display's status page, which USB Diagnostics reads
@@ -79,7 +92,7 @@ const FG_INTF_1: usize = 0x0983_6000;
 const FG_DSI0: usize = 0x0983_7000;
 const FG_SMMU_CB3: usize = 0x0983_8000;
 const FG_SCANOUT_PA: [u32; 2] = [0x5c00_0000, 0x5c60_0000];
-const FG_OPEN_SURFACE_PA: [u32; 2] = [0xd600_0000, 0xd680_0000];
+const FG_OPEN_SURFACE_PA: [u32; 3] = [0xd600_0600, 0xd660_0600, 0xd6b0_0600];
 const FG_SMMU_CB3_L1_PA: u32 = 0xc690_9000;
 const MDP_INTR2_EN: usize = 0x008;
 const MDP_INTR2_CLEAR: usize = 0x02c;
@@ -275,10 +288,10 @@ struct Board {
     sequence: u32,
     /// Optional GPU BLIT_2D offload state (0 = unprobed, 1 = active, 2 = unavailable).
     gpu_state: u8,
-    /// Whether Open surface 0/1 was written directly to DRAM by GPU DMA, and any RO cache rows
+    /// Whether each Open surface was written directly to DRAM by GPU DMA, and any RO cache rows
     /// that must be invalidated (`dc civac`) before Display CPU reads them.
-    gpu_dma: [bool; 2],
-    open_ro_stale: [Damage; 2],
+    gpu_dma: [bool; OPENS],
+    open_ro_stale: [Damage; OPENS],
     /// Moto G Play 2024: the rows of cached scanout Display touched since
     /// its cache was last swept over them (scanout_cache.rs).
     #[cfg(fogona_cached_scanout)]
@@ -293,7 +306,8 @@ struct Board {
     fb_dirty: bool,
     fb_stale: [Damage; 2],
     alpha_clean_h: [u32; 2],
-    /// Zero-copy MDSS dual-pipe (SSPP_VIG0 -> OPEN_SURFACE[0/1], SSPP_DMA0 -> alpha SCANOUT[0/1]).
+    presync: Presync,
+    /// Zero-copy MDSS dual-pipe (SSPP_VIG0 -> OPEN_SURFACE[0..3], SSPP_DMA0 -> alpha SCANOUT[0/1]).
     zc_ready: bool,
     zc_hw_active: bool,
     zc_target: Option<(Rect, usize)>,
@@ -301,6 +315,8 @@ struct Board {
     zc_pending: Option<(usize, u32, u32)>,
     zc_dma_want_h: u32,
     zc_dma_hw_h: u32,
+    #[cfg(fogona_gpu_rate_diag)]
+    meter: flip_meter::FlipMeter,
     zc_flips: u32,
     gpu_blits: u32,
     fg_boot_layer0: u32,
@@ -313,6 +329,14 @@ struct Board {
     /// QEMU: the host armed the frame doorbell this boot (`bell_probe`).
     #[cfg(frame_doorbell)]
     bell: bool,
+}
+
+/// Whether `copy_fb_rect` may put a copy off (`scanout_presync`), and did.
+#[derive(Clone, Copy, PartialEq)]
+enum Presync {
+    No,
+    May,
+    PutOff,
 }
 
 fn mdss_r32(addr: usize) -> u32 {
@@ -551,7 +575,7 @@ impl Board {
     fn invalidate_open(&mut self, buf: usize, y0: u32, y1: u32) {
         #[cfg(target_arch = "aarch64")]
         if y0 < y1 {
-            let idx = buf & 1;
+            let idx = open_index(buf);
             let want = Rect::new(0, y0, W, y1.min(scene::H));
             let mut hit = Damage::new();
             for piece in self.open_ro_stale[idx].rects() {
@@ -607,6 +631,13 @@ impl Board {
         let (open_buf, since, fc_arm) = self.zc_pending?;
         if self.hw_flip_done(since, fc_arm, CTL_FLUSH_VIG0, from_irq) {
             self.zc_pending = None;
+            #[cfg(fogona_gpu_rate_diag)]
+            if open_buf < OPENS {
+                let fc = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
+                let now = self.ticks();
+                let rate = self.ticks_per_ms();
+                self.meter.observe(fc, now, now.wrapping_sub(since), rate, from_irq);
+            }
             return Some(open_buf);
         }
         None
@@ -679,7 +710,7 @@ impl Board {
     }
 
     fn copy_fb_rect(&mut self, src_fb: usize, dst_fb: usize, r: Rect) {
-        if r.is_empty() {
+        if r.is_empty() || self.presync == Presync::PutOff {
             return;
         }
         let h = r.y1 - r.y0;
@@ -689,6 +720,10 @@ impl Board {
             let rep = Message::new(0x10, src_fb as u32, 4).with_arg((r.y0 << 16) | h).call(SLOT_GPU);
             if rep.op == OK {
                 self.gpu_blits = self.gpu_blits.wrapping_add(1);
+                return;
+            }
+            if rep.op == BUSY && self.presync == Presync::May {
+                self.presync = Presync::PutOff;
                 return;
             }
         }
@@ -766,7 +801,7 @@ impl Board {
     /// preserve ABL's working 60 Hz panel/DSI0 timings untouched, quiesce MDSS IRQs
     /// while GIC is masked, enable double-buffered `SCANOUT[0/1]` page flips driven
     /// by INTID 218 VSync IRQs, and when `apps-smmu` CB3 is verified confined RO to
-    /// `SCANOUT[0/1]` + `OPEN_SURFACE[0/1]`, pre-configure `SSPP_DMA0` + `LM_0` for
+    /// `SCANOUT[0/1]` + `OPEN_SURFACE[0..3]`, pre-configure `SSPP_DMA0` + `LM_0` for
     /// zero-copy dual-pipe composition (`VIG0` = app `72..1600`, `DMA0` = band `0..72`).
     fn probe_fogona(&mut self) {
         if !cfg!(fogona_board) {
@@ -975,6 +1010,16 @@ impl Board {
         // Words 441-442: Fogona zero-copy VSync flips and GPU 2D blit count.
         put(441, self.zc_flips);
         put(442, self.gpu_blits);
+        // Never touch word 451, reserved for the trusted USB access decision.
+        #[cfg(fogona_gpu_rate_diag)]
+        {
+            use core::sync::atomic::{fence, Ordering};
+            put(452, self.sequence.wrapping_mul(2) | 1);
+            fence(Ordering::Release);
+            for (i, &v) in self.meter.words.iter().enumerate() { put(453 + i, v); }
+            fence(Ordering::Release);
+            put(452, self.sequence.wrapping_mul(2));
+        }
         // Word 443: the backlight asked for (`set_brightness`).
         put(443, self.lit);
         // Word 444: the G Play's last backlight command: its level, done, the panel's ack/error.
@@ -1146,7 +1191,7 @@ impl Hardware for Board {
     fn open_rows(&mut self, buf: usize, r: Rect) {
         self.invalidate_open(buf, r.y0, r.y1);
         let n = (r.x1 - r.x0) as usize;
-        let surface = OPEN_SURFACE[buf & 1];
+        let surface = OPEN_SURFACE[open_index(buf)];
         let dst_base = self.fb_back_va();
         for y in r.y0..r.y1 {
             let at = (y * W + r.x0) as usize * 4;
@@ -1164,7 +1209,7 @@ impl Hardware for Board {
         }
     }
     fn set_open_gpu_dma(&mut self, buf: usize, gpu_dma: bool) {
-        let idx = buf & 1;
+        let idx = open_index(buf);
         self.gpu_dma[idx] = gpu_dma;
         if gpu_dma {
             self.open_ro_stale[idx].add(SCREEN);
@@ -1175,7 +1220,7 @@ impl Hardware for Board {
     }
     fn open_surface_rows(&mut self, buf: usize, y0: u32, y1: u32) -> Option<&[u32]> {
         self.invalidate_open(buf, y0, y1);
-        Some(unsafe { core::slice::from_raw_parts(OPEN_SURFACE[buf & 1] as *const u32, PIXELS) })
+        Some(unsafe { core::slice::from_raw_parts(OPEN_SURFACE[open_index(buf)] as *const u32, PIXELS) })
     }
     fn put_row(&mut self, y: u32, x0: u32, px: &[u32]) {
         // 32 bytes a pass, stores aligned (copy64: Device memory needs it).
@@ -1197,7 +1242,7 @@ impl Hardware for Board {
         if !self.ensure_gpu_active() || r.x0 != 0 || r.x1 != W || r.y0 >= r.y1 || (r.y1 - r.y0) < 64 {
             return false;
         }
-        let idx = buf & 1;
+        let idx = open_index(buf);
         if !self.gpu_dma[idx] {
             #[cfg(target_arch = "aarch64")]
             {
@@ -1298,6 +1343,9 @@ impl Hardware for Board {
     fn has_open_layer(&mut self) -> bool {
         self.engine.is_some() || (FLIPS && self.zc_ready)
     }
+    fn open_surfaces(&self) -> usize {
+        OPENS
+    }
     fn open_layer_shadow_latched(&self) -> bool {
         FLIPS && self.zc_ready
     }
@@ -1317,7 +1365,7 @@ impl Hardware for Board {
                     if r.is_empty() || r.x0 != 0 || r.x1 != W || r.y1 != scene::H || r.y0 >= r.y1 {
                         return false;
                     }
-                    let want = Some((r, buf & 1));
+                    let want = Some((r, open_index(buf)));
                     if !self.zc_hw_active || self.zc_target != want {
                         self.zc_target = want;
                         self.zc_dirty = true;
@@ -1359,7 +1407,7 @@ impl Hardware for Board {
         // GPU-DMA-written surfaces are already in DRAM so cache clean is skipped.
         #[cfg(target_arch = "aarch64")]
         if ((cfg!(moto_board) && self.engine.is_some()) || (FLIPS && self.zc_ready)) && r.y0 < r.y1 {
-            let idx = buf & 1;
+            let idx = open_index(buf);
             if cfg!(fogona_board) && self.gpu_dma[idx] {
                 return;
             }
@@ -1465,27 +1513,37 @@ impl Hardware for Board {
     fn scanout_ready(&self) -> bool {
         !self.scanout_double_buffered() || self.fb_pending.is_none()
     }
+    fn open_layer_front_ready(&self) -> bool {
+        if !self.scanout_double_buffered() {
+            return true;
+        }
+        if self.zc_hw_active {
+            self.alpha_clean_h[self.fb_front & 1] >= self.zc_dma_hw_h
+                && self.zc_dma_hw_h >= trusted::BAND_H
+        } else {
+            self.fb_pending.is_none()
+        }
+    }
     fn wait_scanout_ready(&mut self) {
         if self.scanout_double_buffered() {
             self.retire_fb_flip(false);
         }
     }
-    fn scanout_poll_hw(&mut self) -> bool {
+    fn scanout_poll_hw(&mut self) -> Option<usize> {
         if !self.scanout_double_buffered() {
-            return false;
+            return None;
         }
         let _ = self.retire_fb_flip(false);
-        if matches!(self.zc_pending, Some((0 | 1, _, _))) {
+        if matches!(self.zc_pending, Some((0..=2, _, _))) {
             if let Some(open_buf) = self.retire_zc_flip(false) {
                 self.zc_flips = self.zc_flips.wrapping_add(1);
                 if self.fb_pending.is_none() && self.zc_pending.is_none() {
                     self.want_frame_done(false);
                 }
-                let _ = open_buf;
-                return true;
+                return Some(open_buf as usize);
             }
         }
-        false
+        None
     }
     fn scanout_poll_late(&mut self) -> bool {
         if !self.scanout_double_buffered() {
@@ -1513,7 +1571,7 @@ impl Hardware for Board {
         if self.fb_pending.is_none() && self.zc_pending.is_none() {
             self.want_frame_done(false);
         }
-        !matches!(zc_open, Some(0 | 1))
+        !matches!(zc_open, Some(0..=2))
     }
     fn scanout_wrote(&mut self, r: Rect) {
         if !self.scanout_double_buffered() {
@@ -1534,9 +1592,18 @@ impl Hardware for Board {
     fn scanout_pair_ready(&self) -> bool {
         self.scanout_ready() && self.zc_pending.is_none()
     }
+    fn layer_flip_waits(&self) -> bool {
+        self.scanout_double_buffered() && self.zc_pending.is_some()
+    }
     fn scanout_replaced_overlay(&mut self, height: u32) {
         self.alpha_clean_h[self.fb_back & 1] = height;
         self.scanout_wrote(Rect::new(0, 0, W, height));
+    }
+    fn scanout_rewrites(&mut self, r: Rect) {
+        let _ = self.retire_fb_flip(false);
+        if self.scanout_double_buffered() && self.fb_pending.is_none() {
+            self.fb_stale[self.fb_back & 1].subtract(r);
+        }
     }
     fn scanout_sync_back(&mut self) {
         if !self.scanout_double_buffered() {
@@ -1553,6 +1620,22 @@ impl Hardware for Board {
         };
         self.sync_fb_back(want_h);
     }
+    /// Every frame of a game asks for this at the VSync, most often with its
+    /// next draw on the GPU. The CPU's copy, from uncached memory, would hold
+    /// this thread and the game's core for rows the next print writes anyway.
+    fn scanout_presync(&mut self) {
+        let _ = self.retire_fb_flip(false);
+        let kept = (self.fb_stale, self.alpha_clean_h);
+        // Only over a game on its own layer. In one print buffer with the app's
+        // rows, a later print smaller than what is stale would be copied over.
+        self.presync = if self.zc_target.is_some() { Presync::May } else { Presync::No };
+        self.scanout_sync_back();
+        if self.presync == Presync::PutOff {
+            // As if never asked: rows already copied are copied again.
+            (self.fb_stale, self.alpha_clean_h) = kept;
+        }
+        self.presync = Presync::No;
+    }
     fn scanout_commit(&mut self) {
         if !self.scanout_double_buffered() {
             return;
@@ -1564,7 +1647,7 @@ impl Hardware for Board {
         let now = self.ticks();
         let (front, back) = (self.fb_front & 1, self.fb_back & 1);
         if let Some((_, open_buf)) = self.zc_target {
-            let vig0_addr = FG_OPEN_SURFACE_PA[open_buf & 1];
+            let vig0_addr = FG_OPEN_SURFACE_PA[open_index(open_buf)];
             let dma_h = self.zc_dma_want_h.clamp(trusted::BAND_H, scene::H);
             if !self.zc_hw_active {
                 if self.fb_pending.is_some() || self.zc_pending.is_some() {
@@ -1600,7 +1683,7 @@ impl Hardware for Board {
                 );
                 self.zc_hw_active = true;
                 self.zc_dma_hw_h = dma_h;
-                self.zc_pending = Some((open_buf & 1, now, fc_arm));
+                self.zc_pending = Some((open_index(open_buf), now, fc_arm));
                 if fb_update {
                     self.fb_pending = Some((back, now, fc_arm, CTL_FLUSH_DMA0));
                 }
@@ -1643,7 +1726,7 @@ impl Hardware for Board {
             let fc_arm = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
             mdss_w32(FG_CTL_0 + CTL_FLUSH, flush);
             if do_zc {
-                self.zc_pending = Some((open_buf & 1, now, fc_arm));
+                self.zc_pending = Some((open_index(open_buf), now, fc_arm));
             }
             if let Some(fb_b) = new_fb_pending {
                 self.fb_pending = Some((fb_b, now, fc_arm, CTL_FLUSH_DMA0));
@@ -1720,7 +1803,7 @@ impl Board {
                 let mut comp_done = false;
                 if let Some(open_buf) = zc_ret {
                     if open_buf != 0xff {
-                        comp_done = d.comp.frame_done(self, false);
+                        comp_done = d.comp.latched(self, open_buf as usize);
                         open_reclaimed = comp_done;
                     }
                     self.zc_flips = self.zc_flips.wrapping_add(1);
@@ -1975,8 +2058,8 @@ pub fn run() -> ! {
         published_ns: 0,
         sequence: 0,
         gpu_state: 0,
-        gpu_dma: [false; 2],
-        open_ro_stale: [Damage::new(), Damage::new()],
+        gpu_dma: [false; OPENS],
+        open_ro_stale: [const { Damage::new() }; OPENS],
         #[cfg(fogona_cached_scanout)]
         touched: scanout_cache::Touched::new(),
         scanout_db: false,
@@ -1986,6 +2069,7 @@ pub fn run() -> ! {
         fb_dirty: false,
         fb_stale: [Damage::new(), Damage::new()],
         alpha_clean_h: [0; 2],
+        presync: Presync::No,
         zc_ready: false,
         zc_hw_active: false,
         zc_target: None,
@@ -1993,6 +2077,8 @@ pub fn run() -> ! {
         zc_pending: None,
         zc_dma_want_h: trusted::BAND_H,
         zc_dma_hw_h: 0,
+        #[cfg(fogona_gpu_rate_diag)]
+        meter: flip_meter::FlipMeter::default(),
         zc_flips: 0,
         gpu_blits: 0,
         fg_boot_layer0: (1 << 24) | (2 << 0),

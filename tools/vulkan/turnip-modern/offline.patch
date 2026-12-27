@@ -1,0 +1,110 @@
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -48,6 +48,7 @@
+   'tu_formats.cc',
+   'tu_image.cc',
+   'tu_knl.cc',
++  'tu_knl_offline.cc',
+   'tu_lrz.cc',
+   'tu_nir_lower_demote_samples.cc',
+   'tu_nir_lower_multiview.cc',
+@@ -100,6 +101,7 @@
+ ]
+ 
+ tu_link_with = []
++tu_offline_link_args = host_machine.system() == 'darwin' ? ['-Wl,-undefined,dynamic_lookup'] : []
+ tu_deps = []
+ tu_flags = [sse2_args]
+ 
+@@ -226,7 +228,7 @@
+   c_args : [no_override_init_args, tu_flags, soong_compat_c_args],
+   cpp_args : [tu_cpp_args, tu_flags, soong_compat_cpp_args],
+   gnu_symbol_visibility : 'hidden',
+-  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
++  link_args : [tu_offline_link_args, vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
+   link_depends : vulkan_icd_link_depends,
+   install : true,
+ )
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -338,6 +338,9 @@
+ VkResult
+ tu_enumerate_devices(struct vk_instance *vk_instance)
+ {
++   extern VkResult tu_offline_enumerate(struct vk_instance *);
++   return tu_offline_enumerate(vk_instance);
++#if 0
+ #ifdef TU_HAS_KGSL
+    struct tu_instance *instance =
+       container_of(vk_instance, struct tu_instance, vk);
+@@ -366,6 +369,7 @@
+    return result;
+ #else
+    return VK_ERROR_INCOMPATIBLE_DRIVER;
++#endif
+ #endif
+ }
+ 
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1784,7 +1784,7 @@
+ 
+    device->expose_double_threadsize = info.props.supports_double_threadsize && !instance->drirc.misc.restrict_subgroup_size_64;
+ 
+-   device->level1_dcache_size = util_cache_granularity();
++   device->level1_dcache_size = strcmp(instance->knl->name, "offline-pipeline-only") == 0 ? 0 : util_cache_granularity();
+    device->has_cached_non_coherent_memory =
+       device->level1_dcache_size > 0 && !DETECT_ARCH_ARM;
+    device->preferred_uncached_as_cached_index = -1;
+@@ -3245,6 +3245,7 @@
+                                  "pthread condattr init");
+       goto fail_timeline_cond;
+    }
++   #if !defined(__APPLE__)
+    if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
+       pthread_condattr_destroy(&condattr);
+       result = vk_startup_errorf(physical_device->instance,
+@@ -3252,6 +3253,7 @@
+                                  "pthread condattr clock setup");
+       goto fail_timeline_cond;
+    }
++#endif
+    if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
+       pthread_condattr_destroy(&condattr);
+       result = vk_startup_errorf(physical_device->instance,
+--- a/src/vulkan/util/vk_entrypoints_gen.py
++++ b/src/vulkan/util/vk_entrypoints_gen.py
+@@ -60,7 +60,11 @@
+  * equivalent /alternatename.
+  */
+ #if !defined(_MSC_VER) && defined(VK_ENTRY_USE_WEAK)
++#if defined(__APPLE__)
++#define VK_ENTRY_WEAK __attribute__ ((weak_import))
++#else
+ #define VK_ENTRY_WEAK __attribute__ ((weak))
++#endif
+ #else
+ #define VK_ENTRY_WEAK
+ #endif
+@@ -189,7 +193,7 @@
+     % if entrypoints == device_entrypoints:
+       % for v in tmpl_variants:
+     extern template
+-    VKAPI_ATTR __attribute__ ((weak)) ${e.return_type} VKAPI_CALL ${tmpl_prefix}_${e.name}${v}(${e.decl_params()});
++    VKAPI_ATTR VK_ENTRY_WEAK ${e.return_type} VKAPI_CALL ${tmpl_prefix}_${e.name}${v}(${e.decl_params()});
+       % endfor
+     % endif
+ #endif
+--- a/src/freedreno/meson.build
++++ b/src/freedreno/meson.build
+@@ -8,8 +8,8 @@
+ rnn_install_path = get_option('datadir') + '/freedreno/registers'
+ rnn_path = rnn_src_path + ':' + get_option('prefix') + '/' + rnn_install_path
+ 
+-dep_libarchive = dependency('libarchive', allow_fallback: true, required: false, disabler : true)
+-dep_libxml2 = dependency('libxml-2.0', allow_fallback: true, required: false)
++dep_libarchive = dependency('libarchive', allow_fallback: false, required: false, disabler : true)
++dep_libxml2 = dependency('libxml-2.0', allow_fallback: false, required: false)
+ prog_gzip = find_program('gzip', required: false)
+ 
+ install_fd_decode_tools = dep_libxml2.found() and prog_gzip.found() and \

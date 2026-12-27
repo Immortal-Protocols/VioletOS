@@ -269,6 +269,8 @@ class Publish(unittest.TestCase):
             ("ota_bundle.fields", lambda _sector: (self.key_id, 20, b"", 0, 512, b"")),
             ("ota_feed.build_feed", lambda data, url, board=None: {"url": url}),
             ("_find_cf_cmd", lambda _cwd: (["cf"], None)),
+            ("_r2_get_bytes", lambda _cmd, _cwd, _bucket, _key: None),
+            ("check_stale_release_version", lambda *a, **k: None),
             ("_r2_put", lambda _cmd, _cwd, _bucket, key, _path, _type: step("put", key)),
             ("_verify_http", lambda url, expected_size=None: step("verify", url)),
         ):
@@ -281,7 +283,9 @@ class Publish(unittest.TestCase):
         """Returns (exit status or SystemExit message, parsed summary or None, stderr)."""
         self.git = git if git is not None else FakeGit(self.log)
         out, err = io.StringIO(), io.StringIO()
-        argv = ["--channel", channel, "--build", str(self.build), "--version", "20", *extra]
+        cf_opt = ["--allow-non-atomic-cf"] if ("--publish" in extra and channel in ("prod", "rc") and "--no-cf-opt" not in extra) else []
+        filtered_extra = [a for a in extra if a != "--no-cf-opt"]
+        argv = ["--channel", channel, "--build", str(self.build), "--version", "20", *cf_opt, *filtered_extra]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 code = publish_ota.main(argv, git=self.git)
@@ -456,7 +460,7 @@ class Publish(unittest.TestCase):
                 git = FakeGit(self.log, **state)
                 with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(Gone()):
                     code = publish_ota.main(["--channel", "prod", "--build", str(self.build), "--version", "20",
-                                             "--publish", "--confirm-prod"], git=git)
+                                             "--publish", "--confirm-prod", "--allow-non-atomic-cf"], git=git)
                 self.assertEqual(code, 0)
                 self.assertTrue(json.loads(out.getvalue())["published"])
                 self.assertEqual(self.log[:4], self.SHIPPED)
@@ -732,6 +736,101 @@ class RealGit(unittest.TestCase):
                         lambda: git.on_remote(self.first)):
                 with self.assertRaises(RuntimeError):
                     ask()
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class StaleReleaseVersionTests(unittest.TestCase):
+    """Pre-publish guard catches stale same-version and downgrade artifacts against local release tags."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=str(self.repo), env=env,
+                                  check=True, capture_output=True, text=True).stdout.strip()
+
+        git("init", "-q")
+        (self.repo / "f").write_text("v21\n")
+        git("add", "f")
+        git("commit", "-qm", "os-v21")
+        self.c21 = git("rev-parse", "HEAD")
+        git("tag", "-a", "os-v21", "-m", "v21", self.c21)
+        git("tag", "-a", "os-rc-v21", "-m", "rc21", self.c21)
+        (self.repo / "f").write_text("v22\n")
+        git("add", "f")
+        git("commit", "-qm", "rc5")
+        self.c_new = git("rev-parse", "HEAD")
+        self.git = publish_ota.ReleaseGit(self.repo)
+
+        self.build_new = self.tmp / "build-new"
+        self.build_new.mkdir()
+        (self.build_new / "boot.img").write_bytes(boot_image(self.c_new))
+        (self.build_new / "package-keys.json").write_text("{}")
+
+        self.build_v21 = self.tmp / "build-v21"
+        self.build_v21.mkdir()
+        (self.build_v21 / "boot.img").write_bytes(boot_image(self.c21))
+        (self.build_v21 / "package-keys.json").write_text("{}")
+
+    def test_highest_prod_tag_ignores_rc_and_other_boards(self):
+        self.assertEqual(self.git.highest_prod_tag("fogona"), (21, "os-v21", self.c21))
+        self.assertIsNone(self.git.highest_prod_tag("moto"))
+
+    def test_stale_same_version_and_downgrade_are_refused_before_packaging_on_prod_and_rc(self):
+        real_run = subprocess.run
+        packaged = []
+
+        def guard_run(cmd, *args, **kwargs):
+            if len(cmd) >= 2 and Path(cmd[1]).name in ("ota_bundle.py", "ota_feed.py"):
+                packaged.append(cmd)
+            return real_run(cmd, *args, **kwargs)
+
+        for channel in ("prod", "rc"):
+            for bad_ver in (21, 20):
+                with self.subTest(channel=channel, version=bad_ver):
+                    packaged.clear()
+                    with mock.patch("publish_ota.subprocess.run", side_effect=guard_run), \
+                            self.assertRaisesRegex(SystemExit, "Refusing stale"):
+                        publish_ota.main(
+                            ["--channel", channel, "--build", str(self.build_new), "--version", str(bad_ver)],
+                            version_git=self.git,
+                        )
+                    self.assertEqual(packaged, [])
+
+    def test_newer_version_22_and_exact_same_commit_rollback_and_override_and_test_channel_are_allowed(self):
+        real_run = subprocess.run
+
+        def fake_run(cmd, *args, **kwargs):
+            if len(cmd) >= 2 and Path(cmd[1]).name == "ota_bundle.py":
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(b"\0" * 1024)
+                return subprocess.CompletedProcess(cmd, 0)
+            if len(cmd) >= 2 and Path(cmd[1]).name == "ota_feed.py":
+                return subprocess.CompletedProcess(cmd, 0)
+            return real_run(cmd, *args, **kwargs)
+
+        for label, build_dir, channel, ver, extra in (
+            ("newer-v22-rc", self.build_new, "rc", 22, []),
+            ("newer-v22-prod", self.build_new, "prod", 22, []),
+            ("same-commit-v21-prod", self.build_v21, "prod", 21, []),
+            ("explicit-override-v21", self.build_new, "prod", 21, ["--allow-existing-version"]),
+            ("test-channel-v21", self.build_new, "test", 21, []),
+        ):
+            with self.subTest(label=label):
+                with mock.patch("publish_ota.subprocess.run", fake_run), \
+                        mock.patch("publish_ota.ota_bundle.fields", return_value=(1, ver, b"FOGO", 3, 512, b"\0" * 32)), \
+                        mock.patch("publish_ota.ota_feed.build_feed", return_value={"version": ver}), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = publish_ota.main(
+                        ["--channel", channel, "--build", str(build_dir), "--version", str(ver), *extra],
+                        version_git=self.git,
+                    )
+                self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":

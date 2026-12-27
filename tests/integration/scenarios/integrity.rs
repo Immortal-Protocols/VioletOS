@@ -923,3 +923,158 @@ fn a_chunked_file_read_a_little_at_a_time_reads_each_chunk_once() {
     assert!(appstore::read_bundle_slice(&mut Counted(0), &b, 0, 4096).is_none());
     assert!(!sealed::check(b.first_sector, 0, &[0; 65536]));
 }
+
+#[test]
+fn failed_store_replacement_keeps_home_cached_process_and_success_retires_it() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    install(&mut w, &mut store, "notes", &program("notes v1"));
+    let old = w.open_app("notes");
+    let pid = w.rt.apps[old].as_ref().unwrap().pid;
+    w.front(w.rt.home);
+    w.advance_secs(20);
+    assert_eq!(w.state(old), crate::open::lifecycle::State::Frozen);
+    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = program("notes v2");
+    let result = store.install(&mut w.rt.fs, &mut Cut::new(2, false), "notes", "notes", 7);
+    assert_eq!(result.as_ref().err(), Some(&"directory write failed"));
+    w.committed_replacement("notes", result.is_ok());
+    assert_eq!(w.rt.apps[old].as_ref().unwrap().pid, pid);
+    assert_eq!(w.state(old), crate::open::lifecycle::State::Frozen);
+    // The successful retry commits new bytes before retiring the old process.
+    install(&mut w, &mut store, "notes", &program("notes v2"));
+    w.committed_replacement("notes", true);
+    assert!(w.rt.apps[old].is_none());
+    let new = w.open_app("notes");
+    assert_ne!(w.rt.apps[new].as_ref().unwrap().pid, pid);
+    assert_eq!(w.rt.apps[new].as_ref().unwrap().digest, crate::open::sha256(&program("notes v2")));
+}
+
+/// P0-3a: A sealed static bundle that uses the header+path+len identity digest
+/// (instead of full-image `sentinel::sha256`) still reads through
+/// `appstore::read_bundle_slice` and rejects any chunk tampered past the 4 KiB header.
+#[test]
+fn sealed_static_bundle_header_digest_still_rejects_tampered_chunks() {
+    use crate::open::bundle::{self, sealed};
+    use crate::open::sha256;
+
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let disk = crate::storage::disk().unwrap();
+    let before = disk.image();
+    // 200 KiB static binary spanning 4 × 64 KiB chunks.
+    let mut bin = Vec::with_capacity(200_000);
+    bin.extend_from_slice(b"\x7fELF");
+    bin.extend((4..200_000u32).map(|i| ((i * 13 + i / 97) & 0xff) as u8));
+    let raw = bundle::encode_with("bin/static", "", &[("bin/static", 0o755, &bin)], true).unwrap();
+    let mut cursor = 0usize;
+    store
+        .install_bundle_stream(&mut w.rt.fs, &mut Io, "statapp", "Static App", 0, raw.len() as u32, |dst| {
+            let take = dst.len().min(raw.len() - cursor);
+            dst[..take].copy_from_slice(&raw[cursor..cursor + take]);
+            cursor += take;
+            Ok(take)
+        })
+        .unwrap();
+
+    let program = "/apps/statapp/bin/static";
+    let b = *w.rt.fs.bundle_file(program).unwrap();
+    let full = appstore::read_bundle_slice(&mut Io, &b, 0, b.len as usize).expect("clean static bundle reads");
+    assert_eq!(full, bin);
+
+    // Header+path+len digest matches the P0-3a formula in `runtime/open/mod.rs`.
+    let mut id = full[..full.len().min(4096)].to_vec();
+    id.extend_from_slice(program.as_bytes());
+    id.extend_from_slice(&u64::from(b.len).to_le_bytes());
+    let digest = sha256(&id);
+    assert_ne!(digest, [0u8; 32]);
+
+    // Tamper with a byte in chunk 2 (well past the 4 KiB header) on disk, reboot, and remount.
+    let meta = bundle::parse_metadata(&raw).unwrap();
+    let bin_entry = meta.files.iter().find(|f| f.path == "bin/static").unwrap();
+    let after = disk.image();
+    let first = (APPS + 8..APPS + APP_SECTORS).find(|&s| before[s * 512..][..512] != after[s * 512..][..512]).unwrap();
+    let (image, kept, disk) = off(w);
+    let bad_at = bin_entry.offset as usize + 140_000;
+    disk.0.borrow_mut().image[(first + bad_at / 512) * 512 + 7] ^= 0x40;
+    let mut w = on(&image, &kept, 5);
+    let _store = Store::load(&mut w.rt.fs, &mut Io);
+    let b = *w.rt.fs.bundle_file(program).unwrap();
+
+    // Header alone (first 4 KiB) is untouched, but launching reads the full static binary
+    // through `read_bundle_slice`, which enforces `sealed::check` on every chunk and rejects it.
+    assert!(appstore::read_bundle_slice(&mut Io, &b, 0, 4096).is_some());
+    assert!(
+        appstore::read_bundle_slice(&mut Io, &b, 0, b.len as usize).is_none(),
+        "tampered chunk past 4 KiB header must be rejected by sealed::check"
+    );
+    // Fix B: Demand page-in (`read_bundle_slice` at the tampered chunk offset, as `pagein.rs`
+    // calls before `FILE_FILL`) also rejects the tampered chunk before it can ever be mapped.
+    assert!(
+        appstore::read_bundle_slice(&mut Io, &b, 140_000 & !4095, 4096).is_none(),
+        "demand page-in of tampered static bundle chunk must fail sealed::check"
+    );
+    sealed::forget("statapp");
+}
+
+/// The Agent bridge invokes these existing bounded runtime operations. A transfer
+/// larger than the ordinary-program cap must not replace the old app before the
+/// complete archive digest is verified.
+#[test]
+fn paired_bundle_stream_over_program_limit_keeps_prior_until_verified_finish() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let prior = program("prior game");
+    install(&mut w, &mut store, "game", &prior);
+    *w.rt.fs.writable("/data/game.state", true, true, 0).unwrap() = b"saved=8".to_vec();
+    let mut code = program("new game");
+    code.resize(appstore::MAX_PROGRAM + 8192, 0x5a);
+    let raw = crate::open::bundle::encode_with("bin/game", "caps: audio-out\n", &[("bin/game", 0o755, &code)], true).unwrap();
+    assert!(raw.len() > appstore::MAX_PROGRAM);
+    fn part(w: &mut World, store: &mut Store, offset: usize, bytes: &[u8]) {
+        assert!(bytes.len() <= 14336);
+        assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "game", "Game", offset as u32, bytes, 0), Ok(false));
+    }
+    part(&mut w, &mut store, 0, &raw[..14336]);
+    assert_eq!(app(&w, "game"), Some(prior.clone()));
+    store.abort_bundle_upload("game");
+    assert_eq!(app(&w, "game"), Some(prior.clone()));
+    for (i, bytes) in raw.chunks(14336).enumerate() { part(&mut w, &mut store, i * 14336, bytes); }
+    assert_eq!(store.push_bundle_finish_verified(&mut w.rt.fs, &mut Io, "game", raw.len() as u32, [0;32], 0), Err("download changed"));
+    assert_eq!(app(&w, "game"), Some(prior.clone()));
+    for (i, bytes) in raw.chunks(14336).enumerate() { part(&mut w, &mut store, i * 14336, bytes); }
+    assert_eq!(store.push_bundle_finish_verified(&mut w.rt.fs, &mut Io, "game", raw.len() as u32, crate::open::sha256(&raw), 0), Ok(()));
+    assert_eq!(w.rt.fs.resolve_app_entry("/apps/game"), Some("/apps/game/bin/game"));
+    let backing = *w.rt.fs.bundle_file("/apps/game/bin/game").unwrap();
+    assert_eq!(appstore::read_bundle_slice(&mut Io, &backing, code.len() as u64 - 64, 64).unwrap(), code[code.len()-64..]);
+    assert_eq!(w.rt.fs.contents("/data/game.state"), Some(b"saved=8".as_slice()));
+}
+
+#[test]
+fn paired_bundle_stream_does_not_downgrade_a_protected_release() {
+    let mut w = phone();
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
+    let prior = program("protected game");
+    install(&mut w, &mut store, "game", &prior);
+    let provenance = appstore::Provenance {
+        publisher: 1, repository: 2, release: 3, version: [1,0,0], commit: [1;20],
+        artifact: crate::open::sha256(&prior), slots: vec!["main".into()],
+    };
+    // A failed final directory commit also keeps the old entry and bytes.
+    let candidate = crate::open::bundle::encode_with("bin/game", "", &[("bin/game",0o755,program("candidate").as_slice())], true).unwrap();
+    for (i,part) in candidate.chunks(14336).enumerate() {
+        assert_eq!(store.push_bundle_chunk(&mut w.rt.fs,&mut Io,"game","Game",(i*14336) as u32,part,0),Ok(false));
+    }
+    assert!(store.push_bundle_finish_verified(&mut w.rt.fs,&mut Cut::new(0,false),"game",candidate.len() as u32,crate::open::sha256(&candidate),0).is_err());
+    assert_eq!(app(&w,"game"),Some(prior.clone()));
+    let protected = appstore::Release::initial(provenance, crate::open::sha256(&prior)).unwrap();
+    store.entries.iter_mut().find(|e|e.name=="game").unwrap().protected = Some(protected.clone());
+    let code = program("unapproved successor");
+    let raw = crate::open::bundle::encode_with("bin/game", "", &[("bin/game",0o755,&code)], true).unwrap();
+    for (i,part) in raw.chunks(14336).enumerate() {
+        assert_eq!(store.push_bundle_chunk(&mut w.rt.fs,&mut Io,"game","Game",(i*14336) as u32,part,0),Ok(false));
+    }
+    assert_eq!(store.push_bundle_finish_verified(&mut w.rt.fs,&mut Io,"game",raw.len() as u32,crate::open::sha256(&raw),0),Err("protected update requires approval"));
+    store.abort_bundle_upload("game");
+    assert_eq!(app(&w,"game"),Some(prior));
+    assert_eq!(store.entries.iter().find(|e|e.name=="game").unwrap().protected,Some(protected));
+}

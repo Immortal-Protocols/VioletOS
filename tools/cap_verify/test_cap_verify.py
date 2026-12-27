@@ -141,6 +141,22 @@ class TestRealFogonaExtraction(unittest.TestCase):
             self.assertEqual(h.get("OPEN_RT"), Rights.READ_WRITE)
             self.assertEqual(h.get("DISPLAY"), Rights.READ)
 
+    def test_gpu_deadline_notification_is_shared_but_client_page_is_private(self) -> None:
+        graph = self.full_report.graph
+        gpu = [e for e in graph.edges if e.subject == 'GPU']
+        self.assertEqual([e.obj_id for e in gpu if e.slot == 2], ['irq_209'])
+        notes = [e for e in gpu if e.slot in (3,29)]
+        self.assertEqual({e.slot for e in notes}, {3,29})
+        self.assertEqual(len({e.obj_id for e in notes}), 1)
+        self.assertTrue(all(e.rights == Rights.READ for e in notes))
+        kicks = [e for e in graph.edges if e.obj_id == 'ntfn_tk' and e.badge == (1 << 26)]
+        self.assertEqual([(e.subject,e.rights) for e in kicks], [('GPU',Rights.WRITE)])
+        mappings = [e for e in graph.edges if e.obj_id == 'tk_page_gpu' and e.vaddr is not None]
+        self.assertEqual({e.subject for e in mappings}, {'GPU','SUPERVISOR'})
+        self.assertTrue(all(not e.executable for e in mappings))
+        for report in (self.daily_report,self.minimal_report):
+            self.assertFalse(any(e.obj_id == 'tk_page_gpu' for e in report.graph.edges))
+
     def test_conditional_profiles_exclude_disabled_services(self) -> None:
         daily = self.daily_report.graph
         self.assertNotIn("FINGERPRINT", daily.components)
@@ -330,6 +346,28 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
         self.assertTrue(
             any("0x4804000" in v.summary and "DISPLAY" in v.summary and "STORAGE" in v.summary for v in report.theorem("A").violations)
         )
+
+    def test_gpu_governor_alone_has_the_clock_and_only_reads_its_ceiling(self) -> None:
+        """The governor image adds the clock controller and the ceiling page: nobody else has either."""
+        report = verify_fogona(REPO_ROOT, FogonaConfig.governor())
+        self.assertTrue(report.all_passed)
+        # The Vulkan image's apps have 2 GiB less the world's 160 MiB (gpu_world_memory.rs), which only the GPU service holds.
+        self.assertEqual(sum(o.size_bytes or 0 for o in report.graph.objects_by_tag("app_pool")), (2048 - 160) * 1024 * 1024)
+        holders = report.graph.holders_of_object
+        for page in ("mmio_0x05990000_0x1000", "mmio_0x05991000_0x1000"):
+            self.assertEqual(holders(page), {"GPU": Rights.READ | Rights.WRITE})
+            self.assertNotIn(page, verify_fogona(REPO_ROOT, FogonaConfig.full()).graph.objects)
+        (ceiling,) = [o for o in report.graph.objects if o.startswith("ram_ceiling_page")]
+        self.assertEqual(holders(ceiling), {"SUPERVISOR": Rights.READ | Rights.WRITE, "GPU": Rights.READ})
+        # A second owner of the clock is caught.
+        old = "{STORAGE, 0x04804000u,           0x0a004000u, 0},"
+        src = FOGONA_H.read_text(encoding="utf-8")
+        self.assertEqual(src.count(old), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            header = Path(tmp) / "fogona_supervisor.h"
+            header.write_text(src.replace(old, old + " {CAMERA, 0x05990000u, 0x09090000u, 0},"), encoding="utf-8")
+            report = verify_fogona(REPO_ROOT, FogonaConfig.governor(), fogona_header_path=header)
+        self.assertTrue(any("0x5990000" in v.summary and "CAMERA" in v.summary for v in report.theorem("A").violations))
 
     def test_mutation_3b_duplicate_mmio_owner_via_map_code_caught(self) -> None:
         """Sharing Touch SPI MMIO (FG_PA_QUP_SPI0) with OPEN_RT in fogona_map_devices() must fail A & C."""

@@ -463,9 +463,9 @@ fn notifications_are_private_on_the_lock_screen() {
 }
 
 #[test]
-fn detailed_voltage_is_only_for_settings_while_visible() {
+fn battery_details_are_only_for_settings_while_visible() {
     let settings = Caller { settings: true, system: true, front: true, ..Default::default() };
-    assert!(battery_voltage_allowed(&settings));
+    assert!(battery_detail_allowed(&settings));
     for caller in [
         Caller { front: true, ..Default::default() },
         Caller { settings: false, ..settings },
@@ -474,7 +474,7 @@ fn detailed_voltage_is_only_for_settings_while_visible() {
         Caller { covered: true, ..settings },
         Caller { usb: true, ..Default::default() },
     ] {
-        assert!(!battery_voltage_allowed(&caller));
+        assert!(!battery_detail_allowed(&caller));
     }
 }
 
@@ -823,4 +823,67 @@ fn the_cable_does_not_agree_to_an_install() {
     assert_eq!([100, 99 + CABLE_TOUCH_NS, 100 + CABLE_TOUCH_NS].map(|now| t.wait(now)), [60, 1, 0]);
     t.seen(0, 1000 + CABLE_TOUCH_NS); // another generation of the page
     assert!(t.recent(1000 + CABLE_TOUCH_NS));
+}
+
+#[test]
+fn usb_tap_ordinary_app_offer_allowlist_and_agent_offer_authority() {
+    use sysui::{is_ordinary_app_offer, may, usb_tap_may_accept_app_offer, Caller};
+
+    for ok in ["app|ready|0|Timer", "app|building|40|Timer", "app|failed|0|Timer"] {
+        assert!(is_ordinary_app_offer(Some(ok)), "{ok}");
+    }
+    for no in [
+        "app|installing|20|Timer",
+        "os|ready|0|My~system",
+        "os_full|ready|0|My~system",
+        "os_overlay|ready|0|Blue~Home",
+        "mixed|ready|0|Combo",
+        "unknown|ready|0|Mystery",
+        "-",
+        "",
+        "app|ready|101|Timer",
+        "app|ready|0|-",
+    ] {
+        assert!(!is_ordinary_app_offer(Some(no)), "{no}");
+    }
+    assert!(!is_ordinary_app_offer(None));
+
+    let home_front = Caller { front: true, system: true, opener: true, home: true, ..Caller::default() };
+    let settings_front = Caller { front: true, system: true, settings: true, ..Caller::default() };
+    let agent = Caller { system: true, opener: true, ..Caller::default() };
+    let third_party = Caller { front: true, ..Caller::default() };
+    let usb_caller = Caller { usb: true, ..Caller::default() };
+
+    // Only authentic Agent (never Home, Settings, third-party, or USB) may write agent.offer.
+    assert_eq!(may("set", Some("agent.offer"), &agent), Ok(()));
+    for other in [home_front, settings_front, third_party, usb_caller] {
+        assert_eq!(may("set", Some("agent.offer"), &other), Err("error not allowed\n"));
+    }
+
+    // Ordinary app offer accept from Home in front with USB access ON is allowed immediately.
+    assert!(usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &home_front, true, Some("app|ready|0|Timer")));
+    // USB access OFF, direct USB caller, non-Home, background, locked, or covered: all denied.
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &home_front, false, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { usb: true, ..home_front }, true, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &settings_front, true, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &third_party, true, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { front: false, ..home_front }, true, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { locked: true, ..home_front }, true, Some("app|ready|0|Timer")));
+    assert!(!usb_tap_may_accept_app_offer("set agent.cmd home1:offer_accept", &Caller { covered: true, ..home_front }, true, Some("app|ready|0|Timer")));
+    // Non-ordinary offers, offer_try, OS updates, meter, and malformed tokens: all denied.
+    for (line, offer) in [
+        ("set agent.cmd home1:offer_try", Some("app|ready|0|Timer")),
+        ("set agent.cmd :offer_accept", Some("app|ready|0|Timer")),
+        ("set agent.cmd home1:offer_accept extra", Some("app|ready|0|Timer")),
+        ("update manifest", Some("app|ready|0|Timer")),
+        ("update keep", Some("app|ready|0|Timer")),
+        ("update back", Some("app|ready|0|Timer")),
+        ("meter allow", Some("app|ready|0|Timer")),
+        ("set agent.cmd home1:offer_accept", Some("os|ready|0|My~system")),
+        ("set agent.cmd home1:offer_accept", Some("mixed|ready|0|Combo")),
+        ("set agent.cmd home1:offer_accept", Some("unknown|ready|0|Mystery")),
+        ("set agent.cmd home1:offer_accept", None),
+    ] {
+        assert!(!usb_tap_may_accept_app_offer(line, &home_front, true, offer), "{line} / {offer:?}");
+    }
 }

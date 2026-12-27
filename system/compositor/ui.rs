@@ -421,31 +421,6 @@ pub fn scrim_pixel(pixel: u32, dim: u32) -> u32 {
     0xff00_0000 | ch(16) | ch(8) | ch(0)
 }
 
-/// The ring is opaque and independent of any app color, including on an alpha layer.
-/// The center and protected margin remain dark even during a genuine prompt.
-pub fn trust_ring<B: Hardware>(p: &mut Pen<B>, active: bool) {
-    for y in trusted::TRUST_RING_TOP.max(p.clip.y0)..trusted::TRUST_RING_BOTTOM.min(p.clip.y1) {
-        if let Some((left, right)) = trusted::trust_ring_span(y) {
-            p.rect(left, y, right - left, 1, BG);
-        }
-        if active {
-            if let Some((left, right)) = trusted::trust_circle_span(y, trusted::TRUST_RING_RADIUS - 2) {
-                p.rect(left, y, right - left, 1, ACCENT);
-            }
-            if let Some((left, right)) = trusted::trust_circle_span(y, trusted::TRUST_RING_RADIUS - 7) {
-                p.rect(left, y, right - left, 1, BG);
-            }
-        }
-    }
-}
-
-/// Cover the same pixels in a classic app's expanded source row before it reaches scanout.
-pub fn idle_trust_row(y: u32, row: &mut [u32]) -> bool {
-    let Some((left, right)) = trusted::trust_ring_span(y) else { return false };
-    row[left as usize..right as usize].fill(BG);
-    true
-}
-
 /// The band while system UI is up: the accent colour no app can put there
 /// (no app's pixels reach these rows at all), and still MIC, CAM and SCR. `studio`: a prompt in
 /// Studio, whose band is ink (`band_studio`); `status` the band's status word.
@@ -458,7 +433,6 @@ pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, 
     #[cfg(band_over_app)]
     if studio && mode == Mode::Prompt {
         band_studio(p, status, indicators, ground);
-        trust_ring(p, true);
         return;
     }
     let _ = (studio, status, ground);
@@ -475,7 +449,6 @@ pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, 
         p.rect(282, 40, w, 28, BG);
     }
     lamps(p, indicators, 290, 362);
-    trust_ring(p, mode == Mode::Prompt);
 }
 
 /// Studio's band while the system asks (Faceplate bars.js `fp-band[system]`, handoff/screens/
@@ -494,6 +467,13 @@ fn band_studio<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, ground
         .map(|g| status_band::ink_for(0xff00_0000 | g, true))
         .unwrap_or(status_band::colors::INK_1);
     status_band::paint_over_on(p, status, indicators, &VoiceRender::ZERO, ink, true, ground);
+    status_band::screen_share_lamp(p, indicators);
+}
+
+/// The same over an app's own rows: each end in the ink that reads on what is there.
+#[cfg(band_over_app)]
+pub fn band_studio_over<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, palette: HeaderColors, ground: Option<u32>) {
+    status_band::paint_header(p, status, indicators, &VoiceRender::ZERO, palette, true, ground);
     status_band::screen_share_lamp(p, indicators);
 }
 
@@ -522,19 +502,16 @@ pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, 
         None => status_band::paint_over(p, status, indicators, voice, ink, studio),
     }
     status_band::island(p, island);
-    trust_ring(p, false);
 }
 
 /// The app's name and origin are also retained for system permission prompts.
 pub fn band_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool) {
     status_band::paint(p, status, indicators, voice, studio);
-    trust_ring(p, false);
 }
 
 /// Like `band_app`, matching the band's background and adaptive ink to `ground` when supplied.
 pub fn band_app_on<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool, ground: Option<u32>) {
     status_band::paint_with(p, status, indicators, voice, studio, ground);
-    trust_ring(p, false);
 }
 
 /// The lock screen or the passcode pad, below the band. `wait`: seconds of

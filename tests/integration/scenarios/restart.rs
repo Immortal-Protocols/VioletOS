@@ -45,6 +45,29 @@ fn agent_speak_mac_replies_setting_defaults_off_and_persists_across_restart() {
     assert_eq!(w.app(agent).sys("get fp.agentSpeakMac").trim(), "off");
 }
 
+/// Settings › Agent › Installing › Install apps when ready (`fp.agentAutoApps`): unset reads
+/// empty (which Agent treats as on), and Settings' off/on choice persists across a restart.
+#[test]
+fn agent_install_apps_setting_reads_empty_when_unset_and_persists_across_restart() {
+    let mut w = World::boot(Image::new().app("settings", "").app("agent", ""));
+    let settings = w.open_app("settings");
+    let agent = w.open_app("agent");
+    assert_eq!(w.app(agent).sys("get fp.agentAutoApps").trim(), "");
+
+    // Turn off in Settings and reboot: off persists.
+    assert!(w.app(settings).sys("set fp.agentAutoApps off").starts_with("ok"));
+    let mut w = w.reboot();
+    let agent = w.open_app("agent");
+    assert_eq!(w.app(agent).sys("get fp.agentAutoApps").trim(), "off");
+
+    // Turn back on in Settings and reboot: on persists.
+    let settings = w.open_app("settings");
+    assert!(w.app(settings).sys("set fp.agentAutoApps on").starts_with("ok"));
+    let mut w = w.reboot();
+    let agent = w.open_app("agent");
+    assert_eq!(w.app(agent).sys("get fp.agentAutoApps").trim(), "on");
+}
+
 #[test]
 fn a_new_boot_starts_with_every_page_free() {
     // The first boot's apps still hold memory when it goes down; procmgr.rs's

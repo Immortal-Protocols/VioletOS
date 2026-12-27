@@ -22,6 +22,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import assemble_release_app as ara  # noqa: E402
+import bundle_git as bg
 import bundle_emulator as be  # noqa: E402
 import bundle_runtime as br  # noqa: E402
 import mac_build_utils as mbu  # noqa: E402
@@ -67,9 +68,55 @@ def _make_minimal_app(root: Path, *, binary_src: Path | None = None) -> Path:
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
     (app / "Contents" / "Helpers").mkdir()
     _make_thin_arm64_binary(app / "Contents" / "Helpers" / "node")  # the scan requires the bundled Node
+    _make_thin_arm64_binary(app / "Contents/Helpers/git")
     return app
 
 
+class PreviewImagePolicyTests(unittest.TestCase):
+    def test_preview_packaging_selects_studio_image_with_python(self):
+        makefile = (REPO_ROOT / "Makefile").read_text()
+        recipe = makefile.split("mac-emulator-image: setup $(MUSL64)\n", 1)[1].split("# The 32-bit", 1)[0]
+        self.assertIn("VIOLET_ARCH=aarch64 $(PYTHON) tools/build_python.py ensure", recipe)
+        self.assertIn("VIOLET_EMULATOR_STUDIO_DEFAULT=1", recipe)
+        for name in ["build_dev_preview_app.sh", "build_release_app.sh"]:
+            script = (SCRIPTS_DIR / name).read_text()
+            self.assertIn("$REPO_ROOT/build/sel4/mac-emulator", script)
+            self.assertIn('grep -qx "bin/python3"', script)
+        pipeline = (REPO_ROOT / "tools/release_pipeline.py").read_text()
+        self.assertIn('build_dir / "sel4" / "mac-emulator"', pipeline)
+        self.assertIn('["make", "mac-emulator-image"]', pipeline)
+
+
+class GitHelperTests(unittest.TestCase):
+    def test_offline_missing_and_corrupt_archives_stop_before_build(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(bg.subprocess, "run") as run:
+            cache = Path(td)
+            with self.assertRaisesRegex(SystemExit, "Missing"):
+                bg.stage(cache, False)
+            (cache / bg.ARCHIVE).write_bytes(b"wrong source")
+            with self.assertRaisesRegex(SystemExit, "checksum mismatch"):
+                bg.stage(cache, True)
+            run.assert_not_called()
+
+    def test_reject_missing_linked_or_nonexecutable_git_and_incomplete_source(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            contents = _make_minimal_app(Path(td)) / "Contents"
+            git = contents / "Helpers/git"
+            self.assertEqual(len(bg.verify(contents)), 3)  # all three source files missing
+            source = contents / "Resources" / bg.SOURCE_DIR
+            source.mkdir()
+            shutil.copyfile(bg.RECIPE, source / bg.RECIPE.name)
+            (source / bg.ARCHIVE).write_bytes(b"corrupt")
+            self.assertEqual(len(bg.verify_sources(contents)), 2)
+            git.chmod(0o644)
+            self.assertIn("Helpers/git", bg.verify(contents)[0])
+            git.unlink()
+            self.assertIn("Helpers/git", bg.verify(contents)[0])
+            git.symlink_to("node")
+            self.assertIn("Helpers/git", bg.verify(contents)[0])
+
+
+@mock.patch.object(smb.bundle_git, "verify_sources", new=lambda _: [])
 class ScanMacosBundleTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "compares with lipo and otool on macOS binaries")
     def test_macho_parity_universal_and_thin(self) -> None:
@@ -557,6 +604,8 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             class FakeRunner:
                 def run(self, name, cmd, **kwargs):
                     recorded.append((name, [str(c) for c in cmd]))
+                    if name == "smoke-git":
+                        return subprocess.CompletedProcess(cmd, 0, stdout=f"git version {bg.VERSION}", stderr="")
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
             res = snm.sign_bundle_inside_out(FakeRunner(), app, "DEVID", ent, codex_ent)
@@ -596,6 +645,8 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             # ...and those are the two Codex gets, nothing wider
             self.assertEqual(snm.CODEX_ENTITLEMENTS_PLIST.count("com.apple.security.cs."), 2)
             smoked = [s["binary"] for s in snm.smoke_test_helpers(FakeRunner(), app)]
+            self.assertIn("Contents/Helpers/git", res["nested_machos_signed"])
+            self.assertIn("Contents/Helpers/git", smoked)
             self.assertIn("Contents/Helpers/node", smoked)
             # ...by running a loop, so a Node that cannot JIT under the hardened runtime fails the release
             self.assertIn(("smoke-node", [str(helpers / "node"), "-e", snm.NODE_SMOKE_SCRIPT]), recorded)
@@ -726,6 +777,8 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             class FakeRunner:
                 def run(self, name, cmd, **kwargs):
                     recorded.append((name, [str(c) for c in cmd]))
+                    if name == "smoke-git":
+                        return subprocess.CompletedProcess(cmd, 0, stdout=f"git version {bg.VERSION}", stderr="")
                     if name.startswith("smoke-"):
                         return subprocess.CompletedProcess(cmd, 0, stdout=f"{Path(cmd[0]).name} 1.91.1\n", stderr="")
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -761,6 +814,7 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             self.assertEqual(
                 sorted(smoke_bins),
                 [
+                    "Contents/Helpers/git",
                     "Contents/Helpers/node",
                     "Contents/Helpers/toolchain/bin/cargo",
                     "Contents/Helpers/toolchain/bin/clang",
@@ -769,6 +823,7 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             )
 
 
+@mock.patch.object(smb.bundle_git, "verify_sources", new=lambda _: [])
 class SplitToolchainScannerTests(unittest.TestCase):
     def _build_split_toolchain_app(self, root: Path) -> Path:
         app = _make_minimal_app(root)
@@ -813,9 +868,9 @@ class SplitToolchainScannerTests(unittest.TestCase):
                 extra_forbidden_terms=[],
             )
             self.assertTrue(rep["passed"], rep["problems"])
-            # Real files: Info.plist, VioletAgent, node, rustc, zlib.so, libstd.rlib, ntpath.py = 7 (symlinks & symlinked dirs ignored)
-            self.assertEqual(rep["file_count"], 7)
-            self.assertEqual(rep["macho_count"], 4)
+            # Real files: Info.plist, VioletAgent, node, git, rustc, zlib.so, libstd.rlib, ntpath.py = 8 (symlinks & symlinked dirs ignored)
+            self.assertEqual(rep["file_count"], 8)
+            self.assertEqual(rep["macho_count"], 5)
 
             # /Users/Barney in any file other than ntpath.py must fail
             other_py = app / "Contents" / "Resources" / "toolchain" / "lib" / "python3.12" / "other.py"
@@ -1062,6 +1117,7 @@ class BundleRuntimeTests(unittest.TestCase):
             self.assertTrue((rt / "tools" / "build_python_package.py").is_file())
 
 
+@mock.patch.object(ara.bundle_git, "bundle", new=lambda *args: None)
 class AssembleReleaseAppToolchainTests(unittest.TestCase):
     def _run_assemble_with_mocks(
         self,

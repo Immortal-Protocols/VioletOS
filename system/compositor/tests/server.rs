@@ -68,6 +68,8 @@ struct Phone {
     layer_capable: bool,
     /// Full-screen app plane with a shadow-latched transparent system overlay.
     layer_alpha: bool,
+    layer_front_ready: Option<bool>,
+    overlay_h: u32,
     flip_pending: bool,
     flip_on_commit: bool,
     reclaim_late_flip: bool,
@@ -153,6 +155,8 @@ impl Phone {
             no_disk: false,
             layer_capable: false,
             layer_alpha: false,
+            layer_front_ready: None,
+            overlay_h: 0,
             flip_pending: false,
             flip_on_commit: false,
             reclaim_late_flip: false,
@@ -310,6 +314,12 @@ impl Hardware for Phone {
     }
     fn scanout_ready(&self) -> bool {
         !self.flip_pending
+    }
+    fn open_layer_front_ready(&self) -> bool {
+        self.layer_front_ready.unwrap_or(!self.flip_pending)
+    }
+    fn overlay_height(&self) -> u32 {
+        self.overlay_h
     }
     fn scanout_double_buffered(&self) -> bool {
         self.double_buffered
@@ -580,11 +590,7 @@ fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
     } else {
         assert!((0..BAND_H).all(|y| (0..W).all(|x| {
             let px = p.pixel(x, y);
-            if trusted::trust_ring_span(y).is_some_and(|(l, r)| (l..r).contains(&x)) {
-                px == ui::BG
-            } else {
-                px == ui::BAND_BG || px == ui::INK || px == ui::VOICE_REST_COLOR || px == ui::VOICE_REST_DARK
-            }
+            px == ui::BAND_BG || px == ui::INK || px == ui::VOICE_REST_COLOR || px == ui::VOICE_REST_DARK
         })));
     }
     // It draws everywhere, the band rows included, and names them all.
@@ -605,6 +611,27 @@ fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
     p.surface.fill(0xff33_3333);
     assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, DENIED);
     assert_eq!(p.pixel(5, 800), 0xffe0_1020);
+}
+
+#[test]
+fn app_operations_require_the_fresh_display_foreground() {
+    for layer in [false, true] {
+        let (mut d, mut p) = phone_with(None, layer);
+        let mut front = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+        front.put_text(b"CALCULATOR");
+        front.tail[..4].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(call(&mut d, &mut p, front).op, OK);
+        let query = |pid| Message::new(GET, SCREEN_APP_QUERY, 0).with_arg(pid);
+        assert_eq!(call(&mut d, &mut p, query(7)).op, OK);
+        assert_eq!(call(&mut d, &mut p, query(8)).op, DENIED);
+        assert_eq!(call(&mut d, &mut p, query(0)).op, DENIED);
+        let mut prompt = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(7);
+        prompt.put_text(b"CALCULATOR");
+        assert_eq!(call(&mut d, &mut p, prompt).op, OK);
+        assert_eq!(call(&mut d, &mut p, query(7)).op, DENIED);
+        assert_eq!(d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
+        assert_eq!(call(&mut d, &mut p, query(7)).op, DENIED);
+    }
 }
 
 #[test]
@@ -786,6 +813,9 @@ fn a_prompt_owns_the_screen_and_only_the_users_answer_comes_back_on(layer: bool)
 fn in_studio_a_prompt_has_the_band_in_ink_and_says_why_it_asks() {
     for layer in [false, true] {
         let (mut d, mut p) = phone_with(None, layer);
+        // A light app: the header's ink goes by what is under it.
+        p.surface.fill(0xffe8_e8e8);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
         // Studio's prompts (SYNC tail[7] bit 1) and the band's status: 1:31, 91 %
         let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
         m.put_text(b"Compass");
@@ -821,16 +851,49 @@ fn in_studio_a_prompt_has_the_band_in_ink_and_says_why_it_asks() {
         // the band as it stands, the time and the battery in its own ink over the app under the scrim
         assert_eq!((0..W).filter(|&x| p.pixel(x, 30) == 0xff17_1717).count(), 0, "no strip, layer {layer}");
         let dark = |x0: u32, x1: u32, y0: u32, y1: u32| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) & 0xff < 0x30 && (p.pixel(x, y) >> 16) & 0xff < 0x30).count();
-        assert!(dark(48, 110, 16, 48) > 200, "the time in ink, layer {layer}");
+        assert!(dark(48, 110, 16, 48) > 120, "the time in ink, layer {layer}: {}", dark(48, 110, 16, 48));
         assert!(dark(618, 668, 20, 44) > 600, "the battery in ink");
         assert!((0..trusted::BAND_H).all(|y| p.pixel(2, y) != ui::ACCENT));
-        assert_eq!(p.pixel(360, 8), ui::ACCENT, "small compositor-owned trust cue");
+        assert_eq!(p.pixel(360, 8), ui::scrim_pixel(0xffe8_e8e8, 46), "camera cutout area restores dimmed app scrim");
         // the picture (#3a3a3a, 64 square 20 over the question) and why, grey, under the question
         assert!((892..1020).any(|y| (296..424).any(|x| p.pixel(x, y) == 0xff3a_3a3a)), "the picture");
         let grey = (1164..1244).flat_map(|y| (60..660).map(move |x| (x, y))).filter(|&(x, y)| matches!(p.pixel(x, y) & 0xff, 0x60..=0x80)).count();
         assert!(grey > 300, "why it asks: {grey}");
         // the next prompt starts without them
         assert_eq!(d.words, trusted::Words::NONE);
+    }
+}
+
+/// The time and the charge stay readable while the system asks, whatever a
+/// full-screen game has in the rows under them.
+#[cfg(band_over_app)]
+#[test]
+fn a_questions_header_reads_on_the_picture_under_it() {
+    for (art, light) in [(0xff20_2020u32, true), (0xfff0_f0f0, false)] {
+        let (mut d, mut p) = phone_with(None, true);
+        p.cached = true;
+        p.surface.fill(art);
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+        m.put_text(b"Compass");
+        m.data[24..28].copy_from_slice(&((1u32 << 31) | 91 | 1 << 17 | 91 << 18).to_le_bytes());
+        m.tail[7] = 2;
+        call(&mut d, &mut p, m);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(321);
+        m.put_text(b"Compass");
+        assert_eq!(call(&mut d, &mut p, m).op, OK);
+        for _ in 0..34 {
+            p.now += 16_700_000;
+            d.tick(&mut p);
+        }
+        assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+        assert_eq!(p.pixel(360, 8), ui::scrim_pixel(art, 46), "camera cutout area restores dimmed app scrim");
+        // The time's and the battery's ink against the dimmed picture.
+        for (x0, x1) in [(48, 110), (618, 668)] {
+            let ink = (20..44).flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .filter(|&(x, y)| { let g = p.pixel(x, y) >> 8 & 0xff; if light { g > 0xc0 } else { g < 0x40 } }).count();
+            assert!(ink > 120, "{art:#x} at {x0}: {ink}");
+        }
     }
 }
 
@@ -1828,7 +1891,7 @@ fn copied_app_damage_still_repaints_header_without_copying_it_bare() {
     p.surface.fill(0xff00_0000);
     show(&mut d, &mut p, Rect::new(0, 0, W, BAND_H));
     assert_eq!(p.put_rows - before, BAND_H as u64);
-    assert_eq!(p.pixel(360, 6), ui::BG);
+    assert_eq!(p.pixel(360, 6), 0xff00_0000);
     assert_eq!(p.pixel(394, 6), 0xff00_0000);
     assert_eq!(p.pixel(200, 6), 0xff00_0000);
     assert!(!d.comp.top_wanted);
@@ -1850,7 +1913,7 @@ fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
     assert_eq!(p.pixel(150, 10), ui::HOME_BAND_BG);
     assert_eq!(p.pixel(150, 35), ui::HOME_BAND_BG);
     assert_eq!(p.pixel(560, 35), ui::HOME_BAND_BG);
-    assert_eq!(p.pixel(360, 35), ui::BG, "the idle camera ring stays dark");
+    assert_eq!(p.pixel(360, 35), ui::HOME_BAND_BG, "camera cutout center matches Home band ground");
 
     // Dump preview band strips when DUMP_VOICE_GLOW_DIR is set for visual QA.
     let dump_dir = std::env::var("DUMP_VOICE_GLOW_DIR").ok();
@@ -1913,7 +1976,7 @@ fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
     assert!(d.next_tick_ms(p.now, false).is_some_and(|ms| ms <= 50), "animates smoothly while active");
     assert_eq!(p.pixel(160, 32), 0xffff5a14, "left bars use the agent's accent (round 25: #FF5A14)");
     assert_eq!(p.pixel(W - 1 - 160, 32), 0xff1e1e1d, "right bars use voice ink");
-    assert_eq!(p.pixel(360, 12), ui::BG, "the idle camera ring stays dark");
+    assert_eq!(p.pixel(360, 12), ui::HOME_BAND_BG, "camera cutout center matches Home band ground");
     dump("voice_home_both", &p);
 
     // Muted: left ear stays warm orange, right ear collapses to resting hairline.
@@ -4633,8 +4696,8 @@ fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
     show(&mut d, &mut p, Rect::new(0, 0, W, H));
     send_sync(&mut d, &mut p, true, Some(0xffff_ffff));
     assert_eq!(p.pixel(2, 2), 0xffff_ffff);
-    assert_eq!(p.pixel(360, 8), ui::BG, "the idle cue stays dark in Studio Light");
-    assert_eq!(p.pixel(360, 35), ui::BG);
+    assert_eq!(p.pixel(360, 8), 0xffff_ffff, "no software camera disk in Studio Light");
+    assert_eq!(p.pixel(360, 35), 0xffff_ffff);
     assert_eq!(p.pixel(360, BAND_H - 1), 0xffff_ffff);
     assert!(has_ink(&p, |px| ui::luma(px) < 40), "Studio light band prints dark ink");
 
@@ -4644,8 +4707,8 @@ fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
         show(&mut d, &mut p, Rect::new(0, 0, W, H));
         send_sync(&mut d, &mut p, true, Some(dark_ground));
         assert_eq!(p.pixel(2, 2), dark_ground);
-        assert_eq!(p.pixel(360, 8), ui::BG, "the idle cue stays dark in Studio Dark");
-        assert_eq!(p.pixel(360, 35), ui::BG);
+        assert_eq!(p.pixel(360, 8), dark_ground, "no software camera disk in Studio Dark");
+        assert_eq!(p.pixel(360, 35), dark_ground);
         assert_eq!(p.pixel(360, BAND_H - 1), dark_ground);
         assert!(has_ink(&p, |px| ui::luma(px) > 200), "Studio dark band prints light ink for {dark_ground:#x}");
     }
@@ -4656,8 +4719,8 @@ fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
         show(&mut d, &mut p, Rect::new(0, 0, W, H));
         send_sync(&mut d, &mut p, studio, Some(0xffe0_dfd8));
         assert_eq!(p.pixel(200, 0), 0xffe0_dfd8, "studio={studio}: row 0 stays #E0DFD8");
-        assert_eq!(p.pixel(360, 0), if cfg!(band_over_app) { ui::BG } else { 0xffe0_dfd8 });
-        assert_eq!(p.pixel(360, 35), ui::BG, "studio={studio}: the camera ring stays dark");
+        assert_eq!(p.pixel(360, 0), 0xffe0_dfd8);
+        assert_eq!(p.pixel(360, 35), 0xffe0_dfd8, "studio={studio}: camera cutout matches #E0DFD8");
     }
 
     // 4. Night / Elfenbein dark (#1F1D1C).
@@ -4665,7 +4728,7 @@ fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
     show(&mut d, &mut p, Rect::new(0, 0, W, H));
     send_sync(&mut d, &mut p, false, Some(0xff1f_1d1c));
     assert_eq!(p.pixel(2, 2), 0xff1f_1d1c);
-    assert_eq!(p.pixel(360, 8), ui::BG);
+    assert_eq!(p.pixel(360, 8), 0xff1f_1d1c);
     assert!(has_ink(&p, |px| ui::luma(px) > 200));
 
     // 5. Omitting SYNC_HAS_GROUND preserves legacy BAND_BG fallback when !band_over_app.
@@ -4675,113 +4738,56 @@ fn screen_sync_ground_matches_studio_light_dark_and_elfenbein_with_zero_seam() {
     }
 }
 
-// Independently evaluate each protected pixel, including both fixed dark
-// edges of the lit ring. Adjacent app pixels can still use any ordinary color.
-fn assert_trust_ring(p: &Phone, active: bool) {
-    let guard_diameter = if cfg!(band_over_app) { 64 } else { 40 };
-    for y in 0..BAND_H {
-        for x in 328..392 {
-            let dx = 2 * x + 1 - 720;
-            let dy = 2 * y as i32 + 1 - 48;
-            let distance = dx * dx + dy * dy;
-            if distance <= guard_diameter * guard_diameter {
-                let expected = if active && distance <= 36 * 36 && distance > 26 * 26 {
-                    ui::ACCENT
-                } else { ui::BG };
-                assert_eq!(p.pixel(x as u32, y), expected, "protected pixel ({x}, {y})");
-            }
+// Verify every pixel in the former camera disk + extra guard margin (x=328..392, y=0..56)
+// matches the exact underlying background color with no artificial black disk or violet ring.
+fn assert_camera_area_matches(p: &Phone, expected: u32) {
+    for y in 0..56u32 {
+        for x in 328..392u32 {
+            assert_eq!(p.pixel(x, y), expected, "camera cutout pixel ({x}, {y})");
+        }
+    }
+}
+
+fn assert_camera_area_uniform(p: &Phone) {
+    let ref_px = p.pixel(360, 24);
+    for y in 0..56u32 {
+        for x in 328..392u32 {
+            assert_eq!(p.pixel(x, y), ref_px, "camera cutout pixel ({x}, {y}) must be uniform");
         }
     }
 }
 
 fn assert_classic_panel(p: &Phone, color: u32) {
-    assert_trust_ring(p, false);
     let panel = p.panel();
     for y in 0..H {
-        let span = trusted::trust_ring_span(y);
         for x in 0..W {
-            if !span.is_some_and(|(l, r)| (l..r).contains(&x)) {
-                assert_eq!(panel[(y * W + x) as usize], color, "classic pixel ({x},{y})");
-            }
+            assert_eq!(panel[(y * W + x) as usize], color, "classic pixel ({x},{y})");
         }
     }
 }
 
 #[test]
-fn idle_camera_ring_is_fixed_and_cannot_be_spoofed_by_theme_or_app() {
+fn camera_cutout_area_restores_contrasting_backgrounds_with_no_software_disk() {
     for layer in [false, true] {
         let (mut d, mut p) = phone_with(None, layer);
-        for ground in [0xffff_ffff, 0xff0f_0f0f, 0xffc5_d2ea, 0xffaf_c6fe,
-            ui::ACCENT, 0xffc9_aafe, 0xffd1_c5fe] {
+        for ground in [0xffff_ffffu32, 0xff00_0000, 0xff0f_0f0f, 0xff00_e040,
+            0xffe0_1020, 0xffe0_dfd8, ui::ACCENT] {
             let mut theme = Message::new(EXECUTE, SCREEN_SYNC,
                 SYNC_FOCUSED | SYNC_APP | sync_ground_bits(ground));
             theme.put_text(b"Notes");
             theme.tail[7] = 2;
             assert_eq!(call(&mut d, &mut p, theme).op, OK);
+            // Forged badge is still denied.
             let mut forged = theme;
             forged.value = SYNC_FOCUSED | SYNC_APP | sync_ground_bits(ui::ACCENT);
             assert_eq!(d.call(&mut p, 99, forged).op, DENIED);
-            for damage in [Rect::new(0, 0, W, H), Rect::new(340, 4, 380, 44)] {
-                // Try the exact genuine ring over a purple app background.
-                p.surface.fill(ui::ACCENT);
-                for y in 4..44 {
-                    for x in 340..380 {
-                        let dx = 2 * x as i32 + 1 - 720;
-                        let dy = 2 * y as i32 + 1 - 48;
-                        let distance = dx * dx + dy * dy;
-                        if distance <= 40 * 40 {
-                            p.surface[(y * W + x) as usize] = if distance <= 36 * 36 &&
-                                distance > 26 * 26 { ui::ACCENT } else { ui::BG };
-                        }
-                    }
-                }
+            p.surface.fill(ground);
+            for damage in [Rect::new(0, 0, W, H), Rect::new(328, 0, 392, 56)] {
                 assert_eq!(show(&mut d, &mut p, damage).op, OK);
                 pass(&mut d, &mut p, 100);
-                assert_trust_ring(&p, false);
-                assert_eq!(p.pixel(360, 800), ui::ACCENT, "the app may still use violet");
+                assert_camera_area_matches(&p, ground);
+                assert_eq!(p.pixel(360, 800), ground);
             }
-        }
-    }
-}
-
-#[cfg(band_over_app)]
-#[test]
-fn transparent_band_separates_the_camera_ring_from_larger_app_rings() {
-    for layer in [false, true] {
-        let (mut d, mut p) = phone_with(None, layer);
-        let mut theme = Message::new(EXECUTE, SCREEN_SYNC,
-            SYNC_FOCUSED | SYNC_APP | sync_ground_bits(0xfff0_f0f0));
-        theme.put_text(b"Notes");
-        theme.tail[7] = 2;
-        assert_eq!(call(&mut d, &mut p, theme).op, OK);
-        p.surface.fill(0xfff0_f0f0);
-        // A slightly larger imitation just outside the original protected disk,
-        // and a second ring outside even the new margin.
-        for y in 0..64 {
-            for x in 320..400 {
-                let dx = 2 * x as i32 + 1 - 720;
-                let dy = 2 * y as i32 + 1 - 48;
-                let distance = dx * dx + dy * dy;
-                if (44 * 44 < distance && distance <= 56 * 56) ||
-                    (64 * 64 < distance && distance <= 74 * 74) {
-                    p.surface[(y * W + x) as usize] = ui::ACCENT;
-                }
-            }
-        }
-        for damage in [Rect::new(0, 0, W, H), Rect::new(320, 0, 400, 64),
-            Rect::new(381, 20, 388, 29), Rect::new(355, 0, 365, 5)] {
-            assert_eq!(show(&mut d, &mut p, damage).op, OK);
-            pass(&mut d, &mut p, 100);
-            assert_eq!(p.pixel(384, 24), ui::BG, "the slightly larger fake must disappear");
-            assert_trust_ring(&p, false);
-        }
-        // In the copied path the hostile outer ring is still visible beyond the
-        // protected area, separated from the true cue by the dark margin.
-        if !layer {
-            assert_eq!(p.pixel(391, 24), ui::BG);
-            let outside = p.pixel(394, 24);
-            assert_ne!(outside, ui::BG);
-            assert_ne!(outside, p.pixel(400, 24), "the app's outside ring remains visible through the band fade");
         }
     }
 }
@@ -4824,14 +4830,14 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     let bright: usize = (16..48).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
     assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
     pass(&mut d, &mut p, 1000);
-    assert_eq!(p.pixel(360, 8), ui::ACCENT, "the settled prompt shows violet");
+    assert_eq!(p.pixel(360, 8), ui::scrim_pixel(0xff0f_0f0f, 46), "the settled prompt restores dimmed app scrim");
 }
 
 #[cfg(band_over_app)]
 #[test]
-fn fixed_camera_ring_changes_only_when_the_prompt_settles() {
+fn camera_cutout_area_has_no_outline_across_prompt_transitions() {
     for (ground, surface) in [(0xffff_ffff, 0xffff_ffff), (0xff0f_0f0f, 0xff0f_0f0f),
-        (0xffc5_d2ea, 0xffc5_d2ea), (0xffaf_c6fe, 0xffaf_c6fe), (0xff0f_0f0f, 0xffff_ffff)] {
+        (0xff00_e040, 0xff00_e040), (0xffe0_1020, 0xffe0_1020), (0xff0f_0f0f, 0xffff_ffff)] {
         let (mut d, mut p) = phone(None);
         p.surface.fill(surface);
         show(&mut d, &mut p, Rect::new(0, 0, W, H));
@@ -4841,31 +4847,27 @@ fn fixed_camera_ring_changes_only_when_the_prompt_settles() {
         sync.tail[7] = 2;
         call(&mut d, &mut p, sync);
         pass(&mut d, &mut p, 100);
-        assert_trust_ring(&p, false);
+        assert_camera_area_matches(&p, surface);
         let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_LOCATION).with_arg(321);
         ask.put_text(b"Notes");
         assert_eq!(call(&mut d, &mut p, ask).op, OK);
-        let mut neutral_frames = 0;
         for _ in 0..100 {
             p.now += 16_700_000;
             d.tick(&mut p);
-            if p.pixel(360, 8) == ui::ACCENT {
-                assert_trust_ring(&p, true);
-                break;
-            }
-            neutral_frames += 1;
-            assert_trust_ring(&p, false);
+            assert_camera_area_uniform(&p);
         }
-        assert!(neutral_frames > 0, "the genuine marker must wait for settled motion");
-        assert_eq!(p.pixel(360, 8), ui::ACCENT);
+        assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+        assert_camera_area_matches(&p, ui::scrim_pixel(surface, 46));
         let [x, y, w, h] = trusted::studio_rect(trusted::DENY);
         let _ = tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+        let answer = call(&mut d, &mut p, sync);
+        assert_eq!(answer.arg & (EV_ANSWER | EV_ALLOW), EV_ANSWER);
         for _ in 0..60 {
             p.now += 16_700_000;
             d.tick(&mut p);
-            assert_trust_ring(&p, false);
+            assert_camera_area_uniform(&p);
         }
-        assert_trust_ring(&p, false);
+        assert_camera_area_matches(&p, surface);
     }
 }
 
@@ -4880,11 +4882,10 @@ fn trusted_prompt_cue_and_controls_survive_app_present_floods() {
             m.put_text(b"Notes");
             m.tail[7] = (studio as u8) << 1;
             call(&mut d, &mut p, m);
-            // The app may choose the exact accent color, yet the protected cue
-            // remains the opaque system background.
             p.surface.fill(ui::ACCENT);
             assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, OK);
-            assert_trust_ring(&p, false);
+            let idle_bg = if cfg!(band_over_app) && !layer { ui::ACCENT } else if studio { 0xffff_ffff } else { ui::BAND_BG };
+            assert_camera_area_matches(&p, idle_bg);
             assert_eq!(p.pixel(360, 800), ui::ACCENT);
             let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(321);
             ask.put_text(b"Notes");
@@ -4895,7 +4896,8 @@ fn trusted_prompt_cue_and_controls_survive_app_present_floods() {
             assert_eq!(call(&mut d, &mut p, ask).op, OK);
             pass(&mut d, &mut p, 1000);
             assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
-            assert_trust_ring(&p, true);
+            let expected_prompt_top = if studio && cfg!(band_over_app) { ui::scrim_pixel(ui::ACCENT, 46) } else { ui::ACCENT };
+            assert_camera_area_matches(&p, expected_prompt_top);
             let btn = |b| if studio { trusted::studio_rect(b) } else { trusted::prompt_rect(b) };
             let [x, y, w, h] = btn(trusted::ALLOW);
             let panel = p.panel();
@@ -4909,7 +4911,7 @@ fn trusted_prompt_cue_and_controls_survive_app_present_floods() {
                         assert_eq!(p.pixel(xx, yy), panel[(yy * W + xx) as usize], "the real button changed");
                     }
                 }
-                assert_eq!(p.pixel(360, 8), ui::ACCENT);
+                assert_eq!(p.pixel(360, 8), expected_prompt_top);
             }
             // Repeating the same request is idempotent. Changing any visible metadata is not.
             assert_eq!(call(&mut d, &mut p, ask).op, OK);
@@ -4926,7 +4928,7 @@ fn trusted_prompt_cue_and_controls_survive_app_present_floods() {
             assert_eq!(u32::from_le_bytes(answer.data[..4].try_into().unwrap()), 321);
             assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes").arg & EV_ANSWER, 0);
             pass(&mut d, &mut p, 1000);
-            assert_trust_ring(&p, false);
+            assert_camera_area_uniform(&p);
         }
     }
 }
@@ -4945,7 +4947,7 @@ fn unreadable_surface_on_prompt_close_restores_client_and_input() {
     let ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(78);
     assert_eq!(call(&mut d, &mut p, ask).op, OK);
     pass(&mut d, &mut p, 2000);
-    assert_eq!(p.pixel(360, 8), ui::ACCENT);
+    assert_eq!(p.pixel(360, 8), ui::scrim_pixel(0xff125645, 46));
     // The incoming sheet had a readable app surface. It disappears just
     // before the outgoing sheet starts, so the closing copy is the fallback.
     p.cached = false;
@@ -4954,7 +4956,7 @@ fn unreadable_surface_on_prompt_close_restores_client_and_input() {
     assert_eq!(mode(&mut d, &mut p), Mode::App);
     assert!(!d.comp.scene.covered());
     assert_eq!(p.pixel(360, 800), 0xff125645);
-    assert_ne!(p.pixel(360, 8), ui::ACCENT);
+    assert_eq!(p.pixel(360, 8), 0xff125645);
     assert_eq!(tap(&mut d, &mut p, 360, 700), vec![(360, 700, true), (360, 700, false)]);
 }
 
@@ -5274,4 +5276,153 @@ fn protected_migration_prompt_checks_foreground_and_distinguishes_its_answer() {
     tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
     let r = sync_pid(&mut d, &mut p, 99);
     assert_eq!(r.arg & EV_ALLOW, 0, "focus loss withdraws credential migration");
+}
+
+#[test]
+fn permission_prompt_removes_camera_disk_and_ring_while_preserving_safeguards() {
+    for layer in [false, true] {
+        for studio in [false, cfg!(band_over_app)] {
+            let (mut d, mut p) = phone_with(None, layer);
+            let mut front = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+            front.put_text(b"Notes");
+            front.tail[7] = (studio as u8) << 1;
+            assert_eq!(call(&mut d, &mut p, front).op, OK);
+
+            // 1. Contrasting background (pure white): zero software black disk or violet ring.
+            p.surface.fill(0xffff_ffff);
+            assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, OK);
+            let idle_bg = if (cfg!(band_over_app) && !layer) || studio { 0xffff_ffff } else { ui::BAND_BG };
+            assert_camera_area_matches(&p, idle_bg);
+
+            // 2. Prompt provenance: untrusted badges are denied.
+            let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_CAMERA).with_arg(401);
+            ask.put_text(b"Notes");
+            for badge in [0, 1, 22, 99] {
+                assert_eq!(d.call(&mut p, badge, ask).op, DENIED);
+            }
+
+            // 3. Visible-before-tap: a stalled scanout prevents arming and tapping before paint.
+            p.flip_pending = true;
+            assert_eq!(call(&mut d, &mut p, ask).op, OK);
+            assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+            let [x, y, w, h] = if studio { trusted::studio_rect(trusted::ALLOW) } else { trusted::prompt_rect(trusted::ALLOW) };
+            let (tx, ty) = ((x + w / 2) as i32, (y + h / 2) as i32);
+            p.now += 2_000_000_000;
+            d.tick(&mut p);
+            assert!(tap(&mut d, &mut p, tx, ty).is_empty());
+            assert_eq!(call(&mut d, &mut p, front).arg & EV_ANSWER, 0, "unpainted prompt must not arm");
+
+            // 4. Settled prompt has no software camera disk or violet ring; app presents stay blocked.
+            p.flip_pending = false;
+            d.tick(&mut p);
+            pass(&mut d, &mut p, 1000);
+            assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+            let prompt_bg = if studio && cfg!(band_over_app) { ui::scrim_pixel(0xffff_ffff, 46) } else { ui::ACCENT };
+            assert_camera_area_matches(&p, prompt_bg);
+            assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, BUSY, "app presents stay blocked while covered");
+
+            // 5. Immutable request: changing visible metadata on the active prompt is denied.
+            let mut mutated = ask;
+            mutated.put_text(b"Spoofed");
+            assert_eq!(call(&mut d, &mut p, mutated).op, DENIED);
+            assert_eq!(d.ui.prompt.unwrap().title(), b"Notes");
+
+            // 6. Cancel-on-app-switch (focus loss) withdraws without allowing and restores clean top area.
+            let lost = sync(&mut d, &mut p, 0, "");
+            assert_eq!(lost.arg & (EV_PROMPT_GONE | EV_ANSWER), EV_PROMPT_GONE);
+            assert!(d.ui.prompt.is_none());
+            assert_camera_area_uniform(&p);
+
+            // 7. Cancel-on-sleep (POWER 1) withdraws without allowing and restores clean top area.
+            assert_eq!(call(&mut d, &mut p, front).op, OK);
+            assert_eq!(call(&mut d, &mut p, ask).op, OK);
+            pass(&mut d, &mut p, 1000);
+            assert_camera_area_matches(&p, prompt_bg);
+            assert_eq!(d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
+            let woke = call(&mut d, &mut p, front);
+            assert_eq!(woke.arg & (EV_PROMPT_GONE | EV_ANSWER), EV_PROMPT_GONE);
+            assert!(d.ui.prompt.is_none());
+            assert_camera_area_uniform(&p);
+        }
+    }
+}
+
+#[test]
+fn dual_pipe_vulkan_snapshot_captures_completed_front_while_overlay_flips_and_preserves_guards() {
+    let (mut d, mut p) = phone_with(None, true);
+    p.layer_alpha = true;
+    p.double_buffered = true;
+    p.overlay_h = BAND_H;
+
+    let sync_pid = |d: &mut Display, p: &mut Phone, pid: u32, title: &[u8]| {
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+        m.put_text(title);
+        m.tail[..4].copy_from_slice(&pid.to_le_bytes());
+        call(d, p, m)
+    };
+    let read_rgb = |d: &mut Display, p: &mut Phone, id: u32, requester: u32| -> Vec<u8> {
+        let mut out = Vec::with_capacity(SNAPSHOT_BYTES);
+        while out.len() < SNAPSHOT_BYTES {
+            let mut m = Message::new(EXECUTE, SCREEN_SNAPSHOT, SNAPSHOT_READ).with_arg(id);
+            m.data[..4].copy_from_slice(&requester.to_le_bytes());
+            let r = call(d, p, m);
+            assert_eq!(r.op, OK);
+            out.extend_from_slice(&r.text()[..r.arg as usize]);
+        }
+        out
+    };
+
+    // Frame 1 of Sandwake (pid 42): latched onto VIG0 front buffer.
+    sync_pid(&mut d, &mut p, 42, b"Sandwake v22");
+    p.surface.fill(0xffc2_8430); // warm desert sand
+    assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, OK);
+    d.comp.frame_done(&mut p, false);
+    assert!(d.comp.layer.is_some());
+    assert!(d.comp.front.is_some());
+
+    // Frame 2 of Sandwake (pid 42): staged in `pending`, while DMA0 band flip is in flight (`flip_pending = true`),
+    // and the player's thumb is held on screen steering (`finger = Some`).
+    p.surface.fill(0xff10_2030); // next frame not yet latched on glass
+    assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, OK);
+    assert!(d.comp.pending.is_some());
+    p.flip_pending = true;
+    p.layer_front_ready = Some(true);
+    let _ = finger(&mut d, &mut p, 360, 1200, true);
+
+    // 1. Standing granted snapshot succeeds while DMA0 flips and touch is held, capturing the
+    //    complete latched front frame (warm desert sand, NOT the unlatched next frame).
+    let mut granted = Message::new(EXECUTE, SCREEN_SNAPSHOT, SNAPSHOT_BEGIN_GRANTED);
+    granted.data[..4].copy_from_slice(&7u32.to_le_bytes());
+    let rep = call(&mut d, &mut p, granted);
+    assert_eq!(rep.op, OK, "steady dual-pipe app capture must not fail with BUSY while DMA0 flips");
+    let rgb = read_rgb(&mut d, &mut p, rep.arg, 7);
+    let mid = (400 * SNAPSHOT_W + 180) * 3;
+    assert_eq!(&rgb[mid..mid + 3], &[0xc2, 0x84, 0x30]);
+
+    // 2. Non-granted snapshot (shows confirmation prompt) still rejects while a finger is down.
+    let mut ask = Message::new(EXECUTE, SCREEN_SNAPSHOT, SNAPSHOT_BEGIN);
+    ask.data[..4].copy_from_slice(&7u32.to_le_bytes());
+    assert_eq!(call(&mut d, &mut p, ask).op, BUSY);
+    let _ = finger(&mut d, &mut p, 360, 1200, false);
+
+    // 3. Unready front alpha overlay (e.g. initial dual-pipe transition from Lock/Prompt) rejects with BUSY.
+    p.layer_front_ready = Some(false);
+    assert_eq!(call(&mut d, &mut p, granted).op, BUSY);
+    p.layer_front_ready = Some(true);
+
+    // 4. App switch transition: foreground PID changes to 99 and its first frame is still in `pending`
+    //    while `front` holds pid 42's frame -> must return BUSY rather than capturing wrong app.
+    d.comp.frame_done(&mut p, false); // flush pid 42's pending frame first
+    sync_pid(&mut d, &mut p, 99, b"Settings");
+    p.surface.fill(0xff22_66aa); // Settings frame
+    assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, OK);
+    assert!(d.comp.pending.is_some());
+    assert_eq!(call(&mut d, &mut p, granted).op, BUSY, "must not capture previous app during switch");
+
+    // Once Settings' first frame latches onto `front`, capture succeeds with Settings' pixels.
+    d.comp.frame_done(&mut p, false);
+    let rep = call(&mut d, &mut p, granted);
+    assert_eq!(rep.op, OK);
+    let rgb = read_rgb(&mut d, &mut p, rep.arg, 7);
+    assert_eq!(&rgb[mid..mid + 3], &[0x22, 0x66, 0xaa]);
 }

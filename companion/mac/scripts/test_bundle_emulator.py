@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -88,6 +90,102 @@ class BundleEmulatorTests(unittest.TestCase):
             be.refresh_manifest(app)
             refreshed = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(refreshed["sha256"]["qemuBinary"], be.sha256_file(qemu_bin))
+
+    @staticmethod
+    def _make_cpio_newc(entries: list[tuple[str, bytes, int]]) -> bytes:
+        out = bytearray()
+        for idx, (name, payload, mode) in enumerate(entries, start=1):
+            name_bytes = name.encode("utf-8") + b"\x00"
+            hdr = (
+                f"070701{idx:08x}{mode:08x}00000000000000000000000100000000"
+                f"{len(payload):08x}00000000000000000000000000000000{len(name_bytes):08x}00000000"
+            ).encode("ascii")
+            out.extend(hdr)
+            out.extend(name_bytes)
+            while len(out) % 4:
+                out.append(0)
+            out.extend(payload)
+            while len(out) % 4:
+                out.append(0)
+        trailer_name = b"TRAILER!!!\x00"
+        hdr = f"070701000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000{len(trailer_name):08x}00000000".encode("ascii")
+        out.extend(hdr)
+        out.extend(trailer_name)
+        while len(out) % 4:
+            out.append(0)
+        return bytes(out)
+
+    def test_initfs_builtin_app_parity_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_entries = [
+                ("apps/.home", b"settings\tSettings\nstore\tStore\n", 0o100644),
+                ("apps/.manifests", b"", 0o100644),
+                ("apps/home", b"\x7fELF", 0o100755),
+                ("apps/settings", b"\x7fELF", 0o100755),
+                ("apps/store", b"\x7fELF", 0o100755),
+            ]
+            old_initfs = Path(tmp) / "old-initfs.cpio"
+            old_initfs.write_bytes(self._make_cpio_newc(base_entries))
+            self.assertEqual(be.list_initfs_builtin_apps(old_initfs), ["home", "settings", "store"])
+            self.assertEqual(
+                be.check_builtin_parity(old_initfs, "settings,store,violet3d,wireguard"),
+                ["violet3d", "wireguard"],
+            )
+
+            # Adding violet3d and wireguard executables (without forcing them into unpaired apps/.home)
+            # satisfies built-in parity while keeping unpaired Home unchanged.
+            v22_entries = base_entries + [
+                ("apps/violet3d", b"\x7fELF", 0o100755),
+                ("apps/wireguard", b"\x7fELF", 0o100755),
+            ]
+            v22_initfs = Path(tmp) / "v22-initfs.cpio"
+            v22_initfs.write_bytes(self._make_cpio_newc(v22_entries))
+            self.assertEqual(
+                be.list_initfs_builtin_apps(v22_initfs),
+                ["home", "settings", "store", "violet3d", "wireguard"],
+            )
+            self.assertEqual(
+                be.check_builtin_parity(v22_initfs, ["settings", "store", "violet3d", "wireguard"]),
+                [],
+            )
+
+            # Manifest records builtinApps and verify_bundled_emulator flags missing required built-ins
+            app = Path(tmp) / "Parity.app"
+            helpers = app / "Contents" / "Helpers" / "emulator"
+            image_dir = app / "Contents" / "Resources" / "Emulator" / "image"
+            helpers.mkdir(parents=True)
+            image_dir.mkdir(parents=True)
+            qemu_dst = helpers / "qemu-system-aarch64"
+            # A minimal arm64 Mach-O header keeps the fixture identical on Linux and macOS.
+            qemu_dst.write_bytes(struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0))
+            qemu_dst.chmod(0o755)
+            (image_dir / "qemu64.json").write_text(
+                json.dumps({"board": "qemu64", "image": "qemu64.bin", "cores": 4}),
+                encoding="utf-8",
+            )
+            (image_dir / "qemu64.bin").write_bytes(b"fake-kernel")
+            (image_dir / "initfs.cpio").write_bytes(old_initfs.read_bytes())
+
+            manifest = be._compute_manifest(app, qemu_version="11.1.4", image_version="v22-test")
+            self.assertEqual(manifest["builtinApps"], ["home", "settings", "store"])
+            (app / "Contents" / "Resources" / "Emulator" / "manifest.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+            # This header can be inspected but cannot execute QEMU's version command.
+            version = [str(qemu_dst.resolve()), "--version"]
+            with patch.object(be.subprocess, "run", return_value=be.subprocess.CompletedProcess(
+                version, 0, stdout="QEMU emulator version 11.1.4", stderr=""
+            )) as run:
+                rep_missing = be.verify_bundled_emulator(
+                    app, skip_codesign=True, required_builtins="violet3d,wireguard"
+                )
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], version)
+            self.assertFalse(rep_missing["passed"])
+            self.assertTrue(
+                any("violet3d, wireguard" in p for p in rep_missing["problems"]),
+                f"expected missing builtins problem, got: {rep_missing['problems']}",
+            )
 
 
 if __name__ == "__main__":

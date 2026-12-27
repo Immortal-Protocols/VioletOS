@@ -403,6 +403,8 @@ struct Notes {
     hits: Vec<(usize, Rect)>,
     /// The lines of the note in hand, as byte ranges of its text.
     lines: Vec<(usize, usize)>,
+    /// Byte offset into the open note. Moving it does not modify or save the note.
+    caret: usize,
     swipe: SwipeRow,
     /// The row the swipe was last given, to cut its corners round.
     swiped: Option<Rect>,
@@ -446,6 +448,7 @@ impl Notes {
             text_scroll: 0.0,
             hits: Vec::new(),
             lines: Vec::new(),
+            caret: 0,
             swipe: SwipeRow::default(),
             swiped: None,
             notice: None,
@@ -761,9 +764,20 @@ impl Notes {
         };
     }
 
-    /// Keep the caret, which stands at the end of the text, in view.
+    /// A soft wrap shares a byte offset between lines. Draw it on the new line.
+    fn caret_line(&self) -> usize {
+        self.lines.partition_point(|&(from, _)| from <= self.caret).saturating_sub(1)
+    }
+
+    /// Scroll just enough to keep the caret clear of the raised keyboard.
     fn follow_caret(&mut self) {
-        self.text_scroll = self.most_text_scroll();
+        let (_, top, foot) = page(1.0);
+        let line = fp::t().heading.line;
+        let y = self.caret_line() as f32 * line;
+        let view = foot - top;
+        let most = (self.lines.len() as f32 * line - view).max(0.0);
+        self.text_scroll = self.text_scroll.max(y + line - view).min(y).clamp(0.0, most);
+        self.flow.set(self.text_scroll);
     }
 
     fn draw_note(&self, cv: &mut Canvas, i: usize, typing: bool) {
@@ -782,6 +796,7 @@ impl Notes {
             f.label(cv, heading, "Write", layout::INSET, top, fp::g().ink_4);
         }
         let mut caret = (layout::INSET, top);
+        let row = self.caret_line();
         // the text stands at its offset on whole device pixels, its lines moved with it
         let off = fp::snap(self.text_scroll);
         cv.shifted(-fp::px(off), |cv| {
@@ -791,7 +806,10 @@ impl Notes {
                 if line + heading.line > top && line < foot {
                     f.label(cv, heading, shown, layout::INSET, line, fp::g().ink_1);
                 }
-                caret = ((layout::INSET + f.width(heading, shown)).min(W - layout::INSET), line);
+                if n == row {
+                    let prefix = &shown[..shown.floor_char_boundary(self.caret.saturating_sub(from))];
+                    caret = ((layout::INSET + f.width(heading, prefix)).min(W - layout::INSET), line);
+                }
             }
         });
         if typing {
@@ -933,6 +951,7 @@ impl Notes {
     /// Open a note: it arrives from the right; the keyboard comes once it is there.
     fn open(&mut self, i: usize) {
         self.page = Page::Edit(i);
+        self.caret = self.book.notes[i].2.len();
         self.typing = false;
         self.pressed = None;
         self.text_scroll = 0.0;
@@ -1085,12 +1104,8 @@ impl Notes {
         match self.page {
             Page::Edit(i) => {
                 let note = &mut self.book.notes[i];
-                if k == Key::Go {
-                    if note.2.len() >= NOTE_MAX {
-                        return;
-                    }
-                    note.2.push('\n');
-                } else if !self.keys.press(k, &mut note.2, NOTE_MAX) {
+                let key = if k == Key::Go { Key::Typed('\n') } else { k };
+                if !self.keys.press_with_caret(key, &mut note.2, &mut self.caret, NOTE_MAX) {
                     return;
                 }
                 note.1 = violet::time::now_utc();
@@ -1197,11 +1212,16 @@ impl Notes {
         // a touch that begins on the keyboard is the keyboard's until it lifts
         if self.typing && self.pane.is_none() && (self.on_keys || (kind == TOUCH_DOWN && py >= keyboard::TOP)) {
             self.on_keys = kind != TOUCH_UP;
-            let context = match self.page {
-                Page::Edit(i) => self.book.notes[i].2.clone(),
-                Page::List => self.search.clone(),
+            let keys = match self.page {
+                Page::Edit(i) => {
+                    let before = self.caret;
+                    let keys = self.keys.touch_with_caret(kind, px, py, &self.book.notes[i].2, &mut self.caret);
+                    if before != self.caret { self.follow_caret(); }
+                    keys
+                }
+                Page::List => self.keys.touch(kind, px, py, &self.search),
             };
-            for key in self.keys.touch(kind, px, py, &context) {
+            for key in keys {
                 self.input(key);
             }
             return true;
@@ -1358,7 +1378,7 @@ impl Notes {
         // (a key held as it went is at rest when the screen is seen again, not springing up)
         self.presses.clear();
         self.on_keys = false;
-        self.keys.cancel_emoji_touch();
+        self.keys.cancel();
         if let Some(i) = self.swipe.committed() {
             self.erase(i);
         }
@@ -1756,6 +1776,31 @@ mod tests {
         assert_eq!(heights, [68.0, 68.0, 68.0]);
         // (8 Dec: 9 in Inter)
         assert_eq!(baseline(&notes.fonts, fp::t().heading) - baseline(&notes.fonts, fp::t().fine), 9.0);
+    }
+
+    #[test]
+    fn edits_follow_the_note_caret_across_lines_and_preserve_the_suffix() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("caret");
+        notes.book.notes[0].2 = format!("é猫\n{}", "line\n".repeat(40));
+        notes.open(0);
+        let end = notes.book.notes[0].2.len();
+        assert_eq!(notes.caret, end);
+        notes.follow_caret();
+        assert!(notes.text_scroll > 0.0);
+        notes.caret = "é".len();
+        notes.follow_caret();
+        assert_eq!(notes.text_scroll, 0.0);
+        notes.input(Key::Go);
+        assert_eq!(notes.caret_line(), 1);
+        notes.input(Key::Typed('A'));
+        assert!(notes.book.notes[0].2.starts_with("é\nA猫\n"));
+        assert_eq!(notes.caret, "é\nA".len());
+        notes.input(Key::Back);
+        notes.input(Key::Back);
+        assert_eq!(notes.caret_line(), 0);
+        assert_eq!(notes.book.notes[0].2.len(), end);
+        assert!(notes.book.notes[0].2.starts_with("é猫\n"));
     }
 
     #[test]

@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from violet_voice.selfecho import SR, EchoWindow, is_self_echo, owner_spoke, words
+from violet_voice.selfecho import SR, TAIL_S, EchoWindow, is_self_echo, owner_spoke, words
 
 SPOKEN = ["I set your alarm for 6:30 tomorrow morning.",
           "Do you want me to text Sam that you'll be late, or wait until later?"]
@@ -111,6 +111,106 @@ class SelfEchoTextTests(unittest.TestCase):
         self.assertFalse(is_self_echo("I set your alarm for six thirty.", []))
         self.assertFalse(is_self_echo("Alarm.", [""]))
 
+    def test_two_word_boundary_merge_under_playback_only(self):
+        self._table(["A kid named Aaron lived on the moon."], [
+            ("A kidney.", True, False),
+            ("A kidney infection.", False, False),
+            ("A kidney stone.", False, False),
+            ("A kitchen.", False, False),
+        ])
+        self._table(["There is a blue jay sitting on the fence."], [
+            ("A bluejay.", True, False),
+        ])
+        self._table(["She took a cab in the pouring rain."], [
+            ("A cabin.", True, False),
+        ])
+        # Adversarial 2-word owner utterances must stay protected.
+        self.assertFalse(is_self_echo("A cedar.", ["A red car parked outside the bakery."], under=True))
+        self.assertFalse(is_self_echo("The table.", ["Put the tea bowl on the shelf."], under=True))
+        self.assertFalse(is_self_echo("The harbor.", ["The hard part is waiting."], under=True))
+        self.assertFalse(is_self_echo("A carrot.", ["She saw a car at the corner."], under=True))
+        self.assertFalse(is_self_echo("For sixty.", ["I set your alarm for six thirty."], under=True))
+
+    def test_distinct_number_words_are_never_confused(self):
+        # Owner numeric corrections must never be dropped as phonetic echo.
+        self.assertFalse(is_self_echo("Transfer fifty dollars to checking.",
+                                      ["Ready to transfer fifteen dollars to checking."], under=True))
+        self.assertFalse(is_self_echo("Transfer fifteen dollars to checking.",
+                                      ["Ready to transfer fifty dollars to checking."], under=True))
+        self.assertFalse(is_self_echo("Set the alarm for sixteen minutes.",
+                                      ["Should I set the alarm for sixty minutes?"], under=True))
+        self.assertFalse(is_self_echo("Sixteen minutes.",
+                                      ["Should I set the alarm for sixty minutes?"], under=True))
+        self.assertFalse(is_self_echo("Make it fourteen cups.",
+                                      ["Should I make it forty cups?"], under=True))
+        self.assertFalse(is_self_echo("Send one billion dollars.",
+                                      ["Should I send one million dollars?"], under=True))
+        self.assertFalse(is_self_echo("Eleven dollars.",
+                                      ["That will be seven dollars."], under=True))
+        self.assertFalse(is_self_echo("Meet on the fifth floor.",
+                                      ["Meet on the first floor."], under=True))
+        self.assertFalse(is_self_echo("Set your alarm for sixty.",
+                                      ["I set your alarm for 6:30 tomorrow morning."], under=True))
+        self.assertFalse(is_self_echo("Set your alarm for sixteen.",
+                                      ["I set your alarm for 6:30 tomorrow morning."], under=True))
+        # Same-value cardinal/ordinal ("26" -> "twenty six" vs "twenty sixth") and
+        # non-number homophones ("platform four" vs "platform for") still filter as echo.
+        self.assertTrue(is_self_echo("Saturday, December twenty sixth.",
+                                     ["Today is Saturday, December 26, 2026."], under=True))
+        self.assertTrue(is_self_echo("I set your alarm for sex thirty.",
+                                     ["I set your alarm for 6:30 tomorrow morning."], under=True))
+
+    def test_long_contiguous_verbatim_echo_and_owner_guards(self):
+        story = ["Juniper the small red fox trotted quickly down the mossy forest trail toward the old wooden bridge "
+                 "before the evening rain began to fall across the quiet valley."]
+        exact14 = "the small red fox trotted quickly down the mossy forest trail toward the old"
+        # 14-of-17 and 10-of-13 verbatim echoes with leading/split garbles filter cleanly (under and late tail).
+        self.assertTrue(is_self_echo(f"um purple basket {exact14}", story, under=True))
+        self.assertTrue(is_self_echo(f"jennifer well {exact14} branch", story, under=True))
+        self.assertTrue(is_self_echo(
+            "um purple basket toward the old wooden bridge before the evening rain began to fall across the quiet",
+            story, under=False))
+        # Echo-prefixed interruptions, questions, trailing clauses, and owner quotes stay protected.
+        self.assertFalse(is_self_echo(f"{exact14} actually, what time is it?", story, under=True))
+        self.assertFalse(is_self_echo(f"{exact14} stop", story, under=True))
+        self.assertFalse(is_self_echo(f"{exact14} call mom", story, under=True))
+        self.assertFalse(is_self_echo(f"{exact14} tell me about dogs", story, under=True))
+        self.assertFalse(is_self_echo("Wait, the small red fox trotted quickly down the, why?", story, under=True))
+        self.assertFalse(is_self_echo("You said 'the bridge closed at six', which bridge?",
+                                      ["Traffic alert: the bridge closed at six this evening."], under=True))
+        self.assertFalse(is_self_echo("I heard 'take the next bus', wait where?",
+                                      ["You should take the next bus heading north."], under=True))
+        self.assertFalse(is_self_echo("Text Sam the first train leaves at nine from platform four",
+                                      ["The first train leaves at nine from platform four and the second at noon."],
+                                      under=True))
+        # Short post-tail answers and 7-word earlier repeats remain protected under=False.
+        self.assertFalse(is_self_echo("Yes.", ["Say yes to confirm."], under=False))
+        self.assertFalse(is_self_echo("Seven.", ["Should I set the alarm for six or seven?"], under=False))
+        self.assertFalse(is_self_echo("Ninety nine.", ["100, 99, 98, 97, 96."], under=False))
+        self.assertFalse(is_self_echo("The weather in Paris is sunny today.",
+                                      ["The weather in Paris is sunny today, with a light breeze from the west."],
+                                      under=False))
+
+    def test_counting_echoes_recover_without_breaking_owner_numeric_edits(self):
+        fwd = ["One, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve, "
+               "thirteen, fourteen, fifteen, sixteen, seventeen, eighteen, nineteen, twenty."]
+        bwd = ["100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 85."]
+        # Counting echoes with ASR number confusions and late tails filter cleanly.
+        self.assertTrue(is_self_echo("One, two, three, five, five, six, seven, eight.", fwd, under=True))
+        self.assertTrue(is_self_echo("Eleven, twelve, thirteen, forty, fifteen, sixteen, seventeen.", fwd, under=True))
+        self.assertTrue(is_self_echo("Twenty, ninety, eighty, seventeen, sixteen, fifteen, fourteen, thirteen.",
+                                     ["Twenty, nineteen, eighteen, seventeen, sixteen, fifteen, fourteen, thirteen."],
+                                     under=True))
+        self.assertTrue(is_self_echo(
+            "Ninety two, ninety one, ninety, eighty nine, eighty eight, eighty seven, eighty six, eighty five.",
+            bwd, under=False))
+        # Owner numeric corrections stay 100% protected.
+        self.assertFalse(is_self_echo("Count to fifty not fifteen.", fwd, under=True))
+        self.assertFalse(is_self_echo("No, nineteen not ninety.", bwd, under=True))
+        self.assertFalse(is_self_echo("Make it forty not fourteen.", fwd, under=True))
+        self.assertFalse(is_self_echo("Set the alarm for six thirty.",
+                                      ["Should I set the alarm for seven thirty tomorrow morning?"], under=True))
+
     def test_words_compare_as_spoken(self):
         self.assertEqual(words("It's 6:30 — you'll be late!"), words("it's six thirty, you'll be late"))
 
@@ -149,8 +249,14 @@ class EchoWindowTests(unittest.TestCase):
         self.assertTrue(w.live(60 * SR))
         w.mark(False, 20 * SR)
         self.assertTrue(w.live(20 * SR))
-        self.assertTrue(w.live(20 * SR + int(0.8 * SR) - 1))
-        self.assertFalse(w.live(20 * SR + int(0.8 * SR)))
+        self.assertTrue(w.live(20 * SR + int(TAIL_S * SR) - 1))
+        self.assertFalse(w.live(20 * SR + int(TAIL_S * SR)))
+        # Custom tail duration still works as specified.
+        w_short = EchoWindow(tail_s=0.8)
+        w_short.mark(True, 10 * SR)
+        w_short.mark(False, 20 * SR)
+        self.assertTrue(w_short.live(20 * SR + int(0.8 * SR) - 1))
+        self.assertFalse(w_short.live(20 * SR + int(0.8 * SR)))
 
     def test_under_ends_where_the_reply_stopped(self):
         w = EchoWindow()
@@ -168,16 +274,16 @@ class EchoWindowTests(unittest.TestCase):
         w = EchoWindow()
         w.mark(True, 10 * SR)
         w.mark(False, 20 * SR)
-        for heard in (17 * SR, 19 * SR, 20 * SR + SR // 2):
+        for heard in (17 * SR, 19 * SR, 20 * SR + SR // 2, 20 * SR + SR):
             self.assertTrue(w.live(heard))
-        self.assertFalse(w.live(21 * SR))
+        self.assertFalse(w.live(20 * SR + int((TAIL_S + 0.1) * SR)))
 
     def test_repeated_reports_do_not_move_the_tail(self):
         w = EchoWindow()
         w.mark(True, 0)
         w.mark(False, SR)
         w.mark(False, 10 * SR)
-        self.assertFalse(w.live(2 * SR))
+        self.assertFalse(w.live(SR + int((TAIL_S + 0.1) * SR)))
         w.mark(True, 11 * SR)
         w.mark(False, 12 * SR)
         self.assertTrue(w.live(12 * SR + SR // 2))

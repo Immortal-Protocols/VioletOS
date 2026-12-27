@@ -187,6 +187,8 @@ pub struct Status {
     pub relay_on: bool,
     pub code: String,
     pub battery: i32,
+    pub readings: super::battery::Readings,
+    pub history: super::battery::History,
     /// Charger state from `power` ("charging", "full", "too-hot", ...; empty or "none" without one).
     pub charge: String,
     pub volume: i32,
@@ -237,6 +239,8 @@ pub struct Status {
     /// Every application's answers to the system's questions (Settings › Privacy), read while
     /// that page is open; None while the system has not said.
     pub consents: Option<Vec<Consent>>,
+    /// Runtime memory report (Settings › Memory), read only while that page is open.
+    pub memory: Option<super::memory::Report>,
 }
 
 pub fn fp_summary(s: &Status) -> String {

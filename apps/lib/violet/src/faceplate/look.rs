@@ -92,6 +92,9 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // Settings › Agent › Speak replies to Mac messages: off by default for new and existing
     // installs so typed Mac messages (and their delayed build updates) stay text-only on the phone.
     ("agentSpeakMac", &["off", "on"]),
+    // Settings › Agent › Installing › Install apps when ready: on unless turned off (an app or
+    // a change to one installs once built and checked). System changes still require approval.
+    ("agentAutoApps", &["on", "off"]),
 ];
 
 /// The settings whose default is not their first option: the reference lists the options in
@@ -578,7 +581,15 @@ fn is_qemu_cached(cache: &mut Option<bool>, sys_fn: &mut impl FnMut(&str) -> Str
     })
 }
 
+fn studio_preview_is_fresh(schema: u32, has_choices: bool) -> bool {
+    schema == 0 && !has_choices
+}
+
 fn read_with(sys_fn: &mut impl FnMut(&str) -> String) -> Settings {
+    read_with_profile(sys_fn, option_env!("VIOLET_EMULATOR_STUDIO_DEFAULT") == Some("1"), None)
+}
+
+fn read_with_profile(sys_fn: &mut impl FnMut(&str) -> String, emulator_studio: bool, qemu: Option<bool>) -> Settings {
     let bulk = read_prefixed_with("fp.", sys_fn);
     let mut settings = Settings::default();
     for key in ["look", "theme", "ground", "box"] {
@@ -594,6 +605,25 @@ fn read_with(sys_fn: &mut impl FnMut(&str) -> String) -> Settings {
         }
     }
     let mut schema_v = stored_in(&bulk, "v", sys_fn).parse::<u32>().unwrap_or(0);
+    // A new bundled Preview takes Studio; upgrading an existing Preview keeps its
+    // choices, including classic QEMU preferences and paired phone preferences.
+    let mut qemu_cached = qemu;
+    if emulator_studio && is_qemu_cached(&mut qemu_cached, sys_fn) && schema_v < 20 {
+        let has_choices = bulk.as_ref().map_or_else(
+            || ["look", "theme", "ground", "box"].into_iter()
+                .chain(OPTIONS.iter().map(|(key, _)| *key))
+                .any(|key| !stored_in(&bulk, key, sys_fn).is_empty()),
+            |map| map.iter().any(|(key, value)| key != "v" && key != "rev" && !value.is_empty()),
+        );
+        if studio_preview_is_fresh(schema_v, has_choices) {
+            for (key, value) in EMULATOR_STUDIO_BASE {
+                settings.put(key, value);
+                store_in(key, value, sys_fn);
+            }
+        }
+        store_in("v", "20", sys_fn);
+        schema_v = 20;
+    }
     // settings version 12 (round 20): everyone is moved to the edge once (shell.js); a stored
     // choice of motes no longer names a form and reads as the default, edge
     if schema_v < 12 {
@@ -608,8 +638,6 @@ fn read_with(sys_fn: &mut impl FnMut(&str) -> String) -> Settings {
     // (9 Dec) QEMU takes the phone's defaults as they were before Studio (CI's tests tap that look); the phone
     // takes Studio's
     // (no runtime answers on a test machine: `sys` is empty there, as main's tests had it, the classic defaults)
-    let mut qemu_cached: Option<bool> = None;
-    let emulator_studio = option_env!("VIOLET_EMULATOR_STUDIO_DEFAULT") == Some("1");
     if cfg!(not(target_os = "macos")) && schema_v < 15 {
         let qemu = is_qemu_cached(&mut qemu_cached, sys_fn);
         let base = if qemu && !emulator_studio {
@@ -625,15 +653,6 @@ fn read_with(sys_fn: &mut impl FnMut(&str) -> String) -> Settings {
         }
         store_in("v", "15", sys_fn);
         schema_v = 15;
-    }
-    // version 20 (9 December): Mac bundled emulator default (Studio + Scrawl icons), leaving CI QEMU untouched
-    if cfg!(not(target_os = "macos")) && schema_v < 20 && emulator_studio && is_qemu_cached(&mut qemu_cached, sys_fn) {
-        for (key, value) in EMULATOR_STUDIO_BASE {
-            settings.put(key, value);
-            store_in(key, value, sys_fn);
-        }
-        store_in("v", "20", sys_fn);
-        schema_v = 20;
     }
     // version 18 (8 December): every phone once takes Studio, the owner's design (PHONE_BASE)
     // (9 Dec) only on the phone itself: QEMU (the runtime says "QEMU" for `device`) keeps the look the CI's tests
@@ -1096,6 +1115,58 @@ mod elfenbein_tests {
 mod bulk_read_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn studio_preview_defaults_only_a_fresh_profile() {
+        assert!(studio_preview_is_fresh(0, false));
+        assert!(!studio_preview_is_fresh(0, true));
+        for schema in [12, 15, 19, 20] {
+            assert!(!studio_preview_is_fresh(schema, false));
+            assert!(!studio_preview_is_fresh(schema, true));
+        }
+        let mut settings = Settings::default();
+        for (key, value) in EMULATOR_STUDIO_BASE { settings.put(key, value); }
+        assert!(settings.studio());
+        assert_eq!(settings.get("iconTheme"), "scrawl");
+        assert_eq!(settings.theme, THEMES.iter().position(|t| t.name == "studio").unwrap());
+    }
+
+    #[test]
+    fn preview_fresh_reset_restart_and_paired_preferences() {
+        fn read(kv: &mut BTreeMap<String, String>) -> Settings {
+            read_with_profile(&mut |cmd| {
+                if let Some(rest) = cmd.strip_prefix("set ") {
+                    let (key, value) = rest.split_once(' ').unwrap();
+                    kv.insert(key.into(), value.into());
+                    String::new()
+                } else if cmd == "get-prefix fp." {
+                    kv.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+                } else {
+                    per_key_sys(kv, cmd, &mut Vec::new())
+                }
+            }, true, Some(true))
+        }
+        let mut kv = BTreeMap::new();
+        let fresh = read(&mut kv);
+        assert!(fresh.studio());
+        assert_eq!(fresh.get("iconTheme"), "scrawl");
+        assert_eq!(read(&mut kv), fresh); // ordinary restart
+        for schema in ["0", "12", "15", "19", "20"] {
+            kv = BTreeMap::from([
+                ("fp.v".into(), schema.into()),
+                ("fp.theme".into(), "ivory".into()),
+                ("fp.iconTheme".into(), "pixel".into()),
+                ("fp.appearance".into(), "dark".into()),
+            ]);
+            let saved = read(&mut kv);
+            assert_eq!(saved.get("iconTheme"), "pixel");
+            assert_eq!(saved.get("appearance"), "dark");
+            assert_eq!(THEMES[saved.theme].name, "ivory");
+            assert_eq!(read(&mut kv), saved);
+        }
+        kv.clear(); // stock reset/unlink clears mirrored preferences
+        assert_eq!(read(&mut kv), fresh);
+    }
 
     fn sample_kv() -> BTreeMap<String, String> {
         let mut kv = BTreeMap::new();

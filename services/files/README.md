@@ -10,6 +10,7 @@ The supervisor ([supervisor.c](../../system/supervisor/supervisor.c) `FILES`) gi
 - a Runtime endpoint under its own badge (`FILES_RUNTIME_BADGE`, protocol.rs `FILES_BRIDGE`), on which Runtime serves Storage's lane (`APPSTORE`) and the polls of that job's tickets, and refuses everything else, streams included (`admits`, `dispatch`); while the bridge runs (its inventory bit), Runtime refuses that lane and Storage's private files to the Open Runtime ([runtime/process.rs](../../runtime/process.rs));
 - the receive side of one endpoint, which only the Open Runtime holds (its slot 27, badge 9), and a 64 KiB window both map (0x09300000 here, 0x091b0000 in the Open Runtime);
 - its own thread (slot 12), allowed up to the Open Runtime's priority (150): it serves at 150, since the Open Runtime waits for each answer, and steps down to 99 while it waits for Storage's lane, so Storage and the lane (100) run (process.rs `sys::pause`);
+- a private 16 KiB stack with an unmapped guard below it. Root listings use in-place unstable sorting, avoiding stable sorting's 4 KiB scratch array. The main and file-call frames already consume about 5 KiB on the shipped AArch64 compiler; four pages also accommodate the bounded sort recursion;
 - its heap, 12 MiB of the app pool, which the process manager maps when the Open Runtime first asks it (pages.rs `FILES_HEAP_PAGES`; the Open Runtime's heap went from 48 to 36 MiB on AArch64, so apps have what they had).
 
 Nothing else: no device, no other endpoint.

@@ -1,6 +1,5 @@
 """Host unit tests for Fogona FGFW1 manifest builder and FGZ4 LZ4 stream packing."""
 from pathlib import Path
-import ctypes
 import hashlib
 import io
 import os
@@ -118,18 +117,47 @@ class TestFwManifest(unittest.TestCase):
             td = Path(tmp)
             harness = td / "lz4_check.c"
             harness.write_text(
+                '#include <stdio.h>\n'
+                '#include <stdlib.h>\n'
                 '#include "lz4.h"\n'
-                'int check_decode(const uint8_t *src, size_t slen, uint8_t *dst, size_t dcap, size_t *out) {\n'
-                '  return fg_lz4_decompress_stream(src, slen, dst, dcap, out);\n'
+                'static uint8_t *read_all(const char *path, size_t *out_len) {\n'
+                '  FILE *f = fopen(path, "rb");\n'
+                '  if (!f) return NULL;\n'
+                '  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }\n'
+                '  long sz = ftell(f);\n'
+                '  if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }\n'
+                '  uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1u);\n'
+                '  if (!buf) { fclose(f); return NULL; }\n'
+                '  if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }\n'
+                '  fclose(f);\n'
+                '  *out_len = (size_t)sz;\n'
+                '  return buf;\n'
+                '}\n'
+                'int main(int argc, char **argv) {\n'
+                '  if (argc != 4) return 2;\n'
+                '  size_t slen = 0;\n'
+                '  uint8_t *src = read_all(argv[1], &slen);\n'
+                '  if (!src) return 3;\n'
+                '  size_t dcap = (size_t)strtoull(argv[2], NULL, 10);\n'
+                '  uint8_t *dst = (uint8_t *)malloc(dcap + 1u);\n'
+                '  if (!dst) { free(src); return 4; }\n'
+                '  size_t out = 0;\n'
+                '  int rc = fg_lz4_decompress_stream(src, slen, dst, dcap, &out);\n'
+                '  if (rc == 0) {\n'
+                '    FILE *of = fopen(argv[3], "wb");\n'
+                '    if (!of || (out > 0 && fwrite(dst, 1, out, of) != out)) { if (of) fclose(of); rc = 5; }\n'
+                '    else fclose(of);\n'
+                '  }\n'
+                '  printf("%d %zu\\n", rc, out);\n'
+                '  free(dst);\n'
+                '  free(src);\n'
+                '  return rc == 0 ? 0 : 1;\n'
                 '}\n'
             )
-            so = td / "liblz4check.so"
-            subprocess.run([cc, "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
-                            f"-I{HERE / 'loader'}", str(HERE / "loader/lz4.c"), str(harness), "-o", str(so)],
+            exe = td / "lz4_check"
+            subprocess.run([cc, "-O2", "-Wall", "-Wextra", "-Werror",
+                            f"-I{HERE / 'loader'}", str(HERE / "loader/lz4.c"), str(harness), "-o", str(exe)],
                            check=True)
-            lib = ctypes.CDLL(str(so))
-            lib.check_decode.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
-            lib.check_decode.restype = ctypes.c_int
 
             incompressible = hashlib.sha512(b"seed").digest() * 2500  # pseudo-random > 1 chunk
             # Deterministic LCG noise so chunk > 65536 bytes stays truly incompressible.
@@ -144,14 +172,18 @@ class TestFwManifest(unittest.TestCase):
                 bytes(range(256)) * 400,
                 bytes(noise) + (b"\x00\x11\x22\x33" * 5000) + incompressible[:333],
             ]
-            for raw in samples:
+            for idx, raw in enumerate(samples):
                 comp = fw_manifest.fgz4_compress(raw, chunk_size=32768)
-                dst = ctypes.create_string_buffer(len(raw))
-                out_len = ctypes.c_size_t(0)
-                rc = lib.check_decode(comp, len(comp), dst, len(raw), ctypes.byref(out_len))
-                self.assertEqual(rc, 0)
-                self.assertEqual(out_len.value, len(raw))
-                self.assertEqual(dst.raw, raw)
+                in_p = td / f"sample_{idx}.fgz4"
+                out_p = td / f"sample_{idx}.raw"
+                in_p.write_bytes(comp)
+                proc = subprocess.run([str(exe), str(in_p), str(len(raw)), str(out_p)],
+                                      capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                rc_s, out_len_s = proc.stdout.strip().split()
+                self.assertEqual(int(rc_s), 0)
+                self.assertEqual(int(out_len_s), len(raw))
+                self.assertEqual(out_p.read_bytes(), raw)
 
     def test_optional_local_retus14_cache_dedup(self):
         cache = HERE.parents[1] / "build/moto-fogona"
@@ -237,7 +269,7 @@ class TestFwManifest(unittest.TestCase):
             part[pos + 8:pos + 8 + len(nb)] = nb
             pos += rec_len
 
-        # Compile ufs_fw shared harness and verify against PINNED_BUILDS (-14)!
+        # Compile ufs_fw standalone harness and verify against PINNED_BUILDS (-14)!
         cc = os.environ.get("CC") or shutil.which("cc") or "cc"
         manifest = fw_manifest.build_manifest()  # strictly PINNED_BUILDS only
         with tempfile.TemporaryDirectory() as tmp:
@@ -245,9 +277,29 @@ class TestFwManifest(unittest.TestCase):
             harness = td / "e2e.c"
             harness.write_text(
                 '#define FG_HOST_TEST 1\n'
-                '#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n'
+                '#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n'
                 '#include "loader/ufs_fw.h"\n'
                 'struct MemDisk { const uint8_t *gpt; uint32_t gpt_blks; const uint8_t *part; uint32_t part_first; uint32_t part_blks; };\n'
+                'static uint8_t *read_all(const char *path, size_t *out_len) {\n'
+                '  FILE *f = fopen(path, "rb");\n'
+                '  if (!f) return NULL;\n'
+                '  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }\n'
+                '  long sz = ftell(f);\n'
+                '  if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }\n'
+                '  uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1u);\n'
+                '  if (!buf) { fclose(f); return NULL; }\n'
+                '  if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }\n'
+                '  fclose(f);\n'
+                '  *out_len = (size_t)sz;\n'
+                '  return buf;\n'
+                '}\n'
+                'static int write_all(const char *path, const uint8_t *buf, size_t len) {\n'
+                '  FILE *f = fopen(path, "wb");\n'
+                '  if (!f) return -1;\n'
+                '  int ok = (len == 0 || fwrite(buf, 1, len, f) == len) ? 0 : -1;\n'
+                '  fclose(f);\n'
+                '  return ok;\n'
+                '}\n'
                 'static int rd_cb(void *vc, uint32_t lun, uint32_t lba, uint32_t cnt, void *dst) {\n'
                 '  const struct MemDisk *d = (const struct MemDisk *)vc;\n'
                 '  if (lun != 3u) return -1;\n'
@@ -257,16 +309,27 @@ class TestFwManifest(unittest.TestCase):
                 '  }\n'
                 '  return -2;\n'
                 '}\n'
-                'int run_e2e(const uint8_t *gpt, uint32_t gpt_blks, const uint8_t *part, uint32_t part_first, uint32_t part_blks,\n'
-                '            const uint8_t *man, uint32_t man_len, uint8_t *wlan_out, uint32_t *wlan_sz,\n'
-                '            uint8_t *modem_out, uint32_t modem_cap, uint8_t *adsp_out, uint32_t adsp_cap, int *matched) {\n'
-                '  struct MemDisk md = {gpt, gpt_blks, part, part_first, part_blks};\n'
+                'int main(int argc, char **argv) {\n'
+                '  if (argc != 8) return 2;\n'
+                '  size_t gpt_len = 0, part_len = 0, man_len = 0;\n'
+                '  uint8_t *gpt = read_all(argv[1], &gpt_len);\n'
+                '  uint8_t *part = read_all(argv[2], &part_len);\n'
+                '  uint32_t part_first = (uint32_t)strtoul(argv[3], NULL, 10);\n'
+                '  uint8_t *man = read_all(argv[4], &man_len);\n'
+                '  if (!gpt || !part || !man) return 3;\n'
+                '  uint32_t modem_cap = 0x51400000u - 0x4AB00000u;\n'
+                '  uint32_t adsp_cap = 0x55600000u - 0x53800000u;\n'
+                '  uint8_t *wlan_out = (uint8_t *)calloc(1, 0x800000u);\n'
+                '  uint8_t *modem_out = (uint8_t *)calloc(1, modem_cap);\n'
+                '  uint8_t *adsp_out = (uint8_t *)calloc(1, adsp_cap);\n'
                 '  uint8_t *run_buf = (uint8_t *)malloc(FG_UFS_RUN_BLOCKS * 4096u);\n'
                 '  uint8_t *stage_buf = (uint8_t *)calloc(1, 0x06000000u);\n'
+                '  if (!wlan_out || !modem_out || !adsp_out || !run_buf || !stage_buf) return 4;\n'
+                '  struct MemDisk md = {gpt, (uint32_t)(gpt_len / 4096u), part, part_first, (uint32_t)(part_len / 4096u)};\n'
                 '  uint8_t scratch[8192], gpt_buf[20480];\n'
                 '  struct FgUfsFwIo io = {rd_cb, NULL, &md, run_buf, scratch, gpt_buf};\n'
                 '  struct FgUfsFwRequest req = {\n'
-                '    .manifest = man, .manifest_bytes = man_len,\n'
+                '    .manifest = man, .manifest_bytes = (uint32_t)man_len,\n'
                 '    .wlanmdsp_dst = wlan_out, .wlanmdsp_cap = 0x800000u,\n'
                 '    .modem_dst = modem_out, .modem_cap = modem_cap,\n'
                 '    .adsp_dst = adsp_out, .adsp_cap = adsp_cap,\n'
@@ -275,23 +338,27 @@ class TestFwManifest(unittest.TestCase):
                 '  };\n'
                 '  struct FgUfsFwResult res;\n'
                 '  int rc = fg_ufs_load_firmware(&io, &req, &res);\n'
-                '  *wlan_sz = res.wlanmdsp_size;\n'
-                '  *matched = res.matched_entry;\n'
-                '  free(stage_buf);\n'
-                '  free(run_buf);\n'
-                '  return rc;\n'
+                '  if (rc == 0) {\n'
+                '    if (write_all(argv[5], wlan_out, res.wlanmdsp_size) != 0 ||\n'
+                '        write_all(argv[6], modem_out, modem_cap) != 0 ||\n'
+                '        write_all(argv[7], adsp_out, adsp_cap) != 0) rc = -99;\n'
+                '  }\n'
+                '  printf("%d %d %u\\n", rc, res.matched_entry, res.wlanmdsp_size);\n'
+                '  free(stage_buf); free(run_buf); free(adsp_out); free(modem_out); free(wlan_out);\n'
+                '  free(man); free(part); free(gpt);\n'
+                '  return rc == 0 ? 0 : 1;\n'
                 '}\n'
             )
-            so = td / "libe2e.so"
+            exe = td / "e2e"
             subprocess.run([
-                cc, "-shared", "-fPIC", "-O2", "-DFG_HOST_TEST=1",
+                cc, "-O2", "-DFG_HOST_TEST=1",
                 "-DBR_USE_UNIX_TIME=0", "-DBR_USE_URANDOM=0", "-DBR_USE_GETENTROPY=0",
                 f"-I{HERE}", f"-I{bearssl / 'inc'}", f"-I{bearssl / 'src'}",
                 str(HERE / "loader/ufs_fw.c"),
                 str(bearssl / "src/hash/sha2small.c"),
                 str(bearssl / "src/codec/dec32be.c"),
                 str(bearssl / "src/codec/enc32be.c"),
-                str(harness), "-o", str(so),
+                str(harness), "-o", str(exe),
             ], check=True)
 
             # Build minimal 6-block LUN 3 GPT header + table
@@ -313,39 +380,37 @@ class TestFwManifest(unittest.TestCase):
             hcrc = zlib.crc32(gpt[hdr_off:hdr_off + 92]) & 0xFFFFFFFF
             struct.pack_into("<I", gpt, hdr_off + 16, hcrc)
 
-            lib = ctypes.CDLL(str(so))
-            lib.run_e2e.argtypes = [
-                ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32,
-                ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32),
-                ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_int),
-            ]
-            lib.run_e2e.restype = ctypes.c_int
+            gpt_p = td / "gpt.bin"
+            part_p = td / "part.bin"
+            man_p = td / "manifest.bin"
+            wlan_p = td / "wlan.out"
+            modem_p = td / "modem.out"
+            adsp_p = td / "adsp.out"
+            gpt_p.write_bytes(bytes(gpt))
+            part_p.write_bytes(bytes(part))
+            man_p.write_bytes(manifest)
 
-            modem_cap = 0x51400000 - 0x4AB00000
-            adsp_cap = 0x55600000 - 0x53800000
-            wlan_out = ctypes.create_string_buffer(0x800000)
-            modem_out = ctypes.create_string_buffer(modem_cap)
-            adsp_out = ctypes.create_string_buffer(adsp_cap)
-            wlan_sz = ctypes.c_uint32(0)
-            matched = ctypes.c_int(-1)
-            rc = lib.run_e2e(
-                bytes(gpt), 6, bytes(part), part_first, part_blks,
-                manifest, len(manifest), wlan_out, ctypes.byref(wlan_sz),
-                modem_out, modem_cap, adsp_out, adsp_cap, ctypes.byref(matched),
+            proc = subprocess.run(
+                [str(exe), str(gpt_p), str(part_p), str(part_first), str(man_p), str(wlan_p), str(modem_p), str(adsp_p)],
+                capture_output=True, text=True, check=False,
             )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            rc, matched, wlan_sz = (int(x) for x in proc.stdout.strip().split())
             self.assertEqual(rc, 0)
-            self.assertEqual(matched.value, 0)  # matched pinned retus-14!
-            self.assertEqual(wlan_sz.value, len(files["wlanmdsp.mbn"]))
-            self.assertEqual(wlan_out.raw[:wlan_sz.value], files["wlanmdsp.mbn"])
+            self.assertEqual(matched, 0)  # matched pinned retus-14!
+            self.assertEqual(wlan_sz, len(files["wlanmdsp.mbn"]))
+            self.assertEqual(wlan_p.read_bytes(), files["wlanmdsp.mbn"])
 
             # Verify staged DRAM segments match modem_firmware.pack() output bit-for-bit!
             packed_modem = td / "modem.bin"
             packed_adsp = td / "adsp.bin"
             modem_firmware.pack(wlan_tar, packed_modem, audio=False)
             modem_firmware.pack(adsp_tar, packed_adsp, audio=True)
+            modem_out = modem_p.read_bytes()
+            adsp_out = adsp_p.read_bytes()
             for packed_bytes, dst_buf, base in (
-                (packed_modem.read_bytes(), modem_out.raw, modem_firmware.MODEM_BASE),
-                (packed_adsp.read_bytes(), adsp_out.raw, 0x53800000),
+                (packed_modem.read_bytes(), modem_out, modem_firmware.MODEM_BASE),
+                (packed_adsp.read_bytes(), adsp_out, 0x53800000),
             ):
                 _, cnt, _, _ = struct.unpack_from("<4sIII", packed_bytes, 0)
                 for i in range(cnt):

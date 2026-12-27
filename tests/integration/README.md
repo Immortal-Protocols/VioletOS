@@ -34,6 +34,8 @@ The **shipped sources**, pulled in by `#[path]` and compiled unchanged for this 
 | Display: the compositor and the trusted UI (`server.rs`: presents, touch routing, the band, the lock screen, the pad, the prompts, the passcode against the shipped Storage through Display's own page; `trusted.rs`, `ui.rs`, `scene.rs`, `display.rs`, `blit.rs`), reached by the Open Runtime's stand-in through its Display capability as on the phone | [system/compositor](../../system/compositor), [display.rs](display.rs) |
 | The Open Runtime's Wi-Fi commands and auto-connector (`wifi`) | [runtime/open/wifi.rs](../../runtime/open/wifi.rs) |
 | Radio's handset Wi-Fi station: the scan, station frames, driver, frame protection, SAE, EAP with its BearSSL TLS client, the credential record and join.rs (the whole join radio.rs runs for a network with a credential, its rejoin, and its answer to `WIFI_SECRET`), against the firmware's register model (`test_radio_bus.rs`); radio.rs's message loop itself is not built here | [targets/moto-g-pure](../../targets/moto-g-pure) (list: [radio/mod.rs](radio/mod.rs)) |
+| A mesh draw answered at the kick ([scenarios/gpu_joined.rs](scenarios/gpu_joined.rs), in the 64 KiB build; with `INTEGRATION_CFG="fogona_vulkan" tests/integration/run.sh` in both): the Open Runtime's `gpu` and `gpu_lane` joined to the GPU service's loop (`process.rs` `Turns::turn`), `gpu_flight`, `gpu_mesh`, `gpu_play` and `lifetime`, over a model of the GPU that fails the test if anything the draw owns is written, a packet emitted or the root switched before it ends. How a thread parks is front.rs's copy; [test_gpu_parking.py](../../runtime/open/tests/test_gpu_parking.py) runs the shipped text of it | [runtime/open/gpu.rs](../../runtime/open/gpu.rs), [services/gpu](../../services/gpu), [targets/moto-g-play-2024](../../targets/moto-g-play-2024) |
+| The GPU clock governor (the same file and [scenarios/gpu_direct.rs](scenarios/gpu_direct.rs), in the 64 KiB build; with `INTEGRATION_CFG="fogona_vulkan fogona_gpu_governor fogona_gpu_rate_diag gpu_async_meter"` in both): a game that is raised and lowered, a ceiling that closes during a draw, a pause, a hang and a restarted service, over a model of the clock controller that fails the test if the clock moves under a running job. The policy, the clock's registers and the ceiling have host tests of their own in `make test-unit` | [services/gpu/governor.rs](../../services/gpu/governor.rs), [targets/moto-g-play-2024](../../targets/moto-g-play-2024) |
 
 The core 0 scenarios also compile Fogona's shipped [USB priority policy](../../targets/moto-g-play-2024/usb_schedule.h) through a C bridge. They check that polling without the timekeeper lets the supervisor and services run, while notification-driven USB retains priority over busy services.
 
@@ -67,6 +69,15 @@ Stand-ins take their place: the same decisions called in the same order, each fu
 So a host test proves the decisions and how they combine. It cannot prove that `syscall.rs` calls them. That is what the one QEMU test is for: [targets/qemu/test_system.py](../../targets/qemu/test_system.py) (`make test-system32` on the 32-bit system; `make test-system` on AArch64) runs the real dispatch, real page tables, real signal delivery and one real slot switch across a reboot.
 
 When a file leaves that list (its fixed addresses go behind a function), add it to `shipped!` in `open/mod.rs` and delete its stand-in.
+
+## Screen privacy
+
+Run `tests/integration/run.sh 'scenarios::compositor::' 'scenarios::screen_share::'` for both page sizes.
+
+- [Compositor](scenarios/compositor.rs) checks both Open Runtime drawing surfaces while Display owns the status band, a permission prompt and the lock screen. The simulated board exercises both copying and the hardware layer.
+- [Screen sharing](scenarios/screen_share.rs) checks app-only consent separately from full-display approval. A change of foreground process cancels an uncollected snapshot. A redraw by the same process leaves the approved frame frozen. The tests compare the entire RGB file through the Agent's reads and check that other apps cannot read it.
+
+The host models an app's private frame as a solid colour. The shipped compositor and [snapshot transfer](../../runtime/open/snapshot.rs) supply the full-display image. These checks cover the handoff between them. Kernel mappings and physical display hardware require separate testing.
 
 ## Add a test
 
@@ -120,3 +131,5 @@ tests/integration/run.sh --nocapture           # any option of the test binary
 ```
 
 `run.sh` needs BearSSL's sources (`make setup` or any image build fetches them), `cc`, `python3` and `openssl`, the same as `system/package-manager/test_ota.sh`. It builds all of BearSSL for the host once (for the Wi-Fi scenarios' TLS client and server; again only when a source changes) and makes a throwaway PKI with `openssl` for them, renewed weekly (`WIFI_PKI`).
+
+The [mesh layout scenarios](scenarios/gpu_mesh_layout.rs) execute the shipped G Play metadata decoder and scratch lease planner. They cover all supported input and upload range counts, all 256 live-slot masks, page translation boundaries, overlap rejection and lease replanning after a slot retires. These tests do not exercise physical page clearing, MMIO or a running GPU.

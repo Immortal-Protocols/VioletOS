@@ -107,6 +107,66 @@ class AntigravityBridgeTests(unittest.TestCase):
         deltas2 = "".join(e["delta"] for e in seen2 if e.get("event") == "delta")
         self.assertEqual(deltas2, "[gemini-pro-orchestrator-neon] echo: second")
 
+    def test_interrupt_waits_before_accepting_the_next_turn(self):
+        client = self._spawn()
+        client.request("open", "conversation", cwd=self.tmpdir.name, model="gemini-4-hydrogen", modelPerTurn=True,
+                       instructions="", tools=[])
+        client.request("submit", "conversation", text="TRIGGER_PENDING_REPLY",
+                       route={"model": "gemini-4-hydrogen", "effort": "medium"})
+        client.request("interrupt", "conversation")
+        client.request("submit", "conversation", text="second question",
+                       route={"model": "gemini-pro-orchestrator-neon", "effort": None})
+        done, seen = self._wait_event("done")
+        self.assertEqual(done["turn"]["status"], "completed")
+        messages = "".join(e.get("text", "") for e in seen if e.get("event") == "message")
+        self.assertNotIn("LATE_CANCELLED_REPLY", messages)
+        self.assertIn("[gemini-pro-orchestrator-neon] echo: second question", messages)
+
+    def test_a_phone_turn_can_interrupt_antigravity_and_change_models(self):
+        from test_chat_model import FakeLife, FakePhone
+        from test_mac_typed_audio import _FakeBridge, _wait_for
+        from violet_voice.bus import Bus
+        from violet_voice.conductor import VioletConductor
+        from violet_voice.transcripts import Transcripts
+        marker = Path(self.tmpdir.name) / "pending-reply"
+        with mock.patch.dict(os.environ, {"VIOLET_AGY_BIN": str(FAKE_AGY), "FAKE_AGY_PENDING_MARKER": str(marker)}):
+            store = Transcripts(Path(self.tmpdir.name) / "transcripts")
+            self.addCleanup(store.close)
+            events, bus = [], Bus()
+            bus.subscribe(events.append)
+            c = VioletConductor(FakePhone(), bus, None, store, model="gemini-4-hydrogen", life=FakeLife(),
+                                client_factory=lambda emit: CodexClient(emit, provider="antigravity"))
+            c.bridge, c.assistant, c.phone_control = _FakeBridge(), "antigravity", True
+            c.start()
+            self.addCleanup(c.stop)
+            c.inject_text_turn("TRIGGER_PENDING_REPLY", origin="phone", route={"model": "gemini-4-hydrogen", "effort": "medium"})
+            self.assertTrue(_wait_for(marker.exists, 5))
+            c.inject_text_turn("second question", origin="phone", route={"model": "gemini-pro-orchestrator-neon", "effort": None})
+            self.assertTrue(_wait_for(lambda: any(e.get("kind") == "assistant_turn" for e in events), 8))
+            replies = [e for e in events if e.get("kind") == "assistant_turn"]
+            self.assertFalse([e for e in events if e.get("kind") == "error"], events)
+            self.assertEqual(replies[-1]["text"], "[gemini-pro-orchestrator-neon] echo: second question")
+            self.assertFalse(replies[-1].get("interrupted"))
+
+            # Ending the phone session must settle the reply without a next turn.
+            events.clear()
+            marker.unlink()
+            c.inject_text_turn("TRIGGER_PENDING_REPLY", origin="phone", route={"model": "gemini-pro-orchestrator-neon", "effort": None})
+            self.assertTrue(_wait_for(marker.exists, 5))
+            c._interrupt_reply("phone tap")
+            self.assertTrue(_wait_for(lambda: any(e.get("kind") == "assistant_turn" for e in events), 5))
+            terminals = [e for e in events if e.get("kind") == "assistant_turn"]
+            self.assertEqual(len(terminals), 1)
+            self.assertTrue(terminals[0]["interrupted"])
+            self.assertEqual([e for e in events if e.get("kind") == "status"][-1]["state"], "listening")
+            self.assertFalse(c.sessions["conversation"].busy)
+            self.assertFalse([e for e in events if e.get("kind") == "error"], events)
+            events.clear()
+            c.inject_text_turn("after hanging up", origin="phone", route={"model": "gemini-pro-orchestrator-neon", "effort": None})
+            self.assertTrue(_wait_for(lambda: any(e.get("kind") == "assistant_turn" for e in events), 5))
+            self.assertFalse([e for e in events if e.get("kind") == "error"], events)
+            self.assertIn("after hanging up", [e for e in events if e.get("kind") == "assistant_turn"][-1]["text"])
+
     def test_signed_out_rejected(self):
         client = self._spawn({"FAKE_AGY_SIGNED_OUT": "1"})
         with self.assertRaises(RuntimeError) as ctx:

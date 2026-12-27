@@ -249,6 +249,86 @@ fn a_bundles_helpers_run_under_its_manifest_and_nothing_else_does() {
 }
 
 #[test]
+fn twin_apps_mirrors_verified_bounded_vbdl1_bundles_only_for_agent() {
+    let mut w = World::boot(Image::new());
+    w.rt.fs.writable("/apps/.home", true, true, 0).unwrap().extend_from_slice(b"v22sand\tSandwake v22\nnotes\tNotes\n");
+    w.install("notes", "caps: net\n");
+    let asset = vec![0x5au8; 80_000]; // spans > 64 KiB chunk boundary
+    let files = [("bin/game", program("sandwake")), ("assets/dunes.bin", asset)];
+    let expected_vbdl = crate::open::bundle::encode(
+        "bin/game",
+        "caps: audio\n",
+        &[("bin/game", 0o755, files[0].1.as_slice()), ("assets/dunes.bin", 0o644, files[1].1.as_slice())],
+    )
+    .expect("encode vbdl1");
+    w.install_bundle("v22sand", "caps: audio\n", "bin/game", &files);
+
+    let agent = w.start("/apps/agent", None).unwrap();
+    let notes = w.open_app("notes");
+
+    // 1. Only built-in /apps/agent can list, stat, or read twin bundles.
+    assert!(w.app(notes).sys("twin-apps").starts_with("error"));
+    assert!(w.app(notes).sys("twin-apps stat v22sand").starts_with("error"));
+    let denied_read = w.app(notes).sys("twin-apps read v22sand 0 64");
+    assert_eq!(denied_read, "ERR");
+
+    // 2. twin-apps includes the mounted VBDL1 bundle alongside regular apps and metadata.
+    let list = w.app(agent).sys("twin-apps");
+    let lines: Vec<&str> = list.lines().collect();
+    assert!(lines.contains(&"/apps/v22sand"), "bundle missing from twin-apps: {list}");
+    assert!(lines.contains(&"/apps/notes"), "regular app missing from twin-apps: {list}");
+    assert!(lines.contains(&"/apps/.home"), ".home missing from twin-apps: {list}");
+    assert!(lines.contains(&"/apps/.manifests"), ".manifests missing from twin-apps: {list}");
+
+    // 3. twin-apps stat reports exact original VBDL1 size and rejects non-bundles/traversal.
+    let stat = w.app(agent).sys("twin-apps stat v22sand");
+    let parts: Vec<&str> = stat.split_whitespace().collect();
+    assert_eq!(parts.first().copied(), Some("ok"));
+    let total: usize = parts[1].parse().unwrap();
+    assert_eq!(total, expected_vbdl.len());
+    assert!(w.app(agent).sys("twin-apps stat notes").starts_with("error"));
+    assert!(w.app(agent).sys("twin-apps stat ../data/agent").starts_with("error"));
+    assert!(w.app(agent).sys("twin-apps stat .home").starts_with("error"));
+
+    // 4. twin-apps read streams exact byte-for-byte original VBDL1 archive in <= 64 KiB chunks.
+    let mut streamed = Vec::with_capacity(total);
+    let mut offset = 0usize;
+    while offset < total {
+        let want = (total - offset).min(64 * 1024);
+        let fd = w.app(agent).open("/dev/violet/sys", 2).unwrap();
+        let cmd = format!("twin-apps read v22sand {offset} {want}\n");
+        assert!(w.app(agent).write(fd, cmd.as_bytes()).unwrap() > 0);
+        let mut frame = Vec::new();
+        loop {
+            let chunk = w.app(agent).read(fd, 4096).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            frame.extend_from_slice(&chunk);
+        }
+        w.app(agent).close(fd).unwrap();
+        assert_eq!(&frame[..4], b"OK\0\0");
+        let n = u32::from_le_bytes(frame[4..8].try_into().unwrap()) as usize;
+        assert_eq!(n, want);
+        assert_eq!(frame.len(), 8 + n);
+        streamed.extend_from_slice(&frame[8..]);
+        offset += n;
+    }
+    assert_eq!(streamed, expected_vbdl);
+    assert!(streamed.starts_with(b"VBDL1\0\0\0"));
+
+    // 5. Rejects > 64 KiB single read and out-of-bounds offset.
+    assert_eq!(w.app(agent).sys("twin-apps read v22sand 0 65537"), "ERR");
+    assert_eq!(w.app(agent).sys(&format!("twin-apps read v22sand {} 16", total + 1)), "ERR");
+
+    // 6. Uninstalling removes the bundle from twin-apps and blocks further stat/read.
+    w.uninstall("v22sand");
+    assert!(!w.app(agent).sys("twin-apps").lines().any(|l| l == "/apps/v22sand"));
+    assert!(w.app(agent).sys("twin-apps stat v22sand").starts_with("error"));
+    assert_eq!(w.app(agent).sys("twin-apps read v22sand 0 64"), "ERR");
+}
+
+#[test]
 fn uninstalling_an_app_removes_its_data_and_answers() {
     let mut w = World::boot(Image::new());
     w.install("notes", "caps: mic\n");

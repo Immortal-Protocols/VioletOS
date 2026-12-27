@@ -843,3 +843,30 @@ fn twin_storage_boundary_tracks_home_layout_and_settings() {
     assert!(!rt.fs.take_twin_dirty());
     assert!(!rt.fs.take_settings_dirty());
 }
+
+#[test]
+fn saved_root_listing_stays_sorted_and_scoped_after_repeated_restarts() {
+    let (mut rt, bridge) = fb::phone_with(32_768, vec![notes(), weather()]);
+    // Mix persisted app names and system names, in reverse insertion order.
+    // Enough entries to use the sort that exceeded Files' 8 KiB stack on SHS5.
+    for i in (0..24).rev() {
+        assert!(rt.fs.replace(&format!("/data/notes.{i:03}"), b"n", 1));
+        assert!(rt.fs.replace(&format!("/data/weather.{i:03}"), b"w", 1));
+    }
+    for i in (0..8).rev() {
+        assert!(rt.fs.replace(&format!("/data/.system{i:03}"), b"s", 1));
+    }
+    assert!(fb::data::sync(&mut rt.fs));
+    for _ in 0..5 {
+        fb::restart(&bridge, &mut rt);
+        let mine = rt.who(0, "/data");
+        let expected: Vec<_> = (0..24).map(|i| (format!("notes.{i:03}"), false)).collect();
+        for _ in 0..12 {
+            assert_eq!(rt.fs.list_as(&mine, "/data"), expected);
+            let all = rt.fs.list_as(&Who::RUNTIME, "/data");
+            assert_eq!(all.len(), 56);
+            assert!(all.windows(2).all(|p| p[0] <= p[1]));
+            assert_eq!(bridge.borrow().server.starts, 1, "listing must not restart Files");
+        }
+    }
+}

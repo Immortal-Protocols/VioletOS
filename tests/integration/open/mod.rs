@@ -36,6 +36,7 @@ macro_rules! shipped {
 shipped! {
     abi = "../../../runtime/open/abi.rs";
     shm_ring = "../../../runtime/open/shm_ring.rs";
+    replacement = "../../../runtime/open/replacement.rs";
     app_motion = "../../../runtime/open/app_motion.rs";
     // How an opening or closing is drawn over Home (scenarios/closing.rs).
     motion_draw = "../../../runtime/open/motion_draw.rs";
@@ -47,6 +48,7 @@ shipped! {
     sort = "../../../runtime/open/sort.rs";
     policy = "../../../runtime/open/policy.rs";
     manifest = "../../../runtime/open/manifest.rs";
+    twin = "../../../runtime/open/twin.rs";
     fs = "../../../runtime/open/fs.rs";
     // What the system calls do to a file by path (the file bridge runs it too).
     fileops = "../../../runtime/open/fileops.rs";
@@ -95,12 +97,17 @@ shipped! {
     cmsg = "../../../runtime/open/cmsg.rs";
     // runtime/open/mod.rs includes it the same way: the AArch64 call translation.
     arch = "../../../runtime/arch/mod.rs";
+    // Structured 3D GPU ABI (/dev/violet/gpu) over the narrow `gpu::Link` edge.
+    gpu = "../../../runtime/open/gpu.rs";
 }
 
 /// The files the shipped code names (runtime/open/vfs.rs): here the
 /// in-memory file system itself, /data included (the AArch32 form; the
 /// file bridge's is tested in tests/integration/filebridge).
 pub type Files = fs::Fs;
+impl fs::Fs {
+    pub fn local(&self) -> &Self { self }
+}
 
 /// What server.rs and proto.rs name beside them.
 pub use arch::signal64;
@@ -113,10 +120,25 @@ pub mod data {
     pub use crate::filebridge::{bridge::proto, data::update};
     use std::cell::Cell;
 
-    std::thread_local! { static FAIL_NEXT_SYNC: Cell<bool> = const { Cell::new(false) }; }
+    std::thread_local! {
+        static FAIL_NEXT_SYNC: Cell<bool> = const { Cell::new(false) };
+        static COMMIT_IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
+    }
 
     pub fn sync(_: &mut super::Files) -> bool {
         FAIL_NEXT_SYNC.with(|fail| !fail.replace(false))
+    }
+
+    pub fn waiting() -> bool {
+        COMMIT_IN_FLIGHT.with(Cell::get)
+    }
+
+    pub fn wanted() -> bool {
+        COMMIT_IN_FLIGHT.with(Cell::get)
+    }
+
+    pub fn set_commit_in_flight(v: bool) {
+        COMMIT_IN_FLIGHT.with(|c| c.set(v));
     }
 
     pub(super) fn fail_next_sync() {
@@ -173,6 +195,8 @@ pub struct Store {
     /// The bytes of the mounted bundles' files, by path: what the phone
     /// reads from Storage through the app store's window (data.rs `AppWindow`).
     pub bundled: Vec<(String, Vec<u8>)>,
+    /// Original VBDL1 archive bytes for each mounted bundle, by app name.
+    pub bundle_archives: Vec<(String, Vec<u8>)>,
 }
 
 /// An open file description (device.rs `OpenFile`, what the front needs).
@@ -181,6 +205,7 @@ pub enum File {
     Regular { path: String, flags: u32, pos: usize },
     Dir { path: String, entries: Vec<(String, bool)> },
     Device { node: String, answer: Vec<u8>, revoked: bool },
+    Gpu(alloc::rc::Rc<core::cell::RefCell<gpu::GpuClient>>),
     Socket { kind: front::Sock },
 }
 
@@ -217,6 +242,8 @@ pub struct App {
     pub sp: u32,
     /// Last color this app presented into its own Surface (World::present).
     pub frame_color: Option<u32>,
+    /// True once the app has presented a 3D frame via `/dev/violet/gpu`.
+    pub gpu_has_frame: bool,
 }
 
 /// The stand-in for runtime/open/mod.rs `Runtime`.
@@ -242,6 +269,16 @@ pub struct Runtime {
     pub names: names::Names,
     pub screen_access: snapshot::ScreenAccess,
     pub pipes: loopback::Budget,
+    /// Whether the foreground app is shown as-is (no Home motion/lip gesture).
+    pub app_shown: bool,
+    /// Optional active Home/app motion (real shipped `app_motion::Motion`).
+    pub motion: Option<app_motion::Motion>,
+    /// GPU ioctls whose thread waits (front.rs `GpuParked`).
+    pub gpu_parked: Vec<front::GpuParked>,
+    /// Which apps were frozen at the last pass (mod.rs `frozen_seen`).
+    pub gpu_frozen: u32,
+    /// Number of off-screen GPU presents paced on `Answer::Vsync` during shell motion.
+    pub gpu_vsync_paced: u32,
 }
 
 impl Runtime {
@@ -295,6 +332,54 @@ impl Runtime {
     }
     pub fn now(&self) -> u64 {
         clock::now_ns()
+    }
+    /// runtime/open/device.rs `app_shown`.
+    pub fn app_shown(&self) -> bool {
+        self.app_shown && self.motion.is_none_or(|m| m.shows_app())
+    }
+    /// runtime/open/device.rs `shell_moving`.
+    pub fn shell_moving(&self) -> bool {
+        self.motion.is_some()
+    }
+    /// runtime/open/device.rs `beam_frame`.
+    pub fn beam_frame(&self) -> u64 {
+        0
+    }
+    /// runtime/open/device.rs `gpu_direct_ready`.
+    pub fn gpu_direct_ready(&self, i: usize) -> bool {
+        self.focused && self.foreground == Some(i) && self.app_shown()
+    }
+    pub fn replacement_presented(&mut self, _i: usize) {}
+    /// runtime/open/device.rs `gpu_present_ready`.
+    pub fn gpu_present_ready(&mut self, i: usize) -> bool {
+        if !(self.focused && self.foreground == Some(i)) {
+            return false;
+        }
+        let Some(pid) = self.apps[i].as_mut().map(|a| {
+            a.gpu_has_frame = true;
+            a.pid
+        }) else {
+            return false;
+        };
+        if self.app_shown() {
+            return true;
+        }
+        if self.app_shown && self.motion.is_some_and(|m| m.owner == pid && m.waiting_for_frame()) {
+            self.motion = None;
+            return true;
+        }
+        false
+    }
+    /// runtime/open/syscall.rs `rd`.
+    pub(crate) fn rd(&mut self, i: usize, va: vma::Va, len: usize) -> Option<Vec<u8>> {
+        let app = self.apps[i].as_mut()?;
+        let mut v = vma::buffer(&app.space.vmas, va, len)?;
+        app.space.read(&mut self.k, &mut self.pool, va, &mut v).then_some(v)
+    }
+    /// runtime/open/syscall.rs `wr`.
+    pub(crate) fn wr(&mut self, i: usize, va: vma::Va, data: &[u8]) -> bool {
+        let Some(app) = self.apps[i].as_mut() else { return false };
+        app.space.write(&mut self.k, &mut self.pool, va, data)
     }
 }
 

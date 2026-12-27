@@ -53,7 +53,17 @@ TAIL_KEEP = {"clause": 960, "sentence": 2880}  # kept after a chunk's last voice
 STOP_TIMEOUT_S = 0.5      # give up waiting for the client's "stopped" report
 SPOKEN_KEEP_S = 300.0     # closed chunks kept for recent_spoken()
 
-FIRST_MIN_WORDS, FIRST_MAX_WORDS = 3, 12
+FIRST_MIN_WORDS, FIRST_MAX_WORDS = 3, 6
+FIRST_BREAK_WORDS = 4     # a first chunk without punctuation may end before a joining word from here on
+# Words a phrase naturally breaks before ("a dragon named Bram | who learned ..."), so a first chunk cut there
+# reads as a phrase, not a word stopped mid-thought.
+BREAK_BEFORE = frozenset("""
+    and but or so because when while who which that with to for if as after before until where then
+""".split())
+LEANING = frozenset("""
+    a an the to of in on at by from with my your our their his her its this that these those some any no
+    and but or so is are was were be am i you we they he she it very really just not
+""".split())
 SHORT_SENTENCE = 4        # later sentences shorter than this merge with the next
 MAX_CHUNK_WORDS = 30
 
@@ -101,6 +111,23 @@ def _word_cut(text: str, n: int) -> int | None:
     return words[n - 1].end() if len(words) >= n else None
 
 
+def _first_cut(text: str) -> int | None:
+    """Without punctuation, the first chunk leaves after FIRST_MAX_WORDS words, or sooner before a joining word."""
+    words = [m for m in re.finditer(r"\S+", text) if m.end() < len(text)]
+    if len(words) <= FIRST_BREAK_WORDS:
+        return None
+    for i in range(FIRST_BREAK_WORDS, min(len(words), FIRST_MAX_WORDS + 1)):
+        if words[i].group().lower().strip("\"'“”‘’(") in BREAK_BEFORE:
+            return words[i - 1].end()
+    if len(words) < FIRST_MAX_WORDS:
+        return None
+    # never end on a word that leans on the next ("bring a | rolling pin")
+    for k in range(FIRST_MAX_WORDS, FIRST_BREAK_WORDS - 1, -1):
+        if words[k - 1].group().lower().strip(",;:\"'“”‘’()") not in LEANING:
+            return words[k - 1].end()
+    return words[FIRST_MAX_WORDS + 1].end() if len(words) > FIRST_MAX_WORDS + 1 else None
+
+
 class Chunker:
     """Cuts streamed text into TTS chunks (see the module docstring)."""
 
@@ -131,7 +158,7 @@ class Chunker:
             for end, _ in _boundaries(text, eager=True):
                 if _nwords(text[:end]) >= FIRST_MIN_WORDS:
                     return end
-            return _word_cut(text, FIRST_MAX_WORDS)
+            return _first_cut(text)
         clause = None
         for end, kind in _boundaries(text, eager=False):
             n = _nwords(text[:end])
@@ -511,18 +538,26 @@ class Speaker:
         self.paused = self.ducked = False
         self.transport.send_control({"type": "resume"})
 
-    def stop(self) -> None:
-        """Fade out and clear the client now; cancels every active utterance.
+    def stop(self, *, only: Utterance | None = None) -> None:
+        """Fade out and clear the client, or withdraw a particular reply.
 
         Their ``done`` is set once the client reports how far it got (or after
         0.5 s), so ``heard()`` is exact by then.
         """
 
         with self._lock:
+            active = [u for u in self._active if not u.done.is_set()]
+            if only is not None:
+                if only not in active:
+                    return
+                # A stop clears the whole player. Avoid it for unsent speech
+                # and never cut off a newer turn for an older task result.
+                if len(active) != 1 or not any(s.sent > s.played for s in only._segs):
+                    only.cancel()
+                    return
             self._stop_pending = True
             self._stop_token += 1
             token = self._stop_token
-            active = [u for u in self._active if not u.done.is_set()]
         for utt in active:
             utt.cancel()
         self.transport.send_control({"type": "stop"})

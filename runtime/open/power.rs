@@ -40,7 +40,14 @@ impl Runtime {
             if key.op != OK {
                 return;
             }
-            match self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep) {
+            #[allow(unused_mut)]
+            let mut down = key.value & 1 != 0;
+            // A test image's cable may hold the key (usb_access.h FG_USB_KEY).
+            #[cfg(cable_key)]
+            {
+                down |= unsafe { (0x0950_0000 as *const u32).add(57).read_volatile() } == 1;
+            }
+            match self.power.key.update(down, key.arg, now, !self.power.asleep) {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),
                 // (9 Dec, the owner: "to close the agent you should just need to press the button again
                 // once: while the agent is on you can't put the phone out until you close the agent

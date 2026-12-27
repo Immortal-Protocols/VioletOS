@@ -89,6 +89,7 @@ def _make_minimal_app(root: Path, *, name: str = "Violet Agent.app", extra_info:
     _make_thin_arm64_exe(macos / "VioletAgent")
     helpers = app / "Contents" / "Helpers"
     helpers.mkdir(parents=True, exist_ok=True)
+    _make_thin_arm64_exe(helpers / "git")
     _make_thin_arm64_exe(helpers / "node")  # the scan requires the bundled Node
     info = {
         "CFBundleIdentifier": "com.immortal.violet.agent",
@@ -153,6 +154,77 @@ class UsbTestImageTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.defines(VIOLET_TEST_USB_PROMPTS=other)
 
+    def test_no_release_can_fail_a_draw_or_hold_the_power_key(self) -> None:
+        source = REPO_ROOT / "image/packages/build.py"
+        spec = importlib.util.spec_from_file_location("violet_package_build_usb", source)
+        build = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "path", [str(source.parent), str(REPO_ROOT / "tools"), *sys.path]):
+            spec.loader.exec_module(build)
+        ask = {"VIOLET_TEST_USB_PROMPTS": "1"}
+        self.assertTrue(build.usb_test_image("fogona", ask))
+        self.assertTrue(build.usb_test_image("fogona", {**ask, "VIOLET_RELEASE": "0"}))
+        for target, environ in (("fogona", {}), ("fogona", {"VIOLET_TEST_USB_PROMPTS": "0"}), ("moto", ask), ("qemu", ask),
+                                ("fogona", {**ask, "VIOLET_RELEASE": "1"})):
+            self.assertFalse(build.usb_test_image(target, environ), (target, environ))
+        # and nothing but that turns the two on
+        lines = [line for line in source.read_text().splitlines() if '"cable_key"' in line or '"gpu_fault_test"' in line]
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all("if usb_test and" in line for line in lines))
+        # each use of the module is behind the flag
+        for name in ("gpu.rs", "gpu_mesh.rs", "gpu_recover.rs"):
+            code = (self.BOARD / name).read_text().splitlines()
+            for n, line in enumerate(code):
+                if "inject" in line or "gpu_fault::" in line or "fault_word" in line:
+                    self.assertIn("gpu_fault_test", "".join(code[max(0, n - 3):n + 1]), f"{name}:{n + 1}")
+
+    def test_a_frame_of_a_page_is_found_in_a_component(self) -> None:
+        source = REPO_ROOT / "image/packages/build.py"
+        spec = importlib.util.spec_from_file_location("violet_package_build_frames", source)
+        build = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "path", [str(source.parent), str(REPO_ROOT / "tools"), *sys.path]):
+            spec.loader.exec_module(build)
+            import violet_arch
+            # sub sp, sp, #0x380; sub sp, sp, #1, lsl #12; sub x0, x0, #1, lsl #12
+            code = struct.pack("<3I", 0xD10E03FF, 0xD14007FF, 0xD1400400)
+            text, data = (0, 1, 6, 0x100000, 0, len(code)), (0, 1, 2, 0x110000, 0, len(code))
+            with mock.patch.object(violet_arch, "sections", return_value=([text, data], 0)):
+                self.assertEqual(build.page_frames(code), [(0x100004, 4096)])
+
+    def test_a_release_has_vulkan_with_its_own_key_and_no_gpu_diagnostic(self) -> None:
+        spec = importlib.util.spec_from_file_location("violet_fogona_build_vulkan", self.BOARD / "build.py")
+        board = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(board)
+        packages = board.packages_build()
+        env = {"VIOLET_RELEASE": "1"}
+        board.release_defaults(env)
+        self.assertEqual((env["VIOLET_TURNIP_PLAY"], env["VIOLET_GPU_GOVERNOR"]), ("1", "auto"))
+        packages.refuse_diagnostics(env)
+        off = {"VIOLET_RELEASE": "1", "VIOLET_TURNIP_PLAY": "0"}
+        board.release_defaults(off)
+        self.assertNotIn("VIOLET_GPU_GOVERNOR", off)
+        for flavour in ("0", ""):
+            dev = {"VIOLET_RELEASE": flavour}
+            board.release_defaults(dev)
+            self.assertEqual(dev, {"VIOLET_RELEASE": flavour})
+        for name in packages.GPU_DIAGNOSTICS:
+            packages.refuse_diagnostics({"VIOLET_RELEASE": "0", name: "1"})
+            with self.assertRaises(SystemExit, msg=name):
+                packages.refuse_diagnostics({**env, name: "1"})
+            with mock.patch.dict(os.environ, {**env, name: "1"}), self.assertRaises(SystemExit, msg=name):
+                board.build(Path("/unused"), gpu_firmware=Path("/unused"))
+        with self.assertRaises(SystemExit):
+            packages.refuse_diagnostics({**env, "VIOLET_GPU_GOVERNOR": "2"})
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, dest = Path(tmp) / "repo", Path(tmp)
+            pinned = packages.shader_key(REPO_ROOT, dest, env).read_text()
+            point = ota_bundle.sign.public_point(REPO_ROOT / "image/keys/vulkan-games.pub.pem")
+            self.assertIn(",".join(map(str, point)), pinned)
+            self.assertEqual(packages.GAMES_MARK, ota_bundle.GAMES_MARK)
+            with self.assertRaises(SystemExit):  # no committed key: no image, never the machine's own
+                packages.shader_key(repo, dest, env)
+            with self.assertRaises(SystemExit):
+                packages.shader_key(REPO_ROOT, dest, {})
+
     def test_nothing_else_can_turn_it_on(self) -> None:
         tracked = subprocess.run(["git", "-C", str(REPO_ROOT), "grep", "-l", "FOGONA_USB_TEST_PROMPTS"],
                                  capture_output=True, text=True, check=True).stdout.split()
@@ -172,10 +244,11 @@ class UsbTestImageTests(unittest.TestCase):
 
     def test_the_release_key_signs_no_test_image(self) -> None:
         note = ota_bundle.VERSION_NOTE + struct.pack("<2I", 3, 3 ^ 0xFFFFFFFF)
-        plain, marked = b"Z" * 64 + note, b"Z" * 64 + note + ota_bundle.TEST_MARK + b"\n"
         with tempfile.TemporaryDirectory() as tmp:
             key = ota_bundle.sign.developer_key(Path(tmp))
             point = ota_bundle.sign.public_point(key)
+            plain = b"Z" * 64 + note + ota_bundle.RELEASE_MARK + point
+            marked = plain + ota_bundle.TEST_MARK + b"\n"
 
             def signer(key_id):
                 return ota_bundle.sign.Signer("qemu", key_id, {key_id: point}, private=key)
@@ -202,7 +275,300 @@ class UsbTestImageTests(unittest.TestCase):
                 run.assert_not_called()
 
 
+class ReleaseBuildGuardrailsTests(unittest.TestCase):
+    """Release-only guardrails across real build entry points: refuse --audio-bench,
+    --timeout-sec, --fp-probe, private test env vars, and accidental local development
+    companion keys in VIOLET_RELEASE=1 while preserving normal developer builds."""
+
+    FOGONA_BUILD = REPO_ROOT / "targets/moto-g-play-2024/build.py"
+    MOTO64_BUILD = REPO_ROOT / "targets/moto-g-pure/build64.py"
+    QEMU64_BUILD = REPO_ROOT / "targets/qemu64/stack.py"
+    PACKAGES_BUILD = REPO_ROOT / "image/packages/build.py"
+
+    @staticmethod
+    def _load(name: str, path: Path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _make_disposable_p256(directory: Path, stem: str = "companion") -> tuple[Path, Path]:
+        priv = directory / f"{stem}.pem"
+        pub = directory / f"{stem}.pub.pem"
+        subprocess.run(
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "ec", "-in", str(priv), "-pubout", "-out", str(pub)],
+            check=True,
+            capture_output=True,
+        )
+        return priv, pub
+
+    def test_release_refuses_audio_bench_timeout_sec_and_fp_probe_while_dev_keeps_them(self) -> None:
+        board = self._load("violet_fogona_guardrails", self.FOGONA_BUILD)
+        with tempfile.TemporaryDirectory() as tmp:
+            _, pub = self._make_disposable_p256(Path(tmp))
+            rel_env = {"VIOLET_RELEASE": "1", "VIOLET_SHIELD_KEY": str(pub), "VIOLET_SYSTEM_VERSION": "22"}
+
+            # Positive release check: clean release options + explicit VIOLET_SYSTEM_VERSION pass guardrails.
+            board.refuse_release_options(rel_env, timeout_sec=0, audio_bench=False, fp_probe=False)
+            self.assertEqual(board.require_release_system_version(rel_env), 22)
+            sentinel = RuntimeError("reached-downstream-board-setup")
+            with mock.patch.dict(os.environ, {**rel_env, "VIOLET_TURNIP_PLAY": "1", "VIOLET_GPU_GOVERNOR": "auto"}, clear=False), \
+                    mock.patch.object(board, "require_touch", side_effect=sentinel):
+                with self.assertRaisesRegex(RuntimeError, "reached-downstream-board-setup"):
+                    board.build(Path(tmp) / "out", gpu_firmware=Path(tmp) / "gpu", wlan_firmware=Path(tmp) / "wlan")
+
+            # Negative release check: Fogona release requires explicit valid VIOLET_SYSTEM_VERSION.
+            for bad_ver in ("", "0", "abc", "-1", "1000000000"):
+                bad_env = {"VIOLET_RELEASE": "1", "VIOLET_SHIELD_KEY": str(pub)}
+                if bad_ver:
+                    bad_env["VIOLET_SYSTEM_VERSION"] = bad_ver
+                with self.assertRaisesRegex(SystemExit, "VIOLET_SYSTEM_VERSION", msg=bad_ver):
+                    board.require_release_system_version(bad_env)
+                with mock.patch.dict(os.environ, bad_env, clear=True):
+                    with self.assertRaisesRegex(SystemExit, "VIOLET_SYSTEM_VERSION", msg=bad_ver):
+                        board.build(Path(tmp) / "out", gpu_firmware=Path(tmp) / "gpu")
+
+            # Positive developer parity check: VIOLET_RELEASE=0 with VIOLET_SYSTEM_VERSION=21 and VIOLET_RELEASE_PARITY=1 passes.
+            parity_env = {"VIOLET_RELEASE": "0", "VIOLET_SYSTEM_VERSION": "21", "VIOLET_RELEASE_PARITY": "1"}
+            self.assertIsNone(board.require_release_system_version(parity_env))
+            with mock.patch.dict(os.environ, parity_env, clear=True), \
+                    mock.patch.object(board, "require_touch", side_effect=sentinel):
+                with self.assertRaisesRegex(RuntimeError, "reached-downstream-board-setup"):
+                    board.build(Path(tmp) / "out", timeout_sec=0)
+
+            # Negative release checks: board.refuse_release_options, board.build, board.build_kernel, and real CLI.
+            for kwargs, needle in (
+                ({"audio_bench": True}, "--audio-bench"),
+                ({"timeout_sec": 180}, "--timeout-sec"),
+                ({"timeout_sec": -5}, "--timeout-sec"),
+                ({"fp_probe": True}, "--fp-probe"),
+            ):
+                with self.assertRaisesRegex(SystemExit, needle, msg=kwargs):
+                    board.refuse_release_options(rel_env, **kwargs)
+                with mock.patch.dict(os.environ, {**rel_env, "VIOLET_TURNIP_PLAY": "0"}, clear=False):
+                    with self.assertRaisesRegex(SystemExit, needle, msg=kwargs):
+                        board.build(Path(tmp) / "out", **kwargs)
+
+            with mock.patch.dict(os.environ, rel_env, clear=False):
+                with self.assertRaisesRegex(SystemExit, "--timeout-sec"):
+                    board.build_kernel(Path(tmp) / "out", timeout_sec=60)
+
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("VIOLET_")}
+            clean_env.update(rel_env)
+            for cli_args, extra_env, needle in (
+                (["--audio-bench"], {}, "--audio-bench"),
+                (["--timeout-sec", "180"], {}, "--timeout-sec"),
+                (["--fp-probe"], {"VIOLET_TURNIP_PLAY": "0"}, "--fp-probe"),
+            ):
+                res = subprocess.run(
+                    [sys.executable, str(self.FOGONA_BUILD), *cli_args],
+                    cwd=REPO_ROOT,
+                    env={**clean_env, **extra_env},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0, cli_args)
+                self.assertIn(needle, res.stderr, cli_args)
+
+            # Positive developer checks: VIOLET_RELEASE=0 and unset keep --audio-bench, --timeout-sec, --fp-probe.
+            for dev_env in ({"VIOLET_RELEASE": "0"}, {}):
+                board.refuse_release_options(dev_env, timeout_sec=180, audio_bench=True, fp_probe=True)
+            with mock.patch.dict(os.environ, {"VIOLET_RELEASE": "0"}, clear=False), \
+                    mock.patch.object(board, "require_touch", side_effect=sentinel):
+                with self.assertRaisesRegex(RuntimeError, "reached-downstream-board-setup"):
+                    board.build(Path(tmp) / "out", timeout_sec=180, audio_bench=True)
+
+    def test_release_refuses_local_dev_companion_key_and_accepts_explicit_key(self) -> None:
+        packages = self._load("violet_packages_guardrails", self.PACKAGES_BUILD)
+        moto64 = self._load("violet_moto64_guardrails", self.MOTO64_BUILD)
+        qemu64 = self._load("violet_qemu64_guardrails", self.QEMU64_BUILD)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_repo = root / "repo"
+            fake_repo.mkdir()
+            dest = root / "dest"
+            dest.mkdir()
+            ext_keys = root / "ext-keys"
+            ext_keys.mkdir()
+            _, rel_pub = self._make_disposable_p256(ext_keys, "release-companion")
+
+            # Negative release 1: unset VIOLET_SHIELD_KEY never creates or uses build/shield/companion-signing.pem.
+            with self.assertRaisesRegex(SystemExit, "VIOLET_SHIELD_KEY"):
+                packages.companion_key(fake_repo, dest, {"VIOLET_RELEASE": "1"})
+            self.assertFalse((fake_repo / "build/shield/companion-signing.pem").exists())
+
+            # Negative release 2: missing VIOLET_SHIELD_KEY path fails closed without generating a file.
+            missing = ext_keys / "missing.pub.pem"
+            with self.assertRaisesRegex(SystemExit, "not found"):
+                packages.companion_key(fake_repo, dest, {"VIOLET_RELEASE": "1", "VIOLET_SHIELD_KEY": str(missing)})
+            self.assertFalse(missing.exists())
+
+            # Positive developer 1: unset VIOLET_SHIELD_KEY generates build/shield/companion-signing.pem and pins it.
+            dev_rs = packages.companion_key(fake_repo, dest, {"VIOLET_RELEASE": "0"})
+            dev_pem = fake_repo / "build/shield/companion-signing.pem"
+            self.assertTrue(dev_pem.is_file())
+            self.assertEqual(stat.S_IMODE(dev_pem.stat().st_mode), 0o600)
+            dev_point = qsign.public_point(dev_pem)
+            self.assertIn(",".join(map(str, dev_point)), dev_rs.read_text())
+
+            # Negative release 3: even when build/shield/companion-signing.pem already exists, unset VIOLET_SHIELD_KEY fails.
+            with self.assertRaisesRegex(SystemExit, "VIOLET_SHIELD_KEY"):
+                packages.companion_key(fake_repo, dest, {"VIOLET_RELEASE": "1"})
+
+            # Negative release 4: pointing VIOLET_SHIELD_KEY at build/shield/companion-signing.pem (directly or via symlink) fails.
+            symlink_to_dev = ext_keys / "link-to-dev.pem"
+            symlink_to_dev.symlink_to(dev_pem)
+            for bad_path in (dev_pem, symlink_to_dev):
+                with self.assertRaisesRegex(SystemExit, "local development companion key", msg=bad_path):
+                    packages.companion_key(fake_repo, dest, {"VIOLET_RELEASE": "1", "VIOLET_SHIELD_KEY": str(bad_path)})
+
+            # Negative release 5: VIOLET_DEV_KEY_SEED is refused in release even with a valid VIOLET_SHIELD_KEY.
+            for seed in ("shared-seed", "0"):
+                env = {"VIOLET_RELEASE": "1", "VIOLET_SHIELD_KEY": str(rel_pub), "VIOLET_DEV_KEY_SEED": seed}
+                with self.assertRaisesRegex(SystemExit, "VIOLET_DEV_KEY_SEED", msg=seed):
+                    packages.refuse_diagnostics(env)
+                with self.assertRaisesRegex(SystemExit, "VIOLET_DEV_KEY_SEED", msg=seed):
+                    packages.companion_key(fake_repo, dest, env)
+
+            # Positive release: explicit existing public PEM outside build/shield is pinned cleanly.
+            rel_dest = root / "rel-dest"
+            rel_dest.mkdir()
+            rel_rs = packages.companion_key(fake_repo, rel_dest, {"VIOLET_RELEASE": "1", "VIOLET_SHIELD_KEY": str(rel_pub)})
+            rel_point = qsign.public_point(rel_pub)
+            self.assertIn(",".join(map(str, rel_point)), rel_rs.read_text())
+            self.assertNotEqual(rel_point, dev_point)
+
+            # Positive developer 2: deterministic VIOLET_DEV_KEY_SEED still works for developer builds.
+            repo_a, repo_b = root / "dev-a", root / "dev-b"
+            dest_a, dest_b = root / "dest-a", root / "dest-b"
+            for d in (repo_a, repo_b, dest_a, dest_b):
+                d.mkdir()
+            rs_a = packages.companion_key(repo_a, dest_a, {"VIOLET_RELEASE": "0", "VIOLET_DEV_KEY_SEED": "dev-seed-1"})
+            rs_b = packages.companion_key(repo_b, dest_b, {"VIOLET_DEV_KEY_SEED": "dev-seed-1"})
+            self.assertEqual(rs_a.read_text(), rs_b.read_text())
+
+            # Real build entry points fail closed when VIOLET_RELEASE=1 has no VIOLET_SHIELD_KEY.
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("VIOLET_")}
+            clean_env["VIOLET_RELEASE"] = "1"
+            res = subprocess.run(
+                [sys.executable, str(self.FOGONA_BUILD)],
+                cwd=REPO_ROOT,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("VIOLET_SHIELD_KEY", res.stderr)
+
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                with self.assertRaisesRegex(SystemExit, "VIOLET_SHIELD_KEY"):
+                    moto64.build(root / "moto-out", root / "unused-stock.img")
+                with self.assertRaisesRegex(SystemExit, "VIOLET_SHIELD_KEY"):
+                    qemu64.build(root / "qemu-out")
+                with self.assertRaisesRegex(SystemExit, "VIOLET_SHIELD_KEY"):
+                    packages.components(fake_repo, root / "pkg-out", "clang", [], [], "rustc", [])
+
+    def test_release_refuses_other_dev_only_env_flags_while_dev_keeps_them(self) -> None:
+        packages = self._load("violet_packages_env_guardrails", self.PACKAGES_BUILD)
+        for name in ("VIOLET_SENTINEL_FAULT", "VIOLET_LOOP_METER", "VIOLET_MOTION_SLOW"):
+            packages.refuse_diagnostics({"VIOLET_RELEASE": "0", name: "1"})
+            packages.refuse_diagnostics({name: "1"})
+            packages.refuse_diagnostics({"VIOLET_RELEASE": "1", name: "0"})
+            with self.assertRaisesRegex(SystemExit, name, msg=name):
+                packages.refuse_diagnostics({"VIOLET_RELEASE": "1", name: "1"})
+
+    def test_release_refuses_omitted_gpu_radio_or_app_inputs_while_dev_keeps_them(self) -> None:
+        board = self._load("violet_fogona_incomplete_guardrails", self.FOGONA_BUILD)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, pub = self._make_disposable_p256(root)
+            rel_env = {"VIOLET_RELEASE": "1", "VIOLET_SHIELD_KEY": str(pub), "VIOLET_SYSTEM_VERSION": "22"}
+            gpu_dir = root / "gpu"
+            wlan_tar = root / "wlan.tar"
+            sentinel = RuntimeError("reached-downstream-board-setup")
+
+            # Positive release checks: valid complete release profiles (both default Vulkan and VIOLET_TURNIP_PLAY=0).
+            board.refuse_release_options(
+                rel_env, timeout_sec=0, audio_bench=False, fp_probe=False,
+                skip_initfs=False, no_radio=False, no_gpu=False,
+            )
+            for extra_env in (
+                {"VIOLET_TURNIP_PLAY": "1", "VIOLET_GPU_GOVERNOR": "auto"},
+                {"VIOLET_TURNIP_PLAY": "0"},
+            ):
+                with mock.patch.dict(os.environ, {**rel_env, **extra_env}, clear=False), \
+                        mock.patch.object(board, "require_touch", side_effect=sentinel):
+                    with self.assertRaisesRegex(RuntimeError, "reached-downstream-board-setup", msg=extra_env):
+                        board.build(root / "out", gpu_firmware=gpu_dir, wlan_firmware=wlan_tar)
+
+            # Negative release checks on refuse_release_options(): bring-up flags & app-stripping env vars.
+            for kwargs, extra_env, needle in (
+                ({"skip_initfs": True}, {}, "--skip-initfs"),
+                ({"no_radio": True}, {}, "--no-radio"),
+                ({"no_gpu": True}, {}, "--no-gpu"),
+                ({}, {"VIOLET_OPEN_SKIP": "home,settings"}, "VIOLET_OPEN_SKIP"),
+                ({}, {"VIOLET_OPEN_NO_PYTHON": "1"}, "VIOLET_OPEN_NO_PYTHON"),
+            ):
+                with self.assertRaisesRegex(SystemExit, needle, msg=(kwargs, extra_env)):
+                    board.refuse_release_options({**rel_env, **extra_env}, **kwargs)
+
+            # Negative release checks on board.build() even when VIOLET_TURNIP_PLAY=0.
+            for build_kwargs, extra_env, needle in (
+                ({"skip_initfs": True, "gpu_firmware": gpu_dir, "wlan_firmware": wlan_tar}, {"VIOLET_TURNIP_PLAY": "0"}, "--skip-initfs"),
+                ({"gpu_firmware": None, "wlan_firmware": wlan_tar}, {"VIOLET_TURNIP_PLAY": "0"}, "--gpu-firmware"),
+                ({"gpu_firmware": gpu_dir, "wlan_firmware": None}, {"VIOLET_TURNIP_PLAY": "0"}, "--wlan-firmware"),
+                ({"gpu_firmware": gpu_dir, "wlan_firmware": wlan_tar}, {"VIOLET_TURNIP_PLAY": "0", "VIOLET_OPEN_SKIP": "home"}, "VIOLET_OPEN_SKIP"),
+                ({"gpu_firmware": gpu_dir, "wlan_firmware": wlan_tar}, {"VIOLET_TURNIP_PLAY": "0", "VIOLET_OPEN_NO_PYTHON": "1"}, "VIOLET_OPEN_NO_PYTHON"),
+            ):
+                with mock.patch.dict(os.environ, {**rel_env, **extra_env}, clear=False):
+                    with self.assertRaisesRegex(SystemExit, needle, msg=(build_kwargs, extra_env)):
+                        board.build(root / "out", **build_kwargs)
+
+            # Negative release checks via real Fogona CLI subprocess (including VIOLET_TURNIP_PLAY=0).
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("VIOLET_")}
+            clean_env.update(rel_env)
+            for cli_args, extra_env, needle in (
+                (["--skip-initfs"], {"VIOLET_TURNIP_PLAY": "0"}, "--skip-initfs"),
+                (["--no-radio"], {"VIOLET_TURNIP_PLAY": "0"}, "--no-radio"),
+                (["--no-gpu"], {"VIOLET_TURNIP_PLAY": "0"}, "--no-gpu"),
+                ([], {"VIOLET_TURNIP_PLAY": "0", "VIOLET_OPEN_SKIP": "home"}, "VIOLET_OPEN_SKIP"),
+                ([], {"VIOLET_TURNIP_PLAY": "0", "VIOLET_OPEN_NO_PYTHON": "1"}, "VIOLET_OPEN_NO_PYTHON"),
+            ):
+                res = subprocess.run(
+                    [sys.executable, str(self.FOGONA_BUILD), *cli_args],
+                    cwd=REPO_ROOT,
+                    env={**clean_env, **extra_env},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0, (cli_args, extra_env))
+                self.assertIn(needle, res.stderr, (cli_args, extra_env))
+
+            # Positive developer checks: VIOLET_RELEASE=0 and unset preserve --skip-initfs, --no-radio, --no-gpu,
+            # omitted firmware, VIOLET_OPEN_SKIP, and VIOLET_OPEN_NO_PYTHON.
+            for dev_env in (
+                {"VIOLET_RELEASE": "0", "VIOLET_OPEN_SKIP": "ladybird", "VIOLET_OPEN_NO_PYTHON": "1"},
+                {"VIOLET_OPEN_SKIP": "ladybird", "VIOLET_OPEN_NO_PYTHON": "1"},
+            ):
+                board.refuse_release_options(
+                    dev_env, timeout_sec=60, audio_bench=True, fp_probe=True,
+                    skip_initfs=True, no_radio=True, no_gpu=True,
+                )
+                with mock.patch.dict(os.environ, dev_env, clear=False), \
+                        mock.patch.object(board, "require_touch", side_effect=sentinel):
+                    with self.assertRaisesRegex(RuntimeError, "reached-downstream-board-setup", msg=dev_env):
+                        board.build(root / "out", skip_initfs=True, gpu_firmware=None, wlan_firmware=None)
+
+
 class ReproducibilityAndLeakTests(unittest.TestCase):
+    @mock.patch.object(smb.bundle_git, "verify_sources", new=lambda _: [])
     def test_scan_rejects_posix_user_leaks_and_allows_windows_docstring(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

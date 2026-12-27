@@ -688,6 +688,8 @@ pub struct Display {
     over_app: bool,
     /// True once transparent ARGB8888 overlay pixels have been painted into `SCANOUT` while `open_layer_alpha()`.
     alpha_band_live: bool,
+    /// What a print wrote: in the header's rows, and below them.
+    wrote: [Rect; 2],
     printed_rows: u32,
     /// Pixel V10 dual-ear top voice glow animation state.
     voice: VoiceState,
@@ -825,6 +827,8 @@ pub struct Display {
     pub pair_by: u32,
     /// The pid of the app in front, as the Open Runtime's last SYNC said.
     front_pid: u32,
+    /// Foreground app PID that last presented into each open surface buffer.
+    open_buf_pid: [u32; 3],
     /// What became of the Bluetooth service's pairing prompt (PROMPT_*),
     /// until the service's next SYNC.
     bt_state: u32,
@@ -862,6 +866,7 @@ impl Display {
             drawn_band: None,
             over_app: false,
             alpha_band_live: false,
+            wrote: [Rect::new(0, 0, 0, 0); 2],
             printed_rows: BAND_H,
             voice: VoiceState::default(),
             island: IslandState::default(),
@@ -935,6 +940,7 @@ impl Display {
             kek: [0; 16],
             pair_by: if cfg!(bt_service) { BLUETOOTH } else { OPEN },
             front_pid: 0,
+            open_buf_pid: [0; 3],
             bt_state: 0,
             brightness: 100,
             screen_share: None,
@@ -1003,18 +1009,33 @@ impl Display {
         {
             return Message::error(SNAPSHOT_PROTECTED);
         }
-        if self.down || self.client_any_down || self.ui.taps.held || self.shown != mode {
+        let touch_busy = self.ui.taps.held || ((!approved || mode != Mode::App) && (self.down || self.client_any_down));
+        if touch_busy || self.shown != mode {
             return Message::error(BUSY);
         }
-        if !grant_prompt && ((mode != Mode::App && self.dirty) || !hw.scanout_ready()
-            || (mode == Mode::App && (self.comp.front.is_none() || !self.comp.scene.damage.is_empty())))
+        let layer = self.comp.layer.zip(self.comp.front);
+        let scanout_ok = if mode == Mode::App && layer.is_some() {
+            hw.open_layer_front_ready()
+        } else {
+            hw.scanout_ready()
+        };
+        let app_switching = mode == Mode::App
+            && self.comp.pending.is_some()
+            && self.front_pid != 0
+            && self.comp.front.is_some_and(|b| b < self.open_buf_pid.len() && self.open_buf_pid[b] != self.front_pid);
+        if !grant_prompt && ((mode != Mode::App && self.dirty) || !scanout_ok
+            || (mode == Mode::App && (self.comp.front.is_none() || !self.comp.scene.damage.is_empty() || app_switching)))
         {
             return Message::error(BUSY);
         }
 
-        let layer = self.comp.layer.zip(self.comp.front);
         let ov_h = if hw.open_layer_alpha() { hw.overlay_height() } else { 0 };
         let captured = grant_prompt || snapshot_rgb(|rgb| {
+            if let Some((r, buf)) = layer {
+                if hw.open_surface_rows(buf, r.y0, r.y1).is_none() {
+                    return false;
+                }
+            }
             let tmp = row_buf();
             for (i, dst) in rgb.chunks_exact_mut(SNAPSHOT_W * 3).enumerate() {
                 let y = i * 2;
@@ -1168,16 +1189,8 @@ impl Display {
             return Message::error(BUSY);
         }
         let (first, end) = if replacing_question { (0, super::display::CLASSIC_H as u32) } else { (first, end) };
-        match self.comp.present_classic_with(hw, m.value, first, end, ui::idle_trust_row) {
+        match self.comp.present_classic(hw, m.value, first, end) {
             Ok(_) => {
-                let cue = Rect::new(trusted::TRUST_RING_X - trusted::TRUST_RING_GUARD_RADIUS,
-                    trusted::TRUST_RING_TOP, trusted::TRUST_RING_X + trusted::TRUST_RING_GUARD_RADIUS,
-                    trusted::TRUST_RING_BOTTOM);
-                // Partial classic presents may not touch the cue. It still belongs to Display,
-                // while any presented row already had its reserved pixels masked before copy.
-                ui::trust_ring(&mut Pen::new(hw, cue), false);
-                hw.clean(cue.y0, cue.y1);
-                hw.scanout_wrote(cue);
                 hw.scanout_commit();
                 if replacing_question {
                     self.ask_out_ns = 0;
@@ -1218,6 +1231,14 @@ impl Display {
             }
             SCREEN_TOUCH => self.touches(hw, &m, now),
             SCREEN_TOUCH_SLOTS => self.touch_slots(),
+            SCREEN_APP_QUERY => {
+                if m.op == GET && m.value == 0 && self.screen_share_prompt_allowed(m.arg)
+                    && self.ui.mode() == Mode::App && !self.question_closing() && !self.comp.scene.covered() {
+                    Message::result(0)
+                } else {
+                    Message::error(DENIED)
+                }
+            },
             SCREEN_PASSCODE => self.passcode(hw, &m),
             SCREEN_PROMPT | SCREEN_PROMPT_WHY if m.op != EXECUTE => Message::error(INVALID),
             SCREEN_PROMPT if trusted::is_system_cap(m.value) => match self.ask_system(hw, m.arg, m.value) {
@@ -1363,15 +1384,19 @@ impl Display {
             // of Open's front surface (`!open_queued`). Only throttle when an
             // uncopied Open frame is still waiting for VSync so band/voice ticks
             // on VSync can never starve Open for 100 ms.
+            // A layer that has just been covered is still read until its last flip has
+            // latched: the surface on the glass is not free before that.
             let b = self.comp.back();
             let open_queued = !self.comp.scene.damage.is_empty();
-            let back_ready = b.ready && (b.layer || !hw.scanout_double_buffered() || hw.scanout_ready() || !open_queued);
+            let back_ready = b.ready && (b.layer || !hw.scanout_double_buffered() || !hw.layer_flip_waits() && (hw.scanout_ready() || !open_queued));
             r.data[0] = b.buf as u8;
             r.data[1] = back_ready as u8;
             r.data[2] = b.layer as u8;
             // The mark that these say where to draw (runtime/open/scanout.rs).
             r.data[3] = 0x5f;
             r.data[4] = hw.scanout_double_buffered() as u8;
+            r.data[5] = b.early as u8;
+            r.data[6] = b.spare.map_or(0, |s| s as u8 + 1);
         }
         if m.key == SCREEN_SYNC {
             r.arg = core::mem::take(&mut self.events);
@@ -1466,8 +1491,8 @@ impl Display {
             // The ordinary frame timeout assumes that a missed interrupt
             // meant the flip happened. For a question, only a confirmed
             // hardware latch may arm its controls or release its coverage.
-            if hw.scanout_poll_hw() {
-                self.comp.frame_done(hw, false);
+            if let Some(buf) = hw.scanout_poll_hw() {
+                self.comp.latched(hw, buf);
             }
         } else {
             self.comp.frame_done(hw, true);
@@ -1815,11 +1840,16 @@ impl Display {
         let buf = m.data[0] as usize;
         // whether this surface is all in DRAM is said with every SHOW: recorded before a denied
         // SHOW makes it the front, or a later GPU copy would trust that surface's earlier word
-        if buf <= 1 {
+        let ours = buf < hw.open_surfaces();
+        if ours {
             hw.set_open_gpu_dma(buf, m.data[1] != 0);
+            if buf < self.open_buf_pid.len() {
+                self.open_buf_pid[buf] = self.front_pid;
+            }
         }
         if !self.focused {
-            if buf <= 1 && self.comp.layer.is_none() {
+            if ours && self.comp.layer.is_none() {
+                self.comp.paired(hw, buf);
                 self.comp.front = Some(buf);
             }
             return Message::error(DENIED);
@@ -3009,7 +3039,7 @@ impl Display {
         let replace = alpha_layer && hw.scanout_double_buffered() && self.droplet.lip_p().is_some() && !self.droplet.waiting();
         if !app && !force && !due {
             if !replace {
-                hw.scanout_sync_back();
+                hw.scanout_presync();
             }
             return;
         }
@@ -3074,8 +3104,14 @@ impl Display {
             hw.set_overlay_height(height);
         }
         if !replace {
+            if jb && alpha_layer {
+                // The header's rows are printed whole: copying the old ones first, by the CPU
+                // while a game has the GPU, took half a frame of every voice update.
+                hw.scanout_rewrites(Rect::new(0, 0, W, job.band_rows));
+            }
             hw.scanout_sync_back();
         }
+        self.wrote = [Rect::new(0, 0, 0, 0); 2];
         if job.top {
             let c = cols();
             if drawn_now { ui::reach_columns(&self.droplet, &mut c[0]) } else { c[0].fill(0.0) }
@@ -3154,8 +3190,11 @@ impl Display {
         // copies them into the other one before it is written again)
         if replace {
             hw.scanout_replaced_overlay(height);
-        } else if rows.0 < rows.1 {
-            hw.scanout_wrote(Rect::new(0, rows.0, W, rows.1));
+        } else {
+            // the header's and the liquid's apart: what lies between them was not written
+            for r in self.wrote {
+                hw.scanout_wrote(r);
+            }
         }
         if band_done {
             self.printed_rows = rows_rendered;
@@ -3299,6 +3338,8 @@ impl Display {
         for (a, b) in self.row_spans(y, j) {
             if a < b {
                 n += self.compose_row(hw, y, a, b, j, cn, band_row);
+                let w = &mut self.wrote[!band_row as usize];
+                *w = if w.is_empty() { Rect::new(a, y, b, y + 1) } else { Rect::new(w.x0.min(a), w.y0.min(y), w.x1.max(b), w.y1.max(y + 1)) };
             }
         }
         n
@@ -3411,10 +3452,6 @@ impl Display {
                 let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
                 ui::paint_header(&mut pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
             }
-            if (trusted::TRUST_RING_TOP..trusted::TRUST_RING_BOTTOM).contains(&y) {
-                let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
-                ui::trust_ring(&mut pen, false);
-            }
             hw.put_row(y, a, &row[a as usize..b as usize]);
         } else if j.alpha_overlay && self.droplet.lip_p().is_some() && !j.top && y >= j.band_rows && j.now && !self.edge.visible() && j.dn.is_none() {
             // No other ink on this row. Fill each side of the single
@@ -3442,7 +3479,7 @@ impl Display {
         } else {
             // (a board that does not let Display read the surface: the row copied into scanout and
             // painted over there, as before)
-            self.recopy_row_outside_cue(hw, clip);
+            self.comp.recopy(hw, clip);
             let mut pen = Pen::new(&mut *hw, clip);
             self.lay(&mut pen, y, j, cn);
         }
@@ -3479,9 +3516,6 @@ impl Display {
         }
         if band_row {
             ui::paint_header(pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
-        }
-        if (trusted::TRUST_RING_TOP..trusted::TRUST_RING_BOTTOM).contains(&y) {
-            ui::trust_ring(pen, false);
         }
     }
 
@@ -3564,6 +3598,12 @@ impl Display {
                     self.palette, self.band.studio, self.band.ground)
             })
         } else { None };
+        // While it asks, what is under the header is the app under the scrim.
+        let asking_palette = hw.open_surface_rows(buf, 16, 48).map(|surface| {
+            let dim = (ASK_SCRIM * 256.0 + 0.5) as u32;
+            ui::header_colors(|x, y| ui::scrim_pixel(surface.get((y * W + x) as usize).copied().unwrap_or(0), dim),
+                self.palette, true, self.band.ground)
+        });
         let closing_voice = self.voice.render();
         let t0 = hw.ticks();
         let mut y = 0;
@@ -3590,11 +3630,10 @@ impl Display {
                         }
                         ui::paint_header(&mut pen, status, indicators, &closing_voice,
                             palette, self.band.studio, self.band.ground);
-                        ui::trust_ring(&mut pen, false);
                     } else {
-                        ui::band_system_on(&mut pen, Mode::Prompt, indicators, status, true, self.band.ground);
-                        if leaving || !still {
-                            ui::trust_ring(&mut pen, false);
+                        match asking_palette {
+                            Some(palette) => ui::band_studio_over(&mut pen, status, indicators, palette, self.band.ground),
+                            None => ui::band_system_on(&mut pen, Mode::Prompt, indicators, status, true, self.band.ground),
                         }
                     }
                 }
@@ -3630,23 +3669,8 @@ impl Display {
         false
     }
 
-    /// Restore one app row while leaving the opaque cue and its margin owned by Display.
-    fn recopy_row_outside_cue<B: Board>(&mut self, hw: &mut B, row: Rect) {
-        if let Some((left, right)) = trusted::trust_ring_span(row.y0) {
-            for part in row.outside(Rect::new(left, row.y0, right, row.y1)) {
-                if !part.is_empty() {
-                    self.comp.recopy(hw, part);
-                }
-            }
-        } else {
-            self.comp.recopy(hw, row);
-        }
-    }
-
     /// Restore a normal frame when the animated compositor cannot read the
     /// app's surface, or when the question uses the classic unanimated UI.
-    /// Keep the opaque system band while restoring the app below it, which
-    /// avoids ever copying untrusted pixels over the reserved cue.
     fn paint_closing_fallback<B: Board>(&mut self, hw: &mut B) {
         let t0 = hw.ticks();
         let rows = Rect::new(0, BAND_H, W, H);
@@ -3656,10 +3680,7 @@ impl Display {
                 ui::band_ground(self.band.studio, self.band.ground));
         }
         if self.over_app && restored {
-            // Restore the app around, never through, the reserved camera disk.
-            for y in 0..BAND_H {
-                self.recopy_row_outside_cue(hw, Rect::new(0, y, W, y + 1));
-            }
+            self.comp.recopy(hw, Rect::new(0, 0, W, BAND_H));
             let surface = hw.scanout();
             let palette = ui::header_colors(|x, y| surface.get((y * W + x) as usize).copied().unwrap_or(0),
                 self.palette, self.band.studio, self.band.ground);
@@ -3671,7 +3692,6 @@ impl Display {
             }
             ui::paint_header(&mut pen, self.band.status, self.band.indicators,
                 &self.voice.render(), palette, self.band.studio, self.band.ground);
-            ui::trust_ring(&mut pen, false);
         } else {
             let mut pen = Pen::new(hw, Rect::new(0, 0, W, BAND_H));
             ui::band_app_on(&mut pen, self.band.status, self.band.indicators,

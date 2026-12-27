@@ -2,6 +2,7 @@
 //! devices as ordinary Linux files (runtime/open/abi.rs), drawing on a
 //! 720x1600 canvas, text in the Go fonts, and HTTPS with rustls.
 pub mod agent;
+pub mod app_api;
 pub mod camera;
 pub mod canvas;
 pub mod compositor;
@@ -9,6 +10,7 @@ pub mod device;
 mod emoji;
 pub mod faceplate;
 pub mod frame;
+pub mod gpu;
 pub mod haptic;
 #[cfg(feature = "net")]
 pub mod http;

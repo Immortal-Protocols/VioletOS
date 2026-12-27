@@ -24,6 +24,16 @@ enum BroTaskModelHost {
     private static let sol = ModelRoute(model: "gpt-6-sol", effort: "low")
 
     static func main() throws {
+        guard BroAgent.enabled else {
+            var answered = false
+            BroAgent.fetchTaskModels(refresh: true, endpoint: "http://127.0.0.1:1/unused", tokenPath: nil) { result in
+                if case .success = result { fail("disabled Bro returned models", #line) }
+                answered = true
+            }
+            wait("disabled catalog response") { answered }
+            print("BroTaskModelHost: disabled catalog performs no network access")
+            return
+        }
         signal(SIGPIPE, SIG_IGN)
         let token = FileManager.default.temporaryDirectory.appendingPathComponent("violet-bro-token-\(UUID().uuidString)")
         try Data("fake-token".utf8).write(to: token)

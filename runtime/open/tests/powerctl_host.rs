@@ -43,6 +43,28 @@ fn gauge_percent_and_voltage_are_distinct_from_qemu_sleep_flags() {
     assert_eq!(powerctl::battery(&Message::error(OFFLINE)), (None, None));
 }
 
+#[test]
+fn gauge_current_preserves_sign_and_only_reports_a_measured_zero() {
+    let gauge = Message::result(74).with_arg(3910);
+    assert_eq!(gauge.battery_current(), None);
+    for ma in [-10_485, -542, 0, 375, 10_485] {
+        let sample = gauge.with_battery_current(Some(ma));
+        assert_eq!(powerctl::battery(&sample), (Some(74), Some(3910)));
+        assert_eq!(sample.battery_current(), Some(ma));
+        assert_eq!(sample.with_battery_current(None).battery_current(), None);
+    }
+    for sample in [
+        Message::result(74).with_arg(1),
+        Message::result(3910).with_arg(POWER_MILLIVOLTS),
+        Message::error(OFFLINE).with_arg(3910),
+        Message::result(101).with_arg(3910),
+    ] {
+        assert_eq!(sample.with_battery_current(Some(42)).battery_current(), None);
+    }
+    assert_eq!(gauge.with_battery_current(Some(i32::MIN)).battery_current(), None);
+    assert_eq!(gauge.with_battery_current(Some(i32::MAX)).battery_current(), None);
+}
+
 thread_local! {
     static LOG: RefCell<Vec<String>> = RefCell::new(Vec::new());
     static SERVICE: RefCell<(Manager, Quiet)> = RefCell::new((Manager::new(ZONE, 0), Quiet));

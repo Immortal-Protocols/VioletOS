@@ -1166,6 +1166,9 @@ mod tests {
         fn sys(&mut self, line: &str) -> String {
             self.log.push(line.into());
             let w: Vec<&str> = line.split_whitespace().collect();
+            if w.as_slice() == ["usb"] {
+                return "on=0 busy=0 here=1 wait=0".into();
+            }
             match (w[0], w[1]) {
                 ("update", "info") => self.info.clone(),
                 ("update", "manifest") => {

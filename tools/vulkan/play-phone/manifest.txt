@@ -1,0 +1,2 @@
+# Uses only the screen, events, and GPU base sandbox devices.
+caps:

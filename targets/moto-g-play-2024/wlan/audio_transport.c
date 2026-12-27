@@ -437,6 +437,8 @@ void fg_audio_poll(void)
                     if (peek(rx, tail+48) != link->handle || peek(rx, tail+52) || peek(rx, tail+44) != 1 ||
                         peek(rx, tail+40) != 0x10000000u + slot * AUDIO_SLOT_BYTES) goto invalid;
                     stats->audio_frames += q[32 + slot];
+                    q[48 + slot] = (unsigned)(read_counter() / (read_cntfrq()/16000));
+                    q[58 + slot] = q[2]+1u;
                     unsigned peak = q[40 + slot];
                     if (peak > stats->audio_peak) stats->audio_peak = peak;
                     fence();
@@ -470,6 +472,7 @@ void fg_audio_poll(void)
                         failed_epoch = mic_generation;
                     } else if (mic_active && mic_generation == want_mic && failed_epoch != mic_generation) {
                         q[20 + mic_slot] = size / 2;
+                        q[56 + mic_slot] = (unsigned)(read_counter() / (read_cntfrq()/16000));
                         fence();
                         ++q[18];
                         stats->mic_frames += size / 2;
