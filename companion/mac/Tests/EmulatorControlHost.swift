@@ -1201,7 +1201,10 @@ enum EmulatorControlHost {
                         gStore64(EmulatorShmRing.offG2HHdr + 0x20, bulkTail)
                         evArg0 = arg0 + arg1
                     } else if op == EmulatorShmRing.cmdInstallCommit {
-                        evArg0 = UInt32(collectedBulk.count)
+                        let digest = Data(bytes: ringPtr + cBase + 0x1c, count: 32)
+                        if digest == Data(SHA256.hash(data: collectedBulk)) {
+                            evArg0 = UInt32(collectedBulk.count)
+                        }
                     }
 
                     let eSlot = Int(evHead & UInt32(EmulatorShmRing.eventRingCap - 1))
@@ -1313,7 +1316,21 @@ enum EmulatorControlHost {
         stopGuest.signal()
         guestDone.wait()
         guestRunning = false
-        shm.rotateSessionBeforeReset(ramURL: ramURL)
+        // Reset while an installer is waiting for the guest to acknowledge BEGIN.
+        let previousHead = gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x10)
+        var interrupted: ShmCmdResult?
+        DispatchQueue.concurrentPerform(iterations: 2) { index in
+            if index == 0 {
+                interrupted = shm.installArtifact(name: "waiting", data: Data([1]), rawELF: true, timeoutMs: 3000)
+            } else {
+                let deadline = DispatchTime.now() + .seconds(1)
+                while gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x10) == previousHead && DispatchTime.now() < deadline {
+                    usleep(50)
+                }
+                shm.rotateSessionBeforeReset(ramURL: ramURL)
+            }
+        }
+        try check(interrupted?.status == -125, "reset must release an outstanding install waiter")
         try check(!shm.isGuestReady && !shm.isDisplayReady, "reset must invalidate previous guest acks until reboot")
         let beforeReconnect = gLoad32(EmulatorShmRing.offH2GCmdHdr + 0x08)
         shm.detach()

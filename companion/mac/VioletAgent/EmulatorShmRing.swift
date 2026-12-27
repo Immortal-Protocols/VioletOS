@@ -66,6 +66,11 @@ struct ShmCmdResult {
     let data: Data
     let roundTripUs: Double
 
+    static let sessionChanged = ShmCmdResult(
+        ok: false, status: -125, arg0: 0, arg1: 0, guestTimestampNs: 0,
+        data: Data("{\"ok\":false,\"error\":\"emulator session changed\"}".utf8), roundTripUs: 0
+    )
+
     var text: String {
         String(data: data, encoding: .utf8) ?? ""
     }
@@ -650,7 +655,7 @@ final class EmulatorShmRing {
         touchLock.lock()
         cmdLock.lock()
         stateLock.lock()
-        failAllWaitersLocked(message: "emulator reset")
+        failAllWaiters(message: "emulator reset")
         if let ptr = basePtr {
             let sess = Self.nextNonZeroSessionId()
             Self.initShmMemory(base: ptr, sessionId: sess)
@@ -697,9 +702,11 @@ final class EmulatorShmRing {
             readerDoneSem.wait()
         }
 
-        waitersLock.lock()
-        failAllWaitersLocked(message: "emulator detached")
-        waitersLock.unlock()
+        // basePtr is nil. Let any writer finish using the old mapping before
+        // failing its waiter and unmapping the command and bulk rings.
+        cmdLock.lock()
+        failAllWaiters(message: "emulator detached")
+        cmdLock.unlock()
 
         if oldFD >= 0 {
             Darwin.close(oldFD)
@@ -713,7 +720,9 @@ final class EmulatorShmRing {
         stateLock.unlock()
     }
 
-    private func failAllWaitersLocked(message: String) {
+    private func failAllWaiters(message: String) {
+        waitersLock.lock()
+        defer { waitersLock.unlock() }
         let now = DispatchTime.now().uptimeNanoseconds
         let errData = Data("{\"ok\":false,\"error\":\"\(message)\"}".utf8)
         for (_, pair) in waiters {
@@ -758,6 +767,13 @@ final class EmulatorShmRing {
         stateLock.lock()
         defer { stateLock.unlock() }
         return basePtr
+    }
+
+    // Called under cmdLock, including while waiting for ring capacity.
+    private func canWriteCommand(to ptr: UnsafeMutableRawPointer, session: UInt32?) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return basePtr == ptr && (session == nil || session == sessionId)
     }
 
     private func sessionIdSnapshot() -> UInt32 {
@@ -879,18 +895,13 @@ final class EmulatorShmRing {
         let startNs = DispatchTime.now().uptimeNanoseconds
 
         cmdLock.lock()
-        // rotateSessionBeforeReset takes this same lock before changing the ring.
-        if let expectedSession, expectedSession != sessionIdSnapshot() {
-            cmdLock.unlock()
-            return ShmCmdResult(
-                ok: false, status: -125, arg0: 0, arg1: 0, guestTimestampNs: 0,
-                data: Data("{\"ok\":false,\"error\":\"emulator session changed\"}".utf8),
-                roundTripUs: 0
-            )
-        }
         // Backpressure check against guest cmd_tail
         let backDeadline = startNs &+ UInt64(max(100, timeoutMs)) * 1_000_000
         while true {
+            guard canWriteCommand(to: ptr, session: expectedSession) else {
+                cmdLock.unlock()
+                return .sessionChanged
+            }
             OSMemoryBarrier()
             let cmdTail = Self.loadU32(ptr, Self.offG2HHdr + 0x18)
             if cmdHead &- cmdTail < UInt32(Self.cmdRingCap - 1) {
@@ -1173,16 +1184,11 @@ final class EmulatorShmRing {
         let deadline = startNs &+ UInt64(max(100, timeoutMs)) * 1_000_000
 
         cmdLock.lock()
-        // rotateSessionBeforeReset takes this same lock before changing the ring.
-        if let expectedSession, expectedSession != sessionIdSnapshot() {
-            cmdLock.unlock()
-            return ShmCmdResult(
-                ok: false, status: -125, arg0: 0, arg1: 0, guestTimestampNs: 0,
-                data: Data("{\"ok\":false,\"error\":\"emulator session changed\"}".utf8),
-                roundTripUs: 0
-            )
-        }
         while true {
+            guard canWriteCommand(to: ptr, session: expectedSession) else {
+                cmdLock.unlock()
+                return .sessionChanged
+            }
             OSMemoryBarrier()
             let cmdTail = Self.loadU32(ptr, Self.offG2HHdr + 0x18)
             let bulkTail = Self.loadU64(ptr, Self.offG2HHdr + 0x20)

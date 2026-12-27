@@ -583,7 +583,7 @@ enum CapabilityRuntimeHost {
                       "Preserve guest preflight errors without an inventory query")
         }
 
-        for mode in ["busy", "cancel", "reject", "truncate", "rewrite", "grow"] {
+        for mode in ["busy", "cancel", "cancelLast", "reject", "truncate", "rewrite", "grow"] {
             try bytes.write(to: url)
             let source = try open(input)
             let writer = try FileHandle(forWritingTo: url)
@@ -594,7 +594,9 @@ enum CapabilityRuntimeHost {
             var sent: [UInt16] = []
             var cancelled = false
             let res = source.install(name: "test", title: nil, rawELF: false, replace: true,
-                                     cancelled: { cancelled }, progress: { _ in cancelled = mode == "cancel" }) {
+                                     cancelled: { cancelled }, progress: { count in
+                cancelled = mode == "cancel" || (mode == "cancelLast" && count == bytes.count)
+            }) {
                 op, _, _, _, _ in
                 sent.append(op)
                 if mode == "busy" && op == Ring.cmdInstallBegin { return result(-16) }
@@ -602,9 +604,20 @@ enum CapabilityRuntimeHost {
                 return result()
             }
             try check(!res.ok && !sent.contains(Ring.cmdInstallCommit), "No commit after \(mode)")
-            try check(mode == "busy" ? sent == [Ring.cmdInstallBegin] : sent.last == Ring.cmdInstallAbort,
+            let abortedOnce = sent.last == Ring.cmdInstallAbort && !sent.dropLast().contains(Ring.cmdInstallAbort)
+            try check(mode == "busy" ? sent == [Ring.cmdInstallBegin] : abortedOnce,
                       "Abort only after accepted BEGIN for \(mode)")
         }
+
+        var finalCommands: [UInt16] = []
+        let uncertain = PreviewInstallPayload.bytes(bytes).install(
+            name: "test", title: nil, rawELF: false, replace: true
+        ) { op, _, _, _, _ in
+            if op == Ring.cmdInstallCommit || op == Ring.cmdInstallAbort { finalCommands.append(op) }
+            return result(op == Ring.cmdInstallCommit ? -110 : 0)
+        }
+        try check(uncertain.status == -110 && finalCommands == [Ring.cmdInstallCommit],
+                  "A timed-out COMMIT must not be retried or aborted")
 
         // Sparse transport fixture, just over the former 128 MiB ceiling. The guest owns metadata validation.
         let size = (128 << 20) + 65536
