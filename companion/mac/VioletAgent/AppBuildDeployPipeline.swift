@@ -1,5 +1,6 @@
 // Unified build validation, workspace sync, and target-routed deployment pipeline
 // across MacChat, AgentModel.builder, LocalInklingBuilder, installMacApp, and installBuiltFile.
+import CryptoKit
 import Foundation
 
 enum AppBuildDeployPipeline {
@@ -327,7 +328,7 @@ enum AppBuildDeployPipeline {
         into workspace: URL,
         expectedArch: String?,
         isEmulator: Bool,
-        verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild? = nil
+        support: URL
     ) async throws -> (url: URL, data: Data, isPython: Bool) {
         let cleanName = try CapabilityPathValidator.validateAppName(name)
         return try await Task.detached(priority: .userInitiated) {
@@ -335,7 +336,15 @@ enum AppBuildDeployPipeline {
             guard fm.fileExists(atPath: fileURL.path) else {
                 throw CapabilityError.notFound("Could not find the built app file for '\(cleanName)'.")
             }
-            let data = try Data(contentsOf: fileURL)
+            // Verify the same selection we stage. Avoid a second, synchronous
+            // read on the UI thread. The deploy request still needs Data for
+            // build history and the regular phone-only delivery checks.
+            if isEmulator, let size = try fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               size > PreviewInstallPayload.maxBundleBytes {
+                throw CapabilityError.invalidArgument("Preview files cannot exceed 512 MiB.")
+            }
+            let data = try Data(contentsOf: fileURL, options: isEmulator ? .mappedIfSafe : [])
+            let verifiedDeviceBuild = try West3DPhoneBuild.verifiedProof(support: support, package: cleanName, bytes: data)
             _ = try validateProgram(
                 data,
                 name: cleanName,
@@ -460,20 +469,28 @@ enum AppBuildDeployPipeline {
                 // Preview reopens the workspace path. Check those bytes too.
                 context.expectedAppSHA256 = request.sourceBuild?.artifactSHA256
                 var bundlePath: String?
+                var bundleSHA256: Data?
                 var binaryPath: String?
                 var dataBase64: String?
-                if let url = request.binaryURL,
-                   (try? CapabilityPathValidator.validateReadableFile(
-                        at: url.path,
-                        maxBytes: 128 * 1024 * 1024,
-                        context: context.pathValidatorContext,
-                        label: "appBinary"
-                    )) != nil {
-                    if isVBDL {
-                        bundlePath = url.path
-                    } else {
-                        binaryPath = url.path
+                if isVBDL {
+                    // A bundle is never a base64 ELF/Python input. Check the bytes
+                    // selected by the UI against the descriptor opened by the installer.
+                    guard let url = request.binaryURL else {
+                        completion(false, "Installing a VBDL1 bundle in Preview requires a local file.")
+                        return
                     }
+                    bundlePath = url.path
+                    bundleSHA256 = await Task.detached(priority: .userInitiated) {
+                        Data(SHA256.hash(data: request.binaryData))
+                    }.value
+                } else if let url = request.binaryURL,
+                          (try? CapabilityPathValidator.validateReadableFile(
+                            at: url.path,
+                            maxBytes: 128 * 1024 * 1024,
+                            context: context.pathValidatorContext,
+                            label: "appBinary"
+                          )) != nil {
+                    binaryPath = url.path
                 } else {
                     dataBase64 = request.binaryData.base64EncodedString()
                 }
@@ -483,6 +500,7 @@ enum AppBuildDeployPipeline {
                     name: cleanName,
                     title: request.title,
                     bundlePath: bundlePath,
+                    bundleSHA256: bundleSHA256,
                     binaryPath: binaryPath,
                     dataBase64: dataBase64,
                     manifestPath: nil,

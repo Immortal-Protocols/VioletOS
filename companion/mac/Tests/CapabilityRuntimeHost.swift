@@ -19,6 +19,7 @@ enum CapabilityRuntimeHost {
     static func main() async throws {
         try testCatalogAndAudiences()
         try testPathValidator()
+        try testPreviewBundleInstall()
         try await testLiveControlServerAndConcurrencyStress()
         try testRAMInspectorOSStoreAndBuyVioletIsolation()
         print("CapabilityRuntimeHost: all tests passed")
@@ -522,6 +523,119 @@ enum CapabilityRuntimeHost {
         }
     }
 
+    // Drive the production file reader and transaction with a command sink, no running guest.
+    private static func testPreviewBundleInstall() throws {
+        let root = try makeTempDir(tag: "bundle")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let context = CapabilityPathValidator.Context(supportDirectory: root.appendingPathComponent("support"))
+        let url = root.appendingPathComponent("test.vbdl")
+        let input = AppInstallInput(name: "test", bundlePath: url.path)
+        let bytes = try EmulatorVBDL1.packSingleApp(name: "test", binaryData: Data("#!/bin/python3\n".utf8))
+        try bytes.write(to: url)
+
+        func open(_ request: AppInstallInput, streaming: Bool = true) throws -> PreviewInstallPayload {
+            guard let opened = try request.openPreviewBundle(context: context, streaming: streaming) else {
+                throw Failure(message: "Missing bundle")
+            }
+            return opened.payload
+        }
+        func rejected(_ request: AppInstallInput, streaming: Bool = true) -> Bool {
+            do { _ = try open(request, streaming: streaming); return false } catch { return true }
+        }
+        func result(_ status: Int32 = 0) -> ShmCmdResult {
+            ShmCmdResult(ok: status == 0, status: status, arg0: 0, arg1: 0, guestTimestampNs: 0,
+                         data: Data(), roundTripUs: 0)
+        }
+        typealias Ring = EmulatorShmRing
+        let legacy = try open(input, streaming: false)
+        guard case .bytes(let original) = legacy else { throw Failure(message: "Missing legacy fallback") }
+        try check(original == bytes, "Legacy fallback must preserve bytes")
+        var wrong = input
+        wrong.bundleSHA256 = Data(count: 32)
+        try check(rejected(wrong), "Reject a changed UI build")
+        wrong = input
+        wrong.binaryPath = url.path
+        try check(rejected(wrong), "Reject a separate binary identity for a bundle")
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: url)
+        try check(rejected(AppInstallInput(name: "test", bundlePath: link.path)), "Preserve path validation")
+
+        // Replace the directory entry after validation. Only the original descriptor may be read.
+        let pinned = try open(input)
+        try Data(repeating: 0, count: bytes.count).write(to: url, options: .atomic)
+        try check(rejected(input), "Reject invalid VBDL magic")
+        var received = Data()
+        var receipt = Data()
+        let success = pinned.install(name: "test", title: nil, rawELF: false, replace: true) { op, _, _, data, chunk in
+            if let chunk { received.append(chunk) }
+            if op == Ring.cmdInstallCommit { receipt = data }
+            return result()
+        }
+        try check(success.ok && received == bytes && receipt == Data(SHA256.hash(data: bytes)), "Pinned file and commit SHA")
+
+        for status: Int32 in [-28, -16] {
+            let problem = status == -28 ? "insufficient contiguous storage" : "install already in progress"
+            let reply = ShmCmdResult(ok: false, status: status, arg0: 0, arg1: 0, guestTimestampNs: 0,
+                                     data: try JSONSerialization.data(withJSONObject: ["error": problem]), roundTripUs: 0)
+            let diagnostic = PreviewAppStoreInventory.diagnoseInstallFailure(
+                name: "test", payloadBytes: bytes.count, result: reply, installedInventory: nil)
+            try check(diagnostic.isConflict && diagnostic.message.contains(problem),
+                      "Preserve guest preflight errors without an inventory query")
+        }
+
+        for mode in ["busy", "cancel", "reject", "truncate", "rewrite", "grow"] {
+            try bytes.write(to: url)
+            let source = try open(input)
+            let writer = try FileHandle(forWritingTo: url)
+            defer { try? writer.close() }
+            if mode == "truncate" { try writer.truncate(atOffset: 100) }
+            if mode == "rewrite" { try writer.seek(toOffset: 65536); try writer.write(contentsOf: Data([0])) }
+            if mode == "grow" { try writer.truncate(atOffset: UInt64(bytes.count + 1)) }
+            var sent: [UInt16] = []
+            var cancelled = false
+            let res = source.install(name: "test", title: nil, rawELF: false, replace: true,
+                                     cancelled: { cancelled }, progress: { _ in cancelled = mode == "cancel" }) {
+                op, _, _, _, _ in
+                sent.append(op)
+                if mode == "busy" && op == Ring.cmdInstallBegin { return result(-16) }
+                if mode == "reject" && op == Ring.cmdInstallChunk { return result(-5) }
+                return result()
+            }
+            try check(!res.ok && !sent.contains(Ring.cmdInstallCommit), "No commit after \(mode)")
+            try check(mode == "busy" ? sent == [Ring.cmdInstallBegin] : sent.last == Ring.cmdInstallAbort,
+                      "Abort only after accepted BEGIN for \(mode)")
+        }
+
+        // Sparse transport fixture, just over the former 128 MiB ceiling. The guest owns metadata validation.
+        let size = (128 << 20) + 65536
+        var header = Data(bytes.prefix(64))
+        for i in 0..<4 { header[44 + i] = UInt8(truncatingIfNeeded: size >> (8 * i)) }
+        try header.write(to: url)
+        try check(rejected(input), "Reject a declared size larger than the file")
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        try file.truncate(atOffset: UInt64(size))
+        try check(rejected(input, streaming: false), "No large legacy fallback")
+        let source = try open(input)
+        guard case .bundle = source else { throw Failure(message: "Expected a file-backed upload") }
+        var offset = 0
+        var committed = false
+        var progress = 0
+        let res = source.install(name: "test", title: nil, rawELF: false, replace: true,
+                                 progress: { progress = $0 }) { op, _, arg, data, chunk in
+            if op == Ring.cmdInstallBegin && arg != size { return result(-22) }
+            if let chunk {
+                guard arg == offset, chunk.count == 65536, progress == offset else { return result(-22) }
+                offset += chunk.count
+            }
+            if op == Ring.cmdInstallCommit { committed = arg == size && data == source.digest && progress == size }
+            return result()
+        }
+        try check(res.ok && offset == size && committed, "Large file must stream in order and commit the full digest")
+        try file.truncate(atOffset: (512 << 20) + 1)
+        try check(rejected(input), "Reject oversized VBDL")
+    }
+
     private static func testLiveControlServerAndConcurrencyStress() async throws {
         let root = try makeTempDir(tag: "srv")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -568,6 +682,23 @@ enum CapabilityRuntimeHost {
         let capsJSON = try JSONSerialization.jsonObject(with: okCaps.body) as? [String: Any]
         let capsArr = capsJSON?["capabilities"] as? [[String: Any]]
         try check(capsArr?.count == CapabilityID.allCases.count, "HTTP /v1/capabilities count mismatch")
+
+        // The HTTP controller forwards a path, never the bytes. The mock backend
+        // accepts any path that passes this first gate.
+        let largeFile = root.appendingPathComponent("local.vbdl")
+        try Data().write(to: largeFile)
+        let largeHandle = try FileHandle(forWritingTo: largeFile)
+        defer { try? largeHandle.close() }
+        func installStatus(_ key: String) throws -> Int {
+            try unixHTTP(socketPath: sockPath, method: "POST", path: "/v1/apps/install",
+                         headers: ["Authorization": "Bearer \(token)"],
+                         body: JSONSerialization.data(withJSONObject: ["name": "demo", key: largeFile.path])).status
+        }
+        try largeHandle.truncate(atOffset: 512 << 20)
+        try check(try installStatus("bundlePath") == 200, "Controller must accept a 512 MiB bundle path")
+        try check(try installStatus("binaryPath") == 413, "Binary path limit must remain unchanged")
+        try largeHandle.truncate(atOffset: (512 << 20) + 1)
+        try check(try installStatus("bundlePath") == 413, "Controller must reject an oversized bundle path")
 
         // Audience check via coordinator: .emulatorBuilder must NOT execute os.build_app or disk.reset.
         var builderBlocked = false

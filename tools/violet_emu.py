@@ -741,7 +741,11 @@ def cmd_ctl(args: argparse.Namespace) -> int:
                 payload["binaryPath"] = str(fp)
                 if args.manifest:
                     payload["manifestPath"] = str(Path(args.manifest).expanduser().resolve())
-            print(json.dumps(_ctl_json(sock_path, "POST", "/v1/apps/install", payload, auth_token=auth_token), indent=2))
+            # A large local bundle can take several minutes under software
+            # emulation. Do not time out and leave the result ambiguous.
+            timeout = 600.0 if "bundlePath" in payload and fp.stat().st_size > 128 << 20 else 120.0
+            print(json.dumps(_ctl_json(sock_path, "POST", "/v1/apps/install", payload,
+                                       timeout=timeout, auth_token=auth_token), indent=2))
             return 0
         if apps_sub == "hotswap":
             fp = Path(args.file).expanduser().resolve()
