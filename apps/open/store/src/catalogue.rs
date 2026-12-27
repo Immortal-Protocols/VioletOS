@@ -328,18 +328,43 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
     out
 }
 
-/// The entries a search shows: those whose name holds what is typed, the earlier it stands
-/// in the name the higher (`draw` in store.js); then those found by their identifier only.
+/// Prefer exact names and package IDs, then prefixes. Keep the earlier title matches first
+/// within the rest. A repository's description may include the app's public name even when
+/// its slug doesn't. Treat that as a search hint only, never as the title used to install it.
 pub fn narrowed<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
-    let q = query.trim().to_lowercase();
+    let q = query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     if q.is_empty() {
         return entries.iter().collect();
     }
-    let mut found: Vec<(usize, &Entry)> = entries
-        .iter()
-        .filter_map(|e| e.title.to_lowercase().find(&q).or_else(|| e.id.contains(&q).then_some(usize::MAX)).map(|at| (at, e)))
-        .collect();
-    found.sort_by_key(|(at, _)| *at);
+    // A single letter is useful for jumping to a name but matches almost every description.
+    let metadata = q.chars().nth(1).is_some();
+    let rank = |e: &Entry| {
+        let title = e.title.to_lowercase();
+        let id = e.id.to_ascii_lowercase();
+        if title == q || id == q {
+            return Some((0, 0));
+        }
+        if title.starts_with(&q) || id.starts_with(&q) {
+            return Some((1, 0));
+        }
+        if let Some(at) = title.find(&q) {
+            return Some((2, at));
+        }
+        if let Some(at) = id.find(&q) {
+            return Some((3, at));
+        }
+        if metadata {
+            let repo = e.from.as_deref().and_then(|s| s.strip_prefix("github.com/"));
+            for (i, field) in [e.maker.as_deref(), repo, e.line.as_deref()].into_iter().enumerate() {
+                if let Some(at) = field.and_then(|s| s.to_lowercase().find(&q)) {
+                    return Some((4 + i, at));
+                }
+            }
+        }
+        None
+    };
+    let mut found: Vec<_> = entries.iter().filter_map(|e| rank(e).map(|r| (r, e))).collect();
+    found.sort_by_key(|(rank, _)| *rank);
     found.into_iter().map(|(_, e)| e).collect()
 }
 
@@ -537,6 +562,34 @@ mod tests {
         assert_eq!(names("ca"), ["Camera", "Calendar"]);
         assert_eq!(names("e"), ["Weather", "Messages", "Camera", "Calendar", "Browser"]);
         assert!(names("tides").is_empty());
+    }
+
+    #[test]
+    fn search_finds_public_names_and_publishers_in_live_and_cached_listings() {
+        let repos = github::parse_search_json(br#"{"items":[
+            {"full_name":"Ada/sky","description":"Cloud Journal for VioletOS"},
+            {"full_name":"Cloud/coast","description":"A tide clock"},
+            {"full_name":"Sam/loudcloud"},
+            {"full_name":"Jo/cloud-cover"},
+            {"full_name":"Rae/cloud"}
+        ]}"#).unwrap();
+        for source in [&repos, &github::decode_cache(&github::encode_cache(&repos))] {
+            let all = build_with_remote("", "", source);
+            let search = |q: &str| shown(&all, q, MINE).0.into_iter().map(|e| e.id.as_str()).collect::<Vec<_>>();
+            assert_eq!(search("  CLOUD   journal "), ["sky"]);
+            assert_eq!(search("ada/sky"), ["sky"]);
+            assert!(search("github.com").is_empty(), "a shared host isn't a publisher");
+            assert_eq!(search("cloud"), ["cloud", "cloud-cover", "loudcloud", "coast", "sky"]);
+            assert_eq!(narrowed(&all, "Cloud Journal")[0].title, "Sky");
+        }
+    }
+
+    #[test]
+    fn an_exact_package_beats_a_title_prefix_even_under_a_different_display_name() {
+        let all = build("daybook\tDaybook\nday\tAgenda\n", "");
+        let hits = narrowed(&all, "DAY");
+        assert_eq!(hits[0].title, "Agenda");
+        assert_eq!(hits[1].title, "Daybook");
     }
 
     #[test]
