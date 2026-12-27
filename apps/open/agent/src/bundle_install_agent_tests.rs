@@ -212,7 +212,7 @@ fn bundle_send_legacy_and_overlay_switch_cannot_finish_a_stale_stream() {
     let raw = bundle(4096);
     a.on_json(begin(&raw, "req-old"));
     a.on_record(&wire(0, &raw[..512]));
-    a.on_json(json!({"t":"install","name":"timer","title":"Timer","size":4,"bytes":4,"request":"legacy","sha256":"none"}));
+    a.on_json(json!({"t":"install","name":"python","title":"Python","size":4,"bytes":4,"request":"legacy","sha256":"none"}));
     assert!(a.bundle_install.is_none());
     assert!(a.install.is_some());
     a.on_json(end("req-old"));

@@ -83,12 +83,17 @@ fn off(w: World) -> (Image, Persisted, TestDisk) {
 fn on(image: &Image, kept: &Persisted, seed: u64) -> World {
     World::boot_with(image.clone(), kept.clone(), seed)
 }
+fn bundled(body: &[u8]) -> Vec<u8> {
+    crate::open::bundle::encode("bin/app", "", &[("bin/app", 0o755, body)]).unwrap()
+}
 fn install(w: &mut World, store: &mut Store, name: &str, program: &[u8]) {
-    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = program.to_vec();
+    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = if appstore::is_package(program) { program.to_vec() } else { bundled(program) };
     store.install(&mut w.rt.fs, &mut Io, name, name, 7).unwrap_or_else(|e| panic!("{name}: {e}"));
 }
 fn app(w: &World, name: &str) -> Option<Vec<u8>> {
-    w.rt.fs.contents(&format!("/apps/{name}")).map(|b| b.to_vec())
+    let entry = w.rt.fs.resolve_app_entry(&format!("/apps/{name}"))?;
+    let file = w.rt.fs.bundle_file(entry)?;
+    appstore::read_bundle_slice(&mut Io, file, 0, file.len as usize)
 }
 fn sectors(disk: &TestDisk, first: usize, count: usize) -> Vec<u8> {
     disk.image()[first * 512..(first + count) * 512].to_vec()
@@ -220,7 +225,8 @@ fn an_app_store_an_earlier_build_wrote_is_taken_once_and_sealed() {
     let as_left = sectors(&disk, APPS, 8);
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
     assert_eq!(w.logged("installed apps: directory sealed (generation 4)"), 1, "{}", w.log());
-    assert_eq!(app(&w, "old"), Some(old.clone()));
+    assert_eq!(app(&w, "old"), None);
+    assert!(store.list().starts_with("old\t"));
     // A newer one it writes later (another branch's image on the phone) is
     // taken too, and sealed: an install by the earlier build after this one.
     install(&mut w, &mut store, "mine", &program("mine"));
@@ -232,7 +238,8 @@ fn an_app_store_an_earlier_build_wrote_is_taken_once_and_sealed() {
     assert!(Io.write(4000, &other) && Io.write(4, &copy1) && Io.flush());
     Store::load(&mut w.rt.fs, &mut Io);
     assert_eq!(w.logged("installed apps: directory sealed (generation 7)"), 1, "{}", w.log());
-    assert_eq!(app(&w, "later"), Some(other));
+    assert_eq!(app(&w, "later"), None);
+    assert_eq!(w.logged("installed apps: later needs reinstall as a bundle"), 1);
     let (image, kept, disk2) = off(w);
     // An untagged directory put back from before the seal is not taken again.
     put(&disk2, APPS, &as_left);
@@ -335,7 +342,7 @@ fn an_update_cut_before_its_directory_keeps_the_version_before() {
     install(&mut w, &mut store, "notes", &program("notes v1"));
     // An update writes the program, then the hash table, then the directory:
     // the third write fails. The table must not have gone over v1.
-    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = program("notes v2");
+    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = bundled(&program("notes v2"));
     assert_eq!(store.install(&mut w.rt.fs, &mut Cut::new(2, false), "notes", "notes", 7).err(), Some("directory write failed"));
     // A removal writes the table, then the directory.
     assert_eq!(store.remove(&mut w.rt.fs, &mut Cut::new(1, false), "keep").err(), Some("directory write failed"));
@@ -355,7 +362,7 @@ fn a_directory_written_but_not_yet_checked_is_taken_at_the_next_start() {
     let disk = crate::storage::disk().unwrap();
     let older = sectors(&disk, APPS, APP_SECTORS);
     // The update's directory is durable; the power goes before Storage is told.
-    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = program("notes v2");
+    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = bundled(&program("notes v2"));
     store.install(&mut w.rt.fs, &mut Cut::new(usize::MAX, true), "notes", "notes", 7).unwrap();
     let (image, kept, _) = off(w);
     let mut w = on(&image, &kept, 21);
@@ -471,7 +478,7 @@ fn a_sealed_ro_app_bundle_mounts_demand_reads_coexists_and_catches_tampering() {
         let end = (offset + 4096).min(raw.len());
         assert_eq!(store.push_bundle_chunk(&mut w.rt.fs, &mut Io, "browser", "Browser", offset as u32, &raw[offset..end], 0), Ok(false));
         if offset == 0 {
-            let side = program("side");
+            let side = bundled(&program("side"));
             let sum = crate::open::sha256(&side).iter().map(|b| format!("{b:02x}")).collect::<String>();
             *w.rt.fs.writable(&format!("/tmp/get-{sum}"), true, true, 0).unwrap() = side;
             assert_eq!(store.add_app(&mut w.rt.fs, &mut Io, "side", "Side", &sum, 0), Ok(true));
@@ -492,16 +499,17 @@ fn store_python_download_preserves_agent_staging_and_survives_restart() {
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
     let name = "py0123456789";
     let source = b"#!/bin/python3\nprint(123)\n";
-    let hash = crate::open::sha256(source).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let download = bundled(source);
+    let hash = crate::open::sha256(&download).iter().map(|b| format!("{b:02x}")).collect::<String>();
     let path = format!("/tmp/get-{hash}");
     let fs = &mut w.rt.fs;
     *fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = b"agent transfer".to_vec();
     *fs.writable(&path, true, true, 0).unwrap() = b"#!/bin/python3\nchanged".to_vec();
     assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &hash, 0), Err("download changed"));
-    *fs.writable(&path, true, true, 0).unwrap() = source.to_vec();
+    *fs.writable(&path, true, true, 0).unwrap() = download.clone();
     assert_eq!(store.add_app(fs, &mut Cut::new(1, false), name, "Tally", &hash, 0), Err("directory write failed"));
     assert!(store.entries.is_empty());
-    assert_eq!(fs.contents(&path), Some(source.as_slice()));
+    assert_eq!(fs.contents(&path), Some(download.as_slice()));
     assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &hash, 0), Ok(true));
     fs.unlink(&path, false).unwrap();
     assert_eq!(store.add_app(fs, &mut Io, name, "Tally", &hash, 0), Ok(false));
@@ -516,8 +524,9 @@ fn store_python_download_preserves_agent_staging_and_survives_restart() {
     *fs.writable(&format!("/tmp/get-{sum}"), true, true, 0).unwrap() = package.to_vec();
     assert!(store.add_app(fs, &mut Io, "runtime", "Runtime", &sum, 0).is_err());
     let native = program("native");
-    let sum = crate::open::sha256(&native).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    *fs.writable(&format!("/tmp/get-{sum}"), true, true, 0).unwrap() = native.clone();
+    let archived = bundled(&native);
+    let sum = crate::open::sha256(&archived).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    *fs.writable(&format!("/tmp/get-{sum}"), true, true, 0).unwrap() = archived;
     store.add_app(fs, &mut Io, "native", "Native", &sum, 0).unwrap();
     let (image, kept, _) = off(w);
     let mut w = on(&image, &kept, 2);
@@ -616,8 +625,8 @@ fn python_comes_back_after_a_restart_unpacked_before_the_other_programs_are_read
     assert_eq!(app(&w, "notes"), Some(notes));
     // Unpacking needs the heap's largest block (Python: 14 MB in one piece
     // on the phone), so the package is read first, though installed last,
-    // and every program is read into room reserved for all of it.
-    assert_eq!(io.read, ["package", "program"]);
+    // and no ordinary program is read into a standalone allocation.
+    assert_eq!(io.read, ["package"]);
     assert!(!io.grew);
     assert!(store.list().contains("python\t"));
 }
@@ -929,12 +938,20 @@ fn failed_store_replacement_keeps_home_cached_process_and_success_retires_it() {
     let mut w = phone();
     let mut store = Store::load(&mut w.rt.fs, &mut Io);
     install(&mut w, &mut store, "notes", &program("notes v1"));
+    // The host launch harness reads its simulated Storage from store.bundled.
+    // Populate it from the actual committed extent, including after replacement.
+    let sync = |w: &mut World| {
+        let entry = w.rt.fs.resolve_app_entry("/apps/notes").unwrap().to_owned();
+        let bytes = app(w, "notes").unwrap();
+        w.rt.store.bundled = vec![(entry, bytes)];
+    };
+    sync(&mut w);
     let old = w.open_app("notes");
     let pid = w.rt.apps[old].as_ref().unwrap().pid;
     w.front(w.rt.home);
     w.advance_secs(20);
     assert_eq!(w.state(old), crate::open::lifecycle::State::Frozen);
-    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = program("notes v2");
+    *w.rt.fs.writable(crate::open::policy::STAGED, true, true, 0).unwrap() = bundled(&program("notes v2"));
     let result = store.install(&mut w.rt.fs, &mut Cut::new(2, false), "notes", "notes", 7);
     assert_eq!(result.as_ref().err(), Some(&"directory write failed"));
     w.committed_replacement("notes", result.is_ok());
@@ -944,6 +961,7 @@ fn failed_store_replacement_keeps_home_cached_process_and_success_retires_it() {
     install(&mut w, &mut store, "notes", &program("notes v2"));
     w.committed_replacement("notes", true);
     assert!(w.rt.apps[old].is_none());
+    sync(&mut w);
     let new = w.open_app("notes");
     assert_ne!(w.rt.apps[new].as_ref().unwrap().pid, pid);
     assert_eq!(w.rt.apps[new].as_ref().unwrap().digest, crate::open::sha256(&program("notes v2")));

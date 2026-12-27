@@ -931,7 +931,7 @@ impl Agent {
         // pairing needs to be recorded by the installer.
         let python = installed_python_app(&violet::sys("installed"), |name| {
             let mut head = [0; b"#!/bin/python3\n".len()];
-            std::fs::File::open(format!("/apps/{name}")).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"#!/bin/python3\n"
+            std::fs::File::open(format!("/apps/{name}/bin/{name}")).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"#!/bin/python3\n"
         });
         if python {
             self.python_requested = Some(Instant::now());
@@ -1366,6 +1366,11 @@ impl Agent {
         let name = v["name"].as_str().unwrap_or("").to_string();
         let size = v["size"].as_u64().unwrap_or(0) as usize;
         let request = v["request"].as_str().map(String::from);
+        // Only support packages use the old buffered transport.
+        if !matches!(name.as_str(), "python" | "violetfont") {
+            self.send_json(json!({"t":"installed", "name":name, "request":request, "ok":false, "error":"app bundle required"}));
+            return;
+        }
         if !secure_name(&name) || size == 0 || size > 8 << 20 {
             self.send_json(json!({"t": "installed", "name": name, "request": request, "ok": false, "error": "bad name or size"}));
             return;
@@ -1487,26 +1492,17 @@ impl Agent {
         let staged = self.install_stage_path.clone();
         println!("agent: install {}: {} bytes arrived in {} ms over the {}", i.name, i.size, i.started.elapsed().as_millis(), if self.direct_up.is_some() { "direct path" } else { "relay" });
         let data = if i.deflate {
-            // Match the runtime’s VZ1 expansion limit. The transfer itself stays capped at 8 MiB.
+            // Bound decompression of support packages before checking their digest.
             miniz_oxide::inflate::decompress_to_vec_with_limit(&i.data, 16 << 20).unwrap_or_default()
         } else {
-            i.data.clone()
+            i.data
         };
         let digest = secure::hex(&secure::sha256(&[&data]));
-        // Compressed programs are kept compressed ("VZ1", the length, the DEFLATE):
-        // the Open Runtime runs the program and stores half the bytes.
-        let package = data.starts_with(b"VGZ1");
-        let stored = if i.deflate && !package {
-            let mut v = b"VZ1\0".to_vec();
-            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            v.extend_from_slice(&i.data);
-            v
-        } else {
-            data.clone()
-        };
         let r = if data.len() != i.bytes || digest != i.sha256 {
             format!("error the program arrived damaged ({} of {} bytes)", data.len(), i.bytes)
-        } else if let Err(e) = std::fs::write(&staged, &stored) {
+        } else if !data.starts_with(b"VGZ1") {
+            String::from("error expected a support package")
+        } else if let Err(e) = std::fs::write(&staged, &data) {
             let _ = std::fs::remove_file(&staged);
             format!("error {e}")
         } else {
@@ -1525,10 +1521,7 @@ impl Agent {
         let restart = ok && r.contains("after-restart");
         if restart {
             self.status = format!("{} is installed: restart the phone to use it", i.title);
-        } else if ok && package {
-            self.status = format!("{} is installed", i.title);
         } else if ok {
-            self.built = Some((i.name.clone(), i.title.clone()));
             self.status = format!("{} is installed", i.title);
         } else {
             self.status = format!("Could not install {}", i.title);
@@ -4353,58 +4346,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn phone_auto_apps_on_installs_automatically_and_off_shows_approval() {
+    fn phone_refuses_standalone_apps_and_preserves_approval_for_bundles() {
         use serde_json::json;
-        use std::sync::{Arc, Mutex};
-
-        // autoApps ON: Mac sends direct "install" for an eligible ordinary app -> installs automatically with no approval card.
-        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
-        let stage_path = std::env::temp_dir()
-            .join(format!("agent-auto-app-{}.stage", std::process::id()))
-            .display()
-            .to_string();
-        a.install_stage_path = stage_path.clone();
-        let installed_cmd = Arc::new(Mutex::new(String::new()));
-        let installed_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
-        {
-            let installed_cmd = installed_cmd.clone();
-            let installed_bytes = installed_bytes.clone();
-            let stage_path = stage_path.clone();
-            a.sys_hook = Box::new(move |cmd| {
-                if cmd.starts_with("install ") {
-                    *installed_cmd.lock().unwrap() = cmd.to_string();
-                    *installed_bytes.lock().unwrap() = std::fs::read(&stage_path).unwrap_or_default();
-                    String::from("ok\n")
-                } else {
-                    String::from("ok\n")
-                }
-            });
-        }
-        let payload = b"#!/bin/python3\nprint('hi')\n".to_vec();
-        let sha_hex = crate::secure::hex(&crate::secure::sha256(&[&payload]));
-        a.on_json(json!({
-            "t": "install",
-            "name": "timer",
-            "title": "Timer",
-            "size": payload.len(),
-            "bytes": payload.len(),
-            "sha256": sha_hex,
-            "request": "req-auto-1"
-        }));
-        assert!(a.staged_offer.is_none(), "autoApps ON must not create an approval card");
-        assert!(a.offer_pub.is_none(), "autoApps ON must not publish agent.offer");
-        let mut rec = Vec::with_capacity(5 + payload.len());
-        rec.push(0x30);
-        rec.extend_from_slice(&0u32.to_le_bytes());
-        rec.extend_from_slice(&payload);
-        a.on_record(&rec);
-        a.on_json(json!({"t": "install_end"}));
-        assert_eq!(*installed_cmd.lock().unwrap(), "install timer Timer");
-        assert_eq!(*installed_bytes.lock().unwrap(), payload);
-        assert!(a.staged_offer.is_none());
-        let msgs = drain_json(&rx, &mut mac_s);
-        assert!(msgs.iter().any(|m| m["t"] == "installed" && m["name"] == "timer" && m["ok"] == true && m["request"] == "req-auto-1"));
-        let _ = std::fs::remove_file(&stage_path);
+        let (mut a, rx, mut mac, _, _, _) = connected_agent();
+        a.on_json(json!({"t":"install", "name":"timer", "size":64, "request":"old"}));
+        assert!(a.install.is_none());
+        assert!(drain_json(&rx, &mut mac).iter().any(|m| m["t"] == "installed" && m["ok"] == false
+            && m["request"] == "old" && m["error"] == "app bundle required"));
 
         // autoApps OFF: Mac sends staged_offer -> phone shows approval card and waits for offer_accept.
         let (mut b, rx2, mut mac_s2, _, _, _) = connected_agent();
@@ -4424,14 +4372,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn compressed_install_obeys_runtime_expansion_limit() {
+    fn compressed_support_package_obeys_expansion_limit() {
         use serde_json::json;
         let (mut a, rx, mut mac, _, _, _) = connected_agent();
         a.sys_hook = Box::new(|_| "ok".into());
         for len in [16 << 20, (16 << 20) + 1] {
-            let raw = vec![42u8; len];
+            let mut raw = vec![42u8; len];
+            raw[..4].copy_from_slice(b"VGZ1");
             let wire = miniz_oxide::deflate::compress_to_vec(&raw, 1);
-            a.on_json(json!({"t":"install", "name":"timer", "title":"Timer", "encoding":"deflate",
+            a.on_json(json!({"t":"install", "name":"python", "title":"Python", "encoding":"deflate",
                 "size":wire.len(), "bytes":len, "sha256":secure::hex(&secure::sha256(&[&raw]))}));
             a.install.as_mut().unwrap().data = wire;
             a.on_json(json!({"t":"install_end"}));

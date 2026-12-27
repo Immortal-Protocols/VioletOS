@@ -599,9 +599,21 @@ impl Store {
                 store.entries.push(e);
                 continue;
             }
-            // Reserved whole: read into a growing vector, a 5 MB package
-            // leaves the blocks it outgrew between it and the free space,
-            // and the block its unpacking needs is no longer there.
+            // Reserve old app extents so Settings can remove them or a bundle
+            // can replace them. Never mount a legacy executable or inflate it.
+            if !is_package(&head) {
+                let mut e = e;
+                if !tagged {
+                    let Some((digest, crc)) = hash_extent(m, e.first, e.len) else { continue };
+                    if crc != e.crc { continue; }
+                    e.hash = digest;
+                }
+                kept.push(e.clone());
+                log!("installed apps: {} needs reinstall as a bundle", e.name);
+                store.entries.push(e);
+                continue;
+            }
+            // System packages (e.g. the Python runtime) are not apps.
             let mut data = Vec::new();
             if data.try_reserve_exact(sectors as usize * 512).is_err() {
                 log!("installed apps: not enough memory to read {}", e.name);
@@ -626,32 +638,14 @@ impl Store {
                 e.hash = super::sha256(&data);
             }
             kept.push(e.clone());
-            if is_package(&data) {
-                match unpack(fs, &data) {
-                    Ok(n) => log!("installed apps: package {} ({} files)", e.name, n),
-                    Err(why) => {
-                        log!("installed apps: package {}: {}", e.name, why);
-                        continue;
-                    }
-                }
-                e.package = true;
-            } else {
-                let decoded = if is_compressed(&data) { expand(&data) } else { Ok(data) };
-                let program = match decoded {
-                    Ok(p) => p,
-                    Err(why) => {
-                        log!("installed apps: {}: {}", e.name, why);
-                        continue;
-                    }
-                };
-                // Its manifest goes to the policy (manifest.rs); /apps/NAME is the program.
-                let (manifest, program) = unwrap_manifest(program);
-                e.manifest = manifest;
-                let path = app_path(&e.name);
-                if let Some(f) = fs.writable(&path, true, true, 0) {
-                    *f = program;
+            match unpack(fs, &data) {
+                Ok(n) => log!("installed apps: package {} ({} files)", e.name, n),
+                Err(why) => {
+                    log!("installed apps: package {}: {}", e.name, why);
+                    continue;
                 }
             }
+            e.package = true;
             store.entries.push(e);
         }
         for mut e in protected {
@@ -707,7 +701,7 @@ impl Store {
         if let Some(img) = fs.image_contents(TITLES).and_then(|d| core::str::from_utf8(d).ok()) {
             push_from(img, &mut text, true);
         }
-        for e in self.entries.iter().filter(|e| !e.package) {
+        for e in self.entries.iter().filter(|e| e.bundle && !e.package) {
             if !text.is_empty() {
                 text.push('\n');
             }
@@ -794,7 +788,7 @@ impl Store {
         self.commit_program(fs, m, name, title, time, &mut data, None)
     }
 
-    /// Persist a raw program (ELF or `#!` script) directly from a staged byte buffer
+    /// Persist a bundle or system package directly from a staged byte buffer
     /// into the app store on `userdata` and mount it at `/apps/<name>`.
     pub fn install_bytes(
         &mut self,
@@ -855,7 +849,7 @@ impl Store {
             if entry.package {
                 return Err("cannot replace package");
             }
-            if entry.hash == hash && !entry.bundle {
+            if entry.bundle && entry.hash == hash {
                 return Ok(false);
             }
             if !allow_replace {
@@ -930,8 +924,8 @@ impl Store {
         } else {
             None
         };
-        let program = if bundle {
-            None
+        let (manifest, entrypoint) = if let Some(meta) = &bundle_meta {
+            (meta.manifest.clone(), meta.entrypoint.clone())
         } else if package {
             // Unpacked first: a package that does not unpack is never stored. One
             // that replaces a package but finds no room to unpack is stored if its
@@ -941,23 +935,9 @@ impl Store {
                 Err(NO_MEMORY) if replaces_package && package_whole(data) => after_restart = true,
                 Err(why) => return Err(why),
             }
-            None
-        } else if is_compressed(data) {
-            Some(expand(data)?)
+            (String::new(), String::new())
         } else {
-            None
-        };
-        // A damaged manifest is refused here, before anything is stored.
-        let (manifest, entrypoint, program_len) = if let Some(meta) = &bundle_meta {
-            (meta.manifest.clone(), meta.entrypoint.clone(), 0)
-        } else if package {
-            (String::new(), String::new(), 0)
-        } else {
-            let (manifest, body) = super::policy::envelope(program.as_deref().unwrap_or(data));
-            if manifest == Some("") && body.is_empty() {
-                return Err("damaged manifest");
-            }
-            (String::from(manifest.unwrap_or("")), String::new(), body.len())
+            return Err("app bundle required");
         };
         if !m.write(first, data) || !m.flush() {
             return Err("write failed");
@@ -975,20 +955,8 @@ impl Store {
         if let Some(meta) = bundle_meta {
             let _ = fs.unlink(&path, false);
             mount_bundle(fs, name, first, &meta, data.get(..seal_end).unwrap_or(&[]));
-        } else if package {
-            if replacing_bundle {
-                unmount_bundle(fs, name);
-            }
-            let _ = fs.unlink(&path, false);
-        } else {
-            if replacing_bundle {
-                unmount_bundle(fs, name);
-            }
-            if let Some(file) = fs.writable(&path, true, true, time) {
-                *file = program.unwrap_or_else(|| core::mem::take(data));
-                file.truncate(program_len);
-                file.shrink_to_fit();
-            }
+        } else if replacing_bundle {
+            unmount_bundle(fs, name);
         }
         self.titles(fs, None);
         Ok((bytes, after_restart))
@@ -1776,31 +1744,6 @@ pub fn read_bundle_slice(
         sec_done += n;
     }
     Some(out)
-}
-
-pub fn is_compressed(data: &[u8]) -> bool {
-    data.len() > 8 && &data[..4] == b"VZ1\0"
-}
-
-/// Inflate a stored VZ1 program.
-fn expand(data: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let len = word(data, 4) as usize;
-    if len > MAX_PROGRAM * 2 {
-        return Err("compressed program too large");
-    }
-    let mut out = Vec::new();
-    out.try_reserve_exact(len).map_err(|_| "not enough memory to expand program")?;
-    out.resize(len, 0);
-    let n = super::inflate::inflate_into(&data[8..], &mut out)?;
-    if n != len {
-        return Err("compressed program damaged");
-    }
-    Ok(out)
-}
-
-/// Split an Agent-built program's manifest off it (policy.rs `split_manifest`, host-tested).
-fn unwrap_manifest(program: Vec<u8>) -> (String, Vec<u8>) {
-    super::policy::split_manifest(program)
 }
 
 pub fn is_package(data: &[u8]) -> bool {
