@@ -726,15 +726,19 @@ print(json.dumps({"ok": True, "path": str(out_path), "bytes": len(data), "arch":
                 done(false, error.localizedDescription)
                 return
             }
+            // Carry only the checked chat draft across the queue hop.
+            let origin = HandsetInstallOrigin.current.flatMap { $0.draft == nil ? nil : $0 }
             DispatchQueue.main.async {
-                PromotionService.$acceptedOffer.withValue(promotion) {
-                    host.sendAppToPhysicalViolet(
-                        name: promotion.targetName,
-                        title: promotion.title,
-                        fileURL: fileURL,
-                        fromWorkspace: workspaceURL,
-                        done: done
-                    )
+                HandsetInstallOrigin.$current.withValue(origin) {
+                    PromotionService.$acceptedOffer.withValue(promotion) {
+                        host.sendAppToPhysicalViolet(
+                            name: promotion.targetName,
+                            title: promotion.title,
+                            fileURL: fileURL,
+                            fromWorkspace: workspaceURL,
+                            done: done
+                        )
+                    }
                 }
             }
 

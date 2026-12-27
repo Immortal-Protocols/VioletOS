@@ -32,13 +32,30 @@ extension PreviewToolBuild {
                     artifactSHA256: receipt.artifactSHA256, workspace: workspace, artifact: artifact)
     }
 
-    /// The staged draft sends a binary without its original tool result.
-    /// Pin only the live chat delivery that owns this exact Preview artifact.
-    static func sendingPromotion(cards: [ChatFile.Card], package: String, artifactPath: String,
-                                 digest: String, device: String, origin: HandsetInstallOrigin?,
-                                 support: URL, history: BuildCardHistory) -> UUID? {
+    /// Bind Preview's retained copy to the original build before crossing the promotion callback.
+    func promoting(_ draft: StagedPromotion, bytes: Data?, device: String,
+                   origin: HandsetInstallOrigin?) -> HandsetInstallOrigin? {
+        guard var origin, origin.phoneKey == device, origin.name == package,
+              case let .chat(card, _, _, project, revision) = origin.owner,
+              UUID(uuidString: card) == buildID, project == projectID.uuidString, revision == checkpoint,
+              let path = draft.artifactPath, matches(package: draft.targetName, bytes: bytes) else { return nil }
+        origin.draft = .init(id: draft.id, revision: draft.revision, localSeq: draft.localSeq,
+            path: URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path,
+            built: artifact.standardizedFileURL.path, digest: artifactSHA256)
+        return origin
+    }
+
+    static func sendingPromotion(cards: [ChatFile.Card], confirmation: PromotionService.AppInstallConfirmation,
+                                 origin: HandsetInstallOrigin?, support: URL, history: BuildCardHistory) -> UUID? {
+        let package = confirmation.name, device = confirmation.phoneKey, digest = confirmation.sha256
+        if let draft = origin?.draft {
+            guard draft.id == confirmation.id, draft.revision == confirmation.revision,
+                  draft.localSeq == confirmation.localSeq, draft.path == confirmation.artifactPath,
+                  draft.digest == digest, confirmation.chatOffer == nil else { return nil }
+        }
+        let built = origin?.draft?.built ?? confirmation.artifactPath
         let candidates = cards.filter {
-            $0.name == package && $0.built == artifactPath && $0.brief == "" && !$0.system &&
+            $0.name == package && $0.built == built && $0.brief == "" && !$0.system &&
             $0.preview == .installed && $0.handset == .installing
         }
         guard candidates.count == 1, let card = candidates.first, let id = UUID(uuidString: card.id),

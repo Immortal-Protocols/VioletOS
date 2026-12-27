@@ -5701,8 +5701,11 @@ final class AgentModel: ObservableObject {
                   let chat = host.chatStore.current else { return nil }
             let history = BuildCardHistory(support: host.support, workspace: AgentIsolation.macBuildsDirectory(support: host.support),
                                            gitExecutable: BuildCardHistory.bundledGit())
-            return PreviewToolBuild.sendingPromotion(cards: chat.cards, package: name, artifactPath: draft.artifactPath,
-                digest: draft.sha256, device: draft.phoneKey, origin: origin, support: host.support, history: history)
+            return PreviewToolBuild.sendingPromotion(cards: chat.cards, confirmation: draft,
+                origin: origin, support: host.support, history: history)
+        }
+        if origin?.draft != nil, promotedBuild == nil {
+            return done(false, "The Preview draft no longer matches this install. Build again.")
         }
         let started = Date()
         if let at = requestAt { timing["install_called_s"] = round(started.timeIntervalSince(at) * 10) / 10 }
@@ -5762,6 +5765,9 @@ final class AgentModel: ObservableObject {
             guard let self, delivery == nil || (self.missionDelivery?.token == delivery && self.online) else { return }
             guard VoiceAppEdit.canTransfer(builderID, active: self.building?.id, cancelled: self.building?.cancelled) else {
                 return done(false, "The build stopped before the app was sent.")
+            }
+            if origin?.draft != nil, self.phone?.key != installPeer {
+                return done(false, "The selected phone changed before installation.")
             }
             self.send(name: name, title: title, data: data, timeout: 90, request: delivery, origin: origin, draft: previewDraft,
                       verifiedDeviceBuild: deviceProof) { ok, error in
