@@ -185,7 +185,7 @@ def assemble_app(
         if emulator_cache is None or emulator_image_dir is None or not (emulator_image_dir / "qemu64.json").is_file():
             raise SystemExit(
                 f"ERROR: Missing bundled emulator image ({emulator_image_dir}/qemu64.json). "
-                "Run 'make qemu-image' or set VIOLET_EMULATOR_IMAGE_DIR (or pass VIOLET_BUNDLE_EMULATOR=0 to opt out)."
+                "Run 'make mac-emulator-image' or set VIOLET_EMULATOR_IMAGE_DIR (or pass VIOLET_BUNDLE_EMULATOR=0 to opt out)."
             )
         bundle_emulator.bundle_emulator(
             out_app,
