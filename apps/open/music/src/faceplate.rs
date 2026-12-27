@@ -1301,6 +1301,7 @@ impl Music {
                         if down.moved && down.drag == Drag::Edge(list) {
                             // the page follows the finger one to one; leftward it resists
                             let v = down.from + dx - down.ox;
+                            fp::back::detent(self.carry.value, v, W);
                             self.carry.set(if v < 0. { rubberband(v, W) } else { v });
                             self.carry_right = true;
                         }
@@ -1384,10 +1385,9 @@ impl Music {
                         Drag::Edge(_) => {
                             let at = self.carry.value;
                             // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
-                            let (leaves, thrown) = fp::back::release(&down.trail, at / W, W);
+                            let (leaves, thrown) = fp::back::finish(&down.trail, at / W, W);
                             if leaves {
                                 self.thrown = (thrown.max(0.), at.max(0.));
-                                fp::feel::haptic("tick");
                                 asked.push(Action::Back);
                             } else {
                                 self.carry.release(0., true, vx, now);
