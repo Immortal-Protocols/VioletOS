@@ -639,7 +639,7 @@ class StoppedCodexTests(unittest.TestCase):
         self.assertEqual(self.history(), [(True, edit), (False, "Which colors?")])
         submitted, = self.codex.calls("turn/start")
         self.assertIn("Rainbows.", submitted["input"][0]["text"])
-        self.assertEqual(c.bridge.sent, [("build", {"task": 1, "request": request})])
+        self.assertEqual(c.bridge.sent, [("build", {"task": 1, "request": request, "phone_turn": 1})])
         local.tool_executor.assert_not_called()
 
     def test_a_message_that_was_not_sent_is_not_in_the_chat_so_far(self):

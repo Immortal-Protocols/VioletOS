@@ -64,6 +64,13 @@ enum MacChatHost {
             let file = authored.appendingPathComponent(entry)
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data("source".utf8).write(to: file)
+            if name == "nativerust" {
+                same(MacChat.toolSourceWorkspace(name: name, authored: authored, installed: installed), installed,
+                     "a Cargo manifest without a Rust entry point is not authored source")
+                let main = file.deletingLastPathComponent().appendingPathComponent("src/main.rs")
+                try FileManager.default.createDirectory(at: main.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("fn main() {}".utf8).write(to: main)
+            }
             same(MacChat.toolSourceWorkspace(name: name, authored: authored, installed: installed), authored,
                  "tool build retains authored \(name) source even when installed elsewhere")
         }

@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -63,6 +64,14 @@ def _make_minimal_app(root: Path) -> Path:
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
     (app / "Contents" / "Helpers").mkdir()
     _compile_macho(app / "Contents" / "Helpers" / "node")  # the scan requires the bundled Node
+    _compile_macho(app / "Contents" / "Helpers" / "git")
+    # Synthetic Git payload; the scan test supplies its expected source hashes.
+    source = res / smb.bundle_git.SOURCE_DIR
+    source.mkdir()
+    (source / "COPYING").write_text("synthetic Git license\n", encoding="utf-8")
+    with tarfile.open(source / smb.bundle_git.ARCHIVE, "w:xz") as archive:
+        archive.add(source / "COPYING", arcname=f"git-{smb.bundle_git.VERSION}/COPYING")
+    shutil.copyfile(smb.bundle_git.RECIPE, source / smb.bundle_git.RECIPE.name)
     return app
 
 
@@ -400,16 +409,22 @@ class BundleToolchainTests(unittest.TestCase):
             self.assertTrue(rep_tc["passed"], rep_tc["problems"])
 
             # Verify scan_macos_bundle accepts the split-bundled app cleanly
-            scan_rep = smb.scan_bundle(
-                app,
-                expected_bundle_id="com.immortal.violet.agent",
-                expected_arch="arm64",
-                team_id="3UGCLFLDJ6",
-                verify_signed=False,
-                allow_resource_macho=False,
-                extra_forbidden_terms=[],
-            )
-            self.assertTrue(scan_rep["passed"], scan_rep["problems"])
+            source = app / "Contents/Resources" / smb.bundle_git.SOURCE_DIR
+            with mock.patch.object(smb.bundle_git, "SHA256", mbu.sha256_file(source / smb.bundle_git.ARCHIVE)), \
+                 mock.patch.object(smb.bundle_git, "LICENSE_SHA256", mbu.sha256_file(source / "COPYING")):
+                scan_rep = smb.scan_bundle(
+                    app,
+                    expected_bundle_id="com.immortal.violet.agent",
+                    expected_arch="arm64",
+                    team_id="3UGCLFLDJ6",
+                    verify_signed=False,
+                    allow_resource_macho=False,
+                    extra_forbidden_terms=[],
+                )
+                self.assertTrue(scan_rep["passed"], scan_rep["problems"])
+                (source / "COPYING").write_text("tampered\n", encoding="utf-8")
+                self.assertEqual(smb.bundle_git.verify_sources(app / "Contents"),
+                                 ["Missing or incorrect Git source file: COPYING"])
 
             # Mutating a manifest-tracked file breaks verify_toolchain
             (res_tc / "THIRD_PARTY_TOOLCHAIN_NOTICES.txt").write_text("tampered\n", encoding="utf-8")

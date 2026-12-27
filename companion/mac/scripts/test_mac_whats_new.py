@@ -192,6 +192,7 @@ class MacWhatsNewTests(unittest.TestCase):
                       shield_stage=self.build,emulator_cache=None,emulator_image_dir=None,
                       bundle_emulator_flag=False,bundle_toolchain_flag=False,skip_codesign=True)
         with ExitStack() as stack:
+            git_bundle = stack.enter_context(mock.patch.object(assembly.bundle_git,'bundle'))
             stack.enter_context(mock.patch.object(assembly.companion_accounts,'bundle'))
             stack.enter_context(mock.patch.object(assembly.shield_models,'bundle_assets',return_value=0))
             stack.enter_context(mock.patch.object(assembly.bundle_runtime,'bundle_runtime'))
@@ -200,6 +201,7 @@ class MacWhatsNewTests(unittest.TestCase):
             stack.enter_context(mock.patch.dict(wn.os.environ,{'VIOLET_MAC_WHATS_NEW_BASELINE':str(self.receipt),'VIOLET_MAC_WHATS_NEW_NOTES':str(override)}))
             stack.enter_context(mock.patch.object(wn,'run_llm_cli',side_effect=AssertionError('must remain offline')))
             assembly.assemble_app(**kwargs)
+            git_bundle.assert_called_once_with(output.resolve() / 'Contents', self.build, False)
             self.assertEqual(wn.read_bundle(output,source=self.source),self.notes)
             override.write_text('{"invalid":true}')
             with self.assertRaisesRegex(ValueError,'Stale or invalid'):

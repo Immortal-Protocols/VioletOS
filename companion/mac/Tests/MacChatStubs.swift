@@ -48,6 +48,8 @@ final class AppDelegate {
     static let shared = AppDelegate()
     static var home = URL(fileURLWithPath: "/nonexistent")
 
+    var isLocalOnlyMode = false
+    var macLocalChatGate = MacLocalChatGate.composer(install: nil, inkling: .ready)
     let modelChoices = ModelChoices(defaults: MemoryDefaults())
     let onboarding = Onboarding()
     let buildServices = Services()
@@ -160,6 +162,17 @@ final class Dictation: ObservableObject {
 
 // The real installer and draft queue are exercised by PromotionServiceHost.
 enum PromotionService {
+    struct AppInstallConfirmation: Sendable {
+        let id: String
+        let revision: Int
+        let localSeq: Int
+        let name: String
+        let phoneKey: String
+        let artifactPath: String
+        let bytes: Int
+        let sha256: String
+        var chatOffer: InstallEvidence.Identity?
+    }
     struct InstallEvidence: Sendable {
         @TaskLocal static var current: InstallEvidence?
         struct Identity: Sendable { let card, attempt, owner, project, revision, package, phone: String }
