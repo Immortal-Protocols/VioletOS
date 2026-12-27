@@ -76,8 +76,9 @@ pub struct Entry {
     pub maker: Option<String>,
     /// A line about it.
     pub line: Option<String>,
-    /// What of the phone it may use, in the manifest's words (`caps:`).
-    pub uses: Vec<String>,
+    /// None when details are unavailable. An empty list means the manifest
+    /// explicitly declared `caps:` with no capabilities.
+    pub uses: Option<Vec<String>>,
     /// Where it comes from.
     pub from: Option<String>,
     /// (8 Dec, Studio) How often it was fetched: the design's stand-in figure (extra.js
@@ -144,26 +145,36 @@ const KNOWN: &[Known] = &[
     Known { title: "Scorekeeper", picture: "scorekeeper", ids: &["scorekeeper"], kind: Kind::Tools, maker: WONDERDAWG, line: "The score of a game at the table, for up to six.", uses: &[], from: None, fetched: 3020 },
 ];
 
-/// What an application of the image may use: the `caps:` of its block in `/apps/.manifests`
-/// ("@NAME", then its checked manifest lines; tools/build_initfs.py `pack_manifests`). None
-/// when the image has no manifest for it (an application that is not here, or one the agent
-/// built, whose manifest travels inside its program).
+/// The image app's own section of `/apps/.manifests`. An app can have a
+/// section (for example, for shared data) without declaring capabilities.
 pub fn caps_of(manifests: &str, id: &str) -> Option<Vec<String>> {
-    let mut caps: Option<Vec<String>> = None;
-    let mut mine = false;
-    for line in manifests.lines() {
-        if let Some(name) = line.strip_prefix('@') {
-            mine = name.trim() == id;
-            if mine {
-                caps.get_or_insert_with(Vec::new);
-            }
-        } else if let (true, Some(list)) = (mine, caps.as_mut()) {
-            if let Some(words) = line.split('#').next().unwrap_or("").trim().strip_prefix("caps:") {
-                list.extend(words.replace(',', " ").split_whitespace().map(String::from));
-            }
+    let mut lines = manifests.lines();
+    lines.find(|line| line.trim_end().strip_prefix('@') == Some(id))?;
+    declared_caps(lines.take_while(|line| !line.starts_with('@')))
+}
+
+/// Match the manifest grammar in system/sentinel/decide.rs, including
+/// multiple caps lines. Keep unfamiliar names visible as declarations.
+fn declared_caps<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Vec<String>> {
+    let mut caps = None;
+    for line in lines {
+        let line = line.split('#').next().unwrap_or_default();
+        let Some((key, words)) = line.split_once(':') else { continue };
+        if key.trim() == "caps" {
+            let list = caps.get_or_insert_with(Vec::new);
+            let names = words.split(|c: char| c.is_whitespace() || c == ',');
+            list.extend(names.filter(|w| !w.is_empty()).map(String::from));
         }
     }
     caps
+}
+
+pub fn permission_label(uses: Option<&[String]>) -> &'static str {
+    match uses {
+        None => "Permission details unavailable",
+        Some([]) => "No permissions declared",
+        Some(_) => "May request",
+    }
 }
 
 /// Whether `/apps/.manifests` declares an `@id` section for a built-in image app.
@@ -214,7 +225,7 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
             continue;
         }
         if !here.iter().any(|e| e.id == id) {
-            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None, fetched: 0, made: None, built_in: false, installed_bytes: None, removable: false });
+            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: None, from: None, fetched: 0, made: None, built_in: false, installed_bytes: None, removable: false });
         }
     }
     here.sort_by_key(|e| e.title.to_lowercase());
@@ -240,7 +251,7 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
             kind: None,
             maker: None,
             line: None,
-            uses: Vec::new(),
+            uses: None,
             from: None,
             fetched: 0,
             made: None,
@@ -254,11 +265,15 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
         entry.kind = Some(k.kind);
         entry.maker = Some(k.maker.into());
         entry.line = Some(k.line.into());
-        entry.uses = k.uses.iter().map(|u| u.to_string()).collect();
         entry.from = k
             .from
             .map(String::from)
             .or_else(|| r_idx.map(|i| format!("github.com/{}", remote[i].full_name)));
+        // Catalogue hints apply only to local suggestions. They cannot
+        // describe a publisher's release or establish an empty declaration.
+        if !entry.installed && entry.from.is_none() && !k.uses.is_empty() {
+            entry.uses = Some(k.uses.iter().map(|u| u.to_string()).collect());
+        }
         entry.fetched = k.fetched;
         out.push(entry);
     }
@@ -288,7 +303,7 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
             kind: None,
             maker: None,
             line: None,
-            uses: Vec::new(),
+            uses: None,
             from: None,
             fetched: 0,
             made: None,
@@ -321,9 +336,7 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
         entry.built_in = built_in;
         entry.installed_bytes = installed_sizes.get(&entry.id).copied();
         entry.removable = !built_in && entry.installed_bytes.is_some();
-        if let Some(caps) = caps_of(manifests, &entry.id) {
-            entry.uses = caps;
-        }
+        entry.uses = caps_of(manifests, &entry.id);
     }
     out
 }
@@ -497,12 +510,29 @@ mod tests {
         assert_eq!(caps_of(MANIFESTS, "notes"), Some(vec![]));
         assert_eq!(caps_of(MANIFESTS, "weather"), None);
         let all = build(HOME, MANIFESTS);
-        assert_eq!(all.iter().find(|e| e.id == "music").unwrap().uses, ["net", "audio-out"]);
-        assert_eq!(all[0].uses, ["net", "location"], "not here: the catalogue's word");
+        assert_eq!(all.iter().find(|e| e.id == "music").unwrap().uses.as_ref().unwrap(), &["net", "audio-out"]);
+        assert_eq!(all[0].uses.as_ref().unwrap(), &["net", "location"], "not here: the catalogue's word");
         assert_eq!(use_row("net"), ("wifi", "The network".to_string()));
         assert_eq!(use_row("mic"), ("mic", "The microphone".to_string()));
         assert_eq!(use_row("audio-out"), ("volume", "The loudspeaker".to_string()));
         assert_eq!(use_row("bluetooth"), ("info", "bluetooth".to_string()));
+    }
+
+    #[test]
+    fn permission_labels_follow_the_current_declaration_only() {
+        let home = "weather\tWeather\n";
+        let weather = |manifest| build(home, manifest).into_iter().find(|e| e.id == "weather").unwrap().uses;
+        let selected = weather("@weather\ncaps: net, location # note\ncaps : audio-out\n");
+        assert_eq!(permission_label(selected.as_deref()), "May request");
+        assert_eq!(selected.unwrap(), ["net", "location", "audio-out"]);
+        let empty = weather("@weather\ncaps: # none\n@other\ncaps: net\n");
+        assert_eq!(permission_label(empty.as_deref()), "No permissions declared");
+        for manifest in ["", "@weather\ndata: files\n@other\ncaps: net\n", "@weather\n# caps:\n"] {
+            assert_eq!(permission_label(weather(manifest).as_deref()), "Permission details unavailable");
+        }
+        let suggestions = build("", "");
+        assert!(suggestions.iter().find(|e| e.id == "calendar").unwrap().uses.is_none());
+        assert!(suggestions.iter().find(|e| e.id == "camera").unwrap().uses.is_none());
     }
 
     #[test]
@@ -619,6 +649,9 @@ mod tests {
         let wifi = all.iter().find(|e| e.key == "wifispeed").unwrap();
         assert!(!wifi.installed);
         assert_eq!(wifi.kind, Some(Kind::Tools));
+        for entry in [hypernova, kino, wifi] {
+            assert_eq!(permission_label(entry.uses.as_deref()), "Permission details unavailable");
+        }
     }
 
     #[test]
@@ -648,6 +681,6 @@ mod tests {
         let messages = all.iter().find(|e| e.key == "messages").unwrap();
         assert_eq!(messages.id, "bitchat");
         assert!(messages.installed && messages.built_in && !messages.removable);
-        assert_eq!(messages.uses, ["hci"]);
+        assert_eq!(messages.uses.as_ref().unwrap(), &["hci"]);
     }
 }

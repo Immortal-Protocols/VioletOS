@@ -81,7 +81,7 @@ fn yours(state: &mine::State) -> Vec<Entry> {
             kind: Some(catalogue::Kind::Mine),
             maker: Some("you".into()),
             line: Some(a.line.into()),
-            uses: Vec::new(),
+            uses: None,
             from: None,
             fetched: 0,
             made: Some((a.made, state.open(i))),
@@ -2556,7 +2556,12 @@ impl Store {
             y += h + layout::STACK_MD;
         }
         // what of the phone it may use, its kind, where it comes from
-        let mut rows: Vec<Row> = entry.uses.iter().map(|cap| catalogue::use_row(cap)).map(|(icon, label)| Row::new(label).icon(icon)).collect();
+        y = parts::group_label(cv, f, catalogue::permission_label(entry.uses.as_deref()), x, y, FULL);
+        if let Some(caps) = entry.uses.as_ref().filter(|caps| !caps.is_empty()) {
+            let rows: Vec<_> = caps.iter().map(|cap| catalogue::use_row(cap)).map(|(icon, label)| Row::new(label).icon(icon)).collect();
+            y = *parts::list(cv, f, x, y, FULL, &rows, None).last().unwrap_or(&y) + layout::STACK_MD;
+        }
+        let mut rows = Vec::new();
         if let Some(kind) = entry.kind {
             rows.push(Row::new("Kind").value(kind.name()));
         }
@@ -2565,8 +2570,6 @@ impl Store {
             let room = FULL - 2.0 * layout::PAD_LG - size::ICON_MD - space::S12;
             rows.push(Row::new("From").caption(break_address(from, |part| f.width(t.caption, part) <= room)).icon("link"));
         }
-        let label = if entry.uses.is_empty() { "It uses nothing of the phone" } else { "It may use" };
-        y = parts::group_label(cv, f, label, x, y, FULL);
         if !rows.is_empty() {
             y = *parts::list(cv, f, x, y, FULL, &rows, None).last().unwrap_or(&y);
         }
