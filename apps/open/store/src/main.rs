@@ -17,6 +17,7 @@
 mod catalogue;
 mod github;
 mod motion;
+mod review;
 mod studio;
 /// (8 Dec) Your own applications, as My Violet keeps them (its list and the shared settings).
 #[path = "../../myviolet/src/mine.rs"]
@@ -574,6 +575,7 @@ struct Store {
     last_refresh: Option<Instant>,
     worker_tx: Sender<github::WorkerMsg>,
     worker_rx: Receiver<github::WorkerMsg>,
+    review: Option<review::Sheet>,
     sheet_busy: bool,
     sheet_no_release: Option<String>,
     /// What the Agent was asked for and has not arrived yet.
@@ -644,6 +646,7 @@ impl Store {
             last_refresh: None,
             worker_tx,
             worker_rx,
+            review: None,
             sheet_busy: false,
             sheet_no_release: None,
             asked: HashSet::new(),
@@ -727,6 +730,19 @@ impl Store {
                 github::WorkerMsg::InstallProgress { key, stage } => {
                     self.downloading.insert(key, stage);
                 }
+                github::WorkerMsg::Review { details, approve } => {
+                    // A dismissed Add sheet cannot present an old request over a different page.
+                    if details.key == SHEET_KEY && (!self.sheet_open || !self.sheet_busy
+                        || repository(&self.address).as_deref() != Some(&details.repo)) {
+                        continue;
+                    }
+                    if self.downloading.contains_key(&details.key) {
+                        self.cancel_touch();
+                        self.typing = None;
+                        self.clocking = false;
+                        self.review = Some(review::Sheet::new(details, approve));
+                    }
+                }
                 github::WorkerMsg::InstallDone(outcome) => match outcome {
                     github::InstallOutcome::Ok { key, pkg_id, receipt_saved } => {
                         // (9 Dec, night) one of your own applications: Home's hold menu then offers its
@@ -773,9 +789,9 @@ impl Store {
                         self.fetching.remove(&key);
                         self.downloading.remove(&key);
                         self.removing.remove(&key);
-                        self.message = reason;
                         if key == SHEET_KEY {
                             self.sheet_busy = false;
+                            if !self.sheet_open || repository(&self.address).as_deref() != Some(&repo) { continue; }
                             self.sheet_no_release = Some(repo);
                         } else {
                             self.no_release.insert(key.clone());
@@ -783,6 +799,7 @@ impl Store {
                                 self.inspect(&key);
                             }
                         }
+                        self.message = reason;
                     }
                     github::InstallOutcome::Error { key, message } => {
                         self.fetching.remove(&key);
@@ -790,6 +807,7 @@ impl Store {
                         self.removing.remove(&key);
                         if key == SHEET_KEY {
                             self.sheet_busy = false;
+                            if !self.sheet_open { continue; }
                         }
                         if let Some(page) = self.page.as_mut().filter(|page| page.id == key) {
                             if let Some(entry) = self.entries.iter().find(|entry| entry.key == key) {
@@ -859,17 +877,30 @@ impl Store {
     /// direct GitHub download/install is running in the background). What was asked for is
     /// remembered, so its arrival is shown when the Store is seen again.
     fn leave(&mut self) {
+        self.review = None;
         self.suggestion = None;
         self.suggested = None;
         self.fetching.retain(|k, _| self.downloading.contains_key(k) || self.removing.contains(k));
-        self.down = None;
+        self.cancel_touch();
+    }
+
+    /// A review or another app takes the next lift. Put any dragged page or
+    /// sheet back where its controls will receive touches when we return.
+    fn cancel_touch(&mut self) {
+        if let Some(down) = self.down.take() {
+            let now = Instant::now();
+            self.list.cancel(now);
+            if let Some(page) = &mut self.page {
+                page.list.cancel(now);
+                if down.target == Target::PageGrip { page.at.set(0.0); }
+            }
+            if self.sheet_open { self.sheet.set(0.0); }
+        }
         self.pressed = None;
         self.held.cancel();
-        // (a key held as the Store went behind, Ask the agent among them, is at rest when the
-        // Store is seen again)
         self.presses.clear();
         self.on_keys = false;
-        self.keyboard.cancel_emoji_touch();
+        self.keyboard.cancel();
     }
 
     /// What the list shows: the search's finds, or the chosen kind; on Studio's first page the
@@ -1189,7 +1220,7 @@ impl Store {
                 return Target::Scrim;
             }
             let on = |(kx, ky, kw, kh): (f32, f32, f32, f32)| (kx..kx + kw).contains(&x) && (ky..ky + kh).contains(&y);
-            return if !self.address.is_empty() && studio::card_clear_hit(top, x, y) {
+            return if !self.sheet_busy && !self.address.is_empty() && studio::card_clear_hit(top, x, y) {
                 Target::SheetClear
             } else if on(studio::card_field(top)) {
                 Target::SheetField
@@ -1477,13 +1508,14 @@ impl Store {
     }
 
     fn show_sheet(&mut self) {
-        self.address.clear();
+        // SHEET_KEY names one worker. If Add is reopened before its reply,
+        // keep that address read-only until the request finishes.
+        if !self.sheet_busy { self.address.clear(); }
         self.message.clear();
-        self.sheet_busy = false;
         self.sheet_no_release = None;
         self.sheet_open = true;
         self.sheet_shown = true;
-        if studio_on() {
+        if studio_on() && !self.sheet_busy {
             self.card_at = Some(Instant::now());
             // (Studio) the card comes with the keyboard, its field typed in at once (store.js
             // `addSheet` focuses it), and rides on the keyboard
@@ -1697,11 +1729,12 @@ impl Store {
             }
             Target::SheetCancel => self.hide_sheet(0.0),
             Target::SheetClear => {
+                if self.sheet_busy { return; }
                 fp::feel::haptic("tick");
                 self.address.clear();
                 self.message.clear();
                 self.sheet_no_release = None;
-                if !self.sheet_busy && self.typing != Some(Field::Address) {
+                if self.typing != Some(Field::Address) {
                     self.typing = Some(Field::Address);
                     self.keyboard = Keyboard::with_action("done");
                 }
@@ -1728,6 +1761,10 @@ impl Store {
     /// True when the screen needs drawing.
     fn touch(&mut self, kind: u16, px: i32, py: i32) -> bool {
         use device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+        if let Some(review) = &mut self.review {
+            if review.touch(kind, px, py, self.stamp) { self.review = None; }
+            return true;
+        }
         // a touch that begins on the keyboard is the keyboard's until it lifts
         if self.typing.is_some() && (self.on_keys || (kind == TOUCH_DOWN && py >= keyboard::TOP)) {
             self.on_keys = kind != TOUCH_UP;
@@ -1977,6 +2014,7 @@ impl Store {
     fn advance(&mut self) -> bool {
         // the instant of the frame to be drawn, on the panel's grid (diag-perf M1)
         let now = violet::frame::time();
+        if let Some(review) = &mut self.review { return review.advance(now); }
         let on = self.typing.is_some();
         if on != self.kb_on {
             if on { self.keyboard.show() } else { self.keyboard.hide() }
@@ -2492,6 +2530,7 @@ impl Store {
             };
             let card = studio::Card {
                 address: &self.address,
+                busy: self.sheet_busy,
                 caret: self.typing == Some(Field::Address),
                 message: &self.message,
                 word,
@@ -2690,9 +2729,8 @@ impl Store {
                         for (at, version) in versions.iter().enumerate() {
                             let locked = entry.installed && page.protected_update;
                             let action = if locked { "Fresh installs only" }
-                                else if page.confirm_version == Some(at) {
-                                    if entry.installed { "Tap again to replace app" } else { "Tap again to install" }
-                                } else { "Install version" };
+                                else if page.confirm_version == Some(at) { "Tap again to review" }
+                                else { "Review version" };
                             let caption = format!("{} · {} · {}", action, &version.commit[..12], format_size(version.asset.size));
                             action_targets.push(if locked { Target::PageBody } else { Target::PageVersion(at) });
                             action_rows.push(Row::new(format!("Release {}", version.tag)).caption(caption));
@@ -2777,6 +2815,7 @@ impl Store {
     /// The screen: the Store, and over it the page of an application as far as it has come
     /// in from the right; what lies under gives way by 0.3 of the page's travel (`push`).
     fn draw(&mut self, cv: &mut Canvas, f: &Typography, old: &Fonts) {
+        if let Some(review) = &mut self.review { return review.draw(cv, f); }
         if self.pressed.is_none() {
             // a key let go on a screen that has gone (a page's Back, Get, the sheet's key)
             // comes back there too, so it is not still down when that screen is seen again
@@ -3594,6 +3633,7 @@ mod tests {
         // NoRelease on sheet keeps sheet open with Ask the agent fallback
         s.page = None;
         s.show_sheet();
+        s.address = "nskpaun/skybreak-arena".into();
         s.sheet_busy = true;
         s.downloading.insert(SHEET_KEY.into(), github::InstallStage::Checking);
         let _ = s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::NoRelease {
@@ -3612,6 +3652,45 @@ mod tests {
         s.input(Key::Typed('a'));
         assert!(s.sheet_no_release.is_none());
         assert!(s.message.is_empty());
+    }
+
+    #[test]
+    fn reopening_add_keeps_the_active_address_and_dismissal_discards_its_review() {
+        let mut s = store();
+        s.show_sheet();
+        s.address = "owner/first".into();
+        s.typing = None;
+        s.sheet_busy = true;
+        s.downloading.insert(SHEET_KEY.into(), github::InstallStage::Downloading);
+        s.hide_sheet(0.0);
+        s.show_sheet();
+        s.tap(Target::SheetClear);
+        s.tap(Target::SheetField);
+        s.input(Key::Typed('b'));
+        assert!(s.sheet_busy);
+        assert_eq!(s.address, "owner/first");
+        s.hide_sheet(0.0);
+        let (approve, answer) = mpsc::channel();
+        let details = github::permissions::Review {
+            key: SHEET_KEY.into(), title: "First".into(), repo: "owner/first".into(),
+            release: "v1".into(), replace: false, declaration: None, previous: None,
+        };
+        s.worker_tx.send(github::WorkerMsg::Review { details, approve }).unwrap();
+        assert!(s.poll_worker());
+        assert!(s.review.is_none());
+        assert_eq!(answer.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::Error {
+            key: SHEET_KEY.into(), message: "Install canceled".into(),
+        })).unwrap();
+        s.poll_worker();
+        s.show_sheet();
+        assert!(!s.sheet_busy && s.address.is_empty() && s.sheet_no_release.is_none());
+        s.address = "other/second".into();
+        s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::NoRelease {
+            key: SHEET_KEY.into(), repo: "owner/first".into(), reason: "No release binary yet".into(),
+        })).unwrap();
+        s.poll_worker();
+        assert!(s.sheet_no_release.is_none() && s.message.is_empty());
     }
 
     #[test]
@@ -3760,6 +3839,83 @@ mod tests {
         assert!(s.page.as_ref().unwrap().action_bands.borrow().is_empty());
         assert_eq!(format_size(26_214_400), "25.0 MB");
     }
+
+    #[test]
+    fn review_interrupts_a_back_swipe_or_add_sheet_drag_without_leaving_it_half_open() {
+        let interrupt = |s: &mut Store| {
+            let (approve, _answer) = mpsc::channel();
+            let details = github::permissions::Review {
+                key: "browser".into(), title: "Browser".into(), repo: "owner/browser".into(),
+                release: "v1".into(), replace: false, declaration: None, previous: None,
+            };
+            s.downloading.insert("browser".into(), github::InstallStage::Downloading);
+            s.worker_tx.send(github::WorkerMsg::Review { details, approve }).unwrap();
+            assert!(s.poll_worker() && s.review.is_some());
+        };
+        let mut s = store();
+        s.page = Some(Page::new("browser", 0.0));
+        s.touch(device::TOUCH_DOWN, fp::px(4.0), fp::px(305.0));
+        s.touch(device::TOUCH_MOVE, fp::px(150.0), fp::px(305.0));
+        assert!(s.page.as_ref().unwrap().at.value > 0.0);
+        interrupt(&mut s);
+        assert_eq!(s.page.as_ref().unwrap().at.value, 0.0);
+
+        let mut s = store();
+        s.show_sheet();
+        s.sheet.set(0.0);
+        let grab = s.sheet_parts().0;
+        s.touch(device::TOUCH_DOWN, fp::px(W / 2.0), fp::px(grab));
+        s.touch(device::TOUCH_MOVE, fp::px(W / 2.0), fp::px(grab + 60.0));
+        assert!(s.sheet.value > 0.0);
+        interrupt(&mut s);
+        assert_eq!(s.sheet.value, 0.0);
+    }
+
+    #[test]
+    fn a_review_requires_a_new_tap_and_cancel_cannot_approve_another_release() {
+        use github::permissions::{Declaration, Review};
+        let mut s = store();
+        let (f, old) = (Typography::load(), Fonts::load());
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let offer = |s: &mut Store, release: &str, cap: &str| {
+            let (tx, requests) = mpsc::channel();
+            let details = Review {
+                key: "app".into(), title: "App".into(), repo: "owner/app".into(), release: release.into(),
+                declaration: Some(Declaration { caps: vec![cap.into()], why: None }),
+                replace: false, previous: None,
+            };
+            s.downloading.insert("app".into(), github::InstallStage::Downloading);
+            let worker = std::thread::spawn(move || details.confirm(&tx));
+            s.worker_tx.send(requests.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+            assert!(s.poll_worker());
+            worker
+        };
+        let y = fp::px(H - screen().safe_bottom - Store::key_h() / 2.0);
+        let (cancel, install) = (fp::px(W / 4.0), fp::px(W * 0.75));
+        s.touch(device::TOUCH_DOWN, install, y);
+        let first = offer(&mut s, "v1", "net");
+        s.draw(&mut cv, &f, &old);
+        s.touch(device::TOUCH_UP, install, y);
+        assert!(s.review.is_some(), "a touch begun before review cannot confirm");
+        s.touch(device::TOUCH_DOWN, install, y);
+        s.touch(device::TOUCH_MOVE, cancel, y);
+        s.touch(device::TOUCH_UP, install, y);
+        assert!(s.review.is_some(), "sliding off a button cancels the press");
+        s.touch(device::TOUCH_DOWN, cancel, y);
+        s.touch(device::TOUCH_UP, cancel, y);
+        assert!(s.review.is_none());
+        assert_eq!(first.join().unwrap().unwrap_err(), "Install canceled");
+        let second = offer(&mut s, "v2", "camera");
+        s.draw(&mut cv, &f, &old);
+        s.touch(device::TOUCH_DOWN, install, y);
+        s.touch(device::TOUCH_UP, install, y);
+        assert!(s.review.is_none());
+        assert_eq!(second.join().unwrap().unwrap(), Some(vec!["camera".into()]));
+        let third = offer(&mut s, "v3", "mic");
+        s.leave();
+        assert_eq!(third.join().unwrap().unwrap_err(), "Install canceled");
+    }
+
     #[test]
     fn version_selection_is_explicit_and_protected_updates_are_disabled() {
         let mut s = store();

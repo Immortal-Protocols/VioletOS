@@ -34,6 +34,8 @@ pub struct Receipt {
     /// The downloaded artifact matches its published digest.
     pub verified: bool,
     pub fresh_only: bool,
+    /// Last Store install only. Older receipts and missing manifests have none.
+    pub caps: Option<Vec<String>>,
 }
 
 pub(super) fn is_commit(s: &str) -> bool {
@@ -432,6 +434,10 @@ fn encode_receipt(r: &Receipt) -> String {
     if r.installed_bytes != r.bytes {
         out.push_str(&format!(",\"installed_bytes\":{}", r.installed_bytes));
     }
+    if let Some(caps) = &r.caps {
+        out.push_str(",\"caps\":");
+        json::push_escaped(&mut out, &caps.join(" "));
+    }
     out.push_str(&format!(
         ",\"bytes\":{},\"verified\":{},\"fresh_only\":{}}}",
         r.bytes, r.verified, r.fresh_only
@@ -473,6 +479,10 @@ fn decode_receipt(bytes: &[u8]) -> Option<Receipt> {
         commit: (!commit.is_empty()).then(|| commit.to_string()),
         verified: root.get("verified") == Some(&json::Val::Bool(true)),
         fresh_only: root.get("fresh_only") == Some(&json::Val::Bool(true)),
+        caps: field("caps").and_then(|text| {
+            let names = if text.is_empty() { vec![] } else { text.split(' ').map(String::from).collect() };
+            permissions::checked_caps(names)
+        }),
     })
 }
 
@@ -590,11 +600,15 @@ fn commit_receipt(path: &Path, pending: &Path, receipt: &Receipt) -> bool {
     false
 }
 
-pub(super) fn save_receipt(pkg: &str, receipt: &Receipt) -> bool {
+pub(super) fn save_receipt(pkg: &str, mut receipt: Receipt) -> bool {
     let (Some(path), Some(pending)) = (receipt_path(pkg, 'p'), receipt_path(pkg, 'q')) else {
         return false;
     };
-    commit_receipt(&path, &pending, receipt)
+    // Optional disclosure must never crowd out provenance or update guards.
+    if encode_receipt(&receipt).len() > RECEIPT_MAX_BYTES {
+        receipt.caps = None;
+    }
+    commit_receipt(&path, &pending, &receipt)
 }
 
 #[cfg(test)]
@@ -714,7 +728,7 @@ mod tests {
         let guard = root.join(receipt_name("checklist", 'r').unwrap());
         let mut receipt = Receipt {
             repo: "example/checklist".into(), version: "v1".into(), commit: Some("a".repeat(40)),
-            digest: "b".repeat(64), bytes: 50, installed_bytes: 50, verified: true, fresh_only: true,
+            digest: "b".repeat(64), bytes: 50, installed_bytes: 50, verified: true, fresh_only: true, caps: None,
         };
         write_synced(&path, encode_receipt(&receipt).as_bytes()).unwrap();
         assert_eq!(read_receipt(&path), Some(receipt.clone()));
@@ -747,6 +761,7 @@ mod tests {
             installed_bytes: 131072,
             verified: true,
             fresh_only: true,
+            caps: Some(vec!["net".into(), "audio-out".into()]),
         };
         let encoded = encode_receipt(&receipt);
         let old = encoded.replace(r#","installed_bytes":131072"#, "");
@@ -754,6 +769,14 @@ mod tests {
         for invalid in ["null", "0", "49", "536870913"] {
             assert!(decode_receipt(encoded.replace("131072", invalid).as_bytes()).is_none());
         }
+        let legacy = encoded.replace(r#","caps":"net audio-out""#, "");
+        let invalid = encoded.replace("net audio-out", "net ?");
+        for raw in [legacy, invalid] {
+            let prior = decode_receipt(raw.as_bytes()).unwrap();
+            assert!(prior.caps.is_none() && prior.fresh_only);
+        }
+        let empty = encoded.replace("net audio-out", "");
+        assert_eq!(decode_receipt(empty.as_bytes()).unwrap().caps, Some(vec![]));
         assert_eq!(decode_receipt(encoded.as_bytes()), Some(receipt));
         assert!(decode_receipt(encoded.replace(&"b".repeat(64), "bad").as_bytes()).is_none());
         assert!(decode_receipt(b"{}").is_none());

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
+pub mod permissions;
 pub mod versions;
 mod single_app;
 
@@ -119,6 +120,7 @@ pub enum WorkerMsg {
     Catalog(Result<Vec<RemoteRepo>, String>),
     Versions { key: String, result: Result<Vec<versions::Version>, String> },
     InstallProgress { key: String, stage: InstallStage },
+    Review { details: permissions::Review, approve: Sender<()> },
     InstallDone(InstallOutcome),
 }
 
@@ -666,8 +668,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
     h.finish_hex()
 }
 
-/// Validate the 64-byte `VBDL1` bundle header on the first streamed chunk and return `total_size`.
-pub fn verify_vbdl_header(bytes: &[u8]) -> Result<u32, &'static str> {
+/// Validate the first VBDL1 chunk and locate its manifest before staging.
+fn verify_vbdl_header(bytes: &[u8]) -> Result<(u32, std::ops::Range<usize>), &'static str> {
     if bytes.len() < VBDL_HEADER_SIZE || &bytes[..8] != VBDL_MAGIC {
         return Err("Downloaded bundle has an invalid VBDL1 header");
     }
@@ -726,7 +728,8 @@ pub fn verify_vbdl_header(bytes: &[u8]) -> Result<u32, &'static str> {
     if meta_end > VBDL_MAX_METADATA || meta_end > total_size {
         return Err("Invalid VBDL metadata bounds");
     }
-    Ok(total_size)
+    let start = manifest_offset as usize;
+    Ok((total_size, start..start + manifest_len as usize))
 }
 
 /// Validate ELF magic, endianness, class, machine architecture, and 8 MiB limit.
@@ -1341,7 +1344,8 @@ fn read_chunk_exact_or_eof<R: Read>(reader: &mut R, buf: &mut Vec<u8>, cap: usiz
 }
 
 #[derive(Clone, Copy)]
-enum ReceiptStage {
+enum ReceiptStage<'a> {
+    Review(Option<&'a str>),
     BeforeCommit,
     RestorePrevious,
 }
@@ -1370,7 +1374,8 @@ fn stream_vbdl_with_ops<R: Read>(
     let mut hasher = Sha256::new();
     let mut offset: u32 = 0;
     let mut expected_total: u32 = 0;
-    let mut finished_stage = false;
+    let mut manifest_range = 0..0;
+    let mut manifest = Vec::new();
 
     loop {
         if let Err(e) = read_chunk_exact_or_eof(reader, &mut buf, BUNDLE_CHUNK_BYTES) {
@@ -1389,7 +1394,8 @@ fn stream_vbdl_with_ops<R: Read>(
             return Err("Bundle exceeds 512 MiB limit".into());
         }
         if offset == 0 {
-            let hdr_total = verify_vbdl_header(&buf)?;
+            let (hdr_total, range) = verify_vbdl_header(&buf)?;
+            if range.len() <= permissions::MANIFEST_MAX { manifest_range = range; }
             if let Some(cl) = content_length {
                 if cl != u64::from(hdr_total) {
                     return Err("Bundle size does not match header".into());
@@ -1404,6 +1410,10 @@ fn stream_vbdl_with_ops<R: Read>(
             if offset > 0 { let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}")); }
             return Err("Bundle exceeds declared length".into());
         }
+        // Keep just the manifest (at most 2 KiB), even if it straddles two chunks.
+        let from = manifest_range.start.saturating_sub(offset as usize);
+        let to = manifest_range.end.saturating_sub(offset as usize).min(buf.len());
+        if from < to { manifest.extend_from_slice(&buf[from..to]); }
         hasher.update(&buf);
         if let Err(e) = write_chunk(&buf) {
             if offset > 0 {
@@ -1417,10 +1427,6 @@ fn stream_vbdl_with_ops<R: Read>(
             return Err(format_install_error(&reply));
         }
         offset += buf.len() as u32;
-        if !finished_stage && offset >= expected_total {
-            progress(InstallStage::Installing);
-            finished_stage = true;
-        }
     }
 
     if offset == 0 {
@@ -1430,9 +1436,6 @@ fn stream_vbdl_with_ops<R: Read>(
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
         return Err("Bundle download truncated".into());
     }
-    if !finished_stage {
-        progress(InstallStage::Installing);
-    }
     let sha256 = hasher.finish_hex();
     if let Some(asset) = expected {
         if let Err(err) = versions::verify_asset(asset, u64::from(offset), &sha256) {
@@ -1440,10 +1443,12 @@ fn stream_vbdl_with_ops<R: Read>(
             return Err(err);
         }
     }
-    if let Err(error) = receipt(ReceiptStage::BeforeCommit) {
+    let review = ReceiptStage::Review(std::str::from_utf8(&manifest).ok());
+    if let Err(error) = receipt(review).and_then(|_| receipt(ReceiptStage::BeforeCommit)) {
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
         return Err(error);
     }
+    progress(InstallStage::Installing);
     let mut reply = match protected {
         Some(details) => sys_cmd(&format!("install-app .protected-end {pkg_id} {offset} {sha256} {details}")),
         None => {
@@ -1524,8 +1529,9 @@ fn install_or_update_from_github(
     preferred_branch: Option<&str>,
     replace: bool,
     selected: Option<&versions::Version>,
-    progress: impl Fn(InstallStage),
+    tx: &Sender<WorkerMsg>,
 ) -> InstallOutcome {
+    let progress = |stage| { let _ = tx.send(WorkerMsg::InstallProgress { key: key.to_string(), stage }); };
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let failed = |message: String| InstallOutcome::Error { key: key.to_string(), message };
     let Some(repo) = normalize_repo(repo) else { return failed("Enter a GitHub owner and repository".into()); };
@@ -1561,7 +1567,7 @@ fn install_or_update_from_github(
         versions::install_policy(&pkg_id, asset)
     };
     let (asset, mut commit, install_policy) = if let Some(version) = selected {
-        if version.repo != repo || version.asset.digest.is_none() {
+        if version.repo != repo || version.asset.tag.as_ref() != Some(&version.tag) || version.asset.digest.is_none() {
             return failed("Version no longer matches this repository".into());
         }
         match versions::resolve_ref(&repo, "tags", &version.tag) {
@@ -1602,16 +1608,6 @@ fn install_or_update_from_github(
         (a.tag.clone().unwrap_or_else(|| "Release".into()), a.digest.is_some())
     });
     let fresh_only = install_policy == versions::InstallPolicy::FreshOnly;
-    // INSTALL_LOCK serializes Store workers only. An external install may have
-    // changed this slot during the download or while waiting for consent.
-    let on_receipt = |stage| match stage {
-        ReceiptStage::BeforeCommit => {
-            recheck_target(&pkg_id, &violet::sys("installed"), target.as_ref(), receipt.as_ref())?;
-            if fresh_only { versions::persist_update_guard(&pkg_id)?; }
-            versions::begin_receipt(&pkg_id)
-        }
-        ReceiptStage::RestorePrevious => versions::restore_previous_receipt(&pkg_id),
-    };
     // A valid protected policy is an authorization boundary. Publisher and
     // release provenance failures must never fall back to ordinary packages.
     let protected = match &install_policy {
@@ -1628,6 +1624,30 @@ fn install_or_update_from_github(
         return failed(e);
     }
 
+    // Both native and wrapped programs use the manifest in the staged bundle.
+    let mut caps = None;
+    let mut on_receipt = |stage: ReceiptStage, title: &str, source: Option<&str>| match stage {
+        ReceiptStage::Review(manifest) => {
+            let release = match (asset.as_ref(), source) {
+                (None, Some(commit)) => format!("Source · {}", &commit[..12]),
+                _ if versions::safe_tag(&version) => version.clone(),
+                _ => "Unavailable".into(),
+            };
+            caps = permissions::Review {
+                key: key.into(), title: title.into(), repo: repo.clone(), release, replace,
+                declaration: manifest.and_then(permissions::Declaration::parse),
+                previous: permissions::Review::previous(&repo, receipt.as_ref()),
+            }.confirm(tx)?;
+            Ok(())
+        }
+        ReceiptStage::BeforeCommit => {
+            // INSTALL_LOCK covers Store workers only. Recheck after the wait for consent.
+            recheck_target(&pkg_id, &violet::sys("installed"), target.as_ref(), receipt.as_ref())?;
+            if fresh_only { versions::persist_update_guard(&pkg_id)?; }
+            versions::begin_receipt(&pkg_id)
+        }
+        ReceiptStage::RestorePrevious => versions::restore_previous_receipt(&pkg_id),
+    };
     let mut title = default_title;
     let outcome = match asset {
         Some(ref asset) if asset.kind == AssetKind::Vbdl => {
@@ -1642,8 +1662,10 @@ fn install_or_update_from_github(
                 Err(e) => return failed(format!("Network error: {e}")),
             };
             if status != 200 { return failed(format!("Download returned HTTP {status}")); }
-            install_stream(&mut stream, content_len, Some(asset), protected.as_deref(),
-                           &pkg_id, &title, replace, on_receipt, &progress)
+            install_stream(
+                &mut stream, content_len, Some(asset), protected.as_deref(), &pkg_id, &title, replace,
+                |stage| on_receipt(stage, &title, commit.as_deref()), &progress,
+            )
         }
         _ => {
             let payload = match asset {
@@ -1670,15 +1692,17 @@ fn install_or_update_from_github(
                     PreparedPayload::Error(message) => return failed(message),
                 },
             };
-            progress(InstallStage::Installing);
-            install_payload(&pkg_id, &title, &payload, replace, on_receipt)
+            install_payload(
+                &pkg_id, &title, &payload, replace,
+                |stage| on_receipt(stage, &title, commit.as_deref()), &progress,
+            )
         }
     };
     match outcome {
         Ok(InstalledArtifact { digest, bytes, installed_bytes }) => {
             if !fresh_only && !existing && !replace { versions::clear_update_guard(&pkg_id); }
-            let receipt_saved = versions::save_receipt(&pkg_id, &versions::Receipt {
-                repo, version, commit, digest, bytes, installed_bytes, verified, fresh_only,
+            let receipt_saved = versions::save_receipt(&pkg_id, versions::Receipt {
+                repo, version, commit, digest, bytes, installed_bytes, verified, fresh_only, caps,
             });
             InstallOutcome::Ok { key: key.to_string(), pkg_id, receipt_saved }
         }
@@ -1710,53 +1734,14 @@ fn install_stream(reader: &mut impl Read, size: Option<u64>, asset: Option<&Rele
 fn install_payload(
     pkg_id: &str, title: &str, payload: &[u8], replace: bool,
     receipt: impl FnMut(ReceiptStage) -> Result<(), String>,
+    progress: &impl Fn(InstallStage),
 ) -> Result<InstalledArtifact, String> {
     ensure_install_consent()?;
     let digest = sha256_hex(payload);
     let (mut bundle, size) = single_app::stream(pkg_id, payload)?;
-    let installed = install_stream(&mut bundle, Some(size), None, None, pkg_id, title, replace, receipt, &|_| {})?;
+    let installed = install_stream(&mut bundle, Some(size), None, None, pkg_id, title, replace, receipt, progress)?;
     // Keep the source digest and length for display. APPSTORE lists the padded bundle size.
     Ok(InstalledArtifact { digest, bytes: payload.len() as u64, ..installed })
-}
-
-pub fn install_from_github(
-    key: &str,
-    repo: &str,
-    preferred_pkg_id: Option<&str>,
-    preferred_title: Option<&str>,
-    preferred_branch: Option<&str>,
-    progress: impl Fn(InstallStage),
-) -> InstallOutcome {
-    install_or_update_from_github(
-        key,
-        repo,
-        preferred_pkg_id,
-        preferred_title,
-        preferred_branch,
-        false,
-        None,
-        progress,
-    )
-}
-
-pub fn update_from_github(
-    key: &str,
-    repo: &str,
-    preferred_pkg_id: Option<&str>,
-    preferred_title: Option<&str>,
-    preferred_branch: Option<&str>,
-    progress: impl Fn(InstallStage),
-) -> InstallOutcome {
-    install_or_update_from_github(
-        key,
-        repo,
-        preferred_pkg_id,
-        preferred_title,
-        preferred_branch,
-        true,
-        None,
-        progress,
-    )
 }
 
 /// Removal can wait behind an install review and a consent prompt. Match the
@@ -1811,7 +1796,7 @@ pub fn spawn_version_install(
     std::thread::spawn(move || {
         let outcome = install_or_update_from_github(
             &key, &version.repo, Some(&pkg), Some(&title), None, replace, Some(&version),
-            |stage| { let _ = tx.send(WorkerMsg::InstallProgress { key: key.clone(), stage }); },
+            &tx,
         );
         let _ = tx.send(WorkerMsg::InstallDone(outcome));
     });
@@ -1826,18 +1811,9 @@ pub fn spawn_install(
     preferred_branch: Option<String>,
 ) {
     std::thread::spawn(move || {
-        let outcome = install_from_github(
-            &key,
-            &repo,
-            preferred_pkg_id.as_deref(),
-            preferred_title.as_deref(),
-            preferred_branch.as_deref(),
-            |stage| {
-                let _ = tx.send(WorkerMsg::InstallProgress {
-                    key: key.clone(),
-                    stage,
-                });
-            },
+        let outcome = install_or_update_from_github(
+            &key, &repo, preferred_pkg_id.as_deref(), preferred_title.as_deref(),
+            preferred_branch.as_deref(), false, None, &tx,
         );
         let _ = tx.send(WorkerMsg::InstallDone(outcome));
     });
@@ -1852,18 +1828,9 @@ pub fn spawn_update(
     preferred_branch: Option<String>,
 ) {
     std::thread::spawn(move || {
-        let outcome = update_from_github(
-            &key,
-            &repo,
-            preferred_pkg_id.as_deref(),
-            preferred_title.as_deref(),
-            preferred_branch.as_deref(),
-            |stage| {
-                let _ = tx.send(WorkerMsg::InstallProgress {
-                    key: key.clone(),
-                    stage,
-                });
-            },
+        let outcome = install_or_update_from_github(
+            &key, &repo, preferred_pkg_id.as_deref(), preferred_title.as_deref(),
+            preferred_branch.as_deref(), true, None, &tx,
         );
         let _ = tx.send(WorkerMsg::InstallDone(outcome));
     });
@@ -1916,7 +1883,7 @@ mod tests {
         let app = install_target("notes", inventory).unwrap().unwrap();
         let receipt = versions::Receipt {
             repo: "Ada/notes".into(), version: "v1".into(), commit: None,
-            digest: "a".repeat(64), bytes: 18, installed_bytes: 42, verified: true, fresh_only: true,
+            digest: "a".repeat(64), bytes: 18, installed_bytes: 42, verified: true, fresh_only: true, caps: None,
         };
         for source in [None, Some(&receipt)] {
             assert!(check_removal("notes", inventory, &app, source, source).is_ok());
@@ -2379,6 +2346,68 @@ mod tests {
         .is_err());
         assert!(bad_cmds.is_empty());
     }
+
+    #[test]
+    fn a_wrapped_program_reviews_its_staged_manifest_once_before_commit() {
+        let payload = prepare_python_program(b"#!/bin/python3\nprint(1)\n", Some("caps: net")).unwrap();
+        for approve in [false, true] {
+            let (mut input, size) = single_app::stream("demo", &payload).unwrap();
+            let mut steps = Vec::new();
+            let mut commands = Vec::new();
+            let result = stream_vbdl_with_ops(
+                &mut input, Some(size), None, None, "demo", "Demo", true,
+                &mut |_| Ok(()),
+                &mut |cmd| { commands.push(cmd.to_string()); "ok".into() },
+                &mut |stage| match stage {
+                    ReceiptStage::Review(manifest) => {
+                        assert_eq!(manifest, Some("caps: net\n"));
+                        steps.push("review");
+                        if approve { Ok(()) } else { Err("Install canceled".into()) }
+                    }
+                    ReceiptStage::BeforeCommit => { steps.push("receipt"); Ok(()) }
+                    ReceiptStage::RestorePrevious => panic!("no failed commit"),
+                },
+                &|_| assert!(approve),
+            );
+            let last = commands.last().unwrap();
+            if approve {
+                assert_eq!(steps, ["review", "receipt"]);
+                let (digest, bytes) = result.unwrap();
+                assert_eq!(bytes, size);
+                assert_eq!(last, &format!("install-app .bundle-end demo {size} {digest}"));
+            } else {
+                assert_eq!(steps, ["review"]);
+                assert_eq!(result.unwrap_err(), "Install canceled");
+                assert_eq!(last, "install-app .bundle-abort demo");
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_after_reviewing_a_split_bundle_manifest_aborts_without_commit() {
+        let mut bytes = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 64);
+        let offset = BUNDLE_CHUNK_BYTES - 4;
+        let text = b"caps: camera";
+        bytes[28..32].copy_from_slice(&(offset as u32).to_le_bytes());
+        bytes[32..36].copy_from_slice(&(text.len() as u32).to_le_bytes());
+        bytes[offset..offset + text.len()].copy_from_slice(text);
+        let mut commands = Vec::new();
+        let error = stream_vbdl_with_ops(
+            &mut bytes.as_slice(), None, None, None, "example", "Example", false,
+            &mut |_| Ok(()),
+            &mut |command| { commands.push(command.to_string()); "ok".into() },
+            &mut |stage| {
+                let ReceiptStage::Review(manifest) = stage else { panic!("no pending receipt") };
+                assert_eq!(manifest, Some("caps: camera"));
+                Err("Install canceled".into())
+            },
+            &|_| panic!("cannot be installing before review"),
+        ).unwrap_err();
+        assert_eq!(error, "Install canceled");
+        assert_eq!(commands.last().unwrap(), "install-app .bundle-abort example");
+        assert!(!commands.iter().any(|s| s.starts_with("install-app .bundle-end")));
+    }
+
     #[test]
     fn stream_commit_requires_the_durable_pending_marker() {
         let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
@@ -2390,7 +2419,10 @@ mod tests {
                 &mut reader, Some(bundle.len() as u64), None, protected, "example", "Example", true,
                 &mut |_| Ok(()),
                 &mut |cmd| { commands.push(cmd.to_string()); "ok".into() },
-                &mut |_| Err("pending marker could not be stored".into()),
+                &mut |stage| match stage {
+                    ReceiptStage::Review(_) => Ok(()),
+                    _ => Err("pending marker could not be stored".into()),
+                },
                 &|_| {},
             ).unwrap_err();
             assert_eq!(error, "pending marker could not be stored");
@@ -2455,6 +2487,7 @@ mod tests {
                     }
                 },
                 &mut |stage| match stage {
+                    ReceiptStage::Review(_) => Ok(()),
                     ReceiptStage::BeforeCommit => versions::stage_receipt(&path, &scratch),
                     ReceiptStage::RestorePrevious => versions::restore_receipt(&path, &scratch),
                 }.map_err(|e| e.to_string()),
@@ -2491,11 +2524,15 @@ mod tests {
         let mut cmds = Vec::new();
         let bytes = std::cell::Cell::new(0);
         let commits = std::cell::Cell::new(0);
+        let mut record = |stage: ReceiptStage| {
+            if matches!(stage, ReceiptStage::BeforeCommit) { commits.set(commits.get() + 1); }
+            Ok(())
+        };
         let mut reader = std::io::Cursor::new(&bundle);
         let success = stream_vbdl_with_ops(
             &mut reader, Some(bundle.len() as u64), Some(&asset), None, "example", "Example", true,
             &mut |chunk| { bytes.set(bytes.get() + chunk.len()); Ok(()) },
-            &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut |_| { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
+            &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut record, &|_| {},
         );
         assert_eq!(commits.get(), 1);
         assert_eq!(success.unwrap(), (expected.clone(), bundle.len() as u64));
@@ -2514,7 +2551,7 @@ mod tests {
                 } else {
                     "ok".into()
                 }
-            }, &mut |_| { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
+            }, &mut record, &|_| {},
         );
         assert!(protected.is_ok());
         assert_eq!(commits.get(), 2);
@@ -2526,7 +2563,8 @@ mod tests {
         cmds.clear();
         let failure = stream_vbdl_with_ops(
             &mut reader, None, Some(&asset), None, "example", "Example", true,
-            &mut |_| Ok(()), &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() }, &mut |_| { commits.set(commits.get() + 1); Ok(()) }, &|_| {},
+            &mut |_| Ok(()), &mut |cmd| { cmds.push(cmd.to_string()); "ok".into() },
+            &mut |_| panic!("a checksum failure cannot prompt or commit"), &|_| {},
         ).unwrap_err();
         assert_eq!(commits.get(), 2);
         assert_eq!(failure, "Release checksum mismatch");

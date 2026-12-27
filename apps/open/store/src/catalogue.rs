@@ -157,7 +157,7 @@ pub fn caps_of(manifests: &str, id: &str) -> Option<Vec<String>> {
 
 /// Match the manifest grammar in system/sentinel/decide.rs, including
 /// multiple caps lines. Keep unfamiliar names visible as declarations.
-fn declared_caps<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Vec<String>> {
+pub(crate) fn declared_caps<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Vec<String>> {
     let mut caps = None;
     for line in lines {
         let line = line.split('#').next().unwrap_or_default();

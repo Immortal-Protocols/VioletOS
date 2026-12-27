@@ -441,6 +441,7 @@ pub fn card_hint(address: &str) -> (&'static str, bool) {
 /// (the scrim's share).
 pub struct Card<'a> {
     pub address: &'a str,
+    pub busy: bool,
     pub caret: bool,
     pub message: &'a str,
     pub word: &'a str,
@@ -484,7 +485,7 @@ pub fn card(cv: &mut Canvas, f: &Typography, top: f32, c: &Card) {
     f.label(cv, typed, PREFIX, left, ty, st::SOFT);
     let start = left + f.width(typed, PREFIX);
     let repo = typed_repo(c.address);
-    let end = if repo.is_empty() { fx + fw - CLEAR_IN } else { fx + fw - CLEAR_IN - CLEAR - 12.0 };
+    let end = if repo.is_empty() || c.busy { fx + fw - CLEAR_IN } else { fx + fw - CLEAR_IN - CLEAR - 12.0 };
     if repo.is_empty() {
         f.label(cv, typed, "owner/app", start, ty, st::FAINT);
     } else {
@@ -494,7 +495,7 @@ pub fn card(cv: &mut Canvas, f: &Typography, top: f32, c: &Card) {
         let at = start + if repo.is_empty() { 0.0 } else { f.width(typed, typed_tail(f, typed, repo, end - start)) + 1.0 };
         cv.fill(st::rect(at, ty - 1.0, 1.5, 22.0), INK);
     }
-    if !repo.is_empty() {
+    if !repo.is_empty() && !c.busy {
         // the clear disc: #B3B3B3, a white cross of 10 at 1.5
         let (cx, cy) = (fx + fw - CLEAR_IN - CLEAR / 2.0, fy + fh / 2.0);
         cv.circle(cx * s, cy * s, CLEAR / 2.0 * s, 0xFFB3B3B3);
