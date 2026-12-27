@@ -124,6 +124,8 @@ mod imp {
         telem_seq: u32,
         last_telem_ns: u64,
         last_telem_key: u64,
+        /// The agent has a Mac, when last asked (`shm_publish_telemetry`).
+        paired: bool,
         touch_seq: u32,
         pending_install: Option<PendingInstall>,
         bulk_scratch: Vec<u8>,
@@ -142,6 +144,7 @@ mod imp {
                 telem_seq: 0,
                 last_telem_ns: 0,
                 last_telem_key: 0,
+                paired: false,
                 touch_seq: 0,
                 pending_install: None,
                 bulk_scratch: Vec::new(),
@@ -350,7 +353,13 @@ mod imp {
             let covers = trusted_ui::covers();
             let asleep = self.power.asleep;
             let focused = self.focused;
-            let paired = self.agent_paired();
+            // Its file is on the volume: asked while Storage commits, the answer
+            // comes after the commit, and every app's calls wait with this loop.
+            // The pass after the commit asks again.
+            if !data::waiting() && !data::wanted() {
+                self.shm.paired = self.agent_paired();
+            }
+            let paired = self.shm.paired;
             let agent_on = self.agent_on();
             let home_ready = self.home.is_some();
 
@@ -600,7 +609,6 @@ mod imp {
                             // (outside `self.store`). Support uninstalling them cleanly too.
                             let path = appstore::app_path(name);
                             if !self.fs.local().has_image_app(name) && self.fs.stat(&path).is_some() {
-                                self.reap_named(name);
                                 let _ = self.fs.unlink(&path, false);
                                 self.remove_home_title(name);
                                 self.finish_app_change(name, true);
@@ -713,9 +721,6 @@ mod imp {
                         None
                     };
                     let (ok, persisted) = if pi.raw_elf {
-                        if pi.replace && !matches!(pi.name.as_str(), ".home" | ".manifests") {
-                            self.reap_named(&pi.name);
-                        }
                         self.finish_raw_app_install_titled(&pi.name, &pi.title, total_len as usize)
                     } else {
                         let _lowered = sys::Lowered::new();
@@ -740,9 +745,6 @@ mod imp {
                             ).map(|_| ()),
                         };
                         if res.is_ok() {
-                            if pi.replace {
-                                self.reap_named(&pi.name);
-                            }
                             self.finish_app_change(&pi.name, false);
                             (true, true)
                         } else {

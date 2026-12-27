@@ -68,6 +68,16 @@ const APP_KERNEL_BITS: u32 = if cfg!(all(any(moto_board, fogona_board), target_a
 } else {
     19
 };
+/// The page tables of the runtime's view of the pool. On AArch64 a 4 KiB table
+/// covers 2 MiB, so the 1888 MiB of Fogona's Vulkan image need 4 MiB of them;
+/// SLOT_TABLES has the room. Elsewhere they share the apps' kernel memory and get 1 MiB. That is
+/// enough for QEMU and on 32 bits; the 64-bit Moto G Pure's 2 GiB pool can
+/// still use it up after many starts of large apps.
+const VULKAN: bool = cfg!(all(fogona_board, fogona_vulkan));
+const VIEW_TABLE_BITS: u32 = if VULKAN { 22 } else { 20 };
+/// One for every 2 MiB, one more where the pool begins inside one, and eight
+/// for the two levels above.
+const _: () = assert!(!VULKAN || (1usize << VIEW_TABLE_BITS) / 4096 >= (POOL_PAGES * PAGE).div_ceil(2 << 20) + 9);
 /// Its own boot heap, before the pool is cut: nothing is allocated until
 /// its pool heap is there, but a failed step may log or free a slot.
 static mut BOOT_HEAP: [u64; 128] = [0; 128];
@@ -134,15 +144,16 @@ fn window() -> &'static mut [u8] {
 fn cut(k: &mut Kernel) -> Result<Pool, i32> {
     let first = k.slot_run(POOL_PAGES as u32);
     // Page tables for the runtime's view (heap, image, surfaces), apart
-    // from the apps' slices: 1 MiB covers the whole pool on either ABI.
+    // from the apps' slices. A table is never given back, and in time every
+    // part of the pool has held a surface.
     // Prefer dedicated SLOT_TABLES when provided so SLOT_KERNEL remains aligned
     // and unfragmented for app slices.
     let mut table_ut = sys::SLOT_TABLES;
-    let views = match k.object(table_ut, Object::Untyped, 20) {
+    let views = match k.object(table_ut, Object::Untyped, VIEW_TABLE_BITS) {
         Ok(u) => u,
         Err(_) => {
             table_ut = sys::SLOT_KERNEL;
-            k.object(table_ut, Object::Untyped, 20)?
+            k.object(table_ut, Object::Untyped, VIEW_TABLE_BITS)?
         }
     };
     sys::set_view_tables(views);
@@ -156,7 +167,9 @@ fn cut(k: &mut Kernel) -> Result<Pool, i32> {
     let mut absent_n = 0;
     for (u, &bits) in POOL_BITS.iter().enumerate() {
         let pages = 1u32 << (bits - sys::PAGE_BITS);
-        if u != 0 && u + 1 != POOL_BITS.len() && sys::retype(sys::SLOT_POOL + u as u32, PAGE_OBJECT, sys::PAGE_BITS, first + index).is_err() {
+        // Fogona gives all six pieces unconditionally. Its Vulkan image
+        // must fail closed if even the first page of a piece is absent.
+        if !VULKAN && u != 0 && u + 1 != POOL_BITS.len() && sys::retype(sys::SLOT_POOL + u as u32, PAGE_OBJECT, sys::PAGE_BITS, first + index).is_err() {
             absent[absent_n] = (index, index + pages);
             absent_n += 1;
             index += pages;
@@ -164,7 +177,7 @@ fn cut(k: &mut Kernel) -> Result<Pool, i32> {
         }
         for n in 0..pages {
             let cap = first + index;
-            if n != 0 || u == 0 || u + 1 == POOL_BITS.len() {
+            if VULKAN || n != 0 || u == 0 || u + 1 == POOL_BITS.len() {
                 sys::retype(sys::SLOT_POOL + u as u32, PAGE_OBJECT, sys::PAGE_BITS, cap)?;
             }
             let va = page_va(index) as u64;

@@ -80,6 +80,141 @@ class Manifests(unittest.TestCase):
             agent_build.clone_workspace(template, one)
             self.assertEqual((one / "target/warm").read_bytes(), b"modified")
 
+    def test_native_chat_source_gets_sdk_without_moving_or_replacing_its_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template = root / "template"
+            (template / "pylib").mkdir(parents=True)
+            (template / "Cargo.toml").write_text('[workspace]\nmembers = ["apps/*"]\n')
+            (template / "build").write_text("SDK build recipe")
+            (template / "pylib/violet.py").write_text("# SDK")
+            work = root / "chat/pinecount_ws"
+            source = work / "apps/pinecount/src/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("fn main() {}")
+            manifest = source.parent.parent / "Cargo.toml"
+            manifest.write_text('[package]\nname = "pinecount"\n')
+            agent_build.clone_workspace(template, work)
+            self.assertEqual(source.read_text(), "fn main() {}")
+            self.assertEqual(manifest.read_text(), '[package]\nname = "pinecount"\n')
+            self.assertTrue((work / "Cargo.toml").is_file())
+            self.assertEqual((work / "build").read_text(), "SDK build recipe")
+
+    def test_native_build_refreshes_only_generated_sdk_path_after_app_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runtime = root / "one14/Contents/Resources/violet-runtime"
+            sdk = runtime / "apps/lib/violet"
+            sdk.mkdir(parents=True)
+            (sdk / "Cargo.toml").write_text('[package]\nname="violet"\n')
+            work = root / "private-maple"
+            source = work / "apps/maple/src/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("// owner changes\nfn main() {}\n")
+            original = ("# The Violet Agent's app workspace (tools/agent_build.py setup makes it).\n"
+                        "[workspace]\nmembers=[\"apps/*\"]\n[workspace.dependencies]\n"
+                        'violet = { path = "/old/one12/Violet Candidate.app/Contents/Resources/violet-runtime/apps/lib/violet", default-features = false, features = ["net"] } # keep\n'
+                        'serde = "1"\n[profile.agent]\nopt-level=2 # owner settings\n')
+            manifest = work / "Cargo.toml"
+            manifest.write_text(original)
+            with patch.object(agent_build, "ROOT", runtime):
+                agent_build.refresh_native_sdk_reference(work)
+            expected = original.replace("/old/one12/Violet Candidate.app/Contents/Resources/violet-runtime/apps/lib/violet", str(sdk))
+            self.assertEqual(manifest.read_text(), expected)
+            self.assertEqual(source.read_text(), "// owner changes\nfn main() {}\n")
+            custom = original.replace("/old/one12/Violet Candidate.app/Contents/Resources/violet-runtime/apps/lib/violet", "/owner/custom-sdk/apps/lib/violet")
+            manifest.write_text(custom)
+            with patch.object(agent_build, "ROOT", runtime):
+                agent_build.refresh_native_sdk_reference(work)
+            self.assertEqual(manifest.read_text(), custom)
+            manifest.write_text(original.replace("# The Violet Agent's app workspace", "# Owner workspace"))
+            untouched = manifest.read_text()
+            with patch.object(agent_build, "ROOT", runtime):
+                agent_build.refresh_native_sdk_reference(work)
+            self.assertEqual(manifest.read_text(), untouched)
+            manifest.unlink()
+            outside = root / "outside.toml"
+            outside.write_text(original)
+            manifest.symlink_to(outside)
+            with patch.object(agent_build, "ROOT", runtime), self.assertRaisesRegex(ValueError, "regular native"):
+                agent_build.refresh_native_sdk_reference(work)
+            self.assertEqual(outside.read_text(), original)
+
+    def test_existing_native_workspace_seeds_only_missing_offline_registry_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template = root / "template"
+            (template / ".cargo-home/registry/index/crates/.cache/li/bc").mkdir(parents=True)
+            (template / ".cargo-home/registry/index/crates/.cache/li/bc/libc").write_bytes(b"index")
+            cache = template / ".cargo-home/registry/cache/crates"
+            cache.mkdir(parents=True)
+            (cache / "libc.crate").write_bytes(b"archive")
+            (template / ".cargo-home/credentials.toml").write_text("private token")
+            work = root / "chat/pinecount_ws"
+            work.mkdir(parents=True)
+            agent_build.clone_workspace(template, work)
+            self.assertEqual((work / ".cargo-home/registry/index/crates/.cache/li/bc/libc").read_bytes(), b"index")
+            copied = work / ".cargo-home/registry/cache/crates/libc.crate"
+            self.assertEqual(copied.read_bytes(), b"archive")
+            self.assertFalse((work / ".cargo-home/credentials.toml").exists())
+            copied.write_bytes(b"existing archive")
+            agent_build.seed_offline_registry(work, template / ".cargo-home")
+            self.assertEqual(copied.read_bytes(), b"existing archive")
+            copied.unlink()
+            outside = root / "outside"
+            outside.write_bytes(b"untouched")
+            copied.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "regular offline registry file"):
+                agent_build.seed_offline_registry(work, template / ".cargo-home")
+            self.assertEqual(outside.read_bytes(), b"untouched")
+            linked = root / "linked-workspace"
+            linked.mkdir()
+            (linked / ".cargo-home").symlink_to(template / ".cargo-home", target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "regular offline registry directory"):
+                agent_build.seed_offline_registry(linked, template / ".cargo-home")
+
+    def test_trusted_registry_lock_preserves_existing_and_seeds_offline_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "apps").mkdir()
+            work = root / "work"
+            work.mkdir()
+            (root / "apps/Cargo.lock").write_text('version = 4\n[[package]]\nname = "serde"\nversion = "1.0.229"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "trusted"\n')
+            (work / "Cargo.lock").write_text('version = 4\n[[package]]\nname = "existing"\nversion = "1.0.0"\n')
+            with patch.object(agent_build, "ROOT", root):
+                agent_build.seed_trusted_registry_lock(work)
+                once = (work / "Cargo.lock").read_text()
+                agent_build.seed_trusted_registry_lock(work)
+            self.assertIn('name = "existing"', once)
+            self.assertIn('name = "serde"', once)
+            self.assertEqual((work / "Cargo.lock").read_text(), once)
+
+    def test_c_entry_dispatch_never_runs_repository_build_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            app = work / "apps/cdemo"
+            app.mkdir(parents=True)
+            (app / "phone.c").write_text("int main(void) { return 0; }")
+            marker = work / "ran-hook"
+            (app / "build.py").write_text("open(" + repr(str(marker)) + ", 'w').write('bad')")
+            with patch.object(agent_build, "build_c_app", return_value=0) as build:
+                self.assertEqual(agent_build.build(work, "cdemo"), 0)
+                build.assert_called_once_with(work, "cdemo")
+            self.assertFalse(marker.exists())
+            (app / "Cargo.toml").touch()
+            with self.assertRaisesRegex(SystemExit, "one entry point"):
+                agent_build.build(work, "cdemo")
+
+    def test_c_entry_rejects_symlinked_sources_before_toolchain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            app = work / "apps/cdemo"
+            app.mkdir(parents=True)
+            (app / "phone.c").symlink_to(work / "outside.c")
+            with patch.object(agent_build.build_initfs, "arch_of", return_value="aarch64"):
+                with self.assertRaisesRegex(SystemExit, "regular files"):
+                    agent_build.build_c_app(work, "cdemo")
+
     def test_agent_build_rejects_misnamed_capabilities_before_compiling(self):
         for language, entry, manifest in [("apps", "Cargo.toml", "manifest.yaml"), ("python", "main.py", "manifest.yml")]:
             with self.subTest(language=language), tempfile.TemporaryDirectory() as tmp:

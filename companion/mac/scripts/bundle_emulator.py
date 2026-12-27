@@ -26,6 +26,7 @@ Usage:
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 import argparse
 import concurrent.futures
 import fcntl
@@ -431,6 +432,76 @@ def _git_short_rev(repo_dir: Path) -> str:
     return r.stdout.strip() if r.returncode == 0 else "unknown"
 
 
+def parse_required_builtins(raw: str | Iterable[str] | None) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        tokens = re.split(r"[\s,]+", raw.strip())
+    else:
+        tokens = [str(item).strip() for item in raw]
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if not tok:
+            continue
+        name = tok[5:] if tok.startswith("apps/") else tok
+        if not name or name.startswith(".") or "/" in name:
+            continue
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return sorted(out)
+
+
+def list_initfs_builtin_apps(initfs_path: Path) -> list[str]:
+    """Return sorted built-in app names directly under `apps/<name>` in a `newc` initfs.cpio."""
+    if not initfs_path.is_file():
+        return []
+    data = initfs_path.read_bytes()
+    if len(data) < 110 or data[:6] not in (b"070701", b"070702"):
+        return []
+    apps: set[str] = set()
+    off = 0
+    total = len(data)
+    while off + 110 <= total:
+        magic = data[off : off + 6]
+        if magic not in (b"070701", b"070702"):
+            break
+        try:
+            mode = int(data[off + 14 : off + 22], 16)
+            filesize = int(data[off + 54 : off + 62], 16)
+            namesize = int(data[off + 94 : off + 102], 16)
+        except ValueError:
+            break
+        name_start = off + 110
+        name_end = name_start + namesize
+        if name_end > total:
+            break
+        raw_name = data[name_start:name_end].rstrip(b"\x00").decode("utf-8", errors="replace")
+        if raw_name == "TRAILER!!!":
+            break
+        data_start = (name_end + 3) & ~3
+        data_end = data_start + filesize
+        if data_end > total:
+            break
+        is_regular = (mode & 0o170000) == 0o100000
+        clean = raw_name.lstrip("./")
+        if is_regular and clean.startswith("apps/"):
+            tail = clean[5:]
+            if tail and "/" not in tail and not tail.startswith("."):
+                apps.add(tail)
+        off = (data_end + 3) & ~3
+    return sorted(apps)
+
+
+def check_builtin_parity(initfs_path: Path, required_builtins: str | Iterable[str] | None) -> list[str]:
+    required = parse_required_builtins(required_builtins)
+    if not required:
+        return []
+    present = set(list_initfs_builtin_apps(initfs_path))
+    return [name for name in required if name not in present]
+
+
 def _compute_manifest(
     app_bundle: Path,
     *,
@@ -467,6 +538,7 @@ def _compute_manifest(
         "imageDir": "image",
         "imagePlan": "image/qemu64.json",
         "initfs": "image/initfs.cpio",
+        "builtinApps": list_initfs_builtin_apps(initfs_path),
         "machine": "virt,gic-version=3",
         "cpu": "cortex-a53",
         "cores": int(plan.get("cores", 4)),
@@ -501,6 +573,7 @@ def bundle_emulator(
     hardened_runtime: bool,
     timestamp: bool,
     lockfile: Path = LOCKFILE_PATH,
+    required_builtins: str | Iterable[str] | None = None,
 ) -> Path:
     app_bundle = app_bundle.resolve()
     image_dir = image_dir.resolve()
@@ -518,6 +591,17 @@ def bundle_emulator(
         raise SystemExit(f"Missing VioletOS emulator image: {image_src}")
     if not initfs_src.is_file():
         raise SystemExit(f"Missing VioletOS emulator initfs: {initfs_src}")
+    effective_required = (
+        required_builtins
+        if required_builtins is not None
+        else os.environ.get("VIOLET_PREVIEW_REQUIRED_BUILTINS")
+    )
+    missing_builtins = check_builtin_parity(initfs_src, effective_required)
+    if missing_builtins:
+        raise SystemExit(
+            f"Preview initfs {initfs_src} is missing required phone built-in app(s): "
+            f"{', '.join(missing_builtins)}"
+        )
 
     staged_dir = stage_qemu(cache_dir, fetch=fetch, lockfile=lockfile)
     lock = load_lockfile(lockfile)
@@ -583,7 +667,12 @@ def bundle_emulator(
     return manifest_path
 
 
-def verify_bundled_emulator(app_bundle: Path, *, skip_codesign: bool = False) -> dict:
+def verify_bundled_emulator(
+    app_bundle: Path,
+    *,
+    skip_codesign: bool = False,
+    required_builtins: str | Iterable[str] | None = None,
+) -> dict:
     app_bundle = app_bundle.resolve()
     problems: list[str] = []
     res_dir = app_bundle / "Contents" / "Resources" / "Emulator"
@@ -620,6 +709,24 @@ def verify_bundled_emulator(app_bundle: Path, *, skip_codesign: bool = False) ->
             problems.append(f"Missing image binary: {image_path}")
     if not initfs_path.is_file():
         problems.append(f"Missing initfs: {initfs_path}")
+    else:
+        actual_builtins = list_initfs_builtin_apps(initfs_path)
+        manifest_builtins = manifest.get("builtinApps")
+        if manifest_builtins is not None and sorted(manifest_builtins) != actual_builtins:
+            problems.append(
+                f"manifest.json builtinApps mismatch vs initfs.cpio "
+                f"(manifest={sorted(manifest_builtins)}, initfs={actual_builtins})"
+            )
+        effective_required = (
+            required_builtins
+            if required_builtins is not None
+            else os.environ.get("VIOLET_PREVIEW_REQUIRED_BUILTINS")
+        )
+        missing_builtins = check_builtin_parity(initfs_path, effective_required)
+        if missing_builtins:
+            problems.append(
+                f"Bundled Preview initfs is missing required phone built-in app(s): {', '.join(missing_builtins)}"
+            )
 
     # Verify SHA-256 digests (in parallel)
     sha_map = manifest.get("sha256", {})
@@ -731,6 +838,7 @@ def main(argv: list[str]) -> int:
     p_bundle.add_argument("--sign-identity", default=None)
     p_bundle.add_argument("--hardened-runtime", action="store_true")
     p_bundle.add_argument("--timestamp", action="store_true")
+    p_bundle.add_argument("--require-builtins", default=None, help="Comma-separated built-in app names required in initfs.cpio")
 
     p_refresh = sub.add_parser(
         "refresh-manifest",
@@ -741,6 +849,11 @@ def main(argv: list[str]) -> int:
     p_verify = sub.add_parser("verify", help="Verify bundled emulator inside Violet Agent.app")
     p_verify.add_argument("app_bundle", type=Path)
     p_verify.add_argument("--skip-codesign", action="store_true")
+    p_verify.add_argument("--require-builtins", default=None, help="Comma-separated built-in app names required in initfs.cpio")
+
+    p_parity = sub.add_parser("check-parity", help="Check initfs.cpio built-in app parity against required built-ins")
+    p_parity.add_argument("--initfs", type=Path, required=True)
+    p_parity.add_argument("--require-builtins", required=True, help="Comma-separated built-in app names required in initfs.cpio")
 
     args = ap.parse_args(argv)
     if args.cmd == "stage":
@@ -755,15 +868,25 @@ def main(argv: list[str]) -> int:
             sign_identity=args.sign_identity,
             hardened_runtime=args.hardened_runtime,
             timestamp=args.timestamp,
+            required_builtins=args.require_builtins,
         )
         return 0
     if args.cmd == "refresh-manifest":
         refresh_manifest(args.app_bundle)
         return 0
     if args.cmd == "verify":
-        report = verify_bundled_emulator(args.app_bundle, skip_codesign=args.skip_codesign)
+        report = verify_bundled_emulator(
+            args.app_bundle,
+            skip_codesign=args.skip_codesign,
+            required_builtins=args.require_builtins,
+        )
         print(json.dumps(report, indent=2))
         return 0 if report["passed"] else 1
+    if args.cmd == "check-parity":
+        present = list_initfs_builtin_apps(args.initfs)
+        missing = check_builtin_parity(args.initfs, args.require_builtins)
+        print(json.dumps({"passed": len(missing) == 0, "present": present, "missing": missing}, indent=2))
+        return 0 if not missing else 1
     return 2
 
 

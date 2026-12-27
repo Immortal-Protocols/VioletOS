@@ -486,6 +486,10 @@ The last 64 bytes of the reservation hold numeric timekeeper, USB, Radio
 and modem progress. When the record survives a warm reset, the next
 VioletOS boot includes it in the `prev_*` fields of USB status.
 
+### GPU clock
+
+The loader leaves the GPU at 320 MHz. A Vulkan development image built with `VIOLET_GPU_GOVERNOR=auto` raises it for a foreground game that needs it: [services/gpu/README.md](../../services/gpu/README.md), "The clock governor".
+
 ## Boot slots and handset acceptance
 
 On November 28, 2026, stock Android completed boot on slot A and the

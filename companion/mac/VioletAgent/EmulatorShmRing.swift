@@ -87,6 +87,138 @@ struct ShmCmdResult {
     }
 }
 
+/// A successful launch command only means Runtime created the process. Keep
+/// startup confirmation separate so an import crash cannot be reported as open.
+struct PreviewAppLaunchConfirmation {
+    enum Decision: Equatable { case waiting, confirmed, failed(String) }
+    static let startupObservationSeconds: TimeInterval = 2
+    static let timeoutSeconds: TimeInterval = 5
+    let name: String
+    let expectedPID: UInt32
+    private var bootEpoch: UInt32?
+    private var observedPID: UInt32?
+    private var firstForegroundAt: TimeInterval?
+
+    init(name: String, pid: UInt32, bootEpoch: UInt32?) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = trimmed.hasPrefix("/apps/") ? String(trimmed.dropFirst(6)) : trimmed
+        self.expectedPID = pid
+        self.bootEpoch = bootEpoch
+    }
+
+    mutating func observe(_ result: ShmCmdResult, bootEpoch currentEpoch: UInt32?, elapsed: TimeInterval) -> Decision {
+        if let bootEpoch, let currentEpoch, bootEpoch != currentEpoch {
+            return .failed("Preview restarted before the app's launch could be confirmed.")
+        }
+        if bootEpoch == nil { bootEpoch = currentEpoch }
+        guard result.ok, let json = result.json, json["ok"] as? Bool == true,
+              let rows = json["apps"] as? [[String: Any]] else {
+            firstForegroundAt = nil
+            return elapsed >= Self.timeoutSeconds ? .failed("Preview could not verify whether \(name) stayed open.") : .waiting
+        }
+        guard let row = rows.first(where: { $0["name"] as? String == name }),
+              row["running"] as? Bool == true,
+              let pid = row["pid"] as? NSNumber, pid.uint32Value != 0 else {
+            return .failed("\(name) exited during startup. Check its runtime log for the error.")
+        }
+        if (expectedPID != 0 && pid.uint32Value != expectedPID) || (observedPID != nil && observedPID != pid.uint32Value) {
+            return .failed("\(name)'s process changed before its launch could be confirmed.")
+        }
+        observedPID = pid.uint32Value
+        guard row["fg"] as? Bool == true else {
+            return .failed("\(name) left the foreground before its launch could be confirmed.")
+        }
+        if firstForegroundAt == nil { firstForegroundAt = elapsed }
+        if elapsed - (firstForegroundAt ?? elapsed) >= Self.startupObservationSeconds { return .confirmed }
+        return elapsed >= Self.timeoutSeconds ? .failed("Preview could not verify whether \(name) stayed open.") : .waiting
+    }
+}
+
+/// Parsed snapshot of `runtime/open/appstore.rs::Store::list()` via VSHM `shellQuery("installed")`.
+struct PreviewAppStoreInventory: Equatable {
+    /// Matches `runtime/open/appstore.rs::ENTRIES` (31 directory slots including packages).
+    static let maxEntries = 31
+
+    struct Entry: Equatable {
+        let name: String
+        let bytes: UInt64
+        let title: String
+        let isPackage: Bool
+    }
+
+    struct Diagnosis: Equatable {
+        let message: String
+        let isConflict: Bool
+    }
+
+    let entries: [Entry]
+    let freeBytes: UInt64?
+
+    static func parse(shellInstalledOutput text: String) -> PreviewAppStoreInventory? {
+        var entries: [Entry] = []
+        var freeBytes: UInt64?
+        var sawAnyLine = false
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard !line.isEmpty else { continue }
+            sawAnyLine = true
+            let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2 else { continue }
+            let name = parts[0]
+            if name == ".free" {
+                freeBytes = UInt64(parts[1])
+                continue
+            }
+            let bytes = UInt64(parts[1]) ?? 0
+            let title = parts.count >= 3 ? parts[2] : name
+            let isPackage = parts.count >= 4 && parts[3] == "package"
+            entries.append(Entry(name: name, bytes: bytes, title: title, isPackage: isPackage))
+        }
+        guard sawAnyLine, freeBytes != nil || !entries.isEmpty else { return nil }
+        return PreviewAppStoreInventory(entries: entries, freeBytes: freeBytes)
+    }
+
+    /// Returns a specific, actionable conflict message if the guest app store cannot accept `name`
+    /// (slot cap reached for a new app, package name collision, or insufficient free space).
+    /// Returns `nil` when an existing non-package app is being updated and space is available.
+    func installConflictMessage(for name: String, payloadBytes: Int) -> String? {
+        if let existing = entries.first(where: { $0.name == name }) {
+            if existing.isPackage {
+                return "Cannot install '\(name)' in Preview because that name is reserved by a system package."
+            }
+            if let freeBytes, UInt64(max(0, payloadBytes)) > freeBytes {
+                return "Preview app storage is full — remove an app in Preview to free space before updating '\(name)'."
+            }
+            return nil
+        }
+        if entries.count >= Self.maxEntries {
+            return "Preview is full (\(entries.count)/\(Self.maxEntries) installed app slots used) — remove an app in Preview to install '\(name)'."
+        }
+        if let freeBytes, UInt64(max(0, payloadBytes)) > freeBytes {
+            return "Preview app storage is full — remove an app in Preview to free space before installing '\(name)'."
+        }
+        return nil
+    }
+
+    static func diagnoseInstallFailure(
+        name: String,
+        payloadBytes: Int,
+        result: ShmCmdResult,
+        installedInventory: PreviewAppStoreInventory?
+    ) -> Diagnosis {
+        if let conflict = installedInventory?.installConflictMessage(for: name, payloadBytes: payloadBytes) {
+            return Diagnosis(message: conflict, isConflict: true)
+        }
+        if let guestErr = result.errorMessage, !guestErr.isEmpty {
+            return Diagnosis(message: "Preview could not install '\(name)' (\(guestErr)).", isConflict: false)
+        }
+        return Diagnosis(
+            message: "Shared-RAM VBDL1 bundle push for '\(name)' failed or timed out.",
+            isConflict: false
+        )
+    }
+}
+
 final class EmulatorShmRing {
     // MARK: - VSHM Binary ABI Constants (must match runtime/open/shm_ring.rs & services/display/shm_touch.rs)
     static let vshmMagic: UInt32 = 0x4d48_5356 // "VSHM" LE
@@ -843,6 +975,22 @@ final class EmulatorShmRing {
             guestTimestampNs: commitRes.guestTimestampNs,
             data: commitRes.data,
             roundTripUs: totalUs
+        )
+    }
+
+    func diagnoseInstallFailure(name: String, payloadBytes: Int, result: ShmCmdResult) -> PreviewAppStoreInventory.Diagnosis {
+        let inventory: PreviewAppStoreInventory?
+        if result.status == -5 || result.errorMessage == "chunk install failed" || result.errorMessage == "install commit failed" {
+            let q = shellQuery("installed", timeoutMs: 2000)
+            inventory = q.ok ? PreviewAppStoreInventory.parse(shellInstalledOutput: q.text) : nil
+        } else {
+            inventory = nil
+        }
+        return PreviewAppStoreInventory.diagnoseInstallFailure(
+            name: name,
+            payloadBytes: payloadBytes,
+            result: result,
+            installedInventory: inventory
         )
     }
 

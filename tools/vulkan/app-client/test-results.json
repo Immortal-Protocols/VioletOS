@@ -1,0 +1,214 @@
+{
+  "builds": [
+    {
+      "ok": true,
+      "experimental": true,
+      "app_id": "vkapp9593000e0b12",
+      "pipeline": 5,
+      "source": "<workspace>/VioletOS-vulkan-hardware/tools/vulkan/app-shader/examples/prism-aurora",
+      "sources": {
+        "game.c": "dbe4f6e180ca76c6c04eb10b897ccbacb84effc6ae62454b78c598731b31c045",
+        "scene.frag": "682da363a5d3801fbe6fc88ce9ca23ede7a3b7bf7220eebab137a5e313b1d428"
+      },
+      "tampered_signature": false,
+      "program_sha256": "442bc79e09ae1b97e31d92a8ab3623413057334fc6b332f01a5bfcae5a23ed32",
+      "signed_program_sha256": "442bc79e09ae1b97e31d92a8ab3623413057334fc6b332f01a5bfcae5a23ed32",
+      "archive_sha256": "463f6cb6c55209bc1c895ee12b31d25a77ec06af8f1abe4cae9d2e0c4ff2a53e",
+      "path": "<workspace>/VioletOS-vulkan-hardware/build/vulkan-agent-preset/signed-apps-zv5qf2r4/prism-aurora/vkapp9593000e0b12.vbdl",
+      "sha256": "e9ee3b978b799d565248a51586c10a46ce9130764977fe2b6ecf69444ee3bbaf",
+      "bytes": 16786368,
+      "seconds": 8.442,
+      "capture_seconds": 3.0727,
+      "driver_and_sign_seconds": 4.7813,
+      "user_game_executed_on_host": false,
+      "deployed": false,
+      "wall_seconds": 8.5115
+    },
+    {
+      "ok": true,
+      "experimental": true,
+      "app_id": "vkappf6d863a23b91",
+      "pipeline": 5,
+      "source": "<workspace>/VioletOS-vulkan-hardware/tools/vulkan/app-shader/examples/moon-lacuna",
+      "sources": {
+        "game.c": "08bce12f223a38942d3246b05d2fbc3f089d10358ad3f9380213e9d909e59857",
+        "scene.frag": "419fb6783ba531b255e5d544c481af9398d4e182d27d7f0c5c546b228795064c"
+      },
+      "tampered_signature": false,
+      "program_sha256": "ee8db51e2498800fdeb97950f2d758039ac9e01cc15cab48c43b5a6ec32148d6",
+      "signed_program_sha256": "ee8db51e2498800fdeb97950f2d758039ac9e01cc15cab48c43b5a6ec32148d6",
+      "archive_sha256": "05b97b7e1176018d5866a4cb3d6608ab49b6d3d76ba746551c32902df7620995",
+      "path": "<workspace>/VioletOS-vulkan-hardware/build/vulkan-agent-preset/signed-apps-zv5qf2r4/moon-lacuna/vkappf6d863a23b91.vbdl",
+      "sha256": "41916d607a18ac2ebd20fdd492f82c75855990d2886a0907f4b33df39399e5c4",
+      "bytes": 16764432,
+      "seconds": 7.1811,
+      "capture_seconds": 2.3274,
+      "driver_and_sign_seconds": 4.2884,
+      "user_game_executed_on_host": false,
+      "deployed": false,
+      "wall_seconds": 7.2619
+    },
+    {
+      "ok": true,
+      "experimental": true,
+      "app_id": "vkapp75a9a5155b87",
+      "pipeline": 5,
+      "source": "<workspace>/VioletOS-vulkan-hardware/tools/vulkan/app-shader/examples/prism-aurora-update",
+      "sources": {
+        "game.c": "dbe4f6e180ca76c6c04eb10b897ccbacb84effc6ae62454b78c598731b31c045",
+        "scene.frag": "26a28fc6b85325416126e2fd1bf4c5e57b23e10b5d520827581abc9aedcc68aa"
+      },
+      "tampered_signature": false,
+      "program_sha256": "3d2f899c5e2e4f23efb28917f021daaf9eb82cb4c8c7eb95155da4b2219b0a0a",
+      "signed_program_sha256": "3d2f899c5e2e4f23efb28917f021daaf9eb82cb4c8c7eb95155da4b2219b0a0a",
+      "archive_sha256": "5ead0a81f5435cd219aa875e4cf4d21bbc33f289f640bc54226d496bad5b8c0b",
+      "path": "<workspace>/VioletOS-vulkan-hardware/build/vulkan-agent-preset/signed-apps-zv5qf2r4/prism-aurora-update/vkapp75a9a5155b87.vbdl",
+      "sha256": "3025e2b903af1d73ecae5adc6840686fa8b32512d596720e3897f3cbff61db9f",
+      "bytes": 16790928,
+      "seconds": 7.5214,
+      "capture_seconds": 2.4267,
+      "driver_and_sign_seconds": 4.5882,
+      "user_game_executed_on_host": false,
+      "deployed": false,
+      "wall_seconds": 7.5887
+    },
+    {
+      "ok": true,
+      "experimental": true,
+      "app_id": "vkbad9593000e0b12",
+      "pipeline": 5,
+      "source": "<workspace>/VioletOS-vulkan-hardware/tools/vulkan/app-shader/examples/prism-aurora",
+      "sources": {
+        "game.c": "dbe4f6e180ca76c6c04eb10b897ccbacb84effc6ae62454b78c598731b31c045",
+        "scene.frag": "682da363a5d3801fbe6fc88ce9ca23ede7a3b7bf7220eebab137a5e313b1d428"
+      },
+      "tampered_signature": true,
+      "program_sha256": "539b56b393d5e5c3ffeedc0d9b615a58d536fc5bfb4b213e32bdd7efaa1cf6f8",
+      "signed_program_sha256": "1c61bd2899c52cc05e6b032a59d6b248df8a83bd358f9c25e336c6d015ab84a5",
+      "archive_sha256": "0cd6cfebe8d369a2eb2848e28e9fcbe543f5b96e5045c8072d6bd2a4b9579522",
+      "path": "<workspace>/VioletOS-vulkan-hardware/build/vulkan-agent-preset/signed-apps-zv5qf2r4/prism-aurora-tampered/vkbad9593000e0b12.vbdl",
+      "sha256": "f3331a70a79b72c18dc9d14420738a02090d5875e36fab53eea0839e47bc784c",
+      "bytes": 16786368,
+      "seconds": 7.3172,
+      "capture_seconds": 2.3958,
+      "driver_and_sign_seconds": 4.4909,
+      "user_game_executed_on_host": false,
+      "deployed": false,
+      "wall_seconds": 7.384
+    }
+  ],
+  "queue": [
+    {
+      "mode": 0,
+      "passed": true,
+      "expected": "upload error propagation"
+    },
+    {
+      "mode": 1,
+      "passed": true,
+      "expected": "rejected before ioctl"
+    },
+    {
+      "mode": 2,
+      "passed": true,
+      "expected": "rejected before ioctl"
+    },
+    {
+      "mode": 3,
+      "passed": true,
+      "expected": "rejected before ioctl"
+    },
+    {
+      "mode": 4,
+      "passed": true,
+      "expected": "rejected before ioctl"
+    },
+    {
+      "mode": 5,
+      "passed": true,
+      "expected": "rejected before ioctl"
+    },
+    {
+      "mode": 6,
+      "passed": true,
+      "expected": "rejected before ioctl"
+    },
+    {
+      "mode": 7,
+      "passed": true,
+      "expected": "rejected before ioctl"
+    },
+    {
+      "mode": 8,
+      "passed": true,
+      "expected": "rejected before ioctl"
+    },
+    {
+      "mode": 9,
+      "passed": true,
+      "expected": "rejected before ioctl"
+    },
+    {
+      "mode": 10,
+      "passed": true,
+      "expected": "rejected before ioctl"
+    }
+  ],
+  "cli": {
+    "output": "<workspace>/VioletOS-vulkan-hardware/build/vulkan-agent-preset/app-client-tests-hixyn2o7",
+    "tests": [
+      {
+        "test": "missing-source",
+        "passed": true,
+        "error": "App source needs game.c and scene.frag\n"
+      },
+      {
+        "test": "bad-shader",
+        "passed": true,
+        "error": "igher\n<workspace>/VioletOS-vulkan-hardware/build/vulkan-agent-preset/app-client-tests-hixyn2o7/.vulkan-app-r9on2v_h/capture/shader-review/validated.frag:1: error: '' :  syntax error, unexpected IDENTIFIER\n2 errors generated.\n\nCommand '['/Applications/Xcode-beta.app/Contents/Developer/usr/bin/python3', '<workspace>/VioletOS-vulkan-hardware/tools/vulkan/app-shader/build.py', '--source', '<workspace>/VioletOS-vulkan-hardware/build/vulkan-agent-preset/app-client-tests-hixyn2o7/.vulkan-app-r9on2v_h/source', '--out', '<workspace>/VioletOS-vulkan-hardware/build/vulkan-agent-preset/app-client-tests-hixyn2o7/.vulkan-app-r9on2v_h/capture']' returned non-zero exit status 1.\n"
+      },
+      {
+        "test": "existing-output",
+        "passed": true,
+        "error": "Output already exists; choose a fresh output folder\n"
+      },
+      {
+        "test": "game-source-cross-only",
+        "passed": true,
+        "ok": true,
+        "experimental": true,
+        "app_id": "vkappc1f13ab45e75",
+        "pipeline": 5,
+        "source": "<workspace>/VioletOS-vulkan-hardware/build/vulkan-agent-preset/app-client-tests-hixyn2o7/cross-only-source",
+        "sources": {
+          "game.c": "28af32500c3270ab69c2a21c3e498f9868ae5009bf3e269920dd5b92e26f71a1",
+          "scene.frag": "682da363a5d3801fbe6fc88ce9ca23ede7a3b7bf7220eebab137a5e313b1d428"
+        },
+        "tampered_signature": false,
+        "program_sha256": "9dd32453637ef818afac0eeb0db3800f63f610ff3a0adf3980cfed85464784cc",
+        "signed_program_sha256": "9dd32453637ef818afac0eeb0db3800f63f610ff3a0adf3980cfed85464784cc",
+        "archive_sha256": "c6cf6dd82d32bded4a2dc25c557c374d93fcb27923728fdce8d23f48bac5eb75",
+        "path": "<workspace>/VioletOS-vulkan-hardware/build/vulkan-agent-preset/app-client-tests-hixyn2o7/cross-only/vkappc1f13ab45e75.vbdl",
+        "sha256": "397be7e5b58f46c59c9c1bddf971f09615b8bd6f09f9b60513f1e401ae9d1f54",
+        "bytes": 16786368,
+        "seconds": 7.6009,
+        "capture_seconds": 2.5905,
+        "driver_and_sign_seconds": 4.6052,
+        "user_game_executed_on_host": false,
+        "deployed": false
+      },
+      {
+        "test": "stable-app-id",
+        "passed": true,
+        "app_id": "vkappc1f13ab45e75"
+      },
+      {
+        "test": "prior-preset-byte-parity",
+        "passed": true
+      }
+    ],
+    "deployed": false
+  },
+  "upload_adapter_checks": 10,
+  "phone_tested_by_this_task": false
+}

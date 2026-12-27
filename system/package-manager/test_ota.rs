@@ -238,4 +238,8 @@ fn the_version_note_round_trips_and_rejects_lookalikes() {
     // tools/ota_bundle.py reads the same bytes.
     let tool = include_str!("../../tools/ota_bundle.py");
     assert!(tool.contains(r#"VERSION_NOTE = b"VIOLETSYSVER""#));
+    for (name, release) in [("RELEASE_MARK", true), ("DEVELOPER_MARK", false)] {
+        let mark = core::str::from_utf8(&ota::flavour_note(release)).unwrap().to_string();
+        assert!(tool.contains(&format!(r#"{name} = b"{mark}""#)));
+    }
 }

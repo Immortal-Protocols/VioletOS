@@ -348,7 +348,11 @@ impl Server {
                         Ok(stored) => names.extend(stored.into_iter().filter(|(n, _)| !writeback::system_name(n))),
                         Err(e) => return answer(Err(e)),
                     }
-                    names.sort();
+                    // Files has an 8 KiB private stack. Stable slice sorting
+                    // reserves a 4 KiB scratch array before choosing a path,
+                    // overflowing that stack during ordinary /data listings.
+                    // Equal (name, directory) tuples are indistinguishable.
+                    names.sort_unstable();
                 }
                 let names: alloc::vec::Vec<(String, bool)> = names.into_iter().filter(|(n, _)| mine(n)).collect();
                 let mut at = 0;

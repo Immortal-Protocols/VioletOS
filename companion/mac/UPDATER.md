@@ -91,7 +91,15 @@ swiftc -parse-as-library companion/mac/VioletAgent/UpdaterPolicy.swift companion
 
 # 3. End-to-end signed staging update test (up-to-date, checks disabled, bad feed & archive signatures, failed download, successful signed DMG install & relaunch)
 /usr/bin/python3 companion/mac/scripts/test_staging_update.py
+
+# 4. Everyday usage regression & acceptance suite for the exact signed candidate
+# (reuses tools/ui_eval + bundle/launch checks + targeted offline regressions + live handset evidence)
+/usr/bin/python3 tools/ui_eval/run_mac_release_usage_acceptance.py run \
+  --app "build/release-mac/Violet Agent.app" \
+  --out-dir build/mac-usage-acceptance
 ```
+
+See [the everyday usage acceptance runbook](../../docs/testing/mac-release-everyday-usage.md) for isolated Preview checks, live physical handset steps, and strict provenance/staleness verification.
 
 ## Mac What's new
 

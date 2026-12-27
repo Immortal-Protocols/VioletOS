@@ -28,6 +28,8 @@ pub const BOARD_CNODE_BITS: [u32; 4] = [18, 17, 20, 20];
 pub const BOARD_POOL_BITS_MOTO64: &[u32] =
     &[27, 27, 28, 28, 25, 28, 27, 26, 25, 24, 23, 24, 25, 26, 27, 27, 26, 25, 24, 23, 28];
 pub const BOARD_POOL_BITS_FOGONA: &[u32] = &[28, 29, 27, 27, 29, 29];
+/// A Vulkan image lends 160 MiB of them to the GPU service: 1888 MiB stay.
+pub const BOARD_POOL_BITS_FOGONA_VULKAN: &[u32] = &[28, 29, 26, 25, 29, 29];
 pub const BOARD_POOL_BITS: [&[u32]; 4] = [&[27, 28], &[28], BOARD_POOL_BITS_MOTO64, BOARD_POOL_BITS_FOGONA];
 const BOARD: usize = if cfg!(fogona_board) {
     3
@@ -46,7 +48,7 @@ pub const RUNTIME_CNODE_BITS: u32 = 14;
 /// open_runtime`), or the process manager's (and the host tests').
 pub const CNODE_BITS: u32 = if cfg!(open_runtime) { RUNTIME_CNODE_BITS } else { POOL_CNODE_BITS };
 pub const SLOTS: u32 = 1 << CNODE_BITS;
-pub const POOL_BITS: &[u32] = BOARD_POOL_BITS[BOARD];
+pub const POOL_BITS: &[u32] = if cfg!(all(fogona_board, fogona_vulkan)) { BOARD_POOL_BITS_FOGONA_VULKAN } else { BOARD_POOL_BITS[BOARD] };
 /// First slot handed out dynamically.
 pub const SLOT_DYNAMIC: u32 = 64;
 /// The runtime's heap: the first pool pages (the runtime, pushed apps and

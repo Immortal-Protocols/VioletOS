@@ -19,6 +19,13 @@ enum BroGatingHost {
     }
 
     static func main() throws {
+        guard BroAgent.enabled else {
+            try testDisabledBro()
+            testTalkingBeforeTheModelCanBeUsed()
+            testPhoneTasksEndWithTheirWorker()
+            print("BroGatingHost: disabled runtime, credentials and picker checks passed")
+            return
+        }
         try testTokenPathAndPairTokenValidation()
         try testBackendKindGating()
         try testLiveModelChoicesAndPickAction()
@@ -26,6 +33,32 @@ enum BroGatingHost {
         testTalkingBeforeTheModelCanBeUsed()
         testPhoneTasksEndWithTheirWorker()
         print("BroGatingHost: ok")
+    }
+
+    private static func testDisabledBro() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("disabled-bro-\(UUID().uuidString)")
+        try Data("synthetic-test-token".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        assertTrue(BroAgent.readPairToken(at: file) == nil, "disabled integration never returns a token")
+        assertTrue(!BroAgent.hasPairToken(environment: ["BRO_PAIR_TOKEN_PATH": file.path]), "configured token never enables Bro")
+        assertTrue(BroAgent.resolvedTokenPath(environment: ["BRO_PAIR_TOKEN_PATH": file.path]) == nil, "disabled integration never resolves credentials")
+        assertTrue(!AgentBackendKind.bro.canUse(hasBroPairToken: true), "saved Bro stays unavailable")
+        for (name, kind) in [("chatgpt", AgentBackendKind.codex), ("claude", .claude), ("antigravity", .antigravity), ("local", .local)] {
+            assertEqual(AgentBackendKind.conversationBackend(saved: nil, timeline: name, preferred: nil, fallback: "local"), kind, "restore the timeline provider")
+            assertEqual(AgentBackendKind.conversationBackend(saved: "bro", timeline: name, preferred: nil, fallback: "local"), .bro, "do not silently replace Bro")
+        }
+        assertEqual(AgentBackendKind.conversationBackend(saved: "local", timeline: nil, preferred: nil, fallback: "codex"), .local, "preserve explicit local choice")
+        assertEqual(AgentBackendKind.resolved(fromStored: "bro"), .bro, "saved Bro never falls back to another provider")
+        assertTrue(!AgentBackendKind.availableCases(hasBroPairToken: true, chosen: .bro).contains(.bro), "Bro absent from backend picker")
+        for kind in AgentBackendKind.allCases {
+            assertTrue(!AgentModelChoices.liveChoices(backendKind: kind, signedIn: true, hasBroPairToken: true).contains { $0.id == "bro" }, "Bro absent from every composer")
+        }
+        let bro = BroAgent(buildReceipt: file.appendingPathExtension("receipt"))
+        var failure: String?
+        bro.onFailed = { failure = $0 }
+        assertTrue(!bro.start(), "disabled Bro cannot start")
+        assertEqual(failure, BroAgent.unavailable, "saved choice explains unavailable state")
+        bro.terminate()
     }
 
     /// The phone's microphone was turned on while the model chosen could not be used: nothing is opened then, and

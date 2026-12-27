@@ -32,6 +32,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
+import bundle_git
 from mac_build_utils import inspect_macho, scan_user_paths, sha256_file
 
 MACHO_MAGICS = {
@@ -229,6 +230,8 @@ def scan_bundle(
     main_exec = app / "Contents" / "MacOS" / executable_name
     if not executable_name or not main_exec.is_file():
         problems.append(f"Main executable missing: {main_exec}")
+
+    problems.extend(bundle_git.verify(app / "Contents"))
 
     # The ChatGPT bridge runs on the bundled Node; without it the voice service cannot start (1.3.8).
     node = app / "Contents" / "Helpers" / "node"

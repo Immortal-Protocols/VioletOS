@@ -821,10 +821,22 @@ def refresh_python_api(files):
     """The cached interpreter can predate the SDK used by the Mac app builder."""
     if "bin/python3" not in files:
         return
-    files["lib/python3.12/violet.py"] = ((ROOT / "apps/lib/python/violet.py").read_bytes(), 0o100644)
-    for name in list(files):
-        if name.startswith("lib/python3.12/__pycache__/violet.") and name.endswith(".pyc"):
-            del files[name]
+    for module in ("violet", "violet_gpu"):
+        files[f"lib/python3.12/{module}.py"] = ((ROOT / f"apps/lib/python/{module}.py").read_bytes(), 0o100644)
+        for name in list(files):
+            if name.startswith(f"lib/python3.12/__pycache__/{module}.") and name.endswith(".pyc"):
+                del files[name]
+
+
+def include_python_bytecode(files, python_root):
+    """Precompile Preview imports with complete packages and source fallbacks.
+
+    Keep every encoding, source-mode assertions and docstrings. Excluded
+    whole packages and Violet's editable API keep their original source paths.
+    """
+    if "bin/python3" in files:
+        from build_python_package import stdlib_zip
+        files["lib/python312.zip"] = (stdlib_zip(python_root, preview=True), 0o100644)
 
 
 def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False, board=None):
@@ -1072,6 +1084,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                 files[rel] = (path.read_bytes(), 0o100755 if os.access(path, os.X_OK) else 0o100644)
         if Path(extra) == build_python.TARGETS[arch].pyroot:
             refresh_python_api(files)
+            include_python_bytecode(files, Path(extra))
         if "bin/python3" in files and "lib/python3.12/violet.py" in files and "lib/python3.12/violet_font.bin" not in files:
             from build_python_package import font
             files["lib/python3.12/violet_font.bin"] = (font(), 0o100644)

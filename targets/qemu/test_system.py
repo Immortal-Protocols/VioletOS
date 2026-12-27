@@ -572,6 +572,10 @@ def main():
 # signal, fork while another thread writes copies one instant, and another
 # app's fsync with Storage does not hold this app's calls (Wait::Sync). targets/qemu/test_open_apps.py --arch aarch64 then drives Settings, Music
 # and a setting kept across a restart, and test_ladybird.py --arch aarch64 the browser.
+# Writes a second the AArch64 boot's disk takes. Apps' writes are with Storage as
+# they are made, so an fsync has only its commit to wait for: a few milliseconds
+# on a Mac's disk, too short for abi64 to tell whether other calls waited for it.
+DISK_WRITES = 200
 AARCH64_LAYERS = [
     ("the process manager (component 27) holds the apps' memory", "[open] memory: the process manager holds the pool"),
     ("the network bridge (component 28) answers the Open Runtime", "[open] net: the network bridge (component 28) answers (online 3)"),
@@ -774,6 +778,20 @@ if px(2, 2) != BAND_BG or px(360, 700) != 0xfff3f2ed:
 per = max(after[1], 1)
 print(f"AArch64 layer: an open app's frames reach scanout only through Display ({after[2] - before[2]} compositions, "
       f"last {after[4] * 1000 // per} us, worst {after[5] * 1000 // per} us, {after[3]} over the 8 ms budget), the band is Display's: ok", file=sys.stderr)
+# The screen off and on with no passcode: the app in front is shown whole again at once (mod.rs
+# refocus; 18 December, its whole frame was dropped and only what it redrew came back on black).
+n = everything().count("screen on")
+power()
+until("the power key turns the screen off", lambda: "screen off" in everything()[start:], 15)
+time.sleep(0.3)
+power()
+until("the power key turns the screen on", lambda: everything().count("screen on") > n, 15)
+time.sleep(0.5)
+if "whole frame of the app in front dropped" in everything()[start:]:
+    fail("waking dropped the whole frame of the app in front")
+if px(360, 700) != 0xfff3f2ed:
+    fail(f"Settings is not whole after the screen came on ({px(360, 700):#x} below the band)")
+print("screen off and on: the app in front shown whole again: ok", file=sys.stderr)
 # The lock screen is Display's: a passcode set on its pad, the power key
 # locks, the lock screen takes every touch, a wrong passcode is refused and
 # the right one unlocks.
@@ -940,6 +958,7 @@ def aarch64_layers():
             (image / name).symlink_to(original / name)
         os.environ["VIOLET_ARCH"] = "aarch64"
         run.IMAGES["aarch64"] = image
+        run.machine = partial(run.machine, disk_writes=DISK_WRITES)
         os.environ["AARCH64_LAYERS"] = json.dumps(AARCH64_LAYERS)
         os.environ["AARCH64_ABI"] = json.dumps(AARCH64_ABI)
         os.environ["AARCH64_C64"] = json.dumps(C64_LINES)

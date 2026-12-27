@@ -588,7 +588,7 @@ class Listener:
         }
         self._end(u)
         self._emit("turn_end", None, text=u.text, speech_ms=u.voiced * 1000 / SR, data=data,
-                   bus={k: data[k] for k in ("t_audio", "endpoint_ms", "asr_ms", "smart_turn_p", "live", "under")})
+                   bus={k: data[k] for k in ("t_audio", "endpoint_ms", "silence_ms", "asr_ms", "smart_turn_p", "by", "live", "under")})
 
     def _end(self, u: _Utterance) -> None:
         if u.asr_job is not None:

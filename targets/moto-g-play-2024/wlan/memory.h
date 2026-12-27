@@ -24,6 +24,11 @@
 #define FG_WLAN_FW_BYTES       0x800000u
 #define FG_WLAN_PREPARED       0x50524550u
 #define FG_WLAN_READY          0x574c414eu
+/* Every service was started again, but the modem, the DSP and the power
+ * processor were not. Their queues stand where the earlier Radio left them, so
+ * this one sends them nothing: opening the power processor's link a second time
+ * stops the whole phone. They come back with a restart of the phone. */
+#define FG_WLAN_LEFT           0x5446454cu
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
@@ -281,6 +286,7 @@ static inline volatile struct FgWifiTotals *fg_wifi_totals(volatile struct FgWla
 #ifdef FOGONA_RADIO
 void fg_wifi_event(unsigned code, unsigned detail);
 int fg_ipa_clock_vote(int enable);
+void fg_gpu_votes_tick(unsigned long now_ms);
 #endif
 static inline const uint8_t *fg_wlan_blob(unsigned id)
 {

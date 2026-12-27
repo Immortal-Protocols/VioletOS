@@ -54,6 +54,19 @@ class ClaudeBridgeTests(unittest.TestCase):
             if ev.get("event") == kind:
                 return ev, seen
 
+    def test_session_announced_after_submit_keeps_open_thread(self):
+        client = self._spawn({"FAKE_CLAUDE_LATE_SESSION": "1"})
+        opened = client.request("open", "conversation", cwd=self.tmpdir.name, model="sonnet",
+                                modelPerTurn=True, instructions="", tools=[])
+        for question in ("hello", "again"):
+            client.request("submit", "conversation", text=question, route={"model": "sonnet", "effort": "low"})
+            done, seen = self._wait_event("done")
+            self.assertEqual(done["turn"]["status"], "completed")
+            self.assertEqual(done["threadId"], opened["threadId"])
+            self.assertTrue(any(e["event"] == "delta" for e in seen))
+            for event in seen:
+                self.assertEqual(event.get("threadId", opened["threadId"]), opened["threadId"])
+
     def test_open_submit_stream_and_per_turn_model_switch(self):
         client = self._spawn()
         opened = client.request(
@@ -93,6 +106,66 @@ class ClaudeBridgeTests(unittest.TestCase):
         self.assertEqual(done2["turn"]["status"], "completed")
         deltas2 = "".join(e["delta"] for e in seen2 if e.get("event") == "delta")
         self.assertEqual(deltas2, "[opus:low] echo: second")
+
+    def test_interrupt_waits_before_accepting_the_next_turn(self):
+        client = self._spawn()
+        client.request("open", "conversation", cwd=self.tmpdir.name, model="sonnet", modelPerTurn=True,
+                       instructions="", tools=[])
+        client.request("submit", "conversation", text="TRIGGER_PENDING_REPLY",
+                       route={"model": "sonnet", "effort": "low"})
+        client.request("interrupt", "conversation")
+        client.request("submit", "conversation", text="second question",
+                       route={"model": "opus", "effort": "high"})
+        done, seen = self._wait_event("done")
+        self.assertEqual(done["turn"]["status"], "completed")
+        self.assertNotIn("LATE_CANCELLED_REPLY", "".join(e.get("text", "") for e in seen if e.get("event") == "message"))
+        self.assertIn("[opus:high] echo: second question", "".join(e.get("text", "") for e in seen if e.get("event") == "message"))
+
+    def test_a_phone_turn_can_interrupt_claude_and_change_models(self):
+        from test_chat_model import FakeLife, FakePhone
+        from test_mac_typed_audio import _FakeBridge, _wait_for
+        from violet_voice.bus import Bus
+        from violet_voice.conductor import VioletConductor
+        from violet_voice.transcripts import Transcripts
+        marker = Path(self.tmpdir.name) / "slow-reply-started"
+        with mock.patch.dict(os.environ, {"VIOLET_CLAUDE_BIN": str(FAKE_CLAUDE),
+                                          "FAKE_CLAUDE_SLOW_MARKER": str(marker)}):
+            store = Transcripts(Path(self.tmpdir.name) / "transcripts")
+            self.addCleanup(store.close)
+            events, bus = [], Bus()
+            bus.subscribe(events.append)
+            c = VioletConductor(FakePhone(), bus, None, store, model="sonnet", life=FakeLife(),
+                                client_factory=lambda emit: CodexClient(emit, provider="claude"))
+            c.bridge, c.assistant, c.phone_control = _FakeBridge(), "claude", True
+            c.start()
+            self.addCleanup(c.stop)
+            c.inject_text_turn("TRIGGER_PENDING_REPLY", origin="phone", route={"model": "sonnet", "effort": "low"})
+            self.assertTrue(_wait_for(marker.exists, 5))
+            c.inject_text_turn("second question", origin="phone", route={"model": "opus", "effort": "high"})
+            self.assertTrue(_wait_for(lambda: any(e.get("kind") == "assistant_turn" for e in events), 8))
+            replies = [e for e in events if e.get("kind") == "assistant_turn"]
+            self.assertFalse([e for e in events if e.get("kind") == "error"], events)
+            self.assertEqual(replies[-1]["text"], "[opus:high] echo: second question")
+            self.assertFalse(replies[-1].get("interrupted"))
+
+            # Ending the phone session must settle the reply without a next turn.
+            events.clear()
+            marker.unlink()
+            c.inject_text_turn("TRIGGER_PENDING_REPLY", origin="phone", route={"model": "opus", "effort": "high"})
+            self.assertTrue(_wait_for(marker.exists, 5))
+            c._interrupt_reply("phone tap")
+            self.assertTrue(_wait_for(lambda: any(e.get("kind") == "assistant_turn" for e in events), 5))
+            terminals = [e for e in events if e.get("kind") == "assistant_turn"]
+            self.assertEqual(len(terminals), 1)
+            self.assertTrue(terminals[0]["interrupted"])
+            self.assertEqual([e for e in events if e.get("kind") == "status"][-1]["state"], "listening")
+            self.assertFalse(c.sessions["conversation"].busy)
+            self.assertFalse([e for e in events if e.get("kind") == "error"], events)
+            events.clear()
+            c.inject_text_turn("after hanging up", origin="phone", route={"model": "opus", "effort": "high"})
+            self.assertTrue(_wait_for(lambda: any(e.get("kind") == "assistant_turn" for e in events), 5))
+            self.assertFalse([e for e in events if e.get("kind") == "error"], events)
+            self.assertIn("after hanging up", [e for e in events if e.get("kind") == "assistant_turn"][-1]["text"])
 
     def test_signed_out_rejected(self):
         client = self._spawn({"FAKE_CLAUDE_SIGNED_OUT": "1"})

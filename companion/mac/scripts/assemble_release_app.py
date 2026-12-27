@@ -21,6 +21,7 @@ from pathlib import Path
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import bundle_git  # noqa: E402
 import bundle_emulator  # noqa: E402
 import bundle_runtime  # noqa: E402
 import companion_accounts  # noqa: E402
@@ -146,6 +147,7 @@ def assemble_app(
 
     # 2. Pre-stage Shield & Emulator caches before parallel assembly if requested
     def _stage_and_bundle_clis() -> None:
+        bundle_git.bundle(out_app / "Contents", cli_archives, fetch)
         companion_accounts.bundle(res_dir, ["arm64"], helpers=helpers_dir, cache_dir=cli_archives)
 
     def _stage_and_bundle_shield() -> None:

@@ -774,6 +774,49 @@ fn should_defer_layout_reload(editing: bool, has_drag: bool) -> bool {
     editing || has_drag
 }
 
+fn should_defer_press_release(searching: bool, pressed: Option<usize>, up: Option<usize>, apps: &[ui::App]) -> bool {
+    !searching
+        && pressed.is_some()
+        && pressed == up
+        && pressed.and_then(|i| apps.get(i)).is_some_and(|a| !edit::is_suggestion(a))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_app_tile_with<F, H>(
+    home: &mut bento::Home,
+    s: &ui::State,
+    press: &mut Option<press::Press>,
+    i: usize,
+    name: &str,
+    path: &str,
+    sys_fn: &mut F,
+    haptic_fn: &mut H,
+) -> Result<(), String>
+where
+    F: FnMut(&str) -> String,
+    H: FnMut(&str),
+{
+    let origin = home.tile_rect(i).filter(|_| !home.searching);
+    let command = origin.map_or_else(
+        || format!("open {path}"),
+        |r| format!("open {path} {} {} {} {}", r.x0, r.y0, r.width(), r.height()),
+    );
+    let answer = sys_fn(&command);
+    if answer != "ok" {
+        if let Some(p) = press.as_mut().filter(|p| p.down && p.name == name) {
+            p.release(home, s);
+        }
+        return Err(answer);
+    }
+    home.layout.used(name);
+    home.layout.opened(name);
+    if let Some(p) = press.as_mut().filter(|p| p.down && p.name == name) {
+        p.freeze();
+    }
+    haptic_fn("press");
+    Ok(())
+}
+
 fn record_home_installations(layout: &mut edit::Layout, installed: &[ui::App]) -> bool {
     let revision = violet::sys("get twin.layout_rev");
     if revision.trim().parse::<u64>().is_ok() {
@@ -1209,6 +1252,7 @@ fn main() {
         let all = c.bounds();
         home.draw(c, &fonts, s, all);
         mark_layout_drawn(home, s);
+        violet::frame::paced();
         show(c, screen, all, home, s);
     };
     // Home drawn whole apart and put into its surface only where it changed, a row at a time
@@ -1222,6 +1266,7 @@ fn main() {
         land::draw_apart(c, &mut apart, all, |cv, r| home.draw(cv, &fonts, s, r));
         stage.keep_screen(apart);
         mark_layout_drawn(home, s);
+        violet::frame::paced();
         show(c, screen, all, home, s);
     };
     status_with_nonvisual(&mut s, false);
@@ -1713,6 +1758,7 @@ fn main() {
             }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                 focused = false;
+                violet::frame::end_movement();
                 home.keyboard.cancel_emoji_touch();
                 pull = None;
                 drag = None;
@@ -2818,12 +2864,17 @@ fn main() {
                 let up = home.hit_with(&s, e.x, e.y);
                 let pressed = s.pressed.take();
                 // a pressed tile let go comes back up on the press spring, from where it is,
-                // in its own tones at once (press.rs)
+                // in its own tones at once (press.rs) — except on a direct non-searching app
+                // tile launch, where `open` immediately triggers FOCUS_LOST and we defer
+                // `p.release()` to the `answer != "ok"` error path so pre-open latency is zero.
                 let pressed_name = pressed.and_then(|i| s.apps.get(i)).map(|a| a.name.clone());
+                let defer_press_release = should_defer_press_release(home.searching, pressed, up, &s.apps);
                 let mut released = false;
-                if let Some(p) = press.as_mut().filter(|p| p.down && pressed_name.as_deref() == Some(p.name.as_str())) {
-                    p.release(&home, &s);
-                    released = true;
+                if !defer_press_release {
+                    if let Some(p) = press.as_mut().filter(|p| p.down && pressed_name.as_deref() == Some(p.name.as_str())) {
+                        p.release(&home, &s);
+                        released = true;
+                    }
                 }
                 if pressed != up && !released {
                     if let Some(rect) = pressed.and_then(|i| home.tile_rect(i)) {
@@ -2855,7 +2906,7 @@ fn main() {
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
                         break 'up_arm;
                     }
-                    if let Some(r) = home.tile_rect(i).filter(|_| !home.searching && !released) {
+                    if let Some(r) = home.tile_rect(i).filter(|_| !home.searching && !released && !defer_press_release) {
                         home.draw(&mut c, &fonts, &s, r);
                         show(&mut c, &mut screen, r, &home, &s);
                     }
@@ -3103,10 +3154,14 @@ fn main() {
                         break 'up_arm;
                     }
                     // (os/shell.js open(); the Community tile too, which opens its page in the Store)
-                    violet::haptic("press");
-                    if s.apps.get(i).is_some_and(edit::open_suggestion) { break 'up_arm; }
+                    if s.apps.get(i).is_some_and(edit::is_suggestion) {
+                        violet::haptic("press");
+                        let _ = s.apps.get(i).is_some_and(edit::open_suggestion);
+                        break 'up_arm;
+                    }
                     if home.searching {
                         let Some(target) = search::Target::resolve(&s.apps, i) else { break 'up_arm; };
+                        violet::haptic("press");
                         close_search(&mut pull, &mut c, &mut home, &s, &fonts);
                         pull_needs_draw = true;
                         pending_open = Some((target, Instant::now() + Duration::from_millis(240)));
@@ -3117,18 +3172,20 @@ fn main() {
                         None => ("settings".to_string(), "/apps/settings".to_string()),
                     };
                     println!("home: opening {}", name);
-                    home.layout.used(&name);
-                    let origin = home.tile_rect(i).filter(|_| !home.searching);
-                    let command = origin.map_or_else(|| format!("open {path}"), |r|
-                        format!("open {path} {} {} {} {}", r.x0, r.y0, r.width(), r.height()));
-                    let answer = violet::sys(&command);
-                    if answer != "ok" {
+                    if let Err(answer) = launch_app_tile_with(
+                        &mut home,
+                        &s,
+                        &mut press,
+                        i,
+                        &name,
+                        &path,
+                        &mut violet::sys,
+                        &mut violet::haptic,
+                    ) {
                         println!("home: open {} -> {}", path, answer);
                         let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
                         s.launch_error = Some(format!("Couldn’t open app · {reason}"));
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
-                    } else {
-                        home.layout.opened(&name);
                     }
                 }
             }
@@ -4101,6 +4158,7 @@ fn main() {
                     }
                     stage.keep_screen(apart);
                     if !dirty.is_empty() {
+                        violet::frame::paced();
                         show(&mut c, &mut screen, dirty, &home, &s);
                     }
                 }
@@ -5364,5 +5422,80 @@ mod preview {
         assert_eq!(home.layout.sizes.get("notes"), Some(&super::bento::TileSize::Half));
         assert_eq!(home.tile_rect(2).map(|r| r.width()), home.tile_rect(0).map(|r| r.width()));
         assert_eq!(crate::edit::renamed("notes").as_deref(), Some("My Notes"));
+    }
+
+    #[test]
+    fn failed_open_releases_press_and_ok_runs_used_and_haptic_after_sys() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+        let mut s = state(0);
+        s.apps = vec![
+            ui::App { name: "settings".into(), title: "Settings".into() },
+            ui::App { name: format!("{}music", crate::edit::SUGGEST), title: "Music".into() },
+        ];
+        let mut home = super::bento::Home::new();
+        home.layout = crate::edit::Layout::default();
+        home.arrange(&s.apps);
+
+        // Defer `p.release()` ONLY on non-searching real app-tile launches.
+        assert!(super::should_defer_press_release(false, Some(0), Some(0), &s.apps));
+        assert!(!super::should_defer_press_release(true, Some(0), Some(0), &s.apps));
+        assert!(!super::should_defer_press_release(false, Some(0), Some(1), &s.apps));
+        assert!(!super::should_defer_press_release(false, Some(1), Some(1), &s.apps));
+        assert!(!super::should_defer_press_release(false, Some(ui::SETUP), Some(ui::SETUP), &s.apps));
+
+        // Failed `open` must release `Press` (`!press.down`) and not mark the app used.
+        let mut stage = super::glide::Stage::default();
+        s.pressed = Some(0);
+        let mut press = super::press::Press::start_in(&home, &s, 0, 1.0, 0.0, &mut stage);
+        s.pressed = None;
+        assert!(press.as_ref().is_some_and(|p| p.down));
+        let mut haptics = Vec::new();
+        let res = super::launch_app_tile_with(
+            &mut home,
+            &s,
+            &mut press,
+            0,
+            "settings",
+            "/apps/settings",
+            &mut |_| "error not found".to_string(),
+            &mut |h| haptics.push(h.to_string()),
+        );
+        assert!(res.is_err());
+        assert!(press.as_ref().is_some_and(|p| !p.down), "failed open must release Press");
+        assert!(home.layout.recent.is_empty(), "failed open must not mark layout.used()");
+        assert!(haptics.is_empty(), "failed open must not emit press haptic");
+
+        // Successful `open` runs `sys(open ...)` BEFORE `layout.used()` and `haptic("press")`,
+        // and freezes `Press` so Home stops presenting `press` frames during cold launch.
+        s.pressed = Some(0);
+        let mut press = super::press::Press::start_in(&home, &s, 0, 1.0, 0.0, &mut stage);
+        s.pressed = None;
+        assert!(press.as_ref().is_some_and(|p| p.down && p.moving()));
+        let events = std::cell::RefCell::new(Vec::new());
+        let res = super::launch_app_tile_with(
+            &mut home,
+            &s,
+            &mut press,
+            0,
+            "settings",
+            "/apps/settings",
+            &mut |cmd| {
+                assert!(cmd.starts_with("open /apps/settings"));
+                events.borrow_mut().push("sys");
+                "ok".to_string()
+            },
+            &mut |h| {
+                assert_eq!(h, "press");
+                events.borrow_mut().push("haptic");
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(*events.borrow(), vec!["sys", "haptic"]);
+        assert_eq!(home.layout.recent.first().map(String::as_str), Some("settings"));
+        assert!(
+            press.as_ref().is_some_and(|p| p.down && !p.moving() && !p.over()),
+            "successful open must freeze Press so Home stops presenting during cold launch",
+        );
     }
 }

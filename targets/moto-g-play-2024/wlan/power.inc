@@ -106,6 +106,12 @@ static int rpm_open_ms(struct RpmLink *link, unsigned timeout_ms)
         rpm_open_diag = 1u;
         return 1;
     }
+#ifdef FOGONA_RADIO
+    if (((const volatile struct FgWlanHandoff *)(uintptr_t)FG_WLAN_HANDOFF)->ready == FG_WLAN_LEFT) {
+        rpm_open_diag = 2u;
+        return 0;
+    }
+#endif
     if (!rpm_pipes(link)) {
         rpm_open_diag = 2u;
         return 0;
@@ -155,7 +161,7 @@ static int rpm_open(struct RpmLink *link)
 }
 
 /* Returns 1 on RPM ACK OK, 2 on RPM "err\0" NACK, 3 on TX error / timeout. */
-static unsigned rpm_send_wait_status(struct RpmLink *link, const u32 *packet, unsigned words,
+static unsigned rpm_send_wait_status_unlocked(struct RpmLink *link, const u32 *packet, unsigned words,
                                      unsigned seq, unsigned timeout_ms)
 {
     if (!rpm_send(link->tx, 9, RPM_LOCAL_CHANNEL, 0, packet, words)) return 3u;
@@ -181,6 +187,17 @@ static unsigned rpm_send_wait_status(struct RpmLink *link, const u32 *packet, un
         if (seen) return error ? 2u : 1u;
     }
     return 3u;
+}
+
+#if defined(FOGONA_RADIO) && defined(FOGONA_GPU_GOVERNOR)
+#include "gpu_votes.h"
+#endif
+static unsigned rpm_send_wait_status(struct RpmLink*l,const u32*p,unsigned words,unsigned seq,unsigned ms){
+#if defined(FOGONA_RADIO) && defined(FOGONA_GPU_GOVERNOR)
+    return fg_gv_send(l,p,words,seq,ms);
+#else
+    return rpm_send_wait_status_unlocked(l,p,words,seq,ms);
+#endif
 }
 
 static int rpm_send_wait_ack(struct RpmLink *link, const u32 *packet, unsigned words, unsigned seq)
@@ -285,6 +302,16 @@ u32 fg_ipa_rpm_diag(void)
            (link.peer ? (1u << 31) : 0u) |
            ((rpm_open_diag & 0x3u) << 28) |
            ((rpm_unhandled_cmd & 0xfu) << 24);
+}
+
+/* The GPU's supply votes, when the supervisor asks (gpu_votes.h). */
+void fg_gpu_votes_tick(unsigned long now_ms)
+{
+#ifdef FOGONA_GPU_GOVERNOR
+    fg_gv_tick(&link, (volatile void *)(uintptr_t)FG_WLAN_HANDOFF, now_ms);
+#else
+    (void)now_ms;
+#endif
 }
 
 int fg_ipa_clock_vote(int enable)

@@ -126,8 +126,9 @@ def setup(work):
     shutil.copytree(TEMPLATE / "servers/rust-example", rust_server, dirs_exist_ok=True)
     pylib = work / "pylib"
     pylib.mkdir(exist_ok=True)
-    shutil.copy2(ROOT / "apps/lib/python/violet.py", pylib / "violet.py")
-    shutil.copy2(ROOT / "apps/lib/python/violet.py", work / "violet.py")
+    for name in ("violet.py", "violet_gpu.py"):
+        shutil.copy2(ROOT / "apps/lib/python" / name, pylib / name)
+        shutil.copy2(ROOT / "apps/lib/python" / name, work / name)
     font = ROOT / "build/violet-font.bin"
     if font.exists():
         shutil.copy2(font, pylib / "violet_font.bin")
@@ -215,8 +216,8 @@ def refresh_sdk(template, work):
             manifest,
         )
     host_py = tc.workspace_python(ROOT)
-    paths = ("build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py",
-             "pylib/violet.py", "pylib/violet_font.bin", "python/tally/main.py",
+    paths = ("build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py", "violet_gpu.py",
+             "pylib/violet.py", "pylib/violet_gpu.py", "pylib/violet_font.bin", "python/tally/main.py",
              *sorted(str(f.relative_to(template)) for f in (template / ".agents/skills").rglob("*") if f.is_file()))
     if has_native:
         paths = ("Cargo.toml", *paths)
@@ -246,6 +247,105 @@ def refresh_sdk(template, work):
                 pending.unlink(missing_ok=True)
 
 
+def refresh_native_sdk_reference(work):
+    """Retarget only the generated SDK dependency after a companion app update.
+
+    A project keeps its own sources, dependencies, profiles and comments. Custom
+    manifests and custom violet dependencies are not managed by this helper.
+    """
+    manifest = Path(work) / "Cargo.toml"
+    sdk = ROOT / "apps/lib/violet"
+    if not manifest.is_file() or not (sdk / "Cargo.toml").is_file():
+        return
+    if manifest.is_symlink() or Path(work).resolve() != Path(work).absolute():
+        raise ValueError("Expected a regular native workspace manifest")
+    text = manifest.read_text()
+    if not text.startswith("# The Violet Agent's app workspace"):
+        return
+    table = re.search(r"(?ms)^\[workspace\.dependencies\]\s*\n(.*?)(?=^\[|\Z)", text)
+    if not table:
+        return
+    dependency = re.search(r'(?m)^(\s*violet\s*=\s*\{[^{}\n]*?\bpath\s*=\s*)("(?:[^"\\]|\\.)*")', table.group(1))
+    if not dependency:
+        return
+    old = json.loads(dependency.group(2))
+    if not old.endswith("/Contents/Resources/violet-runtime/apps/lib/violet"):
+        return
+    start = table.start(1) + dependency.start(2)
+    end = table.start(1) + dependency.end(2)
+    updated = text[:start] + json.dumps(str(sdk)) + text[end:]
+    if updated == text:
+        return
+    with tempfile.NamedTemporaryFile(dir=manifest.parent, delete=False) as out:
+        pending = Path(out.name)
+        try:
+            out.write(updated.encode())
+            out.flush()
+            pending.chmod(manifest.stat().st_mode & 0o777)
+            pending.replace(manifest)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def seed_offline_registry(work, source_home=None):
+    """Copy missing public registry bytes; never copy credentials or enable network.
+    Existing private roots need this too, not just fresh whole-template clones.
+    """
+    source_home = source_home or tc.find_cargo_home(ROOT)
+    if source_home is None:
+        return
+    source = Path(source_home) / "registry"
+    if not source.is_dir():
+        return
+    work = Path(work)
+    if work.is_symlink():
+        raise ValueError("The app workspace must not be a symbolic link.")
+    work = work.resolve()
+    home = work / ".cargo-home"
+    registry = home / "registry"
+    for folder in (home, registry):
+        if folder.is_symlink():
+            raise ValueError(f"Expected a regular offline registry directory: {folder}")
+    if source.resolve() == registry.resolve():
+        return
+    # Cargo expands checked crate archives itself; sharing extracted source trees
+    # would carry unnecessary files and can preserve links into another profile.
+    for part in ("index", "cache"):
+        origin = source / part
+        if not origin.is_dir():
+            continue
+        for base, dirs, files in os.walk(origin, followlinks=False):
+            base = Path(base)
+            if base.is_symlink() or any((base / name).is_symlink() for name in dirs + files):
+                raise ValueError("The offline registry cache must not contain symbolic links.")
+            destination = registry / part / base.relative_to(origin)
+            for parent in (destination, *destination.parents):
+                if parent == work:
+                    break
+                if parent.is_symlink():
+                    raise ValueError(f"Expected a regular offline registry directory: {parent}")
+            destination.mkdir(parents=True, exist_ok=True)
+            for name in files:
+                src, dest = base / name, destination / name
+                if dest.is_symlink():
+                    raise ValueError(f"Expected a regular offline registry file: {dest}")
+                if dest.exists():
+                    continue
+                pending = None
+                try:
+                    with src.open("rb") as incoming, tempfile.NamedTemporaryFile(dir=destination, delete=False) as outgoing:
+                        pending = Path(outgoing.name)
+                        shutil.copyfileobj(incoming, outgoing)
+                    # Link the complete file without replacing an existing cache entry.
+                    os.link(pending, dest)
+                except FileExistsError:
+                    if dest.is_symlink():
+                        raise ValueError(f"Expected a regular offline registry file: {dest}")
+                finally:
+                    if pending is not None:
+                        pending.unlink(missing_ok=True)
+
+
 def clone_workspace(template, work, legacy=None):
     """Install a tenant workspace atomically. Clone immutable starter bytes on APFS.
     A legacy workspace is copied only for the explicitly identified original phone."""
@@ -253,6 +353,7 @@ def clone_workspace(template, work, legacy=None):
         raise ValueError("The phone workspace must be a directory in its profile.")
     if work.is_dir():
         refresh_sdk(template, work)
+        seed_offline_registry(work, template / ".cargo-home")
         return
     work.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=work.parent, prefix=".workspace-") as staging:
@@ -331,7 +432,7 @@ def build_python(work, name):
     shutil.rmtree(data, ignore_errors=True)
     data.mkdir()
     env = dict(os.environ, VIOLET_FAKE="1", VIOLET_FAKE_EVENTS=CHECK_TAPS, VIOLET_FAKE_DATA=str(data),
-               VIOLET_FAKE_SCREEN=str(out_dir / f"{name}.ppm"), PYTHONPATH=str(work / "pylib"),
+               VIOLET_FAKE_SCREEN=str(out_dir / f"{name}.ppm"), PYTHONPATH=os.pathsep.join((str(work / "pylib"), str(ROOT / "apps/lib/python"))),
                PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(work / "target/tmp"))
     (work / "target/tmp").mkdir(parents=True, exist_ok=True)
     # Single-process AST check + fake-screen smoke run (avoids double interpreter startup).
@@ -370,6 +471,119 @@ def with_manifest(app, program):
     return build_initfs.envelope(manifest.read_text(), program)
 
 
+def build_c_app(work, name):
+    """Compile the fixed phone.c entry point with shipped tools; never run repository build scripts."""
+    arch = build_initfs.arch_of()
+    if arch != "aarch64":
+        raise SystemExit("C app workspaces currently require AArch64")
+    app = work / "apps" / name
+    if app.is_symlink() or any(p.is_symlink() for p in app.rglob("*")):
+        raise SystemExit("C app source must contain only regular files and directories")
+    start = time.monotonic()
+    out_dir = work / "target/agent-out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / name
+    seal = out_dir / (name + "-seal.o")
+    _, env, _ = environment(work)
+    clang = tc.find_llvm_bin("clang", repo=ROOT)
+    sysroot = tc.find_musl_sysroot(arch, repo=ROOT)
+    builtins = tc.find_builtins(arch, clang_bin=clang, repo=ROOT)
+    if clang is None or sysroot is None or builtins is None:
+        raise SystemExit("C builds need the shipped clang, musl sysroot and compiler builtins")
+    rustc = env["RUSTC"]
+    target = build_initfs.ARCHES[arch]["target"]
+    # Compile only reviewed source names. Never invoke the downloaded build.py.
+    sources = [app / "phone.c"]
+    flags = ["-ffast-math"]
+    vendor = app / "vendor"
+    if (vendor / "quickjs/quickjs.c").is_file() and (vendor / "zlib/inflate.c").is_file():
+        flags = ["-ffp-contract=fast", "-ffreestanding", "-D_GNU_SOURCE",
+                 '-DCONFIG_VERSION="2026-06-04"', "-Ivendor/compat", "-Ivendor/quickjs", "-Ivendor/zlib"]
+        sources += [vendor / "quickjs" / (unit + ".c") for unit in
+                    ("quickjs", "dtoa", "libregexp", "libunicode", "cutils")]
+        sources += [vendor / "zlib" / (unit + ".c") for unit in
+                    ("adler32", "crc32", "inffast", "inflate", "inftrees", "uncompr", "zutil")]
+    commands = [
+        [rustc, "--edition=2021", "--crate-type=lib", "--emit=obj", "-C", "opt-level=2",
+         "-C", "panic=abort", "-C", "relocation-model=pic", "-C", "codegen-units=1",
+         "--target", target, ROOT / "tools/relro_seal.rs", "-o", seal],
+        [clang, *build_initfs.ARCHES[arch]["c_flags"], "--sysroot=" + str(sysroot),
+         "-isystem", sysroot / "include", "-fPIE", "-static-pie", "-nostdlib",
+         "-Wl,-z,text,-z,relro,-z,max-page-size=65536,-s", "-fuse-ld=lld",
+         "-B" + str(clang.parent), "-O3", *flags, "-fno-math-errno",
+         "-fno-strict-aliasing", "-fwrapv", "-ffile-prefix-map=" + str(app) + "=/app",
+         sysroot / "lib/rcrt1.o", sysroot / "lib/crti.o", seal, *sources,
+         "-L" + str(sysroot / "lib"), "-lm", "-lc", builtins, sysroot / "lib/crtn.o", "-o", out],
+    ]
+    for command in commands:
+        result = subprocess.run([str(x) for x in command], cwd=app, env=env,
+                                capture_output=True, text=True)
+        if result.returncode:
+            sys.stderr.write(result.stderr[-6000:])
+            print(json.dumps({"ok": False, "name": name, "language": "c"}))
+            return 1
+    elf_check.check({name: out.read_bytes()}, allow_fixed=elf_check.fixed_allowed(), arch=arch)
+    out.write_bytes(with_manifest(app, out.read_bytes()))
+    title = (app / "app.txt").read_text().strip() if (app / "app.txt").exists() else name.title()
+    print(json.dumps({"ok": True, "name": name, "title": title, "path": str(out),
+                      "bytes": out.stat().st_size, "seconds": round(time.monotonic()-start, 1),
+                      "arch": arch, "language": "c"}))
+    return 0
+
+
+def build_game_app(work, name, game):
+    import elf_check
+    start = time.monotonic()
+    app = work / "apps" / name
+    if app.is_symlink() or any(p.is_symlink() for p in app.rglob("*")):
+        raise SystemExit("Native game source must contain regular files and folders")
+    if build_initfs.arch_of() != "aarch64":
+        raise SystemExit("Native game requires AArch64")
+    clang = tc.find_llvm_bin("clang", repo=ROOT)
+    if clang is None:
+        raise SystemExit("Native game needs the shipped LLVM toolchain")
+    toolchain = Path(clang).parent.parent
+    out = work / "target" / game / name
+    if game == "west3d":
+        import west3d_build
+        elf = west3d_build.build(app, out, toolchain)
+    elif game == "dead-west":
+        import deadwest_build
+        elf = deadwest_build.build(app, out, toolchain)
+    else:
+        import roadkill_build
+        elf = roadkill_build.build(app, out, toolchain, ROOT / "tools/roadkill-renderer/renderer.a")
+    info = elf_check.inspect(elf.read_bytes())
+    if info is None or elf_check.problems(info) or not info["pie"]:
+        raise SystemExit("Native game output failed the VioletOS loader check")
+    artifact = work / "target/agent-out" / name
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_bytes(with_manifest(app, elf.read_bytes()))
+    print(json.dumps({"ok": True, "name": name, "title": (app / "app.txt").read_text().strip() if (app / "app.txt").is_file() else name,
+                      "path": str(artifact), "bytes": artifact.stat().st_size,
+                      "seconds": round(time.monotonic()-start,1), "arch":"aarch64"}))
+    return 0
+
+
+def seed_trusted_registry_lock(work):
+    """Retain audited registry locks needed by the shipped offline cache, including yanked versions."""
+    trusted = ROOT / "apps/Cargo.lock"
+    if not trusted.is_file():
+        return
+    lock = work / "Cargo.lock"
+    text = lock.read_text() if lock.is_file() else "version = 4\n"
+    def key(block):
+        name = re.search(r'^name = "([^"]+)"', block, re.M)
+        version = re.search(r'^version = "([^"]+)"', block, re.M)
+        return (name.group(1), version.group(1)) if name and version else None
+    existing = {key(b) for b in text.split("[[package]]")}
+    for block in trusted.read_text().split("[[package]]")[1:]:
+        if 'source = "registry+' in block and key(block) not in existing:
+            text += "\n[[package]]" + block
+            existing.add(key(block))
+    lock.write_text(text)
+
+
 def build(work, name):
     # runtime/open/appstore.rs NEW_NAME: /data/NAME.KEY must fit Storage's 16 characters.
     if not re.fullmatch(r"[a-z0-9_-]{1,12}", name):
@@ -378,6 +592,10 @@ def build(work, name):
     rust_app = work / "apps" / name
     is_python = (python_app / "main.py").is_file()
     is_rust = (rust_app / "Cargo.toml").is_file()
+    is_c = (rust_app / "phone.c").is_file()
+    is_roadkill = (rust_app / "game.js").is_file() and (rust_app / "platform-render.js").is_file() and (rust_app / "quickjs/quickjs.c").is_file()
+    if sum((is_python, is_rust, is_c)) > 1:
+        raise SystemExit("keep only one language and one entry point per app")
     if is_python and is_rust:
         raise SystemExit(f"Both python/{name} and apps/{name} exist; keep only one language for {name}")
     app = python_app if is_python else rust_app
@@ -386,10 +604,23 @@ def build(work, name):
             candidate = app / filename
             if candidate.is_file() and re.search(r"^\s*caps\s*:", candidate.read_text(), re.MULTILINE):
                 raise SystemExit(f"Put the app capabilities in {app / build_initfs.MANIFEST} before building; {filename} is ignored.")
+    if (rust_app / "tools/vulkan/dead-west/app.c").is_file():
+        if is_python or is_rust or is_c or is_roadkill or (rust_app / "src/dead-west.c").is_file():
+            raise SystemExit("Ambiguous West3d source layout")
+        return build_game_app(work, name, "west3d")
+    if (rust_app / "src/dead-west.c").is_file() and (rust_app / "build/west.js").is_file():
+        return build_game_app(work, name, "dead-west")
+    if is_roadkill:
+        return build_game_app(work, name, "roadkill")
     if is_python:
         return build_python(work, name)
+    if is_c:
+        return build_c_app(work, name)
     if not is_rust:
         raise SystemExit(f"no app at {app} (make python/{name}/main.py, or apps/{name}/Cargo.toml and src/main.rs)")
+    refresh_native_sdk_reference(work)
+    seed_offline_registry(work)
+    seed_trusted_registry_lock(work)
     cargo, env, arch = environment(work, target_flags=True)
     if (url := endpoint_url(work, app, name)) is not None:
         env["VIOLET_APP_BASE_URL"] = url
@@ -428,8 +659,22 @@ def build(work, name):
     return 0
 
 
-def main():
-    args = sys.argv[1:]
+def main(args=None):
+    args = list(sys.argv[1:] if args is None else args)
+    # Both the generated workspace launcher and direct companion callers use
+    # this dispatcher. The reviewed backends retain their validation and trust
+    # boundaries; this does not provision a signer or install an app.
+    native_modes = {
+        "--vulkan-app": "app-client",
+        "--vulkan-preset": "agent-preset",
+    }
+    mode = args[1] if len(args) > 1 and args[0] == "build" else (args[0] if args else None)
+    if mode in native_modes:
+        forwarded = args[2:] if args[0] == "build" else args[1:]
+        backend = ROOT / "tools/vulkan" / native_modes[mode] / "build.py"
+        if not backend.is_file():
+            raise SystemExit("Experimental native Vulkan backend is unavailable in this builder installation")
+        return subprocess.call([sys.executable, str(backend), *forwarded])
     if not args or args[0] not in ("setup", "warm", "build", "clone"):
         raise SystemExit(__doc__)
     if args[0] == "clone":

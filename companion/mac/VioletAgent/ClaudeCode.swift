@@ -66,6 +66,8 @@ final class ClaudeCode: CloudAgentSession {
     private var nextReqID = 1
     private var pendingControls: [String: (done: ([String: Any]?, String?) -> Void, timer: DispatchWorkItem)] = [:]
     private var turnTimer: DispatchWorkItem?
+    private var drainingInterrupt = false
+    private var lastProgress: TimeInterval = 0
     private var activeMessageID = "step-1"
     private var turnBuffer = ""
     private var sawStreamDelta = false
@@ -153,7 +155,9 @@ final class ClaudeCode: CloudAgentSession {
             return args
         }
 
-        args += ["--permission-prompts", "host", "--permission-mode", "manual"]
+        // Host mode alone denies prompts in print mode. Route them to handleControlRequest.
+        args += ["--permission-prompts", "host", "--permission-prompt-tool", "stdio",
+                 "--permission-mode", "manual"]
         switch toolMode {
         case .appAnswerer, .readOnly:
             args += ["--tools", ""]
@@ -298,7 +302,8 @@ final class ClaudeCode: CloudAgentSession {
         let turnID = UUID().uuidString; activeTurn = turnID; activeMessageID = turnID
         let sendPrompt = { [weak self] in
             guard let self, self.activeTurn == turnID else { return }
-            self.armTurnTimeout(turnID: turnID)
+            self.lastProgress = ProcessInfo.processInfo.systemUptime
+            self.armTurnTimeout(turnID: turnID, after: self.promptTimeout)
             self.write([
                 "type": "user",
                 "message": ["role": "user", "content": [["type": "text", "text": text]]],
@@ -489,19 +494,45 @@ final class ClaudeCode: CloudAgentSession {
         if shouldNotify { run.done(nil, error) }
     }
 
-    private func armTurnTimeout(turnID: String) {
+    private func armTurnTimeout(turnID: String, after delay: TimeInterval) {
         turnTimer?.cancel()
         let timer = DispatchWorkItem { [weak self] in
             guard let self, self.activeTurn == turnID else { return }
             self.turnTimer = nil
+            if self.label == "chat" {
+                // A chat can spend minutes building and testing. Only actual output or tool
+                // starts extend its idle deadline. Do not allocate a new timer per token.
+                let idle = ProcessInfo.processInfo.systemUptime - self.lastProgress
+                if idle < self.promptTimeout {
+                    self.armTurnTimeout(turnID: turnID, after: self.promptTimeout - idle)
+                    return
+                }
+                // Results have no turn ID. An interrupt acknowledgement is NOT the result.
+                // Keep ownership until it arrives, before onTurnEnd can dispatch the queue.
+                self.drainingInterrupt = true
+                self.interrupt()
+                let grace = DispatchWorkItem { [weak self] in
+                    guard let self, self.activeTurn == turnID, self.drainingInterrupt else { return }
+                    self.stop()
+                    self.finishTimeout()
+                }
+                self.turnTimer = grace
+                DispatchQueue.main.asyncAfter(deadline: .now() + min(2, self.promptTimeout), execute: grace)
+                return
+            }
             self.interrupt()
-            self.activeTurn = nil
-            self.turnFailure = ("turn_failed", "Claude Code request timed out")
-            self.onActivity("idle")
-            self.onTurnEnd(false)
+            self.finishTimeout()
         }
         turnTimer = timer
-        DispatchQueue.main.asyncAfter(deadline: .now() + promptTimeout, execute: timer)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timer)
+    }
+
+    private func finishTimeout() {
+        drainingInterrupt = false
+        activeTurn = nil
+        turnFailure = ("turn_failed", "Claude Code request timed out")
+        onActivity("idle")
+        onTurnEnd(false)
     }
 
     func interrupt() {
@@ -563,7 +594,7 @@ final class ClaudeCode: CloudAgentSession {
     }
 
     private func handle(_ e: [String: Any]) {
-        guard let type = e["type"] as? String else { return }
+        guard !stopped, let type = e["type"] as? String else { return }
         switch type {
         case "control_response":
             guard let r = e["response"] as? [String: Any], let id = r["request_id"] as? String,
@@ -580,8 +611,10 @@ final class ClaudeCode: CloudAgentSession {
         case "system":
             if let sid = e["session_id"] as? String, !sid.isEmpty { thread = sid }
         case "stream_event":
+            guard activeTurn != nil, !drainingInterrupt else { return }
             handleStreamEvent(e["event"] as? [String: Any] ?? [:])
         case "assistant":
+            guard activeTurn != nil, !drainingInterrupt else { return }
             handleAssistantMessage(e["message"] as? [String: Any] ?? [:])
         case "result":
             handleResult(e)
@@ -617,11 +650,13 @@ final class ClaudeCode: CloudAgentSession {
         let kind = event["type"] as? String ?? ""
         if kind == "content_block_delta", let delta = event["delta"] as? [String: Any],
            delta["type"] as? String == "text_delta", let text = delta["text"] as? String, !text.isEmpty {
+            lastProgress = ProcessInfo.processInfo.systemUptime
             sawStreamDelta = true
             turnBuffer += text
             onDelta(activeMessageID, text)
         } else if kind == "content_block_start", let block = event["content_block"] as? [String: Any],
                   block["type"] as? String == "tool_use", let name = block["name"] as? String, !name.isEmpty {
+            lastProgress = ProcessInfo.processInfo.systemUptime
             onProgress(name)
             if isBuilder { onActivity("building") }
         }
@@ -637,6 +672,7 @@ final class ClaudeCode: CloudAgentSession {
 
     private func handleResult(_ e: [String: Any]) {
         turnTimer?.cancel(); turnTimer = nil
+        if drainingInterrupt { return finishTimeout() }
         let isError = (e["is_error"] as? Bool) == true || ((e["subtype"] as? String)?.hasPrefix("error") == true)
         let resultText = e["result"] as? String
         let errorMsg = (e["errors"] as? [String])?.first ?? (isError ? resultText : nil) ?? "Claude Code turn failed"

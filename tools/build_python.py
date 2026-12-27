@@ -299,7 +299,14 @@ def build_zlib(t=None):
     subprocess.run(["make", f"DESTDIR={t.sysroot}", "install"], cwd=source, env=env, check=True, stdout=subprocess.DEVNULL)
 
 
-def install_https_module(t, source, build):
+NATIVE_INPUTS = (
+    ROOT / "apps/lib/python/_violet_https.c",
+    ROOT / "apps/lib/python/_violet_gpu.c",
+    ROOT / "apps/lib/violet/include/violet_gpu.h",
+)
+
+
+def install_violet_modules(t, source, build):
     import build_initfs
     cargo, env = build_initfs.cargo_build_env(t.arch)
     triple = build_initfs.ARCHES[t.arch]["target"]
@@ -308,15 +315,15 @@ def install_https_module(t, source, build):
                    cwd=ROOT / "apps", env=env, check=True)
     library = Path(env["CARGO_TARGET_DIR"]) / triple / "release/libviolet.a"
     # CPython's makesetup expects its C source in the extracted Modules directory.
-    binding = ROOT / "apps/lib/python/_violet_https.c"
-    dest = source / "Modules" / binding.name
-    if not dest.exists() or dest.read_bytes() != binding.read_bytes():
-        shutil.copyfile(binding, dest)
+    for binding in NATIVE_INPUTS:
+        dest = source / "Modules" / binding.name
+        if not dest.exists() or dest.read_bytes() != binding.read_bytes():
+            shutil.copyfile(binding, dest)
     setup = build / "Modules/Setup.local"
     setup.parent.mkdir(exist_ok=True)
     rust_sysroot = subprocess.check_output([env["RUSTC"], "--print", "sysroot"], text=True).strip()
     unwind = Path(rust_sysroot) / "lib/rustlib" / triple / "lib/self-contained/libunwind.a"
-    definition = f"*static*\n_violet_https {binding.name} {plain(library)} {plain(unwind)}\n"
+    definition = f"*static*\n_violet_https _violet_https.c {plain(library)} {plain(unwind)}\n_violet_gpu _violet_gpu.c\n"
     if not setup.exists() or setup.read_text() != definition:
         setup.write_text(definition)
     return library, unwind
@@ -328,7 +335,7 @@ def runtime_stamp(t):
     if not configs:
         return None
     digest = hashlib.sha256(Path(__file__).read_bytes())
-    for file in (t.pyroot / "bin/python3", *sorted(configs)):
+    for file in (*NATIVE_INPUTS, t.pyroot / "bin/python3", *sorted(configs)):
         if not file.is_file():
             return None
         digest.update(hashlib.sha256(file.read_bytes()).digest())
@@ -386,7 +393,7 @@ def build_python(t=None):
     stamp = build / ".installed-runtime"
     stamp.unlink(missing_ok=True)
     build.mkdir(exist_ok=True)
-    https_lib, unwind = install_https_module(t, source, build)
+    https_lib, unwind = install_violet_modules(t, source, build)
     site = build / "config.site"
     # Answers configure cannot find out by running target programs.
     # Modules a phone app does not need, left out so Python fits the handset's app
@@ -441,7 +448,8 @@ def build_python(t=None):
                 (str(plain(unwind)), "libunwind.a")]
     prefixes.extend((str(tool), tool.name) for tool in (ar, ranlib, readelf, strip, cc))
     portable_sysconfig(lib, prefixes)
-    shutil.copyfile(ROOT / "apps/lib/python/violet.py", lib / "violet.py")
+    for name in ("violet.py", "violet_gpu.py"):
+        shutil.copyfile(ROOT / "apps/lib/python" / name, lib / name)
     (lib / "violet-https-v1").write_text("1\n")
     # Tests, IDLE and the Tk and Windows support are not needed on the phone.
     for name in ("test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "pydoc_data"):
@@ -468,6 +476,8 @@ def build_python(t=None):
     elf_check.check({"bin/python3": python.read_bytes()}, allow_fixed=elf_check.fixed_allowed())
     if not has_https(python):
         sys.exit("The linked Python is missing its built-in _violet_https module")
+    if b"_violet_gpu\x00" not in python.read_bytes():
+        sys.exit("The linked Python is missing its built-in _violet_gpu module")
     # Use actual build roots. CPython docstrings include example home directories.
     roots = {ROOT, t.work, t.work.resolve(), Path.home()}
     for file in (python, *lib.glob("_sysconfigdata_*.py")):

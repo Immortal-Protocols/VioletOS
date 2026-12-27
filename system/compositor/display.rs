@@ -79,6 +79,12 @@ pub trait Hardware {
     fn glyph(&self, _c: u8) -> Option<[u8; 5]> {
         None
     }
+    /// How many surfaces the Open Runtime has: 2, or 3 (Moto G Play 2024).
+    /// With 3, one is neither read nor waiting while a frame waits for the
+    /// panel, so the next frame may be drawn at once (`Back::early`).
+    fn open_surfaces(&self) -> usize {
+        2
+    }
     /// The board can show the Open Runtime's surface as a hardware layer
     /// over scanout (planes.rs). Without one, its rows are copied.
     fn has_open_layer(&mut self) -> bool {
@@ -145,16 +151,28 @@ pub trait Hardware {
     fn scanout_ready(&self) -> bool {
         true
     }
+    /// Whether the committed front scanout buffer is ready to be read as the
+    /// live overlay over an active hardware open layer, even while a later
+    /// overlay flip is pending on the back buffer.
+    fn open_layer_front_ready(&self) -> bool {
+        self.scanout_ready()
+    }
     /// Both planes can be armed by the same commit.
     fn scanout_pair_ready(&self) -> bool {
         self.scanout_ready()
+    }
+    /// The layer's own flip, or its going off, is on its way: until then the
+    /// panel reads the surface before it, whatever `front` says.
+    fn layer_flip_waits(&self) -> bool {
+        false
     }
     /// Block briefly until any pending scanout flip completes (only for synchronous clear/classic).
     fn wait_scanout_ready(&mut self) {}
     /// Poll whether a double-buffered `VIG0` hardware flip just latched at VSync
     /// before the `FRAME_SIGNAL` IRQ ran, allowing `frame_done` to retire early cleanly.
-    fn scanout_poll_hw(&mut self) -> bool {
-        false
+    /// The surface that is on the glass now, if one did.
+    fn scanout_poll_hw(&mut self) -> Option<usize> {
+        None
     }
     /// Complete an overdue double-buffered scanout flip if VSync IRQ was delayed.
     fn scanout_poll_late(&mut self) -> bool {
@@ -173,6 +191,14 @@ pub trait Hardware {
     /// over it reads it back (the band's ink, the liquid pouring over what is shown): what the
     /// commit would copy anyway, copied before rather than after.
     fn scanout_sync_back(&mut self) {}
+    /// Every pixel of `r` is about to be written: what the other buffer holds
+    /// there need not be copied first.
+    fn scanout_rewrites(&mut self, _r: Rect) {}
+    /// The same with nothing to draw yet, to have it done early: left for the
+    /// next `scanout_sync_back` or commit where it cannot be had cheaply.
+    fn scanout_presync(&mut self) {
+        self.scanout_sync_back();
+    }
     /// The emulator's frame doorbell is wired (QEMU's second UART, armed by
     /// the host for this boot: docs/design/doorbell-frame-signaling.md). Only
     /// then is `ring_doorbell` called, and only then is `BELL_MAGIC` published.
@@ -324,6 +350,11 @@ pub struct Back {
     pub buf: usize,
     pub ready: bool,
     pub layer: bool,
+    /// `buf` may be drawn into before `ready`, which then only says when a
+    /// frame may be handed over: Display reads the other two.
+    pub early: bool,
+    /// Another surface that is free too, when `ready`.
+    pub spare: Option<usize>,
 }
 
 /// A surface handed over with the layer on waits this many counter ticks
@@ -352,6 +383,9 @@ pub struct Compositor {
     /// A surface handed over while the layer shows `front`, and the counter
     /// when it was: shown at the end of the panel's frame.
     pub pending: Option<(usize, u32)>,
+    /// With three surfaces: the one that is neither the one handed over last
+    /// nor the one shown before it.
+    spare: Option<usize>,
     /// A staged app flip that must latch with the matching Agent mask.
     /// Its flip deadline starts only once both planes can be armed.
     pub pair_overlay: bool,
@@ -394,6 +428,7 @@ impl Compositor {
             layer_frames: 0,
             front: None,
             pending: None,
+            spare: None,
             pair_overlay: false,
             flips: 0,
             late_flips: 0,
@@ -425,11 +460,26 @@ impl Compositor {
     /// copies from nor shows), and whether it may now.
     pub fn back(&self) -> Back {
         let shown = self.pending.map(|(b, _)| b).or(self.front).unwrap_or(1);
-        Back { buf: 1 - shown, ready: self.pending.is_none(), layer: self.layer.is_some() }
+        let (ready, layer) = (self.pending.is_none(), self.layer.is_some());
+        match self.spare {
+            None => Back { buf: 1 - shown, ready, layer, early: false, spare: None },
+            Some(s) if !ready => Back { buf: s, ready, layer, early: true, spare: None },
+            Some(s) => Back { buf: 3 - shown - s, ready, layer, early: false, spare: Some(s) },
+        }
+    }
+    /// `buf` is handed over, after what is shown now: the third is spare.
+    pub fn paired(&mut self, hw: &impl Hardware, buf: usize) {
+        if hw.open_surfaces() == 3 {
+            let front = self.front.unwrap_or((buf + 1) % 3);
+            if front != buf {
+                self.spare = Some(3 - front - buf);
+            }
+        }
     }
 
     /// The Open Runtime handed over surface `buf` with its next frame.
     fn hand_over(&mut self, hw: &mut impl Hardware, buf: usize) {
+        self.paired(hw, buf);
         match self.layer {
             // On the layer at the end of the panel's frame; the layer reads
             // the front surface until then.
@@ -449,12 +499,34 @@ impl Compositor {
         }
     }
 
+    /// Surface `buf` is on the glass (shadow registers latched it). That is not
+    /// always the one handed over last: the layer's own first flip may have been
+    /// on its way. Then that one still waits, for its own flip, and the panel
+    /// reads `buf`, so it is nobody's to draw into.
+    pub fn latched(&mut self, hw: &mut impl Hardware, buf: usize) -> bool {
+        !self.still_waits(hw, buf) && self.frame_done(hw, false)
+    }
+    fn still_waits(&mut self, hw: &mut impl Hardware, latched: usize) -> bool {
+        match &mut self.pending {
+            Some((buf, since)) if *buf != latched => {
+                *since = hw.ticks();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The display engine finished reading a frame (its interrupt), or
     /// `late`: a surface waited FLIP_LATE_MS without one. The surface handed
     /// over goes on the layer now and the old front is the runtime's again.
     /// True if one did.
     pub fn frame_done(&mut self, hw: &mut impl Hardware, late: bool) -> bool {
-        let hw_vblank = late && hw.scanout_poll_hw();
+        let polled = if late { hw.scanout_poll_hw() } else { None };
+        if polled.is_some_and(|buf| self.still_waits(hw, buf)) {
+            self.flips = self.flips.wrapping_add(1);
+            return false;
+        }
+        let hw_vblank = polled.is_some();
         if late && !hw_vblank && hw.scanout_poll_late() {
             self.flips = self.flips.wrapping_add(1);
             self.late_flips = self.late_flips.wrapping_add(1);
@@ -628,7 +700,7 @@ impl Compositor {
 
     /// The same, its rows written in the order of the panel's beam (`beam_write`).
     pub fn present_open_with<H: Hardware>(&mut self, hw: &mut H, client: u32, r: Rect, buf: usize, beam: Beam<H>) -> Result<Rect, Refusal> {
-        if buf > 1 {
+        if buf >= hw.open_surfaces() {
             return Err(Refusal::Invalid);
         }
         if client == 0 || self.scene.front() != client {

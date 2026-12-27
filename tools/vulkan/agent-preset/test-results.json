@@ -1,0 +1,46 @@
+[
+  {
+    "test": "neon-baseline",
+    "passed": true,
+    "seconds": 2.3452,
+    "sha256": "1745327c75b7e3a47a692bb5455a2b5e9dae13210e7d57d278a110f43dbdc5be"
+  },
+  {
+    "test": "prism-baseline",
+    "passed": true,
+    "seconds": 1.1899,
+    "sha256": "8a6396e8775e855b19c160f90e85f152e33b761fdc179b61b1feb1f0d15db0e7"
+  },
+  {
+    "test": "moon-baseline",
+    "passed": true,
+    "seconds": 2.62,
+    "sha256": "dd1f21d56dc11de5222e06392ed979700e1b060631e8f2a831aeaa92706b883d"
+  },
+  {
+    "test": "gameplay-mod-same-shader",
+    "passed": true,
+    "seconds": 4.369,
+    "sha256": "4873fcd91e68fa04ea26dfb814e6d41641fe329945a47e487b1de38101f38c2c"
+  },
+  {
+    "test": "unknown",
+    "passed": true,
+    "error": "Only reviewed neon-run, prism-bounce and moon-lander-vk shader presets are supported; arbitrary shaders are unsupported"
+  },
+  {
+    "test": "shader",
+    "passed": true,
+    "error": "Gameplay source must be a regular .c file; arbitrary shader files are unsupported"
+  },
+  {
+    "test": "injection",
+    "passed": true,
+    "error": "Only reviewed neon-run, prism-bounce and moon-lander-vk shader presets are supported; arbitrary shaders are unsupported"
+  },
+  {
+    "test": "existing",
+    "passed": true,
+    "error": "Output already exists; choose a fresh output folder"
+  }
+]

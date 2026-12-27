@@ -60,6 +60,13 @@ impl Press {
         self.scale.aim(1.0);
     }
 
+    /// Freeze the press spring in place after a successful tile launch so Home stops
+    /// ticking/presenting `press` frames while waiting for `FOCUS_LOST` (which restores
+    /// the tile cleanly into the canvas without presenting).
+    pub fn freeze(&mut self) {
+        self.scale = Motion::at(self.scale.value);
+    }
+
     /// Return the pooled tile canvas when the press finishes.
     pub fn into_canvas(self) -> Canvas {
         self.sprite
@@ -169,5 +176,22 @@ mod tests {
         assert_eq!(p.sprite.px.as_ptr(), ptr, "Press::release redraws sprite in place");
         stage.keep(p.into_canvas());
         assert_eq!(stage.canvas(r.width() as usize, r.height() as usize).px.as_ptr(), ptr, "canvas returned to pool");
+    }
+
+    #[test]
+    fn press_freeze_stops_motion_while_keeping_tile_for_focus_lost_restore() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+        let mut s = crate::pull::tests::state();
+        let mut home = Home::new();
+        home.arrange(&s.apps);
+        let mut stage = crate::glide::Stage::default();
+        s.pressed = Some(0);
+        let mut p = Press::start_in(&home, &s, 0, 1.0, 0.0, &mut stage).expect("press");
+        assert!(p.down && p.moving());
+        p.freeze();
+        assert!(!p.moving(), "frozen press must stop ticking/presenting");
+        assert!(p.down && !p.over(), "frozen press stays alive until FOCUS_LOST restores the tile");
+        stage.keep(p.into_canvas());
     }
 }

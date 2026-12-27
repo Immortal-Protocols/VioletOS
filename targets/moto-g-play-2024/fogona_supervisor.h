@@ -25,6 +25,8 @@
  *                                       Open Runtime pool piece 2 (0xc8000000 128M),
  *                                       /apps initfs + surfaces (0xd0000000..0xd6ffffff),
  *                                       Open Runtime pool pieces 3 & 0 (0xd8000000 128M, 0xe0000000 256M),
+ *                                       (a Vulkan image: pieces 2 & 3 are 0xc8000000 64M and 0xcc000000 32M,
+ *                                       and the GPU's mesh lease 0xce000000 32M and 0xd8000000 128M)
  *                                       Camera frames + DMA (0xf0000000..0xf0ffffff),
  *                                       Fingerprint TA + SHM (0xf2000000..0xf2bfffff)
  *   Bank C Hi [0x100000000, 0x140000000): Open Runtime pool pieces 4 & 5 (2 x 512M).
@@ -203,6 +205,12 @@ static struct device_page fg_gpu_low_devices[] = {
     {GPU, 0x05930000u, GPU_MMIO_VA + 0x30000u, 0, 16},
     {GPU, 0x0597e000u, GPU_MMIO_VA + 0x7e000u, 0},
     {GPU, 0x0598e000u, GPU_MMIO_VA + 0x8e000u, 0},
+#ifdef FOGONA_GPU_GOVERNOR
+    /* The GPU's clock controller, for the GPU service's governor only. It is
+     * mapped in no other component, and supplies are not in it. */
+    {GPU, 0x05990000u, GPU_MMIO_VA + 0x90000u, 0},
+    {GPU, 0x05991000u, GPU_MMIO_VA + 0x91000u, 0},
+#endif
     {GPU, 0x059a8000u, GPU_MMIO_VA + 0xa8000u, 0},
 };
 #endif
@@ -315,6 +323,18 @@ static volatile unsigned fg_therm_little, fg_therm_big;
 static unsigned fg_osm_lut_little, fg_osm_lut_big;
 static unsigned long long fg_therm_last_tick;
 static volatile unsigned fg_wire_stage, fg_tk_ticks, fg_started_mask;
+#if FG_USB_TEST_IMAGE
+/* Test images only: `gpu-fault 12 MASK` has the supervisor wire the system
+ * anew although nothing failed, and leave the services in MASK unstarted.
+ * From then on the reset trace's idle words say what the supervisor and
+ * Radio were last doing: the installed system prints them after a hang. */
+enum { FG_TEST_REWIRE = 12, FG_TEST_REWIRE_NOW = 1u << 31 };
+static volatile unsigned fg_test_rewire, fg_test_note;
+static bool fg_test_skips(unsigned id) {
+  unsigned bit = id == RADIO ? 1u : id == GPU ? 2u : id == AUDIO ? 4u : id == FINGERPRINT ? 8u : id == CAMERA ? 16u : 0;
+  return generation > 1 && fg_test_rewire & bit;
+}
+#endif
 #ifdef FOGONA_WLAN_LOADER
 static volatile struct FgWlanHandoff *fg_wlan_status;
 #endif
@@ -450,6 +470,8 @@ static void fg_ep0_stall_and_restart(void) {
  * the install window, as sixteen chained TRBs (one per window page: the pages
  * are not contiguous) at the end of the EP0 DMA page. A short packet ends it. */
 enum { FG_BULK_EP = 2, FG_BULK_TRBS = 0xf00 };
+_Static_assert(256u + 720u * 3u <= FG_BULK_TRBS,
+               "full screenshot row must fit before the EP0 bulk TRBs");
 static unsigned fg_bulk_ready, fg_bulk_active, fg_bulk_rsc, fg_commit_waiting;
 /* Set by the supervisor: its health check passed for this whole generation's
  * first period (supervisor.c `settled`); it is stopping (fogona_on_stop). */
@@ -476,6 +498,17 @@ static void fg_usb_finger(unsigned sample) {
   __atomic_store_n(mailbox, sample, __ATOMIC_RELEASE);
   seL4_CPtr note = fg_touch_inject_note;
   if (note) seL4_Signal(note);
+}
+/* The key held from the cable goes up when the cable or the leave to hold it
+ * goes: held for good, it would hide the real one (power.rs). */
+static void fg_usb_lift_key(unsigned word) {
+#if FG_USB_TEST_IMAGE
+  if (!fg_install_mapped || fg_usb_allows(0x40, 0x53, 0, word)) return;
+  unsigned *key = (unsigned *)FG_VA_INSTALL + FG_USB_KEY;
+  if (__atomic_load_n(key, __ATOMIC_RELAXED)) __atomic_store_n(key, 0u, __ATOMIC_SEQ_CST);
+#else
+  (void)word;
+#endif
 }
 static void fg_bulk_end(void) {
   if (fg_bulk_active && fg_bulk_rsc)
@@ -658,6 +691,126 @@ static bool fg_tsens_big_max_mc(int *out_mc) {
   return big_ok;
 }
 
+
+#if defined(FOGONA_GPU_RATE_DIAG) || defined(FOGONA_GPU_GOVERNOR)
+/* Developer-only GPU sensor15, fresh read per status request. No sensor writes.
+ * Status fields use existing hex kv convention; mc is signed32 two's complement. */
+struct fg_gpu_thermal_sample { unsigned valid,raw,reads; int mc; };
+static struct fg_gpu_thermal_sample fg_gpu_thermal_sample_now(void) {
+  struct fg_gpu_thermal_sample s = {0};
+  if (!fg_tsens_mapped) return s;
+  for (unsigned n=0;n<16u;n++) {
+    s.raw=fg_rd32(FG_VA_TSENS_TM + 0xdcul); s.reads++;
+    if (s.raw & (1u<<21)) {
+      int raw=(int)(s.raw & 0xfffu); if (raw & 0x800) raw-=0x1000;
+      s.mc=raw*100; s.valid=1; break;
+    }
+  }
+  return s;
+}
+#endif
+
+
+#ifdef FOGONA_GPU_GOVERNOR
+#ifndef FOGONA_VULKAN
+#error The GPU governor is in the Vulkan build
+#endif
+#include "gpu_ceiling.h"
+/* The ceiling's page: read-only in the GPU service, and here. */
+#define FG_GC_GPU_VA 0x09420000u
+#define FG_GC_SUP_VA 0x0e090000u
+/* The GPU service's words (gpu_governor.rs WORDS), and the speed grade the
+ * loader read (loader/gpu.c). */
+#define FG_GG_STATE (FG_VA_GPU_HANDOFF + 0x480u)
+#define FG_GG_GRADE (FG_VA_GPU_HANDOFF + 0x4c0u)
+/* Of Power's page (telemetry.rs). */
+#define FG_POWER_SAMPLES 17u
+static volatile unsigned *fg_gc_page;
+static struct fg_gc fg_gc_state;
+static struct fg_gv fg_gv_state;
+static unsigned fg_gc_top, fg_gv_status;
+static unsigned long long fg_gc_poked;
+#ifdef FOGONA_WLAN_LOADER
+/* wlan/gpu_votes.h: the request word, then Radio's 128-byte answer. */
+struct fg_gv_answer { unsigned magic, version, size, serial, status, tries; unsigned long long frequency;
+                      struct { unsigned seq, status; unsigned long long begin, end; } sent[4]; };
+_Static_assert(sizeof(struct fg_gv_answer) == 128, "GPU votes answer");
+static volatile unsigned *fg_gv_request(void) { return (volatile unsigned *)((unsigned long)fg_wlan_status + 2172u); }
+/* All four votes acknowledged, by a Radio that is running, and unbroken since.
+ * The page is zeroed whenever Radio is (re)wired, so an old answer is gone. */
+static int fg_gv_acked(unsigned long long now, unsigned hz) {
+  volatile const struct fg_gv_answer *p = (volatile const void *)((unsigned long)fg_wlan_status + 2176u);
+  unsigned serial = p->serial;
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  int ok = procs[RADIO].running && serial && !(serial & 1u) && p->magic == 0x33565447u && p->version == 3 &&
+           p->size == 128 && p->frequency == hz;
+  fg_gv_status = p->status | p->tries << 8;
+  ok = ok && (p->status & 7u) == 3u;
+  for (unsigned n = 0; n < 4; n++) {
+    unsigned long long begin = p->sent[n].begin, end = p->sent[n].end;
+    ok = ok && p->sent[n].status == 1u && p->sent[n].seq == p->sent[0].seq + n && begin && end >= begin &&
+         end <= now && end - begin <= hz;
+  }
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  return ok && p->serial == serial;
+}
+#endif
+/* The hottest big core, only if all four sensors say something possible: the
+ * one that does not answer may be the hot one. */
+static int fg_gc_cpu(int *out) {
+  *out = 0;
+  for (unsigned s = 6u; s <= 9u; s++) {
+    int mc = 0;
+    if (!fg_tsens_read_mc(s, &mc) || mc <= 0 || mc > 125000) return 0;
+    if (mc > *out) *out = mc;
+  }
+  return 1;
+}
+/* Every timekeeper pass (5 ms at most). The page is renewed twice a second, or
+ * at once when the supply answer changes. */
+static void fg_gc_tick(void) {
+  volatile unsigned *page = __atomic_load_n(&fg_gc_page, __ATOMIC_ACQUIRE);
+  if (!page || !fg_gpu_mapped) return;
+  unsigned long long now = vm_counter();
+  unsigned hz = vm_counter_frequency();
+  if (!fg_gc_top) {
+    unsigned grade = fg_rd32(FG_GG_GRADE);
+    fg_gc_top = 1u + (grade >> 16 == 0xfee1u ? fg_gc_grade(grade & 0xffffu) : 0u);
+  }
+  unsigned state = fg_rd32(FG_GG_STATE), said = fg_rd32(FG_GG_STATE + 4u), supply = 0;
+#ifdef FOGONA_WLAN_LOADER
+  if (fg_wlan_status) {
+    struct fg_gv_in v = {.now = now, .hz = hz, .interest = (said & 1u) && fg_gc_top > 1u, .state = state,
+#ifdef FOGONA_GPU_VOTE_RELEASE
+                         .release = 1,
+#endif
+                         .acked = fg_gv_acked(now, hz)};
+    supply = fg_gv_step(&fg_gv_state, &v);
+    *fg_gv_request() = fg_gv_state.request;
+  }
+#endif
+  if (gpu_timer_note && now - fg_gc_poked >= hz / 8u && fg_gc_wake(state, said)) {
+    fg_gc_poked = now;
+    tk_signal(gpu_timer_note);
+  }
+  unsigned long long last = page[7] | (unsigned long long)page[8] << 32;
+  if (last && now >= last && now - last < hz / 2u && supply == page[15]) return;
+  struct fg_gpu_thermal_sample s = fg_gpu_thermal_sample_now();
+  int cpu_mc = 0, cpu_valid = fg_tsens_mapped && fg_gc_cpu(&cpu_mc);
+  struct fg_gc_in in = {.now = now, .hz = hz, .healthy = fg_healthy, .valid = s.valid, .raw = s.raw, .mc = s.mc,
+                        .cpu_valid = cpu_valid, .cpu_mc = cpu_mc, .supply = supply, .grade_top = fg_gc_top - 1u,
+                        .battery_mc = fg_power_sample ? (int)fg_power_sample[2] : 0,
+                        .battery_seq = fg_power_sample ? fg_power_sample[FG_POWER_SAMPLES] : 0, .period_us = 16667u,
+#ifdef FOGONA_GPU_TRIP_REHEARSAL
+                        .rehearse_mc = FOGONA_GPU_TRIP_REHEARSAL,
+#endif
+  };
+  unsigned before = page[2];
+  fg_gc_step(&fg_gc_state, page, &in);
+  if (gpu_timer_note && page[2] != before) tk_signal(gpu_timer_note);
+}
+#endif
+
 static unsigned fg_osm_target_for_level(unsigned lut_len, unsigned level) {
   if (lut_len <= 1u || level >= 2u) return 0u;
   if (level == 1u) return lut_len / 2u;
@@ -715,6 +868,9 @@ static void fogona_osm_init(void) {
 }
 
 static void fogona_thermal_guard(void) {
+#ifdef FOGONA_GPU_GOVERNOR
+  fg_gc_tick();
+#endif
   if (!fg_osm_mapped || !fg_tsens_mapped) return;
   unsigned long long hz = vm_counter_frequency();
   if (!hz) hz = 19200000ull;
@@ -828,8 +984,34 @@ static unsigned fg_build_health(unsigned char *dst, unsigned cap, unsigned word)
     h.tsens_big_mc = (unsigned)big;
     h.tsens_little_mc = (unsigned)little;
   }
+
+#ifdef FOGONA_GPU_RATE_DIAG
+  {
+    struct fg_gpu_thermal_sample gpu_heat=fg_gpu_thermal_sample_now();
+    h.tsens_gpu_valid=gpu_heat.valid;
+    h.tsens_gpu_mc=(unsigned)gpu_heat.mc;
+  }
+#endif
   return fg_usb_health_text(dst, cap, &h);
 }
+
+#ifdef FOGONA_GPU_RATE_DIAG
+#if !defined(FOGONA_VULKAN) || !defined(FOGONA_GPU_RATE_DIAG_DEV_ONLY)
+#error "CP rate diagnostics require an explicitly opted-in development Vulkan build"
+#endif
+static bool fg_gpu_rate_snapshot(const volatile uint32_t *src, uint32_t out[12]) {
+  for (unsigned attempt = 0; attempt < 4; ++attempt) {
+    unsigned seq = src[0];
+    if (!seq || (seq & 1u)) continue;
+    __sync_synchronize();
+    for (unsigned i = 0; i < 12; ++i) out[i] = src[i];
+    __sync_synchronize();
+    if (src[0] == seq && out[1] == 0x43505231u) return true;
+  }
+  for (unsigned i = 0; i < 12; ++i) out[i] = 0;
+  return false;
+}
+#endif
 
 static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word) {
   unsigned p = 0;
@@ -905,6 +1087,32 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     p = fg_append_kv(dst, p, cap, "cpu_big_mhz    ", fg_osm_read(FG_VA_OSM_BIG, &opp_b));
     p = fg_append_kv(dst, p, cap, "cpu_big_opp    ", opp_b);
   }
+
+#if defined(FOGONA_GPU_RATE_DIAG) || defined(FOGONA_GPU_GOVERNOR)
+  {
+    struct fg_gpu_thermal_sample gpu_heat=fg_gpu_thermal_sample_now();
+
+#ifdef FOGONA_GPU_GOVERNOR
+    volatile unsigned *gc = __atomic_load_n(&fg_gc_page, __ATOMIC_ACQUIRE);
+    if (gc && fg_gpu_mapped) {
+      static const char *const names[] = {"gov_step ", "gov_said ", "gov_khz ", "gov_ups ", "gov_downs ", "gov_reverts ",
+        "gov_moves ", "gov_failed ", "gov_ms320 ", "gov_ms600 ", "gov_mstop ", "gov_frames ", "gov_mode ", "gov_miss "};
+      p=fg_append_kv(dst,p,cap,"gc_top ",gc[2]);
+      p=fg_append_kv(dst,p,cap,"gc_why ",gc[3]);
+      p=fg_append_kv(dst,p,cap,"gc_seq ",gc[0]);
+      p=fg_append_kv(dst,p,cap,"gc_trips ",gc[14]);
+      p=fg_append_kv(dst,p,cap,"gc_votes ",fg_gv_status);
+      p=fg_append_kv(dst,p,cap,"gc_asked ",fg_gv_state.request);
+      p=fg_append_kv(dst,p,cap,"gc_grade ",fg_rd32(FG_GG_GRADE));
+      for (unsigned n = 0; n < sizeof names / sizeof *names; n++) p=fg_append_kv(dst,p,cap,names[n],fg_rd32(FG_GG_STATE+4u*n));
+    }
+#endif
+    p=fg_append_kv(dst,p,cap,"tsens_gpu_valid ",gpu_heat.valid);
+    p=fg_append_kv(dst,p,cap,"tsens_gpu_raw   ",gpu_heat.raw);
+    p=fg_append_kv(dst,p,cap,"tsens_gpu_reads ",gpu_heat.reads);
+    if (gpu_heat.valid) p=fg_append_kv(dst,p,cap,"tsens_gpu_mc    ",(unsigned)gpu_heat.mc);
+  }
+#endif
   if (fg_tsens_mapped) {
     int big_max = 0, little_mc = 0;
     if (fg_tsens_big_max_mc(&big_max))
@@ -917,6 +1125,64 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
   if (fg_gpu_mapped) {
     const volatile struct FgGpuHandoff *gh = (const volatile struct FgGpuHandoff *)FG_VA_GPU_HANDOFF;
     if (gh->magic == FG_GPU_HANDOFF_MAGIC) {
+#ifdef FOGONA_VULKAN
+      const volatile uint32_t *vk = (const volatile uint32_t *)(FG_VA_GPU_HANDOFF + 256u);
+      p = fg_append_kv(dst, p, cap, "vk_frames    ", vk[0]);
+      p = fg_append_kv(dst, p, cap, "vk_stage     ", vk[1]);
+      p = fg_append_kv(dst, p, cap, "vk_pixel     ", vk[2]);
+      p = fg_append_kv(dst, p, cap, "vk_fsr       ", vk[3]);
+      p = fg_append_kv(dst, p, cap, "vk_fence     ", vk[4]);
+      p = fg_append_kv(dst, p, cap, "vk_pipeline  ", vk[5]);
+      p = fg_append_kv(dst, p, cap, "vk_asid      ", vk[6]);
+      p = fg_append_kv(dst, p, cap, "vk_client    ", vk[7]);
+      p = fg_append_kv(dst, p, cap, "vk_shader    ", vk[8]);
+      p = fg_append_kv(dst, p, cap, "vk_refused   ", vk[9]);
+      p = fg_append_kv(dst, p, cap, "vk_loads     ", vk[10]);
+      /* The last recovery of the GPU (gpu_recover.rs WORDS). */
+      const volatile uint32_t *vr = (const volatile uint32_t *)(FG_VA_GPU_HANDOFF + 0x600u);
+      static const char *const recovery[] = {"vr_step ", "vr_tried ", "vr_done ", "vr_ticks ", "vr_status ", "vr_status3 ",
+        "vr_int0 ", "vr_fsr ", "vr_far ", "vr_fsynr ", "vr_root ", "vr_rptr ", "vr_wptr ", "vr_scratch ",
+        "vh_status ", "vh_status3 ", "vh_int0 ", "vh_fsr ", "vh_far ", "vh_fsynr ", "vh_root ", "vh_halts "};
+      if (vr[1])
+        for (unsigned j = 0; j < sizeof(recovery) / sizeof(*recovery); j++) p = fg_append_kv(dst, p, cap, recovery[j], vr[j]);
+#ifdef FOGONA_GPU_RATE_DIAG
+      p = fg_append_kv(dst, p, cap, "vk_cp_diag   ", 1);
+      if (glass) {
+        const volatile uint32_t *m = (const volatile uint32_t *)(FG_VA_GPU_HANDOFF + 0x340u);
+        unsigned seq = __atomic_load_n(m, __ATOMIC_ACQUIRE);
+        if (seq && !(seq & 1u)) {
+          unsigned v[33];
+          for (unsigned j = 0; j < 33; j++) v[j] = m[j+1];
+          __atomic_thread_fence(__ATOMIC_ACQUIRE);
+          if (seq == m[0]) {
+            static const char *const keys[] = {
+              "svc_calls ", "svc_ticks ", "svc_sleep ", "svc_waits ", "svc_irq ",
+              "svc_timer ", "svc_draw ", "svc_present ", "svc_tpm ",
+              "wait_fence ", "sleep_fence ", "irq_fence ", "timer_fence ",
+              "wait_tlb ", "sleep_tlb ", "irq_tlb ", "timer_tlb ",
+              "wait_idle ", "sleep_idle ", "irq_idle ", "timer_idle ",
+              "wait_ring ", "sleep_ring ", "irq_ring ", "timer_ring ",
+              "wait_halt ", "sleep_halt ", "irq_halt ", "timer_halt ",
+              "wait_delay ", "sleep_delay ", "irq_delay ", "timer_delay "
+            };
+            for (unsigned j = 0; j < 33; j++) p = fg_append_kv(dst, p, cap, keys[j], v[j]);
+          }
+        }
+      }
+      uint32_t cp[12];
+      if (glass && fg_gpu_rate_snapshot((const volatile uint32_t *)(FG_VA_GPU_HANDOFF + 0x300u), cp)) {
+        p = fg_append_kv(dst, p, cap, "vk_cp_status ", cp[2]);
+        p = fg_append_kv(dst, p, cap, "vk_cp_fence  ", cp[3]);
+        p = fg_append_kv(dst, p, cap, "vk_cp_cycles_lo ", cp[4]);
+        p = fg_append_kv(dst, p, cap, "vk_cp_cycles_hi ", cp[5]);
+        p = fg_append_kv(dst, p, cap, "vk_cp_ticks  ", cp[6]);
+        p = fg_append_kv(dst, p, cap, "vk_cp_tpm    ", cp[7]);
+        p = fg_append_kv(dst, p, cap, "vk_cp_khz    ", cp[8]);
+        p = fg_append_kv(dst, p, cap, "vk_cp_samples ", cp[9]);
+        p = fg_append_kv(dst, p, cap, "vk_cp_rejects ", cp[10]);
+      }
+#endif
+#endif
       p = fg_append_kv(dst, p, cap, "gpu_chip_id  ", gh->gpu_chip_id);
       p = fg_append_kv(dst, p, cap, "gpu_sqe_ver  ", gh->gpu_sqe_ver);
       p = fg_append_kv(dst, p, cap, "gpu_sqe_ok   ", gh->gpu_sqe_ok);
@@ -1378,6 +1644,23 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
                      ((unsigned long)(fg_disp_status[445] & 0xffffu) << 32) | ((fg_disp_status[446] & 0xffffu) << 16) | (fg_disp_status[447] & 0xffffu));
     p = fg_append_kv(dst, p, cap, "disp_scan    ", fg_disp_status[448]);
     p = fg_append_kv(dst, p, cap, "disp_cnt_en  ", fg_disp_status[449]);
+#ifdef FOGONA_GPU_RATE_DIAG
+    // Consistent diagnostic sample, entirely behind the existing glass gate.
+    unsigned seq = __atomic_load_n(fg_disp_status + 452, __ATOMIC_ACQUIRE);
+    if (seq && !(seq & 1u)) {
+      unsigned v[14];
+      for (unsigned j = 0; j < 14; j++) v[j] = fg_disp_status[453+j];
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (seq == fg_disp_status[452]) {
+        static const char *const keys[] = {
+          "flip_panel ", "flip_done ", "flip_irq ", "flip_one ", "flip_two ",
+          "flip_many ", "flip_gap ", "flip_missed ", "flip_wait_us ", "flip_timed ",
+          "flip_early ", "flip_normal ", "flip_late ", "flip_stall "
+        };
+        for (unsigned j = 0; j < 14; j++) p = fg_append_kv(dst, p, cap, keys[j], v[j]);
+      }
+    }
+#endif
   }
   if (fg_open_log_mapped) {
     volatile unsigned *ring = (volatile unsigned *)FG_VA_OPEN_LOG;
@@ -1556,7 +1839,14 @@ static void fg_handle_setup(void) {
       fg_ep0_state = 2; return;
     }
     if (bReq == 0x55) {
-      /* Live framebuffer row read (360x800 half-res RGB): wVal = row y (0..1599). */
+      /* Same glass permission and post-copy check for both formats. Legacy
+       * wIdx=0 samples every second column; full wIdx=1 requires one exact RGB
+       * row (2160 bytes). wVal is the physical row y (0..1599). */
+      if (wIdx > 1u || (wIdx == 1u && wLen != 2160u)) {
+        fg_ep0_stall_and_restart();
+        return;
+      }
+      unsigned column_step = wIdx == 1u ? 1u : 2u;
       unsigned len = 0;
       if (fg_fb_top_mapped && wVal < 1600u) {
         unsigned long row_va = 0;
@@ -1566,10 +1856,10 @@ static void fg_handle_setup(void) {
           unsigned vig0_out_y = (*(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x10u) >> 16) & 0xffffu;
           unsigned pipe_act = *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0xfcu);
           if ((vig0_addr & 0xff000000u) == 0xd6000000u && wVal >= vig0_out_y) {
-            unsigned idx = (vig0_addr >= 0xd6800000u) ? 1u : 0u;
-            if (fg_open_surf_mapped & (1u << idx)) {
-              row_va = (unsigned long)(FG_VA_OPEN_SURF_BASE + idx * SURFACE_STEP) +
-                       (unsigned long)wVal * 720ul * 4ul;
+            /* One of the three surfaces in these 16 MiB, both halves mapped. */
+            unsigned off = vig0_addr & 0x00ffffffu;
+            if (fg_open_surf_mapped == 3u && (off == 0x00000600u || off == 0x00600600u || off == 0x00b00600u)) {
+              row_va = (unsigned long)FG_VA_OPEN_SURF_BASE + off + (unsigned long)wVal * 720ul * 4ul;
             }
             /* CTL_FETCH_PIPE_ACTIVE can read zero while the app plane and
              * DMA0 header are live (fogona). Display publishes the active
@@ -1599,12 +1889,12 @@ static void fg_handle_setup(void) {
         }
         volatile unsigned *row = (volatile unsigned *)row_va;
         volatile unsigned *ov = (volatile unsigned *)overlay_va;
-        len = 360u * 3u;
+        len = (720u / column_step) * 3u;
         if (len > wLen) len = wLen;
         for (unsigned i = 0; i < len / 3u; i++) {
-          unsigned px = row[i * 2u];
+          unsigned px = row[i * column_step];
           if (ov) {
-            unsigned opx = ov[i * 2u];
+            unsigned opx = ov[i * column_step];
             unsigned a = (opx >> 24) & 0xffu;
             if (a == 255u) {
               px = opx;
@@ -1663,6 +1953,27 @@ static void fg_handle_setup(void) {
         return;
       }
     }
+#if FG_USB_TEST_IMAGE
+    if (bmReq == 0x40 && bReq == 0x53 && !wLen) {
+      if (wIdx == FG_USB_TEST_KEY && fg_install_mapped)
+        __atomic_store_n((unsigned *)FG_VA_INSTALL + FG_USB_KEY, wVal & 1u, __ATOMIC_SEQ_CST);
+      if (wIdx == FG_USB_TEST_GPU && wVal >> 12 == FG_TEST_REWIRE) {
+        fg_test_rewire = FG_TEST_REWIRE_NOW | (wVal & 0xfffu);
+        fg_ep0_state = 2; return;
+      }
+#ifdef FOGONA_GPU_GOVERNOR
+      volatile unsigned *gc = __atomic_load_n(&fg_gc_page, __ATOMIC_ACQUIRE);
+      static unsigned serial;
+      if (wIdx == FG_USB_TEST_GPU && gc) {
+        serial = (serial + 1u) & 0xffffu;
+        if (!serial) serial = 1u;
+        gc[32] = serial << 16 | wVal;
+        __asm__ volatile("dsb sy" ::: "memory");
+      }
+#endif
+      fg_ep0_state = 2; return;
+    }
+#endif
     if (bReq == 0x56) {
       /* Fingerprint service control command: wVal = op, wIdx = arg. */
       if (fg_fp_cmd) {
@@ -1886,6 +2197,7 @@ static void fg_dwc3_poll(void) {
       unsigned type = (ev >> 8) & 0xfu;
       if (type == 0u || type == 1u) {
         fg_usb_finger(0);
+        fg_usb_lift_key(0);
         /* Disconnect or bus reset: the bulk endpoint waits for the next
          * SET_CONFIGURATION, and a held commit is dropped with its block. */
         fg_bulk_end();
@@ -2013,6 +2325,22 @@ void fogona_usb_tick(void) {
     }
 #endif
   }
+#if FG_USB_TEST_IMAGE && defined(FOGONA_WLAN_LOADER)
+  if (generation > 1 && fg_log_mapped && fg_wlan_status) {
+    volatile const unsigned *event = (volatile const void *)fg_wlan_status->last_event;
+    fg_trace->tk = fg_tk_ticks;
+    fg_trace->usb = fg_usb_polls;
+    fg_trace->stage = fg_wlan_status->stage | fg_wlan_status->poll_enter << 8;
+    fg_trace->enter = event[0];
+    fg_trace->exit = event[1];
+    fg_trace->modem = event[2];
+    fg_trace->usb_reset = event[3];
+    fg_trace->usb_connect = event[4];
+    fg_trace->usb_setup = last_fault[0] << 24 | (last_fault[3] & 0xffffffu);
+    fg_trace->console_bytes = fg_test_note;
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
+#endif
   if (fg_usb_notify) tk_signal(fg_usb_notify);
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
   if (fg_boot_start) {
@@ -2055,6 +2383,7 @@ static void fogona_watchdog_tick(void) {
 /* A finger held from the cable goes up when the passcode pad or a question
  * comes, so the person's own finger is the one that counts. */
 static void fg_usb_lift_finger(void) {
+  fg_usb_lift_key(fg_usb_word());
   if (!fg_touch_mbox_mapped) return;
   unsigned sample = __atomic_load_n((unsigned *)FG_VA_TOUCH_MBOX, __ATOMIC_ACQUIRE);
   unsigned lifted = fg_usb_lift(sample, fg_usb_word(), FG_USB_TEST_IMAGE);
@@ -2277,6 +2606,11 @@ static void fogona_wire_devices(void) {
   fg_fp_status = 0;
   fg_fp_cmd = 0;
   fg_gpu_mapped = 0;
+#ifdef FOGONA_GPU_GOVERNOR
+  /* The last wiring's page is gone, and the timekeeper runs before the next
+   * one is made (fogona_open_memory). */
+  __atomic_store_n(&fg_gc_page, (volatile unsigned *)0, __ATOMIC_RELEASE);
+#endif
   fg_wire_stage = 1;
 
   /* OSM CPUFREQ domains in Mid UT [0x0f400000, 0x0f800000), ascending, RW uncached Device. */
@@ -2483,6 +2817,12 @@ static void fogona_wire_devices(void) {
   fg_radio_window(0xc6940000u, 0x40000u, seL4_AllRights);
 #endif
   fg_radio_window(FG_IPA_DMA_PA, FG_IPA_DMA_BYTES, seL4_AllRights);
+#ifdef FOGONA_GPU_GOVERNOR
+  /* No answer and no request of an earlier Radio. The request comes back with
+   * the next look at the GPU service's words. */
+  memset((void *)(0x0e050000u+2172u),0,132);
+  __asm__ volatile("dsb sy" ::: "memory");
+#endif
   fg_wlan_status = (void *)0x0e050000u;
   /* Before any component runs: a Storage that cannot read the disk does not
    * say that this is a trial. */
@@ -2712,8 +3052,8 @@ static void fogona_map_devices(void) {
   fg_wire_stage = 5;
 }
 
-/* 2.0 GiB Open Runtime app RAM pool in 6 power-of-two pieces matching
- * runtime/open/pages.rs BOARD_POOL_BITS_FOGONA (PROCMGR_BITS=20):
+/* 2.0 GiB Open Runtime app RAM pool (a Vulkan image: 1888 MiB) in 6 power-of-two pieces
+ * matching runtime/open/pages.rs BOARD_POOL_BITS_FOGONA (PROCMGR_BITS=20):
  * piece 0 holds all three heaps (<= 256 MiB); piece 5 holds the unpacked /apps
  * image at the top. Each piece sits in its own seL4 device-untyped window in
  * strictly ascending order relative to every other Fogona mapping. */
@@ -2723,13 +3063,30 @@ static const struct {
 } fg_pool[] = {
   {0x0e0000000ull, 28},
   {0x080000000ull, 29},
+#ifdef FOGONA_VULKAN
+  {0x0c8000000ull, 26},
+  {0x0cc000000ull, 25},
+#else
   {0x0c8000000ull, 27},
   {0x0d8000000ull, 27},
+#endif
   {0x100000000ull, 29},
   {0x120000000ull, 29},
 };
 
 static void fogona_open_memory(struct task *t) {
+#ifdef FOGONA_GPU_GOVERNOR
+  /* One page the supervisor writes and the GPU service may only read. */
+  if(!procs[GPU].task.pd)stop();
+  __atomic_store_n(&fg_gc_page,(volatile unsigned *)0,__ATOMIC_RELEASE);
+  seL4_CPtr ceiling_page=create(ram,seL4_ARM_SmallPageObject);
+  map_shared(ceiling_page,&bootstrap,FG_GC_SUP_VA,seL4_AllRights);
+  map_shared(ceiling_page,&procs[GPU].task,FG_GC_GPU_VA,seL4_CanRead);
+  memset((void *)FG_GC_SUP_VA,0,PAGE);
+  /* The timekeeper is already running and is the only writer from here. */
+  __atomic_store_n(&fg_gc_page,(volatile unsigned *)FG_GC_SUP_VA,__ATOMIC_RELEASE);
+#endif
+
   /* Power publishes gauge + charger telemetry; bootstrap writes word 16 (USB host configured). */
   seL4_CPtr gauge = create(ram, seL4_ARM_SmallPageObject);
   map_shared(gauge, &procs[POWER].task, 0x09015000u, seL4_AllRights);
@@ -2779,12 +3136,29 @@ static void fogona_open_memory(struct task *t) {
                               seL4_CanRead, seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
     }
   }
-  /* Two 8 MiB compositor surfaces follow the 96 MiB initfs window. */
+  /* 16 MiB with the three compositor surfaces follow the 96 MiB initfs window. */
   open_surface(FG_PA_APPS + 0x06000000u, 0);
   open_surface(FG_PA_APPS + 0x06800000u, 1);
-  /* 2.0 GiB app RAM pool in 6 pieces (matches BOARD_POOL_BITS_FOGONA, PROCMGR_BITS=20). */
+  /* The app RAM pool in 6 pieces (matches BOARD_POOL_BITS_FOGONA, PROCMGR_BITS=20). */
   for (unsigned i = 0; i < sizeof(fg_pool) / sizeof(fg_pool[0]); i++)
     give_pm(PM_SLOT_POOL + i, device_untyped(fg_pool[i].pa, fg_pool[i].bits));
+#ifdef FOGONA_VULKAN
+  /* The foreground game's mesh lease. These tails are not in fg_pool:
+   * [ce000000,d0000000) follows piece 3 in the c8000000 device untyped;
+   * [d8000000,e0000000) is a separate, aligned device-untyped window.
+   * Both must be consumed here, before any later high-DRAM GPU mappings.
+   * Only GPU owns these frame caps and their uncached, execute-never CPU
+   * mappings. No lease page is granted to Open Runtime or the app pool.
+   * 80 x 2 MiB pages make a contiguous CPU VA [14000000,1e000000).
+   * vm_page_map creates the AArch64 page-table levels on demand. */
+  if (!procs[GPU].task.pd) stop();
+  mapping = &procs[GPU].task;
+  for (unsigned off = 0; off < 0x02000000u; off += 0x00200000u)
+    map_device_rights(0xce000000u + off, 0x14000000u + off, 21, seL4_AllRights);
+  for (unsigned off = 0; off < 0x08000000u; off += 0x00200000u)
+    map_device_rights(0xd8000000u + off, 0x16000000u + off, 21, seL4_AllRights);
+  mapping = t;
+#endif
   fg_wire_stage = 7;
   fg_bar(5, 0xff38df82u);
 }
@@ -2948,6 +3322,14 @@ static void fogona_display_map(void) {
 #ifdef FOGONA_WLAN_LOADER
 static void fogona_start_modem(void) {
   static bool attempted;
+  if (generation > 1) {
+    /* Before any service runs: see FG_WLAN_LEFT. The word at 512 is the DSP
+     * link's `ready` (audio_glink.h). */
+    fg_wlan_status->ready = FG_WLAN_LEFT;
+    *(volatile unsigned *)((unsigned long)fg_wlan_status + 512u) = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return;
+  }
   if (attempted || fg_wlan_status->ready != FG_WLAN_PREPARED) return;
   attempted = true;
   seL4_ARM_SMCContext args = {.x0 = 0x42000205u, .x1 = 1, .x2 = 4};

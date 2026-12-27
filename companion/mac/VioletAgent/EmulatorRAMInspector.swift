@@ -561,7 +561,9 @@ final class EmulatorRAMInspector {
         defer { lock.unlock() }
         guard let pw = powerRegion else { return false }
         let words = pw.view.assumingMemoryBound(to: UInt32.self)
-        Self.atomicOrWord(words.advanced(by: 13), bit: 1)
+        // QEMU WAKE_TOUCH is ignored when awake. WAKE_KEY would request
+        // sleep if a delayed command or an earlier wake already succeeded.
+        Self.atomicOrWord(words.advanced(by: 13), bit: 2)
         return true
     }
 

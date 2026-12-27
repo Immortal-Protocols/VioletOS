@@ -29,17 +29,12 @@ pub struct Dictation {
     pub heard: String,
     pub began: std::time::Instant,
 }
-const ATTACHMENTS: [(&str, &str, &str); 5] = [
+const ATTACHMENTS: [(&str, &str, &str); 4] = [
     ("A photo", "Photo", "image"),
     ("Take a picture", "Picture", "camera"),
     ("A file", "File", "file"),
     ("What is on screen", "This screen", "copy"),
-    // round 35: the key for a new conversation at the top is gone; it is the plus key's last
-    // entry (not something attached)
-    ("A new conversation", "New", "plus"),
 ];
-/// The entry of the plus menu that begins a new conversation.
-const NEW_CONVERSATION: usize = 4;
 /// The plus menu: its rows' height in all, and how far above the composer's keys it begins.
 const ATTACH_MENU_H: f32 = 44. * ATTACHMENTS.len() as f32;
 const ATTACH_MENU_ABOVE: f32 = ATTACH_MENU_H + 4.;
@@ -500,7 +495,6 @@ fn square(cv: &mut Canvas, x: f32, y: f32, side: f32, icon: &str, color: u32, in
         ink,
     )
 }
-pub(crate) fn model_words(f: &Typography, t: &str, width: f32) -> Vec<String> { lines(f,t,width) }
 fn lines(f: &Typography, t: &str, width: f32) -> Vec<String> {
     let mut out = Vec::new();
     for p in t.split('\n') {
@@ -2121,7 +2115,7 @@ fn attach_menu_w(f: &Typography) -> f32 {
 }
 
 fn menu(a: &Agent) -> Vec<String> {
-    let mut rows = vec!["New conversation".into()];
+    let mut rows = Vec::new();
     if let Some((_, title)) = &a.built {
         rows.push(format!("Open {title}"))
     }
@@ -2451,7 +2445,10 @@ impl Agent {
         self.dirty = true
     }
     fn send_draft(&mut self) {
-        if self.models.blocks_send() { self.composer.message="Wait for the model change to finish.".into(); return }
+        if self.models.blocks_send() {
+            self.composer.message = if self.models.selected.as_deref() == Some("bro") { "Choose another model to send." } else { "Wait for the model change to finish." }.into();
+            return;
+        }
         if self.composer.dictation.is_some() {
             return;
         }
@@ -2498,7 +2495,7 @@ impl Agent {
             return;
         }
         self.lines.push((true, request.clone()));
-        if self.lines.len() > 12 { self.lines.remove(0); }
+        if self.lines.len() > crate::chat::CACHE_LINES { self.lines.remove(0); }
         self.chat.error.clear();
         if !self.persist_chat() {
             self.chat = previous_chat;
@@ -2551,6 +2548,83 @@ impl Agent {
             None => !self.typed_status_supported || packet["message_id"].is_null(),
         }
     }
+    /// A paired phone follows only the Mac's current, durable conversation.
+    pub(crate) fn receive_timeline_list(&mut self, packet: &serde_json::Value) {
+        let Some((id, total)) = crate::chat::Timeline::list(packet) else { return };
+        let previous_chat = self.chat.clone();
+        let previous_lines = self.lines.clone();
+        if self.chat.retired(&id) { return }
+        let changed = self.chat.timeline.as_ref().is_none_or(|t| t.id != id);
+        if changed {
+            // Initial upgrade intentionally starts fresh. An owner/account reset also
+            // cannot carry a queued message from the previous timeline into this one.
+            if self.chat.timeline.is_some() { self.chat.retire_current(); self.chat.pending.clear(); }
+            self.chat.conversation = id.clone();
+            self.chat.timeline = Some(crate::chat::Timeline::new(id, total));
+            self.chat.reset_pending = false;
+            self.lines.clear(); self.partial = None;
+        }
+        let timeline = self.chat.timeline.as_mut().unwrap();
+        if total < timeline.next {
+            *timeline = crate::chat::Timeline::new(timeline.id.clone(), total);
+            self.lines.clear();
+        }
+        timeline.total = total;
+        self.typed_status_supported = true;
+        let need = timeline.request(true);
+        if !self.persist_chat() {
+            self.chat = previous_chat; self.lines = previous_lines;
+            self.composer.message = "Could not save the conversation. Reconnect to try again.".into();
+            self.dirty = true;
+            return;
+        }
+        if let Some(need) = need { self.send_json_sure(need); }
+        self.typed_retry_at = None;
+        self.flush_pending_send();
+        self.dirty = true;
+    }
+    pub(crate) fn receive_timeline_part(&mut self, packet: &serde_json::Value) {
+        let previous_chat = self.chat.clone();
+        let previous_lines = self.lines.clone();
+        let Some(timeline) = self.chat.timeline.as_mut() else { return };
+        if !timeline.part(packet) { return }
+        self.lines = timeline.lines();
+        let acknowledged: Vec<String> = timeline.rows.iter().filter(|r| r.1 && !r.3.is_empty()).map(|r| r.3.clone()).collect();
+        for mid in acknowledged { self.chat.acknowledge(&mid); }
+        // Unacknowledged local sends stay visible while a snapshot catches up.
+        for turn in &self.chat.pending { self.lines.push((true, turn.text.clone())); }
+        if self.chat.timeline.as_ref().is_some_and(|t| t.next == t.total) { self.partial = None; }
+        if !self.persist_chat() {
+            self.chat = previous_chat; self.lines = previous_lines;
+            self.composer.message = "Could not save the conversation. Reconnect to try again.".into();
+            self.dirty = true;
+            return;
+        }
+        self.pending_send = self.chat.pending.last().map(|t| t.text.clone());
+        self.update_chat_message();
+        let need = self.chat.timeline.as_mut().and_then(|t| t.request(false));
+        if let Some(need) = need { self.send_json_sure(need); }
+        self.dirty = true;
+    }
+    pub(crate) fn receive_timeline_receipt(&mut self, packet: &serde_json::Value) {
+        if self.chat.timeline.is_none() || packet["id"].as_str() != Some(&self.chat.conversation) { return }
+        let Some(mid) = packet["mid"].as_str() else { return };
+        // Keep the durable outbox until the Mac echoes the stored user line.
+        // An acknowledgement for an in-memory queue alone cannot survive its restart.
+        if packet["status"] == "ok" { return }
+        self.receive_typed_status(&serde_json::json!({"conversation_id":self.chat.conversation,
+            "message_id":mid,"status":if packet["status"] == "ok" {"accepted"} else {"error"},"error":packet["error"]}));
+    }
+    pub(crate) fn receive_timeline_live(&mut self, packet: &serde_json::Value) {
+        if self.chat.timeline.is_none() || packet["id"].as_str() != Some(&self.chat.conversation) { return }
+        match packet["state"].as_str() {
+            Some("writing") => { self.partial = packet["text"].as_str().map(str::to_string); self.activity = Activity::Thinking; },
+            Some("thinking") => self.activity = Activity::Thinking,
+            Some("idle") => { self.partial = None; if self.activity == Activity::Thinking { self.activity = Activity::Listening; } },
+            _ => return,
+        }
+        self.dirty = true;
+    }
     pub(crate) fn receive_typed_status(&mut self, packet: &serde_json::Value) {
         if packet["conversation_id"].as_str() != Some(&self.chat.conversation) { return }
         let Some(id) = packet["message_id"].as_str() else { return };
@@ -2598,11 +2672,23 @@ impl Agent {
     /// Retry stable IDs only after the Mac advertises acknowledgement support.
     pub fn flush_pending_send(&mut self) {
         if self.models.blocks_send() { return }
+        if self.session.is_some() {
+            let need = self.chat.timeline.as_mut().and_then(|t| t.request(false));
+            if let Some(need) = need { self.send_json_sure(need); }
+        }
         if self.chat.pending.is_empty() && !self.chat.reset_pending { return }
         self.update_chat_message();
+        // Wait for the Mac's authoritative timeline before sending a queued ID.
+        if self.chat.timeline.is_none() { return }
         if self.session.is_none() || !self.typed_status_supported { return }
         if self.typed_retry_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) { return }
         self.typed_retry_at = Some(Instant::now());
+        if self.chat.timeline.is_some() {
+            if let Some(turn) = self.chat.pending.first().cloned() {
+                self.send_json_sure(serde_json::json!({"t":"chat_say","id":self.chat.conversation,"mid":turn.id,"text":turn.text}));
+            }
+            return;
+        }
         if self.chat.reset_pending {
             self.send_json_sure(serde_json::json!({"t":"new_conversation","conversation_id":self.chat.conversation}));
             return;
@@ -2613,6 +2699,7 @@ impl Agent {
         self.dirty = true;
     }
     pub(crate) fn receive_new_conversation(&mut self, packet: &serde_json::Value) {
+        if self.chat.timeline.is_some() { return }
         let Some(id) = packet["conversation_id"].as_str().filter(|id| crate::chat::valid_id(id)) else { return };
         if id == self.chat.conversation || self.chat.retired(id) { return }
         self.start_conversation(Some(id));
@@ -2668,10 +2755,7 @@ impl Agent {
                 // a choice in a menu (menu.js)
                 fp::feel::haptic("tick");
                 let i = (((ly - start) / 44.) as usize).min(ATTACHMENTS.len() - 1);
-                if i == NEW_CONVERSATION {
-                    // round 35 (agent.js): what was said, asked and attached goes; it listens
-                    self.new_conversation();
-                } else if !edit.attachments.contains(&i) {
+                if !edit.attachments.contains(&i) {
                     edit.attachments.push(i);
                 }
             }
@@ -2681,17 +2765,15 @@ impl Agent {
         if edit.menu {
             edit.menu = false;
             let n = ((ly - 97.) / 52.).floor() as i32;
-            if lx >= 92. && ly >= 97. && n <= 1 + i32::from(self.built.is_some()) {
+            if lx >= 92. && ly >= 97. && n <= i32::from(self.built.is_some()) {
                 // a choice in a menu (menu.js)
                 fp::feel::haptic("tick");
             }
             if lx >= 92. && ly >= 97. {
-                if n == 0 {
-                    self.new_conversation()
-                } else if n == 1 && self.built.is_some() {
+                if n == 0 && self.built.is_some() {
                     let name = self.built.as_ref().unwrap().0.clone();
-                    self.open_app(&name)
-                } else if n == 1 + i32::from(self.built.is_some()) {
+                    self.open_app(&name, true)
+                } else if n == i32::from(self.built.is_some()) {
                     self.unpair(true)
                 }
             }
@@ -3708,6 +3790,7 @@ mod tests {
         a.saved.peer = Some([9; 32]);
         a.session = Some(phone_s);
         a.typed_status_supported = true;
+        a.chat.timeline = Some(crate::chat::Timeline::new(a.chat.conversation.clone(), 0));
         a.link = Some(crate::link::Outbox::from_sender(tx));
         a.composer.draft = "old draft".into();
         a.composer.typing = true;
@@ -3724,11 +3807,11 @@ mod tests {
         let plain = mac_s.open(&sealed).expect("valid sealed record");
         assert_eq!(plain[0], 0x10);
         let json: serde_json::Value = serde_json::from_slice(&plain[1..]).unwrap();
-        assert_eq!(json["t"], "typed");
+        assert_eq!(json["t"], "chat_say");
         assert_eq!(json["text"], "Start Mission #178: Build Missions App");
-        assert_eq!(json["message_id"], a.chat.pending[0].id);
+        assert_eq!(json["mid"], a.chat.pending[0].id);
         assert_eq!(a.lines, vec![(true, "Start Mission #178: Build Missions App".into())]);
-        a.receive_typed_status(&serde_json::json!({"conversation_id":a.chat.conversation,"message_id":json["message_id"],"status":"accepted"}));
+        a.receive_typed_status(&serde_json::json!({"conversation_id":a.chat.conversation,"message_id":json["mid"],"status":"accepted"}));
         assert!(a.pending_send.is_none());
     }
 
@@ -3752,6 +3835,7 @@ mod tests {
         // Session comes up: queued mission submits automatically.
         a.session = Some(phone_s);
         a.typed_status_supported = true;
+        a.chat.timeline = Some(crate::chat::Timeline::new(a.chat.conversation.clone(), 0));
         a.flush_pending_send();
         assert!(a.pending_send.is_some());
         assert_eq!(a.composer.message, "Sending…");
@@ -3759,14 +3843,14 @@ mod tests {
         let plain = mac_s.open(&sealed).expect("valid sealed record");
         assert_eq!(plain[0], 0x10);
         let json: serde_json::Value = serde_json::from_slice(&plain[1..]).unwrap();
-        assert_eq!(json["t"], "typed");
+        assert_eq!(json["t"], "chat_say");
         assert_eq!(json["text"], "Execute Mission #42");
-        assert_eq!(json["message_id"], a.chat.pending[0].id);
+        assert_eq!(json["mid"], a.chat.pending[0].id);
         assert_eq!(a.lines, vec![(true, "Execute Mission #42".into())]);
     }
 
     #[test]
-    fn keyboard_send_echoes_offline_in_both_designs_and_keeps_twelve_lines() {
+    fn keyboard_send_echoes_offline_in_both_designs() {
         let _look = classic();
         for form in ["faceplate", "studio"] {
             violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", form)]));
@@ -3777,8 +3861,8 @@ mod tests {
                 a.composer.typing = true;
                 a.typed_key(Key::Go);
             }
-            assert_eq!(a.lines.len(), 12);
-            assert_eq!(a.lines.first().unwrap().1, "Harmless message 2");
+            assert_eq!(a.lines.len(), 14);
+            assert_eq!(a.lines.first().unwrap().1, "Harmless message 0");
             assert_eq!(a.lines.last().unwrap().1, "Harmless message 13");
             assert_eq!(a.chat.pending.len(), 14);
             assert!(a.composer.draft.is_empty());
@@ -3790,7 +3874,7 @@ mod tests {
     }
 
     #[test]
-    fn model_picker_confirmation_fits_above_keyboard_and_keeps_draft() {
+    fn model_picker_one_tap_fits_above_keyboard_and_keeps_draft() {
         let _look = classic();
         let f=Typography::load(); let fonts=Fonts::load();
         for form in ["faceplate","studio"] {
@@ -3806,15 +3890,15 @@ mod tests {
             frame_at(&a,&mut cv,&f,&fonts,now+Duration::from_secs(2));
             picture(&cv,&format!("agent-model-picker-{form}-typing"));
             let tools=a.composer.tool_y();let top=tools-246.;
-            assert!(a.model_tap(100.,top+160.,tools,form=="studio"));
-            assert_eq!(a.models.confirming.as_deref(),Some("codex"));
-            assert!(!a.models.pending());
-            frame_at(&a,&mut cv,&f,&fonts,now+Duration::from_secs(2));
-            picture(&cv,&format!("agent-model-confirm-{form}-typing"));
+            assert!(a.model_tap(100.,top+100.,tools,form=="studio"));
+            assert!(a.models.pending() && !a.models.open);
             assert_eq!(a.composer.draft,"Keep this unsent draft");
             assert!(top>=32. && top+236.<violet::keyboard::TOP as f32/2.);
-            a.model_tap(80.,top+190.,tools,form=="studio");
-            assert!(!a.models.pending());assert!(!a.models.open);
+            let (_,width)=crate::models::ModelPicker::button(form=="studio");
+            for id in crate::models::IDS {
+                let text=crate::models::label(id);
+                assert_eq!(f.fit(fp::t().caption,text,width-30.),text);
+            }
         }
     }
 

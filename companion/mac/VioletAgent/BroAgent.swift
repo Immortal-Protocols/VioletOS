@@ -10,6 +10,9 @@
 import Foundation
 
 final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebSocketDelegate {
+    /// Dormant integration. Reintroduction needs its own product and usage review.
+    static var enabled: Bool { false }
+    static let unavailable = "Bro is unavailable in this build. Choose another model."
     var onBus: ([String: Any]) -> Void = { _ in }
     var onControl: ([String: Any]) -> Void = { _ in }
     var onPCM: (UInt32, Data) -> Void = { _, _ in }
@@ -124,6 +127,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     }
 
     static func resolvedTokenPath(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
+        guard enabled else { return nil }
         if let raw = environment["BRO_PAIR_TOKEN_PATH"] {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
@@ -134,6 +138,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     }
 
     static func readPairToken(at url: URL?) -> String? {
+        guard enabled else { return nil }
         guard let url else { return nil }
         let resolved = url.resolvingSymlinksInPath()
         guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
@@ -147,7 +152,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     }
 
     static func hasPairToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
-        readPairToken(at: resolvedTokenPath(environment: environment)) != nil
+        enabled && readPairToken(at: resolvedTokenPath(environment: environment)) != nil
     }
 
     /// GET /violet/task-models on the server the voice socket is on.
@@ -162,6 +167,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     /// The models Bro offers for its tasks. Starts no session; answers on the main thread.
     static func fetchTaskModels(refresh: Bool, endpoint: String = defaultEndpointString(), tokenPath: URL? = resolvedTokenPath(),
                                 _ done: @escaping (Result<BroTaskModels, BroListProblem>) -> Void) {
+        guard enabled else { return DispatchQueue.main.async { done(.failure(.refused)) } }
         guard let token = readPairToken(at: tokenPath), let url = taskModelsURL(endpoint: endpoint, refresh: refresh) else {
             return DispatchQueue.main.async { done(.failure(.refused)) }
         }
@@ -207,6 +213,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     }
 
     func start() -> Bool {
+        guard Self.enabled else { onFailed(Self.unavailable); return false }
         stopped = false
         ready = true
         enterStandby(cooldown: 0, note: "Standby — tap Violet orb to start")
@@ -224,6 +231,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     }
 
     private func connect() {
+        guard Self.enabled else { return }
         guard !stopped, !connecting, task == nil else { return }
         let resolvedPath = tokenPath
         guard let token = Self.readPairToken(at: resolvedPath) else {

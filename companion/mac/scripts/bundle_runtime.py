@@ -61,11 +61,18 @@ COMPANION_SCRIPTS = (
     "publishing_account.py",
     "github_source.py",
     "share.py",
+    "publish_release.py",
 )
 
 # Minimal build & relay & USB tools + hermetic-toolchain build helpers (all required)
 REQUIRED_FILES = (
     "tools/agent_build.py",
+    "tools/roadkill_build.py",
+    "tools/deadwest_build.py",
+    "tools/west3d_build.py",
+    "tools/deadwest-engine.json.gz",
+    "tools/roadkill-renderer/renderer.a.gz",
+    "tools/roadkill-renderer/renderer.a.sha256",
     "tools/build_initfs.py",
     "tools/violet_build_cas.py",
     "tools/plain_path.py",
@@ -89,6 +96,9 @@ REQUIRED_FILES = (
     "docs/missions.json",
     "docs/leaderboard.json",
     "apps/lib/python/violet.py",
+    "apps/lib/python/violet_gpu.py",
+    "apps/lib/python/_violet_gpu.c",
+    "apps/lib/python/_violet_https.c",
     "apps/Cargo.toml",
     "apps/Cargo.lock",
 )
@@ -100,6 +110,7 @@ OPTIONAL_FILES = (
 
 # (source tree, skip-dir set) — every tree is required.
 REQUIRED_TREES = (
+    ("companion/mac/mod-sources", SOURCE_SKIP_DIRS),
     ("companion/mac/voice", SKIP_DIRS),
     ("companion/mac/violet_builder", SKIP_DIRS),
     ("tools/agent-workspace", SKIP_DIRS),

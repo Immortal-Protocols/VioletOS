@@ -148,6 +148,153 @@ impl Meter {
     }
 }
 
+/// What mesh draws cost the loop (gpu.rs), since the last report. Only in
+/// images built with VIOLET_GPU_RATE_DIAG=1 (`--cfg gpu_async_meter`): a line
+/// in the log every 30 s and when a GPU client closes. Times in us.
+///
+/// `hold` is how long the loop went from one receive to the next: what bounds
+/// the wait it adds to a caller that arrives meanwhile, not an app's latency.
+#[cfg(any(gpu_async_meter, test))]
+pub mod draws {
+    use alloc::string::String;
+    use core::fmt::Write;
+
+    pub const DRAWS: usize = 0;
+    /// Sum, longest: the kick to the service's first sight of the fence. That
+    /// includes its wait for the CPU, which it shares with this loop: a busy
+    /// loop makes this longer, not the drawing. Async less sync in an `ab`
+    /// image is that wait.
+    const SEEN: usize = 1;
+    /// Sum, longest: from that sight to the result here (a synchronous draw:
+    /// to its retirement, less the reply). No submit time in either.
+    const LAG: usize = 3;
+    /// Calls and faults served while a draw was on the GPU.
+    pub const CALLS: usize = 5;
+    pub const POLLS: usize = 6;
+    /// GPU ioctls that had to wait for a draw.
+    pub const TURNS: usize = 7;
+    /// Display's blits the service refused for a draw.
+    const REFUSED: usize = 8;
+    /// Then two rows of holds: with a draw on the GPU, and without.
+    const HOLD: usize = 9;
+    const EDGES: [u64; 9] = [50, 100, 250, 500, 1000, 2000, 4000, 8000, 16000];
+    const ROW: usize = EDGES.len() + 1;
+    /// Pictures drawn straight into a screen surface, and those of them that
+    /// had to be copied back to their target.
+    pub const DIRECT: usize = HOLD + 2 * ROW;
+    pub const RECALLED: usize = DIRECT + 1;
+    const WORDS: usize = RECALLED + 1;
+
+    pub struct Meter {
+        /// Asynchronous draws, synchronous draws (VIOLET_GPU_SUBMIT).
+        mode: [[u32; WORDS]; 2],
+        sync: usize,
+        refused: u32,
+        received: u64,
+        drew: bool,
+    }
+    impl Meter {
+        pub const fn new() -> Meter {
+            Meter { mode: [[0; WORDS]; 2], sync: 0, refused: 0, received: 0, drew: false }
+        }
+        pub fn count(&mut self, what: usize) {
+            self.mode[self.sync][what] += 1;
+        }
+        /// A draw went to the GPU.
+        pub fn submitted(&mut self, sync: bool) {
+            self.sync = sync as usize;
+            self.drew = true;
+            self.count(DRAWS);
+        }
+        /// It ended: collected `after` us past the kick, or answered at its
+        /// retirement. `words`: the service's answer to OP_VK_POLL (kick to
+        /// fence seen, that to retirement, blits refused since boot).
+        pub fn ended(&mut self, after: Option<u64>, words: &[u8]) {
+            let word = |k: usize| u32::from_le_bytes([words[k], words[k + 1], words[k + 2], words[k + 3]]);
+            let (seen, refused) = (word(0), word(8));
+            let lag = after.map_or(word(4), |a| (a as u32).saturating_sub(seen));
+            let m = &mut self.mode[self.sync];
+            for (at, us) in [(SEEN, seen), (LAG, lag)] {
+                m[at] = m[at].wrapping_add(us);
+                m[at + 1] = m[at + 1].max(us);
+            }
+            m[REFUSED] += refused.wrapping_sub(self.refused);
+            self.refused = refused;
+        }
+        /// The loop has a message, or knows there is none; `busy`: a draw is on the GPU.
+        pub fn received(&mut self, now: u64, busy: bool) {
+            (self.received, self.drew) = (now, busy);
+        }
+        /// The loop asks for the next one.
+        pub fn receiving(&mut self, now: u64) {
+            let us = now.saturating_sub(self.received) / 1000;
+            if self.received != 0 {
+                let k = EDGES.iter().position(|&e| us < e).unwrap_or(EDGES.len());
+                self.count(HOLD + if self.drew { 0 } else { ROW } + k);
+            }
+        }
+        /// One line per mode that drew, and start again. Numbers only, in the
+        /// order above (the sums as averages): the runtime's last code page is full.
+        pub fn report(&mut self) -> String {
+            let mut out = String::new();
+            for (sync, m) in self.mode.iter_mut().enumerate() {
+                let n = m[DRAWS];
+                if n == 0 {
+                    continue;
+                }
+                m[SEEN] /= n;
+                m[LAG] /= n;
+                out += "gpu draws ";
+                out += if sync == 0 { "async" } else { "sync" };
+                for (k, v) in m.iter().enumerate() {
+                    out += if k == HOLD || k == HOLD + ROW || k == DIRECT { " | " } else { " " };
+                    let _ = write!(out, "{}", v);
+                }
+                out.push('\n');
+            }
+            self.mode = [[0; WORDS]; 2];
+            out
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn answer(gpu: u32, refused: u32) -> [u8; 12] {
+            let mut b = [0; 12];
+            b[..4].copy_from_slice(&gpu.to_le_bytes());
+            b[4..8].copy_from_slice(&90u32.to_le_bytes());
+            b[8..].copy_from_slice(&refused.to_le_bytes());
+            b
+        }
+
+        #[test]
+        fn a_report_keeps_the_modes_and_the_rows_apart() {
+            let mut m = Meter::new();
+            assert_eq!(m.report(), "");
+            m.receiving(5_000); // before the first receive: no hold
+            // Submitted while serving a call: that hold had a draw.
+            m.received(10_000, false);
+            m.submitted(false);
+            m.receiving(70_000);
+            m.received(80_000, true);
+            m.count(CALLS);
+            m.count(DIRECT);
+            m.receiving(90_000);
+            m.ended(Some(15_300), &answer(15_000, 2));
+            m.received(100_000, false);
+            m.receiving(100_100_000);
+            m.submitted(true);
+            m.ended(None, &answer(21_000, 5));
+            let r = m.report();
+            assert_eq!(r, "gpu draws async 1 15000 15000 300 300 1 0 0 2 | 1 1 0 0 0 0 0 0 0 0 | 0 0 0 0 0 0 0 0 0 1 | 1 0\n\
+                gpu draws sync 1 21000 21000 90 90 0 0 0 3 | 0 0 0 0 0 0 0 0 0 0 | 0 0 0 0 0 0 0 0 0 0 | 0 0\n");
+            assert_eq!(m.report(), "", "counted once");
+        }
+    }
+}
+
 #[cfg(all(test, loop_meter))]
 mod tests {
     use super::*;

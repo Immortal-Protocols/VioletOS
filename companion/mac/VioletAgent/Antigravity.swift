@@ -36,8 +36,8 @@ final class Antigravity: CloudAgentSession {
     private var buffer = Data()
     private var nextID = 1
     private var pending: [Int: (done: ([String: Any]?, String?) -> Void, timer: DispatchWorkItem)] = [:]
-    private var activeMessageID = "step-1"
     private var turnBuffer = ""
+    private var chatTextStarted = false
     private var currentModelId: String?
     private var modelVariants: [String: (standalone: String?, efforts: [String: String])] = [:]
     private var rawModelIDs: Set<String> = []
@@ -203,7 +203,8 @@ final class Antigravity: CloudAgentSession {
         guard let sid = thread else { return }
         if activeTurn != nil { refused?(); return }
         onActivity("thinking"); turnFailure = nil; turnBuffer = ""
-        let turnID = UUID().uuidString; activeTurn = turnID; activeMessageID = turnID
+        chatTextStarted = false
+        let turnID = UUID().uuidString; activeTurn = turnID
         let sendPrompt = { [weak self] in
             guard let self, self.activeTurn == turnID, let sid = self.thread else { return }
             self.call("session/prompt", ["sessionId": sid, "prompt": [["type": "text", "text": text]]], timeout: self.promptTimeout) { [weak self] r, err in
@@ -214,8 +215,20 @@ final class Antigravity: CloudAgentSession {
                     self.onLog("Antigravity \(self.label) turn failed: \(err)")
                     return self.onTurnEnd(false)
                 }
-                if !self.turnBuffer.isEmpty { self.onMessage(self.activeMessageID, self.turnBuffer) }
-                self.onTurnEnd((r?["stopReason"] as? String) != "cancelled")
+                let reason = r?["stopReason"] as? String ?? ""
+                let cancelled = reason == "cancelled"
+                // A successful tool call alone is not a chat reply. Never replay the
+                // prompt automatically, since its tools may already have run.
+                if self.label == "chat", !self.chatTextStarted {
+                    if !cancelled {
+                        self.turnFailure = ("turn_failed", "Google Antigravity returned no text.")
+                        let known = ["end_turn", "max_tokens", "max_turn_requests", "refusal"]
+                        self.onLog("Antigravity chat ended without a text reply (stop: \(known.contains(reason) ? reason : "unknown"))")
+                    }
+                    return self.onTurnEnd(false)
+                }
+                if !self.turnBuffer.isEmpty { self.onMessage(turnID, self.turnBuffer) }
+                self.onTurnEnd(!cancelled)
             }
         }
         if let target = resolvedModelID(), target != currentModelId {
@@ -332,8 +345,19 @@ final class Antigravity: CloudAgentSession {
         let mcpToolName = (args["ToolName"] as? String) ?? (args["toolName"] as? String) ?? ""
         let isRegisteredMcpTool = mcpToolName.isEmpty || tools.contains { ($0["name"] as? String) == mcpToolName }
         let isVioletMcp = (tc["name"] as? String) == "call_mcp_tool" && (args["ServerName"] as? String) == "violet" && isRegisteredMcpTool
-        let allowed = !isAppAnswerer && (isVioletMcp || ((isBuilder || sandbox == "workspace-write")
-            && !CloudPathSandbox.argumentsEscapeAuthorizedRoots(args, workspace: workspace, additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories, allowSystemBinaries: isBuilder)))
+        let toolName = tc["name"] as? String ?? ""
+        let permittedArguments: Bool
+        if toolName == "write_file" {
+            permittedArguments = CloudPathSandbox.authorizeAntigravityWriteFile(args, workspace: workspace,
+                additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories)
+        } else if toolName == "edit_file" {
+            permittedArguments = CloudPathSandbox.authorizeAntigravityEditFile(args, workspace: workspace,
+                additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories)
+        } else {
+            permittedArguments = !CloudPathSandbox.argumentsEscapeAuthorizedRoots(args, workspace: workspace,
+                additionalWriteRoots: additionalWriteRoots, deniedDirectories: deniedDirectories, allowSystemBinaries: isBuilder)
+        }
+        let allowed = !isAppAnswerer && (isVioletMcp || ((isBuilder || sandbox == "workspace-write") && permittedArguments))
         let chosen = allowed
             ? (opts.first { ($0["kind"] as? String) == "allow_once" || ($0["kind"] as? String) == "allow_always" } ?? opts.first)
             : opts.first { ($0["kind"] as? String) == "reject_once" || ($0["kind"] as? String) == "reject_always" }
@@ -349,9 +373,19 @@ final class Antigravity: CloudAgentSession {
         if let sid = params["sessionId"] as? String, sid != thread { return }
         guard let u = params["update"] as? [String: Any], let kind = u["sessionUpdate"] as? String else { return }
         if kind == "agent_message_chunk", let c = u["content"] as? [String: Any], c["type"] as? String == "text", let delta = c["text"] as? String, !delta.isEmpty {
-            activeMessageID = (u["messageId"] as? String) ?? activeMessageID
+            // ACP step IDs repeat across sessions. Violet saves one reply per
+            // turn, so use its UUID from the first chunk through the final line.
+            guard let turnID = activeTurn else { return }
             turnBuffer += delta
-            onDelta(activeMessageID, delta)
+            // Mac chat saves partial streams on failure. Hold leading whitespace
+            // until there is real text, preserving it for formatted answers.
+            if label == "chat", !chatTextStarted {
+                guard delta.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted) != nil else { return }
+                chatTextStarted = true
+                onDelta(turnID, turnBuffer)
+            } else {
+                onDelta(turnID, delta)
+            }
         } else if kind == "tool_call" || kind == "tool_call_update" {
             if let title = u["title"] as? String, !title.isEmpty { onProgress(title) }
             if isBuilder { onActivity("building") }

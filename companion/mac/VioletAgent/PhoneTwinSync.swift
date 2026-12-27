@@ -100,6 +100,7 @@ struct TwinSyncStatus: Codable, Equatable, Sendable {
     var hasPrefsBlob: Bool = false
     var cachedBlobCount: Int = 0
     var cachedBlobBytes: UInt64 = 0
+    var unsupportedPhoneApps: [String] = []
     var lastMetrics: TwinSyncMetrics? = nil
 }
 
@@ -173,14 +174,40 @@ struct TwinPreviewDirtyScope: Equatable, Sendable {
     /// Keep Preview-only apps visible when applying the phone's Home catalog.
     var protectedNames: Set<String> { dirtyUserApps.union(dirtyOSApps) }
 
-    /// Only the guest sees the merged catalog. Staged files are hard links to
-    /// verified phone blobs and must remain byte-for-byte identical.
-    static func homeCatalog(_ phone: Data, installedDrafts: [String: String]) throws -> Data {
-        guard !installedDrafts.isEmpty else { return phone }
+    /// Result of reconciling a paired phone's visible `/apps/.home` catalog against the executables
+    /// actually available in Preview. Visible Home inventory and executable availability are evaluated
+    /// independently so missing executables (e.g. phone built-ins not in this Preview image) are never
+    /// silently presented as runnable tiles and are kept explicit in `missingExecutables`.
+    struct HomeCatalogResolution: Equatable, Sendable {
+        let data: Data
+        let visiblePhoneApps: [String]
+        let missingExecutables: [String]
+    }
+
+    static func reconcileHomeCatalog(
+        _ phone: Data,
+        installedDrafts: [String: String],
+        availableApps: Set<String>?
+    ) throws -> HomeCatalogResolution {
         guard let original = String(data: phone, encoding: .utf8) else {
             throw PhoneTwinError.applyFailed("Unreadable Home catalog.")
         }
-        var lines = original.split(separator: "\n").map(String.init)
+        let rawLines = original.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        var visiblePhoneApps: [String] = []
+        var missingExecutables: [String] = []
+        var keptLines: [String] = []
+        for line in rawLines {
+            let name = String(line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+            guard !name.isEmpty else { continue }
+            visiblePhoneApps.append(name)
+            if let availableApps, !availableApps.contains(name), installedDrafts[name] == nil {
+                if !missingExecutables.contains(name) {
+                    missingExecutables.append(name)
+                }
+                continue
+            }
+            keptLines.append(line)
+        }
         for (name, title) in installedDrafts.sorted(by: { $0.key < $1.key }) {
             guard !name.hasPrefix("."), PhoneTwinStore.validateAppPath("/apps/" + name) != nil else {
                 throw PhoneTwinError.applyFailed("Invalid draft path in Preview inventory.")
@@ -190,13 +217,25 @@ struct TwinPreviewDirtyScope: Equatable, Sendable {
             }
             let clean = title.components(separatedBy: .controlCharacters).joined(separator: " ")
             let row = name + "\t" + (clean.isEmpty ? name : clean)
-            if let i = lines.firstIndex(where: { $0.hasPrefix(name + "\t") || $0 == name }) {
-                lines[i] = row
+            if let i = keptLines.firstIndex(where: { $0.hasPrefix(name + "\t") || $0 == name }) {
+                keptLines[i] = row
             } else {
-                lines.append(row)
+                keptLines.append(row)
             }
         }
-        return Data((lines.joined(separator: "\n") + "\n").utf8)
+        let outText = keptLines.isEmpty ? "" : (keptLines.joined(separator: "\n") + "\n")
+        return HomeCatalogResolution(
+            data: Data(outText.utf8),
+            visiblePhoneApps: visiblePhoneApps,
+            missingExecutables: missingExecutables
+        )
+    }
+
+    /// Only the guest sees the merged catalog. Staged files are hard links to
+    /// verified phone blobs and must remain byte-for-byte identical.
+    static func homeCatalog(_ phone: Data, installedDrafts: [String: String]) throws -> Data {
+        guard !installedDrafts.isEmpty else { return phone }
+        return try reconcileHomeCatalog(phone, installedDrafts: installedDrafts, availableApps: nil).data
     }
 
     var dirtyUserApps: Set<String> = []
@@ -216,6 +255,12 @@ protocol PhoneTwinPreviewApplier: AnyObject, Sendable {
     /// Waits briefly for the guest to take writes; false when Preview is off or still starting.
     func waitUntilPreviewReady() async -> Bool
 
+    /// Restores missing paired built-in resources from the bundle without replacing OS edits.
+    func preparePairedBuiltinResources(requiredNames: Set<String>, protectedNames: Set<String>) async throws -> Bool
+
+    /// Non-system apps actually present on the guest, independent of sync markers.
+    func previewAppNames() async throws -> Set<String>
+
     func applyTwinDelta(
         addedOrUpdatedApps: [TwinAppApplyItem],
         removedAppNames: [String],
@@ -228,12 +273,16 @@ protocol PhoneTwinPreviewApplier: AnyObject, Sendable {
 
     func readPersistedTwinDiskState() async -> TwinDiskState?
     func writePersistedTwinDiskState(_ state: TwinDiskState?) async
+    /// Phone Home catalog entries omitted during the last apply because no runnable executable exists in Preview.
+    func unsupportedPreviewApps() async -> [String]
 }
 
 extension PhoneTwinPreviewApplier {
+    func preparePairedBuiltinResources(requiredNames: Set<String>, protectedNames: Set<String>) async throws -> Bool { false }
     func waitUntilPreviewReady() async -> Bool { true }
     func readPersistedTwinDiskState() async -> TwinDiskState? { nil }
     func writePersistedTwinDiskState(_ state: TwinDiskState?) async {}
+    func unsupportedPreviewApps() async -> [String] { [] }
 }
 
 // MARK: - Content-Addressed Store & Atomic Snapshot Manager
@@ -749,7 +798,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     /// Optional log sink.
     var onLog: ((String) -> Void)?
 
-    /// Request timeout for `twin_manifest` and `twin_fetch` (seconds).
+    /// Manifest timeout and maximum idle time between fetch progress events (seconds).
     var requestTimeoutSeconds: TimeInterval = 20.0
 
     /// How long Home gets to redraw after the last write of a first mirror (about 0.13 s measured).
@@ -760,7 +809,10 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     private var persisted: PhoneTwinStore.PersistedState
     private var nextReqID: UInt32 = 1
     private var syncInFlight = false
+    private var retryPendingAfterSync = false
     private var selectedHandset: String?
+    private var bindingStarted = Date.distantPast
+    var previewSessionStart: Date { stateLock.withLock { bindingStarted } }
     private var firstMirrorApplying: String?
     private var resetEpoch: UInt64 = 0
     private var syncCompletionWaiters: [CheckedContinuation<Void, Never>] = []
@@ -782,6 +834,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         var announcedSize: UInt64 = 0
         var announcedSha256: String = ""
         var buffer = Data()
+        var lastProgress = ContinuousClock.now
         var receivedBytes: UInt64 = 0
         var nextExpectedOffset: UInt64 = 0
         var outOfOrderChunks: [UInt64: Data] = [:]
@@ -850,6 +903,8 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         }
         let previous = selectedHandset
         selectedHandset = key
+        retryPendingAfterSync = false
+        bindingStarted = Date()
         resetEpoch &+= 1
         pendingFollowUp = nil
         let matches = key != nil && persisted.phoneKey == key
@@ -907,6 +962,9 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
         if alreadyApplied {
             clearPendingChange()
+            if reason == "reconnect", !inFlight {
+                Task { await self.reapplyCachedMirrorIfNeeded() }
+            }
             return
         }
         if pausedAtSameGen {
@@ -930,8 +988,11 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     /// Re-evaluates a deferred `pendingChange` after local Preview edits are promoted or reverted.
     func retryPendingSyncIfClean() {
         let candidate: (phoneKey: String, pending: TwinPendingChange)? = stateLock.withLock {
-            guard !syncInFlight,
-                  let pending = lockedStatus.pendingChange,
+            if syncInFlight {
+                retryPendingAfterSync = true
+                return nil
+            }
+            guard let pending = lockedStatus.pendingChange,
                   let phoneKey = lockedStatus.phoneKey ?? persisted.phoneKey else {
                 return nil
             }
@@ -1043,6 +1104,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             return
         }
         if off == transfer.nextExpectedOffset {
+            if !data.isEmpty { transfer.lastProgress = .now }
             transfer.buffer.append(data)
             transfer.receivedBytes += UInt64(data.count)
             transfer.nextExpectedOffset = end
@@ -1155,7 +1217,8 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                 phoneKey: phoneKey,
                 force: force,
                 retriesRemaining: 3,
-                startResetEpoch: startResetEpoch
+                startResetEpoch: startResetEpoch,
+                allowColdManifestRetry: true
             )
             let cache = store.cacheStats()
             let p = stateLock.withLock { persisted }
@@ -1188,23 +1251,26 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     }
 
     private func finishSync() {
-        let (followUp, waiters): ((phoneKey: String, generation: UInt64, baseCommit: String)?, [CheckedContinuation<Void, Never>]) = stateLock.withLock {
+        let (followUp, waiters, retryPending): ((phoneKey: String, generation: UInt64, baseCommit: String)?, [CheckedContinuation<Void, Never>], Bool) = stateLock.withLock {
             syncInFlight = false
+            let retry = retryPendingAfterSync
+            retryPendingAfterSync = false
             let f = pendingFollowUp
             pendingFollowUp = nil
             let ws = syncCompletionWaiters
             syncCompletionWaiters.removeAll()
-            guard let f, f.phoneKey == selectedHandset else { return (nil, ws) }
+            guard let f, f.phoneKey == selectedHandset else { return (nil, ws, retry) }
             let alreadySatisfied = (persisted.mode == .mirrored)
                 && (persisted.phoneKey == f.phoneKey)
                 && (persisted.appliedGeneration >= f.generation)
                 && (persisted.appliedBaseCommit == f.baseCommit)
-            return (alreadySatisfied ? nil : f, ws)
+            return (alreadySatisfied ? nil : f, ws, retry)
         }
         for waiter in waiters {
             waiter.resume()
         }
         publishStatus { $0.syncing = false }
+        if retryPending { retryPendingSyncIfClean() }
 
         if let followUp {
             Task.detached(priority: .utility) { [weak self] in
@@ -1266,18 +1332,67 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
+    private func preparePairedBuiltins(_ manifest: TwinManifest, applier: PhoneTwinPreviewApplier,
+                                      scope: TwinPreviewDirtyScope?, epoch: UInt64) async throws -> Bool {
+        guard scope?.hasFullOSOverride != true,
+              let home = manifest.apps.first(where: { $0.safeAppName == ".home" }),
+              store.hasVerifiedBlob(sha256: home.sha256, expectedSize: home.size) else { return false }
+        try ensureNotReset(epoch)
+        let catalog = try String(contentsOf: store.blobURL(for: home.sha256), encoding: .utf8)
+        let names = Set(catalog.split(separator: "\n").compactMap { line -> String? in
+            let name = String(line.prefix { $0 != "\t" })
+            return PhoneTwinStore.validateAppPath("/apps/" + name) == nil ? nil : name
+        })
+        let repaired = try await applier.preparePairedBuiltinResources(requiredNames: names,
+                                                                      protectedNames: scope?.protectedNames ?? [])
+        try ensureNotReset(epoch)
+        return repaired
+    }
+
+    private func inventoryDrift(_ manifest: TwinManifest, applier: PhoneTwinPreviewApplier,
+                                scope: TwinPreviewDirtyScope?) async throws -> (extra: Set<String>, missing: Set<String>) {
+        if scope?.hasFullOSOverride == true || (scope == nil && isPreviewDirty()) { return ([], []) }
+        let names = try await applier.previewAppNames()
+        let expected = Set(manifest.apps.compactMap(\.safeAppName).filter { !$0.hasPrefix(".") })
+        var protected = scope?.protectedNames ?? []
+        // Home also names bundled apps omitted from the raw-file transfer.
+        // An existing copy of one of those apps is not a stale installation.
+        if let home = manifest.apps.first(where: { $0.safeAppName == ".home" }) {
+            guard store.hasVerifiedBlob(sha256: home.sha256, expectedSize: home.size) else {
+                throw PhoneTwinError.applyFailed("Cannot verify the phone Home catalog.")
+            }
+            let catalog = try String(contentsOf: store.blobURL(for: home.sha256), encoding: .utf8)
+            for line in catalog.split(separator: "\n") {
+                let name = String(line.prefix { $0 != "\t" })
+                if !expected.contains(name) { protected.insert(name) }
+            }
+        }
+        return (names.subtracting(expected).subtracting(protected), expected.subtracting(names).subtracting(protected))
+    }
+
     private func performSyncAttempt(
         phoneKey: String,
         force: Bool,
         retriesRemaining: Int,
-        startResetEpoch: UInt64
+        startResetEpoch: UInt64,
+        allowColdManifestRetry: Bool = false
     ) async throws -> TwinSyncMetrics {
         let totalStart = ContinuousClock.now
         try ensureNotReset(startResetEpoch)
 
         // 1. Request manifest
         let manifestStart = ContinuousClock.now
-        let manifest = try await requestManifest(phoneKey: phoneKey)
+        let manifest: TwinManifest
+        do {
+            manifest = try await requestManifest(phoneKey: phoneKey, epoch: startResetEpoch)
+        } catch PhoneTwinError.timeout(let message) {
+            // A cold phone may still be hashing its apps. Retry this read once
+            // with a fresh request ID, never on later generation-drift attempts.
+            let cold = stateLock.withLock { persisted.phoneKey != phoneKey || persisted.appliedManifest == nil }
+            guard allowColdManifestRetry && cold else { throw PhoneTwinError.timeout(message) }
+            try Task.checkCancellation()
+            manifest = try await requestManifest(phoneKey: phoneKey, epoch: startResetEpoch)
+        }
         try PhoneTwinStore.validateManifest(manifest)
         let manifestMs = durationMs(since: manifestStart)
         try ensureNotReset(startResetEpoch)
@@ -1430,14 +1545,30 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         // Layout may have arrived while the corresponding app was deferred.
         // Reapply it after the missing binaries are in place.
         let replayLayout = prefsOverrideSha != nil && !delta.addedOrUpdatedApps.isEmpty
-        let staging = try store.prepareStaging(manifest: manifest, delta: delta,
-                                               forcePrefs: force || replayLayout, forceMeta: force)
+        var actual = delta
+        var repairedBuiltins = false
+        if let applier {
+            repairedBuiltins = try await preparePairedBuiltins(manifest, applier: applier,
+                                                             scope: previewDirtyScope?(), epoch: startResetEpoch)
+            guard await applier.waitUntilPreviewReady() else {
+                throw PhoneTwinError.applyFailed("Preview emulator VSHM is not ready yet.")
+            }
+            let drift = try await inventoryDrift(manifest, applier: applier, scope: previewDirtyScope?())
+            try ensureNotReset(startResetEpoch)
+            let changed = Set(delta.addedOrUpdatedApps.map(\.path))
+            actual = TwinDelta(addedOrUpdatedApps: manifest.apps.filter {
+                changed.contains($0.path) || drift.missing.contains($0.safeAppName ?? "")
+            }, removedAppNames: Set(delta.removedAppNames).union(drift.extra).sorted(),
+            needsPrefsFetch: delta.needsPrefsFetch, clearPrefs: delta.clearPrefs, unchangedAppCount: delta.unchangedAppCount)
+        }
+        let staging = try store.prepareStaging(manifest: manifest, delta: actual,
+                                               forcePrefs: force || replayLayout, forceMeta: force || repairedBuiltins)
         let shouldClearPrefs = delta.clearPrefs || (force && manifest.prefsSha256 == nil)
         do {
             try ensureNotReset(startResetEpoch)
             // A build may have finished while phone blobs were in flight.
             let scope = previewDirtyScope?()
-            if !force, let reason = dirtyBlockReason(for: delta, scope: scope) {
+            if !force, let reason = dirtyBlockReason(for: actual, scope: scope) {
                 setPendingChange(TwinPendingChange(generation: manifest.stateGeneration,
                                                    baseCommit: manifest.baseCommit, detectedAt: Date()),
                                  phoneKey: phoneKey)
@@ -1446,19 +1577,25 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             if let applier {
                 if oldMirror.mode != .mirrored || switching {
                     // Hidden only once the guest can take the writes, so an emulator that is off keeps its own screen.
-                    guard await applier.waitUntilPreviewReady() else {
-                        throw PhoneTwinError.applyFailed("Preview emulator VSHM is not ready yet.")
-                    }
-                    try ensureNotReset(startResetEpoch)
                     setFirstMirrorApplying(phoneKey)
                 }
                 try await applier.applyTwinDelta(
                     addedOrUpdatedApps: staging.appItems,
-                    removedAppNames: delta.removedAppNames,
+                    removedAppNames: actual.removedAppNames,
                     preservingDrafts: force ? [] : (scope?.dirtyUserApps ?? []),
                     prefsFileURL: staging.prefsURL,
                     clearPrefs: shouldClearPrefs
                 )
+                try ensureNotReset(startResetEpoch)
+                let unsupported = await applier.unsupportedPreviewApps()
+                publishStatus { $0.unsupportedPhoneApps = unsupported }
+                if !unsupported.isEmpty {
+                    onLog?("Phone Twin: \(unsupported.count) phone Home app(s) lack a runnable executable in this Preview image (\(unsupported.joined(separator: ", "))) — omitted from Preview Home.")
+                }
+                let remaining = try await inventoryDrift(manifest, applier: applier, scope: previewDirtyScope?())
+                guard remaining.extra.isEmpty && remaining.missing.isEmpty else {
+                    throw PhoneTwinError.applyFailed("Preview apps still differ from this phone.")
+                }
                 try ensureNotReset(startResetEpoch)
                 await applier.writePersistedTwinDiskState(TwinDiskState(
                     phoneKey: phoneKey,
@@ -1592,7 +1729,17 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         let prefsOverrideSha = mirror.appliedPrefsSha256Override
         let prefsClearedOverride = mirror.appliedPrefsClearedOverride
         let scope = previewDirtyScope?()
-        if let phoneKey,
+        let drift: (extra: Set<String>, missing: Set<String>)
+        let repairedBuiltins: Bool
+        do {
+            repairedBuiltins = try await preparePairedBuiltins(manifest, applier: applier, scope: scope, epoch: epoch)
+            drift = try await inventoryDrift(manifest, applier: applier, scope: scope)
+            try ensureNotReset(epoch)
+        } catch {
+            onLog?("Phone Twin: inventory unavailable: \(error.localizedDescription)")
+            return
+        }
+        if let phoneKey, !repairedBuiltins, drift.extra.isEmpty, drift.missing.isEmpty,
            let diskState = await applier.readPersistedTwinDiskState(),
            diskState.phoneKey == phoneKey,
            diskState.generation == manifest.stateGeneration,
@@ -1645,11 +1792,21 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                 try ensureNotReset(epoch)
                 try await applier.applyTwinDelta(
                     addedOrUpdatedApps: itemsToApply,
-                    removedAppNames: [],
+                    removedAppNames: drift.extra.sorted(),
                     preservingDrafts: scope?.dirtyUserApps ?? [],
                     prefsFileURL: staging.prefsURL,
                     clearPrefs: prefsClearedOverride
                 )
+                try ensureNotReset(epoch)
+                let unsupported = await applier.unsupportedPreviewApps()
+                publishStatus { $0.unsupportedPhoneApps = unsupported }
+                if !unsupported.isEmpty {
+                    onLog?("Phone Twin: \(unsupported.count) phone Home app(s) lack a runnable executable in this Preview image (\(unsupported.joined(separator: ", "))) — omitted from Preview Home.")
+                }
+                let remaining = try await inventoryDrift(manifest, applier: applier, scope: previewDirtyScope?())
+                guard remaining.extra.isEmpty && remaining.missing.isEmpty else {
+                    throw PhoneTwinError.applyFailed("Cached Preview repair did not restore the phone app list.")
+                }
                 try ensureNotReset(epoch)
                 if !skippedApps, let phoneKey {
                     await applier.writePersistedTwinDiskState(TwinDiskState(
@@ -1676,6 +1833,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     func resetToStock() async throws -> TwinSyncStatus {
         let shouldWaitForInFlight: Bool = stateLock.withLock {
             resetEpoch &+= 1
+            retryPendingAfterSync = false
             pendingFollowUp = nil
             return syncInFlight
         }
@@ -1737,7 +1895,16 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
     // MARK: - Wire Requests with Timeout
 
-    private func requestManifest(phoneKey: String) async throws -> TwinManifest {
+    /// Read the requesting handset directly without changing Preview or its persisted inventory.
+    func voiceManifest(phoneKey: String) async throws -> TwinManifest {
+        let epoch = stateLock.withLock { resetEpoch }
+        let manifest = try await requestManifest(phoneKey: phoneKey, epoch: epoch)
+        try ensureNotReset(epoch)
+        try PhoneTwinStore.validateManifest(manifest)
+        return manifest
+    }
+
+    private func requestManifest(phoneKey: String, epoch: UInt64) async throws -> TwinManifest {
         guard let transport else {
             throw PhoneTwinError.phoneOffline("No PhoneLink transport attached.")
         }
@@ -1746,7 +1913,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
         return try await withCheckedThrowingContinuation { cont in
             stateLock.lock()
-            guard selectedHandset == phoneKey else {
+            guard selectedHandset == phoneKey, resetEpoch == epoch else {
                 stateLock.unlock()
                 cont.resume(throwing: CancellationError())
                 return
@@ -1788,7 +1955,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             throw PhoneTwinError.phoneOffline("No PhoneLink transport attached.")
         }
         let reqID = allocateReqID()
-        let timeoutNs = UInt64(max(0.1, requestTimeoutSeconds) * 1_000_000_000)
+        let idle = Duration.seconds(max(0.1, requestTimeoutSeconds))
 
         return try await withCheckedThrowingContinuation { cont in
             let transfer = FetchTransfer(
@@ -1806,6 +1973,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                 cont.resume(throwing: CancellationError())
                 return
             }
+            let startedAt = transfer.lastProgress
             fetchTransfers[reqID] = transfer
             stateLock.unlock()
 
@@ -1822,11 +1990,28 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                 return
             }
 
-            Task.detached { [weak self] in
-                try? await Task.sleep(nanoseconds: timeoutNs)
-                guard let self else { return }
-                let removed = self.stateLock.withLock { self.fetchTransfers.removeValue(forKey: reqID) }
-                removed?.finish(.failure(PhoneTwinError.timeout("Timed out waiting for twin_fetch (\(path ?? kind ?? "blob")).")))
+            // A 64 MiB app can take over two minutes on a healthy direct link.
+            // One timer per request, bounded to five minutes at the default timeout.
+            let firstCheck = startedAt + idle
+            let limit = startedAt + idle * 15
+            Task.detached { [weak self, weak transfer] in
+                var check = firstCheck
+                while true {
+                    try? await Task.sleep(until: check, clock: .continuous)
+                    guard let self, let transfer else { return }
+                    let expired: Bool? = self.stateLock.withLock {
+                        guard self.fetchTransfers[reqID] === transfer else { return nil }
+                        check = min(limit, transfer.lastProgress + idle)
+                        guard check <= .now else { return false }
+                        self.fetchTransfers.removeValue(forKey: reqID)
+                        return true
+                    }
+                    guard let expired else { return }
+                    if expired {
+                        transfer.finish(.failure(PhoneTwinError.timeout("Timed out waiting for twin_fetch (\(path ?? kind ?? "blob")).")))
+                        return
+                    }
+                }
             }
         }
     }

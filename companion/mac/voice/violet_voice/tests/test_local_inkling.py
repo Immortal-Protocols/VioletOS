@@ -23,7 +23,7 @@ except ModuleNotFoundError:
 from violet_voice.codex_conductor import CodexConductor, Session
 from violet_voice.conductor import VioletConductor
 from violet_voice.local_inkling import (
-    InklingUnavailable, LocalInklingChat, _ChatRoute, _StreamSanitizer, needs_tools, sanitize_inkling_text,
+    InklingBusy, InklingUnavailable, LocalInklingChat, _ChatRoute, _StreamSanitizer, needs_tools, sanitize_inkling_text,
 )
 
 
@@ -191,6 +191,8 @@ class TestLocalChatAvailability(unittest.TestCase):
              patch("violet_voice.local_inkling._chat_stream", return_value=("", [])) as stream:
             conductor._submit(session, "Tell me a joke.")
             self.assertEqual(stream.call_count, 2)
+            # spoken at once: no thinking before the first word
+            self.assertEqual(stream.call_args.args[1]["reasoning_effort"], "none")
             cloud_submit.assert_not_called()
         self.assertEqual(conductor.local.history, [])
         conductor.bus.emit.assert_any_call("assistant_turn", id=session.rid,
@@ -225,7 +227,7 @@ class TestLocalChatAvailability(unittest.TestCase):
                 with patch("violet_voice.local_inkling._chat_stream", side_effect=recovered):
                     self.assertEqual(chat.turn("Two plus two", lambda _: None, lambda: False), "Four.")
             else:
-                conductor.bus.emit.assert_called_with("inkling_unavailable")
+                conductor.bus.emit.assert_called_with("inkling_unavailable", code="unavailable")
 
     def test_inkling_connection_failure_does_not_submit_to_codex(self):
         conductor = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
@@ -237,12 +239,12 @@ class TestLocalChatAvailability(unittest.TestCase):
 
         with patch.object(CodexConductor, "_submit") as cloud_submit:
             conductor._submit(session, "Hello")
-            conductor.bus.emit.assert_called_with("inkling_unavailable")
+            conductor.bus.emit.assert_called_with("inkling_unavailable", code="unavailable")
 
             chat.ready.set()
             with patch("violet_voice.local_inkling._chat_stream", side_effect=ConnectionRefusedError):
                 conductor._submit(session, "Hello again")
-            conductor.bus.emit.assert_called_with("inkling_unavailable")
+            conductor.bus.emit.assert_called_with("inkling_unavailable", code="unavailable")
             self.assertFalse(chat.ready.is_set())
             cloud_submit.assert_not_called()
 
@@ -284,18 +286,38 @@ class TestExplicitAssistantRouting(unittest.TestCase):
 
     def test_tool_enabled_build_request_delegates_without_showing_route(self):
         conductor = self.make_conductor("hybrid")
-        conductor.local = LocalInklingChat(lambda: "", tool_executor=Mock())
+        tool_exec = Mock()
+        conductor.local = LocalInklingChat(lambda: "", tool_executor=tool_exec)
         conductor.local.ready.set()
-        request = "Can you make me a fun unicorn game?"
+        request = "Build a phone game called Lime Tap"
         reply = {"choices": [{"message": {"content": "Route: codex"}}]}
         with patch("violet_voice.local_inkling._chat_completion", return_value=reply) as complete, \
              patch.object(CodexConductor, "_submit") as cloud:
             conductor.inject_text_turn(request, origin="mac_text")
         self.assertTrue(complete.call_args.args[1]["tools"])
         self.assertEqual([call.args[1] for call in cloud.call_args_list], [request])
+        tool_exec.assert_not_called()
         self.assertEqual(conductor.local.history, [])
         self.assertFalse(any(call.args[0] in ("assistant_partial", "assistant_turn")
                              for call in conductor.bus.emit.call_args_list))
+
+    def test_phone_context_is_ephemeral_for_local_model(self):
+        chat = LocalInklingChat(lambda: "", tool_executor=Mock())
+        chat.ready.set()
+        conductor = self.make_conductor("local")
+        conductor.phone_control = True
+        conductor.bridge = Mock()
+        conductor.bridge.call.return_value = {"ok": True, "package": "meldnova26", "title": "Meld Neon",
+                                              "screen": {"visible_text": "Score 17"}}
+        conductor.local = chat
+        words = "Make the background blue"
+        reply = {"choices": [{"message": {"content": "Route: chat\nWhich shade?"}}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply) as complete:
+            conductor.inject_text_turn(words, origin="phone")
+        payload = complete.call_args.args[1]
+        self.assertIn("meldnova26", payload["messages"][-1]["content"])
+        self.assertTrue(payload["tools"])
+        self.assertEqual(chat.history[0]["content"], words)
 
     def test_tool_enabled_chat_only_speaks_and_remembers_the_answer(self):
         chat = LocalInklingChat(lambda: "", tool_executor=Mock())
@@ -366,6 +388,39 @@ class TestExplicitAssistantRouting(unittest.TestCase):
                 self.assertIn("build_app", [t["function"]["name"] for t in complete.call_args.args[1]["tools"]])
             stream.assert_not_called()
             chat.tool_executor.assert_not_called()
+
+    def test_local_only_tool_completion_never_delegates_on_route_marker(self):
+        conductor = self.make_conductor("local")
+        conductor.local_only = True
+        tool_exec = Mock()
+        conductor.local = LocalInklingChat(lambda: "", local_only=True, tool_executor=tool_exec)
+        conductor.local.ready.set()
+        reply = {"choices": [{"message": {"content": "Route: codex"}}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply), \
+             patch.object(CodexConductor, "_submit") as cloud:
+            conductor.inject_text_turn("Build a phone game called Lime Tap", origin="mac_text")
+        cloud.assert_not_called()
+        tool_exec.assert_not_called()
+
+    def test_hybrid_tool_call_with_route_text_delegates_without_local_execution(self):
+        conductor = self.make_conductor("hybrid")
+        tool_exec = Mock()
+        conductor.local = LocalInklingChat(lambda: "", tool_executor=tool_exec)
+        conductor.local.ready.set()
+        request = "Build a game called Lime Tap"
+        reply = {"choices": [{"message": {
+            "content": "Route: codex",
+            "tool_calls": [{"id": "call_0", "type": "function",
+                            "function": {"name": "build_app", "arguments": '{"request": "Lime Tap"}'}}],
+        }}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply), \
+             patch.object(CodexConductor, "_submit") as cloud:
+            conductor.inject_text_turn(request, origin="mac_text")
+        self.assertEqual([call.args[1] for call in cloud.call_args_list], [request])
+        tool_exec.assert_not_called()
+        self.assertEqual(conductor.local.history, [])
+        self.assertFalse(any(call.args[0] in ("assistant_partial", "assistant_turn")
+                             for call in conductor.bus.emit.call_args_list))
 
     def test_connected_violet_uses_inkling_and_delegates_only_on_request(self):
         conductor = self.make_conductor("hybrid")
@@ -519,6 +574,44 @@ class TestBuildTaskIsolation(unittest.TestCase):
     def tool(self, name, **arguments):
         return self.agent._conversation_tool(name, arguments)[0]
 
+    def test_phone_build_status_leaves_verification_to_the_builder(self):
+        self.agent.assistant = "codex"
+        self.agent.phone_control = True
+        self.agent.emulator_tools = True
+        policy = self.agent._runtime_policy()
+        tools = {tool["name"]: tool["description"] for tool in self.agent._conversation_tools()}
+        for text in (policy, tools["emulator_capability"]):
+            self.assertIn("OS edits and ordinary app edits", text)
+            self.assertIn("Preview first", text)
+            self.assertIn("phone-only", text)
+        self.assertIn("verification route", tools["build_app"])
+        self.assertIn("running build_app", policy)
+        session = self.agent.sessions["conversation"]
+        session.rid, session.reply_origin, session.phone_context = 1, "phone", "west3d"
+        result = self.tool("build_app", request="Put the turquoise version here", target_package="west3d")
+        self.assertEqual(result, {"ok": True, "task_id": 1, "status": "running"})
+        self.agent.bridge.send.assert_called_once_with(
+            "build", task=1, request="Put the turquoise version here", phone_turn=1, target_package="west3d")
+
+    def test_spoken_build_carries_the_original_turn_even_after_paraphrasing(self):
+        session = self.agent.sessions["conversation"]
+        session.rid = 41
+        session.reply_origin = "phone"
+        first = self.tool("build_app", request="Change a button")
+        self.agent.bridge.send.assert_called_once_with(
+            "build", task=first["task_id"], request="Change a button", phone_turn=41)
+
+    def test_model_selects_exact_target_or_asks_without_building(self):
+        session = self.agent.sessions["conversation"]
+        session.rid, session.reply_origin, session.phone_context = 19, "phone", "Meld Neon meldnova26"
+        self.assertFalse(self.tool("build_app", request="Edit the game")["ok"])
+        self.agent.bridge.send.assert_not_called()
+        for target in ("meldnova26", "meld"):
+            first = self.tool("build_app", request="Edit the game", target_package=target)
+            self.agent.bridge.send.assert_called_with(
+                "build", task=first["task_id"], request="Edit the game", phone_turn=19, target_package=target)
+            self.agent.tasks.clear()
+
     def test_new_build_does_not_steer_an_active_build(self):
         first = self.tool("build_app", request="Build a music app")
         second = self.tool("build_app", request="Build a video app")
@@ -609,6 +702,108 @@ class TestTextNormAndLocalUpdates(unittest.TestCase):
             self.assertIn("print('v1')", found["code"])
 
             self.assertIsNone(find_existing_app(ws, "Make me a weather app"))
+
+
+
+class TestMetalFailureDetail(unittest.TestCase):
+    def test_startup_oom_is_specific_and_not_retried(self):
+        import io
+        message = "Inkling ran out of GPU memory (Metal: Insufficient Memory)."
+        error = HTTPError("http://localhost", 502, "Bad Gateway", {},
+                          io.BytesIO(json.dumps({"error": {"message": message}}).encode()))
+        chat = LocalInklingChat(lambda: "")
+        with patch("violet_voice.local_inkling._chat_completion", side_effect=error) as request:
+            with self.assertRaisesRegex(InklingUnavailable, "Metal: Insufficient Memory") as raised:
+                chat.start()
+        self.assertEqual(raised.exception.code, "out_of_memory")
+        self.assertEqual(request.call_count, 1)
+        self.assertFalse(chat.ready.is_set())
+
+    def test_runtime_stream_failure_preserves_detail(self):
+        chat = LocalInklingChat(lambda: "")
+        chat.ready.set()
+        with patch("violet_voice.local_inkling._chat_stream", side_effect=RuntimeError(
+                "Inkling ran out of GPU memory (Metal: Insufficient Memory).")):
+            with self.assertRaisesRegex(InklingUnavailable, "Metal: Insufficient Memory"):
+                chat.turn("hello", lambda _: None, lambda: False)
+        self.assertFalse(chat.ready.is_set())
+
+    def test_the_bus_is_told_the_code_and_never_the_cause(self):
+        # The cause is technical text for voice.log; the Mac app writes the owner's sentence from the code.
+        for raised, code in ((RuntimeError(OOM), "out_of_memory"),
+                             (ConnectionRefusedError(61, "Connection refused"), "unavailable")):
+            conductor = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
+                                        transcripts=Mock(), client_factory=Mock())
+            session = Session("conversation")
+            conductor.sessions["conversation"] = session
+            conductor.local = chat = LocalInklingChat(lambda: "")
+            chat.ready.set()
+            with patch("violet_voice.local_inkling._chat_stream", side_effect=raised), patch("builtins.print") as said:
+                conductor._submit(session, "Hello")
+            conductor.bus.emit.assert_called_with("inkling_unavailable", code=code)
+            self.assertEqual(conductor.bus.emit.call_args.kwargs, {"code": code})
+            self.assertIn(str(raised), said.call_args.args[0])
+
+
+OOM = "Inkling ran out of GPU memory (Metal: Insufficient Memory)."
+
+
+class TestRecordedRuntimeFailure(unittest.TestCase):
+    """A busy (429/503) but healthy server that has recorded a GPU out-of-memory is not ready."""
+
+    @staticmethod
+    def busy(code):
+        return HTTPError("http://localhost", code, "busy", {}, None)
+
+    def test_startup_with_a_recorded_memory_failure_is_unavailable(self):
+        for code in (429, 503):
+            chat = LocalInklingChat(lambda: "", log=Mock())
+            with patch("violet_voice.local_inkling._chat_completion", side_effect=self.busy(code)) as request, \
+                    patch("violet_voice.local_inkling._models_healthy", return_value=True), \
+                    patch("violet_voice.local_inkling._runtime_failure", return_value=OOM) as asked:
+                with self.assertRaises(InklingUnavailable) as raised:
+                    chat.start()
+            self.assertEqual(raised.exception.code, "out_of_memory")
+            self.assertEqual(str(raised.exception), OOM)
+            self.assertFalse(chat.ready.is_set())
+            self.assertEqual(request.call_count, 1)
+            asked.assert_called_once_with(chat.port)
+
+    def test_startup_with_nothing_recorded_is_ready_as_before(self):
+        chat = LocalInklingChat(lambda: "", log=Mock())
+        with patch("violet_voice.local_inkling._chat_completion", side_effect=self.busy(503)), \
+                patch("violet_voice.local_inkling._models_healthy", return_value=True), \
+                patch("violet_voice.local_inkling._runtime_failure", return_value=""):
+            chat.start()
+        self.assertTrue(chat.ready.is_set())
+
+    def test_a_turn_with_a_recorded_memory_failure_is_unavailable(self):
+        for code in (429, 503):
+            chat = LocalInklingChat(lambda: "")
+            chat.ready.set()
+            with patch("violet_voice.local_inkling._chat_stream", side_effect=self.busy(code)), \
+                    patch("violet_voice.local_inkling._models_healthy", return_value=True), \
+                    patch("violet_voice.local_inkling._runtime_failure", return_value=OOM):
+                with self.assertRaises(InklingUnavailable) as raised:
+                    chat.turn("hello", lambda _: None, lambda: False)
+            self.assertEqual(raised.exception.code, "out_of_memory")
+            self.assertFalse(chat.ready.is_set())
+
+    def test_a_turn_with_nothing_recorded_is_busy_as_before(self):
+        chat = LocalInklingChat(lambda: "")
+        chat.ready.set()
+        with patch("violet_voice.local_inkling._chat_stream", side_effect=self.busy(503)), \
+                patch("violet_voice.local_inkling._models_healthy", return_value=True), \
+                patch("violet_voice.local_inkling._runtime_failure", return_value=""):
+            with self.assertRaises(InklingBusy):
+                chat.turn("hello", lambda _: None, lambda: False)
+        self.assertTrue(chat.ready.is_set())
+
+    def test_the_code_follows_the_cause(self):
+        self.assertEqual(InklingUnavailable(OOM).code, "out_of_memory")
+        self.assertEqual(InklingUnavailable("Inkling 2 Mini could not complete the turn").code, "unavailable")
+        self.assertEqual(InklingUnavailable("[Errno 61] Connection refused").code, "unavailable")
+        self.assertEqual(InklingUnavailable("anything", code="out_of_memory").code, "out_of_memory")
 
 
 if __name__ == "__main__":

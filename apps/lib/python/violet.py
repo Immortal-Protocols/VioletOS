@@ -25,12 +25,18 @@ On a Mac (no /dev/violet), or with VIOLET_FAKE=1, the screen is an in-memory
 buffer and events() plays VIOLET_FAKE_EVENTS ("x,y;x,y;..." taps) then ends
 the app, so `./build NAME` can run it once before installing.
 """
-import json
 import mmap
 import os
 import struct
 import sys
 import time
+
+def _json():
+    # Screen, touch and sound do not need JSON. Its standard-library imports
+    # are costly on the phone, so load it only for storage or Agent messages.
+    import json
+    return json
+
 
 W, H = 720, 1600
 
@@ -638,14 +644,14 @@ def llm(prompt, system=None, images=None, schema=None, max_tokens=None, on_statu
     header["images"] = [{"type": t, "width": w, "height": h, "bytes": len(d)} for t, w, h, d in pics]
     fd = _agent_open()
     try:
-        body = json.dumps(header).encode()
+        body = _json().dumps(header).encode()
         out = struct.pack("<I", len(body)) + body
         for _, _, _, d in pics:
             out += struct.pack("<I", len(d)) + d
         _write_all(fd, out)
         while True:
             (n,) = struct.unpack("<I", _read_exact(fd, 4))
-            msg = json.loads(_read_exact(fd, n))
+            msg = _json().loads(_read_exact(fd, n))
             t = msg.get("t")
             if t == "done":
                 return msg.get("json", msg.get("text", "")) if schema is not None else msg.get("text", "")
@@ -703,14 +709,14 @@ def _file(name):
 def save(name, value):
     """Keep a small JSON value across restarts (/data/APP.NAME, up to 4 KiB)."""
     with open(os.path.join(_data_dir(), _file(name)), "w") as f:
-        json.dump(value, f, separators=(",", ":"))
+        _json().dump(value, f, separators=(",", ":"))
 
 
 def load(name, default=None):
     """What save(name, ...) kept, or default."""
     try:
         with open(os.path.join(_data_dir(), _file(name))) as f:
-            return json.load(f)
+            return _json().load(f)
     except (OSError, ValueError):
         return default
 
@@ -790,7 +796,7 @@ class Journal:
         self.data = self.load()
 
     def _copy(self, val):
-        return json.loads(json.dumps(val))
+        return _json().loads(_json().dumps(val))
 
     def load(self):
         best_seq = -1

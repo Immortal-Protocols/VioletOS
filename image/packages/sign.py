@@ -22,6 +22,12 @@ Keys
   command that reads the bytes to sign on stdin and writes a DER ECDSA-SHA256
   signature to stdout, for a key held in an HSM). The build stops if the
   signatures it gets do not verify under the pinned release key.
+
+Vulkan games
+- One more key, never one of the above, signs the GPU programs of Vulkan games
+  (tools/vulkan/app-trust/sign.py), and the GPU service pins it. `games_public`
+  names a release's, `games_config` signs with it, and `games_record` is what
+  package-keys.json says about the key an image pins.
 """
 
 from functools import lru_cache
@@ -39,6 +45,12 @@ import tempfile
 HEADER = 24
 SIGNED_TRAILER = 16
 TRAILER = SIGNED_TRAILER + 64
+GAMES_KEY = "image/keys/vulkan-games.pub.pem"
+# SHA-256 of the points of games keys that are some Mac's development key. An RC may
+# pin one; tools/publish_ota.py never sends such an image to every phone.
+DEVELOPMENT_GAMES_KEYS = frozenset({
+    "a1015bb97905f7d04ee718fc635053b9ecd02c03e3f84fbf7b4373bc318b76c8",
+})
 RELEASE_KEY_ID = 1
 DEVELOPER_KEY_ID = 2
 TARGETS = {"qemu": b"QEMU", "moto": b"MOTO", "fogona": b"FOGO"}
@@ -275,9 +287,11 @@ def openssl_verify(point, message, raw):
 class Signer:
     """One signing identity: who signs (key ID), for which target, and how."""
 
-    def __init__(self, target, key_id, keys, private=None, command=None, release=False):
+    def __init__(self, target, key_id, keys, private=None, command=None, release=False, games=None):
         self.target, self.key_id, self.keys = TARGETS[target], key_id, dict(keys)
         self.private, self.command, self.release = private, command, release
+        # The games key a Fogona release must pin (None: one without Vulkan games).
+        self.games = games
 
     def signature(self, message):
         pinned = self.keys[self.key_id]
@@ -306,7 +320,7 @@ class Signer:
                     pass
         # Never ship a package the pinned key would refuse.
         if not openssl_verify(pinned, message, raw):
-            raise SystemExit("The package signature does not verify under the pinned key (wrong signing key?)")
+            raise SystemExit("The signature does not verify under the pinned key (wrong signing key?)")
         return raw
 
     def sign(self, unsigned, version):
@@ -390,14 +404,54 @@ def config(repo, target, environ=None):
             raise SystemExit("VIOLET_RELEASE=1 needs VIOLET_SIGNING_KEY or VIOLET_SIGN_COMMAND")
         if private and not Path(private).is_file():
             raise SystemExit(f"VIOLET_SIGNING_KEY: {private} not found")
+        games = None
+        if target == "fogona" and environ.get("VIOLET_TURNIP_PLAY") != "0":
+            games = games_public(repo, environ)[0]
         # Only the release root is pinned: no developer key in a release image.
         return Signer(target, RELEASE_KEY_ID, {RELEASE_KEY_ID: public_point(release_public)},
-                      private=private, command=None if private else command, release=True)
+                      private=private, command=None if private else command, release=True, games=games)
     key = developer_key(Path(environ.get("VIOLET_DEVELOPER_KEY_DIR", repo / "build/sel4" / target)))
     keys = {DEVELOPER_KEY_ID: public_point(key)}
     if release_public.is_file():
         keys[RELEASE_KEY_ID] = public_point(release_public)
     return Signer(target, DEVELOPER_KEY_ID, keys, private=key)
+
+
+def games_public(repo, environ=None):
+    """(point, where it came from) of the key that signs a release's Vulkan games:
+    image/keys/vulkan-games.pub.pem, or the file VIOLET_GAMES_PUBLIC_KEY names (rehearsals, developer images)."""
+    environ = os.environ if environ is None else environ
+    override = environ.get("VIOLET_GAMES_PUBLIC_KEY")
+    path = Path(override) if override else Path(repo) / GAMES_KEY
+    if not path.is_file():
+        raise SystemExit(f"Vulkan games: no public key at {path}")
+    point = public_point(path)
+    root = Path(environ.get("VIOLET_RELEASE_PUBLIC_KEY") or Path(repo) / "image/keys/release-root.pub.pem")
+    if root.is_file() and public_point(root) == point:
+        raise SystemExit("The games key is the release root: use a key of its own, so that neither can stand in for the other")
+    return point, "VIOLET_GAMES_PUBLIC_KEY" if override else GAMES_KEY
+
+
+def games_config(repo, environ=None):
+    """The signer of a release's GPU programs, held to the key a release image pins."""
+    environ = os.environ if environ is None else environ
+    if environ.get("VIOLET_RELEASE") != "1":
+        raise SystemExit("Games are signed with the release's key under VIOLET_RELEASE=1 only")
+    point, _ = games_public(repo, environ)
+    private, command = environ.get("VIOLET_GAMES_SIGNING_KEY"), environ.get("VIOLET_GAMES_SIGN_COMMAND")
+    if bool(private) == bool(command):
+        raise SystemExit("A release's games need either VIOLET_GAMES_SIGNING_KEY or VIOLET_GAMES_SIGN_COMMAND")
+    if private and not Path(private).is_file():
+        raise SystemExit("VIOLET_GAMES_SIGNING_KEY: no such file")
+    # Not a package signer: the ID names nothing in the program, whose bytes alone are signed.
+    return Signer("fogona", "games", {"games": point}, private=private, command=command, release=True)
+
+
+def games_record(point, source):
+    """What package-keys.json says about the games key an image pins."""
+    fingerprint = hashlib.sha256(point).hexdigest()
+    return {"key": point.hex(), "sha256": fingerprint, "source": source,
+            "development": source == "developer" or fingerprint in DEVELOPMENT_GAMES_KEYS}
 
 
 def version_overrides(signer, environ=None):
@@ -421,6 +475,14 @@ def version_overrides(signer, environ=None):
     return versions
 
 
+def games_summary(games):
+    """The same for the Vulkan games' key (a `games_record`, or None)."""
+    if games is None:
+        return "Vulkan games: none, so no games key."
+    kind = "a DEVELOPMENT key, not for every phone" if games["development"] else "not a known development key"
+    return f"Vulkan games: trusts {games['sha256'][:16]} ({games['source']}), {kind}."
+
+
 def summary(signer):
     """One line for the end of an image build: which keys the image trusts."""
     names = {RELEASE_KEY_ID: "release root", DEVELOPER_KEY_ID: "developer"}
@@ -431,8 +493,9 @@ def summary(signer):
             f"signed with the developer key (ID {signer.key_id}).")
 
 
-def write_keys(signer, out):
-    """The pinned keys for the supervisor (Rust) and for the host tools (JSON)."""
+def write_keys(signer, out, games=None):
+    """The pinned keys for the supervisor (Rust) and for the host tools (JSON).
+    `games` is the `games_record` of the key the GPU service pins, for the JSON alone."""
     target = struct.unpack("<I", signer.target)[0]
     rows = "".join(f"    ({key_id}, [{','.join(map(str, point))}]),\n" for key_id, point in sorted(signer.keys.items()))
     rust = Path(out) / "package_keys.rs"
@@ -444,7 +507,8 @@ def write_keys(signer, out):
     )
     (Path(out) / "package-keys.json").write_text(
         json.dumps({"target": signer.target.decode(), "release": signer.release,
-                    "keys": {str(k): v.hex() for k, v in sorted(signer.keys.items())}}, indent=1) + "\n"
+                    "keys": {str(k): v.hex() for k, v in sorted(signer.keys.items())},
+                    "vulkan_games": games}, indent=1) + "\n"
     )
     return rust
 

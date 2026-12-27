@@ -2,6 +2,8 @@
 //! charger I²C bus helper on GENI SE1.
 #[path = "se2.rs"]
 pub mod se2;
+#[path = "telemetry.rs"]
+pub mod telemetry;
 
 /// GENI SE2: fuel gauges (0x64 CW2217B, 0x55 RT9426A, 0x71 SM5602) and AW88261 amps (0x34/0x35).
 const BUS: se2::Bus = se2::Bus {
@@ -48,17 +50,11 @@ static mut DETECTED: Vendor = Vendor::Unknown;
 
 pub fn sample() -> Option<GaugeReading> {
     let reading = measure();
-    let base = TELEMETRY_BASE as *mut u32;
     let packed = reading.map_or(u32::MAX, |r| (u32::from(r.soc) << 16) | u32::from(r.mv));
     let temp = reading.and_then(|r| r.temp_mc).unwrap_or(i32::MIN) as u32;
     let ma = reading.map_or(0, |r| r.ma) as u32;
     let vendor = reading.map_or(0, |r| u32::from(r.vendor));
-    unsafe {
-        base.add(0).write_volatile(packed);
-        base.add(2).write_volatile(temp);
-        base.add(3).write_volatile(ma);
-        base.add(4).write_volatile(vendor);
-    }
+    unsafe { telemetry::battery(TELEMETRY_BASE as *mut u32, [packed, temp, ma, vendor]) };
     reading
 }
 

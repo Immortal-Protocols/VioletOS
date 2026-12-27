@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::io::Write;
 
 pub const PATH: &str = "/data/agent.chat.json";
+pub const CACHE_LINES: usize = 80;
 const MAX_PENDING: usize = 32;
 const MAX_SEEN: usize = 96;
 
@@ -15,6 +16,7 @@ pub struct Turn {
 #[derive(Clone)]
 pub struct Chat {
     pub conversation: String,
+    pub timeline: Option<Timeline>,
     pub reset_pending: bool,
     pub pending: Vec<Turn>,
     seen: Vec<String>,
@@ -28,18 +30,19 @@ pub fn valid_id(s: &str) -> bool { (s.len() == 32 || s.len() == 36) && s.bytes()
 
 impl Chat {
     pub fn new() -> Self {
-        Self { conversation: id(), reset_pending: false, pending: Vec::new(), seen: Vec::new(), retired: Vec::new(), path: None, error: String::new() }
+        Self { conversation: id(), timeline: None, reset_pending: false, pending: Vec::new(), seen: Vec::new(), retired: Vec::new(), path: None, error: String::new() }
     }
     pub fn load(path: &str, pairing: &str) -> (Self, Vec<(bool, String)>) {
         let mut chat = Self::new();
         chat.path = Some(path.into());
         let mut lines = Vec::new();
         if let Ok(raw) = std::fs::read(path) {
-            if raw.len() <= 2 * 1024 * 1024 {
+            if raw.len() <= 8 * 1024 * 1024 {
                 if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-                    if v["pairing"].as_str() == Some(pairing) && v["conversation"].as_str().is_some_and(valid_id) {
+                    if v["version"] == 2 && v["pairing"].as_str() == Some(pairing) && v["conversation"].as_str().is_some_and(valid_id) {
                         chat.conversation = v["conversation"].as_str().unwrap().into();
                         chat.reset_pending = v["reset_pending"] == true;
+                        chat.timeline = Timeline::load(&v["timeline"]);
                         chat.error = v["error"].as_str().unwrap_or("").chars().take(160).collect();
                         if let Some(items) = v["pending"].as_array() {
                             for t in items.iter().take(MAX_PENDING) {
@@ -57,7 +60,7 @@ impl Chat {
                             chat.seen = items.iter().filter_map(Value::as_str).filter(|s| s.len() <= 40).take(MAX_SEEN).map(str::to_string).collect();
                         }
                         if let Some(items) = v["lines"].as_array() {
-                            for line in items.iter().rev().take(12).rev() {
+                            for line in items.iter().rev().take(CACHE_LINES).rev() {
                                 if let (Some(user), Some(text)) = (line[0].as_bool(), line[1].as_str()) {
                                     if text.len() <= 16384 { lines.push((user, text.into())); }
                                 }
@@ -71,9 +74,9 @@ impl Chat {
     }
     pub fn save(&self, pairing: &str, lines: &[(bool, String)]) -> std::io::Result<()> {
         let Some(path) = &self.path else { return Ok(()) };
-        let body = json!({"version":1,"pairing":pairing,"conversation":self.conversation,
-            "reset_pending":self.reset_pending,"pending":self.pending.iter().map(|t|json!({"id":t.id,"text":t.text})).collect::<Vec<_>>(),
-            "seen":self.seen,"retired":self.retired,"lines":lines.iter().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>(),"error":self.error});
+        let body = json!({"version":2,"pairing":pairing,"conversation":self.conversation,
+            "timeline":self.timeline.as_ref().map(Timeline::json),"reset_pending":self.reset_pending,"pending":self.pending.iter().map(|t|json!({"id":t.id,"text":t.text})).collect::<Vec<_>>(),
+            "seen":self.seen,"retired":self.retired,"lines":lines.iter().rev().take(CACHE_LINES).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>(),"error":self.error});
         let next = format!("{path}.next");
         let mut file = std::fs::File::create(&next)?;
         file.write_all(body.to_string().as_bytes())?;
@@ -110,12 +113,68 @@ impl Chat {
         if !self.seen.contains(&key) { self.seen.push(key); }
         if self.seen.len() > MAX_SEEN { self.seen.remove(0); }
     }
+    pub fn retire_current(&mut self) {
+        self.retired.push(self.conversation.clone());
+        if self.retired.len() > 32 { self.retired.remove(0); }
+    }
     pub fn retired(&self, scope: &str) -> bool { self.retired.iter().any(|s| s == scope) }
     pub fn reset(&mut self) {
         self.retired.push(self.conversation.clone());
         if self.retired.len() > 32 { self.retired.remove(0); }
         self.conversation = id(); self.pending.clear(); self.seen.clear(); self.error.clear(); self.reset_pending = true;
     }
+}
+
+/// A bounded display cache of the Mac's single authoritative timeline.
+#[derive(Clone)]
+pub struct Timeline {
+    pub id: String,
+    pub next: usize,
+    pub total: usize,
+    requested_at: Option<std::time::Instant>,
+    pub rows: Vec<(String, bool, String, String)>,
+}
+impl Timeline {
+    fn load(v: &Value) -> Option<Self> {
+        let id = v["id"].as_str().filter(|v| valid_id(v))?.to_string();
+        let next = v["next"].as_u64()? as usize;
+        let rows = v["rows"].as_array()?.iter().rev().take(CACHE_LINES).rev().filter_map(|v| {
+            Some((v[0].as_str()?.to_string(), v[1].as_bool()?, v[2].as_str()?.chars().take(6000).collect(), v[3].as_str().unwrap_or("").into()))
+        }).collect::<Vec<_>>();
+        Some(Self { id, next, total: next, rows, requested_at: None })
+    }
+    fn json(&self) -> Value { json!({"id":self.id,"next":self.next,"rows":self.rows}) }
+    pub fn list(v: &Value) -> Option<(String, usize)> {
+        let id = v["current"].as_str().filter(|v| valid_id(v))?;
+        let row = v["chats"].as_array()?.iter().find(|r| r["id"] == id)?;
+        Some((id.to_string(), row["n"].as_u64()? as usize))
+    }
+    pub fn new(id: String, total: usize) -> Self {
+        Self { id, next: total.saturating_sub(CACHE_LINES), total, rows: Vec::new(), requested_at: None }
+    }
+    pub fn part(&mut self, v: &Value) -> bool {
+        if v["id"].as_str() != Some(&self.id) || v["from"].as_u64() != Some(self.next as u64) { return false }
+        let Some(total) = v["n"].as_u64().map(|n| n as usize) else { return false };
+        let Some(lines) = v["lines"].as_array() else { return false };
+        if lines.len() > total.saturating_sub(self.next) { return false }
+        let mut rows = Vec::new();
+        for line in lines {
+            let (Some(id), Some(user), Some(text)) = (line["lid"].as_str(), line["u"].as_bool(), line["text"].as_str()) else { return false };
+            if id.is_empty() || id.len() > 80 || text.len() > 24000 { return false }
+            rows.push((id.into(), user, text.into(), line["mid"].as_str().unwrap_or("").into()));
+        }
+        self.next += rows.len(); self.total = total; self.requested_at = None;
+        self.rows.extend(rows);
+        if self.rows.len() > CACHE_LINES { self.rows.drain(..self.rows.len() - CACHE_LINES); }
+        true
+    }
+    pub fn lines(&self) -> Vec<(bool, String)> { self.rows.iter().map(|r| (r.1, r.2.clone())).collect() }
+    pub fn request(&mut self, force: bool) -> Option<Value> {
+        if !force && (self.next >= self.total || self.requested_at.is_some_and(|t| t.elapsed().as_secs() < 5)) { return None }
+        self.requested_at = Some(std::time::Instant::now());
+        Some(self.need())
+    }
+    pub fn need(&self) -> Value { json!({"t":"chat_need","id":self.id,"from":self.next}) }
 }
 
 #[cfg(test)]
