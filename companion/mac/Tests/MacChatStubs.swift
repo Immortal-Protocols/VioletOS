@@ -162,6 +162,12 @@ final class Dictation: ObservableObject {
 }
 
 // The real installer and draft queue are exercised by PromotionServiceHost.
+struct StagedPromotion: Sendable {
+    let id: String
+    let revision, localSeq: Int
+    let artifactPath: String?
+    let targetName: String
+}
 enum PromotionService {
     struct AppInstallConfirmation: Sendable {
         let id: String
