@@ -521,7 +521,7 @@ pub use calls::{reply, send, set_result, show, wide, widened};
 #[cfg(target_arch = "aarch64")]
 mod calls {
     use super::{receive64, reply64, send64, Received, SLOT_FAULT_EP};
-    use alloc::collections::BTreeMap;
+    use alloc::vec::Vec;
 
     const WORDS: usize = 16;
     #[derive(Clone, Copy)]
@@ -535,11 +535,22 @@ mod calls {
     const NONE: Call = Call { syscall: true, wide: [0; WORDS], shown: [0; WORDS], result: None };
     // One thread serves every fault, and no caller keeps a reference.
     static mut CURRENT: Call = NONE;
-    static mut SAVED: BTreeMap<u32, Call> = BTreeMap::new();
+    /// The calls whose threads wait, by the slot of their saved reply. One row
+    /// per waiting thread, so a look through the slots is quick.
+    struct Saved {
+        slots: Vec<u32>,
+        calls: Vec<Call>,
+    }
+    impl Saved {
+        fn find(&self, slot: u32) -> Option<usize> {
+            self.slots.iter().position(|&s| s == slot)
+        }
+    }
+    static mut SAVED: Saved = Saved { slots: Vec::new(), calls: Vec::new() };
     fn current() -> &'static mut Call {
         unsafe { &mut *core::ptr::addr_of_mut!(CURRENT) }
     }
-    fn saved() -> &'static mut BTreeMap<u32, Call> {
+    fn saved() -> &'static mut Saved {
         unsafe { &mut *core::ptr::addr_of_mut!(SAVED) }
     }
 
@@ -567,7 +578,14 @@ mod calls {
         current().result = Some((low, whole));
     }
     pub fn keep(slot: u32) {
-        saved().insert(slot, *current());
+        let s = saved();
+        match s.find(slot) {
+            Some(i) => s.calls[i] = *current(),
+            None => {
+                s.slots.push(slot);
+                s.calls.push(*current());
+            }
+        }
     }
     fn widen(call: &Call, mrs: &[u32], out: &mut [u64; WORDS]) -> usize {
         super::super::arch::enter64::widen(call.syscall, &call.wide, &call.shown, mrs, call.result, out)
@@ -581,7 +599,7 @@ mod calls {
     /// saved reply `cap` (None: the call being served), without sending it.
     pub fn widened(cap: Option<u32>, mrs: &[u32]) -> [u64; WORDS] {
         let call = match cap {
-            Some(c) => saved().get(&c).copied().unwrap_or(NONE),
+            Some(c) => saved().find(c).map_or(NONE, |i| saved().calls[i]),
             None => *current(),
         };
         let mut out = [0u64; WORDS];
@@ -589,7 +607,11 @@ mod calls {
         out
     }
     pub fn send(cap: u32, mrs: &[u32]) {
-        let call = saved().remove(&cap).unwrap_or(NONE);
+        let s = saved();
+        let call = s.find(cap).map_or(NONE, |i| {
+            s.slots.swap_remove(i);
+            s.calls.swap_remove(i)
+        });
         let mut out = [0u64; WORDS];
         let n = widen(&call, mrs, &mut out);
         send64(cap, &out[..n]);
@@ -703,6 +725,8 @@ pub fn entropy_boot() -> super::entropy::Drbg {
 
 /// CLOCK_MONOTONIC. AArch64 apps' vDSO computes the same from the same
 /// counter and frequency (arch/vdso64.rs `ns`), without a system call.
+/// Called, not inlined: 18 instructions at about 160 places.
+#[inline(never)]
 pub fn now_ns() -> u64 {
     super::arch::vdso64::ns(counter(), counter_hz())
 }

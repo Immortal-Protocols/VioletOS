@@ -74,6 +74,7 @@ pub mod world;
 mod scenarios;
 #[path = "../../runtime/open/app_api.rs"]
 mod app_api;
+use open::small;
 /// The GPU service's hardware, as services/gpu/process.rs names it.
 #[cfg(fogona_vulkan)]
 use scenarios::gpu_async as gpu_backend;

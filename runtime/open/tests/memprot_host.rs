@@ -13,6 +13,8 @@ extern crate alloc;
 mod vma;
 #[path = "../entropy.rs"]
 mod entropy;
+#[path = "../small.rs"]
+mod small;
 #[path = "../../../system/procmgr/procmgr.rs"]
 mod procmgr;
 // The signal gate's words, which procmgr writes into the trampoline page.

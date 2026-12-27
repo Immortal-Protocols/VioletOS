@@ -47,6 +47,8 @@ mod policy {
 mod sort;
 #[path = "../inflate.rs"]
 mod inflate;
+#[path = "../small.rs"]
+mod small;
 #[path = "../twin.rs"]
 mod twin;
 #[path = "../fs.rs"]

@@ -42,6 +42,8 @@ mod signal;
 // Where AT_SYSINFO_EHDR points in an AArch64 app (procmgr.rs `vdso_ehdr`).
 #[path = "../../arch/vdso64.rs"]
 mod vdso64;
+#[path = "../small.rs"]
+mod small;
 #[path = "../../../system/procmgr/procmgr.rs"]
 mod procmgr;
 

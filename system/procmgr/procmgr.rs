@@ -29,6 +29,7 @@ pub mod elf;
 #[path = "frames.rs"]
 pub mod frames;
 use super::pool::{page_va, Kernel, Pool};
+use super::small::Small;
 use super::signal::{GATE, GATE_OFFSET};
 use super::sys::{self, Object, PAGE, PAGE_BITS};
 use super::syscall::{EACCES, EEXIST, ENOMEM};
@@ -62,7 +63,7 @@ struct Page {
 pub struct Space {
     pub pd: u32,
     pub untyped: u32,
-    tables: BTreeMap<u64, u32>,
+    tables: Small<u32, u64>,
     /// Page tables unmapped when the last page under them went (`unmap_page`),
     /// to map at the next address that needs one: a table's memory cannot
     /// go back to the slice while the process lives.
@@ -219,7 +220,7 @@ impl Space {
         Ok(Space {
             pd,
             untyped,
-            tables: BTreeMap::new(),
+            tables: Small::new(),
             spare_tables: Vec::new(),
             pages: BTreeMap::new(),
             vmas: Vec::new(),
