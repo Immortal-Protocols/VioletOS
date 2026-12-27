@@ -198,10 +198,13 @@ enum MacChatHost {
         check(threads.split(separator: "\n").last == ":root=deny", "project writer keeps the deny-all Codex filesystem profile")
         check(c.selectBuildForEdit(build.id), "select the original project from its card")
         say("QA selected edit. Do not create a new app.", to: c)
-        guard let line = c.lines.last, line.proposal != nil else { preconditionFailure("missing selected edit proposal") }
-        check(c.buildProposal(line.id + "-build"), "selected proposal enters the staged writer")
+        check(c.lines.last?.proposal == nil && c.builds.last?.id == build.id,
+              "direct ChatGPT ignores a legacy Build offer without starting another writer")
+        // Exercise the legacy writer's no-op protection independently of chat routing.
+        check(c.build(title: "Converter Mod", brief: "QA no-edit response", replacing: build.id),
+              "explicit writer test starts against the same project")
         check(c.builds.last?.name == build.name && c.builds.last?.tasks.first?.projectID == project.id.uuidString,
-              "negated creation survives chat, card approval and writer startup")
+              "explicit writer keeps the selected project")
         wait("prose-only edit stops") { c.builds.last.map { $0.status != .running && $0.status != .queued } ?? false }
         let noEdit = c.builds.last!
         same(noEdit.status, .failed, "prose-only completion cannot become a saved build")
