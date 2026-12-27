@@ -448,7 +448,7 @@ final class MacChat: ObservableObject {
 
     private func beginProposalTurn(_ request: Line, messageID: UUID? = nil) {
         if let messageID, let captured = proposalRequests.removeValue(forKey: messageID) {
-            proposalTurn = ChatProjectProposal.Turn(id: request.id, chat: captured.chat, request: request.text, selected: captured.selected, selectedTitle: captured.selectedTitle)
+            proposalTurn = ChatProjectProposal.Turn(id: request.id, chat: captured.chat, request: request.text, selected: captured.selected, selectedTitle: captured.selectedTitle, hasSelectedCard: captured.hasSelectedCard)
             return
         }
         _ = ensureChat()
@@ -456,7 +456,7 @@ final class MacChat: ObservableObject {
         let selected = selectedID.flatMap(UUID.init(uuidString:)).flatMap { try? buildHistory.projectForBuild(buildID: $0) }
         let reference = selected.map { ChatProjectProposal.Reference(id: $0.id, package: $0.packageName,
             language: $0.language.rawValue, checkpoint: $0.currentCheckpoint, generation: $0.sourceGeneration) }
-        proposalTurn = ChatProjectProposal.Turn(id: request.id, chat: chatID, request: request.text, selected: reference, selectedTitle: selected?.title)
+        proposalTurn = ChatProjectProposal.Turn(id: request.id, chat: chatID, request: request.text, selected: reference, selectedTitle: selected?.title, hasSelectedCard: selectedID != nil)
     }
 
     private func captureProposalRequest(_ message: QueuedMessage) {
@@ -469,7 +469,7 @@ final class MacChat: ObservableObject {
 
     private func proposalContext(for response: String) -> [String: String] {
         guard let current = proposalTurn else { return ["mode": "clarify"] }
-        let target = current.resolve(response)
+        let target = current.resolve(response, chatGPT: !answersLocally && cloudProvider == .codex)
         var metadata = ChatProjectProposal.metadata(target, chat: current.chat, turn: current.id)
         // The assistant can paraphrase away the owner's explicit choice in the Build brief.
         if case .newProject = target {
@@ -605,6 +605,10 @@ final class MacChat: ObservableObject {
         s.onLog = { AppDelegate.shared.log($0) }
         s.onTool = { [weak self, weak s] name, args, done in
             guard let self, let s, self.session === s else { return done(["success": false, "contentItems": []]) }
+            if s is Codex, self.proposalTurn?.hasSelectedCard == true,
+               Self.previewAppTools.contains(name) || name == "app_source" {
+                return done(["success": false, "contentItems": [["type": "inputText", "text": "This edit already has a selected Build card. Return a BUILD proposal for it. The project writer will edit its staged files."]]])
+            }
             if name == "general_file" {
                 guard let general, let request = self.generalRequest, self.generalFiles?.folder == general.folder else {
                     return done(["success": false, "contentItems": []])
@@ -928,7 +932,9 @@ final class MacChat: ObservableObject {
             self.sendNext()
         }
     if let codex = session as? Codex {
-            codex.say(prompt, images: message.images, refused: refused)
+            let edit = proposalTurn?.hasSelectedCard != true ? "" :
+                "The owner selected an existing Build card for this edit. Return a BUILD proposal without a project marker. The host supplies the exact project and stages its files. Do not use app_source or build tools for this edit. If a separate app is wanted, ask the owner to leave edit mode first.\n"
+            codex.say(edit + prompt, images: message.images, refused: refused)
         } else if message.images.isEmpty {
             session.say(prompt, refused: refused)
         } else {

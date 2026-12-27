@@ -56,12 +56,35 @@ import Foundation
             let restored = try JSONDecoder().decode(ChatFile.Line.self, from: encoded)
             check(ChatProjectProposal.target(restored.proposalContext, chat: "owner") == .edit(ref), "model switch/restart preserves exact proposal identity")
             check(ChatProjectProposal.target(metadata, chat: "other") == .clarify, "owner boundary")
+            let pinned = ChatProjectProposal.Turn(id: "peak", chat: "owner",
+                request: "Change Peak Score to blue. Do not create a new app.", selected: ref)
+            let proposal = "BUILD: Peak Score | Make it blue"
+            let pinnedContext = ChatProjectProposal.metadata(pinned.resolve(proposal, chatGPT: true), chat: pinned.chat, turn: pinned.id)
+            guard case .edit(let edit) = ChatProjectProposal.target(pinnedContext, chat: "owner") else {
+                preconditionFailure("negated new app must not allocate another project")
+            }
+            check(edit == ref && pinned.resolve(response, chatGPT: true) == .edit(ref), "exact selection wins")
+            check(pinned.resolve("PROJECT_NEW\n" + proposal, chatGPT: true) == .clarify, "conflicting creation")
+            check(pinned.resolve("PROJECT_EDIT: \(UUID())", chatGPT: true) == .clarify, "conflicting ID")
+            let missing = ChatProjectProposal.Turn(id: "missing", chat: "owner", request: "new app", selected: nil, hasSelectedCard: true)
+            check(missing.resolve(proposal, chatGPT: true) == .clarify, "missing card cannot become creation")
             let secondID = UUID()
             let second = try history.prepareCard(buildID: secondID, title: "Renamed", proposedPackage: "differenttitle", brief: "",
-                replacing: nil, liveLanguage: nil, reservedPackages: [], editingProjectID: ref.id,
-                expectedCheckpoint: ref.checkpoint, expectedSourceGeneration: ref.generation)
+                replacing: nil, liveLanguage: nil, reservedPackages: [], editingProjectID: edit.id,
+                expectedCheckpoint: edit.checkpoint, expectedSourceGeneration: edit.generation)
             check(second.id == original.id && second.packageName == original.packageName && second.language == original.language, "exact edit identity")
-            let edited = try record(secondID, "edited")
+            let stage = workspace.appendingPathComponent(second.packageName + "-" + secondID.uuidString.prefix(6))
+            try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+            let seed = try history.sourceSeedForBuild(buildID: secondID, includeWriterContext: false)!
+            try history.stageSourceSeed(seed, in: stage)
+            let writer = ProjectFileWriter(root: stage, source: descriptor, files: seed.inputs.files)
+            _ = try writer.perform(["operation": "edit", "path": descriptor.entry,
+                "sha256": ProjectFileWriter.hash(Data("original".utf8)), "oldText": "original", "text": "edited"])
+            try writer.requireChanges()
+            let artifact = stage.appendingPathComponent("artifact")
+            try Data("edited fixture".utf8).write(to: artifact)
+            let edited = try history.record(buildID: secondID, title: "Renamed",
+                snapshot: history.captureCurrentInputs(buildID: secondID, in: stage), artifact: artifact, toolchain: "fixture")
             check(edited.checkpoint != first.checkpoint, "new Git checkpoint")
             let gitHistory = try ProjectHistory(root: support.appendingPathComponent("project-history/git"), gitExecutable: git)
             let restoredFolder = workspace.appendingPathComponent("restored")
