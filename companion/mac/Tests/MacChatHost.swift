@@ -559,6 +559,26 @@ enum MacChatHost {
         same(c.builds.count, 2, "no handset: no card")
     }
 
+    /// A successful local writer supplies the exact inputs it built, then its artifact in that workspace.
+    private static func localBuilt(_ events: MacChat.LocalBuild, in workspace: URL) {
+        let language = AppLanguagePolicy.Language(rawValue: events.language!)!
+        let source = BuildCardSource(language: language, package: events.package)
+        var files = [source.entry: Data((language == .rust ? "fn main() {}" : language == .python ? "print(1)" : "int main(void) { return 0; }").utf8)]
+        if language == .rust {
+            files[source.directory + "/Cargo.toml"] = Data("[package]\nname = \"\(events.package)\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".utf8)
+        }
+        for (path, bytes) in files {
+            let file = workspace.appendingPathComponent(path)
+            try! FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try! bytes.write(to: file)
+        }
+        let program = workspace.appendingPathComponent("target/test-artifact/" + events.package)
+        try! FileManager.default.createDirectory(at: program.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! Data("program".utf8).write(to: program)
+        events.inputs(events.package, language.rawValue, files)
+        events.installed(events.package, events.title, program.path)
+    }
+
     /// Asked of a chat Inkling answers: Inkling's builder writes it in the workspace it is given, through the same
     /// queue; once it says the app is written and checked, the build goes on from there like any other.
     private static func writtenByInkling() {
@@ -575,16 +595,14 @@ enum MacChatHost {
         same(build(id, in: c).detail, "Preview isn’t set up on this Mac yet.", "and says why")
         same(told, 1, "whoever hands it over is told")
         same(p.local.count, 0, "Inkling is not asked yet")
-        p.workspace = home.appendingPathComponent("inkling-workspace")
+        p.workspace = AgentIsolation.macBuildsDirectory(support: home).appendingPathComponent("inkling-workspace")
         c.handOff()
         wait("Inkling's builder is asked") { p.local.count == 1 }
         check(p.local[0].request.hasPrefix("Tip Calculator: "), "with the app and what it is for")
         same(asked(), [], "ChatGPT writes nothing")
         p.local[0].events.progress("Writing main.py")
         wait("it shows") { build(id, in: c).detail == "Writing main.py" }
-        let program = home.appendingPathComponent("inkling-built")
-        try! Data("program".utf8).write(to: program)
-        p.local[0].events.installed("tipcalculator", "Tip Calculator", program.path)
+        localBuilt(p.local[0].events, in: p.workspace!)
         wait("it is checked and goes to Preview") { p.preview.asked == ["tipcalculator"] }
         p.preview.answer(true)
         wait("in Preview") { build(id, in: c).preview == .installed }
@@ -997,7 +1015,7 @@ enum MacChatHost {
     private static func voiceBuilds() {
         for local in [false, true] {
             let p = Places()
-            p.workspace = home.appendingPathComponent("testVoiceWorkspace")
+            p.workspace = AgentIsolation.macBuildsDirectory(support: home).appendingPathComponent("testVoiceWorkspace")
             p.alsoHandset = true
             let c = placed("voice-build-\(local)", p)
             if local { c.local = MacChat.LocalRoute(answers: { true }, port: { 1 }) }
@@ -1013,9 +1031,7 @@ enum MacChatHost {
             bridge.cancel(8)
             if local {
                 wait("local voice writer") { p.local.count == 1 }
-                let file = home.appendingPathComponent("voice-program")
-                try! Data("program".utf8).write(to: file)
-                p.local[0].events.installed("tictactoe", "Tic Tac Toe", file.path)
+                localBuilt(p.local[0].events, in: p.workspace!)
                 wait("voice install") { !p.preview.asked.isEmpty }
                 p.preview.answer(true)
                 wait("voice completed") { results == ["done"] }
