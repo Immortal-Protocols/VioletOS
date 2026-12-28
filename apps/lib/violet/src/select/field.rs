@@ -327,22 +327,31 @@ impl Field {
         let drawn = DRAWN.take();
         let mut i = self.0.borrow_mut();
         if let Some(d) = drawn {
-            if d.here.is_none() && i.here.is_some() {
-                // (another part of the page is drawn, and the field is not in it; or it has scrolled off the glass)
-                i.away |= !part;
+            // (another part of the page is drawn, and the field is not in it; or it has scrolled off the glass)
+            let elsewhere = d.here.is_none() && i.here.is_some();
+            if elsewhere && (!part || i.away) {
+                i.away = true;
                 return out;
             }
-            i.here = d.here;
-            (i.away, i.hint) = (false, d.hint);
-            if let Some(h) = d.here {
-                (i.from, i.to) = (d.from, d.to);
-                let mut at = 0;
-                i.lines = d.lines.iter().enumerate().map(|(n, long)| {
-                    // (what ends a paragraph is in no line)
-                    at += usize::from(n > 0 && text.as_bytes().get(at) == Some(&b'\n'));
-                    at += long;
-                    Line { from: at - long, to: at, x: h.x, y: h.top + h.style.line * n as f32 }
-                }).collect();
+            // (what stands over its words, the row with Violet's ring that never rests, is drawn there all the same: it stands where it stood)
+            if !elsewhere {
+                let stood = (i.here.map(|h| (h.x, h.top)), i.from, i.to, i.hint, std::mem::take(&mut i.lines));
+                i.here = d.here;
+                (i.away, i.hint) = (false, d.hint);
+                if let Some(h) = d.here {
+                    (i.from, i.to) = (d.from, d.to);
+                    let mut at = 0;
+                    i.lines = d.lines.iter().enumerate().map(|(n, long)| {
+                        // (what ends a paragraph is in no line)
+                        at += usize::from(n > 0 && text.as_bytes().get(at) == Some(&b'\n'));
+                        at += long;
+                        Line { from: at - long, to: at, x: h.x, y: h.top + h.style.line * n as f32 }
+                    }).collect();
+                }
+                // (a key came since the last picture, and a turn of the loop asked where its letter ends before it was set: only now anybody knows)
+                if stood != (i.here.map(|h| (h.x, h.top)), i.from, i.to, i.hint, i.lines.clone()) {
+                    i.take.set_anew();
+                }
             }
         }
         let ground = if i.dark || cv.is_dark() { Ground::Dark } else { Ground::Light };
@@ -458,6 +467,11 @@ impl Field {
         let mut i = self.0.borrow_mut();
         let now = i.now(now);
         i.last = Some(now);
+        if i.awake {
+            // (nothing is said about what is taken: whatever is typed goes in its place)
+            let at = i.take.caret_in(ID, text);
+            if i.kind == Kind::Write && i.take.taken().is_none_or(|t| t.1.is_empty()) { keys.sees(&text[..at], text[at..].chars().next()) } else { keys.sees("", Some('x')) }
+        }
         let by = keys.lead();
         let led = i.with(text, |take, f, texts| take.lead(f, texts, ID, by, now)).is_some();
         // under a finger at an end of a long text the next letters come in sight
@@ -661,6 +675,83 @@ mod tests {
             let did = self.touch(TOUCH_UP, x, y);
             self.turns(300);
             did
+        }
+    }
+
+    impl Phone {
+        /// The middle of the caret on the glass, in pixels: the picture against the same one without it. None: there is none.
+        fn caret(&mut self) -> Option<f32> {
+            let mut bare = Canvas::new(crate::W, crate::H);
+            bare.fill(bare.bounds(), 0xFFFF_FFFF);
+            self.f.label(&mut bare, BODY, &self.shown, 62.0, 90.0, 0xFF00_0000);
+            let at: Vec<usize> = (0..bare.px.len()).filter(|i| bare.px[*i] != self.cv.px[*i]).map(|i| i % crate::W).collect();
+            Some((at.iter().min()? + at.iter().max()? + 1) as f32 / 2.0)
+        }
+        fn types(&mut self, key: Key) {
+            self.field.press(&mut self.keys, key, &mut self.text, 120);
+        }
+    }
+
+    /// The owner, 28 December: "cursor jumps around". On the phone it stood in or before the last letter for a picture or more after each one. Whatever an application does between a key and its picture, and
+    /// in whatever order, the caret stands behind the letter in the very picture the letter comes in: typed at the end, in the middle, and taken away; a long text, too.
+    #[test]
+    fn the_caret_stands_behind_the_letter_in_the_letters_own_picture() {
+        for stepped in 0..3 {
+            let mut p = Phone::new("");
+            let holds = |p: &mut Phone, what: &str| {
+                for _ in 0..stepped {
+                    p.field.step(&p.text, &p.keys);
+                }
+                p.frame();
+                for picture in 0..3 {
+                    let at = p.field.0.borrow().take.at(ID).unwrap();
+                    let from = p.field.0.borrow().from;
+                    let (before, after) = (p.text[..at].chars().last(), p.text[at..].chars().next());
+                    let want = fp::px(62.0 + p.f.width(BODY, &p.text[from..at]) + if p.text.is_empty() { 0.0 } else { crate::select::clear(before, after) });
+                    let is = p.caret().unwrap_or(-1.0);
+                    assert!((is - want as f32).abs() <= 2.5, "{what}, stepped {stepped}, picture {picture}: {:?} is at {is} and not at {want}", p.text);
+                    p.field.step(&p.text, &p.keys);
+                    p.frame();
+                }
+            };
+            for c in "the quick brown fox jumps over the lazy dog and goes on".chars() {
+                p.types(if c == ' ' { Key::Space } else { Key::Char(c) });
+                holds(&mut p, "typed");
+            }
+            for _ in 0..40 {
+                p.types(Key::Back);
+                holds(&mut p, "taken away");
+            }
+            p.tap(62.0);
+            for c in "abc".chars() {
+                p.types(Key::Char(c));
+                holds(&mut p, "in the middle");
+            }
+        }
+    }
+
+    /// The application changes what was written, or gives it back late: whoever writes in the middle goes on there, and at the end behind it.
+    #[test]
+    fn a_text_that_comes_back_changed_leaves_the_caret_between_its_letters() {
+        for (was, before, is, stands) in [
+            ("tide  table", "tide ", "tide table", "tide "),
+            ("tide table", "tide", "The tide table", "The tide"),
+            ("tide table", "tide", "tide table and more", "tide"),
+            ("tide table", "tide table", "Tide table.", "Tide table."),
+            ("tide table", "tide ta", "tide chart", "tide chart"),
+            ("tide table", "ti", "", ""),
+            ("tide table", "ti", "moon", "moon"),
+        ] {
+            let mut p = Phone::new(was);
+            p.field.0.borrow_mut().with(was, |take, _, texts| take.take(&texts[0], before.len()..before.len()));
+            p.frame();
+            assert_eq!(p.field.before(was), before);
+            p.text = is.into();
+            assert_eq!(p.field.before(is), stands, "asked before it is drawn");
+            p.frame();
+            assert_eq!(p.field.before(is), stands, "{was:?} to {is:?}");
+            p.types(Key::Char('x'));
+            assert_eq!(p.text, format!("{stands}x{}", &is[stands.len()..]));
         }
     }
 
@@ -967,6 +1058,27 @@ mod tests {
         p.frame();
         p.field.press(&mut p.keys, Key::Typed('J'), &mut p.text, 24);
         assert_eq!(p.text, "J");
+    }
+
+    /// The bar of a store draws nothing of itself outside of the part that is drawn. The row over its field lies outside of it, and Violet's ring in there is drawn again and again: on 28 December that
+    /// part of the row was the page's ground, a black box in the dark.
+    #[test]
+    fn the_row_over_a_field_is_drawn_where_the_field_is_not() {
+        let mut p = Phone::new("hello there");
+        p.frame();
+        let x = p.x("hello") + 6.0;
+        p.tap(x);
+        p.tap(x);
+        p.turns(600);
+        p.frame();
+        let menu = p.field.0.borrow_mut().with(&p.text, |take, _, texts| take.boxes(texts)).pop().expect("a row of words");
+        // (not as far as her ring at its end: that turns by the real clock)
+        let part = Rect::new(menu.x0 + 60, menu.y0 + 10, menu.x1 - 160, menu.y0 + 60);
+        let whole = p.cv.px.to_vec();
+        p.cv.set_clip(part);
+        p.field.around(&mut p.cv, &p.f, &p.text, |cv| cv.fill(cv.clip(), 0xFFFF_FFFF));
+        p.cv.reset_clip();
+        assert!(p.field.taken(&p.text) == "hello" && whole[..] == p.cv.px[..], "{part:?}: {} pixels are others", whole.iter().zip(p.cv.px.iter()).filter(|(a, b)| a != b).count());
     }
 
     /// As an application draws that draws only what changes (`turn`), onto the picture that is there: every picture of every movement is, dot for dot, what the page is drawn whole. The word that is taken, its

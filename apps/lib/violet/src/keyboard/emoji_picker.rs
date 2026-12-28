@@ -6,7 +6,10 @@ use crate::faceplate::{self as fp, tokens::device, Typography};
 use crate::{Canvas, Color};
 
 const WIDTH: f32 = device::HANDSET.width;
-const BOTTOM: f32 = HEIGHT - device::HANDSET.safe_bottom;
+/// It begins so far under the tray's edge, clear of its round corners, and is so high: under it are the globe and the small keyboard.
+const FROM: f32 = 14.0;
+const BOTTOM: f32 = 218.0;
+const _: () = assert!(FROM + BOTTOM < HEIGHT);
 const COLUMNS: usize = 8;
 const RECENT: u8 = 9;
 const ICONS: [&str; 10] = ["😀", "👋", "🐻", "🍎", "🚗", "⚽", "💡", "❤️", "🇺🇸", "🕘"];
@@ -114,8 +117,11 @@ impl Picker {
         self.controls().into_iter().find(|&(_, a, b, w, h)| x >= a && x < a + w && y >= b && y < b + h).map(|key| key.0)
     }
 
+    /// Something of it is at (x, y).
+    pub(super) fn has(&self, x: f32, y: f32) -> bool { self.hit(x, y - tray_top() - FROM).is_some() }
+
     pub(super) fn touch(&mut self, kind: u16, x: f32, y: f32) -> Option<Key> {
-        let y = y - tray_top();
+        let y = y - tray_top() - FROM;
         match kind {
             TOUCH_DOWN => {
                 self.repeat = None;
@@ -216,7 +222,7 @@ impl Picker {
 
     pub(super) fn draw(&self, c: &mut Canvas, fonts: &Typography, drop: f32,
                         ink: Color, field: Color, pressed: Color, muted: Color) {
-        let top = tray_top() + drop;
+        let top = tray_top() + FROM + drop;
         let label = |c: &mut Canvas, text: &str, x, y, w, h, size, color| {
             let style = fp::Style { size, line: size + 4.0, weight: 400, mono: false, tracking_em: 0.0, uppercase: false };
             fonts.label_mid(c, style, text, x, x + w, top + y + (h - style.line) / 2.0, color);

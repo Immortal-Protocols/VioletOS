@@ -8,19 +8,23 @@
 //! | She | What the dots do | [`Mode`] |
 //! | --- | --- | --- |
 //! | rests | a calm circle, hardly turning; at the thumb, where one is to see that she is there, turning so that one sees it | `Idle`, `Hand` in a key, `Sits` |
-//! | listens | they gather to the line; one's voice runs round both sides of it from the top, and where it is they part | `Listen` |
+//! | listens | they gather to the line, and part from it all round as loud as one speaks; how loud that is runs down both sides of it from the top, as light | `Listen` |
 //! | thinks | a light goes round in it, once in 2.4 s. How hard she thinks ([`Ring::hard`]) is how long its tail is and how many of them follow each other, one to three | `Think` |
 //! | speaks | the circle breathes with her voice, all of it at once, outwards | `Speak` |
-//! | makes something | the circle goes over into the outline of what it will be: the round square of a tile, a phone. What has settled on it is how far it is: it closes from its top, clockwise, and the others go on round it | `Build`; made.rs, where one knows how far it is |
+//! | makes something | where its light has been they lie on the line, close and bright, and further back they come loose again. Where one knows how far it is the circle closes with that, as below | `Build`; made.rs |
 //! | fetches something | the circle closes to a line, in the same way ([`Ring::fetched`]). Where nobody knows how much is there yet a light goes round, as when she thinks a little | `Fetch`; small, made.rs; `Load` |
 //! | waits for you | all of it calm at a quarter of its light, and one soft light that comes and goes at one place, at the top | `Ask` |
 //! | is done | what is open closes, the light runs round once, and the outline becomes the thing itself | made.rs |
 //! | failed, or was stopped | they fall a few points apart, get pale and stand still | `Stopped`; made.rs |
 //!
-//! **Small it stands in space** (28 December, the owner, of the one at the top edge: "sometimes looking a bit flat, not feeling alive"). At 22 to 34 points one hardly saw a dot move. So there, and less and less up to 76, all
-//! of it is tipped over a little and that turns against the dust: what is nearer is larger and brighter, what is farther smaller and paler, and the dust goes round its line as well as along it. At rest a soft light goes round
-//! in it and it breathes; while she listens the line itself bends with the voice, from the top down both sides, and a small wave runs there now and then when nobody speaks; what she makes is laid dot by dot where the light is, and
-//! what lay there longest lifts off again. And from one thing to the next it draws together, turns a little and lets go. Large, it is what it was.
+//! **It is a circle, always** (28 December, the owner, three times in one message: "why is the agent ring wobbling around like an egg"). Until then the small one was tipped over in space, so it was up to a fifth wider one way than the
+//! other, and that turned; a voice bent one side of its line; three slow waves went round it while she thought; and its dust, which lay by chance, was heavier on one side than on the other. Now nothing moves the line but what moves all
+//! of it: her voice, her breath, and drawing together from one thing to the next. The dust goes round in rounds of nine to thirteen alike ones, evenly apart, so no side is ever heavier (`grains`), and what chance is left in how far
+//! out it lies is taken out of every picture (`even`). Whatever tells one side from another, a light, a voice, what is nearer, is light, and never a place. `it_is_a_circle_always` measures the pictures.
+//!
+//! **Small it is lit as if it stood in space** (28 December, the owner, of the one at the top edge: "sometimes looking a bit flat, not feeling alive"). At 22 to 34 points one hardly saw a dot move. So there, and less and less up to 76,
+//! one side of it is nearer, which is brighter, and that turns against the dust; the dust goes round its line as well as along it. At rest a soft light goes round in it and it breathes; while she listens a small light runs down both sides
+//! now and then when nobody speaks. And from one thing to the next it draws together and lets go. Large, it is what it was.
 //!
 //! No dot ever draws a letter or a sign. Small, there are fewer of them and each is thicker. Somebody who wants no motion sees one picture of each state, which says the same.
 //!
@@ -32,7 +36,6 @@
 //!   one on the screen keeps its own state here, found again by its size and place).
 //! - [`Ring`]: an engine the caller owns, for a ring that hears a voice (`push`), as the agent's own screen has.
 use super::{
-    made::outline,
     spring::{spring, Motion},
     tokens::Spring,
     SCALE,
@@ -101,7 +104,7 @@ impl Mode {
             Mode::Stopped => 0.,
         }
     }
-    /// Small, how much of what it does there it does (`SMALL`, `TIPPED`). In a key it stands on one line with a word, as wide as it is high and in the middle of that: there it is only a calm circle.
+    /// Small, how much of what it does there it does (`SMALL`, `TIPPED`). In a key it stands on one line with a word: there it is only a calm circle.
     fn tips(self) -> f32 {
         if self == Mode::Hand { 0. } else { 1. }
     }
@@ -144,10 +147,9 @@ const AT_THE_TOP: f32 = 0.55;
 const SMALL: (f32, f32) = (34., 76.);
 const FEW: f32 = 0.72;
 const THICK: f32 = 1.2;
-/// Small, it is seen as if it turned in space (28 December, the owner, of the one at the top edge: "sometimes looking a bit flat, not feeling alive"): so far each way of moving tips it over (the sine of that), rests to
-/// fell; and what is nearer is so much larger and brighter, what is farther smaller and paler.
+/// Small, it is lit as if it turned in space: so much nearer one side of it is in each way of moving, rests to fell; and what is nearer is so much larger and brighter, what is farther smaller and paler. (It stays where it is.)
 const TIPPED: [f32; WAYS] = [0.40, 0.14, 0.50, 0.26, 0.12, 0.20, 0.30, 0.];
-const NEARER: (f32, f32) = (0.34, 0.80);
+const NEARER: (f32, f32) = (0.10, 0.80);
 /// From one thing to the next it draws together and lets go again, once, and turns a little with that: so much narrower, so much brighter.
 const PASSES: Spring = spring(0.9, 1.);
 const PASSES_AT: f32 = 19.;
@@ -170,7 +172,14 @@ pub(crate) struct Grain {
     faint: f32,
     rate: f32,
     pub extra: bool,
+    /// Where its round stands among all of them, 0 to 1: a small ring leaves out the last ones, each round whole.
+    place: f32,
 }
+
+/// So many alike ones go round together, evenly apart: they are as heavy on every side of the ring, wherever they are by now. (Three numbers, so nothing of it is seen as a pattern.)
+const ROUNDS: [usize; 3] = [11, 13, 9];
+/// And so far beside its even place one of them may lie (of the way to the next).
+const LOOSE: f32 = 0.24;
 
 /// The reference's seeded random numbers (mulberry32 as ring.js writes it), so the dust lies as
 /// it does there.
@@ -187,34 +196,95 @@ fn seeded(points: usize) -> impl FnMut() -> f32 {
 pub(crate) fn grains(points: usize) -> Vec<Grain> {
     let mut rnd = seeded(points);
     let main = (points as f64 * 3.4).floor() as usize;
+    // finer dust close to the line that gathers in while she does something
     let fine = (points as f64 * 2.4).floor() as usize;
     let mut out = Vec::with_capacity(main + fine);
-    for _ in 0..main {
-        let stray = rnd() < 0.2;
-        let o = if stray {
-            (if rnd() < 0.72 { 1. } else { -0.7 }) * (0.07 + rnd().powi(2) * 0.3)
-        } else {
-            (rnd() + rnd() + rnd() - 1.5) * 0.085
-        };
-        let a = rnd() * TAU;
-        let s = 0.55 + rnd().powi(2) * 1.3;
-        let v = (0.35 + rnd() * 0.9) * if rnd() < 0.85 { 1. } else { -0.5 };
-        let ph = rnd() * TAU;
-        let k = 0.35 + rnd() * 0.9;
-        out.push(Grain { a, o, s, v, ph, k, faint: if stray { 0.55 } else { 1. }, rate: 0.7 + 0.9 * (ph % 1.).abs(), extra: false });
-    }
-    // finer dust close to the line that gathers in while she does something
-    for _ in 0..fine {
-        let o = (rnd() + rnd() + rnd() - 1.5) * 0.06;
-        let ph = rnd() * TAU;
-        let a = rnd() * TAU;
-        let s = 0.4 + rnd().powi(2) * 0.9;
-        let v = 0.3 + rnd() * 0.8;
-        let k = 0.4 + rnd() * 0.9;
-        let rate = 0.7 + 0.9 * rnd();
-        out.push(Grain { a, o, s, v, ph, k, faint: 1., rate, extra: true });
+    for (all, extra) in [(main, false), (fine, true)] {
+        let (mut i, mut n) = (0, 0);
+        while i < all {
+            // (the last round takes what would be too few for one)
+            let of = match ROUNDS[n % 3] {
+                k if all - i < k + 6 => all - i,
+                k => k,
+            };
+            // what those of one round have in common: how fast they go, how large they are, how far beside the line they lie, but for a hair, and how much of a voice they hear
+            // (every fifth of them strays, and three of four of those outside)
+            let stray = !extra && n % 5 == 3;
+            let side = if n / 5 % 4 == 2 { -0.7 } else { 1. };
+            let first = rnd() * TAU;
+            let (s, v) = if extra { (0.4 + rnd().powi(2) * 0.9, 0.3 + rnd() * 0.8) } else { (0.55 + rnd().powi(2) * 1.3, (0.35 + rnd() * 0.9) * if rnd() < 0.85 { 1. } else { -0.5 }) };
+            let beside = if stray { side * (0.07 + rnd().powi(2) * 0.3) } else { (rnd() + rnd() + rnd() - 1.5) * if extra { 0.06 } else { 0.085 } };
+            let hears = 0.35 + rnd() * 0.9;
+            for k in 0..of {
+                let o = beside * (0.78 + 0.44 * rnd());
+                let a = first + (k as f32 + LOOSE * (rnd() - 0.5)) / of as f32 * TAU;
+                let ph = rnd() * TAU;
+                let rate = 0.7 + 0.9 * if extra { rnd() } else { (ph % 1.).abs() };
+                out.push(Grain { a, o, s, v, ph, k: hears, faint: if stray { 0.55 } else { 1. }, rate, extra, place: i as f32 / all as f32 });
+            }
+            (i, n) = (i + of, n + 1);
+        }
     }
     out
+}
+
+/// What chance leaves of a side in how far out the dust lies: how far out it is in each direction, as one sees it, and of that everything that is no circle, up to four waves round it. Every dot is moved by that much, a
+/// hair, and the ring is round. (It is the picture that is evened, so whatever they do in it, in a new way of moving too, it stays a circle.)
+fn even(seen: &mut [(usize, Seen)], line: f32) {
+    const N: usize = 24;
+    const WAVES: usize = 4;
+    // (one alone has no sides)
+    if seen.len() < 2 * N {
+        return;
+    }
+    let turn: [(f32, f32); N] = std::array::from_fn(|k| (k as f32 / N as f32 * TAU).sin_cos());
+    let at = |a: f32| {
+        let at = (a / TAU).rem_euclid(1.) * N as f32;
+        (at as usize % N, (at as usize + 1) % N, at.fract())
+    };
+    // (close to the line they lie on each other, most of all in a small one and where a light is, and one sees less of each: how much lies there, by how far out it is and by the direction)
+    const B: usize = 24;
+    let bin = |r: f32| ((r / line - 0.64) / 0.03).clamp(0., B as f32 - 1.) as usize;
+    let (mut out, mut round) = ([0f32; B], [1e-6f32; N]);
+    for (_, d) in seen.iter() {
+        let covers = d.light * d.size * d.size * PI / 4.;
+        out[bin(d.r)] += covers;
+        round[at(d.a).0] += covers;
+    }
+    let all = round.iter().sum::<f32>();
+    out.iter_mut().enumerate().for_each(|(b, o)| *o /= TAU * line * (0.655 + 0.03 * b as f32) * 0.03 * line);
+    let seen_of = |r: f32, k: usize| {
+        let crowd = out[bin(r)] * round[k] * N as f32 / all;
+        if crowd > 0.01 { (1. - (-crowd).exp()) / crowd } else { 1. }
+    };
+    // (what is moved is seen a little otherwise: the second time it is right)
+    for _ in 0..3 {
+        let mut all = [(0f32, 0f32); N];
+        for (_, d) in seen.iter() {
+            let (k, next, f) = at(d.a);
+            let (off, weighs) = (d.r - line, d.light * d.size * d.size * seen_of(d.r, k));
+            for (k, much) in [(k, weighs * (1. - f)), (next, weighs * f)] {
+                all[k] = (all[k].0 + off * much, all[k].1 + much);
+            }
+        }
+        // (where hardly any lie nothing is known)
+        let sum = all.iter().fold((0., 1e-6), |s, d| (s.0 + d.0, s.1 + d.1));
+        let (mean, few) = (sum.0 / sum.1, 0.02 * sum.1 / N as f32);
+        // (a direction is what lies in it and beside it, as an eye takes it: with a few dots in each it would be chance again)
+        let out: [f32; N] = std::array::from_fn(|k| {
+            let s = [(0, 3.), (1, 2.), (N - 1, 2.), (2, 1.), (N - 2, 1.)].iter().fold((mean * few, few), |s, (d, much)| { let o = all[(k + d) % N]; (s.0 + o.0 * much, s.1 + o.1 * much) });
+            s.0 / s.1
+        });
+        let mut sides = [0f32; N];
+        for n in 1..=WAVES {
+            let (a, b) = out.iter().enumerate().fold((0., 0.), |s, (k, o)| (s.0 + o * turn[k * n % N].1, s.1 + o * turn[k * n % N].0));
+            sides.iter_mut().enumerate().for_each(|(k, side)| *side += (a * turn[k * n % N].1 + b * turn[k * n % N].0) * 2. / N as f32);
+        }
+        for (_, d) in seen.iter_mut() {
+            let (k, next, f) = at(d.a);
+            d.r -= sides[k] + (sides[next] - sides[k]) * f;
+        }
+    }
 }
 
 /// How far each of her lights is behind the first of them when she thinks so hard, 0 to 1. One is always there; the second falls back from it until it is across, and from there on, while that
@@ -242,8 +312,6 @@ pub(crate) struct Seen {
     pub r: f32,
     pub size: f32,
     pub light: f32,
-    /// How far this side of the ring's own plane it is (of the circle's radius): the dust goes round the line, too, where it is a small one.
-    pub near: f32,
 }
 
 /// One ring: its grains and where its motion stands.
@@ -347,6 +415,14 @@ impl Ring {
     /// So much is there of what she fetches, 0 to 1: as far the circle is closed to a line, once she is seen to fetch.
     pub fn fetched(&mut self, share: f32) {
         self.there.target = share.clamp(0., 1.);
+    }
+    /// The same for whoever says it in every picture, and softly: it is seen as far as that at once.
+    pub(crate) fn closes(&mut self, share: f32) {
+        self.there.set(share.clamp(0., 1.));
+    }
+    /// It is on its way from one thing she does to another.
+    pub(crate) fn goes_over(&self) -> bool {
+        !self.over()
     }
     fn goes_to(&self) -> f32 {
         if self.mode == Mode::Load { 0. } else { self.asked }
@@ -482,43 +558,16 @@ impl Ring {
     }
     /// Every dot of a ring of `size` as it is to be seen: which one, where it is from the middle, how large, and how much of it is there.
     fn dots(&self, size: f32, mut put: impl FnMut(usize, (f32, f32), f32, f32)) {
-        let (makes, fell) = (self.ways[Way::Makes as usize].value, self.ways[Way::Fell as usize].value);
-        let (line, small) = (size * LINE, size <= SMALL.1);
-        let tile = 2. * line * TILE_IS;
-        // (how far it is tipped over, and round which line: that turns, against the dust)
-        let deep = small_is(size) * self.tips;
-        let tipped = deep * self.ways.iter().zip(TIPPED).map(|(w, t)| w.value * t).sum::<f32>();
-        let (flat, round) = ((1. - tipped * tipped).max(0.).sqrt(), (-0.9 * self.spin - 0.35 * self.lives).sin_cos());
-        self.each(size, |_, g| Some(self.turned_to(g)), |i, d| {
-            let (mut x, mut y) = (d.at.1 * d.r, d.at.0 * d.r);
-            if makes > 0.001 {
-                // (as far beside the outline as it lies beside the circle)
-                let to = if small { outline::Outline::Sign } else { outline::Outline::Tile }.at(d.a / TAU + 0.25);
-                let off = d.r - line;
-                (x, y) = (x + (to.x * tile + to.nx * off - x) * makes, y + (to.y * tile + to.ny * off - y) * makes);
-            }
-            if fell > 0.001 {
-                let (dx, dy) = fallen(i, size);
-                (x, y) = (x + dx * fell, y + dy * fell);
-            }
-            if deep == 0. {
-                return put(i, (x, y), d.size, d.light);
-            }
-            // (how far beside that line it is; so much nearer or farther it lies, and so much closer to the line it is seen)
-            let beside = y * round.1 - x * round.0;
-            let near = beside / line * tipped + deep * d.near;
-            let k = 1. + 0.08 * near;
-            (x, y) = ((x + round.0 * beside * (1. - flat)) * k, (y - round.1 * beside * (1. - flat)) * k);
-            // (what is nearest may not leave the box either)
-            let most = (size - d.size) / 2.;
-            (x, y) = (x.clamp(-most, most), y.clamp(-most, most));
-            put(i, (x, y), d.size * (1. + NEARER.0 * near).max(0.5), (d.light * (1. + NEARER.1 * near)).clamp(0., 1.));
-        });
+        self.each(size, |_, g| Some(self.turned_to(g)), |i, d| put(i, (d.at.1 * d.r, d.at.0 * d.r), d.size, d.light));
     }
 
     /// Where on the circle a grain is by now.
     fn turned_to(&self, g: &Grain) -> f32 {
         g.a + self.spin * g.v * 0.5
+    }
+    /// Where the soft light is that goes round in a small one at rest (rad, clockwise from the right): for what she lights.
+    pub fn lamp(&self) -> f32 {
+        (self.lives * TAU / ROUND_AT_REST).rem_euclid(TAU)
     }
     /// How far round it has gone, and the angle of the first of her lights.
     pub(crate) fn turned(&self) -> (f32, f32) {
@@ -531,14 +580,14 @@ impl Ring {
         let [rests, listens, thinks, speaks, makes, fetches, waits, fell] = self.ways.map(|w| w.value.clamp(0., 1.));
         let (small, alive) = (small_is(size), small_is(size) * self.tips);
         let breathe = 1. + self.pace.min(1.) * (0.028 * (lives * 0.82).sin() + 0.011 * (lives * 1.93 + 1.3).sin());
-        // (her voice moves all of the circle; one's own only what it runs through. One hears a low voice as half as loud as a loud one, and so it is seen)
-        let line = size * LINE * breathe * (1. + (0.20 + 0.10 * alive) * self.eased.powf(0.7) * speaks);
+        // (a voice moves all of the circle, hers much and one's own a little. One hears a low voice as half as loud as a loud one, and so it is seen)
+        let line = size * LINE * breathe * (1. + self.eased.powf(0.7) * ((0.20 + 0.10 * alive) * speaks + (0.05 + 0.05 * alive) * listens));
         // (small, it breathes so that one sees it, stands closer while it listens, and draws together as it goes over into something else)
         let passes = self.passes.value.clamp(0., 1.);
         let line = line * (1. + alive * (0.045 * rests * (lives * TAU / BREATH).sin() - 0.06 * listens - DRAWS_IN * passes));
         // (beyond half of the room there is to the edge of its box they come ever nearer to it, and never there)
         let half = (size / 2. - line - 1.).max(0.5) / 2.;
-        let px = grain_of(size, small);
+        let (ring, px) = (size, grain_of(size, small));
         // ---- her lights
         let heads = behind_the_first(self.hard.value).map(|behind| t * LIGHT - behind);
         let tail = TAIL.0 + (TAIL.1 - TAIL.0) * self.hard.value.clamp(0., 1.);
@@ -547,83 +596,100 @@ impl Ring {
         // (the voice's history is looked up round the ring only when there is one)
         let voiced = listens + speaks > 0.001 && self.hist.iter().any(|&h| h > 0.0005);
         // (what of a voice is louder or lower than all of it lately: that is what one sees run round)
-        let mean = if alive > 0. { self.hist.iter().sum::<f32>() / HIST as f32 } else { 0. };
+        let mean = if voiced { self.hist.iter().sum::<f32>() / HIST as f32 } else { 0. };
         let (joins, share) = (listens + thinks + makes + fetches, self.there.value);
-        let main = self.grains.iter().filter(|g| !g.extra).count().max(1);
+        // (small, how much nearer one side of it is, and which: that turns, against the dust)
+        let tipped = alive * self.ways.iter().zip(TIPPED).map(|(w, t)| w.value * t).sum::<f32>();
+        let turns = -0.9 * self.spin - 0.35 * lives;
+        let mut seen = Vec::with_capacity(self.grains.len());
         for (i, d) in self.grains.iter().enumerate() {
-            // (small, only the first of them: they lie as they come, so what is left lies as evenly)
-            let few = if small > 0. { ((1. - small * (1. - FEW) - (i % main) as f32 / main as f32) * 12.).clamp(0., 1.) } else { 1. };
+            // (small, only the first rounds of them, so what is left lies as evenly)
+            let few = if small > 0. { ((1. - small * (1. - FEW) - d.place) * 12.).clamp(0., 1.) } else { 1. };
             let there = few * if d.extra { joins * 0.85 } else { 1. };
             if there < 0.01 {
                 continue;
             }
             let Some(a) = turned(i, d) else { continue };
             let (s, c) = a.sin_cos();
-            // how far they lie beside the line, out of it, how large, how bright: each way has its own of these
-            // (small, a soft light goes round in it at rest)
+            // how close to the line they lie, how large they are, how bright: each way has its own of these. (None of them says how far out: that is the line, for all of them.)
+            // (small, a soft light goes round in it at rest; but in a key, where it is a sign among signs, all of it is as strong as those)
+            let calm = small - alive;
             let lamp = alive * (0.5 + 0.5 * (a - lives * TAU / ROUND_AT_REST).cos()).powi(2);
-            let mut look = [rests + fell, 0., 0.85 * fell + (0.85 + 0.22 * lamp) * rests, (0.72 - 0.25 * alive + 0.55 * lamp) * rests + 0.26 * fell];
-            let mut way = |much: f32, own: [f32; 4]| look.iter_mut().zip(own).for_each(|(l, o)| *l += much * o);
+            let mut look = [(1. + 0.2 * alive) * rests + fell, 0.85 * fell + (0.85 + 0.22 * lamp + 0.12 * calm) * rests, (0.72 - 0.25 * alive + 0.55 * lamp + 0.24 * calm) * rests + 0.26 * fell];
+            let mut way = |much: f32, own: [f32; 3]| look.iter_mut().zip(own).for_each(|(l, o)| *l += much * o);
             if listens > 0.001 {
                 // (from the top down both sides, in two thirds of a second)
                 let down = c.atan2(-s).abs() / PI;
                 let l = if voiced { self.past(down) } else { 0. };
-                // (small, the line itself bends outwards with it; and while nobody speaks something runs down it now and then: she is all ears)
+                // (small, the light runs in how much louder that is than all of it; and while nobody speaks something runs down it now and then: she is all ears)
                 let ears = 0.30 * (-((down - (t / LISTENS_EVERY).fract() * 1.5 + 0.25) / 0.17).powi(2)).exp() * (1. - (self.eased * 5.).min(1.));
-                let bends = alive * (0.45 * l + 1.5 * (l - mean) + ears).clamp(-0.35, 1.);
-                // (what lies far from the line already goes less far: or it would be flung away)
-                let part = 3. * l * d.k * (1. - (d.o.abs() - 0.08).clamp(0., 0.2) * 3.2);
-                way(listens, [0.42 + part * (1. - 0.4 * alive), 0.05 * l + 0.22 * bends, 0.84 + 0.36 * l, 0.78 + 0.22 * l - 0.10 * alive * (1. - 2. * bends).clamp(0., 1.)]);
+                let runs = alive * (0.45 * l + 1.5 * (l - mean) + ears).clamp(-0.35, 1.);
+                // (all round it they part as loud as it is: what lies far from the line already goes less far, or it would be flung away)
+                let part = 3.1 * mean * d.k * (1. - (d.o.abs() - 0.08).clamp(0., 0.2) * 3.2);
+                way(listens, [0.42 + part * (1. - 0.4 * alive), 0.84 + 0.36 * l + 0.12 * runs.max(0.), 0.62 + 0.38 * l + 0.30 * runs]);
             }
             if thinks > 0.001 {
                 let near = heads.iter().map(|&head| lit(head, a, tail)).fold(0., f32::max);
-                way(thinks, [1.15 - 0.70 * near, 0.016 * (3. * a - t * 2.2).sin() + alive * 0.02 * near, 0.80 + (0.52 + 0.12 * alive) * near, 0.22 + 0.78 * near]);
+                way(thinks, [1.15 - 0.70 * near, 0.80 + (0.52 + 0.12 * alive) * near, 0.19 + 0.81 * near]);
             }
             if speaks > 0.001 {
                 // (what lies farther out hears it a little later, and it goes outwards)
                 let l = if voiced { self.past((d.o.abs() * 1.3).min(1.)).powf(0.7) } else { 0. };
-                way(speaks, [if d.o > 0. { 1. + 2.2 * l * d.k } else { 1. - 0.5 * l }, 0., 0.85 + 0.30 * l, 0.72 + 0.28 * l]);
+                way(speaks, [if d.o > 0. { 1. + (2.2 - 0.6 * alive) * l * d.k * (1. - (d.o - 0.08).clamp(0., 0.2) * 2.4) } else { 1. - 0.5 * l }, 0.85 + 0.30 * l, 0.72 + 0.28 * l]);
             }
             if makes > 0.001 {
                 let near = lit(heads[0], a, MAKES_TAIL);
-                // (small, they are laid one after the other: what lay there longest lifts off, and comes down again where the light is)
+                // (they are laid one after the other, a line behind the light: what lay there longest comes loose, and is laid again where the light is)
                 let since = (heads[0] - a).rem_euclid(TAU) / TAU;
-                let off = alive * smooth(0.40, 0.80, since) * (1. - smooth(0.88, 1., since));
-                way(makes, [0.62 - 0.2 * near + 1.3 * off, 0.13 * off, 0.84 + 0.42 * near - 0.1 * off, (0.42 + 0.30 * alive + (0.58 - 0.30 * alive) * near) * (1. - 0.68 * off)]);
+                let loose = smooth(0.44, 0.78, since) * (1. - smooth(0.93, 1., since));
+                way(makes, [0.08 + 1.05 * loose, 0.90 + 0.40 * near - 0.12 * loose, (0.80 + 0.20 * near) * (1. - 0.76 * loose)]);
             }
             if fetches > 0.001 {
                 // (what is there is a line, from the top on; in the rest of it the light goes round)
                 let at = (a / TAU + 0.25).rem_euclid(1.);
                 let line = if share > 0.998 { 1. } else { ((share - at) / 0.03 + 0.5).clamp(0., 1.) * (at / 0.02).min(1.) };
                 let near = lit(heads[0], a, MAKES_TAIL) * (1. - 0.8 * line);
-                let (dust, line) = ([1. - 0.3 * near, 0., 0.82 + 0.4 * near, (0.30 + 0.70 * near) * if d.extra { 0.5 } else { 1. }], [[0.08, 0., 1. + 0.2 * near, 0.95], [line; 4]]);
+                let (dust, line) = ([1. - 0.3 * near, 0.82 + 0.4 * near, (0.25 + 0.75 * near) * if d.extra { 0.5 } else { 1. }], [[0.08, 1. + 0.2 * near, 0.95], [line; 3]]);
                 way(fetches, std::array::from_fn(|k| dust[k] + (line[0][k] - dust[k]) * line[1][k]));
             }
             if waits > 0.001 {
                 let off = (a + PI / 2. + PI).rem_euclid(TAU) - PI;
                 let near = comes * (-(off / AT_THE_TOP).powi(2)).exp();
-                way(waits, [0.85 - 0.35 * near, 0.05 * alive * near, 0.85 + 0.35 * near, 0.18 + alive * (0.02 + 0.07 * comes) + (0.82 - 0.09 * alive) * near]);
+                way(waits, [0.85 - 0.35 * near, 0.85 + 0.35 * near, 0.18 + alive * (0.02 + 0.07 * comes) + (0.82 - 0.09 * alive) * near]);
             }
-            let [gather, out, large, bright] = look;
+            let [gather, large, bright] = look;
             let bright = bright * (1. + 0.35 * alive * passes);
             let own = self.pace.min(1.) * (0.02 * (lives * 1.3 * d.rate + d.ph).sin() + 0.008 * (lives * 0.6 + d.ph * 2.).sin());
             // (small, the dust goes round the line as well: out, near, in, far)
             let (rises, beside) = if alive > 0. { (lives * 1.5 * d.rate + d.ph * 5.).sin_cos() } else { (0., 1.) };
             let gather = gather * (1. - 0.4 * alive * passes);
-            let mut off = line * (d.o * gather * (1. + alive * (0.55 * beside.max(0.) - 0.45 * (-beside).max(0.) + 0.05)) + out + own);
+            // (small, what strays far from the line does not stray as far: there it is no dust, but a ragged edge)
+            let o = d.o - d.o.signum() * 0.6 * small * (d.o.abs() - 0.10).max(0.);
+            let mut off = line * (o * gather * (1. + alive * (0.55 * beside.max(0.) - 0.45 * (-beside).max(0.) + 0.05)) + own);
             if off > half {
                 off = half + (off - half) / (1. + (off - half) / half);
             }
             let size = (px * 2.6).min(px * d.s * large * (1. + 0.06 * (lives * 1.1 * d.rate + d.ph).sin()));
             let shimmer = 0.94 + 0.06 * (lives * 0.9 * d.rate + d.ph * 3.).sin();
-            put(i, Seen { at: (s, c), a, r: line + off, size, light: (bright * shimmer * if d.faint < 1. { 0.7 } else { 1. } * (1. - (d.o.abs() * 1.2).min(0.45))).min(1.) * there, near: d.o.abs() * gather * rises });
+            let light = (bright * shimmer * if d.faint < 1. { 0.7 } else { 1. } * (1. - (d.o.abs() * 1.2).min(0.45))).min(1.) * there;
+            let (mut a, mut at) = (a, (s, c));
+            if fell > 0.001 {
+                // (they fall apart, out and in and along it, on every side alike)
+                let (dx, dy) = fallen(i, ring);
+                (off, a) = (off + dx * fell, a + dy * fell / line);
+                at = a.sin_cos();
+            }
+            let near = tipped * (a - turns).sin() + alive * d.o.abs() * gather * rises;
+            let (size, light) = if alive > 0. { (size * (1. + NEARER.0 * near).max(0.5), (light * (1. + NEARER.1 * near)).clamp(0., 1.)) } else { (size, light) };
+            seen.push((i, Seen { at, a, r: line + off, size, light }));
         }
+        even(&mut seen, line);
+        seen.into_iter().for_each(|(i, d)| put(i, d));
     }
 }
 
-/// The circle's radius, of the ring's size; and how large the round square is it becomes, of the circle's width (so it looks as large).
+/// The circle's radius, of the ring's size.
 const LINE: f32 = 0.33;
-const TILE_IS: f32 = 0.90;
 /// The moment a ring stands at for somebody who wants no motion: her light is between one and two o'clock, and the one she waits with is all there.
 const STILL: f64 = 7.;
 /// And so much of her voice is in it.
@@ -645,16 +711,13 @@ fn grain_of(size: f32, small: f32) -> f32 {
     let heavy = 2.1 - 0.65 * ((size - 48.) / 42.).clamp(0., 1.);
     (size / 170. * heavy).max(1.) * fine * (1. + (THICK - 1.) * small)
 }
-/// How far dot `i` of a ring of `size` falls when it lets go of the line: a few points, a little to one side and mostly down.
+/// How far dot `i` of a ring of `size` falls when it lets go of the line: a few points, any way.
 pub(crate) fn fallen(i: usize, size: f32) -> (f32, f32) {
-    let own = |n: u32| {
-        let mut z = (i as u32 ^ 0x5bd1_e995).wrapping_mul(0x9e37_79b9) ^ n.wrapping_mul(0x85eb_ca6b);
-        z = (z ^ (z >> 15)).wrapping_mul(0x2c1b_3c6d);
-        (z ^ (z >> 13)) as f32 / 4_294_967_296.
-    };
     let k = (size / 130.).clamp(0.22, 1.15);
-    let (s, c) = (own(1) * TAU).sin_cos();
-    (c * (0.8 + 3.6 * own(2)) * k, (s * 2.4 + 1.5 + 4.5 * own(3)) * k)
+    // (two numbers whose multiples lie evenly: as many of them go out as in, on every side)
+    let (s, c) = ((i as f32 * 0.618_034).fract() * TAU).sin_cos();
+    let far = (1.6 + 5.0 * (i as f32 * 0.754_878).fract()) * k;
+    (c * far, s * far)
 }
 
 /// A grain: a disc of radius `r` centred on (x, y), device pixels, at opacity `op`, cut to
@@ -697,6 +760,25 @@ pub(crate) fn covers(frame: [f32; 4], x: f32, y: f32, r: f32, mut put: impl FnMu
     }
 }
 
+/// In a key, before a word (28 December, the owner: "why so bad padding between the ring and text"): it is drawn in this box, and what one sees of it is so wide, as high as the words' own line. Whoever counts space counts it from that,
+/// never from the box, which is wider and of which one sees nothing. So far from it the first letter is: as far as from every other sign in a key (they have 3.5 free beside them in a box of 22, and 8 after that).
+pub const KEY_BOX: f32 = 26.;
+pub const KEY_WIDE: f32 = 20.;
+pub const KEY_APART: f32 = 11.5;
+/// (A word is printed so far inside its own box, at either end.)
+const LETTER: f32 = 1.;
+/// So much of a key such a ring takes from its word.
+pub const KEY_AHEAD: f32 = KEY_WIDE + KEY_APART - LETTER;
+/// Where the two of them stand, in the middle of `x` to `x + w` together: the middle of the ring, and where a word `word` wide begins.
+pub fn in_key(x: f32, w: f32, word: f32) -> (f32, f32) {
+    let left = ((x + (w - (KEY_WIDE + KEY_APART + word - 2. * LETTER)) / 2.) * SCALE).round() / SCALE;
+    (left + KEY_WIDE / 2., left + KEY_AHEAD)
+}
+/// It in such a key, its middle at (cx, cy).
+pub fn draw_in_key(cv: &mut Canvas, cx: f32, cy: f32, t: f64, ink: Color) {
+    draw(cv, cx, cy, KEY_BOX, Mode::Hand, t, ink);
+}
+
 /// The time a ring goes by that is to be the same in two programs (the top edge's grows into the one on Violet's page): the phone's clock,
 /// in seconds.
 pub fn clock() -> f64 {
@@ -731,7 +813,14 @@ pub fn draw(cv: &mut Canvas, cx: f32, cy: f32, size: f32, mode: Mode, t: f64, in
     draw_heard(cv, (cx, cy), size, mode, 0., t, ink);
 }
 /// The same with a voice in it, so loud (0 to 1).
-pub fn draw_heard(cv: &mut Canvas, (cx, cy): (f32, f32), size: f32, mode: Mode, voice: f32, t: f64, ink: Color) {
+pub fn draw_heard(cv: &mut Canvas, at: (f32, f32), size: f32, mode: Mode, voice: f32, t: f64, ink: Color) {
+    kept(cv, at, size, mode, t, ink, |ring| ring.push(voice));
+}
+/// The same while she makes or fetches something: closed to a line from its top, clockwise, as far as `share`.
+pub fn draw_closing(cv: &mut Canvas, at: (f32, f32), size: f32, share: f32, t: f64, ink: Color) {
+    kept(cv, at, size, Mode::Fetch, t, ink, |ring| ring.closes(share));
+}
+fn kept(cv: &mut Canvas, (cx, cy): (f32, f32), size: f32, mode: Mode, t: f64, ink: Color, told: impl FnOnce(&mut Ring)) {
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         kept.retain(|k| t >= k.t - 0.5 && t - k.t < 2.);
@@ -762,7 +851,7 @@ pub fn draw_heard(cv: &mut Canvas, (cx, cy): (f32, f32), size: f32, mode: Mode, 
         };
         let k = &mut kept[i];
         k.ring.set(mode);
-        k.ring.push(voice);
+        told(&mut k.ring);
         k.ring.advance_to(t);
         k.cx = cx;
         k.cy = cy;

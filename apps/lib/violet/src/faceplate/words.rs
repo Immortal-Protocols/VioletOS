@@ -13,6 +13,8 @@
 //! - **What is not sure yet** is a step paler, and gets its full light where it stands. A word that turns out to be another one gives way to it on the spot.
 //! - **A line there is no room for** (`window`) lifts the others first, all together, by one line, in one soft movement; then its first word comes where that will stand. The lines that went
 //!   up are drawn as long as they can be seen: how they go out of sight says whoever draws them (`edges::Page::head_ends`).
+//! - **In the middle** (`set_middle`; 367 of the canvas: "one bar, words in the middle", liked by the owner on 25 December, and since 27 December for whoever has it from the OS Store): each line stands in the middle of the page. A word
+//!   comes at its end as ever, and the line glides until all of it is in the middle again; nothing in it moves against anything else in it.
 //! - **All of it goes as one**, only paler, in 180 ms.
 //!
 //! ```ignore
@@ -49,6 +51,9 @@ const SURE: f32 = 0.2;
 /// A new line lifts the others, and its first word waits until they have nearly gone.
 const LIFT: Spring = spring(0.45, 1.0);
 const MAKES_ROOM: f32 = 0.18;
+/// A line in the middle glides there on this, by whole pixels, and brakes for that as a page does.
+const GLIDES: Spring = spring(0.50, 1.0);
+const PIXELS: f32 = 30.0;
 /// So many words ahead two texts are looked through for where they go on alike.
 const AHEAD: usize = 4;
 
@@ -77,13 +82,18 @@ struct Row {
     text: String,
     /// How many lines under the first one there is room for it stands: less than nothing, it has gone up over that.
     y: Motion,
+    /// How far in it begins (points), and whether it was seen there: nothing, but where lines stand in the middle.
+    x: Motion,
+    placed: bool,
 }
 
 /// A word that is not said any more, on its way out.
 #[derive(Clone, Debug)]
 struct Gone {
     text: String,
+    /// Where it stood in its line, and how far in that began.
     x: f32,
+    off: f32,
     row: usize,
     seen: f32,
     at: Instant,
@@ -94,6 +104,7 @@ pub struct Words {
     width: f32,
     /// So many lines there is room for (0: for all of them).
     window: usize,
+    middle: bool,
     words: Vec<Word>,
     rows: Vec<Row>,
     gone: Vec<Gone>,
@@ -111,7 +122,7 @@ impl Words {
     /// Words in `style`, in lines at most `width` points wide.
     pub fn new(style: impl Into<Style>, width: f32) -> Words {
         let now = crate::frame::time();
-        Words { style: style.into(), width, window: 0, words: Vec::new(), rows: Vec::new(), gone: Vec::new(), last: None, until: usize::MAX, opened: 0, holds: None, leaves: None, now }
+        Words { style: style.into(), width, window: 0, middle: false, words: Vec::new(), rows: Vec::new(), gone: Vec::new(), last: None, until: usize::MAX, opened: 0, holds: None, leaves: None, now }
     }
     /// There is room for the last `rows` lines; the ones before them go up out of it.
     pub fn window(mut self, rows: usize) -> Words {
@@ -121,6 +132,12 @@ impl Words {
     /// There is room for more lines now, or for fewer: they come back, or go, as with a new line.
     pub fn set_window(&mut self, rows: usize) {
         self.window = rows;
+    }
+    /// Every line stands in the middle from now on, or all begin at the left.
+    pub fn set_middle(&mut self, middle: bool) {
+        if std::mem::replace(&mut self.middle, middle) != middle {
+            self.rows.iter_mut().for_each(|r| (r.x, r.placed) = (Motion::at(0.0), false));
+        }
     }
     /// The width changed (a field with more in it): the lines are set anew.
     pub fn set_width(&mut self, f: &Typography, width: f32) {
@@ -187,6 +204,11 @@ impl Words {
         for (n, r) in self.rows.iter_mut().enumerate() {
             r.y.set(n as f32 - goal);
         }
+        self.finds_its_middle(self.now);
+        for r in &mut self.rows {
+            let there = r.x.target;
+            r.x.set(there);
+        }
     }
     /// All of it goes, together.
     pub fn leave(&mut self, now: Instant) {
@@ -243,7 +265,7 @@ impl Words {
             None => i < self.until,
             Some(at) => self.age(at) < COMES || self.words[i].sure.is_some_and(|s| self.age(s) < SURE),
         };
-        let own = self.rows.iter().enumerate().filter(|(_, r)| (r.from..r.to).any(moves)).map(|(n, _)| n);
+        let own = self.rows.iter().enumerate().filter(|(_, r)| r.x.moving() || (r.from..r.to).any(moves)).map(|(n, _)| n);
         let all = own.chain(self.gone.iter().map(|g| g.row)).map(|n| n.saturating_sub(self.goal() as usize));
         all.fold(None, |a, n| Some(a.map_or((n, n), |(from, to): (usize, usize)| (from.min(n), to.max(n)))))
     }
@@ -256,7 +278,7 @@ impl Words {
         let Some(row) = self.rows.iter().rev().find(|r| r.from < begun) else { return (0.0, 0.0) };
         let units = self.units_before(row, begun.min(row.to));
         let upto: String = row.text.chars().take(units.saturating_sub(usize::from(begun < row.to))).collect();
-        (f.width(self.style, &upto), row.y.value * self.style.line)
+        (snap(row.x.value) + f.width(self.style, &upto), row.y.value * self.style.line)
     }
 
     /// One frame further: words whose turn it is begin. True while something moves or waits.
@@ -300,6 +322,7 @@ impl Words {
             // (one that nobody has seen stands at once where it will)
             if n < opened && self.words[r.from].began.is_some() { r.y.aim_at(y, now) } else { r.y.set(y) }
         }
+        self.finds_its_middle(now);
         self.go_on(now);
         self.moving()
     }
@@ -307,7 +330,7 @@ impl Words {
         self.leaves.is_some()
             || self.holds.is_some()
             || !self.gone.is_empty()
-            || self.rows.iter().any(|r| r.y.moving())
+            || self.rows.iter().any(|r| r.y.moving() || r.x.moving())
             || self.words.iter().enumerate().any(|(i, w)| match w.began {
                 None => i < self.until,
                 Some(at) => self.age(at) < COMES || w.sure.is_some_and(|s| self.age(s) < SURE),
@@ -322,13 +345,13 @@ impl Words {
         for row in &self.rows {
             let y = snap(top + row.y.value * self.style.line);
             if px(y + self.style.line + round) > cv.clip().y0 && px(y - round) < cv.clip().y1 {
-                self.draw_row(cv, f, row, x, y, ink, seen);
+                self.draw_row(cv, f, row, x + snap(row.x.value), y, ink, seen);
             }
         }
         for g in &self.gone {
             let k = soft(self.age(g.at) / GOES);
             let y = self.rows.get(g.row).map_or(g.row as f32 - self.goal(), |r| r.y.value);
-            self.one(cv, f, &g.text, 0..usize::MAX, x + g.x, snap(top + y * self.style.line), ink, seen * g.seen * (1.0 - k), 0.0);
+            self.one(cv, f, &g.text, 0..usize::MAX, x + g.off + g.x, snap(top + y * self.style.line), ink, seen * g.seen * (1.0 - k), 0.0);
         }
     }
 
@@ -366,6 +389,18 @@ impl Words {
     fn go_on(&mut self, now: Instant) {
         for r in &mut self.rows {
             r.y.advance(now, &LIFT, 0.002);
+            r.x.advance_evenly(now, &GLIDES, PIXELS);
+        }
+    }
+    /// Each line goes to where what is there of it stands in the middle, on a whole pixel. One that nobody has seen stands there at once.
+    fn finds_its_middle(&mut self, now: Instant) {
+        if !self.middle {
+            return;
+        }
+        for r in &mut self.rows {
+            let Some(last) = (r.from..r.to).take_while(|i| self.words[*i].began.is_some()).last() else { continue };
+            let to = snap((self.width - self.words[last].at.1) / 2.0);
+            if std::mem::replace(&mut r.placed, true) { r.x.aim_at(to, now) } else { r.x.set(to) }
         }
     }
     /// How much there is of word `i`, and how far out of focus it is (points).
@@ -423,7 +458,7 @@ impl Words {
     fn lets_go(&mut self, i: usize) {
         let Some((seen, _)) = self.way(i) else { return };
         let Some(row) = self.rows.iter().position(|r| (r.from..r.to).contains(&i)) else { return };
-        let gone = Gone { text: self.words[i].text.clone(), x: self.words[i].at.0, row, seen, at: self.now };
+        let gone = Gone { text: self.words[i].text.clone(), x: self.words[i].at.0, off: snap(self.rows[row].x.value), row, seen, at: self.now };
         self.gone.push(gone);
     }
 
@@ -444,7 +479,7 @@ impl Words {
             let was = &self.words[i];
             (words[j].due, words[j].began, words[j].sure) = (was.due, was.began, was.sure.or(new[j].2.then_some(now)));
             let Some((seen, _)) = self.way(i) else { continue };
-            stood[j] = self.rows.iter().position(|r| (r.from..r.to).contains(&i)).map(|row| Gone { text: was.text.clone(), x: was.at.0, row, seen, at: now });
+            stood[j] = self.rows.iter().position(|r| (r.from..r.to).contains(&i)).map(|row| Gone { text: was.text.clone(), x: was.at.0, off: snap(self.rows[row].x.value), row, seen, at: now });
         }
         // (no word waits for its turn before one that is there already)
         let there = stood.iter().rposition(Option::is_some).map_or(0, |j| j + 1);
@@ -500,8 +535,8 @@ impl Words {
             // (an empty line between two paragraphs is a line)
             end = f.width(self.style, &w.text);
             w.at = (0.0, end);
-            let y = self.rows.get(rows.len()).map_or(Motion::at(rows.len() as f32), |r| r.y);
-            rows.push(Row { from: i, to: i + 1, text: w.text.clone(), y });
+            let (y, x, placed) = self.rows.get(rows.len()).map_or((Motion::at(rows.len() as f32), Motion::at(0.0), false), |r| (r.y, r.x, r.placed));
+            rows.push(Row { from: i, to: i + 1, text: w.text.clone(), y, x, placed });
         }
         self.rows = rows;
     }
@@ -544,6 +579,56 @@ pub fn alike(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In the middle: every line that rests stands in the middle of the page, however many of its words are there; a word that comes moves nothing against anything else in its line, the line glides, by a few pixels a picture, and never back; and at rest
+    /// it is what a label draws there. From the left nothing of all that is another than it was.
+    #[test]
+    fn in_the_middle_a_line_glides_and_stands() {
+        let f = Typography::load();
+        let mut w = Words::new(thin(), 312.0).window(9);
+        w.set_middle(true);
+        let all: Vec<&str> = TEXT.split(' ').collect();
+        let (begin, mut ms) = (Instant::now(), 0u64);
+        let place = |w: &Words, n: usize| w.rows[n].x.value;
+        for n in 1..=all.len() {
+            w.say(&f, &all[..n].join(" "), begin + Duration::from_millis(ms));
+            let (row, was) = (w.rows.len() - 1, w.rows.last().map(|r| (r.placed, r.x.value)).unwrap());
+            let mut last = was.1;
+            for i in 0..90 {
+                ms += 16;
+                let moves = w.step(begin + Duration::from_millis(ms));
+                let is = place(&w, row);
+                if was.0 {
+                    assert!(is <= last + 1e-3 && last - is < 6.0, "word {n}, picture {i}: from {last} to {is}");
+                }
+                last = is;
+                if !moves {
+                    break;
+                }
+                assert!(i < 88, "word {n} never rests");
+            }
+            for r in &w.rows {
+                let (l, wide) = (r.x.value, f.width(thin(), &r.text));
+                assert!((l + wide / 2.0 - 156.0).abs() < 0.3 && (l * SCALE).fract() == 0.0, "word {n}: {l} for {wide}");
+            }
+        }
+        assert!(w.rows.len() >= 3 && w.stirs().is_none());
+        let picture = |draw: &dyn Fn(&mut Canvas)| {
+            let mut cv = Canvas::new(720, 400);
+            cv.fill(cv.bounds(), 0xFF00_0000);
+            draw(&mut cv);
+            cv.px.to_vec()
+        };
+        let labels = |cv: &mut Canvas| w.rows.iter().enumerate().for_each(|(n, r)| f.label(cv, thin(), &r.text, 24.0 + r.x.value, 10.0 + 34.0 * n as f32, 0xFFFF_FFFF));
+        assert!(picture(&|cv| w.draw(cv, &f, 24.0, 10.0, 0xFFFF_FFFF, 1.0)) == picture(&labels));
+        // a word that turns out to be another one goes from where it stood, and the others stay in their line
+        w.say(&f, &TEXT.replace("today", "yesterday"), begin + Duration::from_millis(ms));
+        assert!(w.gone.iter().all(|g| g.off == snap(w.rows[g.row].x.value)) && !w.gone.is_empty());
+        w.set_middle(false);
+        ms += 2000;
+        w.step(begin + Duration::from_millis(ms));
+        assert!(w.rows.iter().all(|r| r.x.value == 0.0 && !r.x.moving()));
+    }
 
     fn thin() -> Style {
         Style { mono: false, size: 28.0, line: 34.0, weight: 300, tracking_em: -0.02, uppercase: false }

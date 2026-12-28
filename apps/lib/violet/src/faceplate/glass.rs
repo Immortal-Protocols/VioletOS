@@ -7,7 +7,9 @@
 //! - **Smoke** (`Under::smoke`) is the phone's liquid, thin enough to let a little light through. On a white page it is dark; on a black one it cannot be black on black, so there it has a little
 //!   light of its own (`own`). A part of what is under it comes through (`keep`), out of focus and with a little more of its colour; near its rim it is bent, and a fine line of light lies on its
 //!   upper edge.
-//! - A **lens** (`Under::lens`) has nothing of its own: what is under it is in focus there, and larger, and its rim bends it.
+//! - A **lens** (`Under::lens`) has nothing of its own: what is under it is in focus there, a quarter larger. Its rim is narrow and round, as the edge of a drop: over the last seven points one looks further and further out, so what is
+//!   there bends strongly and is gone. A fine line of light lies on its upper rim and runs out towards the sides, a breath of shade inside the lower one. Nothing lies round it. (28 December, the owner: "the glass doesn't really
+//!   look that realistic and good yet"; and of the next one, half as large again and with a shadow: "it looks weird with the drop shadow". `five_panes_beside_each_other` shows what was tried.)
 //!
 //! Smoke and the lens are worked out from the page's own pixels, so they are right over words and over pictures. They look round a pixel, further than the part of a page that is drawn again when only
 //! her ring in the menu moves: so the page under them is kept (`Under::keep`), and what lies beside such a part is what was there before anything lay on it. A part drawn alone is exactly what it is on
@@ -15,7 +17,7 @@
 //!
 //! What it costs: the long sides are done by whole rows (a rim that is straight bends straight up or down, so a row of it is another row of what is under it); only the two round ends are worked out
 //! pixel by pixel. What is under smoke is made soft once for as long as it stays the same. (`how_long_glass_takes`, and `select::tests::how_long_a_picture_takes` for all of it.)
-use super::edges::{mix, From, Small, Turn};
+use super::small::{mix, From, Small, Turn};
 use crate::{canvas::{blend_slice_w, mix_w}, Canvas, Color, Rect};
 
 const WHITE: Color = 0xFFFF_FFFF;
@@ -39,13 +41,26 @@ const COLOUR: i32 = 410;
 /// How far in from its edge it is bent (device pixels), and by how much at the very edge.
 const RIM: f32 = 22.0;
 const BENDS: f32 = 18.0;
-/// The same of a lens, to its sides only so much of it; and how much of its own tone its very edge has, and how that grows towards it. (It bends less than half as far as its rim is wide, so no letter
-/// comes twice, and to the sides so little that a letter that is cut there is still that letter. Until version 22 it folded what is under it back on itself, and at both ends of a line stood pieces of
-/// letters the wrong way round.)
-const LENS_RIM: f32 = 24.0;
-const LENS_BENDS: f32 = 10.0;
-const SIDEWAYS: f32 = 0.3;
-const RIM_TONE: (f32, f32) = (0.26, 2.5);
+/// What a lens is made of.
+#[derive(Clone, Copy, Debug)]
+pub struct Pane {
+    /// Its rim: so wide (device pixels), and so much further out one looks at the very edge (pixels of the page).
+    rim: f32,
+    bends: f32,
+    /// What one sees in the rim is as much paler at the edge.
+    veil: f32,
+    /// The line of light on the upper rim, and the shade inside the lower one.
+    light: f32,
+    shade: f32,
+    /// The same shade all along the edge, for a page on which there is nothing else to be seen of it.
+    round: f32,
+}
+pub const PANE: Pane = Pane { rim: 16.0, bends: 14.0, veil: 0.56, light: 1.0, shade: 0.16, round: 0.08 };
+/// How far one looks further out at most, whatever it is made of: what of the page has to be there.
+const LENS_BENDS: f32 = 18.0;
+/// The line of light has all of its brightness on top, and none any more so far towards the sides (how the edge faces up there); and the shade reaches so far in from the edge.
+const LIGHT_ENDS: f32 = 0.35;
+const SHADE_IN: f32 = 7.0;
 /// So far round a pixel smoke looks: what it bends, and what is out of focus there.
 const LOOKS: i32 = 40;
 
@@ -76,7 +91,7 @@ impl Lens {
     /// What of the page has to be kept for it.
     pub fn looks(&self) -> Rect {
         let ([l, t, r, b], (x, y)) = (self.at, self.of);
-        let (w, h) = (((r - l) / 2.0 + LENS_BENDS) / self.times + 2.0, ((b - t) / 2.0 + LENS_BENDS) / self.times + 2.0);
+        let (w, h) = ((r - l) / 2.0 / self.times + LENS_BENDS + 2.0, (b - t) / 2.0 / self.times + LENS_BENDS + 2.0);
         Rect::new((x - w).floor() as i32, (y - h).floor() as i32, (x + w).ceil() as i32, (y + h).ceil() as i32)
     }
 }
@@ -288,9 +303,9 @@ impl Under {
             return;
         }
         let at = self.at.unwrap_or(Rect::new(0, 0, 0, 0));
-        self.small.take_of(&self.px, [at.width() as usize, at.height() as usize], 4, [0, at.width()], [0, at.height()], 2);
-        self.small.soft(&mut self.other, 1);
-        self.small.soft(&mut self.other, 1);
+        self.small.take_of(&self.px, [at.width() as usize, at.height() as usize], 2);
+        self.small.soft(&mut self.other);
+        self.small.soft(&mut self.other);
         let (own, keep) = ((smoke.own << 8) as i32, smoke.keep as i32);
         for cell in self.small.v.chunks_exact_mut(4) {
             let [b, g, r] = [cell[0], cell[1], cell[2]].map(i32::from);
@@ -369,66 +384,53 @@ impl Under {
         *to = if cover >= 1.0 { c } else { mix_w(*to, c, (cover * 256.0) as u32) };
     }
 
-    /// A lens over the page. `dark`: the page is; then the lens has a little light of its own, and its rim is lighter than the page and not darker.
+    /// A lens over the page. `dark`: the page is; then the lens is a hair lighter than it.
     pub fn lens(&mut self, cv: &mut Canvas, lens: &Lens, dark: bool) {
+        self.pane(cv, lens, dark, &PANE);
+    }
+    fn pane(&mut self, cv: &mut Canvas, lens: &Lens, dark: bool, pane: &Pane) {
         let (Some(at), all) = (self.at, covers(lens.at).intersect(cv.clip())) else { return };
         if all.is_empty() || at.width() < 2 || at.height() < 2 {
             return;
         }
-        let (rim, line_up, line_low, own) = if dark { (0xFF5C_5C5C, 0.62, 0.20, 13) } else { (0xFF20_2020, 0.60, 0.20, 0) };
+        let (veil, own) = if dark { (0xFF12_1212, 14) } else { (WHITE, 10) };
         let outline = Outline::of(lens.at);
-        let ((mx, my), (first, last)) = (outline.middle, outline.straight());
-        let (a, b) = (first.clamp(all.x0, all.x1), last.clamp(all.x0, all.x1));
+        let (mx, my) = outline.middle;
         let (wide, high) = (at.width(), at.height());
         let (ox, oy) = (lens.of.0 - at.x0 as f32, lens.of.1 - at.y0 as f32);
-        // what depends only on how far a pixel is from the edge: how far it is bent, how much of its rim it has, and of the line on it (256ths)
-        let edge = |d: f32| {
-            let e = (1.0 + d / LENS_RIM).clamp(0.0, 1.0);
-            (LENS_BENDS * e * e, RIM_TONE.0 * e.powf(RIM_TONE.1) * 256.0, line(d) * 256.0)
-        };
-        // (at the round ends that is asked for each quarter of a pixel)
-        const STEPS: usize = (LENS_RIM * 4.0) as usize + 3;
-        let steps: [(f32, f32, f32); STEPS] = std::array::from_fn(|n| edge(0.5 - n as f32 / 4.0));
+        // what depends only on how far a pixel is from the edge, for each quarter of a pixel: how much further out one looks, how pale that is, the line of light, the shade (256ths)
+        const STEPS: usize = 32 * 4 + 3;
+        let steps: [[f32; 4]; STEPS] = std::array::from_fn(|n| {
+            let d = 0.5 - n as f32 / 4.0;
+            let e = (1.0 + d / pane.rim).clamp(0.0, 1.0);
+            // (as a round edge bends: hardly at first, and ever more)
+            [pane.bends * (1.0 - (1.0 - e * e * 0.985).sqrt()), pane.veil * e * e * 256.0, line(d) * pane.light * 256.0, (1.0 + d / SHADE_IN).clamp(0.0, 1.0).powi(2) * 256.0]
+        });
+        // (between the two round ends a row is the same all along but for what it shows)
         for y in all.y0..all.y1 {
             let fy = y as f32 + 0.5;
-            let d = (fy - my).abs() - outline.round;
-            if d >= 0.5 {
-                continue;
-            }
             let row = y as usize * cv.w;
-            // (a row it covers only in part, its first and its last, is worked out pixel by pixel as well)
-            let (a, b) = if d > -0.5 { (all.x1, all.x1) } else { (a, b) };
-            if a < b {
-                let ((by, tone, fine), ny) = (edge(d), if fy < my { -1.0 } else { 1.0 });
-                // the row it shows, between two of the page's; and each column between two of that row's
-                let sy = ((oy + (fy - my - ny * by) / lens.times - 0.5).clamp(0.0, (high - 1) as f32) * 128.0) as i32;
-                let (j, v) = ((sy >> 7) as usize, (sy & 127) as u32);
-                let step = (65536.0 / lens.times) as i64;
-                // (counted from the lens's own first column: a part of it is what it is on the whole)
-                let mut sx = ((ox + (first as f32 + 0.5 - mx) / lens.times - 0.5) * 65536.0) as i64 + step * (a - first) as i64;
-                let (upper, lower) = (&self.px[j * wide as usize..][..wide as usize], &self.px[(j + 1).min(high as usize - 1) * wide as usize..][..wide as usize]);
-                let out = &mut cv.px[row + a as usize..row + b as usize];
-                for p in out.iter_mut() {
-                    let i = (sx >> 16).clamp(0, wide as i64 - 2) as usize;
-                    *p = between([upper[i], upper[i + 1]], [lower[i], lower[i + 1]], ((sx >> 9) - ((i as i64) << 7)).clamp(0, 128) as u32, v);
-                    sx += step;
-                }
-                // (its own light, its rim and the line on it are the same along the row)
-                blend_slice_w(out, WHITE, own);
-                blend_slice_w(out, rim, tone as u32);
-                blend_slice_w(out, WHITE, (fine * if ny < 0.0 { line_up } else { line_up * 0.2 + line_low }) as u32);
-            }
-            for x in (all.x0..a).chain(b..all.x1) {
-                let (d, nx, ny) = outline.far((x as f32 + 0.5, fy));
+            for x in all.x0..all.x1 {
+                let fx = x as f32 + 0.5;
+                let (d, nx, ny) = outline.far((fx, fy));
                 let cover = (0.5 - d).clamp(0.0, 1.0);
                 if cover <= 0.004 {
                     continue;
                 }
-                let (by, tone, fine) = steps[(((0.5 - d) * 4.0) as usize).min(STEPS - 1)];
-                let (sx, sy) = (ox + (x as f32 + 0.5 - mx - nx * by * SIDEWAYS) / lens.times - 0.5, oy + (fy - my - ny * by) / lens.times - 0.5);
-                let c = mix_w(mix_w(self.sharp(sx, sy, wide, high), WHITE, own), rim, tone as u32);
-                let (up, low) = ((-ny).max(0.0), ny.max(0.0));
-                let c = if fine > 1.0 { mix_w(c, WHITE, (fine * (line_up * (0.2 + 0.8 * up * up) + line_low * low * low)) as u32) } else { c };
+                let [by, pale, light, shade] = steps[(((0.5 - d) * 4.0) as usize).min(STEPS - 1)];
+                let (sx, sy) = (ox + (fx - mx) / lens.times + nx * by - 0.5, oy + (fy - my) / lens.times + ny * by - 0.5);
+                let mut c = mix_w(self.sharp(sx, sy, wide, high), WHITE, own);
+                if pale >= 1.0 {
+                    c = mix_w(c, veil, pale as u32);
+                }
+                let dim = shade * (pane.shade * ny.max(0.0) + pane.round);
+                if dim >= 1.0 {
+                    c = mix_w(c, if dark { WHITE } else { 0xFF00_0000 }, dim as u32);
+                }
+                if light >= 1.0 && -ny > LIGHT_ENDS {
+                    let up = (-ny - LIGHT_ENDS) / (1.0 - LIGHT_ENDS);
+                    c = mix_w(c, WHITE, (light * up * up * (3.0 - 2.0 * up)) as u32);
+                }
                 let to = &mut cv.px[row + x as usize];
                 *to = if cover >= 1.0 { c } else { mix_w(*to, c, (cover * 256.0) as u32) };
             }
@@ -584,6 +586,48 @@ mod tests {
         let (a, b) = (dark[0], dark[dark.len() - 1]);
         assert!((a + b + 1 - 648).abs() <= 1 && (b - a - 52).abs() <= 1, "{dark:?}");
         assert_eq!(cv.get(324, 112) & 255, 255, "between them it is the page");
+    }
+
+    /// For the eye: GLASS_SHEET=DIR writes five panes over the same words, on a white page and on a black one, as large as they are and enlarged; the first is the one that is used.
+    #[test]
+    fn five_panes_beside_each_other() {
+        let Ok(dir) = std::env::var("GLASS_SHEET") else { return };
+        let _look = crate::faceplate::look::hold_worn();
+        let f = crate::faceplate::Typography::load();
+        let style = crate::faceplate::Style { mono: false, size: 16.0, line: 24.0, weight: 400, tracking_em: -0.008, uppercase: false };
+        let panes = [
+            PANE,
+            Pane { rim: 14.0, bends: 12.0, veil: 0.0, light: 0.85, shade: 0.07, round: 0.0 },
+            Pane { rim: 16.0, bends: 17.0, veil: 0.40, light: 0.85, shade: 0.10, round: 0.0 },
+            Pane { rim: 12.0, bends: 9.0, veil: 0.0, light: 0.60, shade: 0.05, round: 0.03 },
+            Pane { rim: 14.0, bends: 13.0, veil: 0.30, light: 0.85, shade: 0.10, round: 0.045 },
+        ];
+        let (w, h) = (360, 330);
+        for (name, ground, ink, night) in [("light", 0xFFFF_FFFF, 0xFF00_0000, false), ("dark", 0xFF00_0000, 0xFFFF_FFFF, true)] {
+            let mut sheet = Canvas::new(w * panes.len(), h);
+            for (n, pane) in panes.iter().enumerate() {
+                let mut cv = Canvas::new(720, h);
+                cv.fill(cv.bounds(), ground);
+                for (k, text) in ["Maps was open for two hours", "tenth of your battery. It does", "be open now: the way home", "well-known to you. Until eight"].into_iter().enumerate() {
+                    f.label(&mut cv, style, text, 24.0, 40.0 + 24.0 * k as f32, ink);
+                }
+                let film = Rect::new(48, 2 * 88, 2 * 90, 2 * 112);
+                for y in film.y0..film.y1 {
+                    blend_slice_w(&mut cv.px[y as usize * 720..][film.x0 as usize..film.x1 as usize], ink, if night { 58 } else { 39 });
+                }
+                let (tall, wide) = (96.0, 256.0);
+                let lens = Lens { at: [180.0 - wide / 2.0, 146.0 - tall, 180.0 + wide / 2.0, 146.0], of: (180.0, 200.0), times: 1.25 };
+                let mut under = Under::default();
+                under.keep(&cv, lens.looks());
+                under.pane(&mut cv, &lens, night, pane);
+                for y in 0..h {
+                    sheet.px[y * w * panes.len() + n * w..][..w].copy_from_slice(&cv.px[y * 720..][..w]);
+                }
+            }
+            let mut out = format!("P6 {} {} 255\n", sheet.w, sheet.h).into_bytes();
+            out.extend(sheet.px.iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
+            std::fs::write(format!("{dir}/panes-{name}.ppm"), out).unwrap();
+        }
     }
 
     /// `cargo test --release -p violet how_long_glass_takes -- --ignored --nocapture`. A phone takes 10 to 15 times as long.

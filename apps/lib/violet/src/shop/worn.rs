@@ -1,4 +1,4 @@
-//! What comes with the phone in more than one form: the icon sets, the control center, the way Violet comes, the menu over a word, the volume and the keyboard. Each is one setting of the look (`fp.KEY`, `PARTS`), one form of it is on at a time, and the OS Store puts one on at once, with
+//! What comes with the phone in more than one form: the icon sets, the control center, the way Violet comes, the menu over a word, the volume, the keyboard, the light pages, the sliders, the battery, the soft edges, what the page does as she looks, her word at the top, what one sees while an app is made, what stands over a finger in a text, where the words of a talk stand, the black she sits in on Home, and the word over the keys that a space writes. Each is one setting of the look (`fp.KEY`, `PARTS`), one form of it is on at a time, and the OS Store puts one on at once, with
 //! no Mac and no restart (apps/open/osstore/src/ships.rs). One can also try it, until the phone is locked.
 //!
 //! The store may not speak at the phone's top edge, and it may be closed when somebody answers there. Home speaks for it, and does what is
@@ -13,7 +13,10 @@ use crate::faceplate::look::{self, look};
 use crate::top::Say;
 
 /// Each part by its setting, and the form of it that is the phone's own.
-pub const PARTS: [(&str, &str); 7] = [("iconTheme", "rough"), ("control", "hill"), ("violet", "side"), ("side", "called"), ("textmenu", "black"), ("volume", "side"), ("keyboard", "own")];
+pub const PARTS: [(&str, &str); 18] = [("iconTheme", "rough"), ("control", "hill"), ("violet", "side"), ("side", "called"), ("textmenu", "black"), ("volume", "side"), ("keyboard", "own"), ("pages", "white"), ("sliders", "weight"), ("battery", "figure"), ("sees", "focus"), ("herword", "word"), ("work", "ring"), ("lens", "glass"), ("talk", "left"), ("osfront", "all"), ("button", "plain"), ("words", "plain")];
+
+/// What stands in the control center (`fp.controls`) is worn as those are, and Time Machine puts it back as it does those; but it is no one of several forms: whoever has the phone makes it. So it is none of the parts, and has no page in the store.
+pub const CONTROLS: &str = "controls";
 
 /// All of them that the look has a setting for.
 pub fn parts() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -33,12 +36,18 @@ pub struct Form {
 impl Form {
     /// None: the phone has no such part, or no such form of it.
     pub fn of(key: &str, value: &str) -> Option<Form> {
+        if key == CONTROLS {
+            return look::is_controls(value).then(|| Form { key: CONTROLS, value: for_good(value) });
+        }
         let key = parts().find(|p| p.0 == key)?.0;
         let value = look::OPTIONS.iter().find(|o| o.0 == key)?.1.iter().copied().find(|v| *v == value)?;
         Some(Form { key, value })
     }
     /// The one that is on.
     pub fn on(key: &str) -> Option<Form> {
+        if key == CONTROLS {
+            return Form::of(CONTROLS, &look::controls());
+        }
         parts().find(|p| p.0 == key).map(|p| Form { key: p.0, value: look().settings.get(p.0) })
     }
     pub fn put_on(&self) {
@@ -50,6 +59,18 @@ impl Form {
     fn read(line: &str) -> Option<Form> {
         line.split_once(' ').and_then(|(key, value)| Form::of(key, value))
     }
+}
+
+/// The same word for as long as this runs, each only once: there are as many as somebody has made arrangements.
+fn for_good(word: &str) -> &'static str {
+    static ALL: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(one) = all.iter().find(|w| **w == word) {
+        return one;
+    }
+    let one: &'static str = Box::leak(word.to_string().into_boxed_str());
+    all.push(one);
+    one
 }
 
 /// What the store left word of.

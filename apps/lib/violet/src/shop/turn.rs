@@ -1,8 +1,7 @@
 //! How one page follows another. It comes from the right and goes back to it, by a key or by a finger from the left edge
 //! (as Settings and Missions turn theirs; crate::faceplate::back has iOS's rules). Or it opens out of what was touched and goes
 //! back into it (the owner's canvas, companion/mac/taste/os-store/v11/book.js): a phone goes to its place on the page while the
-//! page comes up under it (`fade`, pics.rs `flying`), and any other box grows until it is the page (`Window`), out of a round key
-//! of the head too (`Window::key`). Or two stand side by side (`beside`). All of it is worked out from the pictures of the two pages, each drawn once, so a frame takes the same time
+//! page comes up under it (`fade`, pics.rs `flying`), and any other box grows until it is the page (`Window`). Or two stand side by side (`beside`). All of it is worked out from the pictures of the two pages, each drawn once, so a frame takes the same time
 //! whatever is on them. (A question is the whole system's: crate::faceplate::ask.)
 use super::{blend, parts::PILL, pics::Row};
 use crate::corner::{stretch, CURVE};
@@ -170,6 +169,32 @@ pub fn laid(c: &mut Canvas, was: &mut Vec<Color>, area: Rect, there: f32, draw: 
     c.reset_clip();
     give_back(c, was, area, 256 - of_256(there));
 }
+thread_local!(static WAS: std::cell::RefCell<Vec<Color>> = const { std::cell::RefCell::new(Vec::new()) });
+/// `thin` has the memory it needs for a phone two across, before anybody sees one come. (A phone of ours takes milliseconds to give out a megabyte, and would do so in the first picture of a movement.)
+pub fn warms() {
+    WAS.with_borrow_mut(|was| {
+        was.resize(360 * 840, 0);
+        was.clear();
+    });
+}
+/// The same for one of several that come onto a page: within what may be drawn on, and that stays so.
+pub fn thin(c: &mut Canvas, area: Rect, there: f32, draw: impl FnOnce(&mut Canvas)) {
+    let (clip, area) = (c.clip(), area.intersect(c.clip()).intersect(c.bounds()));
+    if there <= 0.0 || area.is_empty() {
+        return;
+    }
+    if there >= 1.0 {
+        return draw(c);
+    }
+    let mut was = WAS.take();
+    super::meter::composed(area, 3);
+    take(c, &mut was, area);
+    c.set_clip(area);
+    draw(c);
+    c.set_clip(clip);
+    give_back(c, &was, area, 256 - of_256(there));
+    WAS.set(was);
+}
 fn columns(area: Rect, y: i32) -> std::ops::Range<usize> {
     y as usize * crate::W + area.x0 as usize..y as usize * crate::W + area.x1 as usize
 }
@@ -245,16 +270,6 @@ impl Window {
             veil: VEIL * ramp(p, 0.0, 0.5),
             rim: 0.0,
         }
-    }
-    /// The page grows out of a round key of the head and goes back into it (companion/mac/taste/os-store/v20, 575). Nothing is carried along: what is on
-    /// the page comes in its own place, and the sign of the key stays in its own. So the key is drawn by whoever draws it at all other times: its sign over
-    /// this, `sign_of_key` of it to be seen, and `from` is the key as it stands in this moment. The page under it is drawn without it.
-    pub fn key(from: Origin, p: f32) -> Window {
-        Window { by: (0, 0), ground: crate::mix(from.fill, st::GROUND, ramp(p, 0.02, 0.24)), there: ramp(p, 0.34, 0.86), ghost: (from, 0.0), ..Window::page(from, p) }
-    }
-    /// How much of the sign of that key is to be seen.
-    pub fn sign_of_key(p: f32) -> f32 {
-        1.0 - ramp(p, 0.0, 0.16)
     }
     /// The same by version 12's law for shapes (companion/mac/taste/os-store/v12/open.js): its middle has a way of its own and goes
     /// ahead of its size, and half way there it is rounder than at both ends. What is on it comes by a time of its own: what was
@@ -507,25 +522,12 @@ mod tests {
             let mut under = flat(0xFFFFFFFF);
             under.round_rect(st::rect(at[0], at[1], at[2], at[3]), at[3] / 2.0 * SCALE, 0xFF000000);
             let from = Origin { at, corner: at[3] / 2.0, fill: 0xFF000000 };
-            for w in [Window::page(from, 0.0), Window::key(from, 0.0)] {
-                let mut c = flat(1);
-                w.draw(&mut c, &page, &under);
-                let off = c.px.iter().zip(under.px.iter()).map(|(a, b)| ((*a & 255) as i32 - (*b & 255) as i32).abs()).max().unwrap();
-                // (their edges are softened in two ways, that differ by a quarter of a pixel)
-                assert!(off <= 80, "{at:?}: {off}");
-            }
+            let mut c = flat(1);
+            Window::page(from, 0.0).draw(&mut c, &page, &under);
+            let off = c.px.iter().zip(under.px.iter()).map(|(a, b)| ((*a & 255) as i32 - (*b & 255) as i32).abs()).max().unwrap();
+            // (their edges are softened in two ways, that differ by a quarter of a pixel)
+            assert!(off <= 80, "{at:?}: {off}");
         }
-        // the page comes in its place out of a key, and nothing of the key goes with it
-        let from = Origin { at: [304.0, 36.0, 44.0, 44.0], corner: 22.0, fill: st::TILE };
-        let mut page = flat(0xFFFFFFFF);
-        page.fill(st::rect(200.0, 100.0, 40.0, 4.0), 0xFF000000);
-        let (mut c, under) = (flat(1), flat(0xFFFFFFFF));
-        let line = |c: &Canvas| (0..crate::H).filter(|y| c.px[y * crate::W + 2 * 220] & 255 < 200).collect::<Vec<_>>();
-        for p in [0.7, 0.8, 0.95, 1.0] {
-            Window::key(from, p).draw(&mut c, &page, &under);
-            assert_eq!(line(&c), (200..208).collect::<Vec<_>>(), "{p}");
-        }
-        assert_eq!([0.0, 0.08, 0.16, 0.5].map(Window::sign_of_key), [1.0, 0.5, 0.0, 0.0]);
     }
 
     /// A frame says all of what is to be seen, whatever the one before had there: also where the box ends within a pixel.

@@ -8,7 +8,8 @@
 //! part can be taken out of another, and the crayon's rough edge is that distance and a little noise.
 //!
 //! In the same way, and nowhere else, the phone has the letters of its marker ("letter/T", companion/mac/taste/os-store/sets/letter.mjs): what an application has for a sign that has none of its own
-//! (initial.rs). They are no set one can wear. Their edge is torn as a browser tears that of the marker's own signs (`torn`), so they are of one hand with those, in every size.
+//! (initial.rs). They are no set one can wear. They have one sure line, as the marker's own signs do (tools/smooth_signs.mjs), so they are of one hand with those, in every size: their edge is no longer torn, and the
+//! thin second line some of them have is left out. (28 December, the owner: "these just have too much rough edges that make them feel cheap".)
 use super::marks::inflate;
 use crate::canvas::{Canvas, Color};
 use std::cell::RefCell;
@@ -48,7 +49,8 @@ struct Part {
 struct Set {
     name: &'static str,
     wax: bool,
-    torn: bool,
+    /// The marker's own hand: its thin second lines are left out.
+    marker: bool,
     grade: f32,
     /// How far a point stands beside its place, over how much of the way that changes, and how far it goes when the sign moves.
     by: f32,
@@ -111,7 +113,7 @@ fn read(name: &'static str) -> Option<Set> {
     if inflate::into(data.get(22..22 + packed)?, &mut raw) != Some(long) {
         return None;
     }
-    let mut set = Set { name, wax: data[4] & 1 == 1, torn: data[4] & 2 == 2, grade: f32::from(data[5]) / 100.0, by: part(6)?, far: part(8)?.max(1.0), moves: part(10)?, signs: Vec::new() };
+    let mut set = Set { name, wax: data[4] & 1 == 1, marker: data[4] & 2 == 2, grade: f32::from(data[5]) / 100.0, by: part(6)?, far: part(8)?.max(1.0), moves: part(10)?, signs: Vec::new() };
     let mut i = 0;
     for _ in 0..count {
         let n = *raw.get(i)? as usize;
@@ -368,29 +370,27 @@ fn lay(set: &Set, parts: &[Part], most: f32, pose: Pose, side: f32) -> Mask {
     let long = |runs: &[Vec<[f32; 2]>]| runs.iter().flat_map(|r| r.windows(2)).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f32>();
     let share = if let Pose::Drawn(d) = pose { d as f32 / DRAWN as f32 } else { 1.0 };
     let some = |of: &dyn Fn(&Part) -> bool| if share < 1.0 { parts.iter().zip(&all).filter(|(p, _)| of(p)).map(|(_, r)| long(r)).sum::<f32>() * share } else { f32::MAX };
-    // (the thin line of a letter goes along with the thick one)
-    let mut left = some(&|p| !set.torn || p.width > THIN);
-    let mut thin = some(&|p| set.torn && p.width <= THIN);
+    let left_out = |p: &Part| set.marker && !p.fill && p.width <= THIN;
+    let mut left = some(&|p| !left_out(p));
     // the distance of each dot from the sign's edge, less than nothing inside it
     let mut whole = vec![f32::MAX; (n * n) as usize];
     let mut one = vec![f32::MAX; (n * n) as usize];
     for (part, runs) in parts.iter().zip(&all) {
-        let left = if set.torn && part.width <= THIN { &mut thin } else { &mut left };
-        if *left <= 0.0 {
+        if left <= 0.0 || left_out(part) {
             continue;
         }
         let half = if part.fill { 0.0 } else { part.width * grade * k / 2.0 };
         let (reach, mut area) = (half + 2.5, [n, n, 0, 0]);
         for w in runs.iter().flat_map(|r| r.windows(2).chain(r.chunks(1).filter(|_| r.len() == 1))) {
-            if *left <= 0.0 {
+            if left <= 0.0 {
                 break;
             }
             let (a, mut b) = (w[0], w[w.len() - 1]);
             let l = (b[0] - a[0]).hypot(b[1] - a[1]);
-            if !part.fill && l > *left {
-                b = [a[0] + (b[0] - a[0]) * *left / l, a[1] + (b[1] - a[1]) * *left / l];
+            if !part.fill && l > left {
+                b = [a[0] + (b[0] - a[0]) * left / l, a[1] + (b[1] - a[1]) * left / l];
             }
-            *left -= l;
+            left -= l;
             let ([ax, ay], [bx, by]) = (a.map(place), b.map(place));
             let (dx, dy) = (bx - ax, by - ay);
             let over = 1.0 / (dx * dx + dy * dy).max(1e-6);
@@ -435,9 +435,6 @@ fn lay(set: &Set, parts: &[Part], most: f32, pose: Pose, side: f32) -> Mask {
             }
         }
     }
-    if set.torn {
-        torn(&mut whole, n, edge, k);
-    }
     let mut mask = Mask { x: 0, y: 0, w: 0, h: 0, cover: Vec::new() };
     let mut area = [n, n, 0, 0];
     let seed = 30 + moved as i32;
@@ -474,37 +471,6 @@ fn lay(set: &Set, parts: &[Part], most: f32, pose: Pose, side: f32) -> Mask {
 
 /// The second line of a letter is no thicker than this.
 const THIN: f32 = 3.0;
-/// How far the edge of the marker's lines is torn at the most, and how fast that changes along it (of the field of 100): v6.html's `paint`.
-const TORN: f32 = 3.8;
-const TEARS: f32 = 0.11;
-/// Noise that is nothing at every whole place and leans another way at each of them: so it roughens an edge, and never bends what it is laid on as smooth waves would (kit.mjs `noise` does).
-fn leaning(x: f32, y: f32, seed: i32) -> f32 {
-    let lean = |i: i32, j: i32| {
-        let h = i.wrapping_mul(374_761_393).wrapping_add(j.wrapping_mul(668_265_263)).wrapping_add(seed.wrapping_mul(1_274_126_177));
-        let h = (h ^ ((h as u32) >> 13) as i32).wrapping_mul(1_103_515_245);
-        let (s, c) = ((h as u32 ^ ((h as u32) >> 16)) as f32 / 4_294_967_296.0 * std::f32::consts::TAU).sin_cos();
-        (x - i as f32) * c + (y - j as f32) * s
-    };
-    let (i, j) = (x.floor() as i32, y.floor() as i32);
-    let ease = |t: f32| t * t * (3.0 - 2.0 * t);
-    let (u, v) = (ease(x - i as f32), ease(y - j as f32));
-    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    mix(mix(lean(i, j), lean(i + 1, j), u), mix(lean(i, j + 1), lean(i + 1, j + 1), u), v)
-}
-/// The edge of what is laid down here, torn: each dot of the glass looks for the line a little beside its place, always the same way at the same place. (So a browser does it for the marker's own
-/// signs: turbulence, and a map that displaces by it. It takes whole dots, and that is what makes the edge rough and not only wavy.)
-fn torn(whole: &mut [f32], n: i32, edge: i32, k: f32) {
-    let was = whole.to_vec();
-    for y in 0..n {
-        for x in 0..n {
-            let (u, v) = ((x - edge) as f32 / k * TEARS + 11.0, (y - edge) as f32 / k * TEARS + 23.0);
-            let by = |seed| (TORN * k * 0.5 * (leaning(u, v, seed) + 0.5 * leaning(2.0 * u, 2.0 * v, seed + 9))).round() as i32;
-            let (px, py) = (x + by(71), y + by(83));
-            whole[(y * n + x) as usize] = if (0..n).contains(&px) && (0..n).contains(&py) { was[(py * n + px) as usize] } else { f32::MAX };
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

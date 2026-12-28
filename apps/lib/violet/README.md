@@ -49,7 +49,7 @@ again there, whatever it was broken into.
 brings what is taken into her field. An application without `.clip`, and every one that was built for the phone with the agent, keeps what is copied
 to itself; one without the others is made `without_ring()` (`Take::violet`). What was copied from the menu says so itself (a light runs through it, and a soft
 tick is felt); the top edge is silent then. A key that copies what nobody sees, a link or a whole answer, calls `clip::copy`, and there the top edge says it.
-The menu is black, or like smoke for whoever has that from the OS Store (`fp.textmenu`): no application has to know.
+The menu is black, dark grey on a dark page, or like smoke for whoever has that from the OS Store (`fp.textmenu`): no application has to know.
 
 What it costs: a finger that moves measures the one line it is in, once; no line is set again for it (`cargo test -p violet select`). All that is laid over a page takes
 0.03 to 0.2 ms a picture on a Mac while it moves, 10 to 15 times that on a phone (`how_long_a_picture_takes`).

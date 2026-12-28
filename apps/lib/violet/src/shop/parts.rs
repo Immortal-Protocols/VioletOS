@@ -352,7 +352,22 @@ pub fn disc(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: Pressed, dark:
     cv.circle(cx * SCALE, cy * SCALE, r * SCALE, st::pressed_fill(rest, down, pressed.tone));
     // (of quarter points only: each size of a sign is worked out once and kept. A dot is as large as its line is thick)
     let side = (20.0 * pressed.scale(44.0, 44.0) * 4.0).round() / 4.0;
-    icon_about(cv, name, [cx, cy], side, if name == "more" { 3.0 } else { 1.6 }, ink);
+    let [dx, dy] = beside(name).map(|by| by * side / 24.0);
+    icon_about(cv, name, [cx + dx, cy + dy], side, if name == "more" { 3.0 } else { 1.6 }, ink);
+}
+/// How far a sign has to go, on its field of 24, for its middle to be in the middle of a round key. (28 December, the owner of the two keys at the head of a note: "right side padding on the delete, not left side edge padding on the back
+/// circle return button is not good". Both stand 12 from the glass's edge; but the arrow was drawn more than half a point to the left in its own.)
+fn beside(name: &str) -> [f32; 2] {
+    thread_local!(static BESIDE: RefCell<Vec<(String, [f32; 2])>> = const { RefCell::new(Vec::new()) });
+    BESIDE.with_borrow_mut(|all| {
+        if let Some(b) = all.iter().find(|b| b.0 == name) {
+            return b.1;
+        }
+        let ends = runs(name).into_iter().flatten().fold([24.0f32, 24.0, 0.0, 0.0], |e, (x, y)| [e[0].min(x), e[1].min(y), e[2].max(x), e[3].max(y)]);
+        let by = if ends[0] > ends[2] { [0.0; 2] } else { [12.0 - (ends[0] + ends[2]) / 2.0, 12.0 - (ends[1] + ends[3]) / 2.0] };
+        all.push((name.into(), by));
+        by
+    })
 }
 
 /// The words in a capsule begin where its straight line does: half its height from its end (docs/design/os-store/v22.md, "Containers").
@@ -366,6 +381,13 @@ pub fn pill(cv: &mut Canvas, f: &Typography, right: f32, y: f32, word: &str, pre
     cv.round_rect(st::rect(x, top, wide, high), high / 2.0 * SCALE, st::pressed_fill(PILL, PILL_DOWN, pressed.tone));
     f.label(cv, body(), word, right - w + PILL_IN, y + 10.0, INK);
     w
+}
+/// The same where it is the one thing to do: black, and white in the dark.
+pub fn pill_black(cv: &mut Canvas, f: &Typography, right: f32, y: f32, word: &str, pressed: Pressed) {
+    let (w, look) = (pill_width(f, word), Look::DARK);
+    let (x, top, wide, high) = pressed.rect(right - w, y, w, 40.0);
+    cv.round_rect(st::rect(x, top, wide, high), high / 2.0 * SCALE, st::pressed_fill(look.rest, look.down, pressed.tone));
+    f.label(cv, body(), word, right - w + PILL_IN, y + 10.0, look.ink);
 }
 pub fn pill_width(f: &Typography, word: &str) -> f32 {
     (f.width(body(), word) * SCALE).round() / SCALE + 2.0 * PILL_IN
@@ -452,14 +474,9 @@ impl There {
     }
 }
 
-/// How large a key's sign is, Violet's ring in one, and how far before the word they end: half of what the words are high, as in every key that is lower (v22.md, "Containers", 4).
+/// How large a key's sign is, and how far before the word it ends: half of what the words are high, as in every key that is lower (v22.md, "Containers", 4). Violet's ring has its own measures: ring.rs `in_key`.
 const SIGN: f32 = 22.0;
-const RING: f32 = 22.0;
 const APART: f32 = 8.0;
-/// The middle of a key's small letters, from its top: there the middle of the ring is.
-const SMALL_LETTERS: f32 = 33.0;
-/// (`ring::draw` counts its box: so large it is for a ring of 22.)
-const RING_BOX: f32 = 29.3;
 /// The first letter of a word begins so far inside its own box.
 const LETTER: f32 = 1.0;
 /// The line box of what a key says, from its top.
@@ -467,12 +484,15 @@ const LINE: f32 = 21.5;
 
 /// Where what a key says begins, and how much of it is the sign before the word: both together stand in its middle.
 fn begins(f: &Typography, [x, _, w]: [f32; 3], says: &Says) -> (f32, f32) {
-    let ahead = if says.ring { RING + APART - LETTER } else if says.icon.is_empty() { 0.0 } else { SIGN + APART - LETTER };
+    if says.ring {
+        return (ring::in_key(x, w, f.width(key_style(), &says.word)).1 - ring::KEY_AHEAD, ring::KEY_AHEAD);
+    }
+    let ahead = if says.icon.is_empty() { 0.0 } else { SIGN + APART - LETTER };
     (((x + (w - f.width(key_style(), &says.word) - ahead) / 2.0) * SCALE).round() / SCALE, ahead)
 }
 /// The middle of Violet's ring in a key at (x, y), `w` wide, that says `word`; and how large the box is that it moves in.
 pub fn ring_at(f: &Typography, at: [f32; 3], word: &str) -> (f32, f32, f32) {
-    (begins(f, at, &Says::violet(word)).0 + RING / 2.0, at[1] + SMALL_LETTERS, RING_BOX)
+    (begins(f, at, &Says::violet(word)).0 + ring::KEY_WIDE / 2.0, at[1] + st::KEY_H / 2.0, ring::KEY_BOX)
 }
 
 /// A key, 63 high; `corner` st::FOOT_CORNER on a page and at its foot, st::POP_KEY_CORNER in a pop-up.
@@ -494,7 +514,7 @@ pub fn key_words(cv: &mut Canvas, f: &Typography, at: [f32; 3], says: &Says, ink
     let y = at[1];
     if there == There::WHOLE {
         if says.ring {
-            ring::draw(cv, left + RING / 2.0, y + SMALL_LETTERS, RING_BOX, ring::Mode::Hand, t, ink);
+            ring::draw_in_key(cv, left + ring::KEY_WIDE / 2.0, y + st::KEY_H / 2.0, t, ink);
         } else if ahead > 0.0 {
             icon(cv, says.icon, left, y + (st::KEY_H - SIGN) / 2.0, SIGN, 1.6, ink);
         }
@@ -502,11 +522,11 @@ pub fn key_words(cv: &mut Canvas, f: &Typography, at: [f32; 3], says: &Says, ink
     }
     // each part by itself, out of focus and about its own middle, one picture drawn out to its size
     if ahead > 0.0 {
-        let whole = if says.ring { RING } else { SIGN };
-        let (cx, cy) = (left + whole / 2.0, y + if says.ring { SMALL_LETTERS } else { st::KEY_H / 2.0 });
-        focus::soft_sized(cv, st::rect(cx - RING_BOX, cy - RING_BOX, 2.0 * RING_BOX, 2.0 * RING_BOX), (there.blur, there.size), there.seen, ink, |own, dx, dy| {
+        const ROOM: f32 = 28.0;
+        let (cx, cy) = (left + if says.ring { ring::KEY_WIDE } else { SIGN } / 2.0, y + st::KEY_H / 2.0);
+        focus::soft_sized(cv, st::rect(cx - ROOM, cy - ROOM, 2.0 * ROOM, 2.0 * ROOM), (there.blur, there.size), there.seen, ink, |own, dx, dy| {
             let (cx, cy) = (cx + dx as f32 / SCALE, cy + dy as f32 / SCALE);
-            if says.ring { ring::draw(own, cx, cy, RING_BOX, ring::Mode::Hand, t, 0xFFFFFFFF) } else { icon(own, says.icon, cx - SIGN / 2.0, cy - SIGN / 2.0, SIGN, 1.6, 0xFFFFFFFF) }
+            if says.ring { ring::draw_in_key(own, cx, cy, t, 0xFFFFFFFF) } else { icon(own, says.icon, cx - SIGN / 2.0, cy - SIGN / 2.0, SIGN, 1.6, 0xFFFFFFFF) }
         });
     }
     let wide = f.width(style, &says.word);
@@ -692,58 +712,6 @@ pub fn tree_height(rows: usize) -> f32 {
     2.0 * BRANCH_IN + BRANCH_H * rows as f32
 }
 
-/// The noise SVG's feTurbulence makes (its reference algorithm), so that the marker's line is torn as on the canvas.
-struct Noise {
-    at: Vec<usize>,
-    lean: Vec<[(f32, f32); 2]>,
-}
-impl Noise {
-    fn new(seed: i64) -> Noise {
-        const N: usize = 256;
-        let mut s = seed.max(1);
-        let mut next = move || {
-            s = 16807 * (s % 127_773) - 2836 * (s / 127_773);
-            if s <= 0 {
-                s += 2_147_483_647;
-            }
-            s as usize
-        };
-        let mut lean = vec![[(0.0f32, 0.0f32); 2]; N];
-        for k in 0..4 {
-            for l in lean.iter_mut() {
-                let mut one = || (next() % (2 * N)) as f32 / N as f32 - 1.0;
-                let (a, b) = (one(), one());
-                let long = a.hypot(b).max(1e-6);
-                if k < 2 {
-                    l[k] = (a / long, b / long);
-                }
-            }
-        }
-        let mut at: Vec<usize> = (0..N).collect();
-        for i in (1..N).rev() {
-            at.swap(i, next() % N);
-        }
-        at.extend_from_within(0..);
-        lean.extend_from_within(0..);
-        Noise { at, lean }
-    }
-    fn one(&self, channel: usize, x: f32, y: f32) -> f32 {
-        let (x, y) = (x + 4096.0, y + 4096.0);
-        let (bx, by, rx, ry) = (x as usize & 255, y as usize & 255, x.fract(), y.fract());
-        let (i, j) = (self.at[bx], self.at[bx + 1]);
-        let dot = |corner: usize, rx: f32, ry: f32| self.lean[self.at[corner]][channel].0 * rx + self.lean[self.at[corner]][channel].1 * ry;
-        let ease = |t: f32| t * t * (3.0 - 2.0 * t);
-        let (sx, sy) = (ease(rx), ease(ry));
-        let above = dot(i + by, rx, ry) + sx * (dot(j + by, rx - 1.0, ry) - dot(i + by, rx, ry));
-        let below = dot(i + by + 1, rx, ry - 1.0) + sx * (dot(j + by + 1, rx - 1.0, ry - 1.0) - dot(i + by + 1, rx, ry - 1.0));
-        above + sy * (below - above)
-    }
-    /// Two octaves of it, from -0.5 to 0.5.
-    fn two(&self, channel: usize, x: f32, y: f32) -> f32 {
-        ((self.one(channel, x, y) + self.one(channel, 2.0 * x, 2.0 * y) / 2.0) / 2.0).clamp(-0.5, 0.5)
-    }
-}
-
 /// How large the dot is that stands for a change, its line round it and all.
 const DOT: f32 = 7.0;
 
@@ -775,7 +743,7 @@ fn branches(deep: &[u8]) -> Shape {
         dots.push(([30.0, 48.0, 78.0][d.min(2) as usize], line(i)));
     }
     let (w, h) = ((90.0 * SCALE) as usize, (BRANCH_H * deep.len() as f32 * SCALE) as usize);
-    let (mut cover, noise) = (vec![0u8; w * h], Noise::new(7));
+    let mut cover = vec![0u8; w * h];
     // (only near a line or a dot is there anything: the rest is not asked)
     let mut near = |x0: f32, y0: f32, x1: f32, y1: f32| {
         let room = |v: f32, most: usize| ((v * SCALE).max(0.0) as usize).min(most);
@@ -785,10 +753,8 @@ fn branches(deep: &[u8]) -> Shape {
                     continue;
                 }
                 let (x, y) = ((px as f32 + 0.5) / SCALE, (py as f32 + 0.5) / SCALE);
-                // (as the browser tears it: so many times on a pixel of the screen, and so far)
-                let (sx, sy) = (x + 1.6 * noise.two(0, x * 0.32, y * 0.32), y + 1.6 * noise.two(1, x * 0.32, y * 0.32));
-                let dot = dots.iter().map(|d| (sx - d.0).hypot(sy - d.1) - DOT).fold(f32::MAX, f32::min);
-                let far = dot.min(from_lines(&lines, sx, sy) - 1.5);
+                let dot = dots.iter().map(|d| (x - d.0).hypot(y - d.1) - DOT).fold(f32::MAX, f32::min);
+                let far = dot.min(from_lines(&lines, x, y) - 1.5);
                 cover[py * w + px] = ((0.5 - far * SCALE).clamp(0.0, 1.0) * 255.0) as u8;
             }
         }
@@ -908,33 +874,59 @@ mod tests {
         [x0, y0, x1, y1].map(|v| v as f32 / SCALE)
     }
 
-    /// (the owner, 25 December: "spacing of ring and mod text doesn't feel right and it should say mod with violet")
+    /// (the owner, 25 December: "spacing of ring and mod text doesn't feel right and it should say mod with violet"; 28 December, of "Make a new app" and "Add a setting": "why so bad padding between the ring and text") In the
+    /// picture: from the ring, as one sees it, to the word it is as far as from any other sign of a key to its word; both together stand in the middle of the key; and the ring stands on the middle of its height, as every sign does.
+    /// `RING_KEYS=DIR` writes the keys.
     #[test]
     fn the_ring_and_its_words_stand_together_in_the_middle_of_a_key() {
         let _look = fp::look::hold_worn();
         let f = Typography::load();
-        for (x, w) in [(8.0f32, 344.0f32), (88.0, 264.0)] {
-            let mut cv = Canvas::new(crate::W, crate::H);
-            let at = [x, 300.0, w];
-            let (cx, cy, _) = ring_at(&f, at, "Mod with Violet");
-            // (the light in it goes round: all of the ring is seen over one turn of 2.6 s)
-            let mut ring = [f32::MAX, f32::MAX, 0.0, 0.0];
-            for turn in 0..13 {
-                cv.fill(cv.bounds(), st::KEY);
-                key(&mut cv, &f, at, st::FOOT_CORNER, &Says::violet("Mod with Violet"), Look::DARK, Pressed::default(), turn as f64 * 0.2);
-                let now = lit(&cv, st::rect(cx - 15.0, cy - 15.0, 29.0, 30.0), st::KEY, 90);
-                ring = [ring[0].min(now[0]), ring[1].min(now[1]), ring[2].max(now[2]), ring[3].max(now[3])];
+        let all = [Says::violet("Make a new app"), Says::violet("Add a setting"), Says::violet("Build with Violet"), Says::violet("Mod with Violet"), Says::icon("New note", "plus"), Says::icon("Install", "get"), Says::icon("Restart", "check")];
+        let mut cv = Canvas::new(crate::W, 160 * all.len());
+        let mut apart = Vec::new();
+        for (n, says) in all.iter().enumerate() {
+            for (x, w) in [(88.0f32, 264.0f32), (8.0, 344.0)] {
+                let y = 8.0 + 80.0 * n as f32;
+                let at = [x, y, w];
+                let (left, ahead) = begins(&f, at, says);
+                cv.fill(st::rect(0.0, y - 8.0, 360.0, 80.0), 0xFFFF_FFFF);
+                // (its dust goes round: how much there is in each column and row over some turns)
+                let area = st::rect(left - 4.0, y + 8.0, ahead + 1.0, 46.0);
+                let (mut columns, mut rows) = (vec![0u32; area.width() as usize], vec![0u32; area.height() as usize]);
+                for turn in 0..24 {
+                    key(&mut cv, &f, at, st::FOOT_CORNER, says, Look::DARK, Pressed::default(), turn as f64 * 0.7);
+                    for py in area.y0..area.y1 {
+                        for px in area.x0..area.x1 {
+                            let light = cv.get(px, py) & 255;
+                            columns[(px - area.x0) as usize] += light;
+                            rows[(py - area.y0) as usize] += light;
+                        }
+                    }
+                }
+                // (where a side of it is seen: what is a tenth as strong as its strongest there, and not the last grain that strays)
+                let ends = |of: &[u32], from: i32| {
+                    let most = *of.iter().max().unwrap();
+                    let seen = |v: &u32| *v * 10 > most;
+                    ((from + of.iter().position(seen).unwrap() as i32) as f32 / SCALE, (from + of.iter().rposition(seen).unwrap() as i32 + 1) as f32 / SCALE)
+                };
+                let (across, down) = (ends(&columns, area.x0), ends(&rows, area.y0));
+                let words = inked(&cv, st::rect(left + ahead - 1.0, y + 6.0, f.width(key_style(), &says.word) + 4.0, 50.0), st::KEY);
+                let (gap, before, after) = (words[0] - across.1, across.0 - x, x + w - words[2]);
+                eprintln!("{:<18} sign {:.1} by {:.1}, {gap:.1} to the word, {before:.1} before and {after:.1} after both, middle {:.2} of {:.2}", says.word, across.1 - across.0, down.1 - down.0, (down.0 + down.1) / 2.0 - y, st::KEY_H / 2.0);
+                apart.push(gap);
+                if says.ring {
+                    assert!((across.1 - across.0 - ring::KEY_WIDE).abs() <= 1.5 && (down.1 - down.0 - ring::KEY_WIDE).abs() <= 1.5, "as wide as it is counted: {across:?} {down:?}");
+                    assert!((before - after).abs() <= 1.5, "{}: both in its middle: {before} and {after}", says.word);
+                    assert!(((down.0 + down.1) / 2.0 - y - st::KEY_H / 2.0).abs() <= 0.5, "on the middle of the key: {down:?}");
+                }
             }
-            assert!((ring[2] - ring[0] - RING).abs() <= 2.0 && (ring[3] - ring[1] - RING).abs() <= 2.0, "22 across: {ring:?}");
-            let words = inked(&cv, st::rect(cx + 15.0, 304.0, 200.0, 55.0), st::KEY);
-            assert!((words[0] - ring[2] - APART).abs() <= 1.75, "8 between them: {ring:?} {words:?}");
-            assert!(((ring[0] + words[2]) / 2.0 - (x + w / 2.0)).abs() <= 1.0, "both in its middle: {ring:?} {words:?}");
-            // the small letters alone: an x, set where the words are set
-            let mut small = Canvas::new(crate::W, crate::H);
-            small.fill(small.bounds(), st::KEY);
-            f.label(&mut small, key_style(), "x", 100.0, 300.0 + 21.5, 0xFFFFFFFF);
-            let x = inked(&small, st::rect(90.0, 304.0, 40.0, 55.0), st::KEY);
-            assert!(((ring[1] + ring[3]) / 2.0 - (x[1] + x[3]) / 2.0).abs() <= 0.75, "on the middle of the small letters: ring {ring:?}, x {x:?}");
+        }
+        let (least, most) = apart.iter().fold((f32::MAX, 0f32), |e, g| (e.0.min(*g), e.1.max(*g)));
+        assert!(most - least <= 1.5, "the same from every sign to its word: {apart:?}");
+        if let Ok(dir) = std::env::var("RING_KEYS") {
+            let mut out = format!("P6\n{} {}\n255\n", cv.w, cv.h).into_bytes();
+            out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            std::fs::write(format!("{dir}/keys.ppm"), out).unwrap();
         }
     }
 

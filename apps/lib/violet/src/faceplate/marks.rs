@@ -13,6 +13,9 @@
 //! the ink is laid with it here. The strokes stay for any other size. When a frame shows is `at`: the
 //! design's own play (src/components/dots.js `play`, `_rested`) as a function of time.
 //!
+//! (28 Dec, the owner: "I like hand-drawn icons, scribbly, but these just have too much rough edges that make them feel cheap") The same drawings, frame for frame, with a sure line: tools/smooth_signs.mjs
+//! draws all of these files again from the lines themselves, without the browser's torn edge and without the thin second line that left notches.
+//!
 //! (25 Dec) An icon set somebody put on (sets.rs) takes the place of all of these: whoever asks here for a sign gets it from that set.
 use super::sets;
 use crate::canvas::{Canvas, Color};
@@ -139,10 +142,13 @@ pub fn strokes(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: 
         let d = &m.data[start..end];
         let k = side / 100.0;
         let rd16 = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]) as usize;
-        let (strokes, dots) = (rd16(0), rd16(2));
+        // (all of it is worked out as what it covers, in a box with room round it, and laid down once: so nothing is darker where two pieces of a line meet)
+        let room = (side * 0.2).ceil();
+        let (left, top, w) = ((x - room).floor(), (y - room).floor(), (side + 2.0 * room).ceil() as usize + 1);
+        let mut cover = vec![0u8; w * w];
         let mut i = 4;
-        for _ in 0..strokes {
-            let w = (d[i] as f32 / 10.0 * k).max(1.0);
+        for _ in 0..rd16(0) {
+            let wide = (d[i] as f32 / 10.0 * k).max(1.0);
             let pts = rd16(i + 1);
             i += 3;
             if pts == 0 {
@@ -152,7 +158,8 @@ pub fn strokes(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: 
             // where it is)
             let (mut qx, mut qy) = (d[i], d[i + 1]);
             i += 2;
-            let mut last = (x + coord(qx) * k, y + coord(qy) * k);
+            let at = |qx: u8, qy: u8| (x + coord(qx) * k - left, y + coord(qy) * k - top);
+            let mut line = vec![at(qx, qy)];
             for _ in 1..pts {
                 if d[i] == 0x80 {
                     (qx, qy) = (d[i + 2], d[i + 3]);
@@ -161,14 +168,31 @@ pub fn strokes(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: 
                     (qx, qy) = (qx.wrapping_add(d[i]), qy.wrapping_add(d[i + 1]));
                     i += 2;
                 }
-                let p = (x + coord(qx) * k, y + coord(qy) * k);
-                cv.line(last.0, last.1, p.0, p.1, w, color);
-                last = p;
+                line.push(at(qx, qy));
             }
+            // from the middle of one piece to the middle of the next in a bend about the point between them; a point that is there twice is a corner
+            let mid = |a: (f32, f32), b: (f32, f32)| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            let mut from = line[0];
+            let mut piece = |to: (f32, f32)| {
+                super::flower::stroke(&mut cover, w, from, to, wide / 2.0);
+                from = to;
+            };
+            for p in line.windows(3) {
+                let (a, b, c) = (mid(p[0], p[1]), p[1], mid(p[1], p[2]));
+                piece(a);
+                for t in [0.25f32, 0.5, 0.75] {
+                    let (u, v, s) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t);
+                    piece((a.0 * u + b.0 * v + c.0 * s, a.1 * u + b.1 * v + c.1 * s));
+                }
+                piece(c);
+            }
+            piece(line[line.len() - 1]);
+        }
+        for (row, line) in cover.chunks_exact(w).enumerate() {
+            cv.blend_row(left as i32, top as i32 + row as i32, line, color);
         }
         // (9 Dec) a picture's dots are not drawn: in the page every <circle> of an <fp-dots> is scaled
         // to 0 by its own styles, so the browser never shows them
-        let _ = (dots, i);
         true
     })
 }
@@ -754,6 +778,37 @@ fn unit(name: &str, pair: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    /// (28 December, the owner, of the marker's signs: "too much rough edges that make them feel cheap") The line of a sign has a smooth rim: hardly a dot of it differs from what lies round it. As it was, torn, a quarter of its
+    /// rim did. In the sizes there are pixels for, in one that is drawn from the lines, and the letter an application without a sign has.
+    #[test]
+    fn the_line_of_a_sign_is_sure() {
+        let _look = crate::faceplate::look::hold_worn();
+        crate::faceplate::look::wear(crate::faceplate::look::settings_from(&[("form", "studio"), ("theme", "studio"), ("iconTheme", "rough")]));
+        let rough = |name: &str, side: f32| {
+            let n = side as usize + 40;
+            let mut cv = crate::Canvas::new(n, n);
+            cv.px.fill(0xFFFF_FFFF);
+            assert!(super::draw(&mut cv, name, 0, 20.0, 20.0, side, 0xFF00_0000), "{name} at {side}");
+            let dark = |x: usize, y: usize| cv.px[y * n + x] & 0xff < 128;
+            let near: Vec<(i32, i32)> = (-3i32..4).flat_map(|x| (-3i32..4).map(move |y| (x, y))).filter(|(x, y)| x * x + y * y <= 10).collect();
+            let (mut rim, mut off) = (0, 0);
+            for y in 3..n - 3 {
+                for x in 3..n - 3 {
+                    let round = near.iter().filter(|(dx, dy)| dark((x as i32 + dx) as usize, (y as i32 + dy) as usize)).count() * 2 > near.len();
+                    off += usize::from(round != dark(x, y));
+                    rim += usize::from(dark(x, y) && !(dark(x - 1, y) && dark(x + 1, y) && dark(x, y - 1) && dark(x, y + 1)));
+                }
+            }
+            off as f32 / rim as f32
+        };
+        for (names, side) in [(&["music", "pixels", "messages", "camera", "clock", "maps", "calendar", "meld", "missions", "browser"][..], 96.0), (&["music", "pixels", "messages", "camera", "clock", "maps", "calendar", "meld", "missions", "browser"], 80.0), (&["system", "home", "lock", "ripple", "smile", "star", "sheet", "look", "book", "bell"], 76.0), (&["letter/A", "letter/O", "letter/S", "letter/T", "letter/M"], 96.0)] {
+            let all: Vec<f32> = names.iter().map(|n| rough(n, side)).collect();
+            let mean = all.iter().sum::<f32>() / all.len() as f32;
+            eprintln!("rim at {side}: {mean:.3} {all:.2?}");
+            assert!(mean < 0.17, "{side}: {mean} {names:?} {all:?}");
+        }
+    }
+
     use super::*;
 
     /// A die is read by its dots: there are five of them in every set, at every size it is drawn in. (In the design they were circles, which its styles scale to nothing, and it was an empty

@@ -22,7 +22,6 @@ pub mod parts;
 pub mod scroll;
 pub mod semantics;
 pub mod slider;
-pub mod soft;
 pub mod spring;
 /// (8 Dec) Studio's parts: the page, rows, keys, the places at the foot, the search field, figures.
 pub mod studio;
@@ -43,6 +42,7 @@ pub mod afar;
 pub mod glint;
 /// What lies over words: smoke by day, a little lighter than black at night, and the lens.
 pub mod glass;
+mod small;
 /// What a key does under a finger.
 pub mod touch;
 /// The same for a small round key: its rim flows to the finger.
@@ -53,10 +53,12 @@ pub mod words;
 pub mod initial;
 /// What one sees while Violet makes something: her own dots put it together.
 pub mod made;
-/// The flower that grows while Violet builds an app.
-pub mod flower;
+/// The hand-drawn flower one sees while Violet makes an app, for whoever has it from the OS Store. Nobody draws it but `made`, which knows whether.
+mod flower;
 /// An application leads to Violet, who comes out of what was touched.
 pub mod leads;
+/// Wi-Fi and the bolt, as they stand in the line at the top and everywhere else.
+pub mod line;
 /// A black liquid that branches, joins and parts.
 pub mod branch;
 /// Violet's ring, in all its states.
@@ -940,6 +942,9 @@ pub fn icon(canvas: &mut Canvas, name: &str, x: f32, y: f32, side: f32, color: C
         return;
     }
     let settings = &look().settings;
+    if name == "wifi" && settings.is("icons", "line") {
+        return line::wifi_in(canvas, x, y, side, color, line::Wifi::On(3));
+    }
     if art::SOLID.contains(&name) || (settings.is("icons", "line") && !lines(name).is_empty()) {
         drawing(canvas, lines(name), x, y, side, stroke(side), color);
         return;

@@ -3,6 +3,8 @@
 use super::arrival::{Arrival, Focus};
 use super::parts::{self as p, Says, FAINT, IN, INK, SOFT, SOFT_TILE, TW, TX, W, X};
 use super::pics::{self, Picture};
+use super::sift::Sift;
+use super::turn;
 use super::versions;
 use crate::{
     faceplate::{self as fp, edges, glint, studio as st, touch::Pressed, Typography, SCALE},
@@ -52,6 +54,16 @@ pub fn small(f: &Typography, name: &str, second: &str) -> [String; 2] {
     let room = !name.contains('\n') && f.width(p::body(), second) <= under(THREE);
     [name, if room { second.into() } else { String::new() }]
 }
+
+/// The name under one of three that is on the phone: with a check before it, which `under` draws. Both may reach a little into the room beside the phone, before the name takes a second line for that.
+pub fn checked(f: &Typography, name: &str) -> String {
+    let check = CHECK[0] + CHECK[1];
+    let name = if f.width(p::body(), name) + check <= under(THREE) + 8.0 { name.into() } else { whole(f, name, THREE - check) };
+    format!("{CHECKED}{name}")
+}
+/// What such a name begins with; how large the check is, and how far before the name it stands.
+const CHECKED: char = '\u{2713}';
+const CHECK: [f32; 2] = [14.0, 4.0];
 
 /// What ends a row.
 pub enum Trail<H> {
@@ -130,14 +142,13 @@ pub struct Page<H, O> {
     pub back: bool,
     /// The way back is a cross: what was changed here is not kept.
     pub close: bool,
-    /// The round keys go with what scrolls (the page of one thing); else it scrolls under them.
+    /// All that stands at its head goes with what scrolls, the round keys too, and is there again at the top; else it scrolls under them. (Until version 26 a head could also come back over the page as soon as one
+    /// scrolled up. The owner, 28 December: "it comes down but not the way I wanted and also I dont really like that either".)
     pub along: bool,
     /// How far down the page's head reaches: what floats in it stays there (`stays`); 0: nothing does.
     pub fixed: f32,
-    /// All of that head, its name too, goes away with what scrolls and comes back with it (head.rs), and so much of it is out of sight. None: it stands.
-    pub goes: Option<f32>,
-    /// Something stands at its head, or did as this was drawn, that is not the page's own, and ends here.
-    pub stands: f32,
+    /// It is a part of a picture that is put together, and goes out of sight only with that: no soft edges of its own.
+    pub bare: bool,
     pub places: bool,
     /// The page's key stands at the screen's foot, over what scrolls.
     pub foot: Option<(El<H, O>, Option<H>)>,
@@ -169,45 +180,31 @@ pub const FOOT_KEY: f32 = 800.0 - st::FOOT_BOTTOM - st::KEY_H;
 impl<H, O> Page<H, O> {
     /// It belongs to the page's head, which ends at `fixed`: it is where it is while the page runs away under it. Bare words, the page's
     /// name and the line under it, are the page's and go with it (the owner, 25 December: "the top white edge is bad … I want
-    /// free flow"): nothing is laid over what scrolls, and nothing white round what floats. In a head that itself goes and comes back they belong to that.
+    /// free flow"): nothing is laid over what scrolls, and nothing white round what floats.
     fn stays(&self, put: &Put<H, O>) -> bool {
-        put.y + put.h <= self.fixed && (matches!(put.el, El::Disc(_) | El::Search(_)) || self.goes.is_some() && matches!(put.el, El::Title(_) | El::Centre(..)))
-    }
-    /// How far over its place the head stands.
-    fn up(&self) -> f32 {
-        self.goes.unwrap_or(0.0)
+        put.y + put.h <= self.fixed && matches!(put.el, El::Disc(_) | El::Search(_))
     }
     /// How far the round keys are up with a page that is scrolled by `off`.
     fn keys_up(&self, off: f32) -> f32 {
-        if self.along { off } else { self.up() }
+        if self.along { off } else { 0.0 }
     }
     /// How far down the head reaches as it stands now, with all that is in it.
     fn low(&self) -> f32 {
         let keys = if self.along || !(self.back || self.right.is_some() || self.word.is_some()) { 0.0 } else { p::DISC_Y + 44.0 };
-        self.put.iter().filter(|q| self.stays(q)).map(|q| q.y + q.h).fold(keys, f32::max) - self.up()
-    }
-    /// Its head is on its way: a part of it is out of sight and a part is not. (What is drawn anew then is all of the page: the two soft edges lie on each other.)
-    pub fn half_gone(&self) -> bool {
-        self.up() != 0.0 && self.low() > 0.0
-    }
-    /// The rows of the glass (device pixels) in which its head goes out of sight under the line of the time, as what scrolls does. None: nothing of it is so far up.
-    fn under_the_time(&self) -> Option<[i32; 2]> {
-        let own = self.put.iter().filter(|q| self.stays(q)).map(|q| [q.y, q.y + q.h]);
-        let keys = (self.back || self.right.is_some() || self.word.is_some()).then_some([p::DISC_Y, p::DISC_Y + 44.0]);
-        let (up, low) = (self.up(), edges::TIME + edges::RUN);
-        // (a key under a finger is a little larger than it is)
-        let there = own.chain(keys).map(|[a, b]| [a - up - 4.0, b - up + 4.0]).filter(|[a, b]| up > 0.0 && *a < low && *b > 0.0);
-        there.reduce(|p, q| [p[0].min(q[0]), p[1].max(q[1])]).map(|[a, b]| [fp::px(a.max(0.0)), fp::px(b.min(low))])
+        self.put.iter().filter(|q| self.stays(q)).map(|q| q.y + q.h).fold(keys, f32::max)
     }
     /// Where what scrolls goes out of sight: under the lowest thing that stands at the head (the line of the time, if nothing else does) and the highest at the foot.
     pub fn edges(&self, off: f32) -> edges::Page {
-        let head = self.low().max(self.stands).max(edges::TIME);
+        if self.bare {
+            return edges::Page::new();
+        }
+        let head = self.low().max(edges::TIME);
         let page = edges::Page::new().head(head, off);
         let foot = self.places.then_some(self.view).into_iter().chain(self.foot.as_ref().map(|_| FOOT_KEY)).reduce(f32::min);
         foot.map_or(page, |bar| page.foot(bar, self.max() - off))
     }
     pub fn new(view: f32, back: bool) -> Self {
-        Page { put: Vec::new(), height: 0.0, view, right: None, word: None, back, close: false, along: false, fixed: 0.0, goes: None, stands: 0.0, places: false, foot: None, full: false, gone: None }
+        Page { put: Vec::new(), height: 0.0, view, right: None, word: None, back, close: false, along: false, fixed: 0.0, bare: false, places: false, foot: None, full: false, gone: None }
     }
     pub fn at(&mut self, x: f32, y: f32, w: f32, h: f32, el: El<H, O>, hit: Option<H>) {
         self.put.push(Put { x, y, w, h, el, hit });
@@ -289,6 +286,21 @@ impl<H, O> Page<H, O> {
             let high = h + 20.0 * lines.saturating_sub(2) as f32;
             self.at(ALL + edge(w) + step * (n % cols) as f32, y, w, high, El::Phone { pic: c.pic, sign: c.sign, first: c.first, second: c.second, focus: Focus::default() }, c.hit);
             self.height = self.height.max(y + high + 4.0);
+        }
+    }
+    /// Whole phones, three across, and under each only its name; a row is as high as the longest of its names.
+    pub fn thirds(&mut self, cards: Vec<Card<H>>) {
+        let step = under(THREE) + ALL;
+        let mut top = self.height + edge(THREE);
+        let mut cards = cards.into_iter().peekable();
+        while cards.peek().is_some() {
+            let row: Vec<Card<H>> = cards.by_ref().take(3).collect();
+            let high = named(THREE) + 20.0 * row.iter().map(|c| c.first.split('\n').count()).max().unwrap_or(1) as f32;
+            for (n, c) in row.into_iter().enumerate() {
+                self.at(ALL + edge(THREE) + step * n as f32, top, THREE, high, El::Phone { pic: c.pic, sign: c.sign, first: c.first, second: c.second, focus: Focus::default() }, c.hit);
+            }
+            self.height = top + high + 4.0;
+            top += high + NEXT + edge(THREE);
         }
     }
     fn wide(&mut self, gap: f32, el: El<H, O>, hit: Option<H>) {
@@ -376,7 +388,7 @@ impl<H: Copy + PartialEq, O> Page<H, O> {
     pub fn hit(&self, x: f32, y: f32, off: f32, back: H) -> Option<(H, bool)> {
         let up = self.keys_up(off);
         // (what is part of the page is what one pushes that with, a key or not)
-        let along = self.along || self.goes.is_some();
+        let along = self.along;
         let near = |left: f32| (x - left - 22.0).hypot(y + up - p::DISC_Y - 22.0) < 28.0;
         if self.full || self.back && near(X) {
             return Some((back, along && !self.full));
@@ -398,7 +410,7 @@ impl<H: Copy + PartialEq, O> Page<H, O> {
         // (what floats lies over what scrolls: it is asked first)
         let all = [true, false].into_iter().flat_map(|head| self.put.iter().rev().filter(move |q| self.stays(q) == head).map(move |q| (head, q)));
         for (head, put) in all {
-            let cy = if head { y + self.up() } else { y + off };
+            let cy = if head { y } else { y + off };
             let within = |x0: f32, y0: f32, w: f32, h: f32| (x0..x0 + w).contains(&x) && (y0..y0 + h).contains(&cy);
             match &put.el {
                 // (the whole line leads there, not its small sign alone)
@@ -445,7 +457,7 @@ impl<H: Copy + PartialEq, O> Page<H, O> {
             return Some([X, FOOT_KEY, W, st::KEY_H]);
         }
         self.put.iter().rev().find_map(|q| {
-            let y = q.y - if self.stays(q) { self.up() } else { off };
+            let y = q.y - if self.stays(q) { 0.0 } else { off };
             match &q.el {
                 El::Row { trail: Trail::Pill(word, own), .. } if *own == hit && q.hit != Some(hit) => {
                     let w = p::pill_width(f, word);
@@ -456,51 +468,6 @@ impl<H: Copy + PartialEq, O> Page<H, O> {
             }
         })
     }
-}
-
-/// The head of a page on its way under the line of the time, in these rows: it gets out of focus and pale there as the page does. What of the page lies beside it stays as it is, for that has gone through its own edge
-/// already, and what lies under it is seen through it only where there is next to nothing of it any more. So it is drawn by itself on the page's ground, and on another one: where the two do not differ there is something of it.
-fn through_the_edge(cv: &mut Canvas, rows: [i32; 2], up: f32, head: &dyn Fn(&mut Canvas)) {
-    thread_local!(static ALONE: RefCell<(Vec<Canvas>, Vec<u32>)> = const { RefCell::new((Vec::new(), Vec::new())) });
-    let part = Rect::new(0, rows[0], cv.w as i32, rows[1]).intersect(cv.clip());
-    let ground = cv.toned(st::GROUND) | 0xFF00_0000;
-    let green = |c: Color| c >> 8 & 255;
-    let other = if green(ground) > 127 { 0xFF00_0000 } else { 0xFFFF_FFFF };
-    ALONE.with_borrow_mut(|(own, bare)| {
-        // (as high as an edge at the time looks)
-        let high = fp::px(edges::TIME + edges::RUN) as usize + 32;
-        if own.first().is_none_or(|c| c.w != cv.w) {
-            *own = [0; 2].map(|_| Canvas::new(cv.w, high)).into();
-        }
-        for (own, ground) in own.iter_mut().zip([ground, other]) {
-            own.toned_as(cv);
-            own.px.fill(ground);
-            head(own);
-        }
-        let row = |y: i32| y as usize * cv.w + part.x0 as usize..y as usize * cv.w + part.x1 as usize;
-        // (how much of the page is seen beside it, in 255ths)
-        let apart = green(ground).abs_diff(green(other));
-        bare.clear();
-        (part.y0..part.y1).for_each(|y| bare.extend(own[0].px[row(y)].iter().zip(&own[1].px[row(y)]).map(|(a, b)| (green(*a).abs_diff(green(*b)) * 255 / apart).min(255))));
-        let own = &mut own[0];
-        own.set_clip(part);
-        let edge = edges::Page::new().head(edges::TIME, up).on(ground);
-        edge.over(own);
-        own.reset_clip();
-        for (y, bare) in (part.y0..part.y1).zip(bare.chunks_exact((part.x1 - part.x0).max(1) as usize)) {
-            let through = (edge.pale(y).powi(3) * 255.0) as u32;
-            for ((p, own), bare) in cv.px[row(y)].iter_mut().zip(&own.px[row(y)]).zip(bare) {
-                if *bare < 255 || *own & 0xFF_FFFF != ground & 0xFF_FFFF {
-                    let bare = bare + (255 - bare) * through / 255;
-                    let one = |at: u32| {
-                        let of = |c: Color| (c >> at & 255) as i32;
-                        ((of(*own) + (of(*p) - of(ground)) * bare as i32 / 255).clamp(0, 255) as u32) << at
-                    };
-                    *p = *p & 0xFF00_0000 | one(16) | one(8) | one(0);
-                }
-            }
-        }
-    });
 }
 
 /// A light that was in a row within so many seconds before this frame has to be drawn again, if only to take it away.
@@ -542,14 +509,60 @@ const CENTRES: [&[f32]; 3] = [&[180.0], &[112.0, 248.0], &[65.33, 180.0, 294.67]
 impl<H: Copy + PartialEq, O> Pen<'_, H, O> {
     /// The page, scrolled by `off`; `places` are the names at its foot, and where the white tile is.
     pub fn page(&self, cv: &mut Canvas, page: &Page<H, O>, off: f32, back: H, places: (&[&str], f32)) {
+        self.lay(cv, page, off, back, places, None);
+    }
+    /// The same while other phones come onto it, and those that do not stay go (sift.rs).
+    pub fn sifted(&self, cv: &mut Canvas, page: &Page<H, O>, off: f32, back: H, sift: &Sift<H, O>) {
+        self.lay(cv, page, off, back, (&[], 0.0), Some(sift).filter(|s| s.moving()));
+    }
+    /// Only what stands on `page`, `off` up, over what is there.
+    pub fn over(&self, cv: &mut Canvas, page: &Page<H, O>, off: f32) {
+        let up = -fp::px(off);
+        cv.shifted(up, |cv| page.put.iter().for_each(|put| self.put(cv, put, put.y + up as f32 / SCALE)));
+    }
+    /// So much of what stands there (0 to 1), over what is there.
+    fn thin(&self, cv: &mut Canvas, put: &Put<H, O>, x: f32, y: f32, there: f32) {
+        match &put.el {
+            _ if there >= 1.0 => fp::riding(cv, y, |cv| self.el(cv, &put.el, [x, y, put.w, put.h], put.hit)),
+            El::Phone { pic, sign, first, second, .. } if sign.is_empty() || self.pics.contains_key(pic) => {
+                pics::thin(cv, self.pics.get(pic), x, y, put.w, there);
+                fp::riding(cv, y, |cv| self.under_thin(cv, [first, second], x, y, put.w, there));
+            }
+            _ => turn::thin(cv, Self::spreads(put, x, y), there, |cv| fp::riding(cv, y, |cv| self.el(cv, &put.el, [x, y, put.w, put.h], put.hit))),
+        }
+    }
+    /// Where all of it is, on the glass. (A phone's frame is round it, and its names are wider than it is.)
+    fn spreads(put: &Put<H, O>, x: f32, y: f32) -> Rect {
+        let (beside, over) = if matches!(put.el, El::Phone { .. }) { (10.0, 6.0) } else { (4.0, 4.0) };
+        st::rect(x - beside, y - over, put.w + 2.0 * beside, put.h.max(24.0) + over + 2.0)
+    }
+    fn lay(&self, cv: &mut Canvas, page: &Page<H, O>, off: f32, back: H, places: (&[&str], f32), sift: Option<&Sift<H, O>>) {
         let soft = page.edges(off).under(cv);
         st::page(cv);
         let up = -fp::px(off);
         let o = up as f32 / SCALE;
+        let clip = cv.clip();
+        super::meter::composed(clip, 1);
+        // (what is not seen is not looked at either: its names would be measured)
+        let seen = move |y: f32, h: f32| (y - 8.0) * SCALE < clip.y1 as f32 && (y + h.max(24.0) + 8.0) * SCALE > clip.y0 as f32;
+        for (put, y, there) in sift.into_iter().flat_map(Sift::out).filter(|(put, y, _)| seen(*y, put.h)) {
+            self.thin(cv, put, put.x, y, there);
+        }
+        if let Some(sift) = sift {
+            // (each is somewhere else than its place on the page: those that go are under all of them, and over what comes is what stays)
+            let mut all: Vec<_> = page.put.iter().map(|q| (q, sift.of(q))).filter(|(_, (_, there))| *there > 0.0).collect();
+            all.sort_by(|a, b| a.1 .1.total_cmp(&b.1 .1));
+            for (put, ([dx, dy], there)) in all {
+                let (x, y) = (put.x + dx, put.y + o + dy);
+                if seen(y, put.h) {
+                    self.thin(cv, put, x, y, there);
+                }
+            }
+        }
         cv.shifted(up, |cv| {
-            for put in page.put.iter().filter(|q| !page.stays(q)) {
+            for put in page.put.iter().filter(|q| sift.is_none() && !page.stays(q)) {
                 let y = put.y + o;
-                if y - 8.0 < 800.0 && y + put.h.max(24.0) + 8.0 > 0.0 {
+                if seen(y, put.h) {
                     match &put.el {
                         El::Phone { pic, first, second, .. } if page.gone.as_ref() == Some(pic) => self.under(cv, [first, second], put.x, y, put.w),
                         _ => self.put(cv, put, y),
@@ -562,24 +575,11 @@ impl<H: Copy + PartialEq, O> Pen<'_, H, O> {
         });
         soft.lay(cv);
         // (what stands over a page has nothing round it, and is the same grey whatever passes there: the owner, 28 December, of the darker grey it had then)
-        let up = -fp::px(page.up());
-        let head = |cv: &mut Canvas| cv.shifted(up, |cv| {
-            for put in page.put.iter().filter(|q| page.stays(q)) {
-                self.put(cv, put, put.y + up as f32 / SCALE);
-            }
-            if !page.along {
-                self.discs(cv, page, up as f32 / SCALE, back);
-            }
-        });
-        match page.under_the_time() {
-            Some(rows) => {
-                let clip = cv.clip();
-                through_the_edge(cv, rows, page.up(), &head);
-                cv.set_clip(clip.intersect(Rect::new(0, rows[1], cv.w as i32, cv.h as i32)));
-                head(cv);
-                cv.set_clip(clip);
-            }
-            None => head(cv),
+        for put in page.put.iter().filter(|q| page.stays(q)) {
+            self.put(cv, put, put.y);
+        }
+        if !page.along {
+            self.discs(cv, page, 0.0, back);
         }
         if page.places {
             p::places(cv, self.f, page.view, places.0, places.1);
@@ -616,16 +616,15 @@ impl<H: Copy + PartialEq, O> Pen<'_, H, O> {
         }
         // (a sign draws itself, moves a little and then rests: from there on it needs no frame)
         let signs = !self.still && self.t < p::RESTS;
-        let edges = page.edges(off);
         for put in &page.put {
             let stays = page.stays(put);
             let seen = st::rect(0.0, 0.0, 360.0, 800.0);
-            let (x, y, w, h) = (put.x, put.y - if stays { page.up() } else { off }, put.w, put.h);
+            let (x, y, w, h) = (put.x, put.y - if stays { 0.0 } else { off }, put.w, put.h);
             let mut part = |x: f32, y: f32, side: f32| {
                 // (a sign's torn line may reach over its box)
                 let r = st::rect(x - 6.0, y - 6.0, side + 12.0, side + 12.0).intersect(seen).intersect(Rect::new(0, 0, crate::W as i32, crate::H as i32));
                 if !r.is_empty() {
-                    out.push(if stays { r } else { edges.reach(r) });
+                    out.push(r);
                 }
             };
             match &put.el {
@@ -654,10 +653,23 @@ impl<H: Copy + PartialEq, O> Pen<'_, H, O> {
     }
 
     /// The two lines under a phone `w` wide.
-    fn under(&self, cv: &mut Canvas, [first, second]: [&String; 2], x: f32, y: f32, w: f32) {
+    fn under(&self, cv: &mut Canvas, names: [&String; 2], x: f32, y: f32, w: f32) {
+        self.under_thin(cv, names, x, y, w, 1.0);
+    }
+    fn under_thin(&self, cv: &mut Canvas, [first, second]: [&String; 2], x: f32, y: f32, w: f32, there: f32) {
         if !first.is_empty() {
             let top = y + named(w);
-            for (n, (text, ink)) in first.split('\n').map(|l| (l, INK)).chain(second.split('\n').map(|l| (l, SOFT))).enumerate() {
+            let on = first.starts_with(CHECKED);
+            for (n, (text, ink)) in first.trim_start_matches(CHECKED).split('\n').map(|l| (l, INK)).chain(second.split('\n').map(|l| (l, SOFT))).enumerate() {
+                let Some(ink) = (if there < 1.0 { p::faint(ink, there) } else { Some(ink) }) else { continue };
+                if on && n == 0 {
+                    // (the sign and the name stand in the middle together)
+                    let [side, before] = CHECK;
+                    let left = x + (w - self.f.width(p::body(), text) - side - before) / 2.0;
+                    p::icon_about(cv, "check", [left + side / 2.0, top + 10.0], side, 1.7, ink);
+                    self.f.label(cv, p::body(), text, fp::snap(left + side + before), top, ink);
+                    continue;
+                }
                 p::mid(cv, self.f, p::body(), &self.f.fit(p::body(), text, under(w)), x + w / 2.0, top + 20.0 * n as f32, ink);
             }
         }
@@ -671,11 +683,9 @@ impl<H: Copy + PartialEq, O> Pen<'_, H, O> {
         if matches!(&page.foot, Some((El::Arrival(arrival, _), _)) if arrival.changed()) {
             out.push(room([X, FOOT_KEY, W, st::KEY_H]));
         }
-        let edges = page.edges(off);
         for put in &page.put {
             let stays = page.stays(put);
-            let y = put.y - if stays { page.up() } else { off };
-            let seen = |r: Rect| if stays { r } else { edges.reach(r) };
+            let y = put.y - if stays { 0.0 } else { off };
             let pressed = put.hit.is_some_and(|h| !(self.pressed)(h).rests()) || matches!(&put.el, El::Row { trail: Trail::Pill(_, own), .. } | El::Arrival(_, own) if !(self.pressed)(*own).rests());
             let toned = match &put.el {
                 El::Tree(rows) => rows.iter().filter_map(|r| r.0).any(|h| (self.tone)(h) > 0.0),
@@ -689,11 +699,11 @@ impl<H: Copy + PartialEq, O> Pen<'_, H, O> {
                 _ => false,
             };
             if (pressed || toned || moves) && y < 800.0 && y + put.h > 0.0 {
-                out.push(seen(room([put.x, y, put.w, put.h])));
+                out.push(room([put.x, y, put.w, put.h]));
             } else if matches!(&put.el, El::Row { trail: Trail::Share(_), .. }) && self.lit > 0.0 && glint::moves(self.lit - LIT, self.lit) && y < 800.0 && y + put.h > 0.0 {
                 // (of a row in which something comes only that: a light runs through it)
                 let w = p::pill_width(self.f, "100%");
-                out.push(seen(st::rect(put.x + put.w - p::end_of(put.h) - w, y + p::end_of(put.h), w, 40.0)));
+                out.push(st::rect(put.x + put.w - p::end_of(put.h) - w, y + p::end_of(put.h), w, 40.0));
             }
         }
         out
@@ -937,61 +947,53 @@ mod tests {
             pen.page(&mut again, &page, 76.0, 0, (&["A", "B"], 0.0));
         }
         assert!(whole.px[..] == again.px[..]);
-        // the page's name has gone with it, the row there is softly on its way out of sight, right up to the key, which stands clear over it, in the grey it always has
+        // the page's name has gone with it, the row there is seen through the veil, right up to the key, which stands clear over it, in the grey it always has
         let grey = |x: f32, y: f32| whole.px[(y * SCALE) as usize * crate::W + (x * SCALE) as usize] & 255;
         let (key, tile) = (p::DISC_Y + 22.0, st::TILE & 255);
         assert_eq!([200.0, 294.0, 302.0].map(|x| grey(x, 60.0)), [grey(250.0, 60.0); 3], "nothing white round it");
-        assert!(grey(200.0, 60.0) > grey(200.0, 88.0) && grey(200.0, 88.0) > tile && grey(200.0, 60.0) < 255 && grey(200.0, 110.0) == tile, "{:?}", [60.0, 88.0, 110.0].map(|y| grey(200.0, y)));
+        assert!(grey(200.0, 60.0) > grey(200.0, 88.0) && grey(200.0, 88.0) > tile && grey(200.0, 60.0) < 255 && grey(200.0, 130.0) == tile, "{:?}", [60.0, 88.0, 130.0].map(|y| grey(200.0, y)));
         assert!([310.0, 344.0].iter().all(|x| grey(*x, key) == tile), "{:x}", grey(310.0, key));
     }
 
-    /// (The owner, 28 December: "changes color on scroll … don't like that being sticky, it should just reappear when scrolling up".) A head that goes: so much of it as is up is out of sight, its name with it, what stands of it is
-    /// touched where it is seen, and the soft edge ends where it does, or at the time. Its keys have one grey, over rows and over pictures, at rest and under way.
+    /// (The owner, 28 December: "it comes down but not the way I wanted and also I dont really like that either we make it smoothly or we don't have it come down at all".) A head that goes along is a part of the page: wherever
+    /// that is it stands `off` over its place, is touched only there, and gets out of sight as softly as the rest under the line of the time; nothing of it is over what scrolls. Its keys keep their one grey until then.
     #[test]
-    fn a_head_that_goes_is_touched_where_it_is_and_never_changes_its_grey() {
-        let page = |up: f32| {
-            let mut page = P { fixed: 148.0, goes: Some(up), ..P::new(800.0, false) };
-            page.at(X, p::DISC_Y, 44.0, 44.0, El::Disc("ranks"), Some(8));
-            page.at(304.0, p::DISC_Y, 44.0, 44.0, El::Disc("plus"), Some(9));
-            page.at(X, p::NAME_Y, W, 22.0, El::Title("OS Store".into()), None);
-            page.at(TX, 96.0, TW, 52.0, El::Search(None), Some(7));
-            page.height = 168.0;
-            for n in 0..14 {
-                page.at(TX, page.height, TW, 90.0, El::Own(()), Some(n + 20));
-                page.height += 94.0;
-            }
-            page
-        };
-        let keys = |up: f32, off: f32| { let p = page(up); [(20.0, 66.0), (320.0, 66.0), (180.0, 122.0), (180.0, 66.0)].map(|(x, y)| p.hit(x, y, off, 0).map(|h| h.0)) };
-        assert_eq!(keys(0.0, 0.0), [Some(8), Some(9), Some(7), None]);
-        assert_eq!(page(0.0).hit(20.0, 66.0, 0.0, 0), Some((8, true)), "one can push the page from there");
-        assert_eq!(keys(0.0, 400.0), [Some(8), Some(9), Some(7), Some(23)], "back, over what scrolls");
-        assert_eq!((keys(50.0, 400.0)[2], page(50.0).hit(320.0, 20.0, 400.0, 0)), (Some(23), Some((9, true))));
-        assert!(keys(148.0, 400.0).iter().all(|h| h.is_some_and(|h| h >= 20)), "away it is in nobody's way");
+    fn a_head_that_goes_along_is_never_over_what_scrolls() {
+        // (other tests change the look meanwhile: another weight of the letters is another picture)
+        let _worn = fp::look::hold_worn();
+        let mut page = P { along: true, ..P::new(800.0, true) };
+        page.at(304.0, p::DISC_Y, 44.0, 44.0, El::Disc("plus"), Some(9));
+        page.at(X, p::NAME_Y, W, 22.0, El::Title("OS Store".into()), None);
+        page.at(TX, 96.0, TW, 52.0, El::Search(None), Some(7));
+        page.height = 168.0;
+        for n in 0..14 {
+            page.at(TX, page.height, TW, 90.0, El::Own(()), Some(n + 20));
+            page.height += 94.0;
+        }
+        let keys = |off: f32| [(20.0, 66.0), (320.0, 66.0), (180.0, 122.0)].map(|(x, y)| page.hit(x, y, off, 0));
+        assert_eq!(keys(0.0), [0, 9, 7].map(|h| Some((h, true))), "one can push the page from there");
+        assert!([152.0, 400.0, 900.0].iter().all(|off| keys(*off).iter().all(|h| h.is_some_and(|h| h.0 >= 20))), "away it is in nobody's way");
         let f = Typography::load();
-        assert_eq!(page(50.0).key_of(&f, 9, 400.0, 0), Some([304.0, -6.0, 44.0, 44.0]));
-        let ends = |up: f32| (0..=148).rev().find(|y| page(up).edges(400.0).reach(st::rect(100.0, *y as f32 + 20.5, 1.0, 1.0)) != st::rect(100.0, *y as f32 + 20.5, 1.0, 1.0)).unwrap();
-        assert_eq!([0.0, 50.0, 148.0].map(ends), [147, 97, 35], "the edge is the head's, and with that away the time's");
-        assert_eq!([0.0, 50.0, 148.0].map(|up| page(up).half_gone()), [false, true, false]);
+        assert_eq!((page.key_of(&f, 9, 50.0, 0), page.key_of(&f, 0, 50.0, 0)), (Some([304.0, -6.0, 44.0, 44.0]), Some([X, -6.0, 44.0, 44.0])));
         let none = HashMap::new();
-        for (dark, under) in [(false, 0xFF20_40C0), (false, st::TILE), (true, 0xFFF0_D060), (true, st::TILE)] {
+        for (dark, under) in [(false, 0xFF20_40C0), (true, 0xFFF0_D060)] {
             let own = |cv: &mut Canvas, _: &(), [x, y, w, h]: [f32; 4], _: f32, _: Pressed| cv.fill(st::rect(x, y, w, h), under);
             let pen = Pen { f: &f, pics: &none, t: 1.0, still: true, lit: 0.0, tone: &|_| 0.0, pressed: &|_| Pressed::default(), star: None, ask: "", face: &|_, _, _, _| {}, own: &own, moves: &|_| false };
-            let shot = |up: f32, off: f32| {
+            let shot = |off: f32| {
                 let mut cv = Canvas::new(crate::W, crate::H);
                 cv.in_the_dark(dark);
-                pen.page(&mut cv, &page(up), off, 0, (&[], 0.0));
+                pen.page(&mut cv, &page, off, 0, (&[], 0.0));
                 cv
             };
-            let first = shot(0.0, 0.0);
-            let grey = |cv: &Canvas, y: f32| [17.0, 343.0].map(|x| cv.get((x * SCALE) as i32, ((p::DISC_Y + 22.0 - y) * SCALE) as i32));
-            let field = |cv: &Canvas, y: f32| cv.get((300.0 * SCALE) as i32, ((122.0 - y) * SCALE) as i32);
-            let (key, own) = (grey(&first, 0.0), field(&first, 0.0));
-            assert!(key == [own; 2]);
-            for off in [6.0, 30.0, 400.0, 431.0] {
-                assert_eq!((grey(&shot(0.0, off), 0.0), field(&shot(0.0, off), 0.0)), (key, own), "{off}: one grey");
+            let first = shot(0.0);
+            // every picture of a slow scroll, down and up again: under the edge all of the glass is the first picture that much higher
+            let low = fp::px(edges::TIME_LOW) as usize;
+            for off in (1..=100).chain((1..100).rev()).map(|n| n as f32 * 0.5) {
+                let (now, up) = (shot(off), fp::px(off) as usize);
+                let rows = low.max(40)..crate::H - up;
+                let on = Rect::new(0, rows.start as i32, crate::W as i32, rows.end as i32);
+                assert_eq!(crate::still::differs(&now, on, &first, (0, up as i32)), None, "{off}: one piece");
             }
-            assert_eq!(field(&shot(40.0, 400.0), 40.0), own, "on its way too, as long as it is clear of the time");
         }
     }
 

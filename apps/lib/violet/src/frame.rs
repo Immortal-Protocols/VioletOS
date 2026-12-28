@@ -1074,7 +1074,7 @@ impl VsyncPacer {
 }
 
 /// How an application's start went, for the log: each step as it ends, counted from the
-/// first (the moment the application first used this library); the first frame ends it.
+/// first (the moment the application first used this library); the first frame ends it. Each step is said once: what is made anew at the start is no news, and the log is short.
 pub fn start_mark(what: &str) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -1082,7 +1082,13 @@ pub fn start_mark(what: &str) {
     if DONE.load(Ordering::Relaxed) {
         return;
     }
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let t0 = *T0.get_or_init(std::time::Instant::now);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.iter().any(|s| s == what) {
+        return;
+    }
+    said.push(what.to_string());
     if what == "first frame" {
         DONE.store(true, Ordering::Relaxed);
     }

@@ -6,8 +6,10 @@ status_band.rs reads its header).
 (Version 23, 27 December, late, the owner: "having the percentage inside the bar would be better; besides, either inside or no number, and then lines, not this weird thing with blobs", and of a large
 time: "why is it always in this mono font": companion/mac/taste/os-store, 765) The time is in the size of the system's words (14/20, weight 400, tracking -0.0095 em) with figures as they are written, each as
 wide as it is, no typewriter's 1, the colon in the middle of their height; so are "LTE" and "No SIM" (kerned: GPOS `kern`). The charge's own figure is 10.8, weight 500. The signs have one weight and
-round ends: Wi-Fi a dot and two bows, 1.7 thick. The bolt stands over the middle of the charge while it charges, a little higher than that, with a gap cut round it (28 December: "for charging actually this icon that the
-Mac uses while charging is good", 904; the outline is our own). So it is kept as how far each pixel lies from its outline: the bolt and the gap are both read from that.
+round ends. The bolt stands over the middle of the charge while it charges, a little higher than that, with a gap cut round it (28 December: "for charging actually this icon that the Mac uses while charging is good", 904).
+(Version 26, 28 December: "the lightning bolt has no nice corner radius and the space around it also not", and "our wifi icon looks bad") Both signs are drawn anew, measured against the Mac's and the iPhone's in proportion only: a bolt
+that leans a little with every corner round, and Wi-Fi as three parts of one weight, cut out of one round. apps/lib/violet/src/faceplate/line.rs draws the same two everywhere else, and its test holds the two together.
+The bolt is kept as how far each pixel lies from its outline: the bolt and the gap are both read from that.
 The body of the charge and the lines of the signal are drawn by Display.
 
 PIL here has no libraqm and fontTools is not installed, so the
@@ -363,31 +365,55 @@ def word_strip(font, text, size, track, line, baseline):
     return w, advance, bytes(min(255, round(v * 255)) for row in cov for v in row)
 
 
-def oriented(poly):
-    """The polygon turning one way (positive area), so that shapes laid together add up."""
-    area = sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(poly, poly[1:] + poly[:1]))
-    return poly if area > 0 else poly[::-1]
+#: Wi-Fi (points), 17 wide: three parts of one round whose middle is (8.5, 13), from how far to how far each reaches, open so many degrees to each side, their corners round by so much. Their edges lie on whole device px where they
+#: stand upright, so the three and the two gaps between them are even.
+WIFI_C, WIFI_HALF = (8.5, 13.0), 42.0
+WIFI_PARTS = [(0.0, 4.0, 0.8), (6.0, 8.5, 1.0), (10.5, 13.0, 1.0)]
 
 
-def circle(cx, cy, r, n=48):
-    return oriented([(cx + r * math.cos(2 * math.pi * k / n), cy + r * math.sin(2 * math.pi * k / n)) for k in range(n)])
+def sector(x, y, r0, r1, half, q):
+    """How far (x, y), from the middle of the round and up, lies from a part of it with corners round by q: from the part that is q smaller all round, less q."""
+    a = math.radians(half)
+    x, r = abs(x), math.hypot(x, y)
+    side, along = x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a)
+    if side <= -q:
+        d = max(r - (r1 - q), side + q)
+        return (max(d, r0 + q - r) if r0 > 0 else d) - q
+    t0 = math.sqrt((r0 + q) ** 2 - q * q) if r0 > 0 else q / math.tan(a)
+    t = min(max(along, t0), math.sqrt((r1 - q) ** 2 - q * q))
+    return math.hypot(side + q, along - t) - q
 
 
-def arc_stroke(x0, y0, x1, r, width, scale):
-    """An SVG arc from (x0, y0) to (x1, y0) of radius r over the top (sweep 1, small), stroked
-    `width` wide with round ends, in device px."""
-    cx, cy = (x0 + x1) / 2, y0 + math.sqrt(r * r - ((x1 - x0) / 2) ** 2)
-    a0, a1 = math.atan2(y0 - cy, x0 - cx), math.atan2(y0 - cy, x1 - cx)
-    n, h = 48, width / 2
-    angles = [a0 + (a1 - a0) * k / n for k in range(n + 1)]
-    ring = [((cx + (r + h) * math.cos(a)) * scale, (cy + (r + h) * math.sin(a)) * scale) for a in angles]
-    ring += [((cx + (r - h) * math.cos(a)) * scale, (cy + (r - h) * math.sin(a)) * scale) for a in reversed(angles)]
-    return [oriented(ring), circle(x0 * scale, y0 * scale, h * scale), circle(x1 * scale, y0 * scale, h * scale)]
+def wifi_cell(w, h):
+    away = lambda x, y: min(sector(x - WIFI_C[0], WIFI_C[1] - y, a, b, WIFI_HALF, q) for a, b, q in WIFI_PARTS)
+    return bytes(round(255 * max(0.0, min(1.0, 0.5 - SCALE * away((x + 0.5) / SCALE, (y + 0.5) / SCALE)))) for y in range(h) for x in range(w))
 
 
-#: The bolt (points), 9.3 by 14.6: BOLT25 of companion/mac/taste/os-store/v25/line25.js. Its cell, twice as many px: the bolt in the middle, and room for the gap at its sides (over and under the body there is nothing to cut).
-BOLT = [(6.15, 0), (0, 8.3), (4.25, 8.3), (3.05, 14.6), (9.3, 6.15), (5, 6.15)]
-BOLT_CELL = (24, 30)
+#: The bolt (points), 16 high (it reaches 1.5 out of the body at either end: "slightly too small, so it doesn't overreach the icon and looks cut off", the owner of one of 14) and turned about its middle into itself: how its two edges lean (degrees), where they cross the middle, how far over that its arm lies, and how round the point, the nook and the arm are.
+BOLT_HIGH, BOLT_LEANS, BOLT_AT, BOLT_ARM, BOLT_ROUND = 16.0, (19.0, 37.5), (0.285, 0.012), 0.098, (0.052, 0.022, 0.055)
+#: Its cell, in px: the bolt in the middle, and room for the gap at its sides (over and under the body there is nothing to cut).
+BOLT_CELL = (26, 34)
+
+
+def bolt_outline():
+    inner, outer = (math.tan(math.radians(a)) for a in BOLT_LEANS)
+    a, b = BOLT_AT
+    top = -(a + b) / (outer - inner)
+    half = [(-a - top * outer, top), (b + BOLT_ARM * inner, -BOLT_ARM), (a + BOLT_ARM * outer, -BOLT_ARM)]
+    poly, out, n = half + [(-x, -y) for x, y in half], [], 10
+    for i, q in enumerate(BOLT_ROUND * 2):
+        (ax, ay), (bx, by), (cx, cy) = poly[i - 1], poly[i], poly[(i + 1) % 6]
+        lu, lv = math.hypot(ax - bx, ay - by), math.hypot(cx - bx, cy - by)
+        u, v = ((ax - bx) / lu, (ay - by) / lu), ((cx - bx) / lv, (cy - by) / lv)
+        wedge = math.acos(u[0] * v[0] + u[1] * v[1]) / 2
+        w = (u[0] + v[0], u[1] + v[1])
+        k = q / math.sin(wedge) / math.hypot(*w)
+        mx, my, t = bx + w[0] * k, by + w[1] * k, q / math.tan(wedge)
+        a0, a1 = math.atan2(by + u[1] * t - my, bx + u[0] * t - mx), math.atan2(by + v[1] * t - my, bx + v[0] * t - mx)
+        turn = (a1 - a0 + math.pi) % (2 * math.pi) - math.pi
+        out += [(mx + q * math.cos(a0 + turn * j / n), my + q * math.sin(a0 + turn * j / n)) for j in range(n + 1)]
+    s = BOLT_HIGH / 2 / max(y for _, y in out)
+    return [(x * s, y * s) for x, y in out]
 
 
 def from_outline(poly, x, y):
@@ -395,7 +421,7 @@ def from_outline(poly, x, y):
     least, inside = math.inf, False
     for (x0, y0), (x1, y1) in zip(poly, poly[1:] + poly[:1]):
         dx, dy = x1 - x0, y1 - y0
-        t = max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy)))
+        t = max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / max(dx * dx + dy * dy, 1e-12)))
         least = min(least, math.hypot(x - x0 - t * dx, y - y0 - t * dy))
         if (y0 <= y) != (y1 <= y) and x < x0 + (y - y0) * dx / dy:
             inside = not inside
@@ -404,15 +430,13 @@ def from_outline(poly, x, y):
 
 def bolt_cell():
     w, h = BOLT_CELL
-    left, top = (w - 9.3 * SCALE) / 2, (h - 14.6 * SCALE) / 2
-    poly = [(left + x * SCALE, top + y * SCALE) for x, y in BOLT]
-    return bytes(max(0, min(255, round(128 + 32 * from_outline(poly, x + 0.5, y + 0.5)))) for y in range(h) for x in range(w))
+    poly = bolt_outline()
+    return bytes(max(0, min(255, round(128 + 32 * SCALE * from_outline(poly, (x + 0.5 - w / 2) / SCALE, (y + 0.5 - h / 2) / SCALE)))) for y in range(h) for x in range(w))
 
 
 def main():
     font = Font(FONT)
     glyph = lambda c: font.cmap[ord(c)]
-    alpha = lambda cov: bytes(min(255, round(v * 255)) for row in cov for v in row)
     size, line = 14 * SCALE, 20 * SCALE
     track = -0.0095 * size
     advs = [font.advance(glyph(c)) * size / font.upm + track for c in "0123456789:"]
@@ -420,10 +444,7 @@ def main():
     w = math.ceil(max(advs)) + 1
     lte_w, lte_adv, lte = word_strip(font, "LTE", size, track, line, base)
     nosim_w, nosim_adv, nosim = word_strip(font, "No SIM", size, track, line, base)
-    # Wi-Fi, 17 x 13: the dot 1.45 round at (8.5, 11.2), the bows round it, 5.2 and 9.55 from it, 45 degrees each way
     wifi_w, wifi_h = 17 * SCALE, 13 * SCALE
-    bow = lambda r, a: arc_stroke(8.5 - r * math.sin(a), 11.3 - r * math.cos(a), 8.5 + r * math.sin(a), r, 1.7, SCALE)
-    wifi = fill(bow(5.2, 0.78) + bow(9.55, 0.79) + [circle(8.5 * SCALE, 11.2 * SCALE, 1.45 * SCALE)], wifi_w, wifi_h)
     bolt_w, bolt_h = BOLT_CELL
     # the figure in the charge
     small, small_size = Font(SMALL), 10.8 * SCALE
@@ -440,7 +461,7 @@ def main():
         cell = glyph_cell(font, glyph(c), size, w, line, base - up.get(c, 0))
         atlas.extend(cell)
         print(f"{c!r}: ink {ink_box(cell, w, line)}")
-    for part in (alpha(wifi), lte, nosim, bolt_cell()):
+    for part in (wifi_cell(wifi_w, wifi_h), lte, nosim, bolt_cell()):
         atlas.extend(part)
     for c in "0123456789":
         cell = glyph_cell(small, small.cmap[ord(c)], small_size, small_w, small_h, small_h - 1.15)

@@ -69,6 +69,11 @@ impl Motion {
         self.at = Some(crate::frame::time());
     }
 
+    /// The same, and it is let go of rather than thrown: it goes on as fast as that, and what pulls it to its place only builds up from there.
+    pub fn lets_go(&mut self, target: f32, velocity: f32) {
+        *self = Self { value: self.value, target, velocity, own: velocity, at: Some(crate::frame::time()), ..Self::default() };
+    }
+
     /// Go to a target, keeping the velocity it has.
     pub fn aim(&mut self, target: f32) {
         if self.target != target || self.at.is_none() {

@@ -12,7 +12,7 @@ use crate::{
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -58,24 +58,36 @@ const COMES: f32 = 0.28;
 /// As many pictures as are held at once (a megabyte and a half each): what a screen of phones three across shows, and
 /// the rows next to it.
 const HELD: usize = 18;
+/// So much each of them weighs: one that is only as large as a list shows it (`Picture::listed`) takes a third of the room two across, and a seventh three across.
+const WEIGHS: usize = 7;
 
-/// Lets go of the pictures that are not `near`, once there are more than a store may hold; which they were, so that they
-/// are asked for again when their phones come by.
+/// Lets go of as many of the pictures that are not `near` as there are more than a store may hold; which they were, so that they
+/// are asked for again when their phones come by. (All that were not near went at once: whoever turned round found nothing but empty phones, and every picture was read again while the list went on.)
 pub fn trim(pics: &mut HashMap<String, Picture>, near: &[String]) -> Vec<String> {
-    if pics.len() <= HELD {
-        return Vec::new();
+    let mut over = pics.values().map(Picture::weighs).sum::<usize>().saturating_sub(HELD * WEIGHS);
+    let mut far = Vec::new();
+    // (the large ones first: with one of them the most is won)
+    for large in [true, false] {
+        for (k, p) in pics.iter().filter(|(k, p)| (p.dots.0 >= W) == large && !near.contains(k)) {
+            if over == 0 {
+                break;
+            }
+            over = over.saturating_sub(p.weighs());
+            far.push(k.clone());
+        }
     }
-    let far: Vec<String> = pics.keys().filter(|k| !near.contains(k)).cloned().collect();
     away(far.iter().filter_map(|k| pics.remove(k)).collect());
     far
 }
 /// They are let go of beside the loop, a piece at a time. (A phone takes as long to give memory back as to take it, and nothing else of the system runs meanwhile: a dozen pictures let go of at
-/// once, each with its copies, stopped a list under the owner's finger for 68 ms, on the Moto G Play, 27 December.)
+/// once, each with its copies, stopped a list under the owner's finger for 68 ms, on the Moto G Play, 27 December.) While something moves none goes (`way`).
 fn away(gone: Vec<Picture>) {
     const REST: Duration = Duration::from_millis(12);
     let one_by_one = move || {
+        gives_way();
         for Picture { px, sizes, .. } in gone {
             for piece in sizes.into_inner().into_values().chain([px]) {
+                way();
                 drop(piece);
                 std::thread::sleep(REST);
             }
@@ -83,6 +95,54 @@ fn away(gone: Vec<Picture>) {
     };
     // (where there is no thread to be had they go at once, as they are the closure's)
     let _ = std::thread::Builder::new().name("pictures".into()).spawn(one_by_one);
+}
+
+/// What the loop of a store does now, for the threads that unpack its pictures beside it: since when something moves on the glass (nanoseconds, 0: nothing does), and whether a list is pushed.
+static MOVES: AtomicU64 = AtomicU64::new(0);
+static PUSHED: AtomicBool = AtomicBool::new(false);
+thread_local!(static GIVES: Cell<bool> = const { Cell::new(false) });
+/// Nothing that moves is longer on its way than this; what does (a finger that rests on a page) is not waited for.
+const LONG: Duration = Duration::from_millis(900);
+
+fn nanos() -> u64 {
+    static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
+}
+/// Something moves on the glass, or not any more; a list goes with a finger or runs on.
+pub fn moves(on: bool, list: bool) {
+    if !on {
+        MOVES.store(0, Ordering::Relaxed);
+    } else if MOVES.load(Ordering::Relaxed) == 0 {
+        MOVES.store(nanos(), Ordering::Relaxed);
+    }
+    PUSHED.store(list, Ordering::Relaxed);
+}
+/// Something begins to move, whatever else does already: said by who has heard of it, before its first picture. (Letters typed one after the other are one movement for the loop. Counted from the first of them it was longer than `LONG` by the
+/// third, and pictures were unpacked in the middle of it.)
+pub fn begins() {
+    MOVES.store(nanos(), Ordering::Relaxed);
+}
+/// Whether something does, and has not for too long.
+pub fn something_moves() -> bool {
+    let since = MOVES.load(Ordering::Relaxed);
+    since > 0 && nanos().saturating_sub(since) < LONG.as_nanos() as u64
+}
+/// Whoever unpacks pictures on this thread gives way from now on, many times in every picture: while something moves it stands still, and while a list is pushed it takes no more than half of the time. (All threads of an application take turns on
+/// one core, runtime/open/cores.rs, so a thread of its own is none of its own: a picture that was being unpacked as a movement began took 80 ms, and half of each of the first pictures of the movement went into it. The owner's phone, 28 December.)
+pub fn gives_way() {
+    GIVES.set(true);
+}
+/// A part of a picture is done.
+fn way() {
+    if !GIVES.get() {
+        return;
+    }
+    while something_moves() {
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    if PUSHED.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(3));
+    }
 }
 
 /// A PNG's pixels, scaled to 360 by 800; None when it is not one this phone reads.
@@ -110,6 +170,7 @@ pub fn phone_in(data: &[u8]) -> Option<Vec<u32>> {
 
 /// A PNG's pixels as they are, and its size.
 fn read(data: &[u8]) -> Option<(Vec<u32>, usize, usize)> {
+    way();
     let body = data.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
     let word = |b: &[u8], i: usize| b.get(i..i + 4).map(|v| u32::from_be_bytes(v.try_into().unwrap()) as usize);
     let (mut i, mut w, mut h, mut kind) = (0, 0, 0, 0);
@@ -139,23 +200,35 @@ fn read(data: &[u8]) -> Option<(Vec<u32>, usize, usize)> {
         _ => return None,
     };
     let stride = w * n;
-    let mut raw = crate::http::inflate_zlib_with_limit(&z, (stride + 1) * h).ok()?;
-    if raw.len() != (stride + 1) * h {
-        return None;
-    }
+    let mut raw = crate::http::inflate_zlib_in_parts(&z, (stride + 1) * h, way).ok()?;
     // each row's filter taken off, in place
     for y in 0..h {
         let (done, rest) = raw.split_at_mut(y * (stride + 1));
         let up = if y > 0 { Some(&done[(y - 1) * (stride + 1) + 1..]) } else { None };
         let (filter, row) = rest[..stride + 1].split_first_mut()?;
+        if y % 128 == 127 {
+            way();
+        }
+        // (the simple ones for all of a row at once: they are most of them)
+        match (*filter, up) {
+            (0, _) | (2, None) => continue,
+            (2, Some(up)) => {
+                row.iter_mut().zip(up).for_each(|(p, u)| *p = p.wrapping_add(*u));
+                continue;
+            }
+            (1, _) => {
+                for x in n..stride {
+                    row[x] = row[x].wrapping_add(row[x - n]);
+                }
+                continue;
+            }
+            _ => {}
+        }
         for x in 0..stride {
             let a = if x >= n { row[x - n] as i32 } else { 0 };
             let b = up.map_or(0, |u| u[x] as i32);
             let c = if x >= n { up.map_or(0, |u| u[x - n] as i32) } else { 0 };
             let add = match *filter {
-                0 => 0,
-                1 => a,
-                2 => b,
                 3 => (a + b) / 2,
                 4 => {
                     let (pa, pb, pc) = ((b - c).abs(), (a - c).abs(), (a + b - 2 * c).abs());
@@ -166,19 +239,22 @@ fn read(data: &[u8]) -> Option<(Vec<u32>, usize, usize)> {
             row[x] = row[x].wrapping_add(add as u8);
         }
     }
-    let rgb = |x: usize, y: usize| {
-        let p = &raw[y * (stride + 1) + 1 + x * n..];
-        let (r, g, b) = match kind {
-            0 | 4 => (p[0], p[0], p[0]),
-            3 => {
-                let k = p[0] as usize * 3;
-                (*palette.get(k).unwrap_or(&0), *palette.get(k + 1).unwrap_or(&0), *palette.get(k + 2).unwrap_or(&0))
-            }
-            _ => (p[0], p[1], p[2]),
-        };
-        0xFF000000 | (r as u32) << 16 | (g as u32) << 8 | b as u32
-    };
-    let all: Vec<u32> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| rgb(x, y)).collect();
+    let rgb = |r: u8, g: u8, b: u8| 0xFF000000 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
+    let mut colours = [0xFF000000u32; 256];
+    colours.iter_mut().zip(palette.chunks_exact(3)).for_each(|(c, p)| *c = rgb(p[0], p[1], p[2]));
+    let mut all: Vec<u32> = Vec::with_capacity(w * h);
+    for (y, row) in raw.chunks_exact(stride + 1).map(|row| &row[1..]).enumerate() {
+        if y % 256 == 255 {
+            way();
+        }
+        match kind {
+            0 => all.extend(row.iter().map(|&p| rgb(p, p, p))),
+            3 => all.extend(row.iter().map(|&p| colours[p as usize])),
+            4 => all.extend(row.chunks_exact(2).map(|p| rgb(p[0], p[0], p[0]))),
+            2 => all.extend(row.chunks_exact(3).map(|p| rgb(p[0], p[1], p[2]))),
+            _ => all.extend(row.chunks_exact(4).map(|p| rgb(p[0], p[1], p[2]))),
+        }
+    }
     Some((all, w, h))
 }
 
@@ -196,6 +272,7 @@ fn together(v: u64) -> u64 {
 
 /// `src` (w by h) at tw by th: every pixel the mean of what it covers. First each row across, then the rows down.
 fn scaled(src: &[u32], w: usize, h: usize, tw: usize, th: usize) -> Vec<u32> {
+    way();
     // which pixels one new pixel covers, and how much of each, 256 in all
     let cover = |n: usize, tn: usize| -> Vec<(usize, Vec<u64>)> {
         (0..tn)
@@ -214,14 +291,20 @@ fn scaled(src: &[u32], w: usize, h: usize, tw: usize, th: usize) -> Vec<u32> {
     };
     let (across, down) = (cover(w, tw), cover(h, th));
     let mut rows = vec![0u64; tw * h];
-    for (line, out) in src.chunks_exact(w).zip(rows.chunks_exact_mut(tw)) {
+    for (n, (line, out)) in src.chunks_exact(w).zip(rows.chunks_exact_mut(tw)).enumerate() {
+        if n % 128 == 127 {
+            way();
+        }
         for (o, (i, weights)) in out.iter_mut().zip(&across) {
             *o = together(line[*i..].iter().zip(weights).map(|(p, k)| apart(*p) * k).sum());
         }
     }
     let mut out = Vec::with_capacity(tw * th);
     let mut sum = vec![0u64; tw];
-    for (i, weights) in &down {
+    for (n, (i, weights)) in down.iter().enumerate() {
+        if n % 256 == 255 {
+            way();
+        }
         sum.fill(0);
         for (row, k) in rows[i * tw..].chunks_exact(tw).zip(weights) {
             sum.iter_mut().zip(row).for_each(|(s, p)| *s += p * k);
@@ -279,6 +362,22 @@ impl Picture {
         Some(Picture { dots, ..Picture::of(if (w, h) == dots { all } else { scaled(&all, w, h, dots.0, dots.1) }) })
     }
 
+    /// One that a list shows, its phones' screens `wide` points: made that small once, where it was read, and nothing else of it is kept. So a store can hold all it has, and none is late when a finger throws the page by.
+    pub fn listed(data: &[u8], wide: f32) -> Option<Picture> {
+        let (all, w, h) = read(data)?;
+        let (tw, th) = size(wide);
+        Some(Picture::listed_of(scaled(&all, w, h, tw, th), wide))
+    }
+    /// The same from its dots, as many as that.
+    pub fn listed_of(px: Vec<u32>, wide: f32) -> Picture {
+        Picture { dots: size(wide), ..Picture::of(px) }
+    }
+    /// How much room it takes, of `WEIGHS`.
+    fn weighs(&self) -> usize {
+        // (one of 360 by 800 has those of a list with it)
+        if self.dots == (W, H) { WEIGHS } else { (self.dots.0 * self.dots.1).div_ceil(W * H * 2 / WEIGHS) }
+    }
+
     /// The same, made ready where it was read (no frame waits for it): at the sizes a list of phones shows.
     pub fn ready(px: Vec<u32>) -> Picture {
         Picture::ready_at(px, &[super::page::TWO, super::page::THREE])
@@ -317,7 +416,7 @@ impl Picture {
     }
 
     /// The same picture, for whoever makes something of it beside the loop.
-    pub(super) fn again(&self) -> Picture {
+    pub fn again(&self) -> Picture {
         Picture { no: self.no, px: self.px.clone(), dots: self.dots, sizes: RefCell::default(), late: Cell::new(None) }
     }
     /// It in this size, which is not kept here.
@@ -429,6 +528,7 @@ pub fn soft(cv: &mut Canvas, pic: Option<&Picture>, x: f32, y: f32, w: f32, blur
     if !whole.touches(clip) {
         return;
     }
+    super::meter::composed(whole.intersect(clip), 1);
     // (what stands inside something has its corner less the gap: here the other way round)
     let corner = round(w) * SCALE;
     // (only where the screen leaves it to be seen: at its ends, and beside the screen)
@@ -449,9 +549,16 @@ pub fn soft(cv: &mut Canvas, pic: Option<&Picture>, x: f32, y: f32, w: f32, blur
     let there = pic.there();
     if there < 1.0 {
         cv.soft_rect(screen, corner, EMPTY);
+        let much = (there * 256.0) as u32;
         for cy in screen.y0.max(clip.y0)..screen.y1.min(clip.y1) {
             let line = seen.row((cy - screen.y0) as usize);
-            for cx in screen.x0.max(clip.x0)..screen.x1.min(clip.x1) {
+            let (a, b) = cut.whole(cy);
+            let (from, to) = (a.max(clip.x0), b.min(clip.x1));
+            if from < to {
+                let at = cy as usize * cv.w;
+                blend::onto(&mut cv.px[at + from as usize..at + to as usize], &line[(from - screen.x0) as usize..], much);
+            }
+            for cx in (screen.x0..a).chain(b..screen.x1) {
                 cv.blend8(cx, cy, line[(cx - screen.x0) as usize], (f32::from(cut.at(cx, cy)) * there) as u8);
             }
         }
@@ -475,6 +582,67 @@ pub fn soft(cv: &mut Canvas, pic: Option<&Picture>, x: f32, y: f32, w: f32, blur
 /// and down (points on a screen 360 wide).
 const SAYS: [(f32, f32); 2] = [(12.0, 80.0), (258.0, 352.0)];
 const LINE: (f32, f32) = (5.0, 33.0);
+
+/// The same phone, only so much of it there (0 to 1) over whatever it stands on: what comes onto a page, or goes from it, while others move (shop/sift.rs). Each of its pixels is worked out once. (It was drawn whole and then laid under what
+/// was there before, which had been kept for that: every pixel went through the memory seven times, and four phones took more than a picture of a movement has.)
+pub fn thin(cv: &mut Canvas, pic: Option<&Picture>, x: f32, y: f32, w: f32, there: f32) {
+    let much = (there * 256.0).round() as u32;
+    if much >= 256 {
+        return soft(cv, pic, x, y, w, 0.0);
+    } else if much == 0 {
+        return;
+    }
+    let px = |v: f32| (v * SCALE).round() as i32;
+    let (wide, high) = size(w);
+    let screen = Rect::new(px(x), px(y), px(x) + wide as i32, px(y) + high as i32);
+    let edge = px(body(w));
+    let whole = screen.inset(-edge);
+    let on = whole.intersect(cv.clip());
+    if on.is_empty() {
+        return;
+    }
+    super::meter::composed(on, 1);
+    let corner = round(w) * SCALE;
+    let (outer, inner) = (Cut::new(whole, corner + edge as f32, CURVE), Cut::new(screen, corner, CURVE));
+    let (frame, empty) = (cv.toned(body_on(cv)), cv.toned(EMPTY));
+    let (own, late) = (pic.map(|p| p.at(wide, high)), pic.map_or(0.0, Picture::there));
+    let part = |a: u8| u32::from(a) * much / 255;
+    for cy in on.y0..on.y1 {
+        let row = &mut cv.px[cy as usize * cv.w..][..cv.w];
+        let mut lay = |from: i32, to: i32, line: Option<&[Color]>, c: Color, much: u32| {
+            let (from, to) = (from.max(on.x0), to.min(on.x1));
+            if from < to {
+                let out = &mut row[from as usize..to as usize];
+                match line {
+                    Some(line) => blend::onto(out, &line[(from - screen.x0) as usize..], much),
+                    None => blend::into(out, c, much),
+                }
+            }
+        };
+        let (a, b) = outer.whole(cy);
+        for cx in (whole.x0..a).chain(b..whole.x1) {
+            lay(cx, cx + 1, None, frame, part(outer.at(cx, cy)));
+        }
+        if !(screen.y0..screen.y1).contains(&cy) {
+            lay(a, b, None, frame, much);
+            continue;
+        }
+        let (i, j) = inner.whole(cy);
+        lay(a, screen.x0, None, frame, much);
+        lay(screen.x1, b, None, frame, much);
+        let line = own.as_ref().filter(|_| late > 0.0).map(|own| &own[(cy - screen.y0) as usize * wide..][..wide]);
+        for cx in (screen.x0.max(a)..i).chain(j..screen.x1.min(b)) {
+            let own = line.map_or(empty, |l| l[(cx - screen.x0) as usize]);
+            lay(cx, cx + 1, None, crate::canvas::mix_w(frame, own, u32::from(inner.at(cx, cy)) * 256 / 255) | 0xFF00_0000, part(outer.at(cx, cy)));
+        }
+        if late < 1.0 {
+            lay(i, j, None, empty, much);
+        }
+        if line.is_some() {
+            lay(i, j, line, 0, if late < 1.0 { (much as f32 * late) as u32 } else { much });
+        }
+    }
+}
 
 /// A row of a picture without what the phone in it says at its top, as far as `gone`: there, every column goes from the picture's colour
 /// over the line to the one under it. `v` is the row, between two of the picture's own; `all` is the picture, `wide` across.
@@ -795,21 +963,51 @@ mod tests {
         assert!(trim(&mut held, &[]).is_empty(), "as many as fit");
         held.insert("new".into(), Picture::of(vec![0; 4]));
         let far = trim(&mut held, &["new".into(), "3".into()]);
-        assert_eq!((far.len(), held.len(), held.contains_key("3")), (HELD - 1, 2, true));
+        assert_eq!((far.len(), held.len(), held.contains_key("3"), held.contains_key("new")), (1, HELD, true, true), "one came, and one goes: the rest is there for whoever turns round");
+        // (of those that are only as large as a list shows them many weigh as little as one)
+        let light = || Picture::listed_of(vec![0; 4], super::super::page::THREE);
+        assert_eq!((light().weighs(), Picture::listed_of(vec![0; 4], super::super::page::TWO).weighs()), (2, 3));
+        (0..40).for_each(|n| drop(held.insert(format!("small {n}"), light())));
+        let near: Vec<String> = (0..40).map(|n| format!("small {n}")).collect();
+        let far = trim(&mut held, &near);
+        assert_eq!((far.len(), held.len()), ((80usize).div_ceil(WEIGHS), HELD + 40 - (80usize).div_ceil(WEIGHS)));
+        assert!(near.iter().all(|n| held.contains_key(n)) && trim(&mut held, &near).is_empty());
+    }
+
+    /// To give memory back takes a phone as long as to take it: that waits until nothing moves, too. And a letter after a letter is a movement of its own, however long the first of them has been on its way.
+    #[test]
+    fn nothing_is_let_go_of_while_something_moves() {
+        let stands = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+        let picture = Picture::of(vec![0; 4]);
+        let held = picture.px.clone();
+        moves(true, false);
+        away(vec![picture]);
+        for _ in 0..4 {
+            stands(300);
+            begins();
+            assert!(something_moves());
+        }
+        assert_eq!(Arc::strong_count(&held), 2, "after more than a second it is still there");
+        moves(false, false);
+        let begin = Instant::now();
+        while Arc::strong_count(&held) > 1 {
+            assert!(begin.elapsed() < Duration::from_secs(20));
+            stands(2);
+        }
     }
 
     /// One with more dots is drawn dot for dot on a phone that large, and is the same picture at every other size and out of focus.
     #[test]
     fn a_larger_phone_has_its_picture_dot_for_dot() {
-        let wide = 234.0;
+        let wide = 204.0;
         let (w, h) = size(wide);
-        assert_eq!((w, h), (468, 1040));
+        assert_eq!((w, h), (408, 907));
         // (lines two dots wide: scaled up from 360 they would be grey)
         let px: Vec<u32> = (0..w * h).map(|i| if i % w / 2 % 2 == 0 { 0xFF00_0000 } else { 0xFFFF_FFFF }).collect();
         let large = Picture { dots: (w, h), ..Picture::of(px) };
         let mut cv = Canvas::new(crate::W, crate::H);
-        phone(&mut cv, Some(&large), 63.0, 108.0, wide);
-        let row: Vec<u32> = (300..316).map(|x| cv.get(126 + x, 800) & 0xFF_FFFF).collect();
+        phone(&mut cv, Some(&large), 78.0, 108.0, wide);
+        let row: Vec<u32> = (300..316).map(|x| cv.get(156 + x, 800) & 0xFF_FFFF).collect();
         assert_eq!(row[..4], [0, 0, 0xFF_FFFF, 0xFF_FFFF], "{row:x?}");
         let grey = |p: u32| (p & 0xFF) as i32;
         let small = large.at(W, H);
@@ -817,7 +1015,7 @@ mod tests {
         let mean = small[400 * W..401 * W].iter().map(|p| grey(*p)).sum::<i32>() / W as i32;
         assert!((110..146).contains(&mean), "{mean}");
         assert_eq!(large.at(720, 1600).len(), 720 * 1600);
-        soft(&mut cv, Some(&large), 63.0, 108.0, wide, 6.0);
+        soft(&mut cv, Some(&large), 78.0, 108.0, wide, 6.0);
         assert!((90..166).contains(&grey(cv.get(360, 800))), "out of focus it is grey: {}", grey(cv.get(360, 800)));
     }
 
@@ -868,6 +1066,36 @@ mod tests {
             moving(&mut cv, Some(&p), 180.0, 131.0, 156.0, 0.94, 0.19, Some((307.0, 1.04)), 0.0);
             moving(&mut cv, Some(&p), 180.0, 307.0, 156.0, 1.04, 0.0, None, 0.0);
         });
+    }
+
+    /// One that is only so much there is what it would be if it were drawn and the page laid over it again, as much less: light and dark, with its picture, without one, and while that comes; and each of its pixels is written once.
+    #[test]
+    fn a_phone_that_comes_is_so_much_of_it_over_what_is_there() {
+        let pic = Picture::ready((0..W * H).map(|i| 0xFF00_0000 | (i as u32).wrapping_mul(0x01_9E37)).collect());
+        for dark in [false, true] {
+            for there in [0.0f32, 0.2, 0.55, 0.9, 1.0] {
+                for own in [Some(&pic), None] {
+                    let ground = || {
+                        let mut cv = Canvas::new(crate::W, crate::H);
+                        cv.in_the_dark(dark);
+                        cv.px.iter_mut().enumerate().for_each(|(i, p)| *p = 0xFF00_0000 | (i as u32 / 7 % 200) * 0x01_0101);
+                        cv
+                    };
+                    let (mut one, mut whole, under) = (ground(), ground(), ground());
+                    crate::shop::meter::since();
+                    thin(&mut one, own, 16.0, 116.5, 154.0, there);
+                    assert!(crate::shop::meter::since() <= 326 * 702);
+                    soft(&mut whole, own, 16.0, 116.5, 154.0, 0.0);
+                    for (i, ((a, b), c)) in one.px.iter().zip(&whole.px).zip(&under.px).enumerate() {
+                        for k in [0, 8, 16] {
+                            let of = |p: u32| (p >> k & 255) as f32;
+                            let is = of(*c) + (of(*b) - of(*c)) * there;
+                            assert!((of(*a) - is).abs() <= 4.0, "{dark} {there}: {} is {} and not {is}", i, of(*a));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

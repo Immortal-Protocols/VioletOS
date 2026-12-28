@@ -542,6 +542,26 @@ mod tests {
         b.map(|v| v as f32 / SCALE)
     }
 
+    /// The owner, 28 December, of the two keys at the head of a note: the padding at the right of the one that deletes and at the left of the one that goes back "is not good". Both circles are as far from their edge of the glass, on the
+    /// same line, as large, and the sign of each stands in its middle.
+    #[test]
+    fn the_two_keys_of_a_head_stand_alike_and_their_signs_in_the_middle() {
+        for (left, right) in [("left", "bin"), ("x", "plus"), ("down", "put"), ("left", "screen"), ("left", "more"), ("left", "turn"), ("left", "get")] {
+            let (mut cv, _, _worn) = page();
+            head_key(&mut cv, KEY_LEFT, left, Pressed::default());
+            head_key(&mut cv, KEY_RIGHT, right, Pressed::default());
+            let room = [0.0, st::HEAD_TOP - 8.0, 180.0, 64.0];
+            let (l, r) = (inked(&cv, room, 0xFA), inked(&cv, [180.0, room[1], 180.0, room[3]], 0xFA));
+            assert_eq!((l[0], l[1], l[2] - l[0]), (360.0 - r[2], r[1], r[2] - r[0]), "{left} and {right}: {l:?} {r:?}");
+            assert!((l[0] - st::FOOT_SIDE).abs() <= 0.5, "{l:?}");
+            for (name, at, on) in [(left, l, [0.0, room[1], 180.0, room[3]]), (right, r, [180.0, room[1], 180.0, room[3]])] {
+                let sign = inked(&cv, on, 0x80);
+                let aside = [sign[0] - at[0] - (at[2] - sign[2]), sign[1] - at[1] - (at[3] - sign[3])];
+                assert!(aside.iter().all(|a| a.abs() <= 1.0), "{name}: {aside:?} points more on the one side than on the other");
+            }
+        }
+    }
+
     /// A time that runs stands still but for the figures that change: from one tenth and one second to the next what is before them is the same picture, and the point and what follows it are where
     /// they were. And it is as narrow as it is written where nothing runs: its 1 has no room round it.
     #[test]

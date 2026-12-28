@@ -11,17 +11,25 @@
 //! - Under a finger the end of what is full is where the finger is, one to one, from where it was taken hold of.
 //! - Let go with speed it runs on as a list does, but a little way only, and settles: it passes its place once, by five points at the most. A key, or whoever else sets it,
 //!   pushes it there in the same way. Its figure counts along, and is where it goes before the end has come back.
-//! - Past either end the whole of it gives: it gets longer there, less and less, and thinner by as much, so there is never more of it than there was. What stands beside that end goes along by
-//!   half. Let go it swings back once. What it stands in never moves with it.
+//! - Past either end it stretches: it gets longer there, less and less, and slimmer, and its other end stays where it is. **It is never larger for it**: a line that is 18 thick under a finger is 12 again a third of the way on, as at rest,
+//!   and 10 as far as it goes, 13 points longer (`SLIMS`, `LOOSENS`). Let go it springs back in one soft movement, a point past its length, and is not thick once more on the way (`GIVES`). What stands beside a line stays where it is. A box is slimmer by
+//!   as much as it is longer. (28 December: "on the overshoot, instead of like on the iPhone it overshoots and gets larger, which doesn't make sense: it needs to extend and get slimmer"; and of a line that was 17 thick and longer: larger
+//!   than ever, to the eye.)
 //! - A step of the volume, and either end, is felt, once.
 //!
 //! **A key of the volume is a hand that pulls it on by itself** (`key_down`; the owner, 27 December, of one that was held and went from step to step: "it has no overshoot, it doesn't grow smoothly but in increments, no nice
-//! feel to it"). A press pushes it by a step, 3 points past that and back, and it is a little thicker for that moment. Held, it does not come back: from 0.28 s on it is as thick as under a finger and its end runs on evenly,
-//! first half of the way a second, 0.6 s later all of it, as the loudness does (services/audio/keys.rs has the same law; apps/open/topedge/src/tests.rs holds the two together). At either end it goes on pulling, and the line gives,
-//! more the longer it is held. Let go it passes where it stops by the speed it has, 8 points at the most, and comes back to it once.
+//! feel to it"; and 28 December, of single presses: "when clicking it, it jumps unsmoothly"). A press sends it on by a step, from where it is at that moment and as fast as it goes, in one soft movement of a quarter of a second (`PRESS`)
+//! that passes nothing; the next press takes that up. It gets no thicker for it: each press had pushed two thirds of the step into one picture, and blown the line up by a quarter. Held, it does not stop there: from 0.28 s on its end runs
+//! on evenly, first half of the way a second, 0.6 s later all of it, as the loudness does (services/audio/keys.rs has the same law; apps/open/topedge/src/tests.rs holds the two together). Let go of after that it passes where it stops by the
+//! speed it has, 4 points at the most, and comes back to it once. At either end a press stretches it by a third of what a finger can (`KEY_GIVES`).
+//! **As long as a key is held the line is drawn along** (`KEY_DRAWS`; 28 December: "good, but when you keep the button pressed the slider should get slightly slimmer and overshoot more, like on the iPhone"): 4 points longer the way it goes, and
+//! 11 thick; at an end 9 to 10 longer, and 9.5; let go it springs back.
 //!
 //! (For two days it had firm ends and held on to each step: "the physical wiggle at the end I don't really like", of a box that bent under the finger and swung for long. This does neither: no one spot of it
 //! bends, and it swings once.) `Slider` is that movement, without a screen; `draw` how it looks.
+//!
+//! **Firm** (28 December: whoever has "Firm sliders" from the OS Store, `fp.sliders` = `firm`; the owner on 25 December: "no wiggle at the end"). The same line, held and pulled the same way, with nothing past its place:
+//! an end stops it, what is let go of or pushed goes to its place and stands, and a key that is held stops where it stops. Asked where a movement begins (`takes_the_look`), so one that is under way ends as it began.
 //!
 //! Lengths are points (360 x 800), times seconds.
 use super::{
@@ -49,6 +57,12 @@ pub struct Kind {
     /// Pulled past an end it gets longer there by less than this.
     gives: f32,
 }
+impl Kind {
+    /// How much thicker it is under a finger.
+    pub const fn thicker(&self) -> f32 {
+        2.0 * self.grows[1]
+    }
+}
 /// A row of a page. (It stands 8 from the glass.)
 pub const ROW: Kind = Kind { h: 60.0, corner: studio::ROW_RADIUS, at: 20.0, end: 20.0, least: LEAST, grows: [GROWS; 2], gives: 4.0 };
 /// The same as high as a row of one line in Studio (`studio::LINE_H`), its words as far in as that row's: a page of Settings.
@@ -56,7 +70,11 @@ pub const LINE_ROW: Kind = Kind { h: studio::LINE_H, at: studio::IN, end: studio
 /// A card in the phone's top edge.
 pub const CARD: Kind = Kind { h: 66.0, corner: 27.0, at: 33.0, end: 20.0, least: LEAST, grows: [GROWS; 2], gives: 6.0 };
 /// A line, 18 thick under a finger. What belongs to it stands beside it: whoever draws it puts it there (`beside`).
-pub const LINE: Kind = Kind { h: 12.0, corner: 6.0, at: 0.0, end: 0.0, least: 0.0, grows: [0.0, 3.0], gives: 10.0 };
+pub const LINE: Kind = Kind { h: 12.0, corner: 6.0, at: 0.0, end: 0.0, least: 0.0, grows: [0.0, 3.0], gives: 14.0 };
+/// The same in the control center, for a thumb: by two fifths thicker, at rest and under a finger (28 December, the owner: "the display brightness and sound slider can be slightly thicker so they are easier to touch").
+pub const THICK: Kind = Kind { h: 17.0, corner: 8.5, grows: [0.0, 4.25], ..LINE };
+/// What switches the phone off when it is pulled to its end (apps/open/topedge/src/power.rs): a round thing that lies in a bed as high as it is.
+pub const OFF: Kind = Kind { h: 72.0, corner: 36.0, at: 36.0, end: 36.0, least: 72.0, grows: [0.0; 2], gives: 12.0 };
 
 /// The volume's own steps.
 pub const STEPS: u32 = 15;
@@ -66,6 +84,9 @@ const LEAST: f32 = 20.0;
 pub const GROWS: f32 = 1.0;
 /// Taken hold of, and let go.
 const HELD: Spring = spring(0.30, 0.80);
+/// Stretched, a line is slimmer by this share at the most, most of it within so many points; and by so many what a finger has made it thicker is gone.
+const SLIMS: (f32, f32) = (0.217, 9.0);
+const LOOSENS: f32 = 5.8;
 /// How its end goes by itself; and by how much it passes its place at the most. A long way swings less, a fast hand is quicker, down to this response.
 const SETTLES: (f32, f32) = (0.34, 0.72);
 const PASSES: f32 = 5.0;
@@ -77,14 +98,16 @@ const SLOWS: f32 = 0.99;
 const RUNS_ON: f32 = 0.12;
 /// Whoever sets it pushes it: as fast as this at the most (points a second), and for a short way so much for each point of it.
 const PUSHED: (f32, f32) = (400.0, 27.0);
-/// What gave at an end swings back.
-const GIVES: Spring = spring(0.38, 0.55);
-/// A key's press is a harder push, passes its place by so much at the most, and at an end pulls it that far beyond that. As long as it is down the line does not come back from there.
-const PRESSED: (f32, f32) = (400.0, 40.0);
-const PRESS_PASSES: f32 = 4.0;
-const PRESS_KNOCKS: f32 = 6.0;
-const STOPS: Spring = spring(0.34, 1.0);
-const CATCHES_UP: Spring = spring(0.90, 1.0);
+/// What was stretched springs back: past its rest by a twelfth of what it was, a point or less, and softly to it, once. (28 December, the owner: "overshoot more, like on the iPhone, smooth spring back".)
+const GIVES: Spring = spring(0.46, 0.50);
+/// A key's press: one soft movement, nine tenths of it in a fifth of a second. At an end it pulls so far beyond that; and a key can stretch the line by this share of what a finger can, at the most.
+const PRESS: Spring = spring(0.32, 1.0);
+const PRESS_KNOCKS: f32 = 26.0;
+const KEY_GIVES: f32 = 0.42;
+/// Held it draws the line along: longer the way it goes, by this share more of what a finger can, and slimmer than the length alone makes it, by so much for each point of it, squared: 11 thick on its way, and 9.5 at an end.
+const KEY_DRAWS: f32 = 0.27;
+const DRAWS: Spring = spring(0.40, 1.0);
+const DRAWN_SLIMS: f32 = 0.0009;
 /// Held for so long (s) it runs: so much of the way a second at first, and twice as much once it has run for so long. Before that it leans on it already: by so much of a step, or so many points, in the end.
 const HOLDS: f32 = 0.28;
 const RUNS: f32 = 0.5;
@@ -93,10 +116,7 @@ const LEANS: (f32, f32) = (0.5, 5.0);
 /// Let go of after that it passes its place by so much at the least, if it can, and at the most, and is damped for that between these two.
 const LETS_GO: (f32, f32) = (0.50, 0.55);
 const DAMPED: (f32, f32) = (0.42, 0.78);
-const LET_GO_PASSES: (f32, f32) = (2.6, 8.0);
-/// How much thicker a press makes it (a share of what a finger does), and for how long at least.
-const PRESS_THICK: f32 = 0.5;
-const PRESS_LASTS: f32 = 0.14;
+const LET_GO_PASSES: (f32, f32) = (1.5, 4.0);
 /// The line on its end: 3 wide, 10 before it; how high at rest and held.
 const GRIP: (f32, f32) = (20.0, 28.0);
 const GRIP_IN: f32 = 10.0;
@@ -151,19 +171,22 @@ pub struct Slider {
     steps: u32,
     least: f32,
     held: Motion,
+    /// A finger is on it: its figure is lit by as much.
+    lit: Motion,
     /// Where what is full ends. By itself it passes its place, and at one of the line's ends that is the line that gives (`out`).
     end: Motion,
     /// On which spring it goes there (its response, its damping), and that it has been there: what comes then is only its weight.
     by: (f32, f32),
+    /// It sets off softly (nobody's hand pushes it).
+    soft: bool,
     came: bool,
     /// How much longer it is at its left and at its right, of a pull or a key there.
     gives: [Motion; 2],
+    /// How much a key that is held draws it along, 0 to 1, to its left and to its right.
+    drawn: [Motion; 2],
     n: i32,
     finger: Option<Finger>,
     key: Option<Key>,
-    /// It is a key that it gives to at an end, or gave to; and for so long yet a press makes it thicker.
-    to_a_key: bool,
-    press: f32,
     quiet: f32,
     /// The end it is at was felt; and a hand threw it, so that it is felt where it arrives.
     felt: bool,
@@ -172,7 +195,17 @@ pub struct Slider {
     bar: bool,
     /// It moved in the last step.
     moved: bool,
+    /// It passes nothing and gives nothing.
+    firm: bool,
 }
+
+/// Whether the sliders of this phone are firm.
+#[cfg(not(test))]
+fn firm() -> bool {
+    super::look().is("sliders", "firm")
+}
+#[cfg(test)]
+use tests::firm;
 
 /// By how much a spring passes its place, first and most, that sets off `way` before it at `speed` towards it.
 fn passes(way: f32, speed: f32, (response, damping): (f32, f32)) -> f32 {
@@ -201,6 +234,10 @@ fn settles_on(spring: (f32, f32), way: f32, speed: f32, most: f32) -> ((f32, f32
     }
     (s, v)
 }
+/// As fast as that towards a place `way` off, or as fast as it can be and still stand there without passing it (`FILLS`).
+fn stops_at(way: f32, speed: f32) -> f32 {
+    speed.min(way.max(0.0) * std::f32::consts::TAU / FILLS.0)
+}
 /// How far one runs on that is let go of at `speed`.
 fn runs_on(speed: f32, way: f32) -> f32 {
     let most = RUNS_ON * way;
@@ -211,7 +248,7 @@ impl Slider {
     /// `steps`: 0 for one that has none.
     pub fn new(kind: Kind, w: f32, steps: u32, level: f32) -> Self {
         let still = Motion::at(0.0);
-        let mut s = Slider { kind, w, steps, least: kind.least, held: still, end: still, by: SETTLES, came: true, gives: [still; 2], n: -1, finger: None, key: None, to_a_key: false, press: 0.0, quiet: 0.0, felt: false, thrown: false, bar: false, moved: false };
+        let mut s = Slider { kind, w, steps, least: kind.least, held: still, lit: still, end: still, by: SETTLES, soft: false, came: true, gives: [still; 2], drawn: [still; 2], n: -1, finger: None, key: None, quiet: 0.0, felt: false, thrown: false, bar: false, moved: false, firm: false };
         s.put(level);
         s
     }
@@ -225,6 +262,13 @@ impl Slider {
 
     fn way(&self) -> f32 {
         self.w - self.least
+    }
+    fn takes_the_look(&mut self) {
+        self.firm = firm();
+    }
+    /// It gets longer than it is by less than this.
+    fn most(&self) -> f32 {
+        if self.firm { 0.0 } else { self.kind.gives }
     }
     fn gap(&self) -> f32 {
         self.way() / self.steps.max(1) as f32
@@ -277,6 +321,10 @@ impl Slider {
         };
         (at / self.way()).clamp(0.0, 1.0)
     }
+    /// Where its end is at this moment (points from its left; for whoever looks how it moves).
+    pub fn reaches(&self) -> f32 {
+        self.end.value
+    }
     /// It stands in a wider or narrower place now: as full as it was.
     pub fn wide(&mut self, w: f32) {
         self.stands(self.kind, w);
@@ -299,7 +347,7 @@ impl Slider {
         self.end.set(level.clamp(0.0, 1.0) * self.way());
         self.came = true;
         self.key = None;
-        self.gives.iter_mut().for_each(|g| g.set(0.0));
+        self.gives.iter_mut().chain(&mut self.drawn).for_each(|g| g.set(0.0));
         self.n = self.step_of(level);
     }
     /// Something else set it: it is pushed there. (Not while a finger is on it, or one of its keys.)
@@ -329,15 +377,18 @@ impl Slider {
     }
     /// It is where the key pulls it: up to an end, and from there the line gives.
     fn is_pulled(&mut self, (all, speed): (f32, f32)) {
-        let (way, most, to) = (self.way(), self.kind.gives, self.end.target);
+        let (way, most, to) = (self.way(), self.most() * KEY_GIVES, self.end.target);
         let at = all.clamp(0.0, way);
         self.end.set(at);
         (self.end.target, self.end.velocity) = (to, if at == all { speed } else { 0.0 });
         for ((g, past), out) in self.gives.iter_mut().zip([-all, all - way]).zip(OUT) {
             if past > 0.0 {
                 let (much, k) = gives_to_a_key(past, most);
-                g.set(much);
-                g.velocity = speed * out * k;
+                // (what a finger has stretched further is on its way back, and is taken up where the key holds it)
+                if !g.moving() || g.value <= much {
+                    g.set(much);
+                    g.velocity = speed * out * k;
+                }
             }
         }
     }
@@ -346,35 +397,45 @@ impl Slider {
         if self.finger.is_some() {
             return;
         }
+        self.takes_the_look();
         self.end_is_within();
         let (way, i) = (self.way(), usize::from(out > 0.0));
         let to = self.at_rest(level.clamp(0.0, 1.0) * way);
         // (it cannot go on: it pulls all the same. What gives there still is where it sets off from)
-        let end = if out > 0.0 { way } else { 0.0 };
+        let (end, most) = (if out > 0.0 { way } else { 0.0 }, self.most() * KEY_GIVES);
         let stuck = to == end && (self.end.target - to).abs() < 0.5;
-        let (from, speed) = match self.gives[i] {
-            g if stuck && g.value > 0.0 => {
-                let k = 1.0 - (g.value / self.kind.gives).min(0.95);
-                (end + out * g.value / k, out * g.velocity / (k * k))
+        // (its movement goes on in this one: where it is, how fast that goes and how hard it is pushed)
+        let mut off = self.end;
+        let mut from = self.end.value;
+        if stuck {
+            let g = self.gives[i];
+            off = Motion::at(0.0);
+            if g.value > 0.0 && most > 0.0 {
+                let k = 1.0 - (g.value / most).min(0.9);
+                (from, off.velocity) = (end + out * g.value / k, out * (g.velocity / (k * k)).clamp(-PUSHED.0, PUSHED.0));
             }
-            _ => (self.end.value, self.end.velocity),
-        };
-        let place = if stuck { end + out * PRESS_KNOCKS } else { to };
-        let gap = (place - from) * out;
-        let mut push = (gap.max(0.0) * PRESSED.1).min(PRESSED.0);
-        while passes(gap, push, SETTLES) > PRESS_PASSES && push > 1.0 {
-            push *= 0.96;
+        }
+        let place = if stuck && most > 0.0 { end + out * PRESS_KNOCKS } else { to };
+        if self.firm {
+            off.velocity = stops_at((place - from) * out, off.velocity * out) * out;
         }
         let (ran, runs) = self.runs(since);
-        let mut off = Motion::at(0.0);
-        (off.value, off.velocity) = (from - place - out * ran, out * (push.max(speed * out) - runs));
+        (off.value, off.target) = (from - place - out * ran, 0.0);
+        if since >= HOLDS {
+            off.velocity -= out * runs;
+        }
         let key = Key { out, t: since, to: place, off };
         self.is_pulled(key.pulls((ran, runs)));
         (self.end.target, self.n, self.key) = (to, self.step_of(level), Some(key));
-        (self.press, self.to_a_key, self.thrown, self.felt) = (PRESS_LASTS, true, false, self.at_an_end(to));
+        (self.thrown, self.felt) = (false, self.at_an_end(to));
     }
-    /// The key that is down has set it to `level` by now, `since` seconds after it was pressed.
+    /// The key that is down has set it to `level` by now, `since` seconds after it was pressed. (Less than it was down already: it was let go of and pressed again, and nobody heard of the one between.)
     pub fn key_runs(&mut self, level: f32, since: f32) {
+        if let Some(k) = self.key.as_ref().filter(|k| since + 0.05 < k.t) {
+            let out = k.out;
+            self.leaves_the_key();
+            return self.key_down(out, level, since);
+        }
         (self.end.target, self.n) = (self.at_rest(level.clamp(0.0, 1.0) * self.way()), self.step_of(level));
         let Some(mut k) = self.key.take() else { return };
         // (pictures were left out: it catches up, and does not jump)
@@ -391,12 +452,32 @@ impl Slider {
         let Some(k) = self.leaves_the_key() else { return };
         let to = self.at_rest(level.clamp(0.0, 1.0) * self.way());
         self.n = self.step_of(level);
+        if k.t < HOLDS && to == k.to {
+            // (a press: its one movement goes on to its end)
+            let mut goes = k.off;
+            goes.value = self.end.value;
+            // (one that has leaned on it already, a little longer, is as fast as that; a firm one only comes back)
+            let past = (to - goes.value) * k.out <= 0.0;
+            goes.to(to, if self.firm && past { 0.0 } else if !self.firm && k.t > 0.5 * HOLDS { self.end.velocity } else { goes.velocity });
+            (self.end, self.by, self.soft, self.came, self.thrown) = (goes, (PRESS.response, PRESS.damping_ratio), true, past, self.at_an_end(to) && !past);
+            if goes.value == to && goes.velocity == 0.0 {
+                (self.came, self.thrown) = (true, false);
+                self.end.set(to);
+            }
+            return;
+        }
         let (gap, speed) = ((to - self.end.value) * k.out, (self.end.velocity * k.out).max(0.0));
+        if self.firm {
+            // (from where it was let go of to the step it is set to; past that it only goes back)
+            self.goes(to, if gap > 0.0 { speed * k.out } else { 0.0 });
+            (self.came, self.thrown) = (gap <= 0.0, self.at_an_end(to) && gap != 0.0);
+            return;
+        }
         if gap == 0.0 && speed == 0.0 {
             self.came = true;
             return self.end.set(to);
         }
-        let (mut spring, least, most) = if k.t < HOLDS { (SETTLES, 0.0, PRESS_PASSES) } else { (LETS_GO, LET_GO_PASSES.0, LET_GO_PASSES.1) };
+        let (mut spring, least, most) = if k.t < HOLDS { ((PRESS.response, PRESS.damping_ratio), 0.0, 0.5) } else { (LETS_GO, LET_GO_PASSES.0, LET_GO_PASSES.1) };
         let most = if self.at_an_end(to) { most.min(self.kind.gives) } else { most };
         while passes(gap, speed, spring) < least && spring.1 > DAMPED.0 {
             spring.1 -= 0.01;
@@ -407,34 +488,64 @@ impl Slider {
         }
         let (by, speed) = settles_on(spring, gap, speed, most);
         // (one that comes to an end only now is felt there)
-        (self.by, self.came, self.thrown) = (by, gap <= 0.0, self.at_an_end(to));
+        (self.by, self.soft, self.came, self.thrown) = (by, false, gap <= 0.0, self.at_an_end(to));
         self.end.to(to, speed * k.out);
     }
     /// No key has it any more, and what gave to that goes back by itself.
     fn leaves_the_key(&mut self) -> Option<Key> {
         let key = self.key.take()?;
         for g in self.gives.iter_mut().filter(|g| g.value > 0.0 && !g.moving()) {
-            let speed = g.velocity;
-            g.to(0.0, speed);
+            g.lets_go(0.0, g.velocity);
         }
+        self.drawn.iter_mut().filter(|d| d.target != 0.0).for_each(|d| d.aim(0.0));
         Some(key)
     }
     /// One of its keys is down.
     pub fn key_is_down(&self) -> bool {
         self.key.is_some()
     }
-    /// By how much it gives to a key at its ends (points): what it stands in may go along. (A finger pulls the line, a key all of it.)
-    pub fn gives_to_a_key(&self) -> f32 {
-        if self.to_a_key { self.out().iter().sum() } else { 0.0 }
+    /// By how much it is longer at its left and at its right than it is (points), of a pull or a key: what holds it goes along. (Springing back it is shorter for a moment, by a point or less.)
+    pub fn stretch(&self) -> [f32; 2] {
+        self.out()
+    }
+    fn is_a_line(&self) -> bool {
+        2.0 * self.kind.corner >= self.kind.h
+    }
+    /// How slim it is for how long it is stretched, of what it is at rest: what holds a line goes along in this.
+    pub fn slim(&self) -> f32 {
+        let (long, drawn) = (self.stretch().iter().sum::<f32>(), self.drawn.iter().map(|d| d.value).sum::<f32>());
+        (1.0 - SLIMS.0 * (1.0 - (-long / SLIMS.1).exp())) * (1.0 - DRAWN_SLIMS * long * long * drawn.max(0.0))
+    }
+    /// How thick a line is at this moment (points).
+    pub fn thickness(&self) -> f32 {
+        self.kind.h * self.slim() + self.kind.thicker() * self.held.value
+    }
+    /// Pulled past an end it is no thicker than this lets it be, of what a finger makes it.
+    fn loosens(&mut self) {
+        if self.finger.is_some() && self.is_a_line() {
+            let t = (self.gives.iter().map(|g| g.value.max(0.0)).sum::<f32>() / LOOSENS).min(1.0);
+            let most = 1.0 - t * t * (3.0 - 2.0 * t);
+            if self.held.value > most {
+                self.held.set(most);
+            }
+            if self.held.target != most {
+                self.held.aim(most);
+            }
+        }
     }
     /// How far it has come up under a finger, 0 to 1.
     pub fn thick(&self) -> f32 {
         self.held.value.clamp(0.0, 1.0)
     }
+    /// How much a finger is on it, 0 to 1, however slim that has pulled it.
+    pub fn lit(&self) -> f32 {
+        self.lit.value.clamp(0.0, 1.0)
+    }
 
     // ------------------------------------------------------------ a finger. What each answers is felt ("tick")
 
     pub fn down(&mut self, x: f32) {
+        self.takes_the_look();
         self.leaves_the_key();
         let was = self.end.target;
         // (caught on its way it is where it is)
@@ -445,6 +556,7 @@ impl Slider {
         self.felt = self.at_an_end(from);
         self.finger = Some(Finger { from, was, x0: x, all: from });
         self.held.aim(1.0);
+        self.lit.aim(1.0);
     }
     /// (once it is known that it pulls the slider and nothing else: from here on, without a jump by what it took to know)
     pub fn begins(&mut self, x: f32) {
@@ -453,30 +565,30 @@ impl Slider {
         }
     }
     pub fn pull(&mut self, x: f32) -> Option<&'static str> {
-        let (way, most) = (self.way(), self.kind.gives);
+        let (way, most) = (self.way(), self.most());
         let f = self.finger.as_mut()?;
         f.all = f.from + x - f.x0;
         let (all, at) = (f.all, f.all.clamp(0.0, way));
         self.end.set(at);
-        self.to_a_key &= (0.0..=way).contains(&all);
         for (g, past) in self.gives.iter_mut().zip([-all, all - way]) {
             // (what still swings there of before goes on to swing)
             if past > 0.0 || !g.moving() {
-                g.set(rubberband(past.max(0.0), most));
+                g.set(if most > 0.0 { rubberband(past.max(0.0), most) } else { 0.0 });
             }
         }
+        self.loosens();
         self.note(at)
     }
     /// Lifted, `speed` points a second.
     pub fn up(&mut self, speed: f32) -> Option<&'static str> {
         let f = self.finger.take()?;
-        let (way, most) = (self.way(), self.kind.gives);
+        let (way, most) = (self.way(), self.most());
         self.held.aim(0.0);
         for ((g, past), out) in self.gives.iter_mut().zip([-f.all, f.all - way]).zip(OUT) {
-            if past > 0.0 {
+            if past > 0.0 && most > 0.0 {
                 // (the hand's speed, by as much less as it gives less there)
                 let k = most / (most + RUBBER_BAND * past);
-                g.to(0.0, speed * out * RUBBER_BAND * k * k);
+                g.lets_go(0.0, speed * out * RUBBER_BAND * k * k);
             }
         }
         let to = self.at_rest(f.all + runs_on(speed, way));
@@ -515,12 +627,13 @@ impl Slider {
         let on = if way == 0.0 { speed.signum() } else { way.signum() };
         // (at an end it is the line that gives by what it passes that)
         let most = if self.at_an_end(to) { PASSES.min(self.kind.gives) } else { PASSES };
-        let (by, speed) = if self.bar { (FILLS, 0.0) } else { settles(way.abs(), speed * on, most) };
-        self.by = by;
+        let (by, speed) = if self.bar { (FILLS, 0.0) } else if self.firm { (FILLS, stops_at(way.abs(), speed * on)) } else { settles(way.abs(), speed * on, most) };
+        (self.by, self.soft) = (by, false);
         self.end.to(to, speed * on);
     }
     /// The same, as if a hand gave it a push.
     fn pushed(&mut self, to: f32) {
+        self.takes_the_look();
         let way = to - self.end.value;
         let on = way.signum();
         let push = (way.abs() * PUSHED.1).min(PUSHED.0);
@@ -539,11 +652,14 @@ impl Slider {
     }
     /// How much longer it is at its left and at its right.
     fn out(&self) -> [f32; 2] {
-        let x = self.end.value;
-        [self.gives[0].value + (-x).max(0.0), self.gives[1].value + (x - self.way()).max(0.0)]
+        let (x, along) = (self.end.value, KEY_DRAWS * self.most());
+        [self.gives[0].value + (-x).max(0.0) + along * self.drawn[0].value, self.gives[1].value + (x - self.way()).max(0.0) + along * self.drawn[1].value]
     }
-    /// How far what stands left of it and what stands right of it goes with its ends: by half of what they give. (Between two pixels, too: words are carried there, `carried::Mask`.)
+    /// How far what stands in a box at its left and at its right goes with its ends: by half of what they give. (What stands beside a line stays.) (Between two pixels, too: words are carried there, `carried::Mask`.)
     pub fn beside(&self) -> [f32; 2] {
+        if self.is_a_line() {
+            return [0.0; 2];
+        }
         let [l, r] = self.out();
         [-0.5 * l, 0.5 * r]
     }
@@ -551,7 +667,7 @@ impl Slider {
     // ------------------------------------------------------------ time
 
     pub fn moving(&self) -> bool {
-        self.finger.is_some() || self.key.is_some() || self.press > 0.0 || self.held.moving() || self.end.moving() || self.gives.iter().any(Motion::moving)
+        self.finger.is_some() || self.key.is_some() || self.held.moving() || self.lit.moving() || self.end.moving() || self.gives.iter().chain(&self.drawn).any(Motion::moving)
     }
     /// It is another picture than one frame ago: on its way, or just come to rest.
     pub fn changed(&self) -> bool {
@@ -561,35 +677,22 @@ impl Slider {
     pub fn step(&mut self, dt: f32, still: bool) -> Option<&'static str> {
         self.quiet -= dt;
         self.moved = self.moving();
-        self.press = (self.press - dt).max(0.0);
-        if self.finger.is_none() {
-            let thick = match &self.key { Some(k) if k.t >= HOLDS => 1.0, Some(_) => PRESS_THICK, None if self.press > 0.0 => PRESS_THICK, None => 0.0 };
-            if self.held.target != thick {
-                self.held.aim(thick);
-            }
-        }
         if still {
             // (a key that is held sets it, step by step)
-            for m in [&mut self.held, &mut self.end].into_iter().chain(&mut self.gives) {
+            for m in [&mut self.held, &mut self.lit, &mut self.end].into_iter().chain(&mut self.gives) {
                 m.set(m.target);
             }
             if let Some(k) = &mut self.key {
                 (k.to, k.t) = (self.end.target, 0.0);
                 k.off.set(0.0);
             }
+            self.drawn.iter_mut().for_each(|d| d.set(0.0));
         } else if let Some(mut k) = self.key.take() {
             k.t += dt;
-            // (on its way to its step it goes as it would without a hand; past that the hand stops it, and it stays there until it runs)
-            let to_its_step = spring(SETTLES.0, SETTLES.1);
-            match (k.off.value * k.out >= 0.0, k.off.velocity * k.out > 0.0) {
-                (false, _) => k.off.step_loose(dt, &to_its_step, 0.002),
-                (true, true) => k.off.step_loose(dt, &STOPS, 0.002),
-                (true, false) if k.t < HOLDS => k.off.velocity = 0.0,
-                (true, false) => k.off.step_loose(dt, &CATCHES_UP, 0.002),
-            }
+            k.off.step(dt, &PRESS, 0.002);
             let at = self.runs(k.t);
             self.is_pulled(k.pulls(at));
-            let there = k.t >= HOLDS && self.gives.iter().any(|g| g.value > 0.0);
+            let there = k.t >= HOLDS && (self.gives.iter().any(|g| g.value > 0.0) || self.firm && self.at_an_end(self.end.value));
             self.key = Some(k);
             if there && !std::mem::replace(&mut self.felt, true) {
                 return self.steps_rest(dt).or(Some("tick"));
@@ -601,10 +704,28 @@ impl Slider {
     fn steps_rest(&mut self, dt: f32) -> Option<&'static str> {
         let by = spring(self.by.0, self.by.1);
         let before = self.end.value - self.end.target;
-        for (m, s, near) in [(&mut self.held, &HELD, 0.003), (&mut self.end, &by, 0.02)].into_iter().chain(self.gives.iter_mut().map(|g| (g, &GIVES, 0.01))) {
-            if m.moving() {
-                m.step_loose(dt, s, near);
+        if self.finger.is_none() && self.lit.target != 0.0 {
+            self.lit.aim(0.0);
+        }
+        for m in [&mut self.held, &mut self.lit].into_iter().filter(|m| m.moving()) {
+            m.step_loose(dt, &HELD, 0.003);
+        }
+        if self.end.moving() {
+            if self.soft { self.end.step(dt, &by, 0.004) } else { self.end.step_loose(dt, &by, 0.02) }
+        }
+        if let Some(k) = self.key.as_ref().filter(|k| k.t >= HOLDS) {
+            for (d, out) in self.drawn.iter_mut().zip(OUT) {
+                let to = if k.out == out { 1.0 } else { 0.0 };
+                if d.target != to {
+                    d.aim(to);
+                }
             }
+        }
+        for d in self.drawn.iter_mut().filter(|d| d.moving()) {
+            d.step(dt, if d.target > 0.0 { &DRAWS } else { &GIVES }, 0.001);
+        }
+        for g in self.gives.iter_mut().filter(|g| g.moving()) {
+            g.step(dt, &GIVES, 0.004);
         }
         self.came |= before * (self.end.value - self.end.target) <= 0.0;
         // (past an end it is the line that gives, and that comes back: there is nothing on the near side of it)
@@ -631,13 +752,13 @@ impl Slider {
         let (x0, y0, x1, y1) = (d(x), d(y), d(x + self.w), d(y + self.kind.h));
         let own = x1 - x0 + 2.0 * more;
         let wide = own + l + r;
-        // (there is as much of it as ever: longer it is thinner)
-        let high = (y1 - y0 + 2.0 * tall) * own / wide;
+        // (longer it is slimmer)
+        let high = if self.is_a_line() { self.thickness() * SCALE } else { (y1 - y0 + 2.0 * tall) * own / wide };
         let (left, mid) = (x0 - more - l, 0.5 * (y0 + y1));
         // (full it is the box itself, with no end to be seen; and with nothing in it, too)
         let full = self.end.value.clamp(0.0, self.way());
         let end = if full >= self.way() - 0.01 { wide + 80.0 } else if self.least + full < 0.01 { -80.0 } else { (more + (self.least + full) * SCALE) * wide / own };
-        let line = 2.0 * self.kind.corner >= self.kind.h;
+        let line = self.is_a_line();
         Body {
             at: [left, mid - 0.5 * high, left + wide, mid + 0.5 * high],
             corner: if line { 0.5 * high } else { self.kind.corner * SCALE + 0.6 * more },
@@ -647,10 +768,19 @@ impl Slider {
         }
     }
 
+    /// Only its line, from side to side of `at` (left, top, right and foot, in device pixels and between them) however long and thick that is: for whoever holds it and says how large it is.
+    pub fn draw_in(&self, cv: &mut Canvas, f: &Typography, at: [f32; 4], t: &Tones) {
+        let (wide, full) = (at[2] - at[0], self.end.value.clamp(0.0, self.way()) / self.way());
+        let end = if full > 0.9999 { wide + 80.0 } else if full < 0.0001 { -80.0 } else { full * wide };
+        self.draw_body(cv, f, Body { at, corner: 0.5 * (at[3] - at[1]), line: true, end: at[0] + end, grip: None }, [at[0], at[1]].map(|v| v / SCALE), t, Head::Nothing, "");
+    }
     /// Draw it, its box's left top at (x, y): its icon or name at its left, `value` at its right, both in the other ink exactly
     /// where the full part lies under them.
     pub fn draw(&self, cv: &mut Canvas, f: &Typography, x: f32, y: f32, t: &Tones, head: Head, value: &str) {
-        let b = self.body(x, y);
+        self.draw_body(cv, f, self.body(x, y), [x, y], t, head, value);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_body(&self, cv: &mut Canvas, f: &Typography, b: Body, [x, y]: [f32; 2], t: &Tones, head: Head, value: &str) {
         let clip = cv.clip();
         let area = b.round().intersect(clip).intersect(cv.bounds());
         if area.is_empty() {
@@ -1020,6 +1150,84 @@ mod tests {
     use super::*;
 
     const DT: f32 = 1.0 / 60.0;
+    // (what the look says is one for all tests: here each has its own)
+    thread_local!(static FIRM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    pub(super) fn firm() -> bool {
+        FIRM.get()
+    }
+    /// "Firm sliders" out of the OS Store: under the finger they are as ever, and nothing of them passes its place: not pulled past an end, not thrown, not set, not by a key that is pressed or held.
+    /// Put on while one stands there it holds from the next touch on, and so does taking it off.
+    #[test]
+    fn a_firm_one_passes_nothing_and_gives_nothing() {
+        FIRM.set(true);
+        for (kind, steps) in [(LINE, 0), (LINE, STEPS), (ROW, 0), (CARD, STEPS)] {
+            // past an end
+            for (i, level) in [(0usize, 0.0f32), (1, 1.0)] {
+                let mut s = Slider::new(kind, 226.0, steps, level);
+                s.down(100.0);
+                for _ in 0..60 { s.step(DT, false); }
+                let was = seen(&s).1;
+                for pull in 1..=140 {
+                    s.pull(100.0 + OUT[i] * pull as f32);
+                    s.step(DT, false);
+                    assert_eq!((seen(&s).1, s.beside()), (was, [0.0; 2]), "{pull}");
+                }
+                s.up(OUT[i] * 900.0);
+                while s.moving() {
+                    s.step(DT, false);
+                    let b = seen(&s).1;
+                    assert!(b[0] >= was[0] - 1e-3 && b[1] <= was[1] + 1e-3);
+                }
+            }
+            // let go of in motion, and set by somebody else
+            for speed in [0.0f32, 180.0, 900.0, 2400.0] {
+                for on in OUT {
+                    let mut s = Slider::new(kind, 226.0, steps, 0.5);
+                    s.down(100.0);
+                    s.pull(100.0 + on * 7.0);
+                    s.step(DT, false);
+                    s.up(on * speed);
+                    let (to, forth) = (s.end.target, (s.end.target - s.end.value).signum());
+                    let n = (0..120).take_while(|_| { s.step(DT, false); assert!((s.end.value - to) * forth <= 1e-3, "{speed}: {} is past {to}", s.end.value); s.moving() }).count();
+                    assert!(n < 60 && s.end.value == to, "{speed}: {n} pictures");
+                }
+            }
+            let mut s = Slider::new(kind, 226.0, steps, 0.2);
+            s.set(0.8);
+            let to = s.end.target;
+            while s.moving() {
+                s.step(DT, false);
+                assert!(s.end.value <= to + 1e-3);
+            }
+        }
+        for w in LINES {
+            for (from, out) in [(7, 1.0), (7, -1.0), (13, 1.0), (2, -1.0)] {
+                for pictures in [0, 6, 12, 30, 45, 110] {
+                    let (all, to) = held(w, from, out, pictures);
+                    let when = format!("{w} wide from {from}, {out}, held for {pictures} pictures");
+                    assert!(all.iter().all(|a| a.gives == [0.0; 2] && a.end >= 0.0 && a.end <= w), "{when}");
+                    // (let go of between two steps it goes to the one it is set to, and never swings about it)
+                    let after = &all[pictures..];
+                    assert!(after.windows(2).all(|p| (p[1].end - to).abs() <= (p[0].end - to).abs() + 1e-3), "{when}");
+                    assert!(pictures > 12 || passed(&all, to, out).0 <= if pictures > 6 { LEANS.1 } else { 0.7 }, "{when}: {:?}", passed(&all, to, out));
+                    assert!(all.windows(2).all(|p| (p[1].figure - p[0].figure) * out >= 0.0), "{when}: its figure goes back");
+                    assert!(pictures < 110 || all.iter().filter(|a| a.felt.is_some()).count() == 1, "{when}: the end is felt");
+                }
+            }
+        }
+        // the other way round again
+        let mut s = Slider::new(LINE, 226.0, 0, 1.0);
+        for firm in [true, false, true] {
+            FIRM.set(firm);
+            s.down(100.0);
+            s.pull(150.0);
+            assert_eq!(s.out()[1] > 4.0, !firm);
+            s.up(0.0);
+            rests(&mut s);
+        }
+        FIRM.set(false);
+    }
+
     fn volume(level: f32) -> Slider {
         Slider::new(CARD, 270.0, STEPS, level)
     }
@@ -1092,10 +1300,9 @@ mod tests {
         assert_eq!([110.0, 95.0, 110.0, 80.0, 130.0].map(|x| s.pull(x)), [None, None, None, None, Some("tick")]);
     }
 
-    /// Pulled past either end all of it gives: longer there, less and less, and thinner by as much, so there is as much of it as ever; what stands beside that end goes along by half. Let go it
-    /// swings back once, and is as it was.
+    /// Pulled past either end all of it stretches: longer there, less and less, and slimmer; what stands in a box beside that end goes along by half. Let go it springs back, past its rest by a point or so, once, and is as it was.
     #[test]
-    fn past_its_ends_all_of_it_gives_and_swings_back_once() {
+    fn past_its_ends_all_of_it_stretches_and_goes_back_once() {
         for kind in [LINE, ROW, LINE_ROW, CARD] {
             for (i, level) in [(0usize, 0.0f32), (1, 1.0)] {
                 let mut s = Slider::new(kind, 226.0, 0, level);
@@ -1107,7 +1314,7 @@ mod tests {
                 let (_, held) = seen(&s);
                 assert_eq!([at_rest[0], at_rest[1], at_rest[2]].map(|v| v.fract()), [0.0; 3]);
                 let out = |b: [f32; 3]| if i == 0 { held[0] - b[0] } else { b[1] - held[1] };
-                let mut was = (0.0, 0.0);
+                let (mut was, mut slim) = ((0.0, 0.0), held[2]);
                 for pull in 1..=140 {
                     s.pull(100.0 + OUT[i] * pull as f32);
                     s.step(DT, false);
@@ -1116,13 +1323,22 @@ mod tests {
                     assert!(end == if i == 0 { 0.0 } else { s.way() }, "it stays full, or empty");
                     assert!(more > was.0 && more < kind.gives && (pull < 3 || more - was.0 <= was.1 + 1e-3), "{pull}: {more} after {was:?}, less and less");
                     assert!((if i == 0 { now[1] - held[1] } else { now[0] - held[0] }).abs() < 1e-3, "its other end stays");
-                    assert!(((now[1] - now[0]) * now[2] - (held[1] - held[0]) * held[2]).abs() < 0.2, "there is as much of it as before");
-                    assert!((s.beside()[i] * OUT[i] - 0.5 * more).abs() < 0.26 && s.beside()[1 - i] == 0.0);
+                    if kind == LINE {
+                        // (from 18 under the finger to 12, as at rest, a third of the way on, and to 10; and nothing beside it moves)
+                        let thick = now[2];
+                        assert!(thick <= slim + 1e-3 && s.beside() == [0.0; 2], "{pull}: {thick} after {slim}");
+                        assert!(more < 4.3 || thick < 12.1, "{pull}: {thick} thick and {more} longer");
+                        slim = thick;
+                    } else {
+                        assert!(((now[1] - now[0]) * now[2] - (held[1] - held[0]) * held[2]).abs() < 0.2, "there is as much of it as before");
+                        assert!((s.beside()[i] * OUT[i] - 0.5 * more).abs() < 0.26 && s.beside()[1 - i] == 0.0);
+                    }
                     was = (more, more - was.0);
                 }
                 assert!(was.0 > 0.8 * kind.gives, "{}", was.0);
+                assert!(kind != LINE || (held[2] - 18.0).abs() < 0.1 && (9.8..10.4).contains(&slim), "{} and {slim}", held[2]);
                 s.up(OUT[i] * 600.0);
-                // out, in past where it rests, and there: it turns round twice, no more, and never goes far in
+                // a little further with the hand, and back, softly: past its rest by a twelfth of what it was, once, and to it
                 let (mut turns, mut last, mut way) = (0, was.0, 1.0f32);
                 let mut least = 0.0f32;
                 while s.moving() {
@@ -1133,9 +1349,12 @@ mod tests {
                         (turns, way) = (turns + 1, (more - last).signum());
                     }
                     assert!(more < kind.gives + kind.grows[0], "{more}");
+                    if kind == LINE {
+                        assert!(b[2] >= slim - 0.3 && b[2] <= 12.35, "it is {} thick, and does not get thick once more", b[2]);
+                    }
                     (last, least) = (more, least.min(more));
                 }
-                assert!((1..=3).contains(&turns) && (-0.2 * kind.gives..-0.04 * kind.gives).contains(&least), "{turns} times, {least}");
+                assert!((1..=3).contains(&turns) && least < -0.03 * kind.gives && least > -0.10 * kind.gives - kind.grows[0], "{turns} times, {least}");
                 assert_eq!((seen(&s).1, s.beside()), (at_rest, [0.0, 0.0]));
             }
         }
@@ -1244,7 +1463,9 @@ mod tests {
     struct At {
         t: f32,
         end: f32,
+        /// (what it is longer by at an end, and by being drawn along)
         gives: [f32; 2],
+        drawn: [f32; 2],
         thick: f32,
         figure: f32,
         felt: Option<&'static str>,
@@ -1257,7 +1478,7 @@ mod tests {
             let run = if t < HOLDS { 0.0 } else { 1.0 + ((s.runs(t).0 - s.runs(HOLDS).0) / s.gap() + 0.5).floor() };
             ((from as f32 + out * (1.0 + run)) / 15.0).clamp(0.0, 1.0)
         };
-        let see = |s: &Slider, t: f32, felt| At { t, end: s.end.value, gives: s.out(), thick: seen(s).1[2], figure: (s.shown() * 100.0).round(), felt };
+        let see = |s: &Slider, t: f32, felt| At { t, end: s.end.value, gives: s.gives.map(|g| g.value), drawn: s.drawn.map(|d| KEY_DRAWS * s.most() * d.value), thick: seen(s).1[2], figure: (s.shown() * 100.0).round(), felt };
         let first = level(&s, 0.0);
         s.key_down(out, first, 0.0);
         let mut all = vec![see(&s, 0.0, None)];
@@ -1295,7 +1516,7 @@ mod tests {
         (past(&all[top]), turns)
     }
 
-    /// A press of a key is one step, however shortly it is pressed: at once, a little past its place, and back to it once; for that moment the line is a little thicker. Its figure only goes on.
+    /// A press of a key is one step, however shortly it is pressed, in one soft movement: it sets off softly, is there in a quarter of a second and passes nothing, and the line is as thick as ever. Its figure only goes on.
     #[test]
     fn a_press_of_a_key_pushes_it_by_a_step() {
         for w in LINES {
@@ -1306,10 +1527,14 @@ mod tests {
                     let when = format!("{w} wide, {out}, held for {pictures} pictures");
                     assert!((to - w * (7.0 + out) / 15.0).abs() < 0.01, "{when}: {to}");
                     // (one that is pressed longer leans on it already)
-                    assert!((2.4..=if pictures > 9 { 8.5 } else { 4.6 }).contains(&past) && turns <= 1, "{when}: it passes its place by {past}, and turns {turns} times");
-                    let thick = all.iter().fold(0.0f32, |a, b| a.max(b.thick));
-                    assert!((14.0..=15.3).contains(&thick) && all.last().unwrap().thick == 12.0, "{when}: {thick} thick");
-                    assert!(all[5].figure * out >= (to / w * 100.0).round() * out - 1.0 && all.windows(2).all(|p| (p[1].figure - p[0].figure) * out >= 0.0), "{when}");
+                    assert!(past <= if pictures > 9 { LEANS.1 } else { 0.5 } && turns <= 1, "{when}: it passes its place by {past}, and turns {turns} times");
+                    assert!(all.iter().all(|a| a.thick == 12.0), "{when}: it gets thicker");
+                    let steps: Vec<f32> = all.windows(2).map(|p| (p[1].end - p[0].end) * out).collect();
+                    let most = steps.iter().fold(0.0f32, |a, b| a.max(*b));
+                    assert!(most < 0.25 * w / 15.0 && steps[0] < 0.6 * most, "{when}: {most} of {} in one picture, {} in the first", w / 15.0, steps[0]);
+                    assert!(steps.windows(2).all(|s| (s[1] - s[0]).abs() < 0.11 * w / 15.0), "{when}: how fast it goes changes at once: {steps:?}");
+                    assert!((all[15].end - to).abs() < if pictures > 9 { 2.2 } else { 0.9 }, "{when}: {} of {to} after a quarter of a second", all[15].end);
+                    assert!(all.windows(2).all(|p| (p[1].figure - p[0].figure) * out >= 0.0), "{when}");
                     assert!(all.iter().all(|a| a.felt.is_none()) && all.len() < pictures + 45, "{when}: {} pictures", all.len());
                 }
             }
@@ -1333,8 +1558,8 @@ mod tests {
         assert!(s.end.value == s.at_rest(0.4 * 114.0) && all.windows(2).filter(|w| w[1] < w[0] - 0.4).count() < 5, "{all:?}");
     }
 
-    /// Held, its end runs on evenly from 0.28 s on, from half of the way a second to all of it, never in steps and never back; the line gets as thick as under a finger, and its figure counts along. Let go at any
-    /// moment it passes where it stops, by no more than eight points, and comes back to that once.
+    /// Held, its end runs on evenly from 0.28 s on, from half of the way a second to all of it, never in steps and never back; the line is drawn along, 4 points longer that way and 11 thick, and its figure counts along. Let go at any
+    /// moment it passes where it stops, by no more than four points, and comes back to that once.
     #[test]
     fn held_a_key_runs_on_evenly() {
         for w in LINES {
@@ -1348,7 +1573,11 @@ mod tests {
                 // (from picture to picture it gets faster by next to nothing)
                 assert!(ran.windows(2).all(|v| (v[1] - v[0]).abs() < 0.06 * w), "{ran:?}");
                 assert!((ran[1] / w - 0.55).abs() < 0.12 && (ran[50] / w - 1.0).abs() < 0.02, "half of it a second, and all of it: {} {}", ran[1] / w, ran[50] / w);
-                assert!((all[36].thick - 18.0).abs() < 0.5 && all[60].thick > 17.9);
+                assert!(all[..=16].iter().all(|a| a.drawn == [0.0; 2] && a.thick == 12.0), "one that is pressed once is not");
+                let i = usize::from(out > 0.0);
+                let along: Vec<f32> = all[16..=72].iter().map(|a| a.drawn[i]).collect();
+                assert!(along.windows(2).all(|d| d[1] >= d[0] && d[1] - d[0] < 0.4) && (3.6..3.8).contains(&along[56]) && all.iter().all(|a| a.drawn[1 - i] == 0.0), "{along:?}");
+                assert!(all[..=72].windows(2).all(|p| p[1].thick <= p[0].thick + 1e-3) && (10.8..11.1).contains(&all[72].thick), "{} thick", all[72].thick);
                 let figures: Vec<f32> = all[17..70].windows(2).map(|p| (p[1].figure - p[0].figure) * out).collect();
                 assert!(figures.iter().all(|f| (0.0..=4.0).contains(f)) && figures.windows(4).all(|f| f.iter().sum::<f32>() > 0.0), "it hardly waits: {figures:?}");
                 assert!(all.iter().all(|a| a.felt.is_none()), "nothing is felt while it runs");
@@ -1358,7 +1587,7 @@ mod tests {
                     let (all, to) = held(w, from, out, pictures);
                     let (past, turns) = passed(&all, to, out);
                     let when = format!("{w} wide, {out}, held for {pictures} pictures");
-                    assert!((1.4..=8.3).contains(&past) && turns <= 2, "{when}: it passes its place by {past}, and turns {turns} times");
+                    assert!((0.0..=4.4).contains(&past) && turns <= 2, "{when}: it passes its place by {past}, and turns {turns} times");
                     assert!(all.windows(2).all(|p| (p[1].figure - p[0].figure) * out >= 0.0), "{when}: its figure goes back");
                     // (it goes on at the speed it had)
                     let v = |i: usize| (all[i + 1].end - all[i].end) * out / DT;
@@ -1369,7 +1598,8 @@ mod tests {
         }
     }
 
-    /// At either end the line gives to a key that goes on pulling: longer, more the longer it is held, never by ten points; that it is there is felt once. Let go all of it swings back once. A single press there does the same, a little.
+    /// At either end the line stretches to a key that goes on pulling: longer, more the longer it is held, 9 to 10 points in the end, and 9.5 thick; that it is there is felt once. Let go it springs back, past its rest by less than a
+    /// point, once. A single press there does half of that.
     #[test]
     fn at_its_ends_it_gives_to_a_key() {
         for w in LINES {
@@ -1378,7 +1608,7 @@ mod tests {
                 assert_eq!(to, if out > 0.0 { w } else { 0.0 });
                 let more: Vec<f32> = all[..=110].iter().map(|a| a.gives[side]).collect();
                 let first = more.iter().position(|m| *m > 0.0).unwrap();
-                assert!(more[first..].windows(2).all(|p| p[1] > p[0]) && more[110] > 8.0 && more[110] < LINE.gives, "{more:?}");
+                assert!(more[first..].windows(2).all(|p| p[1] > p[0]) && more[110] > 4.5 && more[110] < KEY_GIVES * LINE.gives, "{more:?}");
                 // (the white goes on with it as fast as it came, and slower from there: there is no wall)
                 let far = |i: usize| all[i].end * out + more[i];
                 let speed: Vec<f32> = (first - 4..first + 30).map(|i| (far(i + 1) - far(i)) / DT).collect();
@@ -1387,12 +1617,15 @@ mod tests {
                 assert_eq!(all.iter().filter(|a| a.felt == Some("tick")).map(|a| all.iter().position(|b| b.t == a.t).unwrap() as i32 - first as i32).collect::<Vec<_>>(), [0], "felt as it comes there, once");
                 let after: Vec<f32> = all[110..].iter().map(|a| a.gives[side]).collect();
                 let least = after.iter().fold(0.0f32, |a, b| a.min(*b));
-                assert!((-2.0..=-0.6).contains(&least) && passed(&all[110..], to, out).1 <= 3, "it swings back, once: {least}");
-                // thinner by as much
-                assert!(all[110].thick < 18.0 * w / (w + 7.0));
+                let all_of_it: Vec<f32> = all[110..].iter().map(|a| a.gives[side] + a.drawn[side]).collect();
+                let less = all_of_it.iter().fold(0.0f32, |a, b| a.min(*b));
+                assert!((9.0..10.0).contains(&all_of_it[0]) && (-1.0..-0.4).contains(&less) && least > -0.6, "from {} it springs back past its rest: {less}", all_of_it[0]);
+                let low = all_of_it.iter().position(|v| *v == less).unwrap();
+                assert!((13..=20).contains(&low) && all_of_it[1..=low].windows(2).all(|p| p[1] <= p[0]) && all_of_it[low + 14..].iter().all(|v| v.abs() < 0.16), "once: {all_of_it:?}");
+                assert!((9.35..9.7).contains(&all[110].thick) && all[110..].iter().all(|a| a.thick < 12.3), "{} thick", all[110].thick);
             }
             for (from, out, side) in [(15, 1.0, 1usize), (0, -1.0, 0)] {
-                for pictures in [0, 5, 9] {
+                for pictures in [5, 9] {
                     let (all, _) = held(w, from, out, pictures);
                     let most = all.iter().fold(0.0f32, |a, b| a.max(b.gives[side]));
                     assert!((2.0..=5.6).contains(&most) && all.iter().all(|a| a.end.clamp(0.0, w) == all[0].end && a.figure == all[0].figure), "{w} wide, {out}, {pictures}: {most}, {all:?}");
@@ -1407,6 +1640,7 @@ mod tests {
             s.up(0.0);
             rests(&mut s);
             s.key_down(1.0, 1.0, 0.0);
+            s.step(DT, false);
             s.key_up(1.0);
             assert!(s.moving() && s.end.value == s.way(), "{w}");
         }

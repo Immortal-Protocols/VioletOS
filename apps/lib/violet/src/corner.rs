@@ -28,7 +28,7 @@ struct Bend {
 }
 
 /// How far (x, y) from the centre of the bend lies outside the curve, in the same length as `r`.
-fn outside(x: f32, y: f32, r: f32, n: f32) -> f32 {
+pub(crate) fn outside(x: f32, y: f32, r: f32, n: f32) -> f32 {
     let (u, v) = (x / r, y / r);
     let g = u.powf(n) + v.powf(n);
     if g <= 0.0 {

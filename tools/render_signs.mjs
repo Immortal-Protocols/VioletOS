@@ -11,7 +11,7 @@
 //       as Home plays every picture (marks.rs `at`)
 
 //   apps/lib/violet/marks/signs-52.bin    26 logical: the star one gives, as its line and filled; the same edge, frame for frame
-//   apps/lib/violet/marks/signs-56.bin    28 logical: a sign in a key (the clock that is turned back, in Time Machine's); whole films
+//   apps/lib/violet/marks/signs-56.bin    28 logical: a sign in a key (the clock that is turned back, in Time Machine's; those of the kinds beside it); whole films
 //
 //   node tools/render_signs.mjs add NAME
 //
@@ -30,6 +30,7 @@
 //   apps/open/settings/finger-336.bin     168 logical: the finger that is filled while a fingerprint is added
 //
 // apps/lib/violet/src/faceplate/marks.rs reads each beside the design's own file of that size.
+// (28 December 2026) What this makes has the browser's torn edge, which the phone's signs have no more: run tools/smooth_signs.mjs after it.
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -40,7 +41,7 @@ import { hash, noise } from '../companion/mac/taste/os-store/sets/kit.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..'), TASTE = resolve(ROOT, 'companion/mac/taste/os-store')
 const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', DPR = 2
-const TILES = ['look', 'motion', 'gesture', 'smile', 'dots', 'volume', 'system', 'time', 'arcade', 'calculator', 'music', 'myviolet'], KEYS = ['time']
+const TILES = ['look', 'motion', 'gesture', 'smile', 'dots', 'volume', 'system', 'time', 'arcade', 'calculator', 'music', 'myviolet'], KEYS = ['time', 'four', 'look', 'motion', 'gesture', 'smile', 'dots', 'system']
 // (the design's plant stands still here: under its own name the phone knows the one that grows)
 const CALLED = { plant: 'sprout' }, ADD = process.argv[2] === 'add' ? process.argv[3] : '', HOME = process.argv[2] === 'home' ? process.argv[3] : ''
 const SETTINGS = process.argv[2] === 'settings', ROWS = ['wifi', 'bluetooth', 'bars', 'relay', 'vpn', 'sun', 'home', 'volume', 'model', 'lock', 'finger', 'key', 'shield', 'cable', 'four', 'battery', 'drive', 'update', 'clock', 'info', 'hotspot', 'plane', 'place', 'mic', 'camera', 'globe', 'keyboard', 'mouse', 'headphones', 'loudspeaker']

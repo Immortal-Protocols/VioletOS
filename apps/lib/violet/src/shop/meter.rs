@@ -11,6 +11,17 @@ thread_local! {
     static PARTS: RefCell<Vec<(&'static str, Duration)>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local!(static COMPOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+/// So many times each pixel in `of` is written: said by what a movement of a store is made of, for the test that holds it to what a phone can do (a clock on a computer that others use says nothing).
+pub fn composed(of: crate::Rect, times: usize) {
+    let many = of.width().max(0) as usize * of.height().max(0) as usize * times;
+    COMPOSED.with(|c| c.set(c.get() + many));
+}
+/// How many since this was asked last.
+pub fn since() -> usize {
+    COMPOSED.with(|c| c.replace(0))
+}
+
 /// Does `what` and remembers how long it took, under this name.
 pub fn part<R>(name: &'static str, what: impl FnOnce() -> R) -> R {
     let begin = Instant::now();

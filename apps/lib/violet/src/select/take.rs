@@ -47,12 +47,12 @@ pub(super) const OFF: f32 = 4.5;
 /// What is taken gets its light where it lies, in a tenth of a second, and loses it as fast. Under a finger its end goes from letter to letter.
 const COMES: Spring = spring(0.11, 1.0);
 const FLOWS: Spring = spring(0.13, 1.0);
-/// The menu comes `AFTER` the finger has left what it took, in 0.14 s, and goes in 0.09. The lens comes and goes in 0.12; it is a little behind the finger, so nothing in it trembles.
+/// The menu comes `AFTER` the finger has left what it took, in 0.14 s, and goes in 0.09. The lens grows in 0.16 and goes in as much, and is where the finger is: never more than a picture behind it.
 const AFTER: Duration = Duration::from_millis(120);
 const MENU: Spring = spring(0.15, 1.0);
 const MENU_GOES: Spring = spring(0.10, 1.0);
-const LENS: Spring = spring(0.13, 1.0);
-const FOLLOWS: Spring = spring(0.16, 1.0);
+const LENS: Spring = spring(0.18, 1.0);
+const FOLLOWS: Spring = spring(0.06, 1.0);
 /// The lens waits until so little of the menu is left: one at a time stands there.
 const ROOM: f32 = 0.35;
 /// A light runs through what was copied in this time (seconds), and as it leaves that is let go of.
@@ -270,6 +270,8 @@ pub struct Take {
     /// Something was taken or let go since the last step (`typed`: the text is another one).
     stale: bool,
     typed: bool,
+    /// The words were set anew.
+    set: bool,
     pub(super) rows: Vec<Row>,
     pub(super) ends: [End; 2],
     pub(super) fill: Motion,
@@ -289,6 +291,8 @@ pub struct Take {
     /// The lines of it that can be seen, or nearly (from here to there).
     near: Range<usize>,
     past: Vec<Was>,
+    /// The text its places belong to, and its print.
+    kept: (u64, String),
     /// The moment of the last step: what is drawn is drawn as it is then.
     now: Option<Instant>,
     paste: fn() -> Option<String>,
@@ -310,6 +314,7 @@ impl Default for Take {
             rule: Rule::default(),
             stale: false,
             typed: false,
+            set: false,
             rows: Vec::new(),
             ends: Default::default(),
             fill: Motion::at(0.0),
@@ -323,6 +328,7 @@ impl Default for Take {
             edge: None,
             near: 0..0,
             past: Vec::new(),
+            kept: (0, String::new()),
             now: None,
             paste: || clip::paste().or_else(|| AT_HOME.with_borrow(Clone::clone)),
             copy: |text| copy_or_keep(text, clip::keep, clip::paste),
@@ -420,7 +426,31 @@ impl Take {
     }
     /// Where one writes in a text of this name: behind what is taken, or at its end if nobody was in it.
     pub fn caret_in(&self, id: u64, text: &str) -> usize {
-        self.on.filter(|o| o.id == id && o.print == print(text)).map_or(text.len(), |o| letters::place(text, o.a.max(o.b)))
+        self.on.filter(|o| o.id == id).map_or(text.len(), |o| if o.print == print(text) { letters::place(text, o.a.max(o.b)) } else { self.carried(&o, text) })
+    }
+    /// The application gave the text back as another one (its answer came late, it took out what may not be in it): the caret stays between the letters it stood between, as far as they are there.
+    fn carried(&self, o: &On, text: &str) -> usize {
+        let (was, at) = (&self.kept.1, o.a.max(o.b));
+        if self.kept.0 != o.print || at >= was.len() {
+            return text.len();
+        }
+        let same = was.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
+        let most = was.len().min(text.len()) - same;
+        let after = was.bytes().rev().zip(text.bytes().rev()).take(most).take_while(|(a, b)| a == b).count();
+        let to = if same + after == 0 {
+            text.len()
+        } else if at <= same {
+            at
+        } else {
+            // (what is changed was before it, or round it: it stands behind that)
+            text.len() - after.min(was.len() - at)
+        };
+        letters::place(text, to)
+    }
+    fn keeps(&mut self, print: u64, text: &str) {
+        if self.kept.0 != print {
+            self.kept = (print, text.into());
+        }
     }
     /// What stands before the caret: what the keyboard weighs a touch by.
     pub fn before<'t>(&self, id: u64, text: &'t str) -> &'t str {
@@ -451,6 +481,10 @@ impl Take {
     /// The text is another one to it than in the step before (one writes in it now, or not any more).
     pub fn anew(&mut self) {
         self.stale = true;
+    }
+    /// The words stand in other places than in the picture before: everything that belongs to them is there at once, in this one.
+    pub fn set_anew(&mut self) {
+        (self.stale, self.set) = (true, true);
     }
     /// Something lies over the page beside the caret.
     pub fn open(&self) -> bool {
@@ -485,7 +519,11 @@ impl Take {
         if self.on.is_none_or(|o| o.id != t.id) {
             self.past.clear();
         }
-        self.on = Some(On { id: t.id, a, b, writes: t.writes(), print: print(t.text), part: 0 });
+        let print = print(t.text);
+        self.on = Some(On { id: t.id, a, b, writes: t.writes(), print, part: 0 });
+        if t.writes() {
+            self.keeps(print, t.text);
+        }
         self.stale = true;
     }
     fn hide(&mut self) {
@@ -515,13 +553,16 @@ impl Take {
             return;
         };
         let now = print(t.text);
+        let to = if on.print == now { 0 } else { t.caret.unwrap_or_else(|| self.carried(&on, t.text)) };
+        if t.writes() && on.print != now {
+            self.keeps(now, t.text);
+        }
         let on = self.on.as_mut().unwrap();
         if on.print != now {
             // (somebody else changed it. Of an answer that grows, what is taken stays)
             let grown = !t.writes() && t.text.get(on.a.min(on.b)..on.a.max(on.b)).is_some_and(|part| print(part) == on.part);
             if !grown {
-                on.a = t.caret.unwrap_or(t.text.len());
-                on.b = on.a;
+                (on.a, on.b) = (to, to);
                 self.past.clear();
                 self.menu = None;
                 if !matches!(self.hand, Hand::Menu(_)) {
@@ -893,7 +934,9 @@ impl Take {
             }
             Word::Undo => {
                 let Some(was) = self.past.pop() else { return Did::Yes };
-                self.on = Some(On { id: t.id, a: was.a, b: was.b, writes: true, print: print(&was.text), part: 0 });
+                let print = print(&was.text);
+                self.on = Some(On { id: t.id, a: was.a, b: was.b, writes: true, print, part: 0 });
+                self.keeps(print, &was.text);
                 self.typed = true;
                 // (what was done before it can be taken back, too)
                 Did::Put { from: 0, to: t.text.len(), with: was.text }
@@ -912,6 +955,7 @@ impl Take {
         let at = part.start + with.len();
         let print = print(&after);
         self.on = Some(On { id: t.id, a: at, b: at, writes: true, print, part: 0 });
+        self.keeps(print, &after);
         self.typed = true;
         if let Some(was) = self.past.last_mut() {
             was.print = print;
@@ -962,8 +1006,8 @@ impl Take {
         let how = if erases { How::Erased } else { How::Typed };
         self.note(&whole, if part.is_empty() { how } else { How::Other }, now);
         let did = if part.is_empty() {
-            // (delete takes a letter whole, also one the font has no picture for)
-            if key == Key::Back {
+            // (delete takes a letter whole, also one the font has no picture for; and right after the keyboard wrote another word than what was typed it brings that back)
+            if key == Key::Back && !keys.brings_back(before) {
                 let from = letters::prev(before, before.len());
                 let had = from < before.len();
                 keys.press(key, &mut "x".to_string(), most);
@@ -980,8 +1024,10 @@ impl Take {
             let typed = if erases { keys.press(key, &mut "x".to_string(), most) } else { keys.press(key, before, most.saturating_sub(after.len())) };
             erases || typed || before.len() + after.len() < whole.len()
         };
-        let print = print(&format!("{before}{after}"));
+        let whole = format!("{before}{after}");
+        let print = print(&whole);
         self.on = Some(On { id, a: before.len(), b: before.len(), writes: true, print, part: 0 });
+        self.keeps(print, &whole);
         if did {
             if let Some(was) = self.past.last_mut() {
                 was.print = print;
@@ -1142,7 +1188,7 @@ impl Take {
             }
             self.letter(f, t, now);
         }
-        (self.stale, self.typed) = (stands, false);
+        (self.stale, self.typed, self.set) = (stands, false, false);
         if let Some(t) = shows {
             self.places(f, t, now);
         }
@@ -1304,8 +1350,8 @@ impl Take {
             if shift != 0.0 {
                 own.shifts(shift);
             }
-            // (what is typed has it behind it at once; led by a finger or by a tap it glides)
-            if comes || self.typed { own.stands(x, line, now) } else { own.goes(x, line, now) }
+            // (what is typed has it behind it at once, and what is set anew where that is now; led by a finger or by a tap it glides)
+            if comes || self.typed || self.set { own.stands(x, line, now) } else { own.goes(x, line, now) }
             if comes || led || self.typed {
                 own.still(now);
             }

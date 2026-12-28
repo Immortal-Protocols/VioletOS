@@ -23,6 +23,10 @@ opt-level = 3
 [profile.release.package.home]
 opt-level = 3
 
+# (every picture of the stores goes through it, on the core their pages are drawn on)
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
 [profile.release.package.topedge]
 opt-level = 3
 

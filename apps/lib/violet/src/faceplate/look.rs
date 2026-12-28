@@ -97,9 +97,9 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("agentHold", &["on", "off"]),
     ("agentEdge", &["on", "off"]),
     // (26 Dec) what comes with the phone in more than one form and is had in the OS Store (shop/worn.rs), the phone's own first: the
-    // control center from side to side or as a card, and Violet out of the side, at one's thumb or pulled up from below. (What grew while she made something, `grows`, was a third one until 27 December: a
+    // control center from side to side, its lower edge a hill or a wide wave (28 Dec), or slim, and Violet out of the side, at one's thumb or pulled up from below. (What grew while she made something, `grows`, was a third one until 27 December: a
     // phone that still has it stored takes no notice of it)
-    ("control", &["hill", "slim"]),
+    ("control", &["hill", "slim", "wave"]),
     ("violet", &["side", "thumb", "below"]),
     // (27 Dec) her black at the right side: where she is called there, or as long as she listens (runtime/open/places.rs `Side`)
     ("side", &["called", "stays"]),
@@ -112,6 +112,29 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("agentAutoApps", &["on", "off"]),
     // (28 Dec, later) the keyboard: the phone's own, or rounder with its keys closer to each other (keyboard.rs `OWN`, `ROUND`)
     ("keyboard", &["own", "round"]),
+    // (28 Dec, version 26) what one sees while Violet makes an app: her ring, which closes with the work; a hand-drawn flower that grows with it, or a blossom that opens (flower.rs); or her dots, which leave her ring and set down on the
+    // outline of the app's tile
+    ("work", &["ring", "flower", "dots", "blossom"]),
+    // (28 Dec, morning) the light pages: Studio's white, or ivory, which the owner's phone wore from 3 to 25 December. It is said here and worn as a theme, a ground and boxes (`put_on`, `paper`)
+    ("pages", &["white", "ivory"]),
+    // (28 Dec, morning) the sliders: with weight, or with firm ends and no swing (slider.rs)
+    ("sliders", &["weight", "firm"]),
+    // (28 Dec, morning) what stands in the battery at the top: its figure (a bolt over the middle while it charges); nothing; or its figure always, and a small bolt beside it (system/compositor/status_band.rs)
+    ("battery", &["figure", "plain", "both"]),
+    // (28 Dec, morning) what the page does as Violet begins to listen or looks at it: it goes out of focus for a breath, or gets a shade darker (apps/open/topedge/src/see.rs)
+    ("sees", &["focus", "shade"]),
+    // (28 Dec, morning) her word at the top: before the camera with her ring behind it, or her ring first (apps/open/topedge/src/card.rs)
+    ("herword", &["word", "ring"]),
+    // (28 Dec, morning) what stands over a finger that moves an end of what is taken: a glass, or the letter (select/letter.rs)
+    ("lens", &["glass", "letter"]),
+    // (28 Dec, morning) what is said while one talks to her: from the left, so that nothing moves, or each line in the middle (words.rs `middle`)
+    ("talk", &["left", "middle"]),
+    // (28 Dec, later) the OS Store's own front page: all of it two across; three across, only names under them; or the owner's phone first and the rest by what it changes (apps/open/osstore/src/wall.rs)
+    ("osfront", &["all", "wall", "parts"]),
+    // (28 Dec, version 26) the black her ring sits in at the foot of Home (`violet` = thumb): plain, or lit by her own light (apps/open/topedge/src/lit.rs)
+    ("button", &["plain", "lit"]),
+    // (28 Dec, version 26) the word over the keys that a space would write: in all of the ink, or in the keyboard's own liquid out of the tray's edge (keyboard/liquid.rs)
+    ("words", &["plain", "liquid"]),
 ];
 
 /// The settings whose default is not their first option: the reference lists the options in
@@ -142,6 +165,8 @@ pub struct Settings {
     /// Pictures the owner has drawn (the Icons application): an application's id and its
     /// sixteen rows, bit 0 the leftmost place.
     pub own_icons: Vec<(String, [u16; 16])>,
+    /// What stands in the control center, and where: one word, which its own part of the phone reads (apps/open/topedge/src/controls.rs). `USUAL`: as the phone comes.
+    pub controls: String,
     values: Vec<(&'static str, usize)>,
 }
 
@@ -154,6 +179,7 @@ impl Default for Settings {
             boxes: None,
             own: Vec::new(),
             own_icons: Vec::new(),
+            controls: USUAL.into(),
             values: OPTIONS.iter().map(|(key, _)| (*key, 0)).collect(),
         };
         for (key, value) in LOOK_BASE.iter().chain(DEFAULTS) {
@@ -206,6 +232,17 @@ pub const FIELD: &[(&str, &str, &str)] = &[("studio", "0", "50"), ("plan", "400"
 /// is glass; frost stays frost).
 const RENAMED: &[(&str, &str, &str)] = &[("topEdge", "blur", "glass"), ("edgeRows", "three", "ramp")];
 
+/// The control center as the phone comes, in the setting `controls`.
+pub const USUAL: &str = "usual";
+/// What stands in it now. It is no look: nobody is told when somebody has put it together another way, so whoever asks has it from where it is stored.
+pub fn controls() -> String {
+    Some(stored("controls")).filter(|now| is_controls(now)).unwrap_or_else(|| look().settings.controls.clone())
+}
+/// Whether that can be what stands in it: a letter for each, `+`, a point and `-` between two rows.
+pub fn is_controls(value: &str) -> bool {
+    (1..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b'+' | b'.' | b'-'))
+}
+
 fn step_name(step: Option<usize>) -> &'static str {
     step.map_or("theme", |i| RAMP[i])
 }
@@ -231,8 +268,8 @@ pub const STUDIO_TYPE: Type = {
     }
 };
 
-/// (8 Dec) Studio's corners: rows and tiles 23, keys 19, inner parts 12.
-pub const STUDIO_CORNERS: Corners = Corners { key: 19.0, tile: 23.0, plate: 23.0, inner: 12.0 };
+/// (8 Dec) Studio's corners: rows 23, keys 19, inner parts 12; Home's tiles 20. (28 December, the owner: "slightly reduce the rounded corners on the widgets on the home screen"; they were 23.)
+pub const STUDIO_CORNERS: Corners = Corners { key: 19.0, tile: 20.0, plate: 23.0, inner: 12.0 };
 
 impl Settings {
     /// Studio (the design system the owner chose, 8 Dec) rather than Faceplate as it was.
@@ -262,6 +299,7 @@ impl Settings {
             "theme" => THEMES[self.theme].name.into(),
             "ground" => step_name(self.ground).into(),
             "box" => step_name(self.boxes).into(),
+            "controls" => self.controls.clone(),
             _ => self.get(key).into(),
         }
     }
@@ -276,6 +314,7 @@ impl Settings {
             },
             "ground" => self.ground = step(value),
             "box" => self.boxes = step(value),
+            "controls" if is_controls(value) => self.controls = value.into(),
             // The reference keeps the face with the look; the handset has one.
             "typeface" => return false,
             _ => {
@@ -679,6 +718,10 @@ fn studio_preview_is_fresh(schema: u32, has_choices: bool) -> bool {
     schema == 0 && !has_choices
 }
 
+/// What the OS Store had once and has no more. A phone on which it is still stored wears its own instead, and has that stored from then on.
+/// The text menu as a liquid: 28 December, the owner: "not a fan of, don't want these". (Nothing draws that any more. The flower was in here for a day, until it was drawn anew: who had it on and did not start the phone in between has it on.)
+const WITHDRAWN: &[(&str, &str)] = &[("textmenu", "liquid")];
+
 fn read_with(sys_fn: &mut impl FnMut(&str) -> String) -> Settings {
     read_with_profile(sys_fn, option_env!("VIOLET_EMULATOR_STUDIO_DEFAULT") == Some("1"), None)
 }
@@ -692,12 +735,15 @@ fn read_with_profile(sys_fn: &mut impl FnMut(&str) -> String, emulator_studio: b
             settings.put(key, &value);
         }
     }
-    for (key, _) in OPTIONS {
+    for (key, all) in OPTIONS {
         let value = stored_in(&bulk, key, sys_fn);
-        if !value.is_empty() {
+        if WITHDRAWN.contains(&(*key, value.as_str())) {
+            store_in(key, all[0], sys_fn);
+        } else if !value.is_empty() {
             settings.put(key, &value);
         }
     }
+    settings.put("controls", &stored_in(&bulk, "controls", sys_fn));
     let mut schema_v = stored_in(&bulk, "v", sys_fn).parse::<u32>().unwrap_or(0);
     // A new bundled Preview takes Studio; upgrading an existing Preview keeps its
     // choices, including classic QEMU preferences and paired phone preferences.
@@ -1051,11 +1097,41 @@ pub fn icons(theme: &str) {
 }
 /// The same for anything that comes with the phone in more than one form (shop/worn.rs).
 pub fn put_on(key: &str, value: &str) {
-    let mut settings = look().settings.clone();
-    if settings.text(key) != value && settings.put(key, value) {
-        store(key, value);
+    let worn = Settings { controls: controls(), ..look().settings.clone() };
+    if let Some(settings) = put_on_by(worn, key, value, &mut |c| crate::sys(c)) {
         commit(settings);
     }
+}
+/// What is worn with that on, once it is stored; None: it is on already, or there is no such thing. (Told apart from `put_on` so that a test can keep what is stored, and read it as a phone does that starts again.)
+#[doc(hidden)]
+pub fn put_on_by(mut settings: Settings, key: &str, value: &str, sys: &mut impl FnMut(&str) -> String) -> Option<Settings> {
+    if settings.text(key) == value || !settings.put(key, value) {
+        return None;
+    }
+    store_in(key, value, sys);
+    if key == "pages" && settings.studio() {
+        let paper = paper(value);
+        // (an application that exchanges its greys at night has the light in its own settings: what is stored says it)
+        if settings.dark_appearance() || sys("get fp.appearance").trim() == "dark" {
+            // (the dark stays the dark: these are the pages of the next morning, `dress`)
+            store_in("day", &paper.join("_"), sys);
+        } else {
+            for (key, value) in ["theme", "ground", "box"].into_iter().zip(paper) {
+                settings.put(key, value);
+                store_in(key, value, sys);
+            }
+        }
+    }
+    Some(settings)
+}
+/// The theme, the ground and the boxes of light pages. (Ivory: `elfenbein`, the owner's picture of it.)
+fn paper(pages: &str) -> [&'static str; 3] {
+    if pages == "ivory" { ["ivory", "100", "0"] } else { ["studio", "theme", "theme"] }
+}
+/// The settings as `sys` has them stored: what a phone reads that starts again.
+#[doc(hidden)]
+pub fn read_by(sys: &mut impl FnMut(&str) -> String) -> Settings {
+    read_with(sys)
 }
 /// Nothing of the look is another, but whoever wears it is to look again: Home, and the application in front, hear of it as of a change.
 pub fn again() {
@@ -1469,6 +1545,56 @@ mod elfenbein_tests {
         for unknown in ["", "ivory", "nobody_100_0", "ivory_100_0_more"] {
             assert_eq!(dress_of("light", unknown), ["studio", "theme", "theme"], "{unknown:?}");
         }
+    }
+
+    /// (The owner, 28 December, of the text menu as a liquid: "not a fan of, don't want these".) The OS Store has it no more, and a phone on which somebody had put it on has its own again when it next starts, for good. The flower, which was
+    /// out for a day, is there again: whoever has it stored has it.
+    #[test]
+    fn what_the_store_has_no_more_is_the_phones_own_again() {
+        let mut kv: std::collections::BTreeMap<String, String> = [("fp.v", "20"), ("fp.work", "flower"), ("fp.textmenu", "liquid"), ("fp.keyboard", "round")].map(|(k, v)| (k.into(), v.into())).into();
+        for _ in 0..2 {
+            let read = read_by(&mut |c: &str| match c.split_whitespace().collect::<Vec<_>>()[..] {
+                ["set", key, value] => { kv.insert(key.into(), value.into()); "ok".into() }
+                ["get", key] => kv.get(key).cloned().unwrap_or_else(|| "error".into()),
+                ["get-prefix", with] => kv.iter().filter(|(k, _)| k.starts_with(with)).map(|(k, v)| format!("{k}={v}\n")).collect(),
+                _ => String::new(),
+            });
+            assert_eq!((read.get("work"), read.get("keyboard"), kv["fp.work"].as_str()), ("flower", "round", "flower"));
+            assert_eq!((read.get("textmenu"), kv["fp.textmenu"].as_str()), ("black", "black"));
+        }
+    }
+
+    /// Ivory out of the OS Store: the pages are what `elfenbein` says, in the light at once; put on or taken off at night the dark stays as it is, and the next morning has it.
+    #[test]
+    fn ivory_pages_are_put_on_by_day_and_wait_at_night() {
+        let mut kept = std::collections::BTreeMap::<String, String>::new();
+        let mut sys = |c: &str| {
+            if let Some((k, v)) = c.strip_prefix("set fp.").and_then(|c| c.split_once(' ')) {
+                kept.insert(k.into(), v.into());
+            }
+            String::new()
+        };
+        let white = settings_from(PHONE_BASE);
+        let ivory = put_on_by(white.clone(), "pages", "ivory", &mut sys).unwrap();
+        assert!(ivory.wears(&elfenbein()) && !ivory.dark_appearance() && ivory.look == "Studio");
+        assert!(put_on_by(ivory.clone(), "pages", "ivory", &mut sys).is_none() && put_on_by(white.clone(), "pages", "blue", &mut sys).is_none());
+        assert_eq!(put_on_by(ivory, "pages", "white", &mut sys).unwrap(), white, "and off again nothing of it is left");
+        let mut night = white.clone();
+        for (key, value) in [("appearance", "dark"), ("ground", "950"), ("box", "850")] {
+            assert!(night.put(key, value));
+        }
+        let worn = put_on_by(night.clone(), "pages", "ivory", &mut sys).unwrap();
+        assert_eq!(["appearance", "theme", "ground", "box", "pages"].map(|k| worn.text(k)), ["dark", "studio", "950", "850", "ivory"]);
+        assert_eq!(put_on_by(worn, "pages", "white", &mut sys).unwrap(), night);
+        put_on_by(night, "pages", "ivory", &mut sys);
+        assert_eq!(dress_of("light", &kept["day"]), ["ivory", "100", "0"], "the next morning");
+        // the OS Store draws in the light's greys and exchanges them: in what it knows of the look it is day
+        let mut said = Vec::new();
+        let store = put_on_by(as_drawn(settings_from(&[PHONE_BASE, &[("appearance", "dark")]].concat()), false), "pages", "ivory", &mut |c| {
+            said.push(c.to_string());
+            if c == "get fp.appearance" { "dark\n".into() } else { String::new() }
+        });
+        assert_eq!((store.unwrap().text("theme").as_str(), &said[..]), ("studio", &["set fp.pages ivory", "get fp.appearance", "set fp.day ivory_100_0"].map(String::from)[..]));
     }
 
     #[test]

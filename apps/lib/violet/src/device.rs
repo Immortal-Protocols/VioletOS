@@ -296,12 +296,48 @@ pub fn events() -> std::io::Result<Events> {
                 value: word(20),
             };
             crate::faceplate::leads::heard(&e);
+            glass::heard(&e);
             if tx.send(e).is_err() {
                 return;
             }
         }
     });
     Ok(rx)
+}
+
+/// What the glass said last of the finger, as it is read and not as the application gets round to it: one that is busy with a picture hears of a lift later than that was. Whoever counts how long a
+/// finger stays (the keyboard) asks here whether there still is one.
+pub(crate) mod glass {
+    use super::*;
+    use std::{sync::{atomic::{AtomicU64, Ordering}, OnceLock}, time::{Duration, Instant}};
+
+    /// Microseconds from `BEGAN` on, doubled; one more: a finger is down since then. 0: nobody has read anything (a computer).
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    #[cfg(test)]
+    thread_local!(pub static TOLD: std::cell::Cell<Option<(bool, Instant)>> = const { std::cell::Cell::new(None) });
+
+    #[cfg_attr(all(target_os = "macos", violet_mac_host), allow(dead_code))]
+    pub fn heard(e: &Event) {
+        let down = match e.kind {
+            TOUCH_DOWN => true,
+            TOUCH_UP => false,
+            // (its finger is somebody else's from now on)
+            LIFECYCLE if e.value == FOCUS_LOST => false,
+            _ => return,
+        };
+        let since = BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1;
+        SAID.store(since << 1 | u64::from(down), Ordering::Release);
+    }
+    /// Whether a finger is down, and since when that is so.
+    pub fn finger() -> Option<(bool, Instant)> {
+        #[cfg(test)]
+        if let Some(told) = TOLD.get() {
+            return Some(told);
+        }
+        let said = SAID.load(Ordering::Acquire);
+        Some((said & 1 == 1, *BEGAN.get().filter(|_| said > 0)? + Duration::from_micros(said >> 1)))
+    }
 }
 
 /// The answer to "update hand", and to what starts an install, when the last touch came from a

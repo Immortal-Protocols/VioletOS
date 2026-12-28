@@ -1,5 +1,6 @@
-//! What one sees while Violet makes something, or fetches it. An app is the flower that grows (`made/plant.rs`, `flower.rs`; the owner, 28 December: "whenever you build an app we have this
-//! flower that is slowly growing"). The phone's own system, or a change of it, and what is only fetched are her ring, which goes over into the outline of what it will be (the table in ring.rs,
+//! What one sees while Violet makes something, or fetches it. An app is her ring, which closes as far as the work is (`made/closes.rs`); or, for whoever put that on in the OS Store, a hand-drawn flower that grows, or a blossom that opens (`made/plant.rs`, `flower.rs`), or her dots, which make its tile (`Dust`).
+//! (The owner, 28 December: "I don't want the flower as the base, the flower will be in the OS Store, but as the base our well designed, not wobbly ring for all the screens where you used the flower".) Which of them it is is asked
+//! in here and nowhere else (`flower`, `dots`), so whoever shows an app that is made shows the right one. The phone's own system, or a change of it, and what is only fetched are her ring, which goes over into the outline of what it will be (the table in ring.rs,
 //! "makes", "fetches", "is done", "failed"); that is told here.
 //!
 //! (27 December, the owner, of the dots: "good idea that the dots of the ring form something", of the phone they make: "I like the animation, that's cool", and of signs made of them: "never".)
@@ -23,6 +24,7 @@
 //! Nothing in it is by chance: it is a function of the seconds that have passed and of what it was told in them, however often it is drawn. `step` brings it on, `draw` only looks at it, and
 //! `moves` says when it wants to be drawn again. Whoever uses it knows what is made, how far that is and how it stands, and nothing of dots.
 use super::{
+    flower::Film,
     ring::{self, waiting, Grain, Mode, Ring},
     spring::{spring, Motion},
     tokens::Spring,
@@ -32,6 +34,7 @@ use crate::{Canvas, Color};
 use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
 
+mod closes;
 pub mod outline;
 mod plant;
 mod small;
@@ -39,7 +42,7 @@ mod small;
 mod tests;
 mod thing;
 use outline::Outline;
-pub use plant::Made;
+pub use plant::{Blooms, Made};
 pub use small::small;
 pub use thing::{stands, Thing};
 
@@ -83,8 +86,12 @@ pub enum Stands {
 pub enum Moves {
     /// Something is on its way: with every picture of the panel.
     Flies,
+    /// It grows, all of it slowly: thirty pictures a second.
+    Grows,
     /// It only lives.
     Lives,
+    /// It is drawn as a film is, twelve drawings a second, and nothing is another between two of them (flower.rs).
+    Drawn,
     Still,
 }
 impl Moves {
@@ -92,7 +99,9 @@ impl Moves {
     pub fn every(self) -> Option<u64> {
         match self {
             Moves::Flies => Some(0),
+            Moves::Grows => Some(33),
             Moves::Lives => Some(40),
+            Moves::Drawn => Some((1000. / super::flower::DRAWN) as u64),
             Moves::Still => None,
         }
     }
@@ -159,6 +168,36 @@ fn round(u: f32) -> f32 {
 fn inwards(u: f32) -> f32 {
     let u = u.clamp(0., 1.);
     u * u * u * (20. + u * (-45. + u * (36. - 10. * u)))
+}
+
+/// Whether an app that is made is seen as a flower (the setting `work`): one that grows out of a seed, or a blossom that opens (../flower.rs); both are in the OS Store. Else it is her ring, or her dots.
+pub fn flower() -> bool {
+    matches!(super::look().settings.get("work"), "flower" | "blossom")
+}
+/// How far beside the middle of its box a flower reaches in bloom, and how far under it it stands, of its side: for whoever puts it beside something else.
+pub fn flower_reaches() -> (f32, f32) {
+    match film() {
+        Film::Seed => (0.25, 0.495),
+        Film::Day => (0.40, 0.41),
+    }
+}
+/// So far under the middle of a box of `side` points it begins: there her dots fall together.
+pub fn flower_begins(side: f32) -> f32 {
+    super::flower::begins(film(), side)
+}
+/// How often (s) what is made of this is another picture, for whoever only knows how far it is.
+pub fn beats(what: What) -> f64 {
+    1. / if what == What::App && flower() && film() == Film::Seed { f64::from(super::flower::DRAWN) } else { 30. }
+}
+/// Which of the two films that is.
+fn film() -> Film {
+    if super::look().is("work", "blossom") { Film::Day } else { Film::Seed }
+}
+
+/// Whether it is her dots, which leave her ring one after the other and set down on the outline of the app's tile (752 of the canvas, the owner: "good idea that the dots of the ring form something"): that is in the OS Store as well. They
+/// make a tile or a phone, never a sign or a letter.
+pub fn dots() -> bool {
+    super::look().settings.get("work") == "dots"
 }
 
 /// Whether anything moves by itself: always, unless motion is reduced.
@@ -830,14 +869,14 @@ impl Dust {
     }
 
     /// How much of all of it is there: it comes softly, and what failed is pale.
-    /// Her ring as it stands, on its way together into one place `down` points under its middle: `t` of that is over. Each dot in its own time, the last of them small.
+    /// Her ring as it stands, on its way together into one place, so far beside and under its middle (points): `t` of that is over. Each dot in its own time, the last of them small.
     #[allow(clippy::too_many_arguments)]
-    fn falls_in(&self, cv: &mut Canvas, mid: (f32, f32), side: f32, down: f32, t: f32, ink: Color, there: f32) {
+    fn falls_in(&self, cv: &mut Canvas, mid: (f32, f32), side: f32, (aside, down): (f32, f32), t: f32, ink: Color, there: f32) {
         self.each(side, |i, m| {
             let late = 0.35 * own(i, 71);
             let u = smooth(0., 1., (t - late) / (1. - late));
             // (it falls: down first, and in as it goes)
-            let (x, y) = (m.at.0 * (1. - u * u), m.at.1 + (down - m.at.1) * u);
+            let (x, y) = (m.at.0 * (1. - u * u) + aside * u * u, m.at.1 + (down - m.at.1) * u);
             let m = Mark { at: (x, y), size: m.size, light: m.light * (1. - smooth(0.82, 1., u)) * there, tail: None };
             if m.light > 0.004 {
                 m.covers(mid, |x, y, c| cv.blend(x, y, ink, c));

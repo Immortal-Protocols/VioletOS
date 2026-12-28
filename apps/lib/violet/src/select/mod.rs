@@ -61,6 +61,7 @@
 mod caret;
 mod draw;
 mod field;
+mod letter;
 pub mod letters;
 mod lines;
 mod take;

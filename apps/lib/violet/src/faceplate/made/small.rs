@@ -1,4 +1,4 @@
-//! The small one of what is made of her dots, as a sign among others (an app is the flower: ../flower.rs): her ring is the outline itself. What of it is closed is a line, which begins in the middle of its top and grows clockwise; the rest is her dust, which
+//! The small one of what is made of her dots, as a sign among others (an app is her ring as it is: closes.rs): her ring is the outline itself. What of it is closed is a line, which begins in the middle of its top and grows clockwise; the rest is her dust, which
 //! goes on round it, with the light in it.
 use super::*;
 
@@ -45,8 +45,11 @@ pub fn small(cv: &mut Canvas, (cx, cy): (f32, f32), side: f32, what: What, share
     let now = if moving() { now } else { 0. };
     let (light, stirs) = ((now / f64::from(LIGHT)).fract() as f32, (now * 1.3).rem_euclid(f64::from(TAU)) as f32);
     let share = share.clamp(0., 1.);
-    if what == What::App {
-        return super::super::flower::draw(cv, (cx, cy), side, true, super::super::flower::Seen { far: share, wind: if moving() { super::super::flower::wind(now) } else { 0. }, hangs: 0. }, ink, 1.);
+    if what == What::App && !flower() && !dots() {
+        return ring::draw_closing(cv, (cx, cy), side * closes::AS_A_SIGN, share, now, ink);
+    }
+    if what == What::App && flower() {
+        return plant::stands_so_far(cv, (cx, cy), side, share, now, ink);
     }
     closing(cv, (cx * SCALE, cy * SCALE), side, ink, &Closing { what, seen: 1., share, over: 1., fell: 0., waits: 0., top: 0., light, lamp: 1., stirs, last: if share >= 1. { NEVER } else { -1. } });
 }

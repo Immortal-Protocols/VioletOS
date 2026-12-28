@@ -7,7 +7,7 @@
 //!
 //! All of it is laid over the page as the application has drawn it. The film is a veil one sees through, so the letters stay as they are, and no text is set again for it; smoke and the lens are worked
 //! out from the page itself (faceplate/glass.rs). So all of it is right over a picture, too.
-use super::{caret::{self, caret, WIDE}, take::{Menu, Word, HEAD, OFF, OUT}, Take, Text};
+use super::{caret::{caret, WIDE}, letter::{letter, Shows}, take::{Menu, Word, HEAD, OFF, OUT}, Take, Text};
 use crate::{
     canvas::{blend_slice_w, mix_toward, mix_w},
     dusk,
@@ -49,9 +49,9 @@ const WHITE: Color = dusk::own(0xFF_FFFF);
 const REACH: (f32, f32, f32) = (0.45, 26.0, 60.0);
 const LIT: f32 = 0.33;
 
-/// The lens: so large, so far over the line it stands for, and in it everything is `LARGE` times as large. It is just as high as shows one line of 24 and nothing of the ones over and under it. It keeps
+/// The lens: so large, so far over the line it stands for, and in it everything is `LARGE` times as large. It is as high as shows one line of 24 in the clear; the ones over and under it run together in its rim. It keeps
 /// this far from the sides of the glass.
-const LENS: (f32, f32) = (124.0, 46.0);
+const LENS: (f32, f32) = (128.0, 48.0);
 const OVER: f32 = 15.0;
 const LARGE: f32 = 1.25;
 const SIDES: f32 = 6.0;
@@ -59,8 +59,9 @@ const SIDES: f32 = 6.0;
 const CLOCK: f32 = 20.0;
 const NEAR: f32 = 2.0;
 const LEAST: f32 = 30.0;
-/// It comes out of so much of its size, and goes into it.
-const LENS_SMALL: f32 = 0.90;
+/// It comes out of the place it stands for, so large at first and nothing enlarged in it, and goes back into that; from this share of the way on all of it is there.
+const LENS_SMALL: f32 = 0.30;
+const LENS_THERE: f32 = 0.35;
 
 /// The menu: how high it is, how far its words stand from its ends and from each other, her ring and how far that is from the end. A word that is pressed has a field, `IN` from the menu's edge.
 const HIGH: f32 = 44.0;
@@ -75,6 +76,15 @@ pub(super) const APART: f32 = 26.0;
 const MARGIN: f32 = 8.0;
 /// It comes out of so much of its size.
 const SMALL: f32 = 0.96;
+/// The line between two words (28 December, of 0.12: "make them slightly less faint, just slightly"): so much of white, and so far from the menu's upper and lower edge.
+const SEAM: f32 = 0.20;
+/// The same on a dark page, where the menu is no longer black.
+const SEAM_NIGHT: f32 = 0.27;
+const SEAM_IN: f32 = 12.0;
+/// The menu itself and the field of a pressed word: black on a light page. On a dark one it is as grey as every key there is, so that one sees it on black and on a field alike (28 December, the owner: "looks very good, but on black
+/// background the pills need to have the dark grey, otherwise you won't be able to see them").
+const TONES: [Color; 2] = [dark::BLACK, dark::DOWN];
+const TONES_NIGHT: [Color; 2] = [dark::KEY, 0xFF3D_3D3D];
 /// The field of a pressed word on smoke: so much of white.
 const DOWN: f32 = 0.17;
 
@@ -158,10 +168,24 @@ impl Menu {
     /// It as it is now: one thing, words and ground alike. `night`: its page is dark.
     fn draw(&self, cv: &mut Canvas, under: &mut Under, smoky: bool, night: bool) {
         let at = self.stands();
-        // (as the menu of a tile that is held, on Home)
-        let (tone, down, line) = if night { (dark::KEY, dark::DOWN, dark::EDGE) } else { (dark::BLACK, dark::KEY, 0.0) };
+        // (28 December, the owner: "why are the copy, cut, select all buttons having a grey border around them, and why are they not black in the first place, and why don't they have very faint separation lines". So there is
+        // nothing along its edge, on a dark page either)
+        let ([tone, down], seam) = if night { (TONES_NIGHT, SEAM_NIGHT) } else { (TONES, SEAM) };
         as_one(cv, self.covers(), self.there.value, |cv| {
-            if smoky { under.smoke(cv, at, if night { &glass::SMOKE_DARK } else { &glass::SMOKE }) } else { glass::body(cv, at, tone, line, 1.0) }
+            if smoky { under.smoke(cv, at, if night { &glass::SMOKE_DARK } else { &glass::SMOKE }) } else { glass::body(cv, at, tone, 0.0, 1.0) }
+            // (between two words, where the field of the one ends and that of the next begins; one pixel, whatever its size)
+            for (n, &(_, left, _)) in self.words.iter().enumerate().skip(1) {
+                let pressed = [n - 1, n].iter().map(|n| self.touch.of(n).tone).fold(0.0, f32::max);
+                let [x, y0, _, y1] = self.on_glass([left, SEAM_IN, left, HIGH - SEAM_IN], self.size).map(|v| v.round() as i32);
+                let w = (seam * (1.0 - pressed.min(1.0)) * 256.0).round() as u32;
+                let clip = cv.clip();
+                for y in y0.max(clip.y0)..y1.min(clip.y1) {
+                    if (clip.x0..clip.x1).contains(&x) {
+                        let p = &mut cv.px[y as usize * cv.w + x as usize];
+                        *p = mix_w(*p, 0xFFFF_FFFF, w);
+                    }
+                }
+            }
             for (n, (&(word, left, wide), print)) in self.words.iter().zip(&self.prints).enumerate() {
                 let how = self.touch.of(&n);
                 if how.tone > 0.0 {
@@ -253,9 +277,9 @@ impl Take {
         // (an end that is not clear any more goes with its line. Of the others a lens shows where they stand in its own line, not the heads that are over it and under it)
         let (seen, lens, line) = (self.fill.value.clamp(0.0, 1.0), self.letter.there.value > 0.0, t.lines.first().map_or(0.0, |l| l.y) + self.letter.y.value);
         self.handles(t, |x, y, head| if y + t.high() <= clear.0 - 6.0 || y >= clear.1 + 6.0 {
-            handle(cv, caret::caret_box(cv, f, t.style, x, y), head * SCALE, head < y, tones.ink, seen);
+            handle(cv, stem(t, x, y), head * SCALE, head < y, tones.ink, seen);
         } else if lens && (y - line).abs() < t.high() / 2.0 {
-            caret(cv, f, t.style, x, y, tones.ink, 1.0);
+            cv.fill(stem(t, x, y), tones.ink);
         });
     }
     /// What lies over the page: the handles, the menu that goes and the one that is there, the lens.
@@ -265,20 +289,22 @@ impl Take {
         self.places(f, t, self.moment());
         // (what one sees through needs the page as it is now, and the same part of it in every picture)
         let (lens, smoky) = (self.lens(t), fp::look().is("textmenu", "smoke"));
-        let looks = self.gone.iter().chain(&self.menu).filter(|_| smoky).map(|m| glass::looks(m.rests())).chain(lens.map(|l| l.0.looks()));
+        // (`fp.lens`, from the OS Store: a letter over the finger, which is no glass)
+        let plain = fp::look().is("lens", "letter");
+        let looks = self.gone.iter().chain(&self.menu).filter(|_| smoky).map(|m| glass::looks(m.rests())).chain(lens.filter(|_| !plain).map(|l| l.0.looks()));
         match looks.reduce(|a, b| a.union(b)) {
             Some(r) => self.under.keep(cv, r),
             None => self.under.gone(),
         }
         let (seen, ink) = (self.fill.value.clamp(0.0, 1.0), ground.tones().ink);
-        self.handles(t, |x, y, head| handle(cv, caret::caret_box(cv, f, t.style, x, y), head * SCALE, head < y, ink, seen));
+        self.handles(t, |x, y, head| handle(cv, stem(t, x, y), head * SCALE, head < y, ink, seen));
         // (a page of a look's own colour is as light as that)
         let night = self.page.map_or(ground == Ground::Dark, |c| c >> 8 & 255 < 110);
         for menu in self.gone.iter().chain(&self.menu) {
             menu.draw(cv, &mut self.under, smoky, night);
         }
         if let Some((lens, seen)) = lens {
-            as_one(cv, glass::covers(lens.at), seen, |cv| self.under.lens(cv, &lens, night));
+            as_one(cv, glass::covers(lens.at), seen, |cv| if plain { letter(cv, f, t, &self.in_letter(), lens.at, lens.times, night) } else { self.under.lens(cv, &lens, night) });
         }
     }
     /// Something of it lies on the page: it is taken, or still goes.
@@ -303,18 +329,35 @@ impl Take {
         }).collect()
     }
 
+    /// The same as a letter: what of that line is taken, and the ends of it, or the caret, that stand there.
+    fn in_letter(&self) -> Shows {
+        let n = self.letter.line;
+        let of = |r: &super::take::Row| (r.l.value, r.r.value);
+        let (first, last) = (self.rows.iter().map(|r| r.line).min(), self.rows.iter().map(|r| r.line).max());
+        let taken = self.rows.iter().find(|r| r.line == n).map(of).filter(|_| self.fill.value > 0.0);
+        let ends = match taken {
+            Some((l, r)) => [(first == Some(n)).then_some(l), (last == Some(n)).then_some(r)],
+            None => [(self.caret.there.value > 0.0 && self.caret.own.line() == n).then(|| self.caret.own.x()), None],
+        };
+        Shows { n, at: self.letter.x.value, taken, ends }
+    }
+
     /// The lens over the finger, and how much of it is there. What it shows is always the place in the line it stands for.
-    fn lens(&self, t: &Text) -> Option<(Lens, f32)> {
+    pub(super) fn lens(&self, t: &Text) -> Option<(Lens, f32)> {
         let k = self.letter.there.value.clamp(0.0, 1.0);
         let q = t.lines.get(self.letter.line).filter(|_| k > 0.0)?;
         let (x, top) = (q.x + self.letter.x.value, t.lines[0].y + self.letter.y.value);
         let over = OVER.min((top - CLOCK - LENS.1).max(NEAR));
         let (size, foot) = (mixed(LENS_SMALL, 1.0, k), top - over);
-        let (w, h) = (LENS.0 * size, LENS.1.min((foot - CLOCK).max(LEAST)) * size);
+        let high = LENS.1.min((foot - CLOCK).max(LEAST));
+        let (w, h) = (LENS.0 * size, high * size);
         // (at the side of the glass it stands still and looks further: the place that is meant is under the finger all the same)
         let middle = x.clamp(SIDES + LENS.0 / 2.0, 360.0 - SIDES - LENS.0 / 2.0);
-        let at = [middle - w / 2.0, foot - h, middle + w / 2.0, foot].map(|v| v * SCALE);
-        Some((Lens { at, of: (x * SCALE, (top + t.high() / 2.0) * SCALE), times: LARGE * size }, k))
+        // (it grows out of the place it stands for, and goes to its own as it does)
+        let of = (x, top + t.high() / 2.0);
+        let (mx, my) = (mixed(of.0, middle, k), mixed(of.1, foot - high / 2.0, k));
+        let at = [mx - w / 2.0, my - h / 2.0, mx + w / 2.0, my + h / 2.0].map(|v| v * SCALE);
+        Some((Lens { at, of: (of.0 * SCALE, of.1 * SCALE), times: mixed(1.0, LARGE, k) }, (k / LENS_THERE).min(1.0)))
     }
 
     /// Where an end stands on the glass: beside the letters.
@@ -441,16 +484,22 @@ impl Light {
         }
     }
 }
-/// An end of what is taken: the caret that would stand there (`stem`), and a round head over its line (`up`) or under it, whose middle is at the height `head`. `seen` of it.
+/// The line at an end of what is taken, beside words whose line begins at `y`: as wide as the caret, and exactly as high as the film. (28 December, the owner: "the grey box is higher than the black lines left and right". They were
+/// the caret's own height, 21 beside a film of 24.)
+fn stem(t: &Text, x: f32, y: f32) -> Rect {
+    let half = (WIDE * SCALE / 2.0).round() as i32;
+    Rect::new(fp::px(x) - half, (y * SCALE).round() as i32, fp::px(x) + half, ((y + t.high()) * SCALE).round() as i32)
+}
+/// An end of what is taken: its line (`stem`), whose free end is as straight as the film's edge, and a round head over its line (`up`) or under it, whose middle is at the height `head`. `seen` of it.
 fn handle(cv: &mut Canvas, stem: Rect, head: f32, up: bool, ink: Color, seen: f32) {
     let (x, half, round) = ((stem.x0 + stem.x1) as f32 / 2.0, WIDE * SCALE / 2.0, HEAD * SCALE);
-    let (from, to) = if up { (head, stem.y1 as f32 - half) } else { (stem.y0 as f32 + half, head) };
-    let (x0, y0, y1) = ((x - round) as i32 - 1, (from.min(head - round) - half) as i32 - 1, (to.max(head + round) + half) as i32 + 2);
+    let (from, to) = if up { (head, stem.y1 as f32) } else { (stem.y0 as f32, head) };
+    let (x0, y0, y1) = ((x - round) as i32 - 1, from.min(head - round) as i32 - 1, to.max(head + round) as i32 + 2);
     let mut row = [0u8; (HEAD * SCALE) as usize * 2 + 4];
     for y in y0..y1 {
         for (n, to_) in row.iter_mut().enumerate() {
             let (dx, y) = (x0 as f32 + n as f32 + 0.5 - x, y as f32 + 0.5);
-            let far = (dx.hypot(y - y.clamp(from, to)) - half).min(dx.hypot(y - head) - round);
+            let far = (dx.abs() - half).max(from - y).max(y - to).min(dx.hypot(y - head) - round);
             *to_ = ((0.5 - far).clamp(0.0, 1.0) * seen * 255.0).round() as u8;
         }
         cv.blend_row(x0, y, &row, ink);

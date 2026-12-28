@@ -195,20 +195,22 @@ pub fn row(cv: &mut Canvas, f: &Typography, y: f32, h: f32, first: &str, second:
     }
 }
 
-/// A key: the dark one (the key that does it) or a tile; its word centred, after a mark of
-/// `mark` points when there is one (`draw_mark` draws it in the box given).
+/// A key: the dark one (the key that does it) or a tile; its word centred, with Violet's ring before it where `mark` is over nothing (`draw_mark` draws it in the box given: it is seen as wide as
+/// ring.rs `in_key` counts it, and the two stand in the middle together).
 #[allow(clippy::too_many_arguments)]
 pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, dark: bool, pressed: impl Into<f32>, mark: f32, draw_mark: impl FnOnce(&mut Canvas, f32, f32, f32, Color)) {
     let (fill, ink) = if dark { (pressed_fill(KEY, KEY_PRESSED, pressed), ON_KEY) } else { (pressed_fill(TILE, PRESSED, pressed), INK) };
     cv.round_rect(rect(x, y, w, h), KEY_RADIUS * SCALE, fill);
     let style = super::Style { size: 15.0, line: 20.0, ..text_style() };
     let tw = f.width(style, word);
-    let space = if mark > 0.0 { mark + 10.0 } else { 0.0 };
-    let left = (x + (w - tw - space) / 2.0).round();
+    let mut left = (x + (w - tw) / 2.0).round();
     if mark > 0.0 {
-        draw_mark(cv, left, y + (h - mark) / 2.0, mark, ink);
+        let (ring, word) = super::ring::in_key(x, w, tw);
+        let side = super::ring::KEY_BOX;
+        draw_mark(cv, ring - side / 2.0, y + (h - side) / 2.0, side, ink);
+        left = word;
     }
-    f.label(cv, style, word, left + space, y + ((h - 20.0) / 2.0).round(), ink);
+    f.label(cv, style, word, left, y + ((h - 20.0) / 2.0).round(), ink);
 }
 
 /// The tile under the chosen one of a bar: white on the grey, and on a dark page the lighter of the two as well.
@@ -263,7 +265,7 @@ pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placehold
 /// weird white edge around them … ugly"; "in terms of the fade at the bottom 234 looks fine": from
 /// `FOOT_EDGE` over `top`, the top of the highest thing at the foot, to `FOOT_DEEP` below it. So the page is
 /// still half there where the bar lies on it, no strip of ground stands over the bar, and none round it.)
-/// (27 December: it gets out of focus as well, and there is one at the head: faceplate/edges.rs. A page says both at once there, before what scrolls is drawn; this is the foot alone, after it.)
+/// (27 December: there is one at the head as well: faceplate/edges.rs. A page says both at once there, before what scrolls is drawn; this is the foot alone, after it.)
 pub fn foot_edge(cv: &mut Canvas, top: f32, k: f32) {
     super::edges::Page::new().foot_there(top, k).over(cv);
 }
@@ -287,8 +289,7 @@ pub fn foot_edge_between(cv: &mut Canvas, from: f32, to: f32, k: f32) {
 /// How much of the foot's edge shows for a page scrolled `off` of `max`: only while something is
 /// under it, coming in over `scroll_edge::APPEARS` of scrolling. (25 December, the owner: "the top white
 /// edge is bad … I want free flow": at the head there is none any more; a page runs to the glass.
-/// The time and the charge keep clear of what passes under them by themselves: system/compositor/
-/// status_band.rs `Clear`.)
+/// Since the 27th there is one again, short and never whole: faceplate/edges.rs.)
 pub fn foot_share(off: f32, max: f32) -> f32 {
     ((max - off) / super::interactions::scroll_edge::APPEARS).clamp(0.0, 1.0)
 }
@@ -471,12 +472,12 @@ mod tests {
     #[test]
     fn scroll_edges_have_no_line() {
         let foot = column();
-        let start = ((732.0 - super::super::edges::RUN) * SCALE) as usize;
+        let start = (super::super::edges::Page::new().foot_there(732.0, 1.0).clear().1 * SCALE) as usize;
         assert!(foot[..start].iter().all(|&v| v == 0), "nothing above the edge is touched");
         assert!(foot[start] <= 1 && foot[start + 1] <= 1, "where the foot's edge begins: {:?}", &foot[start..start + 4]);
-        // nine tenths of the page are still there where the bar begins, next to nothing of it at the glass
+        // four fifths of the page are still there where the bar begins, and at the glass a tenth
         let at = |y: f32| foot[(y * SCALE) as usize];
-        assert!((22..=34).contains(&at(732.0)) && (205..=235).contains(&at(771.0)) && foot[1599] >= 235, "{} {} {}", at(732.0), at(771.0), foot[1599]);
+        assert!((36..=54).contains(&at(732.0)) && (215..=230).contains(&at(771.0)) && (226..=231).contains(&foot[1599]), "{} {} {}", at(732.0), at(771.0), foot[1599]);
         let steps = foot.windows(2).map(|w| w[1] as i32 - w[0] as i32).collect::<Vec<_>>();
         assert!(steps.iter().all(|&s| (0..=5).contains(&s)), "the foot rises smoothly: {:?}", steps.iter().max());
         // the slope itself never jumps (a jump in slope is the line the eye finds in a gradient)

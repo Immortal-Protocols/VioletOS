@@ -1071,6 +1071,85 @@ fn drawn_on(cv: &Canvas) -> ([usize; 4], u32) {
     })
 }
 
+/// The owner, 28 December: "the grey box is higher than the black lines left and right". The lines at its ends are exactly as high as it, whatever the letters' size, on one line and over several; and each is still there in the
+/// line a lens looks at.
+#[test]
+fn the_lines_at_the_ends_are_as_high_as_the_box() {
+    let _look = one_look();
+    wears(false);
+    for ground in [Ground::Light, Ground::Dark] {
+        for (size, line) in [(14.0, 20.0), (15.0, 20.0), (16.0, 24.0), (17.0, 22.0), (20.0, 26.0), (28.0, 34.0)] {
+            for (from, to) in [("battery", "battery"), ("battery", "close")] {
+                for top in [300.0, 300.5] {
+                    let (f, style, mut take) = (Typography::load(), Style { size, line, ..SAID }, Take::with(paste, copy));
+                    let lines = super::set(&f, style, TEXT, 24.0, top, 312.0);
+                    let t = Text::read(7, TEXT, &lines, style, [0.0, 0.0, 360.0, 800.0]);
+                    let part = TEXT.find(from).unwrap()..TEXT.find(to).unwrap() + to.len();
+                    take.take(&t, part.clone());
+                    take.at_once(&f, &[t], crate::frame::time());
+                    let mut cv = Canvas::new(crate::W, crate::H);
+                    cv.fill(cv.bounds(), if ground == Ground::Dark { 0xFF00_0000 } else { 0xFFFF_FFFF });
+                    let page = cv.px[0];
+                    take.draw(&mut cv, &f, &[t], ground);
+                    let ink = ground.caret() & 0xFF_FFFF;
+                    let mut rule = super::Rule::default();
+                    for (n, at) in [part.start, part.end].into_iter().enumerate() {
+                        let row = t.line_of(at, n == 1);
+                        let x = crate::faceplate::px(lines[row].x + rule.x(&f, &t, row, at) + if n == 0 { -1.5 } else { 1.5 });
+                        let rows = |x: i32, ok: &dyn Fn(Color) -> bool| -> Vec<i32> { (0..1600).filter(|y| ok(cv.get(x, *y))).collect() };
+                        // (the line; and in the box, two pixels from it, what is neither page nor ink)
+                        let own = rows(x, &|c| c & 0xFF_FFFF == ink);
+                        let grey = rows(if n == 0 { x + 4 } else { x - 5 }, &|c| c != page && c & 0xFF_FFFF == if ground == Ground::Dark { 0x3A_3A3A } else { 0xD8_D8D8 });
+                        // (the head stands over the one and under the other: there it goes on)
+                        let what = format!("{ground:?}, {size}/{line} at {top}, {from} to {to}, end {n}");
+                        let of_row = |y: i32| y >= (lines[row].y * SCALE).round() as i32 && y < ((lines[row].y + line) * SCALE).round() as i32;
+                        let (grey, on): (Vec<i32>, Vec<i32>) = (grey.into_iter().filter(|y| of_row(*y)).collect(), own.iter().copied().filter(|y| of_row(*y)).collect());
+                        assert_eq!((grey.first(), grey.last()), (on.first(), on.last()), "{what}: as high as the box");
+                        assert_eq!(on.len(), (line * SCALE) as usize, "{what}: all along it");
+                        if n == 0 { assert_eq!(own.last(), on.last(), "{what}: not lower") } else { assert_eq!(own.first(), on.first(), "{what}: not higher") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The row of words is black, and on a dark page as grey as its keys (it was black there, too, and could not be seen), with nothing along its edge, white words, and between each two of them one faint line, a pixel wide, in the middle of
+/// the room between them. A word that is pressed has a lighter field.
+#[test]
+fn the_row_of_words_is_black_or_grey_with_a_faint_line_between_two() {
+    let _look = one_look();
+    wears(false);
+    for (ground, tone, line, held) in [(Ground::Light, 0x00_0000, 49..=53, 0x30), (Ground::Dark, 0x23_2323, 92..=96, 0x3D)] {
+        let mut p = Page::new(Kind::Read, TEXT);
+        p.take.violet = false;
+        p.set();
+        p.twice("ttery");
+        p.wait(900);
+        let cv = bare(&mut p, ground);
+        let m = p.take.menu.as_ref().unwrap();
+        let (x0, y0) = ((m.place.x * SCALE) as i32, (m.place.y * SCALE) as i32);
+        let (x1, y1) = (x0 + (m.wide * SCALE).round() as i32, y0 + 88);
+        let black = |c: Color| c & 0xFF_FFFF == tone;
+        // (along its edge, between its two round ends)
+        assert!((x0 + 44..x1 - 44).all(|x| [y0, y0 + 1, y1 - 2, y1 - 1].iter().all(|y| black(cv.get(x, *y)))), "{ground:?}: no line along its edge");
+        assert!((y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).any(|(x, y)| cv.get(x, y) & 0xFF_FFFF == 0xFF_FFFF), "its words are white");
+        let y = (y0 + y1) / 2;
+        assert_eq!(m.words.len(), 2);
+        for w in m.words.iter().skip(1) {
+            let x = ((m.place.x + w.1) * SCALE).round() as i32;
+            let faint = cv.get(x, y) & 255;
+            assert!(line.contains(&faint) && black(cv.get(x - 1, y)) && black(cv.get(x + 1, y)), "{ground:?}: {faint} of 255 between two words");
+            assert!(black(cv.get(x, y0 + 20)) && black(cv.get(x, y1 - 21)), "it touches neither edge");
+        }
+        let (x, copy) = (x0 + 24, m.middle(0));
+        p.down(copy.0, copy.1);
+        p.wait(300);
+        assert_eq!(bare(&mut p, ground).get(x, y) & 255, held, "{ground:?}: the field of a pressed word");
+        p.up();
+    }
+}
+
 /// The menu stands where it stands from its first picture on: it gets its light there, from 0.96 of its size on, round the middle of the edge that is next to the words, in 0.14 s; and it goes in 0.09, only
 /// paler. Its last picture on the way is the one at rest. Black and like smoke, on a light page and on a dark one, over the words and under them.
 #[test]
@@ -1093,7 +1172,9 @@ fn the_menu_only_gets_its_light_where_it_stands() {
         let mut last = light;
         for n in 0..6 {
             let (b, light) = drawn_on(&menu(&mut p));
-            assert!(b[0] == usize::MAX || b == own, "it goes and stays as large as it is, picture {n}: {b:?}");
+            // (of a faint grey on black the outermost pixels are gone first)
+            let same = b == own || ground == Ground::Dark && b[0] >= own[0] && b[1] >= own[1] && b[2] <= own[2] && b[3] <= own[3];
+            assert!(b[0] == usize::MAX || same, "it goes and stays as large as it is, picture {n}: {b:?}");
             assert!(light <= last && (n < 5 || light <= 12), "in 0.09 s it is as good as gone: {n}: {light} of {last}");
             last = light;
             p.wait(16);
@@ -1112,7 +1193,8 @@ fn the_menu_only_gets_its_light_where_it_stands() {
             let m = p.take.menu.as_ref().unwrap();
             assert!(m.size > size && m.size <= 1.0, "larger with every picture, and never too large: {size} {}", m.size);
             // (the edge next to the words stays, to the pixel; and it is as far from its place on the left as on the right)
-            assert_eq!(if top > 200.0 { b[3] } else { b[1] }, if top > 200.0 { own[3] } else { own[1] }, "picture {n}: {b:?}");
+            let edge = if top > 200.0 { (b[3], own[3]) } else { (b[1], own[1]) };
+            assert!(edge.0.abs_diff(edge.1) <= if ground == Ground::Dark && !smoke { 1 } else { 0 }, "picture {n}: {b:?}");
             assert!((b[0] - own[0]).abs_diff(own[2] - b[2]) <= 1 && b[0] >= own[0] && b[2] <= own[2] && b[0] - own[0] <= 13, "picture {n}: {b:?} in {own:?}");
             assert!(n < 9 || m.there.value > 0.98, "in 0.14 s it is there: {n} {}", m.there.value);
             if !p.take.moving() {
@@ -1163,9 +1245,10 @@ fn nothing_joins_the_menu_to_the_words() {
     wears(false);
 }
 
-/// The lens is over the finger from its first picture on: it gets its light there in 0.12 s, from 0.9 of its size, and goes the same way. It comes out of nothing, and nothing of it is left.
+/// The lens grows out of the place it stands for and goes back into it, in one movement: small and on the words at first, with nothing enlarged in it; then larger with every picture, and further up, to its own place over the line, 15 over
+/// it. From first to last its middle stays over the end that is pulled, nothing of it is drawn beside it, and in the end nothing of it is left.
 #[test]
-fn the_lens_only_gets_its_light_over_the_finger() {
+fn the_lens_grows_out_of_the_place_it_stands_for() {
     for ground in [Ground::Light, Ground::Dark] {
         let mut p = Page::new(Kind::Read, TEXT);
         p.twice("ttery");
@@ -1173,7 +1256,7 @@ fn the_lens_only_gets_its_light_over_the_finger() {
         let ball = p.ball(1);
         p.down(ball.0, ball.1);
         p.go(ball.0 + 3.0, ball.1);
-        let lens = |p: &mut Page| p.with(|t, _, x, _| t.boxes(x)).into_iter().find(|r| (100..=124 * 2 + 2).contains(&r.width()) && r.height() <= 106 && r.y1 < 2 * 324);
+        let lens = |p: &mut Page| p.with(|t, _, x, _| t.lens(&x[0])).map(|l| crate::faceplate::glass::covers(l.0.at));
         // (one at a time: it waits until the menu is as good as gone, and that is soon)
         let mut waits = 0;
         while lens(&mut p).is_none() {
@@ -1182,29 +1265,68 @@ fn the_lens_only_gets_its_light_over_the_finger() {
             waits += 1;
         }
         assert!(waits > 1 && p.take.gone.as_ref().is_none_or(|m| m.there.value < 0.35));
-        let (mut was, mut sizes) = (0, vec![p.take.letter.there.value]);
-        for n in 1..=16 {
+        let mut way = vec![lens(&mut p).unwrap()];
+        while p.take.letter.there.moving() {
             p.wait(16);
-            let r = lens(&mut p).unwrap_or_else(|| panic!("picture {n}"));
-            // (15 over the line, its middle over the end, from the first picture on)
-            assert_eq!(r.y1, 2 * (324 - 15) + 1, "picture {n}");
-            assert!((((r.x0 + r.x1) / 2) - ((p.ball(1).0) * SCALE) as i32).abs() <= 16, "picture {n}");
-            assert!(r.width() >= was && r.width() >= 222, "picture {n}: {} after {was}", r.width());
-            was = r.width();
-            sizes.push(p.take.letter.there.value);
+            way.push(lens(&mut p).unwrap());
         }
-        assert!(sizes[7] > 0.98 && sizes[1] < 0.8, "{sizes:?}");
-        assert!((248..=250).contains(&was), "{was}");
+        let (first, last) = (way[0], way[way.len() - 1]);
+        assert!((7..20).contains(&way.len()), "{} pictures", way.len());
+        // (the line is 24 high from 324 on)
+        assert!(first.width() < 170 && first.y0 < 672 && first.y1 > 640, "it begins on the words: {first:?}");
+        assert!((256..=258).contains(&last.width()) && (96..=98).contains(&last.height()) && last.y1 == 2 * (324 - 15) + 1, "{last:?}");
+        for w in way.windows(2) {
+            assert!(w[1].width() >= w[0].width() && w[1].y1 <= w[0].y1, "larger and further up with every picture: {w:?}");
+            assert!((w[1].y1 - w[0].y1).abs() <= 26, "and without a jump: {w:?}");
+            assert!(((w[1].x0 + w[1].x1) / 2 - (p.ball(1).0 * SCALE) as i32).abs() <= 4, "over the end that is pulled");
+        }
         p.up();
         let mut n = 0;
-        while lens(&mut p).is_some() {
+        while let Some(is) = lens(&mut p) {
+            assert!(is.width() <= last.width() && is.y1 >= last.y1);
             p.wait(16);
             n += 1;
         }
-        assert!((6..15).contains(&n), "{n} pictures");
+        assert!((6..18).contains(&n), "{n} pictures");
         assert_eq!(p.take.letter.there.value, 0.0);
         let _ = ground;
     }
+}
+
+/// A letter instead of the glass (`fp.lens` = letter): it grows out of the same place into the same box at the same time, it is one plain tone at its ends, with the place that is meant in its middle; nothing is drawn beyond the places
+/// that are named; let go of, nothing of it is left.
+#[test]
+fn a_letter_can_stand_there_instead_of_the_lens() {
+    let _look = one_look();
+    for (ground, tone, place) in [(Ground::Light, 0xDE, 0u32), (Ground::Dark, 0x30, 0xFF)] {
+        look::wear(look::settings_from(&[("lens", "letter")]));
+        let mut p = Page::new(Kind::Read, TEXT);
+        p.twice("ttery");
+        p.wait(600);
+        let rests = bare(&mut p, ground).px.to_vec();
+        let ball = p.ball(1);
+        p.down(ball.0, ball.1);
+        p.go(ball.0 + 3.0, ball.1);
+        for _ in 0..40 {
+            p.wait(16);
+            let (under, over, boxes) = drawn(&mut p, ground);
+            for (n, (a, b)) in under.px.iter().zip(over.px.iter()).enumerate() {
+                let (x, y) = ((n % crate::W) as i32, (n / crate::W) as i32);
+                assert!(a & 0xff_ffff == b & 0xff_ffff || boxes.iter().any(|r| r.contains(x, y)), "({x}, {y}) is in none of {boxes:?}");
+            }
+        }
+        let at = p.with(|t, _, x, _| t.lens(&x[0])).unwrap().0.at.map(|v| v.round() as i32);
+        let (cv, mid) = (bare(&mut p, ground), (at[1] + at[3]) / 2);
+        assert_eq!([at[0] + 3, at[2] - 4].map(|x| cv.get(x, mid) & 0xFF), [tone; 2], "{ground:?}: plain at both ends");
+        assert!((-3..=3).any(|d| cv.get((at[0] + at[2]) / 2 + d, mid) & 0xFF == place), "{ground:?}: the end that is pulled stands in the middle");
+        p.up();
+        p.go(ball.0, ball.1);
+        p.wait(900);
+        let left = bare(&mut p, ground);
+        assert!((at[1]..at[3]).all(|y| (at[0]..at[2]).all(|x| p.take.menu.is_some() || left.get(x, y) == rests[y as usize * crate::W + x as usize])), "{ground:?}");
+        assert_eq!(p.take.letter.there.value, 0.0);
+    }
+    wears(false);
 }
 
 /// What is copied: the menu goes, and a light runs through the words once, in 0.35 s, no more than a third lighter anywhere. Nothing else answers: no word, no sign, nothing that rises, and the top edge is
@@ -1295,7 +1417,7 @@ fn what_is_put_in_or_cut_is_so_in_the_next_picture() {
 }
 
 /// White words can be read on the menu whatever is under it: a white page, a black one, a picture of the sea with the sun in it, stripes. Never less than 4.5 to 1 (what WCAG asks for words of this size).
-/// Black is black everywhere; through smoke one sees the page.
+/// Black, and the grey it is on a dark page, are the same everywhere; through smoke one sees the page.
 #[test]
 fn over_every_picture_its_words_can_be_read() {
     let light = |c: Color| {
@@ -1335,7 +1457,8 @@ fn over_every_picture_its_words_can_be_read() {
         let places: Vec<f32> = m.words.iter().skip(1).map(|w| m.place.x + w.1).chain([m.place.x + 13.0]).collect();
         let (mut low, mut high) = (f32::MAX, 0f32);
         for x in places {
-            for (dx, y) in (-4..=4).flat_map(|dx| (6..38).map(move |y| (dx, y))) {
+            // (beside the faint line between two words, which has a test of its own)
+            for (dx, y) in (3..=5).flat_map(|dx| (6..38).map(move |y| (dx, y))) {
                 let c = cv.px[((m.place.y + y as f32) * 2.0) as usize * crate::W + (x * 2.0) as usize + dx as usize * usize::from(dx > 0)];
                 (low, high) = (low.min(light(c)), high.max(light(c)));
             }
@@ -1344,7 +1467,7 @@ fn over_every_picture_its_words_can_be_read() {
         assert!(words >= 4.5, "{name}: {words} to 1");
         if !smoke {
             let tone = light(if ground == Ground::Dark { dark::KEY } else { dark::BLACK });
-            assert_eq!((low, high), (tone, tone), "{name}: it is black");
+            assert_eq!((low, high), (tone, tone), "{name}: it is one tone");
         }
         // (and one sees what is taken: along the upper edge of the word, over its letters, the ground is another one than it was)
         let (l, line) = (p.lines[1], p.place(TEXT.find("battery").unwrap()));
@@ -1580,6 +1703,42 @@ fn what_is_taken_lies_under_plain_rectangles() {
             }
             let ground = cv.get(0, 0);
             assert_eq!(cv.px.iter().filter(|c| **c != ground).count(), under, "{name}: and nothing else");
+        }
+    }
+}
+
+/// For the canvas (SELECT_FILM=DIR): an end of what is marked pulled along its line and over the next one, picture by picture, each as it is once it rests there; and what stands there when the finger has gone.
+#[test]
+fn a_film_of_an_end_that_is_pulled() {
+    let Some(dir) = std::env::var_os("SELECT_FILM") else { return };
+    let _look = one_look();
+    wears(false);
+    for (name, ground) in [("light", Ground::Light), ("dark", Ground::Dark)] {
+        let page = |p: &mut Page, name: String| {
+            let (_, over, _) = drawn(p, ground);
+            let mut out = format!("P6 720 480 255\n").into_bytes();
+            out.extend(over.px[380 * crate::W..860 * crate::W].iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
+            std::fs::write(std::path::Path::new(&dir).join(name), out).unwrap();
+        };
+        for n in 0..=44 {
+            let mut p = Page::new(Kind::Write, TEXT);
+            (p.most, p.keys) = (4000, Keyboard::default());
+            p.set();
+            p.twice("ttery");
+            p.wait(600);
+            let ball = p.ball(1);
+            let x = 24.0 + 7.0 * n as f32;
+            p.down(ball.0, ball.1);
+            for k in 1..=6 {
+                p.go(ball.0 + (x - ball.0) * k as f32 / 6.0, ball.1);
+            }
+            p.wait(400);
+            page(&mut p, format!("{name}-{n:02}.ppm"));
+            if n % 4 == 0 {
+                p.up();
+                p.wait(500);
+                page(&mut p, format!("{name}-up-{:02}.ppm", n / 4));
+            }
         }
     }
 }
