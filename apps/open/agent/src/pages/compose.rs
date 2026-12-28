@@ -869,7 +869,8 @@ pub fn keyboard(p: &mut Pen, a: &Agent, keys: &Keyboard, up: f32) {
         return;
     }
     if a.composer.typing || p.view.seeking {
-        p.hit(Hit::Keys, 0., keys_top(up), 360., kb::HEIGHT);
+        // (and every touch there is, while a menu of it stands: those come from further down)
+        p.hit(Hit::Keys, 0., keys_top(up), 360., kb::HEIGHT + kb::BELOW);
     }
     if up >= 1. {
         return keys.draw_dark_keys(p.cv);

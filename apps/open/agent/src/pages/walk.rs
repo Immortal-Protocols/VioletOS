@@ -74,6 +74,13 @@ impl Table {
 
     /// Frames until the page stands. Nothing may move for ever: the phone would draw it for ever.
     fn settle(&mut self) {
+        // (a finger may have landed on one of the signs under the keys. While its menu stands every touch is that one's, and one beside it closes it: violet/src/device.rs `over`)
+        let view = &mut self.a.composer;
+        for keys in [&mut view.keys, &mut view.view.search_keys] {
+            if keys.reaches_over() {
+                keys.cancel();
+            }
+        }
         for n in 0.. {
             self.now = Instant::now().max(self.now + Duration::from_millis(66));
             self.hear();

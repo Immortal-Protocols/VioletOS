@@ -1327,17 +1327,24 @@ impl Notes {
                 dirty = true;
             }
         }
-        if self.typing {
-            let (keys, redraw) = self.keys.tick();
-            dirty |= redraw || !keys.is_empty();
-            for key in keys {
-                self.input(key);
-            }
-        }
+        dirty |= self.keys_turn();
         dirty |= self.write();
         // a key on its way down or back (drawn where its spring has it)
         dirty |= self.presses.moving();
         dirty
+    }
+
+    /// One turn for the keyboard: a key that is held, the words over the keys, its menu. True when it is to be drawn again.
+    fn keys_turn(&mut self) -> bool {
+        if !self.typing {
+            return false;
+        }
+        let (keys, redraw) = self.keys.tick();
+        let typed = !keys.is_empty();
+        for key in keys {
+            self.input(key);
+        }
+        redraw || typed
     }
 
     /// One turn for what is written: the caret, and what is taken. True when it is to be drawn again.
@@ -1753,7 +1760,11 @@ fn main() {
         let mut next = match pending.take().or_else(|| notes.wait()) {
             Some(timeout) => match input.recv_timeout(timeout) {
                 Ok(e) => Some(e),
-                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Timeout) => {
+                    // (the keyboard says when it wants its time, and that is always a little ahead: it has it now, or nothing of it would ever move on by itself)
+                    dirty |= notes.keys_turn();
+                    None
+                },
                 Err(RecvTimeoutError::Disconnected) => return,
             },
             None => match input.recv() {
@@ -2323,11 +2334,11 @@ mod tests {
         }
     }
 
-    /// The same of the keyboard: the phone's own, and Round keys (`fp.keyboard`), as somebody writes: with what was typed and what is offered over the keys. DIR/ownkeys.ppm and DIR/roundkeys.ppm.
+    /// The same of the keyboard: the phone's own, and each that can be had (`fp.keyboard`), as somebody writes: with what was typed and what is offered over the keys. DIR/ownkeys.ppm, DIR/roundkeys.ppm and so on.
     #[test]
     fn what_the_os_store_shows_of_the_keyboard() {
         let Ok(dir) = std::env::var("NOTES_STORE") else { return };
-        for keys in ["own", "round"] {
+        for keys in ["own", "round", "close", "open", "black"] {
             let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("keyboard", keys)]);
             let mut notes = fresh(keys);
             let mut cv = Canvas::new(violet::W, violet::H);
@@ -2369,6 +2380,52 @@ mod tests {
             out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
             fs::write(format!("{dir}/{words}words.ppm"), out).unwrap();
         }
+    }
+
+    /// (The owner's phone, 28 December: the word in its liquid came down only a step with each touch, and the globe's menu did not open at all. The keyboard always wanted its time a moment later, and the loop gave it none until something
+    /// else moved.) Left alone, as `main` leaves it, what moves over the keys comes to rest by itself, and a menu of them opens, stands, and goes with a touch beside it.
+    #[test]
+    fn what_moves_in_the_keyboard_needs_no_touch() {
+        let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("words", "liquid")]);
+        let mut notes = fresh("alone");
+        let mut cv = Canvas::new(violet::W, violet::H);
+        notes.book.notes[0].2 = "We meet at the ".into();
+        notes.open(0);
+        goes(&mut notes, &mut cv, 1300);
+        notes.body.at_end();
+        notes.typing = true;
+        goes(&mut notes, &mut cv, 900);
+        let alone = |notes: &mut Fresh, cv: &mut Canvas, ms: u64| {
+            let (end, mut dirty) = (Instant::now() + Duration::from_millis(ms), false);
+            while Instant::now() < end {
+                std::thread::sleep(notes.wait().unwrap_or(Duration::from_millis(ms)).min(end.saturating_duration_since(Instant::now())));
+                dirty |= notes.keys_turn();
+                if !dirty && notes.wait() != Some(Duration::ZERO) {
+                    continue;
+                }
+                std::thread::sleep(violet::frame::due());
+                dirty |= notes.step();
+                if std::mem::take(&mut dirty) {
+                    notes.draw(cv);
+                }
+            }
+        };
+        // (the caret comes and goes meanwhile)
+        let rests = |notes: &Fresh| notes.keys.next_tick().is_none_or(|at| at.saturating_duration_since(Instant::now()) > Duration::from_millis(20));
+        for (x, y) in [(198.0, 669.0), (127.0, 572.0), (269.0, 572.0)] {
+            tap(&mut notes, x, y);
+            alone(&mut notes, &mut cv, 90);
+        }
+        alone(&mut notes, &mut cv, 1500);
+        let text = notes.book.notes[0].2.clone();
+        assert!(text.len() == 18 && rests(&notes), "the word has come down: {text}");
+        tap(&mut notes, 38.0, 764.0);
+        alone(&mut notes, &mut cv, 700);
+        assert!(notes.keys.reaches_over() && rests(&notes), "the menu stands");
+        notes.touch(device::TOUCH_DOWN, fp::px(330.0), fp::px(300.0 + keyboard::BELOW));
+        notes.touch(device::TOUCH_UP, fp::px(330.0), fp::px(300.0 + keyboard::BELOW));
+        alone(&mut notes, &mut cv, 600);
+        assert!(!notes.keys.reaches_over() && notes.book.notes[0].2 == text, "and it goes, and nothing was written");
     }
 
     /// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth" (canvas 907). What is written makes room for the keyboard on its movement: in every picture of

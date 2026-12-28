@@ -1810,8 +1810,8 @@ impl Agent {
 
     /// The keyboard of the search repeats a held delete, as the other one does.
     pub(super) fn page_keys_tick(&mut self, now: Instant) {
-        // (the page went on without its keyboard while a finger was on a key)
-        if !self.composer.typing && !self.composer.view.seeking && self.composer.keys.pressed.is_some() {
+        // (the page went on without its keyboard while a finger was on a key, or a menu of it stood)
+        if !self.composer.typing && !self.composer.view.seeking && (self.composer.keys.pressed.is_some() || self.composer.keys.reaches_over()) {
             self.composer.keys.cancel();
         }
         if self.composer.view.seeking {
