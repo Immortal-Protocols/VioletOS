@@ -30,6 +30,8 @@ import Foundation
                 #"fn main() { let _ = include_bytes!("sounds/key.wav"); }"#, title: "Fixture", caps: [], in: root)
             try fm.createDirectory(at: original.appendingPathComponent("src/sounds"), withIntermediateDirectories: true)
             try bytes.write(to: original.appendingPathComponent(relative))
+            let scenery = "src/scenery.bin"
+            try bytes.write(to: original.appendingPathComponent(scenery))
             let stage = scratch.appendingPathComponent("projects/" + package), leaf = stage.appendingPathComponent("apps/" + package)
             try ModSource.copy(source: original, destination: leaf, package: package, original: "fixture", title: "Fixture Mod",
                 attribution: ["originalArtifactSHA256": digest])
@@ -44,10 +46,14 @@ import Foundation
             _ = try history.completeToolBuild(build, artifact: artifact, toolchain: "isolated fixture")
             let reopened = try history.nativeSource(identity: package, editableRoot: workspace)!
             try check(try Data(contentsOf: reopened.workspace.appendingPathComponent(path)) == bytes, "WAV lost in history")
-            for bad in ["../key.wav", "build/key.wav", "secrets/key.wav", ".hidden/key.wav", "src/key.bin"] {
+            let restored = reopened.workspace.appendingPathComponent("apps/" + package + "/" + scenery)
+            try check(try Data(contentsOf: restored) == bytes, "Window Seat scenery lost from editable history")
+            for bad in ["../key.wav", "build/key.wav", "secrets/key.wav", ".hidden/key.wav", "a/../key.bin"] {
                 try check(!ProjectHistory.sourcePathAllowed("apps/" + package + "/" + bad), "unsafe asset allowed")
             }
-            try check(!ProjectHistory.sourcePathAllowed("assets/key.wav"), "attachment policy changed")
+            try check(ProjectHistory.sourcePathAllowed("assets/key.wav"), "attachment rejected by extension")
+            try check(!ProjectHistory.sourcePathAllowed("assets/../key.wav"), "attachment escaped its folder")
+            try check(ProjectHistory.sourcePathAllowed(String(repeating: "folder/", count: 80) + "app.bin"), "long path rejected")
             let asset = copy.workspace.appendingPathComponent(path)
             try Data(count: (8 << 20) + 1).write(to: asset)
             try refused { _ = try history.beginToolBuild(workspace: copy.workspace, package: package) }

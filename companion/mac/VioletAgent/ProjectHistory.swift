@@ -179,7 +179,7 @@ final class ProjectHistory {
     }
 
     static func sourcePathAllowed(_ path: String) -> Bool {
-        guard !path.isEmpty, path.utf8.count <= 512, !path.hasPrefix("/"), !path.contains("\\"),
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\\"),
               !path.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { return false }
         let components = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         // Only these fixed Dead West source inputs live in build/. Keep all other build output excluded.
@@ -195,13 +195,7 @@ final class ProjectHistory {
         guard components.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") && !excluded.contains($0.lowercased()) }) else { return false }
         let name = components.last!.lowercased()
         guard !["credentials.json", "secrets.json", "auth.json", "pairing-keys.json", "package-lock.json"].contains(name) else { return false }
-        // Rust games embed WAV assets with include_bytes!. Keep the exception inside
-        // app source trees so it cannot broaden chat attachment handling.
-        if name.hasSuffix(".wav"), components.count >= 3, components[0] == "apps" {
-            return components[1].range(of: "^[a-z0-9_-]{1,12}$", options: .regularExpression) != nil
-        }
-        let allowed: Set<String> = ["rs", "py", "c", "h", "cpp", "hpp", "swift", "js", "ts", "json", "toml", "yaml", "yml", "txt", "md", "html", "css", "svg", "png", "jpg", "jpeg", "gif", "ttf", "otf"]
-        return name == "cargo.lock" || allowed.contains((name as NSString).pathExtension)
+        return true
     }
 
     private struct SourceTree {
