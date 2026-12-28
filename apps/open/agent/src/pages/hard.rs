@@ -584,7 +584,7 @@ mod tests {
         h.a.composer.view.target(&Hit::Level).unwrap().1 + (menus::MORE - HIGH) / 2.
     }
     /// A touch over the list.
-    const BESIDE: (f32, f32) = (180., 190.);
+    const BESIDE: (f32, f32) = (180., 70.);
 
     /// Down on it, along, and let go: one movement. The word changes under the finger, each level is felt once, the Mac is told once as the finger lifts, the list stays, and a touch beside it closes it into
     /// the key, which says the new level.
@@ -615,6 +615,90 @@ mod tests {
         h.tap_at(BESIDE.0, BESIDE.1);
         assert!(!h.a.composer.view.over() && !h.there(&Hit::Level) && h.there(&Hit::Pick));
         assert_eq!(keys_say(&h.a), ("6.2 Sol".into(), Some("High".into())));
+    }
+
+    const REFUSED: &str = "GPT-6.3 Astra isn’t available on your ChatGPT account right now. Choose another model.";
+    /// What the Mac says of ChatGPT, whose chosen model (`chosen`) it does not have.
+    fn without(n: u64, chosen: Option<&str>, listed: bool) -> serde_json::Value {
+        let mut models = vec![json!({"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "levels": ["low", "medium", "high", "xhigh"]}), json!({"id": "gpt-6.2-luna", "name": "GPT-6.2 Luna", "levels": ["low", "medium", "high"]})];
+        if listed {
+            models.insert(0, json!({"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra", "levels": [], "usable": false}));
+        }
+        let mut v = json!({"t": "chat_models", "sequence": n, "revision": format!("r{n}"), "selected": "codex", "options": [{"id": "local", "available": true}, {"id": "bro", "available": false}, {"id": "codex", "available": true, "models": models}]});
+        if let Some(id) = chosen {
+            v["options"][2]["model"] = id.into();
+        }
+        v
+    }
+
+    /// The owner's phone, 28 December: "why is the model selector, efficiency etc. not available on my phone?" The chosen model was not on the account; the sentence in the chat said to choose another one, the key only said ChatGPT, and in the
+    /// list there was no slider. Now the sentence has a key that opens the list; that says which one cannot be had, whichever way the Mac tells of it, and has the slider under one that can; pulled, or its row touched, that one is chosen.
+    #[test]
+    fn a_model_that_is_not_on_the_account_leaves_the_list_and_the_slider() {
+        let _look = studio();
+        for (n, (chosen, listed)) in [(Some("gpt-6.3-astra"), true), (Some("gpt-6.3-astra"), false), (None, false)].into_iter().enumerate() {
+            for pulls in [true, false] {
+                let (mut h, rx, mac) = with_mac();
+                let mut mac = (rx, mac);
+                h.a.on_json(without(1, chosen, listed));
+                h.a.lines = vec![(true, "What is on today?".into())];
+                h.a.chat.error = REFUSED.into();
+                h.a.hears_refused();
+                h.look();
+                assert_eq!(keys_say(&h.a), ("6.3 Astra".into(), None), "the key says which one, and nothing of how hard");
+                // the key under the sentence
+                let (x, y, w, high) = h.a.composer.view.targets.borrow().iter().filter(|t| t.hit == Hit::Pick).map(|t| t.at).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+                assert!(y < h.a.composer.view.field_top.get() - 40., "it stands in the talk: {y}");
+                picture(&h.cv, &format!("924-{n}-sentence"));
+                h.tap_at(x + w / 2., y + high / 2.);
+                film(&mut h, "gone", 0, 60, |_, _| {});
+                picture(&h.cv, &format!("924-{n}-list"));
+                let lines = h.a.models.lines(true);
+                let says: Vec<(&str, &str, bool)> = lines.iter().filter(|l| l.choice.who == "codex").map(|l| (l.name.as_str(), l.under.as_str(), l.can)).collect();
+                assert_eq!(says, [("GPT-6.3 Astra", "Not on your account", false), ("GPT-6.2 Sol", "Touch to use this one", true), ("GPT-6.2 Luna", "ChatGPT", true)]);
+                assert_eq!((word(&h).as_str(), hard(&h).known()), ("Medium", true), "and the slider is there");
+                assert!(asked(&mut mac).is_empty());
+                let level = if pulls {
+                    let (x, y) = h.down_on(&Hit::Level);
+                    for k in 1..=10 {
+                        h.move_to(x + 10. * k as f32, y);
+                        film(&mut h, "gone", 60 + k, 1, |_, _| {});
+                    }
+                    let said = word(&h);
+                    h.lift();
+                    assert_ne!(said, "Medium");
+                    if said == "High" { "high" } else { "xhigh" }
+                } else {
+                    h.tap(one("gpt-6.2-sol"));
+                    "medium"
+                };
+                assert_eq!(asked(&mut mac), [("gpt-6.2-sol".to_string(), level.to_string())]);
+                film(&mut h, "gone", 80, 60, |h, _| assert!(hard(h).known()));
+                assert_eq!(h.a.models.instead(), None, "it answers from now on");
+                assert_eq!(keys_say(&h.a).0, "6.2 Sol");
+                picture(&h.cv, &format!("924-{n}-chosen"));
+            }
+        }
+    }
+
+    /// Where nobody can say how hard it thinks the list says why: a Mac whose Violet Agent names no models, and a service none of whose models has levels.
+    #[test]
+    fn where_nothing_can_be_set_the_list_says_why() {
+        let _look = studio();
+        let bare = json!({"t": "chat_models", "sequence": 1, "revision": "r1", "selected": "codex", "options": [{"id": "local", "available": true}, {"id": "bro", "available": false}, {"id": "codex", "available": true}]});
+        for (name, said, words) in [("older", bare, "an older one"), ("steady", says(1, &[], "", None), "cannot be set")] {
+            let (mut h, _mac) = open(said, false);
+            film(&mut h, "none", 0, 60, |_, _| {});
+            picture(&h.cv, &format!("924-{name}"));
+            assert!(h.a.models.no_levels().is_some_and(|w| w.contains(words)));
+            assert!(!h.there(&Hit::Level));
+            // (it is as much higher as that needs, and all of its rows are there)
+            let (_, y, _, high) = h.a.composer.view.menu_at.get();
+            let last = h.a.composer.view.targets.borrow().iter().filter(|t| matches!(t.hit, Hit::Choose(_))).map(|t| t.at.1 + t.at.3).fold(0f32, f32::max);
+            assert!(y + high - last > 40., "{name}: {last} of {}", y + high);
+        }
+        let (h, _mac) = phone(&ALL, "low");
+        assert_eq!(h.a.models.no_levels(), None);
     }
 
     /// A touch on a level goes there.
@@ -761,15 +845,17 @@ mod tests {
     fn without_a_mac_or_levels_there_is_no_slider() {
         let _look = studio();
         let high = |h: &Hand| h.a.composer.view.menu_at.get().3;
+        // (28 December: three rows, and under them why)
+        let why = |h: &Hand| h.a.models.no_levels().filter(|_| h.a.session.is_some()).map_or(0., |w| 16. + 20. * pen::wrap(&h.f, pen::small(), w, 186.).len() as f32);
         for levels in [&["low"][..], &[]] {
             let (h, _mac) = phone(levels, "low");
             picture(&h.cv, &format!("list-levels-{}", levels.len()));
-            assert!(!h.there(&Hit::Level) && h.there(&one("gpt-6.2-sol")) && high(&h) == 16. + 2. * 56.);
+            assert!(!h.there(&Hit::Level) && h.there(&one("gpt-6.2-sol")) && high(&h) == 16. + 2. * 56. + why(&h) && why(&h) > 40.);
             assert_eq!(keys_say(&h.a), ("6.2 Sol".into(), None));
         }
         let old = json!({"t": "chat_models", "sequence": 1, "revision": "r1", "selected": "codex", "options": [{"id": "local", "available": true}, {"id": "bro", "available": false}, {"id": "codex", "available": true}]});
         let (mut h, _mac) = open(old, false);
-        assert!(!h.there(&Hit::Level) && high(&h) == 16. + 2. * 56. && keys_say(&h.a) == ("ChatGPT".into(), None));
+        assert!(!h.there(&Hit::Level) && high(&h) == 16. + 2. * 56. + why(&h) && keys_say(&h.a) == ("ChatGPT".into(), None));
         // (and there the list closes as one is chosen: nothing more can be set)
         h.tap(Hit::Choose(Choice { who: "local".into(), model: None, level: None }));
         assert!(!h.a.composer.view.over() && keys_say(&h.a).0 == "Inkling");
@@ -781,7 +867,7 @@ mod tests {
             if what == 0 { h.a.session = None } else { h.a.on_json(says(2, &["low"], "low", None)) }
             h.a.dirty = true;
             film(&mut h, "gone", 20, 50, |_, _| {});
-            assert!(h.a.composer.view.hard.borrow().all.is_empty() && !h.there(&Hit::Level) && high(&h) == 16. + 2. * 56.);
+            assert!(h.a.composer.view.hard.borrow().all.is_empty() && !h.there(&Hit::Level) && high(&h) == 16. + 2. * 56. + why(&h));
             h.lift();
             assert!(what == 0 || asked(&mut mac).is_empty());
         }

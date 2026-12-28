@@ -392,7 +392,7 @@ pub fn sheet(cv: &mut Canvas, k: &Kit, parts_: &[Part], foot: f32, pressed: Opti
                 let shown = tail(f, style, value, parts::FULL - 2.0 * layout::PAD - space::S4);
                 f.label(cv, style, shown, x + layout::PAD, line_top, bx.ink_1);
                 // (its label stands over it, no hint in it: empty, the caret stands where its words begin)
-                violet::select::behind(cv, f, style, shown, x + layout::PAD + if shown.is_empty() { violet::select::BEFORE } else { 0.0 }, line_top, bx.accent);
+                violet::select::behind(cv, f, style, shown, x + layout::PAD + if shown.is_empty() { violet::select::BEFORE } else { 0.0 }, line_top, if fp::studio::on() { bx.ink_1 } else { bx.accent });
             }
             Part::Bar { share, value, unit, glyph } => bar(cv, f, x, top, parts::FULL, *share, value, unit, glyph, k),
             Part::Rows(rows) => {

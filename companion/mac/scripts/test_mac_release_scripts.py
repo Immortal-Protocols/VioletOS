@@ -1110,6 +1110,8 @@ class BundleRuntimeTests(unittest.TestCase):
             self.assertLess(rep["total_bytes"], 40 << 20)
             rt = res / "violet-runtime"
             manifest = json.loads((rt / br.RUNTIME_MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.assertEqual([f for f in manifest["files"] if f.endswith(("/tests.rs", "_tests.rs"))], [])
+            self.assertNotIn("apps/open/recorder/src/bench.rs", manifest["files"])  # only `#[cfg(test)] mod bench;`
             self.assertEqual(manifest["schema_version"], 1)
             self.assertEqual(manifest["runtime_sha256"], rep["runtime_sha256"])
             self.assertIn("apps/open/home/src/main.rs", manifest["files"])

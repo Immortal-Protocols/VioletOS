@@ -3,7 +3,7 @@
 //!
 //! Dictating changes nothing on the page but what is said (version 12, 321): what was written stands where it is, the words come
 //! after it one at a time, the last ones pale until they are sure, and the field grows by whole lines from its foot. No key moves: in the
-//! microphone's the sign turns into five bars that follow the voice, and the white key stays white, only its sign turns into another one (lines.rs).
+//! microphone's the sign becomes five bars that follow the voice, and the white key stays white, only its sign turns into another one (lines.rs).
 use super::*;
 use crate::wish::About;
 use fp::{spring::{bezier, spring, Motion}, tokens::Spring, words::Words};
@@ -74,15 +74,15 @@ const GO: f32 = X + W - IN - SIDE;
 pub fn keys_top(up: f32) -> f32 {
     kb::TOP as f32 / fp::SCALE + (1. - up) * kb::HEIGHT
 }
-/// Where the keyboard's first row of keys begins, standing.
+/// Where the keyboard's tray begins, standing.
 pub fn keys_from() -> f32 {
-    kb::TOP as f32 / fp::SCALE + kb::over()
+    kb::TOP as f32 / fp::SCALE
 }
-/// How far the keyboard and the field go, from where they rest to where one writes: both as far, so they are one thing (canvas 907). The keys are just off the glass at rest.
+/// How far the keyboard and the field go, from where they rest to where one writes: both as far, so they are one thing (canvas 907). That is as far as the tray is high: it is just off the glass at rest.
 pub fn keys_go() -> f32 {
     FLOOR + 12. - keys_from()
 }
-/// Where the field ends: over the screen's foot, or 12 over the first row of keys with the keyboard up. (On whole pixels of the glass, on its way too: what stands in it goes with it dot for dot.)
+/// Where the field ends: over the screen's foot, or 12 over the tray with the keyboard up. (On whole pixels of the glass, on its way too: what stands in it goes with it dot for dot.)
 pub fn floor(up: f32) -> f32 {
     keys_from() - 12. + fp::snap((1. - up) * keys_go())
 }
@@ -287,6 +287,11 @@ fn said_here(a: &Agent, now: Instant) -> Option<(&str, Instant, bool)> {
 }
 
 impl Fields {
+    /// How far along its line the caret stands.
+    #[cfg(test)]
+    pub fn caret_x(&self) -> f32 {
+        self.caret.x()
+    }
     /// A dictation ended and left this text.
     pub fn left(&mut self, text: &str) {
         self.left = Some(text.into());
@@ -858,7 +863,7 @@ pub fn search(p: &mut Pen, a: &Agent, foot: f32) {
     }
 }
 
-/// The keyboard as far up as it is: keys on the black, into which what scrolls has gone by then (`Pen::scrolls`).
+/// The keyboard as far up as it is, on its tray; beside the round corners of that is the page (what scrolls has gone into the black by then: `Pen::scrolls`).
 pub fn keyboard(p: &mut Pen, a: &Agent, keys: &Keyboard, up: f32) {
     if up <= 0. || !p.whole {
         return;
@@ -870,11 +875,12 @@ pub fn keyboard(p: &mut Pen, a: &Agent, keys: &Keyboard, up: f32) {
         return keys.draw_dark_keys(p.cv);
     }
     // drawn as it stands into a canvas of its own, then put as far down as it still is
-    // (what of its ground is over the keys comes in as they do: nothing of the page is cut at the glass's foot before there is a key)
-    let (down, ground) = (fp::px((1. - up) * keys_go()), fp::px((1. - up) * (kb::HEIGHT - keys_go())));
+    // (what of the page is beside its corners there goes under them first)
+    let down = fp::px((1. - up) * keys_go());
     let mut s = a.composer.scratch(p.cv.w, p.cv.h);
+    motion::raised(&mut s, p.cv, kb::TOP, down, kb::TRAY_CORNER);
     keys.draw_dark_keys(&mut s);
-    motion::lowered(p.cv, &s, kb::TOP + ground, down);
+    motion::lowered(p.cv, &s, kb::TOP, down);
 }
 
 /// The letter over a pressed key, large: over everything, the field above the keys too.

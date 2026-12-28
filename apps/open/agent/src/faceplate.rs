@@ -2562,6 +2562,7 @@ impl Agent {
                 if self.activity == Activity::Thinking { self.activity = Activity::Listening; }
             }
             self.chat.error = packet["error"].as_str().unwrap_or("Your Mac could not send this message.").chars().take(160).collect();
+            self.hears_refused();
         }
         self.pending_send = self.chat.pending.last().map(|t|t.text.clone());
         self.persist_chat();
@@ -2582,6 +2583,12 @@ impl Agent {
             self.update_chat_message();
         }
         self.dirty = true;
+    }
+    /// What the chat was refused with, if it was a model: the list says so of that one.
+    pub(crate) fn hears_refused(&mut self) {
+        if let Some(name) = crate::models::refused(&self.chat.error) {
+            self.models.refused = name.into();
+        }
     }
     fn update_chat_message(&mut self) {
         if pages::on() {
@@ -2879,18 +2886,18 @@ mod tests {
         assert_eq!(first.tips, 494.);
         assert_eq!(first.ring, 254.);
         assert_eq!(first.heading - first.ring, 147.5);
-        // (the keyboard's own height: 14 + 4 x 42 + 3 x 8 + 12 and the foot)
+        // (the keyboard's own height: 294)
         c.typing = true;
         // the keyboard glides up; once there, the text box rides on it
         let now = Instant::now();
         assert_eq!(c.keyboard_at(now), 0.);
         let rising = c.keyboard_at(now + std::time::Duration::from_millis(16));
-        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 518., "{rising}");
+        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 454., "{rising}");
         // nine tenths of the way or more after one response, not yet at rest
         let most = c.keyboard_at(now + std::time::Duration::from_secs_f32(fp::spring::GLIDE_OPEN));
-        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 518., "{most}");
+        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 454., "{most}");
         c.keyboard_at(now + std::time::Duration::from_secs(2));
-        assert!((c.tool_y() - 518.).abs() < 0.01, "{}", c.tool_y());
+        assert!((c.tool_y() - 454.).abs() < 0.01, "{}", c.tool_y());
         let up = c.first(&f);
         // the keyboard up, it no longer fits: it starts at the window's top (agent-app-typing;
         // round 35, no row of keys over it: the ring at 64)
@@ -3394,7 +3401,7 @@ mod tests {
             a
         };
         // the delete key's middle, in logical px from the keyboard's top (the third row)
-        let (x, y) = (fp::px(333.5), violet::keyboard::TOP + fp::px(136.));
+        let (x, y) = (fp::px(333.5), violet::keyboard::TOP + fp::px(154.));
         let mut a = typing();
         assert_eq!(a.composer.keys.key_at(x, y), Some(Key::Back));
         let t0 = Instant::now();
@@ -3429,7 +3436,7 @@ mod tests {
         a.composer.keys.stand();
         a.composer.draft = "hello".into();
         // send, and space beside it, in the bottom row
-        let y = violet::keyboard::TOP + fp::px(184.);
+        let y = violet::keyboard::TOP + fp::px(202.);
         let (go, space) = (fp::px(312.), fp::px(180.));
         assert_eq!(a.composer.keys.key_at(go, y), Some(Key::Go));
         assert_eq!(a.composer.keys.key_at(space, y), Some(Key::Space));
@@ -3449,7 +3456,7 @@ mod tests {
         a.touch_move(go + fp::px(2.), y, 3_200);
         assert!(a.touch_up(3_500));
         assert!(a.composer.draft.is_empty());
-        assert_eq!(a.lines, vec![(true, "hello".into())]);
+        assert_eq!(a.lines, vec![(true, "Hello".into())], "sent as a space would have written it");
         assert_eq!(a.chat.pending.len(), 1);
     }
 
@@ -3463,7 +3470,7 @@ mod tests {
         a.composer.typing = true;
         a.composer.keys.stand();
         // `x` in the third row
-        let (x, y) = (fp::px(109.), violet::keyboard::TOP + fp::px(136.));
+        let (x, y) = (fp::px(109.), violet::keyboard::TOP + fp::px(154.));
         assert_eq!(a.composer.keys.key_at(x, y), Some(Key::Char('x')));
         a.touch_down(x, y, 1_000, &f);
         assert_eq!(a.composer.draft, "", "nothing while it is down");

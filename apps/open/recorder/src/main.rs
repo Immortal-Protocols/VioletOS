@@ -174,7 +174,7 @@ struct Recorder {
     /// A recording pushed to the left goes under the edge of the glass, which keeps it for a while (820 of the canvas).
     swipe: fp::taken::Taken,
     /// The one it keeps.
-    taken: Option<usize>,
+    taken: Vec<usize>,
     /// In Studio: what is asked in the phone's own box, and whether that still moves; the page under a box of the Recorder's, out of focus.
     ask: Option<(Sheet, fp::ask::Ask)>,
     asks: bool,
@@ -381,9 +381,13 @@ fn wave(cv: &mut Canvas, k: &Kit, levels: &[f32], t: f32, y: f32, height: f32) {
         }
         half_seconds += 1;
     }
-    // the playhead: orange is now
-    cv.fill(fp::bounds(cx - bar / 2., y, bar, base), g.accent);
-    cv.circle(dev(cx), dev(y + base), dev(space::S4), g.accent);
+    // the playhead
+    cv.fill(fp::bounds(cx - bar / 2., y, bar, base), now_ink());
+    cv.circle(dev(cx), dev(y + base), dev(space::S4), now_ink());
+}
+/// Now, on both tracks: black, and white in the dark. (28 December, the owner: "why is the recorder audio track line in this orange tone and not black?") The looks before Studio have their accent for it.
+fn now_ink() -> violet::Color {
+    if fp::studio::on() { fp::g().ink_1 } else { fp::g().accent }
 }
 
 /// The whole recording in one strip (`drawOverview`): what is played, what is to come, and
@@ -406,7 +410,7 @@ fn overview(cv: &mut Canvas, levels: &[f32], duration: f32, t: f32, trim: Option
         x += 3.;
     }
     let at = if duration > 0. { (t / duration * w).round() } else { 0. };
-    cv.fill(fp::bounds(x0 + at - bar / 2., y, bar, h), g.accent);
+    cv.fill(fp::bounds(x0 + at - bar / 2., y, bar, h), now_ink());
 }
 
 impl Recorder {
@@ -437,8 +441,8 @@ impl Recorder {
             stamp: 0,
             offer: Default::default(),
             active: true,
-            swipe: Default::default(),
-            taken: None,
+            swipe: fp::taken::Taken::default().stacks(),
+            taken: Vec::new(),
             ask: None,
             asks: false,
             binned: None,
@@ -570,7 +574,7 @@ impl Recorder {
     fn take_clip(&mut self, index: usize) {
         if let Some(clip) = self.book.clips.get_mut(index) {
             clip.deleted = true;
-            self.taken = Some(index);
+            self.taken.push(index);
             self.save();
         }
     }
@@ -590,7 +594,7 @@ impl Recorder {
     }
     /// Pulled out of there it is in the list again.
     fn bring_clip(&mut self) {
-        if let Some(clip) = self.taken.take().and_then(|i| self.book.clips.get_mut(i)) {
+        if let Some(clip) = self.taken.pop().and_then(|i| self.book.clips.get_mut(i)) {
             clip.deleted = false;
             self.save();
         }
@@ -598,7 +602,7 @@ impl Recorder {
     /// Recordings stand elsewhere in the library now: the edge keeps none of them any more (what was deleted lies in Recently deleted).
     fn forget_taken(&mut self) {
         self.swipe.clear();
-        self.taken = None;
+        self.taken.clear();
     }
 
     fn save(&mut self) {
@@ -910,7 +914,7 @@ impl Recorder {
         match self.swipe.advance() {
             fp::taken::Did::Takes(i) => self.take_clip(i),
             fp::taken::Did::Brings => self.bring_clip(),
-            fp::taken::Did::Gone => self.taken = None,
+            fp::taken::Did::Gone => drop((!self.taken.is_empty()).then(|| self.taken.remove(0))),
             fp::taken::Did::Nothing => {}
         }
         // (at the end of the list there is nothing that could come up: what stands over it comes down)
@@ -3128,7 +3132,7 @@ mod tests {
         assert!(app.typing);
         // (handoff/screens/notes-typing.json, 2 December: the key 48 high, 8 above the keyboard, the
         // window 4 above the key; the keyboard is the iPhone's since 9 December, 229.55 high)
-        let key = 800.0 - violet::keyboard::HEIGHT - 8.0 - 48.0;
+        let key = 800.0 - violet::keyboard::HEIGHT - 12.0 - 48.0;
         assert_eq!((app.deck_row(), app.record_frame()), (key, (key, 48.)));
         assert_eq!(app.window().1, key - 4.0);
         // typing writes into the field, and the action key puts the keyboard away
@@ -3286,6 +3290,24 @@ mod tests {
             frame(&mut app, None);
         }
         assert!(app.list(false) == all && app.deleted_count() == 0 && !app.swipe.engaged() && app.swipe.due().is_none());
+        // two of them, one after the other into the same place, and both back
+        let mut goes = |app: &mut Recorder, from: f32, by: f32| {
+            frame(app, Some((device::TOUCH_DOWN, from)));
+            for i in 1..=16 {
+                frame(app, Some((device::TOUCH_MOVE, from + by * i as f32 / 16.)));
+            }
+            frame(app, Some((device::TOUCH_UP, from + by)));
+            for _ in 0..70 {
+                frame(app, None);
+            }
+        };
+        goes(&mut app, 320., -152.);
+        goes(&mut app, 320., -152.);
+        assert!(app.taken == [third, all[3]] && app.list(false).len() == all.len() - 2);
+        goes(&mut app, 10., 208.);
+        assert!(app.taken == [third] && app.list(false).len() == all.len() - 1 && app.swipe.due().is_some());
+        goes(&mut app, 10., 208.);
+        assert!(app.taken.is_empty() && app.list(false) == all && app.swipe.is_empty());
         // the application leaves the glass while a row goes: it is gone, and the edge still has it
         frame(&mut app, Some((device::TOUCH_DOWN, 320.)));
         for i in 1..=8 {
@@ -3449,6 +3471,40 @@ mod tests {
         assert_eq!(h.app.hit(&h.k, 180., 756.), None, "nothing to delete, no key");
         h.tap(34., 66.);
         h.whole();
+    }
+
+    /// (28 December, the owner: "why is the recorder audio track line in this orange tone and not black?") While it records, while one is heard and while it is cut: everything is black, white or grey, light as dark, and the
+    /// line that says where one is stands in ink.
+    #[test]
+    fn nothing_on_a_recording_is_in_colour() {
+        for appearance in ["light", "dark"] {
+            for page in ["records", "heard", "cut"] {
+                let mut h = Hand::new(|_| {});
+                wear(settings_from(&[("form", "studio"), ("theme", "studio"), ("appearance", appearance)]));
+                h.frames(3);
+                if page == "records" {
+                    (h.app.page, h.turns.shown) = (Page::Live, Page::Live);
+                    h.app.levels = h.app.book.clips[1].levels(&h.app.book.clips[1].read().unwrap());
+                    h.app.readout.reset(12.4);
+                } else {
+                    h.tap(100., h.row(1));
+                    h.app.position = 9 * RATE;
+                    if page == "cut" {
+                        h.item(1);
+                        let n = h.app.pcm.len();
+                        (h.app.trim, h.app.position) = (Some((n / 5, n * 4 / 5)), n / 5);
+                    }
+                }
+                h.frames(4);
+                let coloured = h.cv.px.iter().filter(|p| { let c = [**p >> 16 & 255, **p >> 8 & 255, **p & 255]; c.iter().max().unwrap() - c.iter().min().unwrap() > 16 }).count();
+                assert_eq!(coloured, 0, "{appearance}, {page}");
+                // (the line stands in the middle, from the top of the wave: ink from there on)
+                let ink = if appearance == "dark" { 200..256 } else { 0..60 };
+                let line = (0..h.cv.h).filter(|y| ink.contains(&(h.cv.px[y * h.cv.w + h.cv.w / 2] & 255))).count();
+                assert!(line > 200, "{appearance}, {page}: {line}");
+            }
+        }
+        wear(settings_from(&[]));
     }
 
     /// `SHOTS=DIR cargo test -p recorder pictures`: every page and every box there is, with DARK=1 in the dark.

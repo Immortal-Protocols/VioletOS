@@ -537,6 +537,8 @@ impl App {
         self.typing = on;
         self.field.awake(on);
         if on {
+            // (whoever is near has a name, and that is a word)
+            self.keys.knows(self.peers.values().map(|p| p.nickname.clone()).chain([self.nickname.clone()]).collect());
             self.keys.show();
             self.keys_shown = true;
         } else {
@@ -1229,7 +1231,7 @@ mod tests {
         let (mut app, mut cv) = writes("On my way");
         app.type_on(true);
         goes(&mut app, &mut cv, 700);
-        let (x, y) = (312.0, 800.0 - 12.0 - 14.0 - 19.0);
+        let (x, y) = (312.0, 800.0 - 63.5 - 19.0);
         assert_eq!(app.keys.key_at(fp::px(x), fp::px(y)), Some(SystemKey::Go));
         finger(&mut app, TOUCH_DOWN, x, y);
         assert!(app.lines.is_empty());

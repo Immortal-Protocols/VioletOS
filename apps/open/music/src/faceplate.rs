@@ -2610,7 +2610,7 @@ mod tests {
         face.keys.stand();
         // (handoff/screens/notes-typing.json, 2 December: the key 48 high, 8 above the keyboard, at
         // 512 then; 9 Dec the iPhone's keyboard (studio-port 5c9579f1) is lower, and the key with it)
-        let over = H - keyboard::HEIGHT - 8. - 48.;
+        let over = H - keyboard::HEIGHT - 12. - 48.;
         assert_eq!((face.deck_row(), face.key_frame()), (over, (over, 48.)));
         assert_eq!(face.list_frame(&scene(&first, &tracks, &[], None)).2 .1, over - 4.);
         let p = player();

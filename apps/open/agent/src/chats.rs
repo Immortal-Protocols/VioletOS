@@ -9,6 +9,8 @@ use std::io::Write;
 
 pub const PATH: &str = "/data/agent.chats.json";
 pub const MOST: usize = 20;
+/// The file may hold so many more: those that were thrown away and can be had back still.
+const MORE: usize = 8;
 /// The Mac takes messages of at most this many bytes.
 const MESSAGE: usize = 4096;
 /// A chat is some lines of talk; the file stays small enough to be written at once.
@@ -31,9 +33,9 @@ pub struct Kept {
 pub struct Chats {
     /// The newest first.
     pub list: Vec<Kept>,
-    /// The one that was thrown away last, and where it stood. The edge of the glass keeps it for some seconds (pages/slip.rs), and as long as it does the file has it too: whoever closes the
+    /// Those that were thrown away and can be had back, the last one at the end, and where each stood as it went. The edge of the glass keeps it for some seconds (pages/slip.rs), and as long as it does the file has it too: whoever closes the
     /// agent in the middle of it has not lost it.
-    pub thrown: Option<(usize, Kept)>,
+    pub thrown: Vec<(usize, Kept)>,
     pub path: Option<String>,
 }
 
@@ -102,9 +104,9 @@ impl Chats {
             if v["pairing"].as_str() != Some(pairing) || pairing.is_empty() {
                 return None;
             }
-            Some(v["chats"].as_array()?.iter().filter_map(Self::read).take(MOST + 1).collect())
+            Some(v["chats"].as_array()?.iter().filter_map(Self::read).take(MOST + MORE).collect())
         };
-        Chats { list: read().unwrap_or_default(), thrown: None, path: Some(path.into()) }
+        Chats { list: read().unwrap_or_default(), thrown: Vec::new(), path: Some(path.into()) }
     }
 
     fn read(v: &Value) -> Option<Kept> {
@@ -116,7 +118,8 @@ impl Chats {
     pub fn save(&self, pairing: &str) -> std::io::Result<()> {
         let Some(path) = &self.path else { return Ok(()) };
         let mut all: Vec<&Kept> = self.list.iter().collect();
-        if let Some((at, kept)) = &self.thrown {
+        // (as they would come back: the last one first)
+        for (at, kept) in self.thrown.iter().rev() {
             all.insert((*at).min(all.len()), kept);
         }
         let mut keep = all.len();
@@ -170,17 +173,17 @@ impl Chats {
 
     /// The one that stands at `at` is thrown away: it can be had back.
     pub fn throw(&mut self, at: usize) {
-        self.thrown = Some((at, self.list.remove(at)));
+        self.thrown.push((at, self.list.remove(at)));
     }
     pub fn bring(&mut self) {
-        if let Some((at, kept)) = self.thrown.take() {
+        if let Some((at, kept)) = self.thrown.pop() {
             self.list.insert(at.min(self.list.len()), kept);
         }
     }
 
     pub fn forget(&mut self) {
         self.list.clear();
-        self.thrown = None;
+        self.thrown.clear();
         if let Some(path) = &self.path {
             let _ = std::fs::remove_file(path);
             let _ = std::fs::remove_file(format!("{path}.next"));
@@ -318,13 +321,13 @@ mod tests {
         chats.save("p").unwrap();
         assert_eq!((chats.list.len(), &Chats::load(&path, "p").list), (2, &all));
         chats.bring();
-        assert_eq!((&chats.list, chats.thrown.is_none()), (&all, true));
+        assert_eq!((&chats.list, chats.thrown.is_empty()), (&all, true));
         chats.throw(1);
         // (written down for the Mac, and the phone goes off before it is out of the file)
         let gone = Gone { ids: vec![all[1].id.clone()], ..Gone::default() };
         let mut later = Chats::load(&path, "p");
         assert!(later.list == all && later.without(&gone) && !later.without(&gone) && later.list == [all[0].clone(), all[2].clone()]);
-        chats.thrown = None;
+        chats.thrown.clear();
         chats.save("p").unwrap();
         assert_eq!(Chats::load(&path, "p").list, [all[0].clone(), all[2].clone()]);
         let _ = std::fs::remove_file(path);

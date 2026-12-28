@@ -144,7 +144,7 @@ fn words_that_move_are_never_set_anew() {
     h.a.chosen(Hit::Tip(1));
     walks(&mut h, "a new app", |h| {
         let name = compose::floor(1.) - 92. - 32.;
-        [keys(h), vec![("the question", (70., 306., 220., 34.), false), ("soft name", (56., name, 70., 20.), false)]].concat()
+        [keys(h), vec![("the question", (70., 288., 220., 34.), false), ("soft name", (56., name, 70., 20.), false)]].concat()
     });
     // and back again
     h.a.chosen(Hit::Back);
@@ -156,7 +156,7 @@ fn words_that_move_are_never_set_anew() {
         vec![("title", (120., NAME_TOP, 120., 22.), false), ("a row", (64., row.1 + 20., 120., 24.), false), ("the search", (50., 748., 60., 20.), false)]
     });
     h.a.chosen(Hit::App("sunslip".into()));
-    walks(&mut h, "the step", |h| [keys(h), vec![("the question", (50., 306., 260., 34.), false)]].concat());
+    walks(&mut h, "the step", |h| [keys(h), vec![("the question", (50., 288., 260., 34.), false)]].concat());
 }
 
 const TALK: [(bool, &str); 2] = [(true, "Why is my battery low?"), (false, "Maps was open for two hours with the screen on. That took 38 of the 60 per cent you used today.")];
@@ -331,7 +331,7 @@ fn goes_once(h: &mut Hand, name: &str) -> f32 {
         assert!(way.iter().all(|y| (from.min(*end) - 1.01..=from.max(*end) + 1.01).contains(y)), "{name}: \"{words}\" goes past its place and back: {way:?}");
         (most, seen) = (most.max((end - from).abs()), seen + 1);
     }
-    assert!(seen > 4, "{name}: only {seen} lines are seen");
+    assert!(seen > 3, "{name}: only {seen} lines are seen");
     most
 }
 

@@ -603,8 +603,7 @@ pub struct View {
     scene: RefCell<Option<Scene>>,
     targets: RefCell<Vec<Target>>,
     live: RefCell<Vec<Live>>,
-    /// How what scrolls goes out of sight at the head and at the foot now, and between which heights nothing of it does (points).
-    soft: Cell<fp::edges::Page>,
+    /// Between which heights nothing of what scrolls goes out of sight now (points).
     clear: Cell<(f32, f32)>,
     drawn: Cell<Option<Instant>>,
     rows: RefCell<items::Rows>,
@@ -733,7 +732,7 @@ impl View {
             signs_out: false,
             signs_in: slide(),
             signs_due: None,
-            taken: RefCell::new(fp::taken::Taken::on_black()),
+            taken: RefCell::new(fp::taken::Taken::on_black().stacks()),
             became: RefCell::new(Vec::new()),
             works: Default::default(),
             slipped: Cell::new(false),
@@ -754,7 +753,6 @@ impl View {
             scene: RefCell::new(None),
             targets: RefCell::new(Vec::new()),
             live: RefCell::new(Vec::new()),
-            soft: Cell::new(fp::edges::Page::new()),
             clear: Cell::new((0., 800.)),
             drawn: Cell::new(None),
             rows: RefCell::new(items::Rows::default()),
@@ -1039,7 +1037,6 @@ impl View {
         #[cfg(test)]
         self.ruler.borrow_mut().clear();
         self.live.borrow_mut().clear();
-        self.soft.set(fp::edges::Page::new());
         self.clear.set((0., 800.));
         self.slid.set(0);
         self.rolled.set(0);
@@ -1254,7 +1251,13 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) {
         }
         Some(seen) => {
             // (nothing of it lies over the field that stays)
-            let rows = if v.fades_to.get() < 800. { v.fades_to.get().min(v.field_top.get()) } else { 800. };
+            // (and where that has gone down since, the page that comes has more room than the one before: there it comes out of the black as everywhere. It stood there at once, and the question, which goes down with the field, was cut
+            // in two: pale over the line where the field had been, and bright under it)
+            let (had, has) = (v.fades_to.get(), v.field_top.get());
+            let rows = if had < 800. { has } else { 800. };
+            if had < has {
+                v.under.borrow_mut().fill(fp::bounds(0., had, 360., has - had), BLACK);
+            }
             let bare = v.bare_head.get_or_init(|| {
                 let mut c = Canvas::new(HEAD as usize * 2, HEAD as usize * 2);
                 c.fill(c.bounds(), BLACK);
@@ -1524,8 +1527,9 @@ impl Agent {
         let at = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let now = Instant::now();
         self.dirty = true;
-        // (a tap changed the page, and the new one has not been drawn yet: this touch was meant for the old one, too)
-        if !self.composer.view.fresh.get() {
+        // (a tap changed the page, and the new one has not been drawn yet: this touch was meant for the old one, too. The keys that are up and stay are the same on both: a letter right after a message was sent is one)
+        let keys = self.composer.view.under(at.0, at.1).is_some_and(|t| t.hit == Hit::Keys) && (self.composer.typing || self.composer.view.seeking);
+        if !self.composer.view.fresh.get() && !keys {
             self.composer.view.finger = None;
             return;
         }
@@ -1590,20 +1594,24 @@ impl Agent {
 
     pub(super) fn page_move(&mut self, x: i32, y: i32, t_us: u64) {
         let at = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        // (a finger on the keyboard is the keyboard's from the first moment to the last, whatever else goes on)
+        if let Some(finger) = self.composer.view.finger.as_mut().filter(|f| f.keys) {
+            finger.last = at;
+            let typed = self.page_keys(violet::device::TOUCH_MOVE, at.0, at.1);
+            for key in typed {
+                self.page_key(key);
+                self.dirty = true;
+            }
+            // (one that only rests there changes nothing one could see)
+            let keys = if self.composer.view.seeking { &self.composer.view.search_keys } else { &self.composer.keys };
+            self.dirty |= !keys.is_drawn();
+            return;
+        }
         if self.hard_move(at, fp::scroll::stamp(t_us, Instant::now())) || self.hold_move(at, Instant::now()) {
             return;
         }
         let Some(mut finger) = self.composer.view.finger.take() else { return };
         finger.last = at;
-        if finger.keys {
-            let typed = self.page_keys(violet::device::TOUCH_MOVE, at.0, at.1);
-            self.composer.view.finger = Some(finger);
-            for key in typed {
-                self.page_key(key);
-            }
-            self.dirty = true;
-            return;
-        }
         let t = fp::scroll::stamp(t_us, Instant::now());
         if self.slip_move(&finger, x, y, t) {
             // (the row has it: whatever it came down on is let go of, and the list stays)
@@ -1675,6 +1683,13 @@ impl Agent {
     /// The finger lifted, and what it pressed is done. Always true: a page answers its touches itself.
     pub(super) fn page_up(&mut self, t_us: u64) -> bool {
         let now = Instant::now();
+        if let Some(finger) = self.composer.view.finger.take_if(|f| f.keys) {
+            for key in self.page_keys(violet::device::TOUCH_UP, finger.last.0, finger.last.1) {
+                self.page_key(key);
+            }
+            self.dirty = true;
+            return true;
+        }
         if self.hard_up(now) || self.hold_up(now) {
             return true;
         }
@@ -1688,12 +1703,6 @@ impl Agent {
         self.composer.view.alive.borrow_mut().up();
         self.dirty = true;
         let Some(finger) = self.composer.view.finger.take() else { return true };
-        if finger.keys {
-            for key in self.page_keys(violet::device::TOUCH_UP, finger.last.0, finger.last.1) {
-                self.page_key(key);
-            }
-            return true;
-        }
         if self.composer.view.pour.get().held.is_some() {
             self.composer.view.pour_up(finger.off, now);
             return true;
@@ -1709,7 +1718,8 @@ impl Agent {
             // (what went away under the finger is not there to be done any more. The white key ends the talk if it said so as the finger
             // came down, even if she begins to answer meanwhile)
             Some(on) if self.composer.view.there(&on.hit) || on.hit == Hit::End && self.composer.view.there(&Hit::Stop) => {
-                self.composer.view.touched.set(Some(menus::Out::key(on.at, &on.hit)));
+                // (the list of who answers comes out of the key in the field, also where another one opened it: that one stays where it is)
+                self.composer.view.touched.set(Some(menus::Out::key(on.at, &on.hit)).filter(|_| on.hit != Hit::Pick));
                 self.composer.view.came_of.replace(Some(on.hit.clone()));
                 // (a tap on what is written has its place already: `hold_up`)
                 if on.hit == Hit::Field && self.composer.dictation.is_none() {
@@ -1767,7 +1777,10 @@ impl Agent {
         edit.held = None;
         edit.view.touch.borrow_mut().up();
         edit.view.alive.borrow_mut().up();
-        edit.view.finger = None;
+        if edit.view.finger.take().is_some_and(|f| f.keys) {
+            // (the keyboard hears no more of it: no key stays down)
+            edit.keys.cancel();
+        }
         edit.view.pour_up(true, now);
         // (a page that was under the finger stays)
         if edit.view.pull.as_ref().is_some_and(|p| !p.let_go()) {
@@ -1797,6 +1810,10 @@ impl Agent {
 
     /// The keyboard of the search repeats a held delete, as the other one does.
     pub(super) fn page_keys_tick(&mut self, now: Instant) {
+        // (the page went on without its keyboard while a finger was on a key)
+        if !self.composer.typing && !self.composer.view.seeking && self.composer.keys.pressed.is_some() {
+            self.composer.keys.cancel();
+        }
         if self.composer.view.seeking {
             let (keys, redraw) = self.composer.view.search_keys.tick_at(now);
             for key in keys {

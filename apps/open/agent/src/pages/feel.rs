@@ -141,7 +141,7 @@ fn a_key_answers_the_finger_as_it_comes_down() {
     assert!(look(&h) == rest && h.frame(16) != Drew::Whole && h.a.composer.view.stirs.get() == 0, "then nothing of it moves");
 }
 
-/// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth" (canvas 907). The field and the keyboard are one thing: seen on the glass, the first row of keys begins 12 under the field in every picture
+/// The owner, 28 December: "for closing the keyboard the animation is feeling rigid and not smooth" (canvas 907). The field and the keyboard are one thing: seen on the glass, the keyboard's tray begins 12 under the field in every picture
 /// of coming, going and turning round in the middle, in a talk and where one looks for a chat, with both keyboards. (KEYS_FILM=1 with AGENT_SCREEN_OUT: every picture of it.)
 #[test]
 fn the_field_and_the_keyboard_are_one_thing_all_the_way() {
@@ -153,12 +153,12 @@ fn the_field_and_the_keyboard_are_one_thing_all_the_way() {
         let mut h = Hand::new(a);
         h.frame(16);
         let seeks = scene == "chats";
-        // (where the field's ground ends in its middle, and where the first key under it begins, on the row of its middle: device px)
+        // (where the field's ground ends in its middle, and where the tray under it begins, beside its middle: device px)
         let see = |h: &Hand, foot: f32| {
             let light = |x: i32, y: i32| h.cv.get(x, y) & 0xff > 0x10;
             let end = (fp::px(foot) - 8..1600).find(|y| !light(fp::px(180.), *y)).unwrap_or(1600);
-            // (a key is light all the way down; a line of the page, which is seen for a little under the field, is not)
-            let key = |y: &i32| (*y..(*y + 30).min(1600)).all(|y| light(fp::px(21.), y));
+            // (the tray is light all the way down; a line of the page, which is seen for a little under the field, is not)
+            let key = |y: &i32| (*y..(*y + 30).min(1600)).all(|y| light(fp::px(100.), y));
             (end, (end..1600).find(key).filter(|y| *y < 1570 || y - end == 24))
         };
         let (mut n, mut seen, mut stood) = (0, 0, Vec::new());

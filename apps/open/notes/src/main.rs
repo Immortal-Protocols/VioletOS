@@ -380,7 +380,7 @@ struct Notes {
     lost: bool,
     /// A note pushed to the left goes under the edge of the glass, which keeps it for a while (820 of the canvas; a note is known there by when it was made): where it stood, and the note.
     swipe: Taken,
-    taken: Option<(usize, Note)>,
+    taken: Vec<(usize, Note)>,
     notice: Option<Notice>,
     pressed: Option<Press>,
     /// How far each key that was touched has gone down: on the spring `press`, down under the
@@ -435,8 +435,8 @@ impl Notes {
             lines: Vec::new(),
             binned: None,
             lost: false,
-            swipe: Taken::default(),
-            taken: None,
+            swipe: Taken::default().stacks(),
+            taken: Vec::new(),
             notice: None,
             pressed: None,
             presses: parts::Presses::default(),
@@ -530,13 +530,13 @@ impl Notes {
     /// The same for one that was pushed under the edge: that keeps it, so no notice asks.
     fn take_note(&mut self, id: usize) {
         if let Some(i) = self.book.notes.iter().position(|n| n.0 as usize == id) {
-            self.taken = Some((i, self.book.notes.remove(i)));
+            self.taken.push((i, self.book.notes.remove(i)));
             self.save();
         }
     }
     /// Pulled out of there it is in the list again.
     fn bring_note(&mut self) {
-        if let Some((at, note)) = self.taken.take() {
+        if let Some((at, note)) = self.taken.pop() {
             self.book.notes.insert(at.min(self.book.notes.len()), note);
             self.save();
         }
@@ -552,7 +552,7 @@ impl Notes {
         match self.swipe.advance() {
             Did::Takes(id) => self.take_note(id),
             Did::Brings => self.bring_note(),
-            Did::Gone => self.taken = None,
+            Did::Gone => drop((!self.taken.is_empty()).then(|| self.taken.remove(0))),
             Did::Nothing => {}
         }
         // (at the end of the list there is nothing that could come up: what stands over it comes down)
@@ -994,7 +994,7 @@ impl Notes {
         let alone = self.keys.moving() && !self.find.moving() && !self.body.moving() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating() && !self.flow.moving() && !self.room.goes() && self.down.is_none() && !self.presses.moving();
         let was = was.filter(|_| alone)?;
         // (from a little above, for the caret and the last line's descenders)
-        let top = fp::px(was.min(foot) - note_style().line - if studio_on() { fp::edges::RUN } else { 0.0 }).max(0);
+        let top = fp::px(was.min(foot) - note_style().line - if studio_on() { fp::edges::BEFORE } else { 0.0 }).max(0);
         Some(violet::Rect::new(0, top, violet::W as i32, violet::H as i32))
     }
 
@@ -1451,10 +1451,13 @@ impl Notes {
         if self.typing && self.pane.is_none() && (self.on_keys || (kind == TOUCH_DOWN && py >= keyboard::TOP)) {
             self.on_keys = kind != TOUCH_UP;
             let context = { let (field, text) = self.in_hand(); field.before(text).to_string() };
-            for key in self.keys.touch(kind, px, py, &context) {
+            let typed = self.keys.touch(kind, px, py, &context);
+            // (a finger that only rests there changes nothing one could see)
+            let seen = !typed.is_empty() || !self.keys.is_drawn();
+            for key in typed {
                 self.input(key);
             }
-            return true;
+            return seen;
         }
         let (x, y) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
         if self.pane.is_none() && !self.swipe.has_finger() && self.words_have(kind, x, y) {
@@ -2021,7 +2024,117 @@ mod tests {
         }
     }
 
-    /// The same of the keyboard: the phone's own, and Round keys (`fp.keyboard`). DIR/ownkeys.ppm and DIR/roundkeys.ppm.
+    /// For the canvas (NOTES_FILM=DIR, with DARK=1 in the dark): an end of what is marked is pulled along its line and over the next one, and let go, sixty pictures a second as the phone draws them (DIR/pull-*.ppm, and when each was
+    /// there in DIR/pull.txt); and the row of words, as it is and like smoke, at rest and with a finger on each of them (DIR/black-0.ppm, DIR/black-1.ppm ...).
+    #[test]
+    fn a_film_of_the_text_menu() {
+        let Ok(dir) = std::env::var("NOTES_FILM") else { return };
+        let save = |cv: &Canvas, name: &str| {
+            let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
+            out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
+        };
+        for menu in ["black", "smoke"] {
+            let _look = dressed(fp::look::PHONE_BASE);
+            kit::shots::wear(&[("textmenu", menu)]);
+            let mut notes = fresh(menu);
+            let mut cv = Canvas::new(violet::W, violet::H);
+            notes.book.notes[0].2 = "Saturday\nThe pump behind the school works again. Bring the blue barrel and two cups. Ada has the key and is there from nine. If it rains we meet at the library first and go from there. The bus leaves from the bridge every half hour, and Jonas can take four of us.\n\nWe need gloves, rope and the long ladder. Somebody has to ask next door for theirs, ours is too short for the roof. Lunch is soup, for ten.".into();
+            notes.open(0);
+            goes(&mut notes, &mut cv, 1300);
+            let (x, y) = on(&notes, "bridge");
+            for _ in 0..2 {
+                tap(&mut notes, x + 14.0, y);
+                goes(&mut notes, &mut cv, 40);
+            }
+            goes(&mut notes, &mut cv, 900);
+            assert_eq!(notes.body.taken(&notes.book.notes[0].2), "bridge");
+            save(&cv, &format!("{menu}-0"));
+            // (the row stands over the line before this one; a finger on a word that slides off it does nothing)
+            let row = y - 60.0;
+            for (n, at) in [44.0, 114.0, 168.0, 240.0].into_iter().enumerate() {
+                notes.touch(device::TOUCH_DOWN, fp::px(at), fp::px(row));
+                goes(&mut notes, &mut cv, 400);
+                save(&cv, &format!("{menu}-{}", n + 1));
+                notes.touch(device::TOUCH_MOVE, fp::px(at), fp::px(row - 160.0));
+                notes.touch(device::TOUCH_UP, fp::px(at), fp::px(row - 160.0));
+                goes(&mut notes, &mut cv, 500);
+            }
+            assert_eq!(notes.body.taken(&notes.book.notes[0].2), "bridge", "nothing was pressed");
+            if menu == "smoke" {
+                continue;
+            }
+            let (from, line) = ((on(&notes, " every").0 - 6.0, y + 15.0), note_style().line);
+            let ease = |k: f32| k * k * (3.0 - 2.0 * k);
+            // (when, in seconds, and where the finger is by then)
+            let way = [(0.0, from), (0.45, from), (1.35, (from.0 + 96.0, from.1)), (1.7, (from.0 + 96.0, from.1)), (2.7, (92.0, from.1 + line)), (3.1, (92.0, from.1 + line))];
+            let (start, mut shots, mut down) = (Instant::now(), Vec::<(u128, Vec<u32>)>::new(), false);
+            loop {
+                let t = start.elapsed().as_secs_f32();
+                if t > 4.6 {
+                    break;
+                }
+                if t >= 0.3 && t < 3.4 {
+                    let u = t - 0.3;
+                    let at = way.windows(2).find(|w| u < w[1].0).map_or(way[5].1, |w| {
+                        let k = ease((u - w[0].0) / (w[1].0 - w[0].0));
+                        (w[0].1 .0 + (w[1].1 .0 - w[0].1 .0) * k, w[0].1 .1 + (w[1].1 .1 - w[0].1 .1) * k)
+                    });
+                    notes.touch(if down { device::TOUCH_MOVE } else { device::TOUCH_DOWN }, fp::px(at.0), fp::px(at.1));
+                    down = true;
+                } else if down {
+                    notes.touch(device::TOUCH_UP, fp::px(92.0), fp::px(from.1 + line));
+                    down = false;
+                }
+                notes.step();
+                notes.draw(&mut cv);
+                if shots.last().is_none_or(|s| s.1[..] != cv.px[..]) {
+                    shots.push((start.elapsed().as_millis(), cv.px.to_vec()));
+                }
+                let next = Duration::from_micros(16_667 * (start.elapsed().as_micros() as u64 / 16_667 + 1));
+                std::thread::sleep(next.saturating_sub(start.elapsed()));
+            }
+            fs::write(format!("{dir}/pull.txt"), shots.iter().map(|s| format!("{}\n", s.0)).collect::<String>()).unwrap();
+            for (n, (_, px)) in shots.into_iter().enumerate() {
+                cv.px.copy_from_slice(&px);
+                save(&cv, &format!("pull-{n:03}"));
+            }
+        }
+    }
+
+    /// The same of what stands over a finger that pulls an end of what is taken: a glass, or the letter (`fp.lens`). DIR/glass.ppm and DIR/letter.ppm.
+    #[test]
+    fn what_the_os_store_shows_of_the_lens() {
+        let Ok(dir) = std::env::var("NOTES_STORE") else { return };
+        for lens in ["glass", "letter"] {
+            let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("lens", lens)]);
+            let mut notes = fresh(lens);
+            let mut cv = Canvas::new(violet::W, violet::H);
+            notes.book.notes[0].2 = "Saturday\nThe pump behind the school works again. Bring the blue barrel and two cups. Ada has the key and is there from nine. If it rains we meet at the library first and go from there. The bus leaves from the bridge every half hour, and Jonas can take four of us.\n\nWe need gloves, rope and the long ladder. Somebody has to ask next door for theirs, ours is too short for the roof. Lunch is soup, for ten.".into();
+            notes.open(0);
+            goes(&mut notes, &mut cv, 1300);
+            let (x, y) = on(&notes, "bridge");
+            for _ in 0..2 {
+                tap(&mut notes, x + 14.0, y);
+                goes(&mut notes, &mut cv, 40);
+            }
+            goes(&mut notes, &mut cv, 900);
+            // (its end has its head under the line)
+            let end = (x - 6.0 + notes.fonts.width(note_style(), "bridge"), y + note_style().line / 2.0 + 8.0);
+            notes.touch(device::TOUCH_DOWN, fp::px(end.0), fp::px(end.1));
+            for k in 1..=10 {
+                notes.touch(device::TOUCH_MOVE, fp::px(end.0 + 4.4 * k as f32), fp::px(end.1));
+                goes(&mut notes, &mut cv, 24);
+            }
+            goes(&mut notes, &mut cv, 700);
+            assert_eq!(notes.body.taken(&notes.book.notes[0].2), "bridge every");
+            let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
+            out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            fs::write(format!("{dir}/{lens}.ppm"), out).unwrap();
+        }
+    }
+
+    /// The same of the keyboard: the phone's own, and Round keys (`fp.keyboard`), as somebody writes: with what was typed and what is offered over the keys. DIR/ownkeys.ppm and DIR/roundkeys.ppm.
     #[test]
     fn what_the_os_store_shows_of_the_keyboard() {
         let Ok(dir) = std::env::var("NOTES_STORE") else { return };
@@ -2029,7 +2142,7 @@ mod tests {
             let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("keyboard", keys)]);
             let mut notes = fresh(keys);
             let mut cv = Canvas::new(violet::W, violet::H);
-            notes.book.notes[0].2 = "Saturday\nThe pump behind the school works again. Bring the blue barrel and two cups. Ada has the key and is there from nine.\n\nWe need gloves, rope and the long ladder.".into();
+            notes.book.notes[0].2 = "Saturday\nThe pump behind the school works again. Bring the blue barrel and two cups. Ada has the key and is there from nine.\n\nWe need gloves, rope and the long ladde".into();
             notes.open(0);
             goes(&mut notes, &mut cv, 1300);
             tap(&mut notes, 180.0, 480.0);
@@ -2038,6 +2151,34 @@ mod tests {
             let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
             out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
             fs::write(format!("{dir}/{keys}keys.ppm"), out).unwrap();
+        }
+    }
+
+    /// The same of the words over the keys: the one a space will write in all of the ink, and in the keyboard's own liquid (`fp.words` = liquid). DIR/plainwords.ppm and DIR/liquidwords.ppm.
+    #[test]
+    fn what_the_os_store_shows_of_the_words() {
+        let Ok(dir) = std::env::var("NOTES_STORE") else { return };
+        for words in ["plain", "liquid"] {
+            let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("words", words)]);
+            let mut notes = fresh(words);
+            let mut cv = Canvas::new(violet::W, violet::H);
+            notes.book.notes[0].2 = "Saturday\nThe pump behind the school works again. Bring the blue barrel and two cups. Ada has the key and is there from nine.\n\nWe meet at the ".into();
+            notes.open(0);
+            goes(&mut notes, &mut cv, 1300);
+            notes.body.at_end();
+            notes.typing = true;
+            goes(&mut notes, &mut cv, 900);
+            for c in "bridhe".chars() {
+                let (r, i, n) = ["qwertyuiop", "asdfghjkl", "zxcvbnm"].iter().enumerate().find_map(|(r, l)| l.find(c).map(|i| (r as f32, i as f32, l.len() as f32))).unwrap();
+                let x = (360.0 - n * 29.985 - (n - 1.0) * 5.35) / 2.0 + i * 35.335 + 15.0;
+                tap(&mut notes, x, keyboard::TOP as f32 / fp::SCALE + 46.5 + r * 48.5 + 21.0);
+                goes(&mut notes, &mut cv, 120);
+            }
+            goes(&mut notes, &mut cv, 1200);
+            assert!(notes.book.notes[0].2.ends_with("at the bridhe"), "{}", notes.book.notes[0].2);
+            let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
+            out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            fs::write(format!("{dir}/{words}words.ppm"), out).unwrap();
         }
     }
 
@@ -2166,7 +2307,8 @@ mod tests {
         let mut text = "Draft❤️".to_string();
         notes.keys.press(Key::Page(keyboard::Page::Emoji), &mut text, NOTE_MAX);
         let x = fp::px(343.0);
-        let y = fp::px(H - fp::tokens::device::HANDSET.safe_bottom - 20.0);
+        // (the last row of the emoji, 50 over the glass's foot)
+        let y = fp::px(H - 70.0);
         assert_eq!(notes.keys.touch(device::TOUCH_DOWN, x, y, &text), vec![Key::Back]);
         assert!(notes.keys.next_tick().is_some());
 
@@ -2182,9 +2324,9 @@ mod tests {
             let _look = dressed(&[]);
             let typing = frame(1.0, key_height(1.0));
             // the row gets low with its key: the key ends 8 above the keyboard (design, 2 December)
-            assert_eq!(typing.key.1 + typing.key.3, H - keyboard::HEIGHT - 8.0);
-            assert_eq!(typing.window.1, H - keyboard::HEIGHT - 8.0 - size::CONTROL_MD - layout::SEAM);
-            assert_eq!(page(1.0).2, H - keyboard::HEIGHT - 8.0 - layout::STACK_LG);
+            assert_eq!(typing.key.1 + typing.key.3, H - keyboard::HEIGHT - 12.0);
+            assert_eq!(typing.window.1, H - keyboard::HEIGHT - 12.0 - size::CONTROL_MD - layout::SEAM);
+            assert_eq!(page(1.0).2, H - keyboard::HEIGHT - 12.0 - layout::STACK_LG);
             // half way up: the key's height and its place by the keyboard's own place, nothing else
             let half = frame(0.5, key_height(0.5));
             assert_eq!(half.key.3, 81.0 - (81.0 - 48.0) * 0.5);
@@ -2248,6 +2390,14 @@ mod tests {
         push(&mut notes, &mut frame, y, 10.0, 210.0);
         assert!(firsts(&notes) == all && texts(&notes) == kept && notes.swipe.due().is_none() && !notes.swipe.engaged());
         assert!(*glass.borrow() == was, "it is where it was");
+        // two of them, one after the other into the same place, and both back
+        push(&mut notes, &mut frame, y, 320.0, -150.0);
+        push(&mut notes, &mut frame, y, 320.0, -150.0);
+        assert!(firsts(&notes) == ["Water"] && notes.taken.len() == 2);
+        push(&mut notes, &mut frame, y, 10.0, 210.0);
+        assert!(firsts(&notes) == ["Water", "Tape for Sunday"] && notes.swipe.due().is_some());
+        push(&mut notes, &mut frame, y, 10.0, 210.0);
+        assert!(firsts(&notes) == all && texts(&notes) == kept && *glass.borrow() == was && notes.swipe.is_empty());
         // left alone, it is gone after a while
         push(&mut notes, &mut frame, y, 320.0, -150.0);
         for _ in 0..460 {
@@ -2278,7 +2428,7 @@ mod tests {
         notes.typing = true;
         notes.input(Key::Typed('r'));
         (0..60).for_each(|_| frame(&mut notes, None));
-        assert!(notes.swipe.due().is_none() && notes.taken.is_none() && firsts(&notes) == ["Radio", "Tape for Sunday"]);
+        assert!(notes.swipe.due().is_none() && notes.taken.is_empty() && firsts(&notes) == ["Radio", "Tape for Sunday"]);
     }
 
     /// The last of a long list goes: there is nothing under it that could come up, so what stands over it comes down, in step, and the list ends where it ends.
@@ -2313,7 +2463,7 @@ mod tests {
         let mut notes = fresh("typing");
         // (handoff/screens/notes-typing.json, 2 December: the key 8 above the keyboard, at 512 then;
         // 9 Dec, the iPhone's keyboard (studio-port 5c9579f1) is lower, and the key with it)
-        let over = H - keyboard::HEIGHT - 8.0 - 48.0;
+        let over = H - keyboard::HEIGHT - 12.0 - 48.0;
         assert_eq!(frame(1.0, key_height(1.0)).key, (12.0, over, 336.0, 48.0));
         notes.typing = true;
         notes.keys.stand();
@@ -2402,7 +2552,7 @@ mod tests {
         assert!(notes.page == Page::List && notes.book.notes.len() == 3, "it goes when the list is there");
         goes(&mut notes, &mut cv, 1800);
         assert_eq!(notes.bars().iter().map(|b| b.first.as_str()).collect::<Vec<_>>(), ["Water", "Tape for Sunday"]);
-        assert!(notes.notice.is_none() && notes.swipe.due().is_some() && notes.taken.as_ref().is_some_and(|t| t.1 .2.starts_with("Radio")));
+        assert!(notes.notice.is_none() && notes.swipe.due().is_some() && notes.taken.last().is_some_and(|t| t.1 .2.starts_with("Radio")));
     }
 
     /// `SHOTS=DIR cargo test -p faceplate-notes pictures`: both pages in every state, with DARK=1 in the dark.

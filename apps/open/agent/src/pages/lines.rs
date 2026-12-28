@@ -7,13 +7,16 @@
 //! - Each sign goes from as much of it as there is (`Turning`): a letter that is written and taken back at once turns the sign back on its way.
 //! - It is drawn once, as every sign is, and that picture gets larger: at rest it is that sign to the pixel.
 //!
-//! The microphone opens as it begins to hear (`hears`): into its two halves, and they come to the five dots that follow the voice.
+//! The microphone becomes the wave as it begins to hear (`hears`), and nothing of it breaks or turns: **its body stays and is the middle bar**, its foot is drawn up into the bow, the bow opens there and is drawn up into its two
+//! ends, and those are the bars beside the middle one: they stood there already. Only the outer two grow from nothing. Back it goes the same way. (28 December, the owner: "the dictation icon morphing doesn't look that nice". It broke into two halves then, and in ten of the pictures between there were five
+//! beans, neither a microphone nor a wave.)
 use super::*;
 use fp::{carried::Mask, spring::{spring, Motion}, tokens::Spring};
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::f32::consts::FRAC_PI_2;
 
-/// The microphone is open in 0.3 s.
-pub const TURNS: Spring = spring(0.30, 0.86);
+/// The microphone is the wave in a quarter of a second (nine tenths of it), and never passes that: the spring's three poles (spring.rs) set it off from nothing, and it brakes steadily. (It was 0.30 with a swing: the dots
+/// went too far apart, and back.)
+pub const TURNS: Spring = spring(0.40, 1.);
 
 /// The signs there are; the last one is none: the last word is still on its way, and the small ring turns there.
 const SIGNS: [&str; 5] = ["voice", "up", "stop", "x", ""];
@@ -167,51 +170,62 @@ impl Cover {
     }
 }
 
-/// The microphone is five strokes of so many points: the left half of its bow, the left half of its body, its foot, and the same on the right.
-const POINTS: usize = 17;
-/// How large it stands in its key, and how thick its lines are (points).
+/// How large the microphone stands in its key, and how thick its lines are (points).
 const MIC: (f32, f32) = (22., 1.65);
-/// So far along the left half of the body (0 to 1), from its top, and along the left half of the bow, from its end (24 to the sign's box).
-fn body(u: f32) -> (f32, f32) {
-    const R: f32 = 3.1;
-    let s = u * (PI * R + 4.7);
-    let bend = FRAC_PI_2 * R;
-    match s {
-        _ if s <= bend => (12. - R * (s / R).sin(), 6.8 - R * (s / R).cos()),
-        _ if s <= bend + 4.7 => (12. - R, 6.8 + s - bend),
-        _ => (12. - R * ((s - bend - 4.7) / R).cos(), 11.5 + R * ((s - bend - 4.7) / R).sin()),
-    }
-}
-fn bow(u: f32) -> (f32, f32) {
-    let (sin, cos) = (u * FRAC_PI_2).sin_cos();
-    (12. - 6.6 * cos, 11.7 + 6.6 * sin)
-}
+/// On its field of 24, from the middle of that: its body (half as wide and half as high as its line goes, and how far up its middle is), its bow (how round, and how far up the middle of that is), and where its foot ends.
+const BODY: (f32, f32, f32) = (3.1, 5.45, -2.85);
+const BOW: (f32, f32) = (6.6, -0.3);
+const FOOT: f32 = 8.3;
+/// What happens when, on the way from the microphone (0) to the wave (1): its foot is drawn in, its bow after that, and as that is short it gets as thick as a bar; the body is as slim as one
+/// from then on; the outer two grow from here to there.
+const FOOT_IN: f32 = 0.14;
+const BOW_IN: (f32, f32) = (0.14, 0.72);
+const THICK: (f32, f32) = (0.40, 0.86);
+const SLIM: f32 = 0.62;
+const OUTER: (f32, f32) = (0.40, 1.);
 /// The microphone in the middle of `at`, `k` of the way to five bars `apart` from each other, each as wide and as high as `bars` says (points).
 pub fn hears(p: &mut Pen, at: Box4, k: f32, bars: [(f32, f32); 5], apart: f32, ink: u32) {
     let s = fp::SCALE;
     let middle = ((at.0 + at.2 / 2.) * s, (at.1 + p.down + at.3 / 2.) * s);
     let mut cover = Cover::new(middle, (2. * apart + MIC.0 / 2.) * s);
-    for (i, (wide, high)) in bars.into_iter().enumerate() {
-        let side = if i > 2 { -1. } else { 1. };
-        let r = menus::between(MIC.1, wide, k) * s / 2.;
-        let point = |n: usize| {
-            let u = n as f32 / (POINTS - 1) as f32;
-            let (x, y) = match i {
-                0 | 4 => bow(u),
-                1 | 3 => body(u),
-                _ => (12., 18.3 + 2. * u),
-            };
-            let from = ((x - 12.) * side * MIC.0 / 24., (y - 12.) * MIC.0 / 24.);
-            let to = ((i as f32 - 2.) * apart, (u - 0.5) * (high - wide).max(0.));
-            (middle.0 + menus::between(from.0, to.0, k) * s, middle.1 + menus::between(from.1, to.1, k) * s)
+    let on = |x: f32, y: f32| (middle.0 + x * s, middle.1 + y * s);
+    let (of, line, k) = (MIC.0 / 24., MIC.1 / 2., k.clamp(0., 1.));
+    let part = |from: f32, to: f32| ((k - from) / (to - from)).clamp(0., 1.);
+    // ---- the body: one round shape from the first picture to the last. It gets slim, so there is no room left in it, and as high as its bar
+    let slim = part(0., SLIM);
+    let half = (menus::between(BODY.0 * of + line, bars[2].0 / 2., slim), menus::between(BODY.1 * of + line, bars[2].1.max(bars[2].0) / 2., k));
+    let thick = menus::between(2. * line, half.0.max(2. * line) + 0.5, slim);
+    let (_, y) = on(0., BODY.2 * of * (1. - k));
+    let long = (half.1 - half.0).max(0.) * s;
+    cover.add((middle.0 - half.0 * s, y - half.1 * s), (middle.0 + half.0 * s, y + half.1 * s), |px, py| {
+        let far = (px - middle.0).hypot(((py - y).abs() - long).max(0.)) - half.0 * s;
+        far.max(-far - thick * s)
+    });
+    // ---- the foot, up into the bow
+    let foot = part(0., FOOT_IN);
+    if foot < 1. {
+        cover.line(on(0., (BOW.0 + BOW.1) * of), on(0., menus::between(FOOT, BOW.0 + BOW.1, foot) * of), line * s);
+    }
+    // ---- the bow opens there, and each half of it is drawn up into its end: that is a bar of the wave
+    let goes = part(BOW_IN.0, BOW_IN.1);
+    for (i, side) in [(1, -1f32), (3, 1.)] {
+        let (wide, high) = bars[i];
+        let r = menus::between(line, wide / 2., part(THICK.0, THICK.1)) * s;
+        let up = (high - wide).max(0.) / 2. * k;
+        // (a point of its half, `u` of the way from the end to the foot)
+        let point = |u: f32| {
+            let (sin, cos) = (FRAC_PI_2 * u * (1. - goes)).sin_cos();
+            let along = menus::between(-up, up, u);
+            on(side * menus::between(BOW.0 * of * cos, apart, k), menus::between((BOW.1 + BOW.0 * sin) * of, along, k))
         };
-        let mut was = point(0);
-        // (what is straight is one line)
-        for n in if i == 2 { POINTS - 1..POINTS } else { 1..POINTS } {
-            let is = point(n);
-            cover.line(was, is, r);
-            was = is;
-        }
+        (0..16).for_each(|n| cover.line(point(n as f32 / 16.), point((n + 1) as f32 / 16.), r));
+    }
+    // ---- the outer two, each in its place
+    let there = part(OUTER.0, OUTER.1);
+    for i in [0, 4].into_iter().filter(|_| there > 0.) {
+        let (wide, high) = bars[i];
+        let (x, up) = ((i as f32 - 2.) * apart, (high - wide).max(0.) / 2. * there);
+        cover.line(on(x, -up), on(x, up), wide / 2. * there * s);
     }
     let ink = p.ink(ink);
     cover.lay(p.cv, ink);
@@ -328,9 +342,10 @@ mod tests {
         }
     }
 
-    /// The microphone is the sign it always was, becomes five dots, and no picture on that way is far from the one before it.
+    /// The microphone is the sign it always was, becomes five dots, and no picture on that way is far from the one before it. Its body is there in every one of them, whole and in the middle, and only gets smaller; what else there is
+    /// of the microphone goes before the outer dots come.
     #[test]
-    fn the_microphone_opens_into_five_dots() {
+    fn the_microphone_becomes_the_wave() {
         let (f, view, now) = (Typography::load(), View::new(), Instant::now());
         let shots: Vec<Canvas> = (0..=20).map(|n| {
             let mut c = page();
@@ -338,12 +353,53 @@ mod tests {
             c
         }).collect();
         picture("mic", &shots);
+        // (and as it is on the glass, a picture every 60th of a second: there, a voice, and back)
+        let (mut m, mut film, begin) = (Motion::at(0.), Vec::new(), now);
+        for n in 0..72 {
+            let at = begin + Duration::from_secs_f32(n as f32 / 60.);
+            m.aim_at(f32::from(u8::from(n < 44)), at);
+            m.advance(at, &TURNS, 0.002);
+            let voice = if (20..56).contains(&n) { ((n - 20) as f32 * 0.35).sin().max(0.) } else { 0. };
+            let mut c = page();
+            hears(&mut Pen::new(&mut c, &f, &view, now, false), KEY, m.value, [0.5, 0.8, 1., 0.8, 0.5].map(|b| (4., 4. + 10. * b * voice)), 6.5, BLACK);
+            film.push(c);
+        }
+        picture("mic-film", &film);
         let mut own = page();
         crate::signs::draw(&mut own, "mic", 19., 19., MIC.0, MIC.1, BLACK);
         assert!(apart(&own, &shots[0]) <= 16, "the microphone: {}", apart(&own, &shots[0]));
         for w in shots.windows(2) {
             let moved = w[0].px.iter().zip(w[1].px.iter()).map(|(a, b)| (a & 255).abs_diff(b & 255)).sum::<u32>() as f32 / 255.;
             assert!(moved < 110., "{moved}");
+        }
+        // (its body: what is dark in the middle column is one piece under the open middle of it, and as wide as it is high at the end)
+        let mut was = f32::MAX;
+        // (and it falls into no more pieces than the microphone and the wave have between them: the bow's halves, the body, and in the end the two outer ones)
+        let pieces = |c: &Canvas| {
+            let mut seen: Vec<bool> = c.px.iter().map(|p| p & 255 > 110).collect();
+            let mut n = 0;
+            for i in 0..seen.len() {
+                let mut next = vec![i];
+                n += usize::from(!seen[i]);
+                while let Some(i) = next.pop() {
+                    if !std::mem::replace(&mut seen[i], true) {
+                        next.extend([i - 1, i + 1, i - 120, i + 120, i - 121, i - 119, i + 119, i + 121]);
+                    }
+                }
+            }
+            n
+        };
+        let all: Vec<usize> = shots.iter().map(&pieces).collect();
+        assert!(all[0] == 2 && all[20] == 5 && all.windows(2).all(|w| w[1] >= w[0]), "{all:?}");
+        for (n, c) in shots.iter().enumerate() {
+            let dark = |x: usize, y: usize| c.px[y * 120 + x] & 255 < 128;
+            // (from the outer edge of the body on the one side to that on the other, on the line where it is widest)
+            let y = 60 - (2.61 * 2. * (1. - n as f32 / 20.)).round() as usize;
+            let (left, right) = ((44..60).find(|x| (*x..56).all(|x| dark(x, y)) || dark(*x, y) && *x >= 52).unwrap(), (60..76).rev().find(|x| dark(*x, y) && *x <= 67).unwrap());
+            let wide = (right - left + 1) as f32;
+            assert!(wide <= was + 1. && (left + right).abs_diff(119) <= 1, "picture {n}: the body from {left} to {right}");
+            was = wide;
+            assert!(n < 11 || (55..66).all(|y| dark(59, y) || (y as f32 - 60.).abs() > 2.), "picture {n}: it is full");
         }
         // (five of them, 4 across and evenly apart, on the line of the key's middle)
         let line = &shots[20].px[60 * 120..61 * 120];

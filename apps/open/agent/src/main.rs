@@ -3479,6 +3479,7 @@ fn main() {
             a.save_chats();
         }
         a.composer.message = a.chat.error.clone();
+        a.hears_refused();
     }
     // one edge on a phone whose band Display prints over the app: Display's (display-agent-8)
     a.composer.edge_by_display = status.get("band").is_some_and(|v| v == "over");

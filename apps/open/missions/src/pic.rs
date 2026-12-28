@@ -162,12 +162,7 @@ pub fn icon(cv: &mut Canvas, name: &str, x: f32, y: f32, side: f32, ink: Color) 
             p.arc(23.0, 12.0, 7.0, false, true, 23.0, 22.0);
             p.arc(26.5, 9.0, 11.5, false, true, 26.5, 25.0);
         }
-        "wifi" => {
-            p.arc(4.0, 13.0, 19.0, false, true, 30.0, 13.0);
-            p.arc(8.5, 17.5, 12.5, false, true, 25.5, 17.5);
-            p.arc(13.0, 22.0, 6.0, false, true, 21.0, 22.0);
-            p.ring(17.0, 26.5, 0.8);
-        }
+        "wifi" => violet::faceplate::line::wifi_in(p.cv, x, y, side, ink, violet::faceplate::line::Wifi::On(3)),
         "grid" => {
             for (x, y) in [(6.0, 6.0), (19.0, 6.0), (6.0, 19.0), (19.0, 19.0)] {
                 p.rect(x, y, 9.0, 9.0, 2.0);

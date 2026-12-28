@@ -82,7 +82,8 @@ const RUBBER: f32 = 0.18;
 /// The volume, 56 high for a finger: its sign on the column of the words, a line, and its figure where words end.
 const VOLUME_H: f32 = 56.0;
 const VOLUME_X: f32 = COLUMN + 20.0 + 14.0;
-const VOLUME_W: f32 = kit::LINE_END - 36.0 - VOLUME_X;
+/// (its figure has as much room as in the control center: the line gets longer toward it when it is pulled there)
+const VOLUME_W: f32 = kit::LINE_END - 44.0 - VOLUME_X;
 
 /// The look of the player: where its parts stand (`.mxp`: the top, the face, the deck from the
 /// foot up with gaps of 20).
@@ -847,9 +848,8 @@ impl Music {
         // bands the width of the screen (one copy on the GPU, perf-9), the rows of a band joined
         let mut bands: Vec<Rect> = Vec::new();
         let window = fp::bounds(0.0, top, 360.0, bottom - top);
-        let edges = self.s_edges(s);
         for (y, h) in rows {
-            let r = edges.reach(fp::bounds(0.0, y - 1.0, 360.0, h + 2.0).intersect(window));
+            let r = fp::bounds(0.0, y - 1.0, 360.0, h + 2.0).intersect(window);
             if r.is_empty() {
                 continue;
             }
@@ -1244,7 +1244,6 @@ impl Music {
         v.draw(cv, &self.k.f, VOLUME_X, mid - slider::LINE.h / 2.0, &slider::PAGE, slider::Head::Nothing, "");
         // (one of the phone's sixteen, as a share of a hundred: the same number as in the control center)
         let figure = format!("{:.0}", (shown * slider::STEPS as f32).round() / slider::STEPS as f32 * 100.0);
-        // (it goes along with the line, and is carried between two pixels: drawn anew at each place its figures would shift in themselves)
         let wide = tabular_width(&self.k.f, &figure);
         let x = kit::LINE_END - wide;
         slider::beside(cv, (x - 1.0, mid - 11.0, wide + 2.0), right, SOFT, |cv, dx, dy, ink| tabular(&self.k.f, cv, &figure, x + dx, mid - 10.0 + dy, ink));
@@ -1674,11 +1673,11 @@ mod tests {
         // far past the end it gives, and no more than that
         assert_eq!(face.touch(TOUCH_MOVE, 2 * 358, 2 * 760, &s), [Action::Volume(15)]);
         for _ in 0..40 { std::thread::sleep(Duration::from_millis(8)); face.tick(); }
-        assert!(face.st.volume.thick() > 0.9 && face.st.volume.beside()[1] > 0.5, "{:?}", face.st.volume.beside());
+        assert!(face.st.volume.stretch()[1] > 2.0 && face.st.volume.thickness() < 15.0, "longer and slimmer: {:?}, {}", face.st.volume.stretch(), face.st.volume.thickness());
         let s = Scene { volume: 15, ..scene(&player, &tracks, &[0, 1, 2, 3], Some(&tracks[1])) };
         face.touch(TOUCH_UP, 2 * 358, 2 * 760, &s);
         for _ in 0..150 { std::thread::sleep(Duration::from_millis(8)); face.tick(); }
-        assert!(face.st.volume.beside() == [0.0, 0.0] && !face.animating(), "it rests: {:?}", face.st.volume.beside());
+        assert!(face.st.volume.stretch() == [0.0, 0.0] && !face.animating(), "it rests: {:?}", face.st.volume.stretch());
     }
 
     /// `SHOTS=DIR cargo test -p music pictures`: every page there is, with DARK=1 in the dark.

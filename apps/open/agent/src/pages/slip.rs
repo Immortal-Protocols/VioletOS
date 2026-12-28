@@ -7,7 +7,7 @@
 //! What cannot go gives a little and comes back: a build that goes on, what waits for an answer, the chat in which she is at work. To the right a finger is the page's, which it swipes back.
 //!
 //! **A chat is not lost before it is thrown away for good.** As long as the edge keeps it, it is in the phone's file as well (`Chats::thrown`): whoever closes her in the middle of it finds it in
-//! the list again. For good is when the seven seconds are over, when another one is thrown away, and when one leaves the page. Then it is written down for the Mac, by every identifier it had
+//! the list again. For good is when the seven seconds are over (another one that is thrown away meanwhile lies over it, and both have those anew), and when one leaves the page. Then it is written down for the Mac, by every identifier it had
 //! (`chats::Gone`); then the file loses it; and then the Mac is told (`tell_gone`), which lets go of what was said in it.
 use super::*;
 use fp::taken::Did;
@@ -88,31 +88,33 @@ impl Agent {
             match did {
                 Did::Takes(id) => self.throws(id),
                 Did::Brings => self.chats.bring(),
-                Did::Gone => self.gone_for_good(),
+                Did::Gone => self.oldest_is_gone(),
                 Did::Nothing => {}
             }
         }
-        if !here && !(self.composer.view.taken.get_mut().is_empty() && self.chats.thrown.is_none()) {
+        if !here && !(self.composer.view.taken.get_mut().is_empty() && self.chats.thrown.is_empty()) {
             // (the page is left, or she is: what is on its way out is gone, and all of it is decided)
             let gone = self.composer.view.taken.get_mut().leaves();
             gone.into_iter().for_each(|id| self.throws(id));
             self.composer.view.taken.get_mut().clear();
-            self.gone_for_good();
+            while !self.chats.thrown.is_empty() {
+                self.oldest_is_gone();
+            }
         }
     }
     fn throws(&mut self, id: usize) {
+        let had = self.chats.thrown.len();
         let mut all = std::iter::once(&self.chat.conversation).chain(self.chats.list.iter().map(|c| &c.id));
         if let Some(chat) = all.find(|chat| id_of(&Hit::Chat((*chat).clone())) == id).cloned() {
             self.throw_away(&chat);
         }
         // (a new chat could not be written down, and this one goes on: it is there)
-        if self.chats.thrown.is_none() {
-            self.composer.view.taken.get_mut().clear();
+        if self.chats.thrown.len() == had {
+            self.composer.view.taken.get_mut().drops(id);
         }
     }
-    /// The chat is out of the list, and can be had back. The one before it cannot any more.
+    /// The chat is out of the list, and can be had back.
     pub(crate) fn throw_away(&mut self, id: &str) {
-        self.gone_for_good();
         // (the one that goes on ends first, and is one of the others then. The oldest of them does not make room for one that goes)
         let mut oldest = None;
         if self.chat.conversation == id {
@@ -128,9 +130,12 @@ impl Agent {
         }
         self.dirty = true;
     }
-    /// Nobody can have it back any more. (First it is written down for the Mac, then it goes out of the file: whatever happens between the two, it is not gone here and kept there.)
-    fn gone_for_good(&mut self) {
-        let Some((_, kept)) = self.chats.thrown.take() else { return };
+    /// Nobody can have the oldest of them back any more. (First it is written down for the Mac, then it goes out of the file: whatever happens between the two, it is not gone here and kept there.)
+    fn oldest_is_gone(&mut self) {
+        if self.chats.thrown.is_empty() {
+            return;
+        }
+        let (_, kept) = self.chats.thrown.remove(0);
         self.gone.add(&kept);
         self.told_gone = None;
         self.save_chats();
@@ -277,7 +282,7 @@ pub mod tests {
                 }
                 n += 1;
             });
-            assert!(h.a.chats.list == before && h.a.chats.thrown.is_none() && h.a.composer.view.taken.borrow().is_empty());
+            assert!(h.a.chats.list == before && h.a.chats.thrown.is_empty() && h.a.composer.view.taken.borrow().is_empty());
             assert!(h.cv.px[..] == was[..], "it is where it was ({pull})");
             assert_eq!(scene(&h.a), Scene::Chats, "and nothing was opened");
         }
@@ -347,15 +352,14 @@ pub mod tests {
         files.iter().for_each(|f| drop(std::fs::remove_file(f)));
     }
 
-    /// As long as it can be had back it is in the phone's file. It is gone for good, there and for the Mac, after seven seconds, when another one is thrown away, and when one leaves the page or
+    /// As long as it can be had back it is in the phone's file. It is gone for good, there and for the Mac, after seven seconds, and when one leaves the page or
     /// her; one that was taken back is no news for anybody.
     #[test]
     fn a_chat_is_not_lost_before_it_is_thrown_away_for_good() {
         let (_look, _stands) = (studio(), Stands);
         type Ends = fn(&mut Hand);
-        let ends: [(&str, Ends); 4] = [
+        let ends: [(&str, Ends); 3] = [
             ("seven seconds", |h| h.runs(400, |_| {})),
-            ("another one", |h| h.throws(&id(4))),
             ("the page is left", |h| {
                 h.a.chosen(Hit::Back);
                 h.runs(2, |_| {});
@@ -375,6 +379,30 @@ pub mod tests {
             ends(&mut h);
             assert!(h.file().iter().all(|c| c.id != gone), "{how}: then it is not");
             assert_eq!(crate::chats::Gone::load(&files[1]).ids, [gone], "{how}: and the Mac is to know");
+            files.iter().for_each(|f| drop(std::fs::remove_file(f)));
+        }
+        // another one is thrown away: both can be had back, the last one first, and until then both are in the file, each in its place; seven seconds after the last of them both are gone
+        for back in [2, 1, 0] {
+            violet::frame::stands_at(None);
+            let mut h = chats("chats-down");
+            let files = h.keeps(&format!("two-{back}"));
+            h.runs(2, |_| {});
+            let all = h.a.chats.list.clone();
+            h.throws(&id(6));
+            h.throws(&id(5));
+            assert!(!h.has(&id(6)) && !h.has(&id(5)) && h.file() == all && h.a.gone.ids.is_empty());
+            // (where the first one was the second one was, too)
+            for n in 0..back {
+                let y = h.y(&id(4)).unwrap() + GAP / 2. + ROW_2 / 2.;
+                h.slides(16., y - if n == 0 { 0. } else { ROW_2 + GAP }, &[1.], |_| {});
+                h.runs(80, |_| {});
+                assert!(h.has(&id(5)) && h.has(&id(6)) == (n == 1) && h.file() == all, "touch {n}");
+            }
+            assert!(back < 2 || h.a.chats.list == all, "all of them stand where they stood");
+            h.runs(480, |_| {});
+            let gone: Vec<String> = [6, 5].iter().take(2 - back).map(|n| format!("{n:032x}")).collect();
+            assert_eq!(h.a.gone.ids, gone);
+            assert!(h.file().len() == all.len() - gone.len() && h.a.composer.view.taken.borrow().is_empty());
             files.iter().for_each(|f| drop(std::fs::remove_file(f)));
         }
         // one that is still on its way out when one leaves is thrown away as well

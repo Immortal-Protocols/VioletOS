@@ -156,9 +156,8 @@ pub fn over(p: &mut Pen) {
         h.step(p.now);
     }
     lay(p.cv, h, v.clear.get());
-    let soft = v.soft.get();
     for r in h.with(|take, _, texts| take.lives(texts)) {
-        let (r, s) = (soft.reach(r), fp::SCALE);
+        let s = fp::SCALE;
         p.lives(r.x0 as f32 / s, r.y0 as f32 / s, r.width() as f32 / s, r.height() as f32 / s, 33);
     }
 }
@@ -296,6 +295,10 @@ impl Agent {
         let dt = h.at.replace(now).map_or(0., |at| now.saturating_duration_since(at).as_secs_f32().min(0.05));
         // the held space bar leads the caret
         let (by, typing) = (self.composer.keys.lead(), self.composer.typing);
+        if typing && !h.take.any() {
+            // (what the words over the keys are about)
+            self.composer.keys.sees(&self.composer.draft, self.composer.rest.chars().next());
+        }
         if !h.waits && typing {
             let led = h.with(|take, f, texts| take.lead(f, texts, WRITTEN, by, now));
             if let Some(at) = led {
@@ -633,6 +636,62 @@ mod tests {
         let at = h.a.composer.draft.clone();
         h.a.page_key(Key::Char('x'));
         assert_eq!(h.a.composer.draft, at + "x");
+    }
+
+    /// Written with two thumbs, the second one down as the first one lifts, in a talk that goes on meanwhile: every letter is there in its order, the caret stands behind it in the very picture it comes in, and no key is left. (The owner, 28
+    /// December: "when tapping the letters on the keyboard it is just stuck there, and cursor jumps around".)
+    #[test]
+    fn two_thumbs_write_and_the_caret_is_behind_every_letter() {
+        let _look = studio();
+        let (mut h, _) = talks();
+        h.a.write("");
+        h.look();
+        h.goes(700);
+        let key = |c: char| {
+            let rows = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
+            let Some((r, n)) = rows.iter().enumerate().find_map(|(r, row)| row.find(c).map(|n| (r, n))) else { return (180., 800. - 63.5 - 19.) };
+            let wide = rows[r].len() as f32 * 35.335 - 5.35;
+            (180. - wide / 2. + n as f32 * 35.335 + 15., compose::keys_from() + 46.5 + 19. + 48.5 * r as f32)
+        };
+        let words = "the quick brown fox jumps over the lazy dog and goes on to the next page";
+        let mut last: Option<(f32, f32)> = None;
+        let seen = |h: &Hand| {
+            let (field, draft) = (h.a.composer.view.field.borrow(), &h.a.composer.draft);
+            let rows = compose::rows(&h.a.composer.view, &h.f, draft);
+            let row = rows.last().unwrap();
+            assert!(!h.a.composer.view.hold.borrow().has_caret());
+            (field.caret_x(), h.f.width(written(), row) + violet::select::clear(row.chars().last(), None), draft.clone())
+        };
+        for (n, c) in words.chars().enumerate() {
+            if last.is_some() {
+                h.t_us += 40_000;
+                h.a.touch_up(h.t_us);
+            }
+            let at = key(c);
+            h.a.touch_down(fp::px(at.0), fp::px(at.1), h.t_us, &h.f);
+            last = Some(at);
+            // (an answer comes in meanwhile, a word at a time; and the talk behind it is drawn again)
+            if n % 7 == 3 {
+                h.a.partial = Some(words[..n].into());
+                h.a.dirty = true;
+            }
+            for _ in 0..n % 4 {
+                h.a.touch_move(fp::px(at.0 + 1.), fp::px(at.1), h.t_us + 8_000);
+                h.goes(16);
+                let (is, want, text) = seen(&h);
+                assert!((is - want).abs() < 0.6 || text.is_empty(), "{text:?}: the caret is at {is} and not at {want}");
+            }
+        }
+        h.a.touch_up(h.t_us + 40_000);
+        h.goes(100);
+        // (a sentence begins with a large letter: the space after its first word has seen to that)
+        assert_eq!(h.a.composer.whole(), words.replacen('t', "T", 1));
+        assert_eq!((h.a.composer.keys.pressed, h.a.composer.view.finger.is_none()), (None, true));
+        // a letter right after a message was sent is one, and a page that takes the finger away leaves no key down
+        h.a.touch_down(fp::px(key('g').0), fp::px(key('g').1), h.t_us + 400_000, &h.f);
+        assert!(h.a.composer.keys.pressed.is_some());
+        h.a.page_let_go();
+        assert_eq!(h.a.composer.keys.pressed, None);
     }
 
     /// Any page of hers can be touched twice anywhere, and held: nothing breaks, and no key is lost by it.

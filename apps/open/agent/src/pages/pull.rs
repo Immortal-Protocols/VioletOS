@@ -59,7 +59,7 @@ impl View {
     /// `other`: another page, whether its keyboard is up, and whether its field is empty.
     pub fn apart<R>(&self, a: &Agent, other: Option<(bool, bool)>, draw: impl FnOnce() -> R) -> R {
         let kept = (self.targets.take(), self.live.take(), self.touch.take(), self.alive.take());
-        let soft = (self.soft.get(), self.clear.get());
+        let clear = self.clear.get();
         let out = match other {
             None => draw(),
             Some((up, empty)) => {
@@ -100,8 +100,7 @@ impl View {
         self.live.replace(kept.1);
         self.touch.replace(kept.2);
         self.alive.replace(kept.3);
-        self.soft.set(soft.0);
-        self.clear.set(soft.1);
+        self.clear.set(clear);
         out
     }
 }

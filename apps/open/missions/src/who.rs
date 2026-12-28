@@ -111,7 +111,7 @@ impl Who {
 }
 
 fn keyboard() -> Keyboard {
-    Keyboard::with_action("save").without_emoji().leading()
+    Keyboard::with_action("save").without_emoji().without_words().leading()
 }
 
 #[cfg(test)]

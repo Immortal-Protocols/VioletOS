@@ -129,9 +129,34 @@ pub struct ModelOption {
     pub models: Vec<Model>,
     pub model: Option<String>,
     pub level: Option<String>,
+    /// The one that was chosen is not in its list any more: the account does not have it.
+    pub gone: Option<String>,
+}
+/// A model by its name, where only what it is called among machines is known: "gpt-6.3-astra" is GPT-6.3 Astra.
+fn named(id: &str) -> String {
+    let mut out = String::new();
+    for (n, part) in id.split('-').enumerate() {
+        if n > 0 {
+            out.push(if out.ends_with("GPT") && part.starts_with(|c: char| c.is_ascii_digit()) { '-' } else { ' ' });
+        }
+        if part.eq_ignore_ascii_case("gpt") {
+            out.push_str("GPT");
+        } else {
+            out.extend(part.chars().take(1).flat_map(char::to_uppercase).chain(part.chars().skip(1)));
+        }
+    }
+    out
+}
+/// The sentence in the chat says that a model cannot be had: which one that is.
+pub fn refused(sentence: &str) -> Option<&str> {
+    let at = ["isn’t available", "isn't available", "is not available"].iter().find_map(|w| sentence.find(w))?;
+    Some(sentence[..at].trim()).filter(|name| !name.is_empty() && sentence.contains("model"))
 }
 /// The label over the one short list of a Mac that names no models.
 const ONE: &str = "Model";
+/// What stands under the chosen model that cannot be had, and under the one that would answer in its place.
+const GONE: &str = "Not on your account";
+const INSTEAD: &str = "Touch to use this one";
 /// So long the Mac may take from its yes to a list that has it.
 const AGREED: Duration = Duration::from_secs(6);
 
@@ -162,6 +187,8 @@ pub struct ModelPicker {
     /// Where the list lies for the phone's settings, and what the Mac said last (told.rs).
     pub files: (String, String),
     pub uncertain: bool,
+    /// The model an answer was refused with, by its name: the Mac's list need not say which one was chosen.
+    pub refused: String,
 }
 /// What there is to choose from, as the Mac tells it. None when it is not to be understood.
 fn read_options(options: &[Value]) -> Option<Vec<ModelOption>> {
@@ -199,6 +226,7 @@ fn read_options(options: &[Value]) -> Option<Vec<ModelOption>> {
                 .take(100)
                 .collect(),
             model: plain(&option["model"], 64).filter(|id| models.iter().any(|m| m.id == *id)),
+            gone: plain(&option["model"], 64).filter(|id| !models.is_empty() && !models.iter().any(|m| m.id == *id)),
             level: plain(&option["level"], 16),
             models,
         });
@@ -227,6 +255,7 @@ impl ModelPicker {
             own: Vec::new(),
             files: (super::told::LIST.into(), super::told::KEPT.into()),
             uncertain: false,
+            refused: String::new(),
         }
     }
     pub fn disconnected(&mut self) {
@@ -414,7 +443,7 @@ impl ModelPicker {
             .iter()
             .map(|o| {
                 let models: Vec<Value> = o.models.iter().map(|m| json!({"id": m.id, "name": m.name, "levels": m.levels, "usable": m.usable})).collect();
-                json!({"id": o.id, "available": o.available, "reason": o.reason, "models": models, "model": o.model, "level": o.level})
+                json!({"id": o.id, "available": o.available, "reason": o.reason, "models": models, "model": o.model.as_ref().or(o.gone.as_ref()), "level": o.level})
             })
             .collect();
         Some(json!({"selected": who, "options": options}))
@@ -434,16 +463,63 @@ impl ModelPicker {
 
     /// The ways in which the one that answers can think: what it is ("codex/gpt-6.2-sol"), the names of all its levels, lightest first, and which of them it is, if anybody has said that yet. None: it has none to
     /// choose from. (A Mac with an older Violet Agent, 1.4.12, names no models and no levels, and takes no notice of a level that is asked for: it says yes, and nothing changes. So there is nothing to set here.)
+    ///
+    /// (28 December, the owner's phone: "GPT-6.3 Astra isn’t available on your ChatGPT account right now. Choose another model." And there was nothing to choose with: where the chosen model cannot be had, or is in no list, there was
+    /// no slider at all, and nobody said why.) Then these are the levels of the one that would answer in its place (`instead`).
     pub fn levels(&self) -> Option<(String, Vec<String>, Option<usize>)> {
-        let now = self.now()?;
+        let now = self.sets()?;
         let model = now.model.as_ref().and_then(|id| self.model(&now.who, id)).filter(|m| m.levels.len() > 1)?;
         let at = model.levels.iter().position(|l| now.level.as_ref() == Some(l));
         let names = model.levels.iter().map(|l| level(l)).collect();
         Some((Choice { level: None, ..now }.key(), names, at))
     }
+    /// The one whose level is set: that which answers, or the one in its place.
+    fn sets(&self) -> Option<Choice> {
+        self.instead().or_else(|| self.now())
+    }
+    /// The service that answers, if it can be had.
+    fn serves(&self, who: &str) -> Option<&ModelOption> {
+        self.seen.as_ref()?.1.iter().find(|o| o.id == who && o.available)
+    }
+    /// The chosen model cannot be had, or nobody knows it: this one of the same service would answer in its place, as hard as it did when it answered last, else in the middle. It is only offered: a touch on it or on its slider
+    /// chooses it. None: what is chosen answers, or there is none that can be set. (One of another service is never offered so: the chat would go to somebody else.)
+    pub fn instead(&self) -> Option<Choice> {
+        let now = self.now()?;
+        let own = self.serves(&now.who)?;
+        if now.model.as_ref().is_some_and(|id| own.models.iter().any(|m| m.id == *id && m.usable)) {
+            return None;
+        }
+        let last = |m: &Model| self.own.iter().rposition(|o| o.0 == format!("{}/{}", now.who, m.id));
+        let can = || own.models.iter().filter(|m| m.usable && m.levels.len() > 1);
+        let model = can().filter(|m| last(m).is_some()).max_by_key(|m| last(m)).or_else(|| can().next())?;
+        let level = last(model).map(|n| self.own[n].1.clone()).filter(|l| model.levels.contains(l));
+        Some(Choice { who: now.who, model: Some(model.id.clone()), level: level.or_else(|| model.levels.get((model.levels.len() - 1) / 2).cloned()) })
+    }
+    /// The name of the chosen model that cannot be had. None: it can.
+    fn gone(&self) -> Option<String> {
+        let now = self.now()?;
+        let own = self.serves(&now.who).filter(|o| !o.models.is_empty())?;
+        match &now.model {
+            Some(id) => own.models.iter().find(|m| m.id == *id && !m.usable).map(|m| m.name.clone()),
+            None => own.gone.as_deref().map(named).or_else(|| Some(self.refused.clone()).filter(|n| !n.is_empty())),
+        }
+    }
+    /// Another one has to be chosen before anybody answers, as far as one knows here: a Mac that names no models does not say.
+    pub fn stuck(&self) -> bool {
+        self.gone().is_some() || self.now().and_then(|n| self.serves(&n.who).map(|o| o.models.is_empty())).unwrap_or(false)
+    }
+    /// Why there is nothing in the list to say how hard anybody thinks. None: there is, or nobody has said yet what there is at all.
+    pub fn no_levels(&self) -> Option<&'static str> {
+        let (_, options) = self.seen.as_ref()?;
+        if options.iter().all(|o| o.models.is_empty()) {
+            return Some("Violet Agent on your Mac is an older one. Which model answers, and how hard it thinks, is set there.");
+        }
+        let some = options.iter().any(|o| o.available && o.models.iter().any(|m| m.usable && m.levels.len() > 1));
+        (!some).then_some("How hard they think cannot be set for any of these.")
+    }
     /// How hard the one that answers thinks: the names of its levels, and which of them it is. None: it has none to choose from, or nobody has said yet how hard.
     pub fn hard(&self) -> Option<(Vec<String>, usize)> {
-        let (_, names, at) = self.levels()?;
+        let (_, names, at) = self.levels().filter(|_| self.instead().is_none())?;
         Some((names, at?))
     }
     /// The Mac names a model whose level can be set.
@@ -452,7 +528,7 @@ impl ModelPicker {
     }
     /// The one that answers, thinking as hard as its level `n` says.
     pub fn with_level(&self, n: usize) -> Option<Choice> {
-        let now = self.now()?;
+        let now = self.sets()?;
         let level = self.model(&now.who, now.model.as_ref()?)?.levels.get(n)?.clone();
         Some(Choice { level: Some(level), ..now })
     }
@@ -460,13 +536,13 @@ impl ModelPicker {
     /// Its name, for the key in the field: the model's own, or who it is.
     pub fn name(&self) -> String {
         let Some(now) = self.now() else { return "Model".into() };
-        now.model.as_ref().and_then(|id| self.model(&now.who, id)).map_or(label(&now.who).into(), |m| m.name.clone())
+        now.model.as_ref().and_then(|id| self.model(&now.who, id)).map(|m| m.name.clone()).or_else(|| self.gone()).unwrap_or_else(|| label(&now.who).into())
     }
 
     /// Everything there is to choose from, as the list shows it. Empty until the Mac said it once. `there`: it is there now.
     pub fn groups(&self, there: bool) -> Vec<Group> {
         let Some((_, options)) = &self.seen else { return Vec::new() };
-        let now = self.now().unwrap_or_default();
+        let (now, sets) = (self.now().unwrap_or_default(), self.sets().unwrap_or_default());
         let named = options.iter().any(|o| !o.models.is_empty());
         let mut out: Vec<Group> = Vec::new();
         for (id, group) in [("local", "On your Mac"), ("codex", "ChatGPT"), ("claude", "Claude"), ("antigravity", "Google")] {
@@ -496,9 +572,9 @@ impl ModelPicker {
                 out.push(Group { label: ONE, rows, steps: false });
             }
             // how hard the one that answers thinks, where it can be chosen
-            let levels = now.model.as_ref().filter(|_| now.who == id).and_then(|m| o.models.iter().find(|x| x.id == *m)).filter(|m| m.levels.len() > 1);
+            let levels = sets.model.as_ref().filter(|_| now.who == id).and_then(|m| o.models.iter().find(|x| x.id == *m)).filter(|m| m.levels.len() > 1);
             if let Some(m) = levels {
-                let rows = m.levels.iter().map(|l| Row { choice: Choice { who: id.into(), model: Some(m.id.clone()), level: Some(l.clone()) }, name: level(l), why: if there { String::new() } else { "Not connected".into() }, on: now.level.as_ref() == Some(l) }).collect();
+                let rows = m.levels.iter().map(|l| Row { choice: Choice { who: id.into(), model: Some(m.id.clone()), level: Some(l.clone()) }, name: level(l), why: if there { String::new() } else { "Not connected".into() }, on: sets == now && now.level.as_ref() == Some(l) }).collect();
                 out.push(Group { label: "Thinking", rows, steps: true });
             }
         }
@@ -509,14 +585,25 @@ impl ModelPicker {
     pub fn lines(&self, there: bool) -> Vec<Line> {
         let groups = self.groups(there);
         let named = groups.first().is_some_and(|g| g.label != ONE);
+        let (now, instead) = (self.now().unwrap_or_default(), self.instead().map(|c| Choice { level: None, ..c }));
+        // (a chosen one that is in no list stands first among those of its service, as one that cannot be had)
+        let mut gone = self.gone().filter(|_| now.model.is_none());
         let mut lines = Vec::new();
         for g in groups.iter().filter(|g| !g.steps) {
             for r in &g.rows {
                 let own = label(&r.choice.who);
                 let name = if r.name.is_empty() { own.to_string() } else { r.name.clone() };
                 let whose = if named && name != own { g.label } else { place(&r.choice.who) };
+                if let Some(name) = gone.take_if(|_| r.choice.who == now.who) {
+                    lines.push(Line { choice: Choice { level: None, ..now.clone() }, name, under: if there { GONE } else { whose }.into(), can: false });
+                }
                 // (that none of them can be had without the Mac is not said four times)
-                let why = if there { r.why.as_str() } else { "" };
+                let why = match &r.choice {
+                    _ if !there => "",
+                    c if r.on && !r.can() && c.model.is_some() => GONE,
+                    c if instead.as_ref() == Some(c) => INSTEAD,
+                    _ => r.why.as_str(),
+                };
                 lines.push(Line { choice: r.choice.clone(), name, under: if why.is_empty() { whose.into() } else { why.into() }, can: r.can() });
             }
         }
@@ -544,7 +631,9 @@ impl ModelPicker {
             let can = |l: &String| choice.model.as_ref().and_then(|m| self.model(&choice.who, m)).is_some_and(|m| m.levels.contains(l));
             let key = choice.key();
             let own = self.own.iter().find(|o| o.0 == key).map(|o| o.1.clone()).filter(can);
-            choice.level = own.or_else(|| was.as_ref().and_then(|w| w.level.clone()).filter(can));
+            // (the one that is offered in the place of another as its slider says)
+            let offered = self.instead().filter(|i| i.who == choice.who && i.model == choice.model).and_then(|i| i.level);
+            choice.level = own.or(offered).or_else(|| was.as_ref().and_then(|w| w.level.clone()).filter(can));
         }
         if let (Some(model), Some(level)) = (&choice.model, &choice.level) {
             self.thinks(&choice.who, model, level);

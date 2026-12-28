@@ -1,7 +1,7 @@
 //! The line signs of the agent's screens, from the design's own paths (companion/mac/taste/os-store/v8/parts.js `P7`, and v12/signs.js `SG12` where that has them): 24 on
 //! 24, one stroke with round ends. Each is worked out once for its size as coverage, then laid down in any ink.
 use std::{cell::RefCell, rc::Rc};
-use violet::{faceplate::SCALE, Canvas, Color};
+use violet::{faceplate::{line, SCALE}, Canvas, Color};
 
 /// The strokes of a sign as path data; `#` before one: it is filled as well.
 fn paths(name: &str) -> &'static [&'static str] {
@@ -195,8 +195,27 @@ pub fn draw(cv: &mut Canvas, name: &'static str, x: f32, y: f32, side: f32, widt
 pub fn draw_near(cv: &mut Canvas, name: &'static str, x: f32, y: f32, side: f32, width: f32, ink: Color) {
     lay(cv, name, [x, y].map(|v| (v * SCALE * 4.).round() as i32), side, width, ink);
 }
+/// How far a sign has to go, on its field of 24, for its middle to be in the middle of a round key. (28 December, the owner: the padding of the round back key "is not good". Its arrow stood more than half a point to the left.)
+pub fn beside(name: &'static str) -> P {
+    thread_local!(static BESIDE: RefCell<Vec<(&'static str, P)>> = const { RefCell::new(Vec::new()) });
+    BESIDE.with_borrow_mut(|all| {
+        if let Some(b) = all.iter().find(|b| b.0 == name) {
+            return b.1;
+        }
+        let points = paths(name).iter().flat_map(|p| lines(p.trim_start_matches('#'))).flatten();
+        let e = points.fold([24f32, 24., 0., 0.], |e, (x, y)| [e[0].min(x), e[1].min(y), e[2].max(x), e[3].max(y)]);
+        let by = if e[0] > e[2] { (0., 0.) } else { (12. - (e[0] + e[2]) / 2., 12. - (e[1] + e[3]) / 2.) };
+        all.push((name, by));
+        by
+    })
+}
 /// Its left and top in quarters of a pixel.
 fn lay(cv: &mut Canvas, name: &'static str, at: [i32; 2], side: f32, width: f32, ink: Color) {
+    if name == "wifi" {
+        // (the phone's one drawing of it, as in the line at the top)
+        let [x, y] = at.map(|v| v as f32 / 4. / SCALE);
+        return line::wifi_in(cv, x, y, side, ink, line::Wifi::On(3));
+    }
     let (side, width) = (side * SCALE, width * SCALE);
     let aside = at.map(|v| v.rem_euclid(4));
     let key = (name, (side * 4.).round() as u32, (width * 8.).round() as u32, aside);
@@ -221,6 +240,22 @@ mod tests {
     use super::*;
 
     const ALL: [&str; 25] = ["bin", "wifi", "left", "right", "plus", "x", "check", "up", "search", "get", "turn", "pen", "chats", "new", "qr", "mic", "voice", "stop", "star", "app", "cam", "copy", "sound", "photo", "screen"];
+
+    /// In a round key each stands in the middle: as much room at its left as at its right, over it as under it.
+    #[test]
+    fn in_a_key_every_sign_stands_in_the_middle() {
+        for name in ALL {
+            let mut cv = Canvas::new(88, 88);
+            cv.fill(cv.bounds(), 0xFF00_0000);
+            let (dx, dy) = beside(name);
+            draw_near(&mut cv, name, 12. + dx * 20. / 24., 12. + dy * 20. / 24., 20., 1.6, 0xFFFF_FFFF);
+            let lit: Vec<(usize, usize)> = (0..88 * 88).filter(|i| cv.px[*i] & 255 > 0x70).map(|i| (i % 88, i / 88)).collect();
+            let ends = |of: fn(&(usize, usize)) -> usize| (lit.iter().map(of).min().unwrap(), 87 - lit.iter().map(of).max().unwrap());
+            for (a, b) in [ends(|p| p.0), ends(|p| p.1)] {
+                assert!(a.abs_diff(b) <= 1, "{name}: {a} and {b} pixels");
+            }
+        }
+    }
 
     #[test]
     fn every_sign_can_be_read_and_stays_in_its_box() {

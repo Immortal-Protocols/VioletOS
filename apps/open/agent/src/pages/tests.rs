@@ -1238,14 +1238,14 @@ fn the_keyboard_writes_and_what_is_beside_it_puts_it_away() {
     let (mut h, ..) = with_mac();
     h.tap(Hit::Field);
     assert!(h.a.composer.typing);
-    // the first row of keys stands 12 under the field
+    // the keyboard's tray begins 12 under the field
     let (_, y, _, high) = h.a.composer.view.target(&Hit::Field).unwrap();
     assert!((compose::keys_from() - (y + high) - 12.).abs() < 0.6, "{y} {high}");
-    for (x, y) in [(24., 610.), (60., 610.)] {
+    for (x, y) in [(24., 571.), (60., 571.)] {
         h.tap_at(x, y);
     }
     assert_eq!(h.a.composer.draft.to_lowercase(), "qw");
-    h.tap_at(180., 400.);
+    h.tap_at(180., 340.);
     assert!(!h.a.composer.typing && h.a.composer.draft.len() == 2, "what was written stays");
 }
 
@@ -2564,7 +2564,8 @@ fn a_search_is_cleared_with_one_touch_and_closed_with_another() {
     let found = all(&h);
     h.tap(Hit::Clear);
     h.look();
-    assert!(h.a.composer.view.search.is_empty() && h.a.composer.view.seeking && all(&h) >= found && h.there(&Hit::Clear), "it goes on, with nothing in it");
+    // (with a label over them there is room for one row less over the keyboard)
+    assert!(h.a.composer.view.search.is_empty() && h.a.composer.view.seeking && all(&h) + 1 >= found && h.there(&Hit::Clear), "it goes on, with nothing in it: {} of {found}", all(&h));
     h.tap(Hit::Clear);
     h.look();
     assert!(!h.a.composer.view.seeking && !h.there(&Hit::Clear), "and there is no cross where nothing is to be cleared");

@@ -222,6 +222,43 @@ impl Talk {
 
 const SAYS: &str = "A tide table for your beach, with a curve of the day. I will build it now, it takes about four minutes. Shall it also wake you before high water? It rings half an hour before, and only when you are near the sea. On other days it stays quiet, and the curve stands on its tile. You can change the beach whenever you like.";
 
+/// For whoever has it from the OS Store (`fp.talk` = middle; 367 of the canvas) every line that rests stands in the middle of the page, hers and yours, and what is drawn of the page as one glides is what all of it would be (`Hand::frame`
+/// compares them). AGENT_STORE=DIR writes DIR/left.ppm and DIR/middle.ppm for the OS Store's page (tools/osstore_pictures.py).
+#[test]
+fn the_words_of_a_talk_can_stand_in_the_middle() {
+    let _look = studio();
+    for talk in ["left", "middle"] {
+        fp::look::put_on("talk", talk);
+        let mut t = Talk::new();
+        let rests = |t: &Talk, lines: usize| {
+            if talk == "left" {
+                return t.stands(lines);
+            }
+            let is = t.lines();
+            assert_eq!((is.len(), t.h.a.composer.view.stirs.get() & WORDS), (lines, 0), "{is:?}");
+            assert!(is.iter().all(|(l, r)| ((l + r) / 2. - 180.).abs() < 2.5 && *l >= LEFT && *r <= RIGHT), "each stands in the middle: {is:?}");
+        };
+        for (text, lines) in [("Make", 1), ("Make me an app", 1), ("Make me an app that shows when the tide comes in", 2)] {
+            t.hears(text);
+            t.go(1_900);
+            rests(&t, lines);
+        }
+        t.heard("Make me an app that shows when the tide comes in.");
+        t.thinks();
+        t.go(1_400);
+        let words: Vec<&str> = SAYS.split(' ').collect();
+        t.says(&words[..31].join(" "), 5);
+        t.go(7_200);
+        rests(&t, t.h.a.composer.view.speaks.borrow().rows());
+        if let Ok(dir) = std::env::var("AGENT_STORE") {
+            let mut ppm = format!("P6 {} {} 255\n", t.h.cv.w, t.h.cv.h).into_bytes();
+            ppm.extend(t.h.cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            std::fs::write(format!("{dir}/{talk}.ppm"), ppm).unwrap();
+        }
+    }
+    fp::look::put_on("talk", "left");
+}
+
 /// Every state of the page, one after the other: each line of what is said begins on the column of her words, and the bar is there.
 #[test]
 fn the_talking_page_in_all_its_states() {

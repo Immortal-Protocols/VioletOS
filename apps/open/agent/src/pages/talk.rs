@@ -46,13 +46,13 @@ const OVER: f32 = 20.;
 /// The ring of the first page, the same with the keyboard up, and while one talks: its left top and its side; and where the question stands without and with the keyboard. (With it, the two
 /// stand in the middle of what is free between the head and the field, and the ring gets smaller nearly where it is.)
 const HOME: (f32, f32, f32) = (90., 164., 180.);
-const TYPING: (f32, f32, f32) = (122., 164., 116.);
+const TYPING: (f32, f32, f32) = (122., 146., 116.);
 const TALKING: (f32, f32, f32) = (98., 188., 164.);
-const ASKED: (f32, f32) = (368., 306.);
+const ASKED: (f32, f32) = (368., 288.);
 /// The first of the lines one can begin with.
 const TIPS_TOP: f32 = 536.;
 /// What is said while one talks: 60 under the ring's line (464 of the canvas, the owner, 26 December: "needs slightly more space around the ring"), every line from the column on that
-/// her words have everywhere, so that nothing one reads ever moves (words.rs: in the middle, as they were in version 13, each word pushed the ones before it). Of more lines than there is
+/// her words have everywhere, so that nothing one reads ever moves (words.rs: in the middle, as they were in version 13 and are for whoever has that from the OS Store, each word pushes the ones before it). Of more lines than there is
 /// room for the first ones go up, softly out of sight before they come to the ring.
 const SAID: (f32, f32, f32) = (24., 384., 312.);
 const SAID_ROWS: usize = 9;
@@ -170,6 +170,8 @@ impl Speaks {
         let words = self.words.get_or_insert_with(|| fp::words::Words::new(spoken(), SAID.2));
         self.room = if plan(a).is_some() { SAID_ROWS - YES_ROWS } else { SAID_ROWS };
         words.set_window(self.room);
+        // (`fp.talk`, from the OS Store)
+        words.set_middle(fp::look().is("talk", "middle"));
         let (who, text, until) = Speaks::now(a, self.from.unwrap_or(0));
         let hears = who == Who::You && !a.hearing.trim().is_empty();
         // somebody else speaks, or says something else: what stood there goes first
@@ -562,6 +564,10 @@ pub(super) fn what<'a>(a: &'a Agent, scene: &Scene, now: Instant) -> What<'a> {
         items.push(Item::Its(why, Some(if comes { Mode::Speak } else if under.is_empty() { Mode::Stopped } else { Mode::Idle })));
         if under.is_empty() {
             items.push(Item::Acts(&a.chat.error, a.lines.iter().any(|l| l.0), false));
+            // (it asks for another model: the list of them is one touch away)
+            if crate::models::refused(&a.chat.error).is_some() && a.models.stuck() {
+                items.push(Item::Keys(vec![(Hit::Pick, "Choose another model".into(), "", true)]));
+            }
         }
     } else if let Some(words) = a.partial.as_deref() {
         items.push(Item::Its(words.into(), Some(Mode::Speak)));

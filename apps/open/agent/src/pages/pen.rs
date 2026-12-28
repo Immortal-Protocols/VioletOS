@@ -131,8 +131,6 @@ pub struct Pen<'a> {
     pub down: f32,
     /// Between which heights a finger finds what is drawn (points): what scrolls runs on under the head and the foot, but there it is only to be seen.
     reach: (f32, f32),
-    /// It scrolls: what changes in it is seen a little further where it is out of focus.
-    runs: bool,
     /// The page is drawn whole: what can be touched and what moves is noted.
     pub whole: bool,
     /// The page is a picture (the camera's): keys on it are glass.
@@ -146,7 +144,7 @@ fn channels(c: u32) -> [f32; 3] {
 impl<'a> Pen<'a> {
     /// For a black page.
     pub fn new(cv: &'a mut Canvas, f: &'a Typography, view: &'a View, now: Instant, whole: bool) -> Pen<'a> {
-        Pen { cv, f, view, now, seen: 1., base: [0.; 3], ground: [0.; 3], down: 0., reach: (0., 800.), runs: false, whole, over_picture: false }
+        Pen { cv, f, view, now, seen: 1., base: [0.; 3], ground: [0.; 3], down: 0., reach: (0., 800.), whole, over_picture: false }
     }
 
     /// A colour as it stands there with only `seen` of it. (What it stands on has one colour, so a part that comes or goes is
@@ -211,25 +209,25 @@ impl<'a> Pen<'a> {
     /// Draw what scrolls, `off` of it gone already: it runs to the glass at both ends, and goes softly out of sight under the head and under what stands at the foot
     /// (violet::faceplate::edges). A finger finds it between the two.
     pub fn scrolls(&mut self, off: f32, foot: Option<Foot>, draw: impl FnOnce(&mut Self)) {
-        use fp::edges::{there, Page, RUN};
+        use fp::edges::Page;
         let keys = foot.as_ref().filter(|f| f.keys > 0.).map(|f| compose::keys_top(f.keys));
         let mut soft = Page::new().on(BLACK).head(HEAD_END, off);
         if let Some(f) = &foot {
             soft = soft.foot_to(f.bar, keys.unwrap_or(800.), f.left);
         }
         let bar = foot.as_ref().map_or(800., |f| f.bar);
-        self.view.soft.set(soft);
-        self.view.clear.set((if there(off) > 0. { HEAD_END + RUN } else { 0. }, if foot.as_ref().is_some_and(|f| there(f.left) > 0.) { bar - RUN } else { bar }));
-        let (reach, runs) = (std::mem::replace(&mut self.reach, (HEAD_END, bar)), std::mem::replace(&mut self.runs, true));
+        let clear = soft.clear();
+        self.view.clear.set((clear.0, clear.1.min(bar)));
+        let reach = std::mem::replace(&mut self.reach, (HEAD_END, bar));
         let open = soft.under(self.cv);
-        // (of a part a little more is drawn, round it, for what is out of focus: on the black, as the whole page is)
+        // (a part is drawn on the black, as the whole page is)
         if !self.whole {
             self.cv.fill(self.cv.clip(), BLACK);
         }
         self.moved(-off, draw);
         hold::under_edges(self);
         open.lay(self.cv);
-        (self.reach, self.runs) = (reach, runs);
+        self.reach = reach;
         // (the keyboard stands on black: what is still seen beside the field goes into that before its keys begin)
         if let Some(keys) = keys.filter(|_| foot.is_some_and(|f| f.left > 0.)) {
             let (r, c) = (self.rect(0., keys - compose::LOW, 360., compose::LOW), self.ink(BLACK));
@@ -298,10 +296,7 @@ impl<'a> Pen<'a> {
 
     /// This box moves by itself: it is drawn again that often while nothing else happens.
     pub fn lives(&mut self, x: f32, y: f32, w: f32, h: f32, every: u64) {
-        let mut at = self.rect(x, y, w, h).intersect(self.cv.clip());
-        if self.runs && !at.is_empty() {
-            at = self.view.soft.get().reach(at);
-        }
+        let at = self.rect(x, y, w, h).intersect(self.cv.clip());
         if self.whole && !at.is_empty() {
             let (mut live, mut every) = (self.view.live.borrow_mut(), Duration::from_millis(every));
             // (what lies in another box is drawn with it, not twice)
@@ -481,19 +476,21 @@ impl<'a> Pen<'a> {
 
     // ------------------------------------------------------------ keys
 
-    /// A round key 44 across on the page, its sign in the middle.
+    /// A round key 44 across on the page, its sign in the middle by what one sees of it (signs.rs `beside`).
     pub fn disc(&mut self, hit: Hit, sign: &'static str, side: f32, x: f32, y: f32) {
         if let Some(i) = HEADS.iter().position(|h| *h == x).filter(|_| y == HEAD_TOP && self.whole && self.seen > 0.99 && !self.over_picture) {
             self.view.heads.set(self.view.heads.get() | 1 << i);
         }
+        let (sx, sy) = crate::signs::beside(sign);
+        let (sx, sy) = (sx * side / 24., sy * side / 24.);
         if self.over_picture {
             let how = self.feels(&hit, (x, y, 44., 44.));
             let at = how.rect(x, y, 44., 44.);
             self.glass(at.0, at.1, at.2, at.3, at.3 / 2., 2., BLACK, 0.42 + 0.18 * how.tone);
-            self.sign_in(sign, at, side * how.scale(44., 44.), 1.6, INK);
+            self.sign_in(sign, (at.0 + sx, at.1 + sy, at.2, at.3), side * how.scale(44., 44.), 1.6, INK);
         } else {
             let (dx, dy) = self.alive(&hit, (x, y, 44., 44.), KEY);
-            self.sign_in(sign, (x + dx, y + dy, 44., 44.), side, 1.6, INK);
+            self.sign_in(sign, (x + dx + sx, y + dy + sy, 44., 44.), side, 1.6, INK);
         }
         self.hit(hit, x - 8., y - 8., 60., 60.);
     }

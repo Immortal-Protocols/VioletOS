@@ -347,7 +347,9 @@ pub fn listed(p: &mut Pen, a: &Agent, floor: f32) {
     let (lines, rooms) = (v.listed.borrow(), v.hard.borrow());
     let rows: Vec<f32> = lines.iter().map(|l| WHO + MORE * rooms.open(&l.choice)).collect();
     let ((x0, y0, w0, h0), w) = (key.at, WHO_W);
-    let all = rows.iter().sum::<f32>().max(WHO) + 2. * PAD;
+    // (where nothing can be set it says why, under the last of them)
+    let note = why_none(p, a);
+    let all = rows.iter().sum::<f32>().max(WHO) + note.len() as f32 * super::pen::small().line + if note.is_empty() { 0. } else { NOTE_IN } + 2. * PAD;
     let foot = y0 + h0;
     let high = all.min(foot - HIGHEST);
     // (words are written on whole pixels, and its upper edge goes with them)
@@ -367,7 +369,7 @@ pub fn listed(p: &mut Pen, a: &Agent, floor: f32) {
         list.step(p.now);
         // (the one that answers is seen with its slider, in a list that is longer than its room, too: as far as its row has opened, as far has the list gone there)
         let went = rooms.went();
-        if let Some(i) = lines.iter().position(|l| l.choice.is(&a.models.now().unwrap_or_default())).filter(|_| went > 0. && !list.tracking() && !list.moving()) {
+        if let Some(i) = lines.iter().position(|l| is_set(a, l)).filter(|_| went > 0. && !list.tracking() && !list.moving()) {
             let top = PAD + rows[..i].iter().sum::<f32>();
             let to = list.offset().max(top + rows[i] + SOFTENS - high).min(top - SOFTENS).clamp(0., (all - high).max(0.));
             let by = (to - list.offset()) * went;
@@ -382,7 +384,13 @@ pub fn listed(p: &mut Pen, a: &Agent, floor: f32) {
             p.hit(Hit::Nothing, to.0, to.1, to.2, to.3);
         }
         p.faded(1. - part(open, KEYED.0, KEYED.1), |p| who_words(p, a, key.at));
-        p.faded(part(open, LISTED.0, LISTED.1), |p| list(p, a, &lines, &rows, (to.0, foot - high + PAD - off, w), here));
+        p.faded(part(open, LISTED.0, LISTED.1), |p| {
+            let top = foot - high + PAD - off;
+            list(p, a, &lines, &rows, (to.0, top, w), here);
+            for (n, line) in note.iter().enumerate() {
+                p.line(super::pen::small(), line, to.0 + 28., fp::snap(top + rows.iter().sum::<f32>().max(WHO) + 4. + n as f32 * super::pen::small().line), w - 48., SOFT);
+            }
+        });
         // (one that is higher than its box goes softly out of sight at both ends, into the box)
         let edge = |p: &mut Pen, from: f32, to: f32, there: f32| {
             let (r, c) = (p.rect(at.0, from.min(to), at.2, (to - from).abs()), p.ink(BOX));
@@ -404,6 +412,20 @@ pub fn listed(p: &mut Pen, a: &Agent, floor: f32) {
         p.rolls(Roll::List, to.0, to.1, to.2, to.3);
     }
 }
+
+/// The row whose slider is open: that of the one that answers, or of the one that would in its place.
+fn is_set(a: &Agent, l: &Line) -> bool {
+    match a.models.instead() {
+        Some(c) => l.choice.who == c.who && l.choice.model == c.model,
+        None => l.choice.is(&a.models.now().unwrap_or_default()),
+    }
+}
+/// Why nobody can say here how hard it thinks, in lines as wide as the list. None: one can, or the Mac is away and says nothing anyway.
+fn why_none(p: &Pen, a: &Agent) -> Vec<String> {
+    a.models.no_levels().filter(|_| a.session.is_some()).map_or(Vec::new(), |why| super::pen::wrap(p.f, super::pen::small(), why, WHO_W - 48.))
+}
+/// So much more room there is over and under those lines.
+const NOTE_IN: f32 = 16.;
 
 /// The rows of that list from `y` on, in its box `wide` wide with the left edge `x`: what one can choose, a line under it, and a check at the one that is, whose row
 /// has the slider. `rows`: how high each of them is.
@@ -443,7 +465,7 @@ fn list(p: &mut Pen, a: &Agent, lines: &[Line], rows: &[f32], (x, y, wide): (f32
         if let Some(slider) = rooms.slider(&l.choice).filter(|_| seen > 0.) {
             p.faded(seen * slider.there(), |p| super::hard::draw(p, slider, under + (MORE - super::hard::HIGH) / 2.));
             // (as wide as the list and as high as its room: a finger finds it there)
-            if here && l.can && on && slider.known() {
+            if here && l.can && slider.known() && is_set(a, l) {
                 p.hit(Hit::Level, x, under, wide, MORE);
             }
             if p.view.stirs.get() & HARD != 0 {
