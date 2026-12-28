@@ -343,7 +343,9 @@ enum AppBuildDeployPipeline {
                size > PreviewInstallPayload.maxBundleBytes {
                 throw CapabilityError.invalidArgument("Preview files cannot exceed 512 MiB.")
             }
-            let data = try Data(contentsOf: fileURL, options: isEmulator ? .mappedIfSafe : [])
+            // The selected file may change while the user waits for deployment.
+            // Keep the validated bytes stable until the installer compares its digest.
+            let data = try Data(contentsOf: fileURL)
             let verifiedDeviceBuild = try West3DPhoneBuild.verifiedProof(support: support, package: cleanName, bytes: data)
             _ = try validateProgram(
                 data,
@@ -360,10 +362,14 @@ enum AppBuildDeployPipeline {
             let dest = workspace.appendingPathComponent("target/\(subdir)/\(cleanName)").standardizedFileURL
             if fileURL.standardizedFileURL != dest {
                 try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if fm.fileExists(atPath: dest.path) {
-                    try fm.removeItem(at: dest)
+                if isEmulator && isVBDL {
+                    try data.write(to: dest, options: .atomic)
+                } else {
+                    if fm.fileExists(atPath: dest.path) {
+                        try fm.removeItem(at: dest)
+                    }
+                    try fm.copyItem(at: fileURL, to: dest)
                 }
-                try fm.copyItem(at: fileURL, to: dest)
             }
             return (dest, data, isPython)
         }.value
