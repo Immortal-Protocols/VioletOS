@@ -9,6 +9,8 @@ use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use violet::faceplate::look;
 use violet::{Canvas, Fonts, H, W};
 
+/// The tiles of the owner's phone, in their order: for pictures.
+pub const LIST: [(&str, &str); 12] = [("missions", "Missions"), ("store", "App Store"), ("osstore", "OS Store"), ("arcade", "Arcade"), ("settings", "Settings"), ("music", "Music"), ("recorder", "Recorder"), ("compass", "Compass"), ("calculator", "Calculator"), ("notes", "Notes"), ("maps", "Maps"), ("health", "Health")];
 pub fn apps() -> Vec<App> {
     "music recorder calculator compass notes maps chess health pixels store settings arcade agent community bitchat"
         .split(' ')
@@ -36,7 +38,7 @@ pub fn home(looks: &[(&str, &str)]) -> (Home, State, Fonts) {
     (home, s, Fonts::faceplate())
 }
 pub fn knows() -> Knows {
-    Knows { mine: vec!["weather".into()], installed: "weather\t12\tTide Table\n".into(), manifests: String::new() }
+    Knows { mine: vec!["weather".into()], given: Vec::new(), installed: "weather\t12\tTide Table\n".into(), manifests: String::new() }
 }
 /// A colour nothing on the phone has.
 pub const LOUD: violet::Color = 0xFFFF_00FF;
@@ -84,10 +86,9 @@ impl Sim {
     pub fn new(looks: &[(&str, &str)], calm: bool) -> Sim {
         let (home, s, fonts) = home(looks);
         let mut sim = Sim { installed: s.apps.clone(), home, s, fonts, board: Board::default(), throws: Throws::default(), c: Canvas::new(W, H), now: Instant::now(), t_us: 1_000_000, did: Vec::new(), film: None };
-        sim.board.knows = knows();
         sim.home.editing = true;
-        sim.board.begins(&sim.home, &sim.s, calm);
-        sim.board.foot(&mut sim.home, &sim.s, sim.now);
+        sim.board.begins(&mut sim.home, &sim.s, calm);
+        sim.board.learns(knows(), &mut sim.home, &sim.s, sim.now);
         sim
     }
     /// So many frames of the panel, sixty a second; `each` sees every one.
@@ -155,12 +156,16 @@ mod tests {
     fn home_with_each_icon_set() {
         let Ok(dir) = std::env::var("HOME_ICONS") else { return };
         let _look = violet::faceplate::look::hold_worn();
-        for icons in ["rough"].into_iter().chain(violet::faceplate::sets::NAMES) {
+        for icons in ["rough", "ivory"].into_iter().chain(violet::faceplate::sets::NAMES) {
             for look in ["light", "dark"] {
                 let mut dress = violet::faceplate::look::PHONE_BASE.to_vec();
-                dress.extend([("iconTheme", icons), ("appearance", look)]);
+                // (ivory: the pages of that name, with the phone's own signs)
+                dress.extend([("iconTheme", if icons == "ivory" { "rough" } else { icons }), ("appearance", look)]);
+                if icons == "ivory" {
+                    dress.extend([("pages", "ivory"), ("theme", "ivory"), ("ground", "100"), ("box", "0")]);
+                }
                 violet::faceplate::look::wear(violet::faceplate::look::settings_from(&dress));
-                let list = [("missions", "Missions"), ("store", "App Store"), ("osstore", "OS Store"), ("arcade", "Arcade"), ("settings", "Settings"), ("music", "Music"), ("recorder", "Recorder"), ("compass", "Compass"), ("calculator", "Calculator"), ("notes", "Notes"), ("maps", "Maps"), ("health", "Health")];
+                let list = LIST;
                 let mut s = crate::preview::state(0);
                 s.apps = list.iter().map(|(n, t)| App { name: n.to_string(), title: t.to_string() }).collect();
                 let mut home = Home::new();
@@ -173,6 +178,36 @@ mod tests {
                 out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
                 std::fs::write(format!("{dir}/{icons}{}.ppm", if look == "dark" { "-dark" } else { "" }), out).unwrap();
             }
+        }
+        // and while an app is made: her ring, and what one can have instead
+        for work in ["ring", "dots", "flower", "blossom"] {
+            let mut dress = violet::faceplate::look::PHONE_BASE.to_vec();
+            dress.extend([("iconTheme", "rough"), ("appearance", "light"), ("work", work)]);
+            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&dress));
+            let list = [("missions", "Missions"), ("store", "App Store"), ("osstore", "OS Store"), ("arcade", "Arcade"), ("settings", "Settings"), ("music", "Music"), ("notes", "Notes")];
+            let mut s = crate::preview::state(0);
+            s.apps = list.iter().map(|(n, t)| App { name: n.to_string(), title: t.to_string() }).collect();
+            s.build = Some(violet::faceplate::building::Build { title: "Tide table".into(), stage: violet::faceplate::building::Stage::Building, share: Some(if work == "flower" { 100 } else { 88 }) });
+            crate::build::at_the_edge(true);
+            crate::build::show(s.build.as_ref());
+            let mut home = Home::new();
+            home.layout = Default::default();
+            home.arrange(&s.apps);
+            let mut cv = Canvas::new(W, H);
+            let all = cv.bounds();
+            for n in 0..60 {
+                home.motion_ms = n as f64 * 50.0;
+                home.draw(&mut cv, &Fonts::faceplate(), &s, all);
+                if n == 40 && work == "flower" {
+                    // (the one that acts opens only when the app is done, and that is what one wants to see of it)
+                    crate::build::is_done(home.motion_ms, 5000.0);
+                }
+            }
+            let mut out = format!("P6 {W} {H} 255\n").into_bytes();
+            out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            std::fs::write(format!("{dir}/{work}.ppm"), out).unwrap();
+            crate::build::show(None);
+            crate::build::at_the_edge(false);
         }
         violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
     }

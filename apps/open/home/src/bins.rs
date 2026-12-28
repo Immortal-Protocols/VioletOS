@@ -1,8 +1,9 @@
 //! What waits at the foot of the glass while the tiles can be moved (773 of the canvas), and as long as something lies in it. The owner, 27 December: "hold long and then all widgets wiggling, plus maybe at the bottom then
 //! a trash and an open source that you can drag it in"; and of the trash, the day after: "don't say delete, just remove". So it says Remove for every app, whatever becomes of that (app_remove.rs `Way`).
 //!
-//! One soft body of the black liquid (black.rs) comes up out of the edge, with the trash on the left and, as long as an app of one's own is on Home, Open source on the right. Only what can be done is there, and while a tile
-//! is carried that one alone is white that can take it. A tile carried near to one of them is meant for it (`near`): it opens towards the tile, wider and a little higher, its sign a tenth larger, and is felt. What was let go in
+//! One soft body of the black liquid (black.rs) comes up out of the edge, with what can be done with the tile it is about, and nothing else: the trash and Open source beside each other, or the trash alone in the middle,
+//! or it does not come at all (28 December; board.rs `foot`). Between them stands Mod, for every app Violet can change (the owner, the same day: "for apps you downloaded I also want the option for modding there, where you can drag it over that
+//! and then you open the agent with that"). A touch on one of them does it, and a tile can be carried there. A tile carried near to one of them is meant for it (`near`): it opens towards the tile, wider and a little higher, its sign a tenth larger, and is felt. What was let go in
 //! it goes in (board.rs), and it closes with one small swing.
 //!
 //! **The trash keeps what was thrown into it for a while** (app_remove.rs): it says Undo then. Once nobody moves the tiles any more it stays there alone for that, and goes to the middle; what stood beside it goes (`rises`). A phone
@@ -48,6 +49,7 @@ const DIM: f32 = 0.36;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Which {
     Trash,
+    Mod,
     Done,
     Source,
 }
@@ -56,6 +58,7 @@ pub enum Which {
 pub enum Says {
     Remove,
     Undo,
+    Mod,
     Done,
     OpenSource,
 }
@@ -64,6 +67,7 @@ impl Says {
         match self {
             Says::Remove => (Sign::Bin, "Remove"),
             Says::Undo => (Sign::Undo, "Undo"),
+            Says::Mod => (Sign::Pen, "Mod"),
             Says::Done => (Sign::Check, "Done"),
             Says::OpenSource => (Sign::Code, "Open source"),
         }
@@ -111,7 +115,8 @@ impl Bins {
         let at: &[f32] = match with.len() {
             1 => &[180.0],
             2 => &[114.0, 246.0],
-            _ => &[70.0, 180.0, 290.0],
+            3 => &[70.0, 180.0, 290.0],
+            _ => &[52.0, 134.0, 216.0, 304.0],
         };
         for h in self.heads.iter_mut().filter(|h| !with.iter().any(|w| w.0 == h.which)) {
             aims(&mut h.here, 0.0, now);

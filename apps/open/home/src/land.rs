@@ -34,7 +34,7 @@ const LEAD: f32 = 1.0 / 60.0;
 /// know it.
 pub fn list(home: &Home, s: &State) -> String {
     let mut out = format!("ground 0x{:08X}\n", violet::faceplate::look().ground.chassis | 0xff00_0000);
-    // (9 Dec) the tiles' corner as Home draws them (fp::tile: the look's `corner.tile`, 23 in
+    // (9 Dec) the tiles' corner as Home draws them (fp::tile: the look's `corner.tile`, 20 in
     // Studio), device px: a window has it while it is its tile (app_motion.rs `corner_of`, `look`)
     out.push_str(&format!("corner {}\n", corner()));
     for (i, app) in s.apps.iter().enumerate() {

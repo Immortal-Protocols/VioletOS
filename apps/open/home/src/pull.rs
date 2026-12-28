@@ -19,6 +19,9 @@
 //! (`spring::Glide`, critically damped, 0.35 s opening and 0.32 s closing): it never passes
 //! its place, and Home's tiles have no rows above the top or below the foot to show.
 //!
+//! **Out of the phone's top edge** (28 December 2026: the search in the control center) nothing is pulled: the field stands on the black already, on its way to its place here, and search opens in
+//! its place under that (`under_the_edge`). Its field does not come down from above, and the tiles only step back; the edge uncovers it (apps/open/topedge/src/find.rs).
+//!
 //! In search (round 4, the owner: "once in the search view you should still be able to
 //! scroll down and have this physical feedback spring back") the field and what was found
 //! are a list that fits: pulled either way it gives like rubber and comes back on the lists'
@@ -95,6 +98,12 @@ fn threshold() -> f32 {
 /// Display prints the band over these rows in the same present).
 pub fn area() -> Rect {
     Rect::new(0, 0, W as i32, H as i32)
+}
+
+/// A finger that came down at column `x` of search and has gone so far (points) swipes back, as on every page of the phone (faceplate/back.rs `means`: from the left edge soon, from anywhere else a little later and nearly level): search
+/// closes then, at once and as a touch beside the field closes it. (The swipe up from the glass's foot does the same.)
+pub fn swiped_back(x: f32, dx: f32, dy: f32) -> bool {
+    fp::back::means(x, dx, dy) == Some(true)
 }
 
 /// How far Home is drawn down for a finger that has travelled `d` px (in heights of `reach`).
@@ -520,6 +529,12 @@ pub fn prepare(home: &mut Home, state: &State, fonts: &Fonts) -> bool {
     })
 }
 
+/// The phone's top edge waits for search: its picture is drawn on, a strip where something still moves (the application that was in front goes into its tile) and three where nothing does. True once it is there, and only then search
+/// begins. (Whoever opens an application changes what is suggested, so the picture is another one; out of that application there was no moment to draw it ahead, and the first frame of the search drew all of it: 50 ms on the phone.)
+pub fn made(home: &mut Home, state: &State, fonts: &Fonts, still: bool) -> bool {
+    (0..if still { 3 } else { 1 }).any(|_| prepare(home, state, fonts))
+}
+
 /// The picture drawn ahead (and its cached `Ink` spans if returned from a prior pull), if all
 /// of it is there and it was drawn for this query and `sig`: taken (it is drawn again from
 /// the top unless it is given back, `give_ahead`).
@@ -617,7 +632,7 @@ impl Runs {
         while self.known <= y {
             let k = self.known;
             let row = &pic.px[k * W..(k + 1) * W];
-            self.run[k] = if fp::soft::plain(row) && row[0] == chassis {
+            self.run[k] = if all_one(row) && row[0] == chassis {
                 PLAIN
             } else if k > 0 && self.run[k - 1] != PLAIN && row == &pic.px[(k - 1) * W..k * W] {
                 self.run[k - 1]
@@ -649,6 +664,8 @@ pub struct Pull {
     keyboard: Glide,
     /// Both go in the keyboard's own time (violet::keyboard `Time`).
     time: Time,
+    /// It opens under the phone's top edge, in its place: `sp` is where the field stands from there, and Home's tiles where they stand.
+    in_place: bool,
     /// Where search is going: Some(1.0) open, Some(0.0) Home; None while the finger leads.
     pub target: Option<f32>,
     /// The finger's travel (through the rubber band) where it took hold of Home.
@@ -712,6 +729,7 @@ impl Pull {
             go: Glide::at(go),
             keyboard: Glide::at(go).evenly(30.0 / violet::keyboard::HEIGHT),
             time: Time::default(),
+            in_place: false,
             target: None,
             from: 0.0,
             over: false,
@@ -739,7 +757,7 @@ impl Pull {
     /// Anything but ground in the tiles' picture under the band.
     fn tiles_under_band(tiles: &Canvas) -> bool {
         let rows = band_rows().max(0) as usize * W;
-        tiles.w == W && tiles.h == H && !(fp::soft::plain(&tiles.px[..rows]) && tiles.px[0] == fp::look().ground.chassis)
+        tiles.w == W && tiles.h == H && !(all_one(&tiles.px[..rows]) && tiles.px[0] == fp::look().ground.chassis)
     }
 
     pub fn begin(home: &mut Home, state: &State, fonts: &Fonts, presented: &Canvas) -> Self {
@@ -1024,6 +1042,18 @@ impl Pull {
         self.keys_go(true, now);
     }
 
+    /// The phone's top edge asks for search: it opens in its place, under the black. (One that is on its way already goes on as it does.)
+    pub fn under_the_edge(&mut self) {
+        self.under_the_edge_at(Instant::now())
+    }
+    fn under_the_edge_at(&mut self, now: Instant) {
+        if !always() && self.sp.value == 0.0 && !self.sp.moving() && self.go.value == 0.0 {
+            self.in_place = true;
+            self.sp.set(rest());
+        }
+        self.open(None, now);
+    }
+
     /// Search closes (`closeSearch`: the same glides, closing).
     fn close(&mut self, velocity: f32, now: Instant) {
         self.since = Some(now);
@@ -1036,7 +1066,8 @@ impl Pull {
             -(s.at(ahead) - s.at(now)) / dt / reach()
         });
         let velocity = if velocity == 0.0 { carried.unwrap_or(0.0) } else { velocity };
-        self.sp.glide(0.0, false, velocity, now);
+        // (one that opened in its place goes back in it)
+        self.sp.glide(if self.in_place { rest() } else { 0.0 }, false, velocity, now);
         self.keys_go(false, now);
     }
     /// The keyboard comes or goes, and the page of what was found with it.
@@ -1125,7 +1156,8 @@ impl Pull {
         let vf = if self.stretch.is_some() { v.max(self.floor) } else { v };
         let look = fp::look();
         let chassis = look.ground.chassis;
-        let y = v * reach();
+        let in_place = self.in_place;
+        let y = (if in_place { v - rest() } else { v }) * reach();
         let shift = fp::px(y);
         if self.results.is_none() {
             // what search looks like once it is open: the field, what was found, the keyboard;
@@ -1149,13 +1181,13 @@ impl Pull {
         }
         // the field: with "pull" it comes down from under the top edge with the pull
         let pull = !always();
-        let bar_alpha = if pull { (256.0 * smoothstep(0.0, 0.4, vf)).round() as u32 } else { 256 };
-        let bar_shift = if pull { fp::px(y - reach()) } else { shift };
-        let (bar_top, bar_bottom) = (fp::px(FIELD_Y), fp::px(FIELD_Y + size::CONTROL_MD));
+        let bar_alpha = if in_place { (256.0 * (1.0 - (1.0 - g).powi(3))).round() as u32 } else if pull { (256.0 * smoothstep(0.0, 0.4, vf)).round() as u32 } else { 256 };
+        let bar_shift = if pull && !in_place { fp::px(y - reach()) } else { shift };
+        // (all of it: the lowest 8 of a field in Studio, which is 56 high, came with what was found)
+        let (bar_top, bar_bottom) = (fp::px(FIELD_Y), crate::bento::field().y1.max(fp::px(FIELD_Y + size::CONTROL_MD)));
         // c: how far Home has given way to what is found (the tiles' step back); p: how far
         // what was found has taken the tiles' place, straight with the finger's travel
-        let c = gives_way(vf, g);
-        let p = reveal(vf);
+        let (c, p) = if in_place { (g, 0.0) } else { (gives_way(vf, g), reveal(vf)) };
         // the tiles are drawn down with the field, one to one (iOS: the icons follow the
         // pull); they step back, drop away or are cut
         let mode = look.settings.get("searchMove");
@@ -1163,7 +1195,8 @@ impl Pull {
             "cut" => (1.0, shift, if c > 0.5 { 0 } else { 256 }),
             "drop" => (1.0, shift + fp::px(smoothstep(0.1, 1.0, g) * (device::HANDSET.height - 88.0)), 256),
             _ => {
-                let gone = p.max(smoothstep(0.05, 0.6, if pull { g } else { c }));
+                // (in its place: they are gone by half of the way, slower and slower, and what was found comes as they leave: `comes`)
+                let gone = if in_place { 1.0 - (1.0 - c / 0.55).max(0.0).powi(2) } else { p.max(smoothstep(0.05, 0.6, if pull { g } else { c })) };
                 let sink = if pull { 0 } else { fp::px(14.0 * c) };
                 (1.0 - 0.06 * c, shift + sink, (256.0 * (1.0 - gone)).round() as u32)
             }
@@ -1172,8 +1205,9 @@ impl Pull {
         // what is found hangs under the field and goes where the field goes, from the first
         // pixel of the pull: down past its place when Home is pulled far, up and away with it
         // when search closes
-        let found_alpha = (256.0 * p.max(smoothstep(0.25, 0.85, if pull { g } else { c }))).round() as u32;
-        let found_shift = if pull { bar_shift } else { fp::px((1.0 - smoothstep(0.2, 1.0, c)) * 16.0) + bar_shift };
+        let comes = ((c - 0.3) / 0.7).max(0.0);
+        let found_alpha = (256.0 * if in_place { comes * (2.0 - comes) } else { p.max(smoothstep(0.25, 0.85, if pull { g } else { c })) }).round() as u32;
+        let found_shift = if in_place { fp::px((1.0 - comes) * (1.0 - comes) * 16.0) + bar_shift } else if pull { bar_shift } else { fp::px((1.0 - smoothstep(0.2, 1.0, c)) * 16.0) + bar_shift };
         let kb_top = violet::keyboard::TOP;
         let kb_shift = self.kb_shift();
         // the tiles step back about a point a fifth of the way down from the band
@@ -2527,4 +2561,138 @@ pub(crate) mod tests {
             changed: None,
         }
     }
+
+    /// Out of the phone's top edge search opens in its place (28 December 2026: "glitches and rigid transitions"): the field stands from the first picture on where it will stand, and where the one on the black goes to (find.rs of the edge); it only
+    /// gets its light. Home's tiles hardly move, the keyboard only rises, and turned round on its way all of it goes back to the picture there was.
+    #[test]
+    fn under_the_top_edge_search_opens_in_its_place() {
+        let _look = violet::faceplate::look::hold_worn();
+        for dark in [false, true] {
+            let (mut home, s, fonts) = crate::carrysim::home(if dark { &[("appearance", "dark")] } else { &[] });
+            assert_eq!(crate::bento::field(), fp::bounds(12.0, 40.0, 336.0, 56.0), "apps/open/topedge/src/find.rs `homes` says the same");
+            let mut c = Canvas::new(W, H);
+            let all = c.bounds();
+            home.draw(&mut c, &fonts, &s, all);
+            let rest = c.px.to_vec();
+            for turns in [None, Some(5), Some(11)] {
+                let t0 = Instant::now();
+                let at = |n: usize| t0 + Duration::from_secs_f64(n as f64 / 60.0);
+                c.px.copy_from_slice(&rest);
+                while !prepare(&mut home, &s, &fonts) {}
+                let mut p = Pull::begin(&mut home, &s, &fonts, &c);
+                p.under_the_edge_at(t0);
+                let (mut all, mut keys) = (Vec::new(), Vec::new());
+                for n in 0..80 {
+                    if turns == Some(n) {
+                        p.close(0.0, at(n));
+                    }
+                    let done = p.step_at(at(n));
+                    p.draw(&mut c, &mut home, &s, &fonts);
+                    all.push(c.px[80 * W..192 * W].to_vec());
+                    keys.push(p.kb_shift());
+                    if done {
+                        break;
+                    }
+                }
+                let n = all.len();
+                assert!((12..60).contains(&n), "{turns:?}: {n} pictures");
+                if turns.is_some() {
+                    let differ = (80 * W..H * W).filter(|i| c.px[*i] != rest[*i]).count();
+                    assert_eq!(differ, 0, "{turns:?}, dark {dark}: turned round it is Home as it was");
+                    continue;
+                }
+                assert!(keys.windows(2).all(|k| k[1] <= k[0]) && *keys.last().unwrap() == 0, "the keyboard only rises: {keys:?}");
+                // (a place in the field, at its head, in its middle and at its foot, where no word is: from the ground, or the tile that lay there, to the field, and never past it or back)
+                let end = all[n - 1].clone();
+                for (x, y) in [(300, 4), (300, 56), (300, 108), (600, 100), (40, 56)] {
+                    let i = y * W + x;
+                    let far: Vec<u32> = all.iter().map(|px| (px[i] & 255).abs_diff(end[i] & 255)).collect();
+                    assert!(far[8..].iter().all(|f| *f <= 3), "{x}, {y}: it is there after eight pictures, before the edge is at it: {far:?}");
+                }
+                // (and its outline has never been anywhere else: right over it and under it there is only ground once the tiles have gone)
+                assert!(all[12..].iter().all(|px| px[2 * W + 20] == px[W + 4] || (px[2 * W + 20] & 255).abs_diff(px[W + 4] & 255) < 4));
+            }
+        }
+        wear(violet::faceplate::look::Settings::default());
+    }
+
+    /// The swipe back ends search from the middle of it too (28 December 2026: it did nothing there, and leaves every other page); what goes up or down, to the left, or only a little is none.
+    #[test]
+    fn a_swipe_to_the_right_ends_search() {
+        // (from x 100 on, as a finger goes: at which of its touches)
+        let when = |x: f32, dx: f32, dy: f32| (1..=40).find(|n| swiped_back(x, dx * *n as f32 / 40.0, dy * *n as f32 / 40.0)).map(|n| dx * n as f32 / 40.0);
+        assert!(when(100.0, 190.0, 6.0).is_some_and(|dx| dx < 24.0), "{:?}", when(100.0, 190.0, 6.0));
+        assert!(when(4.0, 120.0, 20.0).is_some_and(|dx| dx < 16.0), "{:?}", when(4.0, 120.0, 20.0));
+        for (what, dx, dy) in [("to the left", -190.0, 4.0), ("down, a stretch", 20.0, 160.0), ("aslant", 90.0, 80.0), ("a touch that rolls", 9.0, 2.0)] {
+            assert_eq!(when(180.0, dx, dy), None, "{what}");
+        }
+    }
+
+    /// Out of an application, which is suggested first from then on, search's picture is another one: it is made in strips before search begins, and the first frame of that has it.
+    #[test]
+    fn the_picture_of_search_is_made_before_the_top_edge_has_it() {
+        let _look = violet::faceplate::look::hold_worn();
+        let (mut home, s, fonts) = crate::carrysim::home(&[]);
+        let mut c = Canvas::new(W, H);
+        let all = c.bounds();
+        home.draw(&mut c, &fonts, &s, all);
+        for (still, app) in [(false, "compass"), (true, "notes")] {
+            while !prepare(&mut home, &s, &fonts) {}
+            home.layout.recent.insert(0, app.into());
+            assert!(ready(&home.query, results_sig(&home, &s)).is_none(), "what was drawn ahead is of before");
+            let passes = (1..40).find(|_| made(&mut home, &s, &fonts, still)).unwrap();
+            assert_eq!(passes, if still { 6 } else { 17 }, "so many turns of Home's loop, none of them long");
+            let mut p = Pull::begin(&mut home, &s, &fonts, &c);
+            p.under_the_edge_at(Instant::now());
+            p.draw(&mut c, &mut home, &s, &fonts);
+            assert!(p.ahead.is_some(), "the first frame of the search draws nothing of it anew");
+        }
+        wear(violet::faceplate::look::Settings::default());
+    }
+
+    /// For a film of the search out of the phone's top edge (apps/open/topedge/src/tests.rs `films`, TOPEDGE_PAGES): HOME_SEARCH=DIR writes what Home draws, picture after picture, from the moment the edge asks for it, `in-000.raw` on, and
+    /// as it closes again, `out-000.raw` on (720 by 1600, BGRA); HOME_SEARCH_DARK=1 the dark one; HOME_SEARCH_APP=NAME: out of that application, whose tile it says.
+    #[test]
+    fn a_film_of_search_for_the_top_edge() {
+        let Ok(dir) = std::env::var("HOME_SEARCH") else { return };
+        let _look = violet::faceplate::look::hold_worn();
+        let dark = std::env::var_os("HOME_SEARCH_DARK").is_some();
+        let (mut home, mut s, fonts) = crate::carrysim::home(if dark { &[("appearance", "dark")] } else { &[] });
+        s.apps = crate::carrysim::LIST.iter().map(|(n, t)| crate::ui::App { name: n.to_string(), title: t.to_string() }).collect();
+        home.arrange(&s.apps);
+        if let Ok(app) = std::env::var("HOME_SEARCH_APP") {
+            let r = home.tile_rect(s.apps.iter().position(|a| a.name == app).unwrap()).unwrap();
+            std::fs::write(format!("{dir}/tile"), format!("{} {} {} {}", r.x0, r.y0, r.width(), r.height())).unwrap();
+            home.layout.recent.insert(0, app);
+        }
+        let mut c = Canvas::new(W, H);
+        let all = c.bounds();
+        home.draw(&mut c, &fonts, &s, all);
+        let write = |c: &Canvas, name: String| std::fs::write(format!("{dir}/{name}.raw"), c.px.iter().flat_map(|p| (p | 0xff00_0000).to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        write(&c, "rest".into());
+        while !prepare(&mut home, &s, &fonts) {}
+        for (name, opens) in [("in", true), ("out", false)] {
+            let t0 = Instant::now();
+            let mut p = Pull::begin(&mut home, &s, &fonts, &c);
+            if opens { p.under_the_edge_at(t0) } else { p.ready_to_close(&mut home, &s, &fonts); p.close(0.0, t0) }
+            home.searching = opens;
+            for n in 0..60 {
+                let done = p.step_at(t0 + Duration::from_secs_f64(n as f64 / 60.0));
+                p.draw(&mut c, &mut home, &s, &fonts);
+                write(&c, format!("{name}-{n:03}"));
+                if done {
+                    break;
+                }
+            }
+        }
+        wear(violet::faceplate::look::Settings::default());
+    }
+}
+
+/// Every pixel of `strip` is the same (an empty strip is).
+fn all_one(strip: &[u32]) -> bool {
+    let Some(&first) = strip.first() else { return true };
+    // (eight at a time: most strips that are not plain differ early)
+    let mut chunks = strip.chunks_exact(8);
+    (&mut chunks).all(|c| c.iter().fold(0, |unlike, &p| unlike | (p ^ first)) == 0) && chunks.remainder().iter().all(|&p| p == first)
 }

@@ -212,10 +212,6 @@ impl LayoutSaver {
             .as_deref()
             .and_then(|s| serde_json::from_slice(s).ok())
             .unwrap_or_default();
-        let migrated = layout.normalize_sizes();
-        if migrated {
-            if let Ok(bytes) = serde_json::to_vec(&layout) { self.save(bytes); }
-        }
         layout.games = crate::games::read();
         (layout, external)
     }
@@ -290,27 +286,14 @@ fn default_saver() -> &'static LayoutSaver {
 }
 
 impl Layout {
-    /// Normalize any legacy `Full` or `Quarter` size entries to `TileSize::Half` while keeping
-    /// card order, hidden apps, custom names, install tracking, and recents intact.
-    pub fn normalize_sizes(&mut self) -> bool {
-        let mut changed = false;
-        for size in self.sizes.values_mut() {
-            if *size != TileSize::Half {
-                *size = TileSize::Half;
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    pub fn load_from(path: &Path) -> (Self, bool) {
+    #[cfg(test)]
+    pub fn load_from(path: &Path) -> Self {
         let mut layout: Self = fs::read(path)
             .ok()
             .and_then(|s| serde_json::from_slice(&s).ok())
             .unwrap_or_default();
-        let migrated = layout.normalize_sizes();
         layout.games = crate::games::read();
-        (layout, migrated)
+        layout
     }
 
     pub fn load() -> Self {
@@ -332,14 +315,8 @@ impl Layout {
     pub fn take(&mut self, kept: &Kept) {
         default_saver().took(kept);
         let mut layout = kept.layout();
-        let migrated = layout.normalize_sizes();
         (layout.games, layout.names, layout.thrown) = (std::mem::take(&mut self.games), std::mem::take(&mut self.names), std::mem::take(&mut self.thrown));
         *self = layout;
-        if migrated {
-            if let Err(err) = self.save() {
-                println!("home: layout save: {err}");
-            }
-        }
     }
 
     /// The names given are what the tiles print from here on. (Their generation is another only if
@@ -538,13 +515,7 @@ impl Layout {
     /// Serialize the layout in memory and hand the write+rename to a single background
     /// writer thread (coalescing back-to-back saves) so flash I/O never stalls the UI thread.
     pub fn save(&self) -> io::Result<()> {
-        let bytes = if self.sizes.values().any(|size| *size != TileSize::Half) {
-            let mut normalized = self.clone();
-            normalized.normalize_sizes();
-            serde_json::to_vec(&normalized)?
-        } else {
-            serde_json::to_vec(self)?
-        };
+        let bytes = serde_json::to_vec(self)?;
         default_saver().save(bytes);
         Ok(())
     }
@@ -1216,47 +1187,28 @@ mod tests {
         assert_eq!(layout.names.get("calculator-advanced").map(String::as_str), Some("Calc Pro"));
         assert!(!layout.names.contains_key("ladybird"));
     }
+    /// How wide each tile is is kept with everything else, in one line, and is what it was after a restart and after an update; an app that is gone takes its width along.
     #[test]
-    fn migration_normalizes_full_and_quarter_to_half_preserving_metadata() {
+    fn how_wide_the_tiles_are_is_kept() {
         let _look = violet::faceplate::look::hold_worn();
-        let dir = std::env::temp_dir().join(format!("violet-home-layout-mig-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("violet-home-layout-wide-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("home.layout");
-        let raw = r#"{"order":["missions","music","compass","settings"],"hidden":["notes"],"sizes":{"missions":"Full","music":"Half","compass":"Quarter"},"known_installed":["missions","music","compass","settings"],"new_apps":["compass"],"recent":["music","settings"]}"#;
+        // (as version 25 wrote it)
+        let raw = r#"{"order":["missions","music","compass","settings"],"hidden":["notes"],"sizes":{"music":"Half"},"known_installed":["missions","music","compass","settings"],"new_apps":["compass"],"recent":["music","settings"]}"#;
         fs::write(&file, raw).unwrap();
-
-        let (mut loaded, migrated) = Layout::load_from(&file);
-        assert!(migrated, "Full and Quarter entries must trigger size migration");
-        assert_eq!(loaded.order, vec!["missions", "music", "compass", "settings"]);
-        assert_eq!(loaded.hidden, HashSet::from(["notes".to_string()]));
-        assert_eq!(loaded.new_apps, HashSet::from(["compass".to_string()]));
-        assert_eq!(loaded.known_installed, Some(HashSet::from(["missions".into(), "music".into(), "compass".into(), "settings".into()])));
-        assert_eq!(loaded.recent, vec!["music", "settings"]);
-        assert_eq!(
-            loaded.sizes,
-            HashMap::from([
-                ("missions".into(), TileSize::Half),
-                ("music".into(), TileSize::Half),
-                ("compass".into(), TileSize::Half),
-            ])
-        );
-        // Custom names via shared settings survive intact across layout migration.
-        loaded.read_names_with(["missions", "compass"].into_iter(), &mut |cmd| {
-            if cmd == "get-prefix fp.names." { "fp.names.compass=Wayfinder\n".into() } else { "error".into() }
-        });
-        assert_eq!(loaded.names.get("compass").map(String::as_str), Some("Wayfinder"));
-
-        // Persist normalized JSON and confirm re-loading requires no further migration.
-        let serialized = serde_json::to_vec(&loaded).unwrap();
-        assert!(!String::from_utf8_lossy(&serialized).contains('\n'), "single-line JSON for Twin mirror");
-        fs::write(&file, &serialized).unwrap();
-        let (reloaded, migrated_again) = Layout::load_from(&file);
-        assert!(!migrated_again);
-        assert_eq!(reloaded.sizes, loaded.sizes);
-        assert_eq!(reloaded.order, loaded.order);
-        assert_eq!(reloaded.hidden, loaded.hidden);
-
+        let saver = LayoutSaver::new(file.clone(), dir.join("home.layout.tmp"));
+        let mut layout = saver.load_checking_external().0;
+        assert_eq!(layout.sizes, HashMap::from([("music".into(), TileSize::Half)]));
+        layout.sizes.insert("missions".into(), TileSize::Full);
+        layout.sizes.insert("compass".into(), TileSize::Quarter);
+        saver.save(serde_json::to_vec(&layout).unwrap());
+        saver.wait_idle();
+        assert!(!fs::read_to_string(&file).unwrap().contains('\n'), "single-line JSON for Twin mirror");
+        let again = Layout::load_from(&file);
+        assert_eq!((&again.sizes, &again.order, &again.hidden, &again.new_apps, &again.recent), (&layout.sizes, &layout.order, &layout.hidden, &layout.new_apps, &layout.recent));
+        assert_eq!(again.sizes["compass"], TileSize::Quarter);
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]

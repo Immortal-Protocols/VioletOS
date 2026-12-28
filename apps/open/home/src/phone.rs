@@ -15,6 +15,7 @@ struct Has {
     settings: BTreeMap<String, String>,
     apps: Vec<(String, String)>,
     installed: Vec<String>,
+    running: Vec<String>,
     edge: bool,
     asked: Vec<String>,
     answers: String,
@@ -62,6 +63,7 @@ fn answers(line: &str) -> String {
             p.settings.insert(key.into(), value.into());
             "ok".into()
         }
+        ["running"] => p.running.join(" "),
         ["installed"] => p.installed.iter().map(|id| format!("{id}\t12\t{id}\n")).collect(),
         ["uninstall", id] => {
             p.installed.retain(|a| a != id);
@@ -81,6 +83,8 @@ struct Glass {
     last: Instant,
     /// What was handed over, picture by picture, since it was last asked.
     parts: Vec<Rect>,
+    /// Home's own surface, which the phone reads whenever a window moves over Home: where its first pixel is.
+    page: usize,
 }
 
 pub struct Phone {
@@ -96,6 +100,12 @@ pub const APPS: [(&str, &str); 10] = [("missions", "Missions"), ("music", "Music
 
 impl Phone {
     pub fn on(edge: bool, looks: &[(&str, &str)]) -> Phone {
+        let mut phone = Phone::laid(edge, looks, None);
+        phone.rests();
+        phone
+    }
+    /// The same with `kept` as what Home keeps of its tiles (edit.rs), and Home has only just begun.
+    fn laid(edge: bool, looks: &[(&str, &str)], kept: Option<&str>) -> Phone {
         let look = violet::faceplate::look::hold_worn();
         let mut dress = violet::faceplate::look::PHONE_BASE.to_vec();
         dress.extend(looks);
@@ -104,13 +114,16 @@ impl Phone {
         p.settings.extend([("fp.v", "21"), ("fp.rev", "4711"), ("fp.mineApps", "weather")].map(|(k, v)| (k.to_string(), v.to_string())));
         *has() = Some(p);
         let _ = std::fs::remove_file(layout());
+        if let Some(kept) = kept {
+            std::fs::write(layout(), kept).unwrap();
+        }
         crate::edit::keeps_in(Some(layout()));
         violet::device::answers(Some(Box::new(answers)));
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(&dress));
         // (as `main` says it)
         violet::faceplate::look::dark_too();
         violet::faceplate::refresh();
-        let glass = Arc::new(Mutex::new(Glass { px: vec![0; W * H], shown: 0, last: Instant::now(), parts: Vec::new() }));
+        let glass = Arc::new(Mutex::new(Glass { px: vec![0; W * H], shown: 0, last: Instant::now(), parts: Vec::new(), page: 0 }));
         let sees = Arc::clone(&glass);
         let screen = Screen::of_memory(move |px, r| {
             let mut g = sees.lock().unwrap();
@@ -118,7 +131,7 @@ impl Phone {
                 let row = y as usize * W;
                 g.px[row + r.x0 as usize..row + r.x1 as usize].copy_from_slice(&px[row + r.x0 as usize..row + r.x1 as usize]);
             }
-            (g.shown, g.last) = (g.shown + 1, Instant::now());
+            (g.shown, g.last, g.page) = (g.shown + 1, Instant::now(), px.as_ptr() as usize);
             g.parts.push(r);
         })
         .unwrap();
@@ -126,11 +139,13 @@ impl Phone {
         let home = std::thread::spawn(move || super::lives(Default::default(), screen, events));
         let mut phone = Phone { glass, tell: Some(tell), home: Some(home), began: Instant::now(), finger: (0.0, 0.0), _look: look };
         phone.until("Home stands", |p| p.glass.lock().unwrap().shown > 0 && !has().as_ref().unwrap().tiles.is_empty());
-        phone.rests();
         phone
     }
     pub fn event(&self, kind: u16, x: i32, y: i32, value: i32) {
-        let e = Event { t_us: 1_000_000 + self.began.elapsed().as_micros() as u64, kind, code: 0, x, y, value };
+        self.says(kind, 0, x, y, value);
+    }
+    fn says(&self, kind: u16, code: u16, x: i32, y: i32, value: i32) {
+        let e = Event { t_us: 1_000_000 + self.began.elapsed().as_micros() as u64, kind, code, x, y, value };
         self.tell.as_ref().unwrap().send(e).expect("Home lives");
     }
     fn touch(&mut self, kind: u16, (x, y): (f32, f32)) {
@@ -181,6 +196,12 @@ impl Phone {
     }
     pub fn picture(&self) -> Vec<u32> {
         self.glass.lock().unwrap().px.clone()
+    }
+    /// Home's own surface as it stands (at rest, when nobody draws in it).
+    fn page(&self) -> Vec<u32> {
+        let at = self.glass.lock().unwrap().page as *const u32;
+        // SAFETY: the surface of a test lives for good (device.rs `of_memory`), and has W x H pixels.
+        unsafe { std::slice::from_raw_parts(at, W * H) }.to_vec()
     }
     pub fn shown(&self) -> u32 {
         self.glass.lock().unwrap().shown
@@ -254,7 +275,7 @@ fn a_tile_that_is_held_lifts_and_let_go_lies_down_again() {
     let held = p.picture();
     let corner = Rect::new((at.0 * 2.0) as i32 - 172, (at.1 * 2.0) as i32 - 40, (at.0 * 2.0) as i32 - 167, (at.1 * 2.0) as i32 + 40);
     assert!(other(&held, &home, corner) > 100, "the tile is larger than its place");
-    assert!([(108.0, 740.0), (252.0, 740.0)].iter().all(|&(x, _)| black(&held, (x + 25.0, 790.0))), "both stand at the foot");
+    assert!(black(&held, (180.0, 790.0)) && black(&held, (246.0, 790.0)) && !black(&held, (340.0, 790.0)), "Remove and Mod stand at the foot, and no more: it is a part of the phone, and nobody's to give away");
     p.up();
     p.waits(700);
     let (a, n) = (p.picture(), p.shown());
@@ -274,6 +295,41 @@ fn a_tile_that_is_held_lifts_and_let_go_lies_down_again() {
     p.waits(180);
     p.up();
     p.until("it opens", |p| !p.asked("open /apps/compass").is_empty());
+}
+
+/// (The owner, 28 December: "for apps you downloaded I also want the option for modding there, where you can drag it over that and then you open the agent with that".) Held, and carried over Mod or that touched: Violet comes in front, once, and moving is
+/// over; the app is where it was and nothing of it is gone.
+#[test]
+fn an_app_let_go_over_mod_goes_to_violet() {
+    for carried in [true, false] {
+        let mut p = Phone::on(true, &[]);
+        let before = p.on_home();
+        p.down(p.tile("tide"));
+        p.until("it lifts", |p| !p.asked("top say edit").is_empty());
+        p.waits(700);
+        if carried {
+            p.goes((246.0, 752.0), 260);
+            p.shot("loop-mod-over");
+            p.up();
+        } else {
+            p.up();
+            p.waits(400);
+            p.tap((246.0, 752.0));
+        }
+        p.until("Violet is asked for", |p| !p.asked("open /apps/agent").is_empty());
+        p.until("Done is gone", |p| p.asked("top say edit").last().is_some_and(|a| a == "top say edit"));
+        p.waits(300);
+        p.rests();
+        p.shot("loop-mod-after");
+        assert_eq!((p.asked("open /apps/agent").len(), p.asked("uninstall").len(), p.on_home()), (1, 0, before), "carried {carried}");
+        // (drawn anew, all of it: nothing of the foot is left)
+        let home = p.picture();
+        p.sets("fp.rev", "4712");
+        p.event(LIFECYCLE, 0, 0, CONFIG_CHANGED);
+        p.waits(300);
+        p.rests();
+        assert_eq!(other(&p.picture(), &home, WHOLE), 0, "Home at rest");
+    }
 }
 
 /// Light turns into dark: the first thing Home hands over in the other look is all of it, whole, and that is all there is of it. (Until then the glass has it as it was, and then the one goes into the other: runtime/open/turn.rs.)
@@ -303,12 +359,14 @@ fn in_another_look_all_of_home_is_handed_over_at_once() {
 #[test]
 fn from_the_hold_to_the_trash_and_back() {
     let mut p = Phone::on(true, &[]);
-    const TRASH: (f32, f32) = (108.0, 752.0);
+    // (as long as something lies in it, and beside Mod as an app is carried there)
+    const TRASH: (f32, f32) = (180.0, 752.0);
+    const TO_THE_TRASH: (f32, f32) = (112.0, 752.0);
     let throws = |p: &mut Phone, name: &str, held: bool| {
         p.down(p.tile(name));
         p.waits(if held { 480 } else { 150 });
         p.goes((120.0, 560.0), 160);
-        p.goes(TRASH, 160);
+        p.goes(TO_THE_TRASH, 160);
         p.shot(&format!("loop-3-{name}-over"));
         p.up();
         p.waits(900);
@@ -379,12 +437,13 @@ fn from_the_hold_to_the_trash_and_back() {
 #[test]
 fn a_flower_becomes_the_sign_of_the_app_while_one_looks_on() {
     // (it comes while its build is on its way, or only then said to be: both were seen)
-    for on_its_way in ["ready", "installing"] {
-        becomes_its_sign(on_its_way);
+    // (and it is whatever one has for an app that is made: her ring, or one of the flowers of the OS Store)
+    for (on_its_way, work) in [("ready", "ring"), ("installing", "ring"), ("ready", "flower"), ("installing", "blossom")] {
+        becomes_its_sign(on_its_way, work);
     }
 }
-fn becomes_its_sign(on_its_way: &str) {
-    let mut p = Phone::on(true, &[]);
+fn becomes_its_sign(on_its_way: &str, work: &str) {
+    let mut p = Phone::on(true, &[("work", work)]);
     p.sets("agent.build", "building|Water~Counter|40");
     p.until("it is being made", |p| p.tile("music").0 < 180.0);
     p.waits(900);
@@ -395,12 +454,12 @@ fn becomes_its_sign(on_its_way: &str) {
     p.event(LIFECYCLE, 0, 0, violet::device::APPS_CHANGED);
     p.until("the app has a tile", |p| p.on_home().iter().any(|n| n == "water"));
     p.waits(300);
-    p.shot("made-0-there");
+    p.shot(&format!("made-0-there-{work}"));
     let stood = p.tile("music");
     p.sets("agent.build", "installed|Water~Counter");
     let place = has().as_ref().unwrap().tiles["water"];
     p.waits(4200);
-    p.shot("made-1-looked-on");
+    p.shot(&format!("made-1-looked-on-{work}"));
     let looked_on = p.picture();
     assert_eq!(p.tile("music"), stood, "no tile moves any more: it was there once, not twice");
     // (drawn anew, all of it)
@@ -408,7 +467,7 @@ fn becomes_its_sign(on_its_way: &str) {
     p.event(LIFECYCLE, 0, 0, CONFIG_CHANGED);
     p.waits(400);
     p.rests();
-    p.shot("made-2-anew");
+    p.shot(&format!("made-2-anew-{work}"));
     assert_eq!(other(&looked_on, &p.picture(), place), 0, "it is its sign, and the tile is as on every other day");
 }
 
@@ -442,4 +501,156 @@ fn an_app_that_is_only_tried_stands_there_once() {
     p.waits(400);
     p.rests();
     assert_eq!(other(&looked_on, &p.picture(), place), 0, "and it is its sign");
+}
+
+/// Where `a` and `b` are not the same: how many pixels, and round what.
+fn unlike(a: &[u32], b: &[u32]) -> (usize, [usize; 4]) {
+    let all: Vec<(usize, usize)> = (0..W * H).filter(|&i| (a[i] ^ b[i]) & 0xFF_FFFF != 0).map(|i| (i % W, i / W)).collect();
+    let of = |k: fn(&(usize, usize)) -> usize| (all.iter().map(k).min().unwrap_or(0), all.iter().map(k).max().unwrap_or(0));
+    let ((x0, x1), (y0, y1)) = (of(|p| p.0), of(|p| p.1));
+    (all.len(), [x0, y0, x1, y1])
+}
+
+/// Numbers that look like chance and are the same every time.
+struct Chance(u64);
+impl Chance {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn of<T: Copy>(&mut self, all: &[T]) -> T {
+        all[(self.next() % all.len() as u64) as usize]
+    }
+    fn to(&mut self, a: i32, b: i32) -> i32 {
+        a + (self.next() % (b - a + 1) as u64) as i32
+    }
+}
+
+/// The owner, 28 December, with a photo of a tile the lower part of which was still pressed: "sometimes on returning to the home screen some widgets glitch and have edges too". Applications are opened out of their tiles and come home again in every
+/// order one can think of: tapped short and long, scrolled a little before and after, tapped once more while the window is still on its way, with another application open meanwhile, as an app runs that did not or is installed, as light turns into dark, and right after Home began. After each of them, once nothing moves, Home is one picture: the
+/// glass has what Home has in its surface (which the phone shows round every window, so nothing may be drawn there and not be handed over), and that is Home as it is when all of it is drawn anew.
+#[test]
+fn whatever_opens_and_comes_home_home_is_one_picture_at_rest() {
+    // (`SEEDS=7,26,3,5 ROUNDS=14` tries many more of them, for five minutes: of 42 rounds 15 left something behind before that was cured)
+    let seeds: Vec<u64> = std::env::var("SEEDS").ok().map_or(vec![3], |s| s.split(',').filter_map(|n| n.parse().ok()).collect());
+    let rounds: usize = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(7);
+    let mut wrong = Vec::new();
+    for seed in seeds {
+        wrong.extend(comes_home(seed, rounds));
+    }
+    assert!(wrong.is_empty(), "{} of them left something behind:\n{}", wrong.len(), wrong.join("\n"));
+}
+fn comes_home(seed: u64, rounds: usize) -> Vec<String> {
+    let kept = r#"{"order":["missions","music","weather","compass","notes","tide","settings","store","vane","wick"],"sizes":{"weather":"Full","tide":"Full","notes":"Quarter"},"known_installed":["weather","tide","vane","wick"]}"#;
+    let mut p = Phone::laid(true, &[], Some(kept));
+    let (mut by, mut wrong, mut rev) = (Chance(seed * 0x9E37_79B9 + 1), Vec::new(), 4800);
+    let first = has().as_ref().unwrap().tiles["missions"].y0 / 2;
+    let (mut new, mut dark) = (0, false);
+    for round in 0..rounds {
+        let mut did = Vec::new();
+        // (never past the top: that is the way to the search)
+        let room = std::cell::Cell::new(first - has().as_ref().unwrap().tiles["missions"].y0 / 2);
+        let scrolls = |p: &mut Phone, by: &mut Chance, did: &mut Vec<String>| {
+            let (dy, ms) = (by.of(&[-150, -90, -40, -18, 25, 60, 130]), by.to(50, 160));
+            let dy = if dy > room.get() { -dy } else { dy };
+            room.set(if dy < 0 { room.get() - dy / 2 } else { 0 });
+            p.down((250.0, 440.0));
+            p.goes((250.0, (440 + dy) as f32), ms as u64);
+            p.up();
+            did.push(format!("scrolled {dy}"));
+        };
+        if by.to(0, 2) == 0 {
+            scrolls(&mut p, &mut by, &mut did);
+            p.waits(by.of(&[0, 40, 400]));
+        }
+        for _ in 0..by.to(1, 3) {
+            // (a tile of which at least a part is on the glass, and where on it)
+            let there: Vec<(String, Rect)> = has().as_ref().unwrap().tiles.iter().filter_map(|(n, r)| Some((n.clone(), r.intersect(Rect::new(0, 90, W as i32, 1560)))).filter(|(_, r)| r.height() > 24)).collect();
+            assert!(!there.is_empty(), "no tile to touch: {:?}, {}", has().as_ref().unwrap().tiles, did.join("; "));
+            let (name, r) = there[(by.next() % there.len() as u64) as usize].clone();
+            let at = (by.to(r.x0 + 8, r.x1 - 9) as f32 / 2.0, by.to(r.y0 + 8, r.y1 - 9) as f32 / 2.0);
+            let opened = p.asked("open ").len();
+            let held = by.of(&[4, 20, 60, 110, 190]);
+            p.down(at);
+            p.waits(held);
+            p.up();
+            let began = Instant::now();
+            while p.asked("open ").len() == opened && began.elapsed() < Duration::from_millis(300) {
+                p.waits(1);
+            }
+            if p.asked("open ").len() == opened {
+                did.push(format!("{name} touched for {held}"));
+                continue;
+            }
+            // it runs now, and perhaps another one is put on the phone just then
+            {
+                let mut p = has();
+                let p = p.as_mut().unwrap();
+                p.running = vec![format!("/apps/{name}"), "/apps/settings".into()];
+            }
+            if by.to(0, 7) == 0 && new < 3 {
+                new += 1;
+                // (Home shows it from its top)
+                room.set(0);
+                has().as_mut().unwrap().apps.push((format!("kite{new}"), format!("Kite {new}")));
+                has().as_mut().unwrap().installed.push(format!("kite{new}"));
+                p.event(LIFECYCLE, 0, 0, violet::device::APPS_CHANGED);
+                did.push(format!("kite{new} installed"));
+            }
+            // it comes in front, and Home hears of that
+            p.waits(by.of(&[0, 0, 5, 30]));
+            p.event(LIFECYCLE, 0, 0, violet::device::FOCUS_LOST);
+            let away = by.of(&[0, 10, 60, 200, 500]);
+            p.waits(away);
+            // (light turns into dark meanwhile, or back)
+            if by.to(0, 6) == 0 {
+                dark = !dark;
+                rev += 1;
+                let look = if dark { [("fp.appearance", "dark"), ("fp.ground", "950"), ("fp.box", "850")] } else { [("fp.appearance", "light"), ("fp.ground", "theme"), ("fp.box", "theme")] };
+                look.iter().for_each(|(key, value)| p.sets(key, value));
+                p.sets("fp.rev", &rev.to_string());
+                p.event(LIFECYCLE, 0, 0, CONFIG_CHANGED);
+                did.push(format!("dark {dark}"));
+                p.waits(by.of(&[0, 40, 200]));
+            }
+            let whole = has().as_ref().unwrap().tiles.get(&name).copied().unwrap_or(r);
+            // it goes home: Home is in front, and a moment later the window is there (or it lands nowhere: 0, 0)
+            p.says(LIFECYCLE, crate::since::CatchUp::FLIES, 0, 0, violet::device::FOCUS_GAINED);
+            let flies = by.of(&[0, 60, 180, 330]);
+            let meanwhile = by.to(0, 5);
+            if meanwhile == 0 {
+                scrolls(&mut p, &mut by, &mut did);
+            }
+            p.waits(flies);
+            let into = if by.to(0, 3) == 0 { (0, 0) } else { ((whole.x0 + whole.x1) / 2, (whole.y0 + whole.y1) / 2) };
+            p.says(LIFECYCLE, crate::since::CatchUp::LANDED, into.0, into.1, violet::device::FOCUS_GAINED);
+            did.push(format!("{name} at {at:?} held {held}, away {away}, home in {flies} to {into:?}"));
+            p.waits(by.of(&[0, 30, 90, 250]));
+            if by.to(0, 4) == 0 {
+                scrolls(&mut p, &mut by, &mut did);
+            }
+        }
+        // (the signs play as Home is seen again, the last of them begins after a second)
+        p.waits(900);
+        p.rests();
+        let (glass, page) = (p.picture(), p.page());
+        p.shot(&format!("home-{seed}-{round}-glass"));
+        rev += 1;
+        p.sets("fp.rev", &rev.to_string());
+        let n = p.shown();
+        p.event(LIFECYCLE, 0, 0, CONFIG_CHANGED);
+        p.waits(60);
+        p.rests();
+        let anew = p.picture();
+        p.shot(&format!("home-{seed}-{round}-anew"));
+        for (what, (px, at)) in [("the glass and Home's surface", unlike(&glass, &page)), ("Home as it stood and drawn anew", unlike(&page, &anew))] {
+            if px > 0 {
+                println!("round {round}: {what}: {px} {at:?}");
+                wrong.push(format!("seed {seed}, round {round}: {what}: {px} pixels within {at:?} ({} pictures anew) after {}", p.shown() - n, did.join("; ")));
+            }
+        }
+    }
+    wrong
 }

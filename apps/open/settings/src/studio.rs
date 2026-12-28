@@ -250,15 +250,16 @@ pub fn key_words(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32
     if front == Front::Going {
         return crate::sheet::going(cv, x + w / 2.0, y + h / 2.0, at);
     }
-    // (her ring is 22 wide in a box of 29: 8 of room between it and its word)
-    let (ring, side) = (22.0, 29.3);
-    let ahead = if front == Front::Ring { ring + APART } else { 0.0 };
-    let word = f.fit(style, word, w - 32.0 - ahead);
-    let left = fp::snap(x + (w - f.width(style, &word) - ahead) / 2.0);
-    if front == Front::Ring {
-        fp::ring::draw(cv, left + ring / 2.0, y + h / 2.0, side, fp::ring::Mode::Hand, at, ink);
-    }
-    f.label(cv, style, &word, left + ahead, fp::snap(y + (h - 20.0) / 2.0), ink);
+    let word = f.fit(style, word, w - 32.0 - if front == Front::Ring { fp::ring::KEY_AHEAD } else { 0.0 });
+    let wide = f.width(style, &word);
+    let left = if front == Front::Ring {
+        let (ring, left) = fp::ring::in_key(x, w, wide);
+        fp::ring::draw_in_key(cv, ring, y + h / 2.0, at, ink);
+        left
+    } else {
+        fp::snap(x + (w - wide) / 2.0)
+    };
+    f.label(cv, style, &word, left, fp::snap(y + (h - 20.0) / 2.0), ink);
 }
 /// What a key is painted in, `tone` how far it is pressed: its fill and its ink.
 pub fn key_tones(fill: Fill, tone: f32) -> (Color, Color) {

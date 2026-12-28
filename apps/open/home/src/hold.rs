@@ -20,7 +20,9 @@ pub const ASKS: Duration = Duration::from_millis(110);
 pub struct Can {
     /// It can go: with all it keeps, or only its tile.
     pub go: Option<Way>,
-    /// It is one's own: its source can be open.
+    /// Violet can change it: any app but her own, the OS Store, which is where changes of the phone itself lie, and Home (agent/src/wish.rs `NOT`).
+    pub change: bool,
+    /// It is one's own, was put on this phone and is nowhere else: its source can be opened. (One that is on GitHub is open already, and what somebody else made is not one's own to give away.)
     pub open: bool,
 }
 
@@ -28,6 +30,8 @@ pub struct Can {
 #[derive(Clone, Default)]
 pub struct Knows {
     pub mine: Vec<String>,
+    /// Of those, the ones that are on GitHub.
+    pub given: Vec<String>,
     pub installed: String,
     pub manifests: String,
 }
@@ -39,12 +43,14 @@ impl Knows {
         hears
     }
     pub fn ask() -> Knows {
-        Knows { mine: own(&violet::sys("get fp.mineApps"), &violet::top::all("get-prefix fp.mine.")), installed: violet::sys("installed"), manifests: std::fs::read_to_string("/apps/.manifests").unwrap_or_default() }
+        let known = violet::top::all("get-prefix fp.mine.");
+        Knows { mine: own(&violet::sys("get fp.mineApps"), &known), given: given(&known), installed: violet::sys("installed"), manifests: std::fs::read_to_string("/apps/.manifests").unwrap_or_default() }
     }
     pub fn can(&self, name: &str) -> Can {
         let stays = crate::edit::protected(name) || name.starts_with(crate::edit::SUGGEST);
         let deleted = crate::app_remove::can_delete(name, &self.installed, &self.manifests);
-        Can { go: (!stays).then_some(if deleted { Way::Deleted } else { Way::Off }), open: self.mine.iter().any(|n| n == name) }
+        let change = !matches!(name, "agent" | "osstore" | "home") && !name.starts_with(crate::edit::SUGGEST);
+        Can { change, go: (!stays).then_some(if deleted { Way::Deleted } else { Way::Off }), open: deleted && self.mine.iter().any(|n| n == name) && !self.given.iter().any(|n| n == name) }
     }
 }
 /// One's own applications: those made here (`fp.mineApps`), and those the App Store knows as one's own (`fp.mine.ID`, one each; what has another point in its name says something of one: store/src/front.rs `tells_whose`).
@@ -55,6 +61,18 @@ fn own(made: &str, known: &str) -> Vec<String> {
     all.sort();
     all.dedup();
     all
+}
+
+/// Those of them that are on GitHub: the App Store says so of each (`fp.mine.ID.open`), and has said something of what came out of most of them (`.out`, `.is`), also before it said that.
+fn given(known: &str) -> Vec<String> {
+    let said = known.lines().filter_map(|l| l.trim().strip_prefix("fp.mine.")?.split_once('=')).filter(|(_, is)| !matches!(is.trim(), "" | "-"));
+    said.filter_map(|(key, _)| key.rsplit_once('.').map(|k| k.0.to_string())).collect()
+}
+
+/// What Violet is asked for with an app that is to be changed, in the words every page of the phone has for that (agent/src/wish.rs `read`): she opens with that app chosen and her field ready, and asks what should change. Nobody listens, and
+/// nothing goes to the Mac before it is written and sent.
+pub fn wish(title: &str) -> String {
+    format!("Change {title}: ")
 }
 
 /// To the page of one's own application `name` in the App Store: its code, its versions and what others made of it are there, or how it is put there (store/src/own.rs `facts`).
@@ -102,13 +120,26 @@ mod tests {
         }
     }
 
-    /// An app one installed goes from the phone, one of the phone's own only from Home, and one that has to stay stays; only one's own can be open.
+    /// An app one installed goes from the phone, one of the phone's own only from Home, and one that has to stay stays. Only what one made, what is on this phone and nowhere else, can be opened to everybody: not what is on GitHub
+    /// already, not what somebody else made, and not what is a part of the phone.
     #[test]
     fn what_can_be_done_with_an_app() {
-        let knows = Knows { mine: own("tide,rounds\n", "fp.mine.drive=clock\nfp.mine.drive.out=3|0|0\nfp.mine.gone=-\nfp.mine.tide=wind\n"), installed: "tide\t12\tTide Table\npond\t40\tPond\n".into(), manifests: "@compass\n".into() };
-        assert_eq!(knows.mine, ["drive", "rounds", "tide"], "made here, or known to the App Store as one's own");
-        let can = |go, open| Can { go, open };
-        assert_eq!([knows.can("tide"), knows.can("pond"), knows.can("compass"), knows.can("settings"), knows.can("store")], [can(Some(Way::Deleted), true), can(Some(Way::Deleted), false), can(Some(Way::Off), false), can(None, false), can(None, false)]);
-        assert_eq!(own("error unset\n", "error\n"), Vec::<String>::new());
+        let known = "fp.mine.drive=clock\nfp.mine.drive.out=3|0|0\nfp.mine.gone=-\nfp.mine.tide=wind\nfp.mine.score=score\nfp.mine.score.open=yes\nfp.mine.late=clock\nfp.mine.late.open=-\n";
+        let row = |id: &str| format!("{id}\t12\t{id}\n");
+        let installed: String = ["tide", "pond", "drive", "score", "late", "rounds"].map(row).concat();
+        let knows = Knows { mine: own("tide,rounds,compass\n", known), given: given(known), installed, manifests: "@compass\n".into() };
+        assert_eq!(knows.mine, ["compass", "drive", "late", "rounds", "score", "tide"], "made here, or known to the App Store as one's own");
+        assert_eq!(knows.given, ["drive", "score"]);
+        let can = |name: &str| (knows.can(name).go, knows.can(name).open);
+        // (Violet changes what somebody downloaded as she changes one's own and what came with the phone)
+        assert!(["tide", "pond", "drive", "compass", "settings", "store"].iter().all(|n| knows.can(n).change));
+        assert!(!["agent", "osstore", "home"].iter().any(|n| knows.can(n).change) && !knows.can(&format!("{}weather", crate::edit::SUGGEST)).change);
+        let deleted = Some(Way::Deleted);
+        assert_eq!(["tide", "rounds", "late"].map(can), [(deleted, true); 3], "one's own, only here");
+        assert_eq!(["drive", "score"].map(can), [(deleted, false); 2], "one's own, on GitHub already");
+        assert_eq!(can("pond"), (deleted, false), "somebody else's");
+        assert_eq!(can("compass"), (Some(Way::Off), false), "a part of the phone, whatever a list says");
+        assert_eq!(["settings", "store", "recorder"].map(can), [(None, false); 3], "neither the one nor the other");
+        assert_eq!((own("error unset\n", "error\n"), given("error\n")), (Vec::new(), Vec::new()));
     }
 }

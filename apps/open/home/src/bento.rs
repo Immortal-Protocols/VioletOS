@@ -55,6 +55,7 @@ const S_APP_NAME: f32 = 58.0;
 const S_ROW_H: f32 = 64.0;
 const S_ROWS: usize = 5;
 const S_KEY_H: f32 = 63.0;
+pub const FOOT_ROOM: f32 = 92.0;
 pub const ASK: usize = usize::MAX - 7;
 pub const SEARCH: usize = usize::MAX - 6;
 /// The quiet key at the field's right end that empties it (search stays open).
@@ -76,17 +77,39 @@ pub struct Cell {
 }
 
 impl TileSize {
-    /// Columns of four and rows of one module (os/shell.js `SIZE`).
+    /// The next one, by a tap on a tile that is held (board.rs): whole, half, a quarter, and whole again.
+    pub fn next(self) -> TileSize {
+        match self {
+            TileSize::Full => TileSize::Half,
+            TileSize::Half => TileSize::Quarter,
+            TileSize::Quarter => TileSize::Full,
+        }
+    }
+    /// Columns of four and rows of one module. How wide a tile is, is all that is another: every one is two rows high, so names stand on one line and pictures on one, across all of a row. (The owner, 28 December: "add a button on
+    /// the app to chang the width of thaht card from full to hald or qaurter".)
     pub fn modules(self) -> (usize, usize) {
         match self {
             TileSize::Full => (4, 2),
             TileSize::Half => (2, 2),
-            TileSize::Quarter => (2, 1),
+            TileSize::Quarter => (1, 2),
         }
+    }
+    /// So wide (points).
+    pub fn wide(self) -> f32 {
+        STEP * self.modules().0 as f32 - layout::SEAM
+    }
+    /// The one of the three a tile pulled to `wide` (points) is nearest to.
+    pub fn nearest(wide: f32) -> TileSize {
+        let far = |size: &TileSize| (size.wide() - wide).abs();
+        [TileSize::Quarter, TileSize::Half, TileSize::Full].into_iter().min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(TileSize::Half)
     }
 }
 
 impl Cell {
+    /// Its inner side, the one a finger can pull (board.rs): the right one (1), and of one that ends at the glass's right edge the left one (-1).
+    pub fn inner(self) -> f32 {
+        if self.column >= 2 && self.column + self.width == 4 { -1.0 } else { 1.0 }
+    }
     /// Where the tile stands with Home scrolled by `scroll`: its place at rest moved up by the
     /// whole device pixels of the scroll. (Rounded together, `round(2y − 2s)`, a tie rounded
     /// another way than `2y − round(2s)` and a whole row of tiles stood a pixel off the rows
@@ -141,25 +164,17 @@ fn take(used: &mut Vec<[Option<usize>; 4]>, tile: Cell, i: usize) {
 /// down the page, and of the others seven in ten half the width and two rows high, the rest a
 /// quarter (in pairs, so the rows close). The design's (one full, a few halves) stays on the
 /// Mac, where its scenes are drawn. A tile the owner has sized keeps its size.
-#[allow(dead_code)]
-pub fn phone_size(_i: usize, _n: usize) -> TileSize {
-    TileSize::Half
-}
-
-/// All Home app tiles default to the middle `Half` (2×2) size.
-#[allow(dead_code)]
-pub fn default_size(_i: usize, _n: usize) -> TileSize {
-    TileSize::Half
-}
-
-/// All Home app tiles stay at the middle `Half` (2×2) size regardless of legacy size entries.
-pub fn size_of(_app: &App, _i: usize, _n: usize, _sizes: &HashMap<String, TileSize>) -> TileSize {
-    TileSize::Half
+pub fn size_of(app: &App, sizes: &HashMap<String, TileSize>) -> TileSize {
+    sizes.get(&app.name).copied().unwrap_or(TileSize::Half)
 }
 
 /// Pack tiles into the 4-column bento grid (or `4×1` index rows when `index == true`).
-/// Every non-index tile stays at the middle `Half` (`2×2`) size, with no widening on odd counts.
+/// A tile is half the glass wide (`2×2`) unless its owner has made it another width, and takes the first place that is wide enough: so what is narrow closes the rows.
 pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec<Cell> {
+    pack_from(apps, sizes, index, None)
+}
+/// The same, but the one of that name is in no row before that one.
+fn pack_from(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool, stays: Option<&(String, usize)>) -> Vec<Cell> {
     let mut used = Vec::new();
     let mut cells = Vec::with_capacity(apps.len());
     for (i, app) in apps.iter().enumerate() {
@@ -172,11 +187,12 @@ pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec
             });
             continue;
         }
-        let (width, height) = size_of(app, i, apps.len(), sizes).modules();
-        let tile = (0..)
+        let (width, height) = size_of(app, sizes).modules();
+        let first = stays.filter(|s| s.0 == app.name).map_or(0, |s| s.1);
+        let tile = (first..)
             .find_map(|row| {
                 (0..=4 - width)
-                    .step_by(2)
+                    .step_by(width.min(2))
                     .map(|column| Cell {
                         row,
                         column,
@@ -300,6 +316,8 @@ pub struct Home {
     pub layout: crate::edit::Layout,
     /// Its tiles can be moved (board.rs, which draws them then).
     pub editing: bool,
+    /// So much more room is under the last tiles while they can be moved: they can stand clear of what is at the foot then.
+    pub foot_room: f32,
     /// Draw Home without its tiles.
     pub bare: bool,
     pub index: bool,
@@ -338,6 +356,8 @@ pub struct Home {
     pub tried: Option<String>,
     /// Where the app that is being made stands among the tiles.
     making: Option<Cell>,
+    /// The tile whose side is in the hand, and the row it stays in as long as it is (board.rs `pulls`).
+    pub stays: Option<(String, usize)>,
     /// (9 Dec) How the agent's key moves (key.rs `Motion`): told what the agent does and each
     /// press; drawn as it stands at the frame's time.
     pub key_motion: crate::key::Motion,
@@ -351,6 +371,7 @@ impl Home {
             cells: Vec::new(),
             layout: crate::edit::Layout::load(),
             editing: false,
+            foot_room: FOOT_ROOM,
             bare: false,
             index: false,
             scroll: 0.0,
@@ -373,6 +394,7 @@ impl Home {
             come: None,
             tried: None,
             making: None,
+            stays: None,
             key_motion: Default::default(),
             tile_cache: RefCell::new(TileCache::default()),
         }
@@ -397,13 +419,11 @@ impl Home {
 
     #[allow(dead_code)]
     pub fn arrange(&mut self, apps: &[App]) {
-        self.layout.normalize_sizes();
         self.pack(apps);
         self.scroll = snap_within(self.scroll, self.max_scroll());
     }
 
     pub fn arrange_for(&mut self, apps: &[App], state: &State) {
-        self.layout.normalize_sizes();
         self.pack(apps);
         self.scroll = snap_within(self.scroll, self.max_scroll_for(state));
     }
@@ -413,36 +433,32 @@ impl Home {
     fn pack(&mut self, apps: &[App]) {
         if !crate::build::among() {
             self.making = None;
-            self.cells = pack(apps, &self.layout.sizes, self.index);
+            self.cells = pack_from(apps, &self.layout.sizes, self.index, self.stays.as_ref());
             return;
         }
         let at = usize::from(apps.first().is_some_and(|a| a.name == "missions"));
         let mut all = apps.to_vec();
         all.insert(at, App { name: String::from(".making"), title: String::new() });
-        self.cells = pack(&all, &self.layout.sizes, self.index);
+        self.cells = pack_from(&all, &self.layout.sizes, self.index, self.stays.as_ref());
         self.making = Some(self.cells.remove(at));
     }
 
-    /// Card sizing is locked to `TileSize::Half`.
-    #[allow(dead_code)]
-    pub fn next_size(&self, _i: usize) -> TileSize {
-        TileSize::Half
+    /// Whether (x, y) of tile `i` (points, from its upper left corner) is on its name.
+    pub fn on_name(&self, state: &State, i: usize, [x, y]: [f32; 2]) -> bool {
+        let (Some(cell), Some(app)) = (self.cells.get(i), state.apps.get(i)) else { return false };
+        let name = crate::edit::renamed(&app.name).unwrap_or_else(|| crate::ui::display_label(app).to_string());
+        crate::tile::on_name(&self.fonts, &name, cell.width, cell.rest().width() as f32 / fp::SCALE, [x, y])
     }
-
-    /// Card sizing is locked to `TileSize::Half`; any resize request normalizes sizes to `Half`
-    /// without reordering tiles.
-    #[allow(dead_code)]
-    pub fn resize_in_place(&mut self, apps: &[App], id: &str, _next: TileSize) {
-        self.layout.normalize_sizes();
-        if apps.iter().any(|a| a.name == id) {
-            self.layout.sizes.insert(id.to_string(), TileSize::Half);
+    /// How wide the tile of `id` is; and it is as wide as that from now on.
+    pub fn size(&self, id: &str) -> TileSize {
+        self.layout.sizes.get(id).copied().unwrap_or(TileSize::Half)
+    }
+    pub fn sized(&mut self, id: &str, size: TileSize) {
+        if size == TileSize::Half {
+            self.layout.sizes.remove(id);
+        } else {
+            self.layout.sizes.insert(id.to_string(), size);
         }
-    }
-
-    /// Corner resize is disabled while card sizes are locked to `Half`.
-    #[allow(dead_code)]
-    pub fn size_key(&self, _i: usize) -> Option<Rect> {
-        None
     }
     /// Home's foot (Rounds 21 and 22): the tiles run to the bottom edge of the glass, with no
     /// strip and no soft edge there; at the end the last row rests `safe-bottom + 16` above the
@@ -453,7 +469,7 @@ impl Home {
     }
 
     pub fn max_scroll(&self) -> f32 {
-        self.max_scroll_extra(crate::key::room().max(crate::sits::room()), 0.0)
+        self.max_scroll_extra(crate::key::room().max(crate::sits::room()).max(if self.editing { self.foot_room } else { 0.0 }), 0.0)
     }
 
     pub fn max_scroll_for(&self, state: &State) -> f32 {
@@ -461,7 +477,7 @@ impl Home {
             // Setup footer replaces the agent's key while visible; do not double-count `key::room()`.
             self.max_scroll_extra(0.0, Self::setup_clearance())
         } else {
-            self.max_scroll_extra(crate::key::room().max(crate::sits::room()), 0.0)
+            self.max_scroll()
         }
     }
 
@@ -491,8 +507,8 @@ impl Home {
     const SETUP_UNDER: f32 = 12.0; // (9 Dec, interactions.foot: 12 under, as at its sides)
     const SETUP_GAP: f32 = 12.0;
     pub const SETUP_FADE: f32 = 16.0;
-    /// In Studio the tiles go out of sight before it as far as before any foot of a page (faceplate/edges.rs).
-    const SETUP_SOFT: f32 = fp::edges::RUN;
+    /// In Studio the tiles go out of sight before it over so much: what stands there has the page's own ground.
+    const SETUP_SOFT: f32 = 20.0;
 
     /// Onboarding card bounds at the foot of Home (Faceplate logical grid -> px); in Studio the
     /// whole foot (its fade, the line and the key).
@@ -1401,7 +1417,7 @@ impl Home {
             } else if state.setup == crate::ui::Setup::Pair {
                 qr_mark(&mut sprite, left, top, mark, ink);
             } else {
-                wifi_mark(&mut sprite, left, top, mark, ink);
+                fp::line::wifi_in(&mut sprite, left, top, mark, ink, fp::line::Wifi::On(3));
             }
             self.fonts.label(&mut sprite, words, word, left + mark + 10.0, ky + (kh - words.line) / 2.0, ink);
             cache.setup = Some((setup_key, sprite));
@@ -1557,12 +1573,11 @@ impl Home {
                 Some(violet::top::Wish::StopTimer) => "Stop the timer".into(),
                 None => format!("Ask Violet: {}", self.query.trim()),
             };
-            let words = fp::parts::one_line_text(&self.fonts, key_style, &does, DECK - 48.0 - 38.0);
-            let tw = self.fonts.width(key_style, &words);
-            let left = x + (DECK - 28.0 - 10.0 - tw) / 2.0;
-            fp::ring::draw(canvas, left + 14.0, y + S_KEY_H / 2.0, 28.0, fp::ring::Mode::Hand, self.motion_ms / 1000.0, d.on_key);
+            let words = fp::parts::one_line_text(&self.fonts, key_style, &does, DECK - 48.0 - fp::ring::KEY_AHEAD);
+            let (ring, left) = fp::ring::in_key(x, DECK, self.fonts.width(key_style, &words));
+            fp::ring::draw_in_key(canvas, ring, y + S_KEY_H / 2.0, self.motion_ms / 1000.0, d.on_key);
             canvas.set_clip(visible.intersect(k.inset(fp::px(20.0))));
-            self.fonts.label(canvas, key_style, &words, left + 38.0, y + (S_KEY_H - 20.0) / 2.0, d.on_key);
+            self.fonts.label(canvas, key_style, &words, left, y + (S_KEY_H - 20.0) / 2.0, d.on_key);
             canvas.set_clip(visible);
         }
     }
@@ -1601,8 +1616,7 @@ impl Home {
             let frame = |ms: f64| crate::build::made_frame(ms - self.build_began);
             // (its dots stand where its letter would, and its sign under its name)
             let area = crate::build::picture_area(cell.rect(self.scroll), Some((cell.width, cell.height)));
-            let (dx, dy) = if cell.height == 1 { (0, 0) } else { self.moved(i, picture(&app.name)) };
-            let area = area.union(area.offset(dx, dy)).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
+            let area = self.picture_rect(i, picture(&app.name)).map_or(area, |own| area.union(own)).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
             return (frame(before) != frame(self.motion_ms) && !area.is_empty()).then_some(area);
         }
         let name = picture(&app.name);
@@ -1687,27 +1701,27 @@ impl Home {
         next
     }
 
-    /// How far the sign of tile `i` moves to stand under its name (tile.rs `optical`), device px.
-    fn moved(&self, i: usize, name: &str) -> (i32, i32) {
-        let (dx, dy) = self.cells.get(i).map_or((0.0, 0.0), |cell| crate::tile::optical(name, picture_side(cell)));
-        (fp::px(dx), fp::px(dy))
+    /// Where the picture of tile `i` begins in its box (tile.rs `stands`), device px.
+    fn sign_at(&self, i: usize, name: &str) -> (i32, i32) {
+        let Some(cell) = self.cells.get(i) else { return (0, 0) };
+        let r = cell.rest();
+        let (x, y) = crate::tile::stands(name, cell.width, picture_side(cell), r.width() as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
+        (fp::px(x), fp::px(y))
     }
 
     /// Where the film of tile `i`, `name` its picture, is drawn (not a row's: its picture is still).
-    fn film_area(&self, i: usize, name: &str) -> Option<Rect> {
+    pub fn film_area(&self, i: usize, name: &str) -> Option<Rect> {
         let cell = self.cells.get(i)?;
         if cell.height == 1 {
             // (a row's picture in a marker set, at its right, with the air its strokes take)
             return self.picture_rect(i, name);
         }
         let r = cell.rect(self.scroll);
-        let (dx, dy) = self.moved(i, name);
         // the picture's box where tile.rs puts it (Studio 24 in, else PAD_LG: 9 Dec, the top of
         // Missions' flag was left out of the area in Studio, its last frame standing there), and
         // round it the air the optical move or a stroke's torn edge may take
-        let (pad, side) = (fp::px(crate::tile::pad()), fp::px(picture_side(cell)));
-        let air = fp::px(space::S8);
-        let area = Rect::new(r.x0 + pad - air + dx, r.y1 - pad - side - air + dy, r.x0 + pad + side + air + dx, r.y1 - pad + air + dy)
+        let ((dx, dy), side, air) = (self.sign_at(i, name), fp::px(picture_side(cell)), fp::px(space::S8));
+        let area = Rect::new(r.x0 + dx - air, r.y0 + dy - air, r.x0 + dx + side + air, r.y0 + dy + side + air)
             .intersect(r)
             .intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
         (!area.is_empty()).then_some(area)
@@ -1717,14 +1731,14 @@ impl Home {
     /// that moves with a sound.
     pub fn picture_rect(&self, i: usize, name: &str) -> Option<Rect> {
         let cell = self.cells.get(i)?;
-        let (dx, dy) = self.moved(i, name);
-        let r = cell.rect(self.scroll);
-        let side = fp::px(picture_side(cell)) + 2 * fp::px(space::S4);
-        let pad = fp::px(crate::tile::pad()) - fp::px(space::S4);
+        let (r, air) = (cell.rect(self.scroll), fp::px(space::S4));
+        let side = fp::px(picture_side(cell)) + 2 * air;
         let area = if cell.height == 1 {
+            let pad = fp::px(crate::tile::pad()) - air;
             Rect::new(r.x1 - pad - side, r.y0, r.x1 - pad, r.y1)
         } else {
-            Rect::new(r.x0 + pad + dx, r.y1 - pad - side + dy, r.x0 + pad + side + dx, r.y1 - pad + dy)
+            let (x, y) = self.sign_at(i, name);
+            Rect::new(r.x0 + x - air, r.y0 + y - air, r.x0 + x - air + side, r.y0 + y - air + side)
         };
         let area = area.intersect(r).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
         (!area.is_empty()).then_some(area)
@@ -2054,28 +2068,23 @@ mod resize_tests {
         list
     }
 
+    /// Whole, half, a quarter, and whole again: the key on a tile goes to the next one, and the order stays what it was.
     #[test]
-    fn card_sizes_are_locked_to_half_and_resize_affordance_is_disabled() {
+    fn a_tile_goes_from_one_width_to_the_next() {
         let _look = violet::faceplate::look::hold_worn();
         let mut home = Home::new();
         home.layout = Default::default();
-        home.layout.sizes.insert("compass".into(), TileSize::Quarter);
-        home.layout.sizes.insert("notes".into(), TileSize::Full);
         let list = apps(&[]);
         home.arrange(&list);
-        assert_eq!(home.cells.len(), list.len());
-        assert!(home.cells.iter().all(|c| (c.width, c.height) == (2, 2)));
-        for i in 0..list.len() {
-            assert_eq!(home.size_key(i), None, "corner resize hit target must be disabled");
-            assert_eq!(home.next_size(i), TileSize::Half);
+        let at = list.iter().position(|a| a.name == "notes").unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(home.tile_rect(at).unwrap().width());
+            home.sized("notes", home.size("notes").next());
+            home.arrange(&list);
+            assert_eq!((home.cells.len(), home.cells[at].height, home.layout.order.len()), (list.len(), 2, 0));
         }
-        let order_before = home.layout.order.clone();
-        home.resize_in_place(&list, "compass", TileSize::Full);
-        home.resize_in_place(&list, "notes", TileSize::Quarter);
-        home.arrange(&list);
-        assert_eq!(home.layout.order, order_before);
-        assert!(home.cells.iter().all(|c| (c.width, c.height) == (2, 2)));
-        assert!(home.layout.sizes.values().all(|&s| s == TileSize::Half));
+        assert_eq!(seen, [332, 162, 672, 332], "a half, a quarter, the whole of it: 4 between two, as between all of them");
     }
 }
 
@@ -2197,29 +2206,27 @@ mod phone_tests {
         fp::look::wear(fp::look::Settings::default());
     }
 
+    /// No two tiles lie over each other and none stands outside, whatever their widths are; four quarters stand in one row, and what is narrow closes a row that something wide left open.
     #[test]
-    fn all_apps_pack_into_half_tiles_for_odd_and_even_counts() {
+    fn tiles_of_every_width_close_the_rows() {
         let _look = violet::faceplate::look::hold_worn();
-        for count in [1usize, 3, 4, 5, 7, 9, 11, 14] {
-            let apps: Vec<App> = (0..count)
-                .map(|i| App { name: format!("app{i}"), title: format!("App {i}") })
-                .collect();
-            let mut sizes = HashMap::new();
-            sizes.insert("app0".into(), TileSize::Full);
-            if count > 1 {
-                sizes.insert("app1".into(), TileSize::Quarter);
-            }
-            for i in 0..count {
-                assert_eq!(phone_size(i, count), TileSize::Half);
-                assert_eq!(default_size(i, count), TileSize::Half);
-                assert_eq!(size_of(&apps[i], i, count, &sizes), TileSize::Half);
-            }
-            let cells = pack(&apps, &sizes, false);
-            assert_eq!(cells.len(), count);
-            for (idx, c) in cells.iter().enumerate() {
-                assert_eq!((c.width, c.height), (2, 2), "count={count} idx={idx} got {c:?}");
-                assert_eq!(c.column, (idx % 2) * 2);
-                assert_eq!(c.row, (idx / 2) * 2);
+        let list = |n: usize| -> Vec<App> { (0..n).map(|i| App { name: format!("app{i}"), title: format!("App {i}") }).collect() };
+        let pack_of = |all: &[TileSize]| {
+            let sizes = all.iter().enumerate().map(|(i, s)| (format!("app{i}"), *s)).collect();
+            pack(&list(all.len()), &sizes, false).into_iter().map(|c| (c.column, c.row, c.width)).collect::<Vec<_>>()
+        };
+        use TileSize::{Full as F, Half as H, Quarter as Q};
+        assert_eq!(pack(&list(5), &HashMap::new(), false).iter().map(|c| (c.column, c.row, c.width)).collect::<Vec<_>>(), pack_of(&[H; 5]), "a tile nobody has touched is a half");
+        assert_eq!(pack_of(&[Q, Q, Q, Q, Q]), [(0, 0, 1), (1, 0, 1), (2, 0, 1), (3, 0, 1), (0, 2, 1)]);
+        assert_eq!(pack_of(&[H, F, Q, H, Q]), [(0, 0, 2), (0, 2, 4), (2, 0, 1), (0, 4, 2), (3, 0, 1)]);
+        assert_eq!(pack_of(&[Q, H, H]), [(0, 0, 1), (2, 0, 2), (0, 2, 2)], "a half begins at one of two places");
+        // every row of six tiles there can be
+        for mut n in 0..3usize.pow(6) {
+            let all: Vec<TileSize> = (0..6).map(|_| { let s = [F, H, Q][n % 3]; n /= 3; s }).collect();
+            let mut used = std::collections::HashSet::new();
+            for (column, row, width) in pack_of(&all) {
+                assert!(column + width <= 4 && row % 2 == 0, "{all:?}");
+                assert!((column..column + width).all(|c| used.insert((c, row))), "{all:?}: one over another");
             }
         }
     }
@@ -2421,26 +2428,6 @@ fn stroke(canvas: &mut Canvas, x: f32, y: f32, side: f32, ink: u32, segs: &[((f3
     for &((x0, y0), (x1, y1)) in segs {
         canvas.line(x * fp::SCALE + x0 * k, y * fp::SCALE + y0 * k, x * fp::SCALE + x1 * k, y * fp::SCALE + y1 * k, w, ink);
     }
-}
-
-/// The Wi-Fi picture (`firstRun.wifiPath`): three arcs over a point, each an arc of a circle
-/// through its two ends (`a r r 0 0 1`), drawn as short segments.
-fn wifi_mark(canvas: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
-    let mut segs = Vec::new();
-    for (x0, y0, r, chord) in [(3.0f32, 9.0f32, 13.0f32, 18.0f32), (6.0, 12.5, 8.5, 12.0), (9.0, 16.0, 4.0, 6.0)] {
-        let (cx, cy) = (x0 + chord / 2.0, y0 + (r * r - chord * chord / 4.0).sqrt());
-        let (a0, a1) = ((y0 - cy).atan2(x0 - cx), (y0 - cy).atan2(x0 + chord - cx));
-        let n = 16;
-        let at = |i: usize| {
-            let a = a0 + (a1 - a0) * i as f32 / n as f32;
-            (cx + r * a.cos(), cy + r * a.sin())
-        };
-        for i in 0..n {
-            segs.push((at(i), at(i + 1)));
-        }
-    }
-    segs.push(((12.0, 19.5), (12.01, 19.5)));
-    stroke(canvas, x, y, side, ink, &segs);
 }
 
 /// The QR picture (`firstRun.pairPath`): three squares of 6, two of 2 and a dash.

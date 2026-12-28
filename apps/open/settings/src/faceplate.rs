@@ -76,6 +76,8 @@ pub enum Action {
     Passcode(&'static str),
     PowerOff,
     Restart,
+    /// The keyboard forgets what it has learned, in every application.
+    ForgetWords,
     /// The agent, at one of its places: "pair", "mac", "model".
     AgentAt(&'static str),
     /// Another model is to answer: its id.
@@ -224,6 +226,8 @@ enum Act {
     RestoreHome(usize),
     AskDeleteAll,
     AskPowerOff,
+    /// (Studio) Ask first: what the keyboard has learned goes.
+    AskForgetWords,
     /// "Build one": the agent is asked for an application.
     Build,
     /// (Studio) Build with Violet on the page of a part of Settings not built yet.
@@ -3067,7 +3071,7 @@ impl Menu {
                 }
             }
             // (Studio's alone: rooms.rs)
-            Act::Night(_) | Act::NightWhen(_) | Act::BuildPart(_) | Act::AskRestart | Act::AgentAt(_) | Act::Model(_) | Act::AllDay(_) | Act::Goto(..) | Act::GotoIn(..) | Act::About(..) | Act::Pin(_)
+            Act::Night(_) | Act::NightWhen(_) | Act::BuildPart(_) | Act::AskRestart | Act::AskForgetWords | Act::AgentAt(_) | Act::Model(_) | Act::AllDay(_) | Act::Goto(..) | Act::GotoIn(..) | Act::About(..) | Act::Pin(_)
             | Act::AskCity | Act::Install | Act::Online | Act::OnHome(..) | Act::Start(_) | Act::StartApp(_) => None,
         }
     }
@@ -3988,7 +3992,7 @@ mod tests {
         menu.typing = true;
         let (ky, kh) = menu.add_key();
         let kb = H - violet::keyboard::HEIGHT;
-        assert!((kb - (ky + kh) - 8.0).abs() < 0.5, "8 over the keyboard: {}", kb - (ky + kh));
+        assert!((kb - (ky + kh) - 12.0).abs() < 0.5, "12 over the keyboard: {}", kb - (ky + kh));
         menu.search = "wi".into();
         assert!(!menu.adding(&st), "something found: no key");
     }

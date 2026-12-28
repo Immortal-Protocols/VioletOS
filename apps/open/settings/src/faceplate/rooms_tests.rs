@@ -399,7 +399,8 @@ fn what_cannot_be_taken_back_asks_first() {
     calm(false);
     let st = Status { vpn: "routing".into(), ..full() };
     type Case = (&'static str, fn(&Act) -> bool, Action);
-    let cases: [Case; 5] = [
+    let cases: [Case; 6] = [
+        ("about", |a| *a == Act::AskForgetWords, Action::ForgetWords),
         ("about", |a| *a == Act::AskRestart, Action::Restart),
         ("about", |a| *a == Act::AskPowerOff, Action::PowerOff),
         ("mac", |a| *a == Act::AskUnpairAgent, Action::UnpairAgent),
@@ -618,7 +619,7 @@ fn the_search_and_its_keyboard_are_one_thing_all_the_way() {
         rooms.find.city = city;
         let mut cv = Canvas::new(violet::W, violet::H);
         // (a city's field is not there at all once its keys have gone)
-        let rests = if city { 800.0 + OVER } else { s::FOOT_Y };
+        let rests = if city { 800.0 + RIDES } else { s::FOOT_Y };
         let place = |rooms: &Rooms| if rooms.find.keys_seen() || !city { rooms.field_y() } else { rests };
         let (mut was, mut went) = (rests, 0.0f32);
         violet::frame::stands_at(Some(now));
@@ -630,12 +631,12 @@ fn the_search_and_its_keyboard_are_one_thing_all_the_way() {
                 rooms.tick(&st);
                 rooms.draw(&mut cv, &st, &fonts);
                 let y = place(&rooms);
-                assert!(!rooms.find.keys_seen() || rooms.find.keys.top() - y == OVER + s::FOOT_H, "{city} {up} {k}: {y}");
+                assert!(!rooms.find.keys_seen() || rooms.find.keys.top() - y == RIDES + s::FOOT_H, "{city} {up} {k}: {y}");
                 // (from rest it sets off by a small step, it does not wait for the keys and jump to them; and sent the other way it goes on, slower, and turns: no picture goes by much more or less than the one before)
                 assert!((y - was - went).abs() <= 16.0, "{city} {up} {k}: by {went}, and then from {was} to {y}");
                 (was, went) = (y, y - was);
             }
-            let there = if up { 800.0 - violet::keyboard::HEIGHT - OVER - s::FOOT_H } else { rests };
+            let there = if up { 800.0 - violet::keyboard::HEIGHT - RIDES - s::FOOT_H } else { rests };
             assert!(pictures < 40 || !rooms.find.keys.moving() && (was - there).abs() < 0.01, "{city} {up}: {was} {there}");
         }
     }

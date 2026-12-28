@@ -115,6 +115,8 @@ pub enum Sign {
     Bin,
     Undo,
     Check,
+    /// The pen Violet at the thumb has for the same (topedge/src/signs.rs).
+    Pen,
 }
 /// How large it is over a word, how thick its line; how far over the middle it begins, and how far under it the word's line.
 const SIGN: f32 = 22.0;
@@ -144,6 +146,17 @@ fn lines(sign: Sign) -> Vec<Vec<(f32, f32)>> {
         }
         Sign::Undo => vec![vec![(4.5, 5.0), (4.5, 10.0), (9.5, 10.0)], arc((12.06, 13.56), 8.0, 206.5, 526.0).collect()],
         Sign::Check => vec![vec![(5.2, 12.6), (9.9, 17.2), (18.8, 7.4)]],
+        Sign::Pen => {
+            // along its own length, its point to the left and down
+            let turned = |run: Vec<(f32, f32)>| run.into_iter().map(|(a, b)| (12.0 + (a + b) * std::f32::consts::FRAC_1_SQRT_2, 12.0 + (b - a) * std::f32::consts::FRAC_1_SQRT_2)).collect::<Vec<_>>();
+            let mut body = vec![(-9.9, 0.7), (-6.1, 3.2)];
+            body.extend(arc((-5.6, 2.5), 0.9, 124.0, 90.0));
+            body.extend(arc((7.4, 2.5), 0.9, 90.0, 0.0));
+            body.extend(arc((7.4, -2.5), 0.9, 0.0, -90.0));
+            body.extend(arc((-5.6, -2.5), 0.9, -90.0, -124.0));
+            body.extend(arc((-9.4, 0.0), 0.9, -124.0, -236.0));
+            vec![turned(body), turned(vec![(4.0, -3.4), (4.0, 3.4)])]
+        }
     }
 }
 /// It in white, `side` across from (x, y) on (points).
@@ -217,7 +230,7 @@ mod tests {
     /// Every sign has its middle where it stands, is as heavy as the others, and none is cut. (SIGNS_SHOT=FILE writes them large.)
     #[test]
     fn the_signs_are_of_one_hand() {
-        const ALL: [Sign; 4] = [Sign::Code, Sign::Bin, Sign::Undo, Sign::Check];
+        const ALL: [Sign; 5] = [Sign::Code, Sign::Bin, Sign::Undo, Sign::Check, Sign::Pen];
         let mut sheet = Canvas::new(ALL.len() * 220, 220);
         sheet.fill(sheet.bounds(), dark::BLACK);
         for (i, sign) in ALL.into_iter().enumerate() {

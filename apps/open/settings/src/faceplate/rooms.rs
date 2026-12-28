@@ -32,6 +32,8 @@ const AWAY: f32 = 292.0;
 const OPEN_W: f32 = 336.0;
 /// What was found stands so far over the field, and never higher than this.
 const OVER: f32 = s::APART;
+/// And the field so far over the keyboard's tray: as far as over the glass's foot, so both go one way.
+const RIDES: f32 = 800.0 - s::FOOT_Y - s::FOOT_H;
 const HIGHEST: f32 = 44.0;
 /// The last thing of the first page ends so far over the foot.
 const LAST: f32 = 24.0;
@@ -169,7 +171,7 @@ impl Rooms {
     /// The top of the field: at the foot, or over the keyboard (which brings the city's along).
     fn field_y(&self) -> f32 {
         // (it stands on the keys, and they go as far as it does: `search`)
-        self.find.keys_top() - OVER - s::FOOT_H
+        self.find.keys_top() - RIDES - s::FOOT_H
     }
     /// What was found, its end over the field; None: nothing is asked.
     fn results(&self, st: &Status) -> Option<Sheet<Act>> {
@@ -296,7 +298,7 @@ impl Rooms {
             if !self.find.keys.moving() {
                 let keys = Keyboard::with_action(if self.find.city { "done" } else { "search" }).leading();
                 // (the field rests at the page's foot, and goes up with them; a city's comes up from under the glass with them)
-                self.find.keys = if self.find.city { keys.carrying(OVER + s::FOOT_H) } else { keys.travels(s::FOOT_Y + s::FOOT_H + OVER - (800.0 - keyboard::HEIGHT)) };
+                self.find.keys = if self.find.city { keys.carrying(RIDES + s::FOOT_H) } else { keys.travels(keyboard::FOOT_WAY) };
             }
             self.find.field.clear();
             self.find.keys.show();
@@ -604,6 +606,10 @@ impl Rooms {
                 self.ask("Restart?", "It takes about a minute.", "Restart", Action::Restart);
                 None
             }
+            Act::AskForgetWords => {
+                self.ask("Forget learned words?", "The names and words the keyboard has picked up from you go.", "Forget", Action::ForgetWords);
+                None
+            }
             Act::AskPowerOff => {
                 self.ask("Power off?", "The side key turns it on again.", "Power off", Action::PowerOff);
                 None
@@ -850,7 +856,7 @@ impl Find {
         (self.on || self.keys.moving()) && self.keys.in_view()
     }
     fn keys_top(&self) -> f32 {
-        if self.keys_seen() { self.keys.top() } else { s::FOOT_Y + s::FOOT_H + OVER }
+        if self.keys_seen() { self.keys.top() } else { 800.0 }
     }
 }
 

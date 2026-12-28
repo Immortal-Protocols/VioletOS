@@ -534,6 +534,13 @@ impl App {
                 }
                 self.refresh();
             }
+            Action::ForgetWords => {
+                // (each application keeps its own words, and drops what it learned under another number: violet/src/keyboard/learned.rs)
+                let number: u32 = violet::sys("get fp.forgot").trim().parse().unwrap_or(0);
+                if violet::sys(&format!("set fp.forgot {}", number.wrapping_add(1))).trim() != "ok" {
+                    self.menu.tell("Could not forget them", "Try again in a moment");
+                }
+            }
             Action::Restart => {
                 let answer = violet::sys("power reboot");
                 println!("settings: restart -> {answer}");

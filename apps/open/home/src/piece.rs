@@ -162,6 +162,44 @@ impl Look {
         }
     }
 
+    /// On its way from as wide as `was` to as wide as this: `w` pixels now, its left upper corner at (x, y). Its sides go, its corners stay as round as they are, and `k` (0 to 1) of the way what stood on it has gone, and then what stands
+    /// there comes: what has the same place on both does not change at all, and nothing is ever seen twice.
+    pub fn widens(&self, was: &Look, k: f32, out: &mut Canvas, [x, y, w]: [i32; 3], tone: Tone, area: Rect) {
+        let on = Rect::new(x, y, x + w, y + self.shape.h as i32).intersect(area).intersect(out.bounds());
+        // (the corners of the narrower one: they are the same on both, and the straight line between them is as long as it has to be)
+        let ends = if was.shape.w < self.shape.w { &was.shape } else { &self.shape };
+        let part = |from: f32, to: f32| (violet::faceplate::branch::smooth(from, to, k) * 256.0).round() as u32;
+        let (goes, comes, half) = (part(0.0, 0.45), part(0.5, 1.0), (ends.w as i32 / 2).min(w / 2));
+        for py in on.y0..on.y1 {
+            let r = (py - y) as usize;
+            let row = &mut out.px[py as usize * out.w..][..out.w];
+            let much = &ends.much[r * ends.w..(r + 1) * ends.w];
+            let of = |look: &Look| {
+                let (from, to) = look.print[r.min(look.print.len() - 1)];
+                (from.min(w), to.min(w), look.shape.w)
+            };
+            let ((a0, a1, aw), (b0, b1, bw)) = (of(was), of(self));
+            // (a row that is the same on both is what it is)
+            let same = (a0, a1) == (b0, b1) && was.cv.px[r * aw + a0 as usize..r * aw + a1 as usize] == self.cv.px[r * bw + b0 as usize..r * bw + b1 as usize];
+            let printed = |from: i32, to: i32, c: i32| c >= from && c < to;
+            for px in on.x0..on.x1 {
+                let c = px - x;
+                let m = u32::from(much[if c < half { c } else if c >= w - half { ends.w as i32 - (w - c) } else { half } as usize]);
+                if m == 0 {
+                    continue;
+                }
+                let mut own = self.plate;
+                let (in_a, in_b) = (printed(a0, a1, c), printed(b0, b1, c));
+                if in_a || in_b {
+                    let (a, b) = (if in_a { was.cv.px[r * aw + c as usize] } else { was.plate }, if in_b { self.cv.px[r * bw + c as usize] } else { self.plate });
+                    own = if same { a } else if comes > 0 { mix_w(self.plate, b, comes) | 0xFF00_0000 } else { mix_w(a, self.plate, goes) | 0xFF00_0000 };
+                }
+                let own = tone.of(own);
+                row[px as usize] = if m == 255 { own } else { mix_w(row[px as usize], own, (m * 257 + 128) >> 8) };
+            }
+        }
+    }
+
     /// It stands on whole pixels, at its own size: it is what it is.
     fn put(&self, out: &mut Canvas, x: i32, y: i32, on: Rect) {
         let w = self.shape.w;

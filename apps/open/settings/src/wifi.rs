@@ -270,7 +270,7 @@ impl App {
             touch: None,
             pressed: None,
             presses: violet::faceplate::parts::Presses::default(),
-            keyboard: Keyboard::default().without_emoji(),
+            keyboard: Keyboard::default().without_emoji().without_words(),
             field: Default::default(),
             held_back: None,
             off: paused(),
@@ -460,7 +460,7 @@ impl App {
 
     /// The keyboard of a page one types on: in Studio it stands there as the page comes, and its last key joins.
     fn keys() -> Keyboard {
-        if studio::on() { Keyboard::with_action("join").without_emoji() } else { Keyboard::default().without_emoji() }
+        if studio::on() { Keyboard::with_action("join").without_emoji().without_words() } else { Keyboard::default().without_emoji().without_words() }
     }
 
     /// The Enterprise page, filled in from `form` (a failed attempt) or empty.
@@ -1216,7 +1216,7 @@ mod preview {
             net(12, "Cafe 2", 11, Security::Wpa2Wpa3),
             net(13, "Old router", 6, Security::Other),
         ];
-        let kb = Keyboard::default().without_emoji();
+        let kb = Keyboard::default().without_emoji().without_words();
         let presses = violet::faceplate::parts::Presses::default();
         let joined = wifi::State {
             connected: 7, ssid: b"LouieDog".to_vec(), channel: 149, rssi: Some(-52), ip: "192.168.100.123/24".into(), router: "192.168.100.254".into(),

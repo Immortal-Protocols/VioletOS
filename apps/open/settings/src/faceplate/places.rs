@@ -752,6 +752,8 @@ fn system(st: &Status) -> Vec<P> {
     let clock = pages::time_in(st, st.city).map_or_else(String::new, |t| format!(", {}", t.0));
     out.extend([
         leads(title(Page::Time), format!("{}{clock}", CITIES[st.city.min(CITIES.len() - 1)]), Act::Open(Page::Time)),
+        // (names and words the keyboard has picked up from whoever writes here: violet/src/keyboard/learned.rs)
+        does("Forget learned words", Act::AskForgetWords),
         Piece::Gap,
         Piece::Keys([("Restart".into(), Act::AskRestart), ("Power off".into(), Act::AskPowerOff)]),
     ]);
@@ -855,6 +857,7 @@ const WORDS: &[(&str, &str)] = &[
     ("Date and time", "clock hour zone city"),
     ("City", "clock zone time where"),
     ("24-hour time", "clock twelve"),
+    ("Forget learned words", "keyboard typing autocorrect correction suggestions dictionary reset"),
     ("Restart", "reboot power turn off"),
     ("Power off", "shut down turn off switch"),
     ("For developers", "kernel sel4 temperature current signal sensor address channel relay board debug"),

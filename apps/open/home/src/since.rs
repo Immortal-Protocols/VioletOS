@@ -89,6 +89,10 @@ impl<U: FnMut() -> Option<Banner>> Phone for Runtime<U> {
         violet::sys(line)
     }
     fn file(&mut self, path: &str) -> Option<String> {
+        #[cfg(test)]
+        if let Some(all) = crate::phone::catalogue().filter(|_| path == "/apps/.home") {
+            return Some(all);
+        }
         std::fs::read_to_string(path).ok()
     }
     fn layout(&mut self) -> Option<Kept> {

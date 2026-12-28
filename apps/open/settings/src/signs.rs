@@ -5,7 +5,7 @@
 //! (`violet::shop::parts::boils`): six steps a second, for two seconds after it came up, and then they stand. On the pages over it they stand: a page that comes from the side would seem to
 //! shift as it comes to rest. With an icon set of the OS Store on the phone they are that set's.
 use violet::{
-    faceplate::{sets, SCALE},
+    faceplate::{line, sets, SCALE},
     shop::parts::boils,
     Canvas, Color,
 };
@@ -47,7 +47,16 @@ type Films = std::sync::OnceLock<Vec<Film>>;
 /// The sign `name` with its left top at (x, y), `t` seconds after its page came up. False: there is none of that name.
 pub fn draw(cv: &mut Canvas, name: &str, x: f32, y: f32, t: f64, ink: Color) -> bool {
     static ROWS: Films = Films::new();
-    worn(cv, name, x, y, SIDE, t, ink) || draw_of(ROWS.get_or_init(|| films(include_bytes!("../signs-68.bin"))), cv, name, x, y, t, ink)
+    if worn(cv, name, x, y, SIDE, t, ink) {
+        return true;
+    }
+    if name == "wifi" {
+        // (the phone's one drawing of it, as in the line at the top: 28 December, the owner, "our wifi icon looks bad". It stands still)
+        let side = 32.0;
+        line::wifi_in(cv, x + (SIDE - side) / 2.0, y + (SIDE - side) / 2.0, side, ink, line::Wifi::On(3));
+        return true;
+    }
+    draw_of(ROWS.get_or_init(|| films(include_bytes!("../signs-68.bin"))), cv, name, x, y, t, ink)
 }
 /// The same large, of which there is the finger alone.
 pub fn draw_large(cv: &mut Canvas, x: f32, y: f32, t: f64, ink: Color) {
@@ -84,6 +93,10 @@ mod tests {
             };
             let (a, b) = (shot(0.0), shot(0.2));
             assert!(a.iter().filter(|p| **p & 0xff > 0x80).count() > 150, "{name} is drawn");
+            if name == "wifi" {
+                assert!(a == b, "it is the line's own sign, and stands");
+                continue;
+            }
             assert!(a != b, "{name} moves");
             assert_eq!(b, shot(0.32), "{name}: six steps a second");
             assert_eq!(a, shot(0.55), "{name}: and is where it was");

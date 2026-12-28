@@ -22,9 +22,8 @@ use std::cell::{Cell, RefCell};
 use violet::faceplate::{self as fp, building::{Build, Stage}, dark, initial, interactions::building, made::{self, Form, Made, Moves, What}, marks, tokens::layout, Typography};
 use violet::{Canvas, Color, Rect};
 
-/// The tile's height, its corner, the line's (`interactions.building`, os/looks.css).
+/// The tile's height and the line's (`interactions.building`, os/looks.css); its corner is that of all of Home's tiles.
 pub const HEIGHT: f32 = building::HEIGHT;
-const RADIUS: f32 = 23.0;
 const LINE: f32 = building::LINE;
 /// Inside the tile (os/looks.css: padding 0 24 0 20, the picture 48, a gap of 16; the line 20 in,
 /// 12 over the foot)
@@ -48,10 +47,10 @@ const AIR: f32 = 6.0;
 const PANEL: f64 = 1000.0 / 60.0;
 /// So far on it has begun before Home saw it (nobody was at Home then): it stands there.
 const BEGUN: f32 = 0.15;
-/// The box the flower grows in, in a tile and in a row. In a tile its foot stands where the foot of a sign does, and its outermost petal as far in as a sign: that far it is from the middle of the
-/// box, of its side.
+/// The box a flower is made in, in a tile and in a row. In a tile its foot stands where the foot of a sign does, and its outermost petal as far in as a sign (`made::flower_reaches`).
 const GROWS: (f32, f32) = (60.0, 38.0);
-const REACH: (f32, f32) = (0.38, 0.485);
+/// And her ring, as large as a sign, and what one sees of it that far from its middle; it is what stands there unless a flower was put on.
+const ROUND: (f32, f32) = (54.0, 0.385);
 /// Once it is closed the outline goes in this time, and a moment after it began to the sign begins to draw itself (ms).
 const RING_GOES: f64 = 190.0;
 const SIGN_BEGINS: f64 = 70.0;
@@ -192,7 +191,7 @@ pub fn draw(canvas: &mut Canvas, f: &Typography, build: &Build, r: Rect, visible
         return;
     }
     canvas.set_clip(clip);
-    canvas.round_rect(r, RADIUS * fp::SCALE, if pressed { PRESSED } else { BLACK });
+    canvas.round_rect(r, fp::look().corner.tile * fp::SCALE, if pressed { PRESSED } else { BLACK });
     let (x0, y0) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE);
     let width = r.width() as f32 / fp::SCALE;
     let (px, py, side) = PICTURE;
@@ -218,7 +217,10 @@ pub fn draw(canvas: &mut Canvas, f: &Typography, build: &Build, r: Rect, visible
 fn place(r: Rect, dims: (usize, usize)) -> (f32, f32, f32) {
     let (x0, y0, x1, h) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.x1 as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
     let (pad, side) = (crate::tile::pad(), crate::tile::picture_side(dims.0, dims.1));
-    if dims.1 == 1 { (x1 - pad - side, y0 + ((h - side) / 2.0).round(), side) } else { (x0 + pad, y0 + h - pad - side, side) }
+    if dims.1 == 1 {
+        return (x1 - pad - side, y0 + ((h - side) / 2.0).round(), side);
+    }
+    (if crate::tile::narrow(dims.0) { (x0 + x1 - side) / 2.0 } else { x0 + pad }, y0 + h - pad - side, side)
 }
 
 /// What is made for `build` as it is at `ms`: as many pictures further as have passed, and another app's begins anew.
@@ -245,19 +247,33 @@ fn made(build: &Build, side: f32, ms: f64, draw: impl FnOnce(&Made)) {
         draw(&m.is);
     });
 }
+/// (for tests: the top edge says what is built, and a build has a tile of its own)
+#[cfg(test)]
+pub fn at_the_edge(is: bool) {
+    EDGE.with(|e| e.set(is));
+}
+/// (for tests: the work is done, and has been for `ms`)
+#[cfg(test)]
+pub fn is_done(now: f64, ms: f64) {
+    MADE.with_borrow_mut(|m| if let Some(m) = m {
+        (0..=(ms / 20.0) as usize).for_each(|_| m.is.step(1.0, made::Stands::Done, 0.02));
+        m.at = now;
+    });
+}
 impl Making {
     fn step(&mut self, share: f32, stands: made::Stands, ms: f64) {
         self.is.step(share, stands, ((ms - self.at) / 1000.0).max(0.0) as f32);
         self.at = ms;
     }
 }
-/// Where the middle of what is made is, and the box it is drawn in: in a tile the flower stands where a sign does, under the name and over the foot, as far in as both.
+/// Where the middle of what is made is, and the box it is drawn in: in a tile it stands where a sign does, under the name and over the foot, as far in as both.
 fn stands_at(r: Rect, dims: (usize, usize)) -> ((f32, f32), f32) {
     let (x, y, side) = place(r, dims);
     if dims.1 == 1 {
         return ((x + side / 2.0, y + side / 2.0), GROWS.1);
     }
-    ((fp::snap(x + GROWS.0 * REACH.0), fp::snap(y + side - GROWS.0 * REACH.1)), GROWS.0)
+    let (wide, reach) = if made::flower() { (GROWS.0, made::flower_reaches()) } else { (ROUND.0, (ROUND.1, ROUND.1)) };
+    ((fp::snap(x + wide * reach.0), fp::snap(y + side - wide * reach.1)), wide)
 }
 
 /// The app of this name is on this phone, and it was made here: the flower is whole in its own tile, and goes for its sign.
@@ -433,7 +449,12 @@ mod tests {
                     last = next;
                 }
                 assert_eq!(far, 0, "{appearance} {dims:?}: all that moves is where Home draws it anew");
-                assert!(line(&last) > first + 250, "{appearance} {dims:?}: nine tenths of it are there: {first} and then {}", line(&last));
+                assert!(line(&last) > first + 200, "{appearance} {dims:?}: nine tenths of it are there: {first} and then {}", line(&last));
+                if let Ok(dir) = std::env::var("HOME_MAKING") {
+                    let mut out = format!("P6\n720 480\n255\n").into_bytes();
+                    out.extend(last.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                    std::fs::write(format!("{dir}/making-{appearance}-{}.ppm", dims.0), out).unwrap();
+                }
                 let later = at(90, Stage::Building, PANEL * 899.0 + 400.0);
                 assert!(later.px.iter().zip(last.px.iter()).any(|(a, b)| a != b), "it never stands still");
                 assert!(next(&Build { title: "Tea timer that rings twice".into(), stage: Stage::Building, share: Some(90) }, 0.0).is_some_and(|ms| ms <= 40.0));
