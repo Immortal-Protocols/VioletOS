@@ -59,6 +59,22 @@ impl Outcome {
     }
 }
 
+impl Outcome {
+    /// The answer in a few words, for the row or the box that asked. None: nobody asked, or it is still being found out.
+    pub fn says(&self) -> Option<String> {
+        if self.running || !self.started {
+            return None;
+        }
+        let trip = if let Step::Took(ms) = self.trip { format!(", {ms} ms") } else { String::new() };
+        Some(match (self.figure(), self.names) {
+            (Some((value, unit)), _) if self.down.is_some() => format!("{value} {unit}{trip}"),
+            (Some((value, unit)), _) => format!("A page took {value} {unit}"),
+            (None, Step::Failed) => "No internet".into(),
+            _ => "No answer".into(),
+        })
+    }
+}
+
 /// The test of the page: one at a time, its findings shared with the thread that runs it.
 #[derive(Default)]
 pub struct Test {

@@ -1,16 +1,13 @@
-//! Edit mode's tremble, as the reference has it (os/os.css `os-tremble`): every tile turns
-//! from −0.7° to 0.7° and back, 0.14 s each way on `ease-in-out`, the tile with index `i`
-//! 0.037 s × i ahead of the first. The whole tile turns about its middle: its plate, its
-//! name, its picture and its key.
+//! How the tiles turn while they can be moved: on Home (board.rs) and in the Arcade, which takes this file in as it is and draws its own with `compose_with`.
 //!
-//! Home is drawn once without the movement (`flat`); each frame turns every tile's part of
-//! it on its own middle (bilinear), the ground between them as it is. The tiles stand on the
-//! ground, so what a tile's turn uncovers is ground.
+//! The owner, 27 December: "hold long and then all widgets wiggling". Every tile turns by 0.7 of a degree to and fro about its middle, 2.6 times a second, each in its own time and soft where it turns back. (Until version
+//! 22 all of them did it three and a half times a second in one rhythm, which was a shiver.)
 use violet::{Canvas, Rect};
 
-/// How far a tile turns either way, in degrees, and the time of one way.
+/// How far a tile turns either way, in degrees; and how often a second it goes to and fro.
 const TURN: f64 = 0.7;
-const WAY_S: f64 = 0.14;
+const A_SECOND: f64 = 2.6;
+/// The Arcade's before Studio: how far each tile is ahead of the one before it.
 const STAGGER_S: f64 = 0.037;
 /// The room round a tile its corners may turn into (device pixels).
 const ROOM: i32 = 4;
@@ -32,13 +29,14 @@ fn ease_in_out(x: f64) -> f64 {
     by((lo + hi) / 2.0)
 }
 
-/// The turn of tile `i` at `t_ms` after the trembling began, in radians.
+/// The turn of tile `i` at `t_ms` after it began, in radians. (No two have quite the same time, and those side by side begin far from each other.)
 pub fn angle(i: usize, t_ms: f64) -> f64 {
-    turn(i, t_ms, WAY_S, false)
+    let own = 1.0 + 0.05 * (i as f64 * 2.4).sin();
+    (TURN * ((A_SECOND * own * t_ms / 1000.0 + i as f64 * 0.618_034) * std::f64::consts::TAU).sin()).to_radians()
 }
 
-/// The turn of tile `i` at `t_ms` when one way takes `way_s`; `reverse` is CSS
-/// `alternate-reverse`, the first way from 0.7° to −0.7° (the Arcade's every second tile).
+/// The turn of tile `i` at `t_ms` in the Arcade before Studio, when one way takes `way_s`; `reverse` is CSS
+/// `alternate-reverse`, the first way from 0.7° to −0.7° (its every second tile).
 pub fn turn(i: usize, t_ms: f64, way_s: f64, reverse: bool) -> f64 {
     let t = t_ms / 1000.0 + STAGGER_S * i as f64;
     let ways = t / way_s;
@@ -50,37 +48,6 @@ pub fn turn(i: usize, t_ms: f64, way_s: f64, reverse: bool) -> f64 {
     (-TURN + 2.0 * TURN * ease_in_out(k)).to_radians()
 }
 
-/// Draw into `out` the area `area` of `flat` with every tile of `tiles` turned by its angle
-/// (Home's: `angle(i, t_ms)`).
-#[allow(dead_code)]
-pub fn compose(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, t_ms: f64, ground: u32) {
-    // (10 Dec: a frame every 25 ms on the phone, all of it this) the rows in three bands, two of them
-    // on threads of their own: the runtime runs the app in front's other threads on the two big cores
-    // beside its own (runtime sys.rs `tier_thread`). Each band writes only its own rows of `out` and
-    // reads `flat`, which nothing writes meanwhile.
-    const BANDS: i32 = 3;
-    let h = area.height();
-    if h < 3 * 64 || out.w != flat.w || out.h != flat.h {
-        return compose_with(out, flat, tiles, area, ground, |i| angle(i, t_ms));
-    }
-    let band = |b: i32| Rect::new(area.x0, area.y0 + h * b / BANDS, area.x1, area.y0 + h * (b + 1) / BANDS);
-    let (w, hh) = (out.w, out.h);
-    let (dst, src) = (out.px.as_mut_ptr() as usize, flat.px.as_ptr() as usize);
-    std::thread::scope(|scope| {
-        for b in 1..BANDS {
-            let r = band(b);
-            scope.spawn(move || {
-                // SAFETY: the bands' rows are disjoint and both buffers outlive the scope
-                let (mut o, f) = unsafe { (Canvas::from_raw(dst as *mut u32, w, hh), Canvas::from_raw(src as *mut u32, w, hh)) };
-                compose_rows(&mut o, &f, tiles, area, r, ground, |i| angle(i, t_ms));
-            });
-        }
-        let mut o = unsafe { Canvas::from_raw(dst as *mut u32, w, hh) };
-        let f = unsafe { Canvas::from_raw(src as *mut u32, w, hh) };
-        compose_rows(&mut o, &f, tiles, area, band(0), ground, |i| angle(i, t_ms));
-    });
-}
-
 /// Draw into `out` the area `area` of `flat` with the tile `i` of `tiles` turned by `angle(i)`.
 /// (Bilinear in whole numbers, two channels at a time; the inside of a tile, where no sample
 /// can fall outside it, without a test per pixel: 43 ms a frame on the phone became a few.
@@ -89,18 +56,11 @@ pub fn compose(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, t_ms
 /// of the picture under it stay that colour and the sample stays between those two rows; the
 /// pixels laid are the ones a sample each would give.)
 pub fn compose_with(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, ground: u32, angle: impl Fn(usize) -> f64) {
-    compose_rows(out, flat, tiles, area, area, ground, angle)
-}
-
-/// `compose_with`, writing only the rows of `rows` (a band of `area`; the tiles sample as in all of it).
-pub fn compose_rows(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, rows: Rect, ground: u32, angle: impl Fn(usize) -> f64) {
     let w = out.w;
     // the picture as it stands, but where a tile's room is (every pixel of which its turned
     // tile sets below)
     let rooms: Vec<Rect> = tiles.iter().map(|r| r.inset(-ROOM).intersect(area)).filter(|r| !r.is_empty()).collect();
-    let band = area.intersect(rows);
-    let rooms: Vec<Rect> = rooms.iter().map(|r| r.intersect(band)).filter(|r| !r.is_empty()).collect();
-    copy_around(out, flat, band, &rooms);
+    copy_around(out, flat, area, &rooms);
     let src: &[u32] = &flat.px;
     for (i, r) in tiles.iter().enumerate() {
         let room = r.inset(-ROOM).intersect(area);
@@ -127,7 +87,7 @@ pub fn compose_rows(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect,
             };
             lerp4(get(x0, y0), get(x0 + 1, y0), get(x0, y0 + 1), get(x0 + 1, y0 + 1), wx, wy)
         };
-        for y in room.y0.max(band.y0)..room.y1.min(band.y1) {
+        for y in room.y0..room.y1 {
             let dy = y as f32 + 0.5 - cy;
             let row = y as usize * w;
             let dx0 = room.x0 as f32 + 0.5 - cx;
@@ -289,22 +249,23 @@ fn lerp4(p00: u32, p10: u32, p01: u32, p11: u32, wx: u32, wy: u32) -> u32 {
 pub(crate) mod tests {
     use super::*;
 
+    /// 0.7 of a degree to and fro, 2.6 times a second, soft where it turns back, and none in step with the one beside it.
     #[test]
-    fn a_tile_turns_seven_tenths_of_a_degree_each_way_in_014_s() {
-        let _look = violet::faceplate::look::hold_worn();
-        let deg = |i, t| angle(i, t).to_degrees();
-        assert!((deg(0, 0.0) + 0.7).abs() < 1e-6);
-        assert!((deg(0, 140.0) - 0.7).abs() < 1e-6);
-        assert!((deg(0, 280.0) + 0.7).abs() < 1e-6);
-        assert!(deg(0, 70.0).abs() < 1e-3, "half way it stands straight");
-        // the next tile is 37 ms ahead
-        assert!((deg(1, 0.0) - deg(0, 37.0)).abs() < 1e-9);
-        // ease-in-out: slow at the ends
-        assert!(deg(0, 14.0) < -0.6);
+    fn each_tile_turns_in_its_own_time() {
+        let deg = |i: usize, f: u32| angle(i, f64::from(f) * 1000.0 / 60.0).to_degrees();
+        for i in 0..12 {
+            let turns: Vec<f64> = (0..600).map(|f| deg(i, f)).collect();
+            let through = turns.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+            assert!((24..=28).contains(&through), "{i}: {through} times in ten seconds");
+            let most = turns.iter().fold(0f64, |a, v| a.max(v.abs()));
+            assert!(most > 0.69 && most <= 0.7 && turns.windows(2).all(|w| (w[1] - w[0]).abs() < 0.21), "{i}: {most}");
+            let beside = (0..600).map(|f| (deg(i, f) - deg(i + 1, f)).abs()).sum::<f64>() / 600.0;
+            assert!(beside > 0.35, "{i}: {beside}");
+        }
     }
 
     /// The Arcade's every second tile (os/apps/arcade.js): `alternate-reverse` over 0.16 s,
-    /// from 0.7° to −0.7° first; the same tile on the plain way as Home's at 0.14 s.
+    /// from 0.7° to −0.7° first.
     #[test]
     fn a_reversed_tile_turns_the_other_way_first() {
         let _look = violet::faceplate::look::hold_worn();
@@ -312,7 +273,6 @@ pub(crate) mod tests {
         assert!((deg(0, 0.0, 0.16, true) - 0.7).abs() < 1e-6);
         assert!((deg(0, 160.0, 0.16, true) + 0.7).abs() < 1e-6);
         assert!((deg(0, 320.0, 0.16, true) - 0.7).abs() < 1e-6);
-        assert!((deg(1, 50.0, 0.14, false) - angle(1, 50.0).to_degrees()).abs() < 1e-12);
         assert!((deg(1, 0.0, 0.16, true) - deg(0, 37.0, 0.16, true)).abs() < 1e-9, "37 ms ahead");
     }
 
@@ -324,7 +284,7 @@ pub(crate) mod tests {
         let tile = Rect::new(100, 300, 440, 560);
         flat.fill(tile, 0xffe0_e0e0);
         let mut out = Canvas::new(violet::W, violet::H);
-        compose(&mut out, &flat, &[tile], Rect::new(0, 0, violet::W as i32, violet::H as i32), 0.0, 0xff20_2020);
+        compose_with(&mut out, &flat, &[tile], Rect::new(0, 0, violet::W as i32, violet::H as i32), 0xff20_2020, |_| -TURN.to_radians());
         assert_eq!(out.get(270, 430), 0xffe0_e0e0, "the middle stays");
         // at −0.7° the right edge leans: near its top it stands out past the column 439, near
         // its bottom it draws in
@@ -419,7 +379,7 @@ pub(crate) mod tests {
         let (mut a, mut b) = (Canvas::new(violet::W, violet::H), Canvas::new(violet::W, violet::H));
         for k in 0..90 {
             let t_ms = k as f64 * 3.7;
-            compose(&mut a, &flat, &tiles, area, t_ms, ground);
+            compose_with(&mut a, &flat, &tiles, area, ground, |i| angle(i, t_ms));
             compose_a_sample_a_pixel(&mut b, &flat, &tiles, area, ground, |i| angle(i, t_ms));
             assert!(a.px[..] == b.px[..], "at {t_ms} ms the turned tiles are not the samples' own");
         }
@@ -458,7 +418,7 @@ mod bench {
         let area = Rect::new(0, 144, violet::W as i32, violet::H as i32);
         let t0 = std::time::Instant::now();
         for k in 0..60 {
-            compose(&mut out, &flat, &tiles, area, k as f64 * 16.7, 0xff20_2020);
+            compose_with(&mut out, &flat, &tiles, area, 0xff20_2020, |i| angle(i, k as f64 * 16.7));
         }
         println!("a frame of trembling: {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0 / 60.0);
         let t0 = std::time::Instant::now();

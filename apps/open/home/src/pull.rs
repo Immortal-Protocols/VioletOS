@@ -172,13 +172,21 @@ thread_local! {
 
 /// Read which spring a release below the field opens on (`home.spring`), when Home is shown.
 pub fn read_spring() {
-    let snappy = violet::sys("get home.spring").trim() == "snappy";
+    spring(violet::sys("get home.spring").trim() == "snappy");
+}
+
+/// The same, read already (since.rs).
+pub fn spring(snappy: bool) {
     SNAPPY.with(|s| s.set(snappy));
+}
+
+pub fn snappy() -> bool {
+    SNAPPY.with(|s| s.get())
 }
 
 /// The spring a release below the field opens on: (response s, damping ratio).
 fn spring_of() -> (f32, f32) {
-    if SNAPPY.with(|s| s.get()) { (SNAPPY_RESPONSE, SNAPPY_DAMPING) } else { (SPRING_RESPONSE, SPRING_DAMPING) }
+    if snappy() { (SNAPPY_RESPONSE, SNAPPY_DAMPING) } else { (SPRING_RESPONSE, SPRING_DAMPING) }
 }
 
 /// What moves `sp` once the finger has let go.
@@ -446,8 +454,8 @@ fn give_back(cv: Canvas) {
 /// to `chassis` in place), else drawn anew. A notice or a failed launch is not drawn by Home,
 /// so it does not count (it sent every pull to the whole drawing while any notification was
 /// kept).
-pub fn plain(home: &Home, state: &State, opened: bool) -> bool {
-    !opened && !home.editing && state.sheet.is_none()
+pub fn plain(home: &Home, opened: bool) -> bool {
+    !opened && !home.editing
 }
 
 thread_local! {
@@ -751,7 +759,7 @@ impl Pull {
         if let Some((cv, runs)) = kept {
             tiles = cv;
             kept_runs = Some(runs);
-        } else if plain(home, state, opened) {
+        } else if plain(home, opened) {
             let from_y = if home.scroll > 0.0 { 0 } else { band };
             tiles.copy_rows(presented, from_y, H as i32);
             if crate::bento::bar_always() {
@@ -790,7 +798,7 @@ impl Pull {
         let p = if opened { 1.0 } else { 0.0 };
         let upper = Self::tiles_under_band(&tiles);
         let mut pull = Self::with(tiles, results, if always() { 0.0 } else { p }, p, sig);
-        if opened && home.query.is_empty() && !home.editing && state.sheet.is_none() {
+        if opened && home.query.is_empty() && !home.editing {
             // Taken from search at rest with empty query: return it to `AHEAD` when dismiss ends
             // so the next pull-down finds search already rendered (no 6 ms frame-1 draw_search).
             pull.ahead = Some((String::new(), results_sig(home, state)));
@@ -1413,7 +1421,7 @@ impl Pull {
         }
         // (on the Mac Home prints its own status there, as the band does over the frames on
         // the phone)
-        if cfg!(target_os = "macos") {
+        if cfg!(not(target_env = "musl")) {
             let clip = cv.clip();
             cv.reset_clip();
             home.draw_own_status(cv, state);
@@ -1662,7 +1670,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A kept notification (or a failed launch) is not drawn by Home: the presented rows are
+    /// A kept notification is not drawn by Home: the presented rows are
     /// still the tiles, and the pull takes them as they are (home-5).
     #[test]
     fn a_kept_notice_does_not_make_the_pull_draw_home_whole() {
@@ -1670,13 +1678,10 @@ pub(crate) mod tests {
         wear(settings_from(&[]));
         let home = Home::new();
         let mut s = state();
-        assert!(plain(&home, &s, false));
+        assert!(plain(&home, false));
         s.notice = Some("CHAT · new message".into());
-        s.launch_error = Some("Couldn’t open app".into());
-        assert!(plain(&home, &s, false));
-        assert!(!plain(&home, &s, true), "closing search draws the tiles (or takes them kept)");
-        s.sheet = Some(Default::default());
-        assert!(!plain(&home, &s, false));
+        assert!(plain(&home, false));
+        assert!(!plain(&home, true), "closing search draws the tiles (or takes them kept)");
     }
 
     /// The tiles' picture of the pull that opened search is kept, and the close takes it back
@@ -2157,13 +2162,6 @@ pub(crate) mod tests {
         forget();
         while !prepare(&mut home, &s, &fonts) {}
         let (pic, _) = ready("", results_sig(&home, &s)).unwrap();
-        let caret = home.caret();
-        let accent = fp::look().boxes.accent;
-        for y in caret.y0..caret.y1 {
-            for x in caret.x0..caret.x1 {
-                assert_ne!(pic.px[y as usize * W + x as usize], accent, "caret at {x},{y}");
-            }
-        }
         // laid over it alone, it is Home's search with its caret
         let mut with = Canvas::new(W, H);
         home.searching = true;
@@ -2175,6 +2173,8 @@ pub(crate) mod tests {
         without.px.copy_from_slice(&pic.px);
         home.draw_caret(&mut without);
         let field = crate::bento::field();
+        let (n, at) = violet::still::differs(&pic, field, &without, (0, 0)).expect("there was none in the picture");
+        assert!(n <= 4 * 60, "it alone is new: {n} pixels from {at:?}");
         for y in field.y0..field.y1 {
             let row = y as usize * W;
             assert_eq!(&with.px[row..row + W], &without.px[row..row + W], "row {y}");
@@ -2460,7 +2460,7 @@ pub(crate) mod tests {
         let s = state();
         home.arrange(&s.apps);
         let fonts = Fonts::faceplate();
-        assert!(plain(&home, &s, false), "bar_always uses fast plain path");
+        assert!(plain(&home, false), "bar_always uses fast plain path");
         let mut presented = Canvas::new(W, H);
         home.draw(&mut presented, &fonts, &s, area());
         let p = Pull::begin(&mut home, &s, &fonts, &presented);
@@ -2482,7 +2482,6 @@ pub(crate) mod tests {
             apps: crate::ui::apps(&listing),
             running: Default::default(),
             pressed: None,
-            launch_error: None,
             notice: None,
             can_lock: false,
             shield: Default::default(),
@@ -2496,12 +2495,12 @@ pub(crate) mod tests {
             setup: crate::ui::Setup::Ready,
             anim_tick: 0,
             row_scroll: [0; crate::ui::CATEGORY_COUNT],
-            sheet: None,
             build: None,
             built: None,
             update: None,
             mac_offer: None,
             offer_sheet: None,
+            changed: None,
         }
     }
 }
