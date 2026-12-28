@@ -165,3 +165,4 @@
 - the flower at the top draws itself again and again until it is built (903 instead of 890's share); 891, 893 are good (v25)
 - keyboard: one tone, larger letters is the phone's own (896); rounder, closer is in the OS Store (897); it comes and goes as one with the field (907) (v25)
 - 866 and 867 (while it works, and when it is done) are out (v25)
+- the three OS Stores 950, 951, 952 turned down ("yours look horrible", v26): no single large phone with a row of small signs, no parts of the system cut out into grey boxes, no phones stacked behind each other; Time Machine as it is is good and is not touched; only the store's front page is drawn anew
