@@ -408,6 +408,7 @@ impl Page {
                     .unwrap_or("Connected. ChatGPT plan usage is enabled.");
             }
             Update::Installed(r, name, title) => {
+                self.notice = "";
                 let message = match r {
                     Ok(()) => format!("Installed {title} ({name}) on this phone."),
                     Err(e) => format!("Couldn’t install {title}: {e}"),

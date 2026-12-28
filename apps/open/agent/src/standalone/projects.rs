@@ -9,7 +9,8 @@ use std::{
     time::Instant,
 };
 
-const ROOT: &str = "/data/agent-projects";
+// /data/agent is the pairing file. Keep projects in an Agent-owned sibling.
+const ROOT: &str = "/data/agent.projects";
 #[derive(Clone, Debug)]
 pub struct Project {
     pub name: String,
@@ -245,5 +246,24 @@ mod tests {
         assert_eq!(list_at(&dir)[0]["name"], "counter");
         assert!(read_at(&dir, "../counter").is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn project_storage_does_not_replace_the_pairing_file() {
+        let base = std::env::temp_dir().join(format!(
+            "violet-project-location-{}",
+            secure::hex(&secure::random::<8>())
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let pairing = base.join(Path::new(crate::SAVED).file_name().unwrap());
+        fs::write(&pairing, b"paired test device").unwrap();
+        let root = base.join(ROOT.strip_prefix("/data/").unwrap());
+        let p = project("counter");
+        save_at(&root.join("pending"), &p).unwrap();
+        assert_eq!(
+            read_at(&root.join("pending"), "counter").unwrap().source,
+            p.source
+        );
+        assert_eq!(fs::read(&pairing).unwrap(), b"paired test device");
+        fs::remove_dir_all(base).unwrap();
     }
 }
