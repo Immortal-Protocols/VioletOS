@@ -38,6 +38,8 @@ pub trait Board {
     fn now_us(&self) -> u64;
     /// The controller is on (hci.rs `up`).
     fn up(&self) -> bool;
+    /// Asks for the controller before a client is open (hci.rs `power`).
+    fn power(&mut self, _on: bool) {}
     /// A multiplexer client (hci.rs `open`).
     fn open(&mut self, pid: u32, app: &[u8], system: bool) -> Option<u8>;
     fn close(&mut self, c: u8);
@@ -130,6 +132,9 @@ struct Wire<'a, B: Board> {
 impl<B: Board> Edge for Wire<'_, B> {
     fn up(&self) -> bool {
         self.b.up()
+    }
+    fn power(&mut self, on: bool) {
+        self.b.power(on);
     }
     fn open(&mut self) -> Option<u8> {
         // The host is a system client of the multiplexer, as pid 0 (no app has it).

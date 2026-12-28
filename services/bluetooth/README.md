@@ -125,7 +125,7 @@ The following `/dev/violet/bluetooth` commands are for system clients (Settings 
 The headset path does not support SDP discovery, incoming pairing, legacy PIN, AAC, LE Audio, a headset microphone or SCO. [RFCOMM](classic/rfcomm.rs) and [HFP](classic/hfp.rs) remain host tests only. AArch32 supports LE only.
 
 - **Moto G Pure (ellis)** uses [Radio's H4 rings](../../targets/moto-g-pure/bt.rs) and [STP channel 0](../../targets/moto-g-pure/wmt.rs). H4 packets are limited to 1,028 bytes including the header. The XT2163DL reported dual-mode support and completed inquiry. Headphone pairing, sustained media throughput and sound over the air remain unverified.
-- **Moto G Play 2024 (fogona)** [reserves the HCI pages](../../targets/moto-g-play-2024/fogona_supervisor.h) at `0xc4040000` and `0xc4041000`. No Bluetooth transport populates them, so [hci.rs](../../runtime/open/hci.rs) never sees a ready controller.
+- **Moto G Play 2024 (fogona)** has a WCN39xx on a UART of its own, driven by Radio ([bt.rs](../../targets/moto-g-play-2024/bt.rs), [board notes](../../targets/moto-g-play-2024/README.md#bluetooth)). It is off until something needs it: the service asks through hci.rs `power` before it opens the multiplexer. The start is host-tested with the factory firmware against a pretend controller. Nothing has run on the handset yet.
 
 ## QEMU stereo sink
 
