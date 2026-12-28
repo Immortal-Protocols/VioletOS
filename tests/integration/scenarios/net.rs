@@ -247,11 +247,23 @@ impl Lo {
             return Err(ENETUNREACH); // not this test's: the network, through Radio
         }
         let now = clock::now_ns();
-        let Some(l) = self.listeners.iter_mut().find(|l| l.1 == port && loopback::may_reach(l.0 == owner, l.2)) else { return Err(ECONNREFUSED) };
+        let Some(l) = self.listeners.iter_mut().find(|l| l.1 == port && loopback::may_reach_tcp(l.0 == owner, l.2, port)) else { return Err(ECONNREFUSED) };
         let (mine, theirs) = self.budget.open(owner)?;
         l.3.offer(theirs, (sockaddr::LOOPBACK, from), now)?;
         Ok(mine)
     }
+}
+
+#[test]
+fn ordinary_app_tcp_does_not_enter_the_private_model_listener() {
+    let mut lo = Lo { budget: Budget::new(), listeners: Vec::new() };
+    lo.listen("agent", "serve: apps\n", loopback::AGENT_PORT, true).unwrap();
+    for owner in ["notes", "agent"] {
+        assert_eq!(lo.connect(owner, &v4([127, 0, 0, 1], loopback::AGENT_PORT), false, 57344).err(), Some(ECONNREFUSED));
+    }
+    assert_eq!(lo.listeners[0].3.waiting(), 0);
+    let ordinary = lo.listen("helper", "serve: apps\n", 8080, false).unwrap();
+    assert!(lo.connect("notes", &v4([127, 0, 0, 1], ordinary), false, 57344).is_ok());
 }
 
 #[test]

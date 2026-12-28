@@ -98,6 +98,12 @@ pub fn may_reach(same: bool, serves: u8) -> bool {
     same || serves & SERVE_APPS != 0
 }
 
+/// The model listener is reached only through the consent-checked device
+/// channel, which supplies the caller identity. Ordinary app TCP uses this rule.
+pub fn may_reach_tcp(same: bool, serves: u8, port: u16) -> bool {
+    port != AGENT_PORT && may_reach(same, serves)
+}
+
 /// Does a UDP socket bound to `local`, connected to `peer` if it is, take a
 /// loopback datagram to `port` from `from_port`? Never one not bound to a
 /// port (port 0 is no destination), and a connected socket only its peer's

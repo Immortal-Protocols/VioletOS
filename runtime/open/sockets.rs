@@ -646,8 +646,9 @@ impl Runtime {
             _ => false,
         });
         let Some((j, g)) = listener else { return (self.net.online() != 3).then_some(ECONNREFUSED) };
-        // Another app's listener: refused unless its manifest serves apps.
-        if !self.reaches(i, j) {
+        // The private model listener accepts only agent_channel, which supplies
+        // consent-checked caller identity. Other TCP listeners follow serve: apps.
+        if !loopback::may_reach_tcp(self.owner_of(i) == self.owner_of(j), self.serves(j), port) {
             return Some(ECONNREFUSED);
         }
         // The port it was bound to, if it was.
