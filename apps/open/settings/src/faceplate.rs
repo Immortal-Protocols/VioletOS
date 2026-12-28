@@ -164,6 +164,9 @@ pub enum Page {
     NoBluetooth,
     Hotspot,
     Flight,
+    /// The keyboards that are on this phone, and what it writes.
+    Keyboard,
+    Languages,
 }
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
@@ -230,6 +233,9 @@ enum Act {
     AskPowerOff,
     /// (Studio) Ask first: what the keyboard has learned goes.
     AskForgetWords,
+    /// (Studio) A keyboard that is on this phone is put on; a language is switched on or off.
+    Board(violet::keyboard::boards::Board),
+    Tongue(&'static str, bool),
     /// "Build one": the agent is asked for an application.
     Build,
     /// (Studio) Build with Violet on the page of a part of Settings not built yet.
@@ -424,7 +430,7 @@ fn title(page: Page) -> &'static str {
         Page::NetTest => "Connection test",
         Page::Privacy => "Privacy",
         Page::Usb => "USB access",
-        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight => "",
+        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => "",
     }
 }
 
@@ -726,7 +732,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             parts
         },
         Page::App => app_page(st),
-        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight => Vec::new(),
+        Page::Night | Page::Mac | Page::Model | Page::May | Page::Shield | Page::Storage | Page::Sizes | Page::Dev | Page::Measured | Page::NoBluetooth | Page::Hotspot | Page::Flight | Page::Keyboard | Page::Languages => Vec::new(),
     }
 }
 
@@ -3098,7 +3104,7 @@ impl Menu {
                 }
             }
             // (Studio's alone: rooms.rs)
-            Act::Night(_) | Act::NightWhen(_) | Act::BuildPart(_) | Act::AskRestart | Act::AskForgetWords | Act::AgentAt(_) | Act::Model(_) | Act::AllDay(_) | Act::Goto(..) | Act::GotoIn(..) | Act::About(..) | Act::Pin(_)
+            Act::Night(_) | Act::NightWhen(_) | Act::BuildPart(_) | Act::AskRestart | Act::AskForgetWords | Act::Board(_) | Act::Tongue(..) | Act::AgentAt(_) | Act::Model(_) | Act::AllDay(_) | Act::Goto(..) | Act::GotoIn(..) | Act::About(..) | Act::Pin(_)
             | Act::AskCity | Act::Install | Act::Online | Act::OnHome(..) | Act::Start(_) | Act::StartApp(_) => None,
         }
     }

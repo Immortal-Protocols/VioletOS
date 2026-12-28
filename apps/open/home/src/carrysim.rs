@@ -78,14 +78,30 @@ pub struct Sim {
     /// The touch's own time (µs).
     t_us: u64,
     pub did: Vec<Out>,
-    /// Every picture is written there: the variable, and how they are called.
+    /// Every picture is written there, into one film without loss: the variable that says into which folder, and how it is called.
     pub film: Option<(&'static str, String, u32)>,
+    reel: Option<(String, std::process::Child)>,
+}
+/// One more picture of the film `name` in the folder the variable `to` says: ffmpeg packs them as they come. (One by one they took gigabytes.)
+fn reel(c: &Canvas, to: &str, name: &str, on: &mut Option<(String, std::process::Child)>) {
+    use std::io::Write;
+    let Ok(dir) = std::env::var(to) else { return };
+    if on.as_ref().is_none_or(|r| r.0 != name) {
+        let size = format!("{}x{}", c.w, c.h);
+        let args = ["-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size, "-r", "60", "-i", "-", "-c:v", "libx264rgb", "-qp", "0", "-preset", "ultrafast"];
+        let film = std::process::Command::new("ffmpeg").args(args).arg(format!("{dir}/{name}.mkv")).stdin(std::process::Stdio::piped()).spawn();
+        *on = Some((name.into(), film.expect("ffmpeg packs the film")));
+    }
+    let all: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+    if let Some(to) = on.as_mut().and_then(|r| r.1.stdin.as_mut()) {
+        to.write_all(&all).unwrap();
+    }
 }
 impl Sim {
     /// It begins at once. `calm`: it is over once everything stands.
     pub fn new(looks: &[(&str, &str)], calm: bool) -> Sim {
         let (home, s, fonts) = home(looks);
-        let mut sim = Sim { installed: s.apps.clone(), home, s, fonts, board: Board::default(), throws: Throws::default(), c: Canvas::new(W, H), now: Instant::now(), t_us: 1_000_000, did: Vec::new(), film: None };
+        let mut sim = Sim { installed: s.apps.clone(), home, s, fonts, board: Board::default(), throws: Throws::default(), c: Canvas::new(W, H), now: Instant::now(), t_us: 1_000_000, did: Vec::new(), film: None, reel: None };
         sim.home.editing = true;
         sim.board.begins(&mut sim.home, &sim.s, calm);
         sim.board.learns(knows(), &mut sim.home, &sim.s, sim.now);
@@ -99,7 +115,7 @@ impl Sim {
             self.board.frame(&mut self.c, &mut self.home, &mut self.s, &self.fonts, self.now);
             if let Some((to, name, k)) = self.film.as_mut() {
                 *k += 1;
-                shot(&self.c, to, &format!("{name}-{k:03}"));
+                reel(&self.c, to, name, &mut self.reel);
             }
             each(self);
         }

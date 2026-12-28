@@ -155,9 +155,9 @@ impl Rename {
         key(SAVE_Y).union(key(CANCEL_Y))
     }
 
-    /// The keyboard's area.
-    pub fn keyboard_area() -> Rect {
-        Rect::new(0, violet::keyboard::TOP - fp::px(64.0), W as i32, H as i32)
+    /// The keyboard's area: with a menu of it all of the page.
+    pub fn keyboard_area(&self) -> Rect {
+        Rect::new(0, if self.keyboard.reaches_over() { 0 } else { violet::keyboard::TOP - fp::px(64.0) }, W as i32, H as i32)
     }
 
     /// One frame of it, in `area`: Home as it stood above the page while it rises or falls, the

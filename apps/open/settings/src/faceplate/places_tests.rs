@@ -335,3 +335,28 @@ fn live_appearance_settings_look() {
         menu.draw(cv, &st, &fonts);
     });
 }
+
+/// (The owner, 28 December: "the language selector, and have an option for selecting languages".) The keyboard has a page of its own: those that are on this phone, the way to more of them, its languages, and what it has learned. The languages are
+/// switched on and off one by one; the last one stays; and which of them have words is said once, not in every row. The two signs under the keys lead right here (violet::keyboard `choose`).
+#[test]
+fn the_keyboard_and_its_languages_have_their_pages() {
+    let _held = look::hold_worn();
+    studio(false);
+    let st = full();
+    assert_eq!((by_name("keyboard"), by_name("languages")), (Some((Page::Keyboard, "")), Some((Page::Languages, ""))));
+    let has = words(&page(Page::Keyboard, &st, &Seen::default()));
+    assert_eq!(has[..2], ["Plain keys", "Round keys"]);
+    assert_eq!(has[has.len() - 4..], ["Liquid words", "More keyboards: OS Store", "Languages: English and Deutsch", "Forget learned words"]);
+    assert!(words(&page(Page::About, &st, &Seen::default())).contains(&"Keyboard: English and Deutsch".to_string()));
+    let rows = |st: &Status| page(Page::Languages, st, &Seen::default()).into_iter().filter_map(|p| if let Piece::Row(r) = p { Some(r) } else { None }).map(|r| (r.name.clone(), r.end == End::Switch(true), r.off)).collect::<Vec<_>>();
+    let all = rows(&st);
+    assert_eq!((all.len(), &all[0], &all[1], &all[2]), (tongue::ALL.len() - 1, &("English".into(), true, false), &("Deutsch".into(), true, false), &("Français".into(), false, false)));
+    // only one is left: it cannot be switched off
+    let one = Status { tongues: vec!["de"], ..full() };
+    assert_eq!(rows(&one).into_iter().filter(|r| r.1 || r.2).collect::<Vec<_>>(), [("Deutsch".to_string(), true, true)]);
+    // and a search finds them, by what they are called in English too
+    for (asked, first) in [("keyboard", "Keyboard"), ("languages", "Languages"), ("german", "Deutsch"), ("french", "Français"), ("qwertz", "Deutsch")] {
+        assert!(names(asked, &st).iter().any(|n| n == first), "{asked}: {:?}", names(asked, &st));
+    }
+    look::wear(look::Settings::default());
+}

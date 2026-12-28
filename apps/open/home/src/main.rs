@@ -649,7 +649,8 @@ fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>
     }
     // what was typed changes the field and what is found; a held key only the keyboard and
     // the letter that stands above the finger
-    let top = if changed { violet::faceplate::px(bento::FIELD_Y) } else { violet::keyboard::TOP - violet::faceplate::px(64.0) };
+    // (a menu of the keyboard stands over the page)
+    let top = if home.keyboard.reaches_over() { 0 } else if changed { violet::faceplate::px(bento::FIELD_Y) } else { violet::keyboard::TOP - violet::faceplate::px(64.0) };
     let area = Rect::new(0, top, violet::W as i32, violet::H as i32);
     if let Some(p) = pull {
         p.redraw_results(home, s, fonts, area);
@@ -2197,7 +2198,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                     TOUCH_DOWN if r.on_keys(e.y) => {
                         rename_keys = true;
                         keys = r.keyboard.touch(TOUCH_DOWN, e.x, e.y, &r.field.before(&r.text).to_string());
-                        area = rename::Rename::keyboard_area();
+                        area = r.keyboard_area();
                     }
                     TOUCH_DOWN => {
                         r.pressed = r.hit(e.x, e.y);
@@ -2206,7 +2207,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
                     TOUCH_MOVE | TOUCH_UP if rename_keys => {
                         keys = r.keyboard.touch(e.kind, e.x, e.y, &r.field.before(&r.text).to_string());
                         if !keys.is_empty() || !r.keyboard.is_drawn() {
-                            area = rename::Rename::keyboard_area();
+                            area = r.keyboard_area();
                         }
                         rename_keys = e.kind != TOUCH_UP;
                     }
@@ -2448,7 +2449,8 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
             // Searching, a swipe up from the bottom edge closes the search and goes back to the
             // tiles, as a tap beside the field does. A tap there, or a slide sideways or down,
             // is the keyboard's (space, 123, search are in that strip), from where it began.
-            Ok(e) if e.kind == TOUCH_DOWN && home.searching && e.y >= violet::H as i32 - violet::faceplate::px(34.0) => {
+            // (one that is handed on as the keyboard's, because a menu of it stands, comes from further down than there is glass)
+            Ok(e) if e.kind == TOUCH_DOWN && home.searching && (violet::H as i32 - violet::faceplate::px(34.0)..violet::H as i32).contains(&e.y) => {
                 edge = Some((e.x, e.y, false));
             }
             Ok(e) if edge.is_some() && e.kind != TOUCH_DOWN => 'edge_arm: {
@@ -3435,7 +3437,7 @@ fn lives(mut worn: changed::Worn, mut screen: Screen, events: violet::Events) {
             let (keys, redraw) = r.keyboard.tick();
             if redraw || !keys.is_empty() {
                 let (changed, _) = r.typed(keys);
-                let area = if changed { rename::Rename::keyboard_area().union(rename::Rename::field_area()) } else { rename::Rename::keyboard_area() };
+                let area = if changed { r.keyboard_area().union(rename::Rename::field_area()) } else { r.keyboard_area() };
                 r.draw(&mut c, &home.fonts, &fonts, area);
                 show(&mut c, &mut screen, area, &home, &s);
             }

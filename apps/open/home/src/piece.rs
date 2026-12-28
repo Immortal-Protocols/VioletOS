@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use crate::black;
-use violet::{canvas::mix_w, faceplate as fp, Canvas, Color, Rect};
+use violet::{canvas::mix_w, faceplate::branch, Canvas, Color, Rect};
 
 /// The shape of a tile of one size: how much of each pixel is the tile, and in each row the columns that are all tile.
 pub struct Shape {
@@ -40,6 +40,8 @@ pub struct Look {
     /// The colour of its plate, and in each row the columns that are not only that.
     plate: Color,
     print: Vec<(i32, i32)>,
+    /// Where on it something is written, and where its sign is.
+    parts: [Rect; 2],
 }
 
 /// Where a tile is, and how: its left upper corner as if it were in its own size (device px), and how large it is about its middle.
@@ -67,7 +69,7 @@ pub struct Tone(pub Color, pub u32);
 impl Tone {
     pub const OWN: Tone = Tone(0, 0);
     #[inline(always)]
-    fn of(self, c: Color) -> Color {
+    pub fn of(self, c: Color) -> Color {
         if self.1 == 0 { c } else { mix_w(c, self.0, self.1) | 0xFF00_0000 }
     }
 }
@@ -76,17 +78,34 @@ impl Tone {
 const ONE: f32 = 65_536.0;
 
 impl Look {
-    /// `tile` is it, drawn on `ground`.
-    pub fn of(tile: Canvas, shape: &Rc<Shape>, ground: Color) -> Look {
+    /// `tile` is it, drawn on `ground`; its sign is somewhere in `sign`.
+    pub fn of(tile: Canvas, shape: &Rc<Shape>, ground: Color, sign: Rect) -> Look {
         let edge = shape.much.iter().enumerate().filter(|(_, m)| (1..255).contains(*m)).map(|(i, _)| (i as u32, tile.px[i])).collect();
         let cv = black::without_ground(tile, &shape.much, ground);
-        // (between its name and its sign, and between both and its right side, there is nothing: the colour there is the plate's)
-        let plate = cv.get(cv.w as i32 / 2, cv.h as i32 / 2);
+        // (at the middle of its foot there is never anything: the colour there is the plate's)
+        let plate = cv.get(cv.w as i32 / 2, cv.h as i32 - 14);
         let print = cv.px.chunks_exact(cv.w.max(1)).map(|row| {
             let other = |p: &Color| *p != plate;
             row.iter().position(other).map_or((0, 0), |a| (a as i32, row.iter().rposition(other).unwrap_or(a) as i32 + 1))
         }).collect();
-        Look { cv, shape: shape.clone(), ground, edge, plate, print }
+        let mut look = Look { cv, shape: shape.clone(), ground, edge, plate, print, parts: [Rect::new(0, 0, 0, 0); 2] };
+        look.parts = [look.printed(None, sign), look.printed(Some(sign), sign)];
+        look
+    }
+    /// The smallest box round what is printed on it: in `on`, or everywhere but in `not`. (What is at its edge is that, or a line round it.)
+    fn printed(&self, on: Option<Rect>, not: Rect) -> Rect {
+        const RIM: i32 = 6;
+        let mut at = Rect::new(i32::MAX, i32::MAX, 0, 0);
+        for y in RIM..self.cv.h as i32 - RIM {
+            let row = &self.cv.px[y as usize * self.cv.w..][..self.cv.w];
+            let (from, to) = self.shape.solid[y as usize];
+            for x in (from.max(0) + RIM..to - RIM).filter(|x| row[*x as usize] != self.plate) {
+                if on.map_or(!not.contains(x, y), |on| on.contains(x, y)) {
+                    at = Rect::new(at.x0.min(x), at.y0.min(y), at.x1.max(x + 1), at.y1.max(y + 1));
+                }
+            }
+        }
+        if at.x1 == 0 { Rect::new(0, 0, 0, 0) } else { at }
     }
     pub fn size(&self) -> (i32, i32) {
         self.shape.size()
@@ -162,44 +181,6 @@ impl Look {
         }
     }
 
-    /// On its way from as wide as `was` to as wide as this: `w` pixels now, its left upper corner at (x, y). Its sides go, its corners stay as round as they are, and `k` (0 to 1) of the way what stood on it has gone, and then what stands
-    /// there comes: what has the same place on both does not change at all, and nothing is ever seen twice.
-    pub fn widens(&self, was: &Look, k: f32, out: &mut Canvas, [x, y, w]: [i32; 3], tone: Tone, area: Rect) {
-        let on = Rect::new(x, y, x + w, y + self.shape.h as i32).intersect(area).intersect(out.bounds());
-        // (the corners of the narrower one: they are the same on both, and the straight line between them is as long as it has to be)
-        let ends = if was.shape.w < self.shape.w { &was.shape } else { &self.shape };
-        let part = |from: f32, to: f32| (violet::faceplate::branch::smooth(from, to, k) * 256.0).round() as u32;
-        let (goes, comes, half) = (part(0.0, 0.45), part(0.5, 1.0), (ends.w as i32 / 2).min(w / 2));
-        for py in on.y0..on.y1 {
-            let r = (py - y) as usize;
-            let row = &mut out.px[py as usize * out.w..][..out.w];
-            let much = &ends.much[r * ends.w..(r + 1) * ends.w];
-            let of = |look: &Look| {
-                let (from, to) = look.print[r.min(look.print.len() - 1)];
-                (from.min(w), to.min(w), look.shape.w)
-            };
-            let ((a0, a1, aw), (b0, b1, bw)) = (of(was), of(self));
-            // (a row that is the same on both is what it is)
-            let same = (a0, a1) == (b0, b1) && was.cv.px[r * aw + a0 as usize..r * aw + a1 as usize] == self.cv.px[r * bw + b0 as usize..r * bw + b1 as usize];
-            let printed = |from: i32, to: i32, c: i32| c >= from && c < to;
-            for px in on.x0..on.x1 {
-                let c = px - x;
-                let m = u32::from(much[if c < half { c } else if c >= w - half { ends.w as i32 - (w - c) } else { half } as usize]);
-                if m == 0 {
-                    continue;
-                }
-                let mut own = self.plate;
-                let (in_a, in_b) = (printed(a0, a1, c), printed(b0, b1, c));
-                if in_a || in_b {
-                    let (a, b) = (if in_a { was.cv.px[r * aw + c as usize] } else { was.plate }, if in_b { self.cv.px[r * bw + c as usize] } else { self.plate });
-                    own = if same { a } else if comes > 0 { mix_w(self.plate, b, comes) | 0xFF00_0000 } else { mix_w(a, self.plate, goes) | 0xFF00_0000 };
-                }
-                let own = tone.of(own);
-                row[px as usize] = if m == 255 { own } else { mix_w(row[px as usize], own, (m * 257 + 128) >> 8) };
-            }
-        }
-    }
-
     /// It stands on whole pixels, at its own size: it is what it is.
     fn put(&self, out: &mut Canvas, x: i32, y: i32, on: Rect) {
         let w = self.shape.w;
@@ -223,6 +204,175 @@ impl Look {
     }
 }
 
+// ---------------------------------------------------------------- between two sizes
+
+/// The same tile in its three sizes, from the smallest on (bento.rs `TileSize::ALL`), and how it is seen between them, or under a finger that has its corner.
+pub struct Grown<'a> {
+    pub looks: [&'a Look; 3],
+    /// Its left upper corner in its own size (device px), how large it is, and how large all of it is about its middle.
+    pub at: [f32; 2],
+    pub large: [f32; 2],
+    pub size: f32,
+    /// So far its lower corner bulges out after the finger, to the side and down (device px); which corner: the right one (1) or the left one (-1).
+    pub bulge: [f32; 2],
+    pub side: f32,
+}
+/// So far from its corner a bulge begins (device px): both sides of the tile go out to it in one long line.
+const SWELLS: f32 = 104.0;
+/// Its corners are no larger than this (device px): between them its sides are straight.
+const CORNER: f32 = 58.0;
+/// So near to an edge something else than its plate may be (device px): the line round what is new.
+const LINE: i32 = 4;
+
+impl Grown<'_> {
+    /// How far it is on its way from as high as the others to flat, and from half the glass to all of it.
+    fn ways(&self) -> (f32, f32) {
+        let [q, h, f] = self.looks.map(|l| l.size());
+        let part = |v: f32, from: i32, to: i32| ((v - from as f32) / (to - from).abs().max(1) as f32).clamp(0.0, 1.0);
+        (1.0 - part(self.large[1], q.1, h.1), part(self.large[0], h.0, f.0))
+    }
+    /// Its left upper corner on the glass.
+    fn corner(&self) -> [f32; 2] {
+        [0, 1].map(|i| self.at[i] + self.large[i] * (1.0 - self.size) / 2.0)
+    }
+    /// How far a point of it, seen, is from where it is without the bulge.
+    #[inline(always)]
+    fn swells(&self, u: f32, v: f32) -> f32 {
+        let far = (if self.side < 0.0 { u } else { self.large[0] - u }).hypot(self.large[1] - v);
+        let t = 1.0 - (far / SWELLS).min(1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+    /// How much of it is at (u, v), and in which colour: its corners are those of the smallest, and what is between them is as long as it has to be.
+    fn rim(&self, u: f32, v: f32) -> (u32, Color) {
+        let k = if self.bulge == [0.0; 2] { 0.0 } else { self.swells(u, v) };
+        let (u, v) = (u - self.bulge[0] * self.side * k, v - self.bulge[1] * k);
+        let own = self.looks[0];
+        let (w, h) = own.size();
+        let fold = |u: f32, now: f32, own: f32| {
+            let half = (own / 2.0).min(now / 2.0);
+            if u < half { u } else if u > now - half { own - (now - u) } else { own / 2.0 }
+        };
+        let (x, y) = (fold(u, self.large[0], w as f32) - 0.5, fold(v, self.large[1], h as f32) - 0.5);
+        let (x, y) = ((x * 256.0).round() as i32, (y * 256.0).round() as i32);
+        let (fx, fy) = ((x & 255) as u32, (y & 255) as u32);
+        let much = |x: i32, y: i32| if (0..w).contains(&x) && (0..h).contains(&y) { u32::from(own.shape.much[(y * w + x) as usize]) } else { 0 };
+        let (x, y) = (x >> 8, y >> 8);
+        let m = (much(x, y) * (256 - fx) + much(x + 1, y) * fx) * (256 - fy) + (much(x, y + 1) * (256 - fx) + much(x + 1, y + 1) * fx) * fy;
+        // (nearer to an edge than this)
+        let by = |d: i32| [x < d || x >= w - d, y < d || y >= h - d];
+        let c = if own.lined() && (by(LINE) != [false; 2] || by(42) == [true; 2]) { own.cv.px[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize] } else { own.plate };
+        ((((m + 32_768) >> 16) * 257 + 128) >> 8, c)
+    }
+
+    /// Laid over `out` within `area`. Its plate, and on it what is written and its sign, each on its way from where it is in one size to where it is in the other: the same name and the same sign, that go there with the finger.
+    pub fn lay(&self, out: &mut Canvas, tone: Tone, area: Rect) {
+        let ([ox, oy], [w, h], s) = (self.corner(), self.large, self.size);
+        let on = Rect::new((ox - 6.0).floor() as i32, (oy - 2.0).floor() as i32, (ox + w * s + 6.0).ceil() as i32, (oy + h * s + 6.0).ceil() as i32).intersect(area).intersect(out.bounds());
+        let plate = tone.of(self.looks[0].plate);
+        for y in on.y0..on.y1 {
+            let v = (y as f32 + 0.5 - oy) / s;
+            let row = &mut out.px[y as usize * out.w..][..out.w];
+            // (from here to there it is nothing but its plate)
+            let ends = if v < CORNER || v > h - CORNER { CORNER } else { 8.0 };
+            let (from, to) = if (8.0..h - 8.0).contains(&v) { ((ox + ends * s).ceil() as i32, (ox + (w - ends) * s).floor() as i32) } else { (on.x1, on.x1) };
+            let (from, to) = (from.clamp(on.x0, on.x1), to.clamp(on.x0, on.x1));
+            for x in (on.x0..from).chain(to.max(from)..on.x1) {
+                let (m, c) = self.rim((x as f32 + 0.5 - ox) / s, v);
+                if m > 0 {
+                    let p = &mut row[x as usize];
+                    *p = if m >= 256 { tone.of(c) } else { mix_w(*p, tone.of(c), m) };
+                }
+            }
+            if from < to {
+                row[from as usize..to as usize].fill(plate);
+            }
+        }
+        for part in 0..2 {
+            self.print(part, out, tone, on);
+        }
+    }
+    /// What is written (0), or its sign (1).
+    fn print(&self, part: usize, out: &mut Canvas, tone: Tone, on: Rect) {
+        let (flat, wide) = self.ways();
+        let ([ox, oy], s) = (self.corner(), self.size);
+        let is = self.looks.map(|l| l.parts[part]);
+        // where it would be if the tile were as this one, as large as it is now: the sign of a high one stands over its foot, all of a flat one stands in the middle of its height, and what is written begins at the head
+        let place = |n: usize| {
+            let (r, high) = (is[n], self.looks[n].size().1 as f32);
+            let by = [(self.large[1] - high) / 2.0, if part == 1 { self.large[1] - high } else { 0.0 }][usize::from(n > 0)];
+            [r.x0 as f32, r.y0 as f32 + by, r.width() as f32, r.height() as f32]
+        };
+        // (the name goes to the side first and then down, so it never meets the sign that comes up beside it)
+        let (across, down) = if part == 0 { (branch::smooth(0.0, 0.7, flat), branch::smooth(0.0, 1.0, flat)) } else { (branch::smooth(0.0, 1.0, flat), branch::smooth(0.1, 1.0, flat)) };
+        let high = [0, 1, 2, 3].map(|i| place(1)[i] + (place(2)[i] - place(1)[i]) * wide);
+        let goes = |a: [f32; 4], b: [f32; 4]| [a[0] + (b[0] - a[0]) * across, a[1] + (b[1] - a[1]) * down];
+        // (in as many lines as before it is the same, only elsewhere; if not, one goes and the other comes)
+        let same = part == 1 || (is[0].height() - is[1].height()).abs() <= 8 && (is[0].width() - is[1].width()).abs() <= 8;
+        let mut lays = |weights: [f32; 3], [x, y]: [f32; 2], [w, h]: [f32; 2], much: f32| {
+            if much <= 0.0 || w < 1.0 || h < 1.0 {
+                return;
+            }
+            let area = Rect::new((ox + x * s).floor() as i32, (oy + y * s).floor() as i32, (ox + (x + w) * s).ceil() as i32, (oy + (y + h) * s).ceil() as i32).intersect(on);
+            let weights = weights.map(|k| (k * 256.0).round() as u32);
+            let own = self.looks[0].plate;
+            for py in area.y0..area.y1 {
+                let v = ((py as f32 + 0.5 - oy) / s - y) / h;
+                for px in area.x0..area.x1 {
+                    let u = ((px as f32 + 0.5 - ox) / s - x) / w;
+                    let mut c = own;
+                    let mut all = 0;
+                    for n in (0..3).filter(|n| weights[*n] > 0) {
+                        all += weights[n];
+                        let p = self.looks[n].sample(is[n], u, v);
+                        c = if all == weights[n] { p } else { mix_w(c, p, weights[n] * 256 / all) | 0xFF00_0000 };
+                    }
+                    if c != own {
+                        let c = if much < 1.0 { mix_w(own, c, (much * 256.0) as u32) | 0xFF00_0000 } else { c };
+                        out.px[py as usize * out.w + px as usize] = tone.of(c);
+                    }
+                }
+            }
+        };
+        let (size, tall) = ([high[2], high[3]], [1.0 - wide, wide]);
+        if same {
+            let q = place(0);
+            lays([flat, tall[0] * (1.0 - flat), tall[1] * (1.0 - flat)], goes(high, q), [2, 3].map(|i| high[i] + (q[i] - high[i]) * down), 1.0);
+        } else {
+            let q = place(0);
+            lays([0.0, tall[0], tall[1]], goes(high, q), size, 1.0 - branch::smooth(0.0, 0.5, flat));
+            lays([1.0, 0.0, 0.0], goes(high, q), [q[2], q[3]], branch::smooth(0.5, 1.0, flat));
+        }
+    }
+}
+/// The point of a tile that is `by` (device px) to the inside from both sides of its lower corner, the right one or (`side` -1) the left one, on the glass.
+pub fn lower_corner(at: [f32; 2], large: [f32; 2], size: f32, side: f32, by: f32) -> [f32; 2] {
+    let of = |i: usize, own: f32| at[i] + large[i] / 2.0 + (own - large[i] / 2.0) * size;
+    [of(0, if side < 0.0 { by } else { large[0] - by }), of(1, large[1] - by)]
+}
+/// The one of two colours that is better told from `ground`.
+pub fn other(ground: Color, a: Color, b: Color) -> Color {
+    let light = |c: Color| (c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255);
+    if light(a).abs_diff(light(ground)) >= light(b).abs_diff(light(ground)) { a } else { b }
+}
+
+impl Look {
+    /// The colour it has where nothing is on it.
+    pub fn plate(&self) -> Color {
+        self.plate
+    }
+    /// A line goes round it.
+    fn lined(&self) -> bool {
+        self.cv.get(self.shape.w as i32 / 2, 0) != self.plate
+    }
+    /// The colour of a part of it at (u, v), each 0 to 1 across that: its plate outside.
+    fn sample(&self, r: Rect, u: f32, v: f32) -> Color {
+        let (x, y) = (((u * r.width() as f32 - 0.5) * 256.0).round() as i32, ((v * r.height() as f32 - 0.5) * 256.0).round() as i32);
+        let (fx, fy, x, y) = ((x & 255) as u32, (y & 255) as u32, x >> 8, y >> 8);
+        let of = |x: i32, y: i32| if (0..r.width()).contains(&x) && (0..r.height()).contains(&y) { self.cv.px[((r.y0 + y) * self.shape.w as i32 + r.x0 + x) as usize] } else { self.plate };
+        between(of(x, y), of(x + 1, y), of(x, y + 1), of(x + 1, y + 1), fx, fy)
+    }
+}
+
 /// The first of `n` columns whose place in the tile, `from` in the first one and `step` further in each, is at `to` or beyond it (whole pixels). The step is never less than nothing.
 fn reaches(from: i32, step: i32, to: i32, n: i32) -> i32 {
     let (from, step, to) = (i64::from(from), i64::from(step.max(1)), i64::from(to) << 16);
@@ -243,9 +393,11 @@ fn between(p00: Color, p10: Color, p01: Color, p11: Color, fx: u32, fy: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use violet::faceplate as fp;
     use violet::{H, W};
 
     const GROUND: Color = 0xFFFF_FFFF;
+    const SIGN: Rect = Rect { x0: 40, y0: 180, x1: 150, y1: 300 };
     /// A tile with a name and a sign, as Home draws it on its ground.
     fn tile(w: i32, h: i32) -> Canvas {
         let mut c = Canvas::new(w as usize, h as usize);
@@ -279,7 +431,7 @@ mod tests {
     fn at_rest_it_is_the_tile_itself() {
         let _held = fp::look::hold_worn();
         let (w, h) = (332, 332);
-        let look = Look::of(tile(w, h), &Shape::of(332, 332), GROUND);
+        let look = Look::of(tile(w, h), &Shape::of(332, 332), GROUND, SIGN);
         let (mut one, mut two) = (paper(GROUND), paper(GROUND));
         look.lay(&mut one, Pose::at(24.0, 436.0), Tone::OWN, Rect::new(0, 0, 720, 1600));
         let own = tile(w, h);
@@ -298,7 +450,7 @@ mod tests {
     #[test]
     fn it_comes_to_rest_without_a_step() {
         let _held = fp::look::hold_worn();
-        let look = Look::of(tile(332, 332), &Shape::of(332, 332), GROUND);
+        let look = Look::of(tile(332, 332), &Shape::of(332, 332), GROUND, SIGN);
         let all = Rect::new(0, 0, 720, 1600);
         let mut rest = paper(GROUND);
         look.lay(&mut rest, Pose::at(200.0, 600.0), Tone::OWN, all);
@@ -316,7 +468,7 @@ mod tests {
     #[test]
     fn it_is_drawn_as_every_pixel_would_say() {
         let _held = fp::look::hold_worn();
-        let look = Look::of(tile(332, 162), &Shape::of(332, 162), GROUND);
+        let look = Look::of(tile(332, 162), &Shape::of(332, 162), GROUND, SIGN);
         let (w, h) = look.size();
         let all = Rect::new(0, 0, 720, 1600);
         for (at, tone) in [Pose { x: 100.3, y: 300.7, size: 1.0 }, Pose { x: 100.0, y: 300.0, size: 1.04 }, Pose { x: 90.5, y: 310.25, size: 0.41 }, Pose { x: -120.0, y: 1500.25, size: 1.0 }].into_iter().flat_map(|at| [(at, Tone::OWN), (at, Tone(0xFF00_0000, 17))]) {
@@ -344,7 +496,7 @@ mod tests {
     fn what_ten_tiles_that_move_cost() {
         let _held = fp::look::hold_worn();
         let shape = Shape::of(332, 332);
-        let looks: Vec<Look> = (0..10).map(|_| Look::of(tile(332, 332), &shape, GROUND)).collect();
+        let looks: Vec<Look> = (0..10).map(|_| Look::of(tile(332, 332), &shape, GROUND, SIGN)).collect();
         let mut c = paper(GROUND);
         let all = c.bounds();
         let t = std::time::Instant::now();
@@ -356,3 +508,5 @@ mod tests {
         println!("ten tiles that move: {:.3} ms a picture", t.elapsed().as_secs_f64() * 1000.0 / 120.0);
     }
 }
+#[cfg(test)]
+mod grown;

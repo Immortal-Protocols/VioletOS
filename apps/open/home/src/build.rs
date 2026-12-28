@@ -216,11 +216,11 @@ pub fn draw(canvas: &mut Canvas, f: &Typography, build: &Build, r: Rect, visible
 /// Where the sign of an app stands in a tile whose box is `r`, and how large it is (points): as every tile has it (tile.rs).
 fn place(r: Rect, dims: (usize, usize)) -> (f32, f32, f32) {
     let (x0, y0, x1, h) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.x1 as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
-    let (pad, side) = (crate::tile::pad(), crate::tile::picture_side(dims.0, dims.1));
+    let (pad, side) = (crate::tile::pad(), crate::tile::picture_side(dims));
     if dims.1 == 1 {
-        return (x1 - pad - side, y0 + ((h - side) / 2.0).round(), side);
+        return if crate::tile::flat(dims) { (x0 + pad, y0 + fp::snap((h - side) / 2.0), side) } else { (x1 - pad - side, y0 + ((h - side) / 2.0).round(), side) };
     }
-    (if crate::tile::narrow(dims.0) { (x0 + x1 - side) / 2.0 } else { x0 + pad }, y0 + h - pad - side, side)
+    (x0 + pad, y0 + h - pad - side, side)
 }
 
 /// What is made for `build` as it is at `ms`: as many pictures further as have passed, and another app's begins anew.
@@ -296,11 +296,11 @@ pub fn landed() {
 pub fn draw_lands(canvas: &mut Canvas, f: &Typography, r: Rect, dims: (usize, usize), face: &crate::tile::Face, visible: Rect, ms: f64) -> bool {
     let ink = crate::tile::picture_ink(face.lead, face.pressed);
     let (mut px, mut py, wide) = place(r, dims);
-    if dims.1 != 1 {
-        // (where its sign stands under its name)
+    if !crate::tile::bar(dims) {
+        // (where its sign stands in every tile)
         fp::initial::called(face.picture, face.label);
-        let (dx, dy) = crate::tile::optical(face.picture, wide);
-        (px, py) = (px + dx, py + dy);
+        let (dx, dy) = crate::tile::stands(face.picture, dims, wide, r.height() as f32 / fp::SCALE);
+        (px, py) = (r.x0 as f32 / fp::SCALE + dx, r.y0 as f32 / fp::SCALE + dy);
     }
     let goes_on = MADE.with_borrow_mut(|m| {
         let Some(m) = m.as_mut() else { return false };
@@ -329,7 +329,7 @@ pub fn draw_lands(canvas: &mut Canvas, f: &Typography, r: Rect, dims: (usize, us
 /// It as a tile among the others, its box at `r`, `dims` its columns and rows, within `visible`; `ms` since it appeared.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_among(canvas: &mut Canvas, f: &Typography, build: &Build, r: Rect, dims: (usize, usize), visible: Rect, pressed: bool, index: bool, ms: f64) {
-    let bar = dims.1 == 1;
+    let bar = crate::tile::bar(dims);
     let (_, soft) = crate::tile::tones(false, pressed);
     let (x1, y0, h) = (r.x1 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
     let words = fp::t().caption;

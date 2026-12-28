@@ -32,6 +32,8 @@ pub fn full() -> Status {
         shield_mode: Some(0),
         relay: "off".into(),
         code: "3FA94C0B17DE".into(),
+        tongues: vec!["en", "de"],
+        boards: violet::keyboard::boards::KEYS.into_iter().chain(violet::keyboard::boards::MORE).collect(),
         battery: 62,
         charge: "not-charging".into(),
         source: "none".into(),
@@ -129,7 +131,7 @@ fn at(name: &str, st: &Status) -> Rooms {
     rooms
 }
 /// All of them.
-const EVERY: [&str; 22] = ["root", "mobile", "display", "night", "home", "sound", "agent", "mac", "model", "apps", "app rounds", "app maps", "may location", "shield", "battery", "battery-details", "storage", "sizes", "about", "time", "developers", "no-bluetooth"];
+const EVERY: [&str; 24] = ["root", "keyboard", "languages", "mobile", "display", "night", "home", "sound", "agent", "mac", "model", "apps", "app rounds", "app maps", "may location", "shield", "battery", "battery-details", "storage", "sizes", "about", "time", "developers", "no-bluetooth"];
 
 /// Every page, light and dark, with everything there is and with nothing: drawn without a word that runs into another or out of its box
 /// (which is looked at in the pictures it writes).
@@ -463,7 +465,7 @@ fn what_cannot_be_taken_back_asks_first() {
     let st = Status { vpn: "routing".into(), ..full() };
     type Case = (&'static str, fn(&Act) -> bool, Action);
     let cases: [Case; 6] = [
-        ("about", |a| *a == Act::AskForgetWords, Action::ForgetWords),
+        ("keyboard", |a| *a == Act::AskForgetWords, Action::ForgetWords),
         ("about", |a| *a == Act::AskRestart, Action::Restart),
         ("about", |a| *a == Act::AskPowerOff, Action::PowerOff),
         ("mac", |a| *a == Act::AskUnpairAgent, Action::UnpairAgent),
@@ -1011,5 +1013,23 @@ fn light_turns_into_dark_in_one_movement() {
         rooms.tick(&st);
     }
     violet::device::answers(None);
+    look::wear(look::Settings::default());
+}
+
+/// For the canvas (1013): KEYBOARD_PAGES=DIR writes the page of the keyboard and the one of its languages, as the phone comes and with French switched on, by day and in the dark.
+#[test]
+fn pictures_of_the_keyboards_pages() {
+    let Ok(dir) = std::env::var("KEYBOARD_PAGES") else { return };
+    let _held = look::hold_worn();
+    for dark in [false, true] {
+        calm(dark);
+        for (name, page, tongues) in [("keyboard", "keyboard", vec!["en", "de"]), ("languages", "languages", vec!["en", "de"]), ("french", "languages", vec!["en", "de", "fr"])] {
+            let st = Status { tongues, ..full() };
+            let cv = still_frame(&at(page, &st), &st);
+            let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
+            out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+            std::fs::write(format!("{dir}/{name}-{}.ppm", if dark { "dark" } else { "light" }), out).expect("a picture");
+        }
+    }
     look::wear(look::Settings::default());
 }

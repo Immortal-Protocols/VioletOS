@@ -20,7 +20,8 @@ pub const ASKS: Duration = Duration::from_millis(110);
 pub struct Can {
     /// It can go: with all it keeps, or only its tile.
     pub go: Option<Way>,
-    /// Violet can change it: any app but her own, the OS Store, which is where changes of the phone itself lie, and Home (agent/src/wish.rs `NOT`).
+    /// Violet can change it: any app but her own, the OS Store, which is where changes of the phone itself lie, and Home (agent/src/wish.rs `NOT`); and not one that can be opened. (The owner, 28 December: "for apps that I have not yet open
+    /// sourced, but I made them, we don't want the 3 options at the bottom but just the two, remove and open source; and then for apps I have not made and downloaded it's mod and remove".)
     pub change: bool,
     /// It is one's own, was put on this phone and is nowhere else: its source can be opened. (One that is on GitHub is open already, and what somebody else made is not one's own to give away.)
     pub open: bool,
@@ -50,7 +51,8 @@ impl Knows {
         let stays = crate::edit::protected(name) || name.starts_with(crate::edit::SUGGEST);
         let deleted = crate::app_remove::can_delete(name, &self.installed, &self.manifests);
         let change = !matches!(name, "agent" | "osstore" | "home") && !name.starts_with(crate::edit::SUGGEST);
-        Can { change, go: (!stays).then_some(if deleted { Way::Deleted } else { Way::Off }), open: deleted && self.mine.iter().any(|n| n == name) && !self.given.iter().any(|n| n == name) }
+        let open = deleted && self.mine.iter().any(|n| n == name) && !self.given.iter().any(|n| n == name);
+        Can { change: change && !open, go: (!stays).then_some(if deleted { Way::Deleted } else { Way::Off }), open }
     }
 }
 /// One's own applications: those made here (`fp.mineApps`), and those the App Store knows as one's own (`fp.mine.ID`, one each; what has another point in its name says something of one: store/src/front.rs `tells_whose`).
@@ -131,8 +133,9 @@ mod tests {
         assert_eq!(knows.mine, ["compass", "drive", "late", "rounds", "score", "tide"], "made here, or known to the App Store as one's own");
         assert_eq!(knows.given, ["drive", "score"]);
         let can = |name: &str| (knows.can(name).go, knows.can(name).open);
-        // (Violet changes what somebody downloaded as she changes one's own and what came with the phone)
-        assert!(["tide", "pond", "drive", "compass", "settings", "store"].iter().all(|n| knows.can(n).change));
+        // (Violet changes what somebody downloaded as she changes what of one's own is open already, and what came with the phone; what is only here can be opened instead: there are never three)
+        assert!(["pond", "drive", "compass", "settings", "store"].iter().all(|n| knows.can(n).change));
+        assert!(["tide", "rounds", "late"].iter().all(|n| !knows.can(n).change && knows.can(n).open));
         assert!(!["agent", "osstore", "home"].iter().any(|n| knows.can(n).change) && !knows.can(&format!("{}weather", crate::edit::SUGGEST)).change);
         let deleted = Some(Way::Deleted);
         assert_eq!(["tide", "rounds", "late"].map(can), [(deleted, true); 3], "one's own, only here");

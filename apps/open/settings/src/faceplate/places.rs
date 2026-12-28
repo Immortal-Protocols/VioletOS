@@ -10,7 +10,11 @@ use crate::{
     sheet::{End, Face, Piece, Row, Says, Sign, Slide, Tile},
     studio::{Fill, Front},
 };
-use violet::{faceplate as fp, phone, CITIES};
+use violet::{
+    faceplate as fp,
+    keyboard::{boards::{self, Board}, tongue},
+    phone, CITIES,
+};
 
 pub(super) type P = Piece<Act>;
 type R = Row<Act>;
@@ -25,7 +29,7 @@ pub struct Seen {
 }
 
 /// The pages the search looks through, in the order of the first page.
-const PAGES: [Page; 16] = [Page::Cellular, Page::Display, Page::Night, Page::Sound, Page::Home, Page::Agent, Page::Mac, Page::Model, Page::Apps, Page::Battery, Page::Measured, Page::Storage, Page::Memory, Page::About, Page::Time, Page::Dev];
+const PAGES: [Page; 18] = [Page::Cellular, Page::Display, Page::Night, Page::Sound, Page::Home, Page::Agent, Page::Mac, Page::Model, Page::Apps, Page::Battery, Page::Measured, Page::Storage, Page::Memory, Page::About, Page::Time, Page::Keyboard, Page::Languages, Page::Dev];
 
 /// Where a name in a deep link leads ("ui.settings battery"): a page of the menu, and what of it is meant. (Names of pages that are part of another one now still lead there.)
 pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
@@ -45,6 +49,8 @@ pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
         "storage" => (Page::Storage, ""),
         "memory" => (Page::Memory, ""),
         "time" => (Page::Time, ""),
+        "keyboard" => (Page::Keyboard, ""),
+        "languages" => (Page::Languages, ""),
         "about" | "system" => (Page::About, ""),
         "no-bluetooth" => (Page::NoBluetooth, ""),
         "developers" => (Page::Dev, ""),
@@ -82,6 +88,8 @@ pub fn title(page: Page) -> &'static str {
         Page::NoBluetooth => "Bluetooth",
         Page::Hotspot => "Hotspot",
         Page::Flight => "Flight mode",
+        Page::Keyboard => "Keyboard",
+        Page::Languages => "Languages",
         // (what a page of one thing is about is its name: `heading`; the others are Faceplate's own, which this form has not)
         _ => "",
     }
@@ -373,6 +381,8 @@ pub fn page(page: Page, st: &Status, seen: &Seen) -> Vec<P> {
         Page::Memory => memory(st),
         Page::Time => time(st),
         Page::About => system(st),
+        Page::Keyboard => keyboard(st),
+        Page::Languages => languages(st),
         Page::Dev => developers(st),
         Page::NoBluetooth | Page::Hotspot | Page::Flight => vec![
             Piece::Nothing { ring: true, name: "Not built yet".into(), line: "Violet can build it for this phone.".into() },
@@ -770,8 +780,7 @@ fn system(st: &Status) -> Vec<P> {
     let clock = pages::time_in(st, st.city).map_or_else(String::new, |t| format!(", {}", t.0));
     out.extend([
         leads(title(Page::Time), format!("{}{clock}", CITIES[st.city.min(CITIES.len() - 1)]), Act::Open(Page::Time)),
-        // (names and words the keyboard has picked up from whoever writes here: violet/src/keyboard/learned.rs)
-        does("Forget learned words", Act::AskForgetWords),
+        leads(title(Page::Keyboard), written(), Act::Open(Page::Keyboard)),
         Piece::Gap,
         Piece::Keys([("Restart".into(), Act::AskRestart), ("Power off".into(), Act::AskPowerOff)]),
     ]);
@@ -794,6 +803,34 @@ pub fn cities(asked: &str, st: &Status) -> Vec<P> {
     all.truncate(MOST);
     let one = |i: usize| Piece::Row(Row::new(CITIES[i]).line(violet::time::land(i)).value(pages::time_in(st, i).map_or_else(String::new, |t| t.0)).act(Act::City(i)));
     all.into_iter().rev().map(|a| one(a.1)).collect()
+}
+
+/// What the keyboard writes now.
+fn written() -> &'static str {
+    tongue::now().name
+}
+/// The keyboards that are on this phone, as its own sign lists them (violet::keyboard `choose`); and what it writes and knows.
+fn keyboard(st: &Status) -> Vec<P> {
+    let (keys, more): (Vec<Board>, Vec<Board>) = st.boards.iter().partition(|b| b.key == boards::KEYS[0].key);
+    let mut out: Vec<P> = keys.into_iter().map(|b| Piece::Row(Row::new(b.name).end(End::Check(b.on())).act(Act::Board(b)))).collect();
+    out.extend(more.into_iter().map(|b| switch(b.name, b.on(), Act::Board(b))));
+    out.push(leads("More keyboards", "OS Store", Act::Start("osstore")));
+    out.extend([Piece::Gap, leads(title(Page::Languages), written(), Act::Open(Page::Languages))]);
+    // (names and words it has picked up from whoever writes here: violet/src/keyboard/learned.rs)
+    out.push(does("Forget learned words", Act::AskForgetWords));
+    out
+}
+/// Which of them the globe under the keys offers. The last one that is on stays on.
+fn languages(st: &Status) -> Vec<P> {
+    let is_on = |id: &str| st.tongues.contains(&id);
+    let one = |t: &tongue::Tongue| Piece::Row(Row::new(t.name).end(End::Switch(is_on(t.id))).off(is_on(t.id) && st.tongues.len() < 2).act(Act::Tongue(t.id, !is_on(t.id))));
+    let (words, letters): (Vec<_>, Vec<_>) = tongue::ALL[1..].iter().partition(|t| t.words.is_some());
+    let mut out: Vec<P> = words.into_iter().map(one).collect();
+    out.push(note("With both on, the globe on the keyboard also offers the two at once."));
+    out.push(label("Letters only"));
+    out.extend(letters.into_iter().map(one));
+    out.push(note("The phone knows no words in these. It writes what you type."));
+    out
 }
 
 /// What only helps somebody who repairs the phone, and what only few would set.
@@ -876,6 +913,20 @@ const WORDS: &[(&str, &str)] = &[
     ("Date and time", "clock hour zone city"),
     ("City", "clock zone time where"),
     ("24-hour time", "clock twelve"),
+    ("Keyboard", "keys typing globe letters layout"),
+    ("Liquid words", "keyboard suggestions"),
+    ("More keyboards", "store get new keys"),
+    ("Languages", "language keyboard layout qwerty qwertz azerty accents umlauts write"),
+    ("English", "language keyboard"),
+    ("Deutsch", "german language keyboard umlauts qwertz"),
+    ("Français", "french language keyboard francais azerty"),
+    ("Español", "spanish language keyboard espanol"),
+    ("Italiano", "italian language keyboard"),
+    ("Português", "portuguese language keyboard portugues"),
+    ("Nederlands", "dutch language keyboard"),
+    ("Svenska", "swedish language keyboard"),
+    ("Dansk", "danish language keyboard"),
+    ("Norsk", "norwegian language keyboard"),
     ("Forget learned words", "keyboard typing autocorrect correction suggestions dictionary reset"),
     ("Restart", "reboot power turn off"),
     ("Power off", "shut down turn off switch"),

@@ -32,10 +32,28 @@ pub struct Face<'a> {
     pub bare: bool,
 }
 
-/// The picture on a tile: 32 in a row, 48 on a tile, and on the full-width tile 48 or 64
+/// A tile half as high as the others (version 27): its sign at the left, its name beside that, both on one middle line. (In the looks before Studio it is a row like those of a list.)
+pub fn flat(dims: (usize, usize)) -> bool {
+    dims == (2, 1) && fp::look().settings.studio()
+}
+/// A row: its picture stands at its end, in the middle of its height.
+pub fn bar(dims: (usize, usize)) -> bool {
+    dims.1 == 1 && !flat(dims)
+}
+/// How large the sign of a flat tile is, and where its name begins (points): a sign is seen 28 to 34 high then, so it is as far from the head and the foot of its tile as from the left, and as signs and names are in every other tile (`pad`);
+/// and the names of two that stand over each other begin on one line, whatever their signs are.
+const FLAT_SIGN: f32 = 40.0;
+const FLAT_NAME: f32 = 72.0;
+/// So much stays free behind it.
+const FLAT_END: f32 = 14.0;
+
+/// The picture on a tile: 32 in a row, 40 on a flat tile, 48 on every other, and on the full-width tile 48 or 64
 /// by the setting `fullIcon`.
-pub fn picture_side(width: usize, height: usize) -> f32 {
-    if height == 1 {
+pub fn picture_side(dims: (usize, usize)) -> f32 {
+    let (width, _) = dims;
+    if flat(dims) {
+        FLAT_SIGN
+    } else if bar(dims) {
         size::ICON_LG
     } else if width == 4 && fp::look().is("fullIcon", "large") {
         space::S64
@@ -44,47 +62,41 @@ pub fn picture_side(width: usize, height: usize) -> f32 {
     }
 }
 
-/// A tile a quarter of the glass wide: what is on it stands in its middle, on the lines where the name and the picture of every other tile stand (version 26).
-pub fn narrow(width: usize) -> bool {
-    width == 1
-}
-/// So much stays free at both sides of what is written on such a tile.
-const NARROW_IN: f32 = 6.0;
-/// The name on a tile a quarter wide: in one line or in two, whole words only. None: it has no room, and the picture says which app it is.
-pub fn short(fonts: &Typography, style: fp::Style, name: &str, w: f32) -> Option<Vec<String>> {
-    let room = w - 2.0 * NARROW_IN;
+/// The name on a flat tile `w` wide: in one line; in two of whole words, where it has no room in one; or as much of it as there is room for.
+pub fn short(fonts: &Typography, style: fp::Style, name: &str, w: f32) -> Vec<String> {
+    let room = w - FLAT_NAME - FLAT_END;
     let fits = |s: &str| fonts.width(style, s) <= room;
-    if fits(name) {
-        return Some(vec![name.into()]);
-    }
     let words: Vec<&str> = name.split_whitespace().collect();
-    (1..words.len()).map(|n| vec![words[..n].join(" "), words[n..].join(" ")]).find(|two| two.iter().all(|l| fits(l)))
+    if fits(name) || words.len() < 2 {
+        return vec![fonts.fit(style, name, room)];
+    }
+    // (the first line as long as it can be; what is too long for the second has an end there)
+    let n = (1..words.len()).rev().find(|n| fits(&words[..*n].join(" "))).unwrap_or(1);
+    [&words[..n], &words[n..]].map(|line| fonts.fit(style, &line.join(" "), room)).into()
 }
-/// Whether (x, y), points from the upper left corner of a tile `w` wide, is on its name, with a little round it for a finger.
+/// Whether (x, y), points from the upper left corner of a tile `w` by `h` large, is on its name, with a little round it for a finger.
 #[allow(dead_code)] // (the Arcade's tiles have no other name)
-pub fn on_name(fonts: &Typography, name: &str, width: usize, w: f32, [x, y]: [f32; 2]) -> bool {
+pub fn on_name(fonts: &Typography, name: &str, dims: (usize, usize), [w, h]: [f32; 2], [x, y]: [f32; 2]) -> bool {
     const ROUND: f32 = 12.0;
-    let style = if width == 4 { fp::t().title } else { fp::t().heading };
-    let (left, wide, lines) = if narrow(width) {
-        match short(fonts, style.into(), name, w) {
-            Some(lines) => (0.0, w, lines.len()),
-            None => return false,
-        }
-    } else {
-        (pad(), fonts.width(style, name), 1)
-    };
-    (left - ROUND..left + wide + ROUND).contains(&x) && (0.0..pad() + style.line * lines as f32 + ROUND).contains(&y)
+    let style = if dims.0 == 4 { fp::t().title } else { fp::t().heading };
+    if flat(dims) {
+        let lines = short(fonts, style.into(), name, w);
+        let wide = lines.iter().map(|l| fonts.width(style, l)).fold(0.0, f32::max);
+        // (between its sign and its name the sign has the finger)
+        return (FLAT_NAME - ROUND / 2.0..FLAT_NAME + wide + ROUND).contains(&x) && (y - h / 2.0).abs() < style.line * lines.len() as f32 / 2.0 + ROUND;
+    }
+    let (left, wide) = (pad(), fonts.width(style, name));
+    (left - ROUND..left + wide + ROUND).contains(&x) && (0.0..pad() + style.line + ROUND).contains(&y)
 }
-/// Where a tile's picture stands, `side` across, in its box `w` by `h` (points), moved so that what one sees of it stands there (`optical`): from its left and from its top.
-pub fn stands(name: &str, width: usize, side: f32, w: f32, h: f32) -> (f32, f32) {
+/// Where a tile's picture stands, `side` across, in its box, `h` high (points), moved so that what one sees of it stands there (`optical`): from its left and from its top.
+pub fn stands(name: &str, dims: (usize, usize), side: f32, h: f32) -> (f32, f32) {
     let (dx, dy) = optical(name, side);
-    let left = if !narrow(width) {
-        pad() + dx
-    } else {
-        let [left, _, right, _] = if fp::is_drawn(name) { fp::kit::seen_of(name, side) } else { [0.0, 0.0, side, 0.0] };
-        fp::snap((w - left - right) / 2.0)
-    };
-    (left, h - pad() - side + dy)
+    if flat(dims) {
+        // (what one sees of it stands in the middle of the height)
+        let [_, top, _, low] = if fp::is_drawn(name) { fp::kit::seen_of(name, side) } else { [0.0, 0.0, side, side] };
+        return (pad() + dx, fp::snap((h - top - low) / 2.0));
+    }
+    (pad() + dx, h - pad() - side + dy)
 }
 
 /// How far in a tile's name and picture stand: Studio sets them 24 in (`--fp-pad-lg: 24px`).
@@ -200,7 +212,7 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     let y = r.y0 as f32 / fp::SCALE;
     let w = r.width() as f32 / fp::SCALE;
     let h = r.height() as f32 / fp::SCALE;
-    let bar = height == 1;
+    let (bar, flat) = (bar((width, height)), flat((width, height)));
     let style = if face.index {
         fp::t().readout_sm
     } else if !bar && width == 4 {
@@ -208,7 +220,7 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     } else {
         fp::t().heading
     };
-    let side = picture_side(width, height);
+    let side = picture_side((width, height));
     // (8 Dec) Studio sets a tile's name and picture 24 in (`--fp-pad-lg: 24px`)
     let pad = pad();
     let pic_ink = picture_ink(face.lead, face.pressed);
@@ -218,15 +230,17 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     let (pic_x, pic_y, hold) = if bar {
         (x + w - pad - side, y + middle, (fp::Hold::End, fp::Hold::Centre))
     } else {
-        let (dx, dy) = stands(face.picture, width, side, w, h);
-        (x + dx, y + dy, (if narrow(width) { fp::Hold::Centre } else { fp::Hold::Start }, fp::Hold::End))
+        let (dx, dy) = stands(face.picture, (width, height), side, h);
+        (x + dx, y + dy, (fp::Hold::Start, if flat { fp::Hold::Centre } else { fp::Hold::End }))
     };
     let label_top = if bar { y + (h - style.line) / 2.0 } else { y + pad };
-    if narrow(width) {
+    if flat {
         // (what is new has its line round it, and that is all there is room for)
         canvas.set_clip(visible.intersect(r));
-        for (n, line) in short(fonts, style.into(), face.label, w).into_iter().flatten().enumerate() {
-            let (lx, top) = (x + (w - fonts.width(style, &line)) / 2.0, label_top + style.line * n as f32);
+        let lines = short(fonts, style.into(), face.label, w);
+        let first = y + fp::snap((h - style.line * lines.len() as f32) / 2.0);
+        for (n, line) in lines.into_iter().enumerate() {
+            let (lx, top) = (x + FLAT_NAME, first + style.line * n as f32);
             if rigid {
                 rigid_label(canvas, fonts, style.into(), &line, lx, top, r.y0, ink);
             } else {
@@ -493,36 +507,6 @@ mod tests {
             assert_eq!((differs(name), differs(foot)), (beside, !beside), "{label}");
         }
         violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
-    }
-
-    /// On a tile a quarter wide the sign is always there, in the middle of it, on the line where all signs stand; the name over it as long as it has room, in whole words, in the middle too and clear of both sides.
-    #[test]
-    fn a_quarter_has_the_sign_and_a_name_that_fits() {
-        let _look = fp::look::hold_worn();
-        fp::look::wear(fp::look::settings_from(&fp::look::PHONE_BASE));
-        let fonts = Typography::load();
-        let (w, h) = (162, 332);
-        let style = fp::t().heading;
-        let lines = |name: &str| short(&fonts, style.into(), name, 81.0).map_or(0, |l| l.len());
-        assert_eq!(["Notes", "Settings", "Calculator", "Compass", "App Store", "Tide Table", "Neon Siege Breaker", "Hypernova", "Donaudampfschifffahrt"].map(lines), [1, 1, 1, 1, 1, 2, 0, 0, 0]);
-        for (name, label) in [("notes", "Notes"), ("compass", "Compass"), ("maps", "Maps"), ("weather", "Tide Table"), ("x", "Donaudampfschifffahrt")] {
-            let mut cv = Canvas::new(w, h);
-            cv.fill(cv.bounds(), 0xFFFF_FFFF);
-            let all = cv.bounds();
-            let face = Face { label, picture: name, frame: 0, live: None, pressed: false, lead: false, running: false, new_install: false, index: false, bare: false };
-            draw_moved(&mut cv, &fonts, all, (1, 2), &face, all, false);
-            let ink = |y0: i32, y1: i32| {
-                let on: Vec<i32> = (0..w as i32).filter(|x| (y0..y1).any(|y| cv.get(*x, y) & 255 < 0xA0)).collect();
-                on.first().map(|a| (*a, w as i32 - 1 - on[on.len() - 1]))
-            };
-            let sign = ink(180, 300).unwrap();
-            assert!((sign.0 - sign.1).abs() <= 4 && sign.0 >= 16, "{name}: its sign is in the middle: {sign:?}");
-            match ink(40, 130) {
-                Some((a, b)) => assert!((a - b).abs() <= 6 && a >= 12, "{label}: {a} and {b}"),
-                None => assert_eq!(lines(label), 0, "{label}"),
-            }
-        }
-        fp::look::wear(fp::look::Settings::default());
     }
 
     /// A sign begins where the name over it begins, and ends as far from the foot of its tile, whichever set of signs is on.

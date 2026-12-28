@@ -341,6 +341,9 @@ pub struct Status {
     /// The clock runs to 24.
     pub all_day: bool,
     pub night: Night,
+    /// The languages the keyboard has switched on, by what the phone calls them; the keyboards that are here, and what lies on top of any of them (violet::keyboard).
+    pub tongues: Vec<&'static str>,
+    pub boards: Vec<violet::keyboard::boards::Board>,
     /// The version that runs, and the newest one the phone was told of.
     pub version: Option<u32>,
     pub newest: Option<u32>,

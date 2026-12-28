@@ -41,6 +41,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use pages::{Section, Status};
+use violet::keyboard::boards;
 use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use violet::faceplate::{ask, swipe::{Moved, Swipe}};
 use violet::shop::turn::{compose, Slide};
@@ -173,6 +174,8 @@ fn status(mut history: battery::History) -> Status {
     out.wifi_off = violet::fields(&violet::sys("wifi")).get("paused").is_some_and(|v| v == "1");
     let get = |key: &str| violet::sys(&format!("get fp.{key}"));
     out.night = pages::Night::of(&violet::sys("night"), &get("nightLight"), &get("nightWhen"), &get("nightHours"), out.clock_set.then(|| pages::minute_of_day(out.minute, out.city)).flatten(), out.all_day);
+    out.tongues = violet::keyboard::tongue::on().iter().map(|t| t.id).collect();
+    out.boards = [&boards::KEYS[..], &boards::MORE].iter().flat_map(|all| boards::here(all)).collect();
     (out.mac, out.mac_here) = pages::parse_mac(&violet::sys("get agent.mac"));
     out.model = pages::plain(&violet::sys("get agent.model"));
     out.models = std::fs::read_to_string("/tmp/.agent-models.json").map(|t| pages::parse_models(&t)).unwrap_or_default();

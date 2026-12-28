@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use violet::{
     device::*,
     faceplate as fp,
-    keyboard::{self, Key, Keyboard},
+    keyboard::{self, tongue, Key, Keyboard},
     mix, select, Canvas, Fonts, Rect,
 };
 
@@ -605,6 +605,14 @@ impl Rooms {
             Act::AskRestart => {
                 self.ask("Restart?", "It takes about a minute.", "Restart", Action::Restart);
                 None
+            }
+            Act::Board(board) => {
+                board.turns();
+                Some(Action::App)
+            }
+            Act::Tongue(id, on) => {
+                tongue::switch(id, on);
+                Some(Action::App)
             }
             Act::AskForgetWords => {
                 self.ask("Forget learned words?", "The names and words the keyboard has picked up from you go.", "Forget", Action::ForgetWords);
