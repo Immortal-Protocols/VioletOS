@@ -90,6 +90,58 @@ with tempfile.TemporaryDirectory() as directory:
         finally:
             violet._faces = old
 
+    def test_emoji_preserves_text_color_and_glyph_cache(self):
+        old_faces, old_atlas = violet._faces, violet._atlas
+        try:
+            size, ascent, glyph_h = 48, 44, 2
+            face = violet._Face(size, False, ascent, -4)
+            face.glyphs["A"] = (20, 0, 0, 2, glyph_h, 0)
+            violet._faces = [face]
+            violet._atlas = bytes([255] * 4)
+            s = violet.Screen()
+            x, y = 10, 80
+            gy = y + ascent - glyph_h
+            s.fill(violet.WHITE)
+            s.text(x, y, "😀A", size=size, color=violet.ACCENT, bg=violet.WHITE)
+            self.assertEqual(pixel(s, x + size, gy), violet.ACCENT & 0xFFFFFF)
+            s.fill(violet.WHITE)
+            s.text(x, y, "A", size=size, color=violet.ACCENT, bg=violet.WHITE)
+            self.assertEqual(pixel(s, x, gy), violet.ACCENT & 0xFFFFFF)
+        finally:
+            violet._faces, violet._atlas = old_faces, old_atlas
+
+    def test_pixels_clips_horizontally(self):
+        s = violet.Screen()
+        s.fill(violet.BACKGROUND)
+        fb_len = violet.W * violet.H * 4
+        red = violet._px(violet.RED) * 8
+        green = violet._px(violet.GREEN) * 8
+        s.pixels(-2, 0, 4, 2, red)
+        self.assertEqual(len(s.fb), fb_len)
+        self.assertEqual(pixel(s, 0, 0), violet.RED & 0xFFFFFF)
+        self.assertEqual(pixel(s, 1, 0), violet.RED & 0xFFFFFF)
+        self.assertEqual(pixel(s, 2, 0), violet.BACKGROUND & 0xFFFFFF)
+        s.pixels(violet.W - 2, 10, 4, 2, green)
+        self.assertEqual(pixel(s, violet.W - 1, 10), violet.GREEN & 0xFFFFFF)
+        self.assertEqual(pixel(s, 0, 11), violet.BACKGROUND & 0xFFFFFF)
+        s.pixels(violet.W - 2, violet.H - 1, 4, 2, green)
+        s.pixels(-10, 0, 4, 2, red)
+        s.pixels(violet.W + 10, 0, 4, 2, red)
+        self.assertEqual(len(s.fb), fb_len)
+        self.assertEqual(pixel(s, violet.W - 1, violet.H - 1), violet.GREEN & 0xFFFFFF)
+
+    def test_ui_run_reads_updated_journal_data(self):
+        os.environ["VIOLET_FAKE_EVENTS"] = "360,300"
+        journal = violet.Journal("counter", {"n": 0})
+        seen = []
+
+        def view(data):
+            seen.append(data["n"])
+            return violet.Button("Inc", on_tap=lambda: journal.save({"n": journal.data["n"] + 1}))
+
+        violet.ui.run("Test", journal, view)
+        self.assertEqual(seen[-1], 1)
+
     def test_events_and_home_taps(self):
         os.environ["VIOLET_FAKE_EVENTS"] = "100,113;300,700"
         s = violet.Screen()
