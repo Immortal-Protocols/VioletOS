@@ -111,6 +111,38 @@ enum VoiceAppEdit {
         }
     }
 
+    /// The same turn can start from retained history or an unregistered private import.
+    /// A pending import keeps its reserved identity when its first build registers it.
+    struct Source {
+        let project: UUID
+        let package: String
+        let folder: URL
+        let language: String
+        let title: String
+        let checkpoint: String?
+        let phoneOnly: Bool
+
+        init(_ source: BuildCardHistory.NativeSource) {
+            project = source.project.id
+            package = source.project.packageName
+            folder = source.workspace
+            language = source.project.language.rawValue
+            title = source.project.title
+            checkpoint = source.checkpoint
+            phoneOnly = source.primaryPath.hasSuffix("/tools/vulkan/dead-west/app.c")
+        }
+
+        init(_ source: BuildCardHistory.PendingModSource) {
+            project = source.id
+            package = source.package
+            folder = source.workspace
+            language = "undetermined"
+            title = source.title
+            checkpoint = nil
+            phoneOnly = false
+        }
+    }
+
     struct Target {
         let peer: String
         let project: UUID
@@ -180,10 +212,14 @@ enum VoiceAppEdit {
         }
 
         func sourceDirectory(_ output: PreviewToolBuild?, data: Data) throws -> URL {
-            guard matches(output, data: data), let language = AppLanguagePolicy.Language(rawValue: language) else {
+            guard matches(output, data: data) else { throw BuildCardHistory.Failure.staleBuild }
+            if let language = AppLanguagePolicy.Language(rawValue: language) {
+                return folder.appendingPathComponent(BuildCardSource(language: language, package: package).directory)
+            }
+            guard let prepared = BuildCardSource.resolved(package: package, in: folder) else {
                 throw BuildCardHistory.Failure.staleBuild
             }
-            return folder.appendingPathComponent(BuildCardSource(language: language, package: package).directory)
+            return folder.appendingPathComponent(prepared.directory)
         }
 
         func matches(_ output: PreviewToolBuild?, data: Data) -> Bool {

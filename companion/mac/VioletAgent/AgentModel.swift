@@ -2473,7 +2473,9 @@ final class AgentModel: ObservableObject {
                     if tool != "emulator_apps_launch" { args["title"] = edit.title }
                     if tool == "emulator_apps_build" {
                         args["workspacePath"] = edit.folder.path
-                        args["language"] = edit.language
+                        if AppLanguagePolicy.Language(rawValue: edit.language) != nil {
+                            args["language"] = edit.language
+                        }
                         self.building?.historyOutputs[edit.package] = nil
                     } else if tool == "emulator_apps_install" {
                         guard let output = self.building?.historyOutputs[edit.package],
@@ -6690,7 +6692,7 @@ extension AgentModel {
             return VoiceAppEdit.hash(mounted) == digest ||
                 (try? EmulatorVBDL1.packSingleApp(name: package, binaryData: data)).map { VoiceAppEdit.hash($0) == digest } == true
         }
-        let source: BuildCardHistory.NativeSource
+        let source: VoiceAppEdit.Source
         if let project = try voiceChecked(.project, turn: request.turn, operation: {
             try history.installedVoiceProject(package: package, phone: peer, digest: digest ?? "", confirmedPromotion: confirmed)
         }) {
@@ -6706,16 +6708,16 @@ extension AgentModel {
             guard installed.checkpoint == project.currentCheckpoint else {
                 voiceDiagnostic(.source, .checkpointMismatch, turn: request.turn); throw BuildCardHistory.Failure.changedSource
             }
-            source = installed
+            source = VoiceAppEdit.Source(installed)
         } else {
             voiceDiagnostic(.project, .unregistered, turn: request.turn)
             source = try await prepareVoiceMod(app: app, digest: digest, base: manifest.baseCommit, peer: peer,
                                               build: build.id, root: root, history: history, turn: request.turn)
         }
-        var target = VoiceAppEdit.Target(peer: peer, project: source.project.id, package: source.project.packageName,
-            folder: source.workspace, language: source.project.language.rawValue, title: source.project.title,
+        var target = VoiceAppEdit.Target(peer: peer, project: source.project, package: source.package,
+            folder: source.folder, language: source.language, title: source.title,
             original: package, originalDigest: digest, base: manifest.baseCommit,
-            phoneOnly: source.primaryPath.hasSuffix("/tools/vulkan/dead-west/app.c"))
+            phoneOnly: source.phoneOnly)
         if target.package != package {
             let destinations = manifest.apps.filter { $0.safeAppName == target.package }
             let live = phoneApps.filter { $0.name == target.package }
@@ -6729,7 +6731,7 @@ extension AgentModel {
     }
 
     @MainActor private func prepareVoiceMod(app: PhoneApp, digest: String?, base: String, peer: String,
-                                          build: UUID, root: URL, history: BuildCardHistory, turn: Int?) async throws -> BuildCardHistory.NativeSource {
+                                          build: UUID, root: URL, history: BuildCardHistory, turn: Int?) async throws -> VoiceAppEdit.Source {
         guard let chatID = MacChat.shared.chatID, let chat = host.chatStore.folder(of: chatID) else {
             throw BuildCardHistory.Failure.missingSource
         }
@@ -6742,8 +6744,12 @@ extension AgentModel {
                       current.project.creation == .fork, current.project.packageName != app.name else {
                     throw BuildCardHistory.Failure.changedSource
                 }
-                return current
+                return VoiceAppEdit.Source(current)
             }
+            let pending = try history.pendingModCandidates(original: app.name, sourceDigest: digest,
+                                                           chatScratch: folders.scratch)
+            guard pending.count <= 1 else { throw ModSourceIdentity.Failure.ambiguousFork }
+            if let source = pending.first { return VoiceAppEdit.Source(source) }
         }
         let fm = FileManager.default
         let temporary = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -6798,18 +6804,30 @@ extension AgentModel {
               phone?.key == peer, host.physicalPhone?.key == peer,
               !phoneApps.contains(where: { $0.name == mod.id }) else { throw BuildCardHistory.Failure.staleBuild }
         let newID = mod.id
-        mod.prepare(support: host.support, checkout: host.repo, privateWorkspace: folder, fetched: source) { leaf, title in
-            try history.registerMod(workspace: folder, leaf: leaf, package: newID, original: app.name, title: title,
+        mod.prepare(support: host.support, checkout: host.repo, privateWorkspace: folder, fetched: source,
+                    prepareFork: { leaf, title, requiresPreparation in
+            try history.prepareMod(workspace: folder, leaf: leaf, package: newID, original: app.name, title: title,
                 origin: .init(attribution: catalog.maker, repository: catalog.builtIn ? nil : catalog.repo,
-                              release: verifiedSource?.release, sourceRevision: catalog.builtIn ? base : verifiedSource?.revision), parentWorkspace: nil)
+                              release: verifiedSource?.release, sourceRevision: catalog.builtIn ? base : verifiedSource?.revision), parentWorkspace: nil,
+                requiresPreparation: requiresPreparation)
+        })
+        guard mod.privateSource != nil else {
+            voiceDiagnostic(.export, .missing, turn: turn)
+            throw BuildCardHistory.Failure.missingSource
         }
-        guard mod.privateSource != nil, let clone = try voiceChecked(.export, turn: turn, operation: {
+        if let pending = try history.pendingMod(identity: newID, chatScratch: folders.scratch) {
+            guard pending.original == app.name, pending.package == newID, pending.package != app.name else {
+                throw BuildCardHistory.Failure.changedSource
+            }
+            return VoiceAppEdit.Source(pending)
+        }
+        guard let clone = try voiceChecked(.export, turn: turn, operation: {
             try history.nativeSource(identity: newID, editableRoot: root, chatScratch: folders.scratch)
         }),
               clone.project.creation == .fork, clone.project.packageName == newID, newID != app.name else {
             voiceDiagnostic(.export, .missing, turn: turn)
             throw BuildCardHistory.Failure.missingSource
         }
-        return clone
+        return VoiceAppEdit.Source(clone)
     }
 }

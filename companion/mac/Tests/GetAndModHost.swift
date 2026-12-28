@@ -122,10 +122,11 @@ struct BuilderSummary {
         precondition(reserved.sourceNotice.contains("register"))
         checkRollback(reserved)
 
-        // Force a failure after files are copied but before provenance is committed.
+        // Unsafe source still fails before its private copy is registered.
         let bad = root.appendingPathComponent("bad-source")
         try fm.createDirectory(at: bad, withIntermediateDirectories: true)
         try Data(#"name = "wrong""#.utf8).write(to: bad.appendingPathComponent("Cargo.toml"))
+        try fm.createSymbolicLink(at: bad.appendingPathComponent("escape"), withDestinationURL: source)
         var direct = ModRequest(app)
         direct.prepare(support: root, checkout: root, privateWorkspace: root, fetched: bad) { _, _ in
             fatalError("failed copy reached catalog")

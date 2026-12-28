@@ -37,6 +37,44 @@ struct BuilderSummary {
         refused.prepare(support: root, checkout: root, privateWorkspace: refusedProject, fetched: source) { _, _ in throw CocoaError(.fileWriteUnknown) }
         precondition(refused.privateSource == nil)
         precondition(!fm.fileExists(atPath: refusedProject.appendingPathComponent("python/" + refused.id).path))
-        print("ModPreparedForkHost: provenance, one shared fork operation, original preserved and registration rollback passed")
+        for (label, files, pending) in [
+            ("nested", ["violet/Cargo.toml": "[package]\nname = \"app\"\n", "violet/src/main.rs": "fn main() {}", "violet/assets/art.bin": "art"], true),
+            ("workspace", ["Cargo.toml": "[workspace]\nmembers = [\"apps/app\"]\n", "apps/app/Cargo.toml": "[package]\nname = \"app\"\n", "apps/app/src/main.rs": "fn main() {}"], true),
+            ("package-spelling", ["Cargo.toml": "[package]\nname='app'\n", "src/main.rs": "fn main() {}"], true),
+            ("c-entry", ["src/game.c": "int main(void) { return 0; }", "assets/scene.bin": "scene"], true),
+            ("regular", ["Cargo.toml": "[package]\nname = \"app\"\n", "src/main.rs": "fn main() {}"], false)
+        ] {
+            let importRoot = root.appendingPathComponent(label)
+            for (name, contents) in files {
+                let file = importRoot.appendingPathComponent(name)
+                try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(contents.utf8).write(to: file)
+            }
+            var staged = ModRequest(app)
+            let stagedRoot = root.appendingPathComponent(staged.id)
+            var preparations = 0
+            staged.prepare(support: root, checkout: root, privateWorkspace: stagedRoot, fetched: importRoot,
+                prepareFork: { leaf, title, requiresPreparation in
+                    precondition(requiresPreparation == pending && !title.isEmpty)
+                    precondition(fm.fileExists(atPath: leaf.appendingPathComponent(".violet-mod.json").path))
+                    preparations += 1
+                })
+            guard let copy = staged.privateSource else { fatalError(staged.sourceNotice) }
+            precondition(staged.requiresPreparation == pending && preparations == 1)
+            precondition(staged.prompt.contains("call app_source(name: newPackage)"))
+            precondition(staged.prompt.contains("The private copy needs build preparation.") == pending)
+            for (name, contents) in files {
+                precondition(try! String(contentsOf: importRoot.appendingPathComponent(name), encoding: .utf8) == contents)
+                precondition(fm.fileExists(atPath: copy.appendingPathComponent(name).path))
+            }
+            if pending {
+                try Data("pending owner edit".utf8).write(to: copy.appendingPathComponent("owner-edit.txt"))
+                staged.prepare(support: root, checkout: root, privateWorkspace: stagedRoot, fetched: importRoot,
+                    prepareFork: { _, _, _ in preparations += 1 })
+                precondition(preparations == 1)
+                precondition(try! String(contentsOf: copy.appendingPathComponent("owner-edit.txt"), encoding: .utf8) == "pending owner edit")
+            }
+        }
+        print("ModPreparedForkHost: provenance, regular and unfamiliar layout copies, pending retries, originals and rollback passed")
     }
 }
