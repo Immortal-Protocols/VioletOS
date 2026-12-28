@@ -800,6 +800,129 @@ impl Game {
         let pressing = self.presses.moving();
         pressing || self.seat.moving() || self.sheet.moving() || !self.flights.is_empty() || self.back.is_some() || self.taken.is_some() || self.lit.iter().any(Fade::moving) || opening
     }
+
+    fn app_api_fen(&self) -> String {
+        let mut fen = String::with_capacity(72);
+        for rank in 0..8 {
+            if rank > 0 {
+                fen.push('/');
+            }
+            let mut empty = 0u8;
+            for file in 0..8 {
+                let c = self.pos.board[rank * 8 + file];
+                if c == b'.' {
+                    empty += 1;
+                } else {
+                    if empty > 0 {
+                        fen.push((b'0' + empty) as char);
+                        empty = 0;
+                    }
+                    fen.push(c as char);
+                }
+            }
+            if empty > 0 {
+                fen.push((b'0' + empty) as char);
+            }
+        }
+        fen.push(' ');
+        fen.push(if self.pos.turn > 0 { 'w' } else { 'b' });
+        fen
+    }
+
+    fn app_api_state_json(&self) -> String {
+        let turn = if self.pos.turn > 0 { "white" } else { "black" };
+        let opponent = if self.phone { "violet" } else { "friend" };
+        let status = match history::ResultMark::from_position(&self.pos, &self.legal) {
+            history::ResultMark::Open => "open",
+            history::ResultMark::White => "white_wins",
+            history::ResultMark::Black => "black_wins",
+            history::ResultMark::Draw => "draw",
+        };
+        let check = self.pos.check(self.pos.turn);
+        let plies = self.record.plies.len();
+        let thinking = self.its_turn();
+        let last = match self.last {
+            Some(m) => {
+                let sq = |i: usize| [b'a' + (i % 8) as u8, b'8' - (i / 8) as u8];
+                let f = sq(m.from);
+                let t = sq(m.to);
+                format!("\"{}{}{}{}\"", f[0] as char, f[1] as char, t[0] as char, t[1] as char)
+            }
+            None => "null".into(),
+        };
+        format!(
+            "{{\"fen\":\"{}\",\"turn\":\"{turn}\",\"opponent\":\"{opponent}\",\"status\":\"{status}\",\"check\":{check},\"plies\":{plies},\"thinking\":{thinking},\"last\":{last}}}",
+            self.app_api_fen()
+        )
+    }
+
+    /// Handle one `violet::app_api` request on the event loop. Returns `(response, dirty)`.
+    fn handle_app_api(
+        &mut self,
+        archived: &mut Vec<history::Record>,
+        busy: bool,
+        method: &str,
+        payload: &[u8],
+    ) -> (String, bool) {
+        let parse_sq = |b: &[u8]| -> Option<usize> {
+            (b.len() == 2 && (b'a'..=b'h').contains(&b[0]) && (b'1'..=b'8').contains(&b[1]))
+                .then(|| (b'8' - b[1]) as usize * 8 + (b[0] - b'a') as usize)
+        };
+        match method {
+            "state" => {
+                if busy || !payload.is_empty() {
+                    ("busy_or_invalid".into(), false)
+                } else {
+                    (self.app_api_state_json(), false)
+                }
+            }
+            "move" => {
+                if busy || self.its_turn() || self.over() {
+                    return ("busy_or_invalid".into(), false);
+                }
+                let Ok(text) = std::str::from_utf8(payload) else {
+                    return ("busy_or_invalid".into(), false);
+                };
+                let uci = text.trim();
+                let b = uci.as_bytes();
+                if !(b.len() == 4 || b.len() == 5) {
+                    return ("busy_or_invalid".into(), false);
+                }
+                let (Some(from), Some(to)) = (parse_sq(&b[0..2]), parse_sq(&b[2..4])) else {
+                    return ("busy_or_invalid".into(), false);
+                };
+                let req_promo = if b.len() == 5 {
+                    let p = b[4].to_ascii_lowercase();
+                    if !BECOMES.contains(&p) {
+                        return ("busy_or_invalid".into(), false);
+                    }
+                    Some(p)
+                } else {
+                    None
+                };
+                let Some(&m) = self.legal.iter().find(|m| m.from == from && m.to == to) else {
+                    return ("illegal".into(), false);
+                };
+                if !m.promote && req_promo.is_some() {
+                    return ("busy_or_invalid".into(), false);
+                }
+                let piece = if m.promote { req_promo.unwrap_or(b'q') } else { b'q' };
+                self.make(m, piece, false);
+                (self.app_api_state_json(), true)
+            }
+            "new_game" => {
+                if busy || !payload.is_empty() {
+                    return ("busy_or_invalid".into(), false);
+                }
+                if !self.record.plies.is_empty() {
+                    archived.push(std::mem::replace(&mut self.record, history::Record::new()));
+                }
+                self.fresh();
+                (self.app_api_state_json(), true)
+            }
+            _ => ("unsupported".into(), false),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- drawing
@@ -1180,6 +1303,7 @@ fn main() {
     // woken by the timer, not by a touch; whether the last frame was still moving; what the
     // clocks and the lamp showed when the screen was last drawn
     let (mut woke, mut was_moving, mut drawn) = (false, false, None);
+    let _ = violet::app_api::advertise(&["state", "move", "new_game"]);
     println!("chess: ready");
     loop {
         let moving = game.advance();
@@ -1252,6 +1376,19 @@ fn main() {
             continue;
         }
         if !active {
+            continue;
+        }
+        if event.kind == device::APP_API {
+            if let Ok(Some(request)) = violet::app_api::take() {
+                let busy = down.is_some()
+                    || game.carry.is_some()
+                    || game.promotion.is_some()
+                    || history_view.is_some();
+                let (response, changed) =
+                    game.handle_app_api(&mut archived, busy, &request.method, &request.payload);
+                dirty |= changed;
+                let _ = request.respond(response.as_bytes());
+            }
             continue;
         }
         let (x, y) = (event.x as f32 / fp::SCALE, event.y as f32 / fp::SCALE);
@@ -1918,5 +2055,53 @@ mod tests {
         assert_eq!((at(650, 1098), at(650, 266)), (0x000000, 0x0F0F0F));
         assert_eq!((at(30, 1360), at(100, 1360), at(600, 1360)), (0xF0F0F0, 0xFFFFFF, 0xF0F0F0));
         assert_eq!((at(100, 1460), at(100, 1560)), (0x000000, 0x000000));
+    }
+
+    #[test]
+    fn app_api_reports_state_validates_moves_and_resets_games() {
+        let (mut g, _worn) = game();
+        let mut archived = Vec::new();
+
+        // Initial state reports starting FEN and stays well inside MAX_PAYLOAD.
+        let (state, dirty) = g.handle_app_api(&mut archived, false, "state", b"");
+        assert!(!dirty && state.len() <= violet::app_api::MAX_PAYLOAD);
+        assert!(state.contains("\"fen\":\"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w\""));
+        assert!(state.contains("\"turn\":\"white\""));
+        assert!(state.contains("\"opponent\":\"friend\""));
+        assert!(state.contains("\"status\":\"open\""));
+        assert!(state.contains("\"plies\":0"));
+        assert!(state.contains("\"last\":null"));
+
+        // Illegal move is rejected without changing state.
+        let (bad, dirty) = g.handle_app_api(&mut archived, false, "move", b"e2e5");
+        assert_eq!((bad.as_str(), dirty), ("illegal", false));
+        assert_eq!(g.record.plies.len(), 0);
+
+        // Legal UCI moves advance board, turn, last move, and ply count.
+        let (after_w, dirty) = g.handle_app_api(&mut archived, false, "move", b"e2e4");
+        assert!(dirty && after_w.contains("\"turn\":\"black\"") && after_w.contains("\"last\":\"e2e4\"") && after_w.contains("\"plies\":1"));
+        let (after_b, dirty) = g.handle_app_api(&mut archived, false, "move", b"e7e5");
+        assert!(dirty && after_b.contains("\"turn\":\"white\"") && after_b.contains("\"last\":\"e7e5\"") && after_b.contains("\"plies\":2"));
+
+        // Busy, extra promotion piece on non-promotion move, or malformed payloads fail closed.
+        assert_eq!(g.handle_app_api(&mut archived, true, "move", b"g1f3"), ("busy_or_invalid".into(), false));
+        assert_eq!(g.handle_app_api(&mut archived, false, "move", b"g1f3q"), ("busy_or_invalid".into(), false));
+        assert_eq!(g.handle_app_api(&mut archived, false, "state", b"extra"), ("busy_or_invalid".into(), false));
+        assert_eq!(g.handle_app_api(&mut archived, false, "unknown", b""), ("unsupported".into(), false));
+
+        // Explicit pawn underpromotion works via 5-char UCI.
+        set(&mut g, &[("e7", b'P'), ("a1", b'K'), ("h8", b'k')]);
+        let (promo, dirty) = g.handle_app_api(&mut archived, false, "move", b"e7e8n");
+        assert!(dirty && g.pos.board[at("e8")] == b'N' && promo.contains("\"last\":\"e7e8\""));
+
+        // new_game archives the finished/in-progress record and resets to start.
+        let (reset, dirty) = g.handle_app_api(&mut archived, false, "new_game", b"");
+        assert!(dirty && archived.len() == 1 && reset.contains("\"plies\":0") && reset.contains("\"last\":null"));
+
+        // When Violet plays Black, move is refused on Black's turn.
+        g.phone = true;
+        let (_, moved) = g.handle_app_api(&mut archived, false, "move", b"e2e4");
+        assert!(moved && g.its_turn());
+        assert_eq!(g.handle_app_api(&mut archived, false, "move", b"e7e5"), ("busy_or_invalid".into(), false));
     }
 }

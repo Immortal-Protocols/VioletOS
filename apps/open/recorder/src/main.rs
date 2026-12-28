@@ -2504,6 +2504,108 @@ impl Recorder {
             _ => false,
         }
     }
+
+    /// Handle one `violet::app_api` request. Intentionally exposes read-only state/listing
+    /// and non-destructive library search; microphone capture always remains user-initiated.
+    fn handle_app_api(&mut self, method: &str, payload: &[u8]) -> (String, bool) {
+        let busy = self.down.is_some() || self.on_keys || self.sheet != Sheet::None || self.ask.is_some();
+        match method {
+            "state" => {
+                if busy || !payload.is_empty() {
+                    return ("busy_or_invalid".into(), false);
+                }
+                let page = match self.page {
+                    Page::Library => "library",
+                    Page::Deleted => "deleted",
+                    Page::Live => "live",
+                    Page::Detail => "detail",
+                };
+                let clip_count = self.book.clips.iter().filter(|c| !c.deleted).count();
+                let deleted_count = self.deleted_count();
+                let shown_count = self.shown_ref().len();
+                let detail = (self.page == Page::Detail)
+                    .then(|| self.book.clips.get(self.index))
+                    .flatten()
+                    .map(|c| {
+                        serde_json::json!({
+                            "id": c.source,
+                            "title": c.title,
+                            "duration_s": (c.duration() * 10.0).round() / 10.0,
+                        })
+                    });
+                let body = serde_json::json!({
+                    "page": page,
+                    "recording": self.recording(),
+                    "paused": self.paused,
+                    "playing": self.player.is_some(),
+                    "clip_count": clip_count,
+                    "deleted_count": deleted_count,
+                    "shown_count": shown_count,
+                    "search": self.search,
+                    "detail": detail,
+                });
+                (body.to_string(), false)
+            }
+            "list" => {
+                if busy || !payload.is_empty() {
+                    return ("busy_or_invalid".into(), false);
+                }
+                let indices = self.shown();
+                let total = indices.len();
+                let mut clips: Vec<serde_json::Value> = Vec::new();
+                let mut truncated = false;
+                for &idx in &indices {
+                    let clip = &self.book.clips[idx];
+                    let entry = serde_json::json!({
+                        "id": clip.source,
+                        "title": clip.title,
+                        "duration_s": (clip.duration() * 10.0).round() / 10.0,
+                        "created": clip.created,
+                    });
+                    clips.push(entry);
+                    let candidate = serde_json::json!({
+                        "total": total,
+                        "truncated": clips.len() < total,
+                        "clips": clips,
+                    })
+                    .to_string();
+                    if candidate.len() > violet::app_api::MAX_PAYLOAD {
+                        clips.pop();
+                        truncated = true;
+                        break;
+                    }
+                }
+                let body = serde_json::json!({
+                    "total": total,
+                    "truncated": truncated,
+                    "clips": clips,
+                });
+                (body.to_string(), false)
+            }
+            "search" => {
+                if busy || self.page != Page::Library {
+                    return ("busy_or_invalid".into(), false);
+                }
+                let Ok(raw) = std::str::from_utf8(payload) else {
+                    return ("busy_or_invalid".into(), false);
+                };
+                let query = raw.trim();
+                if query.chars().count() > 64 || query.chars().any(char::is_control) {
+                    return ("busy_or_invalid".into(), false);
+                }
+                self.search.clear();
+                self.search.push_str(query);
+                self.scroll.set(0.);
+                let matches = self.shown_ref().len();
+                let body = serde_json::json!({
+                    "search": self.search,
+                    "matches": matches,
+                });
+                (body.to_string(), true)
+            }
+            _ => ("unsupported".into(), false),
+        }
+    }
 }
 
 /// A page that arrives or leaves: where it stands (device px), from the right or from below,
@@ -2659,6 +2761,7 @@ fn main() {
     let mut app = Recorder::new(book, stand_in_asked(std::env::var("VIOLET_RECORDER_INPUT").ok().as_deref()));
     let mut turns = Turns::new(&app);
     let mut dirty = true;
+    let _ = violet::app_api::advertise(&["state", "list", "search"]);
     println!("recorder: ready");
     loop {
         // everything is brought to the instant of the frame to be drawn, on the panel's grid
@@ -2695,12 +2798,25 @@ fn main() {
             }
         };
         // everything that queued up is handled, in order, before the next frame is drawn
+        let mut handle = |evt: &violet::Event| -> bool {
+            if evt.kind == device::APP_API {
+                if app.active {
+                    if let Ok(Some(request)) = violet::app_api::take() {
+                        let (response, changed) = app.handle_app_api(&request.method, &request.payload);
+                        let _ = request.respond(response.as_bytes());
+                        return changed;
+                    }
+                }
+                return false;
+            }
+            app.event(&k, evt)
+        };
         let mut refocused = first.focus_gained();
-        dirty |= app.event(&k, &first);
+        dirty |= handle(&first);
         for _ in 0..256 {
             let Ok(e) = input.try_recv() else { break };
             refocused |= e.focus_gained();
-            dirty |= app.event(&k, &e);
+            dirty |= handle(&e);
         }
         if refocused || !app.active {
             // (the look may have changed: the next frame is drawn whole)
@@ -3745,6 +3861,67 @@ mod tests {
         app.finish();
         assert_eq!((app.page, app.book.clips[0].title.as_str(), app.book.next), (Page::Library, "Recording 3", 4));
         assert_eq!(level_now(&app), 0.);
+    }
+
+    #[test]
+    fn app_api_exposes_state_bounded_list_and_search_without_covert_recording() {
+        let mut app = app();
+
+        let (state_raw, dirty) = app.handle_app_api("state", b"");
+        assert!(!dirty && state_raw.len() <= violet::app_api::MAX_PAYLOAD);
+        let state: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+        assert_eq!(state["page"], "library");
+        assert_eq!(state["recording"], false);
+        assert_eq!(state["playing"], false);
+        assert_eq!(state["clip_count"], 2);
+        assert_eq!(state["deleted_count"], 0);
+        assert_eq!(state["shown_count"], 2);
+        assert_eq!(state["search"], "");
+
+        let (list_raw, dirty) = app.handle_app_api("list", b"");
+        assert!(!dirty && list_raw.len() <= violet::app_api::MAX_PAYLOAD);
+        let list: serde_json::Value = serde_json::from_str(&list_raw).unwrap();
+        assert_eq!(list["total"], 2);
+        assert_eq!(list["truncated"], false);
+        assert_eq!(list["clips"].as_array().unwrap().len(), 2);
+
+        // Search filters library cleanly and clears on empty payload.
+        let (filtered_raw, dirty) = app.handle_app_api("search", b"Recording 2");
+        assert!(dirty);
+        let filtered: serde_json::Value = serde_json::from_str(&filtered_raw).unwrap();
+        assert_eq!(filtered["search"], "Recording 2");
+        assert_eq!(filtered["matches"], 1);
+        let (list_filtered_raw, _) = app.handle_app_api("list", b"");
+        let list_filtered: serde_json::Value = serde_json::from_str(&list_filtered_raw).unwrap();
+        assert_eq!(list_filtered["total"], 1);
+        assert_eq!(list_filtered["clips"][0]["title"], "Recording 2");
+
+        let (cleared_raw, dirty) = app.handle_app_api("search", b"");
+        assert!(dirty);
+        let cleared: serde_json::Value = serde_json::from_str(&cleared_raw).unwrap();
+        assert_eq!(cleared["matches"], 2);
+
+        // Oversized, control-char, sheet-active, wrong-page, and non-advertised requests fail closed.
+        assert_eq!(app.handle_app_api("search", &[b'a'; 65]), ("busy_or_invalid".into(), false));
+        assert_eq!(app.handle_app_api("search", b"bad\nquery"), ("busy_or_invalid".into(), false));
+        assert_eq!(app.handle_app_api("record", b""), ("unsupported".into(), false));
+        app.sheet = Sheet::More;
+        assert_eq!(app.handle_app_api("state", b""), ("busy_or_invalid".into(), false));
+        app.sheet = Sheet::None;
+        app.page = Page::Deleted;
+        assert_eq!(app.handle_app_api("search", b"x"), ("busy_or_invalid".into(), false));
+        app.page = Page::Library;
+
+        // Many recordings stay strictly within violet::app_api::MAX_PAYLOAD with truncated=true.
+        for i in 10..60u64 {
+            app.book.clips.push(Clip::new(i, 15 * RATE, 1_796_000_000 - (i as i64) * 60));
+        }
+        let (big_raw, _) = app.handle_app_api("list", b"");
+        assert!(big_raw.len() <= violet::app_api::MAX_PAYLOAD, "list reply must fit MAX_PAYLOAD: {}", big_raw.len());
+        let big: serde_json::Value = serde_json::from_str(&big_raw).unwrap();
+        assert_eq!(big["total"], 52);
+        assert_eq!(big["truncated"], true);
+        assert!(!big["clips"].as_array().unwrap().is_empty());
     }
 }
 
