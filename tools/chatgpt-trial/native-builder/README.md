@@ -1,0 +1,21 @@
+This is an isolated native build worker prototype for the standalone phone Agent. It builds one C translation unit or one `no_std` Rust source file with the already proven TinyCC, Rust and musl tools. It does not execute the result. Chat and project-history changes are outside this package.
+
+Core Agent would start `/apps/native-tools/bin/native-build`, send one JSON object on standard input and close the pipe. The request accepts `language` (`c` or `rust`) and `source` only. The worker runs fixed commands in `/data/native-tools/build/<random>`, then returns one JSON receipt line followed by the exact ELF bytes. `read_result` validates the length, SHA-256 and AArch64 ELF identity before the caller can stage installation. Compiler errors use standard error and a nonzero exit status. Agent must apply its ordinary request timeout and cancellation to the worker too.
+
+The worker belongs in the same installed package as its compilers. Core Agent launches it as `native-tools`, and its compiler children keep that owner. Neither Agent nor the helper needs cross-app data access. A standalone tool invocation can therefore use the existing build-and-install approval flow, while Agent owns project source and the final package. The worker has no network or installation capability, accepts no executable names, arbitrary command flags, workspace paths, shell scripts or build scripts, and clears its compiler environment.
+
+Shipping assets for that package are the worker at `bin/native-build`, Rust at `bin/rustc` plus its compiler driver, musl loader, `libgcc_s`, and the target core/compiler-builtins libraries, TinyCC at `bin/tcc`, musl headers under `include`, TinyCC headers under `tcc-include`, `crt1.o`, `crti.o`, `crtn.o` and `libc.a` under `lib`, and the existing `compiler-probes/tcc-math.h` copied to `include/violet-tcc-math.h`. Use the same pinned versions and verified hashes as the physical compiler probes. Installed manifests need no special capability for the worker itself.
+
+Validation uses the actual existing cross-compiler fixtures. In a shell with the matching Rust toolchain and cached Cargo dependencies, run the following from the repository root. `VIOLET_NATIVE_FIXTURE` points to the existing compiler probe's `build/lab` directory, and `VIOLET_HOST_RUST_SYSROOT` points to the host Rust toolchain with its AArch64 musl target installed.
+
+```sh
+cargo test --manifest-path tools/chatgpt-trial/native-builder/Cargo.toml --offline -- --include-ignored --nocapture
+rustc --edition=2021 -Awarnings tools/chatgpt-trial/native-builder/manual/ownership.rs -o build/native-ownership
+build/native-ownership
+```
+
+The manual fixture test compiles an actual C program using `__builtin_sqrtf`, compiles the complete Night Gates Rust fixture, checks receipt/payload integrity and confirms a syntax error leaves no workspace behind. The smaller tests reject unsupported request fields and corrupted, truncated or extra output bytes. The ownership check compiles the shipped Sentinel decision code unchanged. No tests are added to CI or QEMU targets.
+
+These host tests passed. The worker also cross-built for the phone's AArch64 musl target using the ordinary app build flags. The same worker then passed C and complete Night Gates builds inside an isolated AArch64 Violet emulator using an ordinary capability-free tool bundle. The Rust result matched the earlier physical-phone game executable byte for byte. Wiring it into signed-in chat and running this new worker on physical hardware remain untested. The earlier physical tests established the compilers and complete game workflow through a separate QA harness. This package does not establish Cargo dependencies, Rust `std` apps, multi-file source imports, automatic artwork handling, asset generation or Store mods. Those should not be claimed as enabled by exposing this narrow build step.
+
+For the emulator check, `manual/emulator_probe.py` ran as the tool bundle's entrypoint. It submitted both requests and independently checked receipt lengths and executable hashes. The tool package was installed on a fresh disposable emulator disk. The small Python probe needed the matching standard-library `subprocess.py`; the worker itself is Rust and does not use Python. No result was executed by the worker. The signed-in physical handset was never accessed during this work.
