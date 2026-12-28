@@ -1167,8 +1167,7 @@ struct Sidebar: View {
                 .frame(width: space.size.width, height: space.size.height, alignment: .top)
             }
             SidebarUpdateItem(updater: updater)
-            // the local models while they arrive, and once when local chat is ready; it opens Settings → Models
-            SidebarModelsItem(host: AppDelegate.shared, onboarding: AppDelegate.shared.onboarding, open: openModels)
+            SidebarRuntimeItems(openModels: openModels)
             row(selected: true, destination: .phone, action: {}) {
                 Image(systemName: "iphone").font(.system(size: 13)).frame(width: 16)
                 Text("Violet")
@@ -1283,6 +1282,79 @@ struct Sidebar: View {
         }
         .buttonStyle(SidebarRow())
         .accessibilityAddTraits(selected && tab == destination ? .isSelected : [])
+    }
+}
+
+/// Two stable links to the existing model settings. The symbol describes the selected, ready runtime.
+private struct SidebarRuntimeItems: View {
+    @ObservedObject private var host = AppDelegate.shared
+    @ObservedObject private var chat = MacChat.shared
+    @ObservedObject private var store = AppDelegate.shared.chatStore
+    let openModels: () -> Void
+
+    private var voiceSymbol: String? {
+        // Restarting a phone's voice worker does not unload the Mac's shared speech models.
+        if host.macModels.speechLoaded || host.tenants.values.contains(where: { $0.backendKind != .bro && $0.voiceReady }) {
+            return "laptopcomputer"
+        }
+        let speech = ModelInstallUnit.speechStack.modelIDs
+        return speech.allSatisfy { id in
+            host.localModels.contains { $0.id == id && $0.state.isOnline }
+        } ? "laptopcomputer" : nil
+    }
+
+    private var localBrainReady: Bool {
+        host.localModels.contains { $0.id == "inkling-llm" && $0.state.isOnline }
+    }
+
+    private var showsLocalBrain: Bool {
+        (store.currentModel?.isLocal ?? chat.answersLocally) || (chat.status != .ready && localBrainReady)
+    }
+
+    private var brainSymbol: String? {
+        if showsLocalBrain { return localBrainReady ? "laptopcomputer" : nil }
+        return chat.status == .ready ? "cloud" : nil
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            item("Voice", icon: "waveform", symbol: voiceSymbol)
+            item("Brain", icon: "brain", symbol: brainSymbol)
+        }
+    }
+
+    private func item(_ title: String, icon: String, symbol: String?) -> some View {
+        Button {
+            ShellRouter.shared.modelsAnchor = title == "Voice" ? "model.speech" :
+                (showsLocalBrain ? "model.inkling-llm" : "cloud-models")
+            openModels()
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: icon).font(.system(size: 13)).frame(width: 16)
+                    .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
+                    .offset(y: 1)
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(title)
+                    if let symbol {
+                        Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(Violet.inkSoft)
+                            .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
+                            .offset(y: 1)
+                            .accessibilityHidden(true)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .font(Violet.text(13.5))
+            .foregroundStyle(Violet.ink)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SidebarRow())
+        .help(symbol == "laptopcomputer" ? "\(title) on this Mac" : (symbol == "cloud" ? "\(title) in the cloud" : "\(title) settings"))
+        .accessibilityLabel(title)
+        .accessibilityValue(symbol == "laptopcomputer" ? "Local" : (symbol == "cloud" ? "Cloud" : "Not running"))
+        .accessibilityIdentifier("sidebar.nav.\(title.lowercased())")
     }
 }
 
@@ -1447,6 +1519,7 @@ private struct SettingsPage: View {
                 LookBuilder(theme: $theme, keyTone: $keyTone,
                             appearance: $appearance, ringPlace: $ringPlace, stamp: stamp)
             } else {
+                ScrollViewReader { scroll in
                 ScrollView {
                     VStack(alignment: .leading, spacing: section == .models ? 26 : 22) {
                         Text(section.rawValue)
@@ -1455,7 +1528,7 @@ private struct SettingsPage: View {
                         if section == .models {
                             // under the title, before anything can be installed: does this Mac run them
                             ModelsGuidanceLine(host: AppDelegate.shared).padding(.top, -14)
-                            cloudModels
+                            cloudModels.id("cloud-models")
                             localModels
                         } else {
                             UpdateSettingsSection(updater: updater, onOpenUpdate: openUpdate)
@@ -1469,6 +1542,19 @@ private struct SettingsPage: View {
                 }
                 .id("\(section.rawValue)-\(stamp)")
                 .scrollIndicators(.never)
+                .onAppear {
+                    if section == .models, let anchor = router.modelsAnchor {
+                        router.modelsAnchor = nil
+                        scroll.scrollTo(anchor, anchor: .top)
+                    }
+                }
+                .onChange(of: router.modelsAsked) { _, _ in
+                    if let anchor = router.modelsAnchor {
+                        router.modelsAnchor = nil
+                        scroll.scrollTo(anchor, anchor: .top)
+                    }
+                }
+                }
             }
         }
         .background(Violet.ground)
