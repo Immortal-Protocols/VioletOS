@@ -147,9 +147,9 @@ class ConductorCase(unittest.TestCase):
     def kinds(self, kind):
         return [e for e in self.events if e["kind"] == kind]
 
-    def say(self, text, route):
+    def say(self, text, route, origin="mac_text"):
         before = len(self.kinds("assistant_turn"))
-        self.c.inject_text_turn(text, origin="mac_text", route=route)
+        self.c.inject_text_turn(text, origin=origin, route=route)
         self.assertTrue(_wait_for(lambda: len(self.kinds("assistant_turn")) > before))
 
     def rows(self, *kinds):
@@ -408,13 +408,13 @@ class FailureTests(ConductorCase):
     def test_a_spoken_reply_that_failed_before_it_was_heard_is_kept_as_it_was_read(self):
         speaker, local = _FakeSpeaker(), Mock()
         local.turn.return_value = None  # Inkling asks ChatGPT
-        self.conductor("hybrid", speaker=speaker, local=local).set_speak_mac_replies(True)
+        self.conductor("hybrid", speaker=speaker, local=local)
         self.codex.text, self.codex.fail = "Half an answer", "overloaded"
         for heard in ("", "Half"):
             with self.subTest(heard=heard), patch.object(_FakeUtterance, "heard", lambda _u, heard=heard: heard):
                 self.c.life.replies.clear()
                 local.record.reset_mock()
-                self.say("ask", None)
+                self.say("ask", None, origin="phone")
                 self.assertTrue(_wait_for(lambda: local.record.called and self.c.life.replies))
                 self.assertTrue(self.kinds("assistant_turn")[-1]["text"].startswith("Half an answer\n\n"))
                 local.record.assert_called_once_with("ask", "Half an answer")  # what the chat shows, to be asked about

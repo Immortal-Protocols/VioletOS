@@ -28,6 +28,8 @@ final class PhoneLink {
         case shield(Data)
         /// A piece of an image for an app's request to the model (0x40, AppModel.swift `part`).
         case appImage(Data)
+        /// A piece of a picture that goes with a typed message (0x42, ChatSendRouter.swift `HandsetPicture`).
+        case picture(Data)
         /// A binary chunk for Phone Twin `twin_fetch` (0x41: req_id u32 LE || offset u32 LE || bytes).
         case twinChunk(UInt32, UInt32, Data)
         case note(String)
@@ -318,6 +320,8 @@ final class PhoneLink {
             onEvent(.shield(Data(body)))
         case 0x40 where body.count <= 16 * 1024:
             onEvent(.appImage(Data(body)))
+        case 0x42 where body.count <= 16 * 1024:
+            onEvent(.picture(Data(body)))
         case 0x41 where body.count >= 8 && body.count <= 16 * 1024:
             let reqID = body.prefix(4).enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << (8 * $1.offset) }
             let offset = body.dropFirst(4).prefix(4).enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << (8 * $1.offset) }

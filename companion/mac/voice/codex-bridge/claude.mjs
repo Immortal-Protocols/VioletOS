@@ -159,9 +159,12 @@ export class Claude extends EventEmitter {
       '--disable-slash-commands',
       '--strict-mcp-config',
       '--mcp-config', JSON.stringify({ mcpServers: {} }),
+      // Claude Code asks this process (`can_use_tool`, handleControlRequest) only with the third of these: without it, 2.1.301 refuses every one of
+      // Violet's tools by itself ("you haven't granted it yet"), and nothing can be built.
       '--permission-prompts', 'host',
       '--permission-prompt-tool', 'stdio',
       '--permission-mode', 'manual',
+      '--permission-prompt-tool', 'stdio',
       '--tools', '',
       '--model', this.selectedModel,
     ];
@@ -201,8 +204,9 @@ export class Claude extends EventEmitter {
         return;
       }
       if (e.type === 'control_request') return this.handleControlRequest(e.request_id, e.request || {});
-      // Claude may announce its session only after the first prompt. Keep the
-      // thread returned by open stable so the conductor can match later events.
+      // Claude may announce its session only after the first prompt (2.1.301), when this one is known by another already. Keep the
+      // thread returned by open stable so the conductor can match later events: or all that comes back is taken for an earlier
+      // conversation's and dropped, and nobody ever hears an answer.
       if (e.type === 'system' && e.session_id) { this.thread ||= e.session_id; return; }
       if (e.type === 'stream_event') return this.handleStreamEvent(e.event || {});
       if (e.type === 'assistant') return this.handleAssistant(e.message || {});

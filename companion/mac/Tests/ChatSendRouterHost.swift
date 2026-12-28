@@ -121,9 +121,69 @@ enum ChatSendRouterHost {
         try testAllThreeMissionStartersMoreChoicesAndCustomIdea()
         try testSharedNanoServerTransient429Policy()
         try testMacChatProposalSuppressionPolicy()
+        testPlansForThePhone()
+        testPicturesFromThePhone()
         testStreamCoalescer()
         testChatWindow()
         print("ChatSendRouterHost: all tests passed")
+    }
+
+    /// A plan at the end of an answer: the phone gets words, steps and a number, and the builder all of it.
+    private static func testPlansForThePhone() {
+        let raw = """
+        I would make the drops twice as large and bring them in from the left.
+        PLAN: Make each drop twice as large | Bring them in from the left | Try it on a test phone
+        TIME: 3 minutes
+        BUILD: Bigger drops | Mod ann/violet-droplet-volume: drops twice as large, from the left edge.
+        """
+        let (text, plan) = HandsetPlan.read(raw, newNumber: { 42 })
+        precondition(text == "I would make the drops twice as large and bring them in from the left.")
+        precondition(plan?.number == 42 && plan?.title == "Bigger drops" && plan?.minutes == 3)
+        precondition(plan?.steps == ["Make each drop twice as large", "Bring them in from the left", "Try it on a test phone"])
+        // kept with the answer, it is the same plan with the same number after a restart
+        let again = HandsetPlan.read(plan!.kept(with: text), newNumber: { 7 })
+        precondition(again.text == text && again.plan == plan, "\(String(describing: again))")
+        let mission = plan!.mission
+        precondition(mission.hasPrefix("VioletOS Mission #42: Bigger drops\nCategory: Apps | Tier: Mac\nIssue: https://"))
+        precondition(mission.contains("Mod ann/violet-droplet-volume") && mission.contains("3. Try it on a test phone\n") && mission.hasSuffix("echo step-done-1"))
+        // steps written as a list are not read twice; an answer without a build has no key
+        let listed = HandsetPlan.read("I would do this:\n1. Bigger\n2) Slower\nBUILD: Drops | Bigger and slower", newNumber: { 1 })
+        precondition(listed.text == "I would do this:" && listed.plan?.steps == ["Bigger", "Slower"] && listed.plan?.minutes == nil)
+        let only = HandsetPlan.read("1. One\n2. Two\nPLAN: One | Two", newNumber: { 1 })
+        precondition(only.plan == nil && only.text == "1. One\n2. Two")
+        precondition(HandsetPlan.read("Maps was open for 2 hours.", newNumber: { 1 }).plan == nil)
+        // while it is written, none of its lines are seen, also not one that has only begun
+        precondition(HandsetPlan.shown(partial: "I would do it.\nPLAN: One | T") == "I would do it.")
+        precondition(HandsetPlan.shown(partial: "I would do it.\nBUI") == "I would do it." && HandsetPlan.shown(partial: "I would") == "I would")
+        // the Mac's own chat still finds the app it may build, and shows none of the lines
+        let mac = MacChatProposalPolicy.split(raw)
+        precondition(mac.proposal?.title == "Bigger drops" && mac.text == text)
+    }
+
+    private static func testPicturesFromThePhone() {
+        func piece(_ id: UInt32, _ size: Int, _ at: Int, _ bytes: Data) -> Data {
+            var d = Data()
+            for w in [id, UInt32(size), UInt32(at)] { withUnsafeBytes(of: w.littleEndian) { d.append(contentsOf: $0) } }
+            return d + bytes
+        }
+        let jpeg = Data([0xff, 0xd8, 0xff, 0xe0]) + Data((0..<50).map { UInt8($0) })
+        // the pieces may come in any order, and one twice
+        var p = HandsetPicture.take(piece(9, jpeg.count, 30, jpeg.subdata(in: 30..<54)), into: nil)
+        precondition(p?.complete == false)
+        p = HandsetPicture.take(piece(9, jpeg.count, 30, jpeg.subdata(in: 30..<54)), into: p)
+        precondition(p?.complete == false, "the same piece again is not the rest")
+        p = HandsetPicture.take(piece(9, jpeg.count, 0, jpeg.subdata(in: 0..<30)), into: p)
+        precondition(p?.complete == true)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("handset-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = p!.save(in: folder)
+        precondition(file?.lastPathComponent == "phone-9.jpg" && (try? Data(contentsOf: file!)) == jpeg)
+        for n in 100..<130 { precondition(HandsetPicture.take(piece(UInt32(n), jpeg.count, 0, jpeg), into: nil)!.save(in: folder) != nil) }
+        let left = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        precondition(left.count == HandsetPicture.kept && left.contains("phone-129.jpg"), "\(left)")
+        precondition(HandsetPicture.take(piece(1, 4 << 20, 0, Data([1])), into: nil) == nil, "too large")
+        precondition(HandsetPicture.take(piece(1, 4, 3, Data([1, 2])), into: nil) == nil, "past its end")
+        precondition(HandsetPicture.take(piece(1, 2, 0, Data([1, 2])), into: nil)!.save(in: folder) == nil, "no picture")
     }
 
     private static func testSendReadinessAndDraftPreservation() throws {

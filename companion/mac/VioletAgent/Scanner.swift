@@ -91,7 +91,10 @@ struct ScannerView: View {
                     .padding(30)
                 if host.pairingConnecting {
                     ProgressView {
-                        Text("Connecting…").font(Violet.text(12)).foregroundStyle(Violet.ink)
+                        Text(host.pairingUnanswered ? "Your Violet does not answer yet. Check that it is online." : "Connecting…")
+                            .font(Violet.text(12)).foregroundStyle(Violet.ink)
+                            .multilineTextAlignment(.center)
+                            .accessibilityIdentifier("pairing.connecting")
                     }
                     .padding(12)
                     .background(Violet.raised, in: RoundedRectangle(cornerRadius: Violet.card))

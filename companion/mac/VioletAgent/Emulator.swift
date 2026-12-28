@@ -1073,14 +1073,16 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         osStatus = refreshedStatus
     }
 
-    func resetOS(rebootIfRunning: Bool = true) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
+    /// `keepSources`: the system alone goes back; what its owner edited in the OS workspace, and what of it waits for
+    /// their phone, stays (the OS Store: OSStoreHost.swift).
+    func resetOS(rebootIfRunning: Bool = true, keepSources: Bool = false) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
         try await coordinator.lifecycleLane.run {
-            try await self.resetOSUnlocked(rebootIfRunning: rebootIfRunning)
+            try await self.resetOSUnlocked(rebootIfRunning: rebootIfRunning, keepSources: keepSources)
         }
     }
 
     @MainActor
-    private func resetOSUnlocked(rebootIfRunning: Bool = true) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
+    private func resetOSUnlocked(rebootIfRunning: Bool = true, keepSources: Bool = false) async throws -> (status: EmulatorOSStatus, rebooted: Bool) {
         await drainInitfsSyncQueue(cancelPending: true)
         hotswapRollbackNotice = nil
         lastHotSwap = nil
@@ -1092,7 +1094,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         let osWorkspace = HermeticToolchain.shared.osWorkspace
         try await Task.detached(priority: .userInitiated) { [osStore] in
             try osStore.resetOS(bundled: bundledSource)
-            if !osWorkspace.isCheckout, osWorkspace.stockRoot != nil {
+            if !keepSources, !osWorkspace.isCheckout, osWorkspace.stockRoot != nil {
                 try osWorkspace.resetToStock()
             }
         }.value
@@ -1100,7 +1102,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         coordinator.digestCache.invalidate()
         watchdogBannerDismissed = false
         lastActionError = nil
-        AppDelegate.shared.promotionService.dismissOSEditsOnStockReset()
+        if !keepSources { AppDelegate.shared.promotionService.dismissOSEditsOnStockReset() }
         refreshOSStatus()
         var didReboot = false
         if wasRunning && rebootIfRunning {

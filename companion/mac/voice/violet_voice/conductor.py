@@ -63,6 +63,14 @@ VIOLET_TOOLS = [
         query="string",
     ),
     tool(
+        "propose_build",
+        "Before a new app or a change to an app or to the phone itself is built: show the owner what you would do. "
+        "Their phone lists the steps under your words, with a key that builds exactly that. "
+        "Not needed when they said to just build it. steps: two to five, at most eight words each, separated by |. "
+        "request: everything the builder has to know, in whole sentences, with any OWNER/REPO they named.",
+        title="string", steps="string", minutes="string", request="string",
+    ),
+    tool(
         "build_app",
         'Install an app found with find_apps (say "Install the VioletOS app from GitHub OWNER/REPO"), '
         "build a new app for the owner's VioletOS phone, or change one built before. "
@@ -113,6 +121,7 @@ Only when the owner explicitly asks to publish or share an app, use share_app. I
 A build has installed an app only when its task reports installation. Never read raw URLs aloud; tell the owner any link is in the companion app.
 For a status question, read list_tasks and answer about the requested task. If it is unclear which task the owner means, ask.
 Use update_task with the running build’s ID only when the owner requests a change to that build.
+Before you build a new app, or change an app or the phone itself, call propose_build, say in one sentence what you would do and ask whether to build it. Call build_app only when the owner agreed, or said from the start to just build it. Installing an app that exists needs no plan.
 When the owner requests a new revision of an installed app, use build_app. If a build is already running, report it to the owner.
 A running build_app result confirms only that the task started. Do not add verification steps to the owner's request. Report checks, transfers and installation only when confirmed by tool results or builder updates.
 Never redirect a separate build request into the running build.
@@ -177,15 +186,16 @@ class VioletConductor(CodexConductor):
             if self.local is not None:
                 self.local.reset()
 
-    def inject_text_turn(self, text, workspace_task=None, origin="phone", route=None):
+    def inject_text_turn(self, text, workspace_task=None, origin="phone", route=None, stops=None):
         # Work queued before a chat reset must never be resubmitted in the new chat.
         session = self.sessions["conversation"]
-        self._background(self._scoped_user_turn, session, text, workspace_task, origin, route)
+        self._background(self._scoped_user_turn, session, text, workspace_task, origin, route,
+                         self.stops if stops is None else stops)
 
-    def _scoped_user_turn(self, session, text, workspace_task, origin, route=None):
+    def _scoped_user_turn(self, session, text, workspace_task, origin, route=None, stops=None):
         with session.submit_lock:
             if self.sessions["conversation"] is session:
-                super()._user_turn(text, workspace_task, origin, route)
+                super()._user_turn(text, workspace_task, origin, route, stops)
 
     def on_listen(self, ev, route=None):
         if ev.kind == "speech_start":
@@ -495,6 +505,8 @@ class VioletConductor(CodexConductor):
 
     # ------------------------------------------------------------- tools
     def _conversation_tool(self, name, a, page=None, call_id=None, route=None, caller=None):
+        if name == "propose_build":
+            return self.propose_build(a), None
         if name == "build_app":
             return self.start_build(str(a.get("request", "")), a.get("target_package")), None
         if name == "share_app":
@@ -556,6 +568,33 @@ class VioletConductor(CodexConductor):
         except (TypeError, ValueError):
             return None
         return t if t is not None and t.kind == "build" else None
+
+    def read_aloud(self, text):
+        """An answer that stands on the phone's page, read out: no turn of its own, so nothing is written down."""
+        if not self.speaker or not text.strip():
+            return
+        utterance = self.speaker.utterance(next(self._reply_ids), None, origin="phone")
+        utterance.add(text)
+        utterance.finish()
+
+        def wait():
+            utterance.done.wait(600)
+            self.bus.emit("status", state="listening")
+
+        self._background(wait)
+
+    def propose_build(self, a):
+        """What would be built, for the page on the phone: nothing is built yet."""
+        title, request = " ".join(str(a.get("title", "")).split())[:40], str(a.get("request", "")).strip()
+        if not title or not request:
+            return {"ok": False, "error": "A plan needs a title and the request for the builder."}
+        steps = [" ".join(s.split())[:90] for s in str(a.get("steps", "")).replace("\n", "|").split("|")]
+        digits = "".join(c for c in str(a.get("minutes", "")).split("-")[0] if c.isdigit())
+        plan = {"title": title, "steps": [s for s in steps if s][:7], "brief": request}
+        if digits and 0 < int(digits) <= 240:
+            plan["minutes"] = int(digits)
+        self.bus.emit("plan", **plan)
+        return {"ok": True, "message": "The phone shows it with a key that builds it. Say in one sentence what you would do and ask whether to build it."}
 
     def start_build(self, request, target_package=None):
         with self._lock:

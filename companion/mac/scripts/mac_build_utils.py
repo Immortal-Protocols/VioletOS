@@ -172,7 +172,8 @@ def scan_user_paths(path: Path, pattern: re.Pattern[bytes], chunk_size: int = 4 
 def _cpu_arch_name(cputype: int, cpusubtype: int) -> str:
     sub = cpusubtype & 0x00FFFFFF
     if cputype == _CPU_TYPE_ARM64:
-        return "arm64e" if sub == 2 else "arm64"
+        # (12: what macOS 27's own programs carry besides)
+        return {2: "arm64e", 12: "arm64e.x1"}.get(sub, "arm64")
     if cputype == _CPU_TYPE_X86_64:
         return "x86_64h" if sub == 8 else "x86_64"
     if cputype == _CPU_TYPE_ARM64_32:

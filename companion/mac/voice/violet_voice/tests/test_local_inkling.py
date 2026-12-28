@@ -23,7 +23,7 @@ except ModuleNotFoundError:
 from violet_voice.codex_conductor import CodexConductor, Session
 from violet_voice.conductor import VioletConductor
 from violet_voice.local_inkling import (
-    InklingBusy, InklingUnavailable, LocalInklingChat, _ChatRoute, _StreamSanitizer, needs_tools, sanitize_inkling_text,
+    InklingBusy, InklingUnavailable, LocalInklingChat, _app_edit_turn, _ChatRoute, _StreamSanitizer, needs_tools, sanitize_inkling_text,
 )
 
 
@@ -76,6 +76,22 @@ class TestLocalInklingSanitizer(unittest.TestCase):
             s.feed(c)
         s.flush()
         self.assertEqual("".join(out), "")
+
+    def test_what_the_phone_sends_from_its_steps_reaches_the_builder(self):
+        """Whole sentences from "Mod an app" and "Make a new app" (apps/open/agent/src/wish.rs): each has the tools ready, a change goes where changes go, and one
+        that a Mac without a plan would answer with a question says that there is nothing to ask."""
+        now = " Build it now, without asking me anything first."
+        new = ["Make a new app for my phone. What it should do: a tea timer that rings twice.",
+               "Make a new app for my phone, a game. What kind of game: a small puzzle."]
+        changes = ["Change the app Tide Table on my phone. What should be different: larger words.",
+                   "Change My Songs, an app that came with my phone. What should be different: Make it simpler."]
+        stores = ["Mod github.com/Somebody/violet-droplet-volume for me. Copy it to my GitHub and change this: bigger drops"]
+        for text in [*new, *changes, *(t + now for t in new + changes), *stores]:
+            self.assertTrue(needs_tools(text), text)
+        for text in [*changes, *(t + now for t in changes)]:
+            self.assertTrue(_app_edit_turn(text, []), text)
+        # the words the start page had put into the field ended in nothing, and there was nothing to do with them
+        self.assertFalse(needs_tools("Change Tide Table: larger words"))
 
     def test_needs_tools_fast_chat_routing(self):
         self.assertFalse(needs_tools("Hey there."))
@@ -620,6 +636,34 @@ class TestBuildTaskIsolation(unittest.TestCase):
         self.assertNotIn("task_id", second)
         self.agent.bridge.send.assert_called_once_with("build", task=first["task_id"], request="Build a music app")
         self.assertEqual(self.agent.tasks[first["task_id"]].updates, [])
+
+    def test_a_plan_is_shown_and_starts_nothing(self):
+        self.agent.bus.reset_mock()
+        result = self.tool("propose_build", title=" Bigger  drops ", steps="Twice as large | from the left\n| Try it", minutes="3-4",
+                           request="Mod ann/violet-droplet-volume: drops twice as large.")
+        self.assertTrue(result["ok"])
+        self.agent.bus.emit.assert_called_once_with(
+            "plan", title="Bigger drops", steps=["Twice as large", "from the left", "Try it"],
+            brief="Mod ann/violet-droplet-volume: drops twice as large.", minutes=3)
+        self.agent.bridge.send.assert_not_called()
+        self.assertEqual(self.agent.tasks, {})
+        self.assertFalse(self.tool("propose_build", title="", steps="a", request="b")["ok"])
+        self.agent.bus.reset_mock()
+        self.tool("propose_build", title="Drops", steps="", minutes="soon", request="Larger")
+        self.assertNotIn("minutes", self.agent.bus.emit.call_args.kwargs)
+
+    def test_an_answer_is_read_out_without_a_turn_of_its_own(self):
+        self.agent.read_aloud("Nothing without a voice.")
+        self.agent.speaker = Mock()
+        utterance = self.agent.speaker.utterance.return_value
+        self.agent._background = lambda fn, *args: fn(*args)
+        self.agent.bus.reset_mock()
+        self.agent.read_aloud("  ")
+        self.agent.speaker.utterance.assert_not_called()
+        self.agent.read_aloud("Maps was open.")
+        utterance.add.assert_called_once_with("Maps was open.")
+        utterance.finish.assert_called_once_with()
+        self.assertEqual([c.args[0] for c in self.agent.bus.emit.call_args_list], ["status"], "no turn is written down")
 
     def test_simultaneous_new_requests_start_only_one_build(self):
         ready = Barrier(2, timeout=5)

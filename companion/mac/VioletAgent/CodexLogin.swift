@@ -23,6 +23,8 @@ protocol CloudAgentSession: AnyObject {
     var additionalWriteRoots: [URL] { get set }
     func use(model id: String)
     func say(_ text: String, refused: (() -> Void)?)
+    /// The same with a picture the model looks at.
+    func say(_ text: String, picture: URL, refused: (() -> Void)?)
     func ask(_ input: [[String: Any]], schema: [String: Any]?, done: @escaping (String?, String?) -> Void) -> () -> Void
     func interrupt()
     func stop()

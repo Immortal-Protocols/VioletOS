@@ -293,6 +293,9 @@ final class MacChat: ObservableObject {
     @Published private(set) var claudeSignInAcceptsCode = false
     /// someone else shows the answer (the preview): the words so far, then the whole answer
     private var listener: Listener?
+    /// A picture that goes with the next message.
+    private var picture: URL?
+    private var plansForPhone = false
     typealias Listener = (_ partial: String?, _ final: String?, _ failed: Bool) -> Void
 
     var directAppChat: Bool { cloudProvider == .codex && !answersLocally }
@@ -352,7 +355,7 @@ final class MacChat: ObservableObject {
     Use the current Studio controls, system fonts, grouped rows and shared back control in generated apps.
     Plans: when you plan work with them (a mission that is not an app, or when they ask how something would be \
     done), end with one line of this form, which the app shows as a plan: PLAN: <step> | <step> | <step> (three to \
-    seven short steps, each a few words, in the order you would do them). Never both a BUILD and a PLAN line. \
+    seven short steps, each a few words, in the order you would do them). Never both a BUILD and a PLAN line, unless a message says that it comes from the phone. \
     Be warm and direct.
 
     Emulator & OS control: you have direct typed tools (`emulator_status`, `emulator_os_build_app`, \
@@ -375,6 +378,17 @@ final class MacChat: ObservableObject {
     \(toolRule)
     """
     }
+    /// Goes with every message typed on the phone, which has no Build card: a plan there is steps with a key under them,
+    /// and the key builds exactly that, an app or a change to the phone itself (ChatSendRouter.swift `HandsetPlan`).
+    static let fromPhone = """
+    (This message comes from the phone. When what it asks for would make an app, or change an app or the phone itself \
+    (how it looks, moves, sounds or works), and they have not said to just do it ("build it", "just do it", "go ahead"), \
+    do not build, edit or install anything yet. Say in one sentence what you would do, and end with three lines: \
+    PLAN: <step> | <step> | <step> (two to five steps, at most eight words each, what they will see first), \
+    TIME: <about how many minutes> and BUILD: <short name> | <everything the builder has to know, in whole sentences, \
+    with any OWNER/REPO they named>. A key under your answer then builds exactly that, so never ask them to type "yes". \
+    When they want something different, answer with the new plan in the same way. For anything else just answer.)
+    """
     /// Build/install/deploy tools that suppress any redundant trailing `BUILD:` proposal card in the same turn.
     static var buildInstallTools: Set<String> { MacChatProposalPolicy.buildInstallTools }
 
@@ -966,7 +980,10 @@ final class MacChat: ObservableObject {
                                       lineID: fileRequestID ?? UUID().uuidString) {
             choices.mayShare($0, provider: cloudProvider)
         }
-        let prompt = send.prompt
+        // (typed on a phone that keeps its own conversation: a plan there gets a key; and its picture goes along)
+        let prompt = send.prompt + (plansForPhone && listener != nil ? "\n\n" + Self.fromPhone : "")
+        let images = message.images + (picture.map { [$0.path] } ?? [])
+        picture = nil
         let refused = { [weak self, weak session] in
             // the reply it was added to had just ended: it is asked again as a turn of its own, on the choice in force
             guard let self, let session, self.session === session else { return }
@@ -975,7 +992,7 @@ final class MacChat: ObservableObject {
             self.takeBack([message], refusedID: send.lineID)
             self.sendNext()
         }
-    if let codex = session as? Codex {
+        if let codex = session as? Codex {
             var context = ""
             if let target = voiceTurn?.target, voiceTurn?.id == message.id {
                 context = "Edit only verified project \(target.project), package \(target.package), in workspacePath \(target.folder.path).\n"
@@ -984,9 +1001,11 @@ final class MacChat: ObservableObject {
                 }
             }
             NSLog("Direct chat: %@ %@", message.via, message.alreadyHeard ? "voice" : "text")
-            codex.say(context + prompt, images: message.images, refused: refused)
-        } else if message.images.isEmpty {
+            codex.say(context + prompt, images: images, refused: refused)
+        } else if images.isEmpty {
             session.say(prompt, refused: refused)
+        } else if images.count == 1 {
+            session.say(prompt, picture: URL(fileURLWithPath: images[0]), refused: refused)
         } else {
             refused()
         }
@@ -1008,7 +1027,7 @@ final class MacChat: ObservableObject {
         guard streamFlush.fire(), let item = streamItem, let words = partial[item] else { return }
         // the build line is for the app, not for reading: it never shows while the answer streams
         let shown = MacChatProposalPolicy.streamingText(words)
-        if let listener { listener(shown, nil, false); return }
+        if let listener { listener(HandsetPlan.shown(partial: words), nil, false); return }
         guard !shown.isEmpty else { return }
         thinking = nil
         streaming = shown
@@ -1094,8 +1113,11 @@ final class MacChat: ObservableObject {
 
     /// An answer from ChatGPT shown by someone else (the preview, a phone); nothing is added to this chat's lines.
     /// It starts a turn of its own: callers wait for `inTurn` to end.
-    func ask(_ text: String, _ update: @escaping Listener) {
+    /// `phone`: it was typed there, and a plan in the answer gets a key (`fromPhone`).
+    func ask(_ text: String, picture: URL? = nil, phone: Bool = false, _ update: @escaping Listener) {
         if let why = decision.refusal { return update(nil, why, true) }
+        self.picture = picture
+        plansForPhone = phone
         problem = nil
         listener = update
         deliver(QueuedMessage(text: text))
