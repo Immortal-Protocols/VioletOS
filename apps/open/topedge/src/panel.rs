@@ -9,13 +9,15 @@
 //! instead of boxes, close to each other ("too big, I preferred 365, a line that gets thick, maybe a bit thicker"). All of it lies still where it stands; the
 //! edge of the black goes over it (cloth.rs).
 use crate::{
+    arrange::{self, Item},
     cloth,
-    draw::{cap, carry, clock_of, drain, figure, figure_width, icon, large, left_of, sign, two, words, Hit, Tones, BLACK, IN_TILE, T14, T15, THIN26, WHITE},
+    controls::{self, Layout, Place, Does, ALL, COLS, LIGHT, NIGHT, ROWS, SOUND},
+    draw::{cap, carry, clock_of, drain, figure, figure_width, icon, large, left_of, sign, two, words, Hit, Tones, BLACK, IN_TILE, T14, THIN26, WHITE},
     edge::{Edge, Stands, Tile, TILES},
     signs,
 };
 use violet::{
-    faceplate::{self as fp, dark, focus, ring, slider::{self, Slider}, spring::spring, spring::Motion, taken::{Side, Taken}, tokens::Spring, Typography, SCALE},
+    faceplate::{self as fp, branch::{Liquid, Part}, dark, focus, ring, slider::{self, Slider}, spring::spring, spring::Motion, taken::{Side, Taken}, tokens::Spring, Typography, SCALE},
     top::{Say, What, With},
     Canvas, Rect,
 };
@@ -27,64 +29,129 @@ pub const PITCH: f32 = TILE_H + GAP;
 const TILE_CORNER: f32 = 27.0;
 /// A key in one of them.
 const TILE_KEY: f32 = 36.0;
-/// The light and the sound: a row of each, its sign, where its line begins, and the room its figure has at the end.
-const ROW: f32 = 40.0;
+/// The light and the sound: a row of each (28 between two lines, and all of it is a finger's), its sign, where its line begins, and the room its figure has at the end.
+const ROW: f32 = 45.0;
 const SIGN: f32 = 24.0;
 const LINE_X: f32 = SIGN + 14.0;
 const FIGURE: f32 = 44.0;
 /// The search over the keys: a capsule, so its sign stands a third of its height from its end, and the word 8 after that (docs/design/os-store/v22.md, "Containers").
 const FIND_H: f32 = 44.0;
-const FIND_IN: f32 = 14.0;
+pub const FIND_IN: f32 = 14.0;
 const FIND_SIGN: f32 = 20.0;
 const FIND_WORD: f32 = FIND_IN + FIND_SIGN + 8.0;
+/// The signs in its upper corners: in the row of the time and the charge, which stand there while this is up, and as light as those; no key round them. The plus is 13 wide as it is seen, the power sign 16.
+const CORNER_Y: f32 = 22.0;
+const CORNER: [f32; 2] = [21.0, 24.0];
+const CORNER_WEIGHT: f32 = 1.8;
+/// (a finger's: from the corner to so far beyond the sign's middle)
+const CORNER_TAKES: f32 = 26.0;
+/// Held, the power sign grows by so much until all of it goes black.
+const CORNER_GROWS: f32 = 0.34;
 /// How warm the night light is: a box as in a card, over the keys.
 const WARM_H: f32 = slider::CARD.h;
-/// What a finger switches: the network, Bluetooth, the night light, and light or dark pages.
-pub const SWITCHES: [&str; 4] = ["wifi", "blue", "night", "dark"];
-pub const NIGHT: usize = 2;
-pub const DARK: usize = 3;
+/// The sign in a round key, and its line.
+const IN_KEY: (f32, f32) = (26.0, 1.9);
+const KEY: f32 = 56.0;
+const FIND: f32 = 46.0;
+/// Under the search, and between two rows of keys; between keys and a line (whose row has air of its own); and from what is lowest to what lies there.
+const APART: f32 = 20.0;
+const TO_LINE: f32 = 22.0;
+const TO_TILES: f32 = 32.0;
+/// So much of a line's row is under what one sees of it.
+const UNDER_LINE: f32 = 10.0;
 
-/// Where everything stands: from where on, how wide, how large a key is, and how far down each group begins.
+/// Where everything stands: from where on, how wide, how large a key is, and how far down each row begins. It is made of what is chosen (controls.rs); a row with nothing in it takes no room.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Plan {
     pub x: f32,
     pub w: f32,
-    key: f32,
+    pub key: f32,
     pub find: f32,
-    pub switches: f32,
-    pub lines: f32,
+    rows: [f32; ROWS],
+    /// Where the light and the sound are (the middle of each), and the key of the night light (its left and top).
+    pub lines: [Option<f32>; 2],
+    night: Option<(f32, f32)>,
+    /// How far down the last of them goes; where the first of what lies there begins; and of how many of those there is room.
+    none: f32,
     pub tiles: f32,
+    pub most: usize,
 }
-/// As wide as the glass: 26 in from its sides. The search and the keys are one group (20 between them), light and sound another (their signs 16 apart), what lies there the third: 30 and 32 between those, twice as
-/// much as within. (12, 18 and 16 before: "a bit more padding and spacing", 27 December.)
-const WIDE: Plan = Plan { x: 26.0, w: 308.0, key: 56.0, find: 46.0, switches: 110.0, lines: 188.0, tiles: 292.0 };
-/// In the slim one: 16 in from its.
-const SLIM: Plan = Plan { x: 47.0, w: 266.0, ..WIDE };
+/// As wide as the glass: 26 in from its sides; and the slim one: 16 in from its. The search and the keys are one group (20 between them), light and sound another (their signs 21 apart), what lies there the third: 32 between those, half as much
+/// again as within. (12, 18 and 16 before: "a bit more padding and spacing", 27 December.)
+const WIDE: (f32, f32) = (26.0, 308.0);
+const SLIM: (f32, f32) = (47.0, 266.0);
 /// Where in a row its line begins, and how long it is; the row given by where it begins and how wide it is.
 pub fn line_in((x, w): (f32, f32)) -> (f32, f32) {
     (x + LINE_X, w - LINE_X - FIGURE)
 }
-/// Where everything stands in what is pulled down.
-pub fn plan(slim: bool) -> &'static Plan {
-    if slim { &SLIM } else { &WIDE }
+/// Where everything stands in what is pulled down, as it is arranged.
+pub fn plan_of(slim: bool, layout: &Layout) -> Plan {
+    let (x, w) = if slim { SLIM } else { WIDE };
+    let (mut y, mut before, mut rows) = (FIND + FIND_H, None, [0.0; ROWS]);
+    for (row, top) in rows.iter_mut().enumerate() {
+        let Some((what, _)) = layout.all().iter().find(|(_, p)| p.row == row) else { continue };
+        let line = ALL[*what].is_line();
+        *top = y + match (before, line) {
+            (Some(true), true) => 0.0,
+            (None | Some(false), false) => APART,
+            _ => TO_LINE,
+        };
+        y = *top + if line { ROW } else { KEY };
+        before = Some(line);
+    }
+    let none = y - if before == Some(true) { UNDER_LINE } else { 0.0 };
+    let tiles = none + TO_TILES;
+    let most = (((LOWEST - tiles - TILE_H) / PITCH).floor() as usize + 1).min(TILES);
+    let mut plan = Plan { x, w, key: KEY, find: FIND, rows, lines: [None; 2], night: None, none, tiles, most };
+    plan.lines = [LIGHT, SOUND].map(|n| layout.of(n).map(|p| plan.middle(&p)[1]));
+    plan.night = layout.of(NIGHT).map(|p| (plan.column(p.col), rows[p.row]));
+    plan
+}
+/// So far down what lies there goes at the most: her ring under it, and the page is still seen.
+const LOWEST: f32 = 652.0;
+/// The same as the phone comes.
+#[cfg(test)]
+pub fn plan(slim: bool) -> Plan {
+    plan_of(slim, &Layout::default())
 }
 
 impl Plan {
     /// How far down the keys and `tiles` of what goes on reach (one that closes up is only a part of one): under that is only her ring.
     pub fn base(&self, tiles: f32) -> f32 {
-        let (none, one, n) = (self.row(1) + SIGN / 2.0, self.tiles + TILE_H, tiles.clamp(0.0, TILES as f32));
+        let (none, one, n) = (self.none, self.tiles + TILE_H, tiles.clamp(0.0, self.most as f32));
         if n < 1.0 { none + (one - none) * n } else { one + (n - 1.0) * PITCH }
     }
-    pub fn switch_x(&self, i: usize) -> f32 {
-        self.x + i as f32 * (self.w - self.key) / (SWITCHES.len() - 1) as f32
+    /// The left of a place in a row.
+    pub fn column(&self, col: usize) -> f32 {
+        self.x + col as f32 * (self.w - self.key) / (COLS - 1) as f32
+    }
+    /// From one place in a row to the next.
+    pub fn pitch(&self) -> f32 {
+        self.column(1) - self.column(0)
+    }
+    /// The middle of what stands at a place (of a key that takes two, of the first of them): in use, and while they are arranged.
+    pub fn middle(&self, p: &Place) -> [f32; 2] {
+        if p.takes == COLS { [self.x + self.w / 2.0, self.rows[p.row] + ROW / 2.0] } else { [self.column(p.col) + self.key / 2.0, self.rows[p.row] + self.key / 2.0] }
+    }
+    pub fn arranged(&self, p: &Place) -> [f32; 2] {
+        [self.middle(p)[0], arrange::TOP + p.row as f32 * arrange::PITCH + self.key / 2.0]
+    }
+    /// The place of that size that is nearest, among the first `rows`.
+    pub fn nearest(&self, at: [f32; 2], takes: usize, rows: usize) -> Place {
+        let far = |p: &Place| {
+            let m = self.arranged(p);
+            (m[0] - at[0]).hypot(m[1] - at[1])
+        };
+        let all = (0..rows.clamp(1, ROWS)).flat_map(|row| (0..=COLS - takes).map(move |col| Place { row, col, takes }));
+        all.min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(Place { row: 0, col: 0, takes })
+    }
+    /// The middle of the plus (0) and of the power sign (1), so that what is seen of each ends where the keys do.
+    pub fn corner(&self, i: usize) -> (f32, f32) {
+        (if i == 0 { self.x + 6.75 } else { self.x + self.w - 8.0 }, CORNER_Y)
     }
     /// Where a line begins, and how long it is.
     pub fn line(&self) -> (f32, f32) {
         line_in((self.x, self.w))
-    }
-    /// The middle of the row of the light (0) or the sound.
-    pub fn row(&self, i: usize) -> f32 {
-        self.lines + (i as f32 + 0.5) * ROW
     }
 }
 
@@ -112,23 +179,29 @@ const LIT: Spring = spring(0.26, 1.0);
 const GOES: Spring = spring(0.18, 1.0);
 const GROWS: Spring = spring(0.30, 1.0);
 
+/// The power sign under a finger that stays, as long as that has to; and let go of.
+const HELD: Spring = spring(0.80, 1.0);
+const LETS_GO: Spring = spring(0.34, 0.80);
+
 /// What of it moves by itself, and what must be drawn again.
 pub struct Panel {
     /// All of it must be drawn again.
     pub stale: bool,
     pub drawn: bool,
-    lit: [Motion; SWITCHES.len()],
+    lit: [Motion; ALL.len()],
     /// Her ring; and by how much its clock is ahead of the edge's own (`ring::clock`: the ring on her page goes by the same).
     pub ring: ring::Ring,
     pub ahead: f64,
     /// The night light's key on its way to a slider.
     pub warm: (Motion, Motion),
+    /// The power sign is held: how far.
+    pub off: Motion,
     n: u64,
 }
 impl Default for Panel {
     fn default() -> Self {
         let still = || Motion::at(0.0);
-        Panel { stale: false, drawn: false, lit: [still(); SWITCHES.len()], ring: ring::Ring::new(ring::TALK_POINTS), ahead: 0.0, warm: (still(), still()), n: 0 }
+        Panel { stale: false, drawn: false, lit: [still(); ALL.len()], ring: ring::Ring::new(ring::TALK_POINTS), ahead: 0.0, warm: (still(), still()), off: still(), n: 0 }
     }
 }
 
@@ -141,6 +214,7 @@ impl Panel {
     pub fn opened(&mut self) {
         (self.stale, self.drawn) = (true, false);
         self.warm = (Motion::at(0.0), Motion::at(0.0));
+        self.off.set(0.0);
     }
     /// The night light's slider goes back into its key. (What rests is not set in motion: a spring told to go where it is moves for a
     /// frame, and all of it would not be at rest.)
@@ -151,7 +225,7 @@ impl Panel {
             }
         }
     }
-    pub fn light(&mut self, on: [bool; SWITCHES.len()]) {
+    pub fn light(&mut self, on: [bool; ALL.len()]) {
         for (m, on) in self.lit.iter_mut().zip(on) {
             let to = if on { 1.0 } else { 0.0 };
             if m.target != to {
@@ -165,6 +239,9 @@ impl Panel {
                 m.step(dt, &LIT, 0.01);
             }
         }
+        if self.off.moving() {
+            self.off.step(dt, if self.off.target > 0.0 { &HELD } else { &LETS_GO }, 0.002);
+        }
         self.ring.advance_to(t + self.ahead);
         for (m, by) in [(&mut self.warm.0, &GOES), (&mut self.warm.1, &GROWS)] {
             if m.moving() {
@@ -173,24 +250,32 @@ impl Panel {
         }
     }
     pub fn moving(&self) -> bool {
-        self.lit.iter().any(Motion::moving) || self.warm.0.moving() || self.warm.1.moving()
+        self.lit.iter().any(Motion::moving) || self.warm.0.moving() || self.warm.1.moving() || self.off.moving()
     }
 }
 
-/// Which switches are on, as the phone is.
-pub fn switched(e: &Edge) -> [bool; SWITCHES.len()] {
-    [!e.facts.wifi.is_empty() || e.facts.wifi_busy, e.facts.bluetooth, e.facts.night, e.facts.dark]
+/// Which of them are on, as the phone is.
+pub fn switched(e: &Edge) -> [bool; ALL.len()] {
+    ALL.map(|c| match c.does {
+        Does::Wifi => !e.facts.wifi.is_empty() || e.facts.wifi_busy,
+        Does::Bluetooth => e.facts.bluetooth,
+        Does::Night => e.facts.night,
+        Does::Dark => e.facts.dark,
+        Does::Silent => e.volume.level() <= 0.0,
+        Does::Timer(_) => e.times(),
+        _ => false,
+    })
 }
 /// Where the slider for the night light is, and how wide it has grown: out of the key that was held.
 pub fn warm_at(e: &Edge) -> Option<(f32, f32, f32)> {
     let (place, size) = (e.panel.warm.0.value.clamp(0.0, 1.0), e.panel.warm.1.value.clamp(0.0, 1.0));
     let p = e.plan();
-    (size > 0.001 || e.panel.warm.1.target > 0.0).then(|| {
+    p.night.filter(|_| size > 0.001 || e.panel.warm.1.target > 0.0).map(|(left, top)| {
         let w = WARM_H + (p.w - WARM_H) * size;
-        let from = p.switch_x(NIGHT) + p.key / 2.0;
+        let from = left + p.key / 2.0;
         let middle = from + (p.x + p.w / 2.0 - from) * place;
         // (its place goes ahead: it must not leave the black by it)
-        ((middle - w / 2.0).clamp(p.x - 5.0, p.x + p.w + 5.0 - w), p.switches + (p.key - WARM_H) / 2.0, w)
+        ((middle - w / 2.0).clamp(p.x - 5.0, p.x + p.w + 5.0 - w), top + (p.key - WARM_H) / 2.0, w)
     })
 }
 
@@ -216,24 +301,36 @@ pub fn hit(e: &Edge, x: f32, y: f32) -> Option<Hit> {
     if y > base + 6.0 && y < first + 12.0 && (x - 180.0).abs() < 66.0 {
         return Some(Hit::Violet);
     }
+    if y < p.find - 2.0 {
+        let near = |i: usize| (x - p.corner(i).0) * if i == 0 { 1.0 } else { -1.0 } < CORNER_TAKES;
+        return [Hit::More, Hit::Power].into_iter().enumerate().find(|(i, _)| near(*i)).map(|h| h.1);
+    }
     if y > p.find - 6.0 && y < p.find + FIND_H + 5.0 && (p.x - 6.0..=p.x + p.w + 6.0).contains(&x) {
         return Some(Hit::Find);
     }
-    if y > p.switches - 7.0 && y < p.switches + p.key + 7.0 {
-        if warm_at(e).is_some() {
-            return Some(Hit::Slide(2));
-        }
-        return (0..SWITCHES.len()).find(|&i| (x - p.switch_x(i) - p.key / 2.0).abs() <= p.key / 2.0 + 3.5).map(Hit::Switch);
+    if warm_at(e).is_some() && p.night.is_some_and(|(_, top)| y > top - 7.0 && y < top + p.key + 7.0) {
+        return Some(Hit::Slide(2));
     }
-    if !(p.x - 8.0..=p.x + p.w + 8.0).contains(&x) {
+    let key = |(what, at): &(usize, Place)| {
+        let [mx, my] = p.middle(at);
+        let second = (at.takes - 1) as f32 * p.pitch();
+        (!ALL[*what].is_line() && (x - x.clamp(mx, mx + second)).abs() <= p.key / 2.0 + 3.5 && (y - my).abs() < p.key / 2.0 + 7.0).then_some(*what)
+    };
+    if let Some(what) = e.arrange.layout.all().iter().find_map(key) {
+        return Some(Hit::Switch(what));
+    }
+    // (between two keys there is nothing)
+    let beside = |(what, at): &(usize, Place)| !ALL[*what].is_line() && (y - p.middle(at)[1]).abs() < p.key / 2.0 + 7.0;
+    if !(p.x - 8.0..=p.x + p.w + 8.0).contains(&x) || e.arrange.layout.all().iter().any(beside) {
         return None;
     }
     // (each of the two has all there is up to its neighbours: a finger needs 52)
-    if y > p.switches + p.key + 7.0 && y < p.tiles - 8.0 {
-        return Some(Hit::Slide(usize::from(y > (p.row(0) + p.row(1)) / 2.0)));
+    let line = p.lines.iter().enumerate().filter_map(|(n, at)| at.map(|at| (n, (y - at).abs()))).filter(|(_, far)| *far < 38.0).min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((n, _)) = line.filter(|_| y < p.tiles - 8.0) {
+        return Some(Hit::Slide(n));
     }
     // (each where it is by now)
-    let (tile, ..) = e.lying().find(|(_, at, there)| *there && *at < TILES as f32 * PITCH - 1.0 && (*at..at + PITCH).contains(&(y - p.tiles)))?;
+    let (tile, ..) = e.lying().find(|(_, at, there)| *there && *at < p.most as f32 * PITCH - 1.0 && (*at..at + PITCH).contains(&(y - p.tiles)))?;
     let key = tile_key(&tile.stands).filter(|_| tile.kept.is_none());
     Some(if key.is_some() && x > p.x + p.w - 84.0 { Hit::TileKey(tile.id) } else { Hit::Tile(tile.id) })
 }
@@ -268,22 +365,41 @@ pub fn moving(e: &Edge, beaten: bool) -> Vec<Rect> {
     let mut out = Vec::new();
     let mut add = |x: f32, y: f32, w: f32, h: f32| out.push(fp::bounds(x, y, w, h));
     let p = e.plan();
-    for (i, s) in [&e.bright, &e.volume].into_iter().enumerate() {
-        if s.changed() || i == 1 && e.silences() {
-            add(p.x - 8.0, p.row(i) - ROW / 2.0, p.w + 16.0, ROW);
+    // (while they are arranged all of it moves)
+    if e.arrange.is() {
+        let own = e.bright.changed() || e.volume.changed() || e.silences() || e.panel.lit.iter().any(Motion::moving);
+        if e.arrange.stirs() || own || e.liquid.cloth.settles() || e.pressed().iter().any(|h| matches!(h, Hit::Minus(_) | Hit::Handle(_) | Hit::Add)) {
+            add(0.0, 0.0, 360.0, e.arrange.low);
+        }
+        return out;
+    }
+    for ((i, s), at) in [&e.bright, &e.volume].into_iter().enumerate().zip(p.lines) {
+        if let Some(mid) = at.filter(|_| s.changed() || i == 1 && e.silences()) {
+            add(p.x - 8.0, mid - ROW / 2.0, p.w + 16.0, ROW);
         }
     }
-    let mut switches = e.panel.lit.iter().any(Motion::moving) || warm_at(e).is_some() || e.panel.warm.1.moving();
-    for h in e.pressed() {
+    let mut corner = |i: usize| {
+        let (x, y) = p.corner(i);
+        add(x - 24.0, y - 22.0, 48.0, 46.0);
+    };
+    if e.panel.off.moving() {
+        corner(1);
+    }
+    let pressed = e.pressed();
+    [Hit::More, Hit::Power].iter().enumerate().filter(|(_, h)| pressed.contains(h)).for_each(|(i, _)| corner(i));
+    let warm = warm_at(e).is_some() || e.panel.warm.1.moving();
+    let layout = &e.arrange.layout;
+    let mut rows: Vec<usize> = layout.all().iter().filter(|(what, _)| e.panel.lit[*what].moving() || warm && *what == NIGHT || pressed.contains(&Hit::Switch(*what))).map(|(_, at)| at.row).collect();
+    rows.dedup();
+    for h in pressed {
         match h {
-            Hit::Tile(_) | Hit::TileKey(_) => add(p.x - 14.0, p.tiles - 4.0, p.w + 28.0, TILES as f32 * PITCH + 8.0),
-            Hit::Switch(_) => switches = true,
+            Hit::Tile(_) | Hit::TileKey(_) => add(p.x - 14.0, p.tiles - 4.0, p.w + 28.0, p.most as f32 * PITCH + 8.0),
             Hit::Find => add(p.x - 4.0, p.find - 4.0, p.w + 8.0, FIND_H + 8.0),
             _ => {}
         }
     }
-    if switches {
-        add(p.x - 14.0, p.switches - 9.0, p.w + 28.0, p.key + 18.0);
+    for row in rows {
+        add(p.x - 14.0, p.rows[row] - 9.0, p.w + 28.0, p.key + 18.0);
     }
     // (a tile a finger pushes is over all of the width: it goes to the edge)
     for (_, y, _) in e.lying().filter(|(t, _, there)| *there && (e.kept_comes(t.kept) || beaten && crate::card::beat(&t.stands, f64::MAX).is_some())) {
@@ -301,20 +417,29 @@ pub fn draw(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge, now: f64, clip
     cv.fill(clip.intersect(cv.bounds()), BLACK);
     let within = |y: f32, h: f32| ((y - 10.0) * SCALE) < clip.y1 as f32 && ((y + h + 10.0) * SCALE) > clip.y0 as f32;
     let p = e.plan();
-    if within(p.find, FIND_H) {
-        find(cv, f, t, e);
+    // (what is not there while they are arranged, and how much of it there is)
+    let rest = e.arrange.rest();
+    if rest > 0.0 {
+        if within(0.0, p.find - 10.0) {
+            corners(cv, e, rest);
+        }
+        if within(p.find, FIND_H) {
+            find(cv, f, t, e, rest);
+        }
     }
-    if within(p.switches, p.key) {
-        switches(cv, f, t, e);
-    }
-    for (i, (what, s)) in [(("sun", 1.0), &e.bright), (("mute", e.silent()), &e.volume)].into_iter().enumerate() {
-        if within(p.row(i) - ROW / 2.0, ROW) {
-            line(cv, f, t, (p.x, p.w), p.row(i), what, s);
+    if e.arrange.is() {
+        arranged(cv, f, t, e);
+    } else {
+        switches(cv, f, t, e, within);
+        for ((what, s), mid) in [(("sun", 1.0), &e.bright), (("mute", e.silent()), &e.volume)].into_iter().zip(p.lines) {
+            if let Some(mid) = mid.filter(|m| within(m - ROW / 2.0, ROW)) {
+                line(cv, f, t, slider::THICK, (p.x, p.w), mid, what, s);
+            }
         }
     }
     for (tl, y, there) in e.lying() {
         // (one more than there is room for gets clear as it comes up into the last place)
-        let seen = tl.comes.value.clamp(0.0, 1.0) * (TILES as f32 - y / PITCH).clamp(0.0, 1.0);
+        let seen = tl.comes.value.clamp(0.0, 1.0) * (p.most as f32 - y / PITCH).clamp(0.0, 1.0) * rest;
         if there && seen > 0.0 && within(p.tiles + y, TILE_H) {
             tile(cv, f, t, tl, e, now, y, seen);
         }
@@ -326,28 +451,44 @@ pub fn draw(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge, now: f64, clip
     cv.reset_clip();
 }
 
-/// The search: touched, Home's own opens, whose field stands where this one does.
-fn find(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge) {
+/// The two plain signs in its corners. Pressed each is a little smaller and paler; the power sign grows under a finger that stays on it.
+fn corners(cv: &mut Canvas, e: &Edge, seen: f32) {
+    for (i, (what, hit)) in [("plus", Hit::More), ("power", Hit::Power)].into_iter().enumerate() {
+        let (k, (x, y)) = (e.touch_of(hit), e.plan().corner(i));
+        let grown = if i == 1 { 1.0 + CORNER_GROWS * e.panel.off.value } else { 1.0 };
+        let side = CORNER[i] * k.scale(CORNER[i], CORNER[i]) * grown;
+        signs::draw(cv, what, x - side / 2.0, y - side / 2.0, side, CORNER_WEIGHT * grown.sqrt(), violet::mix(BLACK, violet::mix(WHITE, dark::SECOND, k.tone * (1.0 - e.panel.off.value.clamp(0.0, 1.0))), seen), 0.0);
+    }
+}
+/// The search's field: its left, its top, how wide and how high it is under a finger, and its tone.
+pub fn field(t: &Tones, e: &Edge) -> ([f32; 4], violet::Color) {
     let (p, k) = (e.plan(), e.touch_of(Hit::Find));
     let (x, y, w, h) = k.rect(p.x, p.find, p.w, FIND_H);
-    cv.round_rect(fp::bounds(x, y, w, h), h / 2.0 * SCALE, violet::mix(t.tile, t.key, k.tone));
-    icon(cv, "search", p.x + FIND_IN, p.find + 12.0, FIND_SIGN, 1.8, dark::WORDS);
-    words(cv, f, T15, "Search", p.x + FIND_WORD, p.find + 12.0, p.w - FIND_WORD - FIND_H / 2.0, t.soft);
+    ([x, y, w, h], violet::mix(t.tile, t.key, k.tone))
+}
+/// The search: touched, it goes to where Home's own stands (find.rs). (Its word is set as every field's of the phone is: it was a size larger, and would have had to be set anew on that way.)
+fn find(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge, seen: f32) {
+    let (p, ([x, y, w, h], tile)) = (e.plan(), field(t, e));
+    let of = |ink| violet::mix(BLACK, ink, seen);
+    cv.round_rect(fp::bounds(x, y, w, h), h / 2.0 * SCALE, of(tile));
+    icon(cv, "search", p.x + FIND_IN, p.find + 12.0, FIND_SIGN, 1.8, of(dark::WORDS));
+    words(cv, f, fp::studio::text_style(), "Search", p.x + FIND_WORD, p.find + 12.0, p.w - FIND_WORD - FIND_H / 2.0, of(t.soft));
 }
 
 /// Light or sound: its sign (and how much of what can come to that is there: signs.rs), a line that is thick while a finger has it, and how much it is. The row is `w` wide from `left` on, `mid` its middle. Pulled past an
 /// end the line gives, and what stands there goes along.
-pub fn line(cv: &mut Canvas, f: &Typography, t: &Tones, (x, w): (f32, f32), mid: f32, (what, full): (&str, f32), s: &Slider) {
-    let (v, held, [left, right]) = (s.shown(), s.thick(), s.beside());
+#[allow(clippy::too_many_arguments)]
+pub fn line(cv: &mut Canvas, f: &Typography, t: &Tones, kind: slider::Kind, (x, w): (f32, f32), mid: f32, (what, full): (&str, f32), s: &Slider) {
+    let (v, held, [left, right]) = (s.shown(), s.lit(), s.beside());
     let end = x + w;
     // (what is seen of the larger of the two signs begins where the keys and the boxes do: 2 in from its field)
     signs::draw(cv, what, x - 2.0 + left, mid - SIGN / 2.0, SIGN, 1.8, dark::WORDS, full);
     // (the volume has a card of its own too, where its line is shorter, and it is told how loud it is there while this is not pulled down: it is always as long as its place)
     let (x, long) = line_in((x, w));
     let mut s = s.clone();
-    s.stands(slider::LINE, long);
+    s.stands(kind, long);
     let tones = slider::Tones { empty: dark::KEY, full: WHITE, ink: WHITE, soft: t.soft, on: BLACK, grip: WHITE };
-    s.draw(cv, f, x, mid - slider::LINE.h / 2.0, &tones, slider::Head::Nothing, "");
+    s.draw(cv, f, x, mid - kind.h / 2.0, &tones, slider::Head::Nothing, "");
     let much = ((v * 100.0).round() as i32).to_string();
     let wide = figure_width(f, T14, &much);
     slider::beside(cv, (end - wide - 1.0, mid - 11.0, wide + 2.0), right, violet::mix(t.soft, dark::WORDS, held), |cv, dx, dy, ink| figure(cv, f, T14, &much, end - wide + dx, mid - 10.0 + dy, ink));
@@ -366,27 +507,43 @@ pub const REACH: f32 = 0.5;
 /// The picture's side, in points.
 pub const RING_ROOM: f32 = 2.0 * REACH * cloth::RING + 8.0;
 
-fn switches(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge) {
+fn switches(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge, within: impl Fn(f32, f32) -> bool) {
     let p = e.plan();
     let warm = warm_at(e);
-    // (while the light's slider is there the others step back)
+    // (while the light's slider is there the others in its row step back)
     let there = 1.0 - (e.panel.warm.1.value * 2.4).clamp(0.0, 1.0);
-    for (i, what) in SWITCHES.into_iter().enumerate() {
-        if i == NIGHT && warm.is_some() || there <= 0.01 {
+    let row = e.arrange.layout.of(NIGHT).map(|at| at.row);
+    for (what, at) in e.arrange.layout.all().iter().filter(|(what, at)| !ALL[*what].is_line() && within(p.rows[at.row], p.key)) {
+        let there = if row == Some(at.row) { there } else { 1.0 };
+        if *what == NIGHT && warm.is_some() || there <= 0.01 {
             continue;
         }
-        let (lit, k) = (e.panel.lit[i].value.clamp(0.0, 1.0), e.touch_of(Hit::Switch(i)));
-        let (cx, cy, r) = k.circle(p.switch_x(i) + p.key / 2.0, p.switches + p.key / 2.0, p.key / 2.0);
-        let ground = violet::mix(violet::mix(t.empty, dark::DOWN, k.tone), violet::mix(WHITE, dark::WHITE_DOWN, k.tone), lit);
-        let ink = violet::mix(dark::WORDS, BLACK, lit);
-        let side = 26.0 * k.scale(p.key, p.key);
-        cv.circle(cx * SCALE, cy * SCALE, r * SCALE, violet::mix(BLACK, ground, there));
-        signs::draw(cv, what, cx - side / 2.0, cy - side / 2.0, side, 1.9, violet::mix(BLACK, ink, there), lit);
+        let (k, [mx, my]) = (e.touch_of(Hit::Switch(*what)), p.middle(at));
+        let ((cx, cy, r), (ground, ink, lit)) = (k.circle(mx, my, p.key / 2.0), tones_of(t, e, *what, k.tone));
+        let side = IN_KEY.0 * k.scale(p.key, p.key);
+        if at.takes == controls::WIDE {
+            // (it gives in as a whole, and its sign and its name stand where they do)
+            Liquid::new(Part::pill_bent(cx + p.pitch() / 2.0, cy, p.pitch() + 2.0 * r, 2.0 * r, r, 2.0), 1.0).draw(cv, violet::mix(BLACK, ground, there), 0, 0);
+            words(cv, f, T14, name_in(f, &p, *what), mx + NAME.0, my - 10.0, p.pitch(), violet::mix(BLACK, ink, there));
+        } else {
+            cv.circle(cx * SCALE, cy * SCALE, r * SCALE, violet::mix(BLACK, ground, there));
+        }
+        signs::draw(cv, ALL[*what].sign, cx - side / 2.0, cy - side / 2.0, side, IN_KEY.1, violet::mix(BLACK, ink, there), lit);
     }
     if let Some((x, y, _)) = warm {
         let k = ((e.panel.warm.1.value - 0.5) / 0.4).clamp(0.0, 1.0);
         warm_slider(cv, f, t, x, y, &e.warm, k);
     }
+}
+/// What stands in one that takes two places.
+fn name_in(f: &Typography, p: &Plan, what: usize) -> &'static str {
+    ALL[what].name(|word| f.width(T14, word) <= p.pitch() + p.key / 2.0 - NAME.0 - NAME.1)
+}
+/// The ground of a key and its sign, and how much of that is filled: as it is on, and under a finger. (Silent is on when its speaker is crossed out.)
+fn tones_of(t: &Tones, e: &Edge, what: usize, down: f32) -> (violet::Color, violet::Color, f32) {
+    let lit = e.panel.lit[what].value.clamp(0.0, 1.0);
+    let ground = violet::mix(violet::mix(t.empty, dark::DOWN, down), violet::mix(WHITE, dark::WHITE_DOWN, down), lit);
+    (ground, violet::mix(dark::WORDS, BLACK, lit), lit)
 }
 /// How warm the night light is. `k`: how much there is of its number yet.
 fn warm_slider(cv: &mut Canvas, f: &Typography, t: &Tones, x: f32, y: f32, s: &Slider, k: f32) {
@@ -521,4 +678,157 @@ pub fn turns(cv: &mut Canvas, from: &str, to: &str, (cx, cy): (f32, f32), side: 
         let room = fp::bounds(cx - side / 2.0 - 1.0, cy - side / 2.0 - 1.0, side + 2.0, side + 2.0);
         focus::soft(cv, room, 5.0 * (1.0 - seen), seen, ink, |own, dx, dy| signs::draw(own, name, cx - s / 2.0 + dx as f32 / SCALE, cy - s / 2.0 + dy as f32 / SCALE, s, width, WHITE, 0.0));
     }
+}
+
+// ---------------------------------------------------------------- while they are arranged (arrange.rs)
+
+/// A line that is taken from its place lies in a body, so much beyond its sign and its figure.
+const BODY: f32 = 11.0;
+/// The middle of that body's round ends is so far beyond the middle of a key at either end of a row.
+pub const OUT: f32 = BODY - arrange::LARGER * KEY / 2.0;
+/// A key that takes two places: its name begins so far from the middle of its sign, and ends so far from its end.
+const NAME: (f32, f32) = (19.0, 13.0);
+/// The line of its handle.
+const HANDLE_WEIGHT: f32 = 3.0;
+/// Round a minus there is so much black, so that it is seen on a white key too; and round the key a finger has.
+const MINUS_AIR: f32 = 2.5;
+/// Held it is a little larger still.
+const LIFTED: f32 = 0.06;
+
+/// What is carried of a key or a line is cut out once, and laid down between two pixels: nothing of it is drawn anew on the way.
+type Cut = Vec<(String, fp::carried::Mask)>;
+thread_local! {
+    static CUT: std::cell::RefCell<Cut> = const { std::cell::RefCell::new(Vec::new()) };
+}
+fn cut(name: String, w: f32, h: f32, draw: impl FnOnce(&mut Canvas), then: impl FnOnce(&fp::carried::Mask)) {
+    CUT.with(|all| {
+        let all = &mut *all.borrow_mut();
+        let n = all.iter().position(|c| c.0 == name).unwrap_or_else(|| {
+            if all.len() > 40 {
+                all.remove(0);
+            }
+            all.push((name, fp::carried::Mask::of(Rect::new(0, 0, (w * SCALE) as i32, (h * SCALE) as i32), |cv, _, _| draw(cv))));
+            all.len() - 1
+        });
+        then(&all[n].1);
+    });
+}
+/// A sign with its middle at (x, y), `size` times as large as it is.
+#[allow(clippy::too_many_arguments)]
+fn carried_sign(cv: &mut Canvas, what: &'static str, (side, weight): (f32, f32), full: f32, (x, y): (f32, f32), size: f32, seen: f32, ink: violet::Color) {
+    let half = side / 2.0 + 2.0;
+    cut(format!("{what} {side} {weight} {full:.2}"), 2.0 * half, 2.0 * half, |own| signs::draw(own, what, 2.0, 2.0, side, weight, WHITE, full), |m| {
+        m.lay_sized(cv, [half * SCALE; 2], size, [(x - half) * SCALE, (y - half) * SCALE], seen, ink);
+    });
+}
+
+/// All of them on their way from where they stand in use to where they are arranged, or there: the free places, each of them with its minus, the one a finger has over all others, and what adds one more.
+fn arranged(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge) {
+    let (p, a) = (e.plan(), &e.arrange);
+    let (k, there) = (a.open(), a.there());
+    let large = 1.0 + arrange::LARGER * k;
+    let base = e.liquid.cloth.base();
+    if there > 0.0 {
+        for row in 0..ROWS {
+            // (as the black comes down to it, and goes from it)
+            let y = arrange::TOP + row as f32 * arrange::PITCH + p.key / 2.0;
+            let seen = there * ((base - y) / (p.key / 2.0)).clamp(0.0, 1.0);
+            for (col, seen) in (0..COLS).map(|col| (col, seen * a.free(row, col))).filter(|(_, seen)| *seen > 0.01) {
+                cv.circle((p.column(col) + p.key / 2.0) * SCALE, y * SCALE, p.key / 2.0 * large * SCALE, violet::mix(BLACK, dark::BOX, seen));
+            }
+        }
+    }
+    for i in &a.items {
+        item(cv, f, t, e, &p, i, large, there);
+    }
+    if there > 0.0 {
+        let (y, pressed) = (e.liquid.cloth.ring_rests(), e.touch_of(Hit::Add));
+        let ink = violet::mix(BLACK, violet::mix(WHITE, t.soft, pressed.tone), there);
+        let (word, sign, gap) = ("Add a control", 16.0, 8.0);
+        let wide = f.width(T14, word);
+        let left = (360.0 - wide - sign - gap) / 2.0;
+        carried_sign(cv, "plus", (20.0, CORNER_WEIGHT), 0.0, (left + sign / 2.0, y), 1.0, 1.0, ink);
+        cut(format!("add {wide}"), wide + 4.0, 24.0, |own| f.label(own, T14, word, 2.0, 2.0, WHITE), |m| m.lay(cv, [(left + sign + gap - 2.0) * SCALE, (y - 12.0) * SCALE], 1.0, ink));
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn item(cv: &mut Canvas, f: &Typography, t: &Tones, e: &Edge, p: &Plan, i: &Item, large: f32, there: f32) {
+    let a = &e.arrange;
+    let lift = if a.lifted == Some(i.what) { a.lift.value.clamp(0.0, 1.0) } else { 0.0 };
+    let ([x, y], grown) = (a.middle(p, i), i.there.value.max(0.0));
+    let size = grown * (large + LIFTED * lift);
+    if size < 0.02 {
+        return;
+    }
+    let r = p.key / 2.0 * size;
+    if ALL[i.what].is_line() {
+        let (n, seen) = (usize::from(i.what == SOUND), grown.min(1.0));
+        let half = (p.w / 2.0 + BODY) * grown.min(1.02);
+        let body = violet::mix(BLACK, violet::mix(dark::BOX, dark::KEY, lift), a.open());
+        Liquid::new(Part::pill_bent(x, y, 2.0 * half, 2.0 * r, r, 2.0), 1.0).draw(cv, body, 0, 0);
+        if grown > 0.6 {
+            carried_line(cv, f, t, p, (x - p.w / 2.0, y), n, e, body, ((seen - 0.6) / 0.4).clamp(0.0, 1.0));
+        }
+    } else {
+        let (ground, ink, lit) = tones_of(t, e, i.what, lift);
+        let wide = i.wide.value.max(0.0);
+        // (a hair of black round the one a finger has: white on white would be one)
+        let air = MINUS_AIR * a.lies_over(i);
+        if air > 0.05 {
+            let more = wide * p.pitch() * grown.min(1.0);
+            Liquid::new(Part::pill_bent(x + more / 2.0, y, more + 2.0 * (r + air), 2.0 * (r + air), r + air, 2.0), 1.0).draw(cv, BLACK, 0, 0);
+        }
+        if wide > 0.001 {
+            let more = wide * p.pitch() * grown.min(1.0);
+            Liquid::new(Part::pill_bent(x + more / 2.0, y, more + 2.0 * r, 2.0 * r, r, 2.0), 1.0).draw(cv, ground, 0, 0);
+            // (its name comes once there is room for it)
+            let seen = ((wide - 0.6) / 0.4).clamp(0.0, 1.0) * grown.min(1.0);
+            let word = name_in(f, p, i.what);
+            let w = f.width(T14, word);
+            let clip = cv.clip();
+            cv.set_clip(clip.intersect(fp::bounds(x, y - r, more + r - 8.0, 2.0 * r)));
+            cut(format!("name {word}"), w + 4.0, 24.0, |own| f.label(own, T14, word, 2.0, 2.0, WHITE), |m| m.lay(cv, [(x + NAME.0 - 2.0) * SCALE, (y - 12.0) * SCALE], seen * seen, ink));
+            cv.set_clip(clip);
+        } else {
+            cv.circle(x * SCALE, y * SCALE, r * SCALE, ground);
+        }
+        carried_sign(cv, ALL[i.what].sign, IN_KEY, lit, (x, y), size, 1.0, ink);
+    }
+    // (it takes one out: not from under the finger that has it)
+    let seen = there * (1.0 - lift) * grown.min(1.0);
+    if seen > 0.02 && !ALL[i.what].is_line() {
+        // (part of a ring round its last round end; under a finger it is lighter)
+        let (ring, at) = (r + arrange::HANDLE.0, a.round_ends(p, i, [x, y]).1);
+        let k = e.touch_of(Hit::Handle(i.what));
+        // (it is all in one quarter round that middle: no more than that is cut out)
+        let side = 2.4 * (p.key / 2.0 * (1.0 + arrange::LARGER) + arrange::HANDLE.0);
+        let quarter = side / 2.0;
+        cut(format!("handle {side}"), quarter, quarter, |own| signs::draw(own, "handle", -quarter, -quarter, side, HANDLE_WEIGHT, WHITE, arrange::HANDLE.1), |m| {
+            m.lay_sized(cv, [0.0; 2], 2.4 * ring / side, [at * SCALE, y * SCALE], seen, violet::mix(dark::SECOND, WHITE, k.tone));
+        });
+    }
+    if seen > 0.02 {
+        let ((mx, my), r) = (a.minus(p, i, [x, y]), arrange::MINUS.1);
+        let k = e.touch_of(Hit::Minus(i.what));
+        // (it grows out of the edge, and what it cuts out of that with it)
+        let r = r * k.scale(2.0 * r, 2.0 * r) * seen;
+        cv.circle(mx * SCALE, my * SCALE, (r + MINUS_AIR * seen) * SCALE, BLACK);
+        cv.circle(mx * SCALE, my * SCALE, r * SCALE, violet::mix(dark::DOWN, dark::SECOND, 0.4 * k.tone));
+        carried_sign(cv, "minus", (18.0, 1.8), 0.0, (mx, my), seen, seen, WHITE);
+    }
+}
+/// The light or the sound in its body: what stands in `line`, between two pixels too. (x, y): its left, its middle; `seen`: how much of it there is yet.
+#[allow(clippy::too_many_arguments)]
+fn carried_line(cv: &mut Canvas, f: &Typography, t: &Tones, p: &Plan, (x, y): (f32, f32), n: usize, e: &Edge, ground: violet::Color, seen: f32) {
+    let ((what, full), s) = if n == 0 { (("sun", 1.0), &e.bright) } else { (("mute", e.silent()), &e.volume) };
+    let of = |ink| violet::mix(ground, ink, seen);
+    carried_sign(cv, what, (SIGN, 1.8), full, (x - 2.0 + SIGN / 2.0, y), 1.0, seen, dark::WORDS);
+    let (at, long) = line_in((x, p.w));
+    let mut own = s.clone();
+    own.stands(slider::THICK, long);
+    let tones = slider::Tones { empty: of(dark::KEY), full: of(WHITE), ink: of(WHITE), soft: of(t.soft), on: BLACK, grip: of(WHITE) };
+    own.draw(cv, f, at, y - slider::THICK.h / 2.0, &tones, slider::Head::Nothing, "");
+    let much = ((s.shown() * 100.0).round() as i32).to_string();
+    let wide = figure_width(f, T14, &much);
+    cut(format!("figure {much}"), wide + 4.0, 24.0, |own| figure(own, f, T14, &much, 2.0, 2.0, WHITE), |m| m.lay(cv, [(x + p.w - wide - 2.0) * SCALE, (y - 12.0) * SCALE], seen, t.soft));
 }

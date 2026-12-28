@@ -18,7 +18,7 @@ pub struct Glass {
 }
 
 /// The words of a place (runtime/open/toplayer.rs `Place::WORDS`).
-pub const PLACE: usize = 16;
+pub const PLACE: usize = 17;
 
 const NONE: Rect = Rect::new(0, 0, 0, 0);
 fn both(a: Rect, b: Rect) -> Rect {

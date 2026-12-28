@@ -33,6 +33,8 @@ pub struct Facts {
     pub warm: i32,
     /// The pages are dark.
     pub dark: bool,
+    /// What stands in the control center, and where (controls.rs `Layout`).
+    pub controls: String,
 }
 
 /// The Moto G Play's cell, in mAh; the Pure's is a fifth smaller, and the hour that follows from it a fifth earlier.
@@ -139,6 +141,7 @@ pub fn look(drain: &mut Drain) -> Facts {
         night: matches!(sys("get fp.nightLight").trim(), "1" | "on"),
         warm: sys("get fp.nightWarm").trim().parse().unwrap_or(50).clamp(0, 100),
         dark: sys("get fp.appearance").trim() == "dark",
+        controls: sys("get fp.controls").trim().into(),
     }
 }
 /// `agent.mac` as the agent says it: "NAME|1" while the Mac is there, "NAME|0" while it is not, "-" without one; spaces are `~`.

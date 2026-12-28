@@ -5,13 +5,13 @@ use violet::top::{Say, Step, What, With};
 
 /// The middle of a bar's row, under the camera; and of the volume's slider.
 const ROW: f32 = 66.0;
-const SLIDE: f32 = 58.0;
+const SLIDE: f32 = 62.0;
 /// What is pulled down: the middle of its search, of its five keys, of the light and the volume, and of the first of what lies there.
 const FIND: f32 = 68.0;
 const KEYS: f32 = 138.0;
-const LIGHT: f32 = 208.0;
-const VOLUME: f32 = 248.0;
-const FIRST_TILE: f32 = 325.0;
+const LIGHT: f32 = 210.5;
+const VOLUME: f32 = 255.5;
+const FIRST_TILE: f32 = 333.0;
 
 /// Studio, as the phone wears it. (One lock for all: the look is one of the process.)
 fn worn() -> std::sync::MutexGuard<'static, ()> {
@@ -20,6 +20,9 @@ fn worn() -> std::sync::MutexGuard<'static, ()> {
     fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("iconTheme", "rough")]));
     lock
 }
+
+/// The control center in its three forms: whether it is the slim one, and whether its edge is the wave (neither: the hill).
+const FORMS: [(bool, bool); 3] = [(false, false), (true, false), (false, true)];
 
 struct Phone {
     e: Edge,
@@ -33,6 +36,8 @@ struct Phone {
     frames: usize,
     /// The glass as it is put together, for whoever asks (`on_glass`).
     whole: Option<whole::Whole>,
+    /// Where a finger is.
+    finger: Option<(f32, f32)>,
 }
 impl Phone {
     fn new() -> Self {
@@ -41,7 +46,7 @@ impl Phone {
         let mut facts = phone::Facts { known: true, battery: 64, bright: 72, volume: (7, 15), time: "14:02".into(), day: "Thursday 24 December".into(), wifi: "Home".into(), wifi_saved: true, bluetooth: true, ..Default::default() };
         facts.full_line = "Full around 16:40".into();
         e.told(facts);
-        let mut p = Phone { e, p: Pictures::new(), f, t: 0.0, beat: 0.0, out: vec![0; 720 * 1600], said: String::new(), did: Vec::new(), frames: 0, whole: None };
+        let mut p = Phone { e, p: Pictures::new(), f, t: 0.0, beat: 0.0, out: vec![0; 720 * 1600], said: String::new(), did: Vec::new(), frames: 0, whole: None, finger: None };
         p.run(0.6);
         p
     }
@@ -105,6 +110,7 @@ impl Phone {
         self.news(&format!("say {key} {}", s.wire()));
     }
     fn event(&mut self, kind: u16, x: f32, y: f32, value: i32) {
+        self.finger = (kind != TOUCH_UP).then_some((x, y));
         self.e.wakes(self.t);
         let t_us = fp::back::touch_time(self.e.begun + std::time::Duration::from_secs_f64(self.t));
         self.e.touch(&Event { t_us, kind, code: 0, x: (x * 2.0) as i32, y: (y * 2.0) as i32, value }, &self.f);
@@ -352,8 +358,34 @@ fn a_pull_finds_it_drawn_and_looks_no_different() {
     assert!(other.is_empty(), "and all of it is as it is now, but for rows {:?} to {:?}", other.first(), other.last());
 }
 
+/// What one tries shows itself: the page does once what it will do when she looks (`fp.sees`), and she still does it when she comes; nothing else that is tried has it.
+#[test]
+fn a_shade_that_is_tried_is_seen_once() {
+    let _look = worn();
+    let mut p = Phone::new();
+    p.news("front /apps/home");
+    p.e.see.shade = true;
+    p.say("try", Say::tries("Slim", "words"));
+    p.run(0.5);
+    assert!(!p.e.see.alive());
+    p.say("try", Say::tries("A shade", "motion"));
+    let mut p = Phone::new();
+    p.news("front /apps/home");
+    p.e.see.shade = true;
+    p.say("try", Say::tries("A shade", "motion"));
+    let mut keeps = Vec::new();
+    for _ in 0..120 {
+        p.run(1.0 / 60.0);
+        keeps.push(p.keeps());
+    }
+    assert!(keeps[0] == 256 && *keeps.iter().min().unwrap() < 235 && *keeps.last().unwrap() == 256 && !p.e.see.alive(), "{keeps:?}");
+    p.say("agent", Say::word("Listening", With::Voice).opens("/apps/agent"));
+    p.run(0.3);
+    assert!(p.e.see.alive() && p.keeps() < 250, "{}", p.keeps());
+}
+
 /// The pictures the OS Store shows of what comes with the phone in two forms (tools/osstore_pictures.py): TOPEDGE_STORE=DIR takes Home from
-/// DIR/rough.ppm (HOME_ICONS=DIR cargo test -p home home_with_each_icon_set) and writes hill, slim, side, thumb, below, called, stays, volside and volcard beside it.
+/// DIR/rough.ppm (HOME_ICONS=DIR cargo test -p home home_with_each_icon_set) and writes hill, slim, wave, side, thumb, below, plainbutton, litbutton, called, stays, volside and volcard beside it.
 #[test]
 fn what_the_os_store_shows_of_it() {
     let Ok(dir) = std::env::var("TOPEDGE_STORE") else { return };
@@ -371,14 +403,26 @@ fn what_the_os_store_shows_of_it() {
         out.extend(raw.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]));
         std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
     };
-    for (name, slim) in [("hill", false), ("slim", true)] {
+    for (name, slim, wave) in [("hill", false, false), ("slim", true, false), ("wave", false, true)] {
         let mut p = Phone::new();
-        p.e.liquid.cloth.slim = slim;
+        (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
         p.drag((180.0, 8.0), (184.0, 240.0), 0.5, true);
         p.lift(184.0, 240.0);
         p.run(1.6);
         save(name, &p, &p.behind(&home));
     }
+    // the volume pulled past its end: a slider with weight gives there, a firm one stands (`fp.sliders`)
+    for (name, sliders) in [("weight", "weight"), ("firm", "firm")] {
+        fp::look::put_on("sliders", sliders);
+        let mut p = Phone::new();
+        p.drag((180.0, 8.0), (184.0, 240.0), 0.5, true);
+        p.lift(184.0, 240.0);
+        p.run(1.6);
+        p.drag((180.0, VOLUME), (420.0, VOLUME), 0.5, false);
+        p.run(0.4);
+        save(name, &p, &p.behind(&home));
+    }
+    fp::look::put_on("sliders", "weight");
     let mut p = Phone::new();
     p.news("thumb");
     p.run(1.4);
@@ -394,6 +438,16 @@ fn what_the_os_store_shows_of_it() {
     p.run(0.6);
     let behind = p.behind(&home);
     save("below", &p, &behind);
+    // she sits at the thumb, in plain black, and in black that she lights (`fp.button` = lit)
+    for (name, lit) in [("plainbutton", false), ("litbutton", true)] {
+        let mut p = Phone::new();
+        p.e.at_thumb = true;
+        p.e.thumb.lights(lit);
+        p.news("front /apps/home");
+        p.news("foot 1");
+        p.run(4.0);
+        save(name, &p, &home);
+    }
     // the volume beside its keys, as the phone has it, and in a card (`fp.volume` = card)
     for (name, card) in [("volside", false), ("volcard", true)] {
         let mut p = Phone::new();
@@ -402,6 +456,19 @@ fn what_the_os_store_shows_of_it() {
         p.run(1.0);
         save(name, &p, &home);
     }
+    // she begins to listen over a page: that is out of focus for a moment, or a shade darker (`fp.sees`); and her ring before her word (`fp.herword`)
+    for (name, sees, word, after) in [("focus", "focus", "word", 0.62), ("shade", "shade", "word", 0.26), ("ringfirst", "focus", "ring", 2.6)] {
+        fp::look::put_on("sees", sees);
+        fp::look::put_on("herword", word);
+        let mut p = Phone::new();
+        p.e.see.shade = sees == "shade";
+        p.news("front /apps/home");
+        p.say("agent", Say::word("Listening", With::Voice).opens("/apps/agent"));
+        p.run(after);
+        save(name, &p, &p.behind(&home));
+    }
+    fp::look::put_on("sees", "focus");
+    fp::look::put_on("herword", "word");
     // Violet from the side is Display's (droplet.rs): the same line, beside the key she comes out of, with her word at the top; and her drop there while she listens, or nothing
     let mut p = Phone::new();
     p.say("agent", Say::word("Listening", With::Voice).opens("/apps/agent"));
@@ -670,6 +737,8 @@ fn films() {
         if !name.starts_with(&some) {
             return;
         }
+        // (for the canvas: all of the glass)
+        let r = if std::env::var_os("TOPEDGE_ALL").is_some() { [0, 0, 720, 1600] } else { r };
         let mut p = Phone::new();
         p.e.liquid.night = std::env::var_os("TOPEDGE_NIGHT").is_some();
         p.on_glass(&page);
@@ -681,7 +750,10 @@ fn films() {
             if !p.e.busy() {
                 p.idles();
             }
-            p.whole.as_ref().unwrap().part(&dir, &format!("{name}-{i:03}"), Rect::new(r[0], r[1], r[2], r[3]));
+            let finger = p.finger.filter(|_| std::env::var_os("TOPEDGE_ALL").is_some());
+            let whole = p.whole.as_mut().unwrap();
+            whole.finger = finger;
+            whole.part(&dir, &format!("{name}-{i:03}"), Rect::new(r[0], r[1], r[2], r[3]));
         }
     };
     let open = |p: &mut Phone| {
@@ -690,9 +762,9 @@ fn films() {
         p.run(1.6);
     };
     // the control center comes into focus: pulled slowly by a hand, and thrown (2 of version 22)
-    for (name, slim) in [("center-hill", false), ("center-slim", true)] {
+    for (name, slim, wave) in [("center-hill", false, false), ("center-slim", true, false), ("center-wave", false, true)] {
         let all = [0, 0, 720, 760];
-        let begins = move |p: &mut Phone| p.e.liquid.cloth.slim = slim;
+        let begins = move |p: &mut Phone| (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
         film(&format!("{name}-slow"), all, &begins, 70, &mut |p, i| match i {
             0 => p.event(TOUCH_DOWN, 184.0, 6.0, 1),
             1..=60 => p.event(TOUCH_MOVE, 184.0, 6.0 + 5.0 * i as f32, 0),
@@ -706,6 +778,22 @@ fn films() {
             50 => p.e.close(),
             _ => {}
         });
+    }
+    // it closes while something goes on beside the camera: one word, and two things at once (6 of version 26)
+    for (name, slim, two) in [("closes-hill-word", false, false), ("closes-slim-word", true, false), ("closes-hill-two", false, true), ("closes-slim-two", true, true)] {
+        let begins = move |p: &mut Phone| {
+            p.e.liquid.cloth.slim = slim;
+            p.news("front /apps/home");
+            p.say("work", Say::note("Tide Table", "Violet makes it").sign("made").share(40, "Building").opens("/apps/agent"));
+            if two {
+                p.say("agent", Say::word("Thinking", With::Dots).opens("/apps/agent"));
+            }
+            p.run(3.0);
+            p.drag((180.0, 8.0), (184.0, 240.0), 0.4, true);
+            p.lift(184.0, 240.0);
+            p.run(1.6);
+        };
+        film(name, [0, 0, 720, 620], &begins, 60, &mut |p, i| if i == 2 { p.e.close() });
     }
     // the slim one is pulled on to Violet by a hand, a little to the right; pulled on and pushed back; and thrown (2 of version 23)
     let whole = [0, 0, 720, 1600];
@@ -727,6 +815,16 @@ fn films() {
         p.lift(184.0, 240.0);
         p.run(1.6);
     };
+    let wave = |p: &mut Phone| {
+        p.e.liquid.cloth.wave = true;
+        hill(p);
+    };
+    film("wave-on", whole, &wave, 120, &mut |p, i| match i {
+        0 => p.event(TOUCH_DOWN, x, y, 0),
+        1..=50 => p.event(TOUCH_MOVE, x + 0.6 * i as f32, y + 260.0 * soft(i as f32 / 50.0), 0),
+        64 => p.event(TOUCH_UP, x + 30.0, y + 260.0, 0),
+        _ => {}
+    });
     film("hill-on", whole, &hill, 120, &mut |p, i| match i {
         0 => p.event(TOUCH_DOWN, x, y, 0),
         1..=50 => p.event(TOUCH_MOVE, x + 0.6 * i as f32, y + 260.0 * soft(i as f32 / 50.0), 0),
@@ -777,6 +875,21 @@ fn films() {
         34..=54 => p.event(TOUCH_MOVE, 182.0 + 40.0 * (i - 34) as f32 / 20.0, 762.0 - 108.0 * (i - 34) as f32 / 20.0, 0),
         62 => p.event(TOUCH_UP, 222.0, 654.0, 0),
         _ => {}
+    });
+    // (a finger opens her, goes over all four and back, off them, and she closes: 927 of the canvas)
+    film("thumb-four", foot, &sits, 280, &mut |p, i| {
+        let along = |k: f32| (52.0 + 256.0 * k, 690.0 - 44.0 * (k * std::f32::consts::PI).sin());
+        match i {
+            0 => p.event(TOUCH_DOWN, 182.0, 762.0, 0),
+            40..=52 => { let (k, to) = ((i - 40) as f32 / 12.0, along(0.0)); p.event(TOUCH_MOVE, 182.0 + (to.0 - 182.0) * k, 762.0 + (to.1 - 762.0) * k, 0) }
+            60..=130 => { let (x, y) = along((i - 60) as f32 / 70.0); p.event(TOUCH_MOVE, x, y, 0) }
+            140..=180 => { let (x, y) = along(1.0 - (i - 140) as f32 / 80.0); p.event(TOUCH_MOVE, x, y, 0) }
+            190..=200 => p.event(TOUCH_MOVE, 180.0, 646.0 - 8.0 * (i - 190) as f32, 0),
+            216 => p.event(TOUCH_UP, 180.0, 566.0, 0),
+            226 => p.event(TOUCH_DOWN, 180.0, 300.0, 0),
+            229 => p.event(TOUCH_UP, 180.0, 300.0, 0),
+            _ => {}
+        }
     });
     film("thumb-closes", foot, &sits, 90, &mut |p, i| match i {
         0 => p.event(TOUCH_DOWN, 182.0, 762.0, 0),
@@ -899,6 +1012,157 @@ fn films() {
     beside("loud-let-go", 3, 150, &|i| i32::from((6..52).contains(&i)));
     beside("loud-pressed", 8, 150, &|i| i32::from((6..12).contains(&i) || (42..48).contains(&i)));
     beside("loud-quiet", 9, 220, &|i| -i32::from((6..120).contains(&i)));
+    // the power sign, held; the slider let go of too soon, made a restart, and pulled to its end; and one that is not wanted (969 of the canvas. Nothing in here can switch anything off)
+    let down = |p: &mut Phone| {
+        p.news("front /apps/home");
+        p.drag((180.0, 8.0), (180.0, 290.0), 0.3, true);
+        p.lift(180.0, 290.0);
+        p.run(1.5);
+    };
+    let whole = [0, 0, 720, 1600];
+    let slides = |p: &mut Phone, i: usize, from: usize, to: f32| match i {
+        i if i == from => p.event(TOUCH_DOWN, 62.0, 154.0, 0),
+        i if i > from && i <= from + 24 => { let k = (i - from) as f32 / 24.0; p.event(TOUCH_MOVE, 62.0 + (to - 62.0) * k * k * (3.0 - 2.0 * k), 154.0, 0) }
+        i if i == from + 30 => p.event(TOUCH_UP, to, 154.0, 0),
+        _ => {}
+    };
+    film("power", whole, &down, 430, &mut |p, i| {
+        let (x, y) = panel::plan(false).corner(1);
+        match i {
+            20 => p.event(TOUCH_DOWN, x, y, 0),
+            70 => p.event(TOUCH_UP, x, y, 0),
+            220 => p.event(TOUCH_DOWN, 140.0, 706.0, 0),
+            226 => p.event(TOUCH_UP, 140.0, 706.0, 0),
+            _ => {}
+        }
+        slides(p, i, 130, 210.0);
+        slides(p, i, 300, 326.0);
+    });
+    // it is put together another way: Bluetooth goes, the dark pages into its place, the light up over the keys; one more is chosen; and it is as it is (967, 968 of the canvas)
+    let carried = |p: &mut Phone, i: usize, from: usize, n: usize, a: (f32, f32), b: (f32, f32)| match i {
+        i if i == from => p.event(TOUCH_DOWN, a.0, a.1, 0),
+        i if i > from && i <= from + n => { let k = (i - from) as f32 / n as f32; let k = k * k * k * (k * (6.0 * k - 15.0) + 10.0); p.event(TOUCH_MOVE, a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k, 0) }
+        i if i == from + n + 14 => p.event(TOUCH_UP, b.0, b.1, 0),
+        _ => {}
+    };
+    let taps = |p: &mut Phone, i: usize, at: usize, (x, y): (f32, f32)| if i == at { p.event(TOUCH_DOWN, x, y, 0) } else if i == at + 6 { p.event(TOUCH_UP, x, y, 0) };
+    film("edit", whole, &down, 660, &mut |p, i| {
+        let plan = p.e.plan();
+        let key = |col: usize, row: usize| (plan.column(col) + 28.0, arrange::TOP + 28.0 + row as f32 * arrange::PITCH);
+        taps(p, i, 20, plan.corner(0));
+        taps(p, i, 90, (key(1, 0).0 - 21.5, key(1, 0).1 - 21.5));
+        carried(p, i, 140, 34, key(3, 0), key(1, 0));
+        carried(p, i, 230, 44, (150.0, key(0, 1).1), (156.0, key(0, 0).1 + 4.0));
+        taps(p, i, 340, (180.0, p.e.liquid.cloth.ring_rests()));
+        let silent = p.e.arrange.offers(&p.e.wide()).into_iter().flat_map(|g| g.2).find(|o| crate::controls::ALL[o.what].title == "Silent").map(|o| o.at);
+        if let Some(at) = silent.filter(|_| (440..450).contains(&i)) { taps(p, i, 440, at) }
+        taps(p, i, 570, (330.0, 700.0));
+    });
+    // one gets as wide as two, by its handle; the next one is carried off; and it is as it is (967 of the canvas)
+    film("wide", whole, &down, 420, &mut |p, i| {
+        let plan = p.e.plan();
+        let key = |col: usize, row: usize| (plan.column(col) + 28.0, arrange::TOP + 28.0 + row as f32 * arrange::PITCH);
+        let handle = |col: usize, row: usize| (key(col, row).0 + 24.6, key(col, row).1 + 24.6);
+        taps(p, i, 10, plan.corner(0));
+        carried(p, i, 70, 26, handle(0, 0), (handle(0, 0).0 + 84.0, handle(0, 0).1 + 6.0));
+        carried(p, i, 150, 26, handle(3, 0), (handle(3, 0).0 - 80.0, handle(3, 0).1));
+        carried(p, i, 240, 30, key(0, 0), (key(2, 0).0 + 6.0, key(2, 0).1 + 4.0));
+        taps(p, i, 330, (330.0, 700.0));
+    });
+    film("narrow", whole, &|p| { p.e.liquid.cloth.slim = true; down(p) }, 230, &mut |p, i| {
+        let plan = p.e.plan();
+        let key = |col: usize, row: usize| (plan.column(col) + 28.0, arrange::TOP + 28.0 + row as f32 * arrange::PITCH);
+        taps(p, i, 10, plan.corner(0));
+        taps(p, i, 70, (key(0, 1).0 - 32.0, key(0, 1).1 - 23.0));
+        carried(p, i, 120, 34, key(0, 0), key(3, 1));
+    });
+    // it comes down with its two signs; the power sign, only touched, stirs (966 of the canvas)
+    film("corners", whole, &|p: &mut Phone| p.news("front /apps/home"), 230, &mut |p, i| {
+        let (x, y) = panel::plan(false).corner(1);
+        match i {
+            20 => p.event(TOUCH_DOWN, 180.0, 8.0, 1),
+            21..=60 => { let k = (i - 20) as f32 / 40.0; p.event(TOUCH_MOVE, 180.0, 8.0 + 290.0 * k * k * (3.0 - 2.0 * k), 0) }
+            64 => p.event(TOUCH_UP, 180.0, 298.0, 0),
+            _ => {}
+        }
+        taps(p, i, 140, (x, y));
+    });
+    film("cross", whole, &down, 220, &mut |p, i| {
+        let (x, y) = panel::plan(false).corner(1);
+        match i {
+            10 => p.event(TOUCH_DOWN, x, y, 0),
+            60 => p.event(TOUCH_UP, x, y, 0),
+            130 => p.event(TOUCH_DOWN, 262.0, 706.0, 0),
+            136 => p.event(TOUCH_UP, 262.0, 706.0, 0),
+            _ => {}
+        }
+    });
+    // the search in the control center: touched while all of it stands, and while it still comes down (TOPEDGE_PAGES: what Home draws from then on, apps/open/home/src/pull.rs `a_film_of_search_for_the_top_edge`)
+    if let Ok(pages) = std::env::var("TOPEDGE_PAGES") {
+        let page = |name: &str| std::fs::read(format!("{pages}/{name}.raw")).ok().map(|raw| raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], 255])).collect::<Vec<Color>>());
+        for (name, touched, (slim, wave), comes_after) in [("search-stands", 50, (false, false), 2), ("search-comes", 16, (false, false), 2), ("search-slim", 50, (true, false), 2), ("search-wave", 50, (false, true), 2), ("search-late", 50, (false, false), 34), ("search-out-of-an-app", 50, (false, false), 34)] {
+            let mut asked = None;
+            let begins = |p: &mut Phone| {
+                (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
+                p.news(if name == "search-out-of-an-app" { "front /apps/settings" } else { "front /apps/home" });
+                p.news("foot 1");
+                p.run(1.0)
+            };
+            film(name, [0, 0, 720, 1600], &begins, touched + 80 + comes_after, &mut |p, i| {
+                match i {
+                    0 => {
+                        if let (Some(w), Some(rest)) = (p.whole.as_mut(), page(if name == "search-out-of-an-app" { "app" } else { "rest" })) {
+                            w.drew(Rect::new(0, 0, 720, 1600), |px| px.copy_from_slice(&rest));
+                        }
+                        p.event(TOUCH_DOWN, 184.0, 6.0, 1);
+                    }
+                    1..=9 => p.event(TOUCH_MOVE, 184.0, 6.0 + 20.0 * i as f32, 0),
+                    10 => p.event(TOUCH_UP, 184.0, 186.0, 0),
+                    _ => {}
+                }
+                if i == touched {
+                    p.event(TOUCH_DOWN, 160.0, 68.0, 0);
+                } else if i == touched + 4 {
+                    p.event(TOUCH_UP, 160.0, 68.0, 0);
+                }
+                // (the runtime tells Home, which says that it has it and draws its first picture of it two later)
+                if p.did().contains("home search") {
+                    asked = Some(i);
+                }
+                let n = asked.and_then(|a| i.checked_sub(a + comes_after));
+                if n == Some(0) {
+                    p.news("foot 0");
+                }
+                // (out of an application: its page until then, and its way into its tile)
+                let flies = (0..90).take_while(|k| std::path::Path::new(&format!("{pages}/fly-{k:03}.raw")).exists()).count();
+                if flies > 0 {
+                    if let Some(px) = asked.and_then(|a| i.checked_sub(a + 2)).filter(|k| *k < flies).and_then(|k| page(&format!("fly-{k:03}"))) {
+                        p.whole.as_mut().unwrap().drew(Rect::new(0, 0, 720, 1600), |to| to.copy_from_slice(&px));
+                    }
+                }
+                if let Some(px) = n.and_then(|n| page(&format!("in-{n:03}"))) {
+                    p.whole.as_mut().unwrap().drew(Rect::new(0, 0, 720, 1600), |to| to.copy_from_slice(&px));
+                }
+            });
+        }
+    }
+    // a finger takes the line, pulls it past its loudest and lets go; and past nothing (12 of version 26)
+    let pulled = |name: &str, level: i32, y: f32, up: f32| {
+        let begins = |p: &mut Phone| {
+            p.news("front /apps/maps");
+            p.news(&format!("volume {level} 15"));
+            p.run(1.0);
+        };
+        film(name, side, &begins, 210, &mut |p, i| match i {
+            4 => p.news(&format!("volume {level} 15 key")),
+            44 => p.event(TOUCH_DOWN, 334.0, y, 0),
+            45..=90 => p.event(TOUCH_MOVE, 334.0, y - up * 3.0 * (i - 44) as f32, 0),
+            102 => p.event(TOUCH_UP, 334.0, y - up * 138.0, 0),
+            _ => {}
+        });
+    };
+    pulled("loud-pulled", 12, 172.0, 1.0);
+    pulled("quiet-pulled", 3, 246.0, -1.0);
     // the volume's key in its card (6 of version 22): it comes, louder and louder to its end and once more, and goes; and to silence
     let card = [0, 0, 720, 240];
     let from = |v: i32| move |p: &mut Phone| {
@@ -964,6 +1228,27 @@ fn films() {
         107 => p.event(TOUCH_UP, 314.0, FIRST_TILE, 0),
         _ => {}
     });
+    // a tile is thrown out to the left and had back, in the wide one and in the slim one (959)
+    for (name, slim) in [("tile-goes-hill", false), ("tile-goes-slim", true)] {
+        let begins = move |p: &mut Phone| {
+            p.e.liquid.cloth.slim = slim;
+            p.news("front /apps/home");
+            p.say("music", Say::music("Tin roof", "Mara", true).opens("/apps/music"));
+            p.say("ask", Say::ask("Install Tide Table?", "", "Not now", "Install").sign("app:music"));
+            p.say("try", Say::tries("At your thumb", "look"));
+            p.run(6.0);
+            p.drag((200.0, 6.0), (200.0, 215.0), 0.3, true);
+            p.lift(200.0, 215.0);
+            p.run(1.5);
+        };
+        film(name, [0, 480, 720, 1160], &begins, 130, &mut |p, i| match i {
+            0 => p.event(TOUCH_DOWN, 200.0, FIRST_TILE + 70.0, 0),
+            1..=26 => p.event(TOUCH_MOVE, 200.0 - 5.0 * i as f32, FIRST_TILE + 70.0, 0),
+            30 => p.event(TOUCH_UP, 70.0, FIRST_TILE + 70.0, 0),
+            100 => p.tap(20.0 + if slim { 34.0 } else { 0.0 }, FIRST_TILE + 70.0),
+            _ => {}
+        });
+    }
     // the light and the sound (1 of version 22): taken hold of and pulled, thrown, pulled past either end, and a key of the volume three times
     let lines = [0, 2 * (LIGHT as i32 - 22), 720, 2 * (VOLUME as i32 + 22)];
     let pull = |y: f32, from: f32, way: Vec<f32>| move |p: &mut Phone, i: usize| match i {
@@ -985,6 +1270,8 @@ fn films() {
     film("slider-throw", lines, &open, 50, &mut pull(LIGHT, 120.0, goes(&[(-70.0, 7)])));
     film("slider-right", lines, &open, 70, &mut pull(LIGHT, 120.0, goes(&[(66.0, 10), (150.0, 14), (150.0, 4)])));
     film("slider-left", lines, &open, 70, &mut pull(VOLUME, 200.0, goes(&[(-110.0, 10), (-180.0, 14), (-180.0, 4)])));
+    // (to nothing and back, slowly at its end: 7 of version 26)
+    film("volume-nothing", lines, &open, 190, &mut pull(VOLUME, 170.0, goes(&[(-88.0, 24), (-104.0, 40), (-110.0, 8), (-110.0, 24), (-104.0, 8), (-88.0, 40), (-20.0, 20)])));
     film("slider-key", lines, &open, 60, &mut |p, i| {
         if i % 6 == 0 && i < 18 {
             p.news(&format!("volume {} 15 key", 8 + i / 6));
@@ -1016,7 +1303,7 @@ fn what_goes_on_comes_large_and_stays_small_until_it_ends() {
     p.e.news("say night");
     p.run(2.0);
     assert!(p.key().is_empty() && p.e.resting(), "{}", p.said);
-    assert_eq!(p.said, "top at 0 256 0 0 0 0 0 0 0 0 0 1600 0 0 0 0");
+    assert_eq!(p.said, "top at 0 256 0 0 0 0 0 0 0 0 0 1600 0 0 0 0 0");
 }
 
 #[test]
@@ -1257,9 +1544,9 @@ fn it_goes_by_the_page_that_is_under_it_now() {
 }
 
 /// The same black on a light page and on a dark one, from the glass's edge to its foot (25 December, the owner: "I want that liquid agent
-/// thing to be darkest black, not some grey"). On a dark one a fine line runs along its edge, and only there.
+/// thing to be darkest black, not some grey"), and nothing runs along its edge on either (28 December: "just leaving it black over black is better, without any edge or something like that").
 #[test]
-fn it_is_black_on_every_page_and_has_a_fine_edge_on_a_dark_one() {
+fn it_is_black_on_every_page_and_has_no_line_along_its_edge() {
     let _look = worn();
     for night in [true, false] {
         let mut p = Phone::new();
@@ -1285,8 +1572,7 @@ fn it_is_black_on_every_page_and_has_a_fine_edge_on_a_dark_one() {
             // (a column beside its words and keys)
             let x = ((p.e.liquid.x.value - p.e.liquid.w.value + 7.0) * 2.0) as usize;
             assert_eq!(colours(&p, x), [0xff00_0000], "night {night}");
-            assert_eq!(edge(&p, 360) > 12, night, "a line along its foot only over a dark page: {}", edge(&p, 360));
-            assert!(edge(&p, 360) < 32, "and a fine one: {}", edge(&p, 360));
+            assert_eq!(edge(&p, 360), 0, "a line along its foot, night {night}");
             p.e.news("say x");
             p.run(1.4);
         }
@@ -1294,7 +1580,7 @@ fn it_is_black_on_every_page_and_has_a_fine_edge_on_a_dark_one() {
         p.lift(300.0, 230.0);
         p.run(1.4);
         assert_eq!(colours(&p, 30), [0xff00_0000], "night {night}, pulled down");
-        // the glass's own side has no line
+        assert!(p.e.liquid.cloth.tip > 100.0 && (0..720).step_by(60).all(|x| (0..1600).filter(|y| p.out[y * 720 + x] >> 24 > 0).last().is_none_or(|y| p.out[y * 720 + x] & 0xff_ffff == 0)), "nor along what is pulled down");
         assert!((0..400).all(|y| p.out[y * 720] & 0xff_ffff == 0), "night {night}");
     }
 }
@@ -1608,8 +1894,8 @@ fn violet_hangs_at_the_foot_of_the_control_center() {
     hers(&mut p, "talk");
     // pulled on nearly to the foot, it does not wait for that, and goes on as fast as the finger was
     open(&mut p);
-    p.drag((180.0, tip - 30.0), (180.0, tip + 240.0), 0.5, false);
-    assert!(p.did().is_empty() && (p.e.liquid.cloth.tip - (tip + 262.0)).abs() < 4.0, "it stays under the finger: {}", p.e.liquid.cloth.tip);
+    p.drag((180.0, tip - 30.0), (180.0, tip + 232.0), 0.5, false);
+    assert!(p.did().is_empty() && (p.e.liquid.cloth.tip - (tip + 254.0)).abs() < 4.0, "it stays under the finger: {}", p.e.liquid.cloth.tip);
     p.event(TOUCH_MOVE, 180.0, tip + 290.0, 0);
     p.frame();
     hers(&mut p, "talk");
@@ -1642,7 +1928,7 @@ fn violet_hangs_at_the_foot_of_the_control_center() {
     }
     open(&mut p);
     assert_eq!(p.e.shown_tiles(), 5);
-    assert!(p.e.liquid.cloth.first() < 720.0, "{}", p.e.liquid.cloth.first());
+    assert!(p.e.liquid.cloth.first() < 728.0, "{}", p.e.liquid.cloth.first());
 }
 
 /// What lay there and is gone leaves nothing of itself in the black her ring lies in. (Seen on the phone: "Connecting", of a word that had
@@ -1666,7 +1952,7 @@ fn nothing_that_is_gone_stands_in_the_black() {
     assert_eq!(p.e.shown_tiles(), 1);
     p.e.news("say agent");
     p.run(2.0);
-    assert!(p.e.shown_tiles() == 0 && (p.e.liquid.cloth.tip - 339.3).abs() < 0.1, "{}", p.e.liquid.cloth.tip);
+    assert!(p.e.shown_tiles() == 0 && (p.e.liquid.cloth.tip - 347.3).abs() < 0.1, "{}", p.e.liquid.cloth.tip);
     // (all but the ring, which turns)
     let rows = |p: &Phone| (0..690usize).flat_map(|y| (0..720usize).filter(move |x| y < 490 || !(296..424).contains(x)).map(move |x| (x, y))).map(|(x, y)| p.out[y * 720 + x]).collect::<Vec<_>>();
     assert!(rows(&p) == rows(&clean), "as if it had never been there");
@@ -1733,7 +2019,7 @@ fn the_moon_warms_the_phone_and_held_it_says_how_much() {
     p.lift(180.0, 260.0);
     p.run(1.4);
     p.did();
-    let moon = panel::plan(false).switch_x(panel::NIGHT) + 28.0;
+    let moon = panel::plan(false).column(2) + 28.0;
     p.tap(moon, KEYS);
     assert!(p.e.facts.night && p.did().contains("set fp.nightLight 1"));
     p.run(0.6);
@@ -1850,7 +2136,7 @@ fn a_finger_pulls_all_of_it_down_and_pushes_it_up_again() {
             at(&mut p, TOUCH_UP, ms + 8, way, 0);
             assert!(p.e.open, "{way} in {ms} ms, at once {at_once}");
             p.run(1.6);
-            assert!((p.e.liquid.cloth.tip - 577.3).abs() < 0.1, "{}", p.e.liquid.cloth.tip);
+            assert!((p.e.liquid.cloth.tip - 585.3).abs() < 0.1, "{}", p.e.liquid.cloth.tip);
             p.e.close();
             p.run(1.5);
         }
@@ -1864,8 +2150,8 @@ fn a_finger_pulls_all_of_it_down_and_pushes_it_up_again() {
     assert!((p.e.liquid.cloth.tip - tip - 120.0).abs() < 1.0, "{tip} {}", p.e.liquid.cloth.tip);
     p.lift(200.0, 335.0);
     p.run(1.5);
-    assert!((p.e.liquid.cloth.tip - 577.3).abs() < 0.1 && p.e.full() == 498.0, "three boxes, and the belly under them");
-    assert!(p.said.starts_with("top at 116") && p.said.contains(" 256 65530 0 0 720 1600 1 -2147483648 740 76"), "{}", p.said);
+    assert!((p.e.liquid.cloth.tip - 585.3).abs() < 0.1 && p.e.full() == 506.0, "three boxes, and the belly under them");
+    assert!(p.said.starts_with("top at 117") && p.said.contains(" 256 65530 0 0 720 1600 1 -2147483648 740 76"), "{}", p.said);
     // the volume follows the finger while it moves, and is left at a step
     p.did();
     p.drag((120.0, VOLUME), (230.0, VOLUME + 2.0), 0.3, false);
@@ -1875,10 +2161,10 @@ fn a_finger_pulls_all_of_it_down_and_pushes_it_up_again() {
     assert!(did.contains("volume 1") && !did.contains("brightness"), "{did}");
     // light and dark pages are a switch, the last of four, and it ends where the lines end (there is none for quiet any more)
     let plan = panel::plan(false);
-    assert_eq!(plan.switch_x(panel::DARK) + 56.0, plan.x + plan.w);
-    p.tap(plan.switch_x(panel::DARK) + 28.0, KEYS);
+    assert_eq!(plan.column(3) + 56.0, plan.x + plan.w);
+    p.tap(plan.column(3) + 28.0, KEYS);
     assert!(p.e.facts.dark && p.did().contains("appearance dark"));
-    p.tap(plan.switch_x(panel::DARK) + 28.0, KEYS);
+    p.tap(plan.column(3) + 28.0, KEYS);
     p.did();
     // what lies there is thrown out to the side: a message, and what plays
     let n = p.e.shown_tiles();
@@ -2053,7 +2339,7 @@ fn that_it_charges_is_said_when_the_cable_goes_in_and_not_again() {
     assert!(p.key().is_empty());
 }
 
-/// A slider clicks at each of its steps, no faster than the motor can, and once at an end. Past that it gives, in the black that stands still, and let go it is as it was; so it does for a key that is
+/// A slider clicks at each of its steps, no faster than the motor can, and once at an end. Past that it stretches, and the black with it, which is less deep for that, and let go all is as it was; so it does for a key that is
 /// pressed there.
 #[test]
 fn a_slider_has_weight_and_ends_that_give() {
@@ -2084,11 +2370,14 @@ fn a_slider_has_weight_and_ends_that_give() {
     p.event(TOUCH_MOVE, 356.0, SLIDE, 0);
     p.run(0.2);
     let did = p.did();
-    assert!(wide(&p) > was + 5 && black(&p) == edge && !did.contains("haptic"), "pulled past its end it gets longer, {} after {was}, in black that stands still; {did}", wide(&p));
+    let ends = |b: &[u32]| { let row = &b[(SLIDE * 2.0) as usize * 720..][..720]; let all: Vec<usize> = (100..620).filter(|x| row[*x] > 127).collect(); (all[0], all[all.len() - 1], (0..280).filter(|y| b[y * 720 + 360] > 127).count()) };
+    let ((l0, r0, h0), (l1, r1, h1)) = (ends(&edge), ends(&black(&p)));
+    assert!(wide(&p) > was + 12 && !did.contains("haptic"), "pulled past its end it gets longer, {} after {was}; {did}", wide(&p));
+    assert!(l0.abs_diff(l1) <= 1 && (12..=28).contains(&(r1 - r0)) && (4..=14).contains(&(h0 - h1)), "and its black with it: from {l0} to {r0}, {h0} deep, and then from {l1} to {r1}, {h1} deep");
     let a = |p: &Phone, x: usize| p.out[(SLIDE * 2.0) as usize * 720 + x] >> 24;
     assert!((688..708).all(|x| a(&p, x) == 0), "the page is still seen beside it");
     p.event(TOUCH_MOVE, end, SLIDE, 0);
-    p.run(0.2);
+    p.run(0.8);
     assert!(held == p.out[..720 * 280], "and back it is as it was");
     p.lift(end, SLIDE);
     p.run(0.8);
@@ -2381,6 +2670,29 @@ fn what_drawing_costs() {
     pull("  pushed up from one of its tiles", &mut p, 300.0, 60.0);
     p.event(TOUCH_UP, 200.0, 60.0, 0);
     film("  and it goes", &mut p, 60);
+    // it is put together another way
+    let mut p = Phone::new();
+    p.news("front /apps/home");
+    p.drag((180.0, 8.0), (180.0, 290.0), 0.3, true);
+    p.lift(180.0, 290.0);
+    p.run(1.5);
+    let (x, y) = panel::plan(false).corner(0);
+    p.tap(x, y);
+    film("it is to be arranged", &mut p, 40);
+    let mid = arrange::TOP + 28.0 + arrange::PITCH;
+    p.event(TOUCH_DOWN, 180.0, mid, 0);
+    for i in 0..4 {
+        p.event(TOUCH_MOVE, 180.0, mid - 19.0 * (i + 1) as f32, 0);
+        film("  a line is carried, the keys give way", &mut p, 8);
+    }
+    p.lift(180.0, mid - 76.0);
+    film("  it goes into its place", &mut p, 30);
+    p.tap(180.0, p.e.liquid.cloth.ring_rests());
+    film("  all there are", &mut p, 50);
+    p.tap(54.0, 122.0);
+    film("  one is put in", &mut p, 60);
+    p.tap(330.0, 700.0);
+    film("  and it is as it is", &mut p, 50);
 }
 
 /// All that is pulled down is drawn once, and then only what changes in it. It was drawn anew for the minute that went by, for every press of a volume key, and in the frame in which it was let
@@ -2610,14 +2922,14 @@ fn lie_there(p: &Phone) -> Vec<String> {
 fn tile_y(p: &Phone, key: &str) -> f32 {
     FIRST_TILE + p.e.lying().find(|l| l.0.key == key).unwrap().1
 }
-/// How far in from each side what the edge has there comes, at this height (device pixels): it is black, and ends with its fine line.
+/// How far in from each side what the edge has there comes, at this height (device pixels): it is black.
 fn hills(p: &Phone, y: f32) -> [usize; 2] {
     let row = &p.out[(y * 2.0) as usize * 720..][..720];
     // (the slim one begins to bend beside its last tile, and nothing is quite at its edge)
     let (from, to) = if p.e.liquid.cloth.slim { (62 + 9, 657 - 9) } else { (0, 719) };
     let line = |c: &Color| (0x2a..0x60).contains(&(c & 255));
-    // (its sign may stand in it)
-    let far = |row: &mut dyn Iterator<Item = &Color>| row.take(50).enumerate().filter(|(_, c)| line(c)).last().map_or(0, |(n, _)| n + 1);
+    // (its sign stands in it, and it ends where a tile begins to be seen)
+    let far = |row: &mut dyn Iterator<Item = &Color>| row.take(104).take_while(|c| *c & 255 != fp::dark::BOX & 255).enumerate().filter(|(_, c)| line(c)).last().map_or(0, |(n, _)| n + 1);
     [far(&mut row[from..].iter()), far(&mut row[..=to].iter().rev())]
 }
 
@@ -2653,8 +2965,7 @@ fn every_tile_can_be_thrown_out() {
         assert!((end - 80.0).abs() <= 1.5, "{end} to the side");
         assert!(light(&p, FIRST_TILE) > 250, "it keeps its colour");
         let hill = hills(&p, FIRST_TILE)[usize::from(side > 0.0)];
-        // (a grey key of the tile may lie right beside it)
-        assert!(hill >= 36, "the edge comes to meet it: {hill}");
+        assert!((66..88).contains(&hill), "the edge comes to meet it: {hill}");
         // let go of too early it comes back, and all of it is as it was
         p.lift(180.0 + side * 80.0, FIRST_TILE + 6.0);
         p.run(1.2);
@@ -2700,7 +3011,7 @@ fn every_tile_can_be_thrown_out() {
     assert_eq!(p.e.tiles.len(), 1);
     p.run(1.6);
     assert!(p.e.tiles.is_empty() && p.e.lasting_keys().is_empty() && p.e.open && p.e.under.iter().all(|u| u.is_empty()) && hills(&p, FIRST_TILE) == [0; 2]);
-    assert!((p.e.liquid.cloth.tip - 339.3).abs() < 0.1, "and all of it is as short as with nothing in it: {}", p.e.liquid.cloth.tip);
+    assert!((p.e.liquid.cloth.tip - 347.3).abs() < 0.1, "and all of it is as short as with nothing in it: {}", p.e.liquid.cloth.tip);
     p.say("agent", hers("Listening"));
     p.run(0.6);
     assert_eq!(keys(&p), ["agent"], "called again she says so again");
@@ -2751,8 +3062,10 @@ fn the_edge_gives_back_what_was_thrown_out() {
         };
         throws(&mut p);
         // it is kept: a hill of the edge stands where it lay, on that side; and nobody was told yet
-        let kept = hills(&p, y);
-        assert!((30..46).contains(&kept[side]) && kept[1 - side] == 0, "{what}: {kept:?}");
+        // (it stands no further down than the black's side goes: at the foot its middle is a little over the tile's)
+        let deepest = |p: &Phone| (-6..=0).map(|n| hills(p, y + 4.0 * n as f32)).fold([0; 2], |a, b| [a[0].max(b[0]), a[1].max(b[1])]);
+        let kept = deepest(&p);
+        assert!((76..92).contains(&kept[side]) && kept[1 - side] == 0, "{what}: {kept:?}");
         let did = p.did();
         assert!(lie_there(&p) == ["try", "music"] && !did.contains("top tell") && (tip - p.e.liquid.cloth.tip - 70.0).abs() < 0.1, "{what}: {:?}, {did}, {} of {tip}", lie_there(&p), p.e.liquid.cloth.tip);
         // and given back
@@ -2772,7 +3085,7 @@ fn the_edge_gives_back_what_was_thrown_out() {
         // seven seconds, and it is gone for good; only now it is a question that was put away
         throws(&mut p);
         p.run(5.6);
-        assert!(hills(&p, y)[side] > 30 && !p.did().contains("top tell"), "{what}: it is there for all of that");
+        assert!(deepest(&p)[side] >= 76 && !p.did().contains("top tell"), "{what}: it is there for all of that");
         p.run(1.4);
         assert!(hills(&p, y) == [0; 2] && none(&p) && p.did().matches("top tell ask away").count() == 1, "{what}");
         assert!(!p.e.busy(), "{what}: and all of it rests");
@@ -2780,7 +3093,7 @@ fn the_edge_gives_back_what_was_thrown_out() {
     // the last one lies under the edge in its own room; without it all of it gets shorter, and not before
     for slim in [false, true] {
         let mut p = pulled_down(&three[..1], slim);
-        let (tip, none) = (p.e.liquid.cloth.tip, if slim { 348.3 } else { 339.3 });
+        let (tip, none) = (p.e.liquid.cloth.tip, if slim { 356.3 } else { 347.3 });
         p.drag((180.0, FIRST_TILE), (40.0, FIRST_TILE), 0.2, false);
         p.lift(40.0, FIRST_TILE);
         p.run(6.0);
@@ -3003,75 +3316,224 @@ fn pulled_on_the_page_under_it_keeps_its_corners() {
     assert!(deeper[0] > 60 && deeper.windows(2).all(|w| w[1] < w[0]) && (0..720).all(|x| line[x].abs_diff(line[719 - x]) <= 1), "round at both sides: {deeper:?}");
 }
 
-/// While an app is built the top says so (870 of the canvas): the word at the left with the light in it, the flower at the right, which draws itself again and again (903). Done, it is drawn to its end,
-/// is whole and stands for a moment, and then what came of it is said, whichever of the two is heard first; what failed or was stopped goes at once.
+/// While an app is built the top says so (870 of the canvas): the word at the left with the light in it, her ring at the right, which closes as far as the work is. Done, it is whole and stands for a moment, and then what came of it is
+/// said. There is no flower unless somebody has it from the OS Store (28 December 2026, the owner: "I don't want the flower as the base ... base I want our well designed ring").
 #[test]
-fn building_is_a_flower_that_draws_itself() {
+fn building_is_her_ring_that_closes() {
     let _look = worn();
-    let work = |n: u8| Say::note("Tide Table", "Violet makes it").sign("made").share(n, "Building").opens("/apps/agent");
-    let ready = Say::note("Tide Table is ready", "Built in 3 minutes").sign("app:tide").main_key("Open").opens("/apps/agent");
-    let begin = |n: u8| {
+    // (and with her dots, for whoever has those from the OS Store: then it is the outline of a tile, or of a phone, that closes as far)
+    for (sign, as_) in [("made", "ring"), ("made:phone", "ring"), ("made", "dots"), ("made:phone", "dots")] {
+        fp::look::put_on("work", as_);
+        let work = |n: u8| Say::note("Tide Table", "Violet makes it").sign(sign).share(n, "Building").opens("/apps/agent");
         let mut p = Phone::new();
         p.news("front /apps/maps");
-        p.say("work", work(n));
-        p.run(12.0);
-        assert!(p.key() == "work" && p.e.card.as_ref().unwrap().stands.small(), "it is a word by now");
-        p
-    };
-    // the white right of the camera, and of the word left of it
-    let ink = |p: &Phone, x: std::ops::Range<usize>| (12..76).flat_map(|y| x.clone().map(move |x| (x, y))).map(|(x, y)| (p.out[y * 720 + x] & 255) as f32 / 255.0).sum::<f32>();
-    let (left, right) = (180..320, 400..540);
-    let mut p = begin(40);
-    let words: Vec<f32> = (0..60).map(|_| { p.run(1.0 / 30.0); ink(&p, left.clone()) }).collect();
-    let (least, most) = words.iter().fold((f32::MAX, 0f32), |(a, b), v| (a.min(*v), b.max(*v)));
-    assert!(most > least * 1.15, "a light runs through the word: {least} to {most}");
-    // it draws itself, stands, goes and begins again, however far the work is: twice in 8 seconds; and there is no picture in which much of it comes at once
-    for n in [10, 97] {
-        let mut p = begin(n);
-        let there: Vec<f32> = (0..480).map(|_| { p.frame(); ink(&p, right.clone()) }).collect();
-        let most = there.iter().fold(0f32, |a, b| a.max(*b));
-        assert!((1..=2).contains(&there.windows(2).filter(|w| w[0] >= 1.0 && w[1] < 1.0).count()) && there.iter().filter(|v| **v > most * 0.93).count() > 50, "{n}: {there:?}");
-        let jumps = there.windows(2).map(|w| w[1] - w[0]).fold(0f32, f32::max);
-        assert!(jumps < most * 0.06, "{n}: {jumps} of {most} at once");
-    }
-    // (while it stands only the wind and the light in the word go on: nothing is drawn with every picture for that)
-    let still = (0..240).filter(|_| { p.frame(); !p.e.grows() }).count();
-    assert!((28..=33).contains(&still), "{still}");
-    // it is done
-    for first in ["it is ready", "it goes on no more"] {
-        let mut p = begin(97);
-        if first == "it is ready" {
-            p.say("built", ready.clone());
-            p.run(0.1);
-            p.news("say work");
-        } else {
-            p.news("say work");
-            p.run(0.1);
-            p.say("built", ready.clone());
+        p.say("work", work(10));
+        p.run(6.0);
+        assert!(p.key() == "work" && p.e.her.flower().is_none() && p.e.card.as_ref().unwrap().stands.small());
+        // how much of the ring is a line: of so many directions from its middle those in which it is bright
+        let closed = |p: &Phone| {
+            let (x, y) = (2.0 * p.e.her.x(), 2.0 * liquid::CAMERA_Y);
+            (0..120).filter(|i| { let (s, c) = (*i as f32 / 120.0 * std::f32::consts::TAU).sin_cos(); (12..26).any(|r| p.out[(y + r as f32 * s) as usize * 720 + (x + r as f32 * c) as usize] & 0xff > 200) }).count()
+        };
+        let mut was = closed(&p);
+        for n in [30, 60, 97] {
+            p.say("work", work(n));
+            p.run(12.0);
+            let now = closed(&p);
+            // (a phone is higher than it is wide: seen from its middle its top is short and its sides are long)
+            assert!(now > was + if as_ == "dots" { 4 } else { 12 }, "{sign}, {as_}: at {n} {now} of 120, after {was}");
+            was = now;
         }
+        p.news("say work");
+        p.say("built", Say::note("Tide Table is ready", "Built in 3 minutes").sign("app:tide").main_key("Open").opens("/apps/agent"));
         let (mut whole, mut n) = (0, 0);
         while p.key() == "work" {
             p.frame();
-            whole += usize::from(p.e.her.flower().is_some_and(|f| f.1));
+            whole += usize::from(closed(&p) > 104);
             n += 1;
-            assert!(n < 200, "{first}: it stands there for good");
+            assert!(n < 200, "it stands there for good");
         }
-        assert!(p.key() == "built" && whole >= 45, "{first}: whole for {whole} pictures of {n}");
-        p.run(12.0);
-        assert!(p.key().is_empty() && !p.e.busy(), "{first}");
+        assert!(p.key() == "built" && (sign != "made" || whole >= 40), "{sign}: whole for {whole} pictures of {n}");
     }
-    // stopped on its way; and where another word comes instead it goes as far as it was, and is never whole for that
-    let mut p = begin(40);
-    p.news("say work");
-    p.run(0.6);
-    assert!(p.key().is_empty() && !p.e.grows());
-    let mut p = begin(40);
-    let was = ink(&p, right.clone());
-    p.news("say work");
-    p.say("agent", Say::word("Thinking", With::Dots).opens("/apps/agent"));
-    for i in 0..8 {
-        p.frame();
-        assert!(ink(&p, right.clone()) < was.max(20.0) * 1.25, "picture {i}: {} after {was}", ink(&p, right.clone()));
+    fp::look::put_on("work", "ring");
+}
+
+/// **Whatever stands beside the camera has as much black at its left end as at its right one**, measured on the glass, from the end of the black to the first white of the word and from the last white of what ends it (28 December 2026, the
+/// owner, of 891: "why is the ring off balance here, not the same padding and not well balanced", "why does it have so much padding to the right side"). The camera is the middle of all of it; her ring stands on the camera's line, a circle
+/// whose middle is where it says. From one word to the next, while the island opens and open the same holds at every moment it is at rest; and in the control center her ring is in the glass's middle.
+#[test]
+fn what_stands_beside_the_camera_is_in_balance() {
+    let _look = worn();
+    let agent = |w: &str, with: With| Say::word(w, with).opens("/apps/agent");
+    let steps = [("The tides", Step::Done), ("The curve", Step::Now), ("The tile", Step::Next)];
+    // where the black begins and ends in the camera's row, and where the first and the last white is, but for a dot of dust
+    let measure = |p: &Phone, what: &str| {
+        // (opened its sides are straight from under its shoulders on)
+        let row = if what == "opened" { 200 } else { 2 * liquid::CAMERA_Y as usize };
+        let black: Vec<usize> = (0..720).filter(|x| p.out[row * 720 + x] >> 24 > 127).collect();
+        let lit: Vec<usize> = (0..720).filter(|x| (24..66).filter(|y| p.out[y * 720 + x] & 0xff > 90).count() > 0).collect();
+        let (left, right) = (lit[0] - black[0], black[black.len() - 1] - lit[lit.len() - 1]);
+        assert!(left.abs_diff(right) <= 5, "{what}: {} at the left, {} at the right (points)", left as f32 / 2.0, right as f32 / 2.0);
+        assert!((black[0] as i32 + black[black.len() - 1] as i32 - 719).abs() <= 1, "{what}: the camera is its middle");
+        (left as f32 / 2.0, right as f32 / 2.0)
+    };
+    // her ring: as far over that line as under it, and as far to its left as to its right (by the light of each of its four quarters, over three seconds: a light goes round in it, and it is lit from the upper right a little)
+    let round = |p: &mut Phone, (x, y): (f32, f32), what: &str| {
+        let (mut sum, mut all) = ([0.0f32; 2], 0.0f32);
+        for _ in 0..180 {
+            p.frame();
+            let n = if y > 40.0 { 48 } else { 24 };
+            for (i, j) in (-n..n).flat_map(|j| (-n..n).map(move |i| (i, j))) {
+                let v = (p.out[((2.0 * y) as i32 + j) as usize * 720 + ((2.0 * x) as i32 + i) as usize] & 0xff) as f32;
+                (sum, all) = ([sum[0] + v * (i as f32 + 0.5), sum[1] + v * (j as f32 + 0.5)], all + v);
+            }
+        }
+        assert!(sum.iter().all(|s| (s / all).abs() < if y > 40.0 { 5.0 } else { 2.5 }), "{what}: the middle of her ring is {:?} (device pixels) beside where it says", sum.map(|s| s / all));
+    };
+    let mut p = Phone::new();
+    p.news("front /apps/maps");
+    for (word, with) in [("Listening", With::Voice), ("Thinking", With::Dots), ("Speaking", With::Voice), ("Reading", With::Dots), ("On", With::Dots), ("Connecting", With::Dots)] {
+        p.say("agent", agent(word, with));
+        p.run(2.0);
+        measure(&p, word);
+    }
+    p.news("say agent");
+    p.say("work", Say::note("Tide Table", "Violet makes it").sign("made").share(100, "Building").opens("/apps/agent").steps(&steps));
+    p.run(4.0);
+    let small = measure(&p, "Building");
+    let x = p.e.her.x();
+    round(&mut p, (x, liquid::CAMERA_Y), "Building");
+    p.tap(130.0, 20.0);
+    p.run(1.2);
+    assert!(p.e.liquid.isle.open());
+    let open = measure(&p, "opened");
+    round(&mut p, (isle::SIGN, liquid::CAMERA_Y), "opened");
+    assert!((14.0..19.0).contains(&small.1) && (18.0..23.0).contains(&open.1), "{small:?} {open:?}");
+    for (slim, wave) in FORMS {
+        let mut p = Phone::new();
+        (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
+        p.drag((180.0, 8.0), (184.0, 240.0), 0.4, true);
+        p.lift(184.0, 240.0);
+        p.run(1.6);
+        let (x, y, ..) = p.e.liquid.cloth.ring();
+        assert_eq!(x, 180.0);
+        round(&mut p, (x, y), "in the control center");
+    }
+    // the same for what is no word of hers
+    for (what, s) in [("Copied", Say::word("Copied", With::Check).sign("copy")), ("Installed", Say::word("Installed", With::Check)), ("a timer", Say::timer(161))] {
+        let mut p = Phone::new();
+        p.news("front /apps/maps");
+        p.say("it", s);
+        p.run(if what == "a timer" { 9.0 } else { 0.9 });
+        measure(&p, what);
+    }
+}
+
+/// While an app is built and a flower is worn (from the OS Store: one that grows, or a blossom that opens), it stands at the right (870 of the canvas), and is as far as the work (the one that grows plays on to the next of its rests): it goes on with that, never back, and stands there and
+/// breathes, thirty pictures a second and no more. Where nobody says how far it is it is the whole film, again and again. Done, it is soon in full bloom, stands so for a moment, and then what came of it is said, whichever of the two is
+/// heard first; what failed or was stopped goes at once.
+#[test]
+fn the_flower_that_is_worn_grows_with_the_work() {
+    let _look = worn();
+    let work = |n: Option<u8>| {
+        // (on her own page she says no more than that she builds)
+        n.map_or_else(|| Say::word("Building", With::Dots).sign("made").opens("/apps/agent"), |n| Say::note("Tide Table", "Violet makes it").sign("made").share(n, "Building").opens("/apps/agent"))
+    };
+    let ready = Say::note("Tide Table is ready", "Built in 3 minutes").sign("app:tide").main_key("Open").opens("/apps/agent");
+    // the white right of the camera
+    let ink = |p: &Phone| (12..76).flat_map(|y| (400..540).map(move |x| (x, y))).map(|(x, y)| (p.out[y * 720 + x] & 255) as f32 / 255.0).sum::<f32>();
+    // (how long its film is, and where it stands with 40 and with 80 per cent of the work)
+    for (worn, long, at_40, at_80) in [("flower", 100.0 / 12.0f32, 34.0 / 12.0f32, 46.0 / 12.0f32), ("blossom", 9.0, 0.4 * 5.2, 0.8 * 5.2)] {
+        fp::look::put_on("work", worn);
+        let begin = |n: Option<u8>| {
+            let mut p = Phone::new();
+            p.news("front /apps/maps");
+            p.say("work", work(n));
+            p.run(12.0);
+            assert!(p.key() == "work" && p.e.her.flower().is_some(), "it is a word by now");
+            p
+        };
+        // (for the eye, FLOWER_SHEET=DIR: the top of the glass at eight shares, one under the other)
+        if let Ok(dir) = std::env::var("FLOWER_SHEET") {
+            let mut out = format!("P6 720 {} 255\n", 8 * 88).into_bytes();
+            for n in [5, 20, 35, 50, 65, 80, 90, 99] {
+                let p = begin(Some(n));
+                out.extend(p.out[..720 * 88].iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
+            }
+            std::fs::write(format!("{dir}/edge-{worn}.ppm"), out).unwrap();
+        }
+        // it goes on with the work, softly and never back; and it wants no picture for itself between two beats
+        let mut p = begin(Some(40));
+        let film = |p: &Phone| p.e.her.film().0;
+        assert!((film(&p) - at_40).abs() < 0.1, "{worn}: {}", film(&p));
+        p.say("work", work(Some(80)));
+        let (mut was, mut lit) = (film(&p), ink(&p));
+        for i in 0..420 {
+            p.frame();
+            let (is, now) = (film(&p), ink(&p));
+            assert!(is >= was - 1e-3 && is - was < 0.08 && !p.e.grows(), "{worn} {i}: {was} to {is}");
+            // (drawing by drawing its leaves go up and down: that is more at once than when it only grows)
+            assert!((now - lit).abs() < if worn == "flower" { 0.3 } else { 0.12 } * lit.max(120.0), "{worn} {i}: {lit} to {now}");
+            (was, lit) = (is, now);
+        }
+        assert!((was - at_80).abs() < 0.1, "{worn}: {was}");
+        // (it is another one with every other picture of the panel at most, and the drawn one no more than twelve times a second)
+        let mut others = 0;
+        let flower = |p: &Phone| (12..76).flat_map(|y| (p.e.her.x() as usize * 2 - 26..p.e.her.x() as usize * 2 + 26).map(move |x| y * 720 + x)).map(|i| p.out[i]).collect::<Vec<_>>();
+        let mut last = flower(&p);
+        for _ in 0..240 {
+            p.frame();
+            let is = flower(&p);
+            others += usize::from(is != last);
+            last = is;
+        }
+        assert!((20..=if worn == "flower" { 50 } else { 125 }).contains(&others), "{worn}: {others} of 240");
+        // nobody says how far it is
+        let mut p = begin(None);
+        let mut starts = 0;
+        let mut was = film(&p);
+        for _ in 0..(2.0 * long * 60.0) as usize {
+            p.frame();
+            starts += usize::from(film(&p) < was);
+            was = film(&p);
+        }
+        assert_eq!(starts, 2, "{worn}");
+        // it is done
+        for (first, share) in [("it is ready", Some(97)), ("it goes on no more", Some(97)), ("it is ready", Some(20))] {
+            let mut p = begin(share);
+            if first == "it is ready" {
+                p.say("built", ready.clone());
+                p.run(0.1);
+                p.news("say work");
+            } else {
+                p.news("say work");
+                p.run(0.1);
+                p.say("built", ready.clone());
+            }
+            let (mut whole, mut n) = (0, 0);
+            while p.key() == "work" {
+                p.frame();
+                whole += usize::from(p.e.her.flower() == Some(true));
+                n += 1;
+                assert!(n < 200, "{worn}, {first}: it stands there for good");
+            }
+            assert!(p.key() == "built" && whole >= 45, "{worn}, {first} at {share:?}: in bloom for {whole} pictures of {n}");
+            p.run(12.0);
+            assert!(p.key().is_empty() && !p.e.busy(), "{worn}, {first}");
+        }
+        // stopped on its way; and where another word comes instead it goes as far as it was, and is never whole for that
+        let mut p = begin(Some(40));
+        p.news("say work");
+        p.run(0.6);
+        assert!(p.key().is_empty() && !p.e.grows());
+        let mut p = begin(Some(40));
+        let was = ink(&p);
+        p.news("say work");
+        p.say("agent", Say::word("Thinking", With::Dots).opens("/apps/agent"));
+        for i in 0..8 {
+            p.frame();
+            assert!(ink(&p) < was.max(20.0) * 1.35, "{worn}, picture {i}: {} after {was}", ink(&p));
+        }
     }
 }
 
@@ -3093,7 +3555,7 @@ fn the_ring_at_the_top_goes_with_the_voice() {
 }
 
 /// From one word to another nothing cuts (872, the owner, 28 December: "it's just glitching ... the switch between thinking, loading, listening is super weird, it just cuts"). The black goes to its new width in one movement that
-/// does not swing, also when a third word comes in the middle of it; there is always a word there; her sign is one and goes along; and nothing lies there of before. Words that come faster than one could read them are gathered,
+/// does not swing, also when a third word comes in the middle of it; the old word is gone before the new one is clear, and there is hardly a moment without either; her sign is one and goes along; and nothing lies there of before. Words that come faster than one could read them are gathered,
 /// and one that is taken back a moment before the next is said closes nothing.
 #[test]
 fn from_one_word_to_another_nothing_cuts() {
@@ -3109,6 +3571,7 @@ fn from_one_word_to_another_nothing_cuts() {
     let goes = |p: &mut Phone, n: usize, what: &str| {
         let to = p.e.liquid.w.target;
         let from = p.e.liquid.w.value;
+        let mut none = 0;
         for i in 0..n {
             let (was, x) = (p.e.liquid.w.value, p.e.her.x());
             p.frame();
@@ -3116,7 +3579,11 @@ fn from_one_word_to_another_nothing_cuts() {
             assert!((now - was).abs() < 4.0 && now <= from.max(to).max(was) + 0.3 && now >= from.min(to).min(was) - 0.3, "{what}, {i}: {was} to {now}, from {from} to {to}");
             assert!((p.e.liquid.h.value - card::BEAD).abs() < 0.01 && p.e.liquid.bow.value.abs() < 0.01, "{what}, {i}: it is as deep as it was");
             assert!((p.e.her.x() - x).abs() < 3.0 && p.e.her.is(), "{what}, {i}: her sign is one, and goes along");
-            assert!(ink(p, 100..330) > 12.0 && ink(p, 390..640) > 5.0, "{what}, {i}: {} of a word and {} of a sign", ink(p, 100..330), ink(p, 390..640));
+            assert!(ink(p, 390..640) > 5.0, "{what}, {i}: {} of a sign", ink(p, 390..640));
+            let (new, old) = (p.e.card.as_ref().map_or(0.0, |c| c.here.value), p.e.old.iter().map(|c| c.here.value).fold(0.0f32, f32::max));
+            assert!(new.min(old) < 0.14, "{what}, {i}: {new} of the new word and {old} of the old one");
+            none = if new.max(old) < 0.2 { none + 1 } else { 0 };
+            assert!(none <= 5, "{what}, {i}: there is no word for {none} pictures");
             assert!(p.whole.as_mut().unwrap().left_over().is_empty(), "{what}, {i}");
         }
     };
@@ -3156,9 +3623,9 @@ fn from_one_word_to_another_nothing_cuts() {
     assert!(p.key().is_empty() && p.e.resting());
 }
 
-/// What is built is opened from the word (871 and 892: "I want to be able to close and open it, more like 590 with the agent button; and when closing it goes to the dynamic island on top"; 901: "with some edge space left and right it would be superior"). A
+/// What is built is opened from the word (871 and 892: "I want to be able to close and open it, more like 590 with the agent button; and when closing it goes to the dynamic island on top"; 901: "with some edge space left and right it would be superior"; and of one 8 from the glass: "too wide ... I want this card to have the same width as the other pop ups"). A
 /// finger has it one to one, a touch opens it and one beside it closes it; it can be caught at any moment. It is one black from the first picture to the last, only gets more on its way down and less on its way up, and the last
-/// picture of either way is the one that stands there: nothing jumps at an end. Her ring in the hill leads to her page.
+/// picture of either way is the one that stands there: nothing jumps at an end. Her ring at the end of its first row leads to her page.
 #[test]
 fn the_island_opens_and_closes_as_one() {
     let _look = worn();
@@ -3201,13 +3668,23 @@ fn the_island_opens_and_closes_as_one() {
     assert!(p.e.liquid.isle.open() && !p.e.liquid.moving() && !p.did().contains("open "), "it leads nowhere yet");
     let open = p.out.clone();
     let full = deep(&p);
-    assert_eq!(full, 276.0);
-    // (8 of the page at each side, down to where it rounds; and nothing of it is another colour than black there)
-    for y in [130usize, 260, 400] {
-        assert!([0, 14, 705, 719].iter().all(|x| p.out[y * 720 + x] >> 24 == 0) && [17, 702].iter().all(|x| p.out[y * 720 + x] >> 24 == 255), "{y}: 8 of the page beside it");
+    assert_eq!(full, 204.0);
+    // (it is the card a question stands in, dot for dot where that has its shoulders, its sides and its corners: nothing at the camera has another shape)
+    let mut asks = Phone::new();
+    asks.say("ask", Say::ask("Send it?", "To Mara", "Not now", "Send").sign("none"));
+    asks.run(2.0);
+    let low = deep(&asks);
+    let edge = |p: &Phone, foot: f32, from_foot: bool| (0..170).map(|y| { let y = if from_foot { (2.0 * foot) as usize - 1 - y } else { y }; (0..360).map(|x| p.out[y * 720 + x] >> 24).sum::<u32>() / 64 }).collect::<Vec<_>>();
+    for foot in [false, true] {
+        let (a, b) = (edge(&p, full, foot), edge(&asks, low, foot));
+        assert!(a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 1), "at its foot {foot}: {a:?} and {b:?}");
     }
-    let lit = |p: &Phone, y: f32| (48..500).map(|x| p.out[(2.0 * y) as usize * 720 + x] & 255).max().unwrap();
-    assert!((0..4).all(|i| lit(&p, 74.0 + 36.0 * i as f32) > 120) && lit(&p, 92.0) == 0 && p.keeps() == 205, "four steps, and a shade behind");
+    // (28 of the page at each side, down to where it rounds; and nothing of it is another colour than black there)
+    for y in [130usize, 220, 300] {
+        assert!([0, 54, 665, 719].iter().all(|x| p.out[y * 720 + x] >> 24 == 0) && [57, 662].iter().all(|x| p.out[y * 720 + x] >> 24 == 255), "{y}: 28 of the page beside it");
+    }
+    let lit = |p: &Phone, y: f32| (90..620).map(|x| p.out[(2.0 * y) as usize * 720 + x] & 255).max().unwrap();
+    assert!((0..4).all(|i| lit(&p, 66.0 + 36.0 * i as f32) > 120) && lit(&p, 84.0) == 0 && p.keeps() == 205, "four steps, and a shade behind");
     let place = p.said.split(' ').skip(2).map(|w| w.parse::<i32>().unwrap()).collect::<Vec<_>>();
     assert!(place[7] == 1 && place[9] == 0, "every finger is its own, and nothing is out of focus: {place:?}");
     p.tap(100.0, 100.0);
@@ -3219,14 +3696,17 @@ fn the_island_opens_and_closes_as_one() {
     // pulled by a hand, one to one; caught on its way back, and pulled on
     p.event(TOUCH_DOWN, 200.0, 24.0, 0);
     let mut was = deep(&p);
-    for i in 1..=60 {
+    for i in 1..=50 {
         p.event(TOUCH_MOVE, 200.0, 24.0 + 3.0 * i as f32, 0);
         p.frame();
         let now = deep(&p);
         assert!(i < 3 || (now - was - 3.0).abs() < 0.8, "{i}: it goes with the finger, {was} to {now}");
+        // (the time ends 122 from the middle: it is gone before the black is there)
+        let (reach, gone) = (p.e.liquid.reaches().0, p.said.split(' ').nth(4).unwrap().parse::<i32>().unwrap() >> 4 & 15);
+        assert!(reach < 122.0 - 3.0 || gone == 15, "{i}: the black is {reach} from the middle, and {gone} of 15 of the time is gone");
         was = now;
     }
-    p.event(TOUCH_UP, 200.0, 204.0, 0);
+    p.event(TOUCH_UP, 200.0, 174.0, 0);
     goes(&mut p, 60, true, "let go of past half of its way");
     assert_eq!(differ(&open, &p.out), 0, "it is what a touch opened");
     p.event(TOUCH_DOWN, 180.0, 240.0, 0);
@@ -3256,7 +3736,7 @@ fn the_island_opens_and_closes_as_one() {
     p.tap(130.0, 20.0);
     p.run(1.0);
     p.did();
-    p.tap(180.0, full - 36.0);
+    p.tap(isle::SIGN, 22.0);
     assert!(p.did().contains("open /apps/agent"));
     goes(&mut p, 40, true, "to her page");
     assert!(p.out.iter().all(|c| c >> 24 == 255), "all of the glass");
@@ -3408,10 +3888,10 @@ fn rooms(p: &Phone, on: std::ops::Range<usize>, least: u32) -> (f32, f32) {
 #[test]
 fn nothing_stands_nearer_to_a_bend_than_to_a_side() {
     let _look = worn();
-    for slim in [true, false] {
+    for (slim, wave) in FORMS {
         for tiles in [false, true] {
             let mut p = in_card();
-            p.e.liquid.cloth.slim = slim;
+            (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
             if tiles {
                 p.say("music", Say::music("Tin roof", "Mara", true).opens("/apps/music"));
                 p.run(1.0);
@@ -3421,11 +3901,11 @@ fn nothing_stands_nearer_to_a_bend_than_to_a_side() {
             p.run(2.0);
             let row = |y: f32, high: f32, least: u32| rooms(&p, ((y - high) * 2.0) as usize..((y + high) * 2.0) as usize, least);
             let (over, last) = (row(LIGHT, 13.0, 0x70), row(VOLUME, 13.0, 0x70));
-            assert!(over.0 >= over.1 - 0.5 && last.0 >= last.1 - 0.6 && last.0 >= over.1, "slim {slim}: the light {over:?}, the sound {last:?}");
+            assert!(over.0 >= over.1 - 0.5 && last.0 >= last.1 - 0.6 && last.0 >= over.1, "slim {slim}, wave {wave}: the light {over:?}, the sound {last:?}");
             if tiles {
                 // (the box itself)
                 let last = row(FIRST_TILE, 33.0, 0x0c);
-                assert!(last.0 >= last.1 - 0.6, "slim {slim}: the last tile {last:?}");
+                assert!(last.0 >= last.1 - 0.6, "slim {slim}, wave {wave}: the last tile {last:?}");
             }
         }
     }
@@ -3517,7 +3997,7 @@ fn the_volumes_line_is_as_long_as_the_lights() {
             let plan = p.e.plan();
             let (x, long) = plan.line();
             for row in 0..2 {
-                let seen = |at: f32| p.out[(plan.row(row) * 2.0) as usize * 720 + (at * 2.0) as usize] & 0xff_ffff;
+                let seen = |at: f32| p.out[(plan.lines[row].unwrap() * 2.0) as usize * 720 + (at * 2.0) as usize] & 0xff_ffff;
                 assert!(seen(x + 4.0) != 0 && seen(x + long - 4.0) != 0, "row {row}, slim {slim}, said at {when:?}: its line ends before its place does");
             }
         }
@@ -3549,19 +4029,18 @@ fn the_volume_is_a_low_card_that_gives() {
     }
     p.run(1.0);
     assert!(p.key() == ".volume" && !p.e.liquid.moving());
-    // at its loudest
+    // at its loudest: a little longer at that end, and by as much less deep; and back, once
     p.news("volume 15 15 key");
     let mut size = Vec::new();
     for _ in 0..60 {
         p.frame();
         let is = p.e.liquid.shape();
-        size.push((p.e.liquid.low() - 90.0, is.w - 118.0));
+        size.push((is.w - 118.0, is.h - 90.0, is.x - is.w - 62.0));
     }
-    let most = |of: &dyn Fn(&(f32, f32)) -> f32| size.iter().map(of).fold(f32::MIN, f32::max);
-    let (down, out) = (most(&|s| s.0), most(&|s| s.1));
-    assert!((1.0..=1.8).contains(&down) && (0.8..=1.5).contains(&out), "{down} down and {out} out");
-    let at = size.iter().position(|s| s.1 == out).unwrap();
-    assert!(at < 8 && size[at..].iter().all(|s| s.0 > -0.6 && s.1 > -0.5) && size[at + 18..].iter().all(|s| s.0.abs() < 0.35), "it comes back, once: {size:?}");
+    let most = size.iter().map(|s| s.0).fold(f32::MIN, f32::max);
+    let at = size.iter().position(|s| s.0 == most).unwrap();
+    assert!((1.2..=3.0).contains(&most) && at < 14 && size.iter().all(|s| s.2.abs() < 1e-3 && ((118.0 + s.0) * (90.0 + s.1) - 118.0 * 90.0).abs() < 1.0), "{most} wider to each side of its middle after {at}: {size:?}");
+    springs_back(&size.iter().map(|s| s.0).collect::<Vec<_>>(), "pressed at its loudest");
     p.run(0.3);
     assert!(p.key().is_empty(), "1.2 s after the last press");
     // to nothing: the speaker is crossed out, and not at once
@@ -3682,7 +4161,8 @@ fn a_key_of_the_volume_that_is_held_runs_on_evenly() {
             if (1..15).contains(&k.level) {
                 let most = after.iter().fold(0.0f32, |a, b| a.max(*b));
                 let least = after.iter().skip_while(|a| **a < most).fold(9.0f32, |a, b| a.min(*b));
-                assert!((1.3..=8.6).contains(&most) && least > -1.4, "{when}: it passes its place by {most}, and comes back to {least}: {after:?}");
+                // (as far as it runs on, and by what it was drawn along)
+                assert!((0.6..=7.6).contains(&most) && least > -1.0, "{when}: it passes its place by {most}, and comes back to {least}: {after:?}");
             }
             let felt = p.did().matches("haptic").count();
             assert!(felt == if (1..15).contains(&k.level) { 1 } else { 2 }, "{when}: felt as it is pressed, and at its end: {felt}");
@@ -3696,10 +4176,19 @@ fn a_key_of_the_volume_that_is_held_runs_on_evenly() {
     }
 }
 
-/// Held at its loudest the line gives: longer and thinner, more the longer one holds, its sign and its figure go along by half, and its card gives with it. Let go all of it swings back once and is what it was. At silence the
-/// same at the other end, and the waves of the speaker close. As long as it is held it stands there.
+/// How it springs back that was stretched (points, a picture after the other, from when it was let go of): in one go to a little past its rest, by a twelfth of what it was, and softly to it.
+fn springs_back(all: &[f32], what: &str) {
+    let most = all.iter().fold(0.0f32, |a, b| a.max(*b));
+    let (from, least) = (all.iter().position(|v| *v == most).unwrap(), all.iter().fold(0.0f32, |a, b| a.min(*b)));
+    let low = all.iter().position(|v| *v == least).unwrap();
+    assert!(all[from..=low].windows(2).all(|w| w[1] <= w[0] + 0.02) && (-0.11 * most..-0.04 * most).contains(&least) && low - from < 22, "{what}: from {most} to {least} in {}: {all:?}", low - from);
+    assert!(all[low + 14..].iter().all(|v| v.abs() < 0.02 * most.max(5.0)) && *all.last().unwrap() == 0.0, "{what}: once: {all:?}");
+}
+
+/// Held at its loudest the line stretches: longer at that end and slimmer, its other end where it is, its sign and its figure where they are, and its card with it, which is never larger than it was. Let go all of it springs back,
+/// past its rest by less than a point, and is what it was. At silence the same at the other end. As long as it is held it stands there.
 #[test]
-fn at_its_loudest_the_line_gives_to_a_key_that_is_held() {
+fn at_its_loudest_the_line_stretches_to_a_key_that_is_held() {
     let _look = worn();
     for (from, key) in [(13, 1), (2, -1)] {
         let mut p = in_card();
@@ -3710,21 +4199,22 @@ fn at_its_loudest_the_line_gives_to_a_key_that_is_held() {
         let mut most = Vec::new();
         for _ in 0..150 {
             k.frame(&mut p, key);
-            let is = p.e.liquid.shape();
-            most.push((p.e.volume.gives_to_a_key(), is.h - 90.0, is.w - 118.0));
+            let (is, [l, r]) = (p.e.liquid.shape(), p.e.volume.stretch());
+            most.push(l + r);
+            assert!(if key > 0 { l == 0.0 && (is.x - is.w - 62.0).abs() < 1e-3 } else { r == 0.0 && (is.x + is.w - 298.0).abs() < 1e-3 }, "its other end stays");
+            assert!((is.w * is.h - 118.0 * 90.0).abs() < 1.0 && is.h <= 90.1, "there is never more of it: {is:?}");
         }
         assert!(p.key() == ".volume" && k.level == if key > 0 { 15 } else { 0 }, "it stands there as long as somebody holds it");
-        assert!(most.windows(2).all(|w| w[1].0 >= w[0].0 && w[1].0 - w[0].0 < 0.5 && w[1].1 >= w[0].1) && most[149].0 > 8.5 && most[149].0 < 10.0, "more the longer: {:?}", &most[..20]);
-        assert!((2.4..=3.0).contains(&most[149].1) && (1.9..=2.5).contains(&most[149].2), "the card by {:?}", most[149]);
+        assert!(most.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < 0.5) && (9.0..10.0).contains(&most[149]) && (9.3..9.7).contains(&p.e.volume.thickness()), "nearly as far as a finger can, and slimmer: {:?}", &most[..20]);
         assert_eq!(p.e.silent(), if key > 0 { 0.0 } else { 1.0 });
         assert_eq!(p.did().matches("haptic").count(), 2, "felt as it is pressed and as it comes there");
         let mut after = Vec::new();
         for _ in 0..68 {
             k.frame(&mut p, 0);
-            after.push(p.e.volume.gives_to_a_key());
+            after.push(p.e.volume.stretch().iter().sum::<f32>());
         }
-        let least = after.iter().fold(9.0f32, |a, b| a.min(*b));
-        assert!((-2.0..=-0.5).contains(&least) && after[40..].iter().all(|v| v.abs() < 0.12) && !p.e.volume.moving(), "it swings back once: {after:?}");
+        springs_back(&after, "let go");
+        assert!(!p.e.volume.moving());
         // the picture is the one that stands there when it is that loud
         let mut other = in_card();
         let mut l = Keys::new(&mut other, if key > 0 { 14 } else { 1 });
@@ -3733,6 +4223,195 @@ fn at_its_loudest_the_line_gives_to_a_key_that_is_held() {
         assert!(!other.e.volume.moving() && other.key() == ".volume");
         let differ: Vec<_> = (0..720 * 240).filter(|i| p.out[*i] != other.out[*i]).map(|i| (i % 720, i / 720, p.out[i], other.out[i])).collect();
         assert!(differ.is_empty(), "{key}: and then it is what it was: {:x?}", &differ[..differ.len().min(6)]);
+    }
+}
+
+/// **A press of the volume's key is one soft movement** (28 December 2026, the owner: "the volume controller on the right side, when clicking it, jumps unsmoothly"). Whenever it is pressed, the first time, again while all of it still comes,
+/// four times on end, down after up, or as it goes away: the line sets off from where it is as fast as it goes at that moment, passes nothing, and is there a quarter of a second after the last press; neither it nor its black gets any
+/// thicker for it; and both come out of the glass and go into it as one thing, with the same room round the line in every picture. What is heard late, twice, or of before changes nothing of that.
+#[test]
+fn a_press_of_the_volume_is_one_soft_movement() {
+    let _look = worn();
+    let step = beside::LONG / 15.0;
+    // (of the line as it stands there)
+    let reaches = |p: &Phone| p.e.volume.reaches() / p.e.volume.w * beside::LONG;
+    // when each key goes down (pictures) and which: 7 pictures long each
+    let cases: [(&str, i32, &[(usize, i32)]); 6] = [
+        ("the first", 7, &[(4, 1)]),
+        ("again while it comes", 7, &[(4, 1), (13, 1)]),
+        ("four on end", 5, &[(4, 1), (14, 1), (24, 1), (34, 1)]),
+        ("down after up", 7, &[(4, 1), (15, -1), (25, -1)]),
+        ("again as it goes", 7, &[(4, 1), (92, 1)]),
+        ("the last one before its loudest, and that", 13, &[(4, 1), (40, 1)]),
+    ];
+    for (what, from, presses) in cases {
+        let mut p = Phone::new();
+        p.news("front /apps/maps");
+        p.run(1.0);
+        let mut k = Keys::new(&mut p, from);
+        let (mut was, mut speed, mut black) = (reaches(&p), 0.0f32, (0.0f32, 0.0f32));
+        let last = presses[presses.len() - 1].0;
+        for i in 0..last + 60 {
+            let key = presses.iter().find(|(at, _)| (*at..at + 7).contains(&i)).map_or(0, |p| p.1);
+            k.frame(&mut p, key);
+            let (is, when) = (reaches(&p), format!("{what}, picture {i}"));
+            let now = is - was;
+            // (one step is 8.8 points: no more than a quarter of it in a picture, and how fast it goes never changes by much at once)
+            let most = if presses.len() > 2 { 3.2 } else { 2.4 };
+            assert!(now.abs() < most, "{when}: {now} points at once");
+            assert!((now - speed).abs() < 1.0, "{when}: from {speed} to {now} points a picture");
+            assert!(p.e.volume.thick() == 0.0 && p.e.volume.stretch() == [0.0; 2], "{when}: it only gets fuller");
+            let (deep, high) = p.e.beside.size(&p.e.volume);
+            assert!(deep <= 54.6 && high <= 174.6, "{when}: the black is {deep} by {high}");
+            if i > 8 && i < last {
+                assert!(deep >= black.0 - 0.7 || what == "again as it goes", "{when}: it only comes: {deep} after {}", black.0);
+            }
+            assert!((deep - black.0).abs() < 8.5, "{when}: {deep} after {}", black.0);
+            (was, speed, black) = (is, now, (deep, high));
+            if i > last + 19 {
+                assert!((is - k.level as f32 * step).abs() < 0.12, "{when}: it is there, {is} for {}", k.level as f32 * step);
+            }
+            // the line in its black: as far from that's side, over it and under it, whenever it is seen
+            if deep > 40.0 {
+                let row = |y: f32| &p.out[(2.0 * y) as usize * 720..][..720];
+                let across = row(208.0);
+                let (left, on) = (across.iter().position(|c| *c >> 24 > 127).unwrap(), across.iter().position(|c| c & 255 > 24).unwrap());
+                let end = 719 - across.iter().rev().position(|c| c & 255 > 24).unwrap();
+                assert!((on - left).abs_diff(42) <= 6, "{when}: {} at its left", (on - left) as f32 / 2.0);
+                let mid = (on + end) / 2;
+                let column = |y: usize| p.out[y * 720 + mid];
+                let (top, first) = ((0..800).find(|y| column(*y) >> 24 > 127).unwrap(), (0..800).find(|y| column(*y) & 255 > 24).unwrap());
+                assert!((first - top).abs_diff(42) <= 5, "{when}: {} over it", (first - top) as f32 / 2.0);
+            }
+        }
+        assert!(p.e.beside.there(), "{what}");
+    }
+    // heard late and twice: it is on its way to 9 and hears of 8 again; a finger set it to 5 over 7 and 6, and that comes back one by one after it let go
+    let mut p = Phone::new();
+    p.news("volume 7 15");
+    p.run(0.5);
+    p.news("volume 8 15 key up 24");
+    p.run(0.05);
+    p.news("volume 8 15 key");
+    p.news("volume 9 15 key up 20");
+    let mut was = reaches(&p);
+    for i in 0..40 {
+        if i == 3 {
+            p.news("volume 9 15 key up 20");
+        }
+        if i == 6 {
+            p.news("volume 9 15 key");
+            p.news("volume 9 15");
+        }
+        p.frame();
+        assert!(reaches(&p) >= was - 1e-3, "picture {i}: it goes back, from {was} to {}", reaches(&p));
+        was = reaches(&p);
+    }
+    assert!((was - 9.0 * step).abs() < 0.05);
+    p.did();
+    let y = |level: f32| 274.0 - level * step;
+    p.drag((334.0, y(9.0)), (334.0, y(5.0)), 0.3, false);
+    p.run(0.1);
+    p.event(TOUCH_MOVE, 334.0, y(5.0) + 0.5, 0);
+    p.run(0.1);
+    p.lift(334.0, y(5.0) + 0.5);
+    let sent: Vec<i32> = p.did().split("; ").filter_map(|d| d.strip_prefix("volume ")?.parse().ok()).collect();
+    assert!(sent.len() >= 3 && *sent.last().unwrap() == 5, "{sent:?}");
+    p.run(0.1);
+    for v in &sent {
+        p.news(&format!("volume {v} 15"));
+        p.run(0.03);
+        assert!((reaches(&p) - 5.0 * step).abs() < 0.4, "{v} is no news: {} for {}", reaches(&p), 5.0 * step);
+    }
+    // (somebody else's is)
+    p.run(1.0);
+    p.news("volume 12 15");
+    p.run(1.0);
+    assert!((reaches(&p) - 12.0 * step).abs() < 0.05);
+}
+
+/// **Pulled past its end by a finger it stretches along the glass, and is never larger** (28 December, the owner: "it needs to extend and get slimmer"): with the finger, less and less, 12 to 14 points at the most, its other end where it is; the
+/// line and the black round it clearly slimmer: the line from 18 under the finger to 10, which is less than at rest. Let go it springs back, past its rest by a point, once. The same at nothing, downwards.
+#[test]
+fn a_finger_stretches_the_volume_along_the_glass() {
+    let _look = worn();
+    for (level, up) in [(15i32, 1.0f32), (0, -1.0)] {
+        let mut p = Phone::new();
+        p.news("front /apps/maps");
+        p.news(&format!("volume {level} 15"));
+        p.run(1.0);
+        p.news(&format!("volume {level} 15 key"));
+        p.run(0.9);
+        let edge = |p: &Phone, black: bool, from_top: bool| {
+            // (beside its round shoulders: where the line is, wherever that is)
+            let is = |y: &usize| p.out[y * 720 + 630..(y + 1) * 720 - 24].iter().any(|c| if black { c >> 24 > 127 } else { c & 255 > 24 });
+            if from_top { (0..800).find(is).unwrap() } else { (0..800).rev().find(is).unwrap() }
+        };
+        let deep = |p: &Phone, y: usize| p.out[y * 720..(y + 1) * 720].iter().rev().take_while(|c| *c >> 24 > 127).count() as f32 / 2.0;
+        let stays = [edge(&p, true, up < 0.0), edge(&p, false, up < 0.0)];
+        let y0 = if up > 0.0 { 150.0 } else { 266.0 };
+        p.event(TOUCH_DOWN, 334.0, y0, 0);
+        let (mut most, mut slim, mut line) = (0.0f32, 54.0f32, 0.0f32);
+        for i in 1..=60 {
+            p.event(TOUCH_MOVE, 334.0, y0 - up * 2.4 * i as f32, 0);
+            p.frame();
+            let s: f32 = p.e.volume.stretch().iter().sum();
+            assert!(s >= most && s - most < 1.4 && s < 14.0, "{level}, {i}: {s} after {most}");
+            most = s;
+            assert!(stays.iter().zip([edge(&p, true, up < 0.0), edge(&p, false, up < 0.0)]).all(|(a, b)| a.abs_diff(b) <= 1), "{level}, {i}: its other end stays where it is");
+            let (black, high) = p.e.beside.size(&p.e.volume);
+            assert!(black <= slim && black * high <= 54.0 * 174.0 + 1.0 && (deep(&p, 416) - black).abs() < 1.0, "{level}, {i}: {black} by {high}, and one sees {}", deep(&p, 416));
+            // (the line: 18 thick under the finger, 12 again a third of the way on, and 10)
+            let thick = p.out[416 * 720 + 560..417 * 720].iter().map(|c| ((c & 255) as f32 / if up > 0.0 { 255.0 } else { 35.0 }).min(1.0)).sum::<f32>() / 2.0;
+            assert!(s < 4.4 || thick < 12.3, "{level}, {i}: {thick} thick, and {s} longer");
+            (slim, line) = (black, thick);
+        }
+        assert!((11.0..14.0).contains(&most) && (9.6..10.6).contains(&line) && (44.0..47.0).contains(&slim), "{level}: {most} longer, the line {line} and the black {slim}");
+        p.event(TOUCH_UP, 334.0, y0 - up * 144.0, 0);
+        let mut back = vec![most];
+        while p.e.volume.moving() {
+            p.frame();
+            back.push(p.e.volume.stretch().iter().sum());
+            assert!(back.len() < 70);
+        }
+        springs_back(&back, "a finger lets go");
+        assert!(p.e.beside.size(&p.e.volume) == (54.0, 174.0) && !p.did().contains(&format!("volume {}", (level - 1).abs())), "{level}");
+        // pressed there again: a third of it
+        p.news(&format!("volume {level} 15 key {} 24", if up > 0.0 { "up" } else { "down" }));
+        let mut most = 0.0f32;
+        for i in 0..75 {
+            if i == 6 {
+                p.news(&format!("volume {level} 15 key"));
+            }
+            p.frame();
+            most = most.max(p.e.volume.stretch().iter().sum());
+        }
+        assert!((2.5..5.5).contains(&most) && !p.e.volume.moving(), "{level}: {most} for a key");
+    }
+    // **as long as a key is held both are drawn along**, wherever the white is (the owner, 28 December: "when you keep the button pressed the slider should get slightly slimmer"): longer the way it goes, the line 11 thick and the black by
+    // the same share, the other end where it is; one that is pressed once is not; let go it springs back
+    for (from, key) in [(3, 1), (12, -1)] {
+        let mut p = Phone::new();
+        p.news("front /apps/maps");
+        p.run(1.0);
+        let mut k = Keys::new(&mut p, from);
+        let mut was = [0.0f32; 2];
+        for i in 0..44 {
+            k.frame(&mut p, key);
+            let s = p.e.volume.stretch();
+            let [other, that] = if key > 0 { s } else { [s[1], s[0]] };
+            assert!(other == 0.0 && that >= was[0] && that - was[0] < 0.45 && (i > 16 || that == 0.0), "{key}, {i}: {s:?} after {was:?}");
+            was = [that, other];
+        }
+        let ((deep, high), thick) = (p.e.beside.size(&p.e.volume), p.e.volume.thickness());
+        assert!((3.3..3.8).contains(&was[0]) && (10.8..11.2).contains(&thick) && (deep / 54.0 - thick / 12.0).abs() < 0.01 && (high - 174.0 - was[0]).abs() < 0.1, "{key}: {was:?} longer, {thick} thick, in {deep} by {high}");
+        let mut back = vec![was[0]];
+        for _ in 0..70 {
+            k.frame(&mut p, 0);
+            back.push(p.e.volume.stretch().iter().sum());
+        }
+        springs_back(&back, "a key is let go of on its way");
+        assert_eq!(p.e.beside.size(&p.e.volume), (54.0, 174.0));
     }
 }
 
@@ -3764,6 +4443,14 @@ fn the_volume_comes_out_beside_its_keys() {
     assert_eq!(deep(&p), 54.0);
     let white = |p: &Phone| white_ends(p, (0.0, beside::LONG), f32::NAN);
     assert!((white(&p) - beside::LONG * 8.0 / 15.0).abs() < 0.6, "{} of white", white(&p));
+    // the line alone stands in it, with as much black over and under it as at both its sides
+    let ink: Vec<(usize, usize)> = (0..800).flat_map(|y| (540..720).map(move |x| (x, y))).filter(|&(x, y)| p.out[y * 720 + x] & 255 > 24).collect();
+    let (x0, x1) = (ink.iter().map(|i| i.0).min().unwrap(), ink.iter().map(|i| i.0).max().unwrap() + 1);
+    let (y0, y1) = (ink.iter().map(|i| i.1).min().unwrap(), ink.iter().map(|i| i.1).max().unwrap() + 1);
+    let black = |x: usize, y: usize| p.out[y * 720 + x] >> 24 > 127;
+    let (over, under) = ((0..y0).rev().take_while(|y| black(666, *y)).count(), (y1..1600).take_while(|y| black(666, *y)).count());
+    let (left, right) = ((0..x0).rev().take_while(|x| black(*x, 416)).count(), 720 - x1);
+    assert_eq!(([x1 - x0, y1 - y0], [over, under, left, right]), ([24, 264], [42; 4]), "the line, and what is round it");
     // (upright: louder is further up; and it is as wide as it is everywhere)
     let lit = |p: &Phone, y: f32| p.out[(2.0 * y) as usize * 720 + 666] & 255;
     assert!(lit(&p, 268.0) > 200 && lit(&p, 210.0) > 200 && (20..60).contains(&lit(&p, 190.0)) && lit(&p, 134.0) == 0, "white below, grey above");
@@ -3776,7 +4463,7 @@ fn the_volume_comes_out_beside_its_keys() {
     whole(&mut p, 60);
     // a finger takes the line where it is, and pulls it down: the volume follows, and nothing opens
     let place = p.said.split(' ').skip(2).map(|w| w.parse::<i32>().unwrap()).collect::<Vec<_>>();
-    assert!(place[3] <= 612 && place[5] == 720 && place[4] < 250 && place[6] > 650, "a finger on it is its own: {place:?}");
+    assert!(place[3] <= 612 && place[5] == 720 && place[4] < 250 && place[6] > 590, "a finger on it is its own: {place:?}");
     p.did();
     p.drag((334.0, 170.0), (330.0, 214.0), 0.3, false);
     whole(&mut p, 100);
@@ -3788,11 +4475,11 @@ fn the_volume_comes_out_beside_its_keys() {
     assert!(p.e.beside.there());
     whole(&mut p, 40);
     assert!(!p.e.beside.is() && deep(&p) == 0.0 && p.out[110 * 720..].iter().all(|c| *c == 0), "it has gone into the glass, all of it");
-    // it is pushed past its loudest: the line gives, and the body with it
+    // it is pushed past its loudest: the line stretches, and the body with it, which is slimmer for that
     let mut k = Keys::new(&mut p, 13);
     (0..90).for_each(|_| k.frame(&mut p, 1));
     let most = deep(&p);
-    assert!((54.8..57.0).contains(&most) && p.e.beside.there(), "{most}");
+    assert!((41.5..44.0).contains(&most) && p.e.beside.there(), "{most}");
     (0..60).for_each(|_| k.frame(&mut p, 0));
     assert_eq!(deep(&p), 54.0);
     // what is pulled down has the line in it: it goes; and with the screen it is gone at once
@@ -4069,13 +4756,15 @@ fn nothing_shifts_as_it_comes_to_rest() {
             (true, 37) => p.event(TOUCH_UP, 200.0, 707.0, 0),
             _ => {}
         });
-        assert_eq!(film.comes_to_rest(&format!("she opens at the thumb, from below {below}"), true, &ring), 8);
+        // (they come out of her ring with the liquid, and take no step at the end: thumb.rs `they_go_the_way_they_went`)
+        assert_eq!(film.comes_to_rest(&format!("she opens at the thumb, from below {below}"), false, &ring), 8);
         let film = Film::of(&mut p, foot, 60, |p, i| match i {
             0 => p.event(TOUCH_DOWN, 180.0, 748.0, 0),
             1..=20 => p.event(TOUCH_MOVE, 180.0 + 2.0 * i as f32, 748.0 - 4.6 * i as f32, 0),
             _ => {}
         });
-        assert_eq!(film.comes_to_rest("the one that is meant", true, &ring), 8);
+        // (it rises under the thumb, and comes to rest there without a step at the end)
+        assert_eq!(film.comes_to_rest("the one that is meant", false, &ring), 8);
     }
 }
 
@@ -4128,22 +4817,22 @@ fn notches(out: &[Color]) -> Vec<(usize, usize)> {
 #[test]
 fn the_edge_has_no_notches() {
     let _look = worn();
-    for slim in [true, false] {
+    for (slim, wave) in FORMS {
         let mut p = Phone::new();
-        p.e.liquid.cloth.slim = slim;
+        (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
         p.event(TOUCH_DOWN, 200.0, 4.0, 1);
         for i in 1..=230 {
             p.event(TOUCH_MOVE, 200.0 - 0.1 * i as f32, 4.0 + 2.3 * i as f32, 0);
             p.frame();
             let n = notches(&p.out);
-            assert!(n.is_empty(), "slim {slim}, the tip at {}: {} notches, {:?}", p.e.liquid.cloth.tip, n.len(), &n[..n.len().min(6)]);
+            assert!(n.is_empty(), "slim {slim}, wave {wave}, the tip at {}: {} notches, {:?}", p.e.liquid.cloth.tip, n.len(), &n[..n.len().min(6)]);
         }
         p.e.close();
         p.run(1.5);
         p.drag((200.0, 6.0), (200.0, 215.0), 0.3, true);
         p.lift(200.0, 215.0);
         p.run(2.0);
-        assert_eq!(notches(&p.out), [], "slim {slim}, at rest");
+        assert_eq!(notches(&p.out), [], "slim {slim}, wave {wave}, at rest");
     }
     for s in [Say::word("Copied", With::Check).sign("copy"), Say::note("Bigger drops", "On your phone").sign("app:music").key("Undo"), Say::ask("Install Tide Table?", "It may use the network.", "Not now", "Install").sign("ring:hand")] {
         let mut p = Phone::new();
@@ -4292,6 +4981,131 @@ fn she_comes_to_the_thumb() {
     assert!(p.e.resting() && !p.e.thumb.on());
 }
 
+/// (The owner, 28 December: "the button feels a bit 2D flat".) With "Her own light" on she lights the black she sits in: more where her soft light is, and that goes round with it; a rim is seen there, and the edge of the black where it is dark. It is
+/// where the black is and nowhere else, it asks for no picture more, no picture of it is far from the one before, pressed it is brighter; and as she is open, and for whoever has it not on, everything is to the bit what it was.
+/// `LIT_SHOTS=DIR`: as pictures.
+#[test]
+fn she_lights_the_black_she_sits_in() {
+    let _look = worn();
+    let begins = |lit: bool| {
+        let mut p = Phone::new();
+        p.e.at_thumb = true;
+        p.e.thumb.lights(lit);
+        p.news("front /apps/home");
+        p.news("foot 1");
+        p.run(3.0);
+        p
+    };
+    let (mut lit, mut plain) = (begins(true), begins(false));
+    let square = |p: &Phone| -> Vec<i32> { (1474..1574).flat_map(|y| (310..410).map(move |x| (x, y))).map(|(x, y)| if p.out[y * 720 + x] >> 24 == 255 { (p.out[y * 720 + x] & 0xff) as i32 } else { -1 }).collect() };
+    let far = |i: usize| ((i % 100) as f32 - 49.5).hypot((i / 100) as f32 - 49.5) / 2.0;
+    // ---- at rest: how light it is on the side of her light, and across from that; out at the rim, and in her middle
+    let mut sides = Vec::new();
+    for _ in 0..8 {
+        let (a, b, lamp) = (square(&lit), square(&plain), lit.e.thumb.lamp());
+        assert!(a.iter().zip(&b).all(|(a, b)| (*a < 0) == (*b < 0) && (*a >= *b - 1 || *b > 150)), "the black is where it was, and nothing of her ring is darker");
+        let of = |turn: f32, from: f32, to: f32| {
+            let near = |i: &usize| (from..to).contains(&far(*i)) && (((i / 100) as f32 - 49.5).atan2((i % 100) as f32 - 49.5) - lamp - turn).cos() > 0.9;
+            let all: Vec<i32> = (0..a.len()).filter(near).map(|i| a[i].max(0) - b[i].max(0)).collect();
+            all.iter().sum::<i32>() as f32 / all.len() as f32
+        };
+        let pi = std::f32::consts::PI;
+        sides.push((lamp, [of(0.0, 15.5, 18.5), of(pi, 15.5, 18.5), of(0.0, 22.5, 23.2), of(pi, 22.5, 23.2), of(0.0, 0.0, 2.5)]));
+        lit.run(0.6);
+        plain.run(0.6);
+    }
+    for (lamp, [here, across, rim, dark_rim, middle]) in &sides {
+        assert!((14.0..34.0).contains(here) && (3.0..13.0).contains(across) && *here > 2.0 * across, "round her: {here} here, {across} across from it");
+        assert!((40.0..110.0).contains(rim) && (2.0..16.0).contains(dark_rim) && *middle < 6.0, "the rim: {rim} here, {dark_rim} across from it (her light is at {lamp}), {middle} in the middle");
+    }
+    assert!(sides.windows(2).all(|w| (w[1].0 - w[0].0).rem_euclid(std::f32::consts::TAU) > 0.4), "it goes round with her light");
+    // ---- it costs no picture more: as many a second, of a square that is a little larger, and no other pixel
+    let (mut pixels, mut most) = (0, 0);
+    let mut was = square(&lit);
+    let beats = (1.0 / thumb::BEAT) as usize;
+    for _ in 0..beats {
+        lit.t += thumb::BEAT;
+        lit.e.step(lit.t, 1.0 / 60.0);
+        let (r, _) = lit.p.frame(&mut lit.e, &lit.f, lit.t, true).expect("a picture of her ring");
+        lit.p.paint(&lit.e, &mut lit.out, r);
+        assert!(r.x0 >= 310 && r.x1 <= 410 && r.y0 >= 1474 && r.y1 <= 1574, "{r:?}");
+        pixels += r.width() * r.height();
+        let now = square(&lit);
+        // (where no grain is: from there to the rim)
+        most = most.max((0..now.len()).filter(|i| (19.0..22.0).contains(&far(*i))).map(|i| (now[i] - was[i]).abs()).max().unwrap());
+        was = now;
+    }
+    assert!(pixels <= 200_000 && most <= 4, "{pixels} pixels a second, and {most} from one picture to the next");
+    assert!(!lit.e.busy() && lit.e.resting());
+    // (and both on one clock again)
+    for p in [&mut lit, &mut plain] {
+        p.t = 20.0;
+        p.run(0.5);
+    }
+    // ---- a finger comes down: brighter at once, then it goes out as she opens, without a jump; open she is to the bit as ever
+    let dir = std::env::var("LIT_SHOTS").ok();
+    let shot = |p: &Phone, n: usize| {
+        let Some(dir) = &dir else { return };
+        for (night, ground) in [("light", 0xffff_ffffu32), ("dark", 0xff00_0000)] {
+            let mut out = b"P6 720 480 255\n".to_vec();
+            for c in &p.out[1120 * 720..1600 * 720] {
+                let a = 255 - (c >> 24);
+                out.extend([16, 8, 0].map(|s| ((c >> s & 0xff) + (ground >> s & 0xff) * a / 255).min(255) as u8));
+            }
+            std::fs::write(format!("{dir}/{night}-{n:03}.ppm"), out).unwrap();
+        }
+    };
+    shot(&lit, 0);
+    let light = |p: &Phone| -> f32 { let s = square(p); (0..s.len()).filter(|i| (15.5..18.5).contains(&far(*i))).map(|i| s[i].max(0) as f32).sum::<f32>() };
+    let (rests, mut before) = (light(&lit) - light(&plain), 0.0);
+    for p in [&mut lit, &mut plain] {
+        p.event(TOUCH_DOWN, 180.0, 762.0, 0);
+    }
+    let mut seen = Vec::new();
+    for n in 1..=60 {
+        lit.frame();
+        plain.frame();
+        shot(&lit, n);
+        let now = light(&lit) - light(&plain);
+        seen.push(now);
+        before = now;
+    }
+    assert!(before == 0.0 && seen[0] > 0.9 * rests && seen.windows(2).all(|w| (w[1] - w[0]).abs() < 0.4 * rests), "{rests}: {seen:?}");
+    // (the rim is whole as long as it is there: all round the black, a point inside its edge, with no gap in it)
+    let mut t = begins(true);
+    t.event(TOUCH_DOWN, 180.0, 762.0, 0);
+    for n in 1..=3 {
+        t.frame();
+        let (l, mut rim) = (t.e.thumb.liquid(), Vec::new());
+        for k in 0..72 {
+            let (s, c) = (k as f32 * 5.0).to_radians().sin_cos();
+            let edge = (0..400).map(|i| i as f32 * 0.1).find(|r| l.at(180.0 + c * r, 758.0 + s * r) >= -1.2).unwrap();
+            let (x, y) = (((180.0 + c * edge) * 2.0) as usize, ((758.0 + s * edge) * 2.0) as usize);
+            rim.push((y - 1..=y + 1).flat_map(|y| (x - 1..=x + 1).map(move |x| (x, y))).map(|(x, y)| t.out[y * 720 + x] & 0xff).max().unwrap() as i32);
+        }
+        let (least, most) = (*rim.iter().min().unwrap(), *rim.iter().max().unwrap());
+        assert!(most < 8 || least > 0, "picture {n}: from {least} to {most}: {rim:?}");
+        assert!(rim.iter().zip(rim.iter().cycle().skip(1)).all(|(a, b)| (a - b).abs() <= 4 + most / 5), "picture {n}: it breaks off: {rim:?}");
+    }
+    let last = seen.iter().rposition(|v| *v > 0.0).unwrap();
+    assert!(last < 24, "it is gone after {last} pictures");
+    lit.run(1.0);
+    plain.run(1.0);
+    // (her ring is on the same clock in both)
+    assert!(lit.e.thumb.on() && lit.out[..1410 * 720] == plain.out[..1410 * 720], "open, her body is as it was");
+    for p in [&mut lit, &mut plain] {
+        p.lift(180.0, 762.0);
+        p.tap(180.0, 300.0);
+        p.run(2.0);
+    }
+    assert!(light(&lit) > 1.5 * light(&plain), "and closed it is there again");
+    // ---- taken off it is plain at once
+    lit.e.thumb.lights(false);
+    lit.run(0.2);
+    let (a, b) = (square(&lit), square(&plain));
+    assert!((0..a.len()).filter(|i| (19.0..23.0).contains(&far(*i))).all(|i| a[i] == b[i] || (a[i] - b[i]).abs() < 40 && b[i] > 0), "nothing of it is left");
+}
+
 /// The owner, 27 December: "the at your thumb is not really working, because I don't see the agent there". She sits at the foot of Home, from the moment she was chosen in the OS Store on: a
 /// finger that comes down on her opens her, and may slide on; tapped she stays open. In an application, or where Home has something at its foot, she has gone into the glass, and what
 /// is there is touched.
@@ -4309,7 +5123,7 @@ fn she_sits_at_the_foot_of_home() {
     p.e.at_thumb = true;
     p.run(1.0);
     let at = place(&p);
-    assert!((1468..1480).contains(&at[11]) && at[0] == 0 && at[3..7] == [0; 4] && at[12..] == [276, 1440, 444, 1600], "she is there, and a finger on her is hers: {at:?}");
+    assert!((1468..1480).contains(&at[11]) && at[0] == 0 && at[3..7] == [0; 4] && at[12..16] == [276, 1440, 444, 1600], "she is there, and a finger on her is hers: {at:?}");
     assert!(black(&p, 180.0, 742.0) && black(&p, 180.0, 782.0) && black(&p, 158.0, 762.0) && !black(&p, 154.0, 762.0) && !black(&p, 180.0, 790.0) && p.out[..1468 * 720].iter().all(|c| *c == 0), "a drop, and nothing else");
     // (the names of Home's right row begin at 206, and those of the fifth stand as high as she does: she is on none)
     assert!((1400..1600).all(|y| p.out[y * 720 + 410..(y + 1) * 720].iter().all(|c| *c == 0)));
@@ -4374,7 +5188,7 @@ fn she_sits_at_the_foot_of_home() {
     for (gone, back) in [("front /apps/maps", "front /apps/home"), ("foot 0", "foot 1")] {
         p.news(gone);
         p.run(0.8);
-        assert!(nothing(&p) && place(&p)[11] == 1600 && place(&p)[12..] == [0; 4], "{gone}: {:?}", place(&p));
+        assert!(nothing(&p) && place(&p)[11] == 1600 && place(&p)[12..16] == [0; 4], "{gone}: {:?}", place(&p));
         p.news(back);
         p.run(1.0);
         assert!(black(&p, 180.0, 744.0), "{back}");
@@ -4644,17 +5458,17 @@ fn the_edge_of_the_black_is_black_however_fast_it_goes() {
 #[test]
 fn all_of_it_comes_into_focus_together() {
     let _look = worn();
-    for slim in [false, true] {
+    for (slim, wave) in FORMS {
         // what is there at rest: the light of each thing, and of her ring
         let plan = panel::plan(slim);
-        let boxes = [("the search", (plan.x, plan.find, plan.w, 44.0)), ("the keys", (plan.x, plan.switches, plan.w, 56.0)), ("the light", (plan.x, plan.row(0) - 12.0, plan.w, 24.0)), ("the sound", (plan.x, plan.row(1) - 12.0, plan.w, 24.0))];
+        let boxes = [("the search", (plan.x, plan.find, plan.w, 44.0)), ("the keys", (plan.x, KEYS - 28.0, plan.w, 56.0)), ("the light", (plan.x, plan.lines[0].unwrap() - 12.0, plan.w, 24.0)), ("the sound", (plan.x, plan.lines[1].unwrap() - 12.0, plan.w, 24.0))];
         let light = |(x, y, w, h): (f32, f32, f32, f32)| fp::bounds(x, y, w, h);
         let sum = |p: &Phone, r: Rect| (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).map(|(x, y)| u64::from(p.out[y as usize * 720 + x as usize] & 0xff)).sum::<u64>();
         // (how sharp it is: the steepest step beside each other)
         let steep = |p: &Phone, r: Rect| (r.y0..r.y1).flat_map(|y| (r.x0 + 1..r.x1).map(move |x| (x, y))).map(|(x, y)| { let at = |x: i32| (p.out[y as usize * 720 + x as usize] & 0xff) as i32; (at(x) - at(x - 1)).unsigned_abs() }).max().unwrap();
         for ms in [120, 400, 1600] {
             let mut p = Phone::new();
-            p.e.liquid.cloth.slim = slim;
+            (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
             p.run(0.5);
             p.idles();
             p.event(TOUCH_DOWN, 180.0, 6.0, 1);
@@ -4675,7 +5489,7 @@ fn all_of_it_comes_into_focus_together() {
                     let lit = (((y - 17.0) * 2.0) as usize..((y + 17.0) * 2.0) as usize).flat_map(|py| (((x - 17.0) * 2.0) as usize..((x + 17.0) * 2.0) as usize).map(move |px| (px, py)));
                     let most = lit.filter(|&(px, py)| (c.at(px as f32 / 2.0) * 2.0 - py as f32) > 14.0).map(|(px, py)| p.out[py * 720 + px] & 0xff).max().unwrap_or(0);
                     let over = c.at(x) - y;
-                    assert!(over < 4.0 || there == 1.0 && most > 0xc0, "slim {slim}, {ms} ms, picture {i}: her ring is {most}, the edge {over} under its middle");
+                    assert!(over < 4.0 || there == 1.0 && most > 0xc0, "slim {slim}, wave {wave}, {ms} ms, picture {i}: her ring is {most}, the edge {over} under its middle");
                 }
             }
             let (_, rest, _) = shares[shares.len() - 1];
@@ -4683,17 +5497,281 @@ fn all_of_it_comes_into_focus_together() {
             for (i, (way, now, there)) in shares.iter().enumerate() {
                 let of = |k: usize| now[k].0 as f32 / rest[k].0 as f32;
                 if *way < 0.25 {
-                    assert!((0..4).all(|k| of(k) < 0.01), "slim {slim}, {ms} ms, picture {i}: it is seen at {way}");
-                } else if (0.86..1.001).contains(way) {
+                    assert!((0..4).all(|k| of(k) < 0.01), "slim {slim}, wave {wave}, {ms} ms, picture {i}: it is seen at {way}");
+                } else if (0.93..1.001).contains(way) {
                     // (the lower line's two ends lie under the edge's shoulders until it is nearly at rest)
-                    assert!((0..if *way < 0.99 { 3 } else { 4 }).all(|k| (of(k) - 1.0).abs() < 0.02), "slim {slim}, {ms} ms, picture {i}: all of it is there at {way}: {:?}", [of(0), of(1), of(2), of(3)]);
+                    assert!((0..if *way < 0.99 { 3 } else { 4 }).all(|k| (of(k) - 1.0).abs() < 0.02), "slim {slim}, wave {wave}, {ms} ms, picture {i}: all of it is there at {way}: {:?}", [of(0), of(1), of(2), of(3)]);
                 } else if *way > 0.6 {
                     // (the search and the keys are well inside by then: as light as each other)
-                    assert!((of(0) - of(1)).abs() < 0.12, "slim {slim}, {ms} ms, picture {i}: together, {} and {}", of(0), of(1));
-                    assert!(*there > 0.93 || now[1].1 < rest[1].1 * 3 / 4, "slim {slim}, {ms} ms, picture {i}: it is sharp already at {way}");
+                    assert!((of(0) - of(1)).abs() < 0.12, "slim {slim}, wave {wave}, {ms} ms, picture {i}: together, {} and {}", of(0), of(1));
+                    assert!(*there > 0.93 || now[1].1 < rest[1].1 * 3 / 4, "slim {slim}, wave {wave}, {ms} ms, picture {i}: it is sharp already at {way}");
                 }
             }
         }
+    }
+}
+
+/// **Coming and going, all of it is there in every picture, its right half as its left** (28 December 2026, the owner: "the right half of the control center pull glitches when you close it, just glitches from not being there to
+/// being there"). Whatever goes on beside the camera meanwhile, whichever edge it has, however it comes and goes, and while the application under it draws its own right half: the black hangs from the glass's upper edge without
+/// a hole; it is the same on both sides; what a word stands in is there from the first picture to the last, and never parts from it and comes again; and nothing of the picture before is left on the glass.
+/// (The slim one was all that was drawn as long as there was any of it: the black round "Building" got as small as the camera with it, and all of it was there again at once, a moment after.)
+#[test]
+fn both_halves_of_it_are_there_in_every_picture() {
+    let _look = worn();
+    let page: Vec<Color> = (0..720 * 1600).map(|i| if i / 720 % 60 < 4 { 0xffb0_b0b0 } else { 0xfff4_f4f4 }).collect();
+    // how deep the black is in every column; and that there is no hole in it
+    let deep = |p: &Phone, what: &str| -> Vec<usize> {
+        (0..720).map(|x| {
+            let d = (0..1600).take_while(|y| p.out[y * 720 + x] >> 24 == 255).count();
+            let under = (d + 3..1600).find(|y| p.out[y * 720 + x] >> 24 == 255);
+            assert!(under.is_none(), "{what}: a hole in column {x} from {d} to {under:?}: {:?}", (d - 3..d + 8).map(|y| (x - 3..x + 4).map(|x| p.out[y * 720 + x] >> 24).collect::<Vec<_>>()).collect::<Vec<_>>());
+            d
+        }).collect()
+    };
+    for (slim, wave) in FORMS {
+        for beside in ["nothing", "a word", "two at once"] {
+            for way in ["touched beside", "thrown up", "Home", "caught", "something in it opened"] {
+                let mut p = Phone::new();
+                (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
+                p.news("front /apps/maps");
+                if beside != "nothing" {
+                    p.say("work", Say::note("Tide Table", "Violet makes it").sign("made").share(40, "Building").opens("/apps/agent"));
+                }
+                if beside == "two at once" {
+                    p.say("agent", Say::word("Thinking", With::Dots).opens("/apps/agent"));
+                }
+                p.run(3.0);
+                p.idles();
+                p.on_glass(&page);
+                let word = deep(&p, "the word");
+                let (mut n, mut was) = (0, 0);
+                let mut look = |p: &mut Phone, what: &str| {
+                    n += 1;
+                    // (not while that is being read, or out of focus: then it is laid a little later)
+                    if n % 3 == 0 && p.p.hazed == 0 {
+                        let to = 0xffc0_c0c0 + n % 7;
+                        p.whole.as_mut().unwrap().drew(Rect::new(360, 200, 720, 700), |px| (200..700).for_each(|y| px[y * 720 + 360..(y + 1) * 720].fill(to)));
+                    }
+                    p.frame();
+                    let what = format!("slim {slim}, wave {wave}, {beside}, {way}, {what} {n}");
+                    let now = deep(p, &what);
+                    if beside != "two at once" {
+                        // (a finger beside the middle has it lean to that side)
+                        let lean = 2.0 * p.e.liquid.cloth.belly().off.abs() + 3.0;
+                        let (l, r) = ((0..360).map(|x| now[x]).sum::<usize>() as f32 / 360.0, (360..720).map(|x| now[x]).sum::<usize>() as f32 / 360.0);
+                        assert!((l - r).abs() < 1.0 + 2.0 * lean, "{what}: {l} at the left, {r} at the right");
+                    }
+                    // (what stands beside the camera is black all the time, as deep as it is there: no column of it gets bare)
+                    let bare = (0..720).filter(|&x| word[x] > 60 && now[x] < 60).count();
+                    // (as it is pulled down what hangs there draws itself together, a little with each picture)
+                    assert!(if p.e.open || p.e.finger_is_down() { bare < was + 90 } else { bare <= was }, "{what}: {bare} columns of what stands beside the camera are bare, after {was}");
+                    was = bare;
+                    assert!(p.whole.as_mut().unwrap().left_over().is_empty(), "{what}: something was left over");
+                    // (painted a part at a time it is what it is painted at once)
+                    let mut all = vec![0; 720 * 1600];
+                    p.p.paint(&p.e, &mut all, Rect::new(0, 0, 720, 1600));
+                    assert!(all == p.out, "{what}: a part of it was not painted");
+                };
+                p.event(TOUCH_DOWN, 184.0, 6.0, 1);
+                for i in 1..=30 {
+                    p.event(TOUCH_MOVE, 184.0, 6.0 + 9.0 * i as f32, 0);
+                    look(&mut p, "pulled");
+                }
+                p.event(TOUCH_UP, 184.0, 276.0, 0);
+                (0..70).for_each(|_| look(&mut p, "opened"));
+                assert!(p.e.open && p.e.stands() == 1.0);
+                match way {
+                    "touched beside" => {
+                        p.event(TOUCH_DOWN, 180.0, 720.0, 0);
+                        look(&mut p, "a finger");
+                        p.event(TOUCH_UP, 180.0, 720.0, 0);
+                    }
+                    "something in it opened" => p.e.close(),
+                    _ => {
+                        // (Home: a finger from the lower edge of the glass)
+                        let y = if way == "Home" { 797.0 } else { 300.0 };
+                        p.event(TOUCH_DOWN, 180.0, y, 0);
+                        for i in 1..=6 {
+                            p.event(TOUCH_MOVE, 180.0, y - 22.0 * i as f32, 0);
+                            look(&mut p, "pushed");
+                        }
+                        p.event(TOUCH_UP, 180.0, y - 132.0, 0);
+                    }
+                }
+                if way == "caught" {
+                    (0..4).for_each(|_| look(&mut p, "goes"));
+                    p.event(TOUCH_DOWN, 120.0, 40.0, 1);
+                    for i in 1..=8 {
+                        p.event(TOUCH_MOVE, 120.0, 40.0 + 6.0 * i as f32, 0);
+                        look(&mut p, "caught");
+                    }
+                    for i in 1..=6 {
+                        p.event(TOUCH_MOVE, 120.0, 88.0 - 14.0 * i as f32, 0);
+                        look(&mut p, "thrown up");
+                    }
+                    p.event(TOUCH_UP, 120.0, 4.0, 0);
+                }
+                (0..110).for_each(|_| look(&mut p, "goes"));
+                assert!(!p.e.open && !p.e.liquid.cloth.on(), "slim {slim}, wave {wave}, {beside}, {way}");
+                assert!(beside == "nothing" || p.e.card.as_ref().is_some_and(|c| c.stands.small()));
+            }
+        }
+    }
+}
+
+/// **There is one measure of focus for all of it** (591 of the canvas; 28 December 2026, the owner: "the edge blur is not needed ... just make at once the variation of that animation"). At any height of the edge, coming and going, by a
+/// hand and thrown, every dot that stands in it is exactly as far out of focus and as light as every other, wherever the edge is: what one sees is the one picture of all of it at that moment. Only along the edge itself there is black, two
+/// points and a half thick, and four points in all of it is there: nothing gets its light with the edge that goes over it.
+#[test]
+fn all_of_it_has_one_focus_wherever_the_edge_is() {
+    let _look = worn();
+    for (slim, wave) in FORMS {
+        let mut p = Phone::new();
+        (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
+        p.run(1.0);
+        p.idles();
+        let (mut seen, mut between) = (0, 0);
+        let mut look = |p: &mut Phone, what: &str| {
+            p.frame();
+            let much = (p.e.stands() * 256.0).round() as u32;
+            let (near, far) = p.p.between();
+            let c = &p.e.liquid.cloth;
+            if much == 0 || !c.on() {
+                return;
+            }
+            between += usize::from(far.is_some());
+            // the one picture
+            let foot = ((p.e.full() * 2.0) as usize).min(1600);
+            let one = |i: usize| {
+                let ch = |c: Color, k: u32| (c >> k & 255) as f32;
+                let (a, (b, k)) = (near.px[i], far.map_or((near.px[i], 0), |(cv, k)| (cv.px.get(i).copied().unwrap_or(near.px[i]), k)));
+                [16, 8, 0].map(|s| (ch(a, s) + (ch(b, s) - ch(a, s)) * k as f32 / 256.0) * much as f32 / 256.0)
+            };
+            let (line, sides) = ({ let mut l = Vec::new(); c.line(&mut l); l }, c.sides());
+            // (beside the camera what goes on stands again as it goes up)
+            for y in (90..foot).step_by(3) {
+                for x in (0..720).step_by(3) {
+                    let (deep, lean) = line[x];
+                    let within = ((deep * 2.0 - y as f32) * lean).min(sides.as_ref().map_or(f32::MAX, |s| s((x as f32 + 0.5) / 2.0)));
+                    let is = p.out[y * 720 + x];
+                    if within > 10.0 {
+                        let (one, is) = (one(y * 720 + x), [16, 8, 0].map(|s| (is >> s & 255) as f32));
+                        assert!(one.iter().zip(&is).all(|(a, b)| (a - b).abs() < 5.0), "slim {slim}, wave {wave}, {what}: at {x}, {y}, {within} within the edge, it is {is:?} and all of it {one:?}");
+                        seen += usize::from(one[0] > 40.0);
+                    } else if (0.0..3.5).contains(&within) {
+                        assert!(is & 255 < 10, "slim {slim}, wave {wave}, {what}: at {x}, {y} the edge is black");
+                    }
+                }
+            }
+        };
+        // (her ring is no part of it: it is as it is; and here it is not there at all)
+        p.e.panel.ring = fp::ring::Ring::new(1);
+        for (hand, thrown) in [(5.0f32, 40), (24.0, 6)] {
+            p.event(TOUCH_DOWN, 210.0, 6.0, 1);
+            for i in 1..=(if hand < 10.0 { 60 } else { 9 }) {
+                p.event(TOUCH_MOVE, 210.0, 6.0 + hand * i as f32, 0);
+                look(&mut p, &format!("{hand} a picture, down {i}"));
+            }
+            p.event(TOUCH_UP, 210.0, 6.0 + hand * if hand < 10.0 { 60.0 } else { 9.0 }, 0);
+            (0..80).for_each(|i| look(&mut p, &format!("{hand} a picture, let go {i}")));
+            assert!(p.e.open && p.e.stands() == 1.0);
+            p.event(TOUCH_DOWN, 180.0, 420.0, 0);
+            for i in 1..=thrown {
+                p.event(TOUCH_MOVE, 180.0, 420.0 - 260.0 * i as f32 / thrown as f32, 0);
+                look(&mut p, &format!("up in {thrown}, {i}"));
+            }
+            p.event(TOUCH_UP, 180.0, 160.0, 0);
+            (0..90).for_each(|i| look(&mut p, &format!("up in {thrown}, let go {i}")));
+            if p.e.open {
+                p.e.close();
+                (0..90).for_each(|i| look(&mut p, &format!("up {i}")));
+            }
+            p.idles();
+        }
+        assert!(seen > 20_000 && between > 40, "{seen} dots in {between} pictures");
+    }
+}
+
+/// **Black over black is black over black** (28 December 2026, the owner: "just leaving it black over black is better, without any edge or something like that, because now it gets a weird grey colour and too much contrast. Maybe slightly off
+/// from the black, just very slightly"). Whatever black comes out of the glass's edges, a page that is black is #060606 all over with it, never at once, and black again when it has gone; nothing runs along the edge; a white one stays
+/// white, but for the shade there is behind some; and what is small, a word at the camera or her drop at the foot, changes nothing of the page. One rule for all of it (runtime/open/toplayer.rs `lighten`), here over the page as the phone puts
+/// it together.
+#[test]
+fn black_over_black_is_hardly_seen() {
+    let _look = worn();
+    let steps = [("The tides", Step::Done), ("The curve", Step::Now)];
+    let pull = |slim: bool, wave: bool| move |p: &mut Phone| {
+        (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
+        p.event(TOUCH_DOWN, 184.0, 6.0, 1);
+        (1..=6).for_each(|i| p.event(TOUCH_MOVE, 184.0, 6.0 + 18.0 * i as f32, 0));
+        p.event(TOUCH_UP, 184.0, 114.0, 0);
+    };
+    type Does = Box<dyn Fn(&mut Phone)>;
+    // what comes, how it goes, and a place beside it on the glass (device pixels)
+    let all: Vec<(&str, Does, Does, (usize, usize))> = vec![
+        ("the hill", Box::new(pull(false, false)), Box::new(|p| p.e.close()), (360, 1200)),
+        ("the slim one", Box::new(pull(true, false)), Box::new(|p| p.e.close()), (20, 400)),
+        ("the wave", Box::new(pull(false, true)), Box::new(|p| p.e.close()), (360, 1200)),
+        ("a message", Box::new(|p| p.say("m", Say::note("Mara", "The rolls are ready").sign("face:Mara"))), Box::new(|p| p.news("say m")), (360, 400)),
+        ("a question", Box::new(|p| p.say("q", Say::ask("Send it?", "To Mara", "Not now", "Send").sign("none"))), Box::new(|p| p.news("say q")), (360, 700)),
+        ("the volume at the side", Box::new(|p| p.news("volume 8 15 key")), Box::new(|_| {}), (300, 416)),
+        ("the volume in its card", Box::new(|p| { p.e.loud_card = true; p.news("volume 8 15 key") }), Box::new(|_| {}), (360, 400)),
+        ("the island", Box::new(move |p| p.tap(130.0, 20.0)), Box::new(|p| p.tap(100.0, 600.0)), (360, 900)),
+        ("at the thumb", Box::new(|p| p.news("thumb")), Box::new(|p| p.news("thumb")), (360, 900)),
+    ];
+    for (what, comes, goes, beside) in &all {
+        for white in [false, true] {
+            let page = vec![if white { 0xffff_ffff } else { 0xff00_0000 }; 720 * 1600];
+            let mut p = Phone::new();
+            p.news("front /apps/maps");
+            if *what == "the island" {
+                p.say("work", Say::note("Tide Table", "Violet makes it").sign("made").share(40, "Building").opens("/apps/agent").steps(&steps));
+            }
+            p.run(3.0);
+            p.idles();
+            p.e.liquid.night = !white;
+            p.on_glass(&page);
+            let at = |p: &Phone, (x, y): (usize, usize)| p.whole.as_ref().unwrap().screen[y * 720 + x] & 255;
+            // (a word at the camera changes nothing, nor does nothing)
+            assert_eq!((at(&p, *beside), at(&p, (4, 1590))), if white { (255, 255) } else { (0, 0) }, "{what}: at rest");
+            comes(&mut p);
+            let (mut was, mut most, mut least) = (at(&p, *beside), 0, 255);
+            for n in 0..260 {
+                if n == 100 {
+                    goes(&mut p);
+                }
+                p.frame();
+                p.e.liquid.night = !white;
+                let now = at(&p, *beside);
+                (most, least) = (most.max(now), least.min(now));
+                assert!(p.whole.as_mut().unwrap().left_over().is_empty(), "{what}, picture {n}");
+                if !white {
+                    assert!(now.abs_diff(was) <= 2 && now <= 6, "{what}, picture {n}: from {was} to {now} at once");
+                    // (all of the page alike)
+                    assert!(now.abs_diff(at(&p, (4, 1590))) <= 1, "{what}, picture {n}: {now} beside it and {} at the glass's foot", at(&p, (4, 1590)));
+                }
+                was = now;
+            }
+            if white {
+                assert!(least >= 204, "{what}: a white page is {least}");
+            } else {
+                assert_eq!(most, 6, "{what}: how light a black page is beside it");
+            }
+            assert!(p.whole.as_ref().unwrap().screen[100 * 720..] == page[100 * 720..], "{what}: and then the page is as it was, to the pixel");
+        }
+    }
+    // a word, and her drop at the foot: nothing of the page is another
+    let page = vec![0xff00_0000; 720 * 1600];
+    let mut p = Phone::new();
+    p.news("front /apps/home");
+    p.news("foot 1");
+    p.e.at_thumb = true;
+    p.on_glass(&page);
+    p.say("agent", Say::word("Listening", With::Voice).opens("/apps/agent"));
+    for n in 0..90 {
+        p.e.liquid.night = true;
+        p.frame();
+        assert!(p.whole.as_ref().unwrap().screen[200 * 720..1300 * 720].iter().all(|c| c & 0xff_ffff == 0), "picture {n}: {}, {} deep", p.said, p.e.liquid.h.value);
     }
 }
 
@@ -4730,6 +5808,505 @@ fn it_goes_with_the_finger() {
     assert!(p.e.resting());
 }
 
+/// **The phone is switched off by a pull and by nothing else** (28 December 2026, the owner: "on the right side I want to add a power off sign. Exactly like apple"). The sign is held; the black goes over all of the glass and one slider stands in
+/// it. A tap on the sign, a slider that is let go of short of its end, one that something else took the finger from, and the key that makes it a restart do nothing; half a minute later, or by the cross, the phone is there again. (These lines go
+/// into a list here. Nothing in this test can switch anything off.)
+#[test]
+fn the_phone_goes_off_by_a_pull_and_by_nothing_else() {
+    let _look = worn();
+    let sign = |slim: bool| panel::plan(slim).corner(1);
+    let begin = |slim: bool, wave: bool| {
+        let mut p = Phone::new();
+        (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
+        p.news("front /apps/maps");
+        p.on_glass(&vec![0xffff_ffff; 720 * 1600]);
+        p.drag((180.0, 8.0), (180.0, 290.0), 0.3, true);
+        p.lift(180.0, 290.0);
+        p.run(1.4);
+        p.did();
+        p
+    };
+    let holds = |p: &mut Phone, slim: bool| {
+        let (x, y) = sign(slim);
+        p.event(TOUCH_DOWN, x, y, 0);
+        p.run(0.8);
+        p.event(TOUCH_UP, x, y, 0);
+        p.run(1.6);
+    };
+    let says = |p: &mut Phone| { let did = p.did(); (did.contains("power off"), did.contains("power reboot")) };
+    let bed = |p: &Phone, x: f32| p.out[(2.0 * 154.0) as usize * 720 + (2.0 * x) as usize] & 255;
+    for (slim, wave) in FORMS {
+        let mut p = begin(slim, wave);
+        // both signs, as far from the two sides as what stands under them; the clock and the charge are Display's and gone
+        let lit = |p: &Phone, x: std::ops::Range<usize>| { let all: Vec<(usize, usize)> = (0..88).flat_map(|y| x.clone().map(move |x| (x, y))).filter(|(x, y)| p.out[y * 720 + x] & 255 > 110).collect(); (all.iter().map(|a| a.0).min().unwrap(), all.iter().map(|a| a.0).max().unwrap(), all.iter().map(|a| a.1).min().unwrap(), all.iter().map(|a| a.1).max().unwrap()) };
+        let plan = panel::plan(slim);
+        let (plus, power) = (lit(&p, 2 * plan.x as usize - 20..300), lit(&p, 420..2 * (plan.x + plan.w) as usize + 20));
+        assert!(plus.0.abs_diff(2 * plan.x as usize) <= 2 && power.1.abs_diff(2 * (plan.x + plan.w) as usize - 1) <= 2, "slim {slim}: {plus:?} {power:?}");
+        assert!((24..=29).contains(&(plus.1 - plus.0 + 1)) && (30..=34).contains(&(power.1 - power.0 + 1)) && (plus.2 + plus.3).abs_diff(88) <= 2, "{plus:?} {power:?}");
+        // touched it only stirs
+        let (x, y) = sign(slim);
+        p.tap(x, y);
+        p.run(1.0);
+        assert!(p.e.open && p.e.power.is_none() && says(&mut p) == (false, false), "a touch does nothing");
+        // held: all black, and one thing to pull
+        holds(&mut p, slim);
+        assert!(p.e.power.is_some() && p.e.liquid.cloth.all() && p.out.iter().all(|c| c >> 24 == 255), "slim {slim}, wave {wave}");
+        assert!(bed(&p, 40.0) == 255 && bed(&p, 320.0) == 0x23 && p.whole.as_mut().unwrap().left_over().is_empty(), "{} {}", bed(&p, 40.0), bed(&p, 320.0));
+        // not to its end, let go of: it goes back
+        for (to, lost) in [(250.0, false), (322.0, true)] {
+            p.event(TOUCH_DOWN, 62.0, 154.0, 0);
+            (1..=20).for_each(|n| { p.event(TOUCH_MOVE, 62.0 + (to - 62.0) * n as f32 / 20.0, 154.0, 0); p.frame() });
+            assert!(bed(&p, to.min(298.0) + 24.0) == 255, "{to}: it is under the finger, {}", bed(&p, to.min(298.0) + 24.0));
+            let t_us = fp::back::touch_time(p.e.begun + std::time::Duration::from_secs_f64(p.t));
+            p.e.touch(&Event { t_us, kind: TOUCH_UP, code: u16::from(lost), x: 2 * to as i32, y: 308, value: 0 }, &p.f.clone());
+            p.run(1.2);
+            assert!(says(&mut p) == (false, false) && bed(&p, 120.0) == 0x23, "let go of at {to}: it is where it was");
+        }
+        // the cross: the black goes up, and what stood in it is not seen again
+        p.tap(262.0, 706.0);
+        for n in 0..90 {
+            p.frame();
+            assert!(p.e.stands() == 0.0 && p.p.ring_at.is_none(), "picture {n}");
+        }
+        assert!(p.e.power.is_none() && p.e.resting() && says(&mut p) == (false, false), "slim {slim}");
+        // (and pulled down again all of it is there)
+        p.drag((180.0, 8.0), (180.0, 290.0), 0.3, true);
+        p.lift(180.0, 290.0);
+        p.run(1.4);
+        assert!(p.e.stands() == 1.0 && p.p.ring_at.is_some());
+    }
+    // nobody wants it
+    let mut p = begin(false, false);
+    holds(&mut p, false);
+    p.run(31.0);
+    assert!(p.e.resting() && p.e.power.is_none() && says(&mut p) == (false, false));
+    // pulled to its end, as what it says it is: once, and after all of it has gone
+    for again in [false, true] {
+        let mut p = begin(false, false);
+        holds(&mut p, false);
+        if again {
+            p.tap(140.0, 706.0);
+            p.run(0.8);
+            assert_eq!(says(&mut p), (false, false), "that key starts nothing");
+        }
+        p.event(TOUCH_DOWN, 62.0, 154.0, 0);
+        (1..=20).for_each(|n| { p.event(TOUCH_MOVE, 62.0 + 262.0 * n as f32 / 20.0, 154.0, 0); p.frame() });
+        p.run(0.5);
+        assert_eq!(says(&mut p), (false, false), "not under the finger yet");
+        p.lift(324.0, 154.0);
+        p.run(0.2);
+        assert_eq!(says(&mut p), (false, false));
+        p.run(1.0);
+        assert_eq!(says(&mut p), (!again, again));
+        assert!(p.out.iter().all(|c| *c == 0xff00_0000), "and nothing is seen any more");
+        // it was refused: the phone is there still, and so is this
+        p.run(9.0);
+        assert!(says(&mut p) == (false, false) && bed(&p, 40.0) == 255 && bed(&p, 200.0) != 255);
+    }
+    // the screen goes off meanwhile: nothing is left of it
+    let mut p = begin(false, false);
+    holds(&mut p, false);
+    p.news("screen off");
+    assert!(p.e.power.is_none() && !p.e.open);
+}
+
+fn count(text: &str, what: &str) -> usize {
+    text.matches(what).count()
+}
+/// The control center is down over a page, with this arrangement in it.
+fn arranged_as(controls: &str, slim: bool, wave: bool) -> Phone {
+    let mut p = Phone::new();
+    (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
+    let mut facts = p.e.facts.clone();
+    facts.controls = controls.into();
+    p.e.told(facts);
+    p.news("front /apps/maps");
+    p.on_glass(&vec![0xffff_ffff; 720 * 1600]);
+    p.drag((180.0, 8.0), (180.0, 290.0), 0.3, true);
+    p.lift(180.0, 290.0);
+    p.run(1.6);
+    p.did();
+    p
+}
+/// The middle of a place while they are arranged.
+fn place(p: &Phone, row: usize, col: usize) -> (f32, f32) {
+    (p.e.plan().column(col) + 28.0, arrange::TOP + 28.0 + row as f32 * arrange::PITCH)
+}
+
+/// **The control center is put together another way** (28 December 2026, the owner: "when you click edit I want to have the option to customize this bar by adding or removing controls from it, exactly like on the iOS control center"). The plus; a minus takes one out and leaves a gap;
+/// a finger carries one, one to one, and what stands where it rests gives way; one more is chosen from all there are; a touch on nothing ends it. Meanwhile nothing is switched. It is written down once, and what stands there then is what a phone shows that starts with it.
+#[test]
+fn it_is_put_together_another_way() {
+    let _look = worn();
+    let written = |p: &Phone| p.e.arrange.layout.write();
+    for (slim, wave) in FORMS {
+        let mut p = arranged_as("", slim, wave);
+        let before = p.out.clone();
+        let (x, y) = p.e.plan().corner(0);
+        p.tap(x, y);
+        p.run(1.4);
+        assert!(p.e.arrange.on() && p.e.arrange.open() == 1.0 && !p.e.moving(), "slim {slim}: it is to be arranged, and all of it rests");
+        // Bluetooth goes, and leaves a gap
+        let (x, y) = place(&p, 0, 1);
+        p.tap(x - 21.5, y - 21.5);
+        p.run(1.0);
+        assert_eq!(written(&p), "w.nd-L-S");
+        // the dark pages into that: under the finger all the way, and the night light gives nothing up for good
+        let (from, to) = (place(&p, 0, 3), place(&p, 0, 1));
+        p.event(TOUCH_DOWN, from.0 + 6.0, from.1 - 4.0, 0);
+        for n in 1..=30 {
+            let at = (from.0 + (to.0 - from.0) * n as f32 / 30.0, from.1);
+            p.event(TOUCH_MOVE, at.0 + 6.0, at.1 - 4.0, 0);
+            p.frame();
+            let has = p.e.arrange.items.iter().find(|i| i.what == 3).map(|i| [i.at[0].value, i.at[1].value]).unwrap();
+            assert!((has[0] - at.0).abs() < 0.51 && (has[1] - at.1).abs() < 0.51, "{has:?} under {at:?}");
+        }
+        p.run(0.5);
+        assert_eq!(written(&p), "wdn-L-S", "what stood on the way is where it was, but for the one that was in the last place it passed");
+        p.lift(to.0 + 6.0, to.1 - 4.0);
+        p.run(1.0);
+        // the light over the keys: they change places
+        let (from, to) = (place(&p, 1, 1), place(&p, 0, 1));
+        p.drag(from, (to.0, to.1 + 6.0), 0.4, false);
+        p.run(0.4);
+        p.lift(to.0, to.1 + 6.0);
+        p.run(1.0);
+        assert_eq!(written(&p), "L-wdn-S");
+        // taken by something else in the middle of it: it goes where it was last
+        p.event(TOUCH_DOWN, place(&p, 2, 1).0, place(&p, 2, 1).1, 0);
+        p.event(TOUCH_MOVE, 190.0, 420.0, 0);
+        p.frame();
+        let t_us = fp::back::touch_time(p.e.begun + std::time::Duration::from_secs_f64(p.t));
+        p.e.touch(&Event { t_us, kind: TOUCH_UP, code: 1, x: 380, y: 840, value: 0 }, &p.f.clone());
+        p.run(1.2);
+        assert!(!p.e.arrange.holds() && !p.e.moving());
+        let was = written(&p);
+        // one more: all there are and are not there yet, and not one that is
+        let y = p.e.liquid.cloth.ring_rests();
+        p.tap(180.0, y);
+        p.run(1.2);
+        assert!(p.e.liquid.cloth.all() && p.e.arrange.seen.value == 1.0 && p.out.iter().all(|c| c >> 24 == 255) && p.whole.as_mut().unwrap().left_over().is_empty());
+        let offers: Vec<_> = p.e.arrange.offers(&p.e.wide()).into_iter().flat_map(|g| g.2).collect();
+        assert_eq!(offers.len(), controls::ALL.len() - 5);
+        assert!(offers.iter().all(|o| p.e.arrange.layout.of(o.what).is_none() && o.at.1 + 56.0 < arrange::BACK.1 - arrange::BACK.2));
+        // (the way back: nothing is another)
+        p.tap(arrange::BACK.0, arrange::BACK.1);
+        p.run(2.2);
+        assert!(p.e.arrange.on() && !p.e.arrange.page && written(&p) == was && !p.e.moving(), "{} {} {} {was} {} {:?}", p.e.arrange.on(), p.e.arrange.page, written(&p), p.e.arrange.moving(), p.e.liquid.cloth.moving());
+        p.tap(180.0, y);
+        p.run(1.2);
+        let silent = offers.iter().find(|o| controls::ALL[o.what].title == "Silent").unwrap();
+        p.tap(silent.at.0, silent.at.1);
+        p.run(2.2);
+        assert!(p.e.arrange.layout.of(silent.what).is_some() && !p.e.liquid.cloth.all() && !p.e.moving(), "slim {slim}: {}", written(&p));
+        let kept = written(&p);
+        let did = p.did();
+        assert!(!["set ", "volume", "brightness", "wifi", "open", "appearance", "warm"].iter().any(|w| did.lines().any(|l| l.starts_with(w))), "nothing was switched, and nothing written yet: {did}");
+        // a touch on nothing: that is it
+        p.tap(330.0, 700.0);
+        p.run(1.6);
+        assert!(p.e.open && !p.e.arrange.is() && !p.e.moving());
+        assert_eq!(count(&p.did(), &format!("set fp.controls {kept}")), 1);
+        let mut q = arranged_as(&kept, slim, wave);
+        let ring = q.e.liquid.cloth.ring();
+        let not_ring = |i: usize| ((i % 720) as f32 / 2.0 - ring.0).hypot((i / 720) as f32 / 2.0 - ring.1) > 28.0;
+        let off = p.out.iter().zip(&q.out).enumerate().filter(|(i, (a, b))| a != b && not_ring(*i)).count();
+        assert_eq!(off, 0, "slim {slim}, wave {wave}: {kept} is what a phone shows that starts with it");
+        assert!(before != p.out);
+        // it does what it is there for
+        let at = q.e.plan().middle(&q.e.arrange.layout.of(silent.what).unwrap());
+        q.tap(at[0], at[1]);
+        q.run(0.6);
+        assert!(q.e.volume.level() == 0.0 && q.did().contains("volume 0") && q.e.open);
+        q.tap(at[0], at[1]);
+        q.run(0.6);
+        assert!(q.e.volume.level() > 0.3, "and as loud as it was: {}", q.e.volume.level());
+    }
+}
+
+/// **A key is one place wide, or two with its name in it**, by the handle at its lower right, and that snaps as a tile's side does on Home: held at each size it gives a little, it has to be pulled out, goes with the finger, and falls into the other one, which is felt; what
+/// stands there gives way in that moment, and is where it was when the finger goes back. At the end of a row it grows to the left, and its right end stands still. A touch is the other size.
+#[test]
+fn a_key_is_as_wide_as_one_or_two() {
+    let _look = worn();
+    let written = |p: &Phone| p.e.arrange.layout.write();
+    let one = |p: &Phone, what: usize| { let i = p.e.arrange.items.iter().find(|i| i.what == what).unwrap(); let (a, b) = p.e.arrange.round_ends(&p.e.plan(), i, i.at.map(|m| m.value)); (a, b) };
+    for (slim, wave) in FORMS {
+        let mut p = arranged_as("", slim, wave);
+        let (x, y) = p.e.plan().corner(0);
+        p.tap(x, y);
+        p.run(1.4);
+        let pitch = p.e.plan().pitch();
+        let handle = |p: &Phone, col: usize| (place(p, 0, col).0 + 24.5, place(p, 0, col).1 + 24.5);
+        let (hx, hy) = handle(&p, 0);
+        p.did();
+        p.event(TOUCH_DOWN, hx, hy, 0);
+        let mut wide = |p: &mut Phone, by: f32| { p.event(TOUCH_MOVE, hx + by, hy, 0); p.run(0.4); let (a, b) = one(p, 0); assert!((a - place(p, 0, 0).0).abs() < 0.01, "its left end stands"); b - a };
+        // held: it gives, and no more
+        let gives = wide(&mut p, 18.0);
+        assert!((1.0..4.0).contains(&gives) && written(&p) == "wbnd-L-S", "slim {slim}: {gives}");
+        // pulled out: it is under the finger, and it is no other size yet
+        let by = wide(&mut p, 34.0);
+        assert!((by - 34.0).abs() < 0.6 && written(&p) == "wbnd-L-S" && !p.did().contains("haptic tick"), "{by}");
+        // near the other size it falls into that, felt once, and the next one gives way
+        let by = wide(&mut p, pitch - 20.0);
+        assert!((by - pitch).abs() < 4.0 && written(&p) == "w+nd-L-S-.b" && count(&p.did(), "haptic tick") == 1, "{by} of {pitch}: {}", written(&p));
+        let by = wide(&mut p, pitch + 200.0);
+        assert!(by > pitch && by < pitch + 10.0, "there is nothing beyond it: {by}");
+        // and back: all of it stands as it stood
+        let by = wide(&mut p, 3.0);
+        assert!(by < 4.0 && written(&p) == "wbnd-L-S", "{by}: {}", written(&p));
+        wide(&mut p, pitch);
+        p.lift(hx + pitch, hy);
+        p.run(1.0);
+        assert!(written(&p) == "w+nd-L-S-.b" && !p.e.moving() && (one(&p, 0).1 - one(&p, 0).0 - pitch).abs() < 0.01);
+        // at the row's end it grows to the left
+        let (ex, ey) = handle(&p, 3);
+        let end = one(&p, 3).1;
+        p.event(TOUCH_DOWN, ex, ey, 0);
+        for n in 1..=24 {
+            p.event(TOUCH_MOVE, ex - pitch * n as f32 / 24.0, ey, 0);
+            p.frame();
+            assert!((one(&p, 3).1 - end).abs() < 0.01, "picture {n}: its right end stands");
+        }
+        p.lift(ex - pitch, ey);
+        for n in 0..60 {
+            p.frame();
+            assert!((one(&p, 3).1 - end).abs() < 0.01, "picture {n} after that");
+        }
+        assert_eq!(written(&p), "w+d+-L-S-.bn");
+        // touched: the other size, and that one again
+        let at = (one(&p, 0).1 + 24.5, hy);
+        p.tap(at.0, at.1);
+        p.run(1.0);
+        assert_eq!(written(&p), "w.d+-L-S-.bn");
+        p.tap(hx, hy);
+        p.run(1.0);
+        let kept = written(&p);
+        assert_eq!(kept, "w+d+-L-S-.bn");
+        p.tap(330.0, 760.0);
+        p.run(1.6);
+        assert_eq!(count(&p.did(), &format!("set fp.controls {kept}")), 1);
+        let q = arranged_as(&kept, slim, wave);
+        let ring = q.e.liquid.cloth.ring();
+        let not_ring = |i: usize| ((i % 720) as f32 / 2.0 - ring.0).hypot((i / 720) as f32 / 2.0 - ring.1) > 28.0;
+        assert_eq!(p.out.iter().zip(&q.out).enumerate().filter(|(i, (a, b))| a != b && not_ring(*i)).count(), 0, "slim {slim}, wave {wave}");
+        // both its places are it
+        let plan = q.e.plan();
+        let [_, y] = plan.middle(&q.e.arrange.layout.of(0).unwrap());
+        assert!((plan.x + 4.0..plan.x + pitch + 52.0).contains(&100.0) && [4.0, 60.0, pitch + 50.0].iter().all(|x| panel::hit(&q.e, plan.x + x, y) == Some(draw::Hit::Switch(0))));
+    }
+}
+
+/// With nothing in it there is the search and her ring; with all there are in it there is room for one that lies there; and what cannot be read is what the phone comes with.
+#[test]
+fn nothing_in_it_and_all_of_it() {
+    let _look = worn();
+    let mut all = controls::Layout::read("-").unwrap();
+    for what in 0..controls::ALL.len() {
+        all = all.with(what).unwrap();
+    }
+    for (slim, wave) in FORMS {
+        let mut p = arranged_as("-", slim, wave);
+        assert_eq!(p.e.liquid.cloth.base(), 90.0);
+        let hits: Vec<_> = (0..800).step_by(6).flat_map(|y| (0..360).step_by(6).map(move |x| (x as f32, y as f32))).filter_map(|(x, y)| panel::hit(&p.e, x, y)).filter(|h| !matches!(h, draw::Hit::Find | draw::Hit::Violet | draw::Hit::More | draw::Hit::Power)).collect();
+        assert!(p.e.stands() == 1.0 && hits.is_empty(), "{} {hits:?}", p.e.stands());
+        // (one is put in again)
+        let (x, y) = p.e.plan().corner(0);
+        p.tap(x, y);
+        p.run(1.2);
+        let y = p.e.liquid.cloth.ring_rests();
+        p.tap(180.0, y);
+        p.run(1.2);
+        let offers: Vec<_> = p.e.arrange.offers(&p.e.wide()).into_iter().flat_map(|g| g.2).collect();
+        assert!(offers.len() == controls::ALL.len() && offers.iter().all(|o| o.at.1 + 55.0 < arrange::BACK.1 - arrange::BACK.2), "all of them on one page: {:?}", offers.last());
+        p.tap(offers[0].at.0, offers[0].at.1);
+        p.run(1.6);
+        assert_eq!(p.e.arrange.layout.all().len(), 1);
+        // all there are
+        let mut p = arranged_as(&all.write(), slim, wave);
+        everything(&mut p);
+        assert!(p.e.shown_tiles() >= 1 && p.e.plan().most >= 1 && p.e.liquid.cloth.first() < 760.0, "{} {}", p.e.shown_tiles(), p.e.liquid.cloth.first());
+        // each is where a finger finds it, and nothing stands on anything
+        let plan = p.e.plan();
+        for (what, at) in p.e.arrange.layout.all() {
+            let [x, y] = plan.middle(at);
+            let hit = panel::hit(&p.e, x, y);
+            let line = controls::ALL[*what].is_line();
+            assert!(if line { matches!(hit, Some(draw::Hit::Slide(_))) } else { hit == Some(draw::Hit::Switch(*what)) }, "{what}: {hit:?}");
+        }
+    }
+    let p = arranged_as("something else", false, false);
+    assert_eq!(p.e.arrange.layout, controls::Layout::default());
+}
+
+/// Whatever the control center has in it goes on as it was when all of it goes up, or the screen goes off, in the middle of it; and what was changed by then is kept.
+#[test]
+fn it_may_be_left_in_the_middle_of_it() {
+    let _look = worn();
+    for off in [false, true] {
+        for carries in [false, true] {
+            let mut p = arranged_as("", false, false);
+            let (x, y) = p.e.plan().corner(0);
+            p.tap(x, y);
+            p.run(1.0);
+            let (x, y) = place(&p, 0, 0);
+            p.tap(x - 21.5, y - 21.5);
+            p.run(0.2);
+            if carries {
+                p.event(TOUCH_DOWN, place(&p, 0, 2).0, place(&p, 0, 2).1, 0);
+                p.event(TOUCH_MOVE, 80.0, 90.0, 0);
+                p.frame();
+            } else {
+                p.tap(180.0, p.e.liquid.cloth.ring_rests());
+                p.run(0.2);
+            }
+            if off { p.news("screen off") } else { p.e.close() }
+            p.frame();
+            let did = p.did();
+            assert!(!p.e.open && count(&did, "set fp.controls ") == 1, "off {off}, carries {carries}: {} {did}", p.e.open);
+            if off { p.news("screen on") }
+            p.run(1.6);
+            assert!(p.e.resting() && !p.e.busy(), "off {off}, carries {carries}");
+            p.drag((180.0, 8.0), (180.0, 290.0), 0.3, true);
+            p.lift(180.0, 290.0);
+            p.run(1.6);
+            assert!(p.e.open && !p.e.arrange.is() && p.e.arrange.layout.of(0).is_none() && p.e.arrange.seen.value == 0.0 && !p.e.moving());
+        }
+    }
+}
+
+/// **The search goes to Home's as one field** (28 December 2026, the owner: "selecting the search bar: that transition is not smooth yet and has some glitches and rigid transitions"). It is there in every picture, sharp, from where it stood to
+/// where Home has its own, and only gets wider; what stood round it only leaves; Home is asked once, and not before the page behind is quite clear (what makes that soft is an old picture of it: the keyboard was seen twice). The black waits for
+/// Home, however long an application takes to go, and is not at the field before that has arrived. If Home never answers it goes up all the same; and whoever wants no movement has it at once.
+#[test]
+fn the_search_goes_to_homes_as_one_field() {
+    let _look = worn();
+    let page = vec![0xffff_ffffu32; 720 * 1600];
+    // the field's row, between its words and its end: from where to where it is, on the black
+    let box_of = |p: &Phone| {
+        let row = &p.out[136 * 720..137 * 720];
+        let is = |c: &Color| (0x12..0x2c).contains(&(c & 255)) && c >> 24 == 255;
+        (row.iter().position(is), row.iter().rposition(is))
+    };
+    // (its first letters, wherever they are by then)
+    let words = |p: &Phone| (116..140).flat_map(|y| (108..230).map(move |x| (x, y))).filter(|(x, y)| p.out[y * 720 + x] & 255 > 0x60).count();
+    for (slim, wave) in FORMS {
+        for (what, answers) in [("Home is in front", Some(2)), ("an application goes first", Some(34)), ("nobody answers", None)] {
+            let when = format!("slim {slim}, wave {wave}, {what}");
+            let mut p = Phone::new();
+            (p.e.liquid.cloth.slim, p.e.liquid.cloth.wave) = (slim, wave);
+            p.news(if what == "Home is in front" { "front /apps/home" } else { "front /apps/maps" });
+            p.news("foot 1");
+            p.on_glass(&page);
+            p.drag((180.0, 8.0), (180.0, 290.0), 0.3, true);
+            p.lift(180.0, 290.0);
+            p.run(1.4);
+            p.did();
+            let begins = box_of(&p);
+            assert_eq!(begins, if slim { (Some(94), Some(625)) } else { (Some(52), Some(667)) }, "{when}: where it stands");
+            p.tap(200.0, FIND);
+            let (mut asked, mut up, mut was, mut rest, mut tip) = (None, None, begins, 1.0f32, p.e.liquid.cloth.tip);
+            for n in 0..150 {
+                if let Some(a) = asked.and_then(|a: usize| answers.map(|w| a + w)).filter(|a| *a == n) {
+                    up = Some(a);
+                    p.news("foot 0");
+                }
+                p.frame();
+                assert!(p.whole.as_mut().unwrap().left_over().is_empty(), "{when}, picture {n}");
+                let fog = p.said.split(' ').nth(11).unwrap() != "0";
+                if p.did().contains("home search") {
+                    assert!(asked.is_none() && !fog && n <= 9, "{when}: Home is asked once, at picture {n}, and nothing of the page is soft");
+                    asked = Some(n);
+                }
+                assert!(asked.is_none() || !fog, "{when}, picture {n}: the page is clear, and stays that");
+                let c = &p.e.liquid.cloth;
+                assert!(c.tip <= tip + 0.6 || !c.on(), "{when}, picture {n}: the black only goes up: {} after {tip}", c.tip);
+                tip = c.tip;
+                assert!(p.e.stands() <= rest + 1e-3, "{when}, picture {n}: what stood round it only leaves");
+                rest = p.e.stands();
+                // as long as there is black over all of it: one field, which only gets wider, by a little in each picture
+                if c.on() && [14.0, 346.0].iter().all(|x| c.at(*x) > 100.0) && (!slim || c.tip > 190.0) {
+                    let is = box_of(&p);
+                    let ((a, b), (c, d)) = ((is.0.expect("a field"), is.1.expect("a field")), (was.0.unwrap(), was.1.unwrap()));
+                    assert!(a <= c && b >= d && c - a <= 7 && b - d <= 7, "{when}, picture {n}: {is:?} after {was:?}");
+                    was = is;
+                }
+                assert!(!c.on() || c.at(56.0).min(c.at(100.0)) < 74.0 || words(&p) > 180, "{when}, picture {n}: its words are there: {}", words(&p));
+                // it has arrived before the edge is at it, or Home's would not lie under it
+                if up.is_some() && !slim && c.on() && c.at(30.0).min(c.at(330.0)) < 97.0 && c.at(180.0) > 97.0 {
+                    let far = p.e.finds.way();
+                    assert!(14.0 * (1.0 - far) < 0.5, "{when}, picture {n}: the edge is at it, and it has {} points to go", 14.0 * (1.0 - far));
+                }
+                if answers.is_some_and(|w| w > 20) && asked.is_some_and(|a| n > a + 20) && up.is_none() {
+                    assert!(c.on() && c.tip > 150.0, "{when}, picture {n}: it waits for Home, {} deep", c.tip);
+                }
+            }
+            assert!(asked.is_some() && p.e.resting() && !p.e.finds.is(), "{when}: and then nothing is left of it");
+            assert!(p.out.iter().all(|c| *c == 0), "{when}");
+        }
+    }
+    let mut p = Phone::new();
+    p.news("front /apps/home");
+    p.drag((180.0, 8.0), (180.0, 290.0), 0.3, true);
+    p.lift(180.0, 290.0);
+    p.run(1.4);
+    p.e.still = true;
+    p.did();
+    p.tap(200.0, FIND);
+    p.frame();
+    assert!(p.did().contains("home search") && !p.e.liquid.cloth.on(), "at once");
+}
+
+/// Pulled on that way, at any moment of it, the field comes back from where it is, and so does all the rest; and then it is what it was, to the pixel. Only touched (who taps twice) it goes on.
+#[test]
+fn the_search_can_be_caught_on_its_way() {
+    let _look = worn();
+    let begin = || {
+        let mut p = Phone::new();
+        p.news("front /apps/home");
+        p.news("foot 1");
+        p.drag((180.0, 8.0), (180.0, 290.0), 0.3, true);
+        p.lift(180.0, 290.0);
+        p.run(2.0);
+        p.did();
+        p
+    };
+    for at in [1, 4, 8, 13, 18] {
+        let mut p = begin();
+        let stood = p.out.clone();
+        p.tap(200.0, FIND);
+        (0..at).for_each(|_| p.frame());
+        p.event(TOUCH_DOWN, 180.0, 90.0, 0);
+        let mut was = p.e.finds.way();
+        // (down to where it stands, by as much as it is higher by now)
+        let far = (p.e.liquid.cloth.first() - p.e.liquid.cloth.tip).max(0.0) + 24.0;
+        for n in 1..=30 {
+            p.event(TOUCH_MOVE, 180.0, 90.0 + far * n as f32 / 30.0, 0);
+            p.frame();
+            let is = p.e.finds.way();
+            assert!((is - was).abs() < 0.16, "pulled at {at}, picture {n}: from {was} to {is}");
+            was = is;
+        }
+        p.lift(180.0, 90.0 + far);
+        p.run(2.0);
+        assert!(p.e.open && !p.e.finds.is(), "pulled at {at}: {} and {}", p.e.open, p.e.finds.way());
+        // (her ring turns)
+        let differ: Vec<_> = (0..720 * 1600).filter(|i| !((540..670).contains(&(i / 720)) && (290..430).contains(&(i % 720))) && p.out[*i] != stood[*i]).map(|i| (i % 720, i / 720, stood[i], p.out[i])).collect();
+        assert!(differ.is_empty(), "pulled at {at}: it is what it was, but for {}: {:x?} to {:?}", differ.len(), &differ[..differ.len().min(5)], differ.last());
+        // a touch alone
+        let mut p = begin();
+        p.tap(200.0, FIND);
+        (0..at).for_each(|_| p.frame());
+        p.tap(200.0, FIND);
+        p.run(0.3);
+        assert_eq!(p.did().matches("home search").count(), 1, "tapped again at {at}");
+        p.news("foot 0");
+        p.run(1.0);
+        assert!(!p.e.open && p.e.resting(), "tapped again at {at}: it goes on");
+    }
+}
+
 /// The search over the keys is Home's own: a touch brings that, and the black goes up round it. A touch beside a line sets nothing; one on it does.
 #[test]
 fn the_search_leads_to_homes_and_a_line_is_set_where_it_is_touched() {
@@ -4743,6 +6320,7 @@ fn the_search_leads_to_homes_and_a_line_is_set_where_it_is_touched() {
     let mut p = Phone::new();
     open(&mut p);
     p.tap(200.0, FIND);
+    p.run(0.2);
     assert!(p.did().contains("home search"));
     p.run(1.4);
     assert!(!p.e.open && p.e.resting());
@@ -4760,10 +6338,10 @@ fn the_search_leads_to_homes_and_a_line_is_set_where_it_is_touched() {
     assert!((p.e.bright.level() - 0.5).abs() < 0.03 && p.e.volume.level() == 1.0, "{} {}", p.e.bright.level(), p.e.volume.level());
     // under a finger it is thick, and thin again
     let tall = |p: &Phone| (0..80).filter(|dy| p.out[((LIGHT - 20.0) * 2.0) as usize * 720 + dy * 720 + ((left + 20.0) * 2.0) as usize] & 0xff > 0x80).count();
-    assert_eq!(tall(&p), 24);
+    assert_eq!(tall(&p), 34);
     p.drag((left + 60.0, LIGHT), (left + 90.0, LIGHT), 0.6, false);
-    assert_eq!(tall(&p), 36);
+    assert!((50..=51).contains(&tall(&p)), "by half, as every line of the phone: {}", tall(&p));
     p.lift(left + 90.0, LIGHT);
     p.run(0.8);
-    assert_eq!(tall(&p), 24);
+    assert_eq!(tall(&p), 34);
 }

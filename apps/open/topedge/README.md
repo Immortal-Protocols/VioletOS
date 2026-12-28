@@ -9,7 +9,12 @@ What the phone has to say runs out of the black of its glass and goes back into 
 | [edge.rs](src/edge.rs) | what it says and when, and what a finger does: no screen and no system in it, so all of it is tested on the Mac |
 | [liquid.rs](src/liquid.rs) | the shape: one field of distances (the glass's edge with its round corners, the body, the drop beside it), its springs, and which pixels of a row it covers |
 | [cloth.rs](src/cloth.rs) | all that is pulled down: a liquid one takes hold of ([belly.rs](../../../system/compositor/belly.rs), the shape and the law of motion of everything that comes out of an edge of the glass), its two stops, how much is seen of what lies in it, and the slim one one can have instead |
+| [find.rs](src/find.rs) | the search on its way from the control center to Home's: one field from the first picture to the last |
+| [power.rs](src/power.rs) | the phone is switched off, or starts again: what stands in the black that went over all of the glass |
+| [controls.rs](src/controls.rs) | what can stand in the control center, what a touch on it does, and where each stands: one setting |
+| [arrange.rs](src/arrange.rs), [gallery.rs](src/gallery.rs) | it is put together another way; the page of all there are |
 | [thumb.rs](src/thumb.rs) | Violet at the thumb, for who has that from the OS Store: a drop at the foot of Home with her ring in it, and what it opens into |
+| [lit.rs](src/lit.rs) | her own light on the black she sits in there, for who has that from the OS Store (`fp.button` = `lit`, 972): laid into the picture of her ring, so at rest it makes no picture more |
 | [card.rs](src/card.rs) | what hangs from it: a word, a message, a question, a work with its steps, the volume; one part in five sizes |
 | [panel.rs](src/panel.rs) | what stands in that: the search, four keys, light and sound, what lies there; Violet's ring under them |
 | [signs.rs](src/signs.rs) | its signs, drawn as shapes by their distance: sharp at any size, half on while a switch turns |
@@ -51,46 +56,60 @@ put away. Only with Violet's "Listening" the talk ends at once, and nothing of i
 
 ## The sliders
 
-They are the toolkit's ([slider.rs](../../lib/violet/src/faceplate/slider.rs)): in what is pulled down light and sound are lines between their sign and their figure (`LINE`), 12 thick, 18 under a finger, 40 apart; how warm
+They are the toolkit's ([slider.rs](../../lib/violet/src/faceplate/slider.rs)): in what is pulled down light and sound are lines between their sign and their figure (`THICK`), 17 thick, half as much again under a finger, 45 apart, all of which is a finger's (28 December: "slightly thicker so they are easier to touch"; the volume beside its keys is slim as its body is, 12 and 18: `LINE`); how warm
 the night light is stands in a box (`CARD`). Each is one soft body with weight (27 December: "I want the brightness and sound slider to have some overshoot and physical to the sliders"):
 
 - The end of the white is where the finger is, one to one. A step of the volume is felt, no closer together than the motor can run down, and either end once.
 - Let go with speed it runs on, by 12 % of its way at the most, and settles (0.34 s, damping 0.72): it passes its place once, by 5 points at the most. Its figure counts along and does not go back with it.
-- Past an end the whole line gets longer, by a rubber band of 10, and thinner by as much; its sign, or its figure, goes along by half. Let go it swings back once (0.38 s, 0.55).
-  The black it stands in never moves with it (but for the volume's own card, under a key that is held at an end).
+- Past an end the whole line stretches, by a rubber band of 14, and gets slimmer with it: 18 under the finger at the end, 12 again a third of the way on, 10 at the most. Its sign and its figure stay where they are. Let go it springs back (0.46 s, 0.50): softly off, past its rest by a twelfth of what it was, a point or less, and softly to it; and it is not thick once more on the way.
+  The control center's black stands still; the volume's own, at the side and in its card, stretches with it.
 
-**A key of the volume moves it as a hand does** (27 December, late: "when holding the volume slider I don't like that it has no overshoot, it doesn't grow smoothly but in increments, no nice feel to it"). One press pushes the end by a step
-of the fifteen: it passes that once, by 4 points at the most, and the line is 15 thick for the moment. Held, from 0.28 s on, the line is 18 thick and its end runs on evenly, from half of the way in a second to all of it in 0.6 s
-(`Slider::key_runs`; the same law is the audio service's, which gets louder with it: [keys.rs](../../../services/audio/keys.rs)); its figure counts along. Let go, it passes where it stops by its own speed, 8 points at the most, and
-springs back once (0.50 s, 0.55). At its loudest, or silent, the line gives to the key as it does to a finger, and swings back once as that is let go of. The runtime says which key is down and for how long
-(`volume 9 15 key up 312`), with every picture as long as one is; is that lost, the line stands after 20 s. A press is felt, and the end once; nothing while it runs.
+**A key of the volume moves it as a hand does.** One press sends the end on by a step of the fifteen, from where it is and as fast as it goes, in one soft movement of a quarter of a second that passes nothing (`PRESS`); the next press takes
+that up. The line gets no thicker for it (28 December: "when clicking it, it jumps unsmoothly": each press had pushed two thirds of the step into one picture, and blown the line up by a quarter). Held, from 0.28 s on, its end runs on evenly,
+from half of the way in a second to all of it in 0.6 s (`Slider::key_runs`; the same law is the audio service's, which gets louder with it: [keys.rs](../../../services/audio/keys.rs)); its figure counts along. Let go, it passes where it stops
+by its own speed, 4 points at the most, and springs back once. The runtime says which key is down and for how long (`volume 9 15 key up 312`), with every picture as long as one is; is that lost, the line stands after 20 s. A press is felt, and
+the end once; nothing while it runs. What a finger set comes back as news, late and one by one: that moves nothing (`Edge::loud`).
+
+**At its loudest and at nothing it stretches, and is never larger** (28 December: "it needs to extend and get slimmer"): longer at the end that is pulled, its other end where it is, and clearly slimmer than at rest,
+beside its keys (there the black by the same share), in its card and in the control center. Under a finger by up to 13 points, with a rubber band, and 10 thick then; for a key that is pressed there by a third of that, and 11.
+**As long as a key is held** both are drawn along (`KEY_DRAWS`; 28 December: "when you keep the button pressed the slider should get slightly slimmer and overshoot more, like on the iPhone, smooth spring back"): 4 points longer the way it goes and 11 thick
+wherever its end is, 9 to 10 longer and 9.5 thick at its loudest and at nothing. It stands there as long as it is held, and springs back.
 
 **The volume's keys** bring a low card with that same line in it (27 December: "new version for that since we now have the new design for that also in control center"): 236 wide and 90 deep, 20 from what stands in it to its
 sides, to its foot and to the camera over it (`liquid::SLIDER`, `card::ROW_OF_SOUND`). It is there in 0.28 s, its sides ahead of its depth (`Liquid::quickly`), and the end of the white is still on its way then; it stays as long as a key is
-down, and goes 1.2 s after that. Held at an end the card gives with its line, by a third of that (`Liquid::leans`). Silent, the waves of the speaker close and it is crossed out, one stroke after the other (`Edge::silent`, signs.rs `mute`); in the control center too.
+down, and goes 1.2 s after that. At an end the card stretches with its line (`Liquid::leans`). Over the last of the line's way the sign goes over into silence with its end: the waves draw back into the speaker, there is nothing beside it for a moment, and then the x is drawn, one stroke and then the other (`Edge::silent`, signs.rs `mute`); in the control center too. Beside its keys (beside.rs), as the phone comes, the line stands alone, with 21 of black on all four sides.
 `TOPEDGE_CHOICE=DIR` draws a calmer one beside it that nobody built: in the line of the time, the speaker left of the camera and the line right of it.
 
 ## What it stands on
 
-It is black over every page, as the glass is. Over a dark one (`top ground`, under 56 of 255) a line of one pixel runs along its edge. It asks again when another app comes in front of what stands there, and when the page under the control center has turned dark or light.
+It is black over every page, as the glass is. On a dark one nothing runs along its edge (a line of one pixel did until 28 December). Whether a page is dark (`top ground`, under 56 of 255) it asks for the milk and the shade behind, and again when another app comes in front of what stands there, and when the page under the control center has turned dark or light.
 
 What stands on it is lighter by the one scale of the whole system (`faceplate::dark`): #171717 a box, #232323 a key, #303030 one that is pressed. A key answers the finger as every key does (`faceplate::touch`), and words come one by one (`faceplate::words`).
 
 ## The control center
 
-A search, four keys (Wi-Fi, Bluetooth, night light, dark pages), light and sound, and under them what goes on and what was said, five at the most. The room in all of it goes by the sheet for the whole system
-(docs/design/os-store/v22.md, "Containers"): 26 to its sides; the search and the keys 20 apart, the signs of light and sound 16, and 30 and 32 between those groups; whatever can be touched has 52 by 52 for a finger.
+A search, four keys (Wi-Fi, Bluetooth, night light, dark pages), light and sound, as the phone comes, and under them what goes on and what was said, five at the most. The room in all of it goes by the sheet for the whole system
+(docs/design/os-store/v22.md, "Containers"): 26 to its sides; the search and the keys 20 apart, the signs of light and sound 21, and 32 between those groups; whatever can be touched has 52 by 52 for a finger.
+In its upper corners, where the time and the charge stand while it is up, stand a plus and a power sign, as light as those, with no key round them; a finger has the whole corner. The power sign is held ([power.rs](src/power.rs)):
+the black goes on over all of the glass, and in it stands one slider, "Slide to power off", with Restart and a cross at the foot. Restart starts nothing: it makes of that slider the one that starts the phone again. Only pulled to its end and let go of
+there it does what it says (`power off`, `power reboot`, which the system lets this edge do and no other application that is not in front).
+**It is put together as one likes it** (28 December: "when you click edit I want to have the option to customize this bar by adding or removing controls from it"; [arrange.rs](src/arrange.rs)). The plus: the search, the two signs and what lies there go, all that
+stands there moves up and gets 8 % larger, each with a minus at its upper left; a place where nothing stands is a pale round, and where her ring is "Add a control" stands. A minus takes one out where it is and leaves a gap. A key is one place wide, or two with its name in it: by the handle at its lower right, which
+snaps as the side of a tile does on Home, or is touched. A finger takes one at once and
+carries it, one to one; where it rests for 0.16 s what stands there gives way, always from how it was when it was taken, and nobody moves who need not. "Add a control" is a page of its own in the same black ([gallery.rs](src/gallery.rs)): all there are and
+are not there yet, by groups; one that is touched grows in the first free place. A touch on nothing ends it. Meanwhile nothing is switched, and only its end is written down: `fp.controls`, one word ([controls.rs](src/controls.rs) says how, and what each of
+them does). Four places in a row and six rows at the most; the light and the sound take a row each; in use a row with nothing in it is none, and there is room for as many of the things that lie there as are left (one always).
 Its lower edge is a calm wide hill, 54 deep, with the page's round corners beside it (437), and in that lies Violet's ring: 34 across, 27 under the
 last row and 18 over the edge. The page's edge is 26 from what stands there, all along it, as the glass's sides are. Touched, thrown down or pulled on, all of it is hers: the black goes on over the glass, what
 stood in it and the small ring go out, and the agent's talking page opens under it and listens (`set ui.agent talk`, then `open /apps/agent`; `pair` without a Mac). Once all of
 the glass is black and the page is in front it comes out of the black in 0.4 s, its large ring where that stands: nothing travels there, and there are never two rings. The search is Home's own
-(`home search`): Home comes to the front if it is not there, the black goes up, and its field stands where this one stood. The moon, held, grows into the slider for how warm the night is. There is no
+(`home search`), and its field goes there as one: touched, it goes to where Home has its field, everything else gives way, Home opens its search under the black and says so (`foot 0`), and the black's edge uncovers the one over the other, to the pixel ([find.rs](src/find.rs)). The moon, held, grows into the slider for how warm the night is. There is no
 clock in it: the time stands beside the camera again as soon as it is pushed up.
 
 **It lies still, and comes into focus all at once** (591). The search, the keys and the lines are in the black from the first moment on, each in its place, and none of them ever
-moves. With how far it is pulled all of it together gets clear: 14 points out of focus and dark at a quarter of the way, sharp and with all its light at 85 % of it (`Cloth::clear`), and it goes the way it came. Nothing of it is ever
-cut by the edge (`draw::Rim`). **Violet's ring is never out of focus and never pale**: the edge uncovers it as it is. The page behind goes out of focus in the same measure, and nothing anywhere gets dark. The four pictures it is drawn from,
-sharp and out of focus by 2.5, 6.5 and 14 points, are made ahead (main.rs `calm`), and each picture lies between two of them. (27 December, of 590, where only what the edge had just left was out of focus: "seems like the
+moves. With how far it is pulled all of it together gets clear: out of focus and dark at a third of the way, sharp and with all its light at 92 % of it (`Cloth::clear`), and it goes the way it came. Along the edge there is a clean line of
+black, 2.5 thick, and right behind it everything is as clear as anywhere else (`draw::Rim`, `CLEAN`; `all_of_it_has_one_focus_wherever_the_edge_is`): it got its light over ten points from the edge on, which looked like a blur that ran along with that (28 December). **Violet's ring is never out of focus and never pale**: the edge uncovers it as it is. The page behind goes out of focus in the same measure, and nothing anywhere gets dark. The four pictures it is drawn from,
+sharp and out of focus by 2.5, 6 and 11 points, are made ahead (main.rs `calm`), and each picture lies between two of them. (27 December, of 590, where only what the edge had just left was out of focus: "seems like the
 agent button is in blur, not what I want, but 591 and 590 is good, probably 591 best". In the night before: "I don't think we need the black shadow when scrolling the control center down". And before that it all hung on the edge and came
 down with it, and the ring rode in the head, over the keys: "still feels very fast and hectic".)
 
@@ -109,7 +128,8 @@ application that is swiped up goes on the same liquid ([curtain.rs](../../../run
 - Let go on its way to the keys its head and its shoulders go to their places, each on a `Glide` of its own, and the tongue is what lies between them.
 - By itself it goes on `belly::Glide`: its place, its speed and its push go on without a break, so it sets off as softly as it arrives and never
   swings. Upwards it is aimed past the edge, so that nothing creeps along the glass at the end.
-- What hung at the edge before (a message, a word) has drawn itself together into the drop by then, and is part of the same field.
+- What hung at the edge before (a message, a word) has drawn itself together into the drop by then, and is part of the same field. As it goes up again the black of what goes on is there under it from the first picture
+  on, with the slim one too (`both_halves_of_it_are_there_in_every_picture`).
 - With each of its frames the runtime lays the page under it again, and an application draws straight into the page that is read: what it draws all
   the time is laid as it was last whole ([stage.rs](../../../runtime/open/stage.rs) `Parts`). On a phone that takes its time a piece of the page was
   missing for a picture.
@@ -123,6 +143,8 @@ open from side to side there too. (For a day there was a card, 8 from the glass 
 Pulled on to Violet the slim one comes down as a page does (792). Within the first third of the way its sides go out to the glass's, and its lower end gets straight, with the glass's own round corners; under the hand that goes hangs a low
 soft tongue, 20 deep at the most and 256 wide, with her ring in it, which sinks as the hand holds still or lets go. Up again it is the same backwards (`pulled_on_it_comes_down_as_a_page`). Its belly had become as wide as the glass: "I
 don't like the big arch, it doesn't look neat and smooth", 27 December, late.
+
+**The wave** (436, `fp.control` = `wave`, from the OS Store): the hill's control center in all things but its lower edge, which is one wave as wide as the glass, 58 high, level at both sides, without the page's round corners (`cloth::Wave`).
 
 (Until version 15 it was a straight line with a bell in it, on four springs, and the ring on a fifth: "fast, rigid, too point".)
 
@@ -191,9 +213,15 @@ What stands in the line of the time steps aside before the black is there, or st
 
 ## A word left, its sign right
 
-Beside the camera a word keeps to the left end and its sign to the right one, 18 from the camera, a word 22 from its end and a sign 15 (half and a third of what it stands in), never both on one side (554 to 556; "Copied" with a check beside it: "makes no sense to have both
+**From one word to the next** is one movement of half a second: the old one goes out of focus where it stands, the new one gets clear once next to nothing of it is left, and the black goes to its new width all the while, her sign with it (`NEXT_COMES`,
+`LAST_GOES`, `her::GOES`; 28 December: "this is good, but the transition can take a bit more time and therefore be smoother").
+
+Beside the camera a word keeps to the left end and its sign to the right one, both 16 from their end and at least that from the camera (`what_stands_beside_the_camera_is_in_balance` measures it on the glass), never both on one side (554 to 556; "Copied" with a check beside it: "makes no sense to have both
 on one side"). Of a word of Violet's the sign is her ring, 18.5 across, in what she does; how far her work is stands in the word's place. Without a word (a timer, the charge, what plays) the sign stands left and the figure
 right. `card::holds` says it for everything that is said. That it charges is a bolt and a figure, once; touched it goes ("the small one with the lightning bolt is enough").
+
+**What is being built opens from there** (isle.rs, 901): the same black goes on to the card every message and question stands in (`card::CARD`: 304 wide, 28 of the page at both sides, one shoulder and one corner for all), with the steps under
+the word and her ring at the end of its row; touched the ring leads to her page. Its sign is her ring, which closes as far as the work is; a flower that grows, or a blossom that opens, is there only for whoever has it from the OS Store (`made::flower`): as far as the work is, or the whole film again and again where nobody says how far that is.
 
 Something that is tried (`Say::tries`, 557) has its name left and Keep right, white, for it is a key: touched, a check is drawn in its place (`Edge::keeps`). A touch on the name asks "Keep Slim?" as every question is asked. The word "Trying" is
 nowhere ("just saying trying makes no sense", 27 December).

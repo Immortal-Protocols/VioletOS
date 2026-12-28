@@ -1,16 +1,21 @@
 //! The volume where its keys are (791 of the canvas, "is good", the owner, 28 December 2026): as one of them goes down a black body comes out of the glass's right edge beside them, in it an upright white line, louder upwards, and
-//! the speaker under that. It goes back into the edge a moment after the key was let go of. What stands at the camera stays there. (Until then it came down out of the camera in a card, 790: that is had from the OS Store now,
+//! nothing else ("remove the icon, just have the line there, and have equal top bottom padding for the bar", the owner, 28 December): there is as much black over it and under it as beside it. It goes back into the edge a moment after the key was let go of. What stands at the camera stays there. (Until then it came down out of the camera in a card, 790: that is had from the OS Store now,
 //! `fp.volume` = `card`; card.rs.)
 //!
-//! **The line is the one of the control center stood upright** (slider.rs, `LINE`): it runs on evenly under a key that is held, gets thicker, passes its place as that is let go of and comes back, and gives at its ends; and the body
-//! gives with it, in the same direction. It is drawn lying, as it is everywhere, and laid down turned: so there is one line and not two. A finger can take it, too.
+//! **Black and line are one thing.** The line stands in the middle of the black with the same room on every side, from the first moment it comes out of the edge: short and a little thick at first, then as long and slim as it is. A key
+//! moves only what is white in it, in one soft movement (slider.rs, `PRESS`), and never the black. **At its loudest and at nothing, pulled on, both stretch along the glass**: longer at that end, while the other end stays where it is, and
+//! clearly slimmer, the line from 18 under the finger to 10 and the black by the same share; under a finger by 13 points, for a key that is pressed there again by a third of that, for one that is held by 9 to 10; and
+//! one that is held draws them along wherever the white is, by 4 points. Let go they spring back, a point past their rest. (28 December, the owner: "when clicking it, it jumps
+//! unsmoothly ... on the overshoot, instead of like on the iPhone it overshoots and gets larger, which doesn't make sense: it needs to extend and get slimmer".)
+//!
+//! The line is the one of the control center stood upright (slider.rs, `LINE`): it is drawn lying, as it is everywhere, and laid down turned, so there is one line and not two. A finger can take it, too.
 //!
 //! Its shape is the liquid of the branches (violet::faceplate::branch), as at the thumb; `lay` puts one of those with what stands in it into the edge's picture.
-use crate::{draw::BLACK, signs};
+use crate::draw::BLACK;
 use violet::{
     faceplate::{
         branch::{Cover, Liquid, Part, Side, CELL},
-        dark, focus,
+        dark,
         slider::{self, Slider},
         spring::{spring, Motion},
         tokens::Spring,
@@ -19,29 +24,23 @@ use violet::{
     Canvas, Color, Rect,
 };
 
-/// How long the line is, where its upper end stands and its middle (points), and how high the sign's middle stands under its lower end.
+/// How long the line is, where its upper end stands and its middle (points): the body's own.
 pub const LONG: f32 = 132.0;
 const TOP: f32 = 142.0;
-const MIDDLE: f32 = 333.0;
-const SIGN_UNDER: f32 = 12.0;
-const SIGN: f32 = 24.0;
 /// The body: how far it comes out of the edge, how high it is, and as high as what it comes from; its middle; its corner, and how softly it runs into the edge at the most.
 const DEEP: f32 = 54.0;
-const HIGH: (f32, f32) = (70.0, LONG + 76.0);
-const MID: f32 = TOP + 0.5 * (LONG + 36.0);
+/// So much black there is round the line, on every side: what its two sides have.
+pub const ROUND_IT: f32 = 0.5 * (DEEP - slider::LINE.h);
+const HIGH: (f32, f32) = (118.0, LONG + 2.0 * ROUND_IT);
+const MID: f32 = TOP + 0.5 * LONG;
 const ROUND: f32 = 33.0;
 const RUNS: f32 = 30.0;
-/// It gives by this share of what the line does at an end, and moves that way.
-const GIVES: f32 = 0.3;
+/// As long as it is short the line in it is thicker: by this power of how much shorter it is.
+const THICKER: f32 = 0.6;
 /// It comes out and gets as high as it is; it goes back (aimed past the edge, so that nothing of it creeps along there).
 const COMES: [Spring; 2] = [spring(0.32, 0.92), spring(0.34, 0.92)];
 const GOES: [Spring; 2] = [spring(0.40, 1.0), spring(0.46, 1.0)];
 const PAST: f32 = 6.0;
-/// What stands in it gets clear once there is room for it, from so far out of focus (points), and goes sooner than the black.
-const CLEARS: Spring = spring(0.20, 1.0);
-const LEAVES: Spring = spring(0.14, 1.0);
-const ROOM_FOR_IT: f32 = HIGH.1 - 50.0;
-const OUT_OF_FOCUS: f32 = 6.0;
 /// The picture of what stands in it: where it begins and how large it is (points).
 const AT: (f32, f32) = (302.0, 116.0);
 const SIZE: (f32, f32) = (58.0, 200.0);
@@ -49,7 +48,6 @@ const SIZE: (f32, f32) = (58.0, 200.0);
 pub struct Beside {
     deep: Motion,
     high: Motion,
-    clear: Motion,
     comes: bool,
     /// It moved in the last step.
     moved: bool,
@@ -58,7 +56,7 @@ pub struct Beside {
 }
 impl Default for Beside {
     fn default() -> Self {
-        Beside { deep: Motion::at(0.0), high: Motion::at(HIGH.0), clear: Motion::at(0.0), comes: false, moved: false, until: None }
+        Beside { deep: Motion::at(0.0), high: Motion::at(HIGH.0), comes: false, moved: false, until: None }
     }
 }
 
@@ -71,8 +69,12 @@ impl Beside {
     pub fn is(&self) -> bool {
         self.comes || self.deep.value > 0.0
     }
+    /// How much of its way out it is.
+    pub fn out(&self) -> f32 {
+        (self.deep.value / DEEP).clamp(0.0, 1.0)
+    }
     pub fn moving(&self) -> bool {
-        self.deep.moving() || self.high.moving() || self.clear.moving()
+        self.deep.moving() || self.high.moving()
     }
     /// It is another picture than one frame ago: on its way, or just come to rest.
     pub fn changed(&self) -> bool {
@@ -81,7 +83,7 @@ impl Beside {
     pub fn come(&mut self, still: bool) {
         self.comes = true;
         if still {
-            (self.deep.set(DEEP), self.high.set(HIGH.1), self.clear.set(1.0));
+            (self.deep.set(DEEP), self.high.set(HIGH.1));
         }
     }
     pub fn go(&mut self, still: bool) {
@@ -94,14 +96,12 @@ impl Beside {
         if !self.is() {
             return;
         }
-        let ([deep, high], clear) = if self.comes { (COMES, CLEARS) } else { (GOES, LEAVES) };
+        let [deep, high] = if self.comes { COMES } else { GOES };
         self.deep.aim(if self.comes { DEEP } else { -PAST });
         self.high.aim(if self.comes { HIGH.1 } else { HIGH.0 });
-        self.clear.aim(if self.comes && self.high.value > ROOM_FOR_IT { 1.0 } else if self.comes { self.clear.value } else { 0.0 });
         self.moved = self.moving();
         self.deep.step(dt, &deep, 0.02);
         self.high.step(dt, &high, 0.02);
-        self.clear.step(dt, &clear, 0.003);
         if !self.comes && self.deep.value <= 0.0 {
             *self = Beside::default();
         }
@@ -119,12 +119,27 @@ impl Beside {
         [360.0 - DEEP - 10.0, MID - 0.5 * HIGH.1 - 6.0, 360.0, MID + 0.5 * HIGH.1 + 6.0].map(|v| (v * SCALE) as i32)
     }
 
-    /// How far out it is, how high and where its middle is, with what it gives.
+    /// How far out it is, how high, and where its middle is: stretched it is longer at the end that is pulled, and as much slimmer as the line in it (`Slider::slim`).
     fn body(&self, s: &Slider) -> (f32, f32, f32) {
-        // (to a key all of it gives, to a finger only the line)
-        let a = GIVES * s.gives_to_a_key();
-        let up = if s.beside()[0] < 0.0 { 1.0 } else { -1.0 };
-        (self.deep.value + 0.6 * a, self.high.value + 1.6 * a, MID + 0.8 * a * up)
+        let [down, up] = s.stretch();
+        let high = self.high.value + down + up;
+        (self.deep.value * s.slim(), high, MID + 0.5 * (down - up))
+    }
+    /// How far out and how high it is (for a test).
+    #[cfg(test)]
+    pub fn size(&self, s: &Slider) -> (f32, f32) {
+        let (deep, high, _) = self.body(s);
+        (deep, high)
+    }
+    /// The line in it (points): its middle across, how thick it is, and from where to where it goes.
+    fn line(&self, s: &Slider) -> (f32, f32, [f32; 2]) {
+        let (deep, high, mid) = self.body(s);
+        let ([down, up], long) = (s.stretch(), high - 2.0 * ROUND_IT);
+        let own = long - down - up;
+        // (the line of the control center, whatever that looks like at the moment, is as thick here)
+        let thick = (slider::LINE.h * s.slim() + slider::LINE.thicker() * s.thick()) * (LONG / own.max(1.0)).max(1.0).powf(THICKER);
+        // (as far from the black's left side as from the glass)
+        (360.0 - deep + 0.5 * DEEP * s.slim(), thick, [mid - 0.5 * long, mid + 0.5 * long])
     }
     fn liquid(&self, s: &Slider) -> Liquid {
         let (deep, high, mid) = self.body(s);
@@ -148,49 +163,41 @@ impl Beside {
     pub fn picture() -> Canvas {
         Canvas::new((SIZE.0 * SCALE) as usize, (SIZE.1 * SCALE) as usize)
     }
-    /// What stands in it: the line and the speaker, crossed out by as much as it is `silent`.
-    pub fn draw(&self, cv: &mut Canvas, f: &violet::faceplate::Typography, s: &Slider, silent: f32) {
-        let (all, much) = (cv.bounds(), self.clear.value.clamp(0.0, 1.0));
-        cv.fill(all, BLACK);
-        if much < 0.004 {
+    /// What stands in it: the line.
+    pub fn draw(&self, cv: &mut Canvas, f: &violet::faceplate::Typography, s: &Slider) {
+        cv.fill(cv.bounds(), BLACK);
+        if !self.is() {
             return;
         }
-        // the line, lying: from its quiet end on, with room at both for what it gives
-        const FREE: f32 = 14.0;
-        let mut lies = Canvas::new(((LONG + 2.0 * FREE) * SCALE) as usize, (24.0 * SCALE) as usize);
+        // the line, lying: from its quiet end on, in a picture that lies on whole pixels
+        let (across, thick, [top, foot]) = self.line(s);
+        let (x0, y1) = (((across - 0.5 * thick) * SCALE).floor() - 1.0, (foot * SCALE).ceil() + 1.0);
+        let (wide, high) = ((((foot - top) * SCALE).ceil() + 4.0) as usize, ((thick * SCALE).ceil() + 4.0) as usize);
+        let mut lies = Canvas::new(wide, high);
         lies.fill(lies.bounds(), BLACK);
-        let mut line = s.clone();
-        line.stands(slider::LINE, LONG);
         let tones = slider::Tones { empty: dark::KEY, full: dark::WHITE, ink: dark::WHITE, soft: dark::WHITE, on: BLACK, grip: dark::WHITE };
-        line.draw(&mut lies, f, FREE, 12.0 - 0.5 * slider::LINE.h, &tones, slider::Head::Nothing, "");
-        let below = -line.beside()[0];
-        focus::soft(cv, all, if much > 0.985 { 0.0 } else { OUT_OF_FOCUS * (1.0 - much) }, much, dark::WHITE, |own, dx, dy| {
-            let d = |v: f32| (v * SCALE).round() as i32;
-            let (left, foot) = (d(MIDDLE - AT.0 - 12.0) + dx, d(TOP + LONG + FREE - AT.1) + dy);
-            for (v, row) in lies.px.chunks_exact(lies.w).enumerate() {
-                for (u, c) in row.iter().enumerate().filter(|(_, c)| **c != BLACK) {
-                    let (x, y) = (left + v as i32, foot - 1 - u as i32);
-                    if x >= 0 && y >= 0 && (x as usize) < own.w && (y as usize) < own.h {
-                        own.px[y as usize * own.w + x as usize] = *c;
-                    }
+        s.draw_in(&mut lies, f, [y1 - foot * SCALE, (across - 0.5 * thick) * SCALE - x0, y1 - top * SCALE, (across + 0.5 * thick) * SCALE - x0], &tones);
+        let (left, under) = (x0 as i32 - (AT.0 * SCALE) as i32, y1 as i32 - (AT.1 * SCALE) as i32);
+        for (v, row) in lies.px.chunks_exact(wide).enumerate() {
+            for (u, c) in row.iter().enumerate().filter(|(_, c)| **c != BLACK) {
+                let (x, y) = (left + v as i32, under - 1 - u as i32);
+                if x >= 0 && y >= 0 && (x as usize) < cv.w && (y as usize) < cv.h {
+                    cv.px[y as usize * cv.w + x as usize] = *c;
                 }
             }
-            let (x, y) = (MIDDLE - AT.0 - 0.5 * SIGN, TOP + LONG + SIGN_UNDER - 0.5 * SIGN - AT.1 + below);
-            signs::draw(own, "mute", x + dx as f32 / SCALE, y + dy as f32 / SCALE, SIGN, 1.8, dark::WORDS, silent);
-        });
+        }
     }
-    /// It lies over whatever is in the edge's picture, within `r`. `line`: how light a fine line along its edge is, over a dark page.
-    pub fn lay(&self, cv: &Canvas, s: &Slider, out: &mut [Color], r: Rect, line: f32) {
+    /// It lies over whatever is in the edge's picture, within `r`.
+    pub fn lay(&self, cv: &Canvas, s: &Slider, out: &mut [Color], r: Rect) {
         let r = r.intersect(self.takes(s));
         if !r.is_empty() {
-            lay(&mut self.liquid(s), cv, ((AT.0 * SCALE) as i32, (AT.1 * SCALE) as i32), out, r, line);
+            lay(&self.liquid(s), cv, ((AT.0 * SCALE) as i32, (AT.1 * SCALE) as i32), out, r);
         }
     }
 }
 
-/// A body of liquid with a picture in it, whose left upper corner is at `from` (device pixels; beside the picture it is black), over whatever is in the edge's picture (premultiplied), within `r`. `line`: how light a fine line
-/// along its edge is, over a dark page.
-pub fn lay(l: &mut Liquid, cv: &Canvas, from: (i32, i32), out: &mut [Color], r: Rect, line: f32) {
+/// A body of liquid with a picture in it, whose left upper corner is at `from` (device pixels; beside the picture it is black), over whatever is in the edge's picture (premultiplied), within `r`.
+pub fn lay(l: &Liquid, cv: &Canvas, from: (i32, i32), out: &mut [Color], r: Rect) {
     let on = Rect::new(from.0, from.1, from.0 + cv.w as i32, from.1 + cv.h as i32);
     let part = |c: Color, a: u32| {
         let rb = ((c & 0x00ff_00ff) * a + 0x0080_0080 >> 8) & 0x00ff_00ff;
@@ -223,46 +230,30 @@ pub fn lay(l: &mut Liquid, cv: &Canvas, from: (i32, i32), out: &mut [Color], r: 
             to[(p - a) as usize..(q - a) as usize].copy_from_slice(&cv.px[row + (p - on.x0) as usize..row + (q - on.x0) as usize]);
         }
     };
-    let mut run = |l: &Liquid, own: Option<Color>| {
-        let mut row: Option<[i32; 3]> = None;
-        l.cells(r, |x, y, cover| {
-            if let (Cover::All, None) = (&cover, own) {
-                match &mut row {
-                    Some([at, _, x1]) if *at == y && *x1 == x => *x1 += CELL,
-                    _ => row.replace([y, x, x + CELL]).into_iter().for_each(|full| deep(out, full)),
-                }
-                return;
+    let mut row: Option<[i32; 3]> = None;
+    l.cells(r, |x, y, cover| {
+        let Cover::Some(mask) = cover else {
+            match &mut row {
+                Some([at, _, x1]) if *at == y && *x1 == x => *x1 += CELL,
+                _ => row.replace([y, x, x + CELL]).into_iter().for_each(|full| deep(out, full)),
             }
-            for j in 0..CELL {
-                let py = y + j;
-                if py < r.y0 || py >= r.y1 {
+            return;
+        };
+        for j in 0..CELL {
+            let py = y + j;
+            if py < r.y0 || py >= r.y1 {
+                continue;
+            }
+            for i in 0..CELL {
+                let (px, a) = (x + i, u32::from(mask[(j * CELL + i) as usize]));
+                if px < r.x0 || px >= r.x1 || a == 0 {
                     continue;
                 }
-                for i in 0..CELL {
-                    let px = x + i;
-                    if px < r.x0 || px >= r.x1 {
-                        continue;
-                    }
-                    let a = match &cover {
-                        Cover::All => 255,
-                        Cover::Some(mask) => u32::from(mask[(j * CELL + i) as usize]),
-                    };
-                    if a == 0 {
-                        continue;
-                    }
-                    let within = px >= on.x0 && px < on.x1 && py >= on.y0 && py < on.y1;
-                    let c = own.unwrap_or_else(|| if within { cv.px[(py - on.y0) as usize * cv.w + (px - on.x0) as usize] } else { BLACK });
-                    over(&mut out[py as usize * 720 + px as usize], part(c, a));
-                }
+                let within = px >= on.x0 && px < on.x1 && py >= on.y0 && py < on.y1;
+                let c = if within { cv.px[(py - on.y0) as usize * cv.w + (px - on.x0) as usize] } else { BLACK };
+                over(&mut out[py as usize * 720 + px as usize], part(c, a));
             }
-        });
-        row.into_iter().for_each(|full| deep(out, full));
-    };
-    if line > 0.0 {
-        let grey = (line * 255.0) as u32;
-        l.grown = 0.5;
-        run(l, Some(BLACK | grey << 16 | grey << 8 | grey));
-        l.grown = 0.0;
-    }
-    run(l, None);
+        }
+    });
+    row.into_iter().for_each(|full| deep(out, full));
 }

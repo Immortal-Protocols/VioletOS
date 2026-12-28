@@ -7,11 +7,10 @@
 //! right are no part of it: the page is free there ("why is there the liquid edge right and left, I don't like that"). A row of the screen is walked along that field in steps as long as the field says the
 //! outline is away, so a whole frame asks for it some ten thousand times, not a million.
 use crate::{
-    cloth::{belly::Line, Cloth, Foot},
-    isle::{self, Isle},
+    cloth::{Cloth, Foot, Hangs},
+    isle::Isle,
 };
 use violet::faceplate::{
-    dark,
     spring::{smoothstep, spring, Motion},
     tokens::Spring,
 };
@@ -60,8 +59,6 @@ const OWN: [(f32, f32); 5] = [(0.40, 0.95), (0.45, 0.92), (0.43, 0.86), (0.40, 1
 const BOW: Spring = spring(0.36, 0.68);
 /// The volume comes in 0.28 s: somebody presses its key and looks. It is low, so its sides go ahead: what stands in it is a line from one to the other.
 const QUICK: [(f32, f32); 5] = [(0.28, 0.95), (0.24, 0.94), (0.28, 0.90), (0.24, 1.0), (0.34, 1.0)];
-/// What gives to a pull (`leans`) gets so much wider to each side for each point it gets deeper.
-const LEANS_OUT: f32 = 0.8;
 /// The drop parts from the bead and goes back into it: where it is, how large it is.
 const PARTS: [Spring; 2] = [spring(0.46, 0.94), spring(0.40, 1.0)];
 const JOINS: [Spring; 2] = [spring(0.22, 1.0), spring(0.24, 1.0)];
@@ -77,11 +74,11 @@ pub struct Liquid {
     pub k: Motion,
     pub bow: Motion,
     with: [(f32, f32); 5],
-    /// By how much deeper it is than it would be, because something in it pulls (the volume's line, at its end).
-    pub leans: f32,
+    /// By how much longer it is at its left and at its right, because the line in it is pulled there (the volume's): by so much it is less deep, and there is never more of it.
+    pub leans: [f32; 2],
     /// The drop beside it: its middle, and half its width (0: there is none).
     drop: [Motion; 2],
-    /// It hangs over a dark page: a fine line runs along its edge.
+    /// It hangs over a dark page. (Nothing runs along its edge there: a fine line did, and black over black has none; the owner, 28 December.)
     pub night: bool,
     /// What is pulled down (cloth.rs). While it is no lower than what hangs from the edge by itself both are one liquid; further down it is all.
     pub cloth: Cloth,
@@ -99,7 +96,7 @@ impl Default for Liquid {
             k: Motion::at(REST.k),
             bow: Motion::at(0.0),
             with: OWN,
-            leans: 0.0,
+            leans: [0.0; 2],
             drop: [Motion::at(HALF_W), Motion::at(0.0)],
             night: false,
             cloth: Cloth::default(),
@@ -111,6 +108,10 @@ impl Default for Liquid {
 impl Liquid {
     fn each(&mut self) -> [&mut Motion; 5] {
         [&mut self.x, &mut self.w, &mut self.h, &mut self.r, &mut self.k]
+    }
+    /// The shape it goes to.
+    pub fn aims_at(&self) -> Shape {
+        Shape { x: self.x.target, w: self.w.target, h: self.h.target, r: self.r.target, k: self.k.target }
     }
     /// Go to a shape, each of its measures on its own spring, or all on one.
     pub fn to(&mut self, s: Shape, by: Option<Spring>) {
@@ -153,6 +154,14 @@ impl Liquid {
         at.aim(to);
         size.aim(r);
     }
+    /// Where it goes to, if there is to be one; and it is there at once.
+    pub fn drop_aims_at(&self) -> Option<(f32, f32)> {
+        let [x, r] = [self.drop[0].target, self.drop[1].target];
+        (r > 1.0).then_some((x, r))
+    }
+    pub fn drop_is_there(&mut self) {
+        self.drop.iter_mut().for_each(|m| m.set(m.target));
+    }
     /// The drop as it is now, if there is one: its middle, and half its width.
     pub fn drop(&self) -> Option<(f32, f32)> {
         let [x, r] = [self.drop[0].value, self.drop[1].value];
@@ -162,7 +171,7 @@ impl Liquid {
     pub fn reaches(&self) -> (f32, f32) {
         let far = |x: f32, w: f32, at: f32, r: f32| (x + w).max(if r > 1.0 { at + r } else { 0.0 }).max(2.0 * CAMERA_X - x + w) - CAMERA_X;
         let [at, r] = &self.drop;
-        let (now, to) = (self.shape(), if self.isle.open() { 2.0 * HALF_W } else { self.w.target });
+        let (now, to) = (self.shape(), if self.isle.open() || self.isle.held() { 2.0 * HALF_W } else { self.w.target });
         (far(now.x, now.w, at.value, r.value), far(self.x.target, to, at.target, r.target))
     }
     pub fn kick(&mut self, speed: f32) {
@@ -200,18 +209,6 @@ impl Liquid {
         }
     }
 
-    /// 0: the drop round the camera at rest; 1 as soon as it is anything else.
-    pub fn more_than_the_drop(&self) -> f32 {
-        let pulled = if self.cloth.on() { self.cloth.tip } else { 0.0 };
-        ((self.w.value - 18.0) / 26.0).max((self.h.value - 38.0) / 22.0).max((pulled - 14.0) / 30.0).clamp(0.0, 1.0)
-    }
-
-    /// How light the line along its edge is, 0 to 1: only over a dark page, where black on black would have none, and not round
-    /// the drop, which is only the camera's.
-    pub fn edge(&self) -> f32 {
-        if self.night { dark::EDGE * self.more_than_the_drop() } else { 0.0 }
-    }
-
     /// How deep the underside hangs. It swings freely up to half of what a body so wide can carry; beyond that it gives less and less, so
     /// that what shoots back up is as round below as a drop, however narrow it is by then, and never runs out into a point.
     fn hangs(&self, w: f32) -> f32 {
@@ -225,14 +222,16 @@ impl Liquid {
     }
     /// The same before any of it is opened.
     pub fn word(&self) -> Shape {
-        Shape { x: self.x.value, w: self.w.value + LEANS_OUT * self.leans, h: self.h.value + self.leans, r: self.r.value, k: self.k.value }
+        let ([left, right], w) = (self.leans, self.w.value);
+        let more = 0.5 * (left + right);
+        Shape { x: self.x.value + 0.5 * (right - left), w: w + more, h: self.h.value * w / (w + more), r: self.r.value, k: self.k.value }
     }
 
     /// The lowest point it reaches.
     pub fn low(&self) -> f32 {
-        let body = self.shape().h + self.isle.hill().0 + self.hangs(self.w.value).max(0.0);
+        let body = self.shape().h + self.hangs(self.w.value).max(0.0);
         // (where the two are as deep as each other they are deeper together, by a sixth of how wide they run into each other)
-        let (tip, k) = (self.cloth.lowest(), self.joins());
+        let (tip, k) = (self.cloth.lowest(), self.joins().max(self.cloth.sheet().map_or(0.0, |s| s.k)));
         let more = if (tip - body).abs() < k { k / 6.0 } else { 0.0 };
         if self.cloth.on() { (tip.max(body) + more + 2.0).min(800.0) } else { body.clamp(0.0, if self.isle.is() { 800.0 } else { 798.0 }) }
     }
@@ -249,28 +248,29 @@ impl Liquid {
     }
 
     pub fn field(&self) -> Field {
-        if let Some(sheet) = self.cloth.sheet() {
+        let sheet = self.cloth.sheet();
+        if let Some(sheet) = sheet.filter(|_| self.w.value <= REST.w + 0.01 && self.drop().is_none()) {
             // (the drop round the camera is what it grows out of: there is nothing beside it)
             let still = Curve([1.0; Curve::STEPS + 2]);
-            return Field { x: sheet.x, w: sheet.half, h: sheet.low, r: 0.0, k: sheet.k, bow: 0.0, hill: (0.0, 1.0), cy: 0.0, hh: 0.0, curve: still, belly: None, line: self.night, glass: still, corners: false, drop: None, sheet: Some(Foot::new(sheet)) };
+            return Field { x: sheet.x, w: sheet.half, h: sheet.low, r: 0.0, k: sheet.k, bow: 0.0, cy: 0.0, hh: 0.0, curve: still, belly: None, glass: still, corners: false, drop: None, sheet: Some(Foot::new(sheet)), both: false };
         }
         let s = self.shape();
         let (h, w) = (s.h, s.w.max(2.0));
         Field {
-            sheet: None,
+            // (a word that stands there is there while the slim one comes down over it, and goes up again)
+            both: sheet.is_some(),
+            sheet: sheet.map(Foot::new),
             x: s.x,
             w,
             h,
             r: s.r.max(2.0).min(w),
             k: self.joins(),
-            // (opened its underside has a hill of its own, and does not swing)
+            // (opened its underside does not swing)
             bow: self.hangs(self.w.value) * (1.0 - self.isle.wide()),
-            hill: self.isle.hill(),
             cy: (h - 120.0) / 2.0,
             hh: (h + 120.0) / 2.0,
             curve: Curve::new(2.05 + 0.65 * ((w - 18.0) / 70.0).clamp(0.0, 1.0)),
-            belly: self.cloth.on().then(|| self.cloth.hangs()),
-            line: self.night,
+            belly: (self.cloth.on() && sheet.is_none()).then(|| self.cloth.hangs()),
             glass: Curve::new(GLASS_BEND),
             // (narrower than that nothing of it reaches the glass's corners)
             corners: s.x - w < GLASS + s.k || s.x + w > 2.0 * HALF_W - GLASS - s.k || self.drop().is_some(),
@@ -288,15 +288,12 @@ pub struct Field {
     r: f32,
     k: f32,
     bow: f32,
-    /// What hangs under the straight part of an island that is opened: how deep, and how far to each side of its middle.
-    hill: (f32, f32),
     cy: f32,
     hh: f32,
     /// The curve of the body's corners.
     curve: Curve,
     /// What a finger pulls out of the edge.
-    belly: Option<Line>,
-    line: bool,
+    belly: Option<Hangs>,
     /// The glass's corner, and whether anything here is near enough to one.
     glass: Curve,
     corners: bool,
@@ -304,6 +301,8 @@ pub struct Field {
     drop: Option<(f32, f32)>,
     /// What is pulled down is the slim one: it is the body (cloth.rs).
     sheet: Option<Foot>,
+    /// And something else hangs there beside it: the body is that, and the two are one liquid.
+    both: bool,
 }
 
 fn smin(a: f32, b: f32, k: f32) -> f32 {
@@ -328,6 +327,8 @@ struct Column {
     /// How far it is within the round of the glass's corner (0 or less: beside it), and how far from the drop's middle.
     round: f32,
     drop: f32,
+    /// Of the slim one, where something else hangs there as well: where the column is, and how deep that is there.
+    sheet: (f32, f32),
 }
 
 /// The curve |x|^n + |y|^n = 1 of a corner, as a table: how long (1, t) is on it, for t from 0 to 1. A row asks at a hundred places, and
@@ -367,13 +368,14 @@ impl Field {
             (b.at(px), 1.0 / (1.0 + slope * slope).sqrt())
         });
         let round = if self.corners { GLASS - px.min(2.0 * HALF_W - px) } else { 0.0 };
-        let (mid, half) = self.sheet.as_ref().map_or((self.cy + self.bow * sag + self.hill.0 * isle::bow((px - self.x) / self.hill.1), self.hh), |c| (px, c.of.at(px)));
-        Column { body: (px - self.x).abs() - self.w + self.r, mid, half, deep, lean, round, drop: self.drop.map_or(0.0, |d| (px - d.0).abs()) }
+        let sheet = self.sheet.as_ref().map_or((0.0, 0.0), |c| (px, c.of.at(px)));
+        let (mid, half) = self.sheet.as_ref().filter(|_| !self.both).map_or((self.cy + self.bow * sag, self.hh), |_| sheet);
+        Column { body: (px - self.x).abs() - self.w + self.r, mid, half, deep, lean, round, drop: self.drop.map_or(0.0, |d| (px - d.0).abs()), sheet }
     }
 
     /// What hangs there: the body, and the drop beside it.
     fn hung(&self, c: &Column, py: f32) -> (f32, Option<(f32, f32)>) {
-        if let Some(sheet) = &self.sheet {
+        if let Some(sheet) = self.sheet.as_ref().filter(|_| !self.both) {
             return (sheet.away(c.mid, py, c.half), None);
         }
         let body = corner(c.body, (py - c.mid).abs() - c.half + self.r, self.r, &self.curve);
@@ -388,17 +390,25 @@ impl Field {
             return top;
         }
         let near = drop.map_or(body - self.k, |(d, k)| (d - k).min(body - self.k));
+        let near = self.slim(c, py).map_or(near, |(d, k)| near.min(d - k));
         // (it leaves the round softly: a bend in this would be one in the edge)
         let far = near.max(0.0);
         top.min(GLASS - self.glass.length(c.round, GLASS - py) + 0.3 * far * far / (far + 12.0))
+    }
+    /// The slim one where it comes down over something else, or goes up from it, and how softly it runs into that and the edge. (Less and less as it gets as small as the camera: when it is gone nothing is another.)
+    fn slim(&self, c: &Column, py: f32) -> Option<(f32, f32)> {
+        let sheet = self.sheet.as_ref().filter(|_| self.both)?;
+        Some((sheet.away(c.sheet.0, py, c.sheet.1), (sheet.of.k * smoothstep(REST.h, 90.0, sheet.of.low)).max(0.5)))
     }
     /// Under 0: inside the black.
     fn at(&self, c: &Column, py: f32) -> f32 {
         let (body, drop) = self.hung(c, py);
         let d = smin(self.edge(c, py, body, drop), body, self.k);
+        let d = self.slim(c, py).map_or(d, |(own, k)| smin(d, own, k));
         drop.map_or(d, |(own, k)| smin(d, own, k))
     }
-    /// How far from the glass's own edge: where that is all there is, no line runs along it.
+    /// How far from the glass's own edge (for a test).
+    #[cfg(test)]
     fn own(&self, c: &Column, py: f32) -> f32 {
         let (body, drop) = self.hung(c, py);
         self.edge(c, py, body, drop)
@@ -407,17 +417,18 @@ impl Field {
     /// How long a step along a row may be, as a share of what the field says: it is a distance, but steeper where the underside slopes,
     /// and along what is pulled down. A step too long lands beyond the outline, and the row ends in a tooth.
     fn stride(&self) -> f32 {
-        let slope = 2.0 * self.bow.abs() / self.w + isle::STEEPEST * self.hill.0 / self.hill.1;
-        (if self.belly.is_some() { 0.5 } else if self.corners { 0.8 } else if self.sheet.is_some() { 0.6 } else { 1.0 }) / (1.0 + slope * slope).sqrt()
+        let slope = 2.0 * self.bow.abs() / self.w;
+        (if self.belly.is_some() || self.both { 0.5 } else if self.corners { 0.8 } else if self.sheet.is_some() { 0.6 } else { 1.0 }) / (1.0 + slope * slope).sqrt()
     }
 
     /// Rows from here to there (points) all look the same: the straight part of the body.
     fn straight(&self) -> (f32, f32) {
         if let Some(Foot { of, .. }) = &self.sheet {
-            return (of.k + 6.0, of.low - of.deep - 1.0);
+            let from = if self.both { self.h.max(if self.drop.is_some() { 2.0 * DROP } else { 0.0 }).max(self.k) + of.k } else { of.k };
+            return (from + 6.0, of.low - of.deep - 1.0);
         }
         let from = self.k + 6.0;
-        let from = self.belly.map_or(from, |b| from.max(b.tip.max(b.at(0.0)) + self.k + 6.0));
+        let from = self.belly.map_or(from, |b| from.max(b.tip().max(b.at(0.0)) + self.k + 6.0));
         let from = if self.corners { from.max(GLASS) } else { from };
         let from = if self.drop.is_some() { from.max(2.0 * DROP + 1.0) } else { from };
         (from, self.h - self.r - self.bow.abs() - 2.0)
@@ -427,7 +438,7 @@ impl Field {
     /// it was a third of a picture.)
     fn spans(&self, y: f32) -> [i32; 4] {
         const EDGE: f32 = 1.25;
-        let Some(foot) = self.sheet.as_ref().filter(|f| y > f.of.k + 6.0 && y > f.of.low - f.of.deep) else { return [0, WIDE, WIDE, WIDE] };
+        let Some(foot) = self.sheet.as_ref().filter(|f| y > f.of.k + 6.0 && y > f.of.low - f.of.deep && (!self.both || y > self.straight().0)) else { return [0, WIDE, WIDE, WIDE] };
         // (under its lowest row nothing is black, however wide it is there)
         let (out, in_) = (foot.ends(y - EDGE), if y + EDGE < foot.of.low { foot.ends(y + EDGE) } else { (foot.of.x, foot.of.x) });
         [out.0 - EDGE, in_.0 + EDGE, in_.1 - EDGE, out.1 + EDGE].map(|x| ((2.0 * x) as i32).clamp(0, WIDE))
@@ -448,8 +459,6 @@ pub struct Rows {
     lines: Vec<(usize, usize)>,
     runs: Vec<Run>,
     cover: Vec<u8>,
-    /// How much of a pixel of `cover` the line along the edge takes, one device pixel wide and inside it.
-    rim: Vec<u8>,
     columns: Vec<Column>,
     /// What is pulled down: how deep it is at every column, and the least and the most of eight of them.
     depths: Vec<(f32, f32)>,
@@ -465,21 +474,18 @@ impl Rows {
         if l.cloth.on() {
             l.cloth.line(&mut self.depths);
         }
-        if l.is_all() { self.cloth(l, rows) } else { self.trace(&l.field(), rows) }
+        if l.is_all() { self.cloth(rows) } else { self.trace(&l.field(), rows) }
     }
 
     /// One line from side to side: every column is black down to its own depth.
-    fn cloth(&mut self, l: &Liquid, rows: usize) {
-        let Rows { lines, runs, cover, rim, depths, eights, .. } = self;
+    fn cloth(&mut self, rows: usize) {
+        let Rows { lines, runs, cover, depths, eights, .. } = self;
         lines.clear();
         runs.clear();
         cover.clear();
-        rim.clear();
         eights.clear();
         eights.extend(depths.chunks(8).map(|c| c.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)))));
         let highest = eights.iter().fold(f32::MAX, |a, p| a.min(p.0));
-        // (with a line along the edge the pixels it lies on are looked at too)
-        let deep = if l.night { 1.6 } else { 0.5 };
         let part = |d: f32| ((0.5 - d).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         runs.push(Run { x0: 0, x1: WIDE, at: None });
         for y in 0..rows {
@@ -506,7 +512,7 @@ impl Rows {
                     let (depth, lean) = depths[x as usize];
                     // (in device pixels)
                     let d = (p - depth) * lean * 2.0;
-                    if d <= -deep {
+                    if d <= -0.5 {
                         whole(runs, x, 1);
                         continue;
                     }
@@ -519,7 +525,6 @@ impl Rows {
                         _ => runs.push(Run { x0: x, x1: x + 1, at: Some(cover.len()) }),
                     }
                     cover.push(a);
-                    rim.push(if l.night { a - part(d + 1.0) } else { 0 });
                 }
             }
             lines.push((first, runs.len()));
@@ -530,7 +535,6 @@ impl Rows {
         self.lines.clear();
         self.runs.clear();
         self.cover.clear();
-        self.rim.clear();
         self.columns.clear();
         self.columns.extend((0..=WIDE).map(|x| f.column((x as f32 + 0.5) / 2.0)));
         let (from, to) = f.straight();
@@ -551,9 +555,8 @@ impl Rows {
     }
 
     fn walk(&mut self, f: &Field, y: f32) {
-        let Rows { runs, cover, rim, columns, .. } = self;
-        // (with a line along the edge the pixels it lies on are looked at too)
-        let deep = if f.line { -1.6 } else { -0.5 };
+        let Rows { runs, cover, columns, .. } = self;
+        let deep = -0.5;
         // the field in device pixels
         let at = |x: i32, y: f32| f.at(&columns[x as usize], y) * 2.0;
         let far = f.stride();
@@ -584,23 +587,15 @@ impl Rows {
                 let (gx, gy) = (at(x + 1, y) - d, at(x, y + 0.5) - d);
                 let slope = (gx * gx + gy * gy).sqrt().clamp(0.35, 1.0);
                 let part = |d: f32| ((0.5 - d / slope).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                // (no line where the glass itself ends: only along what hangs from it)
-                let line = if f.line {
-                    let own = ((f.own(&columns[x as usize], y) * 2.0 - d) / 6.0).clamp(0.0, 1.0);
-                    (f32::from(part(d) - part(d + slope)) * own) as u8
-                } else {
-                    0
-                };
                 match part(d) {
                     0 => {}
-                    255 if line == 0 => whole(runs, x, 1),
+                    255 => whole(runs, x, 1),
                     a => {
                         match runs[first..].last_mut() {
                             Some(r) if r.at.is_some() && r.x1 == x => r.x1 = x + 1,
                             _ => runs.push(Run { x0: x, x1: x + 1, at: Some(cover.len()) }),
                         }
                         cover.push(a);
-                        rim.push(line);
                     }
                 }
                 x += 1;
@@ -622,10 +617,6 @@ impl Rows {
     /// How much of pixel `x` of a run is covered.
     pub fn cover(&self, r: &Run, x: i32) -> u8 {
         r.at.map_or(255, |a| self.cover[a + (x - r.x0) as usize])
-    }
-    /// And how much of it is the line along the edge.
-    pub fn rim(&self, r: &Run, x: i32) -> u8 {
-        r.at.map_or(0, |a| self.rim[a + (x - r.x0) as usize])
     }
 }
 
@@ -665,6 +656,7 @@ mod tests {
 
     #[test]
     fn the_walk_along_a_row_misses_nothing() {
+        let _look = violet::faceplate::look::hold_worn();
         let mut l = Liquid::default();
         assert_eq!(rows_are_the_field(&l), 0, "at rest");
         for s in [WORD, MESSAGE, SLIDER, ASK] {
@@ -700,6 +692,20 @@ mod tests {
                 assert!(wrong == 0, "slim, pulled at {x} to {deep}: {wrong} pixels");
             }
         }
+        // the slim one over a word that stands there, and over two things, down and up again
+        for (x, w, drop) in [(HALF_W, 101.0, None), (148.0, 112.0, Some(148.0 + 112.0 + 15.0 + DROP))] {
+            let mut l = Liquid::default();
+            l.cloth.slim = true;
+            l.set(Shape { x, w, h: 2.0 * CAMERA_Y, r: CAMERA_Y, k: 28.0 });
+            l.beside(drop, true);
+            l.cloth.begins();
+            for i in 0..140 {
+                if i < 100 { l.cloth.follows(i as f32 * 4.6, 60.0) } else if i == 100 { l.cloth.goes(cloth::Stop::Up, 0.0, false) }
+                l.step(1.0 / 60.0);
+                let wrong = rows_are_the_field(&l);
+                assert!(wrong == 0, "slim over a word, {drop:?}, frame {i}, {}: {wrong} pixels", l.cloth.tip);
+            }
+        }
         // beside something else that goes on: how its drop parts from the bead, and goes back into it
         let two = Shape { x: 148.0, w: 112.0, h: 2.0 * CAMERA_Y, r: CAMERA_Y, k: 28.0 };
         l.set(Shape { x: HALF_W, ..two });
@@ -720,6 +726,7 @@ mod tests {
     /// one state to another".)
     #[test]
     fn what_is_pulled_down_has_a_whole_outline() {
+        let _look = violet::faceplate::look::hold_worn();
         let covers = |rows: &Rows, y: usize| {
             let mut at = [0u8; 720];
             rows.line(y).iter().for_each(|r| (r.x0..r.x1).for_each(|x| at[x as usize] = rows.cover(r, x)));
@@ -773,6 +780,7 @@ mod tests {
     /// in a tip. (The owner had found one with the eye: "you can see a hard edge corner on the liquid design".)
     #[test]
     fn its_edge_has_no_corner() {
+        let _look = violet::faceplate::look::hold_worn();
         let bead = |w: f32| Shape { x: HALF_W, w, h: 2.0 * CAMERA_Y, r: CAMERA_Y, k: 28.0 };
         let bar = Shape { x: HALF_W, w: 152.0, h: 106.0, r: 38.0 * SQ, k: JOIN };
         for (what, s, drop) in [("a timer", bead(78.0), None), ("a word", bead(134.0), None), ("a longer one", bead(146.0), None), ("a bar", bar, None), ("a question", Shape { h: 230.0, ..bar }, None), ("two at once", Shape { x: 148.0, ..bead(112.0) }, Some(148.0 + 112.0 + 15.0 + DROP))] {
@@ -829,6 +837,7 @@ mod tests {
     /// How much the outline of everything turns along its length, for the eye: TOPEDGE_CURVES=DIR writes it for each size (x, y, 1 / its round there), half a point apart, from its foot's middle to the glass's right side.
     #[test]
     fn how_the_outlines_bend() {
+        let _look = violet::faceplate::look::hold_worn();
         let Ok(dir) = std::env::var("TOPEDGE_CURVES") else { return };
         let bead = |w: f32| Shape { x: HALF_W, w, h: 2.0 * CAMERA_Y, r: CAMERA_Y, k: 28.0 };
         let bar = Shape { x: HALF_W, w: 152.0, h: 106.0, r: 38.0 * SQ, k: JOIN };
@@ -877,6 +886,7 @@ mod tests {
     /// Going home is the fastest it moves: the underside hangs far behind, while the body is hardly wider than the camera.
     #[test]
     fn what_closes_fast_keeps_a_whole_outline() {
+        let _look = violet::faceplate::look::hold_worn();
         let mut l = Liquid::default();
         for s in [WORD, MESSAGE, SLIDER, ASK] {
             for by in [(0.44, 0.80), (0.42, 0.92), (0.42, 0.62), (0.24, 0.9)] {
@@ -896,9 +906,8 @@ mod tests {
             l.step(1.0 / 60.0);
             assert!(rows_are_the_field(&l) == 0, "a tap on the drop, frame {i}");
         }
-        // a pull that is let go while the body still swings, and the light line that is looked at along a dark page
+        // a pull that is let go while the body still swings
         for (s, x) in [(REST, 180.0), (REST, 96.0), (MESSAGE, 250.0)] {
-            l.night = x < 180.0;
             l.set(s);
             l.kick(700.0);
             l.cloth.begins();
@@ -915,6 +924,7 @@ mod tests {
     /// What it costs, for the eye: run with --nocapture.
     #[test]
     fn a_frame_costs_little() {
+        let _look = violet::faceplate::look::hold_worn();
         let mut l = Liquid::default();
         let mut rows = Rows::default();
         for (what, s, pull) in [("a message", MESSAGE, false), ("a word", WORD, false), ("all of it", REST, false), ("the first of a pull", REST, true)] {
@@ -924,6 +934,18 @@ mod tests {
                 l.cloth.begins();
                 l.cloth.follows(56.0, 20.0);
             }
+            let t = std::time::Instant::now();
+            for _ in 0..50 {
+                rows.of(&l, (l.low() * 2.0) as usize + 3);
+            }
+            println!("{what}: {:.2} ms a frame", t.elapsed().as_secs_f64() * 20.0);
+        }
+        for (what, word) in [("the slim one goes up", false), ("the same over a word", true)] {
+            let mut l = Liquid::default();
+            l.cloth.slim = true;
+            l.set(if word { WORD } else { REST });
+            l.cloth.begins();
+            l.cloth.follows(150.0, 0.0);
             let t = std::time::Instant::now();
             for _ in 0..50 {
                 rows.of(&l, (l.low() * 2.0) as usize + 3);

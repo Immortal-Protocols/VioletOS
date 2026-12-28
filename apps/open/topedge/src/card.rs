@@ -17,6 +17,9 @@
 //! half its height to its end and a sign a third, for a round sign looks further away than a straight letter; so do the words of a key; two keys side by side stand 8 apart; a key in a card
 //! has the card's corner less the room round it.
 //!
+//! **Her ring first** (whoever has that from the OS Store, `fp.herword` = `ring`; 401 of the canvas: "401 stays", the owner on 26 December in the morning, and 463, the other way round, that evening): a word of hers is the same bead looked at from behind, her ring left of
+//! the camera and the word right of it, and what is opened out of it too (isle.rs `sign`). Only hers: what anything else says stays as it is.
+//!
 //! Only when two things go on at once does the bead stand off the middle: the newer one has it, and the older one hangs beside it as a drop
 //! with its sign (339: "two at once, only then the main thing is allowed to not be centered").
 //!
@@ -35,11 +38,12 @@ use violet::{
     Canvas, Rect,
 };
 
-/// The bead: what stands beside the camera stands in the middle of its half, between the camera (so far from the middle) and the bead's end, with so much air to the one and to the other. (870, the owner, 28 December: "with the
-/// flower, more spacing, better spacing, this looks off balance": it kept to the two ends.)
+/// The bead: the camera is its middle, and what stands left and right of that has the same air to its end, whatever the one and the other are, and at least as much to the camera (that ends so far from the middle). (891, the owner,
+/// 28 December: "why is the ring off balance here, not the same padding and not well balanced", "why does it have so much padding to the right side, why is the circle sitting there randomly in the center": each stood in the middle
+/// of its own half. Beside a word that is 63 wide a ring that is 18 wide had 34 to its end, and the word 18 to its.)
 const CAMERA: f32 = 12.0;
 const AIR_IN: f32 = 16.0;
-const AIR_OUT: f32 = 18.0;
+const AIR_OUT: f32 = 16.0;
 const SIGN: f32 = 22.0;
 /// From the bead to the drop of what else goes on.
 const BESIDE: f32 = 15.0;
@@ -72,11 +76,12 @@ pub fn check_comes(stands: &Stands, age: f64) -> bool {
     age < CHECK_AT + f64::from(KEPT_COMES) + 0.03 && matches!(stands, Stands::Said(s) | Stands::Small(s) if matches!(s.what, What::Word { .. }) && bead_sign(s) == "check")
 }
 const CARD_TOP: f32 = 52.0;
-const CARD_R: f32 = 38.0 * SQ;
-/// The volume's row, as in the control center: from where its sign begins to where its figure ends, and its middle. From the camera's lower edge to the line are as many as from that row to the card's foot and sides: 20.
+/// The one shape of all that hangs at the camera as a card, but for how deep it is: a message, a question, and what is being made (isle.rs).
+pub const CARD: Shape = Shape { r: 38.0 * SQ, ..BAR };
+/// The volume's row, as in the control center: from where its sign begins to where its figure ends, and its middle. Over the line, up to the camera, there is as much black as under it, down to the card's foot: 22.
 pub const ROW_OF_SOUND: (f32, f32) = (SLIDER_LEFT + 20.0, 2.0 * liquid::SLIDER.w - 40.0);
 const SLIDER_LEFT: f32 = CAMERA_X - liquid::SLIDER.w;
-const SOUND_Y: f32 = 58.0;
+const SOUND_Y: f32 = 62.0;
 const STEP: f32 = 28.0;
 
 /// How deep the deepest of them is: what a picture of one needs.
@@ -163,7 +168,7 @@ fn bead_sign(s: &Say) -> String {
         (_, sign) => sign.into(),
     }
 }
-/// Something is being built: an app, which is a flower that grows, or the phone's own system.
+/// Something is being built: an app, or the phone's own system.
 pub fn builds(sign: &str) -> bool {
     matches!(sign, "made" | "made:phone")
 }
@@ -183,8 +188,8 @@ fn bead_text(f: &Typography, s: &Say) -> String {
     if some.len() == all.len() || f.width(T14, some) >= WORD_MOST * 0.4 { some.into() } else { f.fit(T14, all, WORD_MOST) }
 }
 
-/// A bead reaches as far to the left of the camera as to the right, and what stands on a side stands in the middle of that: the word on one line with the sign, both with the same air round them. Beside something else (`two`) each
-/// side is only as wide as it needs to be.
+/// A bead reaches as far to the left of the camera as to the right, and what stands on a side stands as far from that side's end as what is on the other from its. Beside something else (`two`) each side is only as wide as it needs to
+/// be.
 struct Bead {
     /// How far it reaches from the camera's middle, to the left and to the right.
     left: f32,
@@ -196,17 +201,24 @@ struct Bead {
     wide_end: f32,
     holds: Holds,
 }
+/// Her ring stands before her word.
+pub fn ring_first() -> bool {
+    fp::look().is("herword", "ring")
+}
 fn bead(f: &Typography, s: &Say, two: bool) -> Bead {
     let holds = holds(f, s);
     let word = f.width(T14, &holds.word).ceil();
     let (sign, end) = (if holds.sign.is_empty() { 0.0 } else { SIGN - 2.0 * AIR }, holds.end.width(f).ceil());
     let side = |w: f32| if w > 0.0 { CAMERA + AIR_IN + w + AIR_OUT } else { REST.w };
-    let (left, right) = (side(word.max(sign)), side(end));
+    let first = matches!(holds.end, End::Ring(_)) && ring_first();
+    let (left, right) = if first { (side(end), side(word)) } else { (side(word.max(sign)), side(end)) };
     let (left, right) = if two { (left, right) } else { (left.max(right), left.max(right)) };
     // (words are set on whole dots: where it stands is one)
-    let mid = |reach: f32| (CAMERA + reach) / 2.0;
-    let from = |x: f32| fp::snap(x);
-    Bead { left, right, sign: (sign > 0.0).then_some(from(CAMERA_X - mid(left) - sign / 2.0) - AIR), word: (from(CAMERA_X - mid(left) - word / 2.0), word), end: from(CAMERA_X + mid(right) - end / 2.0), wide_end: end, holds }
+    let begins = fp::snap(CAMERA_X - left + AIR_OUT);
+    if first {
+        return Bead { left, right, sign: None, word: (fp::snap(CAMERA_X + right - AIR_OUT - word), word), end: begins, wide_end: end, holds };
+    }
+    Bead { left, right, sign: (sign > 0.0).then_some(begins - AIR), word: (begins, word), end: fp::snap(CAMERA_X + right - AIR_OUT - end), wide_end: end, holds }
 }
 impl Bead {
     fn shape(&self) -> Shape {
@@ -278,9 +290,9 @@ pub fn shape(stands: &Stands, f: &Typography) -> Shape {
         Stands::Low { .. } => BAR,
         Stands::Said(s) => match &s.what {
             What::Word { .. } => bead(f, s, false).shape(),
-            What::Note { steps, .. } if !steps.is_empty() => Shape { h: BAR.h + STEP * steps.len() as f32 + 16.0, r: CARD_R, ..BAR },
+            What::Note { steps, .. } if !steps.is_empty() => Shape { h: BAR.h + STEP * steps.len() as f32 + 16.0, ..CARD },
             What::Note { .. } | What::Music { .. } | What::Timer { .. } => BAR,
-            What::Ask { .. } | What::Try { .. } => Shape { h: asked(f, s).keys + KEYS + KEYS_IN, r: CARD_R, ..BAR },
+            What::Ask { .. } | What::Try { .. } => Shape { h: asked(f, s).keys + KEYS + KEYS_IN, ..CARD },
         },
     }
 }
@@ -306,7 +318,9 @@ pub fn her(stands: &Stands, f: &Typography, two: bool) -> Option<(her::Sign, f32
     }
     let b = bead(f, s, two);
     let End::Ring(what) = &b.holds.end else { return None };
-    Some((if what.starts_with("made") { her::Sign::Made(made(what)) } else { her::Sign::Ring(ring_mode(what)) }, ring_of(&b)))
+    // (how far it is she knows: her ring closes with that)
+    let sign = if !what.starts_with("made") { her::Sign::Ring(ring_mode(what)) } else if fp::made::flower() || fp::made::dots() { her::Sign::Made(made(what)) } else { her::Sign::Ring(if stands.share().is_some() { ring::Mode::Fetch } else { ring::Mode::Build }) };
+    Some((sign, ring_of(&b)))
 }
 /// An app or the phone's system is being built, and it stands beside the camera as a word: that can be opened (isle.rs).
 pub fn opens(stands: &Stands) -> Option<&Say> {
@@ -382,7 +396,7 @@ pub fn hit(c: &Card, f: &Typography, x: f32, y: f32) -> Option<Hit> {
 /// How often a thing looks another way by itself, in seconds. `age`: how long it stands there; a sign of the marker moves only at first.
 pub fn beat(stands: &Stands, age: f64) -> Option<f64> {
     use violet::shop::parts::{has_sign, BOILS, STEPS};
-    let of = |s: &str| if is_hers(s) { Some(1.0 / 30.0) } else { (age < BOILS + 1.0 / STEPS && has_sign(s)).then_some(1.0 / STEPS) };
+    let of = |s: &str| if s.starts_with("made") { Some(violet::faceplate::made::beats(crate::draw::made(s))) } else if is_hers(s) { Some(1.0 / 30.0) } else { (age < BOILS + 1.0 / STEPS && has_sign(s)).then_some(1.0 / STEPS) };
     match stands {
         Stands::Said(s) | Stands::Small(s) => match &s.what {
             What::Word { with: With::Dots | With::Voice | With::Eye, .. } => Some(1.0 / 30.0),
@@ -483,7 +497,9 @@ fn draw_bead(cv: &mut Canvas, f: &Typography, t: &Tones, s: &Say, two: bool, (no
         let k = kept.map_or(0.0, |t| fp::spring::smoothstep(0.0, KEPT_COMES, t as f32));
         words(cv, f, T14, word, b.word.0, top, WORD_MOST, violet::mix(t.soft, WHITE, k));
     } else if hers(s) {
-        let x = b.word.0 + (isle::IN - b.word.0) * wide;
+        // (opened it stands at the end its ring is not at)
+        let to = if b.word.0 > CAMERA_X { fp::snap(2.0 * CAMERA_X - isle::IN - b.word.1) } else { isle::IN };
+        let x = b.word.0 + (to - b.word.0) * wide;
         if wide <= 0.0 || (x * SCALE).fract() == 0.0 {
             glint::draw(cv, f, T14, word, x, top, dark::SECOND, WHITE, shine);
         } else {
@@ -565,7 +581,7 @@ pub fn draw(cv: &mut Canvas, f: &Typography, t: &Tones, c: &Card, other: Option<
     }
     match &c.stands {
         Stands::Plugged { level: charge, .. } => draw_bead(cv, f, t, &plugged(*charge), false, times, (shine, 0.0), no_key),
-        Stands::Volume => crate::panel::line(cv, f, t, ROW_OF_SOUND, SOUND_Y, ("mute", silent), volume),
+        Stands::Volume => crate::panel::line(cv, f, t, fp::slider::LINE, ROW_OF_SOUND, SOUND_Y, ("mute", silent), volume),
         Stands::Low { level, line, key } => {
             draw_words(cv, f, t, "Battery low", &if line.is_empty() { format!("{level}%") } else { format!("{level}%, {}", lower(line)) }, false, ends(0));
             if *key {
@@ -653,6 +669,7 @@ mod tests {
     /// A check is drawn to its end whoever asked for it: said with it, or by its name (Home's "Done").
     #[test]
     fn a_check_is_drawn_to_its_end() {
+        let _look = violet::faceplate::look::hold_worn();
         let ends = CHECK_AT + f64::from(KEPT_COMES);
         for s in [Say::word("Installed", With::Check), Say::word("Done", With::Nothing).sign("check")] {
             for stands in [Stands::Said(s.clone()), Stands::Small(s.clone())] {
@@ -665,6 +682,7 @@ mod tests {
     /// Whatever is said, the camera is in the middle of it, nothing stands nearer to it than it may, and no word has its sign on its own side.
     #[test]
     fn a_word_stands_left_and_its_sign_right() {
+        let _look = violet::faceplate::look::hold_worn();
         let f = Typography::load();
         let agent = |s: Say| s.opens("/apps/agent");
         let all = [
@@ -692,27 +710,70 @@ mod tests {
             assert!(b.holds.sign.is_empty() != b.holds.word.is_empty(), "{s:?}: a sign stands left only where there is no word");
             let (l, r) = (CAMERA_X - b.left, CAMERA_X + b.right);
             assert_eq!(b.left, b.right, "{s:?}: as wide on both sides");
-            // each in the middle of its half, with at least as much air as the word has
-            let mid = |x: f32, w: f32, from: f32, to: f32| (x + w / 2.0 - (from + to) / 2.0).abs() < 0.3 && x - from >= AIR_IN - 0.3 && to - x - w >= AIR_IN - 0.3;
+            // each as far from its own end as the other from its, and never nearer to the camera
+            let near = |a: f32, b: f32| (a - b).abs() < 0.3;
             if let Some(x) = b.sign {
-                assert!(mid(x + AIR, SIGN - 2.0 * AIR, l, CAMERA_X - CAMERA), "{s:?}: its sign stands in the middle of the left half");
+                assert!(near(x + AIR - l, AIR_OUT) && CAMERA_X - CAMERA - x - SIGN + AIR >= AIR_IN - 0.3, "{s:?}: its sign stands {} from the left end", x + AIR - l);
             }
-            assert!(b.word.1 == 0.0 || mid(b.word.0, b.word.1, l, CAMERA_X - CAMERA), "{s:?}: its word stands in the middle of the left half: {:?} in {l}", b.word);
+            assert!(b.word.1 == 0.0 || near(b.word.0 - l, AIR_OUT) && CAMERA_X - CAMERA - b.word.0 - b.word.1 >= AIR_IN - 0.3, "{s:?}: its word stands at {:?} of {l}", b.word);
             let wide = end.width(&f).max(b.holds.end.width(&f)).ceil();
-            assert!(wide == 0.0 || mid(b.end, wide, CAMERA_X + CAMERA, r), "{s:?}: what ends it stands in the middle of the right half");
+            assert!(wide == 0.0 || near(r - b.end - wide, AIR_OUT) && b.end - CAMERA_X - CAMERA >= AIR_IN - 0.3, "{s:?}: what ends it stands {} from the right end", r - b.end - wide);
         }
-        // her ring stands where its half has its middle, whichever it is; and the flower too, on one line with the word
-        let rings: Vec<_> = [&all[0].0, &all[4].0].map(|s| her(&Stands::Small(s.clone()), &f, false).unwrap()).to_vec();
-        assert!(matches!(rings[0].0, her::Sign::Ring(ring::Mode::Listen)) && rings[1].0 == her::Sign::Made(fp::made::What::App));
-        for (s, (_, x)) in [&all[0].0, &all[4].0].into_iter().zip(&rings) {
-            let right = CAMERA_X + bead(&f, s, false).right;
-            assert!((x - (CAMERA_X + CAMERA + right) / 2.0).abs() < 0.3, "{x} of {right}");
+        // her ring has as much to the right end as the word to the left one, whatever she does; and it is her ring while she builds, an app or the phone's system
+        for (i, mode) in [(0, ring::Mode::Listen), (4, ring::Mode::Fetch), (5, ring::Mode::Fetch)] {
+            let s = &all[i].0;
+            let (sign, x) = her(&Stands::Small(s.clone()), &f, false).unwrap();
+            let b = bead(&f, s, false);
+            assert_eq!(sign, her::Sign::Ring(mode), "{s:?}");
+            let (left, right) = (b.word.0 - CAMERA_X + b.left, CAMERA_X + b.right - x - crate::cloth::LINE * her::RING);
+            assert!((left - right).abs() < 0.5, "{left} at the left, {right} at the right");
         }
+    }
+
+    /// Her ring first: each of her words is the same bead the other way round, as wide, with the same air, alone and beside something else; and nothing else that is said is another.
+    #[test]
+    fn her_ring_can_stand_before_her_word() {
+        let _look = fp::look::hold_worn();
+        let f = Typography::load();
+        let agent = |s: Say| s.opens("/apps/agent");
+        let all = [agent(Say::word("Listening", With::Voice)), agent(Say::word("Thinking", With::Dots)), agent(Say::word("Working", With::Share(64))), Say::note("Tide Table", "").share(64, "Building").sign("made"), Say::word("Copied", With::Check).sign("copy"), Say::tries("Slim", "pill"), Say::timer(161), Say::music("Tin roof", "Mara", true)];
+        for (i, s) in all.iter().enumerate() {
+            for two in [false, true] {
+                fp::look::wear(fp::look::settings_from(&[("herword", "word")]));
+                let a = bead(&f, s, two);
+                fp::look::wear(fp::look::settings_from(&[("herword", "ring")]));
+                let b = bead(&f, s, two);
+                if i > 3 {
+                    assert_eq!((a.left, a.right, a.sign, a.word, a.end), (b.left, b.right, b.sign, b.word, b.end), "{s:?}");
+                    continue;
+                }
+                let near = |a: f32, b: f32| (a - b).abs() < 0.51;
+                assert_eq!((a.left, a.right), (b.right, b.left), "{s:?}");
+                assert!(near(ring_of(&b), 2.0 * CAMERA_X - ring_of(&a)) && near(b.word.0, 2.0 * CAMERA_X - a.word.0 - a.word.1), "{s:?}: {} and {:?}", ring_of(&b), b.word);
+                assert!(b.word.0 >= CAMERA_X + CAMERA + AIR_IN - 0.5 && b.end + b.wide_end <= CAMERA_X - CAMERA - AIR_IN + 0.5, "{s:?}: the camera is free");
+            }
+        }
+        assert!(near_the_other_end(isle::sign()));
+        fp::look::wear(fp::look::Settings::default());
+        assert_eq!(isle::sign(), isle::SIGN);
+    }
+    fn near_the_other_end(x: f32) -> bool {
+        (x + isle::SIGN - 2.0 * CAMERA_X).abs() < 0.01
+    }
+
+    /// The volume's line in its card has as much black over it, up to the camera, as under it.
+    #[test]
+    fn the_volumes_line_has_the_same_room_over_and_under_it() {
+        let _look = violet::faceplate::look::hold_worn();
+        let half = fp::slider::LINE.h / 2.0;
+        let (over, under) = (SOUND_Y - half - CAMERA_Y - liquid::CAMERA_R, liquid::SLIDER.h - SOUND_Y - half);
+        assert!((over - under).abs() < 0.25, "{over} over it and {under} under it");
     }
 
     /// What is tried is asked as everything is: its name in the question, and two keys in the black with the same room on three sides, 8 apart. Beside the camera Keep is a key, and all of that side is its for a finger.
     #[test]
     fn something_tried_is_a_question_with_two_keys() {
+        let _look = violet::faceplate::look::hold_worn();
         let f = Typography::load();
         let s = Say::tries("Slim", "pill");
         let (small, open) = (Stands::Small(s.clone()), Stands::Said(s.clone()));
@@ -734,6 +795,7 @@ mod tests {
     /// Two at once: the bead reaches only as far as it needs to on each side, the drop hangs 15 beside it, and all of it is on the glass.
     #[test]
     fn two_at_once_stand_beside_each_other() {
+        let _look = violet::faceplate::look::hold_worn();
         let f = Typography::load();
         for s in [Say::word("Working", With::Share(64)).opens("/apps/agent"), Say::word("Thinking", With::Dots).opens("/apps/agent"), Say::timer(161), Say::note("Tide Table", "").share(64, "Tide Table").sign("ring:build"), Say::music("Tin roof", "Side A", true)] {
             let (shape, drop) = shape_of_two(&f, &s);
@@ -747,6 +809,7 @@ mod tests {
 
     #[test]
     fn beside_the_camera_stand_whole_words() {
+        let _look = violet::faceplate::look::hold_worn();
         let f = Typography::load();
         let said = |s: Say| bead_text(&f, &s);
         assert_eq!(said(Say::taps("Tapping Obskura", 270, 460)), "Tapping");

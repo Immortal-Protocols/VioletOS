@@ -2,7 +2,7 @@
 //! that good looking"): 24 by 24, one line of even weight with round ends, no thin tails; what can be on is filled when it is.
 //!
 //! Each is a distance to its shape, not a line painted over a filling: an outline that fills has one edge, and there is no seam in it.
-use violet::{faceplate::SCALE, Canvas, Color};
+use violet::{faceplate::{line, SCALE}, Canvas, Color};
 
 type P = (f32, f32);
 
@@ -23,6 +23,9 @@ fn arc(p: P, c: P, r: f32, turn: f32, half: f32) -> f32 {
     let (es, ec) = half.to_radians().sin_cos();
     if x * ec > y * es && half < 180.0 { (x - es * r).hypot(y - ec * r) } else { (x.hypot(y) - r).abs() }
 }
+/// So far the waves of a sound go to be all in the speaker: the outer one's way. And up to where there is air beside that.
+const BACK: f32 = 8.6;
+const AIR: f32 = 13.6;
 fn disc(p: P, c: P, r: f32) -> f32 {
     (p.0 - c.0).hypot(p.1 - c.1) - r
 }
@@ -63,11 +66,8 @@ fn lined(d: f32, h: f32, full: f32) -> f32 {
 /// How far `p` is from the sign, in its 24. `h` half the line's width, `full` how much of it is filled (or, of an eye, how far it is open).
 fn away(name: &str, p: P, h: f32, full: f32) -> f32 {
     match name {
-        "wifi" => {
-            let c = (12.0, 18.4);
-            let arcs = [4.6, 8.9, 13.1].map(|r| arc(p, c, r, 0.0, 43.0) - h).into_iter().fold(f32::MAX, f32::min);
-            arcs.min(disc(p, c, h * 1.4))
-        }
+        // (the phone's one drawing of it, as in the line at the top)
+        "wifi" => line::wifi_away(p.0, p.1),
         "blue" => path(p, &[(7.3, 7.6), (16.7, 16.2), (12.0, 20.6), (12.0, 3.4), (16.7, 7.8), (7.3, 16.4)]) - h,
         // (its opening looks up to the right)
         "night" => {
@@ -107,11 +107,18 @@ fn away(name: &str, p: P, h: f32, full: f32) -> f32 {
             if name == "sound" {
                 return horn.min(waves(45.0));
             }
-            // (`full`: how silent it is. Its waves close, and then it is crossed out, one stroke after the other)
+            // (`full`: how silent it is. In the first half of that its waves draw back into the speaker, both as they are, the same way at the same time; there is nothing beside it then; and in the second half the x is drawn,
+            // one stroke and then the other. So the two never stand there together, and nothing else moves. "Looks sloppy still", the owner, 28 December: the waves closed and got thin while the x was drawn over them)
             let k = |from: f32, to: f32| ((full - from) / (to - from)).clamp(0.0, 1.0);
-            let stroke = |a: P, b: P, k: f32| if k > 0.0 { seg(p, a, (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k)) - h } else { f32::MAX };
-            let there = if k(0.0, 0.4) < 1.0 { waves(45.0 * (1.0 - k(0.0, 0.4))) + (2.0 * h + 0.4) * k(0.2, 0.4) } else { f32::MAX };
-            horn.min(there).min(stroke((15.6, 9.6), (20.4, 14.4), k(0.36, 0.7))).min(stroke((20.4, 9.6), (15.6, 14.4), k(0.66, 1.0)))
+            if full < 0.5 {
+                let back = BACK * k(0.0, 0.5);
+                // (they go behind the air there is between it and the first of them, and never touch it: against it they were a lump at its side)
+                let wave = |r: f32| if r > back { (arc(p, c, r - back, 90.0, 45.0) - h).max(AIR - p.0) } else { f32::MAX };
+                return horn.min(wave(4.7)).min(wave(8.6));
+            }
+            // (each begins as nothing, and is as thick as the line once it is as long as that)
+            let stroke = |a: P, b: P, k: f32| if k > 0.0 { seg(p, a, (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k)) - h * (6.0 * k).min(1.0) } else { f32::MAX };
+            horn.min(stroke((15.4, 9.2), (21.0, 14.8), k(0.5, 0.78))).min(stroke((21.0, 9.2), (15.4, 14.8), k(0.72, 1.0)))
         }
         "pause" => boxed(p, (8.9, 12.0), (1.7, 6.0), 1.0).min(boxed(p, (15.1, 12.0), (1.7, 6.0), 1.0)),
         "play" => many(p, &[(8.7, 6.9), (8.7, 17.1), (17.0, 12.0)]) - 1.2,
@@ -123,6 +130,18 @@ fn away(name: &str, p: P, h: f32, full: f32) -> f32 {
             (front.abs() - h).min((back.abs() - h).max(h * 2.4 - front))
         }
         "plus" => path(p, &[(12.0, 5.2), (12.0, 18.8)]).min(path(p, &[(5.2, 12.0), (18.8, 12.0)])) - h,
+        // (a ring that is open at its top, and a line in the opening)
+        "power" => (arc(p, (12.0, 12.8), 7.1, 180.0, 141.0) - h).min(seg(p, (12.0, 4.3), (12.0, 11.6)) - h),
+        // (once round, and on: its head points down where it began)
+        "again" => (arc(p, (12.0, 12.9), 7.1, -106.0, 146.0) - h).min(path(p, &[(12.4, 2.5), (15.6, 5.8), (12.4, 9.1)]) - h),
+        // (a part of a ring round the middle of its field, at its lower right: a handle)
+        "handle" => arc(p, (12.0, 12.0), 10.0, 135.0, full) - h,
+        "minus" => seg(p, (6.4, 12.0), (17.6, 12.0)) - h,
+        "lock" => ((boxed(p, (12.0, 15.2), (6.1, 4.9), 2.4).abs() - h).min(path(p, &[(8.4, 10.2), (8.4, 8.0)]) - h)).min(path(p, &[(15.6, 10.2), (15.6, 8.0)]) - h).min(arc(p, (12.0, 8.0), 3.6, 0.0, 90.0) - h),
+        // (a page with two lines of writing; what is worked out: a box with a line for the figure and four keys; a needle in a round)
+        "page" => (boxed(p, (12.0, 12.0), (6.3, 8.2), 2.4).abs() - h).min(seg(p, (9.2, 9.4), (14.8, 9.4)) - h).min(seg(p, (9.2, 13.0), (13.0, 13.0)) - h),
+        "sums" => (boxed(p, (12.0, 12.0), (6.3, 8.2), 2.4).abs() - h).min(seg(p, (9.2, 8.2), (14.8, 8.2)) - h).min([(9.5, 12.4), (14.5, 12.4), (9.5, 16.2), (14.5, 16.2)].into_iter().map(|c| disc(p, c, h * 1.12)).fold(f32::MAX, f32::min)),
+        "needle" => ((disc(p, (12.0, 12.0), 8.2)).abs() - h).min(many(p, &[(15.6, 8.4), (13.3, 13.3), (8.4, 15.6), (10.7, 10.7)]) - 0.35),
         "mic" => {
             let cup = arc(p, (12.0, 11.6), 6.6, 180.0, 88.0);
             (boxed(p, (12.0, 9.1), (3.1, 5.4), 3.1).abs() - h).min(cup - h).min(seg(p, (12.0, 18.2), (12.0, 20.3)) - h)
@@ -136,7 +155,10 @@ fn away(name: &str, p: P, h: f32, full: f32) -> f32 {
             if far <= first { seg(p, a, on(a, b, far / first)) - h } else { path(p, &[a, b, on(b, c, (far - first) / second)]) - h }
         }
         "cross" => path(p, &[(6.6, 6.6), (17.4, 17.4)]).min(path(p, &[(17.4, 6.6), (6.6, 17.4)])) - h,
-        "bolt" => many(p, &[(13.4, 3.9), (6.4, 13.2), (11.2, 13.2), (10.6, 20.1), (17.6, 10.8), (12.8, 10.8)]) - 0.6,
+        "bolt" => {
+            let k = line::BOLT / 17.5;
+            line::bolt_away((p.0 - 12.0) * k, (p.1 - 12.0) * k) / k
+        }
         // a stopwatch: its hand up, its knob over it
         "timer" => (disc(p, (12.0, 13.6), 7.3).abs() - h).min(path(p, &[(12.0, 10.0), (12.0, 13.6)]) - h).min(seg(p, (9.9, 3.2), (14.1, 3.2)) - h),
         "mac" => (boxed(p, (12.0, 10.4), (7.0, 4.9), 1.8).abs() - h).min(seg(p, (3.2, 18.5), (20.8, 18.5)) - h),
@@ -201,7 +223,7 @@ pub fn draw(cv: &mut Canvas, name: &str, x: f32, y: f32, side: f32, width: f32, 
 }
 
 #[cfg(test)]
-pub const ALL: [&str; 28] = ["build", "keys", "copy", "mic", "plus", "search", "timer", "wifi", "blue", "night", "hush", "dark", "sun", "sound", "mute", "pause", "play", "next", "stop", "check", "cross", "bolt", "mac", "voice", "pen", "eye", "ears", "none"];
+pub const ALL: [&str; 35] = ["power", "again", "minus", "lock", "page", "sums", "needle", "build", "keys", "copy", "mic", "plus", "search", "timer", "wifi", "blue", "night", "hush", "dark", "sun", "sound", "mute", "pause", "play", "next", "stop", "check", "cross", "bolt", "mac", "voice", "pen", "eye", "ears", "none"];
 
 #[cfg(test)]
 mod tests {
@@ -229,6 +251,41 @@ mod tests {
                 away(name, p, h, 1.0) < -0.2 && cv.px[*i] & 255 != 255
             }).count();
             assert_eq!(holes, 0, "{name}");
+        }
+    }
+
+    /// The volume to nothing and back: the waves only get less, then there is only the speaker, and then the x only gets more; the two are never there together; the speaker is the same in every picture; and no step of it is large.
+    /// (SILENT_SHOT=DIR: fourteen pictures of it, enlarged.)
+    #[test]
+    fn the_waves_go_into_the_speaker_before_the_x_is_drawn() {
+        const SIDE: usize = 240;
+        let at = |silent: f32| {
+            let mut cv = Canvas::new(SIDE, SIDE);
+            draw(&mut cv, "mute", 0.0, 0.0, SIDE as f32 / SCALE, 1.8 * SIDE as f32 / 48.0, 0xFFFF_FFFF, silent);
+            cv
+        };
+        // (the speaker ends at 12.3 of 24)
+        let sum = |cv: &Canvas, x: std::ops::Range<usize>| (0..SIDE).flat_map(|y| x.clone().map(move |x| y * SIDE + x)).map(|i| (cv.px[i] & 255) as f32 / 255.0).sum::<f32>();
+        let (horn, beside) = (0..123, 126..SIDE);
+        let own = at(0.5);
+        assert!(sum(&own, beside.clone()) < 1.0, "between the two there is only the speaker: {}", sum(&own, beside.clone()));
+        let mut was = sum(&at(0.0), beside.clone());
+        let whole = was;
+        for i in 1..=100 {
+            let cv = at(i as f32 / 100.0);
+            let now = sum(&cv, beside.clone());
+            assert!(if i <= 50 { now <= was + 1.0 } else { now >= was - 1.0 }, "{i}: {now} after {was}");
+            assert!((now - was).abs() < 0.09 * whole, "{i}: {now} after {was} of {whole}");
+            if i >= 50 {
+                assert_eq!(horn.clone().flat_map(|x| (0..SIDE).map(move |y| y * SIDE + x)).filter(|&i| cv.px[i] != own.px[i]).count(), 0, "{i}: the speaker is another");
+            }
+            was = now;
+        }
+        if let Ok(dir) = std::env::var("SILENT_SHOT") {
+            let mut out = format!("P6 {} {SIDE} 255\n", 14 * SIDE).into_bytes();
+            let all: Vec<_> = (0..14).map(|i| at(i as f32 / 13.0)).collect();
+            (0..SIDE).for_each(|y| all.iter().for_each(|cv| out.extend(cv.px[y * SIDE..(y + 1) * SIDE].iter().flat_map(|c| [*c as u8; 3]))));
+            std::fs::write(format!("{dir}/silent.ppm"), out).unwrap();
         }
     }
 

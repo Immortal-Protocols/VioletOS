@@ -10,6 +10,10 @@ use crate::{
     card,
     cloth::{self, Stop},
     draw::Hit,
+    find::Finds,
+    arrange::{self, Arrange},
+    controls::{Does, ALL, NIGHT},
+    power::Power,
     her::{self, Her},
     isle,
     liquid::{self, Liquid, Shape},
@@ -28,7 +32,7 @@ use violet::{
     faceplate::{
         made::Growing,
         ring::Mode,
-        slider::{Slider, CARD, LINE, STEPS},
+        slider::{Slider, CARD, LINE, STEPS, THICK},
         spring::{smoothstep, spring, Motion, Tracker},
         taken::{self, Taken},
         tokens::Spring,
@@ -45,17 +49,20 @@ const CHARGE_STAYS: f64 = 2.4;
 /// The cable is out only once it has been for so long: a plug that is moved is not plugged in anew.
 const UNPLUGGED: f64 = 5.0;
 const VOLUME_STAYS: f64 = 1.2;
-/// The app is built: its flower is drawn to its end, fast (her.rs), stands whole for so long, and then what came of it is said. (It is not waited for longer than this.)
+/// The app is built: her ring closes, or its flower goes to its bloom, fast (her.rs), stands so for so long, and then what came of it is said. (It is not waited for longer than this.)
 const STANDS_WHOLE: f64 = 0.8;
 const BLOOMS_AT_MOST: f64 = 3.0;
 const HASTE: f32 = 3.0;
+const UNHURRIED: f32 = 1.7;
 const BEHIND: f32 = 0.12;
 /// Slower than this (of the whole in a second) nobody sees that what grows is drawn less often than the panel shows a picture.
 const SLOW: f32 = 0.012;
 /// Nobody holds one of its keys for so long: that it was let go of was not heard.
 const KEY_LOST: f64 = 20.0;
-/// At an end its line gives to a key that is held, and the card it stands in by this share of that.
-const CARD_GIVES: f32 = 0.3;
+/// A press so short that nobody saw the key down is shown as one of this length (s).
+const SHORT: f64 = 0.09;
+/// For so long (s) after the last of it what a finger set may still be on its way back as news.
+const ASKED: f64 = 0.6;
 const TIMER_STAYS: f64 = 2.6;
 /// A word that says that something is done ("Copied") is of no more use after that. (26 December, the owner: "pop-ups should stay based on what
 /// they do, if you have a timer, that one can run up top while the timer goes, but for copied feedback we don't need that there for infinity,
@@ -69,6 +76,8 @@ const KEPT: usize = 12;
 pub const TILES: usize = 5;
 /// The night light's key is a slider once it was held for so long; let go, the slider stays for a moment.
 const HOLDS: f64 = 0.36;
+/// The power sign has to be held for so long: nobody does that by accident.
+const OFF_HOLDS: f64 = 0.62;
 const WARM_STAYS: f64 = 1.8;
 /// A finger this far from where it came down has left its key.
 const LEAVES: f32 = 46.0;
@@ -81,6 +90,8 @@ const THROWN: f32 = 480.0;
 /// Let go so far under the first stop, where most of what stands in it has gone out, all of it is hers. Down here it is even while the finger is still on it: it goes on as fast as the
 /// finger was. (It leapt away from the finger 132 under the first stop: "the animation of pulling down agent is fast, rigid".)
 const HERS_LET_GO: f32 = 80.0;
+/// As it comes down it is no shorter than this for that: with little in it a pull like any other went far enough to be hers.
+const SHORTEST: f32 = 347.0;
 const HERS: f32 = 600.0;
 /// Her page has opened under the black by then; it is not waited for longer than this. Then it comes out of the black, softly, her large ring
 /// where that stands: nothing of the edge's own travels there. (26 December, the owner: "I'd rather have the larger agent ring appear
@@ -108,11 +119,14 @@ const GONE: &str = ".gone";
 /// A new tile gets clear while the others make room for it.
 const TILE_COMES: Spring = spring(0.34, 1.0);
 const BACK_SOFT: Spring = spring(0.34, 1.0);
-/// From one word beside the camera to another: the old one goes out of focus where it stands, the new one gets clear in its own place, a third of that at the same time; the black goes to its new width on one spring that does not
-/// swing, from where it is and as fast as it was. (872, the owner, 28 December: "it's just glitching. The liquid should move very smoothly with nice easing", and of the words: "it just cuts".)
+/// From one word beside the camera to another: the old one goes out of focus where it stands, and once next to nothing is left of it the new one gets clear in its own place; the black goes to its new width all the while, on one spring
+/// that does not swing (`her::GOES`), from where it is and as fast as it was, and her sign with it. All of it takes half a second. (872, the owner, 28 December: "it's just glitching. The liquid should move very smoothly with nice easing",
+/// and of the words: "it just cuts"; and of the same in 0.36 s, 910: "this is good, but the transition can take a bit more time and therefore be smoother".) A word that comes out of nothing, and the last one that goes, take less.
 const WORD_COMES: Spring = spring(0.25, 1.0);
 const WORD_GOES: Spring = spring(0.17, 1.0);
-const WORD_AFTER: f32 = 0.045;
+const NEXT_COMES: Spring = spring(0.38, 1.0);
+const LAST_GOES: Spring = spring(0.30, 1.0);
+const NEXT_AFTER: f32 = 0.13;
 /// Words that come faster after each other than this are gathered: only the last is said. And where one goes and the next is said so soon after it, nothing closes between the two.
 const GATHERS: f64 = 0.35;
 const BETWEEN: f64 = 0.12;
@@ -121,7 +135,9 @@ const COME: Spring = spring(0.34, 1.0);
 /// What stands in the volume's card is there sooner, while the end of its line is on its way still.
 const COMES_LOUD: Spring = spring(0.20, 1.0);
 /// The speaker is crossed out, or not any more.
-const SILENCES: Spring = spring(0.30, 1.0);
+const SILENCES: Spring = spring(0.20, 1.0);
+/// Over this share of the line's way, its last, the sign beside it goes over into silence, with the finger. (The volume has fifteen steps: the first one is louder than this.)
+const QUIETEST: f32 = 0.062;
 const GO: Spring = spring(0.14, 1.0);
 const ALL_GOES: Spring = spring(0.30, 1.0);
 /// What Violet says of itself (Listening, Thinking, Working) leads to it by a touch, and by a pull: any way down is enough when it is let go
@@ -194,6 +210,8 @@ pub struct Card {
     /// 0 not there, 1 there and sharp.
     pub here: Motion,
     wait: f32,
+    /// It is a word that comes in another one's place, or that another one comes for.
+    turns: bool,
     pub since: f64,
     /// How far what she makes is seen to be (the sign "made").
     pub grown: Growing,
@@ -207,7 +225,7 @@ impl Card {
     /// One that stands there, of no news.
     pub fn still(stands: Stands) -> Self {
         let grown = Growing::at(stands.share().unwrap_or(1.0));
-        Card { key: String::new(), stands, here: Motion::at(1.0), wait: 0.0, since: 0.0, grown, kept: None, shines: 0.0 }
+        Card { key: String::new(), stands, here: Motion::at(1.0), wait: 0.0, turns: false, since: 0.0, grown, kept: None, shines: 0.0 }
     }
 }
 
@@ -253,6 +271,8 @@ enum On {
     Tile(usize),
     /// What the edge keeps of what was thrown out: it is pulled out again.
     Kept,
+    /// The search is on its way to Home: a touch changes nothing of that, a pull has it back.
+    Found,
 }
 
 /// What somebody tries comes by itself, once: nobody is told where to pull. Then it is asked. (27 December, the owner: "the at your thumb is not really working, because I don't see the
@@ -315,6 +335,17 @@ pub struct Edge {
     /// To measure what stands in it: its size is that of its words.
     pub f: Rc<Typography>,
     pub liquid: Liquid,
+    /// The search on its way to Home's.
+    pub finds: Finds,
+    /// The phone is to be switched off, or to start again: all of the glass is black, and that stands in it.
+    pub power: Option<Power>,
+    /// All of the glass was black for that: what stood in it before does not come again as it goes up, and her ring does not either.
+    bare: bool,
+    /// What stands in the control center, and where; and that one puts it together another way.
+    pub arrange: Arrange,
+    /// It was written down then: what the phone says of it before that is not news. And how loud it was before it was silent.
+    wrote: Option<f64>,
+    loud: Option<f32>,
     now: f64,
     pub card: Option<Card>,
     pub old: Vec<Card>,
@@ -374,6 +405,10 @@ pub struct Edge {
     grows: bool,
     /// What was set last by a finger here: it comes back once as news.
     sent: [i32; 3],
+    /// Every loudness a finger set lately, and when: they come back as news (`loud`).
+    asked: VecDeque<(i32, f64)>,
+    /// When the line is let go of by a key that was too short to be seen.
+    lifts: Option<f64>,
     volume_max: i32,
     finger: Option<Finger>,
     /// The way of a finger while she is at the thumb.
@@ -417,6 +452,12 @@ impl Edge {
         Edge {
             f,
             liquid: Liquid::default(),
+            finds: Finds::default(),
+            power: None,
+            bare: false,
+            arrange: Arrange::default(),
+            wrote: None,
+            loud: None,
             now: 0.0,
             card: None,
             old: Vec::new(),
@@ -447,17 +488,19 @@ impl Edge {
             tiles: Vec::new(),
             touch: Touch::default(),
             pressing: false,
-            bright: Slider::new(LINE, panel::plan(false).line().1, 0, 0.7),
-            volume: Slider::new(LINE, panel::plan(false).line().1, STEPS, 0.4),
+            bright: Slider::new(THICK, panel::plan_of(false, &Default::default()).line().1, 0, 0.7),
+            volume: Slider::new(THICK, panel::plan_of(false, &Default::default()).line().1, STEPS, 0.4),
             silent: (Motion::at(0.0), false),
             key: None,
-            warm: Slider::new(CARD, panel::plan(false).w, 0, 0.5),
+            warm: Slider::new(CARD, panel::plan_of(false, &Default::default()).w, 0, 0.5),
             hold: None,
             warm_until: None,
             late: None,
             blooms: None,
             grows: false,
             sent: [-1; 3],
+            asked: VecDeque::new(),
+            lifts: None,
             volume_max: 15,
             finger: None,
             track: Tracker::default(),
@@ -559,7 +602,12 @@ impl Edge {
             "screen" => self.screen(rest == "on"),
             // (the side key is held, and she comes to the thumb instead of over all of the glass)
             "thumb" => self.calls_thumb(),
-            "foot" => self.foot = rest == "1",
+            "foot" => {
+                self.foot = rest == "1";
+                if !self.foot {
+                    self.finds.home_has_it();
+                }
+            }
             // (light has turned into dark under it, or dark into light)
             "ground" => self.ask_ground = true,
             "front" => {
@@ -643,10 +691,14 @@ impl Edge {
             (What::Try { .. }, "pill") => Some(Shows::Keys),
             (What::Try { .. }, "thumb" | "gesture") => Some(Shows::Her),
             // (what stands at the side one sees while she listens, and not before: it is asked when somebody touches its name)
-            (What::Try { .. }, "edge") => None,
+            // (nor her word, nor the lines of a talk, nor what an app that she makes looks like)
+            (What::Try { .. }, "edge" | "round" | "letters" | "dots" | "sprout") => None,
             (What::Try { .. }, _) => Some(Shows::Asks(SEES)),
             _ => None,
         };
+        if matches!(s.what, What::Try { .. }) && s.sign == "motion" && self.lasting.iter().all(|l| l.key != key) {
+            self.see.shows(self.now);
+        }
         let first = shows == Some(Shows::Keys);
         let until = done(&s).map(|stays| self.now + stays);
         let known = self.lasting.iter().position(|l| l.key == key);
@@ -746,6 +798,10 @@ impl Edge {
             self.part();
         }
     }
+    /// The app is built: what grew of it at the edge hurries to its end.
+    pub fn hurries(&self) -> bool {
+        self.blooms.is_some()
+    }
     /// An app is being built, and its flower stands at the edge: how far that is.
     fn builds(&self) -> Option<f32> {
         let c = self.card.as_ref().filter(|_| !self.still && !self.open)?;
@@ -784,14 +840,21 @@ impl Edge {
     fn loud(&mut self, v: i32, max: i32, key: Option<Option<(f32, f32)>>) {
         self.volume_max = max;
         let share = v as f32 / max as f32;
-        // (what a finger set here comes back once as news)
-        let own = v == std::mem::replace(&mut self.sent[1], -1);
         let Some(down) = key else {
-            if !own {
-                self.volume.set(share);
+            // (what a finger set here comes back as news, each value by itself, and the last ones when it is gone: it is no news here, and the line does not go back to it. It went from step to step after the finger once more)
+            let asked = self.asked.iter().position(|a| a.0 == v).filter(|_| self.asked.back().is_some_and(|last| self.now - last.1 < ASKED));
+            if let Some(n) = asked {
+                self.asked.drain(..=n);
+                return;
             }
+            self.asked.clear();
+            self.sent[1] = -1;
+            self.volume.set(share);
             return;
         };
+        self.sent[1] = -1;
+        self.asked.clear();
+        self.short_one_lifts();
         let was = std::mem::replace(&mut self.key, down.map(|(way, _)| (way, self.now)));
         let there = self.shows_volume();
         // a finger has it: what a key does is only known
@@ -811,7 +874,7 @@ impl Edge {
                 self.touch_signal(if stuck { "press" } else { "tick" });
                 self.volume.key_down(way, share, since);
                 if down.is_none() {
-                    self.volume.key_up(share);
+                    self.lifts = Some(self.now + SHORT);
                 }
                 if !there && !self.open && self.finger.is_none() {
                     if self.loud_card {
@@ -878,13 +941,28 @@ impl Edge {
         let night = self.liquid.night;
         self.liquid = Liquid::default();
         self.liquid.night = night;
-        (self.hers, self.reveals) = (None, None);
+        (self.hers, self.reveals, self.power) = (None, None, None);
+        if self.arrange.is() {
+            // (what was changed by then is kept)
+            let plan = self.plan();
+            self.arrange.drops(&plan, [0.0; 2]);
+            self.arrange.drops_handle(&plan, 0.0, false);
+            self.keeps_arranged();
+            self.arrange.rests(&plan);
+        }
         self.panel.cool();
         self.keep_waiting();
     }
 
+    fn short_one_lifts(&mut self) {
+        if self.lifts.take().is_some() {
+            let level = self.volume.level();
+            self.volume.key_up(level);
+        }
+    }
     /// No key of the volume is down any more, whatever was heard of it.
     fn lets_go_of_key(&mut self) {
+        self.short_one_lifts();
         if self.key.take().is_some() {
             let level = self.volume.level();
             self.volume.key_up(level);
@@ -924,6 +1002,11 @@ impl Edge {
             _ => self.unplugged.or(Some(self.now)),
         };
         let level = f.battery;
+        // (what was only just written down may be asked for before it was)
+        self.wrote = self.wrote.filter(|at| self.now - at < 3.0 && was.controls != f.controls);
+        if self.wrote.is_none() && !self.open && self.arrange.kept(&f.controls) {
+            self.panel.stale = true;
+        }
         if !self.bright.moving() && was.bright != f.bright {
             self.bright.set(f.bright as f32 / 100.0);
         }
@@ -979,12 +1062,15 @@ impl Edge {
         }
         let first = self.card.is_none();
         self.leave();
+        if let Some(c) = self.old.last_mut().filter(|_| words) {
+            c.turns = true;
+        }
         let stay = stands.stays();
         self.until = stay.map(|s| self.now + s);
         self.panel.stale = true;
         // (what she makes goes on where it was, in a message, in the word it becomes and in its tile)
         let grown = self.grown_so_far(key, &stands);
-        self.card = Some(Card { key: key.into(), stands, here: Motion::at(0.0), wait: if first { 0.09 } else if words { WORD_AFTER } else { 0.05 }, since: self.now, grown, kept: None, shines });
+        self.card = Some(Card { key: key.into(), stands, here: Motion::at(0.0), wait: if first { 0.09 } else if words { NEXT_AFTER } else { 0.05 }, turns: words, since: self.now, grown, kept: None, shines });
         self.part();
         let shape = self.size_of(&self.card.as_ref().map_or(Stands::Volume, |c| c.stands.clone()));
         if self.still {
@@ -1069,6 +1155,7 @@ impl Edge {
     fn leave(&mut self) {
         if let Some(mut c) = self.card.take() {
             c.here.aim(0.0);
+            c.turns = false;
             if c.here.value > 0.02 && !self.still {
                 self.old.push(c);
             }
@@ -1306,7 +1393,7 @@ impl Edge {
         }
     }
     pub fn shown_tiles(&self) -> usize {
-        self.tiles.len().min(TILES)
+        self.tiles.len().min(self.plan().most)
     }
     /// How much of the room of a tile the others have by now: it goes under the edge, or comes back from there.
     fn room_closed(&self, id: usize) -> f32 {
@@ -1324,6 +1411,9 @@ impl Edge {
     /// How far down the keys and what lies under them reach: under that is only her ring, and the page. As the others close up over one that goes under the edge, that comes up with them. But what can be had back has its place
     /// there still, under the edge: as long as that keeps it there is room for it.
     pub fn full(&self) -> f32 {
+        if self.arrange.on() {
+            return self.arrange.base(&self.plan());
+        }
         let (mut lie, mut own) = (self.tiles.len() as f32, self.thrown.as_ref().map_or(0, |t| t.at + 1));
         for (i, t) in self.tiles.iter().enumerate() {
             let closed = self.room_closed(t.id);
@@ -1335,20 +1425,35 @@ impl Edge {
         self.plan().base(lie.max(own as f32))
     }
     /// Where everything stands in it: it is the wide one, or the slim one.
-    pub fn plan(&self) -> &'static Plan {
-        panel::plan(self.liquid.cloth.slim)
+    pub fn plan(&self) -> Plan {
+        panel::plan_of(self.liquid.cloth.slim, &self.arrange.layout)
+    }
+    /// The same in what is as wide as the glass: the page of all there are.
+    pub fn wide(&self) -> Plan {
+        panel::plan_of(false, &self.arrange.layout)
+    }
+    /// A timer runs.
+    pub fn times(&self) -> bool {
+        self.lasting.iter().any(|l| matches!(l.say.what, What::Timer { .. }))
     }
 
+    /// How much of her ring there may be in it.
+    pub fn has_ring(&self) -> f32 {
+        if self.bare { 0.0 } else { self.arrange.rest() }
+    }
     /// What a pull brings, each thing in its place. (At rest too, so that it can be drawn before anybody pulls: main.rs `Pictures::ready`.)
     pub fn laid_out(&mut self) {
         self.panel.opened();
+        self.bare = false;
+        let plan = self.plan();
+        self.arrange.rests(&plan);
         // (nothing lies under the edge yet)
         self.tiles.retain(|t| t.key != GONE);
         self.under = panel::under(self.liquid.cloth.slim);
         let (base, plan) = (self.full(), self.plan());
         // (in its own card the volume's line is shorter)
         for s in [&mut self.bright, &mut self.volume] {
-            s.stands(LINE, plan.line().1);
+            s.stands(THICK, plan.line().1);
         }
         self.warm.wide(plan.w);
         self.liquid.cloth.stands_on(base);
@@ -1379,6 +1484,10 @@ impl Edge {
         self.liquid.beside(None, true);
     }
 
+    #[cfg(test)]
+    pub fn finger_is_down(&self) -> bool {
+        self.finger.is_some()
+    }
     pub fn close(&mut self) {
         self.close_at(0.0);
     }
@@ -1392,6 +1501,18 @@ impl Edge {
     fn closed(&mut self) {
         self.open = false;
         (self.hold, self.warm_until, self.hers, self.reveals) = (None, None, None, None);
+        // (as it stands: it goes up with all the rest)
+        if self.arrange.on() {
+            self.arrange.leaves_page();
+            self.arrange.finger = None;
+            let plan = self.plan();
+            self.arrange.drops(&plan, [0.0; 2]);
+            self.arrange.drops_handle(&plan, 0.0, false);
+            self.keeps_arranged();
+        }
+        if let Some(p) = &mut self.power {
+            p.leaves();
+        }
         self.touch.up();
         self.panel.cool();
         // (what the edge keeps is gone for good now, and so is what is on its way there: it goes with all of it)
@@ -1406,6 +1527,16 @@ impl Edge {
         // (what goes on says so again once the edge is up)
         self.until = None;
         self.next();
+        // (and the black it stands in is there already, under all this: it comes out from under it whole. It grew out of the camera while this went up, and what the one had left and the other had not reached yet was bare for some
+        // pictures: "the right half ... glitches from not being there to being there", the owner, 28 December)
+        let word = self.liquid.aims_at();
+        if self.card.as_ref().is_some_and(|c| c.stands.small()) && [word.x - word.w, word.x + word.w].iter().all(|x| self.liquid.cloth.at(*x) > word.h + word.k) {
+            self.liquid.set(word);
+            // (the drop beside it as well, where there is black over all of that)
+            if self.liquid.drop_aims_at().is_some_and(|(x, r)| self.liquid.cloth.at(x + r) > 2.0 * liquid::DROP + 4.0) {
+                self.liquid.drop_is_there();
+            }
+        }
         // (what stood there goes with the edge, as it came. Only for a card that comes now, and stands where the keys were, it goes ahead of that)
         if self.card.as_ref().is_some_and(|c| !c.stands.small()) {
             self.all.aim(0.0);
@@ -1439,6 +1570,12 @@ impl Edge {
 
     pub fn touch(&mut self, e: &Event, f: &Typography) {
         let (x, y) = (e.x as f32 / 2.0, e.y as f32 / 2.0);
+        if self.power.is_some() {
+            return self.powers(e, x, y);
+        }
+        if self.arrange.on() && self.open {
+            return self.arranging(e, x, y);
+        }
         if self.thumb.on() && self.finger.is_none() {
             return self.thumbs(e, x, y);
         }
@@ -1508,6 +1645,14 @@ impl Edge {
         }
     }
 
+    /// Caught on its way up it hangs on the finger again (and nothing can be had back any more).
+    fn catches(&mut self) {
+        self.open = true;
+        self.under.iter_mut().for_each(Taken::forgets);
+        self.leave();
+        self.liquid.set(liquid::REST);
+        self.all.set(1.0);
+    }
     fn down(&mut self, x: f32, y: f32, pulled: bool, t: u64, f: &Typography) {
         let mut track = Tracker::default();
         track.start(t, x, y);
@@ -1533,14 +1678,12 @@ impl Edge {
         } else if self.liquid.cloth.poured() {
             // (a word of hers that was let go too soon, on its way back: caught again)
             (finger.violet, finger.caught, finger.h0) = (true, true, self.liquid.cloth.tip.max(0.0));
+        } else if self.finds.goes() {
+            finger.on = On::Found;
         } else if self.liquid.cloth.on() {
             if !self.open {
-                // caught on its way up: it hangs on the finger again (and nothing can be had back any more)
-                (self.open, finger.fresh) = (true, true);
-                self.under.iter_mut().for_each(Taken::forgets);
-                self.leave();
-                self.liquid.set(liquid::REST);
-                self.all.set(1.0);
+                finger.fresh = true;
+                self.catches();
             }
             finger.h0 = self.liquid.cloth.tip.max(0.0);
             // (what the edge keeps is asked first: it lies over all else)
@@ -1590,13 +1733,23 @@ impl Edge {
             self.pressing = true;
         }
         // (the night light's key, held, is a slider)
-        self.hold = (finger.hit == Some(Hit::Switch(panel::NIGHT))).then_some(self.now + HOLDS);
+        self.hold = match finger.hit {
+            Some(Hit::Switch(NIGHT)) => Some(self.now + HOLDS),
+            Some(Hit::Power) => {
+                self.panel.off.aim(1.0);
+                Some(self.now + OFF_HOLDS)
+            }
+            _ => None,
+        };
         self.finger = Some(finger);
     }
 
     /// The key that is held grows into its slider, under the finger that is on it.
     fn hold(&mut self) {
         self.hold = None;
+        if self.finger.as_ref().is_some_and(|f| f.hit == Some(Hit::Power)) {
+            return self.goes_black();
+        }
         let Some(f) = &mut self.finger else { return };
         (f.on, f.moved) = (On::Slider(2), true);
         let x = f.x;
@@ -1612,6 +1765,224 @@ impl Edge {
         self.touch_signal("commit");
         self.night(true);
     }
+    /// The power sign was held: the black goes on over all of the glass, and in it stands what switches the phone off (power.rs). The finger that held it has nothing to do with that any more.
+    fn goes_black(&mut self) {
+        self.finger = None;
+        self.touch.up();
+        self.pressing = true;
+        self.touch_signal("commit");
+        self.power = Some(Power::new(self.now));
+        self.liquid.cloth.goes(Stop::Hers, 0.0, self.still);
+    }
+    /// It is not wanted: the black goes up, all of it.
+    fn back_from_black(&mut self) {
+        self.touch_signal("tick");
+        self.close();
+    }
+    /// A finger while it stands there: all of the glass is that's.
+    fn powers(&mut self, e: &Event, x: f32, y: f32) {
+        let (now, f) = (self.now, self.f.clone());
+        let Some(p) = &mut self.power else { return };
+        match e.kind {
+            TOUCH_DOWN => {
+                if let Some(h) = p.down(&f, x, y, now) {
+                    self.touch.down(h);
+                    self.pressing = true;
+                }
+            }
+            TOUCH_MOVE => {
+                if let Some(kind) = p.moved(x, now) {
+                    self.touch_signal(kind);
+                }
+            }
+            TOUCH_UP => {
+                let lost = e.code == 1;
+                let does = p.up(now, lost);
+                let on = self.touch.held().copied();
+                self.touch.up();
+                self.pressing = true;
+                if does {
+                    return self.touch_signal("commit");
+                }
+                match on.filter(|_| !lost && self.power.as_ref().is_some_and(|p| p.key_at(&f, x, y) == on)) {
+                    Some(Hit::Off(0)) => {
+                        self.touch_signal("press");
+                        let still = self.still;
+                        if let Some(p) = &mut self.power {
+                            p.turns(still);
+                        }
+                    }
+                    Some(Hit::Off(_)) => self.back_from_black(),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    // ---------------------------------------------------------------- it is put together another way (arrange.rs)
+
+    /// The plus: all of it moves up and gets a little larger, each with what takes it out.
+    fn arranges(&mut self) {
+        self.touch_signal("commit");
+        self.panel.cool();
+        self.warm_until = None;
+        let (plan, still) = (self.plan(), self.still);
+        self.arrange.begins(&plan, still);
+        self.goes_as_deep();
+    }
+    /// The black is as long as what stands in it needs.
+    fn goes_as_deep(&mut self) {
+        let base = self.full();
+        self.liquid.cloth.fits(base, self.still);
+        let low = self.liquid.cloth.first().max(self.liquid.cloth.first() - self.liquid.cloth.base() + base);
+        self.arrange.low = self.arrange.low.max(low);
+    }
+    /// It is as it is to be, and is kept.
+    fn arranged(&mut self) {
+        let (plan, still) = (self.plan(), self.still);
+        self.arrange.ends(&plan, still);
+        self.keeps_arranged();
+        self.goes_as_deep();
+    }
+    fn keeps_arranged(&mut self) {
+        // (as the phone comes it has a word of its own: then nothing was changed)
+        let layout = &self.arrange.layout;
+        let now = if *layout == Default::default() { violet::faceplate::look::USUAL.into() } else { layout.write() };
+        if *layout != crate::controls::Layout::read(&self.facts.controls).unwrap_or_default() {
+            self.sys(format!("set fp.controls {now}"));
+            (self.facts.controls, self.wrote) = (now, Some(self.now));
+        }
+    }
+    /// What can be put in: the black goes on over all of the glass.
+    fn shows_all(&mut self) {
+        self.touch_signal("commit");
+        self.arrange.shows_page();
+        self.liquid.cloth.goes(Stop::Hers, 0.0, self.still);
+    }
+    fn back_from_all(&mut self) {
+        self.arrange.leaves_page();
+        let base = self.full();
+        self.liquid.cloth.stands_on(base);
+        self.goes_as_deep();
+        self.liquid.cloth.goes(Stop::Keys, 0.0, self.still);
+    }
+    /// A finger while it is arranged: all of the glass is that's.
+    fn arranging(&mut self, e: &Event, x: f32, y: f32) {
+        use arrange::On;
+        let (now, plan, still) = (self.now, self.plan(), self.still);
+        match e.kind {
+            TOUCH_DOWN => {
+                self.track.start(e.t_us, x, y);
+                self.touch.up();
+                if self.arrange.page {
+                    let back = (x - arrange::BACK.0).hypot(y - arrange::BACK.1) < arrange::BACK.2 + 10.0;
+                    let hit = if back { Some(Hit::Back) } else { self.arrange.offered(&self.wide(), x, y).map(Hit::Offer) };
+                    if let Some(h) = hit.filter(|_| self.arrange.seen.value > 0.5) {
+                        self.touch.down(h);
+                        self.pressing = true;
+                    }
+                    self.arrange.finger = Some((On::Nothing, [x, y]));
+                    return;
+                }
+                let add = (y - self.liquid.cloth.ring_rests()).abs() < 28.0 && (x - 180.0).abs() < 92.0;
+                let on = if add { On::Add } else { self.arrange.hit(&plan, x, y) };
+                match on {
+                    On::Minus(what) => self.touch.down(Hit::Minus(what)),
+                    On::Add => self.touch.down(Hit::Add),
+                    On::Handle(what) => {
+                        self.arrange.takes_handle(&plan, what, x);
+                        self.touch.down(Hit::Handle(what));
+                        self.touch_signal("press");
+                    }
+                    On::Control(what) => {
+                        self.arrange.takes(&plan, what, x, y, now);
+                        self.touch_signal("tick");
+                    }
+                    On::Nothing => {}
+                }
+                self.pressing = true;
+                self.arrange.finger = Some((on, [x, y]));
+            }
+            TOUCH_MOVE => {
+                self.track.add(e.t_us, x, y);
+                let Some((on, [x0, y0])) = self.arrange.finger else { return };
+                if let On::Control(_) = on {
+                    self.arrange.carries(&plan, x, y, now);
+                } else if let On::Handle(_) = on {
+                    if self.arrange.pulls_handle(&plan, x, still) {
+                        self.touch_signal("tick");
+                        self.goes_as_deep();
+                    }
+                } else if (x - x0).hypot(y - y0) > LEAVES {
+                    self.touch.leave();
+                }
+            }
+            TOUCH_UP => {
+                self.track.add(e.t_us, x, y);
+                let lost = e.code == 1;
+                let Some((on, [x0, y0])) = self.arrange.finger.take() else { return };
+                let held = self.touch.held().copied().filter(|_| !lost && (x - x0).hypot(y - y0) <= LEAVES);
+                self.touch.up();
+                self.pressing = true;
+                match (on, held) {
+                    (On::Control(_), _) => {
+                        self.arrange.carries(&plan, x, y, now);
+                        let (vx, vy) = if lost { (0.0, 0.0) } else { self.track.velocity() };
+                        if self.arrange.drops(&plan, [vx, vy]) {
+                            self.touch_signal("tick");
+                        }
+                        self.goes_as_deep();
+                    }
+                    // (touched it is the other size, too)
+                    (On::Handle(_), _) => {
+                        let taps = !lost && (x - x0).hypot(y - y0) < 6.0;
+                        if self.arrange.drops_handle(&plan, if lost { 0.0 } else { self.track.velocity().0 }, taps) {
+                            self.touch_signal("tick");
+                        }
+                        self.goes_as_deep();
+                    }
+                    (_, Some(Hit::Minus(what))) => {
+                        self.touch_signal("press");
+                        self.arrange.takes_out(what);
+                        self.goes_as_deep();
+                    }
+                    (_, Some(Hit::Add)) => self.shows_all(),
+                    (_, Some(Hit::Offer(what))) => {
+                        self.touch_signal("commit");
+                        self.arrange.puts_in(&plan, what, still);
+                        self.back_from_all();
+                    }
+                    (_, Some(Hit::Back)) => {
+                        self.touch_signal("tick");
+                        self.back_from_all();
+                    }
+                    // (pushed or pulled away, the page of all there are goes; and where nothing is, a touch ends it)
+                    (On::Nothing, _) if self.arrange.page && !lost && (y - y0).abs() > 60.0 => self.back_from_all(),
+                    (On::Nothing, _) if !self.arrange.page && !lost => {
+                        self.touch_signal("tick");
+                        self.arranged();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    /// One picture on.
+    fn arranges_on(&mut self, dt: f32) {
+        let (plan, now, still) = (self.plan(), self.now, self.still);
+        if self.liquid.cloth.all() {
+            self.arrange.page_there(still);
+        }
+        let was = self.arrange.is();
+        if self.arrange.step(&plan, dt, now, still) {
+            self.touch_signal("tick");
+            self.goes_as_deep();
+        }
+        // (from here on it is drawn as it is in use: once, all of it)
+        self.panel.stale |= was && !self.arrange.is();
+    }
+
     /// The night light goes on or off.
     fn night(&mut self, on: bool) {
         if self.facts.night != on {
@@ -1623,7 +1994,7 @@ impl Edge {
     /// One of the three, as it is where it stands now, and where that begins.
     fn slide(&mut self, n: usize) -> (&mut Slider, f32) {
         let (kind, (left, w)) = match self.open {
-            true if n < 2 => (LINE, self.plan().line()),
+            true if n < 2 => (THICK, self.plan().line()),
             true => (CARD, (self.plan().x, self.plan().w)),
             false if self.beside.is() => (LINE, (0.0, crate::beside::LONG)),
             false => (LINE, panel::line_in(card::ROW_OF_SOUND)),
@@ -1643,6 +2014,10 @@ impl Edge {
         let v = ((self.slide(n).0.level() * max as f32).round() as i32).max(if n == 0 { 2 } else { 0 });
         if v != self.sent[n] {
             self.sent[n] = v;
+            if n == 1 {
+                self.asked.push_back((v, self.now));
+                self.asked.drain(..self.asked.len().saturating_sub(24));
+            }
             self.sys(match n {
                 0 => format!("brightness {v}"),
                 1 => format!("volume {v}"),
@@ -1678,6 +2053,17 @@ impl Edge {
             }
             return;
         }
+        if f.on == On::Found {
+            // (who taps the field twice wants the search. Pulled, the black is the finger's from here on, and the field comes back with it)
+            if dy.abs() >= 6.0 && self.liquid.cloth.on() {
+                let h0 = self.liquid.cloth.tip.max(0.0);
+                (f.on, f.hit, f.fresh, f.moved, f.h0, f.y0) = (On::Panel, None, true, true, h0, y);
+                self.liquid.cloth.follows(h0, x - liquid::HALF_W);
+                self.finds.back();
+                self.catches();
+            }
+            return;
+        }
         if f.on == On::Beside {
             if !f.moved && dy.abs() < 2.0 {
                 return;
@@ -1695,7 +2081,7 @@ impl Edge {
             return;
         }
         // a key is let go where the finger leaves it; only up or down moves all of it
-        let key = matches!(f.hit, Some(Hit::Switch(_) | Hit::Key(_) | Hit::TileKey(_)));
+        let key = matches!(f.hit, Some(Hit::Switch(_) | Hit::Key(_) | Hit::TileKey(_) | Hit::More | Hit::Power));
         if !f.moved && key && dy.abs() < 9f32.max(dx.abs()) {
             let out = dx.hypot(dy) > LEAVES;
             if out != f.out {
@@ -1753,7 +2139,7 @@ impl Edge {
                 self.warm_until = None;
             }
             // (taken.rs has it where the finger was at the moment of each picture)
-            On::Tile(_) | On::Kept | On::Beside | On::Isle => {}
+            On::Tile(_) | On::Kept | On::Beside | On::Isle | On::Found => {}
             On::Panel if gone => {}
             On::Panel => {
                 self.liquid.cloth.follows(h0 + dy, x - liquid::HALF_W);
@@ -1822,6 +2208,9 @@ impl Edge {
         let dy = f.y - f.y0;
         self.touch.up();
         (self.pressing, self.hold) = (true, None);
+        if f.on == On::Found {
+            return;
+        }
         if f.on == On::Isle {
             if self.to_her.is_some() {
                 return;
@@ -1917,7 +2306,7 @@ impl Edge {
                 let (tip, first) = (c.tip, c.first());
                 let speed = if lost { 0.0 } else { vy.clamp(-2600.0, 2600.0) };
                 let (down, up) = (speed > THROWN, speed < -THROWN);
-                let hers = tip > first + HERS_LET_GO && !up || down && tip > first - 20.0 && !f.fresh;
+                let hers = tip > if f.fresh { first.max(SHORTEST) } else { first } + HERS_LET_GO && !up || down && tip > first - 20.0 && !f.fresh;
                 let stays = if f.fresh { down || !up && tip > first * GOES_ON } else { !up && tip > first * 0.78 };
                 if hers && !lost {
                     self.hers(speed);
@@ -2210,6 +2599,12 @@ impl Edge {
                 Some(Hit::Switch(n)) => self.switch(n),
                 Some(Hit::Violet) => self.hers(0.0),
                 Some(Hit::Find) => self.find(),
+                Some(Hit::More) => self.arranges(),
+                // (it has to be held: touched, it only shows that it is there)
+                Some(Hit::Power) => {
+                    self.touch_signal("tick");
+                    self.panel.off.to(0.0, 7.0);
+                }
                 Some(Hit::TileKey(n) | Hit::Tile(n)) => {
                     let Some(t) = self.tiles.iter().find(|t| t.id == n) else { return };
                     let (key, stands, app) = (t.key.clone(), t.stands.clone(), t.app.clone());
@@ -2323,42 +2718,107 @@ impl Edge {
         }
     }
 
-    /// The search is Home's: it comes to the front with its field open, and the black goes up round it.
+    /// The search is Home's: the field goes to where that has its own, everything else gives way to it, and Home comes to the front with its search (find.rs).
     fn find(&mut self) {
         self.touch_signal("press");
-        self.sys("home search");
-        self.close();
+        if self.still || !violet::faceplate::studio::on() {
+            self.sys("home search");
+            return self.close();
+        }
+        self.finds.begins(self.now, self.liquid.cloth.slim);
+        self.liquid.cloth.goes(Stop::Field, 0.0, false);
+        self.closed();
+    }
+    fn powers_on(&mut self, dt: f32) {
+        // (a finger that lets go of its sign, or leaves it)
+        if self.hold.is_none() && self.panel.off.target != 0.0 {
+            self.panel.off.aim(0.0);
+        }
+        let covers = self.liquid.cloth.all();
+        let Some(p) = &mut self.power else { return };
+        if covers && self.open {
+            // (what stood in the black is not seen again on the way up)
+            self.all.set(0.0);
+            self.bare = true;
+            p.covered(self.still);
+        }
+        let (line, alone) = p.step(dt, self.now, self.still);
+        if p.over() {
+            self.power = None;
+        }
+        if let Some(line) = line {
+            self.sys(line);
+        }
+        if alone {
+            self.back_from_black();
+        }
+    }
+    fn finds(&mut self, dt: f32) {
+        if !self.finds.is() {
+            return;
+        }
+        self.finds.step(dt);
+        if !self.liquid.cloth.on() || self.thumb.on() {
+            return self.finds.over();
+        }
+        if self.finds.asks(self.foot, self.now) {
+            self.sys("home search");
+        }
+        if self.finds.there(self.now) {
+            self.liquid.cloth.goes(Stop::Up, 0.0, false);
+        }
     }
 
+    fn leads(&mut self, path: &str) {
+        self.sys(format!("open {path}"));
+        self.close();
+    }
     fn switch(&mut self, n: usize) {
         self.touch_signal("commit");
-        match panel::SWITCHES[n] {
-            "wifi" if self.facts.wifi.is_empty() && !self.facts.wifi_saved => {
+        match ALL[n].does {
+            Does::Wifi if self.facts.wifi.is_empty() && !self.facts.wifi_saved => {
                 self.sys("set ui.settings wifi");
-                self.sys("open /apps/settings");
-                self.close();
+                self.leads("/apps/settings");
             }
-            "wifi" => {
+            Does::Wifi => {
                 let on = !self.facts.wifi.is_empty() || self.facts.wifi_busy;
                 self.sys(if on { "wifi leave" } else { "wifi resume" });
                 (self.facts.wifi_busy, self.facts.wifi) = (!on, String::new());
             }
             // (its radio has no switch of its own yet: this leads to what is connected)
-            "blue" => {
+            Does::Bluetooth => {
                 self.sys("set ui.settings bluetooth");
-                self.sys("open /apps/settings");
-                self.close();
+                self.leads("/apps/settings");
             }
-            "night" => {
-                self.night(!self.facts.night);
-            }
-            _ => {
+            Does::Night => self.night(!self.facts.night),
+            Does::Dark => {
                 self.facts.dark = !self.facts.dark;
                 let dark = self.facts.dark;
                 self.sys(format!("appearance {}", if dark { "dark" } else { "light" }));
                 // (the page under it turns: once it has, the edge asks how dark it is)
                 (self.ground_at, self.grounds) = (Some(self.now + TURNS), GROUNDS.len());
             }
+            // (and as loud as it was)
+            Does::Silent => {
+                let level = self.volume.level();
+                let to = if level > 0.0 { 0.0 } else { self.loud.unwrap_or(0.4) };
+                self.loud = (level > 0.0).then_some(level).or(self.loud);
+                self.volume.set(to);
+                self.send(1);
+            }
+            // (without a Mac it is the page that finds one)
+            Does::Violet(what) => {
+                self.sys(format!("set ui.agent {}", if self.facts.mac.is_some() { what } else { "pair" }));
+                self.leads(VIOLET);
+            }
+            Does::Lock => {
+                self.close();
+                self.sys("lock");
+            }
+            Does::Timer(_) if self.times() => self.end_timer(),
+            Does::Timer(seconds) => self.say("timer", Say::timer(seconds)),
+            Does::Opens(path) => self.leads(path),
+            Does::Line(_) => {}
         }
         self.panel.stale = true;
         self.sys("look");
@@ -2369,6 +2829,9 @@ impl Edge {
     pub fn step(&mut self, now: f64, dt: f32) {
         self.wakes(now);
         self.liquid.step(dt);
+        self.finds(dt);
+        self.powers_on(dt);
+        self.arranges_on(dt);
         // (she sits at the foot of Home, and nowhere else; and what is pulled down over Home has all of it)
         let there = self.foot && self.front == HOME && self.seen && !self.open && self.hers.is_none();
         self.thumb.sit(self.at_thumb && there, self.still);
@@ -2411,8 +2874,10 @@ impl Edge {
         let first = self.liquid.w.value < 40.0;
         if let (Some((her::Sign::Made(_), _)), Some(c)) = (&sign, &self.card) {
             self.her.grown = c.grown.is();
+        } else if let (Some((her::Sign::Ring(violet::faceplate::ring::Mode::Fetch), _)), Some(c)) = (&sign, &self.card) {
+            self.her.closes(c.grown.is());
         }
-        (self.her.loops, self.her.built) = (!self.still, self.blooms.is_some());
+        (self.her.loops, self.her.built) = (self.card.as_ref().is_none_or(|c| c.stands.share().is_none()), self.blooms.is_some());
         self.her.stands(sign, now + self.panel.ahead, if first { 0.09 } else { 0.0 }, self.still);
         self.her.step(dt, now + self.panel.ahead, self.level);
         self.shows_itself();
@@ -2437,25 +2902,28 @@ impl Edge {
                 c.here.set(1.0);
             }
             if c.here.moving() {
-                c.here.step(dt, if c.stands == Stands::Volume { &COMES_LOUD } else if c.stands.small() { &WORD_COMES } else { &COME }, 0.004);
+                c.here.step(dt, if c.stands == Stands::Volume { &COMES_LOUD } else if c.turns { &NEXT_COMES } else if c.stands.small() { &WORD_COMES } else { &COME }, 0.004);
             }
         }
         for c in &mut self.old {
-            c.here.step(dt, if c.stands.small() { &WORD_GOES } else { &GO }, 0.004);
+            c.here.step(dt, if c.turns { &LAST_GOES } else if c.stands.small() { &WORD_GOES } else { &GO }, 0.004);
         }
         self.grows = false;
         if let Some(c) = self.card.as_mut().filter(|c| c.stands.share().is_some()) {
             let was = c.grown.is();
+            // (a flower goes at its own pace: her.rs)
+            let (haste, last) = if self.her.flower().is_some() { (1.0, UNHURRIED) } else { (HASTE, HASTE) };
             match (self.blooms, c.stands.share()) {
-                (Some(_), _) => _ = c.grown.step(1.0, dt * HASTE),
+                (Some(_), _) => _ = c.grown.step(1.0, dt * last),
                 // (one that is far on when it comes is there soon)
-                (None, Some(share)) => _ = c.grown.step(share, if share - c.grown.is() > BEHIND { dt * HASTE } else { dt }),
+                (None, Some(share)) => _ = c.grown.step(share, if share - c.grown.is() > BEHIND { dt * haste } else { dt }),
                 _ => {}
             }
-            self.grows = self.her.flower().map_or(c.grown.is() - was > SLOW * dt, |f| f.0);
+            // (a flower is drawn with each beat, not with every picture)
+            self.grows = self.her.flower().is_none() && c.grown.is() - was > SLOW * dt;
         }
         if let Some((since, whole)) = self.blooms {
-            let whole = whole.or(self.her.flower().map_or(self.card.as_ref().is_some_and(|c| c.grown.is() > 0.985), |f| f.1).then_some(now));
+            let whole = whole.or(self.her.flower().unwrap_or_else(|| self.card.as_ref().is_some_and(|c| c.grown.is() > 0.985)).then_some(now));
             self.blooms = Some((since, whole));
             if self.builds().is_none() || whole.is_some_and(|t| now >= t + STANDS_WHOLE) || now > since + BLOOMS_AT_MOST {
                 self.blooms = None;
@@ -2469,6 +2937,9 @@ impl Edge {
         }
         self.old.retain(|c| c.here.moving());
         let still = self.still;
+        if self.lifts.is_some_and(|t| now >= t) {
+            self.short_one_lifts();
+        }
         if self.key.is_some_and(|k| now - k.1 > KEY_LOST) {
             self.lets_go_of_key();
         }
@@ -2478,10 +2949,11 @@ impl Edge {
         if let Some(kind) = felt {
             self.touch_signal(kind);
         }
-        // (what holds the line gives with it to a key that is held at its end: they are one thing)
-        self.liquid.leans = if self.card.as_ref().is_some_and(|c| c.stands == Stands::Volume) { CARD_GIVES * self.volume.gives_to_a_key() } else { 0.0 };
+        // (what holds the line stretches with it at its ends: they are one thing)
+        self.liquid.leans = if self.card.as_ref().is_some_and(|c| c.stands == Stands::Volume) { self.volume.stretch() } else { [0.0; 2] };
         self.silent.1 = self.silent.0.moving();
-        self.silent.0.aim(if self.volume.level() <= 0.0 { 1.0 } else { 0.0 });
+        // (it follows the line's end, over the last of its way: what is set to the quietest there is has all of its waves)
+        self.silent.0.aim(1.0 - (self.volume.shown() / QUIETEST).clamp(0.0, 1.0));
         if self.still {
             self.silent.0.set(self.silent.0.target);
         } else if self.silent.0.moving() {
@@ -2512,7 +2984,7 @@ impl Edge {
         if self.all.moving() {
             self.all.step(dt, &ALL_GOES, 0.004);
         }
-        self.panel.ring.set(if self.liquid.isle.is() { Mode::Idle } else { self.she_does() });
+        self.panel.ring.set(self.she_does());
         self.panel.step(dt, now);
         // (a word that flowed open is under the black by now, and is not there any more when that goes)
         if self.liquid.cloth.poured() && self.hers.is_some() && self.liquid.cloth.tip > 120.0 {
@@ -2581,6 +3053,9 @@ impl Edge {
     /// The next frame is another one than this.
     pub fn moving(&self) -> bool {
         self.liquid.moving()
+            || self.finds.moving()
+            || self.power.as_ref().is_some_and(Power::moving)
+            || self.arrange.moving() || self.arrange.page && self.arrange.seen.target == 0.0
             || self.thumb.moving()
             || self.beside.moving()
             || self.grows()
@@ -2627,7 +3102,7 @@ impl Edge {
         };
         // (what the edge keeps sinks)
         let kept = self.under.iter().filter(|_| self.open).filter_map(Taken::due).min().map(|t| t.saturating_duration_since(self.begun).as_secs_f64());
-        [self.until, self.beside.until, self.gathers, self.rests_at, timer, self.ground_at.filter(|_| !self.resting()), self.hold, self.warm_until, self.her_page_in(), self.late.as_ref().map(|l| l.0), self.shows.and_then(|s| s.1), self.see.due(), self.tiles.iter().filter_map(|t| t.kept).map(|t| t + STAYS_NOW).reduce(f64::min), kept].into_iter().flatten().reduce(f64::min)
+        [self.until, self.beside.until, self.gathers, self.rests_at, self.finds.due(), self.power.as_ref().map(Power::due), self.arrange.due(), timer, self.ground_at.filter(|_| !self.resting()), self.hold, self.warm_until, self.her_page_in(), self.late.as_ref().map(|l| l.0), self.shows.and_then(|s| s.1), self.see.due(), self.tiles.iter().filter_map(|t| t.kept).map(|t| t + STAYS_NOW).reduce(f64::min), kept].into_iter().flatten().reduce(f64::min)
     }
 
     /// A timer and work that goes on, for the first drawing of everything (main.rs `warm`).
@@ -2657,11 +3132,19 @@ impl Edge {
     }
     /// How far all of it is down, 0 to 1: how far the rest of the screen steps back.
     pub fn depth(&self) -> f32 {
-        self.liquid.cloth.depth()
+        self.liquid.cloth.depth() * self.finds.soft()
     }
     /// How much there is of what stands in it, and as clear is that (cloth.rs `clear`).
     pub fn stands(&self) -> f32 {
-        self.liquid.cloth.clear() * self.all.value.clamp(0.0, 1.0)
+        self.liquid.cloth.clear() * self.all.value.clamp(0.0, 1.0) * self.finds.gives()
+    }
+    /// How much of anything black that is larger than what stands there at rest is out of the glass's edges by now, 0 to 1: the control center in all its forms, a card, the island opened, the volume beside its keys, and her body at the
+    /// thumb, each by the very measure it comes and goes with. (A word at the camera and her drop at the foot are small, and nothing.)
+    pub fn out_there(&self) -> f32 {
+        let l = &self.liquid;
+        let pulled = if l.cloth.on() { smoothstep(20.0, 150.0, l.cloth.tip) } else { 0.0 };
+        let card = smoothstep(card::BEAD + 1.0, card::BEAD + 44.0, l.h.value);
+        [pulled, card, l.isle.at(), self.beside.out(), self.thumb.out()].into_iter().fold(0.0, f32::max).clamp(0.0, 1.0)
     }
     /// Where a finger is the edge's own, in device pixels. (On her drop at the foot too: `Thumb::grip`.)
     pub fn grip(&self) -> [i32; 4] {

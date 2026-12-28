@@ -11,6 +11,9 @@
 //! **Once each, and not again in that talk** (27 December, the owner: "this soft 'the agent can see your screen' thing should only happen when the agent is starting to listen or see the screen, not all the time again"): once as she
 //! begins to listen, once as she looks for the first time. Not with every look, not where one leaves her page while she goes on, not because the page under her is another one. She has to have stopped first (`Talk`).
 //!
+//! **A shade** (whoever has it from the OS Store, `fp.sees` = `shade`; 406 of the canvas, which was liked, with "a bit more soft blur", before there was 428): at the same moments the page gets a little darker, once, and is as light as before; nothing
+//! gets out of focus. That is quicker, and the system has less to do for it.
+//!
 //! **She touches something.** A soft round mark lies where she touches, as one would lie there under a finger, and fades. As soon as it is
 //! there whoever sent it hears "landed", and does what it shows: the key gives in as it does under everybody's finger.
 use violet::{
@@ -27,6 +30,9 @@ const PAUSE: f64 = 0.6;
 const BREATH: [f64; 3] = [0.42, 0.14, 0.90];
 const BREATH_DEEP: f32 = 0.80;
 const BREATH_MILK: f32 = 36.0;
+/// The shade: in, held, and out; and what of its light a light page loses, and a dark one, of 256.
+const SHADE: [f64; 3] = [0.13, 0.06, 0.62];
+const DARKER: [f32; 2] = [28.0, 77.0];
 /// As far out of focus as it gets.
 pub const DEEP: u32 = 1024;
 /// The mark: half its width (points), its grey and how much of it there is; it comes, lies and goes.
@@ -78,6 +84,8 @@ pub struct See {
     talk: Talk,
     /// When the breath begins.
     runs: Option<f64>,
+    /// It is a shade.
+    pub shade: bool,
     tap: Option<Tap>,
 }
 
@@ -103,6 +111,10 @@ impl See {
             self.breathes(now + AFTER);
         }
     }
+    /// It shows what it looks like, once, to somebody who tries it: nobody looks. (In no talk, so she still does it when she comes.)
+    pub fn shows(&mut self, now: f64) {
+        self.breathes(now + 2.0 * AFTER);
+    }
     /// (One that is on its way says it for both.)
     fn breathes(&mut self, at: f64) {
         self.runs.get_or_insert(at);
@@ -120,7 +132,8 @@ impl See {
     }
     /// One step. The key of a touch that is there now.
     pub fn step(&mut self, now: f64) -> Option<String> {
-        self.runs.take_if(|from| now > *from + BREATH.iter().sum::<f64>());
+        let long = if self.shade { SHADE } else { BREATH }.iter().sum::<f64>();
+        self.runs.take_if(|from| now > *from + long);
         let tap = self.tap.as_mut()?;
         let t = now - tap.began;
         let landed = (t >= COMES && !tap.told).then(|| tap.key.clone());
@@ -144,10 +157,21 @@ impl See {
     /// The blur as it is now. It is said from the first moment on, hardly there still: the system has the page read and made soft by the time it
     /// is seen. `night`: the page is dark.
     pub fn fog(&self, now: f64, night: bool) -> Option<Fog> {
+        if self.shade {
+            return None;
+        }
         let t = (now - self.runs?).max(0.0) as f32;
         let [comes, stays, goes] = BREATH.map(|s| s as f32);
         let k = bezier([0.4, 0.0, 0.5, 1.0], (t / comes).min(1.0)) * (1.0 - bezier([0.35, 0.0, 0.15, 1.0], ((t - comes - stays) / goes).clamp(0.0, 1.0)));
         Some(Fog { at: ALL, deep: ((k * BREATH_DEEP * DEEP as f32).round() as u32).max(1), milk: if night { 0 } else { (k * BREATH_MILK).round() as u32 } })
+    }
+    /// What of its light the page keeps, of 256.
+    pub fn keeps(&self, now: f64, night: bool) -> i32 {
+        let Some(from) = self.runs.filter(|_| self.shade) else { return 256 };
+        let t = (now - from).max(0.0) as f32;
+        let [comes, stays, goes] = SHADE.map(|s| s as f32);
+        let k = bezier([0.0, 0.0, 0.58, 1.0], (t / comes).min(1.0)) * (1.0 - bezier([0.3, 0.0, 0.2, 1.0], ((t - comes - stays) / goes).clamp(0.0, 1.0)));
+        256 - (k * DARKER[usize::from(night)]).round() as i32
     }
     /// The mark: its middle, half its width, how much of it there is.
     fn mark(&self, now: f64) -> Option<(f32, f32, f32, f32)> {
@@ -204,6 +228,31 @@ mod tests {
         }
         assert_eq!(landed, [7], "told once, when it is there");
         assert!((most - MUCH).abs() < 0.01 && !s.alive());
+    }
+
+    /// The same as a shade: darker once, and as light as it was; never out of focus. And the next talk is as the look says by then.
+    #[test]
+    fn or_it_gets_a_shade_darker_once() {
+        for night in [false, true] {
+            let mut s = See { shade: true, ..See::default() };
+            assert_eq!(s.keeps(10.0, night), 256);
+            s.goes_on(10.0);
+            s.looks(10.0);
+            let all: Vec<i32> = (0..=50).map(|i| {
+                let now = 10.0 + AFTER + i as f64 / 60.0;
+                assert!(s.fog(now, night).is_none());
+                s.step(now);
+                s.keeps(now, night)
+            }).collect();
+            let top = all.iter().position(|k| k == all.iter().min().unwrap()).unwrap();
+            assert_eq!((all[0], all[top], all[50]), (256, 256 - DARKER[usize::from(night)] as i32, 256), "{all:?}");
+            assert!(all[..=top].windows(2).all(|w| w[1] <= w[0]) && all[top..].windows(2).all(|w| w[1] >= w[0]), "once: {all:?}");
+            s.looks(11.4);
+            assert!(!s.alive(), "and no second time in that talk");
+            (s.shade, s.talk) = (false, Talk::default());
+            s.looks(20.0);
+            assert!(s.fog(20.5, night).is_some() && s.keeps(20.5, night) == 256);
+        }
     }
 
     /// She looks: the page goes out of focus once and back, all of it alike; and however often she looks in that talk there is no second time.

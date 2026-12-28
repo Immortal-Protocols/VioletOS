@@ -48,6 +48,17 @@ pub enum Hit {
     Violet,
     /// The search over its keys.
     Find,
+    /// The plain signs in its upper corners: what stands in it is put together another way, and the phone goes off.
+    More,
+    Power,
+    /// A key of the page that switches it off (power.rs).
+    Off(usize),
+    /// While it is arranged (arrange.rs): what takes one of them out, what adds one; and on the page of all there are one of those, and the way back.
+    Minus(usize),
+    Handle(usize),
+    Add,
+    Offer(usize),
+    Back,
     Switch(usize),
     Tile(usize),
     TileKey(usize),
@@ -104,9 +115,10 @@ pub fn ring_mode(name: &str) -> ring::Mode {
         _ => ring::Mode::Idle,
     }
 }
-/// What she makes, by the name of its sign: "made" is an app, "made:phone" the phone's own system, "made:copy" something that is only fetched.
+/// What she makes, by the name of its sign: "made" is an app, "made:phone" the phone's own system, "made:copy" something that is only fetched. Where neither a flower nor her dots are worn all of it is her ring, which closes as far as it is.
 pub fn made(name: &str) -> fp::made::What {
     match name {
+        _ if !fp::made::flower() && !fp::made::dots() => fp::made::What::Copy,
         "made:phone" => fp::made::What::Phone,
         "made:copy" => fp::made::What::Copy,
         _ => fp::made::What::App,
@@ -205,14 +217,15 @@ pub struct Layer<'a> {
     pub rows: i32,
     /// From this row of it on there is only so much of it (of 256) yet: the keys of a question.
     pub foot: (i32, u32),
-    /// From this row on the black reaches so much lower than what is straight of its edge: what stands there hangs in a hill.
-    pub hill: (i32, i32),
 }
 /// All of a picture is there.
 pub const ALL_ROWS: (i32, u32) = (i32::MAX, 256);
 /// So near the edge of black that moves (device pixels) nothing that stands in it is there yet, and all of it once it is this far in. What
 /// stands there at rest is never nearer than that. (A white key was seen in the edge before there was black round it, and was cut by it.)
 const SHOWS: (i32, i32) = (3, 21);
+/// Along the edge of what is pulled down there is black, so thick and no thicker, and then what stands there as it is: a clean edge, no blur that runs along with it. (It got its light over ten points from the edge on, row by row as
+/// that went over it, and looked out of focus there while all the rest was clear: "the edge blur is not needed ... just make it at once", the owner, 28 December.)
+const CLEAN: (i32, i32) = (5, 8);
 /// Her ring is as it is, white and sharp, right from the edge on that uncovers it: only its dots do not lie in that.
 const HER_SHOWS: (i32, i32) = (2, 7);
 fn shows(inside: i32) -> u32 {
@@ -241,7 +254,7 @@ impl Rim {
         self.columns.extend(line.iter().enumerate().map(|(i, &(depth, lean))| ((32.0 * depth) as i32, (4096.0 * lean) as i32, beside(i))));
         self.free.clear();
         self.open.clear();
-        self.free.extend(self.columns.chunks(8).map(|eight| eight.iter().map(|&(edge, lean, beside)| if beside < SHOWS.1 { -1 } else { edge / 16 - 1 - SHOWS.1 * 4096 / lean.max(64) }).min().unwrap_or(-1)));
+        self.free.extend(self.columns.chunks(8).map(|eight| eight.iter().map(|&(edge, lean, beside)| if beside < CLEAN.1 { -1 } else { edge / 16 - 1 - CLEAN.1 * 4096 / lean.max(64) }).min().unwrap_or(-1)));
     }
     /// In these rows its sides have something under them, or take it (taken.rs): there it is seen from the first pixels on.
     pub fn lets(&mut self, rows: impl Iterator<Item = (i32, i32)>) {
@@ -250,7 +263,7 @@ impl Rim {
     /// How far in from it a pixel is (device pixels).
     fn inside(&self, x: usize, y: i32) -> i32 {
         let (edge, lean, beside) = self.columns[x];
-        let beside = if self.open.iter().any(|r| (r.0..r.1).contains(&y)) { beside.saturating_mul(SHOWS.1 / 3) } else { beside };
+        let beside = if self.open.iter().any(|r| (r.0..r.1).contains(&y)) { beside.saturating_mul(CLEAN.1) } else { beside };
         ((edge - 16 * y - 8) * lean >> 16).min(beside)
     }
     /// A stretch of row `y` that begins at column `a`.
@@ -271,7 +284,7 @@ impl Rim {
             }
             to = next(i);
             for j in i..to {
-                let there = shows(self.inside(a + j, y)) * much >> 8;
+                let there = shows_by(self.inside(a + j, y), CLEAN) * much >> 8;
                 if there > 0 {
                     between_two(&mut dst[j..j + 1], [&src[0][j..j + 1], &src[1][j..j + 1]], k, there);
                 }
@@ -379,9 +392,8 @@ pub fn carry_part(cv: &mut Canvas, own: &Canvas, part: Rect, at: [f32; 2], much:
 }
 
 /// The rows of `r` as they go to the phone: what the liquid covers, black, with what stands in it; its rim as much as it covers;
-/// nothing else. Premultiplied. `edge`: how light the line along its edge is. `low`: the black moves, and reaches down to here.
-pub fn compose(rows: &Rows, edge: f32, layers: &[Layer], low: Option<i32>, out: &mut [Color], r: Rect) {
-    let edge = (edge * 256.0) as u32;
+/// nothing else. Premultiplied. `low`: the black moves, and reaches down to here.
+pub fn compose(rows: &Rows, layers: &[Layer], low: Option<i32>, out: &mut [Color], r: Rect) {
     for y in r.y0..r.y1 {
         let at = y as usize * 720;
         let row = &mut out[at..at + 720];
@@ -405,7 +417,6 @@ pub fn compose(rows: &Rows, edge: f32, layers: &[Layer], low: Option<i32>, out: 
                     continue;
                 }
                 let much = if y < l.foot.0 { l.much } else { l.much * l.foot.1 >> 8 };
-                let low = low.map(|low| if y < l.hill.0 { low } else { low + l.hill.1 });
                 if much > 0 {
                     let (dst, src) = (&mut row[a..b], &l.cv.px[at + a..at + b]);
                     let (far, k) = l.soft.filter(|(cv, _)| y < cv.h as i32).map_or((src, 0), |(cv, k)| (&cv.px[at + a..at + b], k));
@@ -419,8 +430,7 @@ pub fn compose(rows: &Rows, edge: f32, layers: &[Layer], low: Option<i32>, out: 
             if rows.partly(run) {
                 for x in a..b {
                     let c = u32::from(rows.cover(run, x as i32));
-                    let line = u32::from(rows.rim(run, x as i32)) * edge / 255;
-                    let p = if line > 0 { violet::canvas::mix_w(row[x], WHITE, line) } else { row[x] };
+                    let p = row[x];
                     let rb = ((p & 0x00ff_00ff) * c + 0x0080_0080 >> 8) & 0x00ff_00ff;
                     let g = ((p & 0x0000_ff00) * c + 0x8000 >> 8) & 0x0000_ff00;
                     row[x] = c << 24 | rb | g;

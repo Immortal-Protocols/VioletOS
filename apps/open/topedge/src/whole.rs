@@ -7,7 +7,7 @@ use crate::{
     fog::Haze,
     glass::PLACE,
     motion_draw::Flat,
-    toplayer::{lay_over, step_back, Place},
+    toplayer::{lay_over, lighten, step_back, Place},
 };
 use violet::{Color, Rect};
 
@@ -27,11 +27,13 @@ pub struct Whole {
     drew: u32,
     /// What is on the glass.
     pub screen: Vec<Color>,
+    /// Where a finger is (points), for a film that is to show it.
+    pub finger: Option<(f32, f32)>,
 }
 
 impl Whole {
     pub fn new(page: &[Color]) -> Self {
-        Whole { edge: [vec![0; W * H], vec![0; W * H]], back: 0, behind: [NONE; 2], place: Place::default(), haze: None, page: page.to_vec(), alone: alone(page), drew: 1, screen: page.to_vec() }
+        Whole { edge: [vec![0; W * H], vec![0; W * H]], back: 0, behind: [NONE; 2], place: Place::default(), haze: None, page: page.to_vec(), alone: alone(page), drew: 1, screen: page.to_vec(), finger: None }
     }
 
     /// A frame of the edge (glass.rs `show`): what of it is another than in the last one, its words, and how it is painted.
@@ -44,7 +46,7 @@ impl Whole {
             paint(&mut self.edge[self.back], all);
         }
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let was = std::mem::replace(&mut self.place, Place::read(&bytes).expect("sixteen words"));
+        let was = std::mem::replace(&mut self.place, Place::read(&bytes).expect("seventeen words"));
         if self.place.fog.is_some() {
             self.haze.get_or_insert_with(Haze::default).reads(&Flat { px: &self.alone, w: W }, (1, self.drew));
         } else if was.fog.is_some() {
@@ -83,12 +85,17 @@ impl Whole {
         let mut row = self.page[y * W..(y + 1) * W].to_vec();
         let p = &self.place;
         steps_aside(&mut row, y, u32::from(p.band), self.page[80 * W + 2]);
+        let mut lighter = p.lighter;
         if let (Some(haze), Some(fog)) = (self.haze.as_mut().filter(|h| h.ready()), &p.fog) {
-            haze.lay(fog, y, 0, &mut row);
+            // (scanout.rs `compose_top`)
+            let at_once = fog.lighter(lighter);
+            haze.lay(&at_once.unwrap_or(*fog), y, 0, &mut row);
+            lighter = if at_once.is_some() { 0 } else { lighter };
         }
         if p.keep < 256 {
             step_back(&mut row, p.keep);
         }
+        lighten(&mut row, lighter);
         if (y as u32) < p.rows || y as u32 >= p.foot {
             lay_over(&mut row, &self.edge[shown][y * W..(y + 1) * W]);
         }
@@ -107,8 +114,11 @@ impl Whole {
     /// A part of it, `DIR/NAME.ppm`.
     pub fn part(&self, dir: &str, name: &str, r: Rect) {
         let mut out = format!("P6 {} {} 255\n", r.width(), r.height()).into_bytes();
-        for y in r.y0..r.y1 {
-            out.extend(self.screen[y as usize * W + r.x0 as usize..y as usize * W + r.x1 as usize].iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
+        for (y, x) in (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (y, x))) {
+            let c = self.screen[y as usize * W + x as usize];
+            // (a soft grey round, seen on black and on white)
+            let there = self.finger.map_or(0.0, |(fx, fy)| 0.42 * (39.5 - (x as f32 + 0.5 - 2.0 * fx).hypot(y as f32 + 0.5 - 2.0 * fy)).clamp(0.0, 1.0));
+            out.extend([16, 8, 0].map(|k| { let v = (c >> k & 255) as f32; (v + (142.0 - v) * there).round() as u8 }));
         }
         std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
     }
