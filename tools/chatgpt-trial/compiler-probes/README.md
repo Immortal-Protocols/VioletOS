@@ -36,3 +36,11 @@ Native `rustc --version` succeeded. The first compile correctly failed because r
 `results.json` records the checked artifacts. `evidence.log` contains the relevant guest log lines, including the failed initial attempts. The complete private emulator log and generated result bundles remain in `build/compiler-probes/`; no compiler binaries, user credentials or generated apps are committed.
 
 The private emulator used the current branch's AArch64 image with 1.5 GiB of memory and a separate fresh disk. The native compiler tools were installed as ordinary bundles. The source under test was written by the Python launchers inside Violet. ELF output was exported via base64 log records, reassembled without compilation, and checked against its guest-computed SHA-256 before packaging. Final app launch used the existing developer VSHM transport; C was also launched from its Home tile.
+
+## Checking a C game against the phone toolchain
+
+Run `./check-game.sh /path/to/arm64-tcc /path/to/tcc/include /path/to/musl-sysroot /path/to/game/phone.c /tmp/game.elf` for a reference build. Supply the same TinyCC revision and musl files used on the handset. The input must be a single translation unit. The output is a static AArch64 executable.
+
+Arrakis v1.0.0 (a56b68a1c2152aed5383ead8b9386f2c2b508e1f) calls two compiler intrinsics. Without prototypes, TinyCC assumes the wrong return type and then fails at link time. Pass `-include /path/to/tcc-math.h` to the phone compiler with the musl headers on its include path. The header maps those two operations to musl's single-precision functions with their proper declarations. It has no effect on non-TinyCC builds. This probe does not change game source or require the game to include a Violet header.
+
+On the physical Moto G Play 2024, TinyCC built the unchanged release twice across a temporary reboot. The 781,147-byte executables matched the host cross-compiler output byte for byte. Only the separate gameplay build redirected the save path to QA storage. It also matched its reference and launched from Home into gameplay.
