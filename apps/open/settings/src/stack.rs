@@ -68,6 +68,16 @@ impl Stack {
     pub fn ask(&mut self, name: impl Into<String>, line: &str, yes: &'static str) {
         self.asks = Some(Dialog::new(name, line, yes, Tone::Fault));
     }
+    /// One of a few things is to be chosen, in the same box: `over` says of what.
+    pub fn offer(&mut self, over: &str, rows: Vec<fp::ask::Row>) {
+        self.asks = Some(Dialog::list(over, rows));
+    }
+    /// How that is by now.
+    pub fn offers(&mut self, rows: Vec<fp::ask::Row>) {
+        if let Some(asks) = &self.asks {
+            asks.says(rows);
+        }
+    }
     /// What was looked for stands in the middle of the page in view and is lit.
     pub fn light<A>(&mut self, sheet: &Sheet<A>, name: &str) {
         self.leaf_mut().light(sheet, name);
@@ -89,19 +99,32 @@ impl Stack {
     /// A touch at (x, y) device pixels.
     pub fn touch<A: Clone>(&mut self, sheet: &Sheet<A>, kind: u16, x: i32, y: i32, t_us: u64) -> Option<Did<A>> {
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
-        if let Some(asks) = &mut self.asks {
-            asks.stamp = t_us;
-            let yes = asks.touch(&self.f, kind, x, y)?;
-            asks.close();
-            return yes.then_some(Did::Yes);
+        if self.asks.is_some() {
+            return self.answer(kind, x, y, t_us);
         }
         self.leaf_mut().touch(sheet, kind, x, y, fp::scroll::stamp(t_us, Instant::now()))
+    }
+
+    /// The same while a box stands over the page, points: it takes every finger.
+    pub fn answer<A>(&mut self, kind: u16, x: f32, y: f32, t_us: u64) -> Option<Did<A>> {
+        let asks = self.asks.as_mut()?;
+        asks.stamp = t_us;
+        let yes = asks.touch(&self.f, kind, x, y)?;
+        asks.close();
+        match asks.chose.take() {
+            Some(n) => Some(Did::Chose(n)),
+            None => yes.then_some(Did::Yes),
+        }
     }
 
     // ------------------------------------------------------------ time
 
     /// One turn of the loop: whether it is to be drawn again.
     pub fn tick<A: Clone>(&mut self, sheet: &Sheet<A>) -> bool {
+        self.tick_over() | self.leaf_mut().tick(sheet)
+    }
+    /// The same of what stands over the pages.
+    pub fn tick_over(&mut self) -> bool {
         let mut drawn = self.notice.as_mut().is_some_and(|n| n.step(violet::frame::time()));
         if self.notice.as_ref().is_some_and(Notice::gone) {
             self.notice = None;
@@ -111,10 +134,13 @@ impl Stack {
             self.asks = None;
             drawn = true;
         }
-        self.leaf_mut().tick(sheet) || drawn
+        drawn
     }
     pub fn moving(&self) -> bool {
-        self.leaf().moving() || self.asks.as_ref().is_some_and(Dialog::moving) || self.notice.as_ref().is_some_and(Notice::moving)
+        self.leaf().moving() || self.moving_over()
+    }
+    pub fn moving_over(&self) -> bool {
+        self.asks.as_ref().is_some_and(Dialog::moving) || self.notice.as_ref().is_some_and(Notice::moving)
     }
     pub fn wait(&self) -> Option<Duration> {
         self.notice.as_ref().and_then(|n| n.due(Instant::now())).into_iter().chain(self.leaf().holds()).min()

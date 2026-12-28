@@ -11,6 +11,9 @@
 //! a box in a box is one too many); under a finger one gets a ground. A row that leads to a question becomes that in the box as it stands there (`turns`): what it said goes, the box is as high as the question
 //! needs, and that comes.
 //!
+//! Such a list may also be one of a few things to choose from (what the sound plays on): then quiet words over the rows say what is chosen (`over`), a check stands at the one that is, and what it is told
+//! while it stands there (`says`) is written in it at once, or, where there are other rows now, it becomes that list as it becomes a question.
+//!
 //! What is written in it rides on it to the pixel while it comes and goes, and gets there evenly (`EVENLY`): nothing in it takes its place with a step at the end.
 //!
 //! ```ignore
@@ -103,6 +106,8 @@ pub struct Row {
     pub value: String,
     /// It is a switch, and stands so.
     pub switch: Option<bool>,
+    /// It is one of those to choose from, and the chosen one: a check stands at its end, whose place is kept on the others.
+    pub check: Option<bool>,
 }
 impl Row {
     pub fn new(word: impl Into<String>) -> Row {
@@ -114,10 +119,17 @@ impl Row {
     pub fn switch(self, on: bool) -> Row {
         Row { switch: Some(on), ..self }
     }
+    pub fn check(self, on: bool) -> Row {
+        Row { check: Some(on), ..self }
+    }
 }
 /// A row: how high, and how far what stands in it is from where its ground is under a finger; from the box's side that is as far as in any box (the rules of room, studio.rs).
 const ROW: f32 = 52.0;
 const ROW_IN: f32 = st::IN - GAP;
+/// The quiet words over a list: from the box's top, as far in as every word of it, and the room they take of the box.
+const OVER_AT: f32 = st::IN;
+const OVER: f32 = 40.0;
+const CHECK: f32 = 20.0;
 /// The rows' places among what a finger may be on: after the keys.
 const ROWS: usize = 10;
 const KNOB: Spring = spring(0.28, 0.78);
@@ -234,6 +246,8 @@ pub struct Ask {
     /// What can be done, in a box that is a list of that; and how each switch among them stands.
     rows: Vec<Row>,
     knobs: Vec<Motion>,
+    /// What they are, in quiet words over them.
+    over: String,
     /// What stands in it next (`turns`), and how high it is on the way there.
     next: Option<Box<Ask>>,
     high: Motion,
@@ -287,6 +301,7 @@ impl Ask {
             sign: None,
             rows: Vec::new(),
             knobs: Vec::new(),
+            over: String::new(),
             next: None,
             high: Motion::at(0.0),
             touch: Touch::default(),
@@ -310,10 +325,29 @@ impl Ask {
     }
     /// What can be done, each in a row.
     pub fn list(dark: bool, rows: Vec<Row>) -> Ask {
-        let mut ask = Ask { dark, name: String::new(), lines: Vec::new(), words: Vec::new(), also: None, sign: None, knobs: rows.iter().map(|r| Motion::at(if r.switch == Some(true) { 1.0 } else { 0.0 })).collect(), rows, next: None, high: Motion::at(0.0), touch: Touch::default(), held: None, from: (0.0, 0.0), pull: None, down: 0.0, way: Way::Asks, rise: Motion::at(0.0), size: Motion::at(0.0), there: 0.0, busy: false, waits: 0.0, born: Instant::now(), stands: None, last: None };
+        let mut ask = Ask { dark, name: String::new(), lines: Vec::new(), words: Vec::new(), also: None, sign: None, knobs: rows.iter().map(|r| Motion::at(if r.switch == Some(true) { 1.0 } else { 0.0 })).collect(), rows, over: String::new(), next: None, high: Motion::at(0.0), touch: Touch::default(), held: None, from: (0.0, 0.0), pull: None, down: 0.0, way: Way::Asks, rise: Motion::at(0.0), size: Motion::at(0.0), there: 0.0, busy: false, waits: 0.0, born: Instant::now(), stands: None, last: None };
         ask.high.set(ask.height());
         ask.go(1.0);
         ask
+    }
+    /// What its rows are, in quiet words over them.
+    pub fn over(mut self, words: impl Into<String>) -> Ask {
+        self.over = words.into();
+        self.high.set(self.height());
+        self
+    }
+    /// This is what can be chosen now, and how it is. Where the same rows stand there it is written in them; else the box becomes this list (`turns`). One that goes is left as it is.
+    pub fn says(&mut self, rows: Vec<Row>) {
+        let same = |a: &[Row]| a.len() == rows.len() && a.iter().zip(&rows).all(|(a, b)| a.word == b.word);
+        match &mut self.next {
+            _ if self.way != Way::Asks => {}
+            Some(next) if same(&next.rows) => next.rows = rows,
+            None if same(&self.rows) => self.rows = rows,
+            _ => {
+                let to = Ask::list(self.dark, rows).over(self.over.clone());
+                self.turns(to);
+            }
+        }
     }
     /// A switch in it stands so now.
     pub fn switched(&mut self, n: usize, on: bool) {
@@ -335,7 +369,7 @@ impl Ask {
     fn turn(&mut self) {
         let Some(to) = self.next.take() else { return };
         let to = *to;
-        (self.name, self.lines, self.words, self.also, self.sign, self.rows, self.knobs) = (to.name, to.lines, to.words, to.also, to.sign, to.rows, to.knobs);
+        (self.name, self.lines, self.words, self.also, self.sign, self.rows, self.knobs, self.over) = (to.name, to.lines, to.words, to.also, to.sign, to.rows, to.knobs, to.over);
         (self.held, self.touch, self.born, self.stands) = (None, Touch::default(), Instant::now(), None);
         self.there = if reduced() { 1.0 } else { 0.0 };
     }
@@ -416,7 +450,7 @@ impl Ask {
 
     fn height(&self) -> f32 {
         if !self.rows.is_empty() {
-            return 2.0 * GAP + ROW * self.rows.len() as f32;
+            return 2.0 * GAP + ROW * self.rows.len() as f32 + if self.over.is_empty() { 0.0 } else { OVER };
         }
         let sign = if self.sign.is_some() { SIGN + NAME } else { 0.0 };
         let also = if self.also.is_some() { ALSO + ALSO_LINE } else { 0.0 };
@@ -669,6 +703,10 @@ impl Ask {
             edge(cv, bx, by, bw, bh);
         }
         let seen = settles(self.there);
+        if !self.over.is_empty() {
+            // (it rides with the rows)
+            self.text(cv, f, line_style(), &self.over, X + OVER_AT, self.row(0).1 + off - GAP - OVER + OVER_AT, seen, t.second);
+        }
         for (n, row) in self.rows.iter().enumerate().filter(|_| seen > 0.0) {
             // (it has a ground under a finger alone, and stays as large)
             let ((rx, ry, rw, rh), press) = (self.row(n), self.touch.of(&(ROWS + n)));
@@ -682,6 +720,12 @@ impl Ask {
             if row.switch.is_some() {
                 st::switch(cv, right, y + rh / 2.0, self.knobs[n].value, press.tone, [t.slot, t.full, t.knob, t.on].map(|c| mix(fill, c, seen)));
                 right -= st::SWITCH + 12.0;
+            }
+            if let Some(chosen) = row.check {
+                if chosen {
+                    check(cv, right - CHECK + 2.0, top, mix(fill, t.ink, seen));
+                }
+                right -= CHECK + 8.0;
             }
             let room = right - rx - ROW_IN - f.width(line_style(), &row.word) - 12.0;
             let value = f.fit(line_style(), &row.value, room.max(0.0));
@@ -752,6 +796,14 @@ impl Ask {
         let (px, py) = (cx * SCALE, cy * SCALE);
         let room = Rect::new((px - half).floor() as i32, (py - half).floor() as i32, (px + half).ceil() as i32, (py + half).ceil() as i32);
         focus::soft(cv, room, blur, seen, ink, |own, dx, dy| sign.draw(own, px + dx as f32, py + dy as f32, k));
+    }
+}
+
+/// The check of the one that is chosen, its box's left top at (x, y): as it stands on a page (shop/parts.rs "check").
+fn check(cv: &mut Canvas, x: f32, y: f32, ink: Color) {
+    let ((x, y), k) = (((x * SCALE).round(), (y * SCALE).round()), CHECK * SCALE / 24.0);
+    for [a, b] in [[(5.0, 12.5), (9.7, 17.2)], [(9.7, 17.2), (19.0, 7.5)]] {
+        cv.line(x + a.0 * k, y + a.1 * k, x + b.0 * k, y + b.1 * k, 1.8 * SCALE, ink);
     }
 }
 
@@ -1022,6 +1074,45 @@ mod tests {
         look::wear(look::Settings::default());
     }
 
+    /// One of a few is chosen in such a list: quiet words over it, a check at the one that is. What becomes of it is written in it where it stands; other rows come in the same box, and one that goes is left alone.
+    #[test]
+    fn one_of_a_few_is_chosen_in_a_list() {
+        let _held = look::hold_worn();
+        look::wear(look::settings_from(&[("form", "studio")]));
+        let f = Typography::load();
+        let rows = |phone: bool, value: &str| vec![Row::new("This phone").check(phone), Row::new("Studio Headphones").check(!phone).at(value)];
+        let mut a = Ask::list(false, rows(true, "")).over("Play sound on");
+        assert_eq!((a.height(), a.row(0).1 - a.place().1, a.row(1).1 + ROW), (160.0, 48.0, 784.0));
+        let mut now = run(&mut a, crate::frame::time(), 800);
+        let ink = |a: &Ask, n: usize| {
+            let mut cv = Canvas::new(crate::W, crate::H);
+            let all = cv.bounds();
+            cv.fill(all, st::GROUND);
+            a.draw_box(&mut cv, &f);
+            let (x, y, w, h) = a.row(n);
+            // (where its check stands, up to where words end)
+            let at = st::rect(x + w - ROW_IN - 20.0, y, 20.0, h);
+            (at.y0..at.y1).flat_map(|y| (at.x0..at.x1).map(move |x| (x, y))).filter(|(x, y)| cv.px[*y as usize * cv.w + *x as usize] & 255 < 64).count()
+        };
+        assert!(ink(&a, 0) > 40 && ink(&a, 1) == 0);
+        a.says(rows(false, ""));
+        assert!(!a.moving() && ink(&a, 0) == 0 && ink(&a, 1) > 40, "at once, and nothing else moves");
+        // more rows than before
+        let more = |n: usize| (0..n).map(|n| Row::new(format!("Headphones {n}")).check(n == 1)).collect::<Vec<_>>();
+        a.says(more(3));
+        a.says(more(3));
+        now = run(&mut a, now, 800);
+        assert!((a.rows.len(), a.over.as_str(), a.place().3) == (3, "Play sound on", 212.0) && !a.moving() && !a.falls());
+        let (x, y, w, h) = a.row(2);
+        a.touch(TOUCH_DOWN, x + w / 2.0, y + h / 2.0, 0);
+        assert_eq!(a.touch(TOUCH_UP, x + w / 2.0, y + h / 2.0, 60_000), Some(Said::Row(2)));
+        a.says(more(5));
+        assert!(a.falls() && a.rows.len() == 3);
+        run(&mut a, now, 800);
+        assert!(a.gone());
+        look::wear(look::Settings::default());
+    }
+
     /// A list that became a question, and one that could not be done, are in the end the same picture as if that had been asked at once: the page under the box is whole wherever the box
     /// had been higher.
     #[test]
@@ -1062,19 +1153,22 @@ mod tests {
         look::wear(look::settings_from(&[("form", "studio")]));
         let f = Typography::load();
         // (the keys, or the last row, with what is written there; from 8 under their top, for they are round)
-        let lists = [ask(&f, false), Ask::list(false, vec![Row::new("Copy link"), Row::new("Delete")])];
-        for (mut a, x0, x1) in lists.into_iter().zip([(30, 690), (40, 600)]).map(|(a, (x0, x1))| (a, x0, x1)) {
+        let choice = Ask::list(false, vec![Row::new("This phone").check(true), Row::new("Studio Headphones").check(true)]).over("Play sound on");
+        let lists = [ask(&f, false), Ask::list(false, vec![Row::new("Copy link"), Row::new("Delete")]), choice];
+        for (mut a, x0, x1) in lists.into_iter().zip([(30, 690), (40, 600), (40, 680)]).map(|(a, (x0, x1))| (a, x0, x1)) {
             let page = || {
                 let mut cv = Canvas::new(crate::W, crate::H);
                 cv.fill(cv.bounds(), 0xFFFF_FFFF);
                 cv
             };
             let mut rest = page();
-            let mut end = if a.rows.is_empty() { ask(&f, false) } else { Ask::list(false, a.rows.clone()) };
+            let mut end = if a.rows.is_empty() { ask(&f, false) } else { Ask::list(false, a.rows.clone()).over(a.over.clone()) };
             run(&mut end, crate::frame::time(), 1200);
             end.draw(&mut rest, &f);
             let (y, h) = if a.rows.is_empty() { (a.key(0).1, KEY_H) } else { (a.row(1).1, ROW) };
             let (y0, y1) = ((y * SCALE) as i32 + 40, ((y + h) * SCALE) as i32 - 36);
+            // (and all from the words over them on, where there are such)
+            let y0 = if a.over.is_empty() { y0 } else { ((a.row(0).1 - 26.0) * SCALE) as i32 };
             let (mut now, mut at, mut stood, mut asked) = (crate::frame::time(), None::<i32>, 0, Vec::new());
             a.step(now);
             for n in 0..80 {

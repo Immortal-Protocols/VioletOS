@@ -62,7 +62,7 @@ fn new_code() -> String {
 /// Where another app wants Settings to open.
 #[derive(Clone, Debug, PartialEq)]
 enum Asked {
-    /// A page of its own, and whether the update starts at once.
+    /// A page of its own, and whether the update starts at once, or it is chosen what the sound plays on.
     Section(Section, bool),
     /// What stands on such a page: "iphone", "vpn", "passcode", "usb" (places.rs `section_named`).
     At(Section, String),
@@ -74,6 +74,7 @@ fn asked(word: &str) -> Option<Asked> {
         "" | "-" | "error" => return None,
         "wifi" => Asked::Section(Section::Wifi, false),
         "bluetooth" => Asked::Section(Section::Bluetooth, false),
+        "output" => Asked::Section(Section::Bluetooth, true),
         "fingerprint" => Asked::Section(Section::Fingerprint, false),
         "updates" => Asked::Section(Section::Updates, false),
         "updates-start" => Asked::Section(Section::Updates, true),
@@ -84,7 +85,7 @@ fn asked(word: &str) -> Option<Asked> {
     })
 }
 /// The page another app asked Settings to open at ("ui.settings", an in-RAM
-/// setting; Home sets "wifi", "updates", or "updates-start", the top edge "wifi" or "bluetooth"), taken once.
+/// setting; Home sets "wifi", "updates", or "updates-start", the top edge "wifi" or "bluetooth", Music "output"), taken once.
 fn requested() -> Option<Asked> {
     let at = asked(&violet::sys("get ui.settings"))?;
     let _ = violet::sys("set ui.settings -");
@@ -125,7 +126,8 @@ fn status(mut history: battery::History) -> Status {
         wifi: wifi::App::summary(),
         vpn: violet::sys("vpn status").trim().into(),
         bt_on: bt.get("on").is_some_and(|v| v == "1"),
-        bt_missing: bt.get("here").is_some_and(|v| v == "0"),
+        bt_with_wifi: bt.get("wifi").is_some_and(|v| v == "1"),
+        bt_plays: st.get("bluetooth").is_some_and(|v| v == "1"),
         bt_open: bt.get("open").is_some_and(|v| v == "1"),
         bt_bonds: bt.get("bonds").and_then(|v| v.parse().ok()).unwrap_or(0),
         shield_known: sh.contains_key("linked"),
@@ -267,6 +269,7 @@ impl App {
             self.wifi.enter();
         }
         if section == Section::Bluetooth {
+            self.bt.with_wifi = self.status.bt_with_wifi;
             self.bt.enter();
         } else {
             self.bt.leave();
@@ -384,11 +387,12 @@ impl App {
     /// Open where another app asked for. False: there is no such page.
     fn open_at(&mut self, at: Asked) -> bool {
         match at {
-            Asked::Section(Section::Bluetooth, _) if studio::on() && self.status.bt_missing => self.open_at(Asked::Page("no-bluetooth".into())),
             Asked::Section(section, start) => {
                 self.go(section);
-                if start && section == Section::Updates {
-                    self.updates.start();
+                match section {
+                    Section::Updates if start => self.updates.start(),
+                    Section::Bluetooth if start => self.bt.show_output(),
+                    _ => {}
                 }
                 true
             }
@@ -1112,7 +1116,8 @@ fn turn(app: &mut App, p: &mut Pages, fonts: &Fonts, c: &mut Canvas, dirty: bool
     };
     // (Reduce motion: the page stands there)
     p.ready &= asked.is_none() && p.slide.is_none();
-    let asked = asked.filter(|_| !(studio::on() && leaf::still()));
+    let stands = leaf::still() && (studio::on() || [app.section, p.section].contains(&Section::Bluetooth));
+    let asked = asked.filter(|_| !stands);
     match (asked, p.slide.as_mut()) {
         // the page that is arriving is sent back: it turns where it is
         (Some(false), Some(s)) if s.comes() => {
@@ -1349,9 +1354,10 @@ fn main() {
                     app.refresh();
                 } else {
                     app.refresh();
+                    // (the first focus can follow a request to choose the output: Bluetooth's page stays as it is, and reads on what its host has said)
                     if app.section == Section::Fingerprint {
                         app.fp.set_behind(false, app.status.passcode);
-                    } else {
+                    } else if app.section != Section::Bluetooth {
                         app.go(app.section);
                     }
                 }
@@ -1417,6 +1423,7 @@ fn main() {
         } else if app.section == Section::Wifi {
             dirty |= app.wifi.tick(&mut wifi_poll);
         } else if app.section == Section::Bluetooth {
+            app.bt.behind = behind;
             dirty |= app.bt.tick();
         } else if app.section == Section::Fingerprint {
             dirty |= app.fp.tick();

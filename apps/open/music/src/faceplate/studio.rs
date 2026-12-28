@@ -85,6 +85,11 @@ const VOLUME_X: f32 = COLUMN + 20.0 + 14.0;
 /// (its figure has as much room as in the control center: the line gets longer toward it when it is pulled there)
 const VOLUME_W: f32 = kit::LINE_END - 44.0 - VOLUME_X;
 
+/// What the sound plays on, a pill under what is said at the player's head: as far from those words as the round keys are from the glass, and its sign.
+const OUTPUT_Y: f32 = 100.0;
+const OUTPUT_H: f32 = 40.0;
+const OUTPUT_SIGN: f32 = 20.0;
+
 /// The look of the player: where its parts stand (`.mxp`: the top, the face, the deck from the
 /// foot up with gaps of 20).
 struct Deck {
@@ -96,12 +101,13 @@ struct Deck {
     volume: f32,
 }
 
-fn deck() -> Deck {
+/// `output`: what the sound plays on is said there, and the face begins under that.
+fn deck(output: bool) -> Deck {
     let volume = 800.0 - st::FOOT_BOTTOM - VOLUME_H;
     let keys = volume - 20.0 - 84.0;
     let line = keys - 20.0 - 50.0;
     let title = line - 20.0 - 42.0;
-    let face = (st::HEAD_END, title);
+    let face = (if output { OUTPUT_Y + OUTPUT_H + 4.0 } else { st::HEAD_END }, title);
     // the grille: 92 % of the face's width less 24 or its height, the smaller, never under 120
     let side = ((360.0 - 24.0f32).min(face.1 - face.0) * 0.92).max(120.0);
     Deck { face, grille: ((360.0 - side) / 2.0, face.0 + (face.1 - face.0 - side) / 2.0, side), title, line, keys, volume }
@@ -495,9 +501,14 @@ impl Music {
 
     pub(super) fn s_hit(&self, s: &Scene, x: f32, y: f32) -> Option<Hit> {
         if *s.view == View::NowPlaying {
-            let d = deck();
+            let d = deck(s.output.is_some());
             if kit::head_hit(kit::KEY_LEFT, x, y) {
                 return Some(Hit::Close);
+            }
+            if let Some([ox, oy, w, h]) = s.output.map(|name| self.s_output_at(name)) {
+                if (ox - 12.0..ox + w + 12.0).contains(&x) && (oy - 6.0..oy + h + 4.0).contains(&y) {
+                    return Some(Hit::Output);
+                }
             }
             // (9 Dec) the heart at the top right keeps the title
             if kit::head_hit(kit::KEY_RIGHT, x, y) && s.current.is_some() {
@@ -627,14 +638,14 @@ impl Music {
 
     pub(super) fn s_drag_at(&self, s: &Scene, x: f32, y: f32) -> Drag {
         if *s.view == View::NowPlaying {
-            let d = deck();
+            let d = deck(s.output.is_some());
             return if y >= d.volume - 4.0 {
                 Drag::Volume
             } else if (d.line - 12.0..d.line + 50.0).contains(&y) && s.current.is_some() {
                 Drag::Scale(Self::s_line_ms(x, s))
             } else if y >= d.face.0 && y < d.face.1 {
                 Drag::Grille
-            } else if y < st::HEAD_END {
+            } else if y < d.face.0 {
                 Drag::Handle
             } else {
                 Drag::None
@@ -1148,7 +1159,7 @@ impl Music {
 
     /// The player: close, where it plays from, the grille, the title, the tape line, three round keys, the volume.
     fn s_player(&mut self, cv: &mut Canvas, s: &Scene) {
-        let d = deck();
+        let d = deck(s.output.is_some());
         kit::head_key(cv, kit::KEY_LEFT, "down", self.s_stands(Hit::Close));
         let Some(t) = s.current else { return };
         let f = &self.k.f;
@@ -1161,6 +1172,9 @@ impl Music {
         kit::head_key(cv, kit::KEY_RIGHT, "", stands);
         let side = 20.0 * stands.scale(44.0, 44.0);
         heart(cv, kit::KEY_RIGHT + 22.0 - side / 2.0, 66.0 - side / 2.0, side, t.favorite.then_some(INK), Some((INK, 1.6)));
+        if let Some(name) = s.output {
+            self.s_output(cv, name);
+        }
         self.s_face(cv, s, t);
         self.s_title(cv, t);
         self.s_line(cv, s, t);
@@ -1171,9 +1185,24 @@ impl Music {
         self.s_volume(cv, s);
     }
 
+    /// Where the output's pill stands (points): as wide as its sign and its word, in the middle.
+    pub(super) fn s_output_at(&self, name: &str) -> [f32; 4] {
+        let w = (p::PILL_IN - 4.0 + OUTPUT_SIGN + 8.0 + self.k.f.width(body(), name) + p::PILL_IN).round();
+        [((360.0 - w) / 2.0).round(), OUTPUT_Y, w, OUTPUT_H]
+    }
+    /// What the sound plays on, as Audio has it (whatever is paired); a touch leads to where that is chosen.
+    fn s_output(&self, cv: &mut Canvas, name: &str) {
+        let [x, y, w, h] = self.s_output_at(name);
+        let stands = self.s_stands(Hit::Output);
+        let (px, py, pw, ph) = stands.rect(x, y, w, h);
+        cv.round_rect(st::rect(px, py, pw, ph), ph / 2.0 * SCALE, st::pressed_fill(TILE, PRESSED, stands.tone));
+        fp::icon(cv, match name { "Bluetooth" => "bluetooth", "Headphones" => "headphones", _ => "volume" }, x + p::PILL_IN - 4.0, y + (h - OUTPUT_SIGN) / 2.0, OUTPUT_SIGN, INK);
+        self.k.f.label(cv, body(), name, x + p::PILL_IN - 4.0 + OUTPUT_SIGN + 8.0, y + 10.0, INK);
+    }
+
     /// The grille, carried by the finger or standing still.
     fn s_face(&mut self, cv: &mut Canvas, s: &Scene, t: &Track) {
-        let (x, y, side) = deck().grille;
+        let (x, y, side) = deck(s.output.is_some()).grille;
         let carried = self.swing.value;
         let ink = mix(st::GROUND, INK, 1.0 - (carried.abs() / 320.0).min(1.0) * 0.7);
         self.grille(cv, t, s, x + carried, y, side, super::HOLES, ink);
@@ -1195,7 +1224,7 @@ impl Music {
     }
 
     fn s_title(&self, cv: &mut Canvas, t: &Track) {
-        let (f, d) = (&self.k.f, deck());
+        let (f, d) = (&self.k.f, deck(false));
         p::mid(cv, f, p::title(), &f.fit(p::title(), &t.title, LINE_W), 180.0, d.title, INK);
         p::mid(cv, f, body(), &f.fit(body(), &tapes::tape_of(t), LINE_W), 180.0, d.title + 22.0, SOFT);
     }
@@ -1203,7 +1232,7 @@ impl Music {
     /// The tape line: a bar 6 high (12 held), black as far as the tape has played, a knob of 22
     /// under the finger while it is held, the time played (black while held) and the length.
     fn s_line(&self, cv: &mut Canvas, s: &Scene, t: &Track) {
-        let d = deck();
+        let d = deck(s.output.is_some());
         let held = self.st.held.value(violet::frame::time());
         let h = line::REST + (line::HELD - line::REST) * held;
         let mid = d.line + line::KNOB / 2.0;
@@ -1233,7 +1262,7 @@ impl Music {
 
     /// The volume, as in the control center: its sign, a line that gets thicker under a finger and gives at its ends, and its figure. What stands beside an end that gives goes along.
     fn s_volume(&mut self, cv: &mut Canvas, s: &Scene) {
-        let mid = deck().volume + VOLUME_H / 2.0;
+        let mid = deck(false).volume + VOLUME_H / 2.0;
         // (somebody else set it: it goes there by itself)
         if !self.st.volume.held() {
             self.st.volume.set(s.volume.min(slider::STEPS) as f32 / slider::STEPS as f32);
@@ -1252,7 +1281,7 @@ impl Music {
     /// While a track plays, only what moves is drawn again: the grille, the time, the line.
     pub(super) fn s_playback_frame(&mut self, cv: &mut Canvas, s: &Scene, screen: &mut violet::Screen) {
         let Some(t) = s.current else { return };
-        let d = deck();
+        let d = deck(s.output.is_some());
         let band = fp::bounds(0.0, d.face.0, 360.0, d.keys - 4.0 - d.face.0);
         let clip = cv.clip();
         cv.set_clip(clip.intersect(band));
@@ -1296,6 +1325,7 @@ mod tests {
             bands: [0.; BANDS],
             level: 0.,
             volume: 12,
+            output: Some("Speaker"),
             link: &OFFLINE,
             sync_msg: "",
             mac_status: "",
@@ -1378,6 +1408,13 @@ mod tests {
         let s = scene(&player, &tracks, &[0, 1, 2, 3], Some(&tracks[1]));
         assert_eq!(tap(&mut face, &s, 34., 66.), [Action::ClosePlayer]);
         assert_eq!(tap(&mut face, &s, 326., 66.), [Action::ToggleCurrentFavorite]);
+        // what the sound plays on, under where it plays from; a finger that goes off it chooses nothing
+        assert_eq!(tap(&mut face, &s, 180., 120.), [Action::ChooseOutput]);
+        assert!(tap(&mut face, &s, 180., 66.).is_empty());
+        assert!(face.touch(TOUCH_DOWN, 360, 240, &s).is_empty());
+        assert!(face.touch(TOUCH_UP, 640, 240, &s).is_empty());
+        let none = Scene { output: None, ..scene(&player, &tracks, &[0, 1, 2, 3], Some(&tracks[1])) };
+        assert!(tap(&mut face, &none, 180., 120.).is_empty(), "a system that does not tell has no such key");
         assert_eq!(tap(&mut face, &s, 78., 670.), [Action::Step(-1)]);
         assert_eq!(tap(&mut face, &s, 180., 670.), [Action::Toggle]);
         assert_eq!(tap(&mut face, &s, 282., 670.), [Action::Step(1)]);
@@ -1642,12 +1679,44 @@ mod tests {
         assert!(face.animating(), "the white tile and the pages slide to Tapes");
     }
 
+    /// MUSIC_SHOTS=dir: the player with what the sound plays on, in the light and in the dark.
+    #[test]
+    fn pictures_of_the_player() {
+        let Ok(dir) = std::env::var("MUSIC_SHOTS") else { return };
+        let _look = studio();
+        let tracks = library();
+        let view = View::NowPlaying;
+        for dark in [false, true] {
+            wear(settings_from(fp::look::PHONE_BASE));
+            fp::look::exchange(dark);
+            for output in [None, Some("Speaker"), Some("Headphones"), Some("Bluetooth")] {
+                let mut face = Music::new();
+                let s = Scene { output, pos_ms: 61_000, playing: true, ..scene(&view, &tracks, &[0, 1, 2, 3], Some(&tracks[1])) };
+                let mut cv = Canvas::new(violet::W, violet::H);
+                // (until the volume is where it stands)
+                for _ in 0..40 {
+                    face.draw(&mut cv, &s);
+                    std::thread::sleep(Duration::from_millis(12));
+                    face.tick();
+                }
+                let mut out = format!("P6 {} {} 255\n", cv.w, cv.h).into_bytes();
+                out.extend(cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                std::fs::write(format!("{dir}/music-{}{}.ppm", output.unwrap_or("none").to_lowercase(), if dark { "-dark" } else { "" }), out).unwrap();
+            }
+        }
+        fp::look::exchange(false);
+    }
+
     #[test]
     fn the_player_stands_on_the_same_columns_as_every_page() {
-        let d = deck();
+        let d = deck(false);
         assert_eq!((d.title, d.line, d.keys, d.volume), (496.0, 558.0, 628.0, 732.0));
         assert!((d.grille.0 + d.grille.2 / 2.0 - 180.0).abs() < 0.01 && (d.grille.1 + d.grille.2 / 2.0 - (st::HEAD_END + d.title) / 2.0).abs() < 0.01, "{:?}", d.grille);
         assert_eq!((LINE_X, LINE_X + LINE_W, VOLUME_X - 34.0), (32.0, 328.0, 32.0));
+        // with what the sound plays on under the head the face is as large, in the middle of what is left, clear of the pill
+        let with = deck(true);
+        assert_eq!((with.title, with.grille.2), (d.title, d.grille.2));
+        assert!(with.grille.1 - (OUTPUT_Y + OUTPUT_H) > 20.0 && (with.title - with.grille.1 - with.grille.2 - (with.grille.1 - with.face.0)).abs() < 0.01, "{:?}", with.grille);
         // a page about one thing: 12 between its picture and its name, `APART` before what one can do
         assert_eq!((HEADS_TOP, HEADS_NAME, HEADS_END), (44.0, 168.0, 242.0));
     }

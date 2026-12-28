@@ -144,3 +144,193 @@ fn a_stream_that_fell_behind_rejoins_ahead_of_audio_and_loud_sums_saturate() {
     assert_eq!(pcmmix::position(a.at, ring.written, ring.played), ring.written);
     assert_eq!(pcmmix::room(a.at, ring.written, ring.played, 16384), 16384);
 }
+
+use crate::btservice::btremote::{media::{Relay, wireless::{self, Link}}, proto as bt};
+
+fn wireless_phone() -> (Vec<u32>, Relay, Link) {
+    // The same 29-page allocation and producer/consumer as the supervisor.
+    let mut pages = vec![0u32; 29 * 1024];
+    let link = unsafe { Link::new(pages.as_mut_ptr()) };
+    let mut relay = Relay::new();
+    relay.link = Some(link);
+    link.publish(8, 2920);
+    (pages, relay, link)
+}
+
+#[test]
+fn audio_takes_only_selected_stereo_at_clock_rate_and_respects_backpressure() {
+    let (_pages, mut relay, link) = wireless_phone();
+    let tick = || bt::request(bt::TICK, 0, 0, 0);
+    let mut window = [0u8; 4096];
+    assert_eq!(relay.offer(tick(), 1_000_000, &mut window).arg, 0);
+    relay.answer(bt::AUDIO_ACTIVE, 0, 0);
+    relay.dispatch(|_, _| {});
+    let initial = relay.offer(tick(), 2_000_000, &mut window);
+    assert_eq!(initial.key, 9, "publish the default volume once");
+    assert_eq!(bt::word(&initial, 0), 2920);
+    assert_eq!(initial.arg, 0, "no reads until Audio stops hardware");
+    relay.answer(bt::AUDIO_ACTIVE, 0, 0);
+    link.acknowledge(link.requested());
+    let mut sample = 0i16;
+    assert_eq!(link.write(5000, || { sample += 1; [sample, -sample] }), wireless::FRAMES);
+    assert_eq!(link.write(1, || panic!("ring is full")), 0);
+    let frame = |bytes: &[u8]| [i16::from_le_bytes([bytes[0], bytes[1]]), i16::from_le_bytes([bytes[2], bytes[3]])];
+    let a = relay.offer(tick(), 12_000_000, &mut window);
+    assert_eq!((a.key, a.arg), (0, 480 * 4));
+    assert_eq!(frame(&window), [1, -1]);
+    assert_eq!(frame(&window[479 * 4..]), [480, -480]);
+    relay.answer(bt::AUDIO_ACTIVE, 80, 0);
+    assert_eq!(link.queued(), wireless::FRAMES - 80);
+    assert_eq!(link.write(81, || [100, -100]), 80, "only accepted frames retire");
+    let b = relay.offer(tick(), 22_000_000, &mut window);
+    assert_eq!(b.arg, 880 * 4, "unaccepted tail plus 10 ms");
+    assert_eq!(frame(&window), [81, -81]);
+    relay.answer(bt::AUDIO_ACTIVE, 0, 0);
+    let c = relay.offer(tick(), 1_000_000_000, &mut window);
+    assert_eq!(c.arg, bt::AUDIO_FRAMES * 4, "bounded catch-up");
+    assert_eq!(frame(&window), [81, -81]);
+}
+
+/// AUDIO_IOC_DROP over Bluetooth: Audio says up to where nothing is to be heard any more, whatever the reader does with the frames it has offered just then, and what comes next goes right behind it.
+#[test]
+fn what_was_queued_for_the_headset_is_not_sent_once_it_was_dropped() {
+    let (_pages, mut relay, link) = wireless_phone();
+    let tick = || bt::request(bt::TICK, 0, 0, 0);
+    let first = |window: &[u8]| i16::from_le_bytes([window[0], window[1]]);
+    let mut window = [0u8; 4096];
+    relay.answer(bt::AUDIO_ACTIVE, 0, 0);
+    relay.dispatch(|_, _| {});
+    link.acknowledge(link.requested());
+    let mut now = 10_000_000;
+    relay.offer(tick(), now, &mut window);
+    relay.answer(bt::AUDIO_ACTIVE, 0, 0);
+    // (often enough for the counters to have gone round what a drop of long ago named)
+    for round in 0..12i16 {
+        assert_eq!(link.write(3000, || [700, 700]), 3000);
+        now += 10_000_000;
+        assert!(relay.offer(tick(), now, &mut window).arg >= 480 * 4 && first(&window) == 700);
+        // it is dropped while some hundred of them are on their way to the service, of which that takes some
+        link.drop_queued();
+        assert_eq!(link.write(480, || [round, round]), 480, "there is room for the new ones");
+        relay.answer(bt::AUDIO_ACTIVE, 40 * round as u32, 0);
+        now += 10_000_000;
+        assert_eq!((relay.offer(tick(), now, &mut window).arg, first(&window)), (480 * 4, round), "only the new ones");
+        assert!(window[..480 * 4].chunks_exact(2).all(|b| i16::from_le_bytes([b[0], b[1]]) == round));
+        relay.answer(bt::AUDIO_ACTIVE, 480, 0);
+        assert_eq!(link.queued(), 0);
+        // nothing more is lost of what comes after them
+        for _ in 0..4 {
+            assert_eq!(link.write(480, || [5, 5]), 480);
+            now += 10_000_000;
+            assert_eq!(relay.offer(tick(), now, &mut window).arg, 480 * 4);
+            relay.answer(bt::AUDIO_ACTIVE, 480, 0);
+        }
+    }
+    // dropped just before the output changes: the queue begins anew, and is not longer than it is
+    link.write(960, || [9, 9]);
+    link.drop_queued();
+    relay.answer(bt::AUDIO_LOCAL, 0, 0);
+    relay.dispatch(|_, _| {});
+    link.acknowledge(link.requested());
+    relay.answer(bt::AUDIO_ACTIVE, 0, 0);
+    relay.dispatch(|_, _| {});
+    link.acknowledge(link.requested());
+    assert_eq!((link.queued(), link.write(480, || [6, 6])), (0, 480));
+    now += 40_000_000;
+    assert_eq!((relay.offer(tick(), now, &mut window).arg, first(&window)), (480 * 4, 6));
+}
+
+/// Each number an application says or hears has one meaning, and so has each word of the page Audio and the Open Runtime share. (Two branches had taken the same ones by 28 December 2026: the
+/// next ioctl, event, flag and words. Nothing that is compiled finds that.)
+#[test]
+fn no_number_is_given_twice() {
+    let consts = |src: &str, kind: &str, is: &dyn Fn(&str, &str) -> bool| -> Vec<(String, String)> {
+        let of = |l: &str| {
+            let (name, rest) = l.trim().strip_prefix("pub ").unwrap_or(l.trim()).strip_prefix("const ")?.split_once(": ")?;
+            let value = rest.strip_prefix(kind)?.strip_prefix(" = ")?.split(';').next()?;
+            is(name, value).then(|| (name.to_string(), value.to_string()))
+        };
+        src.lines().filter_map(of).collect()
+    };
+    let abi = include_str!("../../../runtime/open/abi.rs");
+    let protocol = include_str!("../../../runtime/protocol.rs");
+    let small = |_: &str, v: &str| v.parse::<u32>().is_ok_and(|v| v < 64);
+    let mut words = consts(include_str!("../../../services/audio/wireless.rs"), "usize", &small);
+    words.extend(consts(include_str!("../../../services/audio/process.rs"), "usize", &|n, v| small(n, v) && (n.starts_with("DROP") || n.starts_with("CAPTURE"))));
+    for (what, all, least) in [
+        ("events", consts(abi, "u16", &|n, _| n.starts_with("EVENT_")), 15),
+        ("ioctls", consts(abi, "u32", &|n, _| n.contains("_IOC_")), 6),
+        ("the volume's flags", consts(protocol, "u32", &|n, v| n.starts_with("AUDIO_") && v.starts_with("1 << ")), 9),
+        ("the band's bits", consts(protocol, "u32", &|n, v| n.starts_with("BAND_") && v.starts_with("1 << ")), 5),
+        ("Display's calls", consts(protocol, "u32", &|n, v| n.starts_with("SCREEN_") && v.starts_with("0x5c")), 15),
+        ("words of the PCM page", words, 13),
+    ] {
+        assert!(all.len() >= least, "{what}: {all:?}");
+        for (n, a) in all.iter().enumerate() {
+            assert!(all[..n].iter().all(|b| b.1 != a.1), "{what}: {} is {}, and so is another one", a.0, a.1);
+        }
+    }
+}
+
+#[test]
+fn disconnect_interrupts_before_local_playback_and_fast_rejoin_cannot_resurrect_private_samples() {
+    let (_pages, mut relay, link) = wireless_phone();
+    relay.answer(bt::AUDIO_ACTIVE, 0, 0);
+    relay.dispatch(|_, _| {});
+    let old = link.requested();
+    link.acknowledge(old);
+    link.write(48, || [900, -900]);
+    let mut paused = 0;
+    relay.answer(0, 0, 0x44);
+    relay.dispatch(|code, value| {
+        if code == 0 {
+            assert_eq!(link.requested(), old, "no fallback before interruption");
+            paused = value;
+        }
+        assert_ne!(code, 0x44, "no stale play on loss");
+    });
+    assert_eq!(paused, old);
+    let discard = link.requested();
+    assert_eq!(discard & 3, wireless::DISCARD);
+    relay.answer(bt::AUDIO_ACTIVE, 0, 0);
+    relay.dispatch(|_, _| {});
+    assert_eq!(link.requested(), discard);
+    assert_eq!(link.copy(&mut [0; 400], 48), 0);
+    link.acknowledge(discard);
+    relay.dispatch(|_, _| {});
+    assert_ne!(link.requested(), old);
+    link.acknowledge(link.requested());
+    assert_eq!(link.queued(), 0);
+    relay.answer(bt::AUDIO_LOCAL, 0, 0);
+    relay.dispatch(|code, _| assert_ne!(code, 0, "deliberate local selection is not link loss"));
+    assert_eq!(link.requested() & 3, wireless::LOCAL);
+}
+
+#[test]
+fn headset_transport_and_volume_follow_the_active_sink_without_feedback() {
+    let (_pages, mut relay, link) = wireless_phone();
+    let flags = bt::AUDIO_ACTIVE | bt::AUDIO_ABSOLUTE;
+    let mut events = Vec::new();
+    for op in [0x44, 0x46, 0x4b, 0x4c] {
+        relay.answer(flags, 0, op);
+        relay.dispatch(|code, _| if code >= 0x40 { events.push(code) });
+        relay.dispatch(|code, _| assert!(code < 0x40, "one event per press"));
+    }
+    assert_eq!(events, [0x44, 0x46, 0x4b, 0x4c]);
+    let offer = |r: &mut Relay| r.offer(bt::request(bt::TICK, 0, 0, 0), 0, &mut []).key;
+    assert_eq!(offer(&mut relay), 9);
+    relay.answer(flags, 0, 0x80 | 100);
+    relay.dispatch(|_, _| {});
+    assert_eq!(link.remote() & 15, 12);
+    link.publish(12, 11626);
+    assert_eq!(offer(&mut relay), 0, "do not echo quantized absolute volume");
+    relay.answer(flags, 0, 0x42);
+    relay.dispatch(|_, _| {});
+    assert_eq!(link.remote() & 15, 11);
+    link.publish(11, 8231);
+    assert_eq!(offer(&mut relay), 12);
+    for level in 0..=15 {
+        assert_eq!(bt::from_remote(bt::to_remote(level)), level);
+    }
+    assert_eq!((bt::to_remote(0), bt::to_remote(15)), (0, 127));
+}

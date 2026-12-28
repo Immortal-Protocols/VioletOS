@@ -46,7 +46,7 @@ pub fn by_name(name: &str) -> Option<(Page, &'static str)> {
         "memory" => (Page::Memory, ""),
         "time" => (Page::Time, ""),
         "about" | "system" => (Page::About, ""),
-        "no-bluetooth" => (Page::NoBluetooth, ""),
+        "hotspot" => (Page::Hotspot, ""),
         "developers" => (Page::Dev, ""),
         _ => return None,
     })
@@ -79,7 +79,6 @@ pub fn title(page: Page) -> &'static str {
         Page::Time => "Date and time",
         Page::About => "System",
         Page::Dev => "For developers",
-        Page::NoBluetooth => "Bluetooth",
         Page::Hotspot => "Hotspot",
         Page::Flight => "Flight mode",
         // (what a page of one thing is about is its name: `heading`; the others are Faceplate's own, which this form has not)
@@ -222,10 +221,7 @@ fn groups(st: &Status) -> [(&'static str, Vec<R>); 5] {
     [
         ("Connections", some(vec![
             Some(row("wifi", "Wi-Fi", wifi_says(st), Act::System(Section::Wifi))),
-            Some(match st.bt_missing {
-                true => open("bluetooth", Page::NoBluetooth, "Not built yet".into()),
-                false => row("bluetooth", "Bluetooth", bluetooth_says(st), Act::System(Section::Bluetooth)),
-            }),
+            Some(row("bluetooth", "Bluetooth", bluetooth_says(st), Act::System(Section::Bluetooth))),
             st.cell_available.then(|| open("bars", Page::Cellular, mobile_says(st))),
         ])),
         ("Display and sound", some(vec![
@@ -263,7 +259,8 @@ fn wifi_says(st: &Status) -> String {
 }
 fn bluetooth_says(st: &Status) -> String {
     match st.bt_bonds {
-        _ if !st.bt_on => "Off".into(),
+        _ if st.bt_plays => "Connected".into(),
+        _ if st.bt_with_wifi && !st.bt_on => "Off".into(),
         0 => "On".into(),
         n => count(n, "device"),
     }
@@ -374,7 +371,7 @@ pub fn page(page: Page, st: &Status, seen: &Seen) -> Vec<P> {
         Page::Time => time(st),
         Page::About => system(st),
         Page::Dev => developers(st),
-        Page::NoBluetooth | Page::Hotspot | Page::Flight => vec![
+        Page::Hotspot | Page::Flight => vec![
             Piece::Nothing { ring: true, name: "Not built yet".into(), line: "Violet can build it for this phone.".into() },
             key("Build with Violet", Front::Ring, Fill::Full, Act::BuildPart(title(page))),
         ],
@@ -818,7 +815,7 @@ fn developers(st: &Status) -> Vec<P> {
 /// What else a thing may be called: as other phones call it, and as Settings called it before.
 const WORDS: &[(&str, &str)] = &[
     ("Wi-Fi", "wlan network networks internet wireless password join scan"),
-    ("Bluetooth", "headphones keyboard mouse pair devices nearby"),
+    ("Bluetooth", "headphones speaker airpods buds audio output keyboard mouse pair devices nearby"),
     ("Mobile data", "cellular sim lte 4g carrier connections pin"),
     ("Your iPhone\u{2019}s internet", "phone link relay cellular tethering hotspot pairing code go online"),
     ("VPN", "wireguard tunnel"),

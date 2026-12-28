@@ -371,7 +371,7 @@ fn beside(name: &str) -> [f32; 2] {
 }
 
 /// The words in a capsule begin where its straight line does: half its height from its end (docs/design/os-store/v22.md, "Containers").
-const PILL_IN: f32 = 20.0;
+pub const PILL_IN: f32 = 20.0;
 const CAPSULE_IN: f32 = 22.0;
 
 /// The capsule at the end of a row, its right end at `right`: 40 high, its word and nothing else. How wide it is.

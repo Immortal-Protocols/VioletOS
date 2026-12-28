@@ -38,6 +38,7 @@
 
 enum {
   FG_PA_TLMM_GPIO80 = 0x00550000u,
+  FG_PA_BT_SW_CTRL  = 0x00d57000u,
   FG_PA_TSENS_SROT  = 0x04410000u,
   FG_PA_TSENS_TM    = 0x04411000u,
   FG_PA_QUP_SPI0    = 0x04a80000u,
@@ -52,6 +53,7 @@ enum {
   FG_PA_FB1         = 0x5c600000u,
   FG_PA_LOG         = 0xaf000000u,
   FG_PA_NET         = 0xc4000000u,
+  FG_PA_BT_DIAG     = 0xc4042000u,
   FG_PA_TOUCH_MBOX  = 0xc5006000u,
   FG_PA_ROOT_KEY    = 0xc5013000u,
   FG_PA_OPEN_LOG    = 0xc5220000u,
@@ -76,6 +78,7 @@ enum {
   FG_VA_FP_STATUS   = 0x0e00e000u,
   FG_VA_FP_CMD      = 0x0e00f000u,
   FG_VA_OPEN_LOG    = 0x0e010000u,
+  FG_VA_BT_DIAG     = 0x0e012000u,
   FG_VA_TOUCH_MBOX  = 0x0e011000u,
   FG_VA_LOG         = 0x0e020000u,
   FG_VA_OSM_LITTLE  = 0x0e070000u,
@@ -141,6 +144,9 @@ static struct device_page fg_low_devices[] = {
     {CAMERA, 0x00d1d000u, 0x0901e000u, 0}, /* GPIO 29: CCI_I2C_DATA1 (front) */
     {CAMERA, 0x00d1e000u, 0x0901f000u, 0}, /* GPIO 30: CCI_I2C_CLK1 (front) */
     {CAMERA, 0x00d24000u, 0x09006000u, 0}, /* GPIO 36: camera_ldo_50m_avdd */
+#ifdef FOGONA_WLAN_LOADER
+    {RADIO, FG_PA_BT_SW_CTRL, FG_RADIO_BT_SW_CTRL_VA, 0}, /* GPIO 87: the Bluetooth chip's SW_CTRL, read-only */
+#endif
     {CAMERA, 0x01409000u, 0x09007000u, 0}, /* GCC GPLL9 */
     {CAMERA, 0x01417000u, 0x0900d000u, 0}, /* GCC_CAMERA_AHB_CLK (0x17008) */
     /* SPMI v5 observer, EE0. PON (SID 0, peripheral 8) is APID 0x8e. */
@@ -182,6 +188,9 @@ static struct device_page fg_low_devices[] = {
     {TOUCH, FG_PA_QUP_SPI0 + 0x3000u, 0x0900b000u, 0},
     {POWER, 0x04a84000u, 0x09019000u, 0}, /* GENI SE1: battery charger I2C */
     {POWER, 0x04a88000u, 0x09014000u, 0}, /* GENI SE2: fuel gauge + speaker amps */
+#ifdef FOGONA_WLAN_LOADER
+    {RADIO, 0x04a8c000u, FG_RADIO_BT_UART_VA, 0}, /* GENI SE3: the Bluetooth controller's UART */
+#endif
     {CAMERA, 0x05c1b000u, 0x09010000u, 0}, /* CCI0 */
     {CAMERA, 0x05c52000u, 0x09012000u, 0}, /* CSIPHY0 page 0 */
     {CAMERA, 0x05c53000u, 0x09013000u, 0}, /* CSIPHY0 page 1 */
@@ -229,6 +238,7 @@ static struct device_page fg_ram_devices[] = {
     {OPEN_RT, 0xc4030000u, 0x09430000u, 0, 16},
     {OPEN_RT, 0xc4040000u, 0x09440000u, 0},
     {OPEN_RT, 0xc4041000u, 0x09441000u, 0},
+    {RADIO,   FG_PA_BT_DIAG, 0x0b042000u, 0}, /* Radio's Bluetooth counts (bt.rs), shown over USB */
     {OPEN_RT, 0xc4043000u, 0x09443000u, 0},
     {OPEN_RT, 0xc4044000u, 0x09444000u, 0},
     {OPEN_RT, 0xc4045000u, 0x09445000u, 0},
@@ -307,7 +317,7 @@ static struct device_page fg_ram_devices[] = {
 /* --- EL0 DWC3 USB Diagnostics (1209:0001) ---------------------------------- */
 struct fg_dwc3_trb { unsigned bpl, bph, status, ctrl; };
 
-static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped;
+static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped, fg_bt_diag_mapped;
 static volatile unsigned fg_osm_mapped, fg_tsens_mapped, fg_gpu_mapped;
 static volatile unsigned fg_fb1_top_mapped, fg_mdss_root_mapped, fg_mdss_ro_mapped, fg_mdss_cb3_mapped, fg_disp_status_mapped;
 static volatile unsigned fg_touch_gpio80_mapped, fg_touch_ring_mapped;
@@ -1563,6 +1573,21 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     }
   }
 #endif
+  if (fg_bt_diag_mapped) {
+    /* bt.rs publish: counts and versions, never HCI traffic. */
+    const volatile unsigned *bt = (const volatile unsigned *)FG_VA_BT_DIAG;
+    if (bt[0] == 0x31445442u) {
+      p = fg_append_kv(dst, p, cap, "bt_state     ", bt[1]); /* step, HCI1 state, tries, restarts */
+      p = fg_append_kv(dst, p, cap, "bt_error     ", bt[2]); /* step, reason (bt_qca.rs error) */
+      p = fg_append_kv(dst, p, cap, "bt_chip      ", ((unsigned long)bt[3] << 32) | bt[4]); /* SoC, ROM, patch */
+      p = fg_append_kv(dst, p, cap, "bt_product   ", ((unsigned long)bt[5] << 32) | bt[14]);
+      p = fg_append_kv(dst, p, cap, "bt_uart_baud ", bt[6]); /* the loopback test's, 1c000 or so */
+      p = fg_append_kv(dst, p, cap, "bt_uart      ", ((unsigned long)bt[8] << 32) | bt[7]); /* SW_CTRL, protocol, FIFO */
+      p = fg_append_kv(dst, p, cap, "bt_packets   ", ((unsigned long)bt[9] << 32) | bt[10]); /* in, out */
+      p = fg_append_kv(dst, p, cap, "bt_bad       ", bt[11]);
+      p = fg_append_kv(dst, p, cap, "bt_address   ", ((unsigned long)bt[12] << 32) | bt[13]);
+    }
+  }
   if (glass && fg_touch_mbox_mapped) {
     volatile unsigned *tm = (volatile unsigned *)(FG_VA_TOUCH_MBOX + 0x40ul);
     p = fg_append_kv(dst, p, cap, "touch_fwid   ", tm[0]);
@@ -2589,6 +2614,7 @@ static void fogona_wire_devices(void) {
   fg_usb_polls = 0;
   fg_log_mapped = 0;
   fg_open_log_mapped = 0;
+  fg_bt_diag_mapped = 0;
   fg_touch_mbox_mapped = 0;
   fg_fb_top_mapped = 0;
   fg_fb1_top_mapped = 0;
@@ -2925,6 +2951,7 @@ static void fogona_map_devices(void) {
     /* The SPMI arbiter's core is only read (Power's motor check). */
     seL4_CapRights_t rights = seL4_AllRights;
     if (d.pa == 0x01c40000u) rights = seL4_CanRead;
+    if (d.pa == FG_PA_BT_SW_CTRL) rights = seL4_CanRead;
     for (unsigned k = 0; k < d.pieces; k++) {
       check(seL4_ARM_Page_Unmap(d.frame + k));
       check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),
@@ -3047,6 +3074,13 @@ static void fogona_map_devices(void) {
                             seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));
       check(seL4_ARM_Page_Map(copy, bootstrap.pd, FG_VA_OPEN_LOG, seL4_CanRead, ram_attrs));
       fg_open_log_mapped = 1;
+    }
+    if (d.pa == FG_PA_BT_DIAG) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));
+      check(seL4_ARM_Page_Map(copy, bootstrap.pd, FG_VA_BT_DIAG, seL4_CanRead, ram_attrs));
+      fg_bt_diag_mapped = 1;
     }
     if (d.pa == FG_PA_TOUCH_MBOX) {
       seL4_CPtr copy = next_slot++;

@@ -498,8 +498,9 @@ pub const AUDIO_HEADPHONE_OUT: u32 = 1 << 2; // The headphone path is available.
 pub const AUDIO_BUTTONS: u32 = 1 << 3; // Hardware volume buttons are being read.
 pub const AUDIO_JACK: u32 = 1 << 4; // Jack detection is being read.
 pub const AUDIO_MIC: u32 = 1 << 5; // The microphone can record.
-pub const AUDIO_KEY_UP: u32 = 1 << 6; // The key for louder is down.
-pub const AUDIO_KEY_DOWN: u32 = 1 << 7; // The key for quieter is down.
+pub const AUDIO_BLUETOOTH: u32 = 1 << 6; // The active output is A2DP.
+pub const AUDIO_KEY_UP: u32 = 1 << 7; // The key for louder is down.
+pub const AUDIO_KEY_DOWN: u32 = 1 << 8; // The key for quieter is down.
 /// PLAYBACK: EXECUTE value is a sound (SOUND_STOP stops). For SOUND_TONE, arg is
 /// frequency in hertz in the low 16 bits and duration in milliseconds in the high 16.
 /// Replies carry the sound now playing in value (0 when idle) and, in arg, the
@@ -763,7 +764,7 @@ pub const SCREEN_VAULT_QUERY: u32 = 0x5c11;
 /// The night light (runtime/open/night.rs): how much of red, green and blue every pixel keeps on its way to the glass, 255 all of it, in
 /// the value's bytes from the lowest. Reply arg 1: the display engine does it, on everything there is to see; 0: this board's cannot,
 /// and whoever draws has to.
-pub const SCREEN_NIGHT: u32 = 0x5c12;
+pub const SCREEN_NIGHT: u32 = 0x5c13;
 /// What Display says a computer on the cable may do, in one word of its
 /// status page: USB_TAG and the USB_* bits. Each bit is a permission, so a
 /// blank page, a word from something else or a Display that has not got there

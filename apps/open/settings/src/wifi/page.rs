@@ -422,7 +422,7 @@ impl App {
                 None => return,
             },
             Did::Act(act) => act,
-            Did::Slid(..) | Did::Rests(..) | Did::Hours(..) => return,
+            Did::Slid(..) | Did::Rests(..) | Did::Hours(..) | Did::Chose(_) => return,
         };
         match act {
             Act::Power(on) => self.power(on),

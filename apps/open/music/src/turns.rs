@@ -186,6 +186,7 @@ mod tests {
             bands: [0.2; BANDS],
             level: 0.3,
             volume: 12,
+            output: None,
             link: &OFFLINE,
             sync_msg: "",
             mac_status: "",

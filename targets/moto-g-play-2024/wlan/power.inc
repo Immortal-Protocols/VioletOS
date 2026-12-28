@@ -400,6 +400,18 @@ int fg_headphone_supply(int enable)
     return link.peer && rpm_vote(&link, 14, enable ? 1800000 : 0, ++sequence, enable);
 }
 #endif
+#ifdef FOGONA_RADIO
+/* Bluetooth's supplies (bt.rs), the stock device tree's bt_wcn3990 node: L9 for
+ * its I/O at 1.8 V, and L16, L17 and L23, which wlan_power_rails holds on for
+ * Wi-Fi at voltages inside Bluetooth's ranges. L9 is voted on and stays on. */
+int fg_bt_supply(void)
+{
+    static unsigned sequence = 0x4a0000u;
+    static int on;
+    if (!on) on = link.peer && rpm_vote(&link, 9, 1800000, ++sequence, 1);
+    return on;
+}
+#endif
 int wlan_power_rails(void)
 {
     if (!rpm_open(&link)) {
