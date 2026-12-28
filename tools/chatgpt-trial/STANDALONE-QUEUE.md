@@ -50,3 +50,61 @@ Branch: work/phone-git-probe. Only SGL3, direct device tools. Preserve account, 
 Update this file after each new milestone with exact device/emulator/host coverage, evidence, blockers and next action. An audit is not proof of a working UI path.
 
 - OS artifact milestone: phone-only image assembly/readback passed with prebuilt kernel/services inputs; signed-in OS orchestration and full source rebuild remain unproven. No updater invocation.
+
+## Completion checks for every path
+
+Use the actual signed-in Violet UI with the Mac companion unavailable. Distinguish USB observation from setup or execution by a host. Record exact build, starting state, expected and observed behavior, evidence, remaining dependency and next action. Use a disposable project or emulator for disruptive cases. Mark each line passed, partial, failed, blocked or deferred with a reason. A successful component test leaves the user flow open.
+
+- [ ] Fresh setup using only shipped tools. Browser available, sign-in handoff, relaunch and normal restart. Simulate expired login, refresh, cancellation, account separation and recovery without signing out the user's phone.
+- [ ] Start from Home and inside an app. Try an explicit target, ambiguous name, two similar projects and switching apps mid-request. Confirm correct app identity throughout and no change to the other project.
+- [ ] Test follow-ups during a build, cancellation before and after approval, repeat taps, delayed replies, app backgrounding, screen lock and resumable progress. Each request produces at most one intended action.
+- [ ] Search, check cited result against source, use it in an app, verify displayed data. Test a known URL, unavailable page and offline retry. Confirm local app launch and history work without internet.
+- [ ] Use a disposable picture and text attachment in a project, verify output and restore. Test missing files, unsupported inputs, long names, non-English text and multi-file assets.
+- [ ] For Python, C and Rust, create via chat, inspect preview where available, approve, verify installed bytes, open and interact, save data, edit twice, reopen, restore earlier and latest versions, confirm saved data and stable identity after restart. Check stale edits, compile failure, correction and duplicate installs.
+- [ ] Real Store game through chat. Download matching source, preserve original, edit private copy, build, install, play, restore. Include nested source, missing source, generated assets, dependencies and offline cached source. Check updates leave the mod intact.
+- [ ] In isolated fixtures test low space, full app slots, interrupted download, interrupted install, missing module, denied permission, app crash, failed build and tool update rollback. Check previous good version, clean temporary files and actionable retry. Keep Shield enabled.
+- [ ] Test installed app requesting model help, scope and revocation, allowed and declined phone actions and local-only export/reimport. Simulate paired/standalone transitions, project ownership and transcript continuity without altering a live pairing. No external publication.
+- [ ] OS change through chat, show diff, build and verify candidate with existing supported signing flow. Verify fallback image, shared-data compatibility, backups and recovery plan first. Report overwrite boundary before writes. When cleared, Try, confirm changed behavior and identity, Go Back, verify old system and data, retry, Keep and normal restart. Simulate failed boot and interrupted update in emulator. No unsigned installs.
+- [ ] Measure cold and warm build times, storage growth, memory pressure, repeated edit cycles, cleanup, UI responsiveness. Compare real-device results with emulator. Record which tools still require Mac provisioning.
+- [ ] Final full standalone rehearsal from first use through search, creation, edit, history, restart and recovery on one coherent build. Inventory remaining Mac dependencies and explicit deferrals including live voice. Revisit earlier blockers after each fix.
+
+Continue with the next feasible item after each milestone. Update evidence here and report actual user decisions promptly. Do not wait on a blocked stage when other checks remain.
+
+## OS installation/recovery stage — not cleared for writes
+
+The phone-built note artifact is unsigned, has not booted, and is not an installation candidate. The initial kernel/services template was host-built. No owner signature, signed-in OS tool, candidate qualification, exact fallback-image identification or shared-data backup/recovery validation exists for this candidate.
+
+Before any slot write:
+
+1. Identify SGL3 and the *running installed* Violet slot independently of the temporary lab20 boot. Current temporary boot health and successful A/B marks do not prove the exact installed fallback contents. Obtain read-only image identity, board/firmware compatibility, both slot geometry/health, and recovery evidence. No slot-read reboot or backup-image boot has been done for this new research.
+2. Preserve the exact current temporary signed-in lab image (build/fogona-direct/boot.img from lab20 evidence), its source revision/tools and verified reload/recovery route. Its session is not itself installed in either slot. Account, app data and Git histories live in shared data; image rollback will not restore their contents.
+3. Establish backup and restore of relevant shared data without exporting account secrets into logs or chat. First candidate must be data-neutral, same security version, no schema/key changes. Verify old/new shared-data compatibility.
+4. Produce a genuine candidate from audited/pinned source and inputs; reproduce baseline; inspect changed files/diff; run host/emulator boot, app, permissions, recovery and update interruption tests. A release-note image assembler proof is not full source compilation or a successful boot.
+5. Prepare and verify the candidate through the existing supported owner-signing route, with private owner key outside model/project access, matching board/version/hash and physical key-code approval. No signing-key change or production key access is authorized. Current artifact has no VOT1 owner signature and must not be installed unsigned.
+6. Report exact overwrite boundary: the inactive Violet boot image and its update manifest/bootability metadata would be replaced. The active known-good Violet image must remain untouched. Both share data; any migration/write there affects both. An installed fallback can differ from the current temporary lab image, so neither may be assumed to preserve all trial features.
+7. Only after the above is reviewed/cleared: physically approve **Try it first**, verify opposite slot, exact image/source identity and the visible change, touch/Home/network/account/apps/saved data. Do not Keep automatically.
+8. **Go Back** / restart: prove old known-good Violet returns with expected image identity and shared data intact. Reconfirm signed-in lab recovery separately if lab features were not installed.
+9. Repeat signed Try, physically **Keep**, then normal restart and confirm it stays on the new system. Record slot metadata and recovery route. Failed boot/interrupted update tests first run in emulator; no destructive handset fault injection is currently authorized.
+
+Current action: build-only artifact evidence is complete; all installation gates remain open. Continue native lifecycle and other safe standalone tests.
+
+### Native lifecycle live ledger (lab21, WIP code)
+
+- Host: 265 Agent tests pass, two pre-existing ignored. Added exact C/Rust Git executable/source restoration interoperability and stale binary/history rejection. Existing Python Git tree format remains compatible.
+- Physical C qacnext: signed-in chat read and updated the same installed package from Color Squares to C Counter One. Install succeeded; count zero→two via two taps; Home reopening shows two. Current test is second edit to C Counter Two with same count file. Git exact restore and Rust lifecycle still pending.
+- Current physical temporary image: lab21; USB session 6436467534738. Account survived the app-test boot. OS Artifact build-only files remain, no updater used. Exact lab20 recovery image preserved under build/recovery-lab20 with verified SHA receipt.
+
+### Native second-edit blocker and runtime fix
+
+- C Counter One remained qacnext and saved count two. The second edit was correctly refused: native verification saw a mismatching executable digest after launch.
+- An independent capless public-file audit found expected SHA cb01b541... exactly matches the first 13,694 bytes, while read() returns 16,384 bytes after caching. No executable corruption was found: page padding was exposed beyond logical EOF.
+- Fixed runtime/open/memory.rs FileObj to retain logical byte length and clamp cached reads to it. Regression fails before and passes after; full host integration passed 909 active tests (4 KiB) and 1,093 (64 KiB), two pre-existing ignored in each. Separate local commit b72aebe9. Exact hash guards remain unchanged.
+- Rebuilding temporary app-test image for physical confirmation, then resume second C edit and exact Git restore, Rust lifecycle and rest of queue. SGL3 remains on lab21; a small Native Audit QA tile was added (30 installed apps total), reading only the two public QA program files/metadata. Sign-in and saved data preserved.
+
+- Physical EOF fix confirmed on lab22 (session6457563588967): after launching qacnext, read returns exactly13,694 bytes and expected/actual hash cb01b541...match. C saved count remains2 after the temporary app-test reboot. Evidence signed-chat/native-lifecycle/eof. Retrying second edit through signed-in chat now; no native guard weakened.
+
+- C primary lifecycle passed physically after EOF fix: same qacnext package, two edits (Counter One +1; Counter Two +2), data2→4, cancel restore keeps3versions, background/other-app switch keeps pending target, exact earlier ELF SHA matches original, earlier restore4→5, latest restore5→7. One Home tile. Orbit Counter control remains7. Double approval tapped on latest restore; checking final count5. Evidence signed-chat/native-lifecycle/c. Rust lifecycle next; broader error cases/restart still open.
+
+- Confirmed final C Git count is five after the double approval tap. Physical C remains Counter Two, saved seven. Python control remains seven. Rust persistent-counter edit failed in old TinyCC linker (normal core panic symbol unresolved); no install occurred. Its failed-build request stayed busy. Temporary diagnostic lab23 boot is healthy, account preserved, using literal-only phase markers to distinguish subprocess drain from follow-up HTTP. Normal Rust rustc/rust-lld/sysroot upgrade and error-pipe recovery are under separate emulator qualification, not yet installed. No OS artifact applied.
+
+- Failed C compile passes real chat recovery on lab23: missing header error, worker/drains/joins complete, error reaches model and reply returns; no install card. Follow-up Open approval launches same qacnext Counter Two with saved seven. Fixed phase diagnostics are removed from source again, pending coherent rebuild. Evidence native-lifecycle/failure.

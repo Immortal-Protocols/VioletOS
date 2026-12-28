@@ -44,7 +44,7 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         .collect();
     let mut v = json!({"model":model,"store":false,"stream":true,"input":input,
         "instructions":"You are Violet, a concise text assistant on a Violet phone. You can suggest opening an app when explicitly asked. The phone asks the user first. Never claim a device action has succeeded. You cannot use a Mac, build apps or access personal files."});
-    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Use list_project_history to see saved Git versions. Use prepare_project_restore with a listed full revision to request an exact version restore; the user approves the Restore card. Do not imitate an exact restore by rewriting source. Read native_c_api before creating a new single-file C app with prepare_c_app. It compiles on this phone and requires an Install tap. It cannot replace existing apps. Read native_rust_api before creating a new single-file no_std Rust app with prepare_rust_app. It uses the same compile and Install approval path. Cargo, dependencies, native editing and voice transcription are unavailable through chat in this trial.");
+    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Use list_project_history to see saved Git versions. Use prepare_project_restore with a listed full revision to request an exact version restore; the user approves the Restore card. Do not imitate an exact restore by rewriting source. Read native_c_api before creating a new single-file C app with prepare_c_app. It compiles on this phone and requires an Install tap. Reuse a verified phone-owned native project name to update that same app; do not change its language. Read its project first. Read native_rust_api before creating a new single-file no_std Rust app with prepare_rust_app. It uses the same compile and Install approval path. Native history restores exact compiled bytes without rebuilding. Cargo, dependencies and voice transcription are unavailable through chat in this trial.");
     let no_args =
         json!({"type":"object","properties":{},"required":[],"additionalProperties":false});
     let named = json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false});
@@ -53,13 +53,13 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         {"type":"namespace","name":"violet","description":"VioletOS phone tools. Installation and opening require a tap on the phone.","tools":[
             {"type":"function","name":"native_c_api","description":"Read the exact C screen/touch API and native worker limits.","strict":true,"parameters":no_args},
             {"type":"function","name":"native_rust_api","description":"Read the exact no_std Rust screen/touch ABI and worker limits.","strict":true,"parameters":no_args},
-            {"type":"function","name":"prepare_rust_app","description":"Compile one complete no_std Rust source on the phone and prepare an Install card for a NEW app. No Cargo, dependencies, arbitrary build flags or command paths.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"source":{"type":"string"}},"required":["name","title","source"],"additionalProperties":false}},
-            {"type":"function","name":"prepare_c_app","description":"Compile one complete C source on the phone and prepare an Install card for a NEW app. No arbitrary build flags or command paths are accepted.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"source":{"type":"string"}},"required":["name","title","source"],"additionalProperties":false}},
+            {"type":"function","name":"prepare_rust_app","description":"Compile one complete no_std Rust source on the phone and prepare an Install card for a new or verified phone-owned existing native app. No Cargo, dependencies, arbitrary build flags or command paths.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"source":{"type":"string"}},"required":["name","title","source"],"additionalProperties":false}},
+            {"type":"function","name":"prepare_c_app","description":"Compile one complete C source on the phone and prepare an Install card for a new or verified phone-owned existing native app. No arbitrary build flags or command paths are accepted.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"source":{"type":"string"}},"required":["name","title","source"],"additionalProperties":false}},
             {"type":"function","name":"list_apps","description":"List installed app names and titles.","strict":true,"parameters":no_args},
             {"type":"function","name":"list_project_history","description":"List Git versions of a phone-owned installed project, newest first. Returns full revision IDs.","strict":true,"parameters":named},
             {"type":"function","name":"prepare_project_restore","description":"Prepare exact historical source, title and permissions for user approval. Saved app data is retained. Use a full revision returned by list_project_history.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"revision":{"type":"string"}},"required":["name","revision"],"additionalProperties":false}},
             {"type":"function","name":"list_projects","description":"List source projects created on this phone.","strict":true,"parameters":no_args},
-            {"type":"function","name":"read_project","description":"Read exact Python source for a phone-owned project.","strict":true,"parameters":named},
+            {"type":"function","name":"read_project","description":"Read exact source and language for a phone-owned Python, C or Rust project.","strict":true,"parameters":named},
             {"type":"function","name":"python_api","description":"Read the shipped Violet Python API and examples.","strict":true,"parameters":no_args},
             {"type":"function","name":"prepare_python_app","description":"Prepare an app install or update for approval. Source starts with #!/bin/python3 and newline. Use a unique lowercase name up to 12 characters. Existing project names update that app.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"source":{"type":"string"},"capabilities":{"type":"array","items":{"type":"string","enum":["net","mic","camera","audio-out","llm"]}}},"required":["name","title","source","capabilities"],"additionalProperties":false}},
             {"type":"function","name":"open_app","description":"Suggest opening an app by its visible name. The user approves on the phone.","strict":true,"parameters":{"type":"object","properties":{"app":{"type":"string"}},"required":["app"],"additionalProperties":false}}
@@ -100,7 +100,14 @@ fn completed(response: &Value, partial: String) -> Result<Reply> {
                         ));
                         continue;
                     }
-                    "list_project_history" => projects::list_history(auth::field(&args, "name")?),
+                    "list_project_history" => {
+                        let name = auth::field(&args, "name")?;
+                        if native::has_project(name) {
+                            native::list_history(name)
+                        } else {
+                            projects::list_history(name)
+                        }
+                    }
                     "native_c_api" => json!({"source":include_str!("native-c-api.md")}),
                     "native_rust_api" => json!({"source":include_str!("native-rust-api.md")}),
                     "prepare_c_app" | "prepare_rust_app" if action.is_none() => {
@@ -117,11 +124,22 @@ fn completed(response: &Value, partial: String) -> Result<Reply> {
                             Err(error) => json!({"error":error}),
                         }
                     }
-                    "list_projects" => projects::list(),
+                    "list_projects" => {
+                        let mut list = projects::list().as_array().cloned().unwrap_or_default();
+                        list.extend(native::list());
+                        json!(list)
+                    }
                     "list_apps" => {
                         json!({"apps":std::fs::read_to_string("/apps/.home").unwrap_or_default()})
                     }
-                    "read_project" => projects::read(auth::field(&args, "name")?),
+                    "read_project" => {
+                        let name = auth::field(&args, "name")?;
+                        if native::has_project(name) {
+                            native::read(name)
+                        } else {
+                            projects::read(name)
+                        }
+                    }
                     "python_api" => {
                         json!({"source":include_str!("../../../../lib/python/violet.py")})
                     }
@@ -270,6 +288,7 @@ pub fn ask(
     mut delta: impl FnMut(&str),
 ) -> Result<Reply> {
     let token = auth::access()?;
+
     let bearer = format!("Bearer {token}");
     let header = ("Authorization", bearer.as_str());
     if cached.is_none() {
@@ -285,6 +304,7 @@ pub fn ask(
         let catalog = serde_json::from_slice(&r.body).map_err(|_| NETWORK)?;
         *cached = Some(model(&catalog)?.to_owned());
     }
+
     let mut body = request(cached.as_deref().ok_or(NETWORK)?, lines);
     for _ in 0..12 {
         let (code, reader) = http::post_stream(
@@ -297,6 +317,7 @@ pub fn ask(
             body.to_string().as_bytes(),
         )
         .map_err(|_| NETWORK)?;
+
         if code != 200 {
             *cached = None;
         }
@@ -307,7 +328,9 @@ pub fn ask(
                 input.extend(output);
                 input.extend(results);
             }
-            reply => return Ok(reply),
+            reply => {
+                return Ok(reply);
+            }
         }
     }
     Err("Too many tool steps. Try a smaller request.")

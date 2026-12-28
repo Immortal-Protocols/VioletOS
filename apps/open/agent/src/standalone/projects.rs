@@ -120,7 +120,7 @@ pub fn prepare_restore(name: &str, revision: &str) -> Result<InstallPlan> {
     {
         return Err("Choose a listed history version for this project.");
     }
-    let p = super::history::load(&repo(name)?, revision)?;
+    let p = super::history::load(&repo(name)?, revision)?.into_python()?;
     if p.name != name {
         return Err("History project identity differs.");
     }
@@ -262,8 +262,8 @@ pub fn install(plan: &InstallPlan) -> std::result::Result<(), String> {
         .map_err(|_| "App installed; source is preserved in pending recovery.")?;
     super::history::record(
         &repo,
-        old.as_ref(),
-        p,
+        old.as_ref().map(super::history::Snapshot::python).as_ref(),
+        &super::history::Snapshot::python(p),
         plan.head.as_deref(),
         plan.restored.as_deref(),
     )

@@ -282,7 +282,15 @@ impl Page {
         if let Some(action) = &self.action {
             let label = match action {
                 Action::Open(_, title) => format!("Open {title}"),
-                Action::Native(p) => format!("Install {}", p.source.title),
+                Action::Native(p) => format!(
+                    "{} {}",
+                    if p.restored.is_some() {
+                        "Restore"
+                    } else {
+                        "Install"
+                    },
+                    p.source.title
+                ),
                 Action::Install(p) => format!(
                     "{} {}",
                     if p.restored.is_some() {
@@ -389,6 +397,26 @@ impl Page {
             }
         }
     }
+    fn offer_native(&mut self, plan: Result<native::Plan>) {
+        match plan {
+            Ok(p) => {
+                let text = if p.restored.is_some() {
+                    format!(
+                        "Restore {} exactly? Its saved data will stay on this phone.",
+                        p.source.title
+                    )
+                } else {
+                    format!("{} compiled on this phone. Tap Install.", p.source.title)
+                };
+                self.lines.push((false, text));
+                self.action = Some(Action::Native(p));
+            }
+            Err(e) => {
+                self.notice = e;
+                self.retry = true;
+            }
+        }
+    }
     fn update(&mut self, event: Update) {
         match event {
             Update::Delta(s) => {
@@ -416,16 +444,14 @@ impl Page {
                             .into(),
                         ));
                     }
-                    Ok(responses::Reply::Native(p)) => {
-                        self.lines.push((
-                            false,
-                            format!("{} compiled on this phone. Tap Install.", p.source.title),
-                        ));
-                        self.action = Some(Action::Native(p));
-                    }
+                    Ok(responses::Reply::Native(p)) => self.offer_native(Ok(p)),
                     Ok(responses::Reply::Project(p)) => self.offer(projects::prepare(p)),
                     Ok(responses::Reply::Restore(name, revision)) => {
-                        self.offer(projects::prepare_restore(&name, &revision))
+                        if native::has_project(&name) {
+                            self.offer_native(native::prepare_restore(&name, &revision));
+                        } else {
+                            self.offer(projects::prepare_restore(&name, &revision));
+                        }
                     }
                     Ok(responses::Reply::Read { .. }) => {
                         self.notice = "Tool request did not complete.";
