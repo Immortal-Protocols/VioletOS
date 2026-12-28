@@ -305,6 +305,7 @@ pub struct Home {
     pub scroll: f32,
     pub searching: bool,
     pub query: String,
+    pub notes: crate::search::NoteIndex,
     pub keyboard: violet::keyboard::Keyboard,
     pub motion_ms: f64,
     /// Draw Home without its search field: the pull-down moves the field as a layer of its own.
@@ -348,6 +349,7 @@ impl Home {
             scroll: 0.0,
             searching: false,
             query: String::new(),
+            notes: Default::default(),
             keyboard: violet::keyboard::Keyboard::with_action("search"),
             motion_ms: 0.0,
             bar_hidden: false,
@@ -551,7 +553,7 @@ impl Home {
         if !self.query.trim().is_empty() {
             let mut cache = self.tile_cache.borrow_mut();
             cache.sync_names();
-            return crate::search::rank(apps, &cache.names, &self.query, if fp::studio::on() { S_ROWS } else { 8 });
+            return crate::search::rank(apps, &cache.names, &self.notes, &self.query, if fp::studio::on() { S_ROWS } else { 8 });
         }
         let mut all: Vec<_> = (0..apps.len()).filter(|&i| crate::search::installed(&apps[i])).collect();
         if fp::studio::on() {
@@ -778,7 +780,7 @@ impl Home {
                 fp::tile(canvas, r, if pressed { boxes.key_pressed } else { boxes.key });
                 let top = r.y0 as f32 / fp::SCALE;
                 let center = (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE);
-                let (title, name) = crate::search::label(&state.apps, i, false);
+                let (title, name) = crate::search::label(&state.apps, &self.notes, i, false);
                 let title = title.as_str();
                 let height = r.height() as f32 / fp::SCALE;
                 crate::tile::draw_picture(
@@ -794,13 +796,10 @@ impl Home {
                     None,
                 );
                 canvas.set_clip(visible.intersect(r.inset(fp::px(layout::SEAM))));
-                self.fonts.label(
-                    canvas,
-                    fp::t().fine,
-                    title,
-                    center - self.fonts.width(fp::t().fine, title) / 2.0,
-                    top + height - space::S8 - fp::t().fine.line,
-                    boxes.ink_2,
+                fp::parts::one_line_mid(
+                    canvas, &self.fonts, fp::t().fine, title,
+                    r.x0 as f32 / fp::SCALE + 4.0, r.x1 as f32 / fp::SCALE - 4.0,
+                    top + height - space::S8 - fp::t().fine.line, boxes.ink_2,
                 );
                 canvas.set_clip(visible);
             }
@@ -1552,7 +1551,7 @@ impl Home {
                 continue;
             }
             let pressed = state.pressed == Some(i);
-            let (title, name) = crate::search::label(&state.apps, i, true);
+            let (title, name) = crate::search::label(&state.apps, &self.notes, i, true);
             let (x, y, w) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE);
             if !written {
                 if pressed {
@@ -1832,6 +1831,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn note_results_render_and_open_the_same_title_by_tap_and_return() {
+        let _look = fp::look::hold_worn();
+        let dark = [("form", "faceplate"), ("theme", "anthracite"), ("appearance", "dark")];
+        for (theme, settings) in [("ivory", fp::look::CLASSIC_PHONE_BASE), ("dark", &dark), ("studio", fp::look::PHONE_BASE)] {
+            fp::look::wear(fp::look::settings_from(settings));
+            let mut state = crate::pull::tests::state();
+            state.apps.push(App { name: "notes".into(), title: "Notes".into() });
+            let mut home = Home::new();
+            home.arrange_for(&state.apps, &state);
+            home.searching = true;
+            home.notes = crate::search::NoteIndex::from((7, vec![
+                (4, "Radio stations on the coast road".into()), (8, "Radio".into()),
+                (1, "Car radio".into()),
+            ]));
+            assert!(home.results(&state.apps).iter().all(|&id| id < state.apps.len()));
+            home.query = "radio".into();
+            let first = home.first_result(&state.apps).unwrap();
+            let r = home.result_at(0);
+            assert_eq!(home.hit_with(&state, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2), Some(first));
+            assert_eq!(crate::search::label(&state.apps, &home.notes, first, false).0, "Radio");
+            assert_eq!(crate::search::Target::resolve(&state.apps, &home.notes, first).unwrap().name, "notes");
+            let mut cv = Canvas::new(violet::W, violet::H);
+            let all = cv.bounds();
+            home.draw(&mut cv, &violet::Fonts::faceplate(), &state, all);
+            for row in 0..3 {
+                let r = home.result_at(row).inset(fp::px(12.0));
+                let bg = cv.get(r.x0, r.y0);
+                assert!((r.y0..r.y1).any(|y| (r.x0..r.x1).any(|x| cv.get(x, y) != bg)));
+            }
+            if let Ok(dir) = std::env::var("HOME_SEARCH_PPM_DIR") {
+                let mut ppm = format!("P6\n{} {}\n255\n", cv.w, cv.h).into_bytes();
+                for &p in &cv.px {
+                    ppm.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+                }
+                std::fs::write(format!("{dir}/search-{theme}.ppm"), ppm).unwrap();
+            }
+        }
+        fp::look::wear(fp::look::Settings::default());
+    }
+
+    #[test]
+    fn note_taps_and_return_follow_the_refreshed_catalog() {
+        let _look = fp::look::hold_worn();
+        for (form, theme) in [("faceplate", "ivory"), ("studio", "studio")] {
+            let wear = |scale| fp::look::wear(fp::look::settings_from(&[("form", form), ("theme", theme), ("typeScale", scale)]));
+            wear("100%");
+            let mut state = crate::pull::tests::state();
+            state.apps.push(App { name: "notes".into(), title: "Notes".into() });
+            let mut home = Home::new();
+            home.arrange_for(&state.apps, &state);
+            home.searching = true;
+            home.notes = crate::search::NoteIndex::from((7, vec![(4, "Radio log".into()), (8, "Radio".into())]));
+            home.query = "radio".into();
+            let note = home.first_result(&state.apps).unwrap();
+            let r = home.result_at(0);
+            let (x, y) = ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
+            state.pressed = home.hit_with(&state, x, y);
+            assert_eq!(state.pressed, Some(note));
+
+            // An exact app match takes the first row under a held finger.
+            let was = state.apps.clone();
+            state.apps.insert(0, App { name: "radio".into(), title: "Radio".into() });
+            state.pressed = state.pressed.and_then(|i| crate::still_the_tile(i, &was, &state.apps));
+            wear("125%");
+            home.clear_tile_cache();
+            home.arrange_for(&state.apps, &state);
+            let mut cv = Canvas::new(violet::W, violet::H);
+            let all = cv.bounds();
+            home.draw(&mut cv, &violet::Fonts::faceplate(), &state, all);
+            let up = home.hit_with(&state, x, y);
+            assert_eq!(state.pressed, Some(note));
+            assert_ne!(state.pressed, up, "release must not open the replacement");
+            assert_eq!(up, Some(0));
+            assert_eq!(home.first_result(&state.apps), up);
+            let r = home.result_at(1);
+            assert_eq!(home.hit_with(&state, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2), Some(note));
+            assert_eq!(crate::search::label(&state.apps, &home.notes, note, false), ("Radio".into(), "notes"));
+
+            state.apps.remove(0);
+            home.arrange_for(&state.apps, &state);
+            assert_eq!(home.hit_with(&state, x, y), Some(note));
+            assert_eq!(home.first_result(&state.apps), Some(note));
+        }
+        fp::look::wear(fp::look::Settings::default());
+    }
+
+    #[test]
     fn search_pages_render_and_tap_the_same_result_as_return_in_both_looks() {
         let _look = fp::look::hold_worn();
         for form in ["faceplate", "studio"] {
@@ -1850,7 +1936,8 @@ mod tests {
             assert_eq!(home.hit_with(&state, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2), Some(id));
             home.query = "settings".into();
             let results = home.results(&state.apps);
-            assert_eq!(results.len(), 4);
+            let count = (crate::search::PAGE_COUNT + 1).min(if fp::studio::on() { S_ROWS } else { 8 });
+            assert_eq!(results.len(), count);
             for (row, id) in results.into_iter().enumerate() {
                 let rect = home.result_at(row);
                 assert_eq!(home.hit_with(&state, (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2), Some(id));
@@ -1858,7 +1945,7 @@ mod tests {
             let mut cv = Canvas::new(violet::W, violet::H);
             let all = cv.bounds();
             home.draw(&mut cv, &violet::Fonts::faceplate(), &state, all);
-            for row in 0..4 {
+            for row in 0..count {
                 let r = home.result_at(row).inset(fp::px(12.0));
                 let bg = cv.get(r.x0, r.y0);
                 assert!((r.y0..r.y1).any(|y| (r.x0..r.x1).any(|x| cv.get(x, y) != bg)), "{form} row {row} blank");

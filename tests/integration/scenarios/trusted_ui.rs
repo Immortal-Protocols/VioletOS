@@ -81,6 +81,25 @@ fn an_app_may_not_give_the_systems_sys_commands() {
 }
 
 #[test]
+fn detailed_battery_readings_follow_the_visible_settings_image() {
+    use crate::open::sysui::battery_detail_allowed;
+    let mut w = phone();
+    let probe = w.open_app("uiprobe");
+    assert!(!battery_detail_allowed(&w.rt.caller(probe)));
+    let settings = w.open_app("settings");
+    assert!(battery_detail_allowed(&w.rt.caller(settings)));
+    w.front(None);
+    assert!(!battery_detail_allowed(&w.rt.caller(settings)));
+    assert!(!battery_detail_allowed(&w.rt.caller(w.rt.home.unwrap())));
+    w.front(Some(settings));
+    assert!(battery_detail_allowed(&w.rt.caller(settings)));
+    assert_eq!(w.app(settings).sys("passcode set"), "ok");
+    w.settle();
+    assert_eq!(w.mode(), Mode::Entry);
+    assert!(!battery_detail_allowed(&w.rt.caller(settings)));
+}
+
+#[test]
 fn consent_is_policys_answer_for_an_image_app_and_no_prompt_comes_up() {
     // The probe is from the image and has no manifest: the microphone,
     // Bluetooth and the camera are refused at once. A prompt there would be

@@ -1,8 +1,8 @@
 //! A bounded, process-scoped mailbox for app-advertised operations. The
 //! Runtime authenticates the peer and routes opaque payloads. Apps define
 //! their own methods, data and effects; no UI state is interpreted here.
+use super::small::Small;
 use alloc::{
-    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -34,7 +34,7 @@ struct Request {
 
 #[derive(Default)]
 pub struct Api {
-    endpoints: BTreeMap<u32, Vec<String>>,
+    endpoints: Small<Vec<String>, u32>,
     request: Option<Request>,
     next: u64,
 }

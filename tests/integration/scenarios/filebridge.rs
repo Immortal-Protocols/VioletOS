@@ -95,6 +95,36 @@ fn an_apps_calls_reach_only_its_own_view() {
 }
 
 #[test]
+fn notes_publishes_titles_across_a_restart_without_sharing_snapshots() {
+    let image = |owner: &str, manifest: &str| Some(App { owner: owner.into(), origin: 0, manifest: manifest.into() });
+    let (mut rt, bridge) = fb::phone(vec![
+        image("notes", include_str!("../../../apps/open/notes/manifest.txt")),
+        image("home", include_str!("../../../apps/open/home/manifest.txt")),
+        weather(),
+    ]);
+    let index = "/data/violet-note-titles";
+    let stage = "/data/violet-note-titles.new";
+    let snapshot = "/data/notes.faceplate.0";
+    let notes = rt.who(0, index);
+    assert!(rt.fs.create_as(&notes, snapshot, true, true, 1));
+    assert!(rt.fs.write_as(&notes, snapshot, 0, false, b"private", 1).is_ok());
+    // The volume only allows atomic rename within one storage owner.
+    for data in [b"old", b"new"] {
+        assert!(rt.fs.create_as(&notes, stage, true, true, 2));
+        assert!(rt.fs.write_as(&notes, stage, 0, false, data, 2).is_ok());
+        assert_eq!(rt.fs.rename_as(&notes, stage, index), Ok(()));
+    }
+    assert!(fb::data::sync(&mut rt.fs));
+    fb::restart(&bridge, &mut rt);
+    let home = rt.who(1, index);
+    assert_eq!(rt.fs.read_at_as(&home, index, 0, 64).as_deref(), Some(&b"new"[..]));
+    assert!(rt.fs.read_at_as(&home, snapshot, 0, 64).is_none());
+    assert!(!rt.fs.create_as(&home, stage, true, true, 3));
+    let other = rt.who(2, index);
+    assert!(rt.fs.read_at_as(&other, index, 0, 64).is_none());
+}
+
+#[test]
 fn files_go_through_the_bridge_and_come_back_after_a_restart() {
     let (mut rt, b) = fb::phone(vec![notes()]);
     let me = rt.who(0, "/data/notes");

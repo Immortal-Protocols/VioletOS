@@ -1,6 +1,8 @@
 //! Host unit & red-team tests for `runtime/open/twin.rs` (Phone Twin OS boundary).
 extern crate alloc;
 
+#[path = "../small.rs"]
+mod small;
 #[path = "../twin.rs"]
 mod twin;
 

@@ -138,6 +138,26 @@ pub const RADIO_CANCEL: u32 = 0x40e1;
 pub const RADIO_AUTO_JOIN: u32 = 0x40e2;
 pub const RADIO_DIAGNOSTIC: u32 = 1 << 31;
 pub const POWER_MILLIVOLTS: u32 = 1 << 31;
+
+impl Message {
+    /// GET POWER, selector 0. A gauge providing percentage and millivolts
+    /// may also report signed mA (positive into the cell). Older replies
+    /// have a zero tail, so the presence byte is separate from the reading.
+    pub fn with_battery_current(mut self, ma: Option<i32>) -> Self {
+        self.tail[..4].copy_from_slice(&ma.unwrap_or_default().to_le_bytes());
+        self.tail[4] = ma.is_some() as u8;
+        self
+    }
+    pub fn battery_current(&self) -> Option<i32> {
+        if self.op != OK || self.value > 100 || !(2500..=5000).contains(&self.arg) || self.tail[4] != 1 {
+            return None;
+        }
+        let ma = i32::from_le_bytes([self.tail[0], self.tail[1], self.tail[2], self.tail[3]]);
+        // CW2217B, 5 mOhm sense resistor, 0.32 mA per signed 16-bit count.
+        (-10_485..=10_485).contains(&ma).then_some(ma)
+    }
+}
+
 // Power sub-requests in `value` under the POWER key (services/power/process.rs).
 // GET POWER_INFO: thermal level, flags and governor state. GET POWER_LOCKS|index:
 // a held wake lock, or with arg 1 an owner's accounting. EXECUTE

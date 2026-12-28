@@ -118,7 +118,7 @@ enum Setup {
     None,
     Discovering,
     Capabilities(u8),
-    Configuring(u8),
+    Configuring { src: u8, peer: u8, config: SbcCaps },
     Opening,
     Starting,
 }
@@ -232,8 +232,9 @@ impl Session {
             SET_CONFIGURATION if p.len() >= 2 => {
                 let int = p[1] >> 2;
                 let wanted = Self::sbc_of(&p[2..]);
+                let configuring = matches!(self.setup, Setup::Configuring { src, .. } if src == seid);
                 let Some(e) = self.local(seid) else { return reject(self, &[MEDIA_CODEC, BAD_ACP_SEID]) };
-                if e.state != State::Idle {
+                if e.state != State::Idle || configuring {
                     return reject(self, &[MEDIA_CODEC, SEP_IN_USE]);
                 }
                 // One bit per field, inside what this endpoint takes.
@@ -300,23 +301,24 @@ impl Session {
             }
             (GET_CAPABILITIES, Setup::Capabilities(remote)) => {
                 let Some(src) = self.source() else { return };
-                let ours = self.endpoints.iter().find(|e| e.seid == src).unwrap().caps;
+                let Some(ours) = self.endpoints.iter().find(|e| e.seid == src).map(|e| e.caps) else { return };
                 let Some(chosen) = Self::sbc_of(p).and_then(|theirs| theirs.choose(&ours)) else {
                     self.setup = Setup::None;
                     return;
                 };
-                let e = self.local(src).unwrap();
-                e.config = Some(chosen);
-                e.peer = remote;
-                self.setup = Setup::Configuring(src);
+                self.setup = Setup::Configuring { src, peer: remote, config: chosen };
                 let mut params = Vec::from([remote << 2, src << 2, MEDIA_TRANSPORT, 0, MEDIA_CODEC, 6, AUDIO << 4, SBC]);
                 params.extend_from_slice(&chosen.bytes());
                 self.command(SET_CONFIGURATION, &params);
             }
-            (SET_CONFIGURATION, Setup::Configuring(src)) => {
-                let e = self.local(src).unwrap();
+            (SET_CONFIGURATION, Setup::Configuring { src, peer, config }) => {
+                let Some(e) = self.local(src).filter(|e| e.state == State::Idle) else {
+                    self.setup = Setup::None;
+                    return;
+                };
                 e.state = State::Configured;
-                let (peer, config) = (e.peer, e.config.unwrap());
+                e.config = Some(config);
+                e.peer = peer;
                 ev.push(Event::Configured { seid: src, config });
                 self.setup = Setup::Opening;
                 self.command(OPEN, &[peer << 2]);

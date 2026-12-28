@@ -42,7 +42,7 @@ fn live_appearance_settings_look() {
 pub const X: f32 = 12.0;
 pub const W: f32 = 336.0;
 /// A row's words (and its icon) stand 26 in from its edges (`--fp-row-pad-x`).
-const IN: f32 = 26.0;
+pub const IN: f32 = 26.0;
 /// (9 Dec, the owner: "the containers don't follow consistent padding") A row is 64 high, 86 with
 /// its second line (faceplate os/looks.css: `fp-row[caption]` 86): every row of every page, a row
 /// of a choice too (no small rows in Studio).
@@ -70,8 +70,6 @@ const LEVEL: Color = 0xFFA6A6A6;
 /// The name of a page: its line's top, on the first page and on a page of its own.
 const NAME_ROOT: f32 = 60.0;
 const NAME_PAGE: f32 = 92.0;
-/// The foot of the band (the status bar): what scrolls on the first page is seen under it.
-pub const BAND_FOOT: f32 = 52.0;
 /// The search field of the first page.
 pub const SEARCH_Y: f32 = 122.0;
 /// Where what scrolls begins: 24 under the search field, 32 under a page's name.
@@ -292,13 +290,23 @@ pub fn bar(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f32, 
 
 /// The head of the first page, scrolled `dy` (os/studio.js `head`): its name, its search field.
 pub fn root_head(cv: &mut Canvas, f: &Typography, text: &str, caret: bool, dy: f32) {
-    st::name(cv, f, "Settings", NAME_ROOT + dy);
+    page_name(cv, f, "Settings", NAME_ROOT + dy);
     search(cv, f, text, caret, dy);
 }
 
 /// The name of a page, 17, centred.
 pub fn name(cv: &mut Canvas, f: &Typography, text: &str, root: bool) {
-    st::name(cv, f, text, if root { NAME_ROOT } else { NAME_PAGE });
+    page_name(cv, f, text, if root { NAME_ROOT } else { NAME_PAGE });
+}
+
+// Studio's stock name and figure assume a white page. Settings also has
+// dark grounds, where those same black glyphs would disappear.
+fn page_name(cv: &mut Canvas, f: &Typography, text: &str, y: f32) {
+    if fp::look().dark {
+        f.label_mid(cv, fp::t().title, text, X, X + W, y, fp::g().ink_1);
+    } else {
+        st::name(cv, f, text, y);
+    }
 }
 
 /// The back key: grey, 44, a key's corner, the chevron 16 in it; it goes down under the finger.
@@ -398,9 +406,19 @@ pub fn clear_hit(x: f32) -> bool {
 pub const FIGURE_H: f32 = 24.0 + 64.0 + 6.0 + LINE + 32.0;
 
 pub fn figure(cv: &mut Canvas, f: &Typography, y: f32, value: &str, unit: &str, say: &str) {
-    st::figure(cv, f, value, unit, y + 24.0);
+    let soft = if fp::look().dark {
+        let style = fp::Style { tracking_em: -0.01, ..fp::t().readout_xl };
+        let wide = f.width(style, value);
+        let x = (X + (W - wide - f.width(style, unit)) / 2.0).round();
+        f.label(cv, style, value, x, y + 24.0, fp::g().ink_1);
+        f.label(cv, style, unit, x + wide, y + 24.0, fp::g().ink_2);
+        fp::g().ink_2
+    } else {
+        st::figure(cv, f, value, unit, y + 24.0);
+        st::SOFT
+    };
     // (one line, cut with "…" at the column's width: never two)
-    parts::one_line_mid(cv, f, st::text_style(), say, X + 12.0, X + W - 12.0, y + 24.0 + 64.0 + 6.0, st::SOFT);
+    parts::one_line_mid(cv, f, st::text_style(), say, X + 12.0, X + W - 12.0, y + 24.0 + 64.0 + 6.0, soft);
 }
 
 /// (9 Dec) Words on the page, not in a tile (a note under a list, what a choice does): the caption

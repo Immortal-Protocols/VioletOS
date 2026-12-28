@@ -1,4 +1,6 @@
 caps:
-tmp: .faceplate-ask .faceplate-open
+# Only Home and Notes exchange first-line titles and a one-use selection.
+data: violet-note-titles violet-note-titles.new
+tmp: .notes-open .faceplate-ask .faceplate-open
 # Why it asks, under the question of Studio's prompt (Faceplate os/shell.js PROMPTS).
 why: It asks the agent on your Mac to write with you.

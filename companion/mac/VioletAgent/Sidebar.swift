@@ -1047,15 +1047,16 @@ struct AgentShell<PhonePage: View>: View {
                 let sourceProof = prepared.verifiedSource
                 prepared.prepare(support: Emulator.shared.supportDirectory,
                                  checkout: host.emulatorTenant?.repo ?? host.repo, privateWorkspace: folder, fetched: fetched,
-                                 registerFork: { leaf, title in
+                                 prepareFork: { leaf, title, requiresPreparation in
                     let support = Emulator.shared.supportDirectory
                     let history = BuildCardHistory(support: support, workspace: AgentIsolation.macBuildsDirectory(support: support),
                                                    gitExecutable: BuildCardHistory.bundledGit())
-                    try history.registerMod(workspace: folder, leaf: leaf, package: request.id, original: request.package,
+                    try history.prepareMod(workspace: folder, leaf: leaf, package: request.id, original: request.package,
                         title: title, origin: .init(attribution: request.author,
                             repository: request.repository.isEmpty ? nil : request.repository,
                             release: sourceProof?.release, sourceRevision: sourceProof?.revision),
-                        parentWorkspace: request.workspace, parentBuildID: request.parentBuildID)
+                        parentWorkspace: request.workspace, parentBuildID: request.parentBuildID,
+                        requiresPreparation: requiresPreparation)
                 })
                 if prepared.privateSource == nil {
                     modFailure = prepared.sourceNotice
