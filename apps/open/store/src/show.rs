@@ -21,6 +21,7 @@ use violet::{
         parts::{self as p, Says, INK, SOFT, SOFT_TILE, X},
         pics::{self, Picture},
         ready::Ready,
+        selector::Selector,
         sift,
         turn::{self, ramp, Edge, Origin, Slide, Window},
     },
@@ -217,6 +218,7 @@ impl Show {
         }
         app.link_room.set(app.link_room.target);
         app.sift.stands();
+        app.white = [Selector::of_pages(), Selector::of_pages()];
         self.way = None;
         (self.edge, self.drawn) = (None, false);
         self.glide = None;
@@ -412,6 +414,7 @@ impl Show {
             other |= strip.moving() || strip.held();
             strip.advance(now);
         }
+        let whites = app.whites_go_on(now);
         for (m, by, far) in [(&mut self.finds, &sift::GOES, SHAPE), (&mut self.behind, &BEHIND, PAGE)] {
             other |= m.moving();
             m.advance_evenly(now, by, even(far));
@@ -459,7 +462,7 @@ impl Show {
         // (on a page that is on its way its keys are part of its picture)
         let flows = self.way.is_none() && meter::part("flow", || app.flow(now));
         let (pressed, still) = (app.press.step(now), std::mem::replace(&mut self.touched, false));
-        self.touched = pressed || flows || app.fading.moving() || app.stars.moving();
+        self.touched = pressed || flows || whites || app.fading.moving() || app.stars.moving();
         other |= self.open.moving() || app.find.keyboard.moving() || app.link_moves();
         if self.open.moving() {
             self.open.advance_evenly(now, &SEARCH, even(SHAPE));
@@ -482,6 +485,10 @@ impl Show {
         if app.stack.is_empty() {
             for hit in [Hit::Back, Hit::Phone, Hit::Plus, Hit::Glass, Hit::Cross].into_iter().filter(|h| !app.press.of(h).rests()) {
                 out.extend(app.key_of(f, hit).map(page::room));
+            }
+            if app.whites_move() {
+                // (the bar and what it is larger by, and nothing of the page over it)
+                out.push(st::rect(0.0, app.bar_top() - 6.0, 360.0, bar::HIGH + 12.0));
             }
         }
         // (what a link leads to comes: a light runs through how much of it is there)
@@ -1058,28 +1065,22 @@ fn begins(app: &Front, c: &mut Canvas, f: &Typography, at: Stands) {
 }
 /// The first pages go out of sight under the line of the time, their head with them, as every page does; and under the bar at the foot, wherever that is, to the glass; what lies under a keyboard is not drawn.
 fn edge(app: &Front, at: Stands) -> edges::Page {
-    let before = BEFORE * (1.0 - app.find.keyboard.up() * on(app.find.open || app.find.keyboard.moving()));
-    edges::Page::new().head(edges::TIME, at.off).foot_to(app.bar_top() - before, app.bar_top() + deep(app), f32::MAX)
+    let keys = app.find.keyboard.up() * on(app.find.open || app.find.keyboard.moving());
+    bar::before(edges::Page::new().head(edges::TIME, at.off), app.bar_top(), app.bar_top() + deep(app), keys)
 }
 /// The bar, and what is free under it.
 fn deep(app: &Front) -> f32 {
     bar::deep(&app.find.keyboard, app.find.open)
 }
-/// The bar is as grey as the rows of My apps: so they are a little further gone where they reach it, and it is told from them. (Not on the keyboard, where one row of phones stands free over it with its names.)
-const BEFORE: f32 = 14.0;
 /// What stands at their foot: the bar, and the keyboard, if any of it is to be seen.
 fn foot(app: &Front, c: &mut Canvas, f: &Typography, fonts: &Fonts, at: Stands) {
     // (under a keyboard nothing is to be seen)
     let keys = app.find.keyboard.in_view() && at.behind < 1.0 && at.open > 0.0;
     c.fill(Rect::new(0, fp::px(app.bar_top() + deep(app)), violet::W as i32, if keys { fp::px(app.find.keyboard.top()) + 80 } else { violet::H as i32 }), st::GROUND);
     let bar = app.bar(at.open, at.behind);
-    if app.find.open {
-        // (its caret comes with the field, not among the words that still stand there)
-        app.find.field.awake(app.find.up && at.open > 0.5);
-        app.find.field.around(c, f, &app.find.typed, |c| bar.draw(c, f));
-    } else {
-        bar.draw(c, f);
-    }
+    // (its caret comes with the field, not among the words that still stand there)
+    app.find.field.awake(app.find.up && at.open > 0.5);
+    bar.draw(c, f, app.find.open.then_some(&app.find.field));
     if keys && c.clip().y1 <= fp::px(app.find.keyboard.top()) {
         // (only what is over it is drawn, and the letter over a pressed key reaches up there)
         app.find.keyboard.draw_letter(c, false);

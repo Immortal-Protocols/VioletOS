@@ -26,6 +26,7 @@ use violet::{
         parts::{self as p, Says, SOFT, TW, TX, W, X},
         pics::{self, Picture},
         product::From,
+        selector::{self, Selector},
         sift::Sift,
         stars::{self, Stars},
         strip::Strip,
@@ -47,9 +48,11 @@ pub mod link;
 const VIEW: f32 = 800.0;
 /// Where a page's first phones or words begin, under its name.
 const TOP: f32 = 104.0;
+/// A finger may be so far over the bar and still means a word in it.
+const OFF_BAR: f32 = 28.0;
 /// How far under its last row a page goes on; and a first page, so that it comes to stand clear of the bar at the foot.
 const REST: f32 = 40.0;
-const OVER_BAR: f32 = VIEW - bar::TOP + bar::CLEAR;
+const OVER_BAR: f32 = VIEW - bar::TOP + bar::CLEAR_OF_IT;
 /// What lies behind the phone key, as the bar says it; and how wide the kinds are in it (a test holds them to the typeface).
 const SIDES: [&str; 2] = ["My apps", "Leaderboard"];
 const KINDS_W: [f32; 4] = [48.7, 38.5, 42.8, 38.9];
@@ -179,8 +182,8 @@ enum Hold {
     List,
     /// The page, to the side.
     Side,
-    /// The white shape in the bar: this far from its middle.
-    Tile(f32),
+    /// The white shape in the bar: it came down on that, so far from its middle, or beside it.
+    White { took: bool, from: f32 },
     /// The bar: the search, or a word there.
     Bar(Part),
 }
@@ -227,7 +230,11 @@ pub struct Front<'a> {
     finds: bool,
     pub sift: Sift<Hit, Own>,
     /// The words in the bar: the kinds, and the two behind the phone key.
-    words: [Words; 2],
+    pub(super) words: [Words; 2],
+    /// The white shape among either: it goes with the pages, and with a finger in the bar.
+    pub white: [Selector; 2],
+    /// The finger that has it pulls the pages along, so many points behind it (what it took to know that is taken out).
+    pushes: Option<f32>,
     pub stars: Stars,
     /// What the Agent's counter said last, and when it was asked.
     news: (Option<u64>, Instant),
@@ -345,6 +352,8 @@ impl<'a> Front<'a> {
             finds: false,
             sift: Sift::default(),
             words: [Words::of(&std::array::from_fn::<_, { KINDS.len() }, _>(|n| (KINDS[n].0, KINDS_W[n])), bar::FROM), Words::halves(SIDES)],
+            white: [Selector::of_pages(), Selector::of_pages()],
+            pushes: None,
             stars: Stars::load(&looks::kept("stars").unwrap_or_default()),
             news: (None, Instant::now()),
             pressed: None,
@@ -970,8 +979,8 @@ impl<'a> Front<'a> {
             open,
             behind,
             sides: Some(&self.words[1]),
-            kind: self.shop.at().clamp(0.0, 3.0),
-            side: self.phone.at().clamp(0.0, 1.0),
+            kind: self.white[0].seen(&self.words[0].places, Some(self.shop.at())),
+            side: self.white[1].seen(&self.words[1].places, Some(self.phone.at())),
             typed: self.find.shows(),
             glass: self.press.of(if self.behind { &Hit::Back } else { &Hit::Glass }),
             cross: self.press.of(&Hit::Cross),
@@ -1115,9 +1124,16 @@ impl<'a> Front<'a> {
                 d.trail.start(t_us, x, y);
                 if self.stack.is_empty() {
                     if let Some(part) = self.at_bar(x, y) {
-                        // (a finger on the white shape holds it; anywhere else among the words it chooses the one it leaves)
-                        let on_it = matches!(part, Part::Kind(_) | Part::Side(_)).then(|| self.bar(0.0, if self.behind { 1.0 } else { 0.0 }).on_shape(x)).flatten();
-                        d.hold = on_it.map_or(Hold::Bar(part), Hold::Tile);
+                        d.hold = Hold::Bar(part);
+                        if matches!(part, Part::Kind(_) | Part::Side(_)) {
+                            // (a finger on the white shape has it where it took it, and the pages with it; one anywhere else among the words has it come, and the page of the one it leaves comes then)
+                            let bar = self.bar(0.0, 0.0);
+                            let (a, b) = if self.behind { bar.side } else { bar.kind }.along();
+                            let took = (a..b).contains(&x);
+                            let from = if took { x - (a + b) / 2.0 } else { 0.0 };
+                            d.hold = Hold::White { took, from };
+                            self.takes_white(x - from);
+                        }
                         d.key = match part {
                             Part::Glass => self.press(f, Hit::Glass),
                             Part::Cross => self.press(f, Hit::Cross),
@@ -1153,14 +1169,16 @@ impl<'a> Front<'a> {
                 // (a key goes a little way with the finger, so only up and down is a list pulled from under it)
                 let far = if d.key.is_some() && !d.may_push { dy.abs() > gesture::SLOP && !side } else { dx.hypot(dy) > gesture::SLOP };
                 match d.hold {
-                    Hold::Tile(from) => {
-                        if !d.moved && dx.abs() >= 6.0 {
-                            d.moved = true;
+                    Hold::White { took, from } => {
+                        d.moved |= dx.abs() >= 6.0;
+                        self.quiet = true;
+                        // (off the bar, up or down, it chooses nothing until it comes back; but not with the pages in hand)
+                        if took && d.moved || (self.bar_top() - OFF_BAR..).contains(&y) {
+                            self.takes_white(x - from);
+                        } else {
+                            self.white_goes_home();
                         }
-                        if d.moved {
-                            let to = self.bar(0.0, 0.0).held_at(x, from, self.behind);
-                            self.strip().hold(to);
-                        }
+                        self.pushes = (took && d.moved).then_some(dx.clamp(-6.0, 6.0));
                     }
                     Hold::Bar(_) => self.stays_on(&d, x, y),
                     Hold::Side => self.strip().pull(dx),
@@ -1173,9 +1191,12 @@ impl<'a> Front<'a> {
                         d.key = None;
                         self.lets_go();
                         self.list().cancel(now);
+                        let behind = usize::from(self.behind);
                         let strip = self.strip();
                         strip.grab();
                         strip.pull(dx);
+                        let at = strip.at();
+                        self.white[behind].goes_with_pages(&self.words[behind].places, at);
                     }
                     Hold::Open if d.in_list && far => {
                         d.hold = Hold::List;
@@ -1211,19 +1232,29 @@ impl<'a> Front<'a> {
                     Hold::Side => {
                         let speed = d.trail.velocity().0;
                         if self.strip().let_go(speed) {
+                            fp::feel::haptic("tick");
                             self.turned(f);
                         }
                         self.at_rest();
                         return None;
                     }
-                    Hold::Tile(_) if d.moved => {
-                        let to = self.strip().at().round().max(0.0) as usize;
-                        self.turn_to(f, to);
+                    Hold::White { took, .. } => {
+                        self.pushes = None;
+                        let (behind, speed) = (usize::from(self.behind), d.trail.velocity().0);
+                        if !self.white[behind].held() {
+                            return None;
+                        }
+                        let to = self.white[behind].lets_go(&self.words[behind].places, if d.moved { speed } else { 0.0 });
+                        // (touched where it is open already: back to its top)
+                        if took && !d.moved && to == self.strip().goal() {
+                            return (self.list_ref().offset() > 0.0).then_some(Ask::Glide(0.0));
+                        }
+                        // (it ticked as the shape came over that one)
+                        if self.strip().go(to) {
+                            self.turned(f);
+                        }
+                        self.fit(f);
                         return None;
-                    }
-                    // (touched where it is open already: back to its top)
-                    Hold::Tile(_) => {
-                        return (self.list_ref().offset() > 0.0).then_some(Ask::Glide(0.0));
                     }
                     // (behind the phone key the way back stands in the place of the glass)
                     Hold::Bar(Part::Glass) if self.behind => return self.act(f, pressed.map(|_| Hit::Back)?),
@@ -1274,14 +1305,52 @@ impl<'a> Front<'a> {
     fn strip(&mut self) -> &mut Strip {
         if self.behind { &mut self.phone } else { &mut self.shop }
     }
-    /// Another page of those side by side.
+    /// Another page of those side by side; the white shape flies to its word.
     pub fn turn_to(&mut self, f: &Typography, to: usize) {
+        let (n, at) = (usize::from(self.behind), self.strip().at());
+        self.white[n].is_with(&self.words[n].places, at);
         if self.strip().go(to) {
+            fp::feel::haptic("tick");
+            self.white[n].flies(&self.words[n].places, to);
             self.turned(f);
         }
     }
+    /// The white shape is with a finger at `x`; a tick as it is over another word.
+    fn takes_white(&mut self, x: f32) {
+        let (n, at) = (usize::from(self.behind), self.strip().at());
+        self.white[n].is_with(&self.words[n].places, at);
+        if self.white[n].goes(&self.words[n].places, x) {
+            fp::feel::haptic("tick");
+        }
+    }
+    /// No finger means anything in the bar any more: it goes back to the page that is in front.
+    fn white_goes_home(&mut self) {
+        let (n, goal) = (usize::from(self.behind), self.strip().goal());
+        if self.white[n].held() {
+            self.white[n].flies(&self.words[n].places, goal);
+        }
+    }
+    /// The white shapes one picture further, and the pages with the one that is pulled along. True: one of them is on its way.
+    pub fn whites_go_on(&mut self, now: Instant) -> bool {
+        let mut goes = false;
+        for (n, strip) in [&mut self.shop, &mut self.phone].into_iter().enumerate() {
+            let (white, places) = (&mut self.white[n], &self.words[n].places);
+            goes |= white.moving();
+            white.step(now, places, Some((strip.at(), !strip.moving() && !strip.held())));
+            if self.still {
+                white.at_once();
+            }
+            if let Some(slack) = self.pushes.filter(|_| n == usize::from(self.behind)) {
+                strip.hold(selector::between(places, white.at() - slack));
+            }
+        }
+        goes
+    }
+    /// Something of the bar is another than in the last picture, or was.
+    pub fn whites_move(&self) -> bool {
+        self.white.iter().any(|w| w.moving() || w.held())
+    }
     fn turned(&mut self, f: &Typography) {
-        fp::feel::haptic("tick");
         if !self.behind {
             if let Some(file) = looks::kept("kind") {
                 violet::shop::apart::write(file, KINDS[self.shop.goal()].0.into());
@@ -1307,7 +1376,8 @@ impl<'a> Front<'a> {
             Part::Glass => self.search(f, true),
             Part::Field => self.find.keys(true),
             Part::Cross => self.search(f, false),
-            Part::Kind(n) | Part::Side(n) => self.turn_to(f, n),
+            // (the white shape has those: `Hold::White`)
+            Part::Kind(_) | Part::Side(_) => {}
         }
         self.fit(f);
     }
@@ -1333,9 +1403,13 @@ impl<'a> Front<'a> {
             ask.cancel();
         }
         let held = self.down.take().map(|d| d.hold);
-        if matches!(held, Some(Hold::Side | Hold::Tile(_))) {
-            for strip in [&mut self.shop, &mut self.phone] {
+        self.pushes = None;
+        if matches!(held, Some(Hold::Side | Hold::White { .. })) {
+            for (n, strip) in [&mut self.shop, &mut self.phone].into_iter().enumerate() {
                 strip.let_go(0.0);
+                if self.white[n].held() {
+                    self.white[n].flies(&self.words[n].places, strip.goal());
+                }
             }
         }
         self.list().cancel(Instant::now());

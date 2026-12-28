@@ -173,7 +173,7 @@ fn a_finger_pushes_the_page_to_the_next_category() {
     let from = app.shop.at();
     app.touch(&f, TOUCH_MOVE, 208.0, 430.0, 50_000);
     assert!((app.shop.at() - from - 0.2).abs() < 1e-4 && app.shop.held());
-    assert_eq!(app.bar(0.0, 0.0).kind, app.shop.at());
+    assert!((app.bar(0.0, 0.0).kind.mid - violet::shop::selector::place(&app.words[0].places, app.shop.at()).0).abs() < 0.01);
     assert_eq!(app.shop.lists[0].offset(), 120.0, "it does not scroll meanwhile");
     app.touch(&f, TOUCH_MOVE, 90.0, 430.0, 66_000);
     app.touch(&f, TOUCH_UP, 90.0, 430.0, 200_000);
@@ -192,7 +192,7 @@ fn a_finger_pushes_the_page_to_the_next_category() {
 }
 
 /// Where the words of the bar at the foot stand, wherever the page over it is; and its glass, as far from its end as the cross is from the other.
-const WORDS: [f32; 4] = [103.0, 173.0, 240.0, 308.0];
+const WORDS: [f32; 4] = [102.0, 173.0, 240.0, 308.0];
 const LINE: f32 = 756.0;
 const GLASS: f32 = 44.0;
 const CROSS: f32 = 316.0;
@@ -212,11 +212,103 @@ fn a_word_in_the_bar_leads_there_and_its_white_tile_can_be_held() {
     app.shop.list().set(0.0);
     // held, the page goes with it
     app.touch(&f, TOUCH_DOWN, WORDS[0] + 5.0, LINE, 1_000);
-    app.touch(&f, TOUCH_MOVE, (WORDS[1] + WORDS[2]) / 2.0 + 5.0, LINE, 17_000);
-    assert!((app.shop.at() - 1.5).abs() < 0.02, "{}", app.shop.at());
+    // (six points behind it, as many as it took to know that it goes to the side; it is stepped with every picture)
+    app.touch(&f, TOUCH_MOVE, (WORDS[1] + WORDS[2]) / 2.0 + 5.0 + 6.0, LINE, 17_000);
+    app.whites_go_on(Instant::now());
+    assert!((app.shop.at() - 1.5).abs() < 0.03, "{}", app.shop.at());
     app.touch(&f, TOUCH_MOVE, WORDS[2] + 20.0, LINE, 33_000);
     app.touch(&f, TOUCH_UP, WORDS[2] + 20.0, LINE, 50_000);
     assert_eq!(app.scr(), Scr::Kind(2));
+}
+
+/// (The owner, 28 December: "the selector should also have some animation and feedback".) A finger in the bar has the white shape: it comes from where it is, goes one to one with the finger, over the edge of the bar, and only the bar is drawn for
+/// that, which is what all of it would be. The page of the word it is let go on comes then. Taken by a finger that came down on it, it takes the pages along. Off the bar nothing is chosen.
+#[test]
+fn a_finger_takes_the_white_shape_along_the_bar() {
+    let _held = hold_worn();
+    let (mut store, f, fonts) = (world(), Typography::load(), Fonts::faceplate());
+    let mut s = Stage::new(&mut store, &f, &fonts);
+    s.stand();
+    let mid = |s: &Stage| s.app.bar(0.0, 0.0).kind;
+    s.touch(TOUCH_DOWN, WORDS[2], LINE);
+    let mut high = 0;
+    for k in 0..30 {
+        high = high.max(s.go(16));
+        assert!(is_whole(&mut s), "{k}: a part is what all of it is");
+    }
+    assert!((mid(&s).mid - WORDS[2]).abs() < 0.5 && mid(&s).grows > 0.98 && s.app.shop.at() == 0.0, "{:?}", mid(&s));
+    assert!((1..=180).contains(&high), "only the bar is drawn: {high} rows");
+    for k in 1..=17 {
+        s.touch(TOUCH_MOVE, WORDS[2] + 4.0 * k as f32, LINE - 1.0);
+        s.go(16);
+        assert!((mid(&s).mid - WORDS[2] - 4.0 * k as f32).abs() < 1.0, "one to one: {k} {:?}", mid(&s));
+        assert!(is_whole(&mut s), "{k}");
+    }
+    s.touch(TOUCH_UP, WORDS[3], LINE);
+    assert_eq!(s.app.shop.goal(), 3);
+    s.settles();
+    assert!((mid(&s).mid - WORDS[3]).abs() < 0.6 && mid(&s).grows == 0.0 && s.app.shop.at() == 3.0 && is_whole(&mut s));
+    // off the bar it goes home, and comes back; let go there, nothing was chosen
+    s.touch(TOUCH_DOWN, WORDS[1], LINE);
+    s.go(16);
+    s.touch(TOUCH_MOVE, WORDS[1], LINE - 90.0);
+    (0..40).for_each(|_| drop(s.go(16)));
+    assert!((mid(&s).mid - WORDS[3]).abs() < 0.6);
+    s.touch(TOUCH_UP, WORDS[1], LINE - 90.0);
+    s.settles();
+    assert_eq!((s.app.shop.goal(), s.app.shop.at()), (3, 3.0));
+    // held itself, the pages go with it, and nothing leaps as they begin to
+    s.touch(TOUCH_DOWN, WORDS[3], LINE);
+    s.go(16);
+    let mut was = s.app.shop.at();
+    for k in 1..=34 {
+        s.touch(TOUCH_MOVE, WORDS[3] - 2.0 * k as f32, LINE);
+        s.go(16);
+        let now = s.app.shop.at();
+        assert!((was - now).abs() < 0.05, "{k}: {was} {now}");
+        was = now;
+    }
+    assert!((was - 2.09).abs() < 0.06, "{was}");
+    s.touch(TOUCH_UP, WORDS[3] - 68.0, LINE);
+    s.settles();
+    assert_eq!((s.app.shop.goal(), s.app.shop.at()), (2, 2.0));
+    // pushed by its page it goes with that
+    s.goes(300.0, 400.0, -120.0, 2.0);
+    let at = s.app.shop.at();
+    assert!(at > 2.1 && (mid(&s).mid - violet::shop::selector::place(&s.app.words[0].places, at).0).abs() < 0.5, "{at} {:?}", mid(&s));
+    s.touch(TOUCH_UP, 180.0, 402.0);
+    s.settles();
+    assert!((mid(&s).mid - WORDS[3]).abs() < 0.6 && is_whole(&mut s));
+}
+
+/// The pictures of its bar that the OS Store brings, one for each way it is dressed (tools/osstore_pictures.py): STORE_BARS=DIR writes DIR/bargrey.ppm, barink.ppm, barbare.ppm, 720 by 1600.
+#[test]
+fn what_the_os_store_shows() {
+    let Ok(dir) = std::env::var("STORE_BARS") else { return };
+    let _held = hold_worn();
+    let (f, fonts) = (Typography::load(), Fonts::faceplate());
+    // (light and dark ones, and none of them full of small things: they are pictures in a picture)
+    let of = |(n, (id, name, line, by)): (usize, &(&str, &str, &str, &str))| {
+        format!("{{\"full_name\":\"{by}/violetos-{id}\",\"name\":\"violetos-{id}\",\"owner\":{{\"login\":\"{by}\"}},\"description\":\"{name} for VioletOS. {line}\",\"stargazers_count\":3,\"forks_count\":0,\"created_at\":\"2026-12-{:02}T10:00:00Z\",\"pushed_at\":\"2026-12-20T10:00:00Z\",\"default_branch\":\"main\",\"topics\":[\"game\"]}}", 20 - n)
+    };
+    let all = [("moonlander", "Moon Lander", "Land softly.", "wonderdawg"), ("orbit", "Orbit", "One touch turns you.", "wonderdawg"), ("hypernova", "Hypernova", "Outlast a star.", "wonderdawg"), ("meld", "Meld", "Two become one.", "Leanderlorenzo")].iter().enumerate().map(of).collect::<Vec<_>>().join(",");
+    for dress in ["grey", "ink", "bare"] {
+        wear(settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), (violet::shop::bar::KEY, dress)]));
+        let mut store = world();
+        store.remote = crate::github::parse_search_json(format!("{{\"items\":[{all}]}}").as_bytes()).unwrap();
+        store.entries = catalogue::build_with_state("", "", ".free\t9000000\t\n", &store.remote);
+        let mut s = Stage::new(&mut store, &f, &fonts);
+        for (key, id) in s.app.apps.iter().map(|a| (a.key.clone(), a.id.clone())).collect::<Vec<_>>() {
+            if let Some(px) = looks::picture(&id) {
+                s.app.pics.insert(key, violet::shop::pics::Picture::ready(px));
+            }
+        }
+        s.app.since -= Duration::from_secs(9);
+        s.stand();
+        let mut out = format!("P6 {} {} 255\n", s.c.w, s.c.h).into_bytes();
+        out.extend(s.c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+        std::fs::write(format!("{dir}/bar{dress}.ppm"), out).unwrap();
+    }
 }
 
 /// The round keys at the head are the page's: that can be taken along from them, and nothing was pressed then. The bar is not: a finger that goes up or down on it moves nothing.
@@ -257,7 +349,7 @@ fn nothing_sticks_at_the_head_and_each_category_keeps_its_place() {
     };
     let top = at(&mut s, 0.0);
     // (clear of both soft edges, and of the bar)
-    let (low, foot) = (2 * 62, 2 * 690);
+    let (low, foot) = (2 * 62, 2 * 676);
     for off in [0.5, 6.0, 30.0, 61.0, 88.0, 200.5, 433.0, 61.0, 6.0] {
         let (now, up) = (at(&mut s, off), (off * 2.0) as usize);
         for y in (low..foot - up).step_by(5) {
@@ -2237,7 +2329,9 @@ mod preview {
     fn preview() {
         let Ok(dir) = std::env::var("STORE_PREVIEW") else { return };
         let _look = hold_worn();
-        wear(settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4")]));
+        // (STOREBAR=ink or bare: its bar dressed otherwise)
+        let bar = std::env::var("STOREBAR").unwrap_or_default();
+        wear(settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), (violet::shop::bar::KEY, if bar.is_empty() { "grey" } else { &bar })]));
         violet::faceplate::look::exchange(std::env::var_os("DARK").is_some());
         let (f, fonts) = (Typography::load(), Fonts::load());
         let b = Bench { dir, only: std::env::var("ONLY").unwrap_or_default(), f: &f, fonts: &fonts, glass: Canvas::new(violet::W, violet::H).into() };
@@ -2560,7 +2654,7 @@ mod preview {
             }
         };
         let shop = hand(&[
-            (30, [200.0, 620.0, 190.0, 250.0], 22), (96, [180.0, 240.0, 186.0, 640.0], 18), (170, [173.0, 756.0, 173.0, 756.0], 5), (230, [300.0, 420.0, 90.0, 426.0], 16), (290, [103.0, 756.0, 103.0, 756.0], 5),
+            (30, [200.0, 620.0, 190.0, 250.0], 22), (96, [180.0, 240.0, 186.0, 640.0], 18), (170, [173.0, 756.0, 173.0, 756.0], 5), (230, [300.0, 420.0, 90.0, 426.0], 16), (290, [178.0, 756.0, 304.0, 756.0], 40),
             (350, [34.0, 66.0, 34.0, 66.0], 6), (410, [272.0, 756.0, 272.0, 756.0], 5), (470, [44.0, 756.0, 44.0, 756.0], 6), (540, [44.0, 756.0, 44.0, 756.0], 5), (680, [316.0, 486.0, 316.0, 486.0], 5),
         ]);
         b.film("canvas-store", 750, 1, &shown, &|_, _| {}, &|i, s, a| {
@@ -2977,7 +3071,7 @@ fn what_scrolling_costs() {
     }
     let mut cv = Canvas::new(violet::W, violet::H);
     let t = Instant::now();
-    (0..400).for_each(|_| s.app.bar(0.0, 0.0).draw(&mut cv, &f));
+    (0..400).for_each(|_| s.app.bar(0.0, 0.0).draw(&mut cv, &f, None));
     println!("  the bar: {:.3} ms", t.elapsed().as_secs_f64() * 2.5);
     let t = Instant::now();
     (0..400).for_each(|_| violet::faceplate::edges::head(&mut cv, violet::faceplate::edges::TIME, 100.0));
