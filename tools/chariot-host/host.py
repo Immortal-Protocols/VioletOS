@@ -16,7 +16,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer as StandardServer
 
 MAX_BINARY = 32 << 20
 MAX_BODY = 4 << 20
@@ -61,6 +62,11 @@ def reviewed_trial(approved):
                                 stderr=subprocess.DEVNULL, env={"DATA_DIR": str(data),
                                 "DATABASE_PATH": str(data / "shared.sqlite3")})
     return launch
+
+
+class ThreadingHTTPServer(StandardServer):
+    """The standard one lets five callers wait and hangs up on the sixth: eight phones that wrote at once were a reset now and then."""
+    request_queue_size = 128
 
 
 class Running:

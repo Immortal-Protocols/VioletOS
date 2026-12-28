@@ -505,9 +505,11 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     os.environ["RUSTC"] = rustc
     os.environ["VIOLET_HOST_RUSTC"] = host_rustc
 
+    # The pinned sources it compiles against, fetched the first time.
     bearssl = REPO / "build/sel4/bearssl-0.6"
-    if not bearssl.is_dir():
-        sys.exit(f"{bearssl} is missing: run `make qemu-image` once to fetch BearSSL")
+    pinned = module("sel4_pinned_sources", REPO / "kernel/sel4/build.py")
+    pinned.fetch_shared()
+    pinned.fetch_radio()
 
     kernel = build_kernel(out, timeout_sec=timeout_sec, cores=cores)
     qemu64 = module("qemu64_image_build", REPO / "targets/qemu64/build.py")
@@ -688,10 +690,13 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             # initfs.cpio lives in boot v4 ramdisk and modem/adsp load from UFS):
             # home + agent (system), Missions + Apps (store) + Arcade + Settings (Home tiles;
             # Fingerprint ID is integrated into Settings), and Hypernova + Meld + Moon Lander
-            # (inside Arcade). Optional apps install from Apps/Store.
+            # (inside Arcade). Optional apps install from Apps/Store. My Violet is no option (25 December): it is
+            # where what one made and changed on this phone is found, its earlier versions, battery and storage.
+            # Nor are Notes and the Recorder (27 December, the owner: "please also add my notes app to my phone, or recordings
+            # app too"): nothing on the phone said that they were missing, or where to get them.
             os.environ["VIOLET_OPEN_SKIP"] = (
-                "ladybird,gputest,community,recorder,maps,notes,pixels,compass,chess,"
-                "calculator,health,themes,sounds,photosync,bitchat,music,myviolet"
+                "ladybird,gputest,community,maps,pixels,compass,chess,"
+                "calculator,health,themes,sounds,photosync,bitchat,music"
             )
         if gpu_firmware is not None:
             gpu_apps = str(HERE / "gpu-apps")

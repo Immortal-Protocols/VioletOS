@@ -14,7 +14,7 @@ VALID_MARKS = {
     "weather", "messages", "camera", "clock", "calendar", "chess", "dice",
     "meld", "missions", "moonlander", "hypernova", "orbit", "stack", "bastion",
     "skybreak", "violetcity", "scorekeeper", "myviolet", "build", "plant",
-    "bluetooth",
+    "bluetooth", "osstore",
 }
 MAX_LINE_CHARS = 75
 # Which `phones` values each board shows (`ReleaseNotes::for_board` in apps/open/home/src/whats_new.rs).

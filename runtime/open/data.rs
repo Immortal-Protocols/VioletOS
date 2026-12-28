@@ -61,6 +61,19 @@ fn next_want() -> &'static mut u32 {
     HERE.with(|h| unsafe { &mut (*h.get()).2 })
 }
 
+/// How long to wait (µs) before looking for an answer of Storage once more, after `n` times. A name or the first bytes of a file are there in
+/// one or two tenths of a millisecond. Looked for once a millisecond, each took a whole one, and the opening of a file, which asks four times,
+/// four: meanwhile no application was served, and a window that was opening stood still for it (26 December, on the Moto G Play).
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+pub(crate) fn patience(n: u32) -> u32 {
+    match n {
+        0..=5 => 50,
+        6..=9 => 100,
+        10..=13 => 250,
+        _ => 1000,
+    }
+}
+
 // Storage itself, through Runtime's Storage lane and the window: the
 // kernel's edge, which a host test replaces (`super::host_storage`, with the
 // same names: tests/integration filebridge.rs).
@@ -86,6 +99,22 @@ mod edge {
     /// until then: every other user of it waits first (`settle`).
     static mut TICKET: Option<u32> = None;
     static mut LANDED: Option<Reply> = None;
+
+    fn poll(ticket: u32) -> Message {
+        Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME)
+    }
+    /// What `look` finds once Storage has answered; until then this thread waits, so that Storage runs.
+    fn answered(look: impl Fn() -> Message) -> Message {
+        let mut n = 0;
+        loop {
+            let p = look();
+            if p.op != BUSY {
+                return p;
+            }
+            super::super::sys::pause_us(super::patience(n));
+            n += 1;
+        }
+    }
 
     /// The answer to a request through the window, from Runtime's answer `p`.
     fn reply_of(p: &Message, len: &mut usize) -> Reply {
@@ -124,13 +153,7 @@ mod edge {
     }
     fn settle_job() {
         let Some(ticket) = job().take() else { return };
-        let p = loop {
-            let p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
-            if p.op != BUSY {
-                break p;
-            }
-            super::super::sys::pause();
-        };
+        let p = answered(|| poll(ticket));
         *job_landed() = Some(job_reply(&p));
     }
     /// The request handed to Runtime's Storage lane, and this returns:
@@ -180,13 +203,7 @@ mod edge {
         settle_read();
         settle_job();
         let Some(ticket) = (unsafe { TICKET.take() }) else { return };
-        let p = loop {
-            let p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
-            if p.op != BUSY {
-                break p;
-            }
-            super::super::sys::pause();
-        };
+        let p = answered(|| poll(ticket));
         let r = reply_of(&p, &mut 0);
         unsafe { LANDED = Some(r) };
     }
@@ -200,13 +217,7 @@ mod edge {
         let mut p = Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32).call(super::super::sys::SLOT_RUNTIME);
         if p.op == OK {
             let ticket = p.value;
-            loop {
-                p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
-                if p.op != BUSY {
-                    break;
-                }
-                super::super::sys::pause();
-            }
+            p = answered(|| poll(ticket));
         }
         reply_of(&p, len)
     }
@@ -274,13 +285,7 @@ mod edge {
         if r.op != OK {
             return r;
         }
-        loop {
-            let p = Message::new(POLL, 0, r.value).call(super::super::sys::SLOT_RUNTIME);
-            if p.op != BUSY {
-                return p;
-            }
-            super::super::sys::pause();
-        }
+        answered(|| poll(r.value))
     }
 
 
@@ -299,9 +304,6 @@ mod edge {
         unsafe { &mut *core::ptr::addr_of_mut!(READ_LANDED) }
     }
 
-    fn read_poll(ticket: u32) -> Message {
-        Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME)
-    }
     fn read_bytes(p: &Message, count: u32, out: &mut alloc::vec::Vec<u8>) -> bool {
         out.clear();
         if p.op != OK {
@@ -313,13 +315,7 @@ mod edge {
     /// Wait for the read on its way, if there is one, and keep its bytes.
     fn settle_read() {
         let Some((ticket, count)) = read().take() else { return };
-        let p = loop {
-            let p = read_poll(ticket);
-            if p.op != BUSY {
-                break p;
-            }
-            super::super::sys::pause();
-        };
+        let p = answered(|| poll(ticket));
         let mut b = alloc::vec::Vec::new();
         let ok = read_bytes(&p, count, &mut b);
         *read_landed() = Some(ok.then_some(b));
@@ -347,7 +343,7 @@ mod edge {
             return Some(got.map(|b| *out = b).is_some());
         }
         let Some((ticket, count)) = *read() else { return Some(false) };
-        let p = read_poll(ticket);
+        let p = poll(ticket);
         if p.op == BUSY {
             return None;
         }
@@ -460,7 +456,7 @@ pub fn load_counted(fs: &mut Fs) -> (usize, i32) {
         if !matches!(found, Err(e) if e != writeback::ENXIO) {
             break;
         }
-        super::sys::pause();
+        super::sys::pause_us(1000);
     }
     fs.changed.clear();
     // Status -6: Storage has no data volume and nothing is kept. Any other
@@ -692,6 +688,8 @@ pub fn after_fault() {
 mod volume;
 #[cfg(all(target_os = "none", not(files_bridge)))]
 pub use volume::{log_rate, unlock, AppWindow};
+#[cfg(all(target_os = "none", not(files_bridge), not(small_catalog)))]
+pub use volume::room;
 
 #[cfg(target_os = "none")]
 pub fn wipe_credential_window() { for b in storage_window() { unsafe { core::ptr::write_volatile(b,0) } } }

@@ -236,10 +236,16 @@ fn an_app_store_an_earlier_build_wrote_is_taken_once_and_sealed() {
     let copy1 = untagged(6, &[("old", 8, &old), ("later", 4000, &other)]);
     let mut w = on(&image, &kept, 9);
     assert!(Io.write(4000, &other) && Io.write(4, &copy1) && Io.flush());
-    Store::load(&mut w.rt.fs, &mut Io);
+    let mut store = Store::load(&mut w.rt.fs, &mut Io);
     assert_eq!(w.logged("installed apps: directory sealed (generation 7)"), 1, "{}", w.log());
     assert_eq!(app(&w, "later"), None);
     assert_eq!(w.logged("installed apps: later needs reinstall as a bundle"), 1);
+    // Deleted, it can be taken back as any other: into the list, and it is still not run.
+    assert!(store.keep("later").is_some());
+    store.remove(&mut w.rt.fs, &mut Io, "later").unwrap();
+    assert!(!store.has("later"));
+    store.bring_back(&mut w.rt.fs, &mut Io, "later").unwrap();
+    assert!(store.has("later") && app(&w, "later").is_none());
     let (image, kept, disk2) = off(w);
     // An untagged directory put back from before the seal is not taken again.
     put(&disk2, APPS, &as_left);

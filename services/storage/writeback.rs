@@ -172,6 +172,28 @@ pub fn key_call(port: &mut dyn Port, op: u32, data: &[u8]) -> Result<(KeyInfo, V
     Ok((info, reply.get(KEYINFO..).unwrap_or(&[]).to_vec()))
 }
 
+/// How large the volume is and how much of it is free, in bytes, as Storage
+/// counts its blocks (STATFS, for the client itself). A request names the
+/// mount it means: the first answer, refused, says which one there is. None:
+/// there is no volume, or it is closed.
+pub fn volume_room(port: &mut dyn Port) -> Option<(u64, u64)> {
+    /// VioletFS's block (violetfs/mod.rs `BLOCK`).
+    const BLOCK: u64 = 4096;
+    let mut epoch = 0;
+    for _ in 0..2 {
+        let a = port.call(&Req { op: STATFS, epoch, ..Req::default() }, b"", &[]);
+        if a.status == 0 {
+            let count = |k: usize| port.data().get(k..k + 4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])) * BLOCK);
+            return Some((count(0)?, count(4)?));
+        }
+        if a.status != ESTALE {
+            break;
+        }
+        epoch = a.epoch;
+    }
+    None
+}
+
 /// The name under /data, if the path is one the volume keeps. Pieces of a
 /// full-system update (runtime/open/update.rs `staging`) are not: each is
 /// replaced by the next within the second, is worth nothing after a restart,

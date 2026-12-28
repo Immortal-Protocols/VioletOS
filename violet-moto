@@ -49,12 +49,21 @@ class NoStationRedirect(HTTPRedirectHandler):
         return None
 
 
+# Before it writes, fastboot 37 asks for the start of `super`. This bootloader does not know that command, and fastboot goes on without it.
+SUPER_PROBE = re.compile(
+    r"^Fetching super \(offset=\w+, size=\w+\)\s+FAILED \(fetch:super:\w+:\w+ request failed: remote: 'unknown command'\)\r?\n"
+    r"Failed to fetch first \d+ bytes of super partition\r?\n", re.M)
+
+
 def fastboot(*args, timeout=15, check=True):
     result = subprocess.run(
         ["fastboot", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, errors="replace", timeout=timeout,
     )
-    if check and (result.returncode or re.search(r"\bFAILED\b", result.stdout)):
+    said, probed = SUPER_PROBE.subn("", result.stdout)
+    # (after that question only a write the phone has confirmed is one)
+    unwritten = probed and not re.search(r"^Writing '\w+'\s+OKAY\b", said, re.M)
+    if check and (result.returncode or unwritten or re.search(r"\bFAILED\b", said)):
         raise CliError(f"fastboot {' '.join(args)} failed.\n{result.stdout.strip()}")
     return result
 

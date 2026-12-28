@@ -41,6 +41,7 @@
 use super::flip::{Area, Flip, Told, SURFACES};
 use super::sys;
 use crate::protocol::*;
+use alloc::vec::Vec;
 
 /// The Moto G Play 2024's beam (the timing engine's line counter).
 #[cfg(fogona_beam)]
@@ -344,6 +345,177 @@ impl Beam {
     }
 }
 
+/// A frame of the phone's top edge (topedge.rs): pool pages of its application's surface, whose
+/// pixels carry their opacity and are multiplied by it already.
+pub struct TopFrame {
+    pub pages: Vec<u32>,
+    /// Where the buffer on show begins in them (bytes).
+    pub base: usize,
+    /// Rows from the top that hold anything, and the first one from which on something stands at the foot (`LINES`: nothing).
+    pub rows: u32,
+    pub foot: u32,
+    /// How bright all the rest stays, of 256.
+    pub keep: u32,
+    /// What Display does with the time and the charge (topedge.rs `BAND_*`).
+    pub band: u16,
+    /// Where what lies under it is out of focus.
+    pub fog: Option<super::fog::Fog>,
+}
+impl TopFrame {
+    /// Row `y` is black from column `x0` to `x1`: nothing of what lies under it is seen.
+    fn black(&self, y: usize, x0: usize, x1: usize) -> bool {
+        let (mut at, end) = (self.base + (y * 720 + x0) * 4, self.base + (y * 720 + x1) * 4);
+        while at < end {
+            let bytes = (sys::PAGE - at % sys::PAGE).min(end - at);
+            let Some(&page) = self.pages.get(at / sys::PAGE) else { return false };
+            // SAFETY: as in `compose_top`.
+            let src = unsafe { core::slice::from_raw_parts((super::pool::page_va(page) + at % sys::PAGE) as *const u32, bytes / 4) };
+            if src.iter().any(|c| c >> 24 != 255) {
+                return false;
+            }
+            at += bytes;
+        }
+        true
+    }
+}
+static mut TOP: Option<TopFrame> = None;
+/// The page Violet looks at, small and soft, for as long as she does.
+static mut HAZE: Option<super::fog::Haze> = None;
+/// She looks at `page` (its application, and the how manyeth of its frames): the next part of it is read. None: she does no more.
+pub fn haze(page: Option<(&dyn super::motion_draw::Frame, (u32, u32))>) {
+    let haze = unsafe { &mut *core::ptr::addr_of_mut!(HAZE) };
+    match page {
+        Some((page, of)) => haze.get_or_insert_with(Default::default).reads(page, of),
+        None => {
+            *haze = None;
+            haze_turns(None);
+        }
+    }
+}
+/// The same page in the look it turns into (turning.rs), how much of that is there, of 256, and how much milk was in the page as it was (the edge says from now on how much is in the new one). And
+/// a row of it (not on the stack, which is small here, nor in the image, whose window is nearly full).
+static mut HAZE_NEXT: Option<(super::fog::Haze, u32, u32, Vec<u32>)> = None;
+/// Two more parts of it are made. True: it is there, or nothing is out of focus. None: it does not turn (any more).
+pub fn haze_turns(page: Option<(&dyn super::motion_draw::Frame, (u32, u32))>) -> bool {
+    let next = unsafe { &mut *core::ptr::addr_of_mut!(HAZE_NEXT) };
+    let Some((page, of)) = page.filter(|_| unsafe { (*core::ptr::addr_of!(HAZE)).is_some() }) else {
+        *next = None;
+        return true;
+    };
+    let milk = top().as_ref().and_then(|t| t.fog).map_or(0, |f| f.milk);
+    let (haze, ..) = next.get_or_insert_with(|| (Default::default(), 0, milk, alloc::vec![0; 720]));
+    (0..2).for_each(|_| haze.reads(page, of));
+    haze.ready()
+}
+pub fn haze_there(there: u32) {
+    if let Some(next) = unsafe { (*core::ptr::addr_of_mut!(HAZE_NEXT)).as_mut() } {
+        next.1 = there;
+    }
+}
+/// It has turned: only the new one is seen from now on.
+pub fn haze_turned() {
+    let (haze, next) = unsafe { (&mut *core::ptr::addr_of_mut!(HAZE), &mut *core::ptr::addr_of_mut!(HAZE_NEXT)) };
+    if let Some((next, ..)) = next.take().filter(|n| haze.is_some() && n.0.ready()) {
+        *haze = Some(next);
+    }
+}
+fn top() -> &'static mut Option<TopFrame> {
+    unsafe { &mut *core::ptr::addr_of_mut!(TOP) }
+}
+/// Whether the edge runs: at rest it has no frame, and Display draws the black round the camera (`BAND_REST`).
+static mut TOP_RUNS: bool = false;
+/// Whose page the frames show from now on, for Display (SCREEN_SHOW data[3]): 1 the agent's, 2 another app's or Home's.
+static mut PAGE: u8 = 0;
+pub fn page_is_the_agents(yes: bool) {
+    unsafe { PAGE = if yes { 1 } else { 2 } };
+}
+/// What the runtime drew since it was last shown is a movement's frame: a page and Home beside it, and so nobody's page (Display takes the
+/// colour of the agent's from the frames that are its own).
+static mut MOVES: bool = false;
+/// What stands over every frame from now on; the caller has the rows it concerns composed again.
+pub fn set_top(frame: Option<TopFrame>, runs: bool) {
+    *top() = frame;
+    unsafe { TOP_RUNS = runs };
+}
+
+/// The night light, where Display cannot do it (night.rs): what every pixel keeps of its three colours.
+static mut WARM: Option<super::night::Gains> = None;
+/// From the next frame on. The caller has the whole screen composed again.
+pub fn set_warm(gains: Option<super::night::Gains>) -> bool {
+    unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(WARM), gains) != gains }
+}
+
+/// The edge over the pixels the frame's writer has just put into the back surface, x0..x1 of rows
+/// y0..y1, and over no others: every pixel gets it once. And the night light over all of them.
+fn compose_top(x0: u32, y0: u32, x1: u32, y1: u32) {
+    let warm = unsafe { *core::ptr::addr_of!(WARM) };
+    let none = TopFrame { pages: Vec::new(), base: 0, rows: 0, foot: LINES, keep: 256, band: 0, fog: None };
+    let t = match top().as_ref() {
+        Some(t) => t,
+        None if warm.is_some() => &none,
+        None => return,
+    };
+    let (x0, x1, y1) = (x0.min(720) as usize, x1.min(720) as usize, y1.min(LINES));
+    let mut haze = unsafe { (*core::ptr::addr_of_mut!(HAZE)).as_mut() }.filter(|h| h.ready()).zip(t.fog);
+    // (light turns into dark under it: the page out of focus as it was goes into the one it will be)
+    let mut next = unsafe { (*core::ptr::addr_of_mut!(HAZE_NEXT)).as_mut() }.filter(|n| n.0.ready());
+    let hazy = haze.as_ref().map_or([0; 2], |(_, fog)| fog.rows());
+    let deepest = t.rows.max(hazy[1]);
+    let everywhere = t.keep < 256 || warm.is_some() || deepest >= t.foot;
+    if x0 >= x1 || y0 >= y1 || !everywhere && y0 >= deepest && y1 <= t.foot {
+        return;
+    }
+    let buf = flip().back;
+    let gpu = unsafe { (*core::ptr::addr_of!(GPU_OWNED))[buf] };
+    // SAFETY: the back surface was acquired by target/target_gpu_rect, its writer is done, and
+    // Display does not get it before `show`.
+    let screen = unsafe { core::slice::from_raw_parts_mut(surface(buf) as *mut u32, 720 * LINES as usize) };
+    // (what lies between its head and its foot is the page's alone, and is not even looked at)
+    let parts = if everywhere { [(y0, y1), (y1, y1)] } else { [(y0, y1.min(deepest)), (y0.max(t.foot), y1)] };
+    let maintain = || parts.iter().filter(|(a, b)| gpu && a < b).for_each(|&(a, b)| maintain_rows(buf, a, b, true));
+    // (the edge is mixed with what the GPU wrote to memory: nothing older of these rows may be read from a cache)
+    maintain();
+    for y in parts.iter().flat_map(|&(a, b)| a..b).map(|y| y as usize) {
+        let row = &mut screen[y * 720 + x0..y * 720 + x1];
+        let on = (y as u32) < t.rows || y as u32 >= t.foot;
+        // (of a page that is out of focus only what is seen: with all of the control center down two fifths of it are under the black)
+        if let Some((haze, fog)) = haze.as_mut().filter(|_| (hazy[0]..hazy[1]).contains(&(y as u32)) && !(on && t.black(y, x0, x1))) {
+            match next.as_mut() {
+                Some((next, there, milk, turned)) => {
+                    let new = &mut turned[..row.len()];
+                    new.copy_from_slice(row);
+                    haze.lay(&super::fog::Fog { milk: *milk, ..*fog }, y, x0, row);
+                    next.lay(fog, y, x0, new);
+                    super::motion_draw::pixels::blend(row, new, *there);
+                }
+                None => haze.lay(fog, y, x0, row),
+            }
+        }
+        if t.keep < 256 {
+            super::toplayer::step_back(row, t.keep);
+        }
+        if on {
+            let (mut at, end) = (t.base + (y * 720 + x0) * 4, t.base + (y * 720 + x1) * 4);
+            let mut to = 0;
+            while at < end {
+                let bytes = (sys::PAGE - at % sys::PAGE).min(end - at);
+                let Some(&page) = t.pages.get(at / sys::PAGE) else { return };
+                // SAFETY: a page of the pool, mapped here for as long as the surface lives
+                // (topedge.rs takes the frame away when its application ends).
+                let src = unsafe { core::slice::from_raw_parts((super::pool::page_va(page) + at % sys::PAGE) as *const u32, bytes / 4) };
+                super::toplayer::lay_over(&mut row[to..to + bytes / 4], src);
+                at += bytes;
+                to += bytes / 4;
+            }
+        }
+        if let Some(gains) = warm {
+            super::night::tint(row, gains);
+        }
+    }
+    // (the GPU and Display's GPU copy read memory: what the processor added goes there)
+    maintain();
+}
+
 /// The surfaces: which one is drawn into (flip.rs).
 static mut FLIP: Flip = Flip::new();
 /// The runtime drew rows itself (the app list, a black screen) since they
@@ -486,6 +658,16 @@ pub fn surface(n: usize) -> usize {
 /// The surface with the latest frame handed over (screenshots).
 pub fn latest() -> usize {
     surface(flip().latest.unwrap_or(0))
+}
+
+/// Nothing lies over what the application in front hands over: not the top edge, not the night light.
+pub fn bare() -> bool {
+    top().is_none() && unsafe { (*core::ptr::addr_of!(WARM)).is_none() }
+}
+/// The same, if it is as the application in front handed it over: nothing lies over it, nor is it the GPU's.
+pub fn plain() -> Option<usize> {
+    let n = flip().latest.unwrap_or(0);
+    (bare() && !unsafe { (*core::ptr::addr_of!(GPU_OWNED))[n] }).then(|| surface(n))
 }
 
 /// Which one that is. None: nothing was handed over yet.
@@ -698,6 +880,10 @@ pub fn pixel(buf: usize, x: u32, y: u32) -> u32 {
 
 /// Record that `flip().back` holds the complete frame of `(pid, presents, shown)`.
 pub fn mark_clean_current(pid: u32, presents: u32, shown: u32) {
+    // (with the edge over it, it is not the app's frame: never the picture of an app on its way)
+    if top().is_some() {
+        return;
+    }
     let b = flip().back;
     unsafe {
         (*core::ptr::addr_of_mut!(OPEN_CLEAN))[b] = Some((pid, presents, shown));
@@ -761,6 +947,13 @@ pub fn fallback_cpu_target(buf: usize) -> usize {
 /// x0..x1 of rows y0..y1 of the back surface were written (after `target`;
 /// or by the GPU, after `target_gpu`: those rows are in memory).
 pub fn wrote(x0: u32, y0: u32, x1: u32, y1: u32) {
+    // Everything that is ever written ends here: apps' frames, the GPU's, a movement's. The top
+    // edge goes over it last.
+    compose_top(x0, y0, x1, y1);
+    record(x0, y0, x1, y1);
+}
+
+fn record(x0: u32, y0: u32, x1: u32, y1: u32) {
     let f = flip();
     let b = f.back;
     let gpu = unsafe { (*core::ptr::addr_of!(GPU_OWNED))[b] };
@@ -794,12 +987,31 @@ pub fn mark_dirty(x0: u32, y0: u32, x1: u32, y1: u32) {
     }
 }
 
+/// A movement's frame: x0..x1 of rows y0..y1 are fresh. Strips of 64 rows and more are handed over
+/// at full width, so Display can copy them with the GPU; what lies beside the fresh columns was
+/// carried over from the other surface, the edge on it already.
+pub fn mark_motion(x0: u32, y0: u32, x1: u32, y1: u32) {
+    mark_dirty(x0, y0, x1, y1);
+    unsafe { *core::ptr::addr_of_mut!(MOVES) = true };
+    if y1 >= y0 + 64 {
+        record(0, y0, 720, y1);
+    }
+}
+
+/// How long Display takes with a movement's frame (ns): the most of the last ones. (It cleans all of it out of the cache and prints the band:
+/// 2 ms on the Moto G Play 2024.)
+static mut SHOWING: u64 = 2_000_000;
+pub fn showing() -> u64 {
+    unsafe { SHOWING }
+}
+
 /// Discard any pending `show_drawn` flag (e.g. when `flush_present` takes
 /// over the back surface on a landing frame).
 pub fn clear_drawn() {
     unsafe {
         *core::ptr::addr_of_mut!(DRAWN) = false;
         *core::ptr::addr_of_mut!(DRAWN_SINCE) = 0;
+        *core::ptr::addr_of_mut!(MOVES) = false;
     }
 }
 
@@ -835,8 +1047,14 @@ pub fn show_drawn(beam: &mut Beam, covered: bool) -> bool {
         }
     }
     let gpu_dma = unsafe { (*core::ptr::addr_of!(GPU_OWNED))[flip().back] };
+    let page = unsafe { if *core::ptr::addr_of!(MOVES) { 2 } else { PAGE } };
     clear_drawn();
-    show_with_flags(gpu_dma);
+    let began = sys::now_ns();
+    show_with_flags(gpu_dma, page);
+    if page == 2 {
+        let took = sys::now_ns().saturating_sub(began).min(4_000_000);
+        unsafe { SHOWING = took.max(SHOWING - SHOWING / 32) };
+    }
     true
 }
 
@@ -867,16 +1085,16 @@ pub fn ask() {
 /// covers the screen, the runtime is not in front, or nothing was drawn).
 /// Display keeps it either way: it is the latest frame.
 pub fn show() -> Option<u32> {
-    show_with_flags(false)
+    show_with_flags(false, unsafe { PAGE })
 }
 
 /// Hand a GPU-DMA-written back surface to Display (`m.data[1] = 1` tells
 /// Display the rows are already in DRAM so it can skip CPU cache clean).
 pub fn show_gpu() -> Option<u32> {
-    show_with_flags(true)
+    show_with_flags(true, unsafe { PAGE })
 }
 
-fn show_with_flags(gpu_dma: bool) -> Option<u32> {
+fn show_with_flags(gpu_dma: bool, page: u8) -> Option<u32> {
     let (buf, a) = flip().commit()?;
     // Whatever the runtime drew itself goes with it. Were the mark left, the
     // next frame, a game's that the GPU still draws, would be shown for it.
@@ -889,6 +1107,8 @@ fn show_with_flags(gpu_dma: bool) -> Option<u32> {
     m.arg = a.x1 | a.y1 << 16;
     m.data[0] = buf as u8;
     m.data[1] = gpu_dma as u8;
+    [m.data[2], m.data[4]] = top().as_ref().map_or(if unsafe { TOP_RUNS } { super::toplayer::BAND_REST } else { 0 }, |t| t.band).to_le_bytes();
+    m.data[3] = page;
     let r = m.call(sys::SLOT_DISPLAY);
     super::trusted_ui::note_word(r.value);
     answered(&r);

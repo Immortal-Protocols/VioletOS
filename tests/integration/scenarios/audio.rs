@@ -96,6 +96,36 @@ fn a_voice_alone_plays_in_order_and_music_joining_it_is_mixed_in() {
     assert!(heard[7600..].iter().all(|f| *f == [10, 10]));
 }
 
+/// AUDIO_IOC_DROP as the runtime (device.rs `audio_drop`) and Audio (process.rs `drop_queued`) do it: nothing that was queued is
+/// played, and what is written next begins behind it, whether Audio has looked by then or not.
+#[test]
+fn what_a_stopped_voice_had_queued_is_not_played() {
+    for audio_first in [true, false] {
+        let mut ring = Ring::new(16384);
+        let mut voice = stream(1);
+        assert_eq!(ring.write(&mut voice, &[700; 6720]), 13440);
+        ring.play(1000);
+        assert!(pcmmix::to_be_heard(voice.at, ring.played));
+        let to = ring.written;
+        voice.at = Some(to);
+        if audio_first {
+            ring.played = to;
+        }
+        assert_eq!(ring.write(&mut voice, &[90; 480]), 960);
+        ring.played = to;
+        assert_eq!(ring.play(9600), vec![[90, 90]; 480], "only the new words are heard ({audio_first})");
+    }
+    // one that ended long ago has nothing to drop: who else plays goes on
+    let mut ring = Ring::new(16384);
+    let (mut voice, mut music) = (stream(1), stream(2));
+    ring.write(&mut voice, &[1; 480]);
+    ring.play(480);
+    ring.write(&mut music, &[10; 2 * 12000]);
+    ring.play(9600);
+    assert!(!pcmmix::to_be_heard(voice.at, ring.played) && !pcmmix::to_be_heard(None, ring.played));
+    assert!(pcmmix::to_be_heard(music.at, ring.played));
+}
+
 #[test]
 fn a_stream_that_fell_behind_rejoins_ahead_of_audio_and_loud_sums_saturate() {
     let mut ring = Ring::new(16384);
