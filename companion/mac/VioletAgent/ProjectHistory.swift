@@ -182,20 +182,11 @@ final class ProjectHistory {
         guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\\"),
               !path.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { return false }
         let components = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        // Only these fixed Dead West source inputs live in build/. Keep all other build output excluded.
-        if components.count >= 4, components[0] == "apps",
-           components[1].range(of: "^[a-z0-9_-]{1,12}$", options: .regularExpression) != nil,
-           components[2] == "build" {
-            let relative = components.dropFirst(2).joined(separator: "/")
-            let fixed = ["build/west.js", "build/timing.z", "build/bank.ul", "build/textures.h", "build/west_art.h"]
-            return fixed.contains(relative) || (components.count == 5 && components[3] == "west-art"
-                && !components[4].hasPrefix(".") && components[4].hasSuffix(".z"))
-        }
-        let excluded: Set<String> = ["target", "build", "dist", "node_modules", "data", "saves", "logs", "credentials", "secrets"]
-        guard components.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") && !excluded.contains($0.lowercased()) }) else { return false }
-        let name = components.last!.lowercased()
-        guard !["credentials.json", "secrets.json", "auth.json", "pairing-keys.json", "package-lock.json"].contains(name) else { return false }
-        return true
+        // Repository internals and Violet's identity markers are managed separately.
+        let excluded: Set<String> = [".", "..", ".git", ".violet-mod.json", ".violet-source.json",
+                                     ".env", "data", "saves", "credentials", "secrets",
+                                     "credentials.json", "secrets.json", "auth.json", "pairing-keys.json", "pairings.json"]
+        return components.allSatisfy { !$0.isEmpty && !excluded.contains($0.lowercased()) }
     }
 
     private struct SourceTree {

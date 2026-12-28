@@ -31,7 +31,7 @@ enum ModSource {
 
     private static func copyStandard(source: URL, destination: URL, package: String, original: String) throws {
         let fm = FileManager.default
-        let excluded: Set<String> = ["target", "build", "data", "saves", "node_modules", "__pycache__", "credentials.json", "secrets.json", "auth.json", "pairings.json"]
+        let excluded: Set<String> = [".git", ".violet-mod.json", ".violet-source.json", ".env", "data", "saves", "credentials", "secrets", "credentials.json", "secrets.json", "auth.json", "pairings.json", "pairing-keys.json"]
         // This edition tracks its game script, sound bank and compressed art in build/.
         // Only those inputs belong to the derivative, never binaries or repository scripts.
         let west = original == "dead-west" && fm.fileExists(atPath: source.appendingPathComponent("src/dead-west.c").path)
@@ -55,7 +55,7 @@ enum ModSource {
                     skip = true
                 }
             }
-            if name.hasPrefix(".") || skip || ["pem", "key", "p12", "pfx"].contains(file.pathExtension.lowercased()) {
+            if skip || ["pem", "key", "p12", "pfx"].contains(file.pathExtension.lowercased()) {
                 if info.isDirectory == true { files.skipDescendants() }; continue
             }
             guard info.isSymbolicLink != true else { throw CocoaError(.fileReadNoPermission) }

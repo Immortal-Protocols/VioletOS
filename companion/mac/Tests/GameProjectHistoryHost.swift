@@ -32,6 +32,13 @@ import Foundation
             try bytes.write(to: original.appendingPathComponent(relative))
             let scenery = "src/scenery.bin"
             try bytes.write(to: original.appendingPathComponent(scenery))
+            let assets = ["build/key.wav", ".hidden/key.wav", "dist/template", "node_modules/vendor/index.js",
+                          "package-lock.json", "target/scene", "logs/example", "__pycache__/sample"]
+            for name in assets {
+                let file = original.appendingPathComponent(name)
+                try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try bytes.write(to: file)
+            }
             let stage = scratch.appendingPathComponent("projects/" + package), leaf = stage.appendingPathComponent("apps/" + package)
             try ModSource.copy(source: original, destination: leaf, package: package, original: "fixture", title: "Fixture Mod",
                 attribution: ["originalArtifactSHA256": digest])
@@ -48,7 +55,10 @@ import Foundation
             try check(try Data(contentsOf: reopened.workspace.appendingPathComponent(path)) == bytes, "WAV lost in history")
             let restored = reopened.workspace.appendingPathComponent("apps/" + package + "/" + scenery)
             try check(try Data(contentsOf: restored) == bytes, "Window Seat scenery lost from editable history")
-            for bad in ["../key.wav", "build/key.wav", "secrets/key.wav", ".hidden/key.wav", "a/../key.bin"] {
+            for name in assets {
+                try check(reopened.files["apps/" + package + "/" + name] == bytes, "asset lost: " + name)
+            }
+            for bad in ["../key.wav", "secrets/key.wav", ".git/config", "a/../key.bin"] {
                 try check(!ProjectHistory.sourcePathAllowed("apps/" + package + "/" + bad), "unsafe asset allowed")
             }
             try check(ProjectHistory.sourcePathAllowed("assets/key.wav"), "attachment rejected by extension")
@@ -131,8 +141,7 @@ import Foundation
             try check(try history.registeredModCandidates(original: "dead-west", sourceDigest: digest).contains { $0.id == first.projectID }, "restore lost exact provenance")
             print("PASS \(layout.rawValue): normal registration, exact source/assets, managed layout, real Git checkpoints/restore, edit identity, stale refusal")
         }
-        try check(!ProjectHistory.sourcePathAllowed("apps/mod123456789/build/private.key"), "secret included")
-        try check(!ProjectHistory.sourcePathAllowed("apps/mod123456789/build/compiler.o"), "compiler output included")
+        try check(!ProjectHistory.sourcePathAllowed("apps/mod123456789/.violet-mod.json"), "mod identity included")
         try check(!ProjectHistory.sourcePathAllowed("apps/mod123456789/build/west-art/../frame.z"), "path escape included")
         let unsupported = scratch.appendingPathComponent("projects/mod000000000"), leaf = unsupported.appendingPathComponent("apps/mod000000000")
         try fm.createDirectory(at: leaf, withIntermediateDirectories: true)
@@ -141,6 +150,6 @@ import Foundation
         try refused { try history.registerMod(workspace: unsupported, leaf: leaf, package: "mod000000000", original: "dead-west", title: "Unsupported",
             origin: .init(attribution: "Author", repository: nil, release: nil, sourceRevision: nil), parentWorkspace: nil) }
         try check(try history.registeredModCandidates(original: "dead-west", sourceDigest: digest).count == 2, "ambiguous forks must stay distinct")
-        print("PASS unsupported layout refuses registration; secrets/output/path escape excluded; exact provenance ambiguity retained")
+        print("PASS unsupported layout refuses registration; identity and path escape excluded; exact provenance ambiguity retained")
     }
 }

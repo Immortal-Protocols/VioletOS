@@ -1074,18 +1074,18 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
             return Snapshot(root: root.standardizedFileURL, package: source.package, language: source.language,
                             files: files, extendedSourceSet: true, layout: .west3d)
         }
-        let excluded: Set<String> = ["target", "build", "dist", "node_modules", "data", "saves", "logs", "credentials", "secrets", "__pycache__"]
         var files: [String: Data] = [:]
         for case let relative as String in entries {
-            let components = relative.split(separator: "/")
-            let gameInput = source.layout == .deadWest && BuildCardSource.gameBuildInput(relative)
-            let gameDirectory = source.layout == .deadWest && (relative == "build" || relative == "build/west-art")
-            if components.contains(where: { $0.hasPrefix(".") || (excluded.contains($0.lowercased()) && !gameInput && !gameDirectory) }) { entries.skipDescendants(); continue }
             let path = source.directory + "/" + relative
+            guard ProjectHistory.sourcePathAllowed(path) else { entries.skipDescendants(); continue }
+            if source.layout == .deadWest && relative.hasPrefix("build/") &&
+                relative != "build/west-art" && !BuildCardSource.gameBuildInput(relative) {
+                entries.skipDescendants()
+                continue
+            }
             let file = root.appendingPathComponent(path)
             guard plain(file) else { throw Failure.unsafePath }
-            guard ProjectHistory.sourcePathAllowed(path),
-                  (try? FileManager.default.attributesOfItem(atPath: file.path)[.type]) as? FileAttributeType == .typeRegular else { continue }
+            guard (try? FileManager.default.attributesOfItem(atPath: file.path)[.type]) as? FileAttributeType == .typeRegular else { continue }
             files[path] = try read(path, in: root, limit: 8 * 1024 * 1024)
         }
         guard source.requiredPaths.allSatisfy({ files[$0] != nil }) else { throw Failure.missingSource }
