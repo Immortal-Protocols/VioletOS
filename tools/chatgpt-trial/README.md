@@ -24,7 +24,7 @@ python3 tools/chatgpt-trial/run-preview.py --bundle "$bundle" --disk "$PWD/build
 
 ```
 
-The default emulator exhausted its 384 MiB pool on the sign-in page. The optional AArch64 preview patch allocates another 512 MiB and increases the process manager’s capability table. It is for a private emulator checkout only. Restore the original files after closing Preview. The ChatGPT login page and keyboard worked with this larger pool. Account verification and live replies still require a user sign-in.
+The default emulator exhausted its 384 MiB pool on the sign-in page. The optional AArch64 preview patch allocates another 512 MiB and increases the process manager’s capability table. It is for a private emulator checkout only. The build script restores the source files after building, and keeps this image in `build/direct-preview`. The dedicated launcher supplies its matching memory settings. The ChatGPT login page and keyboard worked with this larger pool. Account verification and live replies still require a user sign-in.
 
 For the Moto G Play 2024 build in the same shell, supply the board guide's Wi-Fi archive.
 
