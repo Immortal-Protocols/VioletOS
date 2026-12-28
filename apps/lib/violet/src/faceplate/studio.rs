@@ -44,7 +44,7 @@ pub const COLUMN: f32 = EDGE + IN;
 /// Between a sign and its words.
 pub const BESIDE: f32 = 16.0;
 /// A row that says two lines: 20 over and under them. One line: 22.
-pub const ROW_H: f32 = 80.0;
+pub const ROW_H: f32 = 86.0;
 pub const LINE_H: f32 = 64.0;
 /// What ends a row, a pill of 40 or a switch, has as much room to the row's end as over and under it.
 pub const END: f32 = 20.0;

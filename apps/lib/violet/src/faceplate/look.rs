@@ -110,6 +110,7 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // Settings › Agent › Installing › Install apps when ready: on unless turned off (an app or
     // a change to one installs once built and checked). System changes still require approval.
     ("agentAutoApps", &["on", "off"]),
+    ("agentSpeakMac", &["off", "on"]),
     // (28 Dec, later) the keyboard: the phone's own, or rounder with its keys closer to each other (keyboard.rs `OWN`, `ROUND`)
     // (28 Dec, version 27) close to each other as one slab, letters without a box, or black (`CLOSE`, `OPEN`, `BLACK`)
     ("keyboard", &["own", "round", "close", "open", "black"]),

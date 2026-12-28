@@ -15,8 +15,7 @@ const FIRST_TILE: f32 = 333.0;
 
 /// Studio, as the phone wears it. (One lock for all: the look is one of the process.)
 fn worn() -> std::sync::MutexGuard<'static, ()> {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let lock = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = fp::look::hold_worn();
     fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("iconTheme", "rough")]));
     lock
 }

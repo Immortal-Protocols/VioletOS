@@ -532,7 +532,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         Page::Home => vec![
             seg("home", "Layout", Some("Bento: tiles of the size you give each one (hold a tile on Home). Index: every application a row.")),
             seg("searchBar", "Search field", Some("Pull: Home is tiles alone; pull it down and the field comes. Always: the field stands above the tiles.")),
-            seg("topEdge", "The top edge", Some("What passes under the status bar is out of focus. Glass: nothing but that. Frost: the ground\u{2019}s tone thinly over it as well.")),
+            seg("topEdge", "The top edge", Some("Free leaves the top edge clear. Glass blurs what passes underneath. Frost adds a light tint.")),
             seg("dots", "Shape of a dot", Some("Every dot of every icon. A dot always keeps a gap to its neighbours.")),
             Part::Seg { key: "join", label: "Dots melt into lines", options: JOIN, caption: Some("Dots side by side may become one line, as thick and as round as a dot. Chosen: each icon as suits it. Slots: along rows. Strokes: only long runs. Lines: every run.") },
             seg("icons", "Small icons", Some("In dots like the application icons, or drawn as lines.")),
@@ -4680,7 +4680,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(segs.contains(&("topEdge", "The top edge", &["glass", "frost"][..])));
+        assert!(segs.contains(&("topEdge", "The top edge", &["free", "glass", "frost"][..])));
         assert!(segs.contains(&("join", "Dots melt into lines", &["dots", "chosen", "slots", "strokes", "lines"][..])));
         assert!(!segs.iter().any(|(key, ..)| *key == "accentKey"));
     }
@@ -4737,7 +4737,7 @@ mod tests {
         menu.open("time");
         let (_, max_time) = menu.range(&st);
         menu.stack.last_mut().unwrap().1 = max_time;
-        assert!(matches!(menu.hit(&st, 180.0, 1122.0 / fp::SCALE), Some((_, _, Act::City(16)))));
+        assert!(matches!(menu.hit(&st, 180.0, 1122.0 / fp::SCALE), Some((_, _, Act::City(i))) if i == CITIES.len() - 4));
     }
 
     #[test]
