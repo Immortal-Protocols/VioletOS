@@ -1,6 +1,7 @@
 //! Developer trial, entered before any Mac relay, microphone or speaker starts.
 //! Nothing here changes the phone's existing Mac pairing or forwards a queued request.
 mod auth;
+mod history;
 mod projects;
 mod responses;
 use std::{
@@ -45,7 +46,7 @@ enum Busy {
 
 enum Action {
     Open(String, String),
-    Install(projects::Project),
+    Install(projects::InstallPlan),
 }
 struct Page {
     account: Option<String>,
@@ -279,7 +280,15 @@ impl Page {
         if let Some(action) = &self.action {
             let label = match action {
                 Action::Open(_, title) => format!("Open {title}"),
-                Action::Install(p) => format!("Install {}", p.title),
+                Action::Install(p) => format!(
+                    "{} {}",
+                    if p.restored.is_some() {
+                        "Restore"
+                    } else {
+                        "Install"
+                    },
+                    p.project.title
+                ),
             };
             button(c, f, ACTION, &label, true);
             button(c, f, CANCEL, "Cancel", false);
@@ -354,6 +363,29 @@ impl Page {
             let _ = tx.send(Update::Reply(r, model));
         });
     }
+    fn offer(&mut self, plan: Result<projects::InstallPlan>) {
+        match plan {
+            Ok(p) => {
+                let text = if p.restored.is_some() {
+                    format!(
+                        "Restore {}? Its saved data will stay on this phone.",
+                        p.project.title
+                    )
+                } else {
+                    format!(
+                        "{} is ready. Tap Install to put it on this phone.",
+                        p.project.title
+                    )
+                };
+                self.lines.push((false, text));
+                self.action = Some(Action::Install(p));
+            }
+            Err(e) => {
+                self.notice = e;
+                self.retry = true;
+            }
+        }
+    }
     fn update(&mut self, event: Update) {
         match event {
             Update::Delta(s) => {
@@ -381,12 +413,9 @@ impl Page {
                             .into(),
                         ));
                     }
-                    Ok(responses::Reply::Project(p)) => {
-                        self.lines.push((
-                            false,
-                            format!("{} is ready. Tap Install to put it on this phone.", p.title),
-                        ));
-                        self.action = Some(Action::Install(p));
+                    Ok(responses::Reply::Project(p)) => self.offer(projects::prepare(p)),
+                    Ok(responses::Reply::Restore(name, revision)) => {
+                        self.offer(projects::prepare_restore(&name, &revision))
                     }
                     Ok(responses::Reply::Read { .. }) => {
                         self.notice = "Tool request did not complete.";
@@ -411,6 +440,7 @@ impl Page {
                 self.notice = "";
                 let message = match r {
                     Ok(()) => format!("Installed {title} ({name}) on this phone."),
+                    Err(e) if e.starts_with("App installed;") => e,
                     Err(e) => format!("Couldn’t install {title}: {e}"),
                 };
                 self.lines.push((false, message));
@@ -579,7 +609,8 @@ pub fn run(screen: &mut Screen, ui: &device::Events, f: &Fonts, paired: bool) {
                         let updates = tx.clone();
                         std::thread::spawn(move || {
                             let r = projects::install(&p);
-                            let _ = updates.send(Update::Installed(r, p.name, p.title));
+                            let _ =
+                                updates.send(Update::Installed(r, p.project.name, p.project.title));
                         });
                     }
                 }

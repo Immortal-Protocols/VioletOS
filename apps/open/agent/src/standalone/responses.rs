@@ -9,6 +9,7 @@ pub enum Reply {
     Text(String),
     Open(String),
     Project(projects::Project),
+    Restore(String, String),
     Read {
         output: Vec<Value>,
         results: Vec<Value>,
@@ -42,7 +43,7 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         .collect();
     let mut v = json!({"model":model,"store":false,"stream":true,"input":input,
         "instructions":"You are Violet, a concise text assistant on a Violet phone. You can suggest opening an app when explicitly asked. The phone asks the user first. Never claim a device action has succeeded. You cannot use a Mac, build apps or access personal files."});
-    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Rust/C compilation and voice transcription are unavailable in this trial.");
+    v["instructions"] = json!("You are Violet on a VioletOS phone. Answer concisely. Use live web search when useful. Inspect phone project source and create or edit Python apps using the shipped API. Read python_api before creating an app. Use list_projects and read_project before changing an existing app. prepare_python_app prepares an Install card for the user to tap. Reuse a project's name when editing it. Never claim installation or launch succeeded without a local result. Use list_project_history to see saved Git versions. Use prepare_project_restore with a listed full revision to request an exact version restore; the user approves the Restore card. Do not imitate an exact restore by rewriting source. Rust/C compilation and voice transcription are unavailable in this trial.");
     let no_args =
         json!({"type":"object","properties":{},"required":[],"additionalProperties":false});
     let named = json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false});
@@ -50,6 +51,8 @@ fn request(model: &str, lines: &[(bool, String)]) -> Value {
         {"type":"web_search"},
         {"type":"namespace","name":"violet","description":"VioletOS phone tools. Installation and opening require a tap on the phone.","tools":[
             {"type":"function","name":"list_apps","description":"List installed app names and titles.","strict":true,"parameters":no_args},
+            {"type":"function","name":"list_project_history","description":"List Git versions of a phone-owned installed project, newest first. Returns full revision IDs.","strict":true,"parameters":named},
+            {"type":"function","name":"prepare_project_restore","description":"Prepare exact historical source, title and permissions for user approval. Saved app data is retained. Use a full revision returned by list_project_history.","strict":true,"parameters":{"type":"object","properties":{"name":{"type":"string"},"revision":{"type":"string"}},"required":["name","revision"],"additionalProperties":false}},
             {"type":"function","name":"list_projects","description":"List source projects created on this phone.","strict":true,"parameters":no_args},
             {"type":"function","name":"read_project","description":"Read exact Python source for a phone-owned project.","strict":true,"parameters":named},
             {"type":"function","name":"python_api","description":"Read the shipped Violet Python API and examples.","strict":true,"parameters":no_args},
@@ -85,6 +88,14 @@ fn completed(response: &Value, partial: String) -> Result<Reply> {
                         action = Some(Reply::Project(projects::Project::from_args(&args)?));
                         continue;
                     }
+                    "prepare_project_restore" if action.is_none() => {
+                        action = Some(Reply::Restore(
+                            auth::field(&args, "name")?.into(),
+                            auth::field(&args, "revision")?.into(),
+                        ));
+                        continue;
+                    }
+                    "list_project_history" => projects::list_history(auth::field(&args, "name")?),
                     "list_projects" => projects::list(),
                     "list_apps" => {
                         json!({"apps":std::fs::read_to_string("/apps/.home").unwrap_or_default()})
@@ -410,5 +421,17 @@ mod tests {
         let p = json!({"type":"function_call","namespace":"violet","name":"prepare_python_app","call_id":"p1","arguments":json!({"name":"qaorbit","title":"Counter","source":"#!/bin/python3\nimport violet\n","capabilities":[]}).to_string()});
         let s = events(&[p], Some(json!({"status":"completed","output":[]})));
         assert!(matches!(stream(s.as_bytes(),|_|{}),Ok(Reply::Project(p)) if p.name=="qaorbit"));
+    }
+    #[test]
+    fn restore_remains_an_approval_intent() {
+        let revision = "a".repeat(40);
+        let i = json!({"type":"function_call","namespace":"violet","name":"prepare_project_restore","call_id":"restore1","arguments":json!({"name":"counter","revision":revision}).to_string()});
+        let s = events(
+            &[i.clone(), i],
+            Some(json!({"status":"completed","output":[]})),
+        );
+        assert!(
+            matches!(stream(s.as_bytes(),|_|{}),Ok(Reply::Restore(name,id)) if name=="counter" && id==revision)
+        );
     }
 }

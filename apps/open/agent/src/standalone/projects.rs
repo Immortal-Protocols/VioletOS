@@ -68,6 +68,74 @@ impl Project {
         )
     }
 }
+#[derive(Clone, Debug)]
+pub struct InstallPlan {
+    pub project: Project,
+    pub restored: Option<String>,
+    expected: Option<String>,
+    head: Option<String>,
+}
+fn fingerprint(p: &Project) -> String {
+    secure::hex(&secure::sha256(&[p.value().to_string().as_bytes()]))
+}
+fn repo(name: &str) -> Result<PathBuf> {
+    if !valid_name(name) {
+        return Err("Invalid project name.");
+    }
+    Ok(Path::new(ROOT).join("history").join(format!("{name}.git")))
+}
+fn current(name: &str) -> Result<Option<Project>> {
+    let catalog = fs::read_to_string("/apps/.home").map_err(|_| "Couldn’t read installed apps.")?;
+    if !catalog.lines().any(|l| l.split('\t').next() == Some(name)) {
+        return Ok(None);
+    }
+    Project::from_args(&read(name))
+        .map(Some)
+        .map_err(|_| "Installed source differs. Keep the original app intact.")
+}
+pub fn prepare(p: Project) -> Result<InstallPlan> {
+    let old = current(&p.name)?;
+    Ok(InstallPlan {
+        head: super::history::head(&repo(&p.name)?)?,
+        expected: old.as_ref().map(fingerprint),
+        project: p,
+        restored: None,
+    })
+}
+pub fn list_history(name: &str) -> Value {
+    let result = (|| -> Result<Value> {
+        current(name)?.ok_or("No matching phone-owned installed project.")?;
+        super::history::versions(&repo(name)?, name)
+    })();
+    match result {
+        Ok(v) => json!({"versions":v}),
+        Err(e) => json!({"error":e}),
+    }
+}
+pub fn prepare_restore(name: &str, revision: &str) -> Result<InstallPlan> {
+    let versions = list_history(name);
+    if !versions["versions"]
+        .as_array()
+        .is_some_and(|v| v.iter().any(|v| v["revision"] == revision))
+    {
+        return Err("Choose a listed history version for this project.");
+    }
+    let p = super::history::load(&repo(name)?, revision)?;
+    if p.name != name {
+        return Err("History project identity differs.");
+    }
+    let mut plan = prepare(p)?;
+    plan.restored = Some(revision.into());
+    Ok(plan)
+}
+impl InstallPlan {
+    fn validate(&self, current: Option<&Project>, head: Option<&str>) -> Result<()> {
+        if current.map(fingerprint) != self.expected || head != self.head.as_deref() {
+            return Err("Project changed. Prepare the install or restore again.");
+        }
+        Ok(())
+    }
+}
 fn valid_name(name: &str) -> bool {
     crate::secure_name(name)
         && name.len() <= 12
@@ -164,7 +232,11 @@ fn save_at(root: &Path, p: &Project) -> Result<()> {
     fs::rename(staged, dest).map_err(|_| "Couldn’t save app source.")
 }
 /// The UI calls this only after its Install button is pressed.
-pub fn install(p: &Project) -> std::result::Result<(), String> {
+pub fn install(plan: &InstallPlan) -> std::result::Result<(), String> {
+    let p = &plan.project;
+    let old = current(&p.name)?;
+    let repo = repo(&p.name)?;
+    plan.validate(old.as_ref(), super::history::head(&repo)?.as_deref())?;
     if !Path::new("/bin/python3").exists() {
         return Err("Python isn’t installed on this phone.".into());
     }
@@ -205,8 +277,23 @@ pub fn install(p: &Project) -> std::result::Result<(), String> {
     transfer
         .finish(Instant::now(), &mut backend)
         .map_err(|(_, e)| e)?;
+    if fs::read(format!("/apps/{}/main.py", p.name))
+        .map_err(|_| "Couldn’t verify installed source.")?
+        != p.source.as_bytes()
+    {
+        return Err("Installed source verification failed.".into());
+    }
     fs::rename(path(&pending, &p.name)?, path(Path::new(ROOT), &p.name)?)
-        .map_err(|_| "App installed; source is preserved in pending recovery.".into())
+        .map_err(|_| "App installed; source is preserved in pending recovery.")?;
+    super::history::record(
+        &repo,
+        old.as_ref(),
+        p,
+        plan.head.as_deref(),
+        plan.restored.as_deref(),
+    )
+    .map_err(|_| "App installed; Git history could not be saved. Keep the source and retry.")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -265,5 +352,23 @@ mod tests {
         );
         assert_eq!(fs::read(&pairing).unwrap(), b"paired test device");
         fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
+    fn approval_binds_exact_project_metadata_and_history() {
+        let a = project("counter");
+        let plan = InstallPlan {
+            project: a.clone(),
+            restored: Some("a".repeat(40)),
+            expected: Some(fingerprint(&a)),
+            head: Some("b".repeat(40)),
+        };
+        assert!(plan.validate(Some(&a), Some(&"b".repeat(40))).is_ok());
+        let mut changed = a.clone();
+        changed.title = "changed".into();
+        assert!(plan
+            .validate(Some(&changed), Some(&"b".repeat(40)))
+            .is_err());
+        assert!(plan.validate(Some(&a), Some(&"c".repeat(40))).is_err());
+        assert!(plan.validate(None, Some(&"b".repeat(40))).is_err());
     }
 }

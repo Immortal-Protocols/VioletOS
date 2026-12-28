@@ -4,12 +4,13 @@ This developer branch starts from current main and restores the previous direct-
 
 | Capability | Current implementation | What remains |
 | --- | --- | --- |
-| ChatGPT login | Pinned separate browser, PKCE, verified ID token and rotating credentials | Real user consent and first inference |
+| ChatGPT login | Pinned browser and account connection verified on the SGL3 phone | First-use browser provisioning and broader account qualification |
 | Text conversation | Streamed Responses with recent conversation context | Durable conversation history and account picker |
-| Web search | Built-in search offered with the model's tools | Live verification after sign-in |
-| Create an app | Model reads the real Python API and prepares source | Live model request after sign-in |
-| Edit an app | Read saved source and update the same package | Live repeated edits and user data check |
-| Install | Shared verified VBDL disk installer after tapping Install | Emulator and hardware installation checks |
+| Web search | Sourced answers returned through signed-in phone chat | Independent result accuracy and search-event telemetry |
+| Create an app | Signed-in phone chat created and installed Orbit Counter | Broader app and dependency coverage |
+| Edit an app | Repeated same-package edits and saved count verified on SGL3 | Broader app coverage |
+| Install | Approved disk-backed bundle installation verified on SGL3 | Broader failure and recovery qualification |
+| Project history | Local Git objects store exact Python source and project metadata after verified install; listing and approved restore available | Broader projects, interruptions and recovery qualification |
 | Original protection | Only matching phone-owned installed source can be replaced | Store source import and private fork setup |
 | Native games | Existing apps run; isolated native C and Rust compilation probes passed | Integrate compilers, platform SDK, dependencies and build/install tools |
 | Voice input | Prior Whisper Tiny/Base emulator probes exist | Microphone, model packaging and dictation integration |
@@ -48,3 +49,13 @@ All 487 active host suites and the 12 direct-client tests passed, and the 32-bit
 Separate manual probes now demonstrate actual source compilation inside Violet's AArch64 emulator. Native TinyCC compiled C, and official native Rust 1.98.0 compiled a `no_std` Rust program. TinyCC linked both guest-generated outputs. Their exact exported ELF bytes were checked against guest SHA-256 values, packaged without recompiling, installed normally and executed with the expected exit status 37. The Rust program also printed `RUST-GUEST-EXECUTION-OK`. Python's compile/execute control passed.
 
 No OS policies were changed: `/data` execution stayed denied. Rust's temporary output had to be placed inside the app's existing data directory. These are feasibility results, not full Mac build parity: Cargo, the full Rust standard library, the Violet SDK, large games and physical handset compilation remain untested. The Mac test harness still packages and installs the exact guest-produced outputs. See [compiler probe results](compiler-probes/README.md).
+
+## Signed-in SGL3 follow-up
+
+The real phone connected to the user's own ChatGPT account and created a disposable Python counter through chat. Installation, Home launch, touches, source readback in a fresh chat and repeated in-place edits worked. Count persisted while the same package changed its button behavior and appearance. Sourced web answers and follow-up context also worked. No Mac companion or desktop app packaging was used for that workflow.
+
+The direct response parser had ignored completed tool calls delivered through output_item.done when terminal output was empty. This was confirmed with metadata-only diagnostics, fixed and retested. Source storage moved to the Agent-owned sibling /data/agent.projects, preserving the pairing file. Diagnostic logging was removed from the test image.
+
+Local Git history uses the existing SHA-1 and compression libraries to write standard bare Git objects. Host tests verify desktop Git fsck/show interoperability, exact source and metadata recovery, parentage, stale/locked references and corruption handling. Restore preparation is separate from installation and requires a Restore tap. It validates the current project digest and history head before replacing the same package. Saved app data is excluded from history. Native build tools and Git network operations remain outside the direct chat tool set.
+
+On SGL3, a confirmed update recorded the existing counter baseline and edited version as real Git commits. Both survived a temporary reboot with sign-in preserved. Canceling Restore recorded no version. Approving Restore reinstated the original exact source and title while keeping count six. A second temporary reboot retained all three commits, with matching original/restored source hashes. Home reopened the same package at six, and its restored Add One button produced seven. All 262 Agent host tests passed, with two existing tests ignored. These results cover the disposable single-file Python counter.
