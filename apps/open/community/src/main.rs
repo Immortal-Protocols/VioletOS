@@ -13,15 +13,18 @@
 //!   the deck       one key, Contributors (a list of everyone, the most contributions first);
 //!                  the agent's key is gone (round 27)
 //!
-//! The list's page comes from the right and goes back on the one movement of round 27
-//! (`spring::Glide`); its window is cut by its round corners and nothing else.
+//! The list's page comes from the right and goes back there by its key, or with a finger from
+//! anywhere on it, as every page on the phone does (violet's shop/pages.rs); its window is cut by
+//! its round corners and nothing else.
 //!
 //! The people are the project's own (people.rs: a snapshot of its log, built in).
 mod globe;
 mod people;
+mod studio;
 
+use std::hash::{Hash, Hasher};
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use globe::{Ball, Mark, Turn};
 use people::Person;
@@ -29,22 +32,19 @@ use violet::{
     device,
     faceplate::{
         self as fp,
-        interactions::push,
         parts::{self, Tone},
         scroll::Scroller,
-        spring::{self as springs, Glide},
         tokens::{device::HANDSET, gesture, layout, press, size, space},
         Style, Typography,
     },
-    Canvas, Color, Screen,
+    shop::pages::{Pages, Swipe},
+    Canvas, Screen,
 };
 
 const W: f32 = parts::W;
 const H: f32 = parts::H;
 /// The finger turns the globe once it has moved this far (`drag(…, { slop: 3 })`).
 const GLOBE_SLOP: f32 = 3.0;
-/// How many of the finger's last samples are kept for its speed.
-const TRAIL: usize = 16;
 /// The globe's turning is sampled no more often than this (s) for the hand's speed, and a
 /// hand still for longer than this (s) before it lifts throws nothing (`onMove`, `onEnd`).
 const SPIN_SAMPLE: f32 = 0.004;
@@ -75,6 +75,9 @@ fn line_top() -> f32 {
 /// The globe's room: as wide as the boxes, everything between the fine print and the line, a
 /// seam from each.
 fn globe_room() -> (f32, f32, f32, f32) {
+    if studio::on() {
+        return studio::globe_room();
+    }
     let top = now_top() + fp::t().fine.line + layout::SEAM;
     (layout::MARGIN, top, parts::FULL, line_top() - layout::SEAM - top)
 }
@@ -104,6 +107,9 @@ fn row_h() -> f32 {
 
 /// How far the list scrolls at most, for `count` people.
 fn most_scroll(f: &Typography, count: usize) -> f32 {
+    if studio::on() {
+        return studio::most_scroll(count);
+    }
     let (top, foot) = window();
     let content = parts::group_label_height(f, "0 people", parts::FULL) + count as f32 * (row_h() + layout::SEAM) - layout::SEAM + space::S24;
     (content - (foot - top)).max(0.0)
@@ -126,8 +132,6 @@ enum Target {
     Globe,
     Contributors,
     Back,
-    /// The strip at the list page's left edge: it draws the page back (os/pane.js, the grip).
-    Grip,
     List,
     None,
 }
@@ -142,9 +146,6 @@ struct Down {
     /// How the globe stood when its drag began.
     turn: Turn,
     moved: bool,
-    /// The finger's last samples across (x, µs), the newest at `next - 1`, for the grip's speed.
-    trail: [(f32, u64); TRAIL],
-    next: usize,
     /// The globe's turning under the finger: the yaw and the time (µs) of the last sample,
     /// and the speed (rad a second), each new sample weighing half.
     spun: (f32, u64, f32),
@@ -152,7 +153,7 @@ struct Down {
 
 impl Down {
     fn at(target: Target, x: f32, y: f32, turn: Turn, t_us: u64) -> Self {
-        Down { target, x, y, turn, moved: false, trail: [(x, t_us); TRAIL], next: 1, spun: (turn.yaw, t_us, 0.0) }
+        Down { target, x, y, turn, moved: false, spun: (turn.yaw, t_us, 0.0) }
     }
 
     /// The globe stands turned to `yaw` at `t_us`: the hand's speed is read again.
@@ -172,26 +173,6 @@ impl Down {
             speed.clamp(-globe::THROWN_MOST, globe::THROWN_MOST)
         } else {
             globe::SPIN
-        }
-    }
-
-    /// A new sample of the finger across.
-    fn sample(&mut self, x: f32, t_us: u64) {
-        self.trail[self.next % TRAIL] = (x, t_us);
-        self.next += 1;
-    }
-
-    /// The speed across (px a second) when the finger lifts at `x` at `t_us`: from the oldest
-    /// sample within the gesture's velocity window; none if the finger had stopped before it.
-    fn speed(&self, x: f32, t_us: u64) -> f32 {
-        let window = (gesture::VELOCITY_WINDOW * 1000.0) as u64;
-        let oldest = (0..self.next.min(TRAIL))
-            .map(|k| self.trail[(self.next - 1 - k) % TRAIL])
-            .take_while(|&(_, t)| t_us.saturating_sub(t) <= window)
-            .last();
-        match oldest {
-            Some((x0, t0)) if t_us > t0 => (x - x0) / ((t_us - t0) as f32 / 1e6),
-            _ => 0.0,
         }
     }
 }
@@ -235,6 +216,8 @@ struct Community {
     ticked: Instant,
     /// For the pictures of the reference's scenes: the clock held at one moment.
     held: Option<f32>,
+    /// In Studio how a key stands under the finger, and comes back after it.
+    fades: parts::Fading<Target>,
 }
 
 impl Community {
@@ -251,7 +234,7 @@ impl Community {
         if let Some(t) = held {
             turn.yaw += globe::SPIN * t;
         }
-        Self { people, marks, owner, turn, speed: globe::SPIN, primed: false, chosen: None, page: Page::Globe, scroll: Scroller::new(1.0, 0.0), down: None, pressed: Target::None, t: held.unwrap_or(0.0), ticked: Instant::now(), held }
+        Self { people, marks, owner, turn, speed: globe::SPIN, primed: false, chosen: None, page: Page::Globe, scroll: Scroller::new(1.0, 0.0), down: None, pressed: Target::None, t: held.unwrap_or(0.0), ticked: Instant::now(), held, fades: parts::Fading::default() }
     }
 
     fn at_work(&self, now: i64) -> usize {
@@ -259,6 +242,9 @@ impl Community {
     }
 
     fn words(&self, now: i64) -> Words {
+        if studio::on() {
+            return self.s_words(now);
+        }
         let shown = self.chosen.or_else(|| people::latest(&self.people));
         let now_line = format!("contributors · {} at work now", self.at_work(now));
         match shown.map(|i| &self.people[i]) {
@@ -270,8 +256,9 @@ impl Community {
     /// The globe moves on: it turns by itself unless a finger holds it, at the speed a hand
     /// left it falling back to its own.
     fn tick(&mut self, now_unix: i64) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.ticked).as_secs_f32().min(0.05);
+        // (to the instant of the picture that is drawn)
+        let now = violet::frame::time();
+        let dt = now.saturating_duration_since(self.ticked).as_secs_f32().min(0.05);
         self.ticked = now;
         if self.held.is_none() {
             self.t += dt;
@@ -298,12 +285,14 @@ impl Community {
     }
 
     fn hit(&self, x: f32, y: f32) -> Target {
+        if studio::on() {
+            return self.s_hit(x, y);
+        }
         match self.page {
             Page::Globe if inside(contributors_key(), x, y) => Target::Contributors,
             Page::Globe if inside(globe_room(), x, y) => Target::Globe,
             Page::Globe => Target::None,
             Page::List if parts::back_hit(x, y) => Target::Back,
-            Page::List if x < space::S20 => Target::Grip,
             Page::List if y >= window().0 => Target::List,
             Page::List => Target::None,
         }
@@ -338,13 +327,16 @@ impl Community {
         let clip = cv.clip();
         cv.set_clip(clip.intersect(fp::bounds(x, y, w, h)));
         // nothing is drawn beyond the ball: the room round it is the ground
-        cv.fill(cv.clip(), fp::g().chassis);
+        cv.fill(cv.clip(), if studio::on() { fp::studio::GROUND } else { fp::g().chassis });
         let chosen = self.chosen.and_then(|p| self.owner.iter().position(|&o| o == p));
         globe::draw(cv, ball(), self.turn, &self.marks, chosen, self.t);
         cv.set_clip(clip);
     }
 
     fn draw_main(&self, cv: &mut Canvas, f: &Typography, words: &Words) {
+        if studio::on() {
+            return self.s_main(cv, f, words);
+        }
         let (g, bx, t) = (fp::g(), fp::b(), fp::t());
         parts::ground(cv);
         parts::title(cv, f, "Community", false);
@@ -374,12 +366,16 @@ impl Community {
     }
 
     fn draw_list(&self, cv: &mut Canvas, f: &Typography, now: i64) {
+        if studio::on() {
+            return self.s_list(cv, f, now);
+        }
         let (g, bx, t) = (fp::g(), fp::b(), fp::t());
+        // (at the list's offset on whole device pixels, its words moved with it)
+        let scroll = fp::snap(self.scroll.offset());
         parts::ground(cv);
-        parts::back(cv, self.pressed == Target::Back);
+        let was = cv.shift_by(-fp::px(scroll));
         f.label(cv, t.readout_md, "Contributors", layout::INSET, page_title_top(), g.ink_1);
         let (top, foot) = window();
-        let scroll = self.scroll.offset();
         let clip = cv.clip();
         cv.set_clip(clip.intersect(fp::bounds(0.0, top, W, foot - top)));
         let total: u64 = self.people.iter().map(|p| p.n as u64).sum();
@@ -413,9 +409,11 @@ impl Community {
             }
             y += h + layout::SEAM;
         }
+        cv.set_shift_y(was);
         cv.set_clip(clip);
         // the window is cut by its round corners and nothing else (round 27: no blurred edge)
         parts::round_window(cv, 0.0, top, W, foot - top);
+        parts::back(cv, self.pressed == Target::Back);
         fp::home_indicator(cv);
     }
 
@@ -424,21 +422,6 @@ impl Community {
             Page::Globe => self.draw_main(cv, f, words),
             Page::List => self.draw_list(cv, f, now),
         }
-    }
-}
-
-/// A page from the right over what lies under it (os/pane.js): `offset` is how far the page
-/// still is from its place, in device pixels; what lies under gives way by
-/// `interactions.push.under` of its travel.
-fn slide(cv: &mut Canvas, under: &[Color], page: &[Color], offset: i32) {
-    let w = cv.w;
-    let h = cv.px.len() / w;
-    let off = offset.clamp(0, w as i32) as usize;
-    let give = ((w - off) as f32 * push::UNDER).round() as usize;
-    for y in 0..h {
-        let row = y * w;
-        cv.px[row..row + off].copy_from_slice(&under[row + give..row + give + off]);
-        cv.px[row + off..row + w].copy_from_slice(&page[row..row + w - off]);
     }
 }
 
@@ -454,100 +437,137 @@ fn held_seconds() -> Option<f32> {
     None
 }
 
-/// A page on its way: how far the list page still is from its place (device px), on the one
-/// movement of round 27, a picture of the globe's screen and one of the list, and whether a
-/// finger holds it (drawing it back from the left edge).
-struct Sliding {
-    pos: Glide,
-    under: Vec<Color>,
-    page: Vec<Color>,
-    held: bool,
-}
-
-impl Sliding {
-    fn new(pos: Glide, under: Vec<Color>, page: Vec<Color>) -> Self {
-        Sliding { pos, under, page, held: false }
-    }
-
-    /// The page arrives from the right (opening) …
-    fn opening(under: Vec<Color>, page: Vec<Color>, now: Instant) -> Self {
-        let mut pos = Glide::at(violet::W as f32);
-        pos.to(0.0, true, 0.0, now);
-        Sliding::new(pos, under, page)
-    }
-
-    /// … and goes back to the right, what lies under coming out from under it (closing).
-    fn closing(under: Vec<Color>, page: Vec<Color>, now: Instant) -> Self {
-        let mut pos = Glide::at(0.0);
-        pos.to(violet::W as f32, false, 0.0, now);
-        Sliding::new(pos, under, page)
-    }
-}
-
-/// The pictures for a page on its way: the globe's screen under, the list over it.
-fn pictures(app: &Community, fonts: &Typography, now: i64) -> (Vec<Color>, Vec<Color>) {
-    let mut under = Canvas::new(violet::W, violet::H);
-    app.draw_main(&mut under, fonts, &app.words(now));
-    let mut page = Canvas::new(violet::W, violet::H);
-    app.draw_list(&mut page, fonts, now);
-    (under.px.to_vec(), page.px.to_vec())
-}
-
-/// The list page let go where it is (device px from its place) with the finger's speed `v`
-/// (logical px a second): it leaves if where its momentum points is past half the screen
-/// (os/pane.js), closing; else it goes back to its place, opening. Either way on the glide,
-/// shortened by a hand faster than the curve begins. Whether it leaves.
-fn let_go(s: &mut Sliding, v: f32, now: Instant) -> bool {
-    let w = violet::W as f32;
-    let v = v * fp::SCALE;
-    let gone = s.pos.value + springs::project(v, gesture::DECELERATION_FAST) > w * push::DISMISS;
-    s.held = false;
-    s.pos.to(if gone { w } else { 0.0 }, !gone, v, now);
-    gone
-}
-
 /// What the loop keeps besides the application: in front or not, whether everything is to be
-/// drawn again, a page on its way.
+/// drawn again, and the list's page as it comes and goes over the globe's screen. Both are pictures
+/// while it is on its way, and the globe stands still; its screen is drawn under the list while
+/// nothing moves, so that a finger that draws the list back does not wait for it.
 struct Shell {
     active: bool,
     dirty: bool,
-    sliding: Option<Sliding>,
+    pages: Pages<u64>,
+    /// The finger that has the page rested in the last picture of it.
+    rests: bool,
+    /// How often the look may have become another: a picture is as of then.
+    asof: u32,
 }
 
-/// One event from the system or the finger.
-fn handle(app: &mut Community, shell: &mut Shell, event: &violet::Event, fonts: &Typography, now: i64) {
+impl Shell {
+    fn new() -> Self {
+        Shell { active: true, dirty: true, pages: Pages::begin(), rests: false, asof: 0 }
+    }
+    /// The next picture is another: the page goes by itself, or with a finger that has not come to rest.
+    fn wants(&self) -> bool {
+        self.pages.moving() || self.pages.held() && !self.rests
+    }
+
+    /// All that says how the globe's screen looks.
+    fn looks(&self, app: &Community, words: &Words) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&words.now, &words.who, &words.what, &words.number, words.lit, app.chosen, self.asof).hash(&mut h);
+        (app.turn.yaw.to_bits(), app.turn.tilt.to_bits(), app.t.to_bits()).hash(&mut h);
+        h.finish()
+    }
+    /// While nothing moves: a part of the globe's screen, under the list. True: there may be more of it.
+    fn ahead(&mut self, app: &Community, fonts: &Typography, words: &Words) -> bool {
+        app.page == Page::List && self.pages.ahead(self.looks(app, words), |c| app.draw_main(c, fonts, words))
+    }
+
+    /// The list arrives from the right, over what is on the `glass`.
+    fn opens(&mut self, app: &mut Community, fonts: &Typography, glass: &Canvas, now: i64) {
+        app.scroll.set(0.0);
+        app.page = Page::List;
+        self.pages.opens(glass, violet::frame::time(), |c| app.draw_list(c, fonts, now));
+    }
+    /// It is about to go off the globe's screen; nothing on it is pressed (`held`: something was).
+    fn takes(&mut self, app: &mut Community, fonts: &Typography, glass: &Canvas, held: bool, now: i64) {
+        (app.down, app.pressed) = (None, Target::None);
+        app.scroll.cancel(Instant::now());
+        let (app, words) = (&*app, app.words(now));
+        let rest = |c: &mut Canvas| if held { app.draw_list(c, fonts, now) };
+        self.pages.takes(Some(glass), rest, self.looks(app, &words), |c| app.draw_main(c, fonts, &words), violet::frame::time());
+    }
+
+    /// The picture of `at` while the page is on its way, on `cv`. None: it is not.
+    fn picture(&mut self, cv: &mut Canvas, at: Instant) -> Option<f32> {
+        self.pages.comes()?;
+        // (where it went it is drawn once more as it is, and lives on)
+        self.dirty = self.pages.step(at).is_some();
+        self.rests = self.pages.held() && !self.pages.wants(at);
+        self.pages.draw(cv);
+        (!self.dirty).then(|| self.pages.at()).or(Some(0.0))
+    }
+}
+
+/// One event from the system or the finger; `glass`: what is seen now.
+fn handle(app: &mut Community, shell: &mut Shell, event: &violet::Event, fonts: &Typography, glass: &Canvas, now: i64) {
     if event.kind == device::LIFECYCLE {
         if event.focus_gained() {
             shell.active = true;
             fp::refresh();
             app.ticked = Instant::now();
+            shell.asof += 1;
             shell.dirty = true;
         } else if event.value == device::FOCUS_LOST {
             shell.active = false;
         }
         app.down = None;
         app.pressed = Target::None;
-        // a page the finger was drawing back is let go where it is
-        if let Some(s) = shell.sliding.as_mut().filter(|s| s.held) {
-            if let_go(s, 0.0, Instant::now()) {
-                app.page = Page::Globe;
-            }
-        }
+        // (a page the finger was drawing back is in its place)
+        shell.pages.cancel();
+        shell.pages.stop();
         return;
     }
-    // a page on its way takes no touch, except the finger that is drawing it back
-    let held = shell.sliding.as_ref().is_some_and(|s| s.held);
-    if !shell.active || (shell.sliding.is_some() && !held) || (held && event.kind == device::TOUCH_DOWN) {
+    if !shell.active {
         return;
     }
     let (x, y) = (event.x as f32 / fp::SCALE, event.y as f32 / fp::SCALE);
     let stamp = fp::scroll::stamp(event.t_us, Instant::now());
+    // the page itself: caught on its way in, or drawn back from anywhere on it
+    match event.kind {
+        device::TOUCH_DOWN => {
+            app.down = None;
+            shell.rests = false;
+            if shell.pages.down(x, y, stamp, app.page == Page::List) {
+                return;
+            }
+        }
+        device::TOUCH_MOVE => match shell.pages.moved(x, y, stamp) {
+            Swipe::Not => {}
+            Swipe::Begins(at) => {
+                let held = app.pressed != Target::None;
+                shell.takes(app, fonts, glass, held, now);
+                shell.pages.hold(at);
+                return;
+            }
+            Swipe::Goes => {
+                shell.rests = false;
+                return;
+            }
+        },
+        device::TOUCH_UP => {
+            if let Some((leaves, speed)) = shell.pages.up(x, y, stamp) {
+                let at = violet::frame::time();
+                if leaves {
+                    app.page = Page::Globe;
+                    shell.pages.leaves(speed, at);
+                } else {
+                    shell.pages.stays(speed, at);
+                }
+                return;
+            }
+        }
+        _ => return,
+    }
+    // what is on a page that is still on its way takes no touch
+    if shell.pages.on_its_way() {
+        return;
+    }
     match event.kind {
         device::TOUCH_DOWN => {
             let target = app.hit(x, y);
             app.pressed = if matches!(target, Target::Contributors | Target::Back) { target } else { Target::None };
             if target == Target::List {
-                let (top, foot) = window();
+                let (top, foot) = if studio::on() { (0.0, H) } else { window() };
                 app.scroll.resize(foot - top, most_scroll(fonts, app.people.len()));
                 app.scroll.down(y, stamp, Instant::now());
             }
@@ -565,36 +585,10 @@ fn handle(app: &mut Community, shell: &mut Shell, event: &violet::Event, fonts: 
                         shell.dirty |= app.held.is_some();
                     }
                 }
-                Target::Grip => {
-                    // the page follows the finger to the right; to the left of its place it resists
-                    if !down.moved {
-                        if dx.hypot(dy) <= gesture::SLOP {
-                            down.sample(x, stamp);
-                            app.down = Some(down);
-                            return;
-                        }
-                        if dy.abs() > dx.abs() {
-                            // mostly downward or upward: not a drag back
-                            app.down = None;
-                            return;
-                        }
-                        down.moved = true;
-                        down.x += dx.signum() * dx.abs().min(gesture::SLOP);
-                        let (under, page) = pictures(app, fonts, now);
-                        shell.sliding = Some(Sliding { held: true, ..Sliding::new(Glide::at(0.0), under, page) });
-                    }
-                    down.sample(x, stamp);
-                    if let Some(s) = shell.sliding.as_mut() {
-                        let to = (x - down.x) * fp::SCALE;
-                        s.pos.set(if to < 0.0 { springs::rubberband(to, violet::W as f32) } else { to });
-                    }
-                    shell.dirty = true;
-                }
                 Target::List => {
                     if down.moved || dy.abs() > gesture::SLOP {
                         down.moved = true;
                         app.scroll.moved(y, stamp);
-                        shell.dirty = true;
                     } else {
                         app.scroll.sample(y, stamp);
                     }
@@ -608,127 +602,130 @@ fn handle(app: &mut Community, shell: &mut Shell, event: &violet::Event, fonts: 
             }
             app.down = Some(down);
         }
-        device::TOUCH_UP => {
+        _ => {
             let Some(down) = app.down.take() else { return };
             let pressed = std::mem::replace(&mut app.pressed, Target::None);
             match down.target {
                 Target::Globe if !down.moved => app.choose(x, y),
                 // let go, the globe keeps the hand's speed and falls back to its own
                 Target::Globe => app.speed = down.thrown(stamp),
-                Target::Grip if down.moved => {
-                    if let Some(s) = shell.sliding.as_mut() {
-                        if let_go(s, down.speed(x, stamp), Instant::now()) {
-                            app.page = Page::Globe;
-                        }
-                    }
-                }
                 Target::List => app.scroll.up(stamp, Instant::now()),
-                Target::Contributors if pressed == Target::Contributors => {
-                    // the list arrives from the right
-                    app.scroll.set(0.0);
-                    app.page = Page::List;
-                    let (under, page) = pictures(app, fonts, now);
-                    shell.sliding = Some(Sliding::opening(under, page, Instant::now()));
-                }
+                Target::Contributors if pressed == Target::Contributors => shell.opens(app, fonts, glass, now),
                 Target::Back if pressed == Target::Back => {
-                    // and goes back to the right, the globe coming out from under it
-                    let (under, page) = pictures(app, fonts, now);
+                    // back to the right, the globe coming out from under it
+                    shell.takes(app, fonts, glass, true, now);
                     app.page = Page::Globe;
-                    shell.sliding = Some(Sliding::closing(under, page, Instant::now()));
+                    shell.pages.leaves(0.0, violet::frame::time());
                 }
                 _ => {}
             }
             shell.dirty = true;
         }
-        _ => {}
     }
 }
 
 fn main() {
+    // (white in the light, in the tones of the look that is worn; in the dark every grey for the dark's)
+    fp::look::dark_by_exchange();
+    fp::look::by_day();
     let mut screen = Screen::open().expect("display");
     let events = violet::events().expect("input");
     let fonts = Typography::load();
     let mut cv = screen.canvas();
     let mut app = Community::new(people::snapshot(), held_seconds());
-    let mut shell = Shell { active: true, dirty: true, sliding: None };
+    let mut shell = Shell::new();
     let mut shown = Words::default();
     // the words are set again only when what they say can have changed: another second, or
     // another dot touched (they are not made for every frame)
     let mut words = Words::default();
     let mut said: Option<(i64, Option<usize>)> = None;
+    // a picture was said to be due as the loop went to sleep (`due` says "now" once for each)
+    let mut due_now = false;
     // the land is worked out once, before the first frame
     let _ = globe::land();
     println!("community: ready");
     loop {
         let now = violet::time::now_utc();
-        let began = Instant::now();
-        if shell.active {
-            app.tick(now);
-            if said != Some((now, app.chosen)) {
-                words = app.words(now);
-                said = Some((now, app.chosen));
-            }
-            if let Some(s) = shell.sliding.as_mut() {
-                // a page on its way: on its glide, or where the finger holds it
-                if !s.held || shell.dirty {
-                    if !s.held {
-                        s.pos.advance(Instant::now());
-                    }
-                    slide(&mut cv, &s.under, &s.page, s.pos.value.round() as i32);
-                    screen.show_all(&cv);
-                    shell.dirty = false;
-                }
-                if !s.held && !s.pos.moving() {
-                    shell.sliding = None;
-                    shell.dirty = true;
-                }
-            } else if shell.dirty || (app.page == Page::Globe && words != shown) {
-                app.draw_page(&mut cv, &fonts, &words, now);
-                screen.show_all(&cv);
-                shown = words.clone();
-                shell.dirty = false;
-            } else if app.turning() {
-                // the globe alone moves: only its room is drawn and shown
-                app.draw_globe(&mut cv);
-                let (x, y, w, h) = globe_room();
-                screen.show(&cv, fp::bounds(x, y, w, h));
-            } else if app.scroll.moving() {
-                app.scroll.step(Instant::now());
-                app.draw_list(&mut cv, &fonts, now);
-                screen.show_all(&cv);
-            }
+        if shell.active && said != Some((now, app.chosen)) {
+            words = app.words(now);
+            said = Some((now, app.chosen));
         }
-        let moving = shell.active && (app.turning() || shell.sliding.as_ref().is_some_and(|s| !s.held) || app.scroll.moving());
-        let event = if moving {
-            // one frame a period of the panel: the shared rhythm, and never sooner than a period
-            // after this frame began (where nothing paces the frames, as on the Mac host)
-            let wait = violet::frame::due().max(violet::frame::PERIOD.saturating_sub(began.elapsed()));
-            match events.recv_timeout(wait) {
+        // a picture is drawn when one is due, on the panel's grid, however many touches came since the last
+        let going = shell.pages.on_its_way();
+        // (a key that comes back after a finger)
+        shell.dirty |= !going && app.fades.moving();
+        let moves = shell.wants() || !going && (app.turning() || app.scroll.moving());
+        let wants = shell.active && (shell.dirty || moves || !going && app.page == Page::Globe && words != shown);
+        let early = if wants && !std::mem::take(&mut due_now) { violet::frame::due() } else { Duration::ZERO };
+        let mut more = false;
+        if wants && early.is_zero() {
+            let at = violet::frame::time();
+            if shell.picture(&mut cv, at).is_some() {
+                // (the globe stands still meanwhile)
+                app.ticked = at;
+                screen.show_all(&cv);
+            } else {
+                app.tick(now);
+                let scrolls = app.scroll.moving();
+                if scrolls {
+                    app.scroll.step(at);
+                }
+                if shell.dirty || scrolls || (app.page == Page::Globe && words != shown) {
+                    app.draw_page(&mut cv, &fonts, &words, now);
+                    screen.show_all(&cv);
+                    shown = words.clone();
+                    shell.dirty = false;
+                } else {
+                    // the globe alone moves: only its room is drawn and shown
+                    app.draw_globe(&mut cv);
+                    let (x, y, w, h) = globe_room();
+                    screen.show(&cv, fp::bounds(x, y, w, h));
+                }
+            }
+        } else if shell.active && !wants {
+            // (the globe's screen is drawn under the list, a part a turn, while nothing moves)
+            more = shell.ahead(&app, &fonts, &words);
+        }
+        let going = shell.pages.on_its_way();
+        let wait = if !shell.active {
+            None
+        } else if !early.is_zero() {
+            Some(early)
+        } else if shell.dirty || shell.wants() || !going && (app.turning() || app.scroll.moving() || app.fades.moving()) {
+            let due = violet::frame::due();
+            due_now = due.is_zero();
+            Some(due)
+        } else {
+            more.then_some(Duration::ZERO)
+        };
+        let event = match wait {
+            Some(wait) => match events.recv_timeout(wait) {
                 Ok(e) => e,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,
+            },
+            None => {
+                let Ok(e) = events.recv() else { return };
+                e
             }
-        } else {
-            let Ok(e) = events.recv() else { return };
-            e
         };
         // everything that has come is handled before the next frame: a finger's many moves in
         // one period draw one frame
-        handle(&mut app, &mut shell, &event, &fonts, now);
+        handle(&mut app, &mut shell, &event, &fonts, &cv, now);
         while let Ok(more) = events.try_recv() {
-            handle(&mut app, &mut shell, &more, &fonts, now);
+            handle(&mut app, &mut shell, &more, &fonts, &cv, now);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard};
     use violet::faceplate::look::{settings_from, wear};
 
     static LOOK: Mutex<()> = Mutex::new(());
-    fn dressed(pairs: &[(&str, &str)]) -> MutexGuard<'static, ()> {
+    pub(crate) fn dressed(pairs: &[(&str, &str)]) -> MutexGuard<'static, ()> {
         let guard = LOOK.lock().unwrap_or_else(|e| e.into_inner());
         wear(settings_from(pairs));
         guard
@@ -840,117 +837,107 @@ mod tests {
         violet::Event { t_us, kind, code: 0, x: (x * fp::SCALE) as i32, y: (y * fp::SCALE) as i32, value: 0 }
     }
 
+    /// Community with its list open, as its loop runs it (violet::faceplate::swiped).
+    struct Runs {
+        app: Community,
+        shell: Shell,
+        fonts: Typography,
+        cv: Canvas,
+    }
+    const NOW: i64 = 1_796_300_000;
+    impl Runs {
+        fn new() -> Runs {
+            let people = (0..40).map(|i| someone("a contributor", 40 - i, NOW - 3600 * i64::from(i), (i % 5 == 0).then_some(("Berlin", 52.52, 13.4 + f64::from(i))))).collect();
+            let mut p = Runs { app: Community::new(people, None), shell: Shell::new(), fonts: Typography::load(), cv: Canvas::new(violet::W, violet::H) };
+            p.app.tick(NOW);
+            p.app.page = Page::List;
+            p.app.draw_list(&mut p.cv, &p.fonts, NOW);
+            p.shell.dirty = false;
+            let words = p.app.words(NOW);
+            while p.shell.ahead(&p.app, &p.fonts, &words) {}
+            p
+        }
+    }
+    impl fp::swiped::Page for Runs {
+        fn touch(&mut self, kind: u16, x: i32, y: i32, t_us: u64, _: Instant) {
+            handle(&mut self.app, &mut self.shell, &violet::Event { t_us, kind, code: 0, x, y, value: 0 }, &self.fonts, &self.cv, NOW);
+        }
+        fn picture(&mut self, at: Instant) -> Option<f32> {
+            let there = self.shell.picture(&mut self.cv, at);
+            if there.is_none() {
+                self.app.scroll.step(at);
+                self.app.draw_page(&mut self.cv, &self.fonts, &self.app.words(NOW), NOW);
+                self.shell.dirty = false;
+            }
+            there.filter(|_| !self.shell.dirty)
+        }
+        fn wants(&self) -> bool {
+            self.shell.dirty || self.shell.wants() || self.app.scroll.moving()
+        }
+        fn glass(&self) -> &Canvas {
+            &self.cv
+        }
+        fn whole(&mut self) -> Canvas {
+            let mut c = Canvas::new(violet::W, violet::H);
+            self.app.draw_page(&mut c, &self.fonts, &self.app.words(NOW), NOW);
+            c
+        }
+    }
+
+    /// 27 December: the list's page goes with the finger as even as the pictures come, from anywhere on it, rests where it rests, goes on as it went when it is let go, is gone soon, and nothing
+    /// of it is seen after that; a finger that goes up or down scrolls. (SWIPES=DIR: as pictures.)
     #[test]
-    fn the_list_is_drawn_back_from_its_left_edge_and_leaves_past_half_the_screen() {
+    fn the_list_goes_back_with_the_finger_from_anywhere_on_it() {
+        for (look, more) in [("phone", fp::look::PHONE_BASE), ("faceplate", &[])] {
+            let _look = dressed(more);
+            fp::swiped::goes_back(Runs::new, &format!("community-{look}"), 6.0, 420.0);
+            fp::swiped::comes_back(Runs::new, &format!("community-{look}-stays"), 150.0, 420.0);
+            fp::swiped::from_anywhere(Runs::new, &format!("community-{look}"), &[(6.0, 420.0), (100.0, 120.0), (150.0, 330.0), (200.0, 700.0)]);
+        }
         let _look = dressed(&[]);
-        let f = Typography::load();
-        let now = 1_796_300_000;
-        let mut app = Community::new(vec![someone("a", 9, now - 3600, None)], Some(0.0));
-        app.page = Page::List;
-        // the strip at the left edge is the grip; the back key keeps its place over it
-        assert_eq!(app.hit(10.0, 400.0), Target::Grip);
-        assert_eq!(app.hit(20.0, 400.0), Target::List);
-        assert_eq!(app.hit(parts::BACK.0 + 2.0, parts::BACK.1 + 2.0), Target::Back);
-        let mut shell = Shell { active: true, dirty: false, sliding: None };
-        // a short, slow drag: the page follows and comes back
-        handle(&mut app, &mut shell, &touch(device::TOUCH_DOWN, 10.0, 400.0, 1_000_000), &f, now);
-        handle(&mut app, &mut shell, &touch(device::TOUCH_MOVE, 40.0, 401.0, 1_100_000), &f, now);
-        handle(&mut app, &mut shell, &touch(device::TOUCH_MOVE, 80.0, 401.0, 1_200_000), &f, now);
-        let s = shell.sliding.as_ref().expect("the page follows the finger");
-        assert!(s.held && (s.pos.value - (80.0 - 10.0 - gesture::SLOP) * fp::SCALE).abs() < 1e-3);
-        handle(&mut app, &mut shell, &touch(device::TOUCH_UP, 80.0, 401.0, 1_400_000), &f, now);
-        let s = shell.sliding.as_ref().unwrap();
-        assert!(!s.held && s.pos.target == 0.0 && s.pos.moving() && app.page == Page::List);
-        // a drag past half the screen: it leaves, and the globe's screen is there again
-        shell.sliding = None;
-        handle(&mut app, &mut shell, &touch(device::TOUCH_DOWN, 10.0, 400.0, 2_000_000), &f, now);
-        handle(&mut app, &mut shell, &touch(device::TOUCH_MOVE, 120.0, 400.0, 2_100_000), &f, now);
-        handle(&mut app, &mut shell, &touch(device::TOUCH_MOVE, 260.0, 400.0, 2_200_000), &f, now);
-        handle(&mut app, &mut shell, &touch(device::TOUCH_UP, 262.0, 400.0, 2_216_000), &f, now);
-        let s = shell.sliding.as_ref().unwrap();
-        assert!(s.pos.target == violet::W as f32 && app.page == Page::Globe);
-        // drawn mostly downward it is not a drag back
-        shell.sliding = None;
-        app.page = Page::List;
-        handle(&mut app, &mut shell, &touch(device::TOUCH_DOWN, 10.0, 400.0, 3_000_000), &f, now);
-        handle(&mut app, &mut shell, &touch(device::TOUCH_MOVE, 14.0, 440.0, 3_100_000), &f, now);
-        assert!(shell.sliding.is_none() && app.down.is_none());
+        let mut p = Runs::new();
+        for i in 0..=10u64 {
+            let kind = if i == 0 { device::TOUCH_DOWN } else { device::TOUCH_MOVE };
+            handle(&mut p.app, &mut p.shell, &touch(kind, 100.0, 500.0 - 20.0 * i as f32, 1_000 + 16_000 * i), &p.fonts, &p.cv, NOW);
+        }
+        assert!(p.app.scroll.offset() > 150.0 && !p.shell.pages.on_its_way());
     }
 
+    /// The list opens from the right by its key and goes back there by its own; meanwhile neither is touched, and the globe stands still.
     #[test]
-    fn the_fingers_speed_is_read_over_its_last_tenth_of_a_second() {
-        let mut down = Down::at(Target::Grip, 10.0, 400.0, Turn::default(), 1_000_000);
-        for i in 1..=10u64 {
-            down.sample(10.0 + 10.0 * i as f32, 1_000_000 + 16_000 * i);
+    fn the_list_comes_and_goes_by_its_keys() {
+        let _look = dressed(&[]);
+        let mut p = Runs::new();
+        (p.app.page, p.shell) = (Page::Globe, Shell::new());
+        let (x, y, w, h) = contributors_key();
+        let back = (parts::BACK.0 + 10.0, parts::BACK.1 + 10.0);
+        for (key, page) in [((x + w / 2.0, y + h / 2.0), Page::List), (back, Page::Globe)] {
+            for kind in [device::TOUCH_DOWN, device::TOUCH_UP] {
+                handle(&mut p.app, &mut p.shell, &touch(kind, key.0, key.1, 1_000), &p.fonts, &p.cv, NOW);
+            }
+            assert!(p.app.page == page && p.shell.pages.moving() && p.shell.pages.comes() == Some(page == Page::List));
+            handle(&mut p.app, &mut p.shell, &touch(device::TOUCH_DOWN, 180.0, 420.0, 2_000), &p.fonts, &p.cv, NOW);
+            assert!(p.app.down.is_none(), "it is on its way");
+            let now = Instant::now();
+            let n = (1..60).take_while(|n| p.shell.picture(&mut p.cv, now + Duration::from_millis(16 * n)).is_some()).count();
+            assert!((5..40).contains(&n), "{n}");
         }
-        // lifted where it last was, a moment later: still the speed it had (about 600 px a second)
-        let v = down.speed(110.0, 1_168_000);
-        assert!(v > 500.0 && v < 700.0, "{v}");
-        // lifted after it had stopped: none
-        assert_eq!(down.speed(110.0, 1_400_000), 0.0);
-        // more samples than the trail keeps
-        for i in 11..=40u64 {
-            down.sample(10.0 + 10.0 * i as f32, 1_000_000 + 16_000 * i);
-        }
-        let v = down.speed(410.0, 1_000_000 + 16_000 * 41);
-        assert!(v > 500.0 && v < 700.0, "{v}");
     }
 
+    /// What the two pages of a swipe cost: `cargo test --release -p community -- --ignored what_a_page_costs --nocapture`
     #[test]
-    fn a_page_let_go_leaves_where_its_momentum_points() {
-        use std::time::Duration;
-        use violet::faceplate::spring::{GLIDE_CLOSE, GLIDE_OPEN};
-        let w = violet::W as f32;
-        let page = |at: f32| Sliding::new(Glide::at(at), Vec::new(), Vec::new());
-        let now = Instant::now();
-        let ms = |n: u64| now + Duration::from_millis(n);
-        // slow, short of half: back to its place, opening, from rest: under a tenth of the way
-        // at the first frame, nine tenths or more after one response
-        let mut s = page(100.0);
-        assert!(!let_go(&mut s, 0.0, now));
-        assert_eq!(s.pos.target, 0.0);
-        assert!(s.pos.advance(ms(16)) > 90.0);
-        assert!(s.pos.advance(now + Duration::from_secs_f32(GLIDE_OPEN)) <= 10.0);
-        // slow, past half: it leaves, closing, the same way
-        let mut s = page(w * 0.6);
-        assert!(let_go(&mut s, 0.0, now) && s.pos.target == w);
-        assert!(s.pos.advance(ms(16)) < w * 0.6 + 0.1 * w * 0.4);
-        assert!(s.pos.advance(now + Duration::from_secs_f32(GLIDE_CLOSE)) >= w - 0.1 * w * 0.4);
-        // flicked from near its place: it leaves at the hand's speed, further on after 100 ms
-        // than one let go still (no jump, nothing past its place)
-        let mut s = page(40.0);
-        assert!(let_go(&mut s, 8000.0, now));
-        let mut still = Glide::at(40.0);
-        still.to(w, false, 0.0, now);
-        assert!(s.pos.advance(ms(100)) > still.advance(ms(100)), "{} {}", s.pos.value, still.value);
-        let mut most: f32 = 0.0;
-        for ms in (0..1000).step_by(8) {
-            most = most.max(s.pos.advance(now + std::time::Duration::from_millis(ms)));
-        }
-        assert!(most <= w && !s.pos.moving());
-    }
-
-    #[test]
-    fn the_list_opens_and_closes_on_the_glide() {
-        use std::time::Duration;
-        let now = Instant::now();
-        let w = violet::W as f32;
-        use violet::faceplate::spring::{GLIDE_CLOSE, GLIDE_OPEN};
-        // a page from the right, from rest: under a tenth of the way at the first frame, nine
-        // tenths or more after one response, at rest within two, never past its place
-        let mut s = Sliding::opening(Vec::new(), Vec::new(), now);
-        assert!(s.pos.advance(now + Duration::from_millis(16)) > w * 0.9);
-        let at = s.pos.advance(now + Duration::from_secs_f32(GLIDE_OPEN));
-        assert!(at <= w * 0.1 && at >= 0.0, "{at}");
-        let at = s.pos.advance(now + Duration::from_secs_f32(2.0 * GLIDE_OPEN));
-        assert!(at == 0.0 && !s.pos.moving(), "{at}");
-        // and back to the right on the closing one
-        let mut s = Sliding::closing(Vec::new(), Vec::new(), now);
-        assert!(s.pos.advance(now + Duration::from_millis(16)) < w * 0.1);
-        let at = s.pos.advance(now + Duration::from_secs_f32(GLIDE_CLOSE));
-        assert!(at >= w * 0.9 && at <= w, "{at}");
-        let at = s.pos.advance(now + Duration::from_secs_f32(2.0 * GLIDE_CLOSE));
-        assert!(at == w && !s.pos.moving(), "{at}");
+    #[ignore]
+    fn what_a_page_costs() {
+        let _look = dressed(fp::look::PHONE_BASE);
+        let p = Runs::new();
+        let (mut c, words) = (Canvas::new(violet::W, violet::H), p.app.words(NOW));
+        let mut ms = |draw: &dyn Fn(&mut Canvas)| {
+            (0..3).for_each(|_| draw(&mut c));
+            let t = Instant::now();
+            (0..20).for_each(|_| draw(&mut c));
+            t.elapsed().as_secs_f64() * 1000.0 / 20.0
+        };
+        println!("the list {:.2} ms, the globe's screen under it {:.2} ms", ms(&|c| p.app.draw_list(c, &p.fonts, NOW)), ms(&|c| p.app.draw_main(c, &p.fonts, &words)));
     }
 
     #[test]
@@ -991,19 +978,6 @@ mod tests {
         assert_eq!(most_scroll(&f, 5), 0.0);
         // 36 people: 24 for the label, 36 rows of 64 four apart, 24 at the foot, in a window of 642
         assert_eq!(most_scroll(&f, 36), 24.0 + 36.0 * 68.0 - 4.0 + 24.0 - 642.0);
-    }
-
-    #[test]
-    fn a_page_from_the_right_pushes_what_is_under_it_by_a_third_of_its_way() {
-        let (w, h) = (violet::W, violet::H);
-        let mut cv = Canvas::new(w, h);
-        let under: Vec<Color> = (0..w * h).map(|i| (i % w) as u32).collect();
-        let page = vec![0xffff_ffffu32; w * h];
-        slide(&mut cv, &under, &page, 360);
-        // half way: the left half shows what is under, moved by 0.3 of the 360 travelled
-        assert_eq!(cv.px[0], 108);
-        assert_eq!(cv.px[359], 467);
-        assert_eq!(cv.px[360], 0xffff_ffff);
     }
 
     /// The globe drawn in a frame takes well under a frame of the panel (16.7 ms): measured

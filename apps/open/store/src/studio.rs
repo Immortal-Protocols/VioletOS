@@ -134,14 +134,18 @@ pub fn search(cv: &mut Canvas, f: &Typography, y: f32, placeholder: &str, text: 
     let (cx, cy, ink) = (X + 26.25, y + 24.5, 0xFF828282);
     cv.ring(cx * s, cy * s, 5.0 * s, 1.5 * s, ink);
     cv.line((cx + 4.0) * s, (cy + 4.0) * s, (cx + 7.6) * s, (cy + 7.6) * s, 1.5 * s, ink);
-    let (words, ink) = if text.is_empty() { (placeholder, st::TILE_INK) } else { (text, INK) };
-    fp::parts::clip(cv, f, st::text_style(), words, X + 46.0, y + 17.0, W - 60.0, ink);
+    // (what could be there and what is, at one place; of what is in hand the part one writes in: violet::select. They end before the disc that clears them)
+    let (left, top) = (X + 46.0, y + 17.0);
+    if text.is_empty() {
+        violet::select::hint(cv, f, st::text_style(), placeholder, left, top, W - 60.0, st::TILE_INK);
+    }
+    violet::select::words(cv, f, st::text_style(), text, left, top, W - 106.0, INK);
 }
 
-/// The caret in the search field after what is typed.
+/// The caret in the search field after what is typed, where that is not in hand (`violet::select::Field`).
 pub fn caret(cv: &mut Canvas, f: &Typography, y: f32, text: &str) {
-    let x = X + 46.0 + f.width(st::text_style(), text);
-    cv.fill(st::rect(x, y + 16.0, 1.5, 22.0), st::INK);
+    let x = X + 46.0 + if text.is_empty() { -violet::select::BEFORE } else { f.width(st::text_style(), text) + 1.0 };
+    violet::select::caret(cv, f, st::text_style(), x, y + 17.0, st::INK, 1.0);
 }
 
 /// The grey disc that clears the search field (round 42), at its right end.
@@ -491,8 +495,9 @@ pub fn card(cv: &mut Canvas, f: &Typography, top: f32, c: &Card) {
         f.label(cv, typed, typed_tail(f, typed, repo, end - start), start, ty, INK);
     }
     if c.caret {
+        // (before the hint stands "github.com/": there is no room to stand clear of both)
         let at = start + if repo.is_empty() { 0.0 } else { f.width(typed, typed_tail(f, typed, repo, end - start)) + 1.0 };
-        cv.fill(st::rect(at, ty - 1.0, 1.5, 22.0), INK);
+        violet::select::caret(cv, f, typed, at, ty, INK, 1.0);
     }
     if !repo.is_empty() {
         // the clear disc: #B3B3B3, a white cross of 10 at 1.5
