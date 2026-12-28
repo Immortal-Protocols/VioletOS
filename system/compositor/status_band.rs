@@ -4,102 +4,105 @@ use super::{Hardware, Pen, VoiceRender, BAND_H, W};
 #[path = "../../apps/lib/violet/src/faceplate/tokens.rs"]
 mod tokens;
 pub use self::tokens::theme::ash::light as colors;
+/// What the night light leaves of red, green and blue (`0xRRGGBB`; all of it by day) on a board whose display engine cannot do that
+/// (server.rs SCREEN_NIGHT). There the runtime makes the page warm, and what is printed over it here is made warm as well.
+static WARM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x00ff_ffff);
+/// True if it is another warmth than before.
+pub fn set_warm(gains: [u8; 3]) -> bool {
+    let warm = (gains[0] as u32) << 16 | (gains[1] as u32) << 8 | gains[2] as u32;
+    WARM.swap(warm, core::sync::atomic::Ordering::Relaxed) != warm
+}
+/// A colour in that light.
+fn warmed(color: u32) -> u32 {
+    in_light(color, WARM.load(core::sync::atomic::Ordering::Relaxed))
+}
+fn in_light(color: u32, warm: u32) -> u32 {
+    if warm == 0x00ff_ffff {
+        return color;
+    }
+    let part = |shift: u32| ((color >> shift & 255) * (warm >> shift & 255) + 127) / 255 << shift;
+    color & 0xff00_0000 | part(16) | part(8) | part(0)
+}
 /// The droplet's three dots outside Studio: the accent (in Studio they are white).
 pub const DOTS_ACCENT: u32 = colors::ACCENT;
 
-/// tools/build_faceplate_band.py: a 24-byte header, then the time's figures and colon, the Wi-Fi
-/// arcs, the battery's figures, the words "LTE" and "No SIM" and the charging bolt (see the tool
-/// for the layout).
+/// tools/build_faceplate_band.py: a 60-byte header, then the figures and the colon, the Wi-Fi sign, the words "LTE" and
+/// "No SIM", the bolt, and the figures of the charge (see the tool for the layout).
 const ATLAS: &[u8] = include_bytes!("faceplate-band.alpha");
 const SCALE: f32 = tokens::device::HANDSET.scale;
 const INSET: u32 = (tokens::layout::INSET * SCALE) as u32;
 const GAP: u32 = (tokens::space::S8 * SCALE) as u32;
+/// How much lower the band's line stands than the middle of its 32: on the Moto G Play 2024 the front camera is a hole whose
+/// middle is 43.7 px down (measured on 25 December 2026), and the time, the signal, the charge and the lamps stand on one
+/// line with it, as what the phone's top edge says beside it does.
+pub const LOWER: u32 = if cfg!(band_over_app) { 12 } else { 0 };
+/// The rows of that line.
+pub const LINE_ROWS: (u32, u32) = (MIDDLE - 20, MIDDLE + 20);
+const MIDDLE: u32 = GAP + LOWER + 16;
 const fn byte(i: usize) -> usize {
     ATLAS[i] as usize
 }
 const fn half(i: usize) -> u32 {
     ATLAS[i] as u32 | (ATLAS[i + 1] as u32) << 8
 }
-const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'B' && ATLAS[2] == b'A' && ATLAS[3] == b'3', "faceplate-band.alpha: run tools/build_faceplate_band.py");
-/// The time (bars.js: caption at the scale 'small', 12/16, tabular figures): each figure's cell
-/// and the advance of a figure and of the colon, in sixteenths of a device px.
-const TIME_W: usize = byte(4);
-const TIME_H: usize = byte(5);
-const TIME_ADV: u32 = half(6);
-const COLON_ADV: u32 = half(8);
-/// The battery's number (`.bat b`: fine, 10/12, tabular).
-const FINE_W: usize = byte(10);
-const FINE_H: usize = byte(11);
-const FINE_ADV: u32 = half(12);
-/// Wi-Fi's three arcs (bars.js `.wifi`, 15 x 11), the words in the fine type (their strips end
-/// where their advance ends; "LTE"'s advance in sixteenths), and the bolt (6 x 8, its cell's top
-/// BOLT_Y rows under the fine line box's).
-const WIFI_W: usize = byte(14);
-const WIFI_H: usize = byte(15);
-const LTE_W: usize = byte(16);
-const NOSIM_W: usize = byte(17);
-const BOLT_W: usize = byte(18);
-const BOLT_H: usize = byte(19);
-const BOLT_Y: u32 = byte(20) as u32;
-const LTE_ADV: u32 = half(21);
-const TIME_AT: usize = 24;
-const WIFI_AT: usize = TIME_AT + 11 * TIME_W * TIME_H;
-const FINE_AT: usize = WIFI_AT + WIFI_W * WIFI_H;
-const LTE_AT: usize = FINE_AT + 10 * FINE_W * FINE_H;
-const NOSIM_AT: usize = LTE_AT + LTE_W * FINE_H;
-const BOLT_AT: usize = NOSIM_AT + NOSIM_W * FINE_H;
-const _: () = assert!(BOLT_AT + BOLT_W * BOLT_H == ATLAS.len(), "faceplate-band.alpha: run tools/build_faceplate_band.py");
-/// The battery (bars.js `.bat`): its body in device px at its least (two figures, not charging:
-/// 28 wide, owner-band-cell 306,10 28x12), the nub 1 px right of it (2x4, its right corners
-/// round by 1), and the share of the ink its body and nub are printed in (`color-mix(currentColor
-/// 46%)`). (9 Dec, faceplate e5e53c9, the owner: "the battery is not showing the percentage text
-/// with enough white space left and right") the pill is as wide as its figure and 4 on each side
-/// of it, never under 28 (`battery_box`); its right end stays.
-pub const BATTERY: (u32, u32, u32, u32) = (BATTERY_RIGHT - BATTERY_LEAST, 20, BATTERY_LEAST, (tokens::space::S12 * SCALE) as u32);
-const BATTERY_RIGHT: u32 = W - INSET - (tokens::space::S2 * SCALE) as u32;
-const BATTERY_LEAST: u32 = (28.0 * SCALE) as u32;
-const BATTERY_PAD: f32 = tokens::space::S4 * SCALE;
-const BATTERY_CORNER: f32 = tokens::radius::INNER * SCALE;
-const BATTERY_SOFT: f32 = 0.46;
-/// Wi-Fi's top row (the svg's 11 in the middle of the band's 32, at 10.5: Chrome draws it from
-/// 11); its left edge is 8 left of the battery's (owner-band-nosim: 282.64 by a battery 28.36
-/// wide).
-const WIFI_Y: u32 = 22;
+const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'B' && ATLAS[2] == b'A' && ATLAS[3] == b'7', "faceplate-band.alpha: run tools/build_faceplate_band.py");
+/// The time is set in the size of the system's own words (14/20), each figure as wide as it is (27 December, late, the owner, of a figure 1 with a foot: "why is it always in this mono font"): a figure's cell, and how
+/// far the pen goes on after each and after the colon (the eleventh), in sixteenths of a device px.
+const TYPE_W: usize = byte(4);
+const TYPE_H: usize = byte(5);
+const fn advance(c: usize) -> u32 {
+    half(16 + 2 * c)
+}
+/// Wi-Fi; the words (their strips end where their advance ends, "LTE"'s in sixteenths); the bolt, which is not how much of a pixel it covers but how far that lies from its outline; the figures in the charge.
+const WIFI_W: usize = byte(6);
+const WIFI_H: usize = byte(7);
+const LTE_W: usize = byte(8);
+const NOSIM_W: usize = byte(9);
+const BOLT_W: usize = byte(10);
+const BOLT_H: usize = byte(11);
+const SMALL_W: usize = byte(12);
+const SMALL_H: usize = byte(13);
+const LTE_ADV: u32 = half(14);
+const fn small_advance(c: usize) -> u32 {
+    half(38 + 2 * c)
+}
+const TYPE_AT: usize = 60;
+const WIFI_AT: usize = TYPE_AT + 11 * TYPE_W * TYPE_H;
+const LTE_AT: usize = WIFI_AT + WIFI_W * WIFI_H;
+const NOSIM_AT: usize = LTE_AT + LTE_W * TYPE_H;
+const BOLT_AT: usize = NOSIM_AT + NOSIM_W * TYPE_H;
+const SMALL_AT: usize = BOLT_AT + BOLT_W * BOLT_H;
+const _: () = assert!(SMALL_AT + 10 * SMALL_W * SMALL_H == ATLAS.len(), "faceplate-band.alpha: run tools/build_faceplate_band.py");
+/// Where what stands at the right ends.
+const RIGHT: u32 = W - INSET;
+/// What is there but not lit has so much of the ink: a line of the signal, and the rest of the charge, which has to carry its half of a figure.
+const SOFT: f32 = 0.24;
+const EMPTY: f32 = 0.40;
+/// The charge is a body so wide and so high, round at its corners, full as far as it goes, with its figure in it (27 December, late: "having the percentage inside the bar would be better, … and then obviously lines, not this
+/// weird thing with blobs"; 765 of the canvas).
+pub const CHARGE: (u32, u32) = (54, 26);
+/// While it charges there is no figure in it but a plain bolt over its middle, which reaches 3 px out of the body at either end, with a gap cut round it down to what lies behind (28 December: "for charging actually this icon that the Mac uses while charging is
+/// good"; 904 of the canvas). The body stays as it is ("I don't like the charging battery thing expanding on being charged"). The figure is said by the phone's top edge as the cable goes in, by My Violet and by Settings.
+/// How wide that gap is (device px), the same all round and round where the bolt is.
+const BOLT_GAP: f32 = 2.6;
+const CHARGE_ROUND: f32 = 9.4;
+/// The lines of the signal: so wide, one so far from the next, so high.
+const BARS: (u32, u32, [u32; 4]) = (5, 8, [8, 13, 18, 23]);
+const BARS_W: u32 = 3 * BARS.1 + BARS.0;
 
-/// How many figures the charge is printed in.
-fn figures(pct: u32) -> u32 {
-    if pct >= 100 { 3 } else if pct >= 10 { 2 } else { 1 }
-}
-
-/// The battery's body for a charge of `pct`, charging or not (device px; its left edge where
-/// the width puts it): the figures (after the bolt and 1 px while charging) and 4 each side,
-/// never under 28, its right end where it always is (owner-band-nosim: 305.64, 28.36 wide, at
-/// 45 % charging).
-/// (9 Dec, the owner: "the battery icon should look more sleek, kinda stretched right now"; faceplate
-/// os/looks.css `--bat-*`) Studio's battery: the iPhone's shape, a fixed 25 x 12 with a 4 corner.
-pub const STUDIO_BATTERY_W: f32 = 25.0 * SCALE;
-pub const STUDIO_BATTERY_CORNER: f32 = 4.0 * SCALE;
-pub fn battery_box_in(pct: u32, charging: bool, studio: bool) -> (f32, f32, f32, f32) {
-    if studio {
-        return (BATTERY_RIGHT as f32 - STUDIO_BATTERY_W, BATTERY.1 as f32, STUDIO_BATTERY_W, BATTERY.3 as f32);
-    }
-    battery_box(pct, charging)
-}
-pub fn battery_box(pct: u32, charging: bool) -> (f32, f32, f32, f32) {
-    // (9 Dec, the owner: "when the phone is charging it should only show the charging icon, not
-    // the percentage"; faceplate b81749f) charging: the bolt alone in it
-    let content = if charging { BOLT_W as f32 } else { (figures(pct) * FINE_ADV) as f32 / 16.0 };
-    let w = (content + 2.0 * BATTERY_PAD).max(BATTERY_LEAST as f32);
-    (BATTERY_RIGHT as f32 - w, BATTERY.1 as f32, w, BATTERY.3 as f32)
-}
+/// Where the charge begins: always at the same place, whatever its figure.
+pub const CHARGE_AT: u32 = RIGHT - CHARGE.0;
 /// The band's status word past the minute, Wi-Fi, the battery and the signal (runtime/open/
 /// trusted_ui.rs `band_status`): the data goes over the mobile network, LTE (bars.js `net`); the
 /// battery is charging (`charging`: the bolt); the radio has no SIM (`nosim`: the words).
 pub const ST_LTE: u32 = 1 << 28;
 pub const ST_CHARGING: u32 = 1 << 29;
 pub const ST_NO_SIM: u32 = 1 << 30;
-/// A charge this low or lower fills in the one red (bars.js `low`, --fp-color-red-base).
-pub const LOW: u32 = 15;
+/// The minute of the day takes the first fourteen bits. The next two say what the owner of the phone has in the battery (`fp.battery`, from the OS Store): no figure at all; or the figure while it charges too, a small bolt
+/// at its right, and none over the middle.
+pub const ST_PLAIN: u32 = 1 << 14;
+pub const ST_BOTH: u32 = 1 << 15;
+const MINUTE: u32 = ST_PLAIN - 1;
 /// Studio's print (rgb 15 15 15) and its battery's number, white as its ground.
 pub const STUDIO_INK: u32 = 0xff0f_0f0f;
 const STUDIO_NUMBER: u32 = 0xffff_ffff;
@@ -204,58 +207,149 @@ pub struct HeaderColors {
     pub left: u32,
     pub accent: u32,
     pub right: u32,
-    pub fade: Option<u32>,
 }
 
 impl HeaderColors {
-    pub const INITIAL: Self = Self { left: colors::INK_1, accent: colors::ACCENT, right: colors::INK_1, fade: None };
+    pub const INITIAL: Self = Self { left: colors::INK_1, accent: colors::ACCENT, right: colors::INK_1 };
+    /// The other ink (`Passes`).
+    pub fn other(self) -> Self {
+        let other = |ink| between(1.0 - ((luma(ink) as f32 - DARKEST) / (LIGHTEST - DARKEST)).clamp(0.0, 1.0));
+        Self { left: other(self.left), right: other(self.right), ..self }
+    }
+}
+const DARKEST: f32 = luma(colors::INK_1) as f32;
+const LIGHTEST: f32 = luma(LIGHT_INK) as f32;
+/// The print's ink on its way from the dark one (0) to the light one (1); at both ends it is exactly that.
+fn between(light: f32) -> u32 {
+    if light >= 1.0 { LIGHT_INK } else { mix(colors::INK_1, LIGHT_INK, light) }
+}
+
+/// The ink the print has now, while it goes over from one to the other: all of it together. (On a page of the system that does not happen as it scrolls: faceplate/edges.rs keeps its ground there. It does where another page comes, or an
+/// application has no such edge.)
+#[derive(Clone, Copy)]
+pub struct Turning {
+    /// How far towards the light ink it is, and when that was (0: nothing was printed yet).
+    light: f32,
+    at: u64,
+    /// How light it was behind it then.
+    mean: u32,
+}
+impl Turning {
+    pub const fn new() -> Self {
+        Self { light: 0.0, at: 0, mean: 0 }
+    }
+    /// So long it takes (ns).
+    const TAKES: f32 = 180e6;
+    const PICTURE: u64 = 16_666_667;
+    /// So far (of 255) the print has to be from what lies behind it to be read; and so much lighter or darker from one picture to the next, another page lies there.
+    const READS: u32 = 72;
+    const ANOTHER: u32 = 64;
+    /// On towards `to`, on a ground so light (`mean`); `at_once`: nothing of the print is seen yet. It goes softly where something scrolls slowly from light to dark under it. Where another page comes from one picture to the next it is in
+    /// its new ink with that picture. (It went softly there too for as long as a window was on its way: with every way Home from a dark page the time and the signs were white on white, and got dark over a fifth of a second. They were
+    /// gone and came back: 28 December, the owner: "glitches and flashes all the time".)
+    pub fn goes(&mut self, to: &HeaderColors, mean: u32, now: u64, at_once: bool) {
+        let end = Self::end(to);
+        let rests = self.light == 0.0 || self.light == 1.0;
+        let another = mean.abs_diff(self.mean) >= Self::ANOTHER;
+        if self.at == 0 || at_once || another || rests && luma(self.ink()).abs_diff(mean) < Self::READS {
+            self.light = end;
+        }
+        // (one that sets off now does so by a picture's time, however long ago the last print was)
+        let by = if rests { Self::PICTURE } else { now.saturating_sub(self.at).min(3 * Self::PICTURE) } as f32 / Self::TAKES;
+        self.light = if end > self.light { (self.light + by).min(end) } else { (self.light - by).max(end) };
+        (self.at, self.mean) = (now.max(1), mean);
+    }
+    fn end(to: &HeaderColors) -> f32 {
+        if to.left == LIGHT_INK { 1.0 } else { 0.0 }
+    }
+    fn ink(&self) -> u32 {
+        between(self.light * self.light * (3.0 - 2.0 * self.light))
+    }
+    /// Another page lies under it by now, so light. Whether all of it is still in one ink there, and needs no step.
+    pub fn lies(&mut self, mean: u32) -> bool {
+        let rests = self.light == 0.0 || self.light == 1.0;
+        if rests && mean.abs_diff(self.mean) < Self::ANOTHER {
+            self.mean = mean;
+        }
+        rests
+    }
+    pub fn there(&self, to: &HeaderColors) -> bool {
+        self.light == Self::end(to)
+    }
+    /// The print as it is now, on its way to `to`.
+    pub fn now(&self, to: HeaderColors) -> HeaderColors {
+        let ink = self.ink();
+        HeaderColors { left: ink, accent: if to.accent == to.left { ink } else { to.accent }, right: ink }
+    }
 }
 
 fn near_accent(rgb: u32) -> bool {
     [0, 8, 16].iter().all(|shift| ((rgb >> shift) & 255u32).abs_diff((colors::ACCENT >> shift) & 255) < 76)
 }
 
-/// Resolve each end against the *current* app or transition. A Studio soft edge is safe
-/// only on surfaces close to the selected paper. Never tint a game toward Home just
-/// because the two happen to be on the same side of the light/dark threshold.
-pub fn header_colors(mut under: impl FnMut(u32, u32) -> u32, last: HeaderColors, studio: bool, ground: Option<u32>) -> HeaderColors {
-    let paper = ground.unwrap_or(STUDIO_NUMBER);
-    let mut matched = 0;
-    let mut orange = 0;
-    let mut total = 0;
-    let mut sample = |start: u32, previous| {
-        let mut sum = 0;
-        let mut count = 0;
-        for y in (GAP..GAP + 32).step_by(4) {
-            for x in (start..start + 288).step_by(8) {
+/// The ink of the whole print: what lies behind all of it says so (`printed`, `stands`; where nothing is printed, the end's 144 pt), with a margin past the middle, so that nothing scrolled under it turns it over from
+/// one picture to the next. The time and every sign are of the same colour, always (28 December: they were cut into a black and a white half by what passed behind). And how light it is behind all of it (`Turning::goes`).
+pub fn header_colors(mut under: impl FnMut(u32, u32) -> u32, printed: [(u32, u32); 2], last: HeaderColors) -> (HeaderColors, u32) {
+    let mut sample = |(x0, x1): (u32, u32), whole: (u32, u32)| {
+        let (x0, x1) = if x0 < x1 { (x0, x1) } else { whole };
+        let (mut sum, mut count, mut orange) = (0, 0, 0);
+        for y in (LINE_ROWS.0..LINE_ROWS.1).step_by(4) {
+            for x in (x0..x1).step_by(4) {
                 let rgb = under(x, y);
                 sum += luma(rgb);
                 count += 1;
-                if start == 0 && near_accent(rgb) {
-                    orange += 1;
-                }
-                if studio && [0, 8, 16].iter().all(|shift| ((rgb >> shift) & 255u32).abs_diff((paper >> shift) & 255) <= 24) {
-                    matched += 1;
-                }
+                orange += near_accent(rgb) as u32;
             }
         }
-        total += count;
-        contrast(sum / count, previous)
+        (sum / count.max(1), orange * 4 >= count)
     };
-    let left = sample(0, last.left);
-    let right = sample(W - 288, last.right);
-    let accent = if orange * 8 >= total { left } else { colors::ACCENT };
-    HeaderColors { left, accent, right, fade: (studio && matched * 4 >= total * 3).then_some(paper) }
+    let ((left, orange), (right, _)) = (sample(printed[0], (0, 288)), sample(printed[1], (W - 288, W)));
+    let mean = (left + right) / 2;
+    let ink = contrast(mean, last.left);
+    (HeaderColors { left: ink, accent: if orange { ink } else { colors::ACCENT }, right: ink }, mean)
+}
+
+/// Where something of the system's own passes behind the print, which is all of one brightness and in the same plane (Violet's liquid): the pixels that take the other ink there.
+pub struct Passes([[u32; W as usize / 32 + 1]; LINE]);
+/// (none where the band has rows of its own: nothing passes behind it)
+const LINE: usize = if cfg!(any(band_over_app, test)) { (LINE_ROWS.1 - LINE_ROWS.0) as usize } else { 0 };
+impl Passes {
+    pub const NONE: Self = Self([[0; W as usize / 32 + 1]; LINE]);
+    pub fn none(&mut self) {
+        self.0.iter_mut().for_each(|row| row.fill(0));
+    }
+    /// It lies on row `y` over the columns `spans(y)`, and is so light (`luma`); the print is in `ink`.
+    pub fn over(&mut self, printed: [(u32, u32); 2], ink: u32, luma: u32, spans: impl Fn(u32) -> (u32, u32)) {
+        if contrast(luma, ink) == ink {
+            return;
+        }
+        for (y, row) in (LINE_ROWS.0..).zip(self.0.iter_mut()) {
+            let (a, b) = spans(y);
+            for (x0, x1) in printed {
+                (a.max(x0)..b.min(x1).min(W)).for_each(|x| row[x as usize / 32] |= 1 << (x % 32));
+            }
+        }
+    }
+    fn row(&self, y: u32) -> Option<&[u32; W as usize / 32 + 1]> {
+        self.0.get(y.checked_sub(LINE_ROWS.0)? as usize)
+    }
+    /// The print of row `y` has both inks: then pixel `x` of it is the other one where `other` says so.
+    pub fn both(&self, y: u32) -> bool {
+        self.row(y).is_some_and(|row| row.iter().any(|bits| *bits != 0))
+    }
+    pub fn other(&self, x: u32, y: u32) -> bool {
+        self.row(y).is_some_and(|row| row[x as usize / 32] >> (x % 32) & 1 != 0)
+    }
 }
 
 /// Light print where what lies under the band is dark, dark print where it is light: the mean
-/// luma of every 4th row of 16..48 at every 8th column, `under(x, y)` saying what lies there (the
+/// luma of every 4th row of `LINE_ROWS` at every 8th column, `under(x, y)` saying what lies there (the
 /// app's own pixels with the liquid over them, worked out once a print: never read back from
 /// scanout). It changes side only a margin past the middle (`last`: the print it is in now), so
 /// a mid grey scrolled under it cannot flip it from frame to frame.
 pub fn band_ink(mut under: impl FnMut(u32, u32) -> u32, last: u32) -> u32 {
     let (mut sum, mut n) = (0u32, 0u32);
-    for y in (GAP..GAP + 32).step_by(4) {
+    for y in (LINE_ROWS.0..LINE_ROWS.1).step_by(4) {
         for x in (0..W).step_by(8) {
             sum += luma(under(x, y));
             n += 1;
@@ -280,35 +374,22 @@ pub fn ink_for(bg: u32, studio: bool) -> u32 {
     }
 }
 
-/// The battery's number in the band's ground (bars.js `.bat b { color: var(--fp-chassis) }`):
-/// uses `ground` when its lightness matches the pill's contrast side, falling back to light/dark defaults.
-pub fn number_ink_on(ink: u32, ground: Option<u32>) -> u32 {
-    let dark_pill = luma(ink) < 128;
-    if let Some(g) = ground {
-        let rgb = 0xff00_0000 | g;
-        if dark_pill == (luma(rgb) >= 128) {
-            return rgb;
-        }
-    }
-    if dark_pill { colors::CHASSIS } else { tokens::theme::ash::dark::CHASSIS }
-}
-
-/// The battery's number in the band's ground (bars.js `.bat b { color: var(--fp-chassis) }`):
-/// the light ground under dark print, the dark ground under light print.
-pub fn number_ink(ink: u32) -> u32 {
-    number_ink_on(ink, None)
-}
-
-/// The time, h:mm without a leading nought, from the band's inset: tabular figures, each at
-/// the whole device px nearest its place (the reference's text lands within half a px of it).
+/// The time, h:mm without a leading nought, from the band's inset: each figure at the whole device px nearest its place.
 fn time(p: &mut Pen<impl Hardware>, minute: u32, ink: u32) {
-    let (hour, minute) = (minute / 60, minute % 60);
-    let chars = [(hour / 10) as u8, (hour % 10) as u8, 10, (minute / 10) as u8, (minute % 10) as u8];
     let mut pen = INSET * 16;
-    for &c in &chars[if hour >= 10 { 0 } else { 1 }..] {
-        glyph_over(p, TIME_AT + c as usize * TIME_W * TIME_H, TIME_W, TIME_H, (pen + 8) / 16, GAP, ink, 256);
-        pen += if c == 10 { COLON_ADV } else { TIME_ADV };
+    for c in figures_of(minute) {
+        glyph_over(p, TYPE_AT + c * TYPE_W * TYPE_H, TYPE_W, TYPE_H, (pen + 8) / 16, LINE_ROWS.0, ink, 256);
+        pen += advance(c);
     }
+}
+/// What stands there at that minute: figures, and 10 for the colon.
+fn figures_of(minute: u32) -> impl Iterator<Item = usize> {
+    let (hour, minute) = (minute as usize / 60, minute as usize % 60);
+    [hour / 10, hour % 10, 10, minute / 10, minute % 10].into_iter().skip((hour < 10) as usize)
+}
+/// Where it ends (device px).
+fn time_end(minute: u32) -> u32 {
+    INSET + (figures_of(minute).map(advance).sum::<u32>() + 8) / 16
 }
 
 /// How much of the pixel whose middle is (cx, cy) lies inside the box (x, y, w, h) whose left
@@ -323,74 +404,66 @@ fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f3
     (0.5 - outside).clamp(0.0, 1.0).min((edge + 0.5).clamp(0.0, 1.0))
 }
 
-/// The battery (bars.js `.bat`): its body in the ink at 46 %, the charge filled in the whole
-/// ink as far as it goes (cut by the body's round corners: `.bat i { overflow: hidden }`), or at
-/// LOW and under in the one red (`low`), the nub 1 px right of it in the ink at 46 %, and the
-/// number in `number`, in the middle, after the bolt while charging (`.bat b svg`, 1 px before
-/// the figures). `corner`: Studio's battery is round at its ends.
-pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32, charging: bool, corner: f32, studio: bool) {
-    let (x, y, w, h) = battery_box_in(pct, charging, studio);
-    let (bx, by, bh) = (x as u32, y as u32, h as u32);
-    // (`.bat i::before { width: var(--lvl) }`: Chrome ends it on a whole logical px)
-    let level = x + (((w / SCALE) * pct.min(100) as f32 / 100.0 + 0.5) as u32) as f32 * SCALE;
+/// The charge: its body full in the ink as far as it goes (a low one in the same ink: "I don't like red design for low battery", 28 December), the rest of it there but not lit, and in it, in the other ink, its figure; or while it charges the bolt, in the same ink as the body, and what is cut out round that.
+fn charge(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, status: u32) {
+    let both = status & (ST_CHARGING | ST_BOTH) == ST_CHARGING | ST_BOTH;
+    let charging = status & ST_CHARGING != 0 && !both;
+    let (at, wide) = (CHARGE_AT, CHARGE.0);
+    let top = MIDDLE - CHARGE.1 / 2;
+    let (x, y, w, h) = (at as f32, top as f32, wide as f32, CHARGE.1 as f32);
+    // (a sliver of it is always lit)
+    let full = x + w * pct.clamp(4, 100) as f32 / 100.0;
     let ink = ink & 0x00ff_ffff;
-    let fill = if pct <= LOW { tokens::color::RED_BASE } else { ink };
-    let (nx, ny, nw, nh) = (x + w + SCALE, y + h / 2.0 - 2.0 * SCALE, 2.0 * SCALE, 4.0 * SCALE);
-    for py in by.max(p.clip.y0)..(by + bh).min(p.clip.y1) {
-        let Some((first, d)) = p.span(py, bx, (nx + nw) as u32 + 1) else { continue };
-        for (i, px) in d.iter_mut().enumerate() {
-            let (cx, cy) = ((first + i as u32) as f32 + 0.5, py as f32 + 0.5);
-            let body = round_cover(x, y, w, h, corner, corner, cx, cy);
-            if body > 0.0 {
-                let lit = (level - (cx - 0.5)).clamp(0.0, 1.0);
-                *px = mix(mix(*px, ink, body * BATTERY_SOFT), fill, body * lit);
-            } else {
-                let a = BATTERY_SOFT * round_cover(nx, ny, nw, nh, 0.0, SCALE, cx, cy);
-                if a > 0.0 {
-                    *px = mix(*px, ink, a);
-                }
+    let over = if charging { (BOLT_H as u32 - CHARGE.1) / 2 } else { 0 };
+    for py in (top - over).max(p.clip.y0)..(top + CHARGE.1 + over).min(p.clip.y1) {
+        let Some((first, d)) = p.span(py, at, at + wide) else { continue };
+        for (px, col) in d.iter_mut().zip(first..) {
+            let (cx, cy) = (col as f32 + 0.5, py as f32 + 0.5);
+            let mut body = round_cover(x, y, w, h, CHARGE_ROUND, CHARGE_ROUND, cx, cy);
+            // (how far from the bolt's outline: beside its cell there is nothing of it, and nothing cut)
+            let (bx, by) = (col.wrapping_sub(at + (wide - BOLT_W as u32) / 2) as usize, (py + over - top) as usize);
+            let away = if charging && bx < BOLT_W { (ATLAS[BOLT_AT + by * BOLT_W + bx] as f32 - 128.0) / 32.0 } else { 99.0 };
+            body *= (away - BOLT_GAP + 0.5).clamp(0.0, 1.0);
+            let lit = (full - col as f32).clamp(0.0, 1.0);
+            *px = mix(mix(mix(*px, ink, body * (1.0 - lit) * EMPTY), ink, body * lit), ink, (0.5 - away).clamp(0.0, 1.0));
+        }
+    }
+    if charging || status & ST_PLAIN != 0 {
+        return;
+    }
+    // (white on the dark ink, black on the light one, and on its way between the two as that is)
+    let other = mix(0xffff_ffff, 0xff00_0000, (luma(ink) as f32 - 60.0) / 110.0);
+    let n = pct.min(100) as usize;
+    let figures = [n / 100, n / 10 % 10, n % 10].into_iter().skip(if n >= 100 { 0 } else if n >= 10 { 1 } else { 2 });
+    // (in its middle by what one sees of it: the room each figure has at its right belongs to the next)
+    let mut pen = (at * 2 + wide) * 8 - (figures.clone().map(small_advance).sum::<u32>() + if both { SMALL_BOLT * 16 } else { 0 }) / 2;
+    for c in figures {
+        glyph_over(p, SMALL_AT + c * SMALL_W * SMALL_H, SMALL_W, SMALL_H, (pen + 8) / 16, MIDDLE - SMALL_H as u32 / 2, other, 256);
+        pen += small_advance(c);
+    }
+    if both {
+        // (half as large as the one over the middle: every second place of its cell)
+        for y in 0..BOLT_H as u32 / 2 {
+            for x in 0..BOLT_W as u32 / 2 {
+                let away = (ATLAS[BOLT_AT + (2 * y as usize + 1) * BOLT_W + 2 * x as usize + 1] as f32 - 128.0) / 64.0;
+                self::over(p, (pen / 16 + x) as i32, (MIDDLE - BOLT_H as u32 / 4 + y) as i32, other & 0x00ff_ffff, (0.5 - away).clamp(0.0, 1.0));
             }
         }
     }
-    let mut digits = [0u8; 3];
-    let n = figures(pct) as usize;
-    let mut v = pct.min(100);
-    for k in (0..n).rev() {
-        digits[k] = (v % 10) as u8;
-        v /= 10;
-    }
-    if charging {
-        // the bolt alone, in the middle (no figures while it charges)
-        let at = ((x + w / 2.0) * 16.0 + 0.5) as u32 - (BOLT_W as u32 * 16) / 2;
-        glyph_over(p, BOLT_AT, BOLT_W, BOLT_H, (at + 8) / 16, by + BOLT_Y, number, 256);
-        return;
-    }
-    let mut pen = ((x + w / 2.0) * 16.0 + 0.5) as u32 - (n as u32 * FINE_ADV) / 2;
-    for &c in &digits[..n] {
-        glyph_over(p, FINE_AT + c as usize * FINE_W * FINE_H, FINE_W, FINE_H, (pen + 8) / 16, by, number, 256);
-        pen += FINE_ADV;
-    }
 }
+/// So much room the small bolt takes behind the figure (device px).
+const SMALL_BOLT: u32 = 12;
 
-/// The mobile signal (bars.js `.cell`): four bars 3 wide and 1.5 apart, 4, 6, 8 and 10 high,
-/// standing on the band's row 21 (logical), round by 1; `lit` of them in the ink, the others at
-/// 25 %. `right`: where the last bar ends (device px). Each bar starts at the whole logical px
-/// nearest its place, as Chrome draws them (owner-band-cell: 264, 268, 273, 277).
-fn signal(p: &mut Pen<impl Hardware>, right: f32, lit: u32, ink: u32) {
-    let ink = ink & 0x00ff_ffff;
-    let foot = 21 * SCALE as u32;
-    for k in 0..4u32 {
-        let at = right / SCALE - (4.0 * 3.0 + 3.0 * 1.5) + k as f32 * 4.5;
-        let x = (at + 0.5) as u32 * SCALE as u32;
-        let (w, h) = (3 * SCALE as u32, (4 + 2 * k) * SCALE as u32);
-        let share = if k < lit { 1.0 } else { 0.25 };
+/// The mobile signal: four lines that stand on the words' line, `lit` of them in the ink; the last one ends at `right`.
+fn signal(p: &mut Pen<impl Hardware>, right: u32, lit: u32, ink: u32) {
+    let (ink, foot, (w, each, high)) = (ink & 0x00ff_ffff, MIDDLE + 11, BARS);
+    for (k, h) in (0..).zip(high) {
+        let (x, share) = (right - BARS_W + k * each, if k < lit { 1.0 } else { SOFT });
         for py in (foot - h).max(p.clip.y0)..foot.min(p.clip.y1) {
             let Some((first, d)) = p.span(py, x, x + w) else { continue };
-            for (i, px) in d.iter_mut().enumerate() {
-                let a = round_cover(x as f32, (foot - h) as f32, w as f32, h as f32, SCALE, SCALE, (first + i as u32) as f32 + 0.5, py as f32 + 0.5) * share;
-                if a > 0.0 {
-                    *px = mix(*px, ink, a);
-                }
+            for (px, col) in d.iter_mut().zip(first..) {
+                let r = w as f32 / 2.0;
+                *px = mix(*px, ink, share * round_cover(x as f32, (foot - h) as f32, w as f32, h as f32, r, r, col as f32 + 0.5, py as f32 + 0.5));
             }
         }
     }
@@ -398,7 +471,7 @@ fn signal(p: &mut Pen<impl Hardware>, right: f32, lit: u32, ink: u32) {
 
 /// The band over the app's own pixels (no ground of its own): the time, then from the battery
 /// leftwards Wi-Fi, the mobile signal and "LTE" or "No SIM" (Faceplate bars.js FpBand, 9 December),
-/// and the battery (status bits 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery,
+/// and the battery (status bits 0..14 the minute of the day, 14 and 15 what is in the battery, 16 Wi-Fi linked, 17 a battery,
 /// 18..25 its charge, 25..28 cellular signal/bars [0=hidden, 1..5=0..4 bars], 28 LTE, 29
 /// charging, 30 no SIM, 31 valid; runtime/open/trusted_ui.rs), the lamps, or while the agent's
 /// voice is live its bars, in `ink`. `studio`: in Studio's print, its battery round at its ends
@@ -411,79 +484,131 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
 /// when provided and contrasting cleanly against dark/light ink.
 pub fn paint_over_on(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32, studio: bool, ground: Option<u32>) {
     let accent = if ground.is_some_and(near_accent) { ink } else { colors::ACCENT };
-    paint_header(p, status, indicators, voice, HeaderColors { left: ink, accent, right: ink, fade: None }, studio, ground);
+    paint_header(p, status, indicators, voice, HeaderColors { left: ink, accent, right: ink }, studio, ground);
 }
 
 /// One foreground for both hardware overlays and boards with a separate status area.
 pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, palette: HeaderColors, studio: bool, ground: Option<u32>) {
-    let adapt = |ink| if studio && ink == colors::INK_1 { STUDIO_INK } else { ink };
+    let adapt = |ink| warmed(if studio && ink == colors::INK_1 { STUDIO_INK } else { ink });
     let ink = adapt(palette.right);
+    let (minute, timed) = ((status & MINUTE).min(1439), status & (1 << 31) != 0 && !voice.active);
+    let share_time = share_is_the_time(status, voice.active) && indicators & 4 != 0;
     if voice.active {
         voice_corners::paint(p, voice, ink, palette.left, palette.accent);
-    } else if status & (1 << 31) != 0 {
-        time(p, (status & 0xffff).min(1439), adapt(palette.left));
-        // each thing 8 left of the one after it (the band's gap), from the battery's left end
-        // (as wide as its figure)
-        let (bat_x, ..) = battery_box_in((status >> 18) & 0x7f, status & ST_CHARGING != 0, studio);
-        let mut end = (bat_x - GAP as f32 + 0.5) as u32;
-        if status & (1 << 16) != 0 {
-            let wifi_x = (bat_x - GAP as f32 - WIFI_W as f32 + 0.5) as u32;
-            glyph_over(p, WIFI_AT, WIFI_W, WIFI_H, wifi_x, WIFI_Y, ink, 256);
-            end = wifi_x - GAP;
-        }
-        let cell = (status >> 25) & 7;
-        if status & ST_NO_SIM != 0 {
-            // `.nosim`: the words at 56 %
-            glyph_over(p, NOSIM_AT, NOSIM_W, FINE_H, end - NOSIM_W as u32, BATTERY.1, ink, 143);
-        } else if cell != 0 {
-            let mut right = end as f32;
-            if status & ST_LTE != 0 {
-                // `.net`: 4 after the bars (the gap less its margin of -4)
-                glyph_over(p, LTE_AT, LTE_W, FINE_H, end - LTE_W as u32, BATTERY.1, ink, 256);
-                right -= LTE_ADV as f32 / 16.0 + 4.0 * SCALE;
+    } else if timed {
+        if share_time {
+            let (x0, x1) = share_lamp(status, false);
+            let (y, h) = ((MIDDLE - 15) as f32, 30.0);
+            for py in LINE_ROWS.0..LINE_ROWS.1 {
+                for px in x0..x1 {
+                    let c = round_cover(x0 as f32, y, (x1 - x0) as f32, h, h / 2.0, h / 2.0, px as f32 + 0.5, py as f32 + 0.5);
+                    over(p, px as i32, py as i32, SCREEN_SHARE_PILL, c);
+                }
             }
-            signal(p, right, cell - 1, ink);
+        }
+        time(p, minute, if share_time { 0xffff_ffff } else { adapt(palette.left) });
+        let at = signs(status);
+        if let Some(x) = at.wifi {
+            glyph_over(p, WIFI_AT, WIFI_W, WIFI_H, x, MIDDLE - 12, ink, 256);
+        }
+        match at.word {
+            // (at 56 %, as words that are not the point)
+            Some((end, false)) => glyph_over(p, NOSIM_AT, NOSIM_W, TYPE_H, end - NOSIM_W as u32, LINE_ROWS.0, ink, 143),
+            Some((end, true)) => glyph_over(p, LTE_AT, LTE_W, TYPE_H, end - LTE_W as u32, LINE_ROWS.0, ink, 256),
+            None => {}
+        }
+        if let Some(right) = at.bars {
+            signal(p, right, ((status >> 25) & 7) - 1, ink);
         }
         if status & (1 << 17) != 0 {
-            let number = if let Some(g) = ground {
-                let rgb = 0xff00_0000 | g;
-                if (luma(ink) < 128) == (luma(rgb) >= 128) {
-                    rgb
-                } else if studio && luma(ink) < 128 {
-                    STUDIO_NUMBER
-                } else if studio {
-                    tokens::theme::studio::dark::CHASSIS
-                } else {
-                    number_ink_on(ink, None)
-                }
-            } else if studio && luma(ink) < 128 {
-                STUDIO_NUMBER
-            } else {
-                number_ink_on(ink, None)
-            };
-            let corner = if studio { STUDIO_BATTERY_CORNER } else { BATTERY_CORNER };
-            battery(p, (status >> 18) & 0x7f, ink, number, status & ST_CHARGING != 0, corner, studio);
+            charge(p, (status >> 18) & 0x7f, ink, status);
         }
     }
     // Glow's blue edge is visible even at silence. It replaces only the
     // Agent's own mic lamp, and only while that edge is actually drawn.
     let mic_glow = voice.active && voice.style == VoiceStyle::Glow
         && voice.agent_mic_only && !voice.muted && !voice.connecting;
-    for (bit, x) in [(1, 184), (2, 204)] {
+    // (on the phone right behind the time: the top edge says something in the middle)
+    let first = if cfg!(band_over_app) && timed { if share_time { share_lamp(status, false).1 + 8 } else { time_end(minute) + 10 } } else { 184 };
+    let next = if first == 184 { 20 } else { 18 };
+    for (bit, x) in [(1, first), (2, first + next)] {
         if indicators & bit != 0 && !(bit == 1 && mic_glow) {
             // The agent's glow can be the same orange as a privacy lamp.
             // Leave a contrasting rim even at full output on a dark app.
             if voice.active && voice.style == VoiceStyle::Glow {
                 let rim = if luma(palette.accent) > 100 { colors::INK_1 } else { LIGHT_INK };
-                disc(p, x as f32 + 6., 32., 9., rim, 1.);
+                disc(p, x as f32 + 6., 32. + LOWER as f32, 9., rim, 1.);
             }
             for dy in 0..12u32 {
                 let inset = [4, 2, 1, 1, 0, 0, 0, 0, 1, 1, 2, 4][dy as usize];
-                p.rect(x + inset, 26 + dy, 12 - 2 * inset, 1, palette.accent);
+                p.rect(x + inset, 26 + LOWER + dy, 12 - 2 * inset, 1, palette.accent);
             }
         }
     }
-    screen_share_lamp(p, indicators);
+    if !share_time {
+        screen_share_lamp(p, indicators);
+    }
+}
+
+/// Where the signs left of the charge stand: Wi-Fi 10 before it, the signal 8 before that. "LTE" and "No SIM" are said only while
+/// there is no Wi-Fi: with it nobody asks, and beside the camera there is no room for both.
+struct Signs {
+    wifi: Option<u32>,
+    /// Where the word ends, and whether it is "LTE" (else "No SIM").
+    word: Option<(u32, bool)>,
+    /// Where the last bar ends.
+    bars: Option<u32>,
+    /// Where the first of all these begins.
+    from: u32,
+}
+fn signs(status: u32) -> Signs {
+    let has = |bit: u32| status & bit != 0;
+    let line = has(1 << 17).then_some(CHARGE_AT);
+    let mut end = line.map_or(RIGHT, |x| x - 20);
+    let mut at = Signs { wifi: None, word: None, bars: None, from: line.unwrap_or(W) };
+    if has(1 << 16) {
+        at.from = end - WIFI_W as u32;
+        (at.wifi, end) = (Some(at.from), at.from - 16);
+    }
+    if has(ST_NO_SIM) {
+        if at.wifi.is_none() {
+            (at.word, at.from) = (Some((end, false)), end - NOSIM_W as u32);
+        }
+    } else if (status >> 25) & 7 != 0 {
+        if has(ST_LTE) && at.wifi.is_none() {
+            at.word = Some((end, true));
+            end -= (LTE_ADV + 8) / 16 + 10;
+        }
+        (at.bars, at.from) = (Some(end), end - BARS_W);
+    }
+    at
+}
+
+/// From where to where the band prints, left (the time and the lamps behind it) and right (the signal, Wi-Fi, the charge);
+/// nothing where it ends before it begins.
+pub fn stands(status: u32, indicators: u32) -> [(u32, u32); 2] {
+    if status & (1 << 31) == 0 {
+        return [(0, 0); 2];
+    }
+    let shared = indicators & 4 != 0;
+    let (x0, x1) = if shared { share_lamp(status, false) } else { (INSET, time_end((status & MINUTE).min(1439))) };
+    let lamps = match indicators & 3 {
+        0 => 0,
+        1 => 12,
+        _ => 30,
+    };
+    let from = signs(status).from;
+    [(x0, x1 + if lamps > 0 { lamps + if shared { 8 } else { 10 } } else { 0 }), (from, if from < W { W - INSET + 2 } else { 0 })]
+}
+
+/// While somebody sees the screen the time stands on a red pill (on the phone, and there is a time): one touch on it ends
+/// that. Beside the camera there is no room for a lamp of its own, the phone's top edge says something there.
+fn share_is_the_time(status: u32, voice: bool) -> bool {
+    cfg!(band_over_app) && status & (1 << 31) != 0 && !voice
+}
+/// From where to where that lamp is.
+pub fn share_lamp(status: u32, voice: bool) -> (u32, u32) {
+    if share_is_the_time(status, voice) { (INSET - 14, time_end((status & MINUTE).min(1439)) + 14) } else { (SCREEN_SHARE_X0, SCREEN_SHARE_X1) }
 }
 
 /// Trusted screen-share pill in the top band (bit 2 of indicators, set by Display alone).
@@ -491,17 +616,13 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
 /// so the user always sees when an app screen share is active and can tap it to revoke.
 pub const SCREEN_SHARE_X0: u32 = 220;
 pub const SCREEN_SHARE_X1: u32 = 288;
-pub const SCREEN_SHARE_PILL: u32 = 0xffff_5a5f;
-/// USB access is on (bit 3, set by Display alone), where the screen share's pill is when that is
-/// not shown. No app draws it or takes it away.
-pub const USB_PILL: u32 = 0xffff_b020;
+/// (on the phone the time stands on it in white)
+pub const SCREEN_SHARE_PILL: u32 = if cfg!(band_over_app) { 0xffe0_3a3f } else { 0xffff_5a5f };
 
 pub fn screen_share_lamp(p: &mut Pen<impl Hardware>, indicators: u32) {
-    let (word, pill): (&[u8], u32) = match indicators & 12 {
-        0 => return,
-        8 => (b"USB", USB_PILL),
-        _ => (b"SCR", SCREEN_SHARE_PILL),
-    };
+    if indicators & 4 == 0 {
+        return;
+    }
     for dy in 0..24u32 {
         let inset = if dy == 0 || dy == 23 {
             4
@@ -512,9 +633,9 @@ pub fn screen_share_lamp(p: &mut Pen<impl Hardware>, indicators: u32) {
         } else {
             0
         };
-        p.rect(SCREEN_SHARE_X0 + inset, 20 + dy, (SCREEN_SHARE_X1 - SCREEN_SHARE_X0) - 2 * inset, 1, pill);
+        p.rect(SCREEN_SHARE_X0 + inset, 20 + LOWER + dy, (SCREEN_SHARE_X1 - SCREEN_SHARE_X0) - 2 * inset, 1, SCREEN_SHARE_PILL);
     }
-    p.text(SCREEN_SHARE_X0 + 16, 25, word, 2, 0xff19_1620);
+    p.text(SCREEN_SHARE_X0 + 16, 25 + LOWER, b"SCR", 2, 0xff19_1620);
 }
 
 /// The band on its own ground (a board with the hardware layer: the app's rows start below it),
@@ -533,7 +654,7 @@ pub fn background(studio: bool, ground: Option<u32>) -> u32 {
 pub fn paint_with(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool, ground: Option<u32>) {
     let bg = background(studio, ground);
     let ink = if ground.is_some() { ink_for(bg, studio) } else { colors::INK_1 };
-    p.rect(0, 0, W, BAND_H, bg);
+    p.rect(0, 0, W, BAND_H, warmed(bg));
     paint_over_on(p, status, indicators, voice, ink, studio, Some(bg));
 }
 
@@ -596,7 +717,7 @@ fn ceil(v: f32) -> i32 {
     if (i as f32) < v { i + 1 } else { i }
 }
 
-pub fn luma(c: u32) -> u32 {
+pub const fn luma(c: u32) -> u32 {
     (((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255)) / 10
 }
 
@@ -604,31 +725,8 @@ pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
     source_over_256(a, b, (t.clamp(0.0, 1.0) * 256.0) as u32)
 }
 
-/// (9 Dec, night, the owner: "soft edges on the operating system level, so it works for all the apps,
-/// whatever new app is added"; "only on the top, slightly") what scrolls under the band fades into the
-/// ground before it reaches the screen's edge, in every Studio app on a light ground: row `y` of the band
-/// laid towards white, all of it at the top, nothing at the band's foot (an app's own head edge is white
-/// there already, so it shows no change). Laid each time the row is composed from the app's surface, so it
-/// is never laid twice.
-/// Soft head fade at row `y` blending scrolled content into `color` (`0x00RRGGBB`).
-pub fn head_fade_in(p: &mut Pen<impl Hardware>, y: u32, color: u32) {
-    let u = (y as f32 + 0.5) / BAND_H as f32;
-    if u >= 1.0 {
-        return;
-    }
-    let rgb = color & 0x00ff_ffff;
-    let a = 0.94 * (1.0 - u) * (1.0 - u) * (1.0 + 2.0 * u); // eased out to nothing at the foot
-    for x in 0..W as i32 {
-        over(p, x, y as i32, rgb, a);
-    }
-}
-
-pub fn head_fade(p: &mut Pen<impl Hardware>, y: u32) {
-    head_fade_in(p, y, 0x00ff_ffff);
-}
-
 /// Lay `color` over the pixel at (x, y) by `alpha`, inside the band.
-fn over(p: &mut Pen<impl Hardware>, x: i32, y: i32, color: u32, alpha: f32) {
+pub(super) fn over(p: &mut Pen<impl Hardware>, x: i32, y: i32, color: u32, alpha: f32) {
     if y >= BAND_H as i32 || alpha <= 0.0 {
         return;
     }
@@ -1203,1003 +1301,8 @@ fn disc_rows(p: &mut Pen<impl Hardware>, cx: f32, cy: f32, r: f32, color: u32, a
 
 // ---------------------------------------------------------------- the power key's droplet
 
-/// The liquid edge beside the power key (the owner, 3 December: "once you click that, there
-/// also appears this satisfying liquid edge on the screen around it, that liquidly appears
-/// there, that then gives you the option to pull on that and open the agent page ... black on
-/// all designs ... look at the Apple iOS design of that ... Camera Control").
-///
-/// How Apple makes it (read from iOS 27's DropletUI, CameraOverlayAngel and SpringBoard; see
-/// the port's notes): a black container mostly off-screen and the screen's edge, blurred
-/// together and cut at half: a metaball, with concave fillets where the two meet. Here the same
-/// shape is an exact field: the smooth union of a rounded box and the half-plane beyond the
-/// edge, its fillet the droplet's radius. Its springs are Apple's: the shape on damping 0.7,
-/// response 0.3 (the button hints); the swell on 1.0 and 0.4; the zoom to the whole screen on
-/// 1.1 and 0.424 (the camera's launch from its button).
-pub mod droplet {
-    use super::super::{expf, sinf};
-
-    const SCALE: f32 = 2.0;
-    const W: f32 = 360.0;
-    const H: f32 = 800.0;
-    /// interactions::agent_open::spring (round 31): iOS's full-screen cover, response 0.344 s,
-    /// damping ratio 1.
-    const OPEN_RESPONSE: f32 = 0.344;
-    /// interactions::agent_open::close_tau (rounds 33 and 34): closing is the exponential curve
-    /// at full speed from the first frame, x = e^(−t / tau): 63 % of the way back after 75 ms,
-    /// 95 % after 225. One movement, and nothing follows it (no wobble).
-    const CLOSE_TAU: f32 = 0.075;
-    /// The glide's shortest tau (tokens::glide::LEAST): let go by a hand faster than the
-    /// curve begins, its tau is shortened to the hand's, never below this (spring.js glideTo).
-    const LEAST_TAU: f32 = 0.04;
-    /// interactions::agent_open seen_from and whole_at: the agent's page is seen from 0.88 of
-    /// the pour and whole at 0.995 (agent.js `app.style.opacity`).
-    pub const SEEN_FROM: f32 = 0.88;
-    const WHOLE_AT: f32 = 0.995;
-    /// tokens::springs::SHEET: agent.js's `p` is a spring on 'sheet' (0.42 s, damping ratio 1),
-    /// and the screen let go short of closing goes back to 1 on it with the hand's velocity
-    /// (`p.to(1, { velocity })`).
-    const SHEET: (f32, f32) = (0.42, 1.0);
-    /// Held from the bottom edge, the outline follows the finger between these (agent.js `lip`:
-    /// `clamp(1 + dy / span(), 0.02, 1.02)`).
-    const LIP_LEAST: f32 = 0.02;
-    const LIP_MOST: f32 = 1.02;
-    /// tokens::duration::QUICK (140 ms): the page arrived after the pour had passed SEEN_FROM,
-    /// it comes in over this on the design's ease-out.
-    const QUICK: f32 = 0.14;
-    /// interactions::droplet hint (0.4, 1) and hintBy 10: when the agent has answered and its
-    /// page is closed the plateau swells by HINT_BY and back, with a beckon (agent.js `hint`).
-    const HINT: (f32, f32) = (0.4, 1.0);
-    const HINT_BY: f32 = 10.0;
-    /// The first beckon comes this long after it appears (agent.js `beckonAt = born + 1400`).
-    const FIRST_BECKON: f32 = 1.4;
-    /// A press that moved less than this is a tap (the drag helper's slop, 3): it opens the
-    /// agent's page (the owner, 8 December: the dots back, and a tap opens it).
-    const TAP_SLOP: f32 = 3.0;
-    /// Springs come to rest within these of their place, in the value's own units (position
-    /// px and px/s; the pour's progress and progress/s), never a share of the target.
-    const PX: (f32, f32) = (0.01, 0.1);
-    const UNIT: (f32, f32) = (0.0005, 0.01);
-    /// The finger's speed is forgotten when it stops: after IDLE_GRACE s without a move it
-    /// fades on IDLE_TAU (a pull held still and then let go is no flick).
-    const IDLE_GRACE: f32 = 0.03;
-    const IDLE_TAU: f32 = 0.03;
-    /// The power key on the Moto G Play 2024: logical rows 261 to 334 at the right edge
-    /// (measured from Motorola's renders, ±5).
-    pub const KEY_Y: f32 = 297.5;
-    pub const KEY_LEN: f32 = 72.0;
-    // interactions::droplet (round 32): a liquid, not a box with fillets. From the edge an S
-    // to a flat middle, the middle, an S back: the plateau `plateau` long, `out` from the edge
-    // at rest; each shoulder `shoulder` + `grows` per px it stands out, one cubic with its first
-    // handle on the edge EASE.0 of the shoulder before its end and its second on the plateau's
-    // line EASE.1 before its end (tangent at both ends: no corner)
-    const EASE: (f32, f32) = (0.42, 0.62);
-    /// Alive: it breathes, and every BECKON_EVERY s it bulges once (a kick of BECKON px/s on
-    /// the wobble spring) to say it can be pulled.
-    const BREATH: f32 = 1.6;
-    const BREATH_RATE: f32 = 2.1;
-    const BECKON_EVERY: f32 = 3.2;
-    const BECKON: f32 = 150.0;
-    const WOBBLE: (f32, f32) = (0.5, 0.42);
-    /// Its own shape's spring (it comes, it returns).
-    const SHAPE: (f32, f32) = (0.34, 0.62);
-    /// With the liquid edge as its form (interactions `droplet.calm`): critically damped.
-    const CALM: (f32, f32) = (0.6, 1.0);
-    /// Pulled: its middle follows the finger along the edge by FOLLOWS, the plateau grows by a
-    /// quarter of the pull.
-    const FOLLOWS: f32 = 0.5;
-    /// Pulled this far in (or flicked in), it opens the agent's page; pushed back this far
-    /// toward the edge, the agent goes away.
-    pub const COMMIT: f32 = 96.0;
-    const FLICK: f32 = 550.0;
-    pub const PUSH_AWAY: f32 = 14.0;
-    /// The agent's screen poured out of it: in to the far side + SWEEP, the plateau's half to
-    /// half the edge + SWEEP, the shoulders longer by WAVE·sin(πp); its black gives way to the
-    /// screen's tone over the first MELTS of the way.
-    const SWEEP: f32 = 60.0;
-    const WAVE: f32 = 150.0;
-    const MELTS: f32 = 0.25;
-    /// interactions::droplet::dots (round 33): three dots in the accent on the black while it
-    /// has not been pulled, GAP apart along the liquid, radius R; one after another swells from
-    /// LOW of that to all of it, a round every PERIOD s, each 0.18 of a round after the one
-    /// before. They go as it is pulled (gone at GONE_AT px) and as the screen pours out.
-    const DOT_R: f32 = 1.7;
-    const DOT_GAP: f32 = 7.0;
-    const DOT_LOW: f32 = 0.5;
-    const DOT_PERIOD: f32 = 1.2;
-    const DOT_GONE_AT: f32 = 22.0;
-
-    /// The liquid's numbers on one edge (interactions::droplet, and its `top`, round 33).
-    #[derive(Clone, Copy)]
-    struct Shape {
-        out: f32,
-        plateau: f32,
-        shoulder: f32,
-        grows: f32,
-        /// its middle along the edge
-        mid: f32,
-    }
-    /// Beside the power key (round 32).
-    const SIDE: Shape = Shape { out: 15.0, plateau: 46.0, shoulder: 30.0, grows: 0.9, mid: KEY_Y };
-    /// Hanging from the middle of the top edge over the front camera (round 33, `agentDrop`:
-    /// top): pulled DOWN. The camera's hole is NOT measured on the phone: `top.camera` (middle
-    /// 180 across and 18 down, radius 10) is the design's estimate from the room the phone's own
-    /// band keeps free and Motorola's drawings; OUT reaches 39 down, past it.
-    const TOP: Shape = Shape { out: 39.0, plateau: 34.0, shoulder: 12.0, grows: 0.55, mid: 180.0 };
-    /// On the top one the dots lie this far down (under the camera), as it stands at rest.
-    const TOP_DOTS_AT: f32 = 33.5;
-
-    pub const HIDDEN: u8 = 0;
-    pub const SHOWN: u8 = 1;
-    pub const HELD: u8 = 2;
-    pub const LAUNCH: u8 = 3;
-    pub const FADE: u8 = 4;
-    /// The agent's screen running back into it (rounds 33 and 34).
-    pub const CLOSING: u8 = 5;
-    /// The agent's screen held by a finger from the bottom edge (os/agent.js `lip`, round 35:
-    /// it is left as any application is): it IS the liquid's outline at the finger's p.
-    pub const TRACK: u8 = 6;
-    /// Let go short of closing: back to the whole screen on the sheet spring.
-    pub const BACK: u8 = 7;
-
-    /// What a release did.
-    pub const NOTHING: u8 = 0;
-    pub const OPEN: u8 = 1;
-    pub const AWAY: u8 = 2;
-
-    #[derive(Clone, Copy, Default)]
-    struct Spr {
-        x: f32,
-        v: f32,
-        to: f32,
-    }
-
-    impl Spr {
-        const fn at(x: f32) -> Self {
-            Spr { x, v: 0.0, to: x }
-        }
-        fn step(&mut self, dt: f32, (response, ratio): (f32, f32), (near, slow): (f32, f32)) -> bool {
-            if self.x == self.to && self.v == 0.0 {
-                return false;
-            }
-            let w = core::f32::consts::TAU / response;
-            let (k, c) = (w * w, 2.0 * ratio * w);
-            let h = dt / 4.0;
-            for _ in 0..4 {
-                let a = -k * (self.x - self.to) - c * self.v;
-                self.v += a * h;
-                self.x += self.v * h;
-            }
-            // at rest within its own units (round 35 audit: a share of `to` let the liquid's
-            // middle, 297.5 along, settle with a jump of more than a device pixel)
-            if (self.x - self.to).abs() < near && self.v.abs() < slow {
-                self.x = self.to;
-                self.v = 0.0;
-            }
-            true
-        }
-        fn moving(&self) -> bool {
-            self.x != self.to || self.v != 0.0
-        }
-    }
-
-    /// The outline at one moment: out, the plateau's half, its middle along the edge, the
-    /// shoulder (logical px).
-    #[derive(Clone, Copy, Default, PartialEq)]
-    pub struct Outline {
-        o: f32,
-        half: f32,
-        cy: f32,
-        sh: f32,
-    }
-
-    impl Outline {
-        /// Nowhere.
-        pub const ZERO: Outline = Outline { o: 0.0, half: 0.0, cy: 0.0, sh: 0.0 };
-
-        /// How far in from its edge it reaches at `a` along it (logical px; 0: not there).
-        pub fn at(&self, a: f32) -> f32 {
-            if self.o < 0.3 {
-                return 0.0;
-            }
-            let d = (a - self.cy).abs();
-            if d <= self.half {
-                return self.o;
-            }
-            self.o * shoulder_at(1.0 - (d - self.half) / self.sh.max(0.01))
-        }
-
-        /// The same with its shoulders `k` × longer, carried on smoothly under the edge past its
-        /// foot (os/edge.js, round 37 p and q): what the liquid edge joins.
-        pub fn profile(&self, a: f32, k: f32) -> f32 {
-            if self.o < 0.3 {
-                return -1e3;
-            }
-            let (r, sh) = ((a - self.cy).abs() - self.half, self.sh * k);
-            if r < sh {
-                return Outline { sh, ..*self }.at(a);
-            }
-            let e = r - sh;
-            if e < 20.0 { -0.015 * e * e } else { -6.0 - 0.6 * (e - 20.0) }
-        }
-    }
-
-    /// (Copied as it was printed: Display gives back what that print covered as it moves.)
-    #[derive(Clone, Copy)]
-    pub struct Droplet {
-        pub phase: u8,
-        /// At the top edge (round 33) rather than beside the power key.
-        top: bool,
-        out: Spr,
-        plateau: Spr,
-        cy: Spr,
-        wobble: Spr,
-        /// The pour: its progress on the cover spring, and the shape it started from (out,
-        /// plateau's half, middle, shoulder).
-        pour: Spr,
-        from: (f32, f32, f32, f32),
-        alpha: f32,
-        /// The agent's page is in front (it fades in once the pour has passed SEEN_FROM); in
-        /// FADE, how long it has faded and whether by time (the page came late) or by the pour.
-        arrived: bool,
-        fade_t: f32,
-        late: bool,
-        /// Closing: how long it has run, and whether the liquid goes into the edge with it (the
-        /// agent goes) or stays (round 34); `waiting`: held whole until the app under it has
-        /// handed over a frame (Display lets it go).
-        close_t: f32,
-        going: bool,
-        waiting: bool,
-        /// Where the closing runs from (1: the whole screen; less: let go by a finger that had
-        /// drawn it in) and its tau (CLOSE_TAU, shorter for a hand faster than the curve).
-        close_p: f32,
-        close_tau: f32,
-        /// Held from the bottom edge: the p the finger's way counts from (1, or where a screen
-        /// going back to 1 was caught). The p itself is `pour.x` (TRACK, BACK).
-        lip_base: f32,
-        /// Going back to 1 while the surface still holds the app under it: the page is not
-        /// seen through the outline until it is in the surface (`page_in`).
-        page_wait: bool,
-        /// Leaving into the edge (the agent went with its page closed): on the closing curve,
-        /// from (out, plateau) as they stood, on `leave_tau` (shorter if pushed away faster).
-        leaving: bool,
-        leave_t: f32,
-        leave_tau: f32,
-        leave_from: (f32, f32),
-        /// The answered swell (agent.js `grow2`), and whether the agent had answered.
-        hint: Spr,
-        answered: bool,
-        /// The finger, in the edge's terms (along it, in from it): where it came down, how far
-        /// in it has pulled, how far it has moved at most, its speed in.
-        start: (f32, f32),
-        held_cy: f32,
-        pull: f32,
-        moved: f32,
-        last: (f32, f32),
-        speed: f32,
-        t: f32,
-        beckon_in: f32,
-        /// The tone of the agent's screen, which the droplet's black gives way to as it pours.
-        pub tone: u32,
-        /// The liquid edge is its form (it pours out of it, or is out): it does not beckon, and it
-        /// comes out and settles on the critically damped CALM spring, at its own length, never
-        /// past its place and back (interactions `drop.calm`, os/agent.js `show`: `out.to(G().out,
-        /// { spring: N.calm })`).
-        pub calm: bool,
-        /// Its three dots' ink: the accent, or white in Studio (os/looks.css `[data-form="studio"]
-        /// .os-drop circle { fill: #ffffff }`).
-        pub dots_ink: u32,
-    }
-
-    /// One shoulder's curve at parameter `u` (0 at the edge, 1 at the plateau): how far out it
-    /// stands (a share of `out`) and how far along it is (a share of the shoulder).
-    const fn cubic(u: f32) -> (f32, f32) {
-        let (a, b) = (1.0 - u, u);
-        let out = 3.0 * a * b * b + b * b * b;
-        let along = 3.0 * a * a * b * EASE.0 + 3.0 * a * b * b * (1.0 - (1.0 - EASE.1)) + b * b * b;
-        (out, along)
-    }
-
-    /// How far out the shoulder stands at `along` (0 to 1 of its length from the edge), a share
-    /// of the droplet's out: the curve's parameter found by halving (it rises with `along`).
-    fn shoulder_at(along: f32) -> f32 {
-        if along <= 0.0 {
-            return 0.0;
-        }
-        if along >= 1.0 {
-            return 1.0;
-        }
-        // (from the table: a print asks at every row, and the halving was most of its time)
-        let f = along * SHOULDER_STEPS as f32;
-        let i = (f as usize).min(SHOULDER_STEPS - 1);
-        let (a, b) = (SHOULDER[i], SHOULDER[i + 1]);
-        a + (b - a) * (f - i as f32)
-    }
-
-    /// The same by halving, exact (the table is made from it at compile time).
-    const fn shoulder_halved(along: f32) -> f32 {
-        if along <= 0.0 {
-            return 0.0;
-        }
-        if along >= 1.0 {
-            return 1.0;
-        }
-        let (mut lo, mut hi) = (0.0f32, 1.0f32);
-        let mut k = 0;
-        while k < 24 {
-            let mid = (lo + hi) * 0.5;
-            if cubic(mid).1 < along { lo = mid } else { hi = mid }
-            k += 1;
-        }
-        cubic((lo + hi) * 0.5).0
-    }
-
-    const SHOULDER_STEPS: usize = 256;
-    /// `shoulder_halved` at every 256th of the shoulder: read between two by a straight line, it
-    /// is within 1/10 000 of the curve (a tenth of a device px at the whole screen's 840).
-    static SHOULDER: [f32; SHOULDER_STEPS + 1] = {
-        let mut t = [0.0f32; SHOULDER_STEPS + 1];
-        let mut i = 0;
-        while i <= SHOULDER_STEPS {
-            t[i] = shoulder_halved(i as f32 / SHOULDER_STEPS as f32);
-            i += 1;
-        }
-        t
-    };
-
-    /// How much of the agent's page is seen through the outline at `p` (agent.js
-    /// `app.style.opacity`: from SEEN_FROM, whole at WHOLE_AT).
-    fn seen(p: f32) -> f32 {
-        ((p - SEEN_FROM) / (WHOLE_AT - SEEN_FROM)).clamp(0.0, 1.0)
-    }
-
-    impl Droplet {
-        pub const fn new() -> Self {
-            Droplet {
-                phase: HIDDEN, top: false, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
-                pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SIDE.shoulder), alpha: 1.0, arrived: false, fade_t: 0.0, late: false,
-                close_t: 0.0, going: false, waiting: false, close_p: 1.0, close_tau: CLOSE_TAU, lip_base: 1.0, page_wait: false, leaving: false, leave_t: 0.0, leave_tau: CLOSE_TAU, leave_from: (0.0, 0.0),
-                hint: Spr::at(0.0), answered: false, start: (0.0, 0.0), held_cy: KEY_Y,
-                pull: 0.0, moved: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, beckon_in: BECKON_EVERY, tone: 0xff00_0000, calm: false, dots_ink: super::DOTS_ACCENT,
-            }
-        }
-
-        fn g(&self) -> Shape {
-            if self.top { TOP } else { SIDE }
-        }
-        /// The edge's length and the screen's depth from it (logical px).
-        fn along(&self) -> f32 {
-            if self.top { W } else { H }
-        }
-        fn depth(&self) -> f32 {
-            if self.top { H } else { W }
-        }
-        /// A logical point in the edge's terms: (along it, in from it).
-        fn edge_xy(&self, x: f32, y: f32) -> (f32, f32) {
-            if self.top { (x, y) } else { (y, W - x) }
-        }
-
-        /// A new droplet that keeps what is not its own movement: the tone, the edge it is on,
-        /// its clock and whether the agent had answered.
-        fn fresh(&self) -> Droplet {
-            let mut d = Droplet::new();
-            (d.tone, d.top, d.t, d.answered, d.calm, d.dots_ink) = (self.tone, self.top, self.t, self.answered, self.calm, self.dots_ink);
-            d
-        }
-
-        /// At the top edge or beside the power key (`agentDrop`): taken at once, unless it is
-        /// pouring, closing, leaving or held (then when it is next at rest).
-        pub fn set_top(&mut self, top: bool) {
-            if top == self.top || self.leaving || matches!(self.phase, HELD | LAUNCH | FADE | CLOSING | TRACK | BACK) {
-                return;
-            }
-            let phase = self.phase;
-            *self = self.fresh();
-            self.top = top;
-            let g = self.g();
-            self.cy = Spr::at(g.mid);
-            self.held_cy = g.mid;
-            self.plateau = Spr::at(g.plateau);
-            if phase != HIDDEN {
-                self.phase = SHOWN;
-                self.out = Spr { x: 0.0, v: 0.0, to: g.out };
-            }
-        }
-
-        pub fn top(&self) -> bool {
-            self.top
-        }
-
-        /// It comes out of the edge (the agent has come): a wide, shallow bulge that gathers
-        /// into its shape on its own spring. Called back while it is still leaving, it turns
-        /// round from where it is at the speed it has (agent.js `out.to(G().out)` keeps the
-        /// spring's place and speed).
-        pub fn show(&mut self) {
-            if self.phase != HIDDEN {
-                return;
-            }
-            let g = self.g();
-            if self.visible() {
-                self.leaving = false;
-                self.phase = SHOWN;
-                self.out.to = g.out;
-                self.plateau.to = g.plateau;
-                self.cy.to = g.mid;
-                self.beckon_in = FIRST_BECKON;
-                return;
-            }
-            *self = self.fresh();
-            self.phase = SHOWN;
-            self.cy = Spr::at(g.mid);
-            self.held_cy = g.mid;
-            // (9 Dec, the owner: "when it goes down from inactive to active ... at the end it just
-            // goes back into the edge, not smoothly") with the liquid edge it comes out at its own
-            // length on the calm spring: no bulge gathering in, no going past its place and back
-            self.plateau = if self.calm { Spr::at(g.plateau) } else { Spr { x: g.plateau * 1.7, v: 0.0, to: g.plateau } };
-            self.out.to = g.out;
-            self.beckon_in = FIRST_BECKON;
-        }
-
-        /// It goes back into the edge: on the closing curve, at full speed from the first
-        /// frame, without a wobble (agent.js `hide`: `bump.set(0); glideTo(out, 0, { kind:
-        /// 'close', tau: closeTau })`).
-        pub fn hide(&mut self) {
-            if matches!(self.phase, SHOWN | HELD) {
-                self.leave(0.0);
-            }
-        }
-
-        /// Into the edge from where it stands: what shows of the wobble, the breath and the
-        /// answered swell is folded into the start, so nothing jumps. `push`: the finger's
-        /// speed toward the edge (px/s of `out`); faster than the curve begins, tau is
-        /// shortened to it, never below LEAST_TAU (spring.js `glideTo`).
-        fn leave(&mut self, push: f32) {
-            let o0 = self.shape().0.max(0.0);
-            let tau = if push > 0.0 && o0 > 0.0 { (o0 / push).clamp(LEAST_TAU, CLOSE_TAU) } else { CLOSE_TAU };
-            let p0 = self.plateau.x + self.hint.x;
-            self.phase = HIDDEN;
-            self.wobble = Spr::at(0.0);
-            self.hint = Spr::at(0.0);
-            self.leaving = o0 > 0.3;
-            self.leave_t = 0.0;
-            self.leave_tau = tau;
-            self.leave_from = (o0, p0);
-            self.out = if self.leaving { Spr { x: o0, v: -o0 / tau, to: 0.0 } } else { Spr::at(0.0) };
-            self.plateau = Spr { x: p0, v: 0.0, to: self.g().plateau * 0.6 };
-        }
-
-        /// The agent's screen has left: it runs back into the liquid on the closing curve
-        /// (rounds 33 and 34), from filling the screen to the liquid at rest; `going` (the agent
-        /// has gone too) and the liquid runs back into the edge on the same curve from the same
-        /// moment, so everything goes into the edge without a stop on the way.
-        pub fn close(&mut self, going: bool) {
-            self.close_from(going, 1.0, 0.0);
-        }
-
-        /// The closing from `p` of the way (the outline a finger had drawn in, or 1), let go at
-        /// `v` (p a second, toward 0 negative): agent.js `shrink(v)`, glideTo's close. A hand
-        /// faster than the curve begins shortens its tau until the curve begins at the hand's
-        /// speed, never below LEAST_TAU (spring.js `glideTo`): it never jumps or overshoots.
-        pub fn close_from(&mut self, going: bool, p: f32, v: f32) {
-            *self = self.fresh();
-            let g = self.g();
-            let p = p.clamp(0.0, LIP_MOST);
-            self.phase = CLOSING;
-            self.going = going;
-            self.close_t = 0.0;
-            self.close_p = p;
-            self.close_tau = if p > 0.0 && -v > 0.0 { (p / -v).clamp(LEAST_TAU, CLOSE_TAU) } else { CLOSE_TAU };
-            self.out = Spr::at(g.out);
-            self.plateau = Spr::at(g.plateau);
-            self.cy = Spr::at(g.mid);
-            self.held_cy = g.mid;
-        }
-
-        /// The agent's screen held by a finger from the bottom edge (os/agent.js `lip`, round
-        /// 35): while it drags, the screen IS the liquid's outline at p = 1 + `way` (the
-        /// finger's way since the drag began, a share of the span; up is negative), between
-        /// LIP_LEAST and LIP_MOST. Caught while it goes back to 1, the way counts from where it
-        /// stands, so nothing jumps. `going`: the agent has gone (the liquid at rest is itself
-        /// in the edge). The p drawn.
-        pub fn track(&mut self, way: f32, going: bool) -> f32 {
-            if self.phase != TRACK {
-                let base = if self.phase == BACK { self.pour.x } else { 1.0 };
-                let was_going = self.phase == BACK && self.going;
-                // (caught on its way back before the page was in the surface: the app under it is
-                // there still, never seen through the outline)
-                let page_wait = self.phase == BACK && self.page_wait;
-                *self = self.fresh();
-                let g = self.g();
-                self.phase = TRACK;
-                self.going = going || was_going;
-                self.lip_base = base;
-                self.page_wait = page_wait;
-                self.out = Spr::at(g.out);
-                self.plateau = Spr::at(g.plateau);
-                self.cy = Spr::at(g.mid);
-                self.held_cy = g.mid;
-            }
-            let p = (self.lip_base + way).clamp(LIP_LEAST, LIP_MOST);
-            self.pour = Spr::at(p);
-            self.alpha = if self.page_wait { 1.0 } else { 1.0 - seen(p) };
-            p
-        }
-
-        /// Held from the bottom edge or going back to 1: the p it stands at and its speed.
-        pub fn tracked(&self) -> Option<(f32, f32)> {
-            matches!(self.phase, TRACK | BACK).then_some((self.pour.x, self.pour.v))
-        }
-
-        /// Let go short of closing (agent.js: `p.to(1, { velocity })`): back to the whole
-        /// screen on the sheet spring at the hand's speed `v` (p a second), the agent's page
-        /// seen again from SEEN_FROM on the way. `page`: the surface holds the page already;
-        /// else (the app under it is seen round the outline) the page is not seen through the
-        /// outline until it is (`page_in`).
-        pub fn track_back(&mut self, v: f32, page: bool) {
-            if self.phase == TRACK {
-                self.phase = BACK;
-                self.pour.v = v.clamp(-40.0, 40.0);
-                self.pour.to = 1.0;
-                self.page_wait = !page;
-            }
-        }
-
-        /// The surface holds the agent's page again (a frame was handed over while it goes back).
-        /// Come after the way had passed where the page is first seen, it comes in on its own
-        /// short ease (QUICK), as a page late for the opening does, never cut in at the way's
-        /// place.
-        pub fn page_in(&mut self) {
-            if !self.page_wait {
-                return;
-            }
-            self.page_wait = false;
-            if self.phase == BACK && self.pour.x >= SEEN_FROM {
-                self.late = true;
-                self.fade_t = 0.0;
-            }
-        }
-
-        /// Let go to close (agent.js `shrink(v)`): the closing from where the outline stands, at
-        /// the hand's speed `v` (p a second).
-        pub fn track_close(&mut self, v: f32) {
-            if let Some((p, _)) = self.tracked() {
-                let going = self.going;
-                self.close_from(going, p, v);
-            }
-        }
-
-        /// Held whole, the closing not begun, until `go`: Display waits for the app under it to
-        /// hand over a frame, so the screen never runs back over the agent's last one.
-        pub fn hold(&mut self) {
-            if self.phase == CLOSING {
-                self.waiting = true;
-            }
-        }
-
-        pub fn go(&mut self) {
-            self.waiting = false;
-        }
-
-        pub fn waiting(&self) -> bool {
-            self.phase == CLOSING && self.waiting
-        }
-
-        /// The agent has gone while its screen runs back: the liquid goes with it.
-        pub fn go_too(&mut self) {
-            if self.phase == CLOSING {
-                self.going = true;
-            }
-        }
-
-        /// Whether the agent has answered. When it has, with its page closed, the liquid swells
-        /// once by HINT_BY and back and beckons (agent.js `hint`).
-        pub fn set_answered(&mut self, on: bool) {
-            if on && !self.answered && matches!(self.phase, SHOWN | HELD) {
-                self.hint = Spr { x: self.hint.x, v: self.hint.v, to: HINT_BY };
-                self.wobble.v += BECKON;
-            }
-            self.answered = on;
-        }
-
-        /// How much of the screen the closing still fills (1 to 0).
-        fn closing(&self) -> f32 {
-            self.close_p * expf(-self.close_t / self.close_tau)
-        }
-
-        /// How far the screen stands poured out of the liquid now, while it runs back into it or
-        /// a finger holds it (None: neither).
-        pub fn lip_p(&self) -> Option<f32> {
-            match self.phase {
-                CLOSING => Some(self.closing()),
-                TRACK | BACK => Some(self.pour.x),
-                _ => None,
-            }
-        }
-
-        /// The shape now in the edge's terms: out, the plateau's half, its middle along the
-        /// edge, the shoulder (logical px).
-        fn shape(&self) -> (f32, f32, f32, f32) {
-            let lerp = |a: f32, b: f32, k: f32| a + (b - a) * k;
-            // The lip switches surfaces at the same progress on either edge.
-            // Scale its overscan with depth so even the bottom corners are
-            // hidden at 0.865. Opening keeps its own original sweep.
-            let sweep = if self.top && self.lip_p().is_some() { SWEEP * (H / W) } else { SWEEP };
-            let pour = |(o, half, cy, sh): (f32, f32, f32, f32), p: f32| {
-                (
-                    lerp(o, self.depth() + sweep, p),
-                    lerp(half, self.along() / 2.0 + SWEEP, (1.2 * p).min(1.0)),
-                    lerp(cy, self.along() / 2.0, p),
-                    sh + WAVE * sinf(core::f32::consts::PI * p.min(1.0)),
-                )
-            };
-            if matches!(self.phase, LAUNCH | FADE) {
-                return pour(self.from, self.pour.x.clamp(0.0, 1.05));
-            }
-            let g = self.g();
-            let breath = BREATH * sinf(self.t * BREATH_RATE);
-            if let Some(p) = self.lip_p() {
-                // the outline of opening, run back from the whole screen to the liquid at rest,
-                // breathing as it will at rest (agent.js keeps `idle` while it closes: the liquid
-                // it ends in is the one that goes on, no step); going, from a liquid that is
-                // itself running back into the edge. Held from the bottom edge, the same outline
-                // at the finger's p (agent.js: one `p` for both)
-                let o = if self.going { g.out * p } else { g.out + breath };
-                return pour((o, g.plateau / 2.0, g.mid, g.shoulder + g.grows * o), p);
-            }
-            let alive = if self.phase == SHOWN && self.out.x > 0.5 { breath } else { 0.0 };
-            let o = (self.out.x + self.wobble.x + alive).max(0.0);
-            (o, (self.plateau.x + self.hint.x) / 2.0, self.cy.x, g.shoulder + g.grows * o)
-        }
-
-        /// How far in from its edge the droplet reaches at `a` along it (logical px; 0: not
-        /// there): rows down the right edge beside the power key, columns across the top.
-        pub fn reach_at(&self, a: f32) -> f32 {
-            self.outline().at(a)
-        }
-
-        /// Its outline as it stands now, worked out once (a print asks how far it reaches at every
-        /// row: the shape, its breath's sine with it, is the same for all of them).
-        pub fn outline(&self) -> Outline {
-            let (o, half, cy, sh) = self.shape();
-            Outline { o, half, cy, sh }
-        }
-
-        /// The colour it is drawn in now: black, giving way to the agent's screen's tone over
-        /// the first quarter of the pour (and back to black over the last of the closing).
-        pub fn colour(&self) -> u32 {
-            let p = match self.phase {
-                LAUNCH | FADE => self.pour.x,
-                CLOSING | TRACK | BACK => self.lip_p().unwrap_or(0.0),
-                _ => return 0xff00_0000,
-            };
-            let k = (p / MELTS).clamp(0.0, 1.0);
-            let ch = |s: u32| (((self.tone >> s) & 255) as f32 * k) as u32;
-            0xff00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0)
-        }
-
-        /// A finger lands at (x, y), logical px, at `t` s: true if it takes the droplet.
-        pub fn press(&mut self, x: f32, y: f32, t: f32) -> bool {
-            if self.phase != SHOWN {
-                return false;
-            }
-            let (a, d) = self.edge_xy(x, y);
-            let (o, half, cy, sh) = self.shape();
-            if d > o + 30.0 || (a - cy).abs() > half + sh * 0.5 + 24.0 {
-                return false;
-            }
-            self.phase = HELD;
-            self.start = (a, d);
-            self.held_cy = self.cy.x;
-            self.pull = 0.0;
-            self.moved = 0.0;
-            self.last = (d, t);
-            self.speed = 0.0;
-            // (as agent.js onStart: `bump.set(0)`, and held it does not breathe)
-            self.wobble = Spr::at(0.0);
-            true
-        }
-
-        /// The finger's speed is forgotten once it has stopped: Touch reports changes only, so
-        /// a finger held still says nothing, and its last moving speed must not outlive it.
-        fn forget(&mut self, t: f32) {
-            let idle = t - self.last.1 - IDLE_GRACE;
-            if idle > 0.0 {
-                self.speed *= expf(-idle / IDLE_TAU);
-            }
-        }
-
-        /// The finger moved: the droplet follows it in, one to one (pushed back toward the edge
-        /// it gives half as much and keeps 3, agent.js onMove); its middle follows it along the
-        /// edge by half, and its plateau grows by a quarter of the pull.
-        pub fn drag(&mut self, x: f32, y: f32, t: f32) {
-            if self.phase != HELD {
-                return;
-            }
-            let g = self.g();
-            let (a, d) = self.edge_xy(x, y);
-            self.pull = d - self.start.1;
-            self.moved = self.moved.max((a - self.start.0).abs()).max(self.pull.abs());
-            self.forget(t);
-            let dt = t - self.last.1;
-            if dt > 0.004 {
-                let v = (d - self.last.0) / dt;
-                self.speed = self.speed * 0.4 + v * 0.6;
-                self.last = (d, t);
-            }
-            let follow = (a - self.start.0).clamp(-70.0, 70.0) * FOLLOWS;
-            let out = if self.pull >= 0.0 { g.out + self.pull } else { (g.out + self.pull * 0.5).max(3.0) };
-            for (s, to) in [(&mut self.out, out), (&mut self.plateau, g.plateau + self.pull.max(0.0) / 4.0), (&mut self.cy, self.held_cy + follow)] {
-                s.to = to;
-                s.x = to;
-                s.v = 0.0;
-            }
-        }
-
-        /// The finger lifted at `t` s: OPEN if the agent's page is to open, AWAY if it was
-        /// pushed back into the edge, else NOTHING (it returns on its own spring with the
-        /// finger's speed; a tap kicks it in).
-        pub fn release(&mut self, t: f32) -> u8 {
-            if self.phase != HELD {
-                return NOTHING;
-            }
-            let g = self.g();
-            self.forget(t);
-            // (os/agent.js: pulled `commit − out` from where it stands, or flicked in)
-            // (a tap opens it too, os/agent.js: the dots say it can be opened)
-            if self.pull >= COMMIT - g.out || self.speed >= FLICK || self.moved < TAP_SLOP {
-                self.launch();
-                return OPEN;
-            }
-            if self.pull <= -PUSH_AWAY + 0.5 {
-                // into the edge at the speed it was pushed (it moved at half the finger's)
-                self.leave((-self.speed * 0.5).max(0.0));
-                return AWAY;
-            }
-            self.phase = SHOWN;
-            self.out.to = g.out;
-            self.out.v = (if self.pull < 0.0 { self.speed * 0.5 } else { self.speed }).clamp(-2000.0, 2000.0);
-            self.plateau.to = g.plateau;
-            self.cy.to = g.mid;
-            self.beckon_in = BECKON_EVERY;
-            NOTHING
-        }
-
-        /// The agent's screen pours out of it (round 32): cut by the same outline as it grows
-        /// on Apple's cover spring. Thrown open, the pour keeps the finger's speed (agent.js
-        /// `grow(v / depth())`), in progress a second over the way the outline runs; never more
-        /// than the spring's own w, so the critically damped pour cannot pass 1 (nothing under
-        /// it is given back while it pours).
-        fn launch(&mut self) {
-            self.from = self.shape();
-            self.phase = LAUNCH;
-            let way = (self.depth() + SWEEP - self.from.0).max(1.0);
-            let w = core::f32::consts::TAU / OPEN_RESPONSE;
-            self.pour = Spr { x: 0.0, v: (self.speed.max(0.0) / way).min(w), to: 1.0 };
-        }
-
-        /// The agent's page is in front: it is seen from SEEN_FROM of the pour and whole at
-        /// WHOLE_AT (agent.js `app.style.opacity`), and what filled the screen goes.
-        pub fn fade(&mut self) {
-            if self.phase == LAUNCH && !self.arrived {
-                self.arrived = true;
-                // (it came after the pour had passed where it is first seen: it comes in on its
-                // own short ease, not cut in at the pour's place)
-                self.late = self.pour.x >= SEEN_FROM;
-            }
-        }
-
-        /// One frame; true while anything moves.
-        pub fn step(&mut self, dt: f32) -> bool {
-            let dt = dt.clamp(0.0, 0.05);
-            self.t += dt;
-            if self.phase == CLOSING {
-                if self.waiting {
-                    // held whole: nothing moves, nothing to print again until it goes
-                    return false;
-                }
-                self.close_t += dt;
-                // (ended where what is left of the way, 0.0005 of 405, is a fifth of a point:
-                // the liquid at rest it hands over to shows no step)
-                if self.closing() < 0.0005 {
-                    let going = self.going;
-                    *self = self.fresh();
-                    if !going {
-                        // the liquid at rest, and still (round 34: no wobble after it)
-                        let g = self.g();
-                        self.phase = SHOWN;
-                        self.out = Spr::at(g.out);
-                        self.plateau = Spr::at(g.plateau);
-                        self.cy = Spr::at(g.mid);
-                        self.held_cy = g.mid;
-                    }
-                }
-                return true;
-            }
-            if self.phase == TRACK {
-                // the finger holds it: it moves only as the finger does (printed at each move)
-                return false;
-            }
-            if self.phase == BACK {
-                if self.page_wait && !self.pour.moving() {
-                    // back at 1 before the page is in the surface: the tone over all of it (never
-                    // the app under it bare) until the page comes (`page_in`), nothing to print
-                    return false;
-                }
-                self.pour.step(dt, SHEET, UNIT);
-                self.alpha = if self.page_wait {
-                    1.0
-                } else if self.late {
-                    self.fade_t += dt;
-                    1.0 - super::ease_out(self.fade_t / QUICK)
-                } else {
-                    1.0 - seen(self.pour.x)
-                };
-                if !self.pour.moving() && self.alpha <= 0.0 {
-                    // whole again: the agent's page alone, nothing over it
-                    *self = self.fresh();
-                }
-                return true;
-            }
-            if self.leaving {
-                // x = x0 · e^(−t / tau): the closing's own curve, at full speed from the first frame
-                self.leave_t += dt;
-                let k = expf(-self.leave_t / self.leave_tau);
-                let ((o0, p0), tau, p_to) = (self.leave_from, self.leave_tau, self.g().plateau * 0.6);
-                self.out = Spr { x: o0 * k, v: -o0 * k / tau, to: 0.0 };
-                self.plateau = Spr { x: p_to + (p0 - p_to) * k, v: -(p0 - p_to) * k / tau, to: p_to };
-                self.cy.step(dt, SHAPE, PX);
-                if self.out.x < 0.3 {
-                    self.leaving = false;
-                    self.out = Spr::at(0.0);
-                    self.plateau = Spr::at(p_to);
-                }
-                return true;
-            }
-            let mut moving = false;
-            if matches!(self.phase, LAUNCH | FADE) {
-                moving |= self.pour.step(dt, (OPEN_RESPONSE, 1.0), UNIT);
-                if self.phase == LAUNCH && self.arrived && self.pour.x >= SEEN_FROM {
-                    // seen from here on the pour's own progress (or, `late`, on its own ease):
-                    // decided when the page came, never by how far one frame's step went past
-                    self.phase = FADE;
-                    self.fade_t = 0.0;
-                }
-            } else {
-                let shape = if self.calm { CALM } else { SHAPE };
-                moving |= self.out.step(dt, shape, PX);
-                moving |= self.plateau.step(dt, shape, PX);
-                moving |= self.cy.step(dt, SHAPE, PX);
-                moving |= self.wobble.step(dt, WOBBLE, PX);
-                moving |= self.hint.step(dt, HINT, PX);
-                if self.hint.to > 0.0 && !self.hint.moving() {
-                    // swelled: and back (agent.js `grow2.to(hintBy).then(() => grow2.to(0))`)
-                    self.hint.to = 0.0;
-                    moving = true;
-                }
-                if self.phase == SHOWN {
-                    // it says it can be pulled: once every few seconds it bulges in
-                    self.beckon_in -= dt;
-                    if self.beckon_in <= 0.0 && !self.calm {
-                        self.beckon_in = BECKON_EVERY;
-                        self.wobble.v += BECKON;
-                    }
-                }
-            }
-            if self.phase == FADE {
-                self.fade_t += dt;
-                self.alpha = if self.late {
-                    1.0 - super::ease_out(self.fade_t / QUICK)
-                } else {
-                    1.0 - ((self.pour.x - SEEN_FROM) / (WHOLE_AT - SEEN_FROM)).clamp(0.0, 1.0)
-                };
-                if self.alpha <= 0.0 {
-                    *self = self.fresh();
-                    return true;
-                }
-                moving = true;
-            }
-            // it breathes while it is out: always a frame to draw
-            moving || self.phase == HELD || self.phase == SHOWN
-        }
-
-        /// It moves on its own (a frame would print it differently): out and breathing, pouring,
-        /// fading, closing, going back to 1 or leaving; not while a finger holds the screen still,
-        /// a closing waits for the app under it, or it waits at 1 for the agent's page.
-        pub fn animates(&self) -> bool {
-            self.visible()
-                && self.phase != TRACK
-                && !self.waiting()
-                && !(self.phase == BACK && self.page_wait && !self.pour.moving())
-        }
-
-        /// Shown at all (or on its way in or out).
-        pub fn visible(&self) -> bool {
-            self.phase != HIDDEN || self.out.x > 0.3 || self.out.moving()
-        }
-
-        /// Filling the screen: Display holds the app's frames back.
-        pub fn covers(&self) -> bool {
-            matches!(self.phase, LAUNCH | FADE)
-        }
-
-        /// Logical (along, in) ranges to device (x0, y0, x1, y1).
-        fn device(&self, a0: f32, a1: f32, d: f32) -> (u32, u32, u32, u32) {
-            let (a0, a1) = (a0.max(0.0), a1.min(self.along()));
-            let d = d.min(self.depth());
-            if self.top {
-                ((a0 * SCALE) as u32, 0, (a1 * SCALE) as u32, (d * SCALE) as u32)
-            } else {
-                (((W - d) * SCALE) as u32, (a0 * SCALE) as u32, (W * SCALE) as u32, (a1 * SCALE) as u32)
-            }
-        }
-
-        /// The device rows and columns it can reach this frame (x0, y0, x1, y1).
-        pub fn bounds(&self) -> (u32, u32, u32, u32) {
-            let (o, half, cy, sh) = self.shape();
-            let (x0, y0, x1, y1) = self.device(cy - half - sh - 1.0, cy + half + sh + 1.0, o + BREATH + 2.0);
-            (x0, y0, x1.max(x0), y1.max(y0))
-        }
-
-        /// The hit area for a finger, device px (x0, y0, x1, y1), while it can be taken.
-        pub fn hit(&self) -> Option<(u32, u32, u32, u32)> {
-            if self.phase != SHOWN {
-                return None;
-            }
-            let (o, half, cy, sh) = self.shape();
-            let half = half + sh * 0.5 + 24.0;
-            Some(self.device(cy - half, cy + half, o + 30.0))
-        }
-
-        /// How much of the device pixel (px, py) the droplet covers, 0 to 1.
-        pub fn cover(&self, px: u32, py: u32) -> f32 {
-            let (a, d) = if self.top { (px, py) } else { (py, (W * SCALE) as u32 - 1 - px) };
-            let reach = self.reach_at((a as f32 + 0.5) / SCALE) * SCALE;
-            ((reach - d as f32).clamp(0.0, 1.0)) * self.alpha
-        }
-
-        pub fn alpha(&self) -> f32 {
-            self.alpha
-        }
-
-        /// Its middle along the edge now (logical px).
-        pub fn middle(&self) -> f32 {
-            self.shape().2
-        }
-
-        /// The three loading dots (round 33), device px: their middles and radii, while it has
-        /// not been pulled.
-        pub fn dots(&self, mut f: impl FnMut(f32, f32, f32)) {
-            // poured out they go with the screen, and they come back as it runs in: gone past a
-            // twelfth of the way (agent.js `clamp(1 − p · 12)`), so they never pop in at the end
-            // of a closing. Where they stand is the liquid's own place, not the pour's outline
-            let g = self.g();
-            let (p, (o, cy), going) = match self.phase {
-                SHOWN | HELD => {
-                    let (o, _, cy, _) = self.shape();
-                    (0.0, (o, cy), 1.0)
-                }
-                LAUNCH | FADE => (self.pour.x, (self.from.0, self.from.2), 1.0),
-                CLOSING | TRACK | BACK => {
-                    let p = self.lip_p().unwrap_or(0.0);
-                    if self.going { (p, (g.out * p, g.mid), p) } else { (p, (g.out + BREATH * sinf(self.t * BREATH_RATE), g.mid), 1.0) }
-                }
-                _ => return,
-            };
-            let seen = (1.0 - self.pull.max(0.0) / DOT_GONE_AT).clamp(0.0, 1.0) * (1.0 - p * 12.0).clamp(0.0, 1.0) * (self.out.x / g.out).clamp(0.0, 1.0) * going;
-            if seen < 0.02 {
-                return;
-            }
-            // half way out beside the key; under the camera at the top
-            let d = if self.top { TOP_DOTS_AT + (o - g.out) } else { (o / 2.0 + 0.5).max(5.0) };
-            for i in 0..3 {
-                let a = cy + (i as f32 - 1.0) * DOT_GAP;
-                let u = 0.5 + 0.5 * sinf((self.t / DOT_PERIOD - i as f32 * 0.18) * core::f32::consts::TAU);
-                let r = DOT_R * (DOT_LOW + (1.0 - DOT_LOW) * u) * seen;
-                let (x, y) = if self.top { (a, d) } else { (W - d, a) };
-                f(x * SCALE, y * SCALE, r * SCALE);
-            }
-        }
-    }
-}
+#[path = "droplet.rs"]
+pub mod droplet;
 
 /// How far the top droplet reaches down at each column (device px), for a print to fill once:
 /// a row composed at a time then reads it rather than working the curve out at every pixel.
@@ -2341,20 +1444,18 @@ pub fn dots_box(d: &droplet::Droplet) -> Option<(u32, u32, u32, u32)> {
     (b.0 < b.2 && b.1 < b.3).then_some(b)
 }
 
-/// The pour's colour on a pixel it covers by `cover` now, that it covered by `old` in the colour
-/// `was` when that was printed, the pixel holding `cur` (what scanout shows): what lay under it
-/// is worked back out of `cur`, so a pour that only grows is painted over scanout (nothing of the
-/// app's surface: it may hold the agent's page by now) without its edge darkening frame by frame.
-pub fn regrow(cur: u32, was: u32, old: f32, colour: u32, cover: f32) -> u32 {
-    if cover >= 1.0 {
-        return 0xff00_0000 | colour;
+#[cfg(test)]
+mod night_light {
+    /// White is as warm as the page under it, black stays black, and by day nothing is touched. (`warmed` itself is one for the whole
+    /// process: a test that set it would colour what the others paint.)
+    #[test]
+    fn a_print_in_the_night_s_light() {
+        let warm = 0x00ff_a046;
+        assert_eq!(super::in_light(0xffff_ffff, warm), 0xffff_a046);
+        assert_eq!(super::in_light(0xff00_0000, warm), 0xff00_0000);
+        assert_eq!(super::in_light(0xff80_8080, warm), 0xff80_5023);
+        for ink in [0xffff_ffff, 0xff17_1717, 0x8012_3456] {
+            assert_eq!(super::in_light(ink, 0x00ff_ffff), ink);
+        }
     }
-    let old = old.clamp(0.0, 0.98);
-    let ch = |s: u32| {
-        let (c, w) = (((cur >> s) & 255) as f32, ((was >> s) & 255) as f32);
-        let under = ((c - w * old) / (1.0 - old)).clamp(0.0, 255.0);
-        let n = under + (((colour >> s) & 255) as f32 - under) * cover.clamp(0.0, 1.0);
-        ((n + 0.5) as u32).min(255) << s
-    };
-    0xff00_0000 | ch(16) | ch(8) | ch(0)
 }

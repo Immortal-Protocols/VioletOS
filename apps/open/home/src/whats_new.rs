@@ -25,6 +25,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use crate::dress;
 use violet::faceplate::{self as fp, look::STUDIO_TYPE, marks, parts, studio as st, Style, Typography};
 use violet::{Canvas, Rect};
 
@@ -37,7 +38,8 @@ const PAD_X: f32 = 32.0;
 const TITLE_Y: f32 = 60.0;
 const SUB_Y: f32 = 106.0;
 const MARK_TOP_SIZE: f32 = 36.0;
-const MARK_TOP_X: f32 = W - 30.0 - MARK_TOP_SIZE;
+/// (what is drawn of it ends 30 into its box: there the column ends)
+const MARK_TOP_X: f32 = W - PAD_X - 30.0;
 const MARK_TOP_Y: f32 = 62.0;
 
 const LIST_TOP: f32 = 168.0;
@@ -321,7 +323,7 @@ impl Screen {
         let page_rect = Rect::new(0, dy_px, violet::W as i32, violet::H as i32 + dy_px);
         let clip = cv.clip();
         cv.set_clip(clip.intersect(Rect::new(0, dy_px.max(0), violet::W as i32, violet::H as i32)));
-        cv.fill(page_rect, st::GROUND);
+        cv.fill(page_rect, dress::t().ground);
 
         // Big "What's new" (Inter Light 34/40, tracking -0.02em)
         let hero_style = Style {
@@ -330,24 +332,24 @@ impl Screen {
             tracking_em: -0.02,
             ..STUDIO_TYPE.readout_xl
         };
-        f.label(cv, hero_style, "What\u{2019}s new", PAD_X, TITLE_Y + dy, st::INK);
+        f.label(cv, hero_style, "What\u{2019}s new", PAD_X, TITLE_Y + dy, dress::t().ink);
 
-        // Boiling squiggly update mark at right of title (36 x 36, right 30, top 62)
+        // Boiling squiggly update mark at right of title (36 x 36, top 62)
         let boil = if reduce { 0 } else { crate::update_card::frame(ms) };
-        crate::update_card::draw_squiggly_icon(cv, MARK_TOP_X, MARK_TOP_Y + dy, MARK_TOP_SIZE, st::INK, boil);
+        crate::update_card::draw_squiggly_icon(cv, MARK_TOP_X, MARK_TOP_Y + dy, MARK_TOP_SIZE, dress::t().ink, boil);
 
         // "VioletOS {version} · {date}"
         let sub = format!("VioletOS {} \u{00B7} {}", self.notes.version, self.notes.date);
-        f.label(cv, TEXT_STYLE, &sub, PAD_X, SUB_Y + dy, st::SOFT);
+        f.label(cv, TEXT_STYLE, &sub, PAD_X, SUB_Y + dy, dress::t().soft);
 
         // The features (`item_rows` has where each stands and its sentence in lines).
         let title_style = TITLE_STYLE;
         let body_style = TEXT_STYLE;
         for (item, row) in self.notes.features.iter().zip(item_rows(f, &self.notes.features)) {
             let y = row.top + dy;
-            parts::one_line(cv, f, title_style, &item.title, PAD_X, y, ITEM_TEXT_W, st::INK);
+            parts::one_line(cv, f, title_style, &item.title, PAD_X, y, ITEM_TEXT_W, dress::t().ink);
             for (li, line) in row.lines.iter().enumerate() {
-                f.label(cv, body_style, line, PAD_X, y + ITEM_LINE_TOP + li as f32 * ITEM_LINE_H, st::SOFT);
+                f.label(cv, body_style, line, PAD_X, y + ITEM_LINE_TOP + li as f32 * ITEM_LINE_H, dress::t().soft);
             }
 
             let mark_y = y + (row.height - ITEM_MARK_SIDE) * 0.5;
@@ -357,7 +359,9 @@ impl Screen {
                 marks::at(&item.mark, 6.0, 6, 0, false, ms, false).0
             };
             let s = fp::SCALE;
-            let _ = marks::draw(cv, &item.mark, frame, ITEM_MARK_X * s, mark_y * s, ITEM_MARK_SIDE * s, st::INK);
+            // (what one sees of it ends where the column does, whatever its drawing leaves free)
+            let x = fp::snap(ITEM_MARK_X + ITEM_MARK_SIDE - fp::kit::seen_of(&item.mark, ITEM_MARK_SIDE)[2]);
+            let _ = marks::draw(cv, &item.mark, frame, x * s, mark_y * s, ITEM_MARK_SIDE * s, dress::t().ink);
         }
 
         // Foot black key: "Go to Home"
@@ -365,7 +369,12 @@ impl Screen {
         let kw = W - 2.0 * st::FOOT_SIDE;
         let ky = H - st::FOOT_BOTTOM - st::KEY_H + dy;
         let p = if self.pressed_key { 1.0f32 } else { 0.0f32 };
-        st::key(cv, f, kx, ky, kw, st::KEY_H, "Go to Home", true, p, 0.0, |_, _, _, _, _| {});
+        if fp::look().settings.dark_appearance() {
+            st::soft_key(cv, kx, ky, kw, st::KEY_H, st::FOOT_CORNER, violet::mix(dress::t().key, dress::t().key_pressed, p));
+            f.label_mid(cv, Style { size: 15.0, ..TEXT_STYLE }, "Go to Home", kx, kx + kw, ky + (st::KEY_H - TEXT_STYLE.line) / 2.0, dress::t().on_key);
+        } else {
+            st::key(cv, f, kx, ky, kw, st::KEY_H, "Go to Home", true, p, 0.0, |_, _, _, _, _| {});
+        }
 
         cv.set_clip(clip);
     }

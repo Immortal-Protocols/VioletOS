@@ -323,4 +323,24 @@ fn read_ahead_stays_inside_the_region_and_keeps_its_rights() {
     assert!(faults <= 6, "{faults} faults for 16 pages in a row");
     assert!(crate::kernel::sys::HW.with(|h| h.borrow().maps) - before >= 16);
     assert!(p.mapping(run + 16 * 4096).is_none(), "nothing mapped past the region");
+    // A picture of the whole screen: the longer the run, the more come at once, and a jump elsewhere begins small again. (On a phone with
+    // room to spare: 48 MiB free. With less it stays at four.)
+    let (mut w, probe) = phone();
+    w.rt.pool.grow((48 << 20) / 4096);
+    let mut p = w.app(probe);
+    let pages = 720 * 1600 * 4 / 4096;
+    let picture = p.mmap(0, (pages + 200) * 4096, RW, ANON, -1).unwrap();
+    let mut faults = 0;
+    for n in 0..pages {
+        if p.mapping(picture + n * 4096).is_none() {
+            faults += 1;
+        }
+        assert_eq!(p.touch(picture + n * 4096, Write), Touched::Ok);
+    }
+    assert!((12..=26).contains(&faults), "{faults} faults for {pages} pages in a row");
+    let ahead = (pages..pages + 200).filter(|n| p.mapping(picture + n * 4096).is_some()).count();
+    assert!(ahead < 64, "{ahead} pages more than it asked for");
+    let far = picture + (pages + 150) * 4096;
+    assert_eq!((p.touch(far, Write), p.touch(far + 4096, Write)), (Touched::Ok, Touched::Ok));
+    assert!(p.mapping(far + 4 * 4096).is_some() && p.mapping(far + 5 * 4096).is_none(), "four at first");
 }

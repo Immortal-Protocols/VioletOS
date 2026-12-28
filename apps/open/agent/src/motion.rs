@@ -34,7 +34,8 @@ pub struct Slide {
 
 impl Slide {
     pub fn at(value: f32) -> Self {
-        Slide { glide: Glide::at(value * UNIT) }
+        // Keep the minimum speed in screen points per second as the keyboard moves.
+        Slide { glide: Glide::at(value * UNIT).evenly(30.0 * UNIT / violet::keyboard::HEIGHT) }
     }
 
     /// Open (true) or close, from where it is now.

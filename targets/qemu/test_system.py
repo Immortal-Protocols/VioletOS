@@ -256,6 +256,10 @@ start = len(everything())
 open_icon("victim")
 until("the victim did not write its files", lambda: "victim: wrote" in everything()[start:], 60)
 until("the victim did not go Home", lambda: home_shown() > shown, 30)
+# Home says so while the window is still on its way there, and a tap on that
+# takes hold of it and opens it again (runtime/open/app_motion.rs).
+until("the victim did not end", lambda: re.search(r"victim \(pid \d+\) exited", everything()[start:]), 30)
+time.sleep(1)
 start = len(everything())
 open_icon("probe")
 until("the probe did not finish", lambda: re.search(r"policy: (ok|FAILED) \d+ checks", everything()[start:]), 90)

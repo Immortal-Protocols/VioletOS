@@ -230,13 +230,13 @@ impl Builds {
         let first = self.jobs.iter().rev().filter(|j| j.live()).max_by_key(|j| j.stage.rank());
         if let Some((job, stage)) = first.and_then(|j| Some((j, j.stage.home()?))) {
             let stage = if self.waiting(now) { building::Stage::Waiting } else { stage };
-            return Build { title: job.title.clone(), stage }.wire();
+            return Build { share: None, title: job.title.clone(), stage }.wire();
         }
         if let Some(title) = &self.before {
-            return Build { title: title.clone(), stage: building::Stage::Waiting }.wire();
+            return Build { share: None, title: title.clone(), stage: building::Stage::Waiting }.wire();
         }
         match &self.installed {
-            Some(title) => Build { title: title.clone(), stage: building::Stage::Installed }.wire(),
+            Some(title) => Build { share: None, title: title.clone(), stage: building::Stage::Installed }.wire(),
             None => building::NONE.into(),
         }
     }

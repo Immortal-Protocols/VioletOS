@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::dress;
 use violet::faceplate::{self as fp, parts, studio as st, tokens::layout, Typography};
 use violet::{Canvas, Color, Rect};
 
@@ -26,10 +27,43 @@ const CHEVRON_RIGHT: f32 = 20.0;
 /// Subtle 3-frame hand-drawn squiggly boil interval (ms).
 pub const BOIL_EVERY: f64 = 260.0;
 
-const TRACK: Color = 0xFFD6D6D6;
 const STAGING: &str = "/data/home.ota-staging";
 const PIECE: usize = 64 << 10;
 const HASH_STEP: u32 = 2048;
+
+/// (24 Dec) The same at the phone's top edge (apps/open/topedge): a question once for each version, how far it is while
+/// it comes, and the restart. What is answered there Home does as if the card had been touched.
+pub fn at_the_edge(b: Option<&Banner>) -> Option<violet::top::Say> {
+    use violet::top::Say;
+    Some(match b? {
+        Banner::Available(v) => Say::ask(&format!("Violet {v} is here"), "It takes one restart.", "Later", "Install").sign("system"),
+        Banner::Starting(v) => Say::note(&format!("Violet {v}"), "Downloading").share(0, "Violet").sign("system"),
+        Banner::Downloading { version, pct } => Say::note(&format!("Violet {version}"), "Downloading").share(*pct, "Violet").sign("system"),
+        Banner::Verifying { version, pct } => Say::note(&format!("Violet {version}"), "Installing").share(*pct, "Violet").sign("system"),
+        Banner::Ready(v) => Say::ask(&format!("Violet {v} is ready"), "Your phone restarts once.", "Later", "Restart").sign("system"),
+        Banner::Failed(v) => Say::note(&format!("Violet {v}"), "Did not install. The phone runs as before").sign("system").key("Again"),
+    })
+}
+/// Whether it was said already: an update that waits stands in Settings, and does not ask again at every start.
+fn asked_before(v: u32) -> bool {
+    let told = violet::sys("get top.update").trim().parse::<u32>().is_ok_and(|t| t >= v);
+    if !told {
+        let _ = violet::sys(&format!("set top.update {v}"));
+    }
+    told
+}
+/// Said anew when it changed.
+pub fn tell_the_edge(b: Option<&Banner>) {
+    match b {
+        Some(Banner::Available(v)) if asked_before(*v) => violet::top::hush("update"),
+        _ => match at_the_edge(b) {
+            Some(s) => {
+                violet::top::say("update", &s);
+            }
+            None => violet::top::hush("update"),
+        },
+    }
+}
 
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -107,8 +141,9 @@ pub fn shown() -> bool {
     RESERVED.with(Cell::get) > 0.0
 }
 
+/// (No room is kept for it where the top edge speaks: `crate::the_edge_speaks`.)
 pub fn show(banner: Option<&Banner>) -> bool {
-    let next = banner.map_or(0.0, Banner::height);
+    let next = banner.filter(|_| !crate::the_edge_speaks()).map_or(0.0, Banner::height);
     let prev = RESERVED.with(|r| r.replace(next));
     (prev - next).abs() > 0.5
 }
@@ -132,18 +167,20 @@ pub fn rest(top: f32) -> Rect {
     )
 }
 
+/// (It holds still after two seconds, as every scribble does: marks.rs `plays`. `ms`: since Home came to the front.)
 pub fn frame(ms: f64) -> u8 {
-    if fp::look().settings.is("reduce", "on") {
+    if fp::look().settings.is("reduce", "on") || ms >= fp::marks::PLAYS_MS {
         return 0;
     }
     ((ms.max(0.0) / BOIL_EVERY).floor() as u64 % 3) as u8
 }
 
 pub fn next(ms: f64) -> Option<f64> {
-    if fp::look().settings.is("reduce", "on") {
+    if fp::look().settings.is("reduce", "on") || ms >= fp::marks::PLAYS_MS {
         return None;
     }
-    Some(BOIL_EVERY - ms.max(0.0).rem_euclid(BOIL_EVERY))
+    let ms = ms.max(0.0);
+    Some((BOIL_EVERY - ms.rem_euclid(BOIL_EVERY)).min(fp::marks::PLAYS_MS - ms))
 }
 
 pub fn icon_area(r: Rect) -> Rect {
@@ -478,7 +515,7 @@ pub fn draw(
     let clip = cv.clip();
     cv.set_clip(clip.intersect(visible));
 
-    let fill = if pressed { st::PRESSED } else { st::TILE };
+    let fill = if pressed { dress::t().pressed } else { dress::t().tile };
     cv.round_rect(r, RADIUS * s, fill);
 
     let x0 = r.x0 as f32 / s;
@@ -502,24 +539,24 @@ pub fn draw(
     };
 
     let icon_y = y0 + (HEIGHT - ICON_SIZE) * 0.5;
-    draw_squiggly_icon(cv, x0 + ICON_X, icon_y, ICON_SIZE, st::INK, frame(ms));
+    draw_squiggly_icon(cv, x0 + ICON_X, icon_y, ICON_SIZE, dress::t().ink, frame(ms));
 
     let text_w = (w - WORDS_X - WORDS_RIGHT).max(40.0);
     let style = st::text_style();
-    parts::clip(cv, f, style, title, x0 + WORDS_X, y0 + 13.0, text_w, st::INK);
-    parts::clip(cv, f, style, &sub, x0 + WORDS_X, y0 + 33.0, text_w, st::SOFT);
+    parts::clip(cv, f, style, title, x0 + WORDS_X, y0 + 13.0, text_w, dress::t().ink);
+    parts::clip(cv, f, style, &sub, x0 + WORDS_X, y0 + 33.0, text_w, dress::t().soft);
 
     if let Some(pct) = pct {
         let bar_x = x0 + LINE_IN;
         let bar_w = (w - 2.0 * LINE_IN).max(20.0);
         let bar_y = y0 + HEIGHT_PROGRESS - LINE_UP - LINE_H;
         let track = fp::bounds(bar_x, bar_y, bar_w, LINE_H);
-        cv.round_rect(track, (LINE_H * 0.5) * s, TRACK);
+        cv.round_rect(track, (LINE_H * 0.5) * s, dress::t().track);
         let fill_w = (bar_w * (pct as f32 / 100.0)).max(LINE_H);
         let done = fp::bounds(bar_x, bar_y, fill_w.min(bar_w), LINE_H);
-        cv.round_rect(done, (LINE_H * 0.5) * s, st::INK);
+        cv.round_rect(done, (LINE_H * 0.5) * s, dress::t().ink);
     } else if waits.is_none() {
-        draw_chevron(cv, x0 + w - CHEVRON_RIGHT, y0 + HEIGHT * 0.5, st::FAINT);
+        draw_chevron(cv, x0 + w - CHEVRON_RIGHT, y0 + HEIGHT * 0.5, dress::t().faint);
     }
 
     cv.set_clip(clip);
@@ -528,6 +565,17 @@ pub fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_edge_says_what_the_card_says() {
+        use violet::top::What;
+        let say = |b: Banner| at_the_edge(Some(&b)).unwrap().what;
+        assert!(matches!(say(Banner::Available(21)), What::Ask { title, yes, .. } if title == "Violet 21 is here" && yes == "Install"));
+        assert!(matches!(say(Banner::Downloading { version: 21, pct: 34 }), What::Note { title, share: Some(34), then, .. } if title == "Violet 21" && then == "Violet"));
+        assert!(matches!(say(Banner::Ready(21)), What::Ask { yes, .. } if yes == "Restart"));
+        assert_eq!(at_the_edge(None), None);
+    }
+
 
     #[test]
     fn parses_feed_version_and_setting_roundtrip() {
