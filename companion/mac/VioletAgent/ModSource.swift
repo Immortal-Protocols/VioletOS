@@ -31,14 +31,13 @@ enum ModSource {
 
     private static func copyStandard(source: URL, destination: URL, package: String, original: String) throws {
         let fm = FileManager.default
-        let excluded: Set<String> = ["target", "build", "data", "saves", "node_modules", "__pycache__", "credentials.json", "secrets.json", "auth.json", "pairings.json"]
+        let excluded: Set<String> = [".git", ".violet-mod.json", ".violet-source.json", ".env", "data", "saves", "credentials", "secrets", "credentials.json", "secrets.json", "auth.json", "pairings.json", "pairing-keys.json"]
         // This edition tracks its game script, sound bank and compressed art in build/.
         // Only those inputs belong to the derivative, never binaries or repository scripts.
         let west = original == "dead-west" && fm.fileExists(atPath: source.appendingPathComponent("src/dead-west.c").path)
         let sourcePath = source.resolvingSymlinksInPath().path
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         guard let files = fm.enumerator(at: source, includingPropertiesForKeys: keys) else { throw CocoaError(.fileReadUnknown) }
-        var total = 0
         for case let file as URL in files {
             let name = file.lastPathComponent
             let info = try file.resourceValues(forKeys: Set(keys))
@@ -56,15 +55,13 @@ enum ModSource {
                     skip = true
                 }
             }
-            if name.hasPrefix(".") || skip || ["pem", "key", "p12", "pfx"].contains(file.pathExtension.lowercased()) {
+            if skip || ["pem", "key", "p12", "pfx"].contains(file.pathExtension.lowercased()) {
                 if info.isDirectory == true { files.skipDescendants() }; continue
             }
             guard info.isSymbolicLink != true else { throw CocoaError(.fileReadNoPermission) }
             let out = destination.appendingPathComponent(relative)
             if info.isDirectory == true { try fm.createDirectory(at: out, withIntermediateDirectories: true) }
             else if info.isRegularFile == true {
-                total += info.fileSize ?? 0
-                guard total < 32 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
                 try fm.copyItem(at: file, to: out)
             } else { throw CocoaError(.fileReadNoPermission) }
         }

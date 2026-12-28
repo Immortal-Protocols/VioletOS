@@ -53,7 +53,7 @@ import Foundation
         }
         try require(try history.revisions(projectID: otherID) == [separate], "projects have isolated histories")
         for path in ["../main.rs", "/main.rs", "src//main.rs", "src/./main.rs", ".git/config", ".env", "credentials.json",
-                     "secrets.json", "pairing-keys.json", "key.pem", "target/game", "build/app.rs", "saves/progress.json", "data/user.txt", "app.bin"] {
+                     "secrets.json", "pairing-keys.json", ".git/hooks/item", ".violet-mod.json", "saves/progress.json", "data/user.txt", "a/../app.bin"] {
             try require(!ProjectHistory.sourcePathAllowed(path), "rejected non-source path: " + path)
             try refused("unsafe file accepted") { _ = try history.checkpoint(projectID: id, files: [path: Data("private".utf8)], metadata: meta) }
         }

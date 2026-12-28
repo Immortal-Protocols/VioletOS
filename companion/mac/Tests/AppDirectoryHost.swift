@@ -404,12 +404,14 @@ enum AppDirectoryHost {
         let target = shared[0]
         let compatible = try AppDirectory.releaseAsset(releases(target.repo), for: target)
         precondition(compatible != nil)
+        let large = try AppDirectory.releaseAsset(releases(target.repo, size: 33 << 20), for: target)
+        precondition(large?.size == 33 << 20)
         for name in ["trailhead-x86_64.elf", "trailhead-armv7.elf", "trailhead.vbdl", "trailhead.zip", "trailhead.elf", "other-aarch64.elf", "trailhead-emu-fast-aarch64.elf", "trailhead-debug-aarch64.elf"] {
             let selected = try AppDirectory.releaseAsset(releases(target.repo, name: name), for: target)
             precondition(selected == nil, "incompatible asset admitted: \(name)")
         }
         for bytes in [releases(target.repo, draft: true), releases(target.repo, prerelease: true),
-                      releases(target.repo, size: 0), releases(target.repo, size: 33 * 1024 * 1024),
+                      releases(target.repo, size: 0),
                       releases(target.repo, host: "evil.example"), Data("[]".utf8)] {
             let selected = try AppDirectory.releaseAsset(bytes, for: target)
             precondition(selected == nil)
