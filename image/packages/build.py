@@ -498,7 +498,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "VIOLET_TURNIP_PLAY", "VIOLET_GPU_RATE_DIAG", "VIOLET_GPU_GOVERNOR", "VIOLET_GPU_CHECK_STAGING", "VIOLET_GPU_SUBMIT", "VIOLET_TEST_USB_PROMPTS", "VIOLET_ARCH", "VIOLET_BUILD_EPOCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_BEAM",
             "VIOLET_PHONE_BAND", "VIOLET_DISPLAY_OVERLAY", "VIOLET_SENTINEL_FAULT",
             "VIOLET_TEST_FAULT", "VIOLET_RELEASE", "VIOLET_CORES", "VIOLET_RELEASE_PARITY",
-            "VIOLET_NO_BLUETOOTH", "VIOLET_OPEN_OPT",
+            "VIOLET_NO_BLUETOOTH", "VIOLET_OPEN_OPT", "VIOLET_BT_CLASSIC_TRIAL",
         )
     }
     for env_file_var in ("VIOLET_GLYPHS_RS", "VIOLET_FIRMWARE_RS", "VIOLET_CATALOG_VOLUME_RS"):
@@ -651,6 +651,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "net_fault_probe"] if name in ("open", "net") and target == "qemu" and arch == "aarch64"
               and env_snapshot.get("VIOLET_RELEASE") != "1" else []),
             *(["--cfg", "bt_fault_probe"] if name in ("open", "bluetooth") and target == "qemu" and arch == "aarch64"
+              and env_snapshot.get("VIOLET_RELEASE") != "1" else []),
+            *(["--cfg", "violet_classic_trial"] if name in ("open", "bluetooth") and arch == "aarch64"
+              and target in ("moto", "qemu") and env_snapshot.get("VIOLET_BT_CLASSIC_TRIAL") == "1"
               and env_snapshot.get("VIOLET_RELEASE") != "1" else []),
             *(["--cfg", "bt_service"] if name == "display" and arch == "aarch64" else []),
             # The Mac emulator's frame doorbell (docs/design/doorbell-frame-signaling.md):
