@@ -270,10 +270,10 @@ final class Codex: CloudAgentSession {
                 asked?.done(nil, "Codex stopped")
             }
         }
-        let directTools = needsLock || isBuilder
+        let directTools = label == "writer" || isBuilder
         let listing = AgentSetupTool.withoutChariot(login.environment)
         Self.launchQueue.async { [weak self] in
-            // the chat, the writer and the builder get their tools directly, not inside code mode (CodexDirectTools.swift)
+            // Keep the offline writer and builder on direct tools. Chat needs the native search schema.
             if directTools {
                 let catalog = CodexDirectTools.ready(home: login.home) { timeout in
                     CodexDirectTools.listed(binary: login.binary, environment: listing, timeout: timeout)

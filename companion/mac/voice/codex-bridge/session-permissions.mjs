@@ -74,5 +74,8 @@ export function sessionPermissions(id, profile, rootsForCwd, errorCode) {
 export const privateSessionFilesystem=Object.freeze({
  ':root':'deny',':minimal':'read',':tmpdir':'deny',':slash_tmp':'deny','/private/var/tmp':'deny',
 });
-export const voiceSessionProfile=Object.freeze({filesystem:privateSessionFilesystem,network:Object.freeze({enabled:false})});
-export const voiceSessionPermissions=sessionPermissions('violet_voice',voiceSessionProfile,()=>[],'voice_isolation_unavailable');
+// Owner-requested conversation and app tasks can go online. Autonomous work stays isolated.
+export function voiceSessionPermissions(online) {
+ const profile = {filesystem:privateSessionFilesystem, network:{enabled:online === true}};
+ return sessionPermissions('violet_voice',profile,()=>[],'voice_isolation_unavailable');
+}
